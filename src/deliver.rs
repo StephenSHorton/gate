@@ -17,10 +17,12 @@
 use crate::layout::{Place, ScriptMsg};
 use crate::project::Desired;
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "camelCase")]
@@ -47,7 +49,7 @@ pub struct PlanOut {
     pub merged: Vec<String>,
     /// Every base a script in the place may carry after this push: keep them reachable.
     #[serde(skip)]
-    pub keep: std::collections::BTreeSet<String>,
+    pub keep: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -68,17 +70,43 @@ pub fn hash(text: &str) -> String {
 }
 
 /// Whether `stamp` is the stamp of `text`. Also reads the 16-digit SHA-256 stamps gate wrote
-/// before stamps were git blob ids.
+/// before stamps were git blob ids. Those hashed the raw file, CRLF on Windows, while Studio
+/// (and gate since) holds LF, so a 16-digit stamp also matches the CRLF form of `text`.
 pub fn stamp_matches(stamp: &str, text: &str) -> bool {
-    if stamp.len() == 16 {
+    if stamp.len() == LEGACY_STAMP_LEN {
         use sha2::{Digest, Sha256};
-        let d = Sha256::digest(text.as_bytes());
-        return d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>() == stamp;
+        let legacy = |t: &str| {
+            let d = Sha256::digest(t.as_bytes());
+            d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>() == stamp
+        };
+        return legacy(text) || legacy(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
     }
     stamp == hash(text)
 }
 
+/// Length of the SHA-256 stamps gate wrote before stamps were git blob ids.
+const LEGACY_STAMP_LEN: usize = 16;
+
+/// Refusals for paths the project reader found clashing (two files wanting one instance):
+/// `(path, description)` pairs, as in `Desired::clashes`. The caller adds them to
+/// `PlanOut::refused` (and keeps those paths out of `desired.insts`, so nothing is sent for
+/// them).
+pub fn clash_refusals(clashes: &[(Vec<String>, String)]) -> Vec<Refusal> {
+    clashes.iter().map(|(path, why)| Refusal { path: path.join("."), reason: why.clone() }).collect()
+}
+
 const BASES_REF: &str = "refs/gate/bases";
+/// Where a fetch of origin's `refs/gate/bases` lands. Never fetched straight into
+/// `BASES_REF`, so a fetch can't drop local bases; `keep` unions it in.
+const REMOTE_REF: &str = "refs/gate/bases-remote";
+/// `update-ref`'s "must not exist yet" old value.
+const NO_REF: &str = "0000000000000000000000000000000000000000";
+/// Longest a fetch or push of the bases may take before gate stops it.
+const NET_TIMEOUT: Duration = Duration::from_secs(20);
+/// After a fetch attempt, a missing base waits this long before gate fetches again.
+const FETCH_EVERY: Duration = Duration::from_secs(30);
+/// Tries at moving `refs/gate/bases` (or pushing it) when someone else moved it first.
+const TRIES: usize = 3;
 
 /// Every text gate has delivered, by stamp, so a later push can merge against it: a cache in
 /// `dir`, and the project's git repo (`repo`) as the store worktrees and machines share.
@@ -87,17 +115,18 @@ pub struct Objects {
     pub repo: Option<PathBuf>,
     /// Push `refs/gate/bases` to origin after each push, for other machines.
     pub share: bool,
-    fetched: std::sync::atomic::AtomicBool,
+    /// When `get` last tried fetching origin's bases.
+    last_fetch: Mutex<Option<Instant>>,
 }
 
-fn git(repo: &std::path::Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use std::io::Write;
-    use std::process::Stdio;
     let mut child = Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -115,10 +144,154 @@ fn git(repo: &std::path::Path, args: &[&str], input: Option<&[u8]>) -> Result<Ve
     }
 }
 
+/// A git command that talks to a remote (fetch, push): no prompts, and stopped after `limit`.
+fn git_net(repo: &Path, args: &[&str], limit: Duration) -> Result<(), String> {
+    use std::io::Read;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("git: {e}"))? {
+            if status.success() {
+                return Ok(());
+            }
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut err);
+            }
+            return Err(format!("git {}: {}", args.join(" "), err.trim()));
+        }
+        if started.elapsed() > limit {
+            // Don't read the pipes: a helper git started (remote-https, a credential helper)
+            // may still hold them open.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("git {} took over {} ms and was stopped", args.join(" "), limit.as_millis()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn is_blob_id(h: &str) -> bool {
+    h.len() == 40 && h.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The commit a ref points at, if it exists.
+fn tip(repo: &Path, r: &str) -> Option<String> {
+    git(repo, &["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")], None)
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// The base ids a bases commit lists.
+fn listed(repo: &Path, commit: Option<&str>) -> Result<BTreeSet<String>, String> {
+    let Some(c) = commit else { return Ok(BTreeSet::new()) };
+    let out = git(repo, &["ls-tree", "--name-only", c], None)?;
+    Ok(String::from_utf8_lossy(&out).lines().map(String::from).collect())
+}
+
+/// Fetches origin's bases into `REMOTE_REF`. Origin not having any yet is not an error.
+fn fetch_bases(repo: &Path, limit: Duration) -> Result<(), String> {
+    // `+` only on the side ref: older gates force-pushed parentless commits.
+    match git_net(repo, &["fetch", "--quiet", "--no-tags", "origin", &format!("+{BASES_REF}:{REMOTE_REF}")], limit) {
+        Err(e) if e.contains("couldn't find remote ref") => Ok(()),
+        r => r,
+    }
+}
+
+/// Moves `refs/gate/bases` to a commit listing everything it already lists, everything
+/// `refs/gate/bases-remote` lists, and each id in `ids` this repo has or `get` can supply.
+/// Never drops an id. Leaves the ref alone when that adds nothing (and the remote tip is
+/// already in its history). Compare-and-swap: retried when someone else moved the ref.
+fn union_bases(repo: &Path, ids: &[&str], get: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    for _ in 0..TRIES {
+        let local = tip(repo, BASES_REF);
+        let remote = tip(repo, REMOTE_REF);
+        let had = listed(repo, local.as_deref())?;
+        let mut names = had.clone();
+        names.extend(listed(repo, remote.as_deref())?);
+        // the remote tip needs to be a parent unless the local tip already has it in its history
+        let remote_parent = match (&remote, &local) {
+            (Some(r), Some(l)) if r == l => None,
+            (Some(r), Some(l)) => {
+                let merged = git(repo, &["merge-base", "--is-ancestor", r, l], None).is_ok();
+                (!merged).then(|| r.clone())
+            }
+            (r, _) => r.clone(),
+        };
+        let new: Vec<&str> = ids.iter().copied().filter(|h| is_blob_id(h) && !names.contains(*h)).collect();
+        if !new.is_empty() {
+            // One git process answers which of them git already has.
+            let query: String = new.iter().map(|h| format!("{h}\n")).collect();
+            let answer = git(repo, &["cat-file", "--batch-check=%(objectname)"], Some(query.as_bytes()))?;
+            let have: HashSet<String> =
+                String::from_utf8_lossy(&answer).lines().filter(|l| !l.ends_with("missing")).map(String::from).collect();
+            for h in new {
+                if !have.contains(h) {
+                    // Not in git and not in the cache: another machine's base this one never saw.
+                    // It stays listed wherever it already is; this commit can't hold it.
+                    let Some(text) = get(h) else { continue };
+                    let id = git(repo, &["hash-object", "-w", "--stdin"], Some(text.as_bytes()))?;
+                    if String::from_utf8_lossy(&id).trim() != h {
+                        return Err(format!("git stored {h} under another id"));
+                    }
+                }
+                names.insert(h.to_string());
+            }
+        }
+        if (names == had && remote_parent.is_none()) || names.is_empty() {
+            return Ok(());
+        }
+        let tree: String = names.iter().map(|h| format!("100644 blob {h}\t{h}\n")).collect();
+        let tree_id = git(repo, &["mktree"], Some(tree.as_bytes()))?;
+        let tree_id = String::from_utf8_lossy(&tree_id).trim().to_string();
+        let mut args: Vec<&str> = vec!["-c", "user.name=gate", "-c", "user.email=gate@localhost", "commit-tree", &tree_id];
+        for p in local.iter().chain(remote_parent.iter()) {
+            args.extend(["-p", p.as_str()]);
+        }
+        args.extend(["-m", "gate: bases in use"]);
+        let commit = git(repo, &args, None)?;
+        let commit = String::from_utf8_lossy(&commit).trim().to_string();
+        if git(repo, &["update-ref", BASES_REF, &commit, local.as_deref().unwrap_or(NO_REF)], None).is_ok() {
+            return Ok(());
+        }
+        // someone else moved the ref meanwhile: union again on top of theirs
+    }
+    Err(format!("{BASES_REF} kept changing while gate updated it"))
+}
+
+/// Fetches origin's bases, unions them in, and pushes the result (never forced). A rejected
+/// push means someone else pushed first: fetch, union and push again.
+fn share_bases(repo: &Path, limit: Duration) -> Result<(), String> {
+    let mut last = String::new();
+    for _ in 0..TRIES {
+        fetch_bases(repo, limit)?;
+        union_bases(repo, &[], &|_| None)?;
+        if tip(repo, BASES_REF).is_none() {
+            return Ok(());
+        }
+        match git_net(repo, &["push", "--quiet", "origin", &format!("{BASES_REF}:{BASES_REF}")], limit) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 impl Objects {
     /// The store for a project file: its folder's `.gate/objects`, plus the git repo it's in.
-    pub fn for_project(project_file: &std::path::Path, share: bool) -> Self {
-        let folder = project_file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    pub fn for_project(project_file: &Path, share: bool) -> Self {
+        let folder = project_file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let repo = git(folder, &["rev-parse", "--show-toplevel"], None)
             .ok()
             .map(|o| PathBuf::from(String::from_utf8_lossy(&o).trim()));
@@ -126,7 +299,7 @@ impl Objects {
     }
 
     pub fn new(dir: PathBuf, repo: Option<PathBuf>, share: bool) -> Self {
-        Self { dir, repo, share, fetched: false.into() }
+        Self { dir, repo, share, last_fetch: Mutex::new(None) }
     }
 
     pub fn put(&self, text: &str) -> Result<String, String> {
@@ -146,72 +319,57 @@ impl Objects {
         if let Ok(t) = fs::read_to_string(self.dir.join(h)) {
             return Some(t);
         }
+        // Only git blob ids can be in git; the old 16-digit stamps live in the cache alone.
+        if !is_blob_id(h) {
+            return None;
+        }
         let repo = self.repo.as_ref()?;
         let read = || git(repo, &["cat-file", "blob", h], None).ok().and_then(|b| String::from_utf8(b).ok());
         if let Some(t) = read() {
             return Some(t);
         }
-        // Another machine may have pushed it: fetch the shared bases once per serve.
-        if !self.fetched.swap(true, std::sync::atomic::Ordering::SeqCst)
-            && git(repo, &["fetch", "--quiet", "origin", &format!("+{BASES_REF}:{BASES_REF}")], None).is_ok()
-        {
+        // Another machine may have shared it since: fetch, but at most once every FETCH_EVERY
+        // (counted from the attempt, so an unreachable origin doesn't stall every plan).
+        let due = {
+            let mut last = self.last_fetch.lock().unwrap_or_else(|e| e.into_inner());
+            match *last {
+                Some(t) if t.elapsed() < FETCH_EVERY => false,
+                _ => {
+                    *last = Some(Instant::now());
+                    true
+                }
+            }
+        };
+        if due && fetch_bases(repo, NET_TIMEOUT).is_ok() {
+            // cat-file reads any object present, so the fetched side ref is enough
             return read();
         }
         None
     }
 
     /// Makes every base in `stamps` reachable from `refs/gate/bases` (so git never collects it),
-    /// and pushes that ref to origin when sharing. Stamps that aren't git blob ids are skipped.
-    pub fn keep(&self, stamps: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    /// adding to what the ref already lists (and what origin's copy listed when last fetched),
+    /// never replacing it. When sharing, a background thread then fetches origin's bases,
+    /// unions them in and pushes (never forced). Stamps that aren't git blob ids are skipped.
+    pub fn keep(&self, stamps: &BTreeSet<String>) -> Result<(), String> {
+        self.keep_with(stamps, true)
+    }
+
+    fn keep_with(&self, stamps: &BTreeSet<String>, background: bool) -> Result<(), String> {
         let Some(repo) = &self.repo else { return Ok(()) };
-        let ids: Vec<&String> = stamps.iter().filter(|h| h.len() == 40).collect();
-        if ids.is_empty() {
-            return Ok(());
-        }
-        // One git process answers which bases git already has.
-        let query: String = ids.iter().map(|h| format!("{h}
-")).collect();
-        let answer = git(repo, &["cat-file", "--batch-check=%(objectname)"], Some(query.as_bytes()))?;
-        let have: std::collections::HashSet<String> =
-            String::from_utf8_lossy(&answer).lines().filter(|l| !l.ends_with("missing")).map(String::from).collect();
-        if let Ok(cur) = git(repo, &["rev-parse", "--verify", "--quiet", &format!("{BASES_REF}^{{tree}}")], None) {
-            // Nothing new to keep: leave the ref alone.
-            let listed = git(repo, &["ls-tree", "--name-only", String::from_utf8_lossy(&cur).trim()], None).unwrap_or_default();
-            let listed: std::collections::BTreeSet<String> = String::from_utf8_lossy(&listed).lines().map(String::from).collect();
-            if ids.iter().all(|h| listed.contains(*h)) && listed.len() == ids.len() {
-                return Ok(());
-            }
-        }
-        let mut tree = String::new();
-        for h in ids {
-            if !have.contains(h) {
-                let Some(text) = self.get(h) else { continue };
-                let id = git(repo, &["hash-object", "-w", "--stdin"], Some(text.as_bytes()))?;
-                if String::from_utf8_lossy(&id).trim() != h {
-                    return Err(format!("git stored {h} under another id"));
-                }
-            }
-            tree.push_str(&format!("100644 blob {h}\t{h}\n"));
-        }
-        if tree.is_empty() {
-            return Ok(());
-        }
-        let tree_id = git(repo, &["mktree"], Some(tree.as_bytes()))?;
-        let tree_id = String::from_utf8_lossy(&tree_id).trim().to_string();
-        let commit = git(
-            repo,
-            &["-c", "user.name=gate", "-c", "user.email=gate@localhost", "commit-tree", &tree_id, "-m", "gate: bases in use"],
-            None,
-        )?;
-        let commit = String::from_utf8_lossy(&commit).trim().to_string();
-        git(repo, &["update-ref", BASES_REF, &commit], None)?;
+        let ids: Vec<&str> = stamps.iter().map(String::as_str).filter(|h| is_blob_id(h)).collect();
+        union_bases(repo, &ids, &|h| self.get(h))?;
         if self.share {
-            let repo = repo.clone();
-            std::thread::spawn(move || {
-                if let Err(e) = git(&repo, &["push", "--quiet", "origin", &format!("+{BASES_REF}:{BASES_REF}")], None) {
-                    eprintln!("gate: couldn't share bases: {e}");
-                }
-            });
+            if background {
+                let repo = repo.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = share_bases(&repo, NET_TIMEOUT) {
+                        eprintln!("gate: couldn't share bases: {e}");
+                    }
+                });
+            } else {
+                share_bases(repo, NET_TIMEOUT)?;
+            }
         }
         Ok(())
     }
@@ -274,14 +432,34 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
     }
 
     let mut puts = vec![];
+    // Containers the project wants where Studio has a script: (path, why). Nothing is sent
+    // for them or for anything the project has inside them.
+    let mut blocked: Vec<(Vec<String>, String)> = vec![];
     for (path, want) in &desired.insts {
         let dotted = path.join(".");
+        // insts is sorted, so a blocked container comes before everything inside it
+        if let Some((outer, why)) = blocked.iter().find(|(b, _)| path.starts_with(b)) {
+            out.refused.push(Refusal { path: dotted, reason: format!("is inside {}, which {why}", outer.join(".")) });
+            continue;
+        }
         let Some(source) = &want.source else {
-            if !known.contains(path) && !by_path.contains_key(path) {
+            if let Some(l) = by_path.get(path) {
+                let why = format!("is a {} script in Studio but the project wants a {}", l.class(), want.class);
+                out.refused.push(Refusal { path: dotted, reason: why.clone() });
+                blocked.push((path.clone(), why));
+            } else if !known.contains(path) {
                 out.ops.push(Op::Dir { path: path.clone(), class: want.class.clone() });
             }
             continue;
         };
+        if !by_path.contains_key(path) && known.contains(path) {
+            // a container with scripts in it: a Put (expect None) could only fail
+            out.refused.push(Refusal {
+                path: dotted,
+                reason: format!("is a container in Studio but the project wants a {}", want.class),
+            });
+            continue;
+        }
         let stamp = match objects.put(source) {
             Ok(h) => {
                 out.keep.insert(h.clone());
@@ -328,7 +506,13 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                     // the project didn't change; keep Studio's edit as it is
                     out.unchanged += 1;
                 } else {
-                    match objects.get(s) {
+                    // Legacy bases were stored as the raw file, CRLF on Windows; Studio holds LF.
+                    let base = objects
+                        .get(s)
+                        .map(|b| if s.len() == LEGACY_STAMP_LEN { b.replace("\r\n", "\n") } else { b });
+                    match base {
+                        // only the line endings differ: untouched, like the first arm
+                        Some(base) if base == l.source => puts.push(put(source.clone(), expect)),
                         Some(base) => match merge3(&objects.dir.join("tmp"), &base, &l.source, source) {
                             Ok(m) => {
                                 out.merged.push(dotted);
@@ -537,6 +721,87 @@ mod tests {
         assert!(p.ops.is_empty());
         assert!(p.refused[0].reason.contains("removed from the project"));
     }
+
+    #[test]
+    fn container_where_studio_has_a_script_refuses_it_and_its_insides() {
+        let o = objects();
+        let s = Some(o.put("return {}\n").unwrap());
+        // init.luau removed: the project wants a Folder where gate put a ModuleScript
+        let d = desired(&[
+            ("ReplicatedStorage.TS", "Folder", None),
+            ("ReplicatedStorage.TS.Lib", "Folder", None),
+            ("ReplicatedStorage.TS.Lib.Deep", "Folder", None),
+            ("ReplicatedStorage.TS.Lib.Util", "ModuleScript", Some("util")),
+            ("ReplicatedStorage.TS.Other", "ModuleScript", Some("other")),
+        ]);
+        let l = live(&[(1, "ReplicatedStorage.TS.Lib", "ModuleScript", "return {}\n", s)]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        let paths: Vec<&str> = p.refused.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec!["ReplicatedStorage.TS.Lib", "ReplicatedStorage.TS.Lib.Deep", "ReplicatedStorage.TS.Lib.Util"]);
+        assert!(p.refused[0].reason.contains("is a ModuleScript script in Studio but the project wants a Folder"), "{:?}", p.refused);
+        assert!(p.refused[2].reason.contains("inside ReplicatedStorage.TS.Lib"), "{:?}", p.refused);
+        // only the unrelated script goes out (TS already exists as Lib's parent)
+        assert_eq!(p.ops.len(), 1, "{:?}", p.ops);
+        assert!(matches!(&p.ops[0], Op::Put { path, .. } if path.join(".") == "ReplicatedStorage.TS.Other"));
+    }
+
+    #[test]
+    fn script_where_studio_has_a_container_refuses() {
+        let o = objects();
+        let s = Some(o.put("util").unwrap());
+        // Studio has a Folder Lib holding Util; the project now has Lib/init.luau
+        let d = desired(&[
+            ("ReplicatedStorage.TS.Lib", "ModuleScript", Some("lib")),
+            ("ReplicatedStorage.TS.Lib.Util", "ModuleScript", Some("util")),
+        ]);
+        let l = live(&[(1, "ReplicatedStorage.TS.Lib.Util", "ModuleScript", "util", s)]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        assert_eq!(p.unchanged, 1);
+        assert_eq!(p.refused.len(), 1);
+        assert_eq!(p.refused[0].path, "ReplicatedStorage.TS.Lib");
+        assert!(p.refused[0].reason.contains("is a container in Studio but the project wants a ModuleScript"));
+    }
+
+    fn legacy_stamp(text: &str) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(text.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn legacy_crlf_base_is_clean_or_merges() {
+        let o = objects();
+        let base_crlf = "local a = 1\r\nlocal b = 2\r\nlocal c = 3\r\nreturn a + b + c\r\n";
+        let base_lf = base_crlf.replace("\r\n", "\n");
+        // old gate: 16-digit stamp of the raw (CRLF) file, cached under that name
+        let old = legacy_stamp(base_crlf);
+        fs::create_dir_all(&o.dir).unwrap();
+        fs::write(o.dir.join(&old), base_crlf).unwrap();
+        assert!(stamp_matches(&old, base_crlf));
+        assert!(stamp_matches(&old, &base_lf), "Studio's LF copy of a CRLF delivery is untouched");
+        assert!(!stamp_matches(&old, "something else\n"));
+
+        let project = "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a * b * c\n";
+        let d = desired(&[("ReplicatedStorage.TS.A", "ModuleScript", Some(project))]);
+        // untouched (the editor only changed line endings): replaced, not merged or refused
+        let l = live(&[(1, "ReplicatedStorage.TS.A", "ModuleScript", &base_lf, Some(old.clone()))]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.refused.is_empty() && p.merged.is_empty(), "{:?}", p.refused);
+        assert!(matches!(&p.ops[0], Op::Put { source, .. } if source == project));
+        // a real Studio edit on another line merges against the LF form of the base
+        let studio = "local a = 10\nlocal b = 2\nlocal c = 3\nreturn a + b + c\n";
+        let l = live(&[(1, "ReplicatedStorage.TS.A", "ModuleScript", studio, Some(old.clone()))]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        assert_eq!(p.merged, vec!["ReplicatedStorage.TS.A"]);
+        assert!(matches!(&p.ops[0], Op::Put { source, .. } if source == "local a = 10\nlocal b = 2\nlocal c = 3\nreturn a * b * c\n"));
+    }
+
+    #[test]
+    fn clashes_become_refusals() {
+        let r = clash_refusals(&[(vec!["ReplicatedStorage".into(), "Foo".into()], "two files want it: Foo/, Foo.luau".into())]);
+        assert_eq!(r, vec![Refusal { path: "ReplicatedStorage.Foo".into(), reason: "two files want it: Foo/, Foo.luau".into() }]);
+    }
 }
 
 #[cfg(test)]
@@ -568,5 +833,156 @@ mod store_tests {
         let tree = git(&root, &["ls-tree", "--name-only", BASES_REF], None).unwrap();
         assert_eq!(String::from_utf8_lossy(&tree).trim(), h);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gate-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn run(dir: &Path, args: &[&str]) -> String {
+        String::from_utf8(git(dir, args, None).unwrap()).unwrap().trim().to_string()
+    }
+
+    /// A repo at `root/name` whose origin is `origin` (a bare repo on disk: no network).
+    fn machine(root: &Path, name: &str, origin: &Path, share: bool) -> Objects {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        run(&dir, &["init", "-q"]);
+        run(&dir, &["remote", "add", "origin", &origin.to_string_lossy()]);
+        Objects::new(dir.join(".gate/objects"), Some(dir), share)
+    }
+
+    fn bases(repo: &Path, r: &str) -> BTreeSet<String> {
+        listed(repo, tip(repo, r).as_deref()).unwrap()
+    }
+
+    fn set(ids: &[&String]) -> BTreeSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn keep_adds_and_never_replaces() {
+        let root = scratch("additive");
+        let o = machine(&root, "a", &root.join("none"), false);
+        let repo = o.repo.clone().unwrap();
+        let h1 = o.put("one\n").unwrap();
+        let h2 = o.put("two\n").unwrap();
+        o.keep(&set(&[&h1])).unwrap();
+        // another place (or worktree) pushes with only its own stamps
+        o.keep(&set(&[&h2])).unwrap();
+        assert_eq!(bases(&repo, BASES_REF), set(&[&h1, &h2]));
+        let first = tip(&repo, BASES_REF).unwrap();
+        // nothing new, or only ids nobody here has: the ref doesn't move
+        let unknown = "ab".repeat(20);
+        o.keep(&set(&[&h1, &unknown, &"0123456789abcdef".to_string()])).unwrap();
+        assert_eq!(tip(&repo, BASES_REF).unwrap(), first);
+        // and the history is kept: the second commit has the first as parent
+        assert_eq!(run(&repo, &["rev-list", "--count", BASES_REF]), "2");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_keeps_all_land() {
+        let root = scratch("cas");
+        let o = machine(&root, "a", &root.join("none"), false);
+        let repo = o.repo.clone().unwrap();
+        let ids: Vec<String> = (0..3).map(|i| o.put(&format!("text {i}\n")).unwrap()).collect();
+        std::thread::scope(|s| {
+            for h in &ids {
+                let o = Objects::new(o.dir.clone(), Some(repo.clone()), false);
+                s.spawn(move || o.keep(&set(&[h])).unwrap());
+            }
+        });
+        assert_eq!(bases(&repo, BASES_REF), ids.iter().cloned().collect());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_bases_are_a_union_across_machines() {
+        let root = scratch("share");
+        let origin = root.join("origin.git");
+        run(&root, &["init", "-q", "--bare", &origin.to_string_lossy()]);
+        let a = machine(&root, "a", &origin, true);
+        let b = machine(&root, "b", &origin, true);
+        let (ra, rb) = (a.repo.clone().unwrap(), b.repo.clone().unwrap());
+        let ha = a.put("from a\n").unwrap();
+        a.keep_with(&set(&[&ha]), false).unwrap();
+        assert_eq!(bases(&origin, BASES_REF), set(&[&ha]));
+        // b's place carries a's stamp too, plus one nobody can read
+        let hb = b.put("from b\n").unwrap();
+        let ghost = "cd".repeat(20);
+        b.keep_with(&set(&[&ha, &hb, &ghost]), false).unwrap();
+        assert_eq!(bases(&origin, BASES_REF), set(&[&ha, &hb]));
+        assert_eq!(b.get(&ha).as_deref(), Some("from a\n"));
+        // a pushes again knowing only its own stamp: b's base stays, on origin and on a
+        let ha2 = a.put("from a, again\n").unwrap();
+        a.keep_with(&set(&[&ha2]), false).unwrap();
+        assert_eq!(bases(&origin, BASES_REF), set(&[&ha, &hb, &ha2]));
+        assert_eq!(bases(&ra, BASES_REF), set(&[&ha, &hb, &ha2]));
+        // b catches up without a force
+        b.keep_with(&BTreeSet::new(), false).unwrap();
+        assert_eq!(bases(&rb, BASES_REF), set(&[&ha, &hb, &ha2]));
+        assert_eq!(tip(&rb, BASES_REF), tip(&origin, BASES_REF));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unrelated_history_on_origin_is_merged_not_overwritten() {
+        let root = scratch("unrelated");
+        let origin = root.join("origin.git");
+        run(&root, &["init", "-q", "--bare", &origin.to_string_lossy()]);
+        let a = machine(&root, "a", &origin, false);
+        let b = machine(&root, "b", &origin, true);
+        let rb = b.repo.clone().unwrap();
+        // an older gate on a force-pushed its own parentless commit
+        let ha = a.put("old a\n").unwrap();
+        a.keep(&set(&[&ha])).unwrap();
+        run(a.repo.as_ref().unwrap(), &["push", "-q", "origin", &format!("+{BASES_REF}:{BASES_REF}")]);
+        // b already has its own history
+        let hb = b.put("b\n").unwrap();
+        b.keep_with(&set(&[&hb]), false).unwrap();
+        assert_eq!(bases(&origin, BASES_REF), set(&[&ha, &hb]));
+        assert_eq!(bases(&rb, BASES_REF), set(&[&ha, &hb]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn get_refetches_a_missing_base_but_not_constantly() {
+        let root = scratch("refetch");
+        let origin = root.join("origin.git");
+        run(&root, &["init", "-q", "--bare", &origin.to_string_lossy()]);
+        let a = machine(&root, "a", &origin, true);
+        let b = machine(&root, "b", &origin, false);
+        let rb = b.repo.clone().unwrap();
+        let h = hash("later\n");
+        // 16-digit stamps are never fetched for
+        assert_eq!(b.get("0123456789abcdef"), None);
+        assert!(b.last_fetch.lock().unwrap().is_none());
+        // b looks before a has shared it
+        assert_eq!(b.get(&h), None);
+        assert_eq!(a.put("later\n").unwrap(), h);
+        a.keep_with(&set(&[&h]), false).unwrap();
+        // too soon to fetch again
+        assert_eq!(b.get(&h), None);
+        *b.last_fetch.lock().unwrap() = Instant::now().checked_sub(FETCH_EVERY + Duration::from_secs(1));
+        assert_eq!(b.get(&h).as_deref(), Some("later\n"));
+        // the fetch landed in the side ref; b's own ref picks it up on its next keep
+        assert!(tip(&rb, BASES_REF).is_none());
+        b.keep(&BTreeSet::new()).unwrap();
+        assert_eq!(bases(&rb, BASES_REF), set(&[&h]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn network_git_is_stopped_after_its_limit() {
+        let root = scratch("timeout");
+        run(&root, &["init", "-q"]);
+        let started = Instant::now();
+        let r = git_net(&root, &["-c", "alias.z=!sleep 5", "z"], Duration::from_millis(300));
+        assert!(r.as_ref().is_err_and(|e| e.contains("stopped")), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 }
