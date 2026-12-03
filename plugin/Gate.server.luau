@@ -407,7 +407,7 @@ local function resolve(path: { string }, upTo: number): (Instance?, string?)
 end
 
 -- One op. Returns nil on success, or why it wasn't applied.
-local function applyOp(op: any): string?
+local function applyOp(op: any): (string?, boolean?)
 	local path = op.path
 	if op.op == "dir" then
 		local parent, why = resolve(path, #path - 1)
@@ -415,7 +415,7 @@ local function applyOp(op: any): string?
 			return why
 		end
 		if childNamed(parent, path[#path]) then
-			return nil
+			return nil, true -- already there
 		end
 		local okNew, inst = pcall(Instance.new, op.class)
 		if not okNew then
@@ -516,13 +516,15 @@ local function takePush(forSession: string): (number?, { any }?)
 	local results = {}
 	local applied, failed = 0, 0
 	for i, op in v.ops do
-		local okOp, why = pcall(applyOp, op)
+		local okOp, why, existed = pcall(applyOp, op)
 		if not okOp then
 			why = "error: " .. tostring(why)
 		end
 		if why then
 			failed += 1
 			results[i] = { ok = false, reason = why }
+		elseif existed then
+			results[i] = { ok = true, existed = true }
 		else
 			applied += 1
 			results[i] = { ok = true }

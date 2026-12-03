@@ -146,8 +146,11 @@ impl Job {
     fn report(&self) -> Value {
         let mut failed = vec![];
         let mut applied = 0;
+        let mut existed = 0;
         for (i, r) in self.results.iter().enumerate() {
-            if r.get("ok").and_then(Value::as_bool) == Some(true) {
+            if r.get("existed").and_then(Value::as_bool) == Some(true) {
+                existed += 1;
+            } else if r.get("ok").and_then(Value::as_bool) == Some(true) {
                 applied += 1;
             } else {
                 let path = match self.ops.get(i) {
@@ -159,7 +162,7 @@ impl Job {
         }
         json!({
             "job": self.id, "state": self.state, "ops": self.ops.len(), "applied": applied,
-            "failed": failed, "refused": self.refused, "unchanged": self.unchanged,
+            "failed": failed, "refused": self.refused, "unchanged": self.unchanged + existed,
             "merged": self.merged, "error": self.error,
         })
     }
