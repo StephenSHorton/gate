@@ -164,9 +164,27 @@ impl Objects {
     /// and pushes that ref to origin when sharing. Stamps that aren't git blob ids are skipped.
     pub fn keep(&self, stamps: &std::collections::BTreeSet<String>) -> Result<(), String> {
         let Some(repo) = &self.repo else { return Ok(()) };
+        let ids: Vec<&String> = stamps.iter().filter(|h| h.len() == 40).collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // One git process answers which bases git already has.
+        let query: String = ids.iter().map(|h| format!("{h}
+")).collect();
+        let answer = git(repo, &["cat-file", "--batch-check=%(objectname)"], Some(query.as_bytes()))?;
+        let have: std::collections::HashSet<String> =
+            String::from_utf8_lossy(&answer).lines().filter(|l| !l.ends_with("missing")).map(String::from).collect();
+        if let Ok(cur) = git(repo, &["rev-parse", "--verify", "--quiet", &format!("{BASES_REF}^{{tree}}")], None) {
+            // Nothing new to keep: leave the ref alone.
+            let listed = git(repo, &["ls-tree", "--name-only", String::from_utf8_lossy(&cur).trim()], None).unwrap_or_default();
+            let listed: std::collections::BTreeSet<String> = String::from_utf8_lossy(&listed).lines().map(String::from).collect();
+            if ids.iter().all(|h| listed.contains(*h)) && listed.len() == ids.len() {
+                return Ok(());
+            }
+        }
         let mut tree = String::new();
-        for h in stamps.iter().filter(|h| h.len() == 40) {
-            if git(repo, &["cat-file", "-e", h], None).is_err() {
+        for h in ids {
+            if !have.contains(h) {
                 let Some(text) = self.get(h) else { continue };
                 let id = git(repo, &["hash-object", "-w", "--stdin"], Some(text.as_bytes()))?;
                 if String::from_utf8_lossy(&id).trim() != h {
