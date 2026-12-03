@@ -11,7 +11,7 @@
 //! order the plugin first met them (Studio's child order).
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 pub type Id = u64;
@@ -101,21 +101,31 @@ impl Place {
         }
 
         let mut plan = Plan::default();
-        let mut stack: Vec<(Option<Id>, String)> = vec![(None, "src".to_string())];
-        while let Some((parent, dir)) = stack.pop() {
+        // (parent, its folder, the init file name a script parent already uses in that folder)
+        let mut stack: Vec<(Option<Id>, String, Option<String>)> = vec![(None, "src".to_string(), None)];
+        while let Some((parent, dir, init)) = stack.pop() {
             let Some(kids) = children.get(&parent) else { continue };
-            let mut taken: HashMap<String, u32> = HashMap::new();
+            // Names actually used in this folder, lowercased: NTFS and APFS ignore case.
+            let mut taken: HashSet<String> = HashSet::new();
+            if let Some(init) = init {
+                taken.insert(init.to_lowercase());
+            }
             for &id in kids {
                 let (name, class, _) = nodes[&id];
-                let mut base = escape(name);
-                let n = taken.entry(base.to_lowercase()).or_insert(0);
-                *n += 1;
-                if *n > 1 {
-                    base = format!("{base}~{n}");
-                }
                 let has_kids = children.contains_key(&Some(id));
-                if let Some(s) = self.scripts.get(&id) {
-                    let ext = extension(class, s.run_context.as_deref());
+                let script = self.scripts.get(&id);
+                let ext = script.map(|s| extension(class, s.run_context.as_deref())).unwrap_or("");
+                // A leaf script uses "base+ext" in this folder; anything with children uses "base".
+                let used = |b: &str| if has_kids || script.is_none() { b.to_string() } else { format!("{b}{ext}") };
+                let escaped = escape(name);
+                let mut base = escaped.clone();
+                let mut n = 1;
+                while taken.contains(&used(&base).to_lowercase()) {
+                    n += 1;
+                    base = format!("{escaped}~{n}");
+                }
+                taken.insert(used(&base).to_lowercase());
+                if let Some(s) = script {
                     let file = if has_kids {
                         format!("{dir}/{base}/init{ext}")
                     } else {
@@ -130,7 +140,8 @@ impl Place {
                     plan.files.insert(file, s.source.clone());
                 }
                 if has_kids {
-                    stack.push((Some(id), format!("{dir}/{base}")));
+                    let init = script.map(|_| format!("init{ext}"));
+                    stack.push((Some(id), format!("{dir}/{base}"), init));
                 }
             }
         }
@@ -252,6 +263,50 @@ mod tests {
         assert_eq!(plan.files["src/Workspace/Part/Script.server.luau"], "a");
         assert_eq!(plan.files["src/Workspace/Part~2/Script.server.luau"], "b");
         assert_eq!(plan.files["src/Workspace/part~3/M.luau"], "m");
+    }
+
+    /// No planned file may equal another, or sit inside another file's path.
+    fn assert_paths_distinct(plan: &Plan) {
+        let lower: Vec<String> = plan.files.keys().map(|k| k.to_lowercase()).collect();
+        for (i, a) in lower.iter().enumerate() {
+            for (j, b) in lower.iter().enumerate() {
+                assert!(i == j || a != b, "duplicate path {a}");
+                assert!(!b.starts_with(&format!("{a}/")), "{a} is a file and a folder");
+            }
+        }
+    }
+
+    #[test]
+    fn child_named_init_does_not_clash_with_parent_init() {
+        let mut p = Place::default();
+        let rs = link(1, "ReplicatedStorage", "ReplicatedStorage");
+        let m = link(2, "Lib", "ModuleScript");
+        p.upsert(script(vec![rs.clone(), m.clone()], None, "parent")).unwrap();
+        p.upsert(script(vec![rs, m, link(3, "init", "ModuleScript")], None, "child")).unwrap();
+        let plan = p.plan();
+        assert_eq!(plan.files.len(), 2);
+        assert_eq!(plan.files["src/ReplicatedStorage/Lib/init.luau"], "parent");
+        assert_eq!(plan.files["src/ReplicatedStorage/Lib/init~2.luau"], "child");
+        assert_paths_distinct(&plan);
+    }
+
+    #[test]
+    fn file_and_folder_never_share_a_path() {
+        let mut p = Place::default();
+        let ws = link(1, "Workspace", "Workspace");
+        // leaf ModuleScript "Foo" -> Foo.luau, and a Folder literally named "Foo.luau" holding a script
+        p.upsert(script(vec![ws.clone(), link(2, "Foo", "ModuleScript")], None, "leaf")).unwrap();
+        p.upsert(script(vec![ws.clone(), link(3, "Foo.luau", "Folder"), link(4, "X", "ModuleScript")], None, "x"))
+            .unwrap();
+        // two leaf scripts whose names differ only in case
+        p.upsert(script(vec![ws.clone(), link(5, "Bar", "ModuleScript")], None, "a")).unwrap();
+        p.upsert(script(vec![ws, link(6, "bar", "ModuleScript")], None, "b")).unwrap();
+        let plan = p.plan();
+        assert_eq!(plan.files.len(), 4);
+        assert_eq!(plan.files["src/Workspace/Foo.luau"], "leaf");
+        assert_eq!(plan.files["src/Workspace/Foo.luau~2/X.luau"], "x");
+        assert_eq!(plan.files["src/Workspace/bar~2.luau"], "b");
+        assert_paths_distinct(&plan);
     }
 
     #[test]

@@ -44,12 +44,32 @@ impl Mirror {
         if !self.dir.join(".git").exists() {
             self.git(&["init", "-q"])?;
         }
-        // Keep Studio's bytes exactly: no line-ending conversion in either direction.
+        Ok(())
+    }
+
+    /// Keep Studio's bytes exactly: no line-ending conversion in either direction. Written
+    /// after the branch switch (never before, or the untracked file would block the switch),
+    /// and added to an existing .gitattributes instead of replacing it.
+    fn ensure_attributes(&self) -> Result<(), String> {
         let attrs = self.dir.join(".gitattributes");
-        if !attrs.exists() {
-            fs::write(&attrs, "* -text\n").map_err(|e| format!("write .gitattributes: {e}"))?;
+        let now = fs::read_to_string(&attrs).unwrap_or_default();
+        if !now.lines().any(|l| l.trim() == "* -text") {
+            let sep = if now.is_empty() || now.ends_with('\n') { "" } else { "\n" };
+            fs::write(&attrs, format!("{now}{sep}* -text\n")).map_err(|e| format!("write .gitattributes: {e}"))?;
         }
         Ok(())
+    }
+
+    /// The OWNED paths that exist on disk or in the index; a pathspec that matches nothing
+    /// makes git add and git commit fail.
+    fn owned_present(&self) -> Result<Vec<&'static str>, String> {
+        let mut out = vec![];
+        for p in OWNED {
+            if self.dir.join(p).exists() || !self.git(&["ls-files", "--", p])?.is_empty() {
+                out.push(p);
+            }
+        }
+        Ok(out)
     }
 
     fn has_commits(&self) -> bool {
@@ -87,6 +107,7 @@ impl Mirror {
 
     /// Makes `src/` match the plan exactly and writes the two index files.
     pub fn write_plan(&self, plan: &Plan, place_json: &str) -> Result<(), String> {
+        self.ensure_attributes()?;
         let src = self.dir.join("src");
         let mut existing = BTreeSet::new();
         if src.exists() {
@@ -124,17 +145,40 @@ impl Mirror {
 
     /// Stages gate's files and commits them. Returns the new commit id, or None when nothing changed.
     pub fn commit(&self, message: &str) -> Result<Option<String>, String> {
+        // Someone else's staged work would ride along in gate's commit: refuse instead.
+        let staged = self.git(&["diff", "--cached", "--name-only"])?;
+        let foreign: Vec<&str> = staged
+            .lines()
+            .filter(|p| !OWNED.iter().any(|o| *p == *o || p.starts_with(&format!("{o}/"))))
+            .collect();
+        if !foreign.is_empty() {
+            return Err(format!("the mirror has other staged changes; commit or unstage them: {}", foreign.join(", ")));
+        }
+        let owned = self.owned_present()?;
+        if owned.is_empty() {
+            return Ok(None);
+        }
+        // Re-stage src from scratch so a case-only rename (Foo -> foo) reaches git on
+        // case-insensitive file systems, where `git add` alone keeps the old spelling.
+        if owned.contains(&"src") {
+            self.git(&["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", "src"])?;
+        }
         let mut add = vec!["add", "-A", "--"];
-        add.extend(OWNED);
-        self.git(&add)?;
+        add.extend(owned.iter().filter(|p| self.dir.join(p).exists()));
+        if add.len() > 3 {
+            self.git(&add)?;
+        }
         let (same, _) = self.run(&["diff", "--cached", "--quiet"])?;
         if same {
             return Ok(None);
         }
         let mut args: Vec<&str> = vec![];
-        let named = self.run(&["config", "user.name"]).map(|(ok, v)| ok && !v.is_empty()).unwrap_or(false);
-        if !named {
-            args.extend(["-c", "user.name=gate", "-c", "user.email=gate@localhost"]);
+        let set = |key: &str| self.run(&["config", key]).map(|(ok, v)| ok && !v.is_empty()).unwrap_or(false);
+        if !set("user.name") {
+            args.extend(["-c", "user.name=gate"]);
+        }
+        if !set("user.email") {
+            args.extend(["-c", "user.email=gate@localhost"]);
         }
         args.extend(["commit", "-q", "--no-verify", "-F", "-"]);
         let mut child = Command::new("git")

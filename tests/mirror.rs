@@ -73,7 +73,7 @@ fn module(id: u64, folder: u64, name: &str, src: &str) -> Value {
 }
 
 fn begin(r: &Running, place: u64) -> String {
-    let (code, v) = post(r, "/gate/begin", json!({"protocol": 1, "placeId": place, "placeName": "Test Place", "userId": 7}));
+    let (code, v) = post(r, "/gate/begin", json!({"protocol": 1, "placeId": place, "placeName": "Test Place", "userId": 7, "client": "studio-a"}));
     assert_eq!(code, 200, "{v}");
     v["session"].as_str().unwrap().to_string()
 }
@@ -174,4 +174,106 @@ fn leaves_files_it_does_not_own() {
     assert_eq!(std::fs::read_to_string(r.dir.join("README.md")).unwrap(), "notes");
     let files = git(&r, &["ls-files"]);
     assert!(!files.contains("README.md"), "{files}");
+}
+
+#[test]
+fn malformed_claims_are_dropped_not_fatal() {
+    let r = start(None, 100);
+    let s = begin(&r, 3);
+    let claims = json!([{"card": "x#1", "agent": "a", "paths": "Workspace.Foo"}, {"agent": "no card"}, 7,
+                        {"card": "ok#2", "agent": "b", "paths": ["ReplicatedStorage.Shared.A", 5]}]);
+    let (code, v) = post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "A", "a")], "claims": claims, "initialDone": true}));
+    assert_eq!(code, 200, "{v}");
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "A", "a2")], "claims": claims}));
+    wait_for(|| git(&r, &["rev-list", "--count", "HEAD"]) == "2");
+    let msg = git(&r, &["log", "-1", "--format=%B"]);
+    assert!(msg.contains("Claimed-By: ok#2 b (ReplicatedStorage.Shared.A)"), "{msg}");
+    assert!(!msg.contains("x#1"), "{msg}");
+}
+
+#[test]
+fn credit_is_fixed_when_the_change_arrives() {
+    let r = start(None, 300);
+    let s = begin(&r, 3);
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "A", "a")], "initialDone": true}));
+    // edit arrives with no claims; a claim shows up only in a later heartbeat
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "A", "a2")], "claims": []}));
+    let late = json!([{"card": "late#9", "agent": "z", "paths": ["ReplicatedStorage"]}]);
+    post(&r, "/gate/scripts", json!({"session": s, "claims": late}));
+    wait_for(|| git(&r, &["rev-list", "--count", "HEAD"]) == "2");
+    let msg = git(&r, &["log", "-1", "--format=%B"]);
+    assert!(!msg.contains("late#9"), "{msg}");
+}
+
+#[test]
+fn renames_adds_and_net_nothing() {
+    let r = start(None, 200);
+    let s = begin(&r, 3);
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "A", "a")], "initialDone": true}));
+    // rename A -> B, add C, add then remove D
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "B", "a"), module(11, 2, "C", "c"), module(12, 2, "D", "d")]}));
+    post(&r, "/gate/scripts", json!({"session": s, "removed": [12]}));
+    wait_for(|| git(&r, &["rev-list", "--count", "HEAD"]) == "2");
+    let msg = git(&r, &["log", "-1", "--format=%B"]);
+    assert!(msg.starts_with("Studio: 2 scripts changed"), "{msg}");
+    assert!(msg.contains("R ReplicatedStorage.Shared.A -> ReplicatedStorage.Shared.B"), "{msg}");
+    assert!(msg.contains("A ReplicatedStorage.Shared.C"), "{msg}");
+    assert!(!msg.contains(".D"), "{msg}");
+}
+
+#[test]
+fn second_studio_cannot_take_over_a_live_session() {
+    let r = start(None, 100);
+    let s = begin(&r, 3);
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 1, "placeId": 4, "client": "studio-b"}));
+    assert_eq!(code, 409, "{v}");
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 1, "placeId": 3, "client": "studio-b"}));
+    assert_eq!(code, 409, "{v}");
+    // the same Studio starting over is fine
+    begin(&r, 3);
+}
+
+#[test]
+fn existing_repo_without_attributes_switches_branch() {
+    let r = start(None, 100);
+    std::fs::write(r.dir.join("notes.txt"), "x").unwrap();
+    git(&r, &["add", "notes.txt"]);
+    git(&r, &["commit", "-q", "-m", "first"]);
+    let s = begin(&r, 8);
+    assert_eq!(git(&r, &["symbolic-ref", "--short", "HEAD"]), "studio/8");
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "A", "a
+
+")], "initialDone": true}));
+    assert!(git(&r, &["show", "HEAD:.gitattributes"]).contains("* -text"));
+    assert_eq!(std::fs::read(r.dir.join("src/ReplicatedStorage/Shared/A.luau")).unwrap(), b"a
+
+");
+}
+
+#[test]
+fn refuses_to_commit_foreign_staged_files() {
+    let r = start(None, 100);
+    let s = begin(&r, 8);
+    std::fs::write(r.dir.join("mine.txt"), "x").unwrap();
+    git(&r, &["add", "mine.txt"]);
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "A", "a")], "initialDone": true}));
+    let st = get(&r, "/gate/status");
+    assert!(st["lastError"].as_str().unwrap_or("").contains("mine.txt"), "{st}");
+    // unstage it: the snapshot is retried and lands without it
+    git(&r, &["reset", "-q", "--", "mine.txt"]);
+    wait_for(|| Mirror::new(&r.dir).git(&["rev-parse", "HEAD"]).is_ok());
+    assert!(!git(&r, &["ls-files"]).contains("mine.txt"));
+    assert!(git(&r, &["log", "-1", "--format=%s"]).starts_with("Snapshot of"));
+}
+
+#[test]
+fn case_only_rename_reaches_git() {
+    let r = start(None, 100);
+    let s = begin(&r, 8);
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "Foo", "f")], "initialDone": true}));
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "foo", "f")]}));
+    wait_for(|| git(&r, &["rev-list", "--count", "HEAD"]) == "2");
+    let files = git(&r, &["ls-files", "src"]);
+    assert_eq!(files, "src/ReplicatedStorage/Shared/foo.luau");
 }

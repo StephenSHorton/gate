@@ -2,21 +2,24 @@
 //!
 //! Protocol 1 (read-only mirror):
 //! - `GET  /gate/hello`   -> `{gate, protocol, expectPlace}`
-//! - `POST /gate/begin`   `{protocol, placeId, placeName, userId}` -> `{ok, session}`; starts a
-//!   fresh copy of the place. 409 if the place isn't the one this gate mirrors, or the mirror
-//!   can't switch to its branch.
+//! - `POST /gate/begin`   `{protocol, placeId, placeName, userId, client}` -> `{ok, session}`;
+//!   starts a fresh copy of the place. 409 if the place isn't the one this gate mirrors, another
+//!   Studio (a different `client`) is mirroring through this gate right now, or the mirror can't
+//!   switch to its branch.
 //! - `POST /gate/scripts` `{session, scripts:[ScriptMsg], removed:[id], claims?, initialDone}`.
 //!   During the first upload nothing is committed; the chunk with `initialDone` commits the
-//!   whole snapshot. After that, changes are committed once Studio has been quiet for a while.
-//!   409 `unknown session` tells the plugin to begin again (gate restarted).
+//!   whole snapshot. After that, changes are committed once Studio has been quiet for `quiet`,
+//!   or at the latest `max_wait` after the first one. 409 `unknown session` tells the plugin to
+//!   begin again (gate restarted, or the plugin was replaced).
 //! - `GET  /gate/status`  -> what the mirror holds and its last commit.
 
 use crate::layout::{Id, Place, ScriptMsg};
 use crate::mirror::Mirror;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,30 +29,97 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub struct Claim {
     pub card: String,
     pub agent: String,
-    #[serde(default)]
     pub paths: Vec<String>,
+}
+
+/// Claims come from StringValues other agents write, so one malformed entry is dropped
+/// rather than failing the whole request.
+fn parse_claims(raw: Vec<Value>) -> Vec<Claim> {
+    raw.into_iter()
+        .filter_map(|v| {
+            let card = v.get("card")?.as_str()?.to_string();
+            let agent = v.get("agent").and_then(Value::as_str).unwrap_or("").to_string();
+            let paths = v
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|p| p.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            Some(Claim { card, agent, paths })
+        })
+        .collect()
+}
+
+/// What happened to one script since the last commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Pending {
+    Added(String),
+    /// Current path, and the path at the last commit if it has moved since.
+    Modified(String, Option<String>),
+    Removed(String),
+}
+
+impl Pending {
+    fn line(&self) -> String {
+        match self {
+            Pending::Added(p) => format!("A {p}"),
+            Pending::Modified(p, Some(old)) if old != p => format!("R {old} -> {p}"),
+            Pending::Modified(p, _) => format!("M {p}"),
+            Pending::Removed(p) => format!("D {p}"),
+        }
+    }
 }
 
 pub struct Session {
     pub id: String,
+    pub client: String,
     pub place_id: u64,
     pub place_name: String,
     pub user_id: Option<u64>,
     pub place: Place,
     pub initial_done: bool,
+    snapshot_pending: bool,
     pub dirty: bool,
     pub last_change: Instant,
-    pub changed: BTreeSet<String>,
-    pub removed: BTreeSet<String>,
+    first_dirty: Option<Instant>,
+    pending: BTreeMap<Id, Pending>,
+    /// `Claimed-By:` trailers, fixed when each change arrived.
+    credits: BTreeSet<String>,
     pub claims: Vec<Claim>,
     pub last_seen: Instant,
+}
+
+impl Session {
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.last_change = Instant::now();
+        self.first_dirty.get_or_insert_with(Instant::now);
+    }
+
+    fn credit(&mut self, path: &str) {
+        for c in &self.claims {
+            for cp in &c.paths {
+                if covers(cp, path) {
+                    self.credits.insert(format!("Claimed-By: {} {} ({cp})", c.card, c.agent));
+                }
+            }
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        self.dirty = false;
+        self.first_dirty = None;
+        self.pending.clear();
+        self.credits.clear();
+    }
 }
 
 pub struct Gate {
     pub mirror: Mirror,
     pub expect_place: Option<u64>,
     pub quiet: Duration,
+    pub max_wait: Duration,
     pub push: bool,
+    push_owed: bool,
     pub session: Option<Session>,
     pub last_commit: Option<String>,
     pub last_error: Option<String>,
@@ -66,6 +136,8 @@ struct Begin {
     place_name: String,
     #[serde(default)]
     user_id: Option<u64>,
+    #[serde(default)]
+    client: String,
 }
 
 #[derive(Deserialize)]
@@ -77,10 +149,13 @@ struct Scripts {
     #[serde(default)]
     removed: Vec<Id>,
     #[serde(default)]
-    claims: Option<Vec<Claim>>,
+    claims: Option<Vec<Value>>,
     #[serde(default)]
     initial_done: bool,
 }
+
+/// How long a session counts as live after its last request (the plugin sends at least every 10 s).
+const LIVE: Duration = Duration::from_secs(30);
 
 /// "A.B" covers "A.B" and "A.B.C" (segment-wise, as Coord does).
 pub fn covers(claim: &str, path: &str) -> bool {
@@ -93,7 +168,9 @@ impl Gate {
             mirror,
             expect_place,
             quiet,
+            max_wait: (quiet * 4).max(Duration::from_secs(1)),
             push,
+            push_owed: false,
             session: None,
             last_commit: None,
             last_error: None,
@@ -135,6 +212,19 @@ impl Gate {
                 return (409, json!({"error": format!("this gate mirrors place {want}, not {}", b.place_id)}));
             }
         }
+        if let Some(s) = &self.session {
+            if s.last_seen.elapsed() < LIVE && s.client != b.client {
+                return (
+                    409,
+                    json!({"error": format!("another Studio is mirroring {} through this gate right now", label(s))}),
+                );
+            }
+        }
+        // Don't drop what the old session had waiting.
+        if self.session.as_ref().is_some_and(|s| s.initial_done && s.dirty) {
+            let msg = change_message(self.session.as_ref().unwrap());
+            self.commit_now(msg);
+        }
         if let Err(e) = self.mirror.ensure_branch(&format!("studio/{}", b.place_id)) {
             self.last_error = Some(e.clone());
             return (409, json!({"error": e}));
@@ -144,15 +234,18 @@ impl Gate {
         let id = format!("{:x}-{}", nanos, self.sessions_started);
         self.session = Some(Session {
             id: id.clone(),
+            client: b.client,
             place_id: b.place_id,
             place_name: b.place_name,
             user_id: b.user_id,
             place: Place::default(),
             initial_done: false,
+            snapshot_pending: false,
             dirty: false,
             last_change: Instant::now(),
-            changed: BTreeSet::new(),
-            removed: BTreeSet::new(),
+            first_dirty: None,
+            pending: BTreeMap::new(),
+            credits: BTreeSet::new(),
             claims: vec![],
             last_seen: Instant::now(),
         });
@@ -164,55 +257,90 @@ impl Gate {
             return (409, json!({"error": "unknown session"}));
         };
         s.last_seen = Instant::now();
+        // Claims first, so credit goes to whoever held the path when this change arrived.
+        if let Some(c) = m.claims {
+            s.claims = parse_claims(c);
+        }
         let mut errors = vec![];
         let mut touched = false;
         for id in m.removed {
-            if let Some(old) = s.place.remove(id) {
-                touched = true;
-                if s.initial_done {
-                    let p = old.dotted();
-                    s.changed.remove(&p);
-                    s.removed.insert(p);
+            let Some(old) = s.place.remove(id) else { continue };
+            touched = true;
+            if s.initial_done {
+                let path = old.dotted();
+                s.credit(&path);
+                match s.pending.remove(&id) {
+                    Some(Pending::Added(_)) => {} // added and removed since the last commit: nothing to say
+                    Some(Pending::Modified(_, Some(was))) => {
+                        s.pending.insert(id, Pending::Removed(was));
+                    }
+                    _ => {
+                        s.pending.insert(id, Pending::Removed(path));
+                    }
                 }
             }
         }
         for script in m.scripts {
-            let p = script.dotted();
-            let same = s.place.scripts.get(&script.id) == Some(&script);
-            match s.place.upsert(script) {
-                Ok(()) if !same => {
-                    touched = true;
-                    if s.initial_done {
-                        s.removed.remove(&p);
-                        s.changed.insert(p);
-                    }
-                }
-                Ok(()) => {}
-                Err(e) => errors.push(e),
+            let id = script.id;
+            let path = script.dotted();
+            let before = s.place.scripts.get(&id).map(|o| (o == &script, o.dotted()));
+            if matches!(before, Some((true, _))) {
+                continue;
             }
-        }
-        if let Some(c) = m.claims {
-            s.claims = c;
+            if let Err(e) = s.place.upsert(script) {
+                errors.push(e);
+                continue;
+            }
+            touched = true;
+            if !s.initial_done {
+                continue;
+            }
+            s.credit(&path);
+            let old_path = before.map(|(_, p)| p);
+            if let Some(op) = &old_path {
+                if op != &path {
+                    s.credit(op);
+                }
+            }
+            let next = match (s.pending.remove(&id), old_path) {
+                (Some(Pending::Added(_)), _) => Pending::Added(path),
+                (Some(Pending::Modified(_, was)), _) => Pending::Modified(path, was),
+                (Some(Pending::Removed(was)), _) => Pending::Modified(path.clone(), Some(was)),
+                (None, None) => Pending::Added(path),
+                (None, Some(op)) => {
+                    let moved = if op != path { Some(op) } else { None };
+                    Pending::Modified(path, moved)
+                }
+            };
+            s.pending.insert(id, next);
         }
         let count = s.place.scripts.len();
         if m.initial_done && !s.initial_done {
             s.initial_done = true;
-            let msg = format!("Snapshot of {} from Studio: {} scripts\n\nGate-Place: {}\n", label(s), count, s.place_id);
-            self.commit_now(msg);
+            s.snapshot_pending = true;
+            self.commit_now(snapshot_message(self.session.as_ref().unwrap()));
         } else if touched && s.initial_done {
-            s.dirty = true;
-            s.last_change = Instant::now();
+            s.mark_dirty();
         }
-        (200, json!({"ok": errors.is_empty(), "scripts": count, "errors": errors, "lastCommit": self.last_commit}))
+        (
+            200,
+            json!({"ok": errors.is_empty(), "scripts": count, "errors": errors,
+                   "lastCommit": self.last_commit, "lastError": self.last_error}),
+        )
     }
 
-    /// Commits pending changes once Studio has been quiet for `quiet`.
+    /// Commits a pending snapshot or pending changes when it's time.
     pub fn tick(&mut self) {
         let Some(s) = self.session.as_ref() else { return };
-        if !(s.initial_done && s.dirty && s.last_change.elapsed() >= self.quiet) {
+        if !s.initial_done || !s.dirty {
             return;
         }
-        let msg = change_message(s);
+        let quiet = s.last_change.elapsed() >= self.quiet;
+        let overdue = s.first_dirty.is_some_and(|t| t.elapsed() >= self.max_wait);
+        if !(quiet || overdue) {
+            return;
+        }
+        let msg = if s.snapshot_pending { snapshot_message(s) } else { change_message(s) };
         self.commit_now(msg);
     }
 
@@ -228,27 +356,22 @@ impl Gate {
             + "\n";
         let result = self.mirror.write_plan(&plan, &place_json).and_then(|_| self.mirror.commit(&message));
         match result {
-            Ok(Some(sha)) => {
-                self.commits += 1;
-                self.last_commit = Some(sha);
-                self.last_error = None;
-                s.dirty = false;
-                s.changed.clear();
-                s.removed.clear();
-                if self.push {
-                    if let Err(e) = self.mirror.git(&["push", "-q", "-u", "origin", "HEAD"]) {
-                        self.last_error = Some(e);
+            Ok(done) => {
+                if let Some(sha) = done {
+                    self.commits += 1;
+                    self.last_commit = Some(sha);
+                    if self.push {
+                        self.push_owed = true;
                     }
                 }
-            }
-            Ok(None) => {
-                s.dirty = false;
-                s.changed.clear();
-                s.removed.clear();
+                self.last_error = None;
+                s.snapshot_pending = false;
+                s.clear_pending();
             }
             Err(e) => {
-                // Keep it dirty; the next quiet spell retries.
-                s.last_change = Instant::now();
+                // Stay dirty: tick retries after the next quiet spell.
+                s.mark_dirty();
+                s.first_dirty = Some(Instant::now());
                 self.last_error = Some(e);
             }
         }
@@ -258,14 +381,14 @@ impl Gate {
         match &self.session {
             None => json!({"connected": false, "lastCommit": self.last_commit, "lastError": self.last_error, "mirror": self.mirror.dir}),
             Some(s) => json!({
-                "connected": s.last_seen.elapsed() < Duration::from_secs(30),
+                "connected": s.last_seen.elapsed() < LIVE,
                 "secondsSinceSeen": s.last_seen.elapsed().as_secs(),
                 "placeId": s.place_id,
                 "placeName": s.place_name,
                 "userId": s.user_id,
                 "scripts": s.place.scripts.len(),
                 "initialDone": s.initial_done,
-                "pending": s.changed.len() + s.removed.len(),
+                "pending": s.pending.len(),
                 "claims": s.claims.len(),
                 "commits": self.commits,
                 "lastCommit": self.last_commit,
@@ -280,15 +403,15 @@ fn label(s: &Session) -> String {
     if s.place_name.is_empty() { format!("place {}", s.place_id) } else { format!("{} ({})", s.place_name, s.place_id) }
 }
 
+fn snapshot_message(s: &Session) -> String {
+    format!("Snapshot of {} from Studio: {} scripts\n\nGate-Place: {}\n", label(s), s.place.scripts.len(), s.place_id)
+}
+
 fn change_message(s: &Session) -> String {
-    let n = s.changed.len() + s.removed.len();
+    let n = s.pending.len();
     let mut msg = format!("Studio: {n} script{} changed in {}\n\n", if n == 1 { "" } else { "s" }, label(s));
-    let lines: Vec<String> = s
-        .changed
-        .iter()
-        .map(|p| format!("M {p}"))
-        .chain(s.removed.iter().map(|p| format!("D {p}")))
-        .collect();
+    let mut lines: Vec<String> = s.pending.values().map(Pending::line).collect();
+    lines.sort_by(|a, b| a[2..].cmp(&b[2..]));
     for l in lines.iter().take(40) {
         msg.push_str(l);
         msg.push('\n');
@@ -297,22 +420,45 @@ fn change_message(s: &Session) -> String {
         msg.push_str(&format!("...and {} more\n", lines.len() - 40));
     }
     msg.push('\n');
-    let mut trailers = BTreeSet::new();
-    for p in s.changed.iter().chain(s.removed.iter()) {
-        for c in &s.claims {
-            for cp in &c.paths {
-                if covers(cp, p) {
-                    trailers.insert(format!("Claimed-By: {} {} ({cp})", c.card, c.agent));
-                }
-            }
-        }
-    }
-    for t in trailers {
-        msg.push_str(&t);
+    for t in &s.credits {
+        msg.push_str(t);
         msg.push('\n');
     }
     msg.push_str(&format!("Gate-Place: {}\n", s.place_id));
     msg
+}
+
+/// `git push` with no prompts and a time limit, run without holding the Gate lock.
+fn push(dir: &PathBuf) -> Result<(), String> {
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["push", "-q", "-u", "origin", "HEAD"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run git push: {e}"))?;
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if status.success() {
+                return Ok(());
+            }
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut err);
+            }
+            return Err(format!("git push: {}", err.trim()));
+        }
+        if started.elapsed() > Duration::from_secs(120) {
+            let _ = child.kill();
+            return Err("git push took over 120 s and was stopped".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 const MAX_BODY: usize = 64 * 1024 * 1024;
@@ -325,7 +471,23 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(250));
-                gate.lock().unwrap().tick();
+                let owed = {
+                    let mut g = gate.lock().unwrap();
+                    g.tick();
+                    if g.push_owed {
+                        g.push_owed = false;
+                        Some(g.mirror.dir.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(dir) = owed {
+                    let result = push(&dir);
+                    let mut g = gate.lock().unwrap();
+                    if let Err(e) = result {
+                        g.last_error = Some(e);
+                    }
+                }
             }
         })
     };
