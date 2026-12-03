@@ -7,7 +7,8 @@
 -- teammate's edit is never overwritten (gate merged it in already, or refused that script).
 -- Gate only ever deletes scripts it stamped and whose text it saw.
 --
--- Turn it on or off per place with the Gate toolbar button. It remembers the choice per place.
+-- On by default: it connects whenever a gate serve is running, and stays quiet when none is.
+-- Turn it off per place with the Gate toolbar button (Plugins tab); it remembers that.
 -- Only one Studio per place needs it: Team Create already brings everyone's edits to that one.
 
 local HttpService = game:GetService("HttpService")
@@ -165,6 +166,7 @@ local running = false
 local generation = 0
 local lastProblem: string? = nil
 local lastSent = 0
+local everConnected = false
 
 local function say(msg: string)
 	print("[Gate] " .. msg)
@@ -216,13 +218,17 @@ local function begin(): boolean
 	})
 	if not ok then
 		if code == 0 then
-			problem("can't reach gate serve on 127.0.0.1:" .. PORT .. " (" .. tostring(v) .. ")")
+			-- No gate serve running is the normal state: only say so after losing one.
+			if everConnected then
+				problem("can't reach gate serve on 127.0.0.1:" .. PORT .. " (" .. tostring(v) .. ")")
+			end
 		else
 			problem("gate serve refused this place: " .. tostring(if type(v) == "table" then v.error else v))
 		end
 		return false
 	end
 	session = v.session
+	everConnected = true
 	table.clear(sentSource)
 	table.clear(sentKey)
 	table.clear(sentId)
@@ -611,6 +617,6 @@ end)
 
 plugin.Unloading:Connect(stop)
 
-if plugin:GetSetting(SETTING) == true then
+if plugin:GetSetting(SETTING) ~= false then
 	start()
 end
