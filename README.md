@@ -1,6 +1,9 @@
 # gate
 
-![Your editor to the Team Create place through gate, with Studio edits mirrored back to a studio/<place> branch](docs/hero.gif)
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/hero-light.gif">
+  <img alt="Your editor to the Team Create place through gate, with Studio edits mirrored back to a studio/<place> branch" src="docs/hero-dark.gif">
+</picture>
 
 Your Roblox code in git, delivered into a live Team Create place without overwriting anyone. People and agents keep editing the place together in Studio; `gate push` writes your project in script by script, merges with edits made in Studio and refuses real clashes, and the mirror gives the place a git history. It reads Rojo-format project files, so roblox-ts and Luau projects work as they are.
 
