@@ -35,6 +35,10 @@ impl Drop for Running {
 }
 
 fn start(expect: Option<u64>, quiet_ms: u64) -> Running {
+    start_with(expect, quiet_ms, None)
+}
+
+fn start_with(expect: Option<u64>, quiet_ms: u64, project: Option<PathBuf>) -> Running {
     let dir = temp_dir();
     let mirror = Mirror::new(&dir);
     mirror.ensure_repo().unwrap();
@@ -42,7 +46,7 @@ fn start(expect: Option<u64>, quiet_ms: u64) -> Running {
     mirror.git(&["config", "user.email", "test@localhost"]).unwrap();
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr().to_ip().unwrap());
-    let gate = Arc::new(Mutex::new(Gate::new(mirror, expect, Duration::from_millis(quiet_ms), false)));
+    let gate = Arc::new(Mutex::new(Gate::new(Some(mirror), project, expect, Duration::from_millis(quiet_ms), false)));
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
     let handle = std::thread::spawn(move || serve(server, gate, s2));
@@ -73,7 +77,7 @@ fn module(id: u64, folder: u64, name: &str, src: &str) -> Value {
 }
 
 fn begin(r: &Running, place: u64) -> String {
-    let (code, v) = post(r, "/gate/begin", json!({"protocol": 1, "placeId": place, "placeName": "Test Place", "userId": 7, "client": "studio-a"}));
+    let (code, v) = post(r, "/gate/begin", json!({"protocol": 2, "placeId": place, "placeName": "Test Place", "userId": 7, "client": "studio-a"}));
     assert_eq!(code, 200, "{v}");
     v["session"].as_str().unwrap().to_string()
 }
@@ -91,7 +95,7 @@ fn wait_for(mut f: impl FnMut() -> bool) {
 #[test]
 fn snapshot_then_quiet_commits() {
     let r = start(None, 200);
-    assert_eq!(get(&r, "/gate/hello")["protocol"], 1);
+    assert_eq!(get(&r, "/gate/hello")["protocol"], 2);
     let s = begin(&r, 42);
 
     // first upload in two chunks: nothing is committed until initialDone
@@ -151,12 +155,12 @@ fn rename_folder_moves_files_in_one_commit() {
 #[test]
 fn refuses_wrong_place_and_stale_session() {
     let r = start(Some(100), 100);
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 1, "placeId": 200}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 200}));
     assert_eq!(code, 409);
     assert!(v["error"].as_str().unwrap().contains("mirrors place 100"));
-    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 1, "placeId": 0}));
+    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 0}));
     assert_eq!(code, 409);
-    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 100}));
+    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 99, "placeId": 100}));
     assert_eq!(code, 400);
     let old = begin(&r, 100);
     let _new = begin(&r, 100);
@@ -226,9 +230,9 @@ fn second_studio_cannot_take_over_a_live_session() {
     let r = start(None, 100);
     let s = begin(&r, 3);
     post(&r, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 1, "placeId": 4, "client": "studio-b"}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 4, "client": "studio-b"}));
     assert_eq!(code, 409, "{v}");
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 1, "placeId": 3, "client": "studio-b"}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 3, "client": "studio-b"}));
     assert_eq!(code, 409, "{v}");
     // the same Studio starting over is fine
     begin(&r, 3);
@@ -276,4 +280,130 @@ fn case_only_rename_reaches_git() {
     wait_for(|| git(&r, &["rev-list", "--count", "HEAD"]) == "2");
     let files = git(&r, &["ls-files", "src"]);
     assert_eq!(files, "src/ReplicatedStorage/Shared/foo.luau");
+}
+
+fn get_url(r: &Running, path: &str) -> Value {
+    get(r, path)
+}
+
+/// Plays the Studio plugin: applies a job's ops to an in-memory "place" the same way the
+/// Luau plugin does (expect checks included) and reports back.
+fn apply(r: &Running, s: &str, place: &mut std::collections::BTreeMap<String, (String, Option<String>)>) -> usize {
+    let out = get_url(r, &format!("/gate/outbox?session={s}"));
+    let Some(job) = out["job"].as_u64() else { return 0 };
+    let mut results = vec![];
+    for op in out["ops"].as_array().unwrap() {
+        let path = op["path"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect::<Vec<_>>().join(".");
+        let res = match op["op"].as_str().unwrap() {
+            "dir" => json!({"ok": true}),
+            "put" => {
+                let cur = place.get(&path).map(|(src, _)| src.clone());
+                let expect = op["expect"].as_str().map(String::from);
+                if cur != expect {
+                    json!({"ok": false, "reason": "changed in Studio since gate looked"})
+                } else {
+                    place.insert(path, (op["source"].as_str().unwrap().into(), op["stamp"].as_str().map(String::from)));
+                    json!({"ok": true})
+                }
+            }
+            "del" => {
+                place.remove(&path);
+                json!({"ok": true})
+            }
+            other => panic!("{other}"),
+        };
+        results.push(res);
+    }
+    let n = results.len();
+    let (code, v) = post(r, "/gate/applied", json!({"session": s, "job": job, "results": results}));
+    assert_eq!(code, 200, "{v}");
+    n
+}
+
+fn scripts_of(place: &std::collections::BTreeMap<String, (String, Option<String>)>) -> Value {
+    let mut ids = 100u64;
+    let list: Vec<Value> = place
+        .iter()
+        .map(|(path, (src, stamp))| {
+            let parts: Vec<&str> = path.split('.').collect();
+            let chain: Vec<Value> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    let last = i + 1 == parts.len();
+                    json!({"id": if last { ids += 1; ids } else { 10 + i as u64 }, "name": n, "class": if last { "ModuleScript" } else { "Folder" }})
+                })
+                .collect();
+            json!({"id": chain.last().unwrap()["id"], "chain": chain, "source": src, "stamp": stamp})
+        })
+        .collect();
+    Value::Array(list)
+}
+
+#[test]
+fn push_delivers_merges_and_refuses() {
+    let proj = temp_dir();
+    std::fs::create_dir_all(proj.join("out/lib")).unwrap();
+    std::fs::write(proj.join("default.project.json"), r#"{"name":"t","globIgnorePaths":["**/package.json"],
+        "tree":{"$className":"DataModel","ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}}}}"#).unwrap();
+    std::fs::write(proj.join("out/init.luau"), "return 'root'\n").unwrap();
+    std::fs::write(proj.join("out/lib/A.luau"), "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a\n").unwrap();
+    std::fs::write(proj.join("out/lib/package.json"), "{}").unwrap();
+    std::fs::write(proj.join("out/lib/types.d.ts"), "").unwrap();
+    let r = start_with(None, 100, Some(proj.join("default.project.json")));
+    let s = begin(&r, 3);
+    let mut place = std::collections::BTreeMap::new();
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+
+    // first push creates everything
+    let (code, v) = post(&r, "/gate/push", json!({}));
+    assert_eq!(code, 200, "{v}");
+    let id = v["job"].as_u64().unwrap();
+    // a second push while one is in flight is refused
+    assert_eq!(post(&r, "/gate/push", json!({})).0, 409);
+    assert_eq!(apply(&r, &s, &mut place), 3); // dir lib, put TS (init), put A
+    let rep = get_url(&r, &format!("/gate/push?id={id}"));
+    assert_eq!(rep["state"], "done");
+    assert_eq!(rep["applied"], 3);
+    assert_eq!(place["ReplicatedStorage.TS"].0, "return 'root'\n");
+
+    // Studio edits line 1, the project edits line 3; Studio reports via the mirror
+    place.get_mut("ReplicatedStorage.TS.lib.A").unwrap().0 = "local a = 10\nlocal b = 2\nlocal c = 3\nreturn a\n".into();
+    std::fs::write(proj.join("out/lib/A.luau"), "local a = 1\nlocal b = 2\nlocal c = 30\nreturn a\n").unwrap();
+    std::fs::write(proj.join("out/lib/B.luau"), "return 'b'\n").unwrap();
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": scripts_of(&place)}));
+    let (_, v) = post(&r, "/gate/push", json!({}));
+    assert_eq!(v["merged"][0], "ReplicatedStorage.TS.lib.A", "{v}");
+    apply(&r, &s, &mut place);
+    assert_eq!(place["ReplicatedStorage.TS.lib.A"].0, "local a = 10\nlocal b = 2\nlocal c = 30\nreturn a\n");
+    assert_eq!(place["ReplicatedStorage.TS.lib.B"].0, "return 'b'\n");
+
+    // Studio and the project change the same line: refused, Studio keeps its text
+    place.get_mut("ReplicatedStorage.TS.lib.A").unwrap().0 = "local a = 11\nlocal b = 2\nlocal c = 30\nreturn a\n".into();
+    std::fs::write(proj.join("out/lib/A.luau"), "local a = 99\nlocal b = 2\nlocal c = 30\nreturn a\n").unwrap();
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": scripts_of(&place)}));
+    let (_, v) = post(&r, "/gate/push", json!({}));
+    assert_eq!(v["refused"][0]["path"], "ReplicatedStorage.TS.lib.A", "{v}");
+    assert_eq!(v["state"], "done");
+    assert_eq!(place["ReplicatedStorage.TS.lib.A"].0, "local a = 11\nlocal b = 2\nlocal c = 30\nreturn a\n");
+
+    // an edit landing after the plan is caught by expect at apply time
+    std::fs::write(proj.join("out/lib/B.luau"), "return 'b2'\n").unwrap();
+    let (_, v) = post(&r, "/gate/push", json!({}));
+    let id = v["job"].as_u64().unwrap();
+    place.get_mut("ReplicatedStorage.TS.lib.B").unwrap().0 = "return 'typed just now'\n".into();
+    apply(&r, &s, &mut place);
+    let rep = get_url(&r, &format!("/gate/push?id={id}"));
+    assert_eq!(rep["failed"][0]["path"], "ReplicatedStorage.TS.lib.B", "{rep}");
+    assert_eq!(place["ReplicatedStorage.TS.lib.B"].0, "return 'typed just now'\n");
+
+    // deleting a file deletes its clean script
+    std::fs::remove_file(proj.join("out/lib/B.luau")).unwrap();
+    place.get_mut("ReplicatedStorage.TS.lib.B").unwrap().0 = "return 'b'\n".into(); // back to what gate wrote
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": scripts_of(&place)}));
+    let (_, v) = post(&r, "/gate/push", json!({}));
+    assert!(v["refused"].as_array().unwrap().iter().all(|x| x["path"] != "ReplicatedStorage.TS.lib.B"), "{v}");
+    apply(&r, &s, &mut place);
+    assert!(!place.contains_key("ReplicatedStorage.TS.lib.B"));
+    let _ = std::fs::remove_dir_all(&proj);
 }

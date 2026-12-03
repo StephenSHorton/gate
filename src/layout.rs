@@ -31,6 +31,9 @@ pub struct ScriptMsg {
     pub chain: Vec<Link>,
     #[serde(default, rename = "runContext", skip_serializing_if = "Option::is_none")]
     pub run_context: Option<String>,
+    /// The script's `GateHash` attribute: the hash of the project text gate last delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<String>,
     pub source: String,
 }
 
@@ -203,7 +206,7 @@ mod tests {
     }
 
     fn script(chain: Vec<Link>, rc: Option<&str>, src: &str) -> ScriptMsg {
-        ScriptMsg { id: chain.last().unwrap().id, chain, run_context: rc.map(Into::into), source: src.into() }
+        ScriptMsg { id: chain.last().unwrap().id, chain, run_context: rc.map(Into::into), stamp: None, source: src.into() }
     }
 
     #[test]
@@ -312,7 +315,7 @@ mod tests {
     #[test]
     fn rejects_bad_scripts() {
         let mut p = Place::default();
-        assert!(p.upsert(ScriptMsg { id: 1, chain: vec![], run_context: None, source: String::new() }).is_err());
+        assert!(p.upsert(ScriptMsg { id: 1, chain: vec![], run_context: None, stamp: None, source: String::new() }).is_err());
         assert!(p.upsert(script(vec![link(1, "W", "Workspace"), link(2, "P", "Part")], None, "")).is_err());
     }
 

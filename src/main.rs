@@ -1,13 +1,14 @@
 use clap::{Parser, Subcommand};
 use gate::mirror::Mirror;
 use gate::server::{serve, Gate};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
-#[command(name = "gate", version, about = "Git for a live Team Create place")]
+#[command(name = "gate", version, about = "Your Roblox code in git, delivered into a live Team Create place without overwriting anyone")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -15,70 +16,162 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Mirror the scripts of the place open in Studio (with the Gate plugin) into a git repo.
+    /// Serve a project to the Studio that has Gate turned on (and optionally mirror it to git).
     Serve {
-        /// The mirror repository. Created if missing; commits go to branch studio/<placeId>.
+        /// Rojo-format project file. Defaults to default.project.json when it exists.
         #[arg(long)]
-        mirror: PathBuf,
-        /// Only accept this place id (refuse any other place the plugin connects from).
+        project: Option<PathBuf>,
+        /// Also commit everything Studio holds to this repo, branch studio/<placeId>.
+        #[arg(long)]
+        mirror: Option<PathBuf>,
+        /// Only accept this place id.
         #[arg(long)]
         place: Option<u64>,
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
         port: u16,
-        /// Commit once Studio has been quiet this many seconds.
+        /// Mirror: commit once Studio has been quiet this many seconds.
         #[arg(long, default_value_t = 15)]
         quiet: u64,
-        /// Push the branch to `origin` after each commit.
+        /// Mirror: push the branch to `origin` after each commit.
         #[arg(long)]
-        push: bool,
+        git_push: bool,
     },
-    /// Ask a running `gate serve` what it holds.
+    /// Deliver the project into Studio now (after a build).
+    Push {
+        /// Replace scripts gate didn't write, such as ones an earlier Rojo sync left.
+        #[arg(long)]
+        adopt: bool,
+        /// Replace Studio edits instead of merging or refusing. Loses those edits.
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Write a Rojo-format sourcemap (for luau-lsp).
+    Sourcemap {
+        #[arg(long, default_value = "default.project.json")]
+        project: PathBuf,
+        #[arg(long, short, default_value = "sourcemap.json")]
+        output: PathBuf,
+    },
+    /// What a running `gate serve` holds.
     Status {
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
         port: u16,
     },
 }
 
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("gate: {msg}");
+    std::process::exit(1)
+}
+
 fn main() {
-    let cli = Cli::parse();
-    match cli.cmd {
-        Cmd::Serve { mirror, place, port, quiet, push } => {
-            let mirror = Mirror::new(mirror);
-            if let Err(e) = mirror.ensure_repo() {
-                eprintln!("gate: {e}");
-                std::process::exit(1);
+    match Cli::parse().cmd {
+        Cmd::Serve { project, mirror, place, port, quiet, git_push } => {
+            let project = project.or_else(|| {
+                let d = PathBuf::from("default.project.json");
+                d.exists().then_some(d)
+            });
+            if let Some(p) = &project {
+                if let Err(e) = gate::project::load(p) {
+                    fail(e);
+                }
+            }
+            if project.is_none() && mirror.is_none() {
+                fail("nothing to serve: give --project (or run where default.project.json is) and/or --mirror");
+            }
+            let mirror = mirror.map(Mirror::new);
+            if let Some(m) = &mirror {
+                if let Err(e) = m.ensure_repo() {
+                    fail(e);
+                }
             }
             // Loopback only: nothing outside this computer can reach it, and no firewall prompt.
-            let server = match tiny_http::Server::http(("127.0.0.1", port)) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("gate: can't listen on 127.0.0.1:{port}: {e}");
-                    std::process::exit(1);
-                }
-            };
-            println!("gate {} serving 127.0.0.1:{port}, mirror {}", env!("CARGO_PKG_VERSION"), mirror.dir.display());
-            let gate = Arc::new(Mutex::new(Gate::new(mirror, place, Duration::from_secs(quiet), push)));
+            let server = tiny_http::Server::http(("127.0.0.1", port))
+                .unwrap_or_else(|e| fail(format!("can't listen on 127.0.0.1:{port}: {e}")));
+            println!(
+                "gate {} on 127.0.0.1:{port}{}{}",
+                env!("CARGO_PKG_VERSION"),
+                project.as_ref().map(|p| format!(", project {}", p.display())).unwrap_or_default(),
+                mirror.as_ref().map(|m| format!(", mirror {}", m.dir.display())).unwrap_or_default(),
+            );
+            let gate = Arc::new(Mutex::new(Gate::new(mirror, project, place, Duration::from_secs(quiet), git_push)));
             serve(server, gate, Arc::new(AtomicBool::new(false)));
         }
-        Cmd::Status { port } => {
-            match http_get(port, "/gate/status") {
-                Ok(body) => println!("{body}"),
-                Err(e) => {
-                    eprintln!("gate: no gate serve on 127.0.0.1:{port} ({e})");
-                    std::process::exit(1);
-                }
-            }
+        Cmd::Push { adopt, force, port } => push(port, adopt, force),
+        Cmd::Sourcemap { project, output } => {
+            let d = gate::project::load(&project).unwrap_or_else(|e| fail(e));
+            let services = gate::project::services(&project).unwrap_or_else(|e| fail(e));
+            let map = gate::project::sourcemap(&d, &services);
+            std::fs::write(&output, map.to_string()).unwrap_or_else(|e| fail(format!("write {}: {e}", output.display())));
+            println!("wrote {} ({} instances)", output.display(), d.insts.len());
         }
+        Cmd::Status { port } => match http(port, "GET", "/gate/status", None) {
+            Ok((_, body)) => println!("{body}"),
+            Err(e) => fail(format!("no gate serve on 127.0.0.1:{port} ({e})")),
+        },
     }
 }
 
-/// A tiny GET so the CLI needs no HTTP client crate.
-fn http_get(port: u16, path: &str) -> std::io::Result<String> {
+fn push(port: u16, adopt: bool, force: bool) {
+    let started = Instant::now();
+    let (code, v) = http(port, "POST", "/gate/push", Some(json!({"adopt": adopt, "force": force})))
+        .unwrap_or_else(|e| fail(format!("no gate serve on 127.0.0.1:{port} ({e})")));
+    if code != 200 {
+        fail(v.get("error").and_then(Value::as_str).unwrap_or("push refused"));
+    }
+    let id = v["job"].as_u64().unwrap_or(0);
+    let mut report = v;
+    while report["state"] == "queued" || report["state"] == "sent" {
+        std::thread::sleep(Duration::from_millis(150));
+        if started.elapsed() > Duration::from_secs(150) {
+            fail("Studio hasn't applied the push; is Gate turned on in the place?");
+        }
+        report = match http(port, "GET", &format!("/gate/push?id={id}"), None) {
+            Ok((200, r)) => r,
+            Ok((_, r)) => fail(r.get("error").and_then(Value::as_str).unwrap_or("push lost")),
+            Err(e) => fail(e),
+        };
+    }
+    let applied = report["applied"].as_u64().unwrap_or(0);
+    let unchanged = report["unchanged"].as_u64().unwrap_or(0);
+    let merged = report["merged"].as_array().map(Vec::len).unwrap_or(0);
+    println!(
+        "Pushed: {applied} applied, {unchanged} unchanged, {merged} merged with Studio edits ({} ms)",
+        started.elapsed().as_millis()
+    );
+    let mut bad = false;
+    for r in report["refused"].as_array().into_iter().flatten() {
+        bad = true;
+        println!("  refused {}: {}", r["path"].as_str().unwrap_or("?"), r["reason"].as_str().unwrap_or(""));
+    }
+    for r in report["failed"].as_array().into_iter().flatten() {
+        bad = true;
+        println!("  not applied {}: {}", r["path"].as_str().unwrap_or("?"), r["reason"].as_str().unwrap_or(""));
+    }
+    if let Some(e) = report["error"].as_str() {
+        fail(e);
+    }
+    if bad {
+        std::process::exit(2);
+    }
+}
+
+/// A tiny HTTP/1.1 client for 127.0.0.1, so the CLI needs no client crate.
+fn http(port: u16, method: &str, path: &str, body: Option<Value>) -> std::io::Result<(u16, Value)> {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+    s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )?;
     let mut out = String::new();
     s.read_to_string(&mut out)?;
-    Ok(out.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or(out))
+    let (head, rest) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+    let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    Ok((code, serde_json::from_str(rest).unwrap_or(Value::Null)))
 }

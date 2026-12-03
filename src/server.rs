@@ -1,6 +1,6 @@
 //! `gate serve`: the localhost endpoint the Studio plugin talks to.
 //!
-//! Protocol 1 (read-only mirror):
+//! Protocol (mirror part):
 //! - `GET  /gate/hello`   -> `{gate, protocol, expectPlace}`
 //! - `POST /gate/begin`   `{protocol, placeId, placeName, userId, client}` -> `{ok, session}`;
 //!   starts a fresh copy of the place. 409 if the place isn't the one this gate mirrors, another
@@ -12,7 +12,15 @@
 //!   or at the latest `max_wait` after the first one. 409 `unknown session` tells the plugin to
 //!   begin again (gate restarted, or the plugin was replaced).
 //! - `GET  /gate/status`  -> what the mirror holds and its last commit.
+//!
+//! Protocol 2 adds delivery (`gate push`):
+//! - `POST /gate/push` `{adopt, force}` -> `{job, ops, refused, unchanged, merged}`: plans a push
+//!   from the project files against the mirror's view of Studio (see `deliver`).
+//! - `GET  /gate/push?id=N` -> the job's state and per-op results.
+//! - `GET  /gate/outbox?session=S` (plugin, polled) -> `{job, ops}` once per queued job.
+//! - `POST /gate/applied` `{session, job, results:[{ok, reason?}]}` (plugin) -> closes the job.
 
+use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{Id, Place, ScriptMsg};
 use crate::mirror::Mirror;
 use serde::{Deserialize, Serialize};
@@ -113,8 +121,63 @@ impl Session {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobState {
+    Queued,
+    Sent,
+    Done,
+    Failed,
+}
+
+pub struct Job {
+    pub id: u64,
+    pub ops: Vec<Op>,
+    pub refused: Vec<Refusal>,
+    pub unchanged: usize,
+    pub merged: Vec<String>,
+    pub state: JobState,
+    pub sent_at: Option<Instant>,
+    pub results: Vec<Value>,
+    pub error: Option<String>,
+}
+
+impl Job {
+    fn report(&self) -> Value {
+        let mut failed = vec![];
+        let mut applied = 0;
+        for (i, r) in self.results.iter().enumerate() {
+            if r.get("ok").and_then(Value::as_bool) == Some(true) {
+                applied += 1;
+            } else {
+                let path = match self.ops.get(i) {
+                    Some(Op::Dir { path, .. } | Op::Put { path, .. } | Op::Del { path, .. }) => path.join("."),
+                    None => format!("op {i}"),
+                };
+                failed.push(json!({"path": path, "reason": r.get("reason").cloned().unwrap_or(Value::Null)}));
+            }
+        }
+        json!({
+            "job": self.id, "state": self.state, "ops": self.ops.len(), "applied": applied,
+            "failed": failed, "refused": self.refused, "unchanged": self.unchanged,
+            "merged": self.merged, "error": self.error,
+        })
+    }
+}
+
+/// Seconds a sent job may wait for the plugin's report before it's called failed.
+const JOB_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn query<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    url.split_once('?')?.1.split('&').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+}
+
 pub struct Gate {
-    pub mirror: Mirror,
+    pub mirror: Option<Mirror>,
+    pub project: Option<PathBuf>,
+    pub objects: Option<Objects>,
+    pub job: Option<Job>,
+    next_job: u64,
     pub expect_place: Option<u64>,
     pub quiet: Duration,
     pub max_wait: Duration,
@@ -163,9 +226,16 @@ pub fn covers(claim: &str, path: &str) -> bool {
 }
 
 impl Gate {
-    pub fn new(mirror: Mirror, expect_place: Option<u64>, quiet: Duration, push: bool) -> Self {
+    pub fn new(mirror: Option<Mirror>, project: Option<PathBuf>, expect_place: Option<u64>, quiet: Duration, push: bool) -> Self {
+        let objects = project.as_ref().map(|p| Objects {
+            dir: p.parent().unwrap_or(std::path::Path::new(".")).join(".gate").join("objects"),
+        });
         Self {
             mirror,
+            project,
+            objects,
+            job: None,
+            next_job: 0,
             expect_place,
             quiet,
             max_wait: (quiet * 4).max(Duration::from_secs(1)),
@@ -196,6 +266,23 @@ impl Gate {
                 Ok(s) => self.scripts(s),
                 Err(e) => (400, json!({"error": format!("bad scripts: {e}")})),
             },
+            ("POST", "/gate/push") => {
+                let v: Value = serde_json::from_slice(body).unwrap_or(json!({}));
+                let opts = PushOpts {
+                    adopt: v.get("adopt").and_then(Value::as_bool).unwrap_or(false),
+                    force: v.get("force").and_then(Value::as_bool).unwrap_or(false),
+                };
+                self.push(opts)
+            }
+            ("GET", "/gate/push") => match (&self.job, query(url, "id").and_then(|i| i.parse::<u64>().ok())) {
+                (Some(j), Some(id)) if j.id == id => (200, j.report()),
+                _ => (404, json!({"error": "no such push"})),
+            },
+            ("GET", "/gate/outbox") => self.outbox(query(url, "session").unwrap_or("")),
+            ("POST", "/gate/applied") => match serde_json::from_slice::<Value>(body) {
+                Ok(v) => self.applied(v),
+                Err(e) => (400, json!({"error": format!("bad applied: {e}")})),
+            },
             _ => (404, json!({"error": format!("no route {method} {path}")})),
         }
     }
@@ -225,9 +312,16 @@ impl Gate {
             let msg = change_message(self.session.as_ref().unwrap());
             self.commit_now(msg);
         }
-        if let Err(e) = self.mirror.ensure_branch(&format!("studio/{}", b.place_id)) {
-            self.last_error = Some(e.clone());
-            return (409, json!({"error": e}));
+        if let Some(m) = &self.mirror {
+            if let Err(e) = m.ensure_branch(&format!("studio/{}", b.place_id)) {
+                self.last_error = Some(e.clone());
+                return (409, json!({"error": e}));
+            }
+        }
+        // A job sent to the old session will never be reported: close it.
+        if let Some(j) = self.job.as_mut().filter(|j| matches!(j.state, JobState::Queued | JobState::Sent)) {
+            j.state = JobState::Failed;
+            j.error = Some("Studio reconnected before the push was applied; push again".into());
         }
         self.sessions_started += 1;
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -331,6 +425,12 @@ impl Gate {
 
     /// Commits a pending snapshot or pending changes when it's time.
     pub fn tick(&mut self) {
+        if let Some(j) = self.job.as_mut() {
+            if j.state == JobState::Sent && j.sent_at.is_some_and(|t| t.elapsed() > JOB_TIMEOUT) {
+                j.state = JobState::Failed;
+                j.error = Some("Studio didn't report back on the push; push again".into());
+            }
+        }
         let Some(s) = self.session.as_ref() else { return };
         if !s.initial_done || !s.dirty {
             return;
@@ -354,7 +454,12 @@ impl Gate {
         }))
         .unwrap()
             + "\n";
-        let result = self.mirror.write_plan(&plan, &place_json).and_then(|_| self.mirror.commit(&message));
+        let Some(mirror) = &self.mirror else {
+            s.snapshot_pending = false;
+            s.clear_pending();
+            return;
+        };
+        let result = mirror.write_plan(&plan, &place_json).and_then(|_| mirror.commit(&message));
         match result {
             Ok(done) => {
                 if let Some(sha) = done {
@@ -377,9 +482,73 @@ impl Gate {
         }
     }
 
+    fn push(&mut self, opts: PushOpts) -> (u16, Value) {
+        let (Some(project), Some(objects)) = (&self.project, &self.objects) else {
+            return (409, json!({"error": "this gate serve has no project (run it with --project)"}));
+        };
+        if let Some(j) = &self.job {
+            if matches!(j.state, JobState::Queued | JobState::Sent) {
+                return (409, json!({"error": format!("push {} is still being applied", j.id)}));
+            }
+        }
+        let Some(s) = self.session.as_ref().filter(|s| s.initial_done && s.last_seen.elapsed() < LIVE) else {
+            return (409, json!({"error": "no Studio is connected (turn on Gate in the place)"}));
+        };
+        let desired = match crate::project::load(project) {
+            Ok(d) => d,
+            Err(e) => return (400, json!({"error": e})),
+        };
+        let plan = deliver::plan(&desired, &s.place, objects, opts);
+        self.next_job += 1;
+        let state = if plan.ops.is_empty() { JobState::Done } else { JobState::Queued };
+        let job = Job {
+            id: self.next_job,
+            ops: plan.ops,
+            refused: plan.refused,
+            unchanged: plan.unchanged,
+            merged: plan.merged,
+            state,
+            sent_at: None,
+            results: vec![],
+            error: None,
+        };
+        let report = job.report();
+        self.job = Some(job);
+        (200, report)
+    }
+
+    fn outbox(&mut self, session: &str) -> (u16, Value) {
+        let Some(s) = self.session.as_mut().filter(|s| s.id == session) else {
+            return (409, json!({"error": "unknown session"}));
+        };
+        s.last_seen = Instant::now();
+        match self.job.as_mut().filter(|j| j.state == JobState::Queued) {
+            Some(j) => {
+                j.state = JobState::Sent;
+                j.sent_at = Some(Instant::now());
+                (200, json!({"job": j.id, "ops": j.ops}))
+            }
+            None => (200, json!({"job": null})),
+        }
+    }
+
+    fn applied(&mut self, v: Value) -> (u16, Value) {
+        let session = v.get("session").and_then(Value::as_str).unwrap_or("");
+        if !self.session.as_ref().is_some_and(|s| s.id == session) {
+            return (409, json!({"error": "unknown session"}));
+        }
+        let id = v.get("job").and_then(Value::as_u64);
+        let Some(j) = self.job.as_mut().filter(|j| Some(j.id) == id && j.state == JobState::Sent) else {
+            return (404, json!({"error": "no such push in flight"}));
+        };
+        j.results = v.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
+        j.state = JobState::Done;
+        (200, json!({"ok": true}))
+    }
+
     pub fn status(&self) -> Value {
         match &self.session {
-            None => json!({"connected": false, "lastCommit": self.last_commit, "lastError": self.last_error, "mirror": self.mirror.dir}),
+            None => json!({"connected": false, "lastCommit": self.last_commit, "lastError": self.last_error, "mirror": self.mirror.as_ref().map(|m| m.dir.clone())}),
             Some(s) => json!({
                 "connected": s.last_seen.elapsed() < LIVE,
                 "secondsSinceSeen": s.last_seen.elapsed().as_secs(),
@@ -393,7 +562,9 @@ impl Gate {
                 "commits": self.commits,
                 "lastCommit": self.last_commit,
                 "lastError": self.last_error,
-                "mirror": self.mirror.dir,
+                "mirror": self.mirror.as_ref().map(|m| m.dir.clone()),
+                "project": self.project,
+                "push": self.job.as_ref().map(Job::report),
             }),
         }
     }
@@ -476,7 +647,7 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
                     g.tick();
                     if g.push_owed {
                         g.push_owed = false;
-                        Some(g.mirror.dir.clone())
+                        g.mirror.as_ref().map(|m| m.dir.clone())
                     } else {
                         None
                     }

@@ -1,8 +1,11 @@
--- Gate plugin, phase 0: the read-only mirror.
+-- Gate plugin: connects this place to `gate serve` on 127.0.0.1.
 --
--- Sends the text of every script in this place to `gate serve` on 127.0.0.1, which commits it
--- to git (branch studio/<placeId>). This plugin never writes to the place: it only reads
--- scripts and Coord claims (ServerStorage.AgentTools.Claims).
+-- Mirror: sends the text of every script (and its GateHash stamp) to gate serve, which knows
+-- what Studio really holds and can commit it to git (branch studio/<placeId>).
+-- Delivery: polls gate serve for pushes and applies them script by script. Every write is a
+-- compare-and-swap: it lands only if the script's text is still exactly what gate saw, so a
+-- teammate's edit is never overwritten (gate merged it in already, or refused that script).
+-- Gate only ever deletes scripts it stamped and whose text it saw.
 --
 -- Turn it on or off per place with the Gate toolbar button. It remembers the choice per place.
 -- Only one Studio per place needs it: Team Create already brings everyone's edits to that one.
@@ -10,13 +13,16 @@
 local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
 local StudioService = game:GetService("StudioService")
+local ScriptEditorService = game:GetService("ScriptEditorService")
 local ServerStorage = game:GetService("ServerStorage")
 
 if RunService:IsRunning() then
 	return -- playtest Server/Client DataModels: nothing to mirror
 end
 
-local PROTOCOL = 1
+local PROTOCOL = 2
+local STAMP = "GateHash"
+local POLL_SECONDS = 0.5
 local PORT = tonumber(plugin:GetSetting("GatePort")) or 34880
 local BASE = "http://127.0.0.1:" .. PORT .. "/gate/"
 local SWEEP_SECONDS = 3
@@ -105,6 +111,7 @@ local function chainOf(s: Instance): ({ any }?, string?)
 		keyParts[i] = id .. ":" .. inst.Name
 	end
 	table.insert(keyParts, "rc:" .. (runContextOf(s) or ""))
+	table.insert(keyParts, "st:" .. tostring(s:GetAttribute(STAMP) or ""))
 	return chain, table.concat(keyParts, "\0")
 end
 
@@ -312,7 +319,14 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 				return (s :: any).Source
 			end)
 			if okSrc and (src ~= sentSource[s] or key ~= sentKey[s]) then
-				table.insert(batch, { id = idOf(s), chain = chain, runContext = runContextOf(s), source = src })
+				local stamp = s:GetAttribute(STAMP)
+				table.insert(batch, {
+					id = idOf(s),
+					chain = chain,
+					runContext = runContextOf(s),
+					stamp = if type(stamp) == "string" then stamp else nil,
+					source = src,
+				})
 				table.insert(insts, s)
 				table.insert(keys, key :: string)
 				bytes += #src + 200
@@ -346,8 +360,177 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 	return true
 end
 
+-- Delivery ---------------------------------------------------------------------------------
+
+local function sourceOf(s: Instance): string?
+	local ok, src = pcall(function()
+		return (s :: any).Source
+	end)
+	return if ok then src else nil
+end
+
+-- The child named `name`; when several share it, the one gate stamped.
+local function childNamed(parent: Instance, name: string): Instance?
+	local found = nil
+	for _, c in parent:GetChildren() do
+		if c.Name == name then
+			if c:GetAttribute(STAMP) ~= nil then
+				return c
+			end
+			found = found or c
+		end
+	end
+	return found
+end
+
+local function resolve(path: { string }, upTo: number): (Instance?, string?)
+	local ok, node = pcall(game.GetService, game, path[1])
+	if not ok or not node then
+		node = game:FindFirstChild(path[1])
+	end
+	if not node then
+		return nil, "no service " .. path[1]
+	end
+	for i = 2, upTo do
+		node = childNamed(node, path[i])
+		if not node then
+			return nil, "missing " .. table.concat(path, ".", 1, i)
+		end
+	end
+	return node, nil
+end
+
+-- One op. Returns nil on success, or why it wasn't applied.
+local function applyOp(op: any): string?
+	local path = op.path
+	if op.op == "dir" then
+		local parent, why = resolve(path, #path - 1)
+		if not parent then
+			return why
+		end
+		if childNamed(parent, path[#path]) then
+			return nil
+		end
+		local okNew, inst = pcall(Instance.new, op.class)
+		if not okNew then
+			return "can't create a " .. tostring(op.class)
+		end
+		inst.Name = path[#path]
+		inst.Parent = parent
+		return nil
+	elseif op.op == "put" then
+		local parent, why = resolve(path, #path - 1)
+		if not parent then
+			return why
+		end
+		local existing = childNamed(parent, path[#path])
+		if existing == nil then
+			if op.expect ~= nil then
+				return "deleted in Studio since gate looked"
+			end
+			local okNew, inst = pcall(Instance.new, op.class)
+			if not okNew then
+				return "can't create a " .. tostring(op.class)
+			end
+			inst.Name = path[#path];
+			(inst :: any).Source = op.source
+			inst:SetAttribute(STAMP, op.stamp)
+			inst.Parent = parent
+			return nil
+		end
+		if existing.ClassName ~= op.class then
+			return "is a " .. existing.ClassName .. " in Studio, not a " .. op.class
+		end
+		if op.expect == nil then
+			return "already exists in Studio"
+		end
+		-- Compare-and-swap against the live document (open editors included).
+		local changed = false
+		local okUpd, err = pcall(function()
+			ScriptEditorService:UpdateSourceAsync(existing, function(old: string): string?
+				if old ~= op.expect then
+					changed = true
+					return nil
+				end
+				return op.source
+			end)
+		end)
+		if changed then
+			return "changed in Studio since gate looked"
+		end
+		if not okUpd then
+			-- UpdateSourceAsync can refuse (no editor service in this context); fall back to a
+			-- plain compare-and-swap, which nothing can interleave with (no yield in between).
+			if sourceOf(existing) ~= op.expect then
+				return "changed in Studio since gate looked"
+			end
+			local okSet, setErr = pcall(function()
+				(existing :: any).Source = op.source
+			end)
+			if not okSet then
+				return "couldn't write: " .. tostring(setErr or err)
+			end
+		elseif sourceOf(existing) ~= op.source then
+			return "Studio didn't take the new text"
+		end
+		existing:SetAttribute(STAMP, op.stamp)
+		return nil
+	elseif op.op == "del" then
+		local inst = resolve(path, #path)
+		if not inst then
+			return nil -- already gone
+		end
+		if inst:GetAttribute(STAMP) == nil then
+			return "gate didn't write it"
+		end
+		if sourceOf(inst) ~= op.expect then
+			return "changed in Studio since gate looked"
+		end
+		if #inst:GetChildren() > 0 then
+			return "has children gate didn't write"
+		end
+		inst:Destroy()
+		return nil
+	end
+	return "unknown op " .. tostring(op.op)
+end
+
+-- Applies a queued push, if any. Returns the job's results to report, or nil.
+local function takePush(forSession: string): (number?, { any }?)
+	local ok, code, v = request("GET", "outbox?session=" .. HttpService:UrlEncode(forSession))
+	if not ok then
+		if code == 409 then
+			session = nil
+		end
+		return nil, nil
+	end
+	if type(v) ~= "table" or type(v.job) ~= "number" then
+		return nil, nil
+	end
+	local results = {}
+	local applied, failed = 0, 0
+	for i, op in v.ops do
+		local okOp, why = pcall(applyOp, op)
+		if not okOp then
+			why = "error: " .. tostring(why)
+		end
+		if why then
+			failed += 1
+			results[i] = { ok = false, reason = why }
+		else
+			applied += 1
+			results[i] = { ok = true }
+		end
+		if i % PER_FRAME == 0 then
+			task.wait()
+		end
+	end
+	say(string.format("push %d: %d applied%s", v.job, applied, if failed > 0 then ", " .. failed .. " not applied" else ""))
+	return v.job, results
+end
+
 local toolbar = plugin:CreateToolbar("Gate")
-local button = toolbar:CreateButton("Gate mirror", "Mirror this place's scripts to git through gate serve", "")
+local button = toolbar:CreateButton("Gate", "Connect this place to gate serve (mirror + push)", "")
 button.ClickableWhenViewportHidden = true
 
 local connections: { RBXScriptConnection } = {}
@@ -370,21 +553,35 @@ local function start()
 		table.insert(connections, svc.DescendantAdded:Connect(track))
 	end
 	task.spawn(function()
+		local lastSweep = 0
 		while running and generation == my do
 			local ok, err = pcall(function()
 				if not session then
 					if begin() and generation == my and not sweep(my, true) then
 						session = nil
 					end
-				else
+					lastSweep = os.clock()
+					return
+				end
+				local forSession = session :: string
+				local job, results = takePush(forSession)
+				if job and running and generation == my then
+					-- Mirror the result first (new scripts are already tracked through
+					-- DescendantAdded), so gate's view and the next push see the new stamps
+					-- before the push counts as done.
 					sweep(my, false)
+					lastSweep = os.clock()
+					request("POST", "applied", { session = forSession, job = job, results = results })
+				elseif os.clock() - lastSweep >= SWEEP_SECONDS then
+					sweep(my, false)
+					lastSweep = os.clock()
 				end
 			end)
 			if not ok then
-				problem("mirror error: " .. tostring(err))
+				problem("error: " .. tostring(err))
 				session = nil
 			end
-			task.wait(if session then SWEEP_SECONDS else 5)
+			task.wait(if session then POLL_SECONDS else 5)
 		end
 	end)
 end
@@ -405,7 +602,7 @@ button.Click:Connect(function()
 	if running then
 		stop()
 		plugin:SetSetting(SETTING, false)
-		say("mirror off for this place")
+		say("off for this place")
 	else
 		plugin:SetSetting(SETTING, true)
 		start()
