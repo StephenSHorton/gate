@@ -414,7 +414,11 @@ local function applyOp(op: any): (string?, boolean?)
 		if not parent then
 			return why
 		end
-		if childNamed(parent, path[#path]) then
+		local there = childNamed(parent, path[#path])
+		if there then
+			if there.ClassName ~= op.class then
+				return "is a " .. there.ClassName .. " in Studio, not a " .. tostring(op.class)
+			end
 			return nil, true -- already there
 		end
 		local okNew, inst = pcall(Instance.new, op.class)
@@ -471,37 +475,44 @@ local function applyOp(op: any): (string?, boolean?)
 			existing:SetAttribute(STAMP, op.stamp)
 			return nil
 		end
-		-- Open in an editor: compare-and-swap against the live document.
-		local changed = false
+		-- Open in an editor: compare-and-swap against the live document. The callback runs with
+		-- the document's text and nothing can land between its compare and its return.
+		local changed, wrote = false, false
 		local okUpd, err = pcall(function()
 			ScriptEditorService:UpdateSourceAsync(existing, function(old: string): string?
 				if old ~= op.expect then
 					changed = true
 					return nil
 				end
+				wrote = true
 				return op.source
 			end)
 		end)
 		if changed then
 			return "changed in Studio since gate looked"
 		end
-		if not okUpd then
-			-- UpdateSourceAsync can refuse (no editor service in this context); fall back to a
-			-- plain compare-and-swap, which nothing can interleave with (no yield in between).
-			if sourceOf(existing) ~= op.expect then
-				return "changed in Studio since gate looked"
-			end
-			local okSet, setErr = pcall(function()
-				(existing :: any).Source = op.source
-			end)
-			if not okSet then
-				return "couldn't write: " .. tostring(setErr or err)
-			end
-		elseif sourceOf(existing) ~= op.source then
-			return "Studio didn't take the new text"
+		if wrote and okUpd then
+			-- The document took op.source. Studio may normalize the text, and a teammate may type
+			-- during the yield, so don't compare: the new base is what gate wrote, and anything
+			-- typed since counts as an edit on top of it.
+			existing:SetAttribute(STAMP, op.stamp)
+			return nil
 		end
-		existing:SetAttribute(STAMP, op.stamp)
-		return nil
+		if wrote then
+			-- The callback returned the new text but the call then failed: stamp only if the text
+			-- is visibly there, otherwise report it (nothing was overwritten by gate's fallback).
+			if sourceOf(existing) == op.source then
+				existing:SetAttribute(STAMP, op.stamp)
+				return nil
+			end
+			return "open in an editor; couldn't confirm the write: " .. tostring(err)
+		end
+		-- The callback never ran. Never set .Source behind an open document: its text may hold
+		-- edits that .Source doesn't show yet.
+		if not okUpd then
+			return "open in an editor; couldn't write safely: " .. tostring(err)
+		end
+		return "open in an editor; couldn't write safely"
 	elseif op.op == "del" then
 		local inst = resolve(path, #path)
 		if not inst then
@@ -516,6 +527,11 @@ local function applyOp(op: any): (string?, boolean?)
 		if #inst:GetChildren() > 0 then
 			return "has children gate didn't write"
 		end
+		-- An open document can hold text .Source doesn't show yet: never delete under it.
+		local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, inst)
+		if okDoc and doc then
+			return "open in an editor"
+		end
 		inst:Destroy()
 		return nil
 	end
@@ -523,20 +539,31 @@ local function applyOp(op: any): (string?, boolean?)
 end
 
 -- Applies a queued push, if any. Returns the job's results to report, or nil.
-local function takePush(forSession: string): (number?, { any }?)
+-- Stops at the first op after Gate is turned off, restarted or loses the session; that op and
+-- the rest are reported as not applied.
+local function takePush(forSession: string, myGeneration: number): (number?, { any }?)
 	local ok, code, v = request("GET", "outbox?session=" .. HttpService:UrlEncode(forSession))
 	if not ok then
-		if code == 409 then
+		if code == 409 and session == forSession then
 			session = nil
 		end
 		return nil, nil
 	end
-	if type(v) ~= "table" or type(v.job) ~= "number" then
+	if type(v) ~= "table" or type(v.job) ~= "number" or type(v.ops) ~= "table" then
 		return nil, nil
 	end
 	local results = {}
 	local applied, failed = 0, 0
+	local stopped = false
 	for i, op in v.ops do
+		if not stopped and not (running and generation == myGeneration and session == forSession) then
+			stopped = true
+		end
+		if stopped then
+			failed += 1
+			results[i] = { ok = false, reason = "Gate was turned off" }
+			continue
+		end
 		local okOp, why, existed = pcall(applyOp, op)
 		if not okOp then
 			why = "error: " .. tostring(why)
@@ -593,14 +620,32 @@ local function start()
 					return
 				end
 				local forSession = session :: string
-				local job, results = takePush(forSession)
-				if job and running and generation == my then
+				local job, results = takePush(forSession, my)
+				if job then
 					-- Mirror the result first (new scripts are already tracked through
 					-- DescendantAdded), so gate's view and the next push see the new stamps
-					-- before the push counts as done.
-					sweep(my, false)
-					lastSweep = os.clock()
-					request("POST", "applied", { session = forSession, job = job, results = results })
+					-- before the push counts as done. Retry a failed sweep once; if the mirror
+					-- is still behind, say so in the report.
+					local swept = false
+					if running and generation == my and session == forSession then
+						swept = sweep(my, false)
+						if not swept and running and generation == my and session == forSession then
+							task.wait(POLL_SECONDS)
+							if running and generation == my and session == forSession then
+								swept = sweep(my, false)
+							end
+						end
+						lastSweep = os.clock()
+					end
+					-- Report only to the session the job came from: after a restart gate serve
+					-- has already failed this job, and a new session never sent it.
+					if session == forSession then
+						local body: { [string]: any } = { session = forSession, job = job, results = results }
+						if not swept then
+							body.mirrorStale = true
+						end
+						request("POST", "applied", body)
+					end
 				elseif os.clock() - lastSweep >= SWEEP_SECONDS then
 					sweep(my, false)
 					lastSweep = os.clock()
