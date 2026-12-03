@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#ffffff;--ink:#111418;--mute:#4b5563;--blue:#0a5cff;--green:#00a05a;--red:#e6261f;--amber:#ffb400;--bluet:#0a5cff}
+html,body{margin:0;background:var(--bg)}
+.map{width:1100px;height:400px;position:relative}
+.map svg{position:absolute;inset:0;width:100%;height:100%}
+.map text{font-family:Figtree,system-ui,sans-serif;fill:var(--ink);paint-order:stroke;stroke:var(--bg);stroke-width:5px}
+</style>
+</head>
+<body>
+<div class="map"><svg id="mapsvg"></svg></div>
+<script>
+const esc=t=>t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const s=document.getElementById('mapsvg');
+const W=1100,H=400;
+const X=f=>Math.round(f*W),Y=f=>Math.round(f*H);
+const yM=Y(.45),yR=Y(.84),yT=Y(.12),xE=X(.06),xT=X(.94);
+const main=[[.06,'Your editor','roblox-ts or Luau'],[.30,'Project files','default.project.json'],[.53,'gate serve','plans and merges'],[.75,'Gate plugin','per-script compare-and-swap'],[.94,'Team Create place','the shared game']];
+const edge=[[.18,'build'],[.415,'gate push'],[.64,'outbox'],[.845,'safe write']];
+let o='';
+const line=(pts,c,w)=>'<path d="M'+pts.map(p=>p.join(',')).join(' L')+'" fill="none" stroke="'+c+'" stroke-width="'+w+'" stroke-linejoin="round" stroke-linecap="round"/>';
+o+=line([[xE,yM],[xE,yT+40],[xE+40,yT],[X(.30),yT]],'var(--amber)',8);
+o+=line([[xT,yT],[xT,yM]],'var(--red)',8);
+o+=line([[xT,yM],[xT,yR-28],[xT-28,yR],[X(.44),yR],[xE+28,yR],[xE,yR-28],[xE,yM]],'var(--green)',8);
+o+='<path d="M'+xE+','+yM+' L'+xT+','+yM+'" fill="none" stroke="var(--blue)" stroke-width="10" stroke-linecap="round"/>';
+const stn=(x,y,c)=>'<circle cx="'+x+'" cy="'+y+'" r="13" fill="var(--bg)" stroke="'+c+'" stroke-width="6"/>';
+main.forEach(m=>{o+=stn(X(m[0]),yM,'var(--ink)')});
+o+=stn(X(.30),yT,'var(--amber)')+stn(xT,yT,'var(--red)')+stn(X(.53),yR,'var(--green)');
+main.forEach((m,i)=>{const a=i==0?'start':i==4?'end':'middle',x=i==0?xE-12:i==4?xT+12:X(m[0]);o+='<text x="'+x+'" y="'+(yM+38)+'" text-anchor="'+a+'" font-weight="800" font-size="16">'+esc(m[1])+'</text><text x="'+x+'" y="'+(yM+57)+'" text-anchor="'+a+'" font-size="14" style="fill:var(--mute)">'+esc(m[2])+'</text>'});
+edge.forEach(e=>{o+='<text x="'+X(e[0])+'" y="'+(yM-18)+'" text-anchor="middle" font-size="14" font-weight="600" style="fill:var(--bluet)">'+esc(e[1])+'</text>'});
+o+='<text x="'+(X(.30)+22)+'" y="'+(yT+5)+'" font-weight="800" font-size="15">Agents’ worktrees</text><text x="'+(X(.30)+22)+'" y="'+(yT+24)+'" font-size="14" style="fill:var(--mute)">same repo, same merge bases</text>';
+o+='<text x="'+(xT-22)+'" y="'+(yT+5)+'" text-anchor="end" font-weight="800" font-size="15">People and agents</text><text x="'+(xT-22)+'" y="'+(yT+24)+'" text-anchor="end" font-size="14" style="fill:var(--mute)">edit live in Studio</text>';
+o+='<text x="'+X(.53)+'" y="'+(yR+34)+'" text-anchor="middle" font-weight="800" font-size="15">studio/&lt;place&gt; branch</text>';
+o+='<text x="'+X(.75)+'" y="'+(yR-14)+'" text-anchor="middle" font-size="14" font-weight="600" style="fill:var(--green)">mirror</text><text x="'+X(.29)+'" y="'+(yR-14)+'" text-anchor="middle" font-size="14" font-weight="600" style="fill:var(--green)">review and merge</text>';
+o+='<circle id="tok" r="7" fill="#fff" stroke="var(--blue)" stroke-width="4" cx="'+xE+'" cy="'+yM+'"/>';
+s.setAttribute('viewBox','0 0 '+W+' '+H);s.innerHTML=o;
+// t in [0,1]: the token's place along the blue line, left to right.
+window.setT=t=>{document.getElementById('tok').setAttribute('cx',String(xE+(xT-xE)*t))};
+</script>
+</body>
+</html>

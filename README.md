@@ -1,8 +1,8 @@
 # gate
 
-Git for a live Team Create place. People and agents keep editing one place together in Studio; gate gives that place a git history and, later, a way to bring code in from git without overwriting anyone's live edits.
+![Your editor to the Team Create place through gate, with Studio edits mirrored back to a studio/<place> branch](docs/hero.gif)
 
-The plan, its reasons and what is still unverified: https://claude.ai/artifact/NkrTZknURqj6GknKvX5gE6 (private).
+Your Roblox code in git, delivered into a live Team Create place without overwriting anyone. People and agents keep editing the place together in Studio; `gate push` writes your project in script by script, merges with edits made in Studio and refuses real clashes, and the mirror gives the place a git history. It reads Rojo-format project files, so roblox-ts and Luau projects work as they are.
 
 ## Status: phase 0, the read-only mirror
 
