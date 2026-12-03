@@ -548,7 +548,7 @@ impl Gate {
 
     pub fn status(&self) -> Value {
         match &self.session {
-            None => json!({"connected": false, "lastCommit": self.last_commit, "lastError": self.last_error, "mirror": self.mirror.as_ref().map(|m| m.dir.clone())}),
+            None => json!({"connected": false, "lastCommit": self.last_commit, "lastError": self.last_error, "mirror": self.mirror.as_ref().map(|m| m.dir.clone()), "project": self.project}),
             Some(s) => json!({
                 "connected": s.last_seen.elapsed() < LIVE,
                 "secondsSinceSeen": s.last_seen.elapsed().as_secs(),
