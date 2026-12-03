@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use gate::mirror::Mirror;
 use gate::server::{serve, Gate};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -44,6 +44,10 @@ enum Cmd {
     },
     /// Deliver the project into Studio now (after a build).
     Push {
+        /// The project file to deliver. It must be the serve's project or one in the same git
+        /// repo (another worktree), and list the place in `servePlaceIds`.
+        #[arg(long, default_value = "default.project.json")]
+        project: PathBuf,
         /// Replace scripts gate didn't write, such as ones an earlier Rojo sync left.
         #[arg(long)]
         adopt: bool,
@@ -114,16 +118,16 @@ fn main() {
                 mirror.as_ref().map(|m| format!(", mirror {}", m.dir.display())).unwrap_or_default(),
             );
             let mut g = Gate::new(mirror, project, places.clone(), Duration::from_secs(quiet), git_push);
-            if let Some(o) = g.objects.as_mut() {
-                o.share = share_bases;
-                if o.repo.is_none() {
-                    println!("note: the project isn't in a git repo, so merge bases stay in .gate/objects on this computer only");
+            g.share_bases = share_bases;
+            if let Some(p) = &g.project {
+                if gate::deliver::Objects::for_project(p, false).repo.is_none() {
+                    println!("note: the project isn't in a git repo, so merge bases stay in .gate/objects on this computer only, and only this project file can be pushed");
                 }
             }
             let gate = Arc::new(Mutex::new(g));
             serve(server, gate, Arc::new(AtomicBool::new(false)));
         }
-        Cmd::Push { adopt, force, port } => push(port, adopt, force),
+        Cmd::Push { project, adopt, force, port } => push(port, &project, adopt, force),
         Cmd::Sourcemap { project, output } => {
             let d = gate::project::load(&project).unwrap_or_else(|e| fail(e));
             let services = gate::project::services(&project).unwrap_or_else(|e| fail(e));
@@ -138,18 +142,40 @@ fn main() {
     }
 }
 
-fn push(port: u16, adopt: bool, force: bool) {
+/// How long `gate push` waits for an earlier push to finish before giving up.
+const BUSY_WAIT: Duration = Duration::from_secs(120);
+/// Safety cap on waiting for Studio; the serve fails a job itself after 120 s without a report.
+const APPLY_WAIT: Duration = Duration::from_secs(600);
+
+fn push(port: u16, project: &Path, adopt: bool, force: bool) {
     let started = Instant::now();
-    let (code, v) = http(port, "POST", "/gate/push", Some(json!({"adopt": adopt, "force": force})))
-        .unwrap_or_else(|e| fail(format!("no gate serve on 127.0.0.1:{port} ({e})")));
-    if code != 200 {
-        fail(v.get("error").and_then(Value::as_str).unwrap_or("push refused"));
-    }
+    let project = gate::server::canonical(project)
+        .unwrap_or_else(|e| fail(format!("project file {}: {e} (pass --project <file>)", project.display())));
+    let body = json!({"project": project.to_string_lossy(), "adopt": adopt, "force": force});
+    let mut backoff = Duration::from_millis(250);
+    let v = loop {
+        let (code, v) = http(port, "POST", "/gate/push", Some(body.clone()))
+            .unwrap_or_else(|e| fail(format!("no gate serve on 127.0.0.1:{port} ({e})")));
+        if code == 200 {
+            break v;
+        }
+        let msg = v.get("error").and_then(Value::as_str).unwrap_or("push refused");
+        if code == 409 && v["retry"] == true && started.elapsed() < BUSY_WAIT {
+            if backoff == Duration::from_millis(250) {
+                println!("waiting: {msg}");
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(4));
+            continue;
+        }
+        fail(msg);
+    };
     let id = v["job"].as_u64().unwrap_or(0);
     let mut report = v;
+    let waiting = Instant::now();
     while report["state"] == "queued" || report["state"] == "sent" {
         std::thread::sleep(Duration::from_millis(150));
-        if started.elapsed() > Duration::from_secs(150) {
+        if waiting.elapsed() > APPLY_WAIT {
             fail("Studio hasn't applied the push; is Gate turned on in the place?");
         }
         report = match http(port, "GET", &format!("/gate/push?id={id}"), None) {
@@ -162,9 +188,13 @@ fn push(port: u16, adopt: bool, force: bool) {
     let unchanged = report["unchanged"].as_u64().unwrap_or(0);
     let merged = report["merged"].as_array().map(Vec::len).unwrap_or(0);
     println!(
-        "Pushed: {applied} applied, {unchanged} unchanged, {merged} merged with Studio edits ({} ms)",
+        "Pushed {}: {applied} applied, {unchanged} unchanged, {merged} merged with Studio edits ({} ms)",
+        report["project"].as_str().unwrap_or("?"),
         started.elapsed().as_millis()
     );
+    if report["late"] == true {
+        println!("  note: Studio reported back after gate had given up on it; these are its real results");
+    }
     let mut bad = false;
     for r in report["refused"].as_array().into_iter().flatten() {
         bad = true;

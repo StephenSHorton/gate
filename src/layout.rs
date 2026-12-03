@@ -64,7 +64,7 @@ pub struct Plan {
 }
 
 /// Every script of one place, keyed by plugin id.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Place {
     pub scripts: BTreeMap<Id, ScriptMsg>,
 }

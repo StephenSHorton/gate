@@ -345,22 +345,26 @@ fn push_delivers_merges_and_refuses() {
     let proj = temp_dir();
     std::fs::create_dir_all(proj.join("out/lib")).unwrap();
     std::fs::write(proj.join("default.project.json"), r#"{"name":"t","globIgnorePaths":["**/package.json"],
+        "servePlaceIds":[3],
         "tree":{"$className":"DataModel","ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}}}}"#).unwrap();
     std::fs::write(proj.join("out/init.luau"), "return 'root'\n").unwrap();
     std::fs::write(proj.join("out/lib/A.luau"), "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a\n").unwrap();
     std::fs::write(proj.join("out/lib/package.json"), "{}").unwrap();
     std::fs::write(proj.join("out/lib/types.d.ts"), "").unwrap();
     let r = start_with(None, 100, Some(proj.join("default.project.json")));
+    let pf = proj.join("default.project.json").to_string_lossy().to_string();
+    // a push must name its project
+    assert_eq!(post(&r, "/gate/push", json!({})).0, 400);
     let s = begin(&r, 3);
     let mut place = std::collections::BTreeMap::new();
     post(&r, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
 
     // first push creates everything
-    let (code, v) = post(&r, "/gate/push", json!({}));
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf}));
     assert_eq!(code, 200, "{v}");
     let id = v["job"].as_u64().unwrap();
     // a second push while one is in flight is refused
-    assert_eq!(post(&r, "/gate/push", json!({})).0, 409);
+    assert_eq!(post(&r, "/gate/push", json!({"project": pf})).0, 409);
     assert_eq!(apply(&r, &s, &mut place), 3); // dir lib, put TS (init), put A
     let rep = get_url(&r, &format!("/gate/push?id={id}"));
     assert_eq!(rep["state"], "done");
@@ -372,7 +376,7 @@ fn push_delivers_merges_and_refuses() {
     std::fs::write(proj.join("out/lib/A.luau"), "local a = 1\nlocal b = 2\nlocal c = 30\nreturn a\n").unwrap();
     std::fs::write(proj.join("out/lib/B.luau"), "return 'b'\n").unwrap();
     post(&r, "/gate/scripts", json!({"session": s, "scripts": scripts_of(&place)}));
-    let (_, v) = post(&r, "/gate/push", json!({}));
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
     assert_eq!(v["merged"][0], "ReplicatedStorage.TS.lib.A", "{v}");
     apply(&r, &s, &mut place);
     assert_eq!(place["ReplicatedStorage.TS.lib.A"].0, "local a = 10\nlocal b = 2\nlocal c = 30\nreturn a\n");
@@ -382,14 +386,14 @@ fn push_delivers_merges_and_refuses() {
     place.get_mut("ReplicatedStorage.TS.lib.A").unwrap().0 = "local a = 11\nlocal b = 2\nlocal c = 30\nreturn a\n".into();
     std::fs::write(proj.join("out/lib/A.luau"), "local a = 99\nlocal b = 2\nlocal c = 30\nreturn a\n").unwrap();
     post(&r, "/gate/scripts", json!({"session": s, "scripts": scripts_of(&place)}));
-    let (_, v) = post(&r, "/gate/push", json!({}));
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
     assert_eq!(v["refused"][0]["path"], "ReplicatedStorage.TS.lib.A", "{v}");
     assert_eq!(v["state"], "done");
     assert_eq!(place["ReplicatedStorage.TS.lib.A"].0, "local a = 11\nlocal b = 2\nlocal c = 30\nreturn a\n");
 
     // an edit landing after the plan is caught by expect at apply time
     std::fs::write(proj.join("out/lib/B.luau"), "return 'b2'\n").unwrap();
-    let (_, v) = post(&r, "/gate/push", json!({}));
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
     let id = v["job"].as_u64().unwrap();
     place.get_mut("ReplicatedStorage.TS.lib.B").unwrap().0 = "return 'typed just now'\n".into();
     apply(&r, &s, &mut place);
@@ -401,9 +405,141 @@ fn push_delivers_merges_and_refuses() {
     std::fs::remove_file(proj.join("out/lib/B.luau")).unwrap();
     place.get_mut("ReplicatedStorage.TS.lib.B").unwrap().0 = "return 'b'\n".into(); // back to what gate wrote
     post(&r, "/gate/scripts", json!({"session": s, "scripts": scripts_of(&place)}));
-    let (_, v) = post(&r, "/gate/push", json!({}));
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
     assert!(v["refused"].as_array().unwrap().iter().all(|x| x["path"] != "ReplicatedStorage.TS.lib.B"), "{v}");
     apply(&r, &s, &mut place);
     assert!(!place.contains_key("ReplicatedStorage.TS.lib.B"));
     let _ = std::fs::remove_dir_all(&proj);
+}
+
+/// A git repo holding a project for place 3 (`ReplicatedStorage.TS` <- `out`), committed so
+/// `git worktree add` works. Returns the repo folder.
+fn project_repo() -> PathBuf {
+    let repo = temp_dir();
+    write_project(&repo, &[3], &[("A.luau", "return 'main'\n")]);
+    let g = Mirror::new(&repo);
+    g.git(&["init", "-q"]).unwrap();
+    g.git(&["config", "user.name", "test"]).unwrap();
+    g.git(&["config", "user.email", "test@localhost"]).unwrap();
+    g.git(&["add", "-A"]).unwrap();
+    g.git(&["commit", "-q", "-m", "project"]).unwrap();
+    repo
+}
+
+fn write_project(dir: &std::path::Path, places: &[u64], files: &[(&str, &str)]) -> String {
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    let pf = dir.join("default.project.json");
+    let json = json!({"name": "t", "servePlaceIds": places,
+        "tree": {"$className": "DataModel", "ReplicatedStorage": {"$className": "ReplicatedStorage", "TS": {"$path": "out"}}}});
+    std::fs::write(&pf, json.to_string()).unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.join("out").join(name), text).unwrap();
+    }
+    pf.to_string_lossy().to_string()
+}
+
+fn connected(r: &Running) -> String {
+    let s = begin(r, 3);
+    post(r, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    s
+}
+
+#[test]
+fn push_from_another_worktree_delivers_its_project() {
+    let repo = project_repo();
+    let wt = temp_dir();
+    Mirror::new(&repo).git(&["worktree", "add", "-q", &wt.to_string_lossy()]).unwrap();
+    let wt_pf = write_project(&wt, &[3], &[("A.luau", "return 'worktree'\n"), ("B.luau", "return 'b'\n")]);
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let s = connected(&r);
+    let (code, v) = post(&r, "/gate/push", json!({"project": wt_pf}));
+    assert_eq!(code, 200, "{v}");
+    let want = gate::server::canonical(std::path::Path::new(&wt_pf)).unwrap();
+    assert_eq!(v["project"].as_str().unwrap(), want.to_string_lossy(), "{v}");
+    let mut place = std::collections::BTreeMap::new();
+    apply(&r, &s, &mut place);
+    assert_eq!(place["ReplicatedStorage.TS.A"].0, "return 'worktree'\n");
+    assert_eq!(place["ReplicatedStorage.TS.B"].0, "return 'b'\n");
+    let _ = std::fs::remove_dir_all(&wt);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn push_of_a_foreign_project_is_refused() {
+    let repo = project_repo();
+    let other = temp_dir();
+    let other_pf = write_project(&other, &[3], &[("A.luau", "return 'other'\n")]);
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    connected(&r);
+    // a project outside the serve's repo
+    let (code, v) = post(&r, "/gate/push", json!({"project": other_pf}));
+    assert_eq!(code, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("same git repo"), "{v}");
+    // a file that isn't there
+    let (code, v) = post(&r, "/gate/push", json!({"project": other.join("nope.json").to_string_lossy()}));
+    assert_eq!(code, 400, "{v}");
+    // a project in the repo that doesn't list the connected place
+    let sub_pf = write_project(&repo.join("sub"), &[99], &[("A.luau", "x")]);
+    let (code, v) = post(&r, "/gate/push", json!({"project": sub_pf}));
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("servePlaceIds"), "{v}");
+    assert!(get(&r, "/gate/status")["push"].is_null(), "nothing was queued");
+    let _ = std::fs::remove_dir_all(&other);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn finished_job_still_readable_after_another_push() {
+    let repo = project_repo();
+    let pf = repo.join("default.project.json").to_string_lossy().to_string();
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let s = connected(&r);
+    let mut place = std::collections::BTreeMap::new();
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
+    let first = v["job"].as_u64().unwrap();
+    apply(&r, &s, &mut place);
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": scripts_of(&place)}));
+    write_project(&repo, &[3], &[("B.luau", "return 'b'\n")]);
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf}));
+    assert_eq!(code, 200, "{v}");
+    let second = v["job"].as_u64().unwrap();
+    assert_ne!(first, second);
+    apply(&r, &s, &mut place);
+    let rep = get(&r, &format!("/gate/push?id={first}"));
+    assert_eq!(rep["state"], "done", "{rep}");
+    assert_eq!(rep["applied"], 2, "{rep}"); // dir TS, put A
+    assert_eq!(get(&r, &format!("/gate/push?id={second}"))["state"], "done");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn late_applied_is_accepted() {
+    let repo = project_repo();
+    let pf = repo.join("default.project.json").to_string_lossy().to_string();
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let s = connected(&r);
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
+    let id = v["job"].as_u64().unwrap();
+    let out = get(&r, &format!("/gate/outbox?session={s}"));
+    assert_eq!(out["job"].as_u64(), Some(id));
+    // Studio reconnects while the old session is still applying: gate gives up on the job
+    let s2 = begin(&r, 3);
+    let rep = get(&r, &format!("/gate/push?id={id}"));
+    assert_eq!(rep["state"], "failed", "{rep}");
+    let results: Vec<Value> = out["ops"].as_array().unwrap().iter().map(|_| json!({"ok": true})).collect();
+    // a session the job never went to can't close it
+    let (code, _) = post(&r, "/gate/applied", json!({"session": "someone-else", "job": id, "results": results}));
+    assert_eq!(code, 409);
+    // the old session's report still lands, and the job is done with its real results
+    let (code, v) = post(&r, "/gate/applied", json!({"session": s, "job": id, "results": results}));
+    assert_eq!(code, 200, "{v}");
+    let rep = get(&r, &format!("/gate/push?id={id}"));
+    assert_eq!(rep["state"], "done", "{rep}");
+    assert_eq!(rep["late"], true, "{rep}");
+    assert_eq!(rep["applied"], results.len(), "{rep}");
+    assert!(rep["error"].is_null(), "{rep}");
+    // a second report for the same job is not taken
+    let (code, _) = post(&r, "/gate/applied", json!({"session": s2, "job": id, "results": results}));
+    assert_eq!(code, 404);
+    let _ = std::fs::remove_dir_all(&repo);
 }

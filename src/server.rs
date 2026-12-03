@@ -14,11 +14,21 @@
 //! - `GET  /gate/status`  -> what the mirror holds and its last commit.
 //!
 //! Protocol 2 adds delivery (`gate push`):
-//! - `POST /gate/push` `{adopt, force}` -> `{job, ops, refused, unchanged, merged}`: plans a push
-//!   from the project files against the mirror's view of Studio (see `deliver`).
-//! - `GET  /gate/push?id=N` -> the job's state and per-op results.
+//! - `POST /gate/push` `{project, adopt, force}` -> `{job, state, project, ops, refused,
+//!   unchanged, merged, ...}`: plans a push of the caller's project file (`project`, an absolute
+//!   path, required) against the mirror's view of Studio (see `deliver`). The file must be the
+//!   serve's own project or one in the same git repo (any worktree of it), and its
+//!   `servePlaceIds` must list the connected place (the serve's `--place` pins count only for
+//!   the serve's own project file). 400 for a missing, unreadable or foreign project; 409 when no
+//!   Studio is connected, the place isn't listed, or another push is in flight or landed while
+//!   this one was planned (`retry: true` on those: push again shortly). Planning runs without
+//!   the serve's lock held, so a slow git never stalls the plugin.
+//! - `GET  /gate/push?id=N` -> the job's state and per-op results. The last 32 finished jobs stay
+//!   readable after later pushes.
 //! - `GET  /gate/outbox?session=S` (plugin, polled) -> `{job, ops}` once per queued job.
 //! - `POST /gate/applied` `{session, job, results:[{ok, reason?}]}` (plugin) -> closes the job.
+//!   A job that gate gave up on (no report within 120 s, or Studio reconnected) still takes its
+//!   results from the session it was sent to; its report then says `late: true`.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{Id, Place, ScriptMsg};
@@ -27,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -138,8 +148,16 @@ pub struct Job {
     pub merged: Vec<String>,
     pub state: JobState,
     pub sent_at: Option<Instant>,
+    /// The plugin session the ops went to; its report is accepted even after gate gave up.
+    pub sent_session: Option<String>,
     pub results: Vec<Value>,
     pub error: Option<String>,
+    /// The project file this job delivers.
+    pub project: PathBuf,
+    /// Failed only because Studio was slow or reconnected: a late report may still close it.
+    late_ok: bool,
+    /// Studio's report came after gate had marked the job failed.
+    pub late: bool,
 }
 
 impl Job {
@@ -163,13 +181,165 @@ impl Job {
         json!({
             "job": self.id, "state": self.state, "ops": self.ops.len(), "applied": applied,
             "failed": failed, "refused": self.refused, "unchanged": self.unchanged + existed,
-            "merged": self.merged, "error": self.error,
+            "merged": self.merged, "error": self.error, "project": self.project, "late": self.late,
         })
+    }
+
+    fn give_up(&mut self, why: &str) {
+        self.state = JobState::Failed;
+        self.error = Some(why.into());
+        self.late_ok = self.sent_session.is_some();
     }
 }
 
 /// Seconds a sent job may wait for the plugin's report before it's called failed.
 const JOB_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Finished jobs kept for `GET /gate/push?id=`.
+const HISTORY: usize = 32;
+
+/// `fs::canonicalize` without Windows' `\\?\` prefix, which git and people don't read.
+pub fn canonical(p: &Path) -> std::io::Result<PathBuf> {
+    let c = std::fs::canonicalize(p)?;
+    let s = c.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => Ok(PathBuf::from(rest)),
+        _ => Ok(c),
+    }
+}
+
+/// The git dir shared by every worktree of the repo holding `file`, or None outside git.
+/// Local git only: never touches the network.
+fn common_dir(file: &Path) -> Option<PathBuf> {
+    let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    canonical(&dir).ok()
+}
+
+/// What `push` needs from the Gate, taken under the lock so planning can run without it.
+struct PushSnapshot {
+    serve_project: PathBuf,
+    places: Vec<u64>,
+    share: bool,
+    session: String,
+    place_id: u64,
+    place: Place,
+    next_job: u64,
+}
+
+/// A plan made outside the lock, waiting to be installed as a job.
+struct Planned {
+    project: PathBuf,
+    plan: deliver::PlanOut,
+}
+
+fn refuse(code: u16, msg: impl Into<String>) -> (u16, Value) {
+    (code, json!({"error": msg.into()}))
+}
+
+fn retry(msg: impl Into<String>) -> (u16, Value) {
+    (409, json!({"error": msg.into(), "retry": true}))
+}
+
+/// The push request body: `{project, adopt, force}`.
+fn push_request(body: &[u8]) -> Result<(PathBuf, PushOpts), (u16, Value)> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| refuse(400, format!("bad push: {e}")))?;
+    let project = v
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| refuse(400, "the push names no project file (update the gate CLI; it sends --project)"))?;
+    let opts = PushOpts {
+        adopt: v.get("adopt").and_then(Value::as_bool).unwrap_or(false),
+        force: v.get("force").and_then(Value::as_bool).unwrap_or(false),
+    };
+    Ok((PathBuf::from(project), opts))
+}
+
+/// Checks the caller's project against the serve's, loads it and plans the push. Runs git
+/// (possibly a network fetch for a missing base), so never call it with the Gate lock held.
+fn plan_push(snap: &PushSnapshot, requested: &Path, opts: PushOpts) -> Result<Planned, (u16, Value)> {
+    let project = canonical(requested).map_err(|e| refuse(400, format!("project file {}: {e}", requested.display())))?;
+    let serve = canonical(&snap.serve_project)
+        .map_err(|e| refuse(409, format!("this serve's project {} is gone: {e}", snap.serve_project.display())))?;
+    let same_file = project == serve;
+    if !same_file {
+        match common_dir(&serve) {
+            None => {
+                return Err(refuse(
+                    400,
+                    format!(
+                        "this serve's project ({}) isn't in a git repo, so it delivers only that file, not {}",
+                        serve.display(),
+                        project.display()
+                    ),
+                ))
+            }
+            Some(repo) => {
+                if common_dir(&project).as_ref() != Some(&repo) {
+                    return Err(refuse(
+                        400,
+                        format!(
+                            "{} isn't in the same git repo as this serve's project ({}); run a gate serve for it",
+                            project.display(),
+                            serve.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let desired = crate::project::load(&project).map_err(|e| refuse(400, e))?;
+    let ids = crate::project::serve_place_ids(&project).map_err(|e| refuse(400, e))?;
+    if !snap.places.is_empty() && !snap.places.contains(&snap.place_id) {
+        return Err(refuse(409, format!("this gate serves place {:?}, not {}", snap.places, snap.place_id)));
+    }
+    if !ids.contains(&snap.place_id) && !(same_file && snap.places.contains(&snap.place_id)) {
+        return Err(refuse(
+            409,
+            format!(
+                "{} doesn't list the connected place {} in servePlaceIds (it lists {ids:?}); add it so a push can't land in the wrong place",
+                project.display(),
+                snap.place_id
+            ),
+        ));
+    }
+    let objects = Objects::for_project(&project, snap.share);
+    let plan = deliver::plan(&desired, &snap.place, &objects, opts);
+    if let Err(e) = objects.keep(&plan.keep) {
+        eprintln!("gate: couldn't keep merge bases in git: {e}");
+    }
+    Ok(Planned { project, plan })
+}
+
+/// `POST /gate/push` for a shared Gate: snapshot under the lock, plan without it, then install
+/// the job only if nothing changed meanwhile.
+pub fn push(gate: &Mutex<Gate>, body: &[u8]) -> (u16, Value) {
+    let (requested, opts) = match push_request(body) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let snap = match gate.lock().unwrap().push_snapshot() {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    match plan_push(&snap, &requested, opts) {
+        Ok(planned) => gate.lock().unwrap().install(&snap, planned),
+        Err(e) => e,
+    }
+}
 
 /// A query value, percent-decoded (Roblox's UrlEncode escapes even `-`).
 pub fn query(url: &str, key: &str) -> Option<String> {
@@ -200,8 +370,12 @@ pub fn query(url: &str, key: &str) -> Option<String> {
 pub struct Gate {
     pub mirror: Option<Mirror>,
     pub project: Option<PathBuf>,
-    pub objects: Option<Objects>,
+    /// Push `refs/gate/bases` to origin after each push (`--share-bases`).
+    pub share_bases: bool,
+    /// The push in flight (queued or sent), if any.
     pub job: Option<Job>,
+    /// Finished jobs by id, the last `HISTORY` of them.
+    history: BTreeMap<u64, Job>,
     next_job: u64,
     /// Places this gate serves. Empty means any (mirror-only serves).
     pub places: Vec<u64>,
@@ -253,12 +427,12 @@ pub fn covers(claim: &str, path: &str) -> bool {
 
 impl Gate {
     pub fn new(mirror: Option<Mirror>, project: Option<PathBuf>, places: Vec<u64>, quiet: Duration, push: bool) -> Self {
-        let objects = project.as_ref().map(|p| Objects::for_project(p, false));
         Self {
             mirror,
             project,
-            objects,
+            share_bases: false,
             job: None,
+            history: BTreeMap::new(),
             next_job: 0,
             places,
             quiet,
@@ -290,17 +464,25 @@ impl Gate {
                 Ok(s) => self.scripts(s),
                 Err(e) => (400, json!({"error": format!("bad scripts: {e}")})),
             },
+            // `serve` routes this to `push`, which plans without the lock; this inline path is
+            // for callers that own the Gate outright.
             ("POST", "/gate/push") => {
-                let v: Value = serde_json::from_slice(body).unwrap_or(json!({}));
-                let opts = PushOpts {
-                    adopt: v.get("adopt").and_then(Value::as_bool).unwrap_or(false),
-                    force: v.get("force").and_then(Value::as_bool).unwrap_or(false),
+                let (requested, opts) = match push_request(body) {
+                    Ok(r) => r,
+                    Err(e) => return e,
                 };
-                self.push(opts)
+                let snap = match self.push_snapshot() {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+                match plan_push(&snap, &requested, opts) {
+                    Ok(planned) => self.install(&snap, planned),
+                    Err(e) => e,
+                }
             }
-            ("GET", "/gate/push") => match (&self.job, query(url, "id").and_then(|i| i.parse::<u64>().ok())) {
-                (Some(j), Some(id)) if j.id == id => (200, j.report()),
-                _ => (404, json!({"error": "no such push"})),
+            ("GET", "/gate/push") => match query(url, "id").and_then(|i| i.parse::<u64>().ok()).and_then(|id| self.find_job(id)) {
+                Some(j) => (200, j.report()),
+                None => (404, json!({"error": "no such push"})),
             },
             ("GET", "/gate/outbox") => self.outbox(&query(url, "session").unwrap_or_default()),
             ("POST", "/gate/applied") => match serde_json::from_slice::<Value>(body) {
@@ -340,10 +522,11 @@ impl Gate {
                 return (409, json!({"error": e}));
             }
         }
-        // A job sent to the old session will never be reported: close it.
-        if let Some(j) = self.job.as_mut().filter(|j| matches!(j.state, JobState::Queued | JobState::Sent)) {
-            j.state = JobState::Failed;
-            j.error = Some("Studio reconnected before the push was applied; push again".into());
+        // A job sent to the old session may never be reported: close it (a late report from
+        // that session is still taken, see `applied`).
+        if let Some(mut j) = self.job.take() {
+            j.give_up("Studio reconnected before the push was applied; push again");
+            self.archive(j);
         }
         self.sessions_started += 1;
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -447,11 +630,19 @@ impl Gate {
 
     /// Commits a pending snapshot or pending changes when it's time.
     pub fn tick(&mut self) {
-        if let Some(j) = self.job.as_mut() {
-            if j.state == JobState::Sent && j.sent_at.is_some_and(|t| t.elapsed() > JOB_TIMEOUT) {
-                j.state = JobState::Failed;
-                j.error = Some("Studio didn't report back on the push; push again".into());
+        let gone = !self.session.as_ref().is_some_and(|s| s.last_seen.elapsed() < LIVE);
+        let why = match &self.job {
+            Some(j) if j.state == JobState::Sent && j.sent_at.is_some_and(|t| t.elapsed() > JOB_TIMEOUT) => {
+                Some("Studio didn't report back on the push; push again")
             }
+            // Never sent, so nothing landed: safe to call off.
+            Some(j) if j.state == JobState::Queued && gone => Some("Studio went away before it took the push; push again"),
+            _ => None,
+        };
+        if let Some(why) = why {
+            let mut j = self.job.take().unwrap();
+            j.give_up(why);
+            self.archive(j);
         }
         let Some(s) = self.session.as_ref() else { return };
         if !s.initial_done || !s.dirty {
@@ -504,27 +695,57 @@ impl Gate {
         }
     }
 
-    fn push(&mut self, opts: PushOpts) -> (u16, Value) {
-        let (Some(project), Some(objects)) = (&self.project, &self.objects) else {
-            return (409, json!({"error": "this gate serve has no project (run it with --project)"}));
+    fn archive(&mut self, job: Job) {
+        self.history.insert(job.id, job);
+        while self.history.len() > HISTORY {
+            self.history.pop_first();
+        }
+    }
+
+    fn find_job(&self, id: u64) -> Option<&Job> {
+        self.job.as_ref().filter(|j| j.id == id).or_else(|| self.history.get(&id))
+    }
+
+    /// The in-flight job, else the last finished one.
+    fn latest_job(&self) -> Option<&Job> {
+        self.job.as_ref().or_else(|| self.history.values().next_back())
+    }
+
+    fn push_snapshot(&self) -> Result<PushSnapshot, (u16, Value)> {
+        let Some(serve_project) = &self.project else {
+            return Err(refuse(409, "this gate serve has no project (run it with --project)"));
         };
         if let Some(j) = &self.job {
-            if matches!(j.state, JobState::Queued | JobState::Sent) {
-                return (409, json!({"error": format!("push {} is still being applied", j.id)}));
-            }
+            return Err(retry(format!("push {} is still being applied", j.id)));
         }
         let Some(s) = self.session.as_ref().filter(|s| s.initial_done && s.last_seen.elapsed() < LIVE) else {
-            return (409, json!({"error": "no Studio is connected (turn on Gate in the place)"}));
+            return Err(refuse(409, "no Studio is connected (turn on Gate in the place)"));
         };
-        let desired = match crate::project::load(project) {
-            Ok(d) => d,
-            Err(e) => return (400, json!({"error": e})),
-        };
-        let plan = deliver::plan(&desired, &s.place, objects, opts);
-        if let Err(e) = objects.keep(&plan.keep) {
-            eprintln!("gate: couldn't keep merge bases in git: {e}");
+        Ok(PushSnapshot {
+            serve_project: serve_project.clone(),
+            places: self.places.clone(),
+            share: self.share_bases,
+            session: s.id.clone(),
+            place_id: s.place_id,
+            place: s.place.clone(),
+            next_job: self.next_job,
+        })
+    }
+
+    /// Installs a plan made from `snap`, unless Studio reconnected or another push was
+    /// installed while it was being made.
+    fn install(&mut self, snap: &PushSnapshot, planned: Planned) -> (u16, Value) {
+        if !self.session.as_ref().is_some_and(|s| s.id == snap.session) {
+            return retry("Studio reconnected while gate planned the push; push again");
+        }
+        if let Some(j) = &self.job {
+            return retry(format!("push {} is still being applied", j.id));
+        }
+        if self.next_job != snap.next_job {
+            return retry("another push landed while this one was planned; push again");
         }
         self.next_job += 1;
+        let plan = planned.plan;
         let state = if plan.ops.is_empty() { JobState::Done } else { JobState::Queued };
         let job = Job {
             id: self.next_job,
@@ -534,11 +755,19 @@ impl Gate {
             merged: plan.merged,
             state,
             sent_at: None,
+            sent_session: None,
             results: vec![],
             error: None,
+            project: planned.project,
+            late_ok: false,
+            late: false,
         };
         let report = job.report();
-        self.job = Some(job);
+        if job.state == JobState::Done {
+            self.archive(job);
+        } else {
+            self.job = Some(job);
+        }
         (200, report)
     }
 
@@ -551,6 +780,7 @@ impl Gate {
             Some(j) => {
                 j.state = JobState::Sent;
                 j.sent_at = Some(Instant::now());
+                j.sent_session = Some(session.to_string());
                 (200, json!({"job": j.id, "ops": j.ops}))
             }
             None => (200, json!({"job": null})),
@@ -559,21 +789,35 @@ impl Gate {
 
     fn applied(&mut self, v: Value) -> (u16, Value) {
         let session = v.get("session").and_then(Value::as_str).unwrap_or("");
-        if !self.session.as_ref().is_some_and(|s| s.id == session) {
+        let current = self.session.as_ref().is_some_and(|s| s.id == session);
+        let id = v.get("job").and_then(Value::as_u64);
+        let from_ok = |j: &Job| current || j.sent_session.as_deref() == Some(session);
+        let results = v.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
+        if self.job.as_ref().is_some_and(|j| Some(j.id) == id && j.state == JobState::Sent && from_ok(j)) {
+            let mut j = self.job.take().unwrap();
+            j.results = results;
+            j.state = JobState::Done;
+            self.archive(j);
+            return (200, json!({"ok": true}));
+        }
+        // Gate gave up on it (timeout or reconnect), but the ops did land: take the real results.
+        if let Some(j) = id.and_then(|id| self.history.get_mut(&id)).filter(|j| j.late_ok && from_ok(j)) {
+            j.results = results;
+            j.state = JobState::Done;
+            j.late = true;
+            j.late_ok = false;
+            j.error = None;
+            return (200, json!({"ok": true, "late": true}));
+        }
+        if !current {
             return (409, json!({"error": "unknown session"}));
         }
-        let id = v.get("job").and_then(Value::as_u64);
-        let Some(j) = self.job.as_mut().filter(|j| Some(j.id) == id && j.state == JobState::Sent) else {
-            return (404, json!({"error": "no such push in flight"}));
-        };
-        j.results = v.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
-        j.state = JobState::Done;
-        (200, json!({"ok": true}))
+        (404, json!({"error": "no such push in flight"}))
     }
 
     pub fn status(&self) -> Value {
         match &self.session {
-            None => json!({"connected": false, "lastCommit": self.last_commit, "lastError": self.last_error, "mirror": self.mirror.as_ref().map(|m| m.dir.clone()), "project": self.project}),
+            None => json!({"connected": false, "lastCommit": self.last_commit, "lastError": self.last_error, "mirror": self.mirror.as_ref().map(|m| m.dir.clone()), "project": self.project, "push": self.latest_job().map(Job::report)}),
             Some(s) => json!({
                 "connected": s.last_seen.elapsed() < LIVE,
                 "secondsSinceSeen": s.last_seen.elapsed().as_secs(),
@@ -589,7 +833,7 @@ impl Gate {
                 "lastError": self.last_error,
                 "mirror": self.mirror.as_ref().map(|m| m.dir.clone()),
                 "project": self.project,
-                "push": self.job.as_ref().map(Job::report),
+                "push": self.latest_job().map(Job::report),
             }),
         }
     }
@@ -625,7 +869,7 @@ fn change_message(s: &Session) -> String {
 }
 
 /// `git push` with no prompts and a time limit, run without holding the Gate lock.
-fn push(dir: &PathBuf) -> Result<(), String> {
+fn git_push(dir: &PathBuf) -> Result<(), String> {
     let mut child = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -678,7 +922,7 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
                     }
                 };
                 if let Some(dir) = owed {
-                    let result = push(&dir);
+                    let result = git_push(&dir);
                     let mut g = gate.lock().unwrap();
                     if let Err(e) = result {
                         g.last_error = Some(e);
@@ -698,7 +942,12 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
         } else {
             let method = req.method().as_str().to_string();
             let url = req.url().to_string();
-            gate.lock().unwrap().handle(&method, &url, &body)
+            if method == "POST" && url.split('?').next() == Some("/gate/push") {
+                // Plans without the lock: git can be slow, and the plugin must keep talking.
+                push(&gate, &body)
+            } else {
+                gate.lock().unwrap().handle(&method, &url, &body)
+            }
         };
         let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
         let resp = tiny_http::Response::from_string(value.to_string()).with_status_code(status).with_header(header);
