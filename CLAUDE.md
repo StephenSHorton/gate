@@ -1,14 +1,13 @@
 # gate: notes for agents
 
-- **The plan:** https://claude.ai/artifact/NkrTZknURqj6GknKvX5gE6. Phases:
-  - **0:** read-only mirror (built)
-  - **1:** safe delivery with a per-script compare-and-swap and a 3-way merge
-  - **2:** shared modules across places
-  - **3:** roblox-ts
-- **Never write to the place** in phase 0 code. The plugin only reads scripts and `ServerStorage.AgentTools.Claims`.
+- **Where it stands:** read-only mirror and safe delivery (`gate push`, replacing Rojo) are built and proven live (Test Gate, Dec 2026). Next: local place copies for agents (playtest without a queue, push back to the shared place), then models/`$properties` delivery.
+- **Writes to the place** happen only through push jobs: a per-script compare-and-swap (`expect`), and deletes only of scripts gate stamped. The mirror side only reads scripts and `ServerStorage.AgentTools.Claims`.
+- **Several places, one serve:** sessions, in-flight jobs and mirror stats are keyed by place id (`Gate.sessions`, `Gate.jobs`). Mirror commits for different places share one working tree and run under the Gate lock, each switching to `studio/<placeId>` first.
+- **Agent interface:** `docs/agents.md` documents the CLI, exit codes (0 ok, 1 error, 2 refused/not applied) and the `--json` shapes. Keep it in step with `src/main.rs` and `Job::report` / `Gate::status` in `src/server.rs`. Every error message says what to do next.
+- **Plugin install:** `gate plugin install` writes the `include_str!`'d `plugin/Gate.server.luau`; rebuild after editing the plugin.
 - **Listen on 127.0.0.1 only**, in code and in tests: any other address pops a Windows Firewall dialog on Stephen's PC.
 - **Protocol** lives in `src/server.rs` (doc comment) and `plugin/Gate.server.luau`. Bump `PROTOCOL` in both when it changes.
 - **Instance identity** is the plugin's per-session id, never the name. Many siblings share names (every Part's `Script`).
-- **Bytes are kept exactly** (`core.autocrlf=false`, `.gitattributes` `* -text`). Phase 1's compare-and-swap depends on knowing what Studio really holds.
+- **Bytes are kept exactly** (`core.autocrlf=false`, `.gitattributes` `* -text`). The compare-and-swap depends on knowing what Studio really holds.
 - **Studio work** follows the `roblox-shared-studio` skill: one Studio per place, don't save the place, no input tests while Stephen is at the PC.
-- **Checks:** `cargo test` and `~/tools/luau/luau-compile.exe plugin/Gate.server.luau`. No CI.
+- **Checks:** `cargo test`, `cargo clippy --all-targets` and `~/tools/luau/luau-compile.exe plugin/Gate.server.luau`. No CI.

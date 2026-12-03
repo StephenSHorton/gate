@@ -1,31 +1,42 @@
-//! `gate serve`: the localhost endpoint the Studio plugin talks to.
+//! `gate serve`: the localhost endpoint the Studio plugins talk to.
+//!
+//! One serve handles several places at once (a lobby and a game place, say). Each served
+//! project is bound to the places in its `servePlaceIds`; every Studio's plugin gets its own
+//! session, keyed by its place id. A second Studio for a place that already has a live session
+//! is refused.
 //!
 //! Protocol (mirror part):
-//! - `GET  /gate/hello`   -> `{gate, protocol, expectPlace}`
+//! - `GET  /gate/hello`   -> `{gate, protocol, places}`
 //! - `POST /gate/begin`   `{protocol, placeId, placeName, userId, client}` -> `{ok, session}`;
-//!   starts a fresh copy of the place. 409 if the place isn't the one this gate mirrors, another
-//!   Studio (a different `client`) is mirroring through this gate right now, or the mirror can't
-//!   switch to its branch.
+//!   starts a fresh copy of that place. 409 if the place isn't one this gate serves, or another
+//!   Studio (a different `client`) holds a live session for the same place.
 //! - `POST /gate/scripts` `{session, scripts:[ScriptMsg], removed:[id], claims?, initialDone}`.
 //!   During the first upload nothing is committed; the chunk with `initialDone` commits the
 //!   whole snapshot. After that, changes are committed once Studio has been quiet for `quiet`,
 //!   or at the latest `max_wait` after the first one. 409 `unknown session` tells the plugin to
 //!   begin again (gate restarted, or the plugin was replaced).
-//! - `GET  /gate/status`  -> what the mirror holds and its last commit.
+//! - `GET  /gate/status`  -> every place: its session, mirror commits and last push.
+//!
+//! The mirror is one repo with a branch `studio/<placeId>` per place. Commits for different
+//! places share its working tree, so they run one at a time (under the serve's lock), each
+//! switching to its place's branch first.
 //!
 //! Protocol 2 adds delivery (`gate push`):
-//! - `POST /gate/push` `{project, adopt, force}` -> `{job, state, project, ops, refused,
-//!   unchanged, merged, ...}`: plans a push of the caller's project file (`project`, an absolute
-//!   path, required) against the mirror's view of Studio (see `deliver`). The file must be the
-//!   serve's own project or one in the same git repo (any worktree of it), and its
-//!   `servePlaceIds` must list the connected place (the serve's `--place` pins count only for
-//!   the serve's own project file). 400 for a missing, unreadable or foreign project; 409 when no
-//!   Studio is connected, the place isn't listed, or another push is in flight or landed while
-//!   this one was planned (`retry: true` on those: push again shortly). Planning runs without
-//!   the serve's lock held, so a slow git never stalls the plugin.
+//! - `POST /gate/push` `{project, adopt, force, dryRun?, place?}` -> `{job, state, placeId,
+//!   project, ops, refused, unchanged, merged, ...}`: plans a push of the caller's project file
+//!   (`project`, an absolute path, required) against the mirror's view of a place (see
+//!   `deliver`). The file must be a served project or one in the same git repo as one (any
+//!   worktree of it), and its `servePlaceIds` must list a connected place (a serve's `--place`
+//!   pins count only for that served project file). When several connected places qualify, the
+//!   one bound to the same served project file wins; otherwise the caller must name `place`.
+//!   `dryRun: true` returns the plan (`plan: [{op, path}]`) without queueing anything. 400 for a
+//!   missing, unreadable or foreign project; 409 when no Studio is connected, no connected place
+//!   is listed, the place is ambiguous, or another push to that place is in flight or landed
+//!   while this one was planned (`retry: true` on those: push again shortly). Planning runs
+//!   without the serve's lock held, so a slow git never stalls the plugins.
 //! - `GET  /gate/push?id=N` -> the job's state and per-op results. The last 32 finished jobs stay
 //!   readable after later pushes.
-//! - `GET  /gate/outbox?session=S` (plugin, polled) -> `{job, ops}` once per queued job.
+//! - `GET  /gate/outbox?session=S` (plugin, polled) -> `{job, ops}` once per queued job for S's place.
 //! - `POST /gate/applied` `{session, job, results:[{ok, reason?}]}` (plugin) -> closes the job.
 //!   A job that gate gave up on (no report within 120 s, or Studio reconnected) still takes its
 //!   results from the session it was sent to; its report then says `late: true`.
@@ -129,6 +140,26 @@ impl Session {
         self.pending.clear();
         self.credits.clear();
     }
+
+    fn live(&self) -> bool {
+        self.last_seen.elapsed() < LIVE
+    }
+}
+
+/// A project this serve delivers, and the places it is bound to (its `servePlaceIds`, plus
+/// `--place` when it is the serve's only project).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Served {
+    pub project: PathBuf,
+    pub places: Vec<u64>,
+}
+
+/// Mirror bookkeeping for one place; outlives its sessions.
+#[derive(Default)]
+struct PlaceStats {
+    commits: u64,
+    last_commit: Option<String>,
+    last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -142,6 +173,7 @@ pub enum JobState {
 
 pub struct Job {
     pub id: u64,
+    pub place_id: u64,
     pub ops: Vec<Op>,
     pub refused: Vec<Refusal>,
     pub unchanged: usize,
@@ -160,6 +192,22 @@ pub struct Job {
     pub late: bool,
 }
 
+fn op_path(op: &Op) -> String {
+    match op {
+        Op::Dir { path, .. } | Op::Put { path, .. } | Op::Del { path, .. } => path.join("."),
+    }
+}
+
+/// What an op will do, in words an agent can match on: dir, create, update or delete.
+fn op_kind(op: &Op) -> &'static str {
+    match op {
+        Op::Dir { .. } => "dir",
+        Op::Put { expect: None, .. } => "create",
+        Op::Put { .. } => "update",
+        Op::Del { .. } => "delete",
+    }
+}
+
 impl Job {
     fn report(&self) -> Value {
         let mut failed = vec![];
@@ -171,15 +219,13 @@ impl Job {
             } else if r.get("ok").and_then(Value::as_bool) == Some(true) {
                 applied += 1;
             } else {
-                let path = match self.ops.get(i) {
-                    Some(Op::Dir { path, .. } | Op::Put { path, .. } | Op::Del { path, .. }) => path.join("."),
-                    None => format!("op {i}"),
-                };
+                let path = self.ops.get(i).map(op_path).unwrap_or_else(|| format!("op {i}"));
                 failed.push(json!({"path": path, "reason": r.get("reason").cloned().unwrap_or(Value::Null)}));
             }
         }
         json!({
-            "job": self.id, "state": self.state, "ops": self.ops.len(), "applied": applied,
+            "dryRun": false, "job": self.id, "state": self.state, "placeId": self.place_id,
+            "ops": self.ops.len(), "applied": applied,
             "failed": failed, "refused": self.refused, "unchanged": self.unchanged + existed,
             "merged": self.merged, "error": self.error, "project": self.project, "late": self.late,
         })
@@ -197,6 +243,9 @@ const JOB_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Finished jobs kept for `GET /gate/push?id=`.
 const HISTORY: usize = 32;
+
+/// What to tell someone whose push found no Studio.
+pub const NO_STUDIO: &str = "no Studio is connected to this gate serve. Open the place in Studio; the Gate plugin connects by itself (run `gate plugin install` and restart Studio if it isn't installed, and check the Gate button on the Plugins tab is on)";
 
 /// `fs::canonicalize` without Windows' `\\?\` prefix, which git and people don't read.
 pub fn canonical(p: &Path) -> std::io::Result<PathBuf> {
@@ -228,21 +277,35 @@ fn common_dir(file: &Path) -> Option<PathBuf> {
     canonical(&dir).ok()
 }
 
-/// What `push` needs from the Gate, taken under the lock so planning can run without it.
+/// The push request body: `{project, adopt, force, dryRun?, place?}`.
+struct PushRequest {
+    project: PathBuf,
+    opts: PushOpts,
+    dry_run: bool,
+    place: Option<u64>,
+}
+
+/// What routing a push needs from the Gate, taken under the lock.
+struct PushView {
+    served: Vec<Served>,
+    /// Places with a live, fully uploaded session.
+    connected: Vec<u64>,
+}
+
+/// Where a push goes.
+struct Target {
+    place: u64,
+    project: PathBuf,
+}
+
+/// What planning needs from the Gate, taken under the lock so planning can run without it.
 struct PushSnapshot {
-    serve_project: PathBuf,
-    places: Vec<u64>,
     share: bool,
     session: String,
     place_id: u64,
     place: Place,
-    next_job: u64,
-}
-
-/// A plan made outside the lock, waiting to be installed as a job.
-struct Planned {
-    project: PathBuf,
-    plan: deliver::PlanOut,
+    /// Pushes installed for this place so far; a change means the plan is stale.
+    landed: u64,
 }
 
 fn refuse(code: u16, msg: impl Into<String>) -> (u16, Value) {
@@ -253,8 +316,7 @@ fn retry(msg: impl Into<String>) -> (u16, Value) {
     (409, json!({"error": msg.into(), "retry": true}))
 }
 
-/// The push request body: `{project, adopt, force}`.
-fn push_request(body: &[u8]) -> Result<(PathBuf, PushOpts), (u16, Value)> {
+fn push_request(body: &[u8]) -> Result<PushRequest, (u16, Value)> {
     let v: Value = serde_json::from_slice(body).map_err(|e| refuse(400, format!("bad push: {e}")))?;
     let project = v
         .get("project")
@@ -265,78 +327,143 @@ fn push_request(body: &[u8]) -> Result<(PathBuf, PushOpts), (u16, Value)> {
         adopt: v.get("adopt").and_then(Value::as_bool).unwrap_or(false),
         force: v.get("force").and_then(Value::as_bool).unwrap_or(false),
     };
-    Ok((PathBuf::from(project), opts))
+    Ok(PushRequest {
+        project: PathBuf::from(project),
+        opts,
+        dry_run: v.get("dryRun").and_then(Value::as_bool).unwrap_or(false),
+        place: v.get("place").and_then(Value::as_u64),
+    })
 }
 
-/// Checks the caller's project against the serve's, loads it and plans the push. Runs git
-/// (possibly a network fetch for a missing base), so never call it with the Gate lock held.
-fn plan_push(snap: &PushSnapshot, requested: &Path, opts: PushOpts) -> Result<Planned, (u16, Value)> {
-    let project = canonical(requested).map_err(|e| refuse(400, format!("project file {}: {e}", requested.display())))?;
-    let serve = canonical(&snap.serve_project)
-        .map_err(|e| refuse(409, format!("this serve's project {} is gone: {e}", snap.serve_project.display())))?;
-    let same_file = project == serve;
-    if !same_file {
-        match common_dir(&serve) {
-            None => {
-                return Err(refuse(
-                    400,
-                    format!(
-                        "this serve's project ({}) isn't in a git repo, so it delivers only that file, not {}",
-                        serve.display(),
-                        project.display()
-                    ),
-                ))
-            }
-            Some(repo) => {
-                if common_dir(&project).as_ref() != Some(&repo) {
-                    return Err(refuse(
-                        400,
-                        format!(
-                            "{} isn't in the same git repo as this serve's project ({}); run a gate serve for it",
-                            project.display(),
-                            serve.display()
-                        ),
-                    ));
-                }
+/// Picks the place a project goes to. Runs git, so never call it with the Gate lock held.
+fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Target, (u16, Value)> {
+    if view.served.is_empty() {
+        return Err(refuse(
+            409,
+            "this gate serve has no project, so it only mirrors. Restart it with --project <file> (one per place's project)",
+        ));
+    }
+    let project = canonical(requested)
+        .map_err(|e| refuse(400, format!("project file {}: {e}. Pass --project <file> with the project to push", requested.display())))?;
+    let mut same: Option<&Served> = None;
+    let mut eligible = false;
+    let mut mine: Option<Option<PathBuf>> = None;
+    for s in &view.served {
+        let Ok(sc) = canonical(&s.project) else { continue };
+        if sc == project {
+            same = Some(s);
+            eligible = true;
+            continue;
+        }
+        if eligible {
+            continue;
+        }
+        if let Some(repo) = common_dir(&sc) {
+            if mine.get_or_insert_with(|| common_dir(&project)).as_ref() == Some(&repo) {
+                eligible = true;
             }
         }
     }
-    let desired = crate::project::load(&project).map_err(|e| refuse(400, e))?;
-    let ids = crate::project::serve_place_ids(&project).map_err(|e| refuse(400, e))?;
-    if !snap.places.is_empty() && !snap.places.contains(&snap.place_id) {
-        return Err(refuse(409, format!("this gate serves place {:?}, not {}", snap.places, snap.place_id)));
-    }
-    if !ids.contains(&snap.place_id) && !(same_file && snap.places.contains(&snap.place_id)) {
+    if !eligible {
+        let list: Vec<String> = view.served.iter().map(|s| s.project.display().to_string()).collect();
         return Err(refuse(
-            409,
+            400,
             format!(
-                "{} doesn't list the connected place {} in servePlaceIds (it lists {ids:?}); add it so a push can't land in the wrong place",
+                "{} isn't a project this serve delivers: push one of its projects ({}) or a project in the same git repo as one (another worktree). To deliver this one, restart gate serve with --project {}",
                 project.display(),
-                snap.place_id
+                list.join(", "),
+                project.display()
             ),
         ));
     }
-    let objects = Objects::for_project(&project, snap.share);
-    let plan = deliver::plan(&desired, &snap.place, &objects, opts);
-    if let Err(e) = objects.keep(&plan.keep) {
-        eprintln!("gate: couldn't keep merge bases in git: {e}");
+    let ids = crate::project::serve_place_ids(&project).map_err(|e| refuse(400, e))?;
+    let allowed = |p: &u64| ids.contains(p) || same.is_some_and(|s| s.places.contains(p));
+    let candidates: Vec<u64> = view.connected.iter().copied().filter(allowed).collect();
+    if let Some(p) = place {
+        if candidates.contains(&p) {
+            return Ok(Target { place: p, project });
+        }
+        if !view.connected.contains(&p) {
+            return Err(refuse(
+                409,
+                format!(
+                    "place {p} has no Studio connected (connected: {:?}). Open it in Studio; the Gate plugin connects by itself",
+                    view.connected
+                ),
+            ));
+        }
+        return Err(refuse(
+            409,
+            format!("{} doesn't list place {p} in servePlaceIds (it lists {ids:?}); add it so a push can't land in the wrong place", project.display()),
+        ));
     }
-    Ok(Planned { project, plan })
+    match candidates.len() {
+        0 if view.connected.is_empty() => Err(refuse(409, NO_STUDIO)),
+        0 => Err(refuse(
+            409,
+            format!(
+                "{} doesn't list a connected place in servePlaceIds (it lists {ids:?}; connected: {:?}). Open its place in Studio, or add the place to servePlaceIds so a push can't land in the wrong place",
+                project.display(),
+                view.connected
+            ),
+        )),
+        1 => Ok(Target { place: candidates[0], project }),
+        _ => {
+            let bound: Vec<u64> = candidates.iter().copied().filter(|p| same.is_some_and(|s| s.places.contains(p))).collect();
+            if bound.len() == 1 {
+                return Ok(Target { place: bound[0], project });
+            }
+            Err(refuse(
+                409,
+                format!("{} can go to several connected places {candidates:?}; pass --place <id> to pick one", project.display()),
+            ))
+        }
+    }
 }
 
-/// `POST /gate/push` for a shared Gate: snapshot under the lock, plan without it, then install
-/// the job only if nothing changed meanwhile.
+/// Loads the project and plans the push. Runs git (possibly a network fetch for a missing
+/// base), so never call it with the Gate lock held.
+fn plan_push(snap: &PushSnapshot, target: &Target, opts: PushOpts, dry_run: bool) -> Result<deliver::PlanOut, (u16, Value)> {
+    let desired = crate::project::load(&target.project).map_err(|e| refuse(400, e))?;
+    let objects = Objects::for_project(&target.project, snap.share);
+    let plan = deliver::plan(&desired, &snap.place, &objects, opts);
+    if !dry_run {
+        if let Err(e) = objects.keep(&plan.keep) {
+            eprintln!("gate: couldn't keep merge bases in git: {e}");
+        }
+    }
+    Ok(plan)
+}
+
+/// The answer to a `dryRun` push: the job report's shape, plus `plan`, with nothing queued.
+fn dry_report(target: &Target, plan: &deliver::PlanOut) -> Value {
+    let ops: Vec<Value> = plan.ops.iter().map(|o| json!({"op": op_kind(o), "path": op_path(o)})).collect();
+    json!({
+        "dryRun": true, "job": null, "state": "planned", "placeId": target.place,
+        "ops": plan.ops.len(), "plan": ops, "applied": 0, "failed": [], "refused": plan.refused,
+        "unchanged": plan.unchanged, "merged": plan.merged, "error": null, "project": target.project, "late": false,
+    })
+}
+
+/// `POST /gate/push` for a shared Gate: route and plan without the lock, then install the job
+/// only if nothing changed meanwhile.
 pub fn push(gate: &Mutex<Gate>, body: &[u8]) -> (u16, Value) {
-    let (requested, opts) = match push_request(body) {
+    let req = match push_request(body) {
         Ok(r) => r,
         Err(e) => return e,
     };
-    let snap = match gate.lock().unwrap().push_snapshot() {
+    let view = gate.lock().unwrap().push_view();
+    let target = match route(&view, &req.project, req.place) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let snap = match gate.lock().unwrap().push_snapshot(target.place, req.dry_run) {
         Ok(s) => s,
         Err(e) => return e,
     };
-    match plan_push(&snap, &requested, opts) {
-        Ok(planned) => gate.lock().unwrap().install(&snap, planned),
+    match plan_push(&snap, &target, req.opts, req.dry_run) {
+        Ok(plan) if req.dry_run => (200, dry_report(&target, &plan)),
+        Ok(plan) => gate.lock().unwrap().install(&snap, target, plan),
         Err(e) => e,
     }
 }
@@ -369,22 +496,28 @@ pub fn query(url: &str, key: &str) -> Option<String> {
 
 pub struct Gate {
     pub mirror: Option<Mirror>,
-    pub project: Option<PathBuf>,
+    /// The projects this serve delivers, each bound to its places.
+    pub projects: Vec<Served>,
     /// Push `refs/gate/bases` to origin after each push (`--share-bases`).
     pub share_bases: bool,
-    /// The push in flight (queued or sent), if any.
-    pub job: Option<Job>,
+    /// The push in flight (queued or sent) per place.
+    jobs: BTreeMap<u64, Job>,
     /// Finished jobs by id, the last `HISTORY` of them.
     history: BTreeMap<u64, Job>,
     next_job: u64,
-    /// Places this gate serves. Empty means any (mirror-only serves).
+    /// Pushes installed per place.
+    landed: BTreeMap<u64, u64>,
+    /// Places this gate serves. Empty means any (mirror-only serves without --place).
     pub places: Vec<u64>,
     pub quiet: Duration,
     pub max_wait: Duration,
     pub push: bool,
-    push_owed: bool,
-    pub session: Option<Session>,
-    pub last_commit: Option<String>,
+    /// Mirror branches committed since the last `git push`.
+    push_owed: BTreeSet<String>,
+    /// One session per place.
+    pub sessions: BTreeMap<u64, Session>,
+    stats: BTreeMap<u64, PlaceStats>,
+    /// The most recent mirror error of any place (cleared by the next good commit).
     pub last_error: Option<String>,
     pub commits: u64,
     sessions_started: u64,
@@ -426,21 +559,27 @@ pub fn covers(claim: &str, path: &str) -> bool {
 }
 
 impl Gate {
-    pub fn new(mirror: Option<Mirror>, project: Option<PathBuf>, places: Vec<u64>, quiet: Duration, push: bool) -> Self {
+    /// `projects` are the served projects with their places; `extra_places` adds places a
+    /// project-less (mirror-only) serve accepts. No places at all means any place.
+    pub fn new(mirror: Option<Mirror>, projects: Vec<Served>, extra_places: Vec<u64>, quiet: Duration, push: bool) -> Self {
+        let mut places: Vec<u64> = projects.iter().flat_map(|p| p.places.iter().copied()).chain(extra_places).collect();
+        places.sort_unstable();
+        places.dedup();
         Self {
             mirror,
-            project,
+            projects,
             share_bases: false,
-            job: None,
+            jobs: BTreeMap::new(),
             history: BTreeMap::new(),
             next_job: 0,
+            landed: BTreeMap::new(),
             places,
             quiet,
             max_wait: (quiet * 4).max(Duration::from_secs(1)),
             push,
-            push_owed: false,
-            session: None,
-            last_commit: None,
+            push_owed: BTreeSet::new(),
+            sessions: BTreeMap::new(),
+            stats: BTreeMap::new(),
             last_error: None,
             commits: 0,
             sessions_started: 0,
@@ -467,16 +606,21 @@ impl Gate {
             // `serve` routes this to `push`, which plans without the lock; this inline path is
             // for callers that own the Gate outright.
             ("POST", "/gate/push") => {
-                let (requested, opts) = match push_request(body) {
+                let req = match push_request(body) {
                     Ok(r) => r,
                     Err(e) => return e,
                 };
-                let snap = match self.push_snapshot() {
+                let target = match route(&self.push_view(), &req.project, req.place) {
+                    Ok(t) => t,
+                    Err(e) => return e,
+                };
+                let snap = match self.push_snapshot(target.place, req.dry_run) {
                     Ok(s) => s,
                     Err(e) => return e,
                 };
-                match plan_push(&snap, &requested, opts) {
-                    Ok(planned) => self.install(&snap, planned),
+                match plan_push(&snap, &target, req.opts, req.dry_run) {
+                    Ok(plan) if req.dry_run => (200, dry_report(&target, &plan)),
+                    Ok(plan) => self.install(&snap, target, plan),
                     Err(e) => e,
                 }
             }
@@ -493,68 +637,84 @@ impl Gate {
         }
     }
 
+    fn place_of_session(&self, id: &str) -> Option<u64> {
+        self.sessions.values().find(|s| s.id == id).map(|s| s.place_id)
+    }
+
     fn begin(&mut self, b: Begin) -> (u16, Value) {
         if b.protocol != crate::PROTOCOL {
-            return (400, json!({"error": format!("plugin speaks protocol {}, gate speaks {}", b.protocol, crate::PROTOCOL)}));
+            return (
+                400,
+                json!({"error": format!("plugin speaks protocol {}, gate speaks {}; run `gate plugin install` and restart Studio", b.protocol, crate::PROTOCOL)}),
+            );
         }
         if b.place_id == 0 {
-            return (409, json!({"error": "this place isn't published (PlaceId 0); gate mirrors published places only"}));
+            return (409, json!({"error": "this place isn't published (PlaceId 0); gate serves published places only"}));
         }
         if !self.places.is_empty() && !self.places.contains(&b.place_id) {
-            return (409, json!({"error": format!("this gate serves place {:?}, not {}", self.places, b.place_id)}));
+            return (
+                409,
+                json!({"error": format!("this gate serves places {:?}, not {}; add {} to a project's servePlaceIds and restart gate serve", self.places, b.place_id, b.place_id)}),
+            );
         }
-        if let Some(s) = &self.session {
-            if s.last_seen.elapsed() < LIVE && s.client != b.client {
+        if let Some(s) = self.sessions.get(&b.place_id) {
+            if s.live() && s.client != b.client {
                 return (
                     409,
-                    json!({"error": format!("another Studio is mirroring {} through this gate right now", label(s))}),
+                    json!({"error": format!("another Studio is connected to {} through this gate right now; one Studio per place", label(s))}),
                 );
             }
         }
         // Don't drop what the old session had waiting.
-        if self.session.as_ref().is_some_and(|s| s.initial_done && s.dirty) {
-            let msg = change_message(self.session.as_ref().unwrap());
-            self.commit_now(msg);
+        if self.sessions.get(&b.place_id).is_some_and(|s| s.initial_done && s.dirty) {
+            let msg = change_message(&self.sessions[&b.place_id]);
+            self.commit_now(b.place_id, msg);
         }
         if let Some(m) = &self.mirror {
+            // Commits switch branches themselves; switching now shows the place's branch early.
+            // A failure here (uncommitted mirror files) is retried by the first commit.
             if let Err(e) = m.ensure_branch(&format!("studio/{}", b.place_id)) {
-                self.last_error = Some(e.clone());
-                return (409, json!({"error": e}));
+                self.stats.entry(b.place_id).or_default().last_error = Some(e.clone());
+                self.last_error = Some(e);
             }
         }
         // A job sent to the old session may never be reported: close it (a late report from
         // that session is still taken, see `applied`).
-        if let Some(mut j) = self.job.take() {
+        if let Some(mut j) = self.jobs.remove(&b.place_id) {
             j.give_up("Studio reconnected before the push was applied; push again");
             self.archive(j);
         }
         self.sessions_started += 1;
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let id = format!("{:x}-{}", nanos, self.sessions_started);
-        self.session = Some(Session {
-            id: id.clone(),
-            client: b.client,
-            place_id: b.place_id,
-            place_name: b.place_name,
-            user_id: b.user_id,
-            place: Place::default(),
-            initial_done: false,
-            snapshot_pending: false,
-            dirty: false,
-            last_change: Instant::now(),
-            first_dirty: None,
-            pending: BTreeMap::new(),
-            credits: BTreeSet::new(),
-            claims: vec![],
-            last_seen: Instant::now(),
-        });
+        self.sessions.insert(
+            b.place_id,
+            Session {
+                id: id.clone(),
+                client: b.client,
+                place_id: b.place_id,
+                place_name: b.place_name,
+                user_id: b.user_id,
+                place: Place::default(),
+                initial_done: false,
+                snapshot_pending: false,
+                dirty: false,
+                last_change: Instant::now(),
+                first_dirty: None,
+                pending: BTreeMap::new(),
+                credits: BTreeSet::new(),
+                claims: vec![],
+                last_seen: Instant::now(),
+            },
+        );
         (200, json!({"ok": true, "session": id}))
     }
 
     fn scripts(&mut self, m: Scripts) -> (u16, Value) {
-        let Some(s) = self.session.as_mut().filter(|s| s.id == m.session) else {
+        let Some(place_id) = self.place_of_session(&m.session) else {
             return (409, json!({"error": "unknown session"}));
         };
+        let s = self.sessions.get_mut(&place_id).unwrap();
         s.last_seen = Instant::now();
         // Claims first, so credit goes to whoever held the path when this change arrived.
         if let Some(c) = m.claims {
@@ -617,48 +777,62 @@ impl Gate {
         if m.initial_done && !s.initial_done {
             s.initial_done = true;
             s.snapshot_pending = true;
-            self.commit_now(snapshot_message(self.session.as_ref().unwrap()));
+            let msg = snapshot_message(s);
+            self.commit_now(place_id, msg);
         } else if touched && s.initial_done {
             s.mark_dirty();
         }
+        let st = self.stats.get(&place_id);
         (
             200,
             json!({"ok": errors.is_empty(), "scripts": count, "errors": errors,
-                   "lastCommit": self.last_commit, "lastError": self.last_error}),
+                   "lastCommit": st.and_then(|s| s.last_commit.clone()), "lastError": st.and_then(|s| s.last_error.clone())}),
         )
     }
 
-    /// Commits a pending snapshot or pending changes when it's time.
+    /// Commits pending snapshots or changes when it's time, and fails pushes Studio dropped.
     pub fn tick(&mut self) {
-        let gone = !self.session.as_ref().is_some_and(|s| s.last_seen.elapsed() < LIVE);
-        let why = match &self.job {
-            Some(j) if j.state == JobState::Sent && j.sent_at.is_some_and(|t| t.elapsed() > JOB_TIMEOUT) => {
-                Some("Studio didn't report back on the push; push again")
+        let mut expired = vec![];
+        for (place, j) in &self.jobs {
+            let gone = !self.sessions.get(place).is_some_and(Session::live);
+            let why = match j.state {
+                JobState::Sent if j.sent_at.is_some_and(|t| t.elapsed() > JOB_TIMEOUT) => {
+                    Some("Studio didn't report back on the push. Check `gate status` (is the place still connected?), then push again")
+                }
+                // Never sent, so nothing landed: safe to call off.
+                JobState::Queued if gone => Some("Studio went away before it took the push; reopen the place in Studio and push again"),
+                _ => None,
+            };
+            if let Some(why) = why {
+                expired.push((*place, why));
             }
-            // Never sent, so nothing landed: safe to call off.
-            Some(j) if j.state == JobState::Queued && gone => Some("Studio went away before it took the push; push again"),
-            _ => None,
-        };
-        if let Some(why) = why {
-            let mut j = self.job.take().unwrap();
+        }
+        for (place, why) in expired {
+            let mut j = self.jobs.remove(&place).unwrap();
             j.give_up(why);
             self.archive(j);
         }
-        let Some(s) = self.session.as_ref() else { return };
-        if !s.initial_done || !s.dirty {
-            return;
+        let due: Vec<(u64, String)> = self
+            .sessions
+            .values()
+            .filter(|s| s.initial_done && s.dirty)
+            .filter(|s| s.last_change.elapsed() >= self.quiet || s.first_dirty.is_some_and(|t| t.elapsed() >= self.max_wait))
+            .map(|s| (s.place_id, if s.snapshot_pending { snapshot_message(s) } else { change_message(s) }))
+            .collect();
+        for (place, msg) in due {
+            self.commit_now(place, msg);
         }
-        let quiet = s.last_change.elapsed() >= self.quiet;
-        let overdue = s.first_dirty.is_some_and(|t| t.elapsed() >= self.max_wait);
-        if !(quiet || overdue) {
-            return;
-        }
-        let msg = if s.snapshot_pending { snapshot_message(s) } else { change_message(s) };
-        self.commit_now(msg);
     }
 
-    fn commit_now(&mut self, message: String) {
-        let Some(s) = self.session.as_mut() else { return };
+    /// Writes one place to the mirror on its own branch and commits it. Runs under the
+    /// serve's lock, so places take turns with the shared working tree.
+    fn commit_now(&mut self, place_id: u64, message: String) {
+        let Some(s) = self.sessions.get_mut(&place_id) else { return };
+        let Some(mirror) = &self.mirror else {
+            s.snapshot_pending = false;
+            s.clear_pending();
+            return;
+        };
         let plan = s.place.plan();
         let place_json = serde_json::to_string_pretty(&json!({
             "placeId": s.place_id,
@@ -667,21 +841,23 @@ impl Gate {
         }))
         .unwrap()
             + "\n";
-        let Some(mirror) = &self.mirror else {
-            s.snapshot_pending = false;
-            s.clear_pending();
-            return;
-        };
-        let result = mirror.write_plan(&plan, &place_json).and_then(|_| mirror.commit(&message));
+        let branch = format!("studio/{place_id}");
+        let result = mirror
+            .ensure_branch(&branch)
+            .and_then(|_| mirror.write_plan(&plan, &place_json))
+            .and_then(|_| mirror.commit(&message));
+        let st = self.stats.entry(place_id).or_default();
         match result {
             Ok(done) => {
                 if let Some(sha) = done {
                     self.commits += 1;
-                    self.last_commit = Some(sha);
+                    st.commits += 1;
+                    st.last_commit = Some(sha);
                     if self.push {
-                        self.push_owed = true;
+                        self.push_owed.insert(branch);
                     }
                 }
+                st.last_error = None;
                 self.last_error = None;
                 s.snapshot_pending = false;
                 s.clear_pending();
@@ -690,6 +866,7 @@ impl Gate {
                 // Stay dirty: tick retries after the next quiet spell.
                 s.mark_dirty();
                 s.first_dirty = Some(Instant::now());
+                st.last_error = Some(e.clone());
                 self.last_error = Some(e);
             }
         }
@@ -703,52 +880,58 @@ impl Gate {
     }
 
     fn find_job(&self, id: u64) -> Option<&Job> {
-        self.job.as_ref().filter(|j| j.id == id).or_else(|| self.history.get(&id))
+        self.jobs.values().find(|j| j.id == id).or_else(|| self.history.get(&id))
     }
 
-    /// The in-flight job, else the last finished one.
-    fn latest_job(&self) -> Option<&Job> {
-        self.job.as_ref().or_else(|| self.history.values().next_back())
+    /// A place's in-flight job, else its last finished one.
+    fn latest_job(&self, place: u64) -> Option<&Job> {
+        self.jobs.get(&place).or_else(|| self.history.values().rev().find(|j| j.place_id == place))
     }
 
-    fn push_snapshot(&self) -> Result<PushSnapshot, (u16, Value)> {
-        let Some(serve_project) = &self.project else {
-            return Err(refuse(409, "this gate serve has no project (run it with --project)"));
-        };
-        if let Some(j) = &self.job {
-            return Err(retry(format!("push {} is still being applied", j.id)));
+    fn push_view(&self) -> PushView {
+        PushView {
+            served: self.projects.clone(),
+            connected: self.sessions.values().filter(|s| s.initial_done && s.live()).map(|s| s.place_id).collect(),
         }
-        let Some(s) = self.session.as_ref().filter(|s| s.initial_done && s.last_seen.elapsed() < LIVE) else {
-            return Err(refuse(409, "no Studio is connected (turn on Gate in the place)"));
+    }
+
+    fn push_snapshot(&self, place: u64, dry_run: bool) -> Result<PushSnapshot, (u16, Value)> {
+        if !dry_run {
+            if let Some(j) = self.jobs.get(&place) {
+                return Err(retry(format!("push {} to place {place} is still being applied", j.id)));
+            }
+        }
+        let Some(s) = self.sessions.get(&place).filter(|s| s.initial_done && s.live()) else {
+            return Err(retry(format!("Studio for place {place} disconnected while gate looked; push again")));
         };
         Ok(PushSnapshot {
-            serve_project: serve_project.clone(),
-            places: self.places.clone(),
             share: self.share_bases,
             session: s.id.clone(),
-            place_id: s.place_id,
+            place_id: place,
             place: s.place.clone(),
-            next_job: self.next_job,
+            landed: self.landed.get(&place).copied().unwrap_or(0),
         })
     }
 
-    /// Installs a plan made from `snap`, unless Studio reconnected or another push was
-    /// installed while it was being made.
-    fn install(&mut self, snap: &PushSnapshot, planned: Planned) -> (u16, Value) {
-        if !self.session.as_ref().is_some_and(|s| s.id == snap.session) {
+    /// Installs a plan made from `snap`, unless Studio reconnected or another push to the same
+    /// place was installed while it was being made.
+    fn install(&mut self, snap: &PushSnapshot, target: Target, plan: deliver::PlanOut) -> (u16, Value) {
+        let place = snap.place_id;
+        if !self.sessions.get(&place).is_some_and(|s| s.id == snap.session) {
             return retry("Studio reconnected while gate planned the push; push again");
         }
-        if let Some(j) = &self.job {
-            return retry(format!("push {} is still being applied", j.id));
+        if let Some(j) = self.jobs.get(&place) {
+            return retry(format!("push {} to place {place} is still being applied", j.id));
         }
-        if self.next_job != snap.next_job {
-            return retry("another push landed while this one was planned; push again");
+        if self.landed.get(&place).copied().unwrap_or(0) != snap.landed {
+            return retry("another push to this place landed while this one was planned; push again");
         }
+        *self.landed.entry(place).or_default() += 1;
         self.next_job += 1;
-        let plan = planned.plan;
         let state = if plan.ops.is_empty() { JobState::Done } else { JobState::Queued };
         let job = Job {
             id: self.next_job,
+            place_id: place,
             ops: plan.ops,
             refused: plan.refused,
             unchanged: plan.unchanged,
@@ -758,7 +941,7 @@ impl Gate {
             sent_session: None,
             results: vec![],
             error: None,
-            project: planned.project,
+            project: target.project,
             late_ok: false,
             late: false,
         };
@@ -766,17 +949,17 @@ impl Gate {
         if job.state == JobState::Done {
             self.archive(job);
         } else {
-            self.job = Some(job);
+            self.jobs.insert(place, job);
         }
         (200, report)
     }
 
     fn outbox(&mut self, session: &str) -> (u16, Value) {
-        let Some(s) = self.session.as_mut().filter(|s| s.id == session) else {
+        let Some(place) = self.place_of_session(session) else {
             return (409, json!({"error": "unknown session"}));
         };
-        s.last_seen = Instant::now();
-        match self.job.as_mut().filter(|j| j.state == JobState::Queued) {
+        self.sessions.get_mut(&place).unwrap().last_seen = Instant::now();
+        match self.jobs.get_mut(&place).filter(|j| j.state == JobState::Queued) {
             Some(j) => {
                 j.state = JobState::Sent;
                 j.sent_at = Some(Instant::now());
@@ -789,12 +972,13 @@ impl Gate {
 
     fn applied(&mut self, v: Value) -> (u16, Value) {
         let session = v.get("session").and_then(Value::as_str).unwrap_or("");
-        let current = self.session.as_ref().is_some_and(|s| s.id == session);
+        let current = self.place_of_session(session);
         let id = v.get("job").and_then(Value::as_u64);
-        let from_ok = |j: &Job| current || j.sent_session.as_deref() == Some(session);
+        let from_ok = |j: &Job| current == Some(j.place_id) || j.sent_session.as_deref() == Some(session);
         let results = v.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
-        if self.job.as_ref().is_some_and(|j| Some(j.id) == id && j.state == JobState::Sent && from_ok(j)) {
-            let mut j = self.job.take().unwrap();
+        let live = self.jobs.iter().find(|(_, j)| Some(j.id) == id && j.state == JobState::Sent && from_ok(j)).map(|(p, _)| *p);
+        if let Some(place) = live {
+            let mut j = self.jobs.remove(&place).unwrap();
             j.results = results;
             j.state = JobState::Done;
             self.archive(j);
@@ -809,33 +993,61 @@ impl Gate {
             j.error = None;
             return (200, json!({"ok": true, "late": true}));
         }
-        if !current {
+        if current.is_none() {
             return (409, json!({"error": "unknown session"}));
         }
         (404, json!({"error": "no such push in flight"}))
     }
 
+    /// The served project a place is bound to.
+    fn project_of(&self, place: u64) -> Option<&PathBuf> {
+        self.projects.iter().find(|p| p.places.contains(&place)).map(|p| &p.project)
+    }
+
     pub fn status(&self) -> Value {
-        match &self.session {
-            None => json!({"connected": false, "lastCommit": self.last_commit, "lastError": self.last_error, "mirror": self.mirror.as_ref().map(|m| m.dir.clone()), "project": self.project, "push": self.latest_job().map(Job::report)}),
-            Some(s) => json!({
-                "connected": s.last_seen.elapsed() < LIVE,
-                "secondsSinceSeen": s.last_seen.elapsed().as_secs(),
-                "placeId": s.place_id,
-                "placeName": s.place_name,
-                "userId": s.user_id,
-                "scripts": s.place.scripts.len(),
-                "initialDone": s.initial_done,
-                "pending": s.pending.len(),
-                "claims": s.claims.len(),
-                "commits": self.commits,
-                "lastCommit": self.last_commit,
-                "lastError": self.last_error,
-                "mirror": self.mirror.as_ref().map(|m| m.dir.clone()),
-                "project": self.project,
-                "push": self.latest_job().map(Job::report),
-            }),
-        }
+        let mut ids: BTreeSet<u64> = self.sessions.keys().copied().collect();
+        ids.extend(self.projects.iter().flat_map(|p| p.places.iter().copied()));
+        let places: Vec<Value> = ids
+            .into_iter()
+            .map(|id| {
+                let st = self.stats.get(&id);
+                let mut v = json!({
+                    "placeId": id,
+                    "project": self.project_of(id),
+                    "connected": false,
+                    "commits": st.map(|s| s.commits).unwrap_or(0),
+                    "lastCommit": st.and_then(|s| s.last_commit.clone()),
+                    "lastError": st.and_then(|s| s.last_error.clone()),
+                    "push": self.latest_job(id).map(Job::report),
+                });
+                if let Some(s) = self.sessions.get(&id) {
+                    let extra = json!({
+                        "connected": s.live(),
+                        "secondsSinceSeen": s.last_seen.elapsed().as_secs(),
+                        "placeName": s.place_name,
+                        "userId": s.user_id,
+                        "scripts": s.place.scripts.len(),
+                        "initialDone": s.initial_done,
+                        "pending": s.pending.len(),
+                        "claims": s.claims.len(),
+                    });
+                    for (k, x) in extra.as_object().unwrap() {
+                        v[k] = x.clone();
+                    }
+                }
+                v
+            })
+            .collect();
+        json!({
+            "gate": env!("CARGO_PKG_VERSION"),
+            "protocol": crate::PROTOCOL,
+            "connected": self.sessions.values().any(Session::live),
+            "projects": self.projects,
+            "mirror": self.mirror.as_ref().map(|m| m.dir.clone()),
+            "commits": self.commits,
+            "lastError": self.last_error,
+            "places": places,
+        })
     }
 }
 
@@ -868,12 +1080,12 @@ fn change_message(s: &Session) -> String {
     msg
 }
 
-/// `git push` with no prompts and a time limit, run without holding the Gate lock.
-fn git_push(dir: &PathBuf) -> Result<(), String> {
+/// `git push` of one branch with no prompts and a time limit, run without holding the Gate lock.
+fn git_push(dir: &PathBuf, branch: &str) -> Result<(), String> {
     let mut child = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["push", "-q", "-u", "origin", "HEAD"])
+        .args(["push", "-q", "-u", "origin", branch])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .stdin(std::process::Stdio::null())
@@ -891,7 +1103,7 @@ fn git_push(dir: &PathBuf) -> Result<(), String> {
             if let Some(mut e) = child.stderr.take() {
                 let _ = e.read_to_string(&mut err);
             }
-            return Err(format!("git push: {}", err.trim()));
+            return Err(format!("git push {branch}: {}", err.trim()));
         }
         if started.elapsed() > Duration::from_secs(120) {
             let _ = child.kill();
@@ -914,18 +1126,15 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
                 let owed = {
                     let mut g = gate.lock().unwrap();
                     g.tick();
-                    if g.push_owed {
-                        g.push_owed = false;
-                        g.mirror.as_ref().map(|m| m.dir.clone())
-                    } else {
-                        None
-                    }
+                    let branches = std::mem::take(&mut g.push_owed);
+                    g.mirror.as_ref().map(|m| (m.dir.clone(), branches))
                 };
-                if let Some(dir) = owed {
-                    let result = git_push(&dir);
-                    let mut g = gate.lock().unwrap();
-                    if let Err(e) = result {
-                        g.last_error = Some(e);
+                if let Some((dir, branches)) = owed {
+                    for branch in branches {
+                        let result = git_push(&dir, &branch);
+                        if let Err(e) = result {
+                            gate.lock().unwrap().last_error = Some(e);
+                        }
                     }
                 }
             }
@@ -943,7 +1152,7 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
             let method = req.method().as_str().to_string();
             let url = req.url().to_string();
             if method == "POST" && url.split('?').next() == Some("/gate/push") {
-                // Plans without the lock: git can be slow, and the plugin must keep talking.
+                // Plans without the lock: git can be slow, and the plugins must keep talking.
                 push(&gate, &body)
             } else {
                 gate.lock().unwrap().handle(&method, &url, &body)

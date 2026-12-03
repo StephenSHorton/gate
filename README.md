@@ -5,31 +5,61 @@
   <img alt="Your editor to the Team Create place through gate, with Studio edits mirrored back to a studio/<place> branch" src="docs/hero-dark.gif">
 </picture>
 
-Your Roblox code in git, delivered into a live Team Create place without overwriting anyone. People and agents keep editing the place together in Studio; `gate push` writes your project in script by script, merges with edits made in Studio and refuses real clashes, and the mirror gives the place a git history. It reads Rojo-format project files, so roblox-ts and Luau projects work as they are.
+Your Roblox code in git, delivered into live Team Create places without overwriting anyone. People and agents keep editing the place together in Studio; `gate push` writes your project in script by script, merges with edits made in Studio and refuses real clashes, and the mirror gives the place a git history. It reads Rojo-format project files, so roblox-ts and Luau projects work as they are.
 
-## Status: phase 0, the read-only mirror
+**AI agents:** read [docs/agents.md](docs/agents.md) (commands, exit codes, JSON shapes, what to do about a refusal).
 
-The Studio plugin sends the text of every script to `gate serve` on 127.0.0.1. `gate serve` lays the scripts out as files with Roblox Script Sync's naming and commits them to the branch `studio/<placeId>`, once Studio has been quiet for 15 seconds. Each commit lists the scripts that changed, plus a `Claimed-By:` line for every Coord claim that covered them. Nothing is ever written into Studio.
+## What it does
+
+- **Push (replaces Rojo):** `gate push` delivers a Rojo-format project into Studio script by script. Each write is a compare-and-swap: where Studio was edited since gate wrote a script, gate merges both edits line by line, or refuses that script and leaves Studio's text alone. It never deletes scripts it didn't write.
+- **Mirror:** with `--mirror`, what Studio holds is committed to the branch `studio/<placeId>` once Studio has been quiet for 15 seconds. Each commit lists the scripts that changed, plus a `Claimed-By:` line for every Coord claim that covered them.
+- **Several places, one serve:** one `gate serve` per computer handles a lobby and a game place (or more) at once, one `--project` per place.
 
 Only one Studio per place needs the plugin: Team Create already brings everyone's edits to that one.
 
-## Use
+## Install
 
 ```sh
-cargo build --release
-./target/release/gate serve --mirror ~/projects/<game>-studio --place <placeId>
-./target/release/gate status
+cargo install --git https://github.com/StephenSHorton/gate gate
+gate plugin install        # writes Gate.lua into Studio's Plugins folder; restart Studio
 ```
 
-Install the plugin: copy `plugin/Gate.server.luau` to `%LOCALAPPDATA%\Roblox\Plugins\Gate.lua` (Windows) or `~/Documents/Roblox/Plugins/Gate.lua` (Mac). Then, in Studio, with the place open:
+`gate plugin install` writes to `%LOCALAPPDATA%\Roblox\Plugins\Gate.lua` (Windows) or `~/Documents/Roblox/Plugins/Gate.lua` (Mac); `--path <dir>` writes elsewhere. The plugin is on by default: it connects by itself whenever a gate serve is running. The first request asks Studio for permission to reach `127.0.0.1`; allow it. The Gate button (Plugins tab) turns it off per place.
 
-1. Click **Gate mirror** on the Gate toolbar. The choice is remembered for this place.
-2. The first request asks for permission to reach `127.0.0.1`; allow it.
-3. Output shows `[Gate] mirroring <place>: N scripts sent`.
+## Use
 
-`serve` options: `--port` (default 34880), `--quiet <seconds>` (default 15), `--push` (push the branch to `origin` after each commit, off by default). The plugin's port is the plugin setting `GatePort`.
+Each project lists the places it may be delivered into (Rojo's field):
 
-## Files in the mirror
+```json
+{ "name": "game", "servePlaceIds": [1234567], "tree": { "$className": "DataModel" } }
+```
+
+```sh
+gate serve                                   # ./default.project.json
+gate serve --project lobby.project.json --project game.project.json --mirror ../game-studio
+gate push                                    # ./default.project.json into its place
+gate push --project game.project.json --dry-run --json
+gate status
+gate sourcemap --project game.project.json -o sourcemap.json
+```
+
+| Command | Flags |
+|---|---|
+| `gate serve` | `--project <file>` (repeatable, one per place's project), `--mirror <repo>`, `--place <id>` (repeatable; with one project it adds to its `servePlaceIds`, with none it limits a mirror-only serve), `--port` (34880), `--quiet <s>` (15), `--git-push` (push mirror branches to `origin`), `--share-bases` |
+| `gate push` | `--project <file>` (default `default.project.json`), `--place <id>` (when the project could go to several connected places), `--dry-run`, `--json`, `--adopt` (replace scripts gate didn't write), `--force` (replace Studio edits: loses them), `--port` |
+| `gate status` | `--json`, `--port` |
+| `gate sourcemap` | `--project <file>`, `-o <file>` (default `sourcemap.json`) |
+| `gate plugin install` | `--path <dir>` |
+
+A pushed project must be a served project or live in the same git repo as one (another worktree is fine), and its `servePlaceIds` must list a connected place. When several connected places qualify, the one bound to that same served project file wins; otherwise gate asks for `--place`.
+
+Exit codes: **0** ok; **1** error (no serve, no Studio connected, bad project, Studio never applied the push); **2** some scripts were refused or not applied. `--json` prints exactly one JSON object on stdout, errors included (`{"error", "exitCode"}`). Every error says what to do next.
+
+The plugin's port is the plugin setting `GatePort`.
+
+## The mirror
+
+One mirror repo holds every place, one branch `studio/<placeId>` each. Commits share its working tree, so they run one at a time: each switches to its place's branch, writes and commits. A new place's branch starts from the repo's own branch (`main`/`master`, or whatever was checked out), or from nothing, never from another place's branch. Don't stage files in the mirror repo while the serve runs: gate refuses to commit someone else's staged work, and the place stays uncommitted until they're unstaged.
 
 | File | What it holds |
 |---|---|
@@ -48,4 +78,4 @@ Install the plugin: copy `plugin/Gate.server.luau` to `%LOCALAPPDATA%\Roblox\Plu
 
 ## Development
 
-`cargo test` runs the layout unit tests, plus end-to-end tests over HTTP on 127.0.0.1 against a real git repo in a temp folder. Check the plugin with `luau-compile plugin/Gate.server.luau`.
+`cargo test` runs the unit tests, plus end-to-end tests over HTTP on 127.0.0.1 against a real git repo in a temp folder (several places on one serve, dry runs, the built CLI's `--json` output and exit codes, plugin install). `cargo clippy --all-targets` stays clean. Check the plugin with `luau-compile plugin/Gate.server.luau`.

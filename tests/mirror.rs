@@ -2,7 +2,7 @@
 //! with a real git repository in a temp folder.
 
 use gate::mirror::Mirror;
-use gate::server::{serve, Gate};
+use gate::server::{serve, Gate, Served};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -39,6 +39,16 @@ fn start(expect: Option<u64>, quiet_ms: u64) -> Running {
 }
 
 fn start_with(expect: Option<u64>, quiet_ms: u64, project: Option<PathBuf>) -> Running {
+    let served = project
+        .map(|p| {
+            let places = gate::project::serve_place_ids(&p).unwrap();
+            vec![Served { project: p, places }]
+        })
+        .unwrap_or_default();
+    start_served(expect, quiet_ms, served)
+}
+
+fn start_served(expect: Option<u64>, quiet_ms: u64, served: Vec<Served>) -> Running {
     let dir = temp_dir();
     let mirror = Mirror::new(&dir);
     mirror.ensure_repo().unwrap();
@@ -46,7 +56,7 @@ fn start_with(expect: Option<u64>, quiet_ms: u64, project: Option<PathBuf>) -> R
     mirror.git(&["config", "user.email", "test@localhost"]).unwrap();
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr().to_ip().unwrap());
-    let gate = Arc::new(Mutex::new(Gate::new(Some(mirror), project, expect.into_iter().collect(), Duration::from_millis(quiet_ms), false)));
+    let gate = Arc::new(Mutex::new(Gate::new(Some(mirror), served, expect.into_iter().collect(), Duration::from_millis(quiet_ms), false)));
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
     let handle = std::thread::spawn(move || serve(server, gate, s2));
@@ -129,7 +139,8 @@ fn snapshot_then_quiet_commits() {
     assert_eq!(git(&r, &["rev-list", "--count", "HEAD"]), "2");
 
     let st = get(&r, "/gate/status");
-    assert_eq!(st["scripts"], 1);
+    assert_eq!(st["places"][0]["scripts"], 1);
+    assert_eq!(st["places"][0]["commits"], 2);
     assert_eq!(st["commits"], 2);
 }
 
@@ -157,7 +168,7 @@ fn refuses_wrong_place_and_stale_session() {
     let r = start(Some(100), 100);
     let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 200}));
     assert_eq!(code, 409);
-    assert!(v["error"].as_str().unwrap().contains("serves place [100]"));
+    assert!(v["error"].as_str().unwrap().contains("serves places [100]"));
     let (code, _) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 0}));
     assert_eq!(code, 409);
     let (code, _) = post(&r, "/gate/begin", json!({"protocol": 99, "placeId": 100}));
@@ -230,10 +241,13 @@ fn second_studio_cannot_take_over_a_live_session() {
     let r = start(None, 100);
     let s = begin(&r, 3);
     post(&r, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    // another place is its own session
     let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 4, "client": "studio-b"}));
+    assert_eq!(code, 200, "{v}");
+    // a second Studio for the same place is not
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 3, "client": "studio-c"}));
     assert_eq!(code, 409, "{v}");
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 3, "client": "studio-b"}));
-    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("one Studio per place"), "{v}");
     // the same Studio starting over is fine
     begin(&r, 3);
 }
@@ -483,7 +497,7 @@ fn push_of_a_foreign_project_is_refused() {
     let (code, v) = post(&r, "/gate/push", json!({"project": sub_pf}));
     assert_eq!(code, 409, "{v}");
     assert!(v["error"].as_str().unwrap().contains("servePlaceIds"), "{v}");
-    assert!(get(&r, "/gate/status")["push"].is_null(), "nothing was queued");
+    assert!(get(&r, "/gate/status")["places"][0]["push"].is_null(), "nothing was queued");
     let _ = std::fs::remove_dir_all(&other);
     let _ = std::fs::remove_dir_all(&repo);
 }
@@ -542,4 +556,225 @@ fn late_applied_is_accepted() {
     let (code, _) = post(&r, "/gate/applied", json!({"session": s2, "job": id, "results": results}));
     assert_eq!(code, 404);
     let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// A git repo with a lobby project (place 1, `lobby/`) and a game project (place 2, `game/`),
+/// plus `both.project.json` listing both places. Returns (repo, lobby, game, both).
+fn two_place_repo() -> (PathBuf, String, String, String) {
+    let repo = temp_dir();
+    let mk = |name: &str, places: &[u64], dir: &str, file: &str, text: &str| -> String {
+        std::fs::create_dir_all(repo.join(dir)).unwrap();
+        std::fs::write(repo.join(dir).join(file), text).unwrap();
+        let pf = repo.join(format!("{name}.project.json"));
+        let json = json!({"name": name, "servePlaceIds": places,
+            "tree": {"$className": "DataModel", "ReplicatedStorage": {"$className": "ReplicatedStorage", "TS": {"$path": dir}}}});
+        std::fs::write(&pf, json.to_string()).unwrap();
+        pf.to_string_lossy().to_string()
+    };
+    let lobby = mk("lobby", &[1], "lobby", "Lobby.luau", "return 'lobby'\n");
+    let game = mk("game", &[2], "game", "Game.luau", "return 'game'\n");
+    let both = mk("both", &[1, 2], "game", "Game.luau", "return 'game'\n");
+    let g = Mirror::new(&repo);
+    g.git(&["init", "-q"]).unwrap();
+    g.git(&["config", "user.name", "test"]).unwrap();
+    g.git(&["config", "user.email", "test@localhost"]).unwrap();
+    g.git(&["add", "-A"]).unwrap();
+    g.git(&["commit", "-q", "-m", "projects"]).unwrap();
+    (repo, lobby, game, both)
+}
+
+fn served(pf: &str) -> Served {
+    let p = PathBuf::from(pf);
+    let places = gate::project::serve_place_ids(&p).unwrap();
+    Served { project: p, places }
+}
+
+fn begin_as(r: &Running, place: u64, client: &str) -> String {
+    let (code, v) = post(r, "/gate/begin", json!({"protocol": 2, "placeId": place, "placeName": format!("P{place}"), "client": client}));
+    assert_eq!(code, 200, "{v}");
+    let s = v["session"].as_str().unwrap().to_string();
+    let (code, v) = post(r, "/gate/scripts", json!({"session": s, "scripts": [module(10 + place, 2, &format!("M{place}"), "return 0")], "initialDone": true}));
+    assert_eq!(code, 200, "{v}");
+    s
+}
+
+#[test]
+fn multi_place_serve_routes_pushes_and_mirrors_per_place() {
+    let (repo, lobby, game, both) = two_place_repo();
+    let r = start_served(None, 100, vec![served(&lobby), served(&game)]);
+    assert_eq!(get(&r, "/gate/hello")["places"], json!([1, 2]));
+    // nothing connected yet
+    let (code, v) = post(&r, "/gate/push", json!({"project": game}));
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("Open the place in Studio"), "{v}");
+
+    let s1 = begin_as(&r, 1, "studio-lobby");
+    let s2 = begin_as(&r, 2, "studio-game");
+    // a second Studio for the lobby is refused while the first is live; a third place isn't served
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 1, "client": "studio-other"}));
+    assert_eq!(code, 409, "{v}");
+    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 3, "client": "studio-other"}));
+    assert_eq!(code, 409);
+
+    // each place's snapshot is on its own branch of the one mirror
+    let place_json = |b: &str| -> Value { serde_json::from_str(&git(&r, &["show", &format!("{b}:gate-place.json")])).unwrap() };
+    assert_eq!(place_json("studio/1")["placeId"], 1);
+    assert_eq!(place_json("studio/2")["placeId"], 2);
+    let files1 = git(&r, &["ls-tree", "-r", "--name-only", "studio/1"]);
+    assert!(files1.contains("M1.luau") && !files1.contains("M2.luau"), "{files1}");
+    let files2 = git(&r, &["ls-tree", "-r", "--name-only", "studio/2"]);
+    assert!(files2.contains("M2.luau") && !files2.contains("M1.luau"), "{files2}");
+    // and its own history: place 2's branch doesn't grow out of place 1's
+    assert_eq!(git(&r, &["rev-list", "--count", "studio/2"]), "1");
+    // a later edit in place 1 lands on studio/1 even though studio/2 was committed last
+    post(&r, "/gate/scripts", json!({"session": s1, "scripts": [module(11, 2, "M1", "return 1")]}));
+    wait_for(|| git(&r, &["rev-list", "--count", "studio/1"]) == "2");
+    assert_eq!(git(&r, &["rev-list", "--count", "studio/2"]), "1");
+    assert!(git(&r, &["show", "studio/1:src/ReplicatedStorage/Shared/M1.luau"]).contains("return 1"));
+
+    // pushes go to the place their project is bound to, and both can be in flight at once
+    let (code, v) = post(&r, "/gate/push", json!({"project": game}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["placeId"], 2, "{v}");
+    let (code, v) = post(&r, "/gate/push", json!({"project": lobby}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["placeId"], 1, "{v}");
+    let mut lobby_place = std::collections::BTreeMap::new();
+    let mut game_place = std::collections::BTreeMap::new();
+    apply(&r, &s2, &mut game_place);
+    apply(&r, &s1, &mut lobby_place);
+    assert_eq!(game_place["ReplicatedStorage.TS.Game"].0, "return 'game'\n");
+    assert_eq!(lobby_place["ReplicatedStorage.TS.Lobby"].0, "return 'lobby'\n");
+    assert!(!game_place.contains_key("ReplicatedStorage.TS.Lobby"));
+
+    // a project listing both connected places is ambiguous unless --place picks one
+    let (code, v) = post(&r, "/gate/push", json!({"project": both, "dryRun": true}));
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("--place"), "{v}");
+    let (code, v) = post(&r, "/gate/push", json!({"project": both, "dryRun": true, "place": 2}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["placeId"], 2);
+
+    let st = get(&r, "/gate/status");
+    let places = st["places"].as_array().unwrap();
+    assert_eq!(places.len(), 2, "{st}");
+    assert_eq!(places[0]["placeName"], "P1");
+    assert!(places[0]["project"].as_str().unwrap().ends_with("lobby.project.json"), "{st}");
+    assert_eq!(places[1]["push"]["state"], "done", "{st}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn dry_run_plans_without_queueing() {
+    let repo = project_repo();
+    let pf = repo.join("default.project.json").to_string_lossy().to_string();
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let s = connected(&r);
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf, "dryRun": true}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["dryRun"], true);
+    assert_eq!(v["state"], "planned");
+    assert!(v["job"].is_null(), "{v}");
+    assert_eq!(v["plan"], json!([{"op": "dir", "path": "ReplicatedStorage.TS"}, {"op": "create", "path": "ReplicatedStorage.TS.A"}]), "{v}");
+    assert!(get(&r, &format!("/gate/outbox?session={s}"))["job"].is_null(), "a dry run queued a job");
+    assert!(get(&r, "/gate/status")["places"][0]["push"].is_null());
+    // and a real push afterwards still goes through
+    let (code, _) = post(&r, "/gate/push", json!({"project": pf}));
+    assert_eq!(code, 200);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+fn port_of(r: &Running) -> String {
+    r.base.rsplit(':').next().unwrap().to_string()
+}
+
+fn gate_cli(args: &[&str]) -> (i32, String, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate")).args(args).output().unwrap();
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
+}
+
+#[test]
+fn cli_json_is_one_object_with_documented_shape() {
+    let repo = project_repo();
+    let pf = repo.join("default.project.json").to_string_lossy().to_string();
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let port = port_of(&r);
+    connected(&r);
+
+    let (code, out, _) = gate_cli(&["push", "--project", &pf, "--dry-run", "--json", "--port", &port]);
+    assert_eq!(code, 0, "{out}");
+    let v: Value = serde_json::from_str(out.trim()).expect("stdout is one JSON object");
+    for k in ["dryRun", "job", "state", "placeId", "project", "ops", "plan", "applied", "unchanged", "merged", "refused", "failed", "error", "late", "exitCode"] {
+        assert!(v.get(k).is_some(), "missing {k}: {v}");
+    }
+    assert_eq!(v["placeId"], 3);
+    assert_eq!(v["exitCode"], 0);
+    assert_eq!(v["plan"][1]["op"], "create");
+
+    let (code, out, _) = gate_cli(&["status", "--json", "--port", &port]);
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["places"][0]["placeId"], 3, "{v}");
+    assert_eq!(v["places"][0]["connected"], true, "{v}");
+    let (code, out, _) = gate_cli(&["status", "--port", &port]);
+    assert_eq!(code, 0);
+    assert!(out.contains("place 3 Test Place: connected"), "{out}");
+
+    // a refusal the server answers is exit 1 with the error as JSON
+    let (code, out, _) = gate_cli(&["push", "--project", &pf, "--json", "--place", "99", "--port", &port]);
+    assert_eq!(code, 1, "{out}");
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert!(v["error"].as_str().unwrap().contains("place 99"), "{v}");
+    assert_eq!(v["exitCode"], 1);
+
+    // no serve at all
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+    let (code, out, _) = gate_cli(&["status", "--json", "--port", &free]);
+    assert_eq!(code, 1);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert!(v["error"].as_str().unwrap().contains("gate serve --project"), "{v}");
+    let (code, out, err) = gate_cli(&["push", "--project", &pf, "--port", &free]);
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("no gate serve"), "{err}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn cli_push_reports_refusals_with_exit_2() {
+    let repo = project_repo();
+    let pf = repo.join("default.project.json").to_string_lossy().to_string();
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let port = port_of(&r);
+    let s = connected(&r);
+    // Studio already has a script gate didn't write where the project wants one: refused
+    let mut place = std::collections::BTreeMap::new();
+    place.insert("ReplicatedStorage.TS.A".to_string(), ("return 'hand made'\n".to_string(), None));
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": scripts_of(&place)}));
+    let (code, out, _) = gate_cli(&["push", "--project", &pf, "--dry-run", "--json", "--port", &port]);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["exitCode"], 2);
+    assert_eq!(v["refused"][0]["path"], "ReplicatedStorage.TS.A", "{v}");
+    let (code, out, _) = gate_cli(&["push", "--project", &pf, "--dry-run", "--port", &port]);
+    assert_eq!(code, 2);
+    assert!(out.contains("refused ReplicatedStorage.TS.A"), "{out}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn plugin_install_writes_the_embedded_plugin() {
+    let root = temp_dir();
+    let dir = root.join("Plugins");
+    let d = dir.to_string_lossy().to_string();
+    let (code, out, err) = gate_cli(&["plugin", "install", "--path", &d]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("installed the Gate plugin") && out.contains("next start"), "{out}");
+    assert_eq!(std::fs::read_to_string(dir.join("Gate.lua")).unwrap(), gate::PLUGIN_SOURCE);
+    let (_, out, _) = gate_cli(&["plugin", "install", "--path", &d]);
+    assert!(out.contains("already"), "{out}");
+    std::fs::write(dir.join("Gate.lua"), "old").unwrap();
+    let (_, out, _) = gate_cli(&["plugin", "install", "--path", &d]);
+    assert!(out.contains("updated"), "{out}");
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -1,0 +1,131 @@
+# gate for AI agents
+
+gate puts code from git into live Team Create places without overwriting anyone's edits, and (with `--mirror`) records what Studio holds in git. This page is what an agent needs to drive it.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `gate serve [--project <file>]... [--mirror <repo>] [--place <id>]... [--port 34880]` | The one long-running process per computer. Give one `--project` per place's project (lobby + game = two). Each project is bound to the places in its `servePlaceIds`; `--place` adds to it only when there is exactly one `--project`. |
+| `gate push [--project <file>] [--place <id>] [--dry-run] [--json] [--adopt] [--force] [--port]` | Deliver a built project into its place now. Default project `./default.project.json`. |
+| `gate status [--json] [--port]` | Every place: connected or not, scripts, mirror commits, last push. |
+| `gate sourcemap [--project <file>] [-o sourcemap.json]` | Rojo-format sourcemap for luau-lsp. |
+| `gate plugin install [--path <dir>]` | Write the Gate Studio plugin into Studio's Plugins folder. Studio loads it on its next start. |
+
+Rules of thumb:
+
+- **One serve per computer.** It listens on 127.0.0.1:34880, and every Studio's plugin talks to it. Several places at once are fine; don't start a second serve, add a `--project` to the one serve instead.
+- **One Studio per place.** A second Studio for a place that already has a live connection is refused. Team Create brings everyone's edits to that one Studio anyway.
+- **Never touch the person's Studio to test.** Read `gate status` instead.
+
+## Exit codes
+
+| Code | Meaning | What to do |
+|---|---|---|
+| 0 | ok | nothing |
+| 1 | error: no serve, no Studio connected, bad or foreign project, Studio never applied the push | read the message: each says what to do next |
+| 2 | push only: some scripts were refused or not applied | see "Refusals" below |
+
+## JSON
+
+With `--json`, stdout holds exactly one JSON object and nothing else (progress such as "waiting: push 4 is still being applied" goes to stderr). Errors are JSON too:
+
+```json
+{"error": "no Studio is connected to this gate serve. Open the place in Studio; ...", "exitCode": 1}
+```
+
+### `gate push --json`
+
+```json
+{
+  "dryRun": false,
+  "job": 7,
+  "state": "done",
+  "placeId": 1234567,
+  "project": "C:/work/game/default.project.json",
+  "ops": 12,
+  "applied": 10,
+  "unchanged": 240,
+  "merged": ["ReplicatedStorage.TS.Shop"],
+  "refused": [{"path": "ServerScriptService.TS.Main", "reason": "..."}],
+  "failed": [{"path": "ReplicatedStorage.TS.Util", "reason": "changed in Studio since gate looked"}],
+  "error": null,
+  "late": false,
+  "exitCode": 2,
+  "ms": 840
+}
+```
+
+- `state`: `done` or `failed` (`failed` comes with `error`, exit 1). A dry run says `planned`.
+- `ops`: how many writes were sent. `applied` of them landed; `failed` lists the ones Studio didn't take.
+- `merged`: scripts where a Studio edit and the project's change were merged line by line.
+- `refused`: scripts gate would not write. Studio keeps its text.
+- `late`: Studio reported after gate had given up on it; the results are real.
+
+`--dry-run` gives the same shape with `"dryRun": true`, `"job": null`, `"state": "planned"`, and `plan`, every write it would make:
+
+```json
+"plan": [{"op": "dir", "path": "ReplicatedStorage.TS"}, {"op": "create", "path": "ReplicatedStorage.TS.A"},
+         {"op": "update", "path": "ReplicatedStorage.TS.B"}, {"op": "delete", "path": "ReplicatedStorage.TS.Old"}]
+```
+
+A dry run queues nothing and changes nothing in Studio. Its exit code is 2 when the plan has refusals.
+
+### `gate status --json`
+
+```json
+{
+  "gate": "0.1.0",
+  "protocol": 2,
+  "connected": true,
+  "projects": [{"project": "C:/work/game/lobby.project.json", "places": [111]},
+               {"project": "C:/work/game/game.project.json", "places": [222]}],
+  "mirror": "C:/work/game-studio",
+  "commits": 14,
+  "lastError": null,
+  "places": [
+    {"placeId": 111, "project": "C:/work/game/lobby.project.json", "connected": true, "placeName": "Lobby",
+     "userId": 1, "secondsSinceSeen": 0, "scripts": 80, "initialDone": true, "pending": 0, "claims": 0,
+     "commits": 6, "lastCommit": "a1b2c3d", "lastError": null, "push": {"job": 7, "state": "done", "...": "..."}},
+    {"placeId": 222, "project": "C:/work/game/game.project.json", "connected": false,
+     "commits": 0, "lastCommit": null, "lastError": null, "push": null}
+  ]
+}
+```
+
+A place is listed when it's bound to a served project or a Studio has connected for it. `connected: true` with `initialDone: true` means the plugin is connected and has sent everything: pushes to it will work. A place with no `placeName` never connected.
+
+## Is the plugin connected?
+
+Run `gate status`. If the place shows `no Studio connected`:
+
+1. Is the place open in Studio? Gate only sees places that are open.
+2. Is the plugin installed? `gate plugin install`, then the person restarts Studio.
+3. Is the Gate button on (Plugins tab)? It's on by default and remembered per place.
+4. Is the place's id in a served project's `servePlaceIds`? Otherwise the serve refuses it; Studio's Output says `gate serve refused this place`.
+
+Ask the person for steps 1 to 3; don't click in their Studio.
+
+## The safety model
+
+Every write is a compare-and-swap per script: it lands only if the script's text is still what gate last saw.
+
+- **Merged:** Studio edited a script since gate last wrote it, and the project changed other lines. Both edits are kept.
+- **Refused:** Studio and the project changed the same lines, or Studio has a script gate didn't write where the project wants one (needs `--adopt`), or a script stands where the project wants a folder. Studio keeps its text.
+- **Not applied (`failed`):** someone typed into the script between the plan and the write, or it was open in an editor. Push again.
+- **Never deleted:** scripts gate didn't write, and scripts edited in Studio since gate wrote them.
+
+### What to do about a refusal
+
+1. See what Studio has. With `--mirror`, the mirror repo's branch `studio/<placeId>` holds every script as Studio has it (`git show studio/<placeId>:src/...`).
+2. Bring Studio's edit into the project source (for roblox-ts, into the `.ts` file, not the built `.luau`), rebuild, and `gate push` again. The merge then has nothing left to clash on.
+3. `--force` replaces Studio's text and loses the edit. Only use it when the person has said yes to losing that edit.
+4. `--adopt` takes over scripts gate didn't write (such as ones an earlier Rojo sync left). Ask first too: those scripts get replaced.
+
+## Several places
+
+- One serve: `gate serve --project lobby.project.json --project game.project.json --mirror ../game-studio`. Each project lists its own `"servePlaceIds"`; a place may be bound to only one served project.
+- `gate push --project game.project.json` goes to the connected place listed in that project's `servePlaceIds`. A project in the same git repo as a served one works too (another worktree, say).
+- If the project could go to several connected places, the place bound to that same served project file wins; otherwise gate refuses and asks for `--place <id>`.
+- Pushes to different places can be in flight at once; pushes to one place wait for each other (the CLI waits up to two minutes by itself).
+- The mirror is one repo with one branch per place. Commits take turns on its working tree, each switching to its place's branch, so don't edit or stage files in the mirror repo while the serve runs: staged files there stop gate's commits until they're unstaged.

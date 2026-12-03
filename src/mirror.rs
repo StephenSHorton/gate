@@ -99,10 +99,34 @@ impl Mirror {
         let exists = matches!(self.run(&["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]), Ok((true, _)));
         if exists {
             self.git(&["checkout", "-q", branch])?;
-        } else {
-            self.git(&["checkout", "-q", "-b", branch])?;
+            return Ok(());
+        }
+        // A new place's branch must not carry another place's history: start it from the
+        // repo's own branch, or with no history at all.
+        match self.start_point() {
+            Some(from) => {
+                self.git(&["checkout", "-q", "-b", branch, &from])?;
+            }
+            None => {
+                self.git(&["checkout", "-q", "--orphan", branch])?;
+                self.git(&["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", "."])?;
+            }
         }
         Ok(())
+    }
+
+    /// Where a new `studio/` branch starts: the checked-out branch when it isn't another
+    /// place's, else `main` or `master`, else nowhere (an orphan branch).
+    fn start_point(&self) -> Option<String> {
+        if let Ok(cur) = self.current_branch() {
+            if !cur.starts_with("studio/") {
+                return Some(cur);
+            }
+        }
+        ["main", "master"]
+            .into_iter()
+            .find(|b| matches!(self.run(&["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")]), Ok((true, _))))
+            .map(String::from)
     }
 
     /// Makes `src/` match the plan exactly and writes the two index files.
