@@ -1,8 +1,10 @@
 //! Works out what a push does to Studio, script by script, without ever writing over text
 //! gate hasn't seen.
 //!
-//! Every script gate writes carries a `GateHash` attribute: the hash of the project text it
-//! delivered (the base). The mirror reports each script's live text and that stamp, so:
+//! Every script gate writes carries a `GateHash` attribute: the git blob id of the project text
+//! it delivered (the base). The base itself is kept in the project's git repo (reachable from
+//! `refs/gate/bases`), so every worktree of the repo can merge against it, and other machines
+//! can fetch it; `.gate/objects` in the project folder is a local cache. The mirror reports each script's live text and that stamp, so:
 //! - live hash == stamp: nobody edited it in Studio, so the new text simply replaces it
 //! - live hash != stamp: someone did. Gate 3-way merges (base, Studio's text, the project's
 //!   text) and writes the merge, still stamped with the project's hash, so the next push merges
@@ -43,6 +45,9 @@ pub struct PlanOut {
     pub refused: Vec<Refusal>,
     pub unchanged: usize,
     pub merged: Vec<String>,
+    /// Every base a script in the place may carry after this push: keep them reachable.
+    #[serde(skip)]
+    pub keep: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -53,19 +58,77 @@ pub struct PushOpts {
     pub force: bool,
 }
 
-/// First 16 hex digits of SHA-256: the stamp.
+/// The stamp: the git blob id of the text (what `git hash-object` prints).
 pub fn hash(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let d = Sha256::digest(text.as_bytes());
-    d.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    h.update(format!("blob {}\0", text.len()).as_bytes());
+    h.update(text.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Every text gate has delivered, by stamp, so a later push can merge against it.
+/// Whether `stamp` is the stamp of `text`. Also reads the 16-digit SHA-256 stamps gate wrote
+/// before stamps were git blob ids.
+pub fn stamp_matches(stamp: &str, text: &str) -> bool {
+    if stamp.len() == 16 {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(text.as_bytes());
+        return d.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>() == stamp;
+    }
+    stamp == hash(text)
+}
+
+const BASES_REF: &str = "refs/gate/bases";
+
+/// Every text gate has delivered, by stamp, so a later push can merge against it: a cache in
+/// `dir`, and the project's git repo (`repo`) as the store worktrees and machines share.
 pub struct Objects {
     pub dir: PathBuf,
+    pub repo: Option<PathBuf>,
+    /// Push `refs/gate/bases` to origin after each push, for other machines.
+    pub share: bool,
+    fetched: std::sync::atomic::AtomicBool,
+}
+
+fn git(repo: &std::path::Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    if let Some(bytes) = input {
+        let mut stdin = child.stdin.take().ok_or("git: no stdin")?;
+        stdin.write_all(bytes).map_err(|e| format!("git: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
+    }
 }
 
 impl Objects {
+    /// The store for a project file: its folder's `.gate/objects`, plus the git repo it's in.
+    pub fn for_project(project_file: &std::path::Path, share: bool) -> Self {
+        let folder = project_file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let repo = git(folder, &["rev-parse", "--show-toplevel"], None)
+            .ok()
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o).trim()));
+        Self::new(folder.join(".gate").join("objects"), repo, share)
+    }
+
+    pub fn new(dir: PathBuf, repo: Option<PathBuf>, share: bool) -> Self {
+        Self { dir, repo, share, fetched: false.into() }
+    }
+
     pub fn put(&self, text: &str) -> Result<String, String> {
         let h = hash(text);
         let p = self.dir.join(&h);
@@ -75,11 +138,64 @@ impl Objects {
         }
         Ok(h)
     }
+
     pub fn get(&self, h: &str) -> Option<String> {
-        if !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        if h.is_empty() || !h.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
-        fs::read_to_string(self.dir.join(h)).ok()
+        if let Ok(t) = fs::read_to_string(self.dir.join(h)) {
+            return Some(t);
+        }
+        let repo = self.repo.as_ref()?;
+        let read = || git(repo, &["cat-file", "blob", h], None).ok().and_then(|b| String::from_utf8(b).ok());
+        if let Some(t) = read() {
+            return Some(t);
+        }
+        // Another machine may have pushed it: fetch the shared bases once per serve.
+        if !self.fetched.swap(true, std::sync::atomic::Ordering::SeqCst)
+            && git(repo, &["fetch", "--quiet", "origin", &format!("+{BASES_REF}:{BASES_REF}")], None).is_ok()
+        {
+            return read();
+        }
+        None
+    }
+
+    /// Makes every base in `stamps` reachable from `refs/gate/bases` (so git never collects it),
+    /// and pushes that ref to origin when sharing. Stamps that aren't git blob ids are skipped.
+    pub fn keep(&self, stamps: &std::collections::BTreeSet<String>) -> Result<(), String> {
+        let Some(repo) = &self.repo else { return Ok(()) };
+        let mut tree = String::new();
+        for h in stamps.iter().filter(|h| h.len() == 40) {
+            if git(repo, &["cat-file", "-e", h], None).is_err() {
+                let Some(text) = self.get(h) else { continue };
+                let id = git(repo, &["hash-object", "-w", "--stdin"], Some(text.as_bytes()))?;
+                if String::from_utf8_lossy(&id).trim() != h {
+                    return Err(format!("git stored {h} under another id"));
+                }
+            }
+            tree.push_str(&format!("100644 blob {h}\t{h}\n"));
+        }
+        if tree.is_empty() {
+            return Ok(());
+        }
+        let tree_id = git(repo, &["mktree"], Some(tree.as_bytes()))?;
+        let tree_id = String::from_utf8_lossy(&tree_id).trim().to_string();
+        let commit = git(
+            repo,
+            &["-c", "user.name=gate", "-c", "user.email=gate@localhost", "commit-tree", &tree_id, "-m", "gate: bases in use"],
+            None,
+        )?;
+        let commit = String::from_utf8_lossy(&commit).trim().to_string();
+        git(repo, &["update-ref", BASES_REF, &commit], None)?;
+        if self.share {
+            let repo = repo.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = git(&repo, &["push", "--quiet", "origin", &format!("+{BASES_REF}:{BASES_REF}")], None) {
+                    eprintln!("gate: couldn't share bases: {e}");
+                }
+            });
+        }
+        Ok(())
     }
 }
 
@@ -129,6 +245,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             by_path.insert(p, s);
         }
     }
+    out.keep.extend(live.scripts.values().filter_map(|s| s.stamp.clone()));
     // containers known to exist: every ancestor of a live script
     let mut known: BTreeSet<Vec<String>> = BTreeSet::new();
     for s in live.scripts.values() {
@@ -148,7 +265,10 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             continue;
         };
         let stamp = match objects.put(source) {
-            Ok(h) => h,
+            Ok(h) => {
+                out.keep.insert(h.clone());
+                h
+            }
             Err(e) => {
                 out.refused.push(Refusal { path: dotted, reason: format!("couldn't keep a copy to merge with later: {e}") });
                 continue;
@@ -172,10 +292,9 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             });
             continue;
         }
-        let live_hash = hash(&l.source);
         let expect = Some(l.source.clone());
         match &l.stamp {
-            Some(s) if *s == live_hash => {
+            Some(s) if stamp_matches(s, &l.source) => {
                 // untouched in Studio since gate wrote it
                 if *s == stamp {
                     out.unchanged += 1;
@@ -185,7 +304,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             }
             Some(s) => {
                 // edited in Studio since gate wrote it
-                if live_hash == stamp || opts.force {
+                if l.source == *source || opts.force {
                     puts.push(put(source.clone(), expect));
                 } else if *s == stamp {
                     // the project didn't change; keep Studio's edit as it is
@@ -211,7 +330,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                 }
             }
             None => {
-                if live_hash == stamp || opts.adopt || opts.force {
+                if l.source == *source || opts.adopt || opts.force {
                     puts.push(put(source.clone(), expect));
                 } else {
                     out.refused.push(Refusal {
@@ -230,7 +349,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             continue;
         }
         let Some(s) = &l.stamp else { continue };
-        if *s == hash(&l.source) || opts.force {
+        if stamp_matches(s, &l.source) || opts.force {
             dels.push(Op::Del { path: path.clone(), expect: l.source.clone() });
         } else {
             out.refused.push(Refusal {
@@ -266,7 +385,7 @@ mod tests {
     fn objects() -> Objects {
         let d = std::env::temp_dir().join(format!("gate-objects-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = fs::remove_dir_all(&d);
-        Objects { dir: d }
+        Objects::new(d, None, false)
     }
 
     fn desired(items: &[(&str, &str, Option<&str>)]) -> Desired {
@@ -399,5 +518,37 @@ mod tests {
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty());
         assert!(p.refused[0].reason.contains("removed from the project"));
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    #[test]
+    fn stamp_is_the_git_blob_id() {
+        // `printf 'hello\n' | git hash-object --stdin`
+        assert_eq!(hash("hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a");
+        assert!(stamp_matches(&hash("x"), "x"));
+        assert!(!stamp_matches(&hash("x"), "y"));
+    }
+
+    #[test]
+    fn bases_live_in_git_and_another_folder_finds_them() {
+        let root = std::env::temp_dir().join(format!("gate-store-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap().success());
+        let a = Objects::for_project(&root.join("a/default.project.json"), false);
+        assert!(a.repo.is_some());
+        let h = a.put("return 'base'\n").unwrap();
+        a.keep(&[h.clone()].into_iter().collect()).unwrap();
+        // a different folder (think: another worktree) has no cache but finds it through git
+        let b = Objects::for_project(&root.join("b/default.project.json"), false);
+        assert_eq!(b.get(&h).as_deref(), Some("return 'base'\n"));
+        let tree = git(&root, &["ls-tree", "--name-only", BASES_REF], None).unwrap();
+        assert_eq!(String::from_utf8_lossy(&tree).trim(), h);
+        let _ = fs::remove_dir_all(&root);
     }
 }

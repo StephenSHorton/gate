@@ -450,7 +450,28 @@ local function applyOp(op: any): (string?, boolean?)
 		if op.expect == nil then
 			return "already exists in Studio"
 		end
-		-- Compare-and-swap against the live document (open editors included).
+		local current = sourceOf(existing)
+		if current ~= op.expect then
+			return "changed in Studio since gate looked"
+		end
+		if current == op.source then
+			existing:SetAttribute(STAMP, op.stamp) -- same text, new stamp
+			return nil
+		end
+		local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, existing)
+		if not (okDoc and doc) then
+			-- Not open in any editor: a plain compare-and-swap, checked above with no yield
+			-- since, so nothing can land in between.
+			local okSet, setErr = pcall(function()
+				(existing :: any).Source = op.source
+			end)
+			if not okSet then
+				return "couldn't write: " .. tostring(setErr)
+			end
+			existing:SetAttribute(STAMP, op.stamp)
+			return nil
+		end
+		-- Open in an editor: compare-and-swap against the live document.
 		local changed = false
 		local okUpd, err = pcall(function()
 			ScriptEditorService:UpdateSourceAsync(existing, function(old: string): string?

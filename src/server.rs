@@ -253,9 +253,7 @@ pub fn covers(claim: &str, path: &str) -> bool {
 
 impl Gate {
     pub fn new(mirror: Option<Mirror>, project: Option<PathBuf>, places: Vec<u64>, quiet: Duration, push: bool) -> Self {
-        let objects = project.as_ref().map(|p| Objects {
-            dir: p.parent().unwrap_or(std::path::Path::new(".")).join(".gate").join("objects"),
-        });
+        let objects = project.as_ref().map(|p| Objects::for_project(p, false));
         Self {
             mirror,
             project,
@@ -523,6 +521,9 @@ impl Gate {
             Err(e) => return (400, json!({"error": e})),
         };
         let plan = deliver::plan(&desired, &s.place, objects, opts);
+        if let Err(e) = objects.keep(&plan.keep) {
+            eprintln!("gate: couldn't keep merge bases in git: {e}");
+        }
         self.next_job += 1;
         let state = if plan.ops.is_empty() { JobState::Done } else { JobState::Queued };
         let job = Job {

@@ -36,6 +36,11 @@ enum Cmd {
         /// Mirror: push the branch to `origin` after each commit.
         #[arg(long)]
         git_push: bool,
+        /// Push `refs/gate/bases` (the texts gate merges against) to the project repo's
+        /// origin after each push, so pushes from other machines can merge too. Worktrees of
+        /// one repo share them without this.
+        #[arg(long)]
+        share_bases: bool,
     },
     /// Deliver the project into Studio now (after a build).
     Push {
@@ -69,7 +74,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 
 fn main() {
     match Cli::parse().cmd {
-        Cmd::Serve { project, mirror, place, port, quiet, git_push } => {
+        Cmd::Serve { project, mirror, place, port, quiet, git_push, share_bases } => {
             let project = project.or_else(|| {
                 let d = PathBuf::from("default.project.json");
                 d.exists().then_some(d)
@@ -108,7 +113,14 @@ fn main() {
                 project.as_ref().map(|p| format!(", project {}", p.display())).unwrap_or_default(),
                 mirror.as_ref().map(|m| format!(", mirror {}", m.dir.display())).unwrap_or_default(),
             );
-            let gate = Arc::new(Mutex::new(Gate::new(mirror, project, places.clone(), Duration::from_secs(quiet), git_push)));
+            let mut g = Gate::new(mirror, project, places.clone(), Duration::from_secs(quiet), git_push);
+            if let Some(o) = g.objects.as_mut() {
+                o.share = share_bases;
+                if o.repo.is_none() {
+                    println!("note: the project isn't in a git repo, so merge bases stay in .gate/objects on this computer only");
+                }
+            }
+            let gate = Arc::new(Mutex::new(g));
             serve(server, gate, Arc::new(AtomicBool::new(false)));
         }
         Cmd::Push { adopt, force, port } => push(port, adopt, force),

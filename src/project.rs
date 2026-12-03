@@ -202,15 +202,23 @@ impl Walker {
     }
 }
 
-fn read_source(p: &Path) -> Result<String, String> {
+fn read_file(p: &Path) -> Result<String, String> {
     fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// A script file's text as Studio will hold it: Studio's editor turns CRLF into LF, so gate
+/// delivers LF, or every write of a CRLF file would read back different from what was sent.
+fn read_source(p: &Path) -> Result<String, String> {
+    Ok(read_file(p)?.replace("
+", "
+"))
 }
 
 fn read_meta_class(p: &Path) -> Result<Option<String>, String> {
     if !p.exists() {
         return Ok(None);
     }
-    let v: Value = serde_json::from_str(&read_source(p)?).map_err(|e| format!("{}: {e}", p.display()))?;
+    let v: Value = serde_json::from_str(&read_file(p)?).map_err(|e| format!("{}: {e}", p.display()))?;
     Ok(v.get("className").and_then(Value::as_str).map(String::from))
 }
 
@@ -257,13 +265,13 @@ pub fn sourcemap(d: &Desired, services: &BTreeMap<String, String>) -> Value {
 
 /// The project's `servePlaceIds` (Rojo's field): the places it may be delivered into.
 pub fn serve_place_ids(project_file: &Path) -> Result<Vec<u64>, String> {
-    let v: Value = serde_json::from_str(&read_source(project_file)?).map_err(|e| format!("{}: {e}", project_file.display()))?;
+    let v: Value = serde_json::from_str(&read_file(project_file)?).map_err(|e| format!("{}: {e}", project_file.display()))?;
     Ok(v.get("servePlaceIds").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default())
 }
 
 /// Service names and classes at the top of the project tree.
 pub fn services(project_file: &Path) -> Result<BTreeMap<String, String>, String> {
-    let v: Value = serde_json::from_str(&read_source(project_file)?).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&read_file(project_file)?).map_err(|e| e.to_string())?;
     let mut out = BTreeMap::new();
     if let Some(tree) = v.get("tree").and_then(Value::as_object) {
         for (k, n) in tree.iter().filter(|(k, _)| !k.starts_with('$')) {
