@@ -1,0 +1,23 @@
+[package]
+name = "gate"
+version = "0.1.0"
+edition = "2021"
+description = "Git for a live Team Create place: mirror Studio's scripts to git, and later deliver git to Studio without overwriting live edits"
+publish = false
+
+[lib]
+name = "gate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gate"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+
+[dev-dependencies]
+ureq = { version = "2", default-features = false, features = ["json"] }

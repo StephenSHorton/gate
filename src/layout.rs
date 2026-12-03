@@ -1,0 +1,274 @@
+//! Turns the scripts Studio sent into files.
+//!
+//! Naming follows Roblox Script Sync, so the mirror reads the same as a synced folder:
+//! `Name.luau` ModuleScript, `Name.server.luau` Script (Server or Legacy), `Name.client.luau`
+//! Script (Client), `Name.local.luau` LocalScript, and `Name/init.<kind>.luau` for a script
+//! that has scripts below it.
+//!
+//! Instances are identified by the plugin's per-session ids, not by name, because a place can
+//! hold many siblings with the same name (every `Part` with its own `Script`). Siblings whose
+//! names collide on a case-insensitive file system get `~2`, `~3` in id order, which is the
+//! order the plugin first met them (Studio's child order).
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+
+pub type Id = u64;
+
+/// One instance on the way from a service down to a script.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Link {
+    pub id: Id,
+    pub name: String,
+    pub class: String,
+}
+
+/// A script as the plugin sends it. `chain[0]` is the service, the last link is the script.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ScriptMsg {
+    pub id: Id,
+    pub chain: Vec<Link>,
+    #[serde(default, rename = "runContext", skip_serializing_if = "Option::is_none")]
+    pub run_context: Option<String>,
+    pub source: String,
+}
+
+impl ScriptMsg {
+    /// Coord-style dotted path of raw names, e.g. `ServerScriptService.Warehouse.World`.
+    pub fn dotted(&self) -> String {
+        self.chain.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(".")
+    }
+    pub fn class(&self) -> &str {
+        self.chain.last().map(|l| l.class.as_str()).unwrap_or("")
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub file: String,
+    pub path: String,
+    pub class: String,
+    #[serde(rename = "runContext", skip_serializing_if = "Option::is_none")]
+    pub run_context: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Plan {
+    /// Path relative to the mirror root (always `src/...`, `/` separators) to file contents.
+    pub files: BTreeMap<String, String>,
+    pub tree: Vec<TreeEntry>,
+}
+
+/// Every script of one place, keyed by plugin id.
+#[derive(Debug, Default)]
+pub struct Place {
+    pub scripts: BTreeMap<Id, ScriptMsg>,
+}
+
+const SCRIPT_CLASSES: [&str; 3] = ["Script", "LocalScript", "ModuleScript"];
+
+impl Place {
+    pub fn upsert(&mut self, s: ScriptMsg) -> Result<(), String> {
+        let last = s.chain.last().ok_or_else(|| format!("script {} has an empty chain", s.id))?;
+        if last.id != s.id {
+            return Err(format!("script {}: last chain link is {}, not the script", s.id, last.id));
+        }
+        if !SCRIPT_CLASSES.contains(&last.class.as_str()) {
+            return Err(format!("script {}: class {} is not a script", s.id, last.class));
+        }
+        self.scripts.insert(s.id, s);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: Id) -> Option<ScriptMsg> {
+        self.scripts.remove(&id)
+    }
+
+    pub fn plan(&self) -> Plan {
+        // Latest name and class of every instance on some script's chain.
+        let mut nodes: HashMap<Id, (&str, &str, Option<Id>)> = HashMap::new();
+        for s in self.scripts.values() {
+            let mut parent = None;
+            for l in &s.chain {
+                nodes.insert(l.id, (l.name.as_str(), l.class.as_str(), parent));
+                parent = Some(l.id);
+            }
+        }
+        let mut children: BTreeMap<Option<Id>, BTreeSet<Id>> = BTreeMap::new();
+        for (&id, &(_, _, parent)) in &nodes {
+            children.entry(parent).or_default().insert(id);
+        }
+
+        let mut plan = Plan::default();
+        let mut stack: Vec<(Option<Id>, String)> = vec![(None, "src".to_string())];
+        while let Some((parent, dir)) = stack.pop() {
+            let Some(kids) = children.get(&parent) else { continue };
+            let mut taken: HashMap<String, u32> = HashMap::new();
+            for &id in kids {
+                let (name, class, _) = nodes[&id];
+                let mut base = escape(name);
+                let n = taken.entry(base.to_lowercase()).or_insert(0);
+                *n += 1;
+                if *n > 1 {
+                    base = format!("{base}~{n}");
+                }
+                let has_kids = children.contains_key(&Some(id));
+                if let Some(s) = self.scripts.get(&id) {
+                    let ext = extension(class, s.run_context.as_deref());
+                    let file = if has_kids {
+                        format!("{dir}/{base}/init{ext}")
+                    } else {
+                        format!("{dir}/{base}{ext}")
+                    };
+                    plan.tree.push(TreeEntry {
+                        file: file.clone(),
+                        path: s.dotted(),
+                        class: class.to_string(),
+                        run_context: s.run_context.clone(),
+                    });
+                    plan.files.insert(file, s.source.clone());
+                }
+                if has_kids {
+                    stack.push((Some(id), format!("{dir}/{base}")));
+                }
+            }
+        }
+        plan.tree.sort_by(|a, b| a.file.cmp(&b.file));
+        plan
+    }
+}
+
+pub fn extension(class: &str, run_context: Option<&str>) -> &'static str {
+    match class {
+        "LocalScript" => ".local.luau",
+        "Script" if run_context == Some("Client") => ".client.luau",
+        "Script" => ".server.luau",
+        _ => ".luau",
+    }
+}
+
+/// A file-system-safe name that round-trips: characters Windows refuses, `%` and `~` become
+/// `%XX` (UTF-8 bytes), a trailing dot or space is escaped, reserved device names get their
+/// first letter escaped, and the empty name is `%E`.
+pub fn escape(name: &str) -> String {
+    if name.is_empty() {
+        return "%E".to_string();
+    }
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if (c as u32) < 0x20 || c == '\u{7f}' || "<>:\"/\\|?*%~".contains(c) {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                let _ = write!(out, "%{b:02X}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    if out.ends_with('.') || out.ends_with(' ') {
+        let last = out.pop().unwrap();
+        let _ = write!(out, "%{:02X}", last as u32);
+    }
+    let stem = out.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
+        let first = out.remove(0);
+        out = format!("%{:02X}{out}", first as u32);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(id: Id, name: &str, class: &str) -> Link {
+        Link { id, name: name.into(), class: class.into() }
+    }
+
+    fn script(chain: Vec<Link>, rc: Option<&str>, src: &str) -> ScriptMsg {
+        ScriptMsg { id: chain.last().unwrap().id, chain, run_context: rc.map(Into::into), source: src.into() }
+    }
+
+    #[test]
+    fn escapes_unsafe_names() {
+        assert_eq!(escape("World"), "World");
+        assert_eq!(escape("a/b"), "a%2Fb");
+        assert_eq!(escape("100%"), "100%25");
+        assert_eq!(escape("x~2"), "x%7E2");
+        assert_eq!(escape("end."), "end%2E");
+        assert_eq!(escape("."), "%2E");
+        assert_eq!(escape(""), "%E");
+        assert_eq!(escape("con"), "%63on");
+        assert_eq!(escape("COM1.luau"), "%43OM1.luau");
+        assert_eq!(escape("COM0"), "COM0");
+        assert_eq!(escape("Console"), "Console");
+        assert_eq!(escape("tab\there"), "tab%09here");
+    }
+
+    #[test]
+    fn script_sync_naming() {
+        let mut p = Place::default();
+        let sss = link(1, "ServerScriptService", "ServerScriptService");
+        p.upsert(script(vec![sss.clone(), link(2, "Boot", "Script")], None, "boot")).unwrap();
+        p.upsert(script(vec![sss.clone(), link(3, "Cl", "Script")], Some("Client"), "c")).unwrap();
+        p.upsert(script(vec![sss.clone(), link(4, "Loc", "LocalScript")], None, "l")).unwrap();
+        // a module with a module below it becomes a folder with init
+        p.upsert(script(vec![sss.clone(), link(5, "World", "ModuleScript")], None, "w")).unwrap();
+        p.upsert(script(vec![sss, link(5, "World", "ModuleScript"), link(6, "Util", "ModuleScript")], None, "u"))
+            .unwrap();
+        let plan = p.plan();
+        let files: Vec<_> = plan.files.keys().cloned().collect();
+        assert_eq!(
+            files,
+            vec![
+                "src/ServerScriptService/Boot.server.luau",
+                "src/ServerScriptService/Cl.client.luau",
+                "src/ServerScriptService/Loc.local.luau",
+                "src/ServerScriptService/World/Util.luau",
+                "src/ServerScriptService/World/init.luau",
+            ]
+        );
+        assert_eq!(plan.files["src/ServerScriptService/World/init.luau"], "w");
+        assert_eq!(plan.tree.len(), 5);
+        assert_eq!(plan.tree[3].path, "ServerScriptService.World.Util");
+    }
+
+    #[test]
+    fn duplicate_siblings_get_suffixes_in_id_order() {
+        let mut p = Place::default();
+        let ws = link(1, "Workspace", "Workspace");
+        // two Parts named "Part", each with a Script named "Script"
+        p.upsert(script(vec![ws.clone(), link(10, "Part", "Part"), link(11, "Script", "Script")], None, "a")).unwrap();
+        p.upsert(script(vec![ws.clone(), link(20, "Part", "Part"), link(21, "Script", "Script")], None, "b")).unwrap();
+        // case-insensitive clash with a folder
+        p.upsert(script(vec![ws, link(30, "part", "Folder"), link(31, "M", "ModuleScript")], None, "m")).unwrap();
+        let plan = p.plan();
+        assert_eq!(plan.files["src/Workspace/Part/Script.server.luau"], "a");
+        assert_eq!(plan.files["src/Workspace/Part~2/Script.server.luau"], "b");
+        assert_eq!(plan.files["src/Workspace/part~3/M.luau"], "m");
+    }
+
+    #[test]
+    fn rejects_bad_scripts() {
+        let mut p = Place::default();
+        assert!(p.upsert(ScriptMsg { id: 1, chain: vec![], run_context: None, source: String::new() }).is_err());
+        assert!(p.upsert(script(vec![link(1, "W", "Workspace"), link(2, "P", "Part")], None, "")).is_err());
+    }
+
+    #[test]
+    fn rename_of_ancestor_moves_files() {
+        let mut p = Place::default();
+        let rs = link(1, "ReplicatedStorage", "ReplicatedStorage");
+        p.upsert(script(vec![rs.clone(), link(2, "Shared", "Folder"), link(3, "Config", "ModuleScript")], None, "c"))
+            .unwrap();
+        p.upsert(script(vec![rs, link(2, "Common", "Folder"), link(3, "Config", "ModuleScript")], None, "c")).unwrap();
+        let plan = p.plan();
+        assert_eq!(plan.files.keys().collect::<Vec<_>>(), vec!["src/ReplicatedStorage/Common/Config.luau"]);
+    }
+}
