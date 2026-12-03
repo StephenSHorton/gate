@@ -255,6 +255,12 @@ pub fn sourcemap(d: &Desired, services: &BTreeMap<String, String>) -> Value {
     json!({"name": d.name, "className": "DataModel", "children": children})
 }
 
+/// The project's `servePlaceIds` (Rojo's field): the places it may be delivered into.
+pub fn serve_place_ids(project_file: &Path) -> Result<Vec<u64>, String> {
+    let v: Value = serde_json::from_str(&read_source(project_file)?).map_err(|e| format!("{}: {e}", project_file.display()))?;
+    Ok(v.get("servePlaceIds").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default())
+}
+
 /// Service names and classes at the top of the project tree.
 pub fn services(project_file: &Path) -> Result<BTreeMap<String, String>, String> {
     let v: Value = serde_json::from_str(&read_source(project_file)?).map_err(|e| e.to_string())?;

@@ -203,7 +203,8 @@ pub struct Gate {
     pub objects: Option<Objects>,
     pub job: Option<Job>,
     next_job: u64,
-    pub expect_place: Option<u64>,
+    /// Places this gate serves. Empty means any (mirror-only serves).
+    pub places: Vec<u64>,
     pub quiet: Duration,
     pub max_wait: Duration,
     pub push: bool,
@@ -251,7 +252,7 @@ pub fn covers(claim: &str, path: &str) -> bool {
 }
 
 impl Gate {
-    pub fn new(mirror: Option<Mirror>, project: Option<PathBuf>, expect_place: Option<u64>, quiet: Duration, push: bool) -> Self {
+    pub fn new(mirror: Option<Mirror>, project: Option<PathBuf>, places: Vec<u64>, quiet: Duration, push: bool) -> Self {
         let objects = project.as_ref().map(|p| Objects {
             dir: p.parent().unwrap_or(std::path::Path::new(".")).join(".gate").join("objects"),
         });
@@ -261,7 +262,7 @@ impl Gate {
             objects,
             job: None,
             next_job: 0,
-            expect_place,
+            places,
             quiet,
             max_wait: (quiet * 4).max(Duration::from_secs(1)),
             push,
@@ -280,7 +281,7 @@ impl Gate {
         match (method, path) {
             ("GET", "/gate/hello") => (
                 200,
-                json!({"gate": env!("CARGO_PKG_VERSION"), "protocol": crate::PROTOCOL, "expectPlace": self.expect_place}),
+                json!({"gate": env!("CARGO_PKG_VERSION"), "protocol": crate::PROTOCOL, "places": self.places}),
             ),
             ("GET", "/gate/status") => (200, self.status()),
             ("POST", "/gate/begin") => match serde_json::from_slice::<Begin>(body) {
@@ -319,10 +320,8 @@ impl Gate {
         if b.place_id == 0 {
             return (409, json!({"error": "this place isn't published (PlaceId 0); gate mirrors published places only"}));
         }
-        if let Some(want) = self.expect_place {
-            if want != b.place_id {
-                return (409, json!({"error": format!("this gate mirrors place {want}, not {}", b.place_id)}));
-            }
+        if !self.places.is_empty() && !self.places.contains(&b.place_id) {
+            return (409, json!({"error": format!("this gate serves place {:?}, not {}", self.places, b.place_id)}));
         }
         if let Some(s) = &self.session {
             if s.last_seen.elapsed() < LIVE && s.client != b.client {

@@ -24,9 +24,10 @@ enum Cmd {
         /// Also commit everything Studio holds to this repo, branch studio/<placeId>.
         #[arg(long)]
         mirror: Option<PathBuf>,
-        /// Only accept this place id.
+        /// A place this gate may serve (repeatable). Added to the project's `servePlaceIds`.
+        /// A serve with a project needs at least one, so a push never lands in the wrong place.
         #[arg(long)]
-        place: Option<u64>,
+        place: Vec<u64>,
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
         port: u16,
         /// Mirror: commit once Studio has been quiet this many seconds.
@@ -73,9 +74,19 @@ fn main() {
                 let d = PathBuf::from("default.project.json");
                 d.exists().then_some(d)
             });
+            let mut places = place;
             if let Some(p) = &project {
                 if let Err(e) = gate::project::load(p) {
                     fail(e);
+                }
+                places.extend(gate::project::serve_place_ids(p).unwrap_or_else(|e| fail(e)));
+                places.sort_unstable();
+                places.dedup();
+                if places.is_empty() {
+                    fail(format!(
+                        "{} has no servePlaceIds, so a push could land in whatever place is open. Add \"servePlaceIds\": [<placeId>] to it, or pass --place <placeId>",
+                        p.display()
+                    ));
                 }
             }
             if project.is_none() && mirror.is_none() {
@@ -91,12 +102,13 @@ fn main() {
             let server = tiny_http::Server::http(("127.0.0.1", port))
                 .unwrap_or_else(|e| fail(format!("can't listen on 127.0.0.1:{port}: {e}")));
             println!(
-                "gate {} on 127.0.0.1:{port}{}{}",
+                "gate {} on 127.0.0.1:{port}{}{}{}",
                 env!("CARGO_PKG_VERSION"),
+                if places.is_empty() { String::new() } else { format!(", places {places:?}") },
                 project.as_ref().map(|p| format!(", project {}", p.display())).unwrap_or_default(),
                 mirror.as_ref().map(|m| format!(", mirror {}", m.dir.display())).unwrap_or_default(),
             );
-            let gate = Arc::new(Mutex::new(Gate::new(mirror, project, place, Duration::from_secs(quiet), git_push)));
+            let gate = Arc::new(Mutex::new(Gate::new(mirror, project, places.clone(), Duration::from_secs(quiet), git_push)));
             serve(server, gate, Arc::new(AtomicBool::new(false)));
         }
         Cmd::Push { adopt, force, port } => push(port, adopt, force),

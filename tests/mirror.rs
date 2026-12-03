@@ -46,7 +46,7 @@ fn start_with(expect: Option<u64>, quiet_ms: u64, project: Option<PathBuf>) -> R
     mirror.git(&["config", "user.email", "test@localhost"]).unwrap();
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr().to_ip().unwrap());
-    let gate = Arc::new(Mutex::new(Gate::new(Some(mirror), project, expect, Duration::from_millis(quiet_ms), false)));
+    let gate = Arc::new(Mutex::new(Gate::new(Some(mirror), project, expect.into_iter().collect(), Duration::from_millis(quiet_ms), false)));
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
     let handle = std::thread::spawn(move || serve(server, gate, s2));
@@ -157,7 +157,7 @@ fn refuses_wrong_place_and_stale_session() {
     let r = start(Some(100), 100);
     let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 200}));
     assert_eq!(code, 409);
-    assert!(v["error"].as_str().unwrap().contains("mirrors place 100"));
+    assert!(v["error"].as_str().unwrap().contains("serves place [100]"));
     let (code, _) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 0}));
     assert_eq!(code, 409);
     let (code, _) = post(&r, "/gate/begin", json!({"protocol": 99, "placeId": 100}));
