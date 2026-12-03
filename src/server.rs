@@ -168,8 +168,30 @@ impl Job {
 /// Seconds a sent job may wait for the plugin's report before it's called failed.
 const JOB_TIMEOUT: Duration = Duration::from_secs(120);
 
-fn query<'a>(url: &'a str, key: &str) -> Option<&'a str> {
-    url.split_once('?')?.1.split('&').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+/// A query value, percent-decoded (Roblox's UrlEncode escapes even `-`).
+pub fn query(url: &str, key: &str) -> Option<String> {
+    let raw = url.split_once('?')?.1.split('&').find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                        continue;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            b'+' => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
 }
 
 pub struct Gate {
@@ -278,7 +300,7 @@ impl Gate {
                 (Some(j), Some(id)) if j.id == id => (200, j.report()),
                 _ => (404, json!({"error": "no such push"})),
             },
-            ("GET", "/gate/outbox") => self.outbox(query(url, "session").unwrap_or("")),
+            ("GET", "/gate/outbox") => self.outbox(&query(url, "session").unwrap_or_default()),
             ("POST", "/gate/applied") => match serde_json::from_slice::<Value>(body) {
                 Ok(v) => self.applied(v),
                 Err(e) => (400, json!({"error": format!("bad applied: {e}")})),
@@ -680,4 +702,16 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
         let _ = req.respond(resp);
     }
     let _ = ticker.join();
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::query;
+    #[test]
+    fn decodes_roblox_url_encoding() {
+        assert_eq!(query("/gate/outbox?session=19a%2D3", "session").as_deref(), Some("19a-3"));
+        assert_eq!(query("/gate/push?id=4&x=1", "id").as_deref(), Some("4"));
+        assert_eq!(query("/gate/outbox?session=bad%2", "session").as_deref(), Some("bad%2"));
+        assert_eq!(query("/gate/outbox", "session"), None);
+    }
 }
