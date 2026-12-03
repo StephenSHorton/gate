@@ -574,6 +574,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
     creates.sort_by(|a, b| depth(a).cmp(&depth(b)).then(key(a).cmp(&key(b))));
     dels.sort_by(|a, b| depth(b).cmp(&depth(a)).then(key(a).cmp(&key(b))));
     out.ops = creates.into_iter().chain(dels).collect();
+    out.refused.extend(clash_refusals(&desired.clashes));
     out.refused.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
