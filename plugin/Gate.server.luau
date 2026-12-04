@@ -20,6 +20,13 @@
 -- gate serve stops a copy by killing its Studio.
 -- Every request it makes is gate serve's heartbeat for the copy: the outbox poll every 0.5 s,
 -- and a scripts post at least every 10 s.
+--
+-- The landed record (protocol 6, `gate land`): in a real place (never a copy) ServerStorage
+-- carries GateLanded_<repoId> (the commit last landed from that repo), GateLandLease_<repoId>
+-- (who is landing now) and GateMinGate (the oldest gate allowed to push). The plugin reports
+-- them with begin, every scripts post and every record job's report, and runs record jobs:
+-- reads and compare-and-swap writes of only these attributes, all in one step (no yield between
+-- a check and its write), timed with workspace:GetServerTimeNow().
 
 local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
@@ -31,7 +38,7 @@ if RunService:IsRunning() then
 	return -- playtest Server/Client DataModels: nothing to mirror
 end
 
-local PROTOCOL = 5
+local PROTOCOL = 6
 local STAMP = "GateHash"
 -- Set on every container gate creates (or adopts): gate may delete it again once it is empty.
 local DIR_MARK = "GateFolder"
@@ -49,6 +56,9 @@ local CLAIM_MEMORY_SECONDS = 120
 local COPY_ID = ServerStorage:GetAttribute("GateCopy")
 local COPY_SOURCE = ServerStorage:GetAttribute("GateCopySourcePlace")
 local IS_COPY = type(COPY_ID) == "string" and COPY_ID ~= ""
+-- The landed record's attributes (see the top); record ops touch nothing else.
+local MIN_GATE = "GateMinGate"
+local RECORD_PREFIXES = { "GateLanded_", "GateLandLease_" }
 -- Every copy has PlaceId 0, so a copy's setting is keyed by its id.
 local SETTING = if IS_COPY then "GateCopy_" .. COPY_ID else "GateMirror_" .. tostring(game.PlaceId)
 -- Tells gate serve this Studio apart from another one on the same computer.
@@ -241,6 +251,45 @@ local lastProblem: string? = nil
 local lastSent = 0
 local everConnected = false
 
+-- Whether `name` is one of the landed record's attributes (a repoId: 1-40 letters, digits, _).
+local function isRecordAttr(name: string): boolean
+	if name == MIN_GATE then
+		return true
+	end
+	for _, prefix in RECORD_PREFIXES do
+		if string.sub(name, 1, #prefix) == prefix then
+			local id = string.sub(name, #prefix + 1)
+			return #id >= 1 and #id <= 40 and string.match(id, "^[%w_]+$") ~= nil
+		end
+	end
+	return false
+end
+
+-- The record attributes as text, for gate serve; nil in a copy (a copy has no landed record).
+local function gateAttrs(): { [string]: string }?
+	if IS_COPY then
+		return nil
+	end
+	local out = {}
+	for name, value in ServerStorage:GetAttributes() do
+		if isRecordAttr(name) and (type(value) == "string" or type(value) == "number") then
+			out[name] = tostring(value)
+		end
+	end
+	return out
+end
+
+-- Server time in seconds (PC clocks drift from it); the PC clock only if Studio has none.
+local function serverNow(): number
+	local ok, t = pcall(function()
+		return workspace:GetServerTimeNow()
+	end)
+	if ok and type(t) == "number" and t > 1e9 then
+		return t
+	end
+	return DateTime.now().UnixTimestampMillis / 1000
+end
+
 local function say(msg: string)
 	print("[Gate] " .. msg)
 end
@@ -288,6 +337,7 @@ local function begin(): boolean
 		placeName = game.Name,
 		userId = userId,
 		client = CLIENT,
+		gateAttrs = gateAttrs(),
 	}
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
@@ -342,6 +392,7 @@ local function post(
 		removed = removed,
 		claims = claimsNow(),
 		initialDone = initialDone,
+		gateAttrs = gateAttrs(),
 	})
 	if session ~= forSession then
 		return false -- stopped or restarted while the request was out
@@ -878,10 +929,120 @@ local function applyOp(op: any): (string?, boolean?)
 	return "unknown op " .. tostring(op.op)
 end
 
+local function attrText(name: string): string?
+	local v = ServerStorage:GetAttribute(name)
+	if type(v) == "string" or type(v) == "number" then
+		return tostring(v)
+	end
+	return nil
+end
+
+-- A lease's landId, if it is one and holds at `now` (unreadable or expired: free).
+local function leaseHolder(text: string?, now: number): string?
+	if not text then
+		return nil
+	end
+	local ok, lease = pcall(HttpService.JSONDecode, HttpService, text)
+	if not ok or type(lease) ~= "table" or type(lease["until"]) ~= "number" or lease["until"] <= now then
+		return nil
+	end
+	return if type(lease.landId) == "string" then lease.landId else ""
+end
+
+-- One record op (`gate land`, see src/record.rs). Never yields. Returns ok and the answer.
+local function applyRecordOp(op: any, now: number): (boolean, { [string]: any })
+	local function check(name: any): boolean
+		return type(name) == "string" and isRecordAttr(name)
+	end
+	if op.op == "landRead" then
+		local values = {}
+		for _, name in op.names do
+			if check(name) then
+				values[name] = attrText(name)
+			end
+		end
+		return true, { values = values }
+	elseif op.op == "landLease" then
+		if not (check(op.name) and string.sub(op.name, 1, 14) == "GateLandLease_") then
+			return false, { reason = "not a lease attribute" }
+		end
+		local cur = attrText(op.name)
+		local holder = leaseHolder(cur, now)
+		if holder ~= nil and holder ~= op.landId then
+			return false, { reason = "held", value = cur }
+		end
+		local text = HttpService:JSONEncode({ holder = op.holder, landId = op.landId, ["until"] = now + op.ttl })
+		ServerStorage:SetAttribute(op.name, text)
+		return true, { value = text }
+	elseif op.op == "landRelease" then
+		if not (check(op.name) and string.sub(op.name, 1, 14) == "GateLandLease_") then
+			return false, { reason = "not a lease attribute" }
+		end
+		local cur = attrText(op.name)
+		if cur == nil then
+			return true, {}
+		end
+		local ok, lease = pcall(HttpService.JSONDecode, HttpService, cur)
+		if ok and type(lease) == "table" and lease.landId == op.landId then
+			ServerStorage:SetAttribute(op.name, nil)
+			return true, {}
+		end
+		return false, { reason = "not ours", value = cur }
+	elseif op.op == "landRecord" then
+		if not (check(op.name) and check(op.lease)) or type(op.value) ~= "table" then
+			return false, { reason = "bad landRecord" }
+		end
+		local lease = attrText(op.lease)
+		local okL, l = pcall(HttpService.JSONDecode, HttpService, lease or "")
+		if not (okL and type(l) == "table" and l.landId == op.landId) then
+			return false, { reason = "lease lost", value = lease }
+		end
+		local cur = attrText(op.name)
+		if cur ~= op.expect then
+			return false, { reason = "record changed", value = cur }
+		end
+		local record = op.value
+		record.at = now
+		local text = HttpService:JSONEncode(record)
+		ServerStorage:SetAttribute(op.name, text)
+		return true, { value = text }
+	elseif op.op == "landMinGate" then
+		local cur = attrText(MIN_GATE)
+		if cur ~= op.expect then
+			return false, { reason = "min gate changed", value = cur }
+		end
+		ServerStorage:SetAttribute(MIN_GATE, op.value)
+		return true, { value = op.value }
+	end
+	return false, { reason = "unknown record op " .. tostring(op.op) }
+end
+
+-- A record job: every op in one step, no yield, stopping at the first that fails.
+local function applyRecord(ops: { any }): { any }
+	local results = {}
+	local now = serverNow()
+	local failed = false
+	for i, op in ops do
+		if failed then
+			results[i] = { ok = false, reason = "skipped", now = now }
+			continue
+		end
+		local okCall, ok, answer = pcall(applyRecordOp, op, now)
+		if not okCall then
+			ok, answer = false, { reason = "error: " .. tostring(ok) }
+		end
+		answer.ok = ok
+		answer.now = now
+		results[i] = answer
+		failed = not ok
+	end
+	return results
+end
+
 -- Applies a queued push, if any. Returns the job's results to report, or nil.
 -- Stops at the first op after Gate is turned off, restarted or loses the session; that op and
 -- the rest are reported as not applied.
-local function takePush(forSession: string, myGeneration: number): (number?, { any }?)
+local function takePush(forSession: string, myGeneration: number): (number?, { any }?, boolean?)
 	local ok, code, v = request("GET", "outbox?session=" .. HttpService:UrlEncode(forSession))
 	if not ok then
 		if code == 409 and session == forSession then
@@ -891,6 +1052,16 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 	end
 	if type(v) ~= "table" or type(v.job) ~= "number" or type(v.ops) ~= "table" then
 		return nil, nil
+	end
+	if v.record then
+		if IS_COPY or not (running and generation == myGeneration and session == forSession) then
+			local results = {}
+			for i in v.ops do
+				results[i] = { ok = false, reason = if IS_COPY then "a copy has no landed record" else "Gate was turned off" }
+			end
+			return v.job, results, true
+		end
+		return v.job, applyRecord(v.ops), true
 	end
 	local results = {}
 	local applied, failed = 0, 0
@@ -962,8 +1133,13 @@ local function start()
 					return
 				end
 				local forSession = session :: string
-				local job, results = takePush(forSession, my)
-				if job then
+				local job, results, isRecord = takePush(forSession, my)
+				if job and isRecord then
+					-- No scripts changed: report at once, with the attributes as they are now.
+					if session == forSession then
+						request("POST", "applied", { session = forSession, job = job, results = results, gateAttrs = gateAttrs() })
+					end
+				elseif job then
 					-- Mirror the result first (new scripts are already tracked through
 					-- DescendantAdded), so gate's view and the next push see the new stamps
 					-- before the push counts as done. Retry a failed sweep once; if the mirror

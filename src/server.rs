@@ -90,6 +90,22 @@
 //!   still work (they are never sent `quit`), so `PROTOCOL` stays 5.
 //! - The plugin keeps polling the outbox every 0.5 s and posts `scripts` at least every 10 s;
 //!   any of them is the heartbeat.
+//!
+//! Protocol 6 adds the shared landed record (`record`, design `world.md` W1):
+//! - `begin` and `scripts` gain `gateAttrs: {name: text}`: a real place's `ServerStorage`
+//!   attributes `GateLanded_<repoId>`, `GateLandLease_<repoId>` and `GateMinGate` (a copy sends
+//!   none). `gate status` shows them per place (`gateAttrs`).
+//! - `POST /gate/record {place, ops}` (the CLI's `gate land`) queues a record job in the place's
+//!   push slot (409 `retry` behind a push or while Studio uploads): ops `landRead`, `landLease`,
+//!   `landRelease`, `landRecord`, `landMinGate` (see `record::RecordOp`). Serve fills a
+//!   `landRecord`'s `by.userId` from the session. The outbox sends it as `{job, ops, record:
+//!   true}`; the plugin runs all ops in one step without yielding, stops at the first that fails,
+//!   and reports `{session, job, results: [{ok, value?, values?, now, reason?}], gateAttrs}`.
+//!   `GET /gate/push?id=N` reads it (`kind: "record"`, `results`). Record jobs never show as a
+//!   place's `push` in `gate status`.
+//! - `POST /gate/push` gains `gate` (the CLI's version). A push into a real place whose
+//!   `GateMinGate` is newer than this serve or that CLI is refused (409, "update gate"); an
+//!   unreadable `GateMinGate` refuses too.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -202,6 +218,9 @@ pub struct Session {
     credits: BTreeSet<String>,
     pub claims: Vec<Claim>,
     pub last_seen: Instant,
+    /// The place's record attributes (`GateLanded_*`, `GateLandLease_*`, `GateMinGate`) as the
+    /// plugin last reported them (protocol 6). Only real places report them.
+    pub gate_attrs: BTreeMap<String, String>,
 }
 
 impl Session {
@@ -262,6 +281,8 @@ pub struct Job {
     pub id: u64,
     pub target: Target,
     pub ops: Vec<Op>,
+    /// A record job (`POST /gate/record`) carries these instead of `ops`.
+    pub record: Vec<crate::record::RecordOp>,
     pub refused: Vec<Refusal>,
     pub unchanged: usize,
     pub merged: Vec<String>,
@@ -309,6 +330,14 @@ impl Job {
                 let path = self.ops.get(i).map(op_path).unwrap_or_else(|| format!("op {i}"));
                 failed.push(json!({"path": path, "reason": r.get("reason").cloned().unwrap_or(Value::Null)}));
             }
+        }
+        if !self.record.is_empty() {
+            // The CLI reads each op's answer (values, raw text written, server time).
+            return json!({
+                "kind": "record", "job": self.id, "state": self.state, "placeId": self.target.place(),
+                "target": self.target.to_string(), "ops": self.record.len(), "results": self.results,
+                "error": self.error, "late": self.late,
+            });
         }
         json!({
             "dryRun": false, "job": self.id, "state": self.state, "placeId": self.target.place(),
@@ -372,6 +401,8 @@ struct PushRequest {
     dry_run: bool,
     place: Option<u64>,
     copy: Option<String>,
+    /// The pushing CLI's version (`gate`), checked against the place's `GateMinGate` too.
+    gate: Option<String>,
 }
 
 /// A copy as push routing sees it.
@@ -433,6 +464,7 @@ fn push_request(body: &[u8]) -> Result<PushRequest, (u16, Value)> {
         dry_run: v.get("dryRun").and_then(Value::as_bool).unwrap_or(false),
         place: v.get("place").and_then(Value::as_u64),
         copy: v.get("copy").and_then(Value::as_str).filter(|c| !c.is_empty()).map(String::from),
+        gate: v.get("gate").and_then(Value::as_str).map(String::from),
     })
 }
 
@@ -599,7 +631,7 @@ pub fn push(gate: &Mutex<Gate>, body: &[u8]) -> (u16, Value) {
         Ok(t) => t,
         Err(e) => return e,
     };
-    let snap = match gate.lock().unwrap().push_snapshot(&target.target, req.dry_run) {
+    let snap = match gate.lock().unwrap().push_snapshot(&target.target, req.dry_run, req.gate.as_deref()) {
         Ok(s) => s,
         Err(e) => return e,
     };
@@ -702,6 +734,9 @@ struct Begin {
     client: String,
     #[serde(default)]
     copy: Option<CopyMarker>,
+    /// Protocol 6: the record attributes (an object; an empty one may come as `[]` from Luau).
+    #[serde(default)]
+    gate_attrs: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -718,6 +753,18 @@ struct Scripts {
     claims: Option<Vec<Value>>,
     #[serde(default)]
     initial_done: bool,
+    /// Protocol 6: the record attributes (an object; an empty one may come as `[]` from Luau).
+    #[serde(default)]
+    gate_attrs: Option<Value>,
+}
+
+/// The record attributes a plugin reported, as text; anything else is dropped.
+fn record_attrs(raw: Option<Value>) -> BTreeMap<String, String> {
+    let Some(Value::Object(map)) = raw else { return BTreeMap::new() };
+    map.into_iter()
+        .filter(|(k, _)| crate::record::is_record_attr(k))
+        .map(|(k, v)| (k, v.as_str().map(String::from).unwrap_or_else(|| v.to_string())))
+        .collect()
 }
 
 /// How long a session counts as live after its last request (the plugin sends at least every 10 s).
@@ -796,7 +843,7 @@ impl Gate {
                     Ok(t) => t,
                     Err(e) => return e,
                 };
-                let snap = match self.push_snapshot(&target.target, req.dry_run) {
+                let snap = match self.push_snapshot(&target.target, req.dry_run, req.gate.as_deref()) {
                     Ok(s) => s,
                     Err(e) => return e,
                 };
@@ -810,6 +857,7 @@ impl Gate {
                 Some(j) => (200, j.report()),
                 None => (404, json!({"error": "no such push"})),
             },
+            ("POST", "/gate/record") => self.record(body),
             ("GET", "/gate/outbox") => self.outbox(&query(url, "session").unwrap_or_default()),
             ("POST", "/gate/applied") => match serde_json::from_slice::<Value>(body) {
                 Ok(v) => self.applied(v),
@@ -976,6 +1024,7 @@ impl Gate {
                 credits: BTreeSet::new(),
                 claims: vec![],
                 last_seen: Instant::now(),
+                gate_attrs: if source_place.is_none() { record_attrs(b.gate_attrs) } else { BTreeMap::new() },
             },
         );
         let mut v = json!({"ok": true, "session": id, "target": target.to_string()});
@@ -995,6 +1044,9 @@ impl Gate {
         // Claims first, so credit goes to whoever held the path when this change arrived.
         if let Some(c) = m.claims {
             s.claims = parse_claims(c);
+        }
+        if m.gate_attrs.is_some() && s.target.place().is_some() {
+            s.gate_attrs = record_attrs(m.gate_attrs);
         }
         let mut errors = vec![];
         let mut touched = false;
@@ -1203,8 +1255,12 @@ impl Gate {
     }
 
     /// A target's in-flight job, else its last finished one.
+    /// Record jobs (`gate land`'s reads and writes of the landed record) aren't pushes: left out.
     fn latest_job(&self, target: &Target) -> Option<&Job> {
-        self.jobs.get(target).or_else(|| self.history.values().rev().find(|j| &j.target == target))
+        self.jobs
+            .get(target)
+            .filter(|j| j.record.is_empty())
+            .or_else(|| self.history.values().rev().find(|j| &j.target == target && j.record.is_empty()))
     }
 
     fn push_view(&self, copy: Option<&str>) -> PushView {
@@ -1225,7 +1281,7 @@ impl Gate {
         }
     }
 
-    fn push_snapshot(&self, target: &Target, dry_run: bool) -> Result<PushSnapshot, (u16, Value)> {
+    fn push_snapshot(&self, target: &Target, dry_run: bool, client_gate: Option<&str>) -> Result<PushSnapshot, (u16, Value)> {
         if !dry_run {
             if let Some(j) = self.jobs.get(target) {
                 return Err(retry(format!("push {} to {target} is still being applied", j.id)));
@@ -1234,6 +1290,16 @@ impl Gate {
         let Some(s) = self.sessions.get(target).filter(|s| s.initial_done && s.live()) else {
             return Err(retry(format!("Studio for {target} disconnected while gate looked; push again")));
         };
+        // GateMinGate: a real place can demand a newer gate (a copy is the agent's own). Both
+        // this serve and the CLI that asked must be new enough.
+        if target.place().is_some() {
+            let min = s.gate_attrs.get(crate::record::MIN_GATE_ATTR).map(String::as_str);
+            for mine in [Some(env!("CARGO_PKG_VERSION")), client_gate].into_iter().flatten() {
+                if let Some(why) = crate::record::min_gate_refusal(min, mine) {
+                    return Err(refuse(409, why));
+                }
+            }
+        }
         Ok(PushSnapshot {
             share: self.share_bases,
             session: s.id.clone(),
@@ -1264,6 +1330,7 @@ impl Gate {
             id: self.next_job,
             target: target.clone(),
             ops: plan.ops,
+            record: vec![],
             refused: plan.refused,
             unchanged: plan.unchanged,
             merged: plan.merged,
@@ -1285,6 +1352,65 @@ impl Gate {
         (200, report)
     }
 
+    /// `POST /gate/record {place, ops}`: queues a record job (`gate land`'s reads and
+    /// compare-and-swap writes of `ServerStorage`'s landed record, see `record`) for a real
+    /// place's Studio. It shares the push slot, so it waits (409 `retry`) behind a push.
+    fn record(&mut self, body: &[u8]) -> (u16, Value) {
+        let v: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return refuse(400, format!("bad record request: {e}")),
+        };
+        let Some(place) = v.get("place").and_then(Value::as_u64).filter(|p| *p != 0) else {
+            return refuse(400, "a record request names the place (`place`); copies have no landed record");
+        };
+        let mut ops = match crate::record::parse_ops(v.get("ops").unwrap_or(&Value::Null)) {
+            Ok(o) => o,
+            Err(e) => return refuse(400, e),
+        };
+        let target = Target::Place(place);
+        let Some(s) = self.sessions.get(&target).filter(|s| s.live()) else {
+            return retry(format!("place {place} isn't connected to this gate serve. {NO_STUDIO}"));
+        };
+        if !s.initial_done {
+            return retry(format!("Studio for place {place} is still uploading its scripts"));
+        }
+        if let Some(j) = self.jobs.get(&target) {
+            return retry(format!("job {} to {target} is still being applied", j.id));
+        }
+        // Who landed: the Roblox user whose Studio writes the record.
+        let user = s.user_id.filter(|u| *u != 0);
+        for op in &mut ops {
+            if let crate::record::RecordOp::LandRecord { value, .. } = op {
+                if let Some(by) = value.get_mut("by").and_then(Value::as_object_mut) {
+                    by.entry("userId").or_insert(json!(user));
+                } else {
+                    value["by"] = json!({"userId": user});
+                }
+            }
+        }
+        self.next_job += 1;
+        let job = Job {
+            id: self.next_job,
+            target: target.clone(),
+            ops: vec![],
+            record: ops,
+            refused: vec![],
+            unchanged: 0,
+            merged: vec![],
+            state: JobState::Queued,
+            sent_at: None,
+            sent_session: None,
+            results: vec![],
+            error: None,
+            project: PathBuf::new(),
+            late_ok: false,
+            late: false,
+        };
+        let report = job.report();
+        self.jobs.insert(target, job);
+        (200, report)
+    }
+
     fn outbox(&mut self, session: &str) -> (u16, Value) {
         let Some(target) = self.target_of_session(session) else {
             return (409, json!({"error": "unknown session"}));
@@ -1296,7 +1422,11 @@ impl Gate {
                 j.state = JobState::Sent;
                 j.sent_at = Some(Instant::now());
                 j.sent_session = Some(session.to_string());
-                (200, json!({"job": j.id, "ops": j.ops}))
+                if j.record.is_empty() {
+                    (200, json!({"job": j.id, "ops": j.ops}))
+                } else {
+                    (200, json!({"job": j.id, "ops": j.record, "record": true}))
+                }
             }
             None => (200, json!({"job": null})),
         }
@@ -1311,6 +1441,13 @@ impl Gate {
         let id = v.get("job").and_then(Value::as_u64);
         let from_ok = |j: &Job| current.as_ref() == Some(&j.target) || j.sent_session.as_deref() == Some(session);
         let results = v.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
+        // A record job's report carries the attributes as they are now (protocol 6).
+        if let (Some(t @ Target::Place(_)), Some(attrs)) = (&current, v.get("gateAttrs").filter(|a| a.is_object() || a.is_array())) {
+            let attrs = record_attrs(Some(attrs.clone()));
+            if let Some(s) = self.sessions.get_mut(t) {
+                s.gate_attrs = attrs;
+            }
+        }
         let live = self.jobs.iter().find(|(_, j)| Some(j.id) == id && j.state == JobState::Sent && from_ok(j)).map(|(t, _)| t.clone());
         if let Some(target) = live {
             let mut j = self.jobs.remove(&target).unwrap();
@@ -1401,6 +1538,8 @@ fn session_json(s: &Session) -> Value {
         "folders": s.place.folders.len(),
         "initialDone": s.initial_done,
         "pending": s.pending.len(),
+        // The landed record attributes (`GateLanded_*`, `GateLandLease_*`, `GateMinGate`).
+        "gateAttrs": s.gate_attrs,
     })
 }
 

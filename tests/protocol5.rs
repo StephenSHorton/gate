@@ -187,6 +187,7 @@ impl Plugin {
         let (base, session) = (base.to_string(), session.to_string());
         let (st, pa, jo, ot) = (stop.clone(), paused.clone(), jobs.clone(), others.clone());
         let handle = std::thread::spawn(move || {
+            let mut attrs: std::collections::BTreeMap<String, String> = Default::default();
             while !st.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(50));
                 if pa.load(Ordering::SeqCst) {
@@ -198,12 +199,45 @@ impl Plugin {
                     continue;
                 }
                 let Some(job) = out["job"].as_u64() else { continue };
+                if out["record"] == true {
+                    // the landed record (protocol 6), kept just well enough for one land at a time
+                    let results: Vec<Value> = out["ops"].as_array().unwrap().iter().map(|op| record_op(&mut attrs, op)).collect();
+                    post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
+                    continue;
+                }
                 let results: Vec<Value> = out["ops"].as_array().unwrap().iter().map(|_| json!({"ok": true})).collect();
                 post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
                 jo.fetch_add(1, Ordering::SeqCst);
             }
         });
         Plugin { stop, paused, jobs, others, handle: Some(handle) }
+    }
+}
+
+/// One record op against `attrs`, without leases from anyone else (tests/land.rs has the full fake).
+fn record_op(attrs: &mut std::collections::BTreeMap<String, String>, op: &Value) -> Value {
+    let name = op["name"].as_str().unwrap_or("").to_string();
+    match op["op"].as_str().unwrap_or("") {
+        "landRead" => {
+            let values: serde_json::Map<String, Value> =
+                op["names"].as_array().unwrap().iter().filter_map(|n| n.as_str()).filter_map(|n| attrs.get(n).map(|v| (n.to_string(), json!(v)))).collect();
+            json!({"ok": true, "values": values})
+        }
+        "landLease" => {
+            let text = json!({"holder": op["holder"], "landId": op["landId"], "until": 1e12}).to_string();
+            attrs.insert(name, text.clone());
+            json!({"ok": true, "value": text})
+        }
+        "landRelease" => {
+            attrs.remove(&name);
+            json!({"ok": true})
+        }
+        "landRecord" => {
+            let text = op["value"].to_string();
+            attrs.insert(name, text.clone());
+            json!({"ok": true, "value": text})
+        }
+        _ => json!({"ok": false, "reason": "unknown"}),
     }
 }
 
@@ -286,6 +320,7 @@ fn cli(r: &Running, cwd: &Path, args: &[&str]) -> (i32, Value, String) {
         .env("USERPROFILE", &r.home)
         .env("HOME", &r.home)
         .env_remove("ROBLOX_API_KEY")
+        .env("GATE_LAND_SETTLE_MS", "0")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();

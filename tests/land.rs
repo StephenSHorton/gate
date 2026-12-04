@@ -23,15 +23,51 @@ fn temp_dir() -> PathBuf {
 /// path -> (source, stamp)
 type Place = BTreeMap<String, (String, Option<String>)>;
 
-/// A serve with one project, a connected fake Studio for place 3 that applies every job.
+/// One shared place as Team Create shows it to every PC: its scripts, its `ServerStorage`
+/// attributes, a server clock the test moves, and a version that changes with any of them.
+#[derive(Default)]
+struct World {
+    place: Mutex<Place>,
+    attrs: Mutex<BTreeMap<String, String>>,
+    clock: Mutex<f64>,
+    version: AtomicU32,
+}
+
+impl World {
+    fn new() -> Arc<World> {
+        let w = World::default();
+        *w.clock.lock().unwrap() = 1_764_806_400.0;
+        Arc::new(w)
+    }
+    fn now(&self) -> f64 {
+        *self.clock.lock().unwrap()
+    }
+    fn advance(&self, secs: f64) {
+        *self.clock.lock().unwrap() += secs;
+    }
+    fn attr(&self, name: &str) -> Option<String> {
+        self.attrs.lock().unwrap().get(name).cloned()
+    }
+    fn set_attr(&self, name: &str, value: Option<&str>) {
+        match value {
+            Some(v) => self.attrs.lock().unwrap().insert(name.into(), v.into()),
+            None => self.attrs.lock().unwrap().remove(name),
+        };
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A serve with one project, a connected fake Studio for place 3 that applies every job. Two
+/// rigs on one `World` are two PCs in one Team Create session.
 struct Rig {
     port: String,
     stop: Arc<AtomicBool>,
     handles: Vec<std::thread::JoinHandle<()>>,
-    place: Arc<Mutex<Place>>,
+    world: Arc<World>,
     jobs: Arc<AtomicU32>,
     mirror_dir: PathBuf,
     repo: PathBuf,
+    machine: String,
 }
 
 impl Drop for Rig {
@@ -45,8 +81,12 @@ impl Drop for Rig {
     }
 }
 
+/// One pooled agent: a fresh connection per request runs Windows out of ports (10048) with
+/// several fake plugins polling at once.
+static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(ureq::Agent::new);
+
 fn post(base: &str, path: &str, body: Value) -> (u16, Value) {
-    match ureq::post(&format!("{base}{path}")).send_json(body) {
+    match AGENT.post(&format!("{base}{path}")).send_json(body) {
         Ok(resp) => (resp.status(), resp.into_json().unwrap()),
         Err(ureq::Error::Status(code, resp)) => (code, resp.into_json().unwrap()),
         Err(e) => panic!("{e}"),
@@ -54,18 +94,19 @@ fn post(base: &str, path: &str, body: Value) -> (u16, Value) {
 }
 
 fn get(base: &str, path: &str) -> Value {
-    ureq::get(&format!("{base}{path}")).call().unwrap().into_json().unwrap()
+    AGENT.get(&format!("{base}{path}")).call().unwrap().into_json().unwrap()
 }
 
-/// Scripts as the plugin reports them; ids stay fixed per path.
-fn scripts_of(place: &Place, ids: &mut BTreeMap<String, u64>) -> Value {
-    let mut next = 100 + ids.len() as u64;
+/// Scripts as the plugin reports them; ids stay fixed per path. Also the ids of scripts gone.
+fn scripts_of(place: &Place, ids: &mut BTreeMap<String, u64>, next: &mut u64) -> (Value, Vec<u64>) {
+    let gone: Vec<String> = ids.keys().filter(|p| !place.contains_key(*p)).cloned().collect();
+    let removed = gone.iter().filter_map(|p| ids.remove(p)).collect();
     let list: Vec<Value> = place
         .iter()
         .map(|(path, (src, stamp))| {
             let id = *ids.entry(path.clone()).or_insert_with(|| {
-                next += 1;
-                next
+                *next += 1;
+                *next
             });
             let parts: Vec<&str> = path.split('.').collect();
             let chain: Vec<Value> = parts
@@ -79,23 +120,151 @@ fn scripts_of(place: &Place, ids: &mut BTreeMap<String, u64>) -> Value {
             json!({"id": id, "chain": chain, "source": src, "stamp": stamp})
         })
         .collect();
-    Value::Array(list)
+    (Value::Array(list), removed)
 }
 
-/// Plays the plugin: applies queued jobs like the Luau plugin does (expect checks included),
-/// reports the scripts, then the results.
-fn plugin(base: String, session: String, place: Arc<Mutex<Place>>, jobs: Arc<AtomicU32>, stop: Arc<AtomicBool>) {
+fn is_record_attr(name: &str) -> bool {
+    gate::record::is_record_attr(name)
+}
+
+/// Lease holder at `now`, as the plugin's `leaseHolder` reads it (unreadable or expired: free).
+fn lease_holder(text: Option<&String>, now: f64) -> Option<String> {
+    let l: Value = serde_json::from_str(text?).ok()?;
+    let until = l["until"].as_f64()?;
+    (until > now).then(|| l["landId"].as_str().unwrap_or("").to_string())
+}
+
+/// The plugin's `applyRecordOp`, line for line.
+fn record_op(attrs: &mut BTreeMap<String, String>, op: &Value, now: f64) -> (bool, Value) {
+    let name = op["name"].as_str().unwrap_or("");
+    let lease_ok = |n: &str| is_record_attr(n) && n.starts_with("GateLandLease_");
+    match op["op"].as_str().unwrap() {
+        "landRead" => {
+            let mut values = serde_json::Map::new();
+            for n in op["names"].as_array().unwrap().iter().filter_map(Value::as_str) {
+                if let Some(v) = attrs.get(n).filter(|_| is_record_attr(n)) {
+                    values.insert(n.into(), json!(v));
+                }
+            }
+            (true, json!({"values": values}))
+        }
+        "landLease" => {
+            if !lease_ok(name) {
+                return (false, json!({"reason": "not a lease attribute"}));
+            }
+            let cur = attrs.get(name).cloned();
+            if let Some(h) = lease_holder(cur.as_ref(), now) {
+                if h != op["landId"].as_str().unwrap() {
+                    return (false, json!({"reason": "held", "value": cur}));
+                }
+            }
+            let text = json!({"holder": op["holder"], "landId": op["landId"], "until": now + op["ttl"].as_f64().unwrap()}).to_string();
+            attrs.insert(name.into(), text.clone());
+            (true, json!({"value": text}))
+        }
+        "landRelease" => {
+            if !lease_ok(name) {
+                return (false, json!({"reason": "not a lease attribute"}));
+            }
+            let Some(cur) = attrs.get(name).cloned() else { return (true, json!({})) };
+            let l: Value = serde_json::from_str(&cur).unwrap_or(Value::Null);
+            if l["landId"] == op["landId"] {
+                attrs.remove(name);
+                (true, json!({}))
+            } else {
+                (false, json!({"reason": "not ours", "value": cur}))
+            }
+        }
+        "landRecord" => {
+            let lease_name = op["lease"].as_str().unwrap_or("");
+            if !(is_record_attr(name) && is_record_attr(lease_name)) || !op["value"].is_object() {
+                return (false, json!({"reason": "bad landRecord"}));
+            }
+            let lease = attrs.get(lease_name).cloned();
+            let l: Value = lease.as_deref().and_then(|t| serde_json::from_str(t).ok()).unwrap_or(Value::Null);
+            if l["landId"] != op["landId"] {
+                return (false, json!({"reason": "lease lost", "value": lease}));
+            }
+            let cur = attrs.get(name).cloned();
+            if cur.as_deref() != op["expect"].as_str() {
+                return (false, json!({"reason": "record changed", "value": cur}));
+            }
+            let mut rec = op["value"].clone();
+            rec["at"] = json!(now);
+            let text = rec.to_string();
+            attrs.insert(name.into(), text.clone());
+            (true, json!({"value": text}))
+        }
+        "landMinGate" => {
+            let cur = attrs.get("GateMinGate").cloned();
+            if cur.as_deref() != op["expect"].as_str() {
+                return (false, json!({"reason": "min gate changed", "value": cur}));
+            }
+            attrs.insert("GateMinGate".into(), op["value"].as_str().unwrap().into());
+            (true, json!({"value": op["value"]}))
+        }
+        other => (false, json!({"reason": format!("unknown record op {other}")})),
+    }
+}
+
+/// The plugin's `applyRecord`: every op in one step, stopping at the first that fails.
+fn record_job(world: &World, ops: &[Value]) -> Vec<Value> {
+    let now = world.now();
+    let mut attrs = world.attrs.lock().unwrap();
+    let mut failed = false;
+    let mut out = vec![];
+    for op in ops {
+        if failed {
+            out.push(json!({"ok": false, "reason": "skipped", "now": now}));
+            continue;
+        }
+        let (ok, mut answer) = record_op(&mut attrs, op, now);
+        answer["ok"] = json!(ok);
+        answer["now"] = json!(now);
+        out.push(answer);
+        failed = !ok;
+    }
+    drop(attrs);
+    world.version.fetch_add(1, Ordering::SeqCst);
+    out
+}
+
+fn attrs_json(world: &World) -> Value {
+    json!(world.attrs.lock().unwrap().clone())
+}
+
+/// Plays the plugin: applies queued jobs like the Luau plugin does (expect checks and record
+/// jobs included), reports the scripts and record attributes whenever the shared place changed
+/// (Team Create bringing another PC's land), then the results.
+fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>, stop: Arc<AtomicBool>) {
     let mut ids = BTreeMap::new();
+    let mut next = 100;
+    let mut seen = world.version.load(Ordering::SeqCst);
+    let sync = |ids: &mut BTreeMap<String, u64>, next: &mut u64| {
+        let (scripts, removed) = scripts_of(&world.place.lock().unwrap(), ids, next);
+        let (code, v) = post(&base, "/gate/scripts", json!({"session": session, "scripts": scripts, "removed": removed, "gateAttrs": attrs_json(&world)}));
+        assert_eq!(code, 200, "{v}");
+    };
     while !stop.load(Ordering::SeqCst) {
         let out = get(&base, &format!("/gate/outbox?session={session}"));
         let Some(job) = out["job"].as_u64() else {
+            let v = world.version.load(Ordering::SeqCst);
+            if v != seen {
+                seen = v;
+                sync(&mut ids, &mut next);
+            }
             std::thread::sleep(Duration::from_millis(30));
             continue;
         };
+        if out["record"] == true {
+            let results = record_job(&world, out["ops"].as_array().unwrap());
+            let (code, v) = post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results, "gateAttrs": attrs_json(&world)}));
+            assert_eq!(code, 200, "{v}");
+            continue;
+        }
         let mut results = vec![];
-        let mut removed = vec![];
         {
-            let mut place = place.lock().unwrap();
+            let mut place = world.place.lock().unwrap();
             for op in out["ops"].as_array().unwrap() {
                 let path = op["path"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect::<Vec<_>>().join(".");
                 let res = match op["op"].as_str().unwrap() {
@@ -111,19 +280,16 @@ fn plugin(base: String, session: String, place: Arc<Mutex<Place>>, jobs: Arc<Ato
                     }
                     "del" => {
                         place.remove(&path);
-                        if let Some(id) = ids.remove(&path) {
-                            removed.push(id);
-                        }
                         json!({"ok": true})
                     }
                     other => panic!("{other}"),
                 };
                 results.push(res);
             }
-            let scripts = scripts_of(&place, &mut ids);
-            let (code, v) = post(&base, "/gate/scripts", json!({"session": session, "scripts": scripts, "removed": removed}));
-            assert_eq!(code, 200, "{v}");
         }
+        world.version.fetch_add(1, Ordering::SeqCst);
+        seen = world.version.load(Ordering::SeqCst);
+        sync(&mut ids, &mut next);
         let (code, v) = post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
         assert_eq!(code, 200, "{v}");
         jobs.fetch_add(1, Ordering::SeqCst);
@@ -166,6 +332,11 @@ fn commit(repo: &Path, file: &str, text: &str) -> String {
 }
 
 fn rig(repo: PathBuf) -> Rig {
+    rig_on(repo, World::new(), "PC-A", 7)
+}
+
+/// A PC: its own serve, mirror and clone, its Studio (Roblox user `user`) in the shared `world`.
+fn rig_on(repo: PathBuf, world: Arc<World>, machine: &str, user: u64) -> Rig {
     let mirror_dir = temp_dir();
     let mirror = Mirror::new(&mirror_dir);
     mirror.ensure_repo().unwrap();
@@ -180,17 +351,30 @@ fn rig(repo: PathBuf) -> Rig {
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
     let mut handles = vec![std::thread::spawn(move || serve(server, gate, s2))];
-    let (code, v) = post(&base, "/gate/begin", json!({"protocol": gate::PROTOCOL, "placeId": 3, "placeName": "Shared", "userId": 7, "client": "studio-a"}));
+    let (code, v) = post(
+        &base,
+        "/gate/begin",
+        json!({"protocol": gate::PROTOCOL, "placeId": 3, "placeName": "Shared", "userId": user, "client": format!("studio-{machine}"), "gateAttrs": attrs_json(&world)}),
+    );
     assert_eq!(code, 200, "{v}");
     let session = v["session"].as_str().unwrap().to_string();
-    post(&base, "/gate/scripts", json!({"session": session, "scripts": [], "initialDone": true}));
-    let place = Arc::new(Mutex::new(Place::new()));
+    let mut ids = BTreeMap::new();
+    let (scripts, _) = scripts_of(&world.place.lock().unwrap(), &mut ids, &mut 100);
+    post(&base, "/gate/scripts", json!({"session": session, "scripts": scripts, "initialDone": true}));
     let jobs = Arc::new(AtomicU32::new(0));
     {
-        let (b, s, p, j, st) = (base.clone(), session, place.clone(), jobs.clone(), stop.clone());
-        handles.push(std::thread::spawn(move || plugin(b, s, p, j, st)));
+        let (b, s, w, j, st) = (base.clone(), session, world.clone(), jobs.clone(), stop.clone());
+        // a fresh plugin re-reports everything on its first change; force one now
+        w.version.fetch_add(1, Ordering::SeqCst);
+        handles.push(std::thread::spawn(move || plugin(b, s, w, j, st)));
     }
-    Rig { port: addr.port().to_string(), stop, handles, place, jobs, mirror_dir, repo }
+    Rig { port: addr.port().to_string(), stop, handles, world, jobs, mirror_dir, repo, machine: machine.into() }
+}
+
+fn gate_cmd_on(r: &Rig, dir: &Path, args: &[&str]) -> std::process::Command {
+    let mut c = gate_cmd(dir, args);
+    c.env("GATE_MACHINE", &r.machine);
+    c
 }
 
 fn gate_cmd(dir: &Path, args: &[&str]) -> std::process::Command {
@@ -199,6 +383,8 @@ fn gate_cmd(dir: &Path, args: &[&str]) -> std::process::Command {
     std::fs::create_dir_all(&home).unwrap();
     let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_gate"));
     c.current_dir(dir).args(args).env("USERPROFILE", &home).env("HOME", &home).env_remove("ROBLOX_API_KEY");
+    // the fake plugins share one attribute store: no replication delay to settle
+    c.env("GATE_LAND_SETTLE_MS", "0").env("GATE_MACHINE", "PC-A");
     c
 }
 
@@ -206,7 +392,7 @@ fn gate_cmd(dir: &Path, args: &[&str]) -> std::process::Command {
 fn gate_json(r: &Rig, dir: &Path, args: &[&str]) -> (i32, Value, String) {
     let mut a: Vec<&str> = args.to_vec();
     a.extend(["--json", "--port", &r.port]);
-    let out = gate_cmd(dir, &a).output().unwrap();
+    let out = gate_cmd_on(r, dir, &a).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let v: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("stdout isn't one JSON object ({e}): {stdout}"));
     (out.status.code().unwrap_or(-1), v, String::from_utf8_lossy(&out.stderr).into())
@@ -217,7 +403,7 @@ fn landed(repo: &Path) -> Option<String> {
 }
 
 fn src(r: &Rig, path: &str) -> Option<String> {
-    r.place.lock().unwrap().get(path).map(|(s, _)| s.clone())
+    r.world.place.lock().unwrap().get(path).map(|(s, _)| s.clone())
 }
 
 #[test]
@@ -293,7 +479,7 @@ fn fast_forward_lands_then_moved_main_is_refused_unless_forced() {
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["ancestry"], "forced");
     assert!(err.contains("WARNING: --force"), "{err}");
-    assert!(v["warnings"][0].as_str().unwrap().contains("reverted"), "{v}");
+    assert!(v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("reverted")), "{v}");
     assert_eq!(landed(&repo).as_deref(), Some(sibling.as_str()));
     assert!(src(&r, "ReplicatedStorage.TS.B").is_none(), "the forced land reverted B");
     assert_eq!(src(&r, "ReplicatedStorage.TS.C").as_deref(), Some("return 'c'\n"));
@@ -432,4 +618,230 @@ fn land_runs_the_build_and_a_failed_build_moves_nothing() {
     assert!(v["error"].as_str().unwrap().contains("failed"), "{v}");
     assert_eq!(landed(&repo), landed_once);
     assert!(src(&r, "ReplicatedStorage.TS.B").is_none());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The shared landed record (world.md W1): two PCs, one place.
+
+/// A second clone of `repo`'s history, as another PC has it.
+fn clone_of(repo: &Path) -> PathBuf {
+    let other = temp_dir();
+    g(repo, &["clone", "-q", &repo.to_string_lossy(), &other.to_string_lossy()]);
+    g(&other, &["config", "user.name", "test-b"]);
+    g(&other, &["config", "user.email", "b@localhost"]);
+    g(&other, &["config", "core.autocrlf", "false"]);
+    other
+}
+
+fn repo_id(repo: &Path) -> String {
+    let r = Repo::find(repo).unwrap();
+    let tip = r.tip("main").unwrap();
+    gate::record::repo_id(&r, &tip, Path::new("default.project.json")).unwrap().0
+}
+
+fn record_of(world: &World, id: &str) -> Option<gate::record::Record> {
+    gate::record::parse_record(world.attr(&gate::record::landed_attr(id)).as_deref()).unwrap()
+}
+
+/// Waits until `r`'s serve has heard the place's `name` attribute be `value`.
+fn wait_attr(r: &Rig, name: &str, value: Option<&str>) {
+    let base = format!("http://127.0.0.1:{}", r.port);
+    for _ in 0..200 {
+        let s = get(&base, "/gate/status");
+        if s["places"][0]["gateAttrs"][name].as_str() == value {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("serve never saw {name} = {value:?}");
+}
+
+#[test]
+fn two_pcs_land_in_turn_through_the_place_record_and_a_stale_land_is_refused() {
+    let world = World::new();
+    let repo_a = project_repo(json!({}));
+    let repo_b = clone_of(&repo_a);
+    let id = repo_id(&repo_a);
+    assert_eq!(repo_id(&repo_b), id, "every clone of one history names the same record");
+    let a = rig_on(repo_a.clone(), world.clone(), "PC-A", 7);
+    let b = rig_on(repo_b.clone(), world.clone(), "PC-B", 8);
+
+    // PC A lands first (--init: the place has no record yet)
+    let first = g(&repo_a, &["rev-parse", "main"]);
+    let (code, v, _) = gate_json(&a, &repo_a, &["land", "--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["repoId"], id.as_str());
+    assert_eq!(v["repoIdFrom"], "root");
+    let rec = record_of(&world, &id).expect("the land is recorded in the place");
+    assert_eq!(rec.sha, first);
+    assert_eq!(rec.by.machine, "PC-A");
+    assert_eq!(rec.by.user_id, Some(7));
+    assert_eq!(rec.at, world.now(), "server time, from the plugin");
+    assert_eq!(v["record"]["sha"], first.as_str());
+    assert_eq!(world.attr(&gate::record::lease_attr(&id)), None, "the lease is given back");
+
+    // PC B has no local ref, but the place's record is there: no --init, a fast-forward on it
+    g(&repo_b, &["pull", "-q", "--ff-only", "origin", "main"]);
+    let b_tip = commit(&repo_b, "out/B.luau", "return 'b'\n");
+    assert_eq!(landed(&repo_b), None);
+    let (code, v, _) = gate_json(&b, &repo_b, &["land"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["previous"], first.as_str());
+    assert_eq!(v["previousFrom"], "place");
+    assert_eq!(v["ancestry"], "fastForward");
+    assert_eq!(src(&b, "ReplicatedStorage.TS.B").as_deref(), Some("return 'b'\n"));
+    let rec = record_of(&world, &id).unwrap();
+    assert_eq!((rec.sha.as_str(), rec.prev.as_deref(), rec.by.machine.as_str(), rec.by.user_id), (b_tip.as_str(), Some(first.as_str()), "PC-B", Some(8)));
+    assert_eq!(landed(&repo_b).as_deref(), Some(b_tip.as_str()), "the local ref caches the record");
+
+    // a direct push from PC A warns from the place's record (A's own ref is out of date)
+    let (code, v, _) = gate_json(&a, &repo_a, &["push", "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    let w = v["warnings"][0].as_str().unwrap();
+    assert!(w.contains(&b_tip[..7]) && w.contains("Roblox user 8 on PC-B"), "{w}");
+
+    // PC A never fetched B's land: its land would revert B. Refused, nothing pushed
+    commit(&repo_a, "out/C.luau", "return 'c'\n");
+    let jobs = a.jobs.load(Ordering::SeqCst);
+    let (code, v, _) = gate_json(&a, &repo_a, &["land"]);
+    assert_eq!(code, 2, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("doesn't have that commit") && e.contains("git fetch") && e.contains("PC-B"), "{e}");
+    assert_eq!(a.jobs.load(Ordering::SeqCst), jobs, "nothing pushed");
+    assert_eq!(record_of(&world, &id).unwrap().sha, b_tip);
+    assert_eq!(src(&a, "ReplicatedStorage.TS.B").as_deref(), Some("return 'b'\n"));
+    assert_eq!(world.attr(&gate::record::lease_attr(&id)), None, "a refused land gives the lease back");
+
+    // fetched but not merged: still refused (main lacks it)
+    g(&repo_a, &["fetch", "-q", &repo_b.to_string_lossy(), "main:refs/remotes/b/main"]);
+    let (code, v, _) = gate_json(&a, &repo_a, &["land"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("main moved since the last land"), "{v}");
+
+    // merged: lands, keeping B's script
+    g(&repo_a, &["merge", "-q", "--no-edit", "b/main"]);
+    let merged = g(&repo_a, &["rev-parse", "main"]);
+    let (code, v, _) = gate_json(&a, &repo_a, &["land"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["previous"], b_tip.as_str());
+    assert_eq!(record_of(&world, &id).unwrap().sha, merged);
+    assert_eq!(src(&a, "ReplicatedStorage.TS.B").as_deref(), Some("return 'b'\n"));
+    assert_eq!(src(&a, "ReplicatedStorage.TS.C").as_deref(), Some("return 'c'\n"));
+    assert_eq!(landed(&repo_a).as_deref(), Some(merged.as_str()));
+    drop(b);
+}
+
+#[test]
+fn a_held_lease_waits_until_it_expires() {
+    let repo = project_repo(json!({}));
+    let r = rig(repo.clone());
+    assert_eq!(gate_json(&r, &repo, &["land", "--init"]).0, 0);
+    let id = repo_id(&repo);
+    let lease = gate::record::lease_attr(&id);
+    let tip = commit(&repo, "out/B.luau", "return 'b'\n");
+
+    // another PC's land holds the lease (until server time + 60 s)
+    let theirs = json!({"holder": "PC-Z", "landId": "z", "until": r.world.now() + 60.0}).to_string();
+    r.world.set_attr(&lease, Some(&theirs));
+    let jobs = r.jobs.load(Ordering::SeqCst);
+    let (code, v, err) = gate_json(&r, &repo, &["land", "--wait", "1"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("holds the lease") && v["error"].as_str().unwrap().contains("PC-Z"), "{v}");
+    assert!(err.contains("waiting: another land into place 3 holds the lease: PC-Z"), "{err}");
+    assert_eq!(r.jobs.load(Ordering::SeqCst), jobs, "nothing pushed");
+    assert_eq!(r.world.attr(&lease).as_deref(), Some(theirs.as_str()), "their lease is left alone");
+
+    // the land waits; once server time passes the lease's end, it takes it and lands
+    let child = gate_cmd_on(&r, &repo, &["land", "--json", "--port", &r.port])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(src(&r, "ReplicatedStorage.TS.B").is_none(), "landed under someone else's lease");
+    r.world.advance(61.0);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(record_of(&r.world, &id).unwrap().sha, tip);
+    assert_eq!(r.world.attr(&lease), None);
+}
+
+#[test]
+fn a_lease_taken_during_the_settle_wait_aborts_the_land() {
+    let repo = project_repo(json!({}));
+    let r = rig(repo.clone());
+    assert_eq!(gate_json(&r, &repo, &["land", "--init"]).0, 0);
+    let id = repo_id(&repo);
+    let lease = gate::record::lease_attr(&id);
+    commit(&repo, "out/B.luau", "return 'b'\n");
+    // another PC's lease arrives over ours a moment late (Team Create replication)
+    let w = r.world.clone();
+    let l2 = lease.clone();
+    let racer = std::thread::spawn(move || {
+        for _ in 0..12000 {
+            if w.attr(&l2).is_some() {
+                let theirs = json!({"holder": "PC-B", "landId": "b", "until": w.now() + 60.0}).to_string();
+                w.set_attr(&l2, Some(&theirs));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let jobs = r.jobs.load(Ordering::SeqCst);
+    let out = gate_cmd_on(&r, &repo, &["land", "--json", "--port", &r.port]).env("GATE_LAND_SETTLE_MS", "1000").output().unwrap();
+    racer.join().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("took the lease at the same moment"), "{v}");
+    assert_eq!(r.jobs.load(Ordering::SeqCst), jobs, "nothing pushed");
+    assert!(r.world.attr(&lease).unwrap().contains("PC-B"), "their lease stays");
+}
+
+#[test]
+fn gate_min_gate_refuses_older_gates() {
+    let repo = project_repo(json!({}));
+    let r = rig(repo.clone());
+    assert_eq!(gate_json(&r, &repo, &["land", "--init"]).0, 0);
+    let id = repo_id(&repo);
+    commit(&repo, "out/B.luau", "return 'b'\n");
+
+    r.world.set_attr("GateMinGate", Some("99.0.0"));
+    wait_attr(&r, "GateMinGate", Some("99.0.0"));
+    let jobs = r.jobs.load(Ordering::SeqCst);
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("update gate"), "{v}");
+    // a direct push too (the serve checks it)
+    let (code, v, _) = gate_json(&r, &repo, &["push"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("needs gate 99.0.0") && v["error"].as_str().unwrap().contains("update gate"), "{v}");
+    assert_eq!(r.jobs.load(Ordering::SeqCst), jobs, "nothing pushed");
+    assert_eq!(r.world.attr(&gate::record::lease_attr(&id)), None, "the refused land gave the lease back");
+
+    // an unreadable GateMinGate refuses too
+    r.world.set_attr("GateMinGate", Some("soon"));
+    wait_attr(&r, "GateMinGate", Some("soon"));
+    let (code, v, _) = gate_json(&r, &repo, &["push", "--dry-run"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("not a version"), "{v}");
+
+    // without one, a land warns; --min-gate sets it, and never above this gate
+    r.world.set_attr("GateMinGate", None);
+    wait_attr(&r, "GateMinGate", None);
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--min-gate", "99.0.0"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("lock this gate out"), "{v}");
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(v["warnings"][0].as_str().unwrap().contains("has no ServerStorage.GateMinGate"), "{v}");
+    let mine = env!("CARGO_PKG_VERSION");
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--min-gate", mine]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["minGate"], mine);
+    assert_eq!(r.world.attr("GateMinGate").as_deref(), Some(mine));
+    assert_eq!(src(&r, "ReplicatedStorage.TS.B").as_deref(), Some("return 'b'\n"));
+    // and with it set, pushes go in without the warning
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["warnings"], json!([]));
 }
