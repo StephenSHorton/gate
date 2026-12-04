@@ -201,9 +201,9 @@ section { padding-block: var(--space) 0; }
 .section-intro { margin-top: 1.25rem; color: var(--ink-2); max-width: var(--measure); font-size: 1.08rem; }
 
 /* how it works */
-.diagram { margin-top: 3.5rem; }
+.diagram { margin: 3.5rem 0 0; }
 .diagram svg { width: 100%; height: auto; display: block; overflow: visible; }
-.diagram .tall { display: none; max-width: 24rem; margin-inline: auto; }
+.diagram .tall { display: none; max-width: 18rem; margin-inline: auto; }
 @media (width < 40rem) {
   .diagram .wide { display: none; }
   .diagram .tall { display: block; }
@@ -237,9 +237,9 @@ section { padding-block: var(--space) 0; }
   100% { transform: translateX(180px); }
 }
 @keyframes pass-down {
-  0%   { transform: translateY(-120px); }
+  0%   { transform: translateY(-118px); }
   35%, 65% { transform: translateY(0); }
-  100% { transform: translateY(120px); }
+  100% { transform: translateY(62px); }
 }
 
 .steps {
@@ -333,7 +333,8 @@ section { padding-block: var(--space) 0; }
 .site-foot p { max-width: 48ch; }
 
 /* ---------- document pages (privacy, terms, 404) ---------- */
-.doc { max-width: var(--measure); padding-block: clamp(2.5rem, 7vw, 5rem) 0; }
+.doc { padding-block: clamp(2.5rem, 7vw, 5rem) 0; }
+.doc > * { max-width: var(--measure); } /* text column sits on the same left edge as the header */
 .doc h1 { font-size: clamp(2.4rem, 7vw, 3.6rem); font-weight: 700; }
 .doc h2 { font-size: 1.45rem; margin-top: 2.75rem; }
 .doc p, .doc ul { margin-top: 1rem; color: var(--ink); }
