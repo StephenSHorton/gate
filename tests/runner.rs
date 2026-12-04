@@ -165,6 +165,36 @@ fn wait_and_exit_code() {
     }
 }
 
+/// The hard CPU cap holds a job that wants every core to its share of the whole machine.
+#[test]
+fn the_cpu_cap_holds_a_busy_job_to_its_share() {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut opts = LaunchOptions::new(fake_studio(), vec!["--spin-threads".into(), cores.to_string().into(), "--sleep-ms".into(), "5000".into()]);
+    opts.desktop = TEST_DESKTOP.into();
+    opts.process_memory_cap_mb = Some(256);
+    opts.cpu_cap_percent = Some(10);
+    let job = runner::launch(&opts).expect("launch the fake Studio");
+    assert_eq!(job.cpu_cap_percent().unwrap(), Some(10));
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_secs(3));
+    let used = job.cpu_time().unwrap().as_secs_f64();
+    let wall = start.elapsed().as_secs_f64() + 0.5; // the spin starts a moment before `launch` returns
+    // Uncapped it would use about cores x wall; capped, 10% of that. Allow 2.5x for timing.
+    let allowed = 0.10 * cores as f64 * wall * 2.5;
+    eprintln!("cpu cap 10%: {used:.2} s CPU in {wall:.1} s on {cores} cores (uncapped would be ~{:.1})", cores as f64 * wall);
+    assert!(used <= allowed, "{used:.2} s CPU in {wall:.1} s on {cores} cores, cap 10% allows ~{:.2}", allowed / 2.5);
+    assert!(used > 0.05, "the fake never spun ({used:.3} s)");
+    job.kill().unwrap();
+
+    // No cap asked: Windows holds none.
+    let mut opts = LaunchOptions::new(fake_studio(), vec!["--sleep-ms".into(), "100".into()]);
+    opts.desktop = TEST_DESKTOP.into();
+    opts.cpu_cap_percent = None;
+    let job = runner::launch(&opts).unwrap();
+    assert_eq!(job.cpu_cap_percent().unwrap(), None);
+    assert_eq!(job.wait(Duration::from_secs(20)), Some(0));
+}
+
 #[test]
 fn kill_process_only_touches_its_own_job() {
     let dir = scratch("killone");
