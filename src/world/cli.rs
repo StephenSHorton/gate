@@ -546,7 +546,12 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
             let Some(r) = first.get(&id) else { continue };
             let ours = &work.iter().find(|w| w.spec["id"] == id.as_str()).unwrap().ours;
             let fin = second.get(&id).unwrap_or(r);
-            u["applied"] = json!(r.applied);
+            // a whole-unit write that went in counts as one applied op (it reports no per-op
+            // results): the insert of a missing unit, a planned whole replace, the second pass
+            let spec = &work.iter().find(|w| w.spec["id"] == id.as_str()).unwrap().spec;
+            let whole_first = usize::from((spec["insertUnit"] == true || spec["whole"] == true) && r.written);
+            let second_pass = second.get(&id).map_or(0, |s| s.applied + usize::from(s.written));
+            u["applied"] = json!(r.applied + whole_first + second_pass);
             u["failed"] = json!(r.failed);
             for w in fin.ref_warnings.iter() {
                 warnings.push(format!("{id}: {w}"));

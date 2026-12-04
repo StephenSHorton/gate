@@ -164,7 +164,7 @@ The shared place has to be open in the person's Studio with the Gate plugin conn
 | `the build ... failed` (exit 1) | `main` doesn't build in a clean checkout (a file you didn't commit, say). | Fix it on your branch, fast-forward `main`, land again. |
 | `pushed, but couldn't record the land` (exit 1) | The record or the lease changed during the push (another PC's land got in). | `gate land` again; it re-checks against that land. |
 
-The record lives in the place, so a land from another PC (a collaborator's own gate) is guarded the same way as one from yours, as long as their gate is 0.4.0 or newer. Never set `--min-gate` yourself: raising `GateMinGate` locks out the other PCs until they update, so it's the person's call.
+The record lives in the place, so a land from another PC (a collaborator's own gate) is guarded the same way as one from yours, as long as their gate is 0.4.0 or newer. Owned world units need 0.5.0 or newer on every PC: a land with 0.4.0 drops the units' stamps from the record, and the next land then refuses them. So when a place starts using owned units, tell the person it should get `GateMinGate` 0.5.0 (`gate land --min-gate 0.5.0`, once every PC that lands or pushes there has updated). Never set `--min-gate` yourself: raising `GateMinGate` locks out the other PCs until they update, so it's the person's call.
 
 ### 9. Finish
 

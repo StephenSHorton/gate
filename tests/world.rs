@@ -971,7 +971,8 @@ fn a_unit_built_in_a_copy_reaches_git_in_words_and_pushes_back_byte_equal() {
     assert!(place_b.lock().unwrap().unit_root("plinth").is_empty(), "a dry run changed the copy");
     let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b"]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!((units(&v)[0]["state"].as_str(), units(&v)[0]["exact"].as_bool()), (Some("pushed"), Some(true)), "{v}");
+    // the whole-unit insert counts as one applied write (live W4a test: it said 0)
+    assert_eq!((units(&v)[0]["state"].as_str(), units(&v)[0]["exact"].as_bool(), units(&v)[0]["applied"].as_u64()), (Some("pushed"), Some(true), Some(1)), "{v}");
     assert_eq!(place_b.lock().unwrap().unit_bytes("plinth"), v2, "the pushed unit doesn't serialize to the committed blob");
     let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b"]);
     assert_eq!((code, units(&v)[0]["state"].as_str(), units(&v)[0]["ops"].as_u64()), (0, Some("unchanged"), Some(0)), "{v}");
@@ -1007,6 +1008,18 @@ fn a_unit_built_in_a_copy_reaches_git_in_words_and_pushes_back_byte_equal() {
     assert!(units(&v)[0]["changes"].to_string().contains("Anchored true -> false"), "{v}");
     let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b", "--force"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pushed")), "{v}");
+    assert_eq!(place_b.lock().unwrap().unit_bytes("plinth"), v2);
+    // a part added in copy b has no GateId, so the push replaces the unit whole: one applied write
+    {
+        let mut p = place_b.lock().unwrap();
+        let plinth = p.at("Workspace.Plinth");
+        p.dom.insert(plinth, part("Extra", [6.0, 0.5, 0.0], [1, 2, 3]));
+    }
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b", "--force"]);
+    let u = &units(&v)[0];
+    assert_eq!(code, 0, "{v}");
+    assert!(u["whole"].is_string(), "{v}");
+    assert_eq!((u["state"].as_str(), u["exact"].as_bool(), u["replacedWhole"].as_bool(), u["applied"].as_u64()), (Some("pushed"), Some(true), Some(true), Some(1)), "{v}");
     assert_eq!(place_b.lock().unwrap().unit_bytes("plinth"), v2);
 
     // diff of two files: read-only, in words
@@ -1292,13 +1305,13 @@ fn owned_units_land_whole_into_the_shared_place_and_a_persons_edit_is_refused() 
 
     // a dry run plans the insert and writes nothing
     let (code, v, _) = land(&r, &repo, "PC-A", &["--init", "--dry-run"]);
-    assert_eq!((code, world_units(&v)[0]["action"].as_str()), (0, Some("insert")), "{v}");
+    assert_eq!((code, world_units(&v)[0]["action"].as_str(), v["state"].as_str()), (0, Some("insert"), Some("planned")), "{v}");
     assert!(shared.lock().unwrap().unit_root("shelf").is_empty());
     assert!(attrs.lock().unwrap().keys().all(|k| !k.starts_with("GateLanded_") && !k.starts_with("GateLandLease_")), "a dry run wrote the record or kept the lease: {:?}", attrs.lock().unwrap());
     // first land: the code, then the unit inserted from main's exact bytes, its Generator
     // pointed again, its stamp in the record
     let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
-    assert_eq!(code, 0, "{v}");
+    assert_eq!((code, v["state"].as_str(), v["codeAlreadyLanded"].as_bool()), (0, Some("done"), Some(false)), "{v}");
     assert_eq!(world_units(&v)[0]["state"], "inserted", "{v}");
     let blob = git_bytes(&repo, &["cat-file", "-p", "HEAD:world/units/shelf.rbxm"]);
     assert_eq!(shared.lock().unwrap().unit_bytes("shelf"), blob, "the landed unit isn't main's file");
@@ -1340,14 +1353,19 @@ fn owned_units_land_whole_into_the_shared_place_and_a_persons_edit_is_refused() 
     assert_eq!(record(&attrs)["sha"].as_str(), Some(main.as_str()));
     assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 200, 0)), "a refused unit was written");
     // landing again retries just the unit (the code is in already), still refused
+    // every land's JSON has `state`, a units-only land too (live W4a test: it had none): the
+    // record moved (`done`), though the unit was refused
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
     assert_eq!((code, v["codeAlreadyLanded"].as_bool(), world_units(&v)[0]["state"].as_str()), (2, Some(true), Some("refused")), "{v}");
+    assert_eq!((v["state"].as_str(), v["landed"].as_str(), v.get("job")), (Some("done"), Some(main.as_str()), None), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--dry-run"]);
+    assert_eq!((code, v["codeAlreadyLanded"].as_bool(), v["state"].as_str()), (2, Some(true), Some("planned")), "{v}");
     // --replace with the person's yes lands it over the edit
     let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "nope"]);
-    assert_eq!(code, 1, "{v}");
+    assert_eq!((code, v["state"].as_str()), (1, Some("failed")), "{v}");
     assert!(v["error"].as_str().unwrap().contains("owned: shelf"), "{v}");
     let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
-    assert_eq!(code, 0, "{v}");
+    assert_eq!((code, v["codeAlreadyLanded"].as_bool(), v["state"].as_str()), (0, Some(true), Some("done")), "{v}");
     assert_eq!((world_units(&v)[0]["state"].as_str(), world_units(&v)[0]["overEdits"].as_bool()), (Some("replaced"), Some(true)), "{v}");
     assert_eq!(shared.lock().unwrap().unit_bytes("shelf"), git_bytes(&repo, &["cat-file", "-p", "HEAD:world/units/shelf.rbxm"]));
     {

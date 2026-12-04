@@ -518,3 +518,76 @@ fn a_booting_studio_holds_its_ram_for_admission() {
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
+
+/// A boot timeout kills the Studio and starts it once more in the same step (the first start of
+/// a newly updated Studio can load plugins for longer than the timeout; the retry boots in
+/// seconds, live W4a test 12-04): the copy never looks down in between, and a plugin that begins
+/// then makes it up. A second timeout is final, with the log since the first launch.
+#[test]
+fn a_boot_timeout_retries_the_boot_once() {
+    let home = tmp("bootretry").join(".gate");
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let c = Copies::new(&home);
+    register(&c, "slow", None);
+    register(&c, "dead", None);
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(fake_studio());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.boot_timeout = Duration::from_millis(600);
+    cfg.log_dir = Some(logs.clone());
+    let st = Studios::new(Copies::new(&home), cfg);
+    let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+
+    // slow: times out once, is started again (new pid, still booting), then its plugin begins
+    let (code, v) = st.up("slow");
+    assert_eq!(code, 200, "{v}");
+    let first = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    let first_pid = v["pid"].as_u64().unwrap();
+    std::fs::write(logs.join("studio_slow.log"), "loading plugins\n").unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    st.tick();
+    assert!(first.exited_within(Duration::from_secs(10)), "the first Studio wasn't killed");
+    let s = state("slow");
+    assert_eq!(s["state"], "booting", "{s}");
+    assert_ne!(s["pid"].as_u64(), Some(first_pid), "{s}");
+    assert_eq!(st.hold("slow"), gate::studios::Hold::Booting);
+    assert!(s["lastKill"].as_str().unwrap().starts_with("boot timeout:"), "{s}");
+    let second = Watch::new(s["pid"].as_u64().unwrap() as u32);
+    assert!(st.copy_began("slow"));
+    assert_eq!(state("slow")["state"], "up");
+    // up now: no more boot timeouts for it
+    std::thread::sleep(Duration::from_millis(700));
+    st.tick();
+    assert!(!second.exited_within(Duration::from_millis(100)), "an up copy was killed");
+
+    // dead: its plugin never begins, so the retry times out too and the copy goes down for good
+    let (code, v) = st.up("dead");
+    assert_eq!(code, 200, "{v}");
+    std::fs::write(logs.join("studio_dead.log"), "sign-in dialog is up\n").unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    st.tick();
+    let retry = state("dead");
+    assert_eq!(retry["state"], "booting", "{retry}");
+    let retry_w = Watch::new(retry["pid"].as_u64().unwrap() as u32);
+    std::thread::sleep(Duration::from_millis(700));
+    st.tick();
+    assert!(retry_w.exited_within(Duration::from_secs(10)), "the retry wasn't killed");
+    st.tick();
+    let d = state("dead");
+    assert_eq!(d["state"], "down", "{d}");
+    let k = d["lastKill"].as_str().unwrap();
+    // the log written before the retry started still reaches the message
+    assert!(k.contains("boot timeout") && k.contains("twice") && k.contains("sign-in dialog is up"), "{k}");
+
+    let (events, _) = st.events.since(0);
+    let texts: Vec<&str> = events.iter().map(|e| e.text.as_str()).collect();
+    for part in ["copy slow: boot timeout after 0.6 s; starting it once more", "copy slow: Studio starting again (boot retry)", "copy dead: boot timeout after 0.6 s; starting it once more"] {
+        assert!(texts.iter().any(|t| t.contains(part)), "no event {part:?} in {texts:#?}");
+    }
+    assert_eq!(texts.iter().filter(|t| t.contains("copy dead: boot timeout after")).count(), 1, "{texts:#?}");
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}

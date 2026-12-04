@@ -841,8 +841,9 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
     let booted = Instant::now();
     let target = crate::server::Target::Copy(id.to_string());
     // 2. the plugin begins and finishes its first upload (the watchdog's boot timeout kills a
-    //    Studio whose plugin never begins)
-    let up = wait_for(st.cfg.boot_timeout + Duration::from_secs(60), || {
+    //    Studio whose plugin never begins, after one retry: two boot timeouts at most)
+    let boot_wait = st.cfg.boot_timeout * 2 + Duration::from_secs(60);
+    let up = wait_for(boot_wait, || {
         if st.hold(id) == crate::studios::Hold::NotHeld {
             return Some(Err(gone(st, id)));
         }
@@ -858,7 +859,7 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
     });
     match up {
         Some(r) => r?,
-        None => return Err(format!("the test Studio's Gate plugin didn't connect within {} s", (st.cfg.boot_timeout + Duration::from_secs(60)).as_secs())),
+        None => return Err(format!("the test Studio's Gate plugin didn't connect within {} s", boot_wait.as_secs())),
     }
     runs.update(id, |r| {
         r.boot_ms = Some(booted.elapsed().as_millis() as u64);

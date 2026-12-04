@@ -495,7 +495,12 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 fn finish_err(json_mode: bool, code: i32, msg: impl std::fmt::Display) -> ! {
     release_held_lease();
     if json_mode {
-        println!("{}", json!({"error": msg.to_string(), "exitCode": code}));
+        let mut v = json!({"error": msg.to_string(), "exitCode": code});
+        if IN_LAND.load(std::sync::atomic::Ordering::Relaxed) {
+            // every `gate land --json` answer carries `state` (agents.md)
+            v["state"] = json!(land_state(None, code));
+        }
+        println!("{v}");
     } else {
         eprintln!("gate: {msg}");
     }
@@ -1128,6 +1133,25 @@ fn short(c: &str) -> String {
 /// of `gate land` (`land_end`, `finish_err`) gives it back.
 static HELD_LEASE: Mutex<Option<(u16, u64, String, String)>> = Mutex::new(None);
 
+/// Set while `gate land` runs, so `finish_err` gives its JSON a `state` too.
+static IN_LAND: AtomicBool = AtomicBool::new(false);
+
+/// A land's `state` when no push report set one: `out` is the land's JSON so far (None from
+/// `finish_err`). `done` once the land went through (a units-only land, `codeAlreadyLanded`),
+/// `planned` for a dry run, `refused` (exit 2: guard, lease or record race) or `failed`.
+fn land_state(out: Option<&Value>, code: i32) -> &'static str {
+    let dry = out.is_some_and(|o| o["dryRun"] == true);
+    let landed = out.is_some_and(|o| o["landed"].is_string());
+    match code {
+        _ if landed && !dry => "done",
+        0 if dry => "planned",
+        0 => "done",
+        2 if dry && out.is_some_and(|o| o["codeAlreadyLanded"] == true) => "planned",
+        2 => "refused",
+        _ => "failed",
+    }
+}
+
 fn release_held_lease() {
     let held = HELD_LEASE.lock().ok().and_then(|mut h| h.take());
     if let Some((port, place, name, land_id)) = held {
@@ -1201,6 +1225,7 @@ fn land(a: &LandArgs) {
     use gate::record;
     let started = Instant::now();
     let jm = a.json;
+    IN_LAND.store(true, std::sync::atomic::Ordering::Relaxed);
     let project = gate::server::canonical(&a.project).unwrap_or_else(|e| {
         finish_err(jm, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", a.project.display()))
     });
@@ -1575,6 +1600,11 @@ fn already_landed(prev: &gate::land::Previous, main: &str, verdict: &gate::land:
 /// Ends `gate land`: one JSON object, or the push text plus a line.
 fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Instant) -> ! {
     release_held_lease();
+    // a push report brings its own `state`; a land that pushed no code gets one here
+    let pushed = out.get("job").is_some();
+    if out.get("state").is_none() {
+        out["state"] = json!(land_state(Some(&out), code));
+    }
     out["exitCode"] = json!(code);
     out["ms"] = json!(started.elapsed().as_millis() as u64);
     if let Some(e) = err {
@@ -1591,7 +1621,7 @@ fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Ins
             out["repoId"].as_str().unwrap_or("?")
         );
     } else {
-        if out.get("state").is_some() {
+        if pushed {
             print!("{}", push_text(&out, started.elapsed()));
         }
         if let Some(units) = out["world"]["units"].as_array().filter(|u| !u.is_empty()) {

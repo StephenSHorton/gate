@@ -416,8 +416,12 @@ fn first_land_needs_init_then_lands_and_records_main() {
     assert_eq!(code, 2, "{v}");
     assert!(v["error"].as_str().unwrap().contains("gate land --init"), "{v}");
     assert_eq!(v["ancestry"], "refused");
+    assert_eq!(v["state"], "refused", "every land JSON has a state: {v}");
     assert_eq!(landed(&repo), None);
     assert_eq!(r.jobs.load(Ordering::SeqCst), 0, "a refused land pushes nothing");
+    // an error before anything ran (finish_err) says `failed`
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--min-gate", "soon"]);
+    assert_eq!((code, v["state"].as_str()), (1, Some("failed")), "{v}");
 
     let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
     assert_eq!(code, 0, "{v}");

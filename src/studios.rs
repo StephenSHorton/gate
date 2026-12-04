@@ -253,6 +253,9 @@ struct Held {
     /// Why serve refused the copy plugin's last `begin` (an old plugin, say): told with a boot
     /// timeout, since nobody sees the hidden Studio's own message.
     refused: Option<String>,
+    /// When the first launch of this boot began: set on the one automatic retry after a boot
+    /// timeout (there is no second), and where that retry's boot timeout reads Studio's log from.
+    retry_of: Option<SystemTime>,
 }
 
 struct Inner {
@@ -417,6 +420,14 @@ impl Studios {
             }
             return (409, json!({"error": e, "retry": true}));
         }
+        self.launch(&mut inner, &entry, None)
+    }
+
+    /// Starts a hidden Studio on `entry` and holds it (`up` checked the slot and RAM first; a
+    /// boot-timeout retry takes the slot of the Studio it replaces). `retry_of`: the first
+    /// launch's start, on that retry.
+    fn launch(&self, inner: &mut Inner, entry: &CopyEntry, retry_of: Option<SystemTime>) -> Reply {
+        let id = entry.id.as_str();
         let exe = match self.studio_exe() {
             Ok(x) => x,
             Err(e) => return err(500, e),
@@ -450,15 +461,19 @@ impl Studios {
             boot_ms: None,
             seen: None,
             first_push: None,
-            test: crate::testrun::is_test(&entry),
+            test: crate::testrun::is_test(entry),
             refused: None,
+            retry_of,
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
         }
-        inner.last_kill.remove(id);
-        self.events.info(format!("{}: Studio starting", noun(id)));
-        let reply = up_reply(&entry, &h, false);
+        if retry_of.is_none() {
+            // a retry keeps the boot timeout it follows in `lastKill`
+            inner.last_kill.remove(id);
+        }
+        self.events.info(format!("{}: Studio starting{}", noun(id), if retry_of.is_some() { " again (boot retry)" } else { "" }));
+        let reply = up_reply(entry, &h, false);
         inner.held.insert(id.to_string(), h);
         (200, reply)
     }
@@ -664,17 +679,37 @@ impl Studios {
             for d in inner.guard.settle(SystemTime::now()) {
                 eprintln!("gate: Studio setting file {} changed outside any copy's exit: kept", d["file"].as_str().unwrap_or("?"));
             }
-            // Boot timeout: Studio started but the plugin never began.
-            let late: Vec<(String, SystemTime, Option<String>)> = inner
+            // Boot timeout: Studio started but the plugin never began. Killed, and started once
+            // more (the first start of a newly updated Studio can spend longer than the timeout
+            // loading plugins; the retry then boots in seconds), in the same lock hold, so
+            // nothing in between sees the copy without a Studio. Not after a refused `begin`
+            // (a retry meets the same refusal), and never twice: at most two timeouts in all.
+            let late: Vec<(String, SystemTime, Option<String>, Option<SystemTime>)> = inner
                 .held
                 .iter()
                 .filter(|(_, h)| h.state == CopyState::Booting && h.started.elapsed() >= self.cfg.boot_timeout)
-                .map(|(id, h)| (id.clone(), h.started_at, h.refused.clone()))
+                .map(|(id, h)| (id.clone(), h.started_at, h.refused.clone(), h.retry_of))
                 .collect();
-            for (id, since, refused) in late {
-                let why = self.boot_timeout_message(since, refused.as_deref());
+            for (id, since, refused, retry_of) in late {
+                let retry = refused.is_none() && retry_of.is_none();
+                let why = self.boot_timeout_message(retry_of.unwrap_or(since), refused.as_deref(), retry_of.is_some());
                 eprintln!("gate: copy {id}: {why}");
                 self.stop(&mut inner, &id, Some(&why));
+                if !retry {
+                    continue;
+                }
+                let entry = match self.copies.get(&id) {
+                    Ok(Some(e)) => e,
+                    _ => continue, // removed meanwhile: nothing to start
+                };
+                self.events.warn(format!("{}: boot timeout after {} s; starting it once more", noun(&id), self.cfg.boot_timeout.as_secs_f64()));
+                eprintln!("gate: copy {id}: starting its Studio once more after the boot timeout");
+                let (code, v) = self.launch(&mut inner, &entry, Some(since));
+                if code != 200 {
+                    let e = v["error"].as_str().unwrap_or("?").to_string();
+                    inner.last_kill.insert(id.clone(), format!("{why}. The retry after the boot timeout couldn't start: {e}"));
+                    self.events.warn(format!("{}: the boot retry couldn't start: {}", noun(&id), first_line(&e)));
+                }
             }
             // Stuck: Studio lives but its plugin stopped reporting.
             for (id, h) in inner.held.iter_mut() {
@@ -727,10 +762,14 @@ impl Studios {
         }
     }
 
-    fn boot_timeout_message(&self, since: SystemTime, refused: Option<&str>) -> String {
+    /// `since`: the first launch of this boot (a retry's message reads Studio's log from there).
+    fn boot_timeout_message(&self, since: SystemTime, refused: Option<&str>, retried: bool) -> String {
         let secs = self.cfg.boot_timeout.as_secs_f64();
         let mut why = match refused {
             Some(r) => format!("boot timeout: the Gate plugin in the copy connected within {secs} s but gate serve refused it, so gate killed its Studio: {r}"),
+            None if retried => format!(
+                "boot timeout: the Gate plugin in the copy didn't connect within {secs} s, twice (gate started Studio once more after the first timeout), so gate killed its Studio. Usually Studio isn't signed in, a dialog is waiting on the hidden desktop, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission"
+            ),
             None => format!(
                 "boot timeout: the Gate plugin in the copy didn't connect within {secs} s, so gate killed its Studio. Usually Studio isn't signed in, a dialog is waiting on the hidden desktop, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission"
             ),
