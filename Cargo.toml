@@ -30,10 +30,11 @@ flate2 = "1"
 rbx_types = "3"
 lz4_flex = "0.13"
 zstd = "0.13"
-
-[dev-dependencies]
+# World units (src/world): read Studio's rbxm to diff, hash and dump it; never written back.
 rbx_binary = "3.0.1"
 rbx_dom_weak = "4.2"
+rbx_reflection = "7"
+rbx_reflection_database = "3.0.1"
 
 # The copy runner (src/runner.rs): hidden desktop, job objects, process queries.
 [target.'cfg(windows)'.dependencies]

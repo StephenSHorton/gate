@@ -306,6 +306,8 @@ pub struct Job {
     pub ops: Vec<Op>,
     /// A record job (`POST /gate/record`) carries these instead of `ops`.
     pub record: Vec<crate::record::RecordOp>,
+    /// A world job (`POST /gate/world`) carries this instead of `ops`.
+    pub world: Option<Box<WorldWork>>,
     pub refused: Vec<Refusal>,
     pub unchanged: usize,
     pub merged: Vec<String>,
@@ -321,6 +323,22 @@ pub struct Job {
     late_ok: bool,
     /// Studio's report came after gate had marked the job failed.
     pub late: bool,
+}
+
+/// A world job's payload (`gate world`, design `world.md` W2/W3): what the plugin is sent,
+/// base ids for a pull, unit files going to the plugin and serializations coming back.
+pub struct WorldWork {
+    /// `read`, `pull` or `apply`.
+    pub kind: String,
+    /// `{kind, units}`, sent as the outbox's `world`.
+    pub spec: Value,
+    /// Per unit, base's ids (the worktree's file) for a pull's id assignment.
+    pub bases: BTreeMap<String, Vec<crate::world::ids::BaseNode>>,
+    /// Per unit, ours' rbxm for the plugin to take instances from.
+    pub outgoing: BTreeMap<String, Vec<u8>>,
+    /// Per unit, the serialization the plugin uploaded.
+    pub incoming: BTreeMap<String, Vec<u8>>,
+    parts: BTreeMap<String, BTreeMap<u64, Vec<u8>>>,
 }
 
 fn op_path(op: &Op) -> String {
@@ -353,6 +371,17 @@ impl Job {
                 let path = self.ops.get(i).map(op_path).unwrap_or_else(|| format!("op {i}"));
                 failed.push(json!({"path": path, "reason": r.get("reason").cloned().unwrap_or(Value::Null)}));
             }
+        }
+        if let Some(w) = &self.world {
+            let blobs: BTreeMap<&String, Value> = w
+                .incoming
+                .iter()
+                .map(|(u, b)| (u, json!({"bytes": b.len(), "sha256": crate::world::rbxm::sha256_hex(b)})))
+                .collect();
+            return json!({
+                "kind": "world", "worldKind": w.kind, "job": self.id, "state": self.state, "target": self.target.to_string(),
+                "copy": self.target.copy(), "results": self.results, "blobs": blobs, "error": self.error, "late": self.late,
+            });
         }
         if !self.record.is_empty() {
             // The CLI reads each op's answer (values, raw text written, server time).
@@ -927,6 +956,9 @@ impl Gate {
                 None => (404, json!({"error": "no such push"})),
             },
             ("POST", "/gate/record") => self.record(body),
+            ("POST", "/gate/world") => self.world_job(body),
+            ("POST", "/gate/world/ids") => self.world_ids(body),
+            ("POST", "/gate/world/blob") => self.world_upload(url, body),
             ("GET", "/gate/outbox") => self.outbox(&query(url, "session").unwrap_or_default()),
             ("POST", "/gate/applied") => match serde_json::from_slice::<Value>(body) {
                 Ok(v) => self.applied(v),
@@ -1350,7 +1382,11 @@ impl Gate {
         }
     }
 
-    fn archive(&mut self, job: Job) {
+    fn archive(&mut self, mut job: Job) {
+        if let Some(w) = job.world.as_deref_mut() {
+            w.outgoing.clear();
+            w.parts.clear();
+        }
         self.history.insert(job.id, job);
         while self.history.len() > HISTORY {
             self.history.pop_first();
@@ -1366,8 +1402,8 @@ impl Gate {
     fn latest_job(&self, target: &Target) -> Option<&Job> {
         self.jobs
             .get(target)
-            .filter(|j| j.record.is_empty())
-            .or_else(|| self.history.values().rev().find(|j| &j.target == target && j.record.is_empty()))
+            .filter(|j| j.record.is_empty() && j.world.is_none())
+            .or_else(|| self.history.values().rev().find(|j| &j.target == target && j.record.is_empty() && j.world.is_none()))
     }
 
     fn push_view(&self, copy: Option<&str>) -> PushView {
@@ -1440,6 +1476,7 @@ impl Gate {
             target: target.clone(),
             ops: plan.ops,
             record: vec![],
+            world: None,
             refused: plan.refused,
             unchanged: plan.unchanged,
             merged: plan.merged,
@@ -1513,6 +1550,7 @@ impl Gate {
             target: target.clone(),
             ops: vec![],
             record: ops,
+            world: None,
             refused: vec![],
             unchanged: 0,
             merged: vec![],
@@ -1530,6 +1568,168 @@ impl Gate {
         (200, report)
     }
 
+    /// `POST /gate/world {copy, kind, units, bases?, blobs?}` (the CLI's `gate world`): queues a
+    /// world job for a copy's plugin in the copy's push slot. Copies only: world edits reach the
+    /// shared place through `gate land` once it carries world (W4), and until then through Coord.
+    fn world_job(&mut self, body: &[u8]) -> (u16, Value) {
+        let v: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return refuse(400, format!("bad world request: {e}")),
+        };
+        let Some(copy) = v.get("copy").and_then(Value::as_str).filter(|c| !c.is_empty()) else {
+            return refuse(400, "gate world works in copies only (`copy`): world edits reach the shared place through gate land once it carries world (design world.md W4); until then make them in the shared Studio under Coord claims");
+        };
+        if copy.starts_with("test-") {
+            return refuse(409, format!("{copy} is a gate test place; world commands run in your own copy (gate copy new)"));
+        }
+        let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !["read", "pull", "apply"].contains(&kind) {
+            return refuse(400, format!("unknown world job kind {kind:?}"));
+        }
+        let Some(units) = v.get("units").and_then(Value::as_array).cloned() else {
+            return refuse(400, "a world request lists its `units`");
+        };
+        let target = Target::Copy(copy.to_string());
+        let Some(s) = self.sessions.get(&target).filter(|s| s.live()) else {
+            return retry(format!("copy {copy} has no live Gate plugin: it is booting, or down (gate studio up {copy})"));
+        };
+        if !s.features.iter().any(|f| f == "world") {
+            return refuse(
+                409,
+                format!("the Gate plugin in copy {copy} is older than this gate and can't run world jobs: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
+            );
+        }
+        if !s.initial_done {
+            return retry(format!("copy {copy}'s Studio is still uploading its scripts"));
+        }
+        if let Some(j) = self.jobs.get(&target) {
+            return retry(format!("job {} to {target} is still being applied", j.id));
+        }
+        let mut bases = BTreeMap::new();
+        if let Some(b) = v.get("bases").and_then(Value::as_object) {
+            for (unit, list) in b {
+                match serde_json::from_value::<Vec<crate::world::ids::BaseNode>>(list.clone()) {
+                    Ok(l) => {
+                        bases.insert(unit.clone(), l);
+                    }
+                    Err(e) => return refuse(400, format!("bad base ids for {unit}: {e}")),
+                }
+            }
+        }
+        let mut outgoing = BTreeMap::new();
+        if let Some(b) = v.get("blobs").and_then(Value::as_object) {
+            use base64::Engine;
+            for (unit, text) in b {
+                match text.as_str().map(|t| base64::engine::general_purpose::STANDARD.decode(t)) {
+                    Some(Ok(bytes)) => {
+                        outgoing.insert(unit.clone(), bytes);
+                    }
+                    _ => return refuse(400, format!("the unit file for {unit} isn't base64")),
+                }
+            }
+        }
+        self.touched(&target, "push");
+        self.next_job += 1;
+        let job = Job {
+            id: self.next_job,
+            target: target.clone(),
+            ops: vec![],
+            record: vec![],
+            world: Some(Box::new(WorldWork {
+                kind: kind.into(),
+                spec: json!({"kind": kind, "units": units}),
+                bases,
+                outgoing,
+                incoming: BTreeMap::new(),
+                parts: BTreeMap::new(),
+            })),
+            refused: vec![],
+            unchanged: 0,
+            merged: vec![],
+            state: JobState::Queued,
+            sent_at: None,
+            sent_session: None,
+            results: vec![],
+            error: None,
+            project: PathBuf::new(),
+            late_ok: false,
+            late: false,
+        };
+        let report = job.report();
+        self.jobs.insert(target, job);
+        (200, report)
+    }
+
+    /// The world job `job` that `session`'s plugin is working on.
+    fn world_work(&mut self, session: &str, job: u64) -> Option<&mut WorldWork> {
+        self.jobs
+            .values_mut()
+            .find(|j| j.id == job && j.state == JobState::Sent && j.sent_session.as_deref() == Some(session))
+            .and_then(|j| j.world.as_deref_mut())
+    }
+
+    /// `POST /gate/world/ids {session, job, unit, nodes}` (plugin, during a pull): which
+    /// `GateId` each instance gets (see `world::ids`). Answers `{set: [[index, id]],
+    /// refused: [[index, why]]}`, indexes into `nodes` from 0.
+    fn world_ids(&mut self, body: &[u8]) -> (u16, Value) {
+        let v: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return refuse(400, format!("bad ids request: {e}")),
+        };
+        let session = v["session"].as_str().unwrap_or("").to_string();
+        let unit = v["unit"].as_str().unwrap_or("").to_string();
+        let nodes: Vec<crate::world::ids::ScanNode> = match serde_json::from_value(v["nodes"].clone()) {
+            Ok(n) => n,
+            Err(e) => return refuse(400, format!("bad ids request nodes: {e}")),
+        };
+        let Some(w) = v["job"].as_u64().and_then(|j| self.world_work(&session, j)) else {
+            return refuse(404, "no such world job in flight for this session");
+        };
+        let base = w.bases.get(&unit).cloned().unwrap_or_default();
+        let a = crate::world::ids::assign(&nodes, &base, &mut crate::world::ids::fresh_id);
+        (200, json!({"set": a.set, "refused": a.refused}))
+    }
+
+    /// `POST /gate/world/blob?session=&job=&unit=&part=&parts=` (plugin): one part of a unit's
+    /// serialization, the raw bytes as the body (parts of up to 1 MB, from 0).
+    fn world_upload(&mut self, url: &str, body: &[u8]) -> (u16, Value) {
+        let q = |k: &str| query(url, k).unwrap_or_default();
+        let (session, unit) = (q("session"), q("unit"));
+        let (Ok(job), Ok(part), Ok(parts)) = (q("job").parse::<u64>(), q("part").parse::<u64>(), q("parts").parse::<u64>()) else {
+            return refuse(400, "a blob upload names job, unit, part and parts");
+        };
+        let Some(w) = self.world_work(&session, job) else {
+            return refuse(404, "no such world job in flight for this session");
+        };
+        let got = w.parts.entry(unit.clone()).or_default();
+        got.insert(part, body.to_vec());
+        if got.len() as u64 >= parts && (0..parts).all(|k| got.contains_key(&k)) {
+            let whole: Vec<u8> = got.values().flat_map(|b| b.iter().copied()).collect();
+            w.parts.remove(&unit);
+            w.incoming.insert(unit, whole);
+        }
+        (200, json!({"ok": true}))
+    }
+
+    /// `GET /gate/world/blob?job=&unit=[&session=]`: with `session` (the plugin, during the job)
+    /// ours' rbxm the job carries; without (the CLI, after it) the serialization the plugin
+    /// uploaded. Raw bytes.
+    pub fn world_download(&self, url: &str) -> Result<Vec<u8>, (u16, Value)> {
+        let unit = query(url, "unit").unwrap_or_default();
+        let job = query(url, "job").and_then(|j| j.parse::<u64>().ok()).unwrap_or(0);
+        let missing = || refuse(404, format!("job {job} holds no unit file for {unit}"));
+        match query(url, "session") {
+            Some(session) => {
+                let j = self.jobs.values().find(|j| j.id == job && j.sent_session.as_deref() == Some(session.as_str())).ok_or_else(missing)?;
+                j.world.as_ref().and_then(|w| w.outgoing.get(&unit)).cloned().ok_or_else(missing)
+            }
+            None => {
+                let j = self.find_job(job).ok_or_else(missing)?;
+                j.world.as_ref().and_then(|w| w.incoming.get(&unit)).cloned().ok_or_else(missing)
+            }
+        }
+    }
+
     fn outbox(&mut self, session: &str) -> (u16, Value) {
         let Some(target) = self.target_of_session(session) else {
             return (409, json!({"error": "unknown session"}));
@@ -1541,7 +1741,9 @@ impl Gate {
                 j.state = JobState::Sent;
                 j.sent_at = Some(Instant::now());
                 j.sent_session = Some(session.to_string());
-                if j.record.is_empty() {
+                if let Some(w) = &j.world {
+                    (200, json!({"job": j.id, "world": w.spec}))
+                } else if j.record.is_empty() {
                     (200, json!({"job": j.id, "ops": j.ops}))
                 } else {
                     (200, json!({"job": j.id, "ops": j.record, "record": true}))
@@ -1848,6 +2050,17 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
         let method = req.method().as_str().to_string();
         let url = req.url().to_string();
         let path = url.split('?').next().unwrap_or(&url).to_string();
+        if method == "GET" && path == "/gate/world/blob" {
+            let got = gate.lock().unwrap().world_download(&url);
+            match got {
+                Ok(bytes) => {
+                    let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..]).unwrap();
+                    let _ = req.respond(tiny_http::Response::from_data(bytes).with_header(header));
+                }
+                Err((status, value)) => respond(req, status, value),
+            }
+            continue;
+        }
         if path == "/gate/test" || path == "/gate/test/result" {
             let (status, value) = match (method.as_str(), path.as_str()) {
                 ("POST", "/gate/test") => crate::testrun::start(&gate, &body),

@@ -1,0 +1,31 @@
+//! World units: instance subtrees that live in git as the rbxm Studio wrote (design
+//! `docs/design/world.md`, steps W2 and W3).
+//!
+//! - `files`: the `world/` folder a project names (`"gate": {"world": "world"}`), `units.json`,
+//!   `units/<id>.rbxm`, the `.gitattributes` line and the textconv driver.
+//! - `rbxm`: the chunk walk and the hash (sha256 over the header and every chunk unpacked, so a
+//!   change of compressor isn't a change).
+//! - `tree`: a unit read for diffing, keyed by `GateId`; every `PROP` chunk is either decoded to
+//!   values or kept as an opaque chunk compared by its bytes.
+//! - `text`: the textconv dump `git diff` shows, and changes in words.
+//! - `ids`: ids given out at pull (ordinal inheritance from base, duplicates resolved).
+//! - `value`: tagged JSON for the values ops carry (floats as exact decimal strings).
+//! - `diff`: what changed between two trees, and the op plan that makes a copy's unit match a
+//!   file.
+//! - `cli`: `gate world ...`.
+//!
+//! gate never writes an rbxm from Rust: the bytes in git are the bytes Studio serialized.
+
+pub mod cli;
+pub mod diff;
+pub mod files;
+pub mod ids;
+pub mod rbxm;
+pub mod text;
+pub mod tree;
+pub mod value;
+
+/// The attribute that names an instance inside a unit.
+pub const GATE_ID: &str = "GateId";
+/// The attribute (and tag) on a unit's root: its unit id.
+pub const GATE_UNIT: &str = "GateUnit";
