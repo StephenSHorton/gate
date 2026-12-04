@@ -13,6 +13,7 @@
 //! - `diff`: what changed between two trees, and the op plan that makes a copy's unit match a
 //!   file.
 //! - `cli`: `gate world ...`.
+//! - `land`: owned units landed into the shared place by `gate land` (W4a).
 //!
 //! gate never writes an rbxm from Rust: the bytes in git are the bytes Studio serialized.
 
@@ -20,6 +21,7 @@ pub mod cli;
 pub mod diff;
 pub mod files;
 pub mod ids;
+pub mod land;
 pub mod rbxm;
 pub mod text;
 pub mod tree;

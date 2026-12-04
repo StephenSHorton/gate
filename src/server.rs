@@ -134,6 +134,21 @@
 //! - The plugin refuses world jobs outside a copy. Every push, record and world job that writes
 //!   runs in its own ChangeHistory recording (W-S10).
 //!
+//! Owned units (W4a, additive, no protocol bump):
+//! - `begin` gains `"worldLand"` in `features` (a plugin that lands owned units).
+//! - `POST /gate/world {place, shared: true, gate, kind: "read" | "apply", units, blobs?}` (the
+//!   CLI's `gate land`) queues a world job in the real place's push slot, `{job, world: {kind,
+//!   units, shared: true}}` in the outbox. Refused: a copy and a place both, `shared` with a copy
+//!   (or a place without it), `pull`, a plugin without `worldLand`, and an apply a place's
+//!   `GateMinGate` keeps out (like a push). The plugin refuses a shared job in a copy and a copy
+//!   job in a real place.
+//! - Apply units carry `insertUnit` or `whole` (with `expectFp`) and `refs: [{instance,
+//!   property, target}]`; the plugin points each reference again after the write (a missing
+//!   target is one of the unit's `refWarnings`). A pull's result gains `refs`, the outside
+//!   references it found.
+//! - Derived subtrees (`GeneratedFolder` under `ProceduralModel`) get no `GateId`s and are never
+//!   scanned or merged.
+//!
 //! `gate test` (no protocol bump of its own; see `testrun`):
 //! - `begin` gains `features: ["test"]` (a plugin that can run tests). A test copy (registry
 //!   `kind: "test"`) has no source place: its pushes skip the `servePlaceIds` check, get
@@ -1784,20 +1799,15 @@ impl Gate {
         (200, report)
     }
 
-    /// `POST /gate/world {copy, kind, units, bases?, blobs?}` (the CLI's `gate world`): queues a
-    /// world job for a copy's plugin in the copy's push slot. Copies only: world edits reach the
-    /// shared place through `gate land` once it carries world (W4), and until then through Coord.
+    /// `POST /gate/world {copy | place + shared, kind, units, bases?, blobs?, gate?}` (the CLI's
+    /// `gate world`, and `gate land` for owned units): queues a world job in the target's push
+    /// slot. `gate world` works in copies only; `gate land` reads and lands owned units in the
+    /// real place (`place`, `shared: true`, kinds `read` and `apply`, W4a).
     fn world_job(&mut self, body: &[u8]) -> (u16, Value) {
         let v: Value = match serde_json::from_slice(body) {
             Ok(v) => v,
             Err(e) => return refuse(400, format!("bad world request: {e}")),
         };
-        let Some(copy) = v.get("copy").and_then(Value::as_str).filter(|c| !c.is_empty()) else {
-            return refuse(400, "gate world works in copies only (`copy`): world edits reach the shared place through gate land once it carries world (design world.md W4); until then make them in the shared Studio under Coord claims");
-        };
-        if copy.starts_with("test-") {
-            return refuse(409, format!("{copy} is a gate test place; world commands run in your own copy (gate copy new)"));
-        }
         let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
         if !["read", "pull", "apply"].contains(&kind) {
             return refuse(400, format!("unknown world job kind {kind:?}"));
@@ -1805,18 +1815,57 @@ impl Gate {
         let Some(units) = v.get("units").and_then(Value::as_array).cloned() else {
             return refuse(400, "a world request lists its `units`");
         };
-        let target = Target::Copy(copy.to_string());
-        let Some(s) = self.sessions.get(&target).filter(|s| s.live()) else {
-            return retry(format!("copy {copy} has no live Gate plugin: it is booting, or down (gate studio up {copy})"));
+        let copy = v.get("copy").and_then(Value::as_str).filter(|c| !c.is_empty());
+        let place = v.get("place").and_then(Value::as_u64).filter(|p| *p != 0);
+        let shared = v.get("shared") == Some(&json!(true));
+        let target = match (copy, place, shared) {
+            (Some(_), Some(_), _) | (Some(_), None, true) => {
+                return refuse(400, "a world request names a copy or (gate land, shared: true) the real place, never both: gate world works in copies, gate land in the shared place");
+            }
+            (Some(copy), None, false) => {
+                if copy.starts_with("test-") {
+                    return refuse(409, format!("{copy} is a gate test place; world commands run in your own copy (gate copy new)"));
+                }
+                Target::Copy(copy.to_string())
+            }
+            (None, Some(place), true) => {
+                if kind == "pull" {
+                    return refuse(400, "nothing pulls from the shared place: owned units are built in copies (gate world pull there) and reach the shared place through gate land");
+                }
+                Target::Place(place)
+            }
+            _ => {
+                return refuse(400, "gate world works in copies only (`copy`): owned units reach the shared place through gate land; other world edits there are made in the shared Studio under Coord claims");
+            }
         };
-        if !s.features.iter().any(|f| f == "world") {
+        let Some(s) = self.sessions.get(&target).filter(|s| s.live()) else {
+            return match &target {
+                Target::Copy(copy) => retry(format!("copy {copy} has no live Gate plugin: it is booting, or down (gate studio up {copy})")),
+                _ => refuse(409, format!("{target} isn't connected to this gate serve: {NO_STUDIO}")),
+            };
+        };
+        let feature = if shared { "worldLand" } else { "world" };
+        if !s.features.iter().any(|f| f == feature) {
             return refuse(
                 409,
-                format!("the Gate plugin in copy {copy} is older than this gate and can't run world jobs: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
+                match &target {
+                    Target::Copy(copy) => format!("the Gate plugin in copy {copy} is older than this gate and can't run world jobs: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
+                    _ => format!("the Gate plugin in {target}'s Studio is older than this gate and can't land owned units: run `gate plugin install` on that PC and restart its Studio, then land again (the code part can land without them: remove `owned` from main's units.json meanwhile)"),
+                },
             );
         }
         if !s.initial_done {
-            return retry(format!("copy {copy}'s Studio is still uploading its scripts"));
+            return retry(format!("{target}'s Studio is still uploading its scripts"));
+        }
+        // GateMinGate: a gate the place keeps out writes nothing into it.
+        if shared && kind == "apply" {
+            let min = s.gate_attrs.get(crate::record::MIN_GATE_ATTR).map(String::as_str);
+            let client = v.get("gate").and_then(Value::as_str).unwrap_or("0.0.0");
+            for mine in [env!("CARGO_PKG_VERSION"), client] {
+                if let Some(why) = crate::record::min_gate_refusal(min, mine) {
+                    return refuse(409, why);
+                }
+            }
         }
         if let Some(j) = self.jobs.get(&target) {
             return retry(format!("job {} to {target} is still being applied", j.id));
@@ -1853,7 +1902,7 @@ impl Gate {
             record: vec![],
             world: Some(Box::new(WorldWork {
                 kind: kind.into(),
-                spec: json!({"kind": kind, "units": units}),
+                spec: if shared { json!({"kind": kind, "units": units, "shared": true}) } else { json!({"kind": kind, "units": units}) },
                 bases,
                 outgoing,
                 incoming: BTreeMap::new(),

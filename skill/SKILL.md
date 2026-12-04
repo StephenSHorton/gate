@@ -10,7 +10,7 @@ One Team Create place, the **shared place**, is where everything merges. You don
 - **your branch**, in its own git worktree: all code, edited as files.
 - **your copy**: a local `.rbxl` of the shared place (`gate-<card>.rbxl`), opened by a hidden Studio that `gate serve` starts on its own desktop. You push into it, playtest in it and break it freely. Nobody else sees it, and nothing in it reaches the shared place.
 
-Code reaches the shared place only through `main` and `gate land`. World edits (parts, models, terrain, lighting, UI instances) are the exception: they can be built in your copy and kept in git as units (`gate world`), but they don't reach the shared place through `gate land` yet, so there they are still made live under Coord claims (see "World edits").
+Code reaches the shared place only through `main` and `gate land`. So do **owned world units** (models and buildings built in your copy and kept in git, see "World"). Other world edits (terrain, lighting, anything not in an owned unit) are still made live in the shared place under Coord claims (see "World edits").
 
 Throughout this skill:
 - "your card" is your Hearth card ref (for example `boxes#7`); `<card>` is its id form for gate (`boxes-7`: lowercase letters, digits and `-`)
@@ -205,11 +205,19 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 | `lastKill: boot timeout: ... connected ... but gate serve refused it: plugin speaks protocol ...` | the Gate plugin installed in Studio is older (or newer) than this gate | tell the person: `gate plugin install` (copy Studios load it at their next start) |
 | `lastKill: Studio exited by itself (exit code 0x80000003)` | Studio crashed (often out of graphics memory) | `gate studio up` again; if it repeats, fewer copies |
 
+## World
+
+**In your copy, world goes in git as units.** Build a model in your copy, then `gate world add Workspace.Map.Harbor --owned` (needs `"gate": {"world": "world"}` in the project file) and commit `world/`. gate sets git up itself: it writes the `.gitattributes` line at the top of the repo and sets `diff.gate-world.textconv`; commit `.gitattributes` with the unit. After that, `gate world pull` takes what you built since, `gate world status` says whether the copy and the file differ, and `gate world push` puts the files into a copy (a new copy, after merging `main`, after a checkout). `git diff` reads units in words. A push refuses a unit edited in the copy since its last pull or push: pull it first, or `--force` to throw those edits away. Details: docs/agents.md "World".
+
+**Owned units land with the code.** A unit added with `--owned` reaches the shared place through `gate land`: after the code, whole, exactly the bytes in `main`, only if nobody edited it there since the last land. Then:
+
+- **One unit per exhibit or building**, at its own path (`Workspace.Gym.Exhibits.Pinball`). **Never a unit for a shared parent** (`Workspace.Gym.Exhibits` itself): units don't nest and the parent is everyone's.
+- **Generators are deterministic and built around the centre of `Size`:** a `ProceduralModel`'s output (its `GeneratedFolder`) depends only on its properties and the generator, and is laid out around the model's centre, so it lands the same wherever the unit stands. gate keeps that folder in the bytes, and a land never counts a change there as an edit (Studio regenerates it); `git diff` shows it as `derived: N instances`. In your copy a regeneration still reads as an edit: `gate world pull` after changing a generator. The `Generator` module stays code in git; the reference to it is re-pointed after each land and copy push (a missing module is a warning).
+- **Never hand-place or hand-edit an owned unit in the shared place**, not even to fix it: change it in your copy, pull, commit, merge to `main`, land. A land that finds it edited there exits 2 for that unit (the code still lands) and lists what changed: tell the lead or the person; `gate land --replace <unit>` overwrites only with the person's yes.
+
 ## World edits
 
-**In your copy, world goes in git as units.** Build a model in your copy, then `gate world add Workspace.Map.Harbor` (needs `"gate": {"world": "world"}` in the project file) and commit `world/`. After that, `gate world pull` takes what you built since, `gate world status` says whether the copy and the file differ, and `gate world push` puts the files into a copy (a new copy, after merging `main`, after a checkout). `git diff` reads units in words. A push refuses a unit edited in the copy since its last pull or push: pull it first, or `--force` to throw those edits away. Details: docs/agents.md "World".
-
-**In the shared place, world still goes live.** `gate land` doesn't carry units yet, so the change reaches the shared place only by making it **live in the shared place** (its `studio_id`) under Coord claims, as before. Keep those edits as small and as few as you can:
+**Outside owned units, the shared place's world still goes live**: make the change **live in the shared place** (its `studio_id`) under Coord claims, as before. Keep those edits as small and as few as you can:
 
 - **Generated content stays code:** builder code in git (`tools/*.luau`). Run it in your copy to try it and lint it, then in the shared place under a claim to land it. It checks `Coord.mayEdit` at the top, rebuilds only paths you hold, and is safe to re-run.
 - **A world change shows up in a copy** only after the shared place's next autosave (about 4 minutes) and a new copy: `gate copy rm <card>` then `gate copy new --id <card>` and `gate studio up <card>`.

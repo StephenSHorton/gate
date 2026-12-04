@@ -583,7 +583,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world" }
+	body.features = { "test", "world", "worldLand" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -1326,9 +1326,15 @@ end
 --   pull:  marks the instance at the unit's path if no instance is marked yet, gives ids
 --          (POST world/ids with the scan; gate decides), serializes, uploads, stamps.
 --   apply: ops (insert, move, replace, set, attr, tags, delete; each a compare-and-swap), or the
---          whole unit (whole, insertUnit) from the file gate sends (GET world/blob); then
---          serializes, uploads and stamps.
+--          whole unit (whole, insertUnit) from the file gate sends (GET world/blob); then points
+--          the unit's references out of it again (u.refs, by target path), serializes, uploads
+--          and stamps.
 -- The serialization counts once two in a row agree (0.5 s apart), as W-S1 found.
+-- `gate land` sends owned units to the real place (W4a) as {kind = read | apply, shared = true}:
+-- the same read and whole-unit apply, never in a copy, never stamped here (gate keeps the
+-- stamps in the landed record), all of one land in one ChangeHistory recording.
+-- Derived subtrees (DERIVED: a GeneratedFolder under a ProceduralModel, which Studio regenerates)
+-- are never scanned, given ids or merged; they stay in the bytes.
 local CollectionService = game:GetService("CollectionService")
 local SerializationService = game:GetService("SerializationService")
 local GATE_ID = "GateId"
@@ -1338,7 +1344,15 @@ local WORLD_FOLDER = "GateWorld"
 local ASSEMBLY = { CFrame = true, C0 = true, C1 = true, PivotOffset = true }
 -- Reference properties re-pointed after inserts and replaces (from the file's instances, or
 -- from a replaced instance, to the copy's instance with the same GateId).
-local REF_PROPS = { "Part0", "Part1", "PrimaryPart", "Attachment0", "Attachment1", "Adornee", "Value" }
+local REF_PROPS = { "Part0", "Part1", "PrimaryPart", "Attachment0", "Attachment1", "Adornee", "Value", "Generator" }
+-- parent class -> child class whose subtree is derived (src/world/tree.rs DERIVED)
+local DERIVED = { ProceduralModel = { GeneratedFolder = true } }
+
+local function derivedRoot(i: Instance): boolean
+	local p = i.Parent
+	local kids = p and DERIVED[p.ClassName]
+	return kids ~= nil and kids[i.ClassName] == true
+end
 
 local function requestRaw(method: string, path: string, body: string?): (boolean, number, string)
 	local ok, res = pcall(HttpService.RequestAsync, HttpService, {
@@ -1501,7 +1515,7 @@ end
 local function scan(root: Instance): ({ any }, { Instance })
 	local nodes, insts = {}, {}
 	local function visit(i: Instance, parent: number)
-		if not i.Archivable then
+		if not i.Archivable or derivedRoot(i) then
 			return
 		end
 		table.insert(insts, i)
@@ -1516,18 +1530,26 @@ local function scan(root: Instance): ({ any }, { Instance })
 	return nodes, insts
 end
 
+-- `i` and its descendants, derived subtrees left out (as `scan` and src/world/tree.rs do: a
+-- generator's clones may carry GateIds of their templates, and must never stand in for them).
+local function eachOwnInstance(i: Instance, fn: (Instance) -> ())
+	if derivedRoot(i) then
+		return
+	end
+	fn(i)
+	for _, c in i:GetChildren() do
+		eachOwnInstance(c, fn)
+	end
+end
+
 local function byGid(root: Instance): { [string]: Instance }
 	local m = {}
-	local function add(i: Instance)
+	eachOwnInstance(root, function(i)
 		local g = i:GetAttribute(GATE_ID)
 		if type(g) == "string" and m[g] == nil then
 			m[g] = i
 		end
-	end
-	add(root)
-	for _, d in root:GetDescendants() do
-		add(d)
-	end
+	end)
 	return m
 end
 
@@ -1674,16 +1696,12 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { a
 	local file = if ours then byGid(ours) else {}
 	local results = {}
 	local function track(i: Instance)
-		local g = gidOf(i)
-		if g then
-			live[g] = i
-		end
-		for _, d in i:GetDescendants() do
-			g = gidOf(d)
+		eachOwnInstance(i, function(d)
+			local g = gidOf(d)
 			if g then
 				live[g] = d
 			end
-		end
+		end)
 	end
 	local function setOne(op: any): string?
 		local inst = live[op.gid]
@@ -1873,15 +1891,169 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { a
 	return results
 end
 
--- One unit of a world job. Returns its result for gate serve.
-local function worldUnit(forSession: string, job: number, kind: string, u: any): { [string]: any }
-	local root, why = findUnit(u, kind == "pull")
+-- `i`'s path from the unit's root, the root's name first.
+local function pathInUnit(root: Instance, i: Instance): string
+	local names = {}
+	local at: Instance? = i
+	while at and at ~= root do
+		table.insert(names, 1, at.Name)
+		at = at.Parent
+	end
+	table.insert(names, 1, root.Name)
+	return table.concat(names, ".")
+end
+
+-- Why a dot path can't name `i` again (from the DataModel, or below `top` when given): a name on
+-- the way holds a dot, or a sibling has the same name. Nil when it can.
+local function pathProblem(i: Instance, top: Instance?): string?
+	local at: Instance? = i
+	while at and at ~= (top or game) do
+		local here = at :: Instance
+		if string.find(here.Name, ".", 1, true) then
+			return string.format("the name %q holds a dot", here.Name)
+		end
+		local p = here.Parent
+		if p then
+			local n = 0
+			for _, c in p:GetChildren() do
+				if c.Name == here.Name then
+					n += 1
+				end
+			end
+			if n > 1 then
+				return n .. " instances are at " .. pathOf(here)
+			end
+		end
+		at = p
+	end
+	return nil
+end
+
+-- The instance at `rel` (root's name first) below the unit's root, and why not when ambiguous.
+local function findInUnit(root: Instance, rel: string): (Instance?, string?)
+	local parts = string.split(rel, ".")
+	local at = root
+	for k = 2, #parts do
+		local hits, found = 0, nil
+		for _, c in at:GetChildren() do
+			if c.Name == parts[k] then
+				hits += 1
+				found = c
+			end
+		end
+		if hits == 0 then
+			return nil, nil
+		elseif hits > 1 then
+			return nil, hits .. " instances are at " .. table.concat(parts, ".", 1, k)
+		end
+		at = found
+	end
+	return at, nil
+end
+
+-- References from the unit's instances (derived subtrees left out) to instances outside it:
+-- serialization writes them as nil, so gate records them at pull (units/<id>.refs.json), and a
+-- land stamps them. One whose target or holder no dot path names alone is left out (a warning
+-- into `warnings`, when given).
+local function outsideRefs(root: Instance, insts: { Instance }, warnings: { string }?): { any }
+	local out = {}
+	for _, i in insts do
+		for _, prop in REF_PROPS do
+			local ok, v = pcall(function()
+				return (i :: any)[prop]
+			end)
+			if ok and typeof(v) == "Instance" and v ~= root and not v:IsDescendantOf(root) and v:IsDescendantOf(game) then
+				local holder = gidOf(i)
+				local problem = pathProblem(v)
+				if not holder then
+					problem = problem or pathProblem(i, root)
+					holder = "path:" .. pathInUnit(root, i)
+				end
+				if problem then
+					if warnings then
+						table.insert(warnings, pathOf(i) .. "." .. prop .. " -> " .. pathOf(v) .. " isn't recorded: " .. problem .. " (rename so the path names one instance)")
+					end
+				else
+					table.insert(out, { instance = holder, property = prop, target = pathOf(v) })
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- The instance holding recorded reference `x` in the unit, and why not.
+local function refHolder(root: Instance, live: { [string]: Instance }, x: any): (Instance?, string?)
+	local rel = if type(x.instance) == "string" then string.match(x.instance, "^path:(.*)$") else nil
+	if rel then
+		return findInUnit(root, rel)
+	end
+	return live[tostring(x.instance)], nil
+end
+
+-- Points the unit's outside references again after an insert or replace (with `onlyBroken`, just
+-- the ones left pointing at an instance a replace destroyed: a unit that refers into a replaced
+-- one). Returns warnings for the ones it can't (their target isn't in the place).
+local function pointRefs(root: Instance, refs: any, onlyBroken: boolean?): { string }
+	local warnings = {}
+	if type(refs) ~= "table" then
+		return warnings
+	end
+	local live = byGid(root)
+	for _, x in refs do
+		local holder, hwhy = refHolder(root, live, x)
+		if not holder then
+			table.insert(warnings, tostring(x.property) .. " of " .. tostring(x.instance) .. ": " .. (hwhy or "no such instance in the unit"))
+			continue
+		end
+		if onlyBroken then
+			local okRead, cur = pcall(function()
+				return (holder :: any)[x.property]
+			end)
+			if not (okRead and typeof(cur) == "Instance" and not cur:IsDescendantOf(game)) then
+				continue
+			end
+		end
+		local target, why = resolveUnitPath(tostring(x.target))
+		if not target then
+			table.insert(warnings, pathOf(holder :: Instance) .. "." .. tostring(x.property) .. ": " .. tostring(x.target) .. (if why then " can't be found (" .. why .. ")" else " isn't in the place") .. ", so it stays empty")
+		else
+			local ok, err = pcall(function()
+				(holder :: any)[x.property] = target
+			end)
+			if not ok then
+				table.insert(warnings, pathOf(holder :: Instance) .. "." .. tostring(x.property) .. ": " .. cleanMessage(err))
+			end
+		end
+	end
+	return warnings
+end
+
+-- The first half of one unit of a world job: find it, write it (apply), give it ids (pull).
+-- Returns its result so far; `st.root` is the unit for the second half (`finishUnit`), which
+-- runs once every unit of the job is written, so references between units resolve.
+-- `st.written`: something of the unit was written (so an error after it isn't "nothing").
+-- `shared`: gate land in the real place (no stamps here; the landed record keeps them).
+local function worldUnit(forSession: string, job: number, kind: string, u: any, shared: boolean, st: any): { [string]: any }
+	local where = if shared then "the place" else "the copy"
 	local r: { [string]: any } = { unit = u.id }
+	if kind == "apply" and u.refsOnly then
+		-- a unit this job doesn't write, whose references point into one it replaces
+		local root, why = findUnit(u, false)
+		if not root then
+			r.refWarnings = { "unit " .. u.id .. " isn't in " .. where .. (if why then " (" .. why .. ")" else "") .. ", so its references into replaced units weren't pointed again" }
+			return r
+		end
+		st.root = root
+		st.refsOnly = true
+		return r
+	end
+	local root, why = findUnit(u, kind == "pull")
 	if kind == "apply" and (u.insertUnit or u.whole) then
 		local ours = download(forSession, job, u.id)
 		if u.insertUnit then
 			if root or why then
-				error(why or ("unit " .. u.id .. " is already in the copy at " .. pathOf(root :: Instance)), 0)
+				error(why or ("unit " .. u.id .. " is already in " .. where .. " at " .. pathOf(root :: Instance)), 0)
 			end
 			local parts = string.split(u.path, ".")
 			local parent: Instance? = nil
@@ -1904,16 +2076,33 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any):
 			ours.Parent = parent
 		else
 			if not root then
-				error(why or ("unit " .. u.id .. " isn't in the copy"), 0)
+				error(why or ("unit " .. u.id .. " isn't in " .. where), 0)
+			end
+			-- a replace puts ours where the live unit is: never somewhere gate didn't read it
+			if shared and pathOf(root :: Instance) ~= u.path then
+				error("unit " .. u.id .. " is at " .. pathOf(root :: Instance) .. " now, not " .. u.path .. "; land again", 0)
 			end
 			if u.expectFp and fingerprint(serializeSettled(root :: Instance)) ~= u.expectFp then
-				error("unit " .. u.id .. " changed in the copy since gate read it; run the command again", 0)
+				error("unit " .. u.id .. " changed in " .. where .. " since gate read it; run the command again", 0)
 			end
 			ours.Parent = (root :: Instance).Parent;
 			(root :: Instance):Destroy()
 		end
+		st.written = true
 		root = ours
 		r.results = {}
+		if shared then
+			-- what gate wrote, before an edit can get in: the land stamps this (src/world/land.rs);
+			-- references out of the unit serialize as nil, so re-pointing them changes nothing here.
+			-- A failure here must not skip the second half (references, the settled upload): the
+			-- land then stamps the settled serialization, with a warning.
+			local okNow, errNow = pcall(function()
+				upload(forSession, job, u.id .. "~written", SerializationService:SerializeInstancesAsync({ ours }))
+			end)
+			if not okNow then
+				r.writtenWarning = cleanMessage(errNow)
+			end
+		end
 	elseif not root then
 		r.found = false
 		r.why = why
@@ -1933,6 +2122,27 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any):
 		end
 		r.idsSet = #(v.set or {})
 		r.refused = refused
+		local _, after = scan(root :: Instance)
+		local warnings = {}
+		local refs = outsideRefs(root :: Instance, after, warnings)
+		-- a recorded reference whose target this copy lacks (it stayed empty when pushed) is
+		-- kept: the pull drops one only when its holder is gone or it was cleared or re-pointed
+		local live = byGid(root :: Instance)
+		for _, x in (if type(u.oldRefs) == "table" then u.oldRefs else {}) do
+			local holder = refHolder(root :: Instance, live, x)
+			if holder then
+				local okRead, cur = pcall(function()
+					return (holder :: any)[x.property]
+				end)
+				local empty = okRead and (cur == nil or (typeof(cur) == "Instance" and not cur:IsDescendantOf(game)))
+				if empty and not resolveUnitPath(tostring(x.target)) then
+					table.insert(refs, { instance = x.instance, property = x.property, target = x.target })
+					table.insert(warnings, pathOf(holder) .. "." .. tostring(x.property) .. ": kept the recorded reference to " .. tostring(x.target) .. ", which isn't in this copy")
+				end
+			end
+		end
+		r.refs = refs
+		r.warnings = warnings
 	elseif kind == "apply" then
 		-- the whole unit as gate read it, or nothing: an edit made in the copy since the read
 		-- (on a property no op touches) would otherwise be stamped as pushed, or replaced by the
@@ -1945,54 +2155,117 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any):
 			end
 			error("unit " .. u.id .. " changed in the copy since gate read it; run the command again", 0)
 		end
+		st.written = true
 		r.results = applyWorldOps(root :: Instance, u.ops or {}, ours)
 		if ours then
 			ours:Destroy()
 		end
 	end
-	local b = serializeSettled(root :: Instance)
+	st.root = root
+	return r
+end
+
+-- The second half: references pointed again (apply), the unit serialized and uploaded, stamped
+-- (copies).
+local function finishUnit(forSession: string, job: number, kind: string, u: any, shared: boolean, st: any, r: { [string]: any })
+	local root = st.root :: Instance
+	if kind == "apply" then
+		r.refWarnings = pointRefs(root, u.refs, st.refsOnly)
+	end
+	if st.refsOnly then
+		return
+	end
+	if shared then
+		-- the outside references the place holds now: a land stamps them, and the next one
+		-- compares (they serialize as nil, so the fingerprint can't see a person re-point one)
+		local _, insts = scan(root)
+		r.refs = outsideRefs(root, insts)
+	end
+	local b = serializeSettled(root)
 	upload(forSession, job, u.id, b)
 	local fp = fingerprint(b)
 	r.found = true
 	r.blob = true
 	r.fp = fp
-	r.path = pathOf(root :: Instance)
+	r.path = pathOf(root)
 	-- The stamp says "the copy holds what gate last pulled or pushed". After refused ids
 	-- (nothing is written to the worktree) the old stamp stays, so the copy's edits aren't
 	-- blessed for the next push. (An apply's ops can't race an edit: the unit check above runs
 	-- with no yield before them, so a failed op is gate's own and the copy holds what it wrote.)
 	local clean = not (r.refused and #r.refused > 0)
-	if kind == "read" then
+	if shared then
+		return
+	elseif kind == "read" then
 		r.stamp = stamps()[u.id]
 	elseif clean then
 		setStamp(u.id, fp)
 	end
-	return r
 end
 
 -- A world job: one result per unit, in the order asked.
 local function runWorld(forSession: string, job: number, w: any): { any }
 	local results = {}
 	local units = if type(w.units) == "table" then w.units else {}
-	-- a copy is never published (gate serve refuses a GateCopy marker in a place with a PlaceId)
-	if not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
+	local shared = w.shared == true
+	-- gate world: only in an agent's copy (a copy is never published: gate serve refuses a
+	-- GateCopy marker in a place with a PlaceId). gate land: only in the real place, read and
+	-- whole-unit apply only.
+	local refusal = nil
+	if shared then
+		if IS_COPY or game.PlaceId == 0 then
+			refusal = "gate land's world jobs run only in the real place, never in a copy"
+		elseif w.kind ~= "read" and w.kind ~= "apply" then
+			refusal = "gate land only reads and lands whole units in the real place"
+		end
+	elseif not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
+		refusal = "world jobs run only in an agent's copy"
+	end
+	if refusal then
 		for _, u in units do
-			table.insert(results, { unit = u.id, error = "world jobs run only in an agent's copy" })
+			table.insert(results, { unit = u.id, error = refusal })
 		end
 		return results
 	end
+	local kind = tostring(w.kind)
+	local function failed(u: any, st: any, err: any): { [string]: any }
+		return { unit = u.id, error = cleanMessage(err), written = if st.written then true else nil }
+	end
 	local function body()
-		for _, u in units do
-			local ok, r = pcall(worldUnit, forSession, job, tostring(w.kind), u)
-			table.insert(results, if ok then r else { unit = u.id, error = cleanMessage(r) })
+		local states = {}
+		-- every unit written first ...
+		for k, u in units do
+			local st = {}
+			states[k] = st
+			local ok, r
+			if shared and kind == "apply" and not (u.insertUnit or u.whole or u.refsOnly) then
+				ok, r = false, "gate land lands whole units only"
+			else
+				ok, r = pcall(worldUnit, forSession, job, kind, u, shared, st)
+			end
+			if ok then
+				results[k] = r
+			else
+				st.root = nil
+				results[k] = failed(u, st, r)
+			end
+		end
+		-- ... then references (into units written above too) and serializations
+		for k, u in units do
+			local st = states[k]
+			if st.root then
+				local ok, err = pcall(finishUnit, forSession, job, kind, u, shared, st, results[k])
+				if not ok then
+					results[k] = failed(u, st, err)
+				end
+			end
 		end
 	end
-	if w.kind == "read" then
+	if kind == "read" then
 		body()
 	else
-		recorded("Gate world " .. tostring(w.kind), body)
+		recorded(if shared then "Gate land world" else "Gate world " .. kind, body)
 	end
-	say(string.format("world %s %d: %d unit(s)", tostring(w.kind), job, #results), true)
+	say(string.format("world %s %d: %d unit(s)", kind, job, #results), true)
 	return results
 end
 
