@@ -1,6 +1,6 @@
 # gate for AI agents
 
-gate puts code from git into live Team Create places without overwriting anyone's edits, and (with `--mirror`) records what Studio holds in git. This page is what an agent needs to drive it.
+gate puts code from git into live Team Create places without overwriting anyone's edits, and (with `--mirror`) records what Studio holds in git. This page is what an agent needs to drive it. How agents work on a gate place day to day (branch, copy, push, playtest, test, land) is the `roblox-gate` skill: `skill/SKILL.md`, installed with `gate skill install`.
 
 ## Commands
 
@@ -21,7 +21,8 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate copy list [--json] [--port]` | Every copy: id, state, pid, RAM, idle seconds, place, version, worktree, file; plus the hidden-Studio budget. Asks the running serve; without one every copy is `down`. |
 | `gate copy rm <id> [--json] [--port]` | Stop the copy's Studio (through serve), delete its files and unregister it. Refused while a Studio gate didn't start has it open. |
 | `gate studio up <id> [--wait] [--wait-secs 600] [--json] [--port]` | Start the copy's Studio on gate's hidden desktop, held by the running serve. `--wait` waits for a free slot or RAM instead of failing. |
-| `gate studio down <id> [--json] [--port]` | Stop the copy's Studio: serve kills it at once (a plugin can't close Studio). The copy stays. |
+| `gate studio down <id> [--json] [--port]` | Stop the copy's Studio: serve kills it at once and saves nothing (a plugin can't close Studio). The copy's file stays. |
+| `gate skill install [--path <dir>] [--json]` | Write the `roblox-gate` agent skill (`SKILL.md` and `scripts/`) into `~/.claude/skills/roblox-gate` (or `--path`). Files already current are left alone; other files in the folder are kept. |
 
 Rules of thumb:
 
@@ -260,6 +261,15 @@ Received: 1 ..."}],
 - `status`: `passed`, `failed`, `pending` (skipped) or `todo`; `numSkipped` counts pending and todo.
 - `suiteErrors`: spec files that failed before their tests ran (a require error); they count in `numFailedSuites` and make the exit 2.
 - On exit 1 `error` says why; the counts are missing when Jest never reported. A test Studio that never connected reports Studio's log tail in `error`.
+
+### `gate skill install --json`
+
+```json
+{"skill": "roblox-gate", "dir": "C:\Users\me\.claude\skills\roblox-gate", "changed": true,
+ "files": [{"file": "...\SKILL.md", "state": "updated"}, {"file": "...\scripts\AgentCoord.luau", "state": "current"}], "exitCode": 0}
+```
+
+`state` is `new`, `updated` or `current` (already this version, not written). `changed`: any file was written. Claude Code picks the skill up in sessions started afterwards.
 
 ### `gate studio down --json`
 

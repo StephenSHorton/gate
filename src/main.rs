@@ -241,6 +241,24 @@ enum Cmd {
         #[command(subcommand)]
         cmd: StudioCmd,
     },
+    /// The roblox-gate skill for Claude Code: how agents work on a gate place.
+    Skill {
+        #[command(subcommand)]
+        cmd: SkillCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCmd {
+    /// Write the roblox-gate skill (SKILL.md and its scripts) into ~/.claude/skills/roblox-gate.
+    /// Other files in that folder are kept.
+    Install {
+        /// Skill folder to write to instead of ~/.claude/skills/roblox-gate.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -488,6 +506,7 @@ fn main() {
         Cmd::Copy { cmd: CopyCmd::Rm { id, json, port } } => copy_rm(&id, json, port),
         Cmd::Studio { cmd: StudioCmd::Up { id, wait, wait_secs, json, port } } => studio_up(&id, wait, Duration::from_secs(wait_secs), json, port),
         Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
+        Cmd::Skill { cmd: SkillCmd::Install { path, json } } => skill_install(path, json),
         Cmd::Plugin { cmd: PluginCmd::Install { path } } => {
             let dir = path.map(Ok).unwrap_or_else(gate::plugins_dir).unwrap_or_else(|e| fail(e));
             let (file, what) = gate::install_plugin(&dir).unwrap_or_else(|e| fail(e));
@@ -503,6 +522,30 @@ fn main() {
                 ),
             }
         }
+    }
+}
+
+fn skill_install(path: Option<PathBuf>, json_mode: bool) {
+    let dir = path.map(Ok).unwrap_or_else(gate::skill_dir).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let files = gate::install_skill(&dir).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let state = |w: &gate::Installed| match w {
+        gate::Installed::New => "new",
+        gate::Installed::Updated => "updated",
+        gate::Installed::AlreadyCurrent => "current",
+    };
+    if json_mode {
+        let list: Vec<Value> = files.iter().map(|(f, w)| json!({"file": f.display().to_string(), "state": state(w)})).collect();
+        let changed = files.iter().any(|(_, w)| *w != gate::Installed::AlreadyCurrent);
+        println!("{}", json!({"skill": gate::SKILL_NAME, "dir": dir.display().to_string(), "changed": changed, "files": list, "exitCode": 0}));
+    } else if files.iter().all(|(_, w)| *w == gate::Installed::AlreadyCurrent) {
+        println!("{} already holds this version of the {} skill", dir.display(), gate::SKILL_NAME);
+    } else {
+        for (f, w) in &files {
+            if *w != gate::Installed::AlreadyCurrent {
+                println!("{} {}", state(w), f.display());
+            }
+        }
+        println!("installed the {} skill in {}. Claude Code sessions started from now on can use it", gate::SKILL_NAME, dir.display());
     }
 }
 
