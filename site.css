@@ -300,9 +300,15 @@ section { padding-block: var(--space) 0; }
 .agents {
   display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: clamp(2rem, 5vw, 4rem); align-items: start;
 }
-.agents dl { margin: 0; display: grid; gap: 1rem; }
+.agents dl { margin: 0; border-bottom: 1px solid var(--line); }
+.agents dl > div {
+  display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); gap: .25rem 1.25rem;
+  align-items: baseline;
+  border-top: 1px solid var(--line);
+  padding-block: 1rem;
+}
 .agents dt { font-family: var(--mono); color: var(--accent); }
-.agents dd { margin: .2rem 0 0; color: var(--ink-2); }
+.agents dd { margin: 0; color: var(--ink-2); }
 .agents .actions { margin-top: 2rem; }
 
 /* coming next */
@@ -358,6 +364,9 @@ section { padding-block: var(--space) 0; }
   .agents, .start { grid-template-columns: minmax(0, 1fr); }
   .start { gap: 3rem; }
   .start-head { position: static; }
+}
+@media (width < 40rem) {
+  .hero .mark { width: 9rem; }
 }
 @media (width < 30rem) {
   .site-head nav li:not(:last-child) { display: none; }
