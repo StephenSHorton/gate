@@ -13,7 +13,7 @@ Exit codes:
   0  ok
   1  error: no gate serve, no Studio connected, a bad project, Studio never applied the push,
      not signed in and no API key, a failed sign-in or download, no such copy, a copy still
-     open in Studio
+     open in Studio, no slot or RAM for a hidden Studio, a Studio that failed to start
   2  refused: push scripts refused (clash with a Studio edit) or not applied; place download
      or copy new denied for this sign-in or key (401/403/409)
 
@@ -149,6 +149,39 @@ enum Cmd {
         #[command(subcommand)]
         cmd: CopyCmd,
     },
+    /// A copy's hidden Studio, started and held by the running gate serve (it dies with serve).
+    Studio {
+        #[command(subcommand)]
+        cmd: StudioCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum StudioCmd {
+    /// Start copy <id>'s Studio on gate's hidden desktop (never on your screen). Studio MCP
+    /// lists it as gate-<id>.
+    #[command(after_help = EXIT_CODES)]
+    Up {
+        id: String,
+        /// When there's no free slot or RAM, wait for one (up to --wait-secs) instead of failing.
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 600)]
+        wait_secs: u64,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Stop copy <id>'s Studio. The copy's file stays.
+    #[command(after_help = EXIT_CODES)]
+    Down {
+        id: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
 }
 
 #[derive(Subcommand)]
@@ -178,18 +211,24 @@ enum CopyCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Every registered copy and its state.
+    /// Every registered copy and its state (from the running gate serve; without one every
+    /// copy is down), plus the hidden-Studio budget.
     #[command(after_help = EXIT_CODES)]
     List {
         #[arg(long)]
         json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
     },
-    /// Delete a copy's files and unregister it. Refused while a Studio has it open.
+    /// Stop the copy's Studio (through gate serve), delete its files and unregister it.
+    /// Refused while a Studio gate didn't start has it open.
     #[command(after_help = EXIT_CODES)]
     Rm {
         id: String,
         #[arg(long)]
         json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
     },
 }
 
@@ -302,6 +341,7 @@ fn main() {
                 ))
             });
             println!("gate {} on 127.0.0.1:{port}", env!("CARGO_PKG_VERSION"));
+            let studios = start_studios();
             for s in &served {
                 println!("  project {} -> places {:?}", s.project.display(), s.places);
                 if gate::deliver::Objects::for_project(&s.project, false).repo.is_none() {
@@ -316,6 +356,7 @@ fn main() {
             }
             let mut g = Gate::new(mirror, served, if projects.is_empty() { place } else { vec![] }, Duration::from_secs(quiet), git_push);
             g.share_bases = share_bases;
+            g.studios = Some(studios);
             let gate = Arc::new(Mutex::new(g));
             serve(server, gate, Arc::new(AtomicBool::new(false)));
         }
@@ -345,8 +386,10 @@ fn main() {
         Cmd::Whoami { json } => whoami(json),
         Cmd::Place { cmd: PlaceCmd::Download { place_id, version, output, json } } => place_download(place_id, version, output, json),
         Cmd::Copy { cmd: CopyCmd::New { id, place, project, version, no_live: _, json } } => copy_new(id, place, project, version, json),
-        Cmd::Copy { cmd: CopyCmd::List { json } } => copy_list(json),
-        Cmd::Copy { cmd: CopyCmd::Rm { id, json } } => copy_rm(&id, json),
+        Cmd::Copy { cmd: CopyCmd::List { json, port } } => copy_list(json, port),
+        Cmd::Copy { cmd: CopyCmd::Rm { id, json, port } } => copy_rm(&id, json, port),
+        Cmd::Studio { cmd: StudioCmd::Up { id, wait, wait_secs, json, port } } => studio_up(&id, wait, Duration::from_secs(wait_secs), json, port),
+        Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
         Cmd::Plugin { cmd: PluginCmd::Install { path } } => {
             let dir = path.map(Ok).unwrap_or_else(gate::plugins_dir).unwrap_or_else(|e| fail(e));
             let (file, what) = gate::install_plugin(&dir).unwrap_or_else(|e| fail(e));
@@ -412,6 +455,30 @@ fn status_text(port: u16, s: &Value) -> String {
                 j["refused"].as_array().map(Vec::len).unwrap_or(0),
                 j["failed"].as_array().map(Vec::len).unwrap_or(0)
             );
+        }
+    }
+    if s["budget"].is_object() {
+        out += &copies_text(s);
+    }
+    out
+}
+
+/// The copies part of `gate status` / `gate copy list`, as text.
+fn copies_text(s: &Value) -> String {
+    let b = &s["budget"];
+    let free = b["freeRamMb"].as_u64().map(|f| format!(", {f} MB RAM free")).unwrap_or_default();
+    let mut out = format!("copies: {} of {} hidden Studios running{free}\n", b["studios"], b["maxStudios"]);
+    for c in s["copies"].as_array().into_iter().flatten() {
+        let state = c["state"].as_str().unwrap_or("?");
+        let live = match c["pid"].as_u64() {
+            Some(pid) => format!(" pid {pid}, {} MB, idle {} s", c["ramMb"], c["idleSecs"]),
+            None => String::new(),
+        };
+        let version = c["version"].as_u64().map(|v| format!(" v{v}")).unwrap_or_default();
+        let worktree = c["worktree"].as_str().unwrap_or("(no worktree)");
+        out += &format!("  {}  {state}{live}  place {}{version}  {worktree}\n", c["id"].as_str().unwrap_or("?"), c["sourcePlace"]);
+        if let Some(k) = c["lastKill"].as_str() {
+            out += &format!("    last stopped: {k}\n");
         }
     }
     out
@@ -767,17 +834,7 @@ fn copy_place(place: Option<u64>, project: Option<&Path>) -> Result<u64, String>
     }
 }
 
-fn display_path(p: &Path) -> String {
-    p.to_string_lossy().trim_start_matches(r"\\?\").to_string()
-}
-
-fn copy_json(c: &gate::copies::CopyEntry) -> Value {
-    let mut v = serde_json::to_value(c).unwrap_or_default();
-    v["file"] = json!(display_path(&c.file));
-    v["worktree"] = json!(c.worktree.as_deref().map(display_path));
-    v["studioName"] = json!(c.studio_name());
-    v
-}
+use gate::copies::{copy_json, display_path};
 
 fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, version: Option<u64>, json_mode: bool) {
     let started = Instant::now();
@@ -826,34 +883,150 @@ fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, ve
     }
 }
 
-fn copy_list(json_mode: bool) {
-    let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
-    let reg = copies.load().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+fn copy_list(json_mode: bool, port: u16) {
+    let mut v = match http(port, "GET", "/gate/copies", None) {
+        Ok((200, v)) => v,
+        Ok((code, v)) if !old_serve(code, &v) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+        // No serve (or one older than copies): no copy Studio runs, so every copy is down (or orphan).
+        _ => {
+            let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+            let reg = copies.load().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+            let budget = gate::studios::Config::load(&copies.home).map(|c| c.budget).unwrap_or_default();
+            let list: Vec<Value> = reg
+                .copies
+                .iter()
+                .map(|c| {
+                    let mut v = copy_json(c);
+                    v["state"] = json!(gate::studios::resting_state(c).as_str());
+                    v["pid"] = Value::Null;
+                    v["ramMb"] = Value::Null;
+                    v["idleSecs"] = Value::Null;
+                    v
+                })
+                .collect();
+            json!({"copies": list, "budget": gate::studios::budget_json(&budget, 0, gate::runner::free_ram_mb().ok()), "serve": false})
+        }
+    };
     if json_mode {
-        let list: Vec<Value> = reg.copies.iter().map(copy_json).collect();
-        println!("{}", json!({"copies": list, "exitCode": 0}));
+        v["exitCode"] = json!(0);
+        println!("{v}");
         return;
     }
-    if reg.copies.is_empty() {
+    if v["copies"].as_array().is_none_or(Vec::is_empty) {
         println!("No copies. gate copy new makes one (from a worktree whose project lists the place, or with --place).");
+        return;
     }
-    for c in &reg.copies {
-        let version = c.version.map(|v| format!(" v{v}")).unwrap_or_default();
-        let worktree = c.worktree.as_deref().map(display_path).unwrap_or_else(|| "(no worktree)".into());
-        println!("{}  {}  place {}{version}  {worktree}  {}", c.id, c.state.as_str(), c.source_place, display_path(&c.file));
+    print!("{}", copies_text(&v));
+    if v["serve"] == false {
+        println!("(no gate serve on 127.0.0.1:{port}, so no copy Studio is running; gate studio up needs one)");
     }
 }
 
-fn copy_rm(id: &str, json_mode: bool) {
+fn copy_rm(id: &str, json_mode: bool, port: u16) {
+    // A Studio gate started holds the file: stop it through serve first. No serve means none runs.
+    let mut stopped = false;
+    match http(port, "POST", "/gate/studio/down", Some(json!({"id": id}))) {
+        Ok((200, v)) => stopped = v["stopped"] == true,
+        Ok((code, v)) if !old_serve(code, &v) => finish_err(
+            json_mode,
+            1,
+            format!("gate serve couldn't stop copy {id}'s Studio ({code}: {}). Try gate studio down {id}", v.get("error").and_then(Value::as_str).unwrap_or("?")),
+        ),
+        _ => {}
+    }
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
     match copies.remove(id) {
         Ok(c) => {
             if json_mode {
-                println!("{}", json!({"id": c.id, "removed": true, "file": display_path(&c.file), "exitCode": 0}));
+                println!("{}", json!({"id": c.id, "removed": true, "stoppedStudio": stopped, "file": display_path(&c.file), "exitCode": 0}));
             } else {
-                println!("Removed copy {} ({}).", c.id, display_path(&copies.dir(&c.id)));
+                let how = if stopped { "Stopped its Studio and removed" } else { "Removed" };
+                println!("{how} copy {} ({}).", c.id, display_path(&copies.dir(&c.id)));
             }
         }
         Err(e) => finish_err(json_mode, 1, e),
     }
 }
+
+/// A gate serve from before copies answers their routes with 404 "no route".
+fn old_serve(code: u16, v: &Value) -> bool {
+    code == 404 && v["error"].as_str().is_some_and(|e| e.starts_with("no route"))
+}
+
+/// Serve start: the copy supervisor, with the registry reset and orphans swept.
+fn start_studios() -> Arc<gate::studios::Studios> {
+    let copies = gate::copies::Copies::open().unwrap_or_else(|e| fail(e));
+    let cfg = gate::studios::Config::load(&copies.home).unwrap_or_else(|e| fail(e));
+    let st = gate::studios::Studios::new(copies, cfg);
+    if let Err(e) = st.reset_registry() {
+        eprintln!("gate: copies: {e}");
+    }
+    match st.sweep() {
+        Ok(found) => {
+            for o in &found {
+                let what = if o["killed"] == true {
+                    "stopped it (an earlier gate serve's copy)"
+                } else if o["gateCopy"] == true {
+                    "couldn't stop it; close it by hand"
+                } else {
+                    "left it alone: its file isn't under ~/.gate/copies"
+                };
+                println!("  orphan Studio pid {} on {}: {what}", o["pid"], o["file"].as_str().unwrap_or("?"));
+            }
+        }
+        Err(e) if e == gate::runner::NEEDS_WINDOWS => {}
+        Err(e) => eprintln!("gate: orphan sweep: {e}"),
+    }
+    Arc::new(st)
+}
+
+fn studio_up(id: &str, wait: bool, wait_for: Duration, json_mode: bool, port: u16) {
+    let started = Instant::now();
+    let mut said = false;
+    let mut v = loop {
+        match http(port, "POST", "/gate/studio/up", Some(json!({"id": id}))) {
+            Ok((200, v)) => break v,
+            Ok((409, v)) if wait && v["retry"] == true && started.elapsed() < wait_for => {
+                if !said {
+                    eprintln!("waiting: {}", v["error"].as_str().unwrap_or("no slot"));
+                    said = true;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            Ok((code, v)) if old_serve(code, &v) => finish_err(json_mode, 1, OLD_SERVE),
+            Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+            Err(e) => finish_err(json_mode, 1, no_serve(port, e)),
+        }
+    };
+    if json_mode {
+        v["exitCode"] = json!(0);
+        v["ms"] = json!(started.elapsed().as_millis() as u64);
+        println!("{v}");
+    } else {
+        let verb = if v["alreadyUp"] == true { "is already running" } else { "started" };
+        println!("Copy {id}'s Studio {verb} hidden (pid {}). In Studio MCP pick the studio named {}.", v["pid"], v["studioName"].as_str().unwrap_or("?"));
+        if let Some(n) = v["note"].as_str() {
+            println!("  {n}");
+        }
+    }
+}
+
+fn studio_down(id: &str, json_mode: bool, port: u16) {
+    match http(port, "POST", "/gate/studio/down", Some(json!({"id": id}))) {
+        Ok((200, mut v)) => {
+            if json_mode {
+                v["exitCode"] = json!(0);
+                println!("{v}");
+            } else if v["stopped"] == true {
+                println!("Stopped copy {id}'s Studio. The copy stays (gate studio up {id} starts it again).");
+            } else {
+                println!("Copy {id} has no Studio running.");
+            }
+        }
+        Ok((code, v)) if old_serve(code, &v) => finish_err(json_mode, 1, OLD_SERVE),
+        Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+        Err(e) => finish_err(json_mode, 1, no_serve(port, e)),
+    }
+}
+
+const OLD_SERVE: &str = "the running gate serve is older than copy Studios. Stop it and start gate serve again with this gate";

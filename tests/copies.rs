@@ -74,9 +74,20 @@ fn tree(bytes: &[u8]) -> Vec<String> {
     out
 }
 
+/// A 127.0.0.1 port nothing listens on, so `copy list`/`copy rm` never reach a gate serve
+/// running on this computer.
+fn dead_port() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port().to_string()
+}
+
 fn gate(home: &Path, cwd: &Path, args: &[&str]) -> (i32, Value) {
+    let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    if args.len() >= 2 && args[0] == "copy" && (args[1] == "list" || args[1] == "rm") {
+        args.extend(["--port".into(), dead_port()]);
+    }
     let out = Command::new(env!("CARGO_BIN_EXE_gate"))
-        .args(args)
+        .args(&args)
         .current_dir(cwd)
         .env("USERPROFILE", home)
         .env("HOME", home)

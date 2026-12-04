@@ -19,6 +19,7 @@ pub mod project;
 pub mod rbxl;
 pub mod runner;
 pub mod server;
+pub mod studios;
 
 /// Wire protocol version shared with `plugin/Gate.server.luau`.
 pub const PROTOCOL: u64 = 4;

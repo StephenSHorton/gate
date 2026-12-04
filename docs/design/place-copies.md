@@ -270,9 +270,9 @@ Any of these could matter to Studio or to gate (stamps, unique ids, terrain), an
 
 **Dependencies:** `rbx_types` (the attribute blob), `lz4_flex` and `zstd` (chunk packing; the versions rbx_binary uses). `rbx_binary` and `rbx_dom_weak` are dev-dependencies only (fixtures and the spike). The live overlay (step 7) has to splice the same way, by chunk, or first prove its rbx-dom path keeps unknown properties. A `SerializeInstancesAsync` buffer was not checked (step 7).
 
-## Runner (step 2 core, `src/runner.rs`, branch `copies-runner`)
+## Runner (step 2 core, `src/runner.rs`)
 
-Built as a self-contained module; not wired into serve or the CLI yet (the copy registry and `gate studio up/down` come with integration).
+The OS layer and the pure budget/watchdog policy. Wired into serve by `src/studios.rs` (next section).
 
 **Implemented**
 - `find_studio(root)`: newest `<root>\*\RobloxStudioBeta.exe` by the exe's modified time, folders without one skipped; `default_versions_root()` = `%LOCALAPPDATA%\Roblox\Versions`. Called per launch.
@@ -293,3 +293,22 @@ Built as a self-contained module; not wired into serve or the CLI yet (the copy 
 - Multiplayer test children: in the job (expected), on the hidden desktop, and which pids they are. The watchdog treats every non-main pid as a test child; if Studio keeps helper processes (crash handler, web view), the caller has to tell them apart (by command line), or a low-RAM kill could hit a helper.
 - The real numbers for the launch estimate, `maxStudios`, the floors and the cap; desktop heap with `maxStudios` Studios on one hidden desktop (R4).
 - That the orphan sweep sees a real Studio's command line with the `gate-*.rbxl` path in it (its form depends on the argument choice above).
+
+## Step 2 wiring (`src/studios.rs`, branch `copies`)
+
+What step 2 delivers without the plugin, and how.
+
+- **Serve owns every copy Studio.** `Studios` (one per serve, `Gate.studios`) holds each `StudioJob`. CLI endpoints `POST /gate/studio/up {id}`, `POST /gate/studio/down {id}`, `GET /gate/copies` run outside the Gate lock (lock order Gate -> Studios; `Gate::status` reads Studios). When serve stops, `stop_all` kills them, and if serve dies the job handles close and `KILL_ON_JOB_CLOSE` does it.
+- **`gate studio up <id> [--wait]`**: 404 no such copy; 409 when `<file>.lock` exists and serve holds no Studio for it (a visible Studio has it open); admission (`runner::admit`) refusals are 409 `retry: true`, which `--wait` polls every 2 s up to `--wait-secs` (600). Launch: `interactive_args(file)` (the plain path; S3 decides between that and `--task EditFile`), cwd the copy's folder, the budget's per-process cap, desktop `gate-studio`. A second `up` returns the running one (`alreadyUp`). The registry records `booting` + pid.
+- **Ready is not detected yet.** State goes `down -> booting` and stays there with a note. Hook for protocol 5: `Studios::copy_began(id)` flips it to `up` (the plugin's `begin` with a `GateCopy` id calls it), `Studios::touch(id)` resets idle time on a push, test, play or edit. `stuck` (heartbeat lost) and the 45 s boot timeout need the plugin too.
+- **`gate studio down <id>`** kills the job (TODO protocol 5: the plugin's `quit` first, then wait up to 15 s for the lock file), deletes the stale `<file>.lock` the killed Studio leaves, and sets `down`.
+- **`gate copy rm`** asks serve to stop the copy's Studio first (no serve, or one older than copies, means none runs), then removes. A lock file from a Studio gate didn't start still refuses.
+- **Watchdog**: a thread in serve runs `Studios::tick` every 5 s: forget Studios that exited by themselves (`lastKill: "Studio exited by itself (exit code N)"`), then `runner::watchdog` on free RAM and each job's process memory, applying its stops (`lastKill: "low RAM: ..."`). Idle time counts from `up` until the plugin reports activity, so under low RAM a copy started more than `idleAfterSecs` (120 s) ago counts as idle. That is the intended order (idle copies before test children), but until protocol 5 "idle" means "not just started".
+- **Orphan sweep at serve start**: every `RobloxStudioBeta.exe` (or `GATE_STUDIO_EXE`'s name) whose command line names a `gate-*.rbxl` is reported; it is killed only when the command line names a path under `~/.gate/copies\`. Registry states a dead serve left (`booting`/`up`) are reset to `down` first. Copies whose worktree folder is gone read `orphan` (files are not deleted; `gate copy rm` does that). Deleting test files older than a day comes with `gate test`.
+- **`gate copy list` / `gate status`**: per copy `state`, `pid`, `ramMb` (private bytes of every process in the job), `workingSetMb`, `processes`, `idleSecs`, `upSecs`, `lastKill`, `note`; `budget {studios, maxStudios, freeRamMb, ...limits}`. Without a serve, `copy list` reads the registry and says `serve: false`.
+- **Budget overrides**: `~/.gate/budget.json` (camelCase `Budget` fields), so S3's numbers can be set without a rebuild.
+- **Test seams**: `GATE_STUDIO_EXE` (the fake Studio) and `GATE_STUDIO_DESKTOP` (a private test desktop); `Config.free_ram` is injectable in-process. `tests/studios.rs` drives a real `gate serve` process with the fake: sweep (kills a leftover under the temp home's `copies`, leaves one elsewhere), up/again/list/status, slot refusal and `--wait` giving up, down, the lock-file refusal, `copy rm` stopping through serve, and killing serve killing the copy; and in-process: low RAM stops an idle copy, admission refuses on RAM, `copy_began` flips to `up`, an externally killed Studio is reaped.
+
+**Still needs protocol 5 (step 3)**: `up`/`stuck` states, `bootMs`, the boot timeout with the log tail, idle from real activity, plugin `quit` before the kill, the masquerade refusals.
+
+**Still needs S3 (live, Stephen away)**: everything in the Runner section's list, plus whether killing a copy's Studio hard leaves a recovery prompt (stop is a hard kill until protocol 5), and the real budget numbers for `~/.gate/budget.json`/the defaults.

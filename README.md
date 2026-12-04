@@ -86,17 +86,21 @@ A copy is a local file of a shared place that one agent (or one worktree) works 
 
 ```sh
 gate copy new --id boxes-7                  # from the worktree; place from servePlaceIds, or --place <id>
-gate copy list
-gate copy rm boxes-7
+gate studio up boxes-7                      # its Studio, hidden, held by the running gate serve
+gate copy list                              # state, pid, RAM, idle time, and the hidden-Studio budget
+gate studio down boxes-7
+gate copy rm boxes-7                        # stops its Studio first
 ```
 
-`gate copy new` takes the place's latest Team Create save (cached in `~/.gate/bases/<placeId>/`, downloaded only when Roblox has a newer saved version), writes it to `~/.gate/copies/<id>/gate-<id>.rbxl` with `ServerStorage` attributes `GateCopy` and `GateCopySourcePlace`, and registers it in `~/.gate/copies.json` with the worktree and commit it was made from. The rest of the file is kept byte for byte: gate edits that one attribute chunk and copies every other chunk as it is, because reading and rewriting a place through rbx-dom loses data (see "S2 result" in [docs/design/place-copies.md](docs/design/place-copies.md)). Starting a hidden Studio on a copy is the next step.
+`gate copy new` takes the place's latest Team Create save (cached in `~/.gate/bases/<placeId>/`, downloaded only when Roblox has a newer saved version), writes it to `~/.gate/copies/<id>/gate-<id>.rbxl` with `ServerStorage` attributes `GateCopy` and `GateCopySourcePlace`, and registers it in `~/.gate/copies.json` with the worktree and commit it was made from. The rest of the file is kept byte for byte: gate edits that one attribute chunk and copies every other chunk as it is, because reading and rewriting a place through rbx-dom loses data (see "S2 result" in [docs/design/place-copies.md](docs/design/place-copies.md)). `gate studio up` asks the running `gate serve` to start Studio on the copy on a hidden desktop, below normal priority, inside a job object, so it never shows on your screen and dies with serve. Serve keeps at most three running, refuses a start that would leave less than about 8 GB free, and stops idle copies (then multiplayer-test processes) when free RAM drops under 4 GB; `~/.gate/budget.json` changes the limits. Pushing into a copy and noticing when its Studio has loaded come with the next step (plugin protocol 5): until then a started copy reads `booting`.
 
 | Command | Flags |
 |---|---|
 | `gate copy new` | `--id <id>` (default: the worktree folder's name), `--place <id>`, `--project <file>`, `--version <n>`, `--no-live` (no-op for now), `--json` |
-| `gate copy list` | `--json` |
-| `gate copy rm <id>` | `--json`; refused while a Studio has the file open |
+| `gate copy list` | `--json`, `--port` |
+| `gate copy rm <id>` | `--json`, `--port`; stops its Studio through serve; refused while a Studio gate didn't start has the file open |
+| `gate studio up <id>` | `--wait` (for a slot or RAM), `--wait-secs`, `--json`, `--port` |
+| `gate studio down <id>` | `--json`, `--port` |
 
 ## The mirror
 

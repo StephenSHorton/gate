@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// What a copy's Studio is doing. Only the runner (a later step) moves it off `Down`.
+/// What a copy's Studio is doing. Only serve's supervisor (`studios`) moves it off `Down`;
+/// `Orphan` is computed for listing (the worktree is gone), never stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CopyState {
@@ -82,6 +83,20 @@ impl CopyEntry {
     pub fn lock_file(&self) -> PathBuf {
         lock_file(&self.file)
     }
+}
+
+/// A path as people read it (no `\\?\` prefix).
+pub fn display_path(p: &Path) -> String {
+    p.to_string_lossy().trim_start_matches(r"\\?\").to_string()
+}
+
+/// A copy as `gate copy list --json` shows it: the registry fields plus `studioName`.
+pub fn copy_json(c: &CopyEntry) -> Value {
+    let mut v = serde_json::to_value(c).unwrap_or_default();
+    v["file"] = Value::from(display_path(&c.file));
+    v["worktree"] = c.worktree.as_deref().map(display_path).map(Value::from).unwrap_or(Value::Null);
+    v["studioName"] = Value::from(c.studio_name());
+    v
 }
 
 pub fn lock_file(file: &Path) -> PathBuf {
@@ -328,7 +343,7 @@ impl Copies {
             };
             if entry.lock_file().exists() {
                 return Ok(Err(RemoveError::InUse(format!(
-                    "a Studio still has {} open ({} exists). Stop that Studio first (close it; gate studio down {id} once the runner exists), then run gate copy rm {id} again",
+                    "a Studio still has {} open ({} exists). Close that Studio (one gate didn't start; gate copy rm stops gate's own through serve), then run gate copy rm {id} again",
                     entry.file.display(),
                     entry.lock_file().display()
                 ))));
