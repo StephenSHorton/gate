@@ -1,6 +1,6 @@
 # Design: agent place copies, `gate test`, and the gate skill
 
-Status: design, nothing built. Studio 0.749.x, Windows PC only (the Mac has no Studio).
+Status: S1 and S2 done (results at the end); step 1 built (`gate copy new/list/rm`, cloud base + marker, no Studio yet). Studio 0.749.x, Windows PC only (the Mac has no Studio).
 
 ## 1. Goal
 
@@ -250,3 +250,22 @@ Step 7 can run in parallel with 3-6; until it lands, copies are up to one autosa
 - **Group API keys can't do it**: the Creator Dashboard won't offer Legacy Assets for a group key (Roblox staff confirm asset delivery takes user keys only). A group member's own user key reaches group places when their role allows it; reports differ on which role ("Create and edit community experiences" vs legacy Admin), so gate reports a 409 with that hint.
 - **OAuth later**: an OAuth app ("Creation & Productivity Tools") may request `legacy-asset:manage` with PKCE and a `localhost` redirect; it acts as the signing-in user (same rights as their user key), refresh tokens last 90 days, private apps allow 10 users without review. Worth it if pasting a key proves a hurdle.
 - **Where gate reads the key**: `ROBLOX_API_KEY` from the environment, else `~/.gate/.env` (`ROBLOX_API_KEY=...`), else Windows Credential Manager `gate-opencloud`. Any key that reaches the place; how people get it is up to them.
+
+## S2 result (2026-12-03, Test Gate version 18, rbx_binary 3.0.1)
+
+Spike: `cargo run --release --example s2_roundtrip -- <in.rbxl> <out.rbxl>` reads a place with `rbx_binary`, writes it back, and diffs the two files per chunk and per (class, property) chunk after unpacking; then it applies gate's marker edit and diffs that too. Input: `gate place download 96587548194166` (246,460 bytes; 88 classes, 355 instances, 1,603 property chunks, 1,694 chunks, every one zstd but `END`).
+
+**A read + write through rbx_binary is not faithful.** Same classes and instance counts, but only 1,494 of 1,603 property chunks come back byte-equal:
+
+- **Lost:** `Terrain.VoxelGridAssetContentMap` (property type `0x23`, which rbx_binary doesn't know). A terrain property, gone silently.
+- **Rewritten:** `Tags` on all 88 classes, from SharedString (`0x1c`, what Studio 0.749 writes) to String (`0x01`); the SharedString table rebuilt (437 -> 714 bytes) and the `ModelMeshData`/`SlimHash`/`SlimNormalizationData` SharedString references renumbered; `Part.CFrame` re-encoded (345 -> 273 bytes); `CustomPhysicalProperties` bytes changed; `Workspace.CurrentCamera` referent renumbered.
+- **Reordered:** instances within a class (`Folder`/`ModuleScript` `Name`, `Source`, `UniqueId`, `AttributesSerialize`, `ScriptGuid` chunks keep their length, not their order). Values such as `UniqueId` and attributes survive as values.
+- The file grows from 246 KB to 356 KB (different compression).
+
+Any of these could matter to Studio or to gate (stamps, unique ids, terrain), and the next Studio release can add more unknown types. So **gate never round-trips a place through rbx-dom.**
+
+**What gate does instead (`src/rbxl.rs`):** a targeted chunk edit. It walks the chunks, copies every one verbatim, and rewrites exactly one: the `ServerStorage` `AttributesSerialize` property chunk. Only that attribute blob goes through `rbx_types::Attributes` (ServerStorage's own attributes are kept); the new chunk is packed like its neighbours (zstd). Studio 0.749 already writes that chunk (empty) for ServerStorage; for a file without it, gate adds a new `PROP` chunk right before `PRNT`. The header is untouched (no instances are added). Measured on Test Gate: 1 of 1,694 chunks changed (57 -> 118 bytes), header byte-equal, file +61 bytes, 2.4 ms; `rbx_binary` reads the result and sees both attributes. No Studio was opened (not allowed in this step); S3 opens a marked file in a hidden Studio.
+
+**The marker, as built:** `ServerStorage` attributes `GateCopy` = the copy id (string) and `GateCopySourcePlace` = the shared place id (number; place ids are < 2^53, exact as a double). The rest of the JSON marker in section 2 (`kind`, `version`, `live`, `commit`) lives in `~/.gate/copies.json` instead, where serve looks a copy up by id; a test copy can add `GateCopyKind` the same way when step 4 needs it.
+
+**Dependencies:** `rbx_types` (the attribute blob), `lz4_flex` and `zstd` (chunk packing; the versions rbx_binary uses). `rbx_binary` and `rbx_dom_weak` are dev-dependencies only (fixtures and the spike). The live overlay (step 7) has to splice the same way, by chunk, or first prove its rbx-dom path keeps unknown properties. A `SerializeInstancesAsync` buffer was not checked (step 7).

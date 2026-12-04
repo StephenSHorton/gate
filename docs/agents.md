@@ -15,6 +15,9 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate logout [--json]` | Revoke the sign-in at Roblox and delete the stored tokens. |
 | `gate whoami [--json]` | Who gate acts as: signed-in user, token expiry, any API key found (never the key itself). No network. |
 | `gate place download <placeId> [--version <n>] [-o <file>] [--json]` | Download the place file: the latest Team Create save (about every 4 minutes), or a saved version. Default file `<placeId>.rbxl`. |
+| `gate copy new [--id <id>] [--place <id>] [--project <file>] [--version <n>] [--no-live] [--json]` | Make a local copy of the place for this worktree: `~/.gate/copies/<id>/gate-<id>.rbxl`, marked as a copy. See "Copies". |
+| `gate copy list [--json]` | Every copy: id, state, place, version, worktree, file. |
+| `gate copy rm <id> [--json]` | Delete a copy's files and unregister it. Refused while a Studio has it open. |
 
 Rules of thumb:
 
@@ -28,7 +31,9 @@ Rules of thumb:
 |---|---|---|
 | 0 | ok | nothing |
 | 1 | error: no serve, no Studio connected, bad or foreign project, Studio never applied the push, not signed in and no API key, sign-in failed or timed out, place not found, network | read the message: each says what to do next |
-| 2 | push: some scripts were refused or not applied; place download: Roblox refused this sign-in or key for the place (401/403/409) | push: see "Refusals" below; download: see "Signing in and downloads" |
+| 2 | push: some scripts were refused or not applied; place download or copy new: Roblox refused this sign-in or key for the place (401/403/409) | push: see "Refusals" below; download: see "Signing in and downloads" |
+
+`gate copy` errors (no such copy, an id that is taken or invalid, no place given, a copy still open in Studio) are exit 1.
 
 ## JSON
 
@@ -149,6 +154,49 @@ A place is listed when it's bound to a served project or a Studio has connected 
 - `format`: `binary` (`<roblox!`) or `xml`. Anything else is refused as not a place file (exit 1).
 - `auth`: `oauth` or `apiKey`; `as` says which user or which key source.
 - `latest`: the newest saved version, or null when Roblox doesn't list versions for this credential (no `asset:read`).
+
+### `gate copy new --json`
+
+```json
+{"id": "boxes-7", "file": "C:\\Users\\me\\.gate\\copies\\boxes-7\\gate-boxes-7.rbxl", "studioName": "gate-boxes-7",
+ "sourcePlace": 96587548194166, "version": 18, "base": "2eb6bf9e...", "baseFile": "C:\\Users\\me\\.gate\\bases\\96587548194166\\2eb6bf9e....rbxl",
+ "cached": true, "live": false, "fidelity": "full", "worktree": "C:/work/game-boxes-7", "commit": "9eae6d8...",
+ "created": "2026-12-04T06:23:33Z", "state": "down", "pid": null, "auth": "oauth", "exitCode": 0, "ms": 944}
+```
+
+- `version`: the saved version the copy was made from; null when Roblox didn't list versions for the credential, or a new save landed during the download.
+- `cached`: true when the base was already in `~/.gate/bases` (no download).
+- `live`: always false for now (no live snapshot from the shared Studio yet); `--no-live` is accepted and changes nothing.
+- `worktree`/`commit`: the git toplevel and HEAD where the command ran; null outside git.
+
+### `gate copy list --json`
+
+```json
+{"copies": [{"id": "boxes-7", "file": "...", "studioName": "gate-boxes-7", "sourcePlace": 96587548194166, "version": 18,
+             "base": "2eb6bf9e...", "worktree": "C:/work/game-boxes-7", "commit": "9eae6d8...", "created": "2026-12-04T06:23:33Z",
+             "state": "down", "pid": null}], "exitCode": 0}
+```
+
+`state` is `down` for every copy until gate starts Studios for them (later: `booting`, `up`, `stuck`, `orphan`).
+
+### `gate copy rm --json`
+
+```json
+{"id": "boxes-7", "removed": true, "file": "...", "exitCode": 0}
+```
+
+## Copies
+
+A copy is a local `.rbxl` of a shared place, for one agent's worktree: the agent pushes and playtests in it without touching the shared place. This version makes, lists and removes the files; starting a hidden Studio on a copy comes next.
+
+- **Make one from the worktree:** `gate copy new --id <card>`. The place is `--place`, else the one place in the project's `servePlaceIds` (`--project`, default `default.project.json`). Without `--id` the id is the worktree folder's name, lowercased, with `-2`, `-3` added when taken.
+- **Ids:** 1-40 lowercase letters, digits and `-`, starting and ending with a letter or digit.
+- **What's in it:** the place's latest Team Create save (at most one autosave, about 4 minutes, behind), byte for byte, plus `ServerStorage` attributes `GateCopy` (the id) and `GateCopySourcePlace`. Nothing else in the file is changed. Studio shows it as `gate-<id>`.
+- **Downloads:** as `gate place download` (sign-in, else API key). The base is cached in `~/.gate/bases/<placeId>/`; when Roblox's newest saved version is already there, nothing is downloaded.
+- **Registry:** `~/.gate/copies.json`. Don't edit it by hand while gate runs.
+- **Remove it when the card is done:** `gate copy rm <id>`. If a Studio still has the file open (`gate-<id>.rbxl.lock` exists) it is refused: stop that Studio first.
+- **Never publish a copy** or save it over a real place: the marker would go with it.
+- **Cloud services don't work in a copy** (DataStores, Teleports, MessagingService: `PlaceId` is 0). Games use an in-memory fallback when a DataStore call fails; that's the game's code, not gate's.
 
 ## Signing in and downloads
 

@@ -12,9 +12,10 @@ const EXIT_CODES: &str = "\
 Exit codes:
   0  ok
   1  error: no gate serve, no Studio connected, a bad project, Studio never applied the push,
-     not signed in and no API key, a failed sign-in or download
+     not signed in and no API key, a failed sign-in or download, no such copy, a copy still
+     open in Studio
   2  refused: push scripts refused (clash with a Studio edit) or not applied; place download
-     denied for this sign-in or key (401/403/409)
+     or copy new denied for this sign-in or key (401/403/409)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -141,6 +142,54 @@ enum Cmd {
     Plugin {
         #[command(subcommand)]
         cmd: PluginCmd,
+    },
+    /// Local copies of a place for agents: marked .rbxl files made from its latest Team
+    /// Create save, in ~/.gate/copies.
+    Copy {
+        #[command(subcommand)]
+        cmd: CopyCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum CopyCmd {
+    /// Make a copy: download the place's latest save (or reuse the cached one), mark it as copy
+    /// <id> (ServerStorage attributes GateCopy, GateCopySourcePlace) and register it for this
+    /// worktree. Uses the signed-in user (gate login), else an API key.
+    #[command(after_help = EXIT_CODES)]
+    New {
+        /// The copy's id (lowercase letters, digits, '-'). Default: this worktree's folder name,
+        /// made unique.
+        #[arg(long)]
+        id: Option<String>,
+        /// The place to copy. Default: the project's servePlaceIds (when it lists one).
+        #[arg(long)]
+        place: Option<u64>,
+        /// Project whose servePlaceIds names the place (default default.project.json).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// A saved version of the place instead of the latest save.
+        #[arg(long)]
+        version: Option<u64>,
+        /// Cloud base only, no live snapshot from the shared Studio. Accepted now; every copy
+        /// is cloud-base only until the live overlay exists.
+        #[arg(long)]
+        no_live: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Every registered copy and its state.
+    #[command(after_help = EXIT_CODES)]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a copy's files and unregister it. Refused while a Studio has it open.
+    #[command(after_help = EXIT_CODES)]
+    Rm {
+        id: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -295,6 +344,9 @@ fn main() {
         Cmd::Logout { json } => logout(json),
         Cmd::Whoami { json } => whoami(json),
         Cmd::Place { cmd: PlaceCmd::Download { place_id, version, output, json } } => place_download(place_id, version, output, json),
+        Cmd::Copy { cmd: CopyCmd::New { id, place, project, version, no_live: _, json } } => copy_new(id, place, project, version, json),
+        Cmd::Copy { cmd: CopyCmd::List { json } } => copy_list(json),
+        Cmd::Copy { cmd: CopyCmd::Rm { id, json } } => copy_rm(&id, json),
         Cmd::Plugin { cmd: PluginCmd::Install { path } } => {
             let dir = path.map(Ok).unwrap_or_else(gate::plugins_dir).unwrap_or_else(|e| fail(e));
             let (file, what) = gate::install_plugin(&dir).unwrap_or_else(|e| fail(e));
@@ -646,8 +698,8 @@ fn whoami(json_mode: bool) {
     std::process::exit(code);
 }
 
-fn place_download(place: u64, version: Option<u64>, output: Option<PathBuf>, json_mode: bool) {
-    let started = Instant::now();
+/// The credential downloads use (sign-in, else API key), or exit 1 saying how to get one.
+fn credential(json_mode: bool) -> (gate::auth::Endpoints, gate::auth::Credential) {
     let dir = gate_home(json_mode);
     let store = gate::auth::SystemStore::new(&dir);
     let ep = gate::auth::Endpoints::default();
@@ -655,6 +707,12 @@ fn place_download(place: u64, version: Option<u64>, output: Option<PathBuf>, jso
     let cred_reader = gate::auth::read_key_credential;
     let warn = |m: &str| eprintln!("gate: {m}");
     let cred = gate::auth::resolve(&auth, &key_lookup(&dir, &env_var, &cred_reader), &warn).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    (ep, cred)
+}
+
+fn place_download(place: u64, version: Option<u64>, output: Option<PathBuf>, json_mode: bool) {
+    let started = Instant::now();
+    let (ep, cred) = credential(json_mode);
     let out = output.unwrap_or_else(|| gate::place::default_file(place, version));
     match gate::place::download(&ep, &cred, place, version, &out) {
         Ok(d) => {
@@ -680,5 +738,122 @@ fn place_download(place: u64, version: Option<u64>, output: Option<PathBuf>, jso
             }
         }
         Err(e) => finish_err(json_mode, e.exit_code(), e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Copies
+
+/// The place a copy is made of: `--place`, else the project's one `servePlaceIds` entry.
+fn copy_place(place: Option<u64>, project: Option<&Path>) -> Result<u64, String> {
+    if let Some(p) = place {
+        return Ok(p);
+    }
+    let project = match project {
+        Some(p) if !p.exists() => return Err(format!("project file {} doesn't exist. Pass --project <file>, or --place <placeId>", p.display())),
+        Some(p) => p.to_path_buf(),
+        None => {
+            let d = PathBuf::from("default.project.json");
+            if !d.exists() {
+                return Err("which place? There's no default.project.json here: pass --place <placeId> (the number in the place's URL), or --project <file> whose servePlaceIds lists it".into());
+            }
+            d
+        }
+    };
+    match gate::project::serve_place_ids(&project)?.as_slice() {
+        [] => Err(format!("{} has no servePlaceIds: pass --place <placeId>, or add \"servePlaceIds\": [<placeId>] to it", project.display())),
+        [one] => Ok(*one),
+        many => Err(format!("{} lists several places {many:?}: pass --place <one of them>", project.display())),
+    }
+}
+
+fn display_path(p: &Path) -> String {
+    p.to_string_lossy().trim_start_matches(r"\\?\").to_string()
+}
+
+fn copy_json(c: &gate::copies::CopyEntry) -> Value {
+    let mut v = serde_json::to_value(c).unwrap_or_default();
+    v["file"] = json!(display_path(&c.file));
+    v["worktree"] = json!(c.worktree.as_deref().map(display_path));
+    v["studioName"] = json!(c.studio_name());
+    v
+}
+
+fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, version: Option<u64>, json_mode: bool) {
+    let started = Instant::now();
+    let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    // a bad or taken --id fails before any download
+    if let Some(id) = &id {
+        gate::copies::check_id(id).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+        if copies.get(id).unwrap_or_else(|e| finish_err(json_mode, 1, e)).is_some() || copies.dir(id).exists() {
+            finish_err(json_mode, 1, format!("a copy named {id} already exists. Use it, remove it first (gate copy rm {id}), or pick another --id"));
+        }
+    }
+    let place = copy_place(place, project.as_deref()).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
+    let (worktree, commit) = gate::copies::worktree_of(&cwd);
+    let folder = worktree.as_deref().unwrap_or(&cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+
+    let (ep, cred) = credential(json_mode);
+    let latest = || gate::place::latest_version(&ep, &cred, place).map(|v| v.version);
+    let download = |want: Option<u64>, tmp: &Path| gate::place::download(&ep, &cred, place, want, tmp).map(|d| d.latest.map(|l| l.version));
+    let base = copies.ensure_base(place, version, &latest, &download).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
+    let req = gate::copies::NewCopy { id, default_id: gate::copies::sanitize_id(&folder), place, worktree, commit };
+    let c = copies.create(&req, &base).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    if json_mode {
+        let mut v = copy_json(&c);
+        v["baseFile"] = json!(display_path(&base.file));
+        v["cached"] = json!(base.cached);
+        v["live"] = json!(false);
+        v["fidelity"] = json!("full");
+        v["auth"] = json!(cred.kind());
+        v["exitCode"] = json!(0);
+        v["ms"] = json!(started.elapsed().as_millis() as u64);
+        println!("{v}");
+    } else {
+        let which = match (base.version, version) {
+            (Some(n), Some(_)) => format!("version {n}"),
+            (Some(n), None) => format!("latest save, version {n}"),
+            (None, _) => "latest save".to_string(),
+        };
+        println!(
+            "Made copy {} of place {place} ({which}, {}): {}",
+            c.id,
+            if base.cached { "cached" } else { "downloaded" },
+            display_path(&c.file)
+        );
+        println!("  Studio shows it as {}. Remove it with gate copy rm {} when done.", c.studio_name(), c.id);
+    }
+}
+
+fn copy_list(json_mode: bool) {
+    let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let reg = copies.load().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    if json_mode {
+        let list: Vec<Value> = reg.copies.iter().map(copy_json).collect();
+        println!("{}", json!({"copies": list, "exitCode": 0}));
+        return;
+    }
+    if reg.copies.is_empty() {
+        println!("No copies. gate copy new makes one (from a worktree whose project lists the place, or with --place).");
+    }
+    for c in &reg.copies {
+        let version = c.version.map(|v| format!(" v{v}")).unwrap_or_default();
+        let worktree = c.worktree.as_deref().map(display_path).unwrap_or_else(|| "(no worktree)".into());
+        println!("{}  {}  place {}{version}  {worktree}  {}", c.id, c.state.as_str(), c.source_place, display_path(&c.file));
+    }
+}
+
+fn copy_rm(id: &str, json_mode: bool) {
+    let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    match copies.remove(id) {
+        Ok(c) => {
+            if json_mode {
+                println!("{}", json!({"id": c.id, "removed": true, "file": display_path(&c.file), "exitCode": 0}));
+            } else {
+                println!("Removed copy {} ({}).", c.id, display_path(&copies.dir(&c.id)));
+            }
+        }
+        Err(e) => finish_err(json_mode, 1, e),
     }
 }

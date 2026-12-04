@@ -27,3 +27,10 @@ base64 = "0.22"
 getrandom = "0.2"
 webbrowser = "1"
 flate2 = "1"
+rbx_types = "3"
+lz4_flex = "0.13"
+zstd = "0.13"
+
+[dev-dependencies]
+rbx_binary = "3.0.1"
+rbx_dom_weak = "4.2"
