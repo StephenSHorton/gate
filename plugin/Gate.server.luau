@@ -672,6 +672,9 @@ local function applyOp(op: any): (string?, boolean?)
 				(inst :: any).Source = op.source
 				inst:SetAttribute(STAMP, op.stamp)
 				inst.Parent = parent
+				-- Track it now: DescendantAdded is deferred, and the sweep right after this push
+				-- must already report it, or the next plan creates it again.
+				tracked[inst] = true
 				return nil
 			end
 			-- Too big for .Source: parent it empty, then write through ScriptEditorService.
@@ -683,6 +686,7 @@ local function applyOp(op: any): (string?, boolean?)
 			end)
 			if okBig and sourceOf(inst) == op.source then
 				inst:SetAttribute(STAMP, op.stamp)
+				tracked[inst] = true
 				return nil
 			end
 			inst:Destroy()
