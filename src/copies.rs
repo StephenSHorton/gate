@@ -78,15 +78,22 @@ pub struct CopyEntry {
 }
 
 impl CopyEntry {
-    /// The name Studio (and its MCP row) shows for the copy.
+    /// How Studio MCP's `list_roblox_studios` shows the copy: its file name, `gate-<id>.rbxl`
+    /// (the row's `file`, and its `name` once Studio has loaded the place; `name` can be null
+    /// while it boots).
     pub fn studio_name(&self) -> String {
-        format!("gate-{}", self.id)
+        studio_name(&self.id)
     }
 
     /// `<file>.lock`: Studio holds it while the file is open.
     pub fn lock_file(&self) -> PathBuf {
         lock_file(&self.file)
     }
+}
+
+/// The file name of copy `id`, `gate-<id>.rbxl`: what Studio MCP lists for its Studio.
+pub fn studio_name(id: &str) -> String {
+    format!("gate-{id}.rbxl")
 }
 
 /// A path as people read it (no `\\?\` prefix).
@@ -260,7 +267,7 @@ impl Copies {
 
     /// `~/.gate/copies/<id>/gate-<id>.rbxl`, whether or not it exists.
     pub fn file(&self, id: &str) -> PathBuf {
-        self.dir(id).join(format!("gate-{id}.rbxl"))
+        self.dir(id).join(studio_name(id))
     }
 
     /// `~/.gate/bases/<placeId>`.

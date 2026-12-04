@@ -478,11 +478,43 @@ fn fast_forward_lands_then_moved_main_is_refused_unless_forced() {
     let (code, v, err) = gate_json(&r, &repo, &["land", "--force"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["ancestry"], "forced");
-    assert!(err.contains("WARNING: --force"), "{err}");
+    assert!(!err.contains("WARNING"), "with --json warnings are only in the JSON: {err}");
     assert!(v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("reverted")), "{v}");
     assert_eq!(landed(&repo).as_deref(), Some(sibling.as_str()));
     assert!(src(&r, "ReplicatedStorage.TS.B").is_none(), "the forced land reverted B");
     assert_eq!(src(&r, "ReplicatedStorage.TS.C").as_deref(), Some("return 'c'\n"));
+}
+
+/// A land of the main the place's record already names pushes nothing and exits 0 (state
+/// `alreadyLanded`), unless `--again`.
+#[test]
+fn an_unchanged_main_is_already_landed() {
+    let repo = project_repo(json!({}));
+    let r = rig(repo.clone());
+    let main = g(&repo, &["rev-parse", "main"]);
+    assert_eq!(gate_json(&r, &repo, &["land", "--init"]).0, 0);
+    let id = repo_id(&repo);
+    let jobs = r.jobs.load(Ordering::SeqCst);
+    let (code, v, err) = gate_json(&r, &repo, &["land"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((v["state"].as_str(), v["landed"].as_str(), v["previous"].as_str()), (Some("alreadyLanded"), Some(main.as_str()), Some(main.as_str())), "{v}");
+    assert_eq!(v["previousFrom"], "place");
+    assert!(v["build"].is_null() && v["job"].is_null(), "nothing built or pushed: {v}");
+    assert_eq!(r.jobs.load(Ordering::SeqCst), jobs, "nothing pushed");
+    assert_eq!(r.world.attr(&gate::record::lease_attr(&id)), None, "the lease is given back");
+    // the GateMinGate warning is in the JSON, never also on stderr
+    assert!(v["warnings"][0].as_str().unwrap().contains("GateMinGate"), "{v}");
+    assert!(!err.contains("WARNING"), "{err}");
+    // text mode says so, and prints the warning on stderr
+    let out = gate_cmd(&repo, &["land", "--port", &r.port]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Already landed"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(String::from_utf8_lossy(&out.stderr).matches("gate: WARNING:").count(), 1);
+    // --again lands it anyway
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--again"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["state"], "done");
+    assert_eq!(v["landed"], main.as_str());
 }
 
 #[test]
@@ -551,7 +583,7 @@ fn lands_wait_for_each_other() {
         format!("echo start >> '{ls}'; sleep 1; echo end >> '{ls}'")
     };
     let spawn = || {
-        gate_cmd(&repo, &["land", "--json", "--build", &build, "--port", &r.port])
+        gate_cmd(&repo, &["land", "--json", "--again", "--build", &build, "--port", &r.port])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()

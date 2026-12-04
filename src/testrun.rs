@@ -342,7 +342,7 @@ pub struct Run {
 impl Run {
     pub fn json(&self) -> Value {
         let mut v = json!({
-            "id": self.id, "studioName": format!("gate-{}", self.id), "target": format!("copy:{}", self.id),
+            "id": self.id, "studioName": crate::copies::studio_name(&self.id), "target": format!("copy:{}", self.id),
             "state": self.state, "project": crate::copies::display_path(&self.project),
             "bootMs": self.boot_ms, "pushMs": self.push_ms, "runMs": self.run_ms,
             "ms": self.started.elapsed().as_millis() as u64, "error": self.error,
@@ -485,19 +485,40 @@ pub fn is_test(c: &CopyEntry) -> bool {
     c.extra.get("kind").and_then(Value::as_str) == Some(KIND)
 }
 
+/// How often a run's end tries to delete its test place: a Studio just killed can hold the file
+/// a moment longer (Windows refuses the delete while it does), 250 ms apart.
+const REMOVE_TRIES: u32 = 40;
+
+/// Deletes a test place whose Studio is stopped, with the lock file a killed Studio leaves,
+/// trying again while Windows still holds the file. Never anything but a test place.
+pub fn remove_test_copy(copies: &Copies, id: &str, tries: u32) -> Result<(), String> {
+    let mut last = String::new();
+    for i in 0..tries.max(1) {
+        match copies.get(id) {
+            Ok(Some(c)) if is_test(&c) => {
+                let _ = std::fs::remove_file(c.lock_file());
+            }
+            Ok(Some(_)) => return Err(format!("{id} isn't a gate test place")),
+            Ok(None) => return Ok(()),
+            // the registry unreadable for a moment: the remove below says why if it stays so
+            Err(_) => {}
+        }
+        match copies.remove(id) {
+            Ok(_) | Err(crate::copies::RemoveError::NotFound(_)) => return Ok(()),
+            Err(e) => last = e.to_string(),
+        }
+        if i + 1 < tries {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    Err(last)
+}
+
 /// Serve start (after the orphan sweep killed their Studios): test copies a dead serve left
 /// behind are removed, with the lock file a killed Studio leaves.
 pub fn remove_stale(copies: &Copies) -> Vec<String> {
     let Ok(reg) = copies.load() else { return vec![] };
-    reg.copies
-        .iter()
-        .filter(|c| is_test(c))
-        .filter(|c| {
-            let _ = std::fs::remove_file(c.lock_file());
-            copies.remove(&c.id).is_ok()
-        })
-        .map(|c| c.id.clone())
-        .collect()
+    reg.copies.iter().filter(|c| is_test(c)).filter(|c| remove_test_copy(copies, &c.id, 4).is_ok()).map(|c| c.id.clone()).collect()
 }
 
 /// Finished runs kept readable.
@@ -532,6 +553,7 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
         }
     };
     let id = entry.id.clone();
+    st.test_run(&id, true);
     let mut nonce_bytes = [0u8; 12];
     let _ = getrandom::getrandom(&mut nonce_bytes);
     let run = Run {
@@ -569,10 +591,11 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
             .unwrap_or_else(|_| Err("gate serve hit an internal error during the test run (see serve's output); run gate test again".into()));
         // Every path ends here: Studio killed, copy and session gone.
         st.down(&id);
-        if let Err(e) = st.copies.remove(&id) {
-            eprintln!("gate: test {id}: couldn't remove its copy: {e}");
+        if let Err(e) = remove_test_copy(&st.copies, &id, REMOVE_TRIES) {
+            eprintln!("gate: test {id}: couldn't remove its copy: {e} (gate copy prune removes it later)");
         }
         gate.lock().unwrap_or_else(|e| e.into_inner()).forget_copy(&id);
+        st.test_run(&id, false);
         runs.update(&id, |r| {
             if let Err(e) = outcome {
                 r.error.get_or_insert(e);

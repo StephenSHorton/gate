@@ -242,7 +242,7 @@ fn a_passing_run_builds_the_test_place_and_cleans_up() {
     assert_eq!(v["tests"][0]["failureMessages"], json!([]));
     assert!(v["error"].is_null() && v["bootMs"].is_u64() && v["pushMs"].is_u64() && v["runMs"].is_u64(), "{v}");
     let id = v["id"].as_str().unwrap().to_string();
-    assert_eq!((id.as_str(), v["studioName"].as_str()), ("test-1", Some("gate-test-1")));
+    assert_eq!((id.as_str(), v["studioName"].as_str()), ("test-1", Some("gate-test-1.rbxl")));
 
     let seen = seen.lock().unwrap();
     // the file carries the copy marker of a place made of no place
@@ -374,13 +374,50 @@ fn boot_timeout_and_full_budget_exit_1() {
     assert_cleaned(&r, v["id"].as_str().unwrap());
     drop(r);
 
-    // no Studio slot: exit 1 with the budget's numbers, and nothing left registered
+    // not enough RAM: exit 1 with the budget's numbers, and nothing left registered (and no
+    // stale entry: the run removed its place)
     let home = temp_home("budget");
     let proj = project(&home, RUNTIME);
-    let r = start(&home, |c| c.budget.max_studios = 0);
+    let r = start(&home, |c| {
+        c.budget.min_free_after_launch_mb = 8192;
+        c.free_ram = Arc::new(|| Ok(1024));
+    });
     let (code, v) = cli(r.port, &proj, &home, &[]);
     assert_eq!(code, 1, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("maxStudios") || v["error"].as_str().unwrap().contains("slot"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("not enough free RAM"), "{v}");
+    assert_cleaned(&r, v["id"].as_str().unwrap());
+}
+
+/// Test Studios take no copy slot: with every slot taken (here maxStudios 0) a run still goes,
+/// and the budget counts it apart from copies while it runs.
+#[test]
+fn test_studios_take_no_copy_slot() {
+    let home = temp_home("noslot");
+    let proj = project(&home, RUNTIME);
+    let r = start(&home, |c| c.budget.max_studios = 0);
+    let (_seen, stop, h) = plugin(&r, json!(["test"]), Answer::Result(passing()));
+    let base = r.base.clone();
+    let watcher = std::thread::spawn(move || {
+        // the budget while the test Studio runs: no copy Studio, one test Studio
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(30) {
+            let list = get(&base, "/gate/copies");
+            let b = list["budget"].clone();
+            if b["testStudios"] == 1 {
+                // a live run's place is never stale (gate copy prune leaves it alone)
+                assert!(list["copies"].as_array().unwrap().iter().all(|c| c["stale"] == false), "{list}");
+                return Some(b);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    });
+    let (code, v) = cli(r.port, &proj, &home, &[]);
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!(code, 0, "{v}");
+    let b = watcher.join().unwrap().expect("the budget never showed the test Studio");
+    assert_eq!((b["studios"].as_u64(), b["testStudios"].as_u64(), b["maxStudios"].as_u64()), (Some(0), Some(1), Some(0)), "{b}");
     assert_cleaned(&r, v["id"].as_str().unwrap());
 }
 

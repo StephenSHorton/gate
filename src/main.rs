@@ -143,6 +143,10 @@ enum Cmd {
         /// Seconds to wait while another land (from any PC) holds the place's land lease.
         #[arg(long, default_value_t = 900)]
         wait: u64,
+        /// Build and push even when the place's record says main's tip is already landed
+        /// (without it such a land pushes nothing and exits 0, state "alreadyLanded").
+        #[arg(long)]
+        again: bool,
         /// After landing, set the place's ServerStorage.GateMinGate to this version: gates older
         /// than it refuse to push there. Only once everyone who pushes to the place has updated.
         #[arg(long, value_name = "VERSION")]
@@ -168,7 +172,8 @@ enum Cmd {
         /// Seconds the tests may run (after the place is built).
         #[arg(long, default_value_t = 300)]
         timeout: u64,
-        /// When there's no free Studio slot or RAM, wait for one instead of failing.
+        /// When there isn't RAM for another hidden Studio, wait (up to 10 minutes) instead of
+        /// failing. Test Studios don't take a copy slot (maxStudios).
         #[arg(long)]
         wait: bool,
         /// Print one JSON object on stdout instead of text.
@@ -335,6 +340,15 @@ enum CopyCmd {
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
         port: u16,
     },
+    /// Remove every stale copy (`stale: true` in gate copy list): down copies whose worktree is
+    /// gone, and gate test places whose run has ended.
+    #[command(after_help = EXIT_CODES)]
+    Prune {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
 }
 
 #[derive(Subcommand)]
@@ -473,8 +487,8 @@ fn main() {
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
-        Cmd::Land { project, place, branch, build, dry_run, force, init, wait, min_gate, json, port } => {
-            land(&LandArgs { project, place, branch, build, dry_run, force, init, wait: Duration::from_secs(wait), min_gate, json, port })
+        Cmd::Land { project, place, branch, build, dry_run, force, init, wait, again, min_gate, json, port } => {
+            land(&LandArgs { project, place, branch, build, dry_run, force, init, wait: Duration::from_secs(wait), again, min_gate, json, port })
         }
         Cmd::Test { paths, test_name_pattern, project, timeout, wait, json, port } => {
             run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, json, port)
@@ -504,6 +518,7 @@ fn main() {
         Cmd::Copy { cmd: CopyCmd::New { id, place, project, version, no_live: _, json } } => copy_new(id, place, project, version, json),
         Cmd::Copy { cmd: CopyCmd::List { json, port } } => copy_list(json, port),
         Cmd::Copy { cmd: CopyCmd::Rm { id, json, port } } => copy_rm(&id, json, port),
+        Cmd::Copy { cmd: CopyCmd::Prune { json, port } } => copy_prune(json, port),
         Cmd::Studio { cmd: StudioCmd::Up { id, wait, wait_secs, json, port } } => studio_up(&id, wait, Duration::from_secs(wait_secs), json, port),
         Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
         Cmd::Skill { cmd: SkillCmd::Install { path, json } } => skill_install(path, json),
@@ -621,7 +636,8 @@ fn status_text(port: u16, s: &Value) -> String {
 fn copies_text(s: &Value) -> String {
     let b = &s["budget"];
     let free = b["freeRamMb"].as_u64().map(|f| format!(", {f} MB RAM free")).unwrap_or_default();
-    let mut out = format!("copies: {} of {} hidden Studios running{free}\n", b["studios"], b["maxStudios"]);
+    let tests = b["testStudios"].as_u64().filter(|n| *n > 0).map(|n| format!(", {n} gate test Studios (no slot)")).unwrap_or_default();
+    let mut out = format!("copies: {} of {} copy Studios running{tests}{free}\n", b["studios"], b["maxStudios"]);
     for c in s["copies"].as_array().into_iter().flatten() {
         let state = c["state"].as_str().unwrap_or("?");
         let live = match c["pid"].as_u64() {
@@ -631,7 +647,8 @@ fn copies_text(s: &Value) -> String {
         let version = c["version"].as_u64().map(|v| format!(" v{v}")).unwrap_or_default();
         let worktree = c["worktree"].as_str().unwrap_or("(no worktree)");
         let boot = c["bootMs"].as_u64().map(|b| format!(", booted in {:.1} s", b as f64 / 1000.0)).unwrap_or_default();
-        out += &format!("  {}  {state}{live}{boot}  place {}{version}  {worktree}\n", c["id"].as_str().unwrap_or("?"), c["sourcePlace"]);
+        let stale = if c["stale"] == true { " (stale: gate copy prune removes it)" } else { "" };
+        out += &format!("  {}  {state}{stale}{live}{boot}  place {}{version}  {worktree}\n", c["id"].as_str().unwrap_or("?"), c["sourcePlace"]);
         if let Some(n) = c["note"].as_str().filter(|_| state == "stuck") {
             out += &format!("    {n}\n");
         }
@@ -836,6 +853,7 @@ struct LandArgs {
     force: bool,
     init: bool,
     wait: Duration,
+    again: bool,
     min_gate: Option<String>,
     json: bool,
     port: u16,
@@ -1051,6 +1069,19 @@ fn land(a: &LandArgs) {
         out["warnings"] = json!(warnings);
         land_end(jm, out, 2, Some(why), started);
     }
+    // Already landed: the place's own record names main's tip, so the place holds it (or someone
+    // changed it since by hand, which a re-land wouldn't merge either). Nothing to build or push.
+    if let Some(p) = previous.as_ref().filter(|p| already_landed(p, &main, &verdict, a)) {
+        if !jm {
+            for w in &warnings {
+                eprintln!("gate: WARNING: {w}");
+            }
+        }
+        out["warnings"] = json!(warnings);
+        out["state"] = json!("alreadyLanded");
+        out["landed"] = json!(p.sha);
+        land_end(jm, out, 0, None, started);
+    }
     if verdict == Verdict::Forced {
         let w = format!(
             "--force: landing {} {} without checking that it contains the last land ({}); whatever that land delivered and {} lacks is reverted",
@@ -1061,8 +1092,11 @@ fn land(a: &LandArgs) {
         );
         warnings.push(w);
     }
-    for w in &warnings {
-        eprintln!("gate: WARNING: {w}");
+    // With --json the warnings are in the JSON only (stdout's one object), not stderr too.
+    if !jm {
+        for w in &warnings {
+            eprintln!("gate: WARNING: {w}");
+        }
     }
     out["warnings"] = json!(warnings);
     if !jm {
@@ -1160,7 +1194,9 @@ fn land(a: &LandArgs) {
     let cache = repo.landed(place).ok().flatten();
     if let Err(e) = repo.set_landed(place, &main, cache.as_deref()) {
         let w = format!("landed, but couldn't update the local cache {} ({e}); the place's record is what counts", gate::land::landed_ref(place));
-        eprintln!("gate: WARNING: {w}");
+        if !jm {
+            eprintln!("gate: WARNING: {w}");
+        }
         merged["warnings"].as_array_mut().unwrap().push(json!(w));
     }
     if let Some(m) = &a.min_gate {
@@ -1177,6 +1213,14 @@ fn land(a: &LandArgs) {
     land_end(jm, merged, 0, None, started);
 }
 
+/// Whether a land can stop at once because the place's record already names `main`: only a
+/// record read from the place itself (a local ref alone means the place has no record yet, which
+/// this land writes), a plain fast-forward, and nothing asked that needs the land to run
+/// (`--again`, `--min-gate`).
+fn already_landed(prev: &gate::land::Previous, main: &str, verdict: &gate::land::Verdict, a: &LandArgs) -> bool {
+    prev.from == gate::land::PreviousFrom::Place && prev.sha == main && *verdict == gate::land::Verdict::FastForward && !a.again && a.min_gate.is_none()
+}
+
 /// Ends `gate land`: one JSON object, or the push text plus a line.
 fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Instant) -> ! {
     release_held_lease();
@@ -1187,6 +1231,14 @@ fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Ins
     }
     if jm {
         println!("{out}");
+    } else if out["state"] == "alreadyLanded" {
+        println!(
+            "Already landed: {} {} is what place {} records (ServerStorage.GateLanded_{}); nothing pushed. gate land --again pushes it anyway",
+            out["branch"].as_str().unwrap_or("main"),
+            out["main"].as_str().map(short).unwrap_or_default(),
+            out["placeId"].as_u64().unwrap_or(0),
+            out["repoId"].as_str().unwrap_or("?")
+        );
     } else {
         if out.get("state").is_some() {
             print!("{}", push_text(&out, started.elapsed()));
@@ -1543,8 +1595,10 @@ fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, ve
     }
 }
 
-fn copy_list(json_mode: bool, port: u16) {
-    let mut v = match http(port, "GET", "/gate/copies", None) {
+/// The copy list: from the running serve, else from the registry (no serve: every copy is
+/// down, and every test place is stale since no run is live).
+fn copies_now(json_mode: bool, port: u16) -> Value {
+    match http(port, "GET", "/gate/copies", None) {
         Ok((200, v)) => v,
         Ok((code, v)) if !old_serve(code, &v) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
         // No serve (or one older than copies): no copy Studio runs, so every copy is down (or orphan).
@@ -1561,12 +1615,17 @@ fn copy_list(json_mode: bool, port: u16) {
                     v["pid"] = Value::Null;
                     v["ramMb"] = Value::Null;
                     v["idleSecs"] = Value::Null;
+                    v["stale"] = json!(gate::studios::is_stale(c, false));
                     v
                 })
                 .collect();
             json!({"copies": list, "budget": gate::studios::budget_json(&budget, 0, gate::runner::free_ram_mb().ok()), "serve": false})
         }
-    };
+    }
+}
+
+fn copy_list(json_mode: bool, port: u16) {
+    let mut v = copies_now(json_mode, port);
     if json_mode {
         v["exitCode"] = json!(0);
         println!("{v}");
@@ -1606,6 +1665,40 @@ fn copy_rm(id: &str, json_mode: bool, port: u16) {
         }
         Err(e) => finish_err(json_mode, 1, e),
     }
+}
+
+fn copy_prune(json_mode: bool, port: u16) {
+    let list = copies_now(json_mode, port);
+    let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let mut removed: Vec<String> = vec![];
+    let mut kept: Vec<Value> = vec![];
+    for c in list["copies"].as_array().into_iter().flatten().filter(|c| c["stale"] == true) {
+        let id = c["id"].as_str().unwrap_or_default().to_string();
+        let r = if c["kind"] == gate::testrun::KIND {
+            gate::testrun::remove_test_copy(&copies, &id, 4)
+        } else {
+            copies.remove(&id).map(|_| ()).map_err(|e| e.to_string())
+        };
+        match r {
+            Ok(()) => removed.push(id),
+            Err(e) => kept.push(json!({"id": id, "error": e})),
+        }
+    }
+    let code = if kept.is_empty() { 0 } else { 1 };
+    if json_mode {
+        println!("{}", json!({"removed": removed, "kept": kept, "exitCode": code}));
+    } else {
+        if removed.is_empty() && kept.is_empty() {
+            println!("No stale copies.");
+        }
+        for id in &removed {
+            println!("Removed stale copy {id}.");
+        }
+        for k in &kept {
+            eprintln!("gate: couldn't remove stale copy {}: {}", k["id"].as_str().unwrap_or("?"), k["error"].as_str().unwrap_or("?"));
+        }
+    }
+    std::process::exit(code);
 }
 
 /// A gate serve from before copies answers their routes with 404 "no route".
@@ -1680,7 +1773,7 @@ fn studio_up(id: &str, wait: bool, wait_for: Duration, json_mode: bool, port: u1
         println!("{v}");
     } else {
         let verb = if v["alreadyUp"] == true { "is already running" } else { "started" };
-        println!("Copy {id}'s Studio {verb} hidden (pid {}). In Studio MCP pick the studio named {}.", v["pid"], v["studioName"].as_str().unwrap_or("?"));
+        println!("Copy {id}'s Studio {verb} hidden (pid {}). In Studio MCP (list_roblox_studios) pick the row whose file or name is {}.", v["pid"], v["studioName"].as_str().unwrap_or("?"));
         if let Some(n) = v["note"].as_str() {
             println!("  {n}");
         }

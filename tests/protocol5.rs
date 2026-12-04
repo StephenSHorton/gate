@@ -630,8 +630,9 @@ fn land_from_a_copy_worktree_targets_the_real_place_and_only_place_pushes_warn()
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("place 1") && err.matches("gate: WARNING:").count() == 2, "{out}{err}");
 
-    // the next land from the copy's worktree: the real place again, fast-forward
-    let (code, v, _) = cli(&r, &feat, &["land"]);
+    // the next land from the copy's worktree (main unchanged, so --again): the real place
+    // again, fast-forward
+    let (code, v, _) = cli(&r, &feat, &["land", "--again"]);
     assert_eq!((code, v["target"].as_str(), v["ancestry"].as_str()), (0, Some("place:1"), Some("fastForward")), "{v}");
     assert_eq!(jobs(), (2, 4));
     // and the copy never took a mirror commit

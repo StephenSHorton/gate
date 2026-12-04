@@ -10,7 +10,8 @@
 //! - `POST /gate/studio/down {id}` -> `{id, stopped}` (stopped false: it wasn't running). Serve
 //!   kills the job at once: a plugin can't close Studio (`game:Shutdown()` lacks the
 //!   capability, S3), so there is nothing to wait for. The copy's file stays.
-//! - `GET  /gate/copies` -> `{copies:[...], budget:{studios, maxStudios, freeRamMb, ...}}`.
+//! - `GET  /gate/copies` -> `{copies:[...], budget:{studios, testStudios, maxStudios, freeRamMb, ...}}`;
+//!   each copy has `stale` (`gate copy prune` removes those).
 //! - `POST /gate/activity {id}` (the Gate plugin in Play's server DataModel of copy `id`, every
 //!   5 s while Play runs) -> `{id, held}`: the copy is playing, so it isn't idle.
 //!
@@ -265,6 +266,9 @@ struct Inner {
     last_watchdog: Option<Value>,
     /// The person's Studio settings, kept from copies.
     guard: SettingsGuard,
+    /// `gate test` runs in progress (their place may be waiting for RAM, not held yet): never
+    /// stale.
+    live_tests: std::collections::BTreeSet<String>,
 }
 
 pub struct Studios {
@@ -284,6 +288,23 @@ fn mb(bytes: u64) -> u64 {
     bytes.div_ceil(1024 * 1024)
 }
 
+/// Held copy Studios: what `maxStudios` counts. `gate test` Studios don't take a slot.
+fn copy_studios(held: &BTreeMap<String, Held>) -> usize {
+    held.values().filter(|h| !h.test).count()
+}
+
+/// RAM that Studios still booting will take on top of what they hold now (each is expected to
+/// grow to `launchEstimateMb`).
+fn booting_reserve_mb(budget: &Budget, held: &BTreeMap<String, Held>) -> u64 {
+    held.values()
+        .filter(|h| h.state == CopyState::Booting)
+        .map(|h| {
+            let now = mb(h.job.memory().unwrap_or_default().iter().map(|p| p.private_bytes).sum());
+            budget.launch_estimate_mb.saturating_sub(now)
+        })
+        .sum()
+}
+
 /// Whether serve holds a Studio for a copy, as push routing needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {
@@ -301,6 +322,7 @@ impl Studios {
             last_kill: BTreeMap::new(),
             orphans: vec![],
             last_watchdog: None,
+            live_tests: Default::default(),
             guard: SettingsGuard::new(cfg.roblox_dir.clone()),
         };
         Studios { copies, cfg, inner: Mutex::new(inner) }
@@ -366,7 +388,16 @@ impl Studios {
             Ok(f) => f,
             Err(e) => return err(500, e),
         };
-        if let Err(e) = runner::admit(&self.cfg.budget, inner.held.len(), free) {
+        // Studios still booting haven't grown to their size yet: count what they will take, so
+        // several starts in one moment don't all see the same free RAM.
+        let free = free.saturating_sub(booting_reserve_mb(&self.cfg.budget, &inner.held));
+        // `gate test` Studios take no copy slot (maxStudios), only RAM; copy slots count copies.
+        let admitted = if crate::testrun::is_test(&entry) {
+            runner::admit_ram(&self.cfg.budget, free)
+        } else {
+            runner::admit(&self.cfg.budget, copy_studios(&inner.held), free)
+        };
+        if let Err(e) = admitted {
             return (409, json!({"error": e, "retry": true}));
         }
         let exe = match self.studio_exe() {
@@ -412,6 +443,16 @@ impl Studios {
         let reply = up_reply(&entry, &h, false);
         inner.held.insert(id.to_string(), h);
         (200, reply)
+    }
+
+    /// A `gate test` run starts (`true`) or ends (`false`) on test place `id`.
+    pub fn test_run(&self, id: &str, live: bool) {
+        let mut inner = self.inner();
+        if live {
+            inner.live_tests.insert(id.to_string());
+        } else {
+            inner.live_tests.remove(id);
+        }
     }
 
     /// Stops copy `id`'s Studio, if serve holds one: kills its job at once (a plugin can't
@@ -701,10 +742,10 @@ impl Studios {
         }
     }
 
-    /// The budget now: `{studios, maxStudios, freeRamMb, ...the limits}`.
+    /// The budget now: `{studios, testStudios, maxStudios, freeRamMb, ...the limits}`.
     pub fn budget(&self) -> Value {
-        let studios = self.inner().held.len();
-        budget_json(&self.cfg.budget, studios, (self.cfg.free_ram)().ok())
+        let inner = self.inner();
+        budget_with_tests(&self.cfg.budget, &inner.held, (self.cfg.free_ram)().ok())
     }
 
     /// Every registered copy with its live state.
@@ -715,8 +756,17 @@ impl Studios {
         };
         let mut inner = self.inner();
         self.reap(&mut inner);
-        let copies: Vec<Value> = reg.copies.iter().map(|c| live_json(c, inner.held.get(&c.id), inner.last_kill.get(&c.id))).collect();
-        let budget = budget_json(&self.cfg.budget, inner.held.len(), (self.cfg.free_ram)().ok());
+        let copies: Vec<Value> = reg
+            .copies
+            .iter()
+            .map(|c| {
+                let h = inner.held.get(&c.id);
+                let mut v = live_json(c, h, inner.last_kill.get(&c.id));
+                v["stale"] = json!(h.is_none() && is_stale(c, inner.live_tests.contains(&c.id)));
+                v
+            })
+            .collect();
+        let budget = budget_with_tests(&self.cfg.budget, &inner.held, (self.cfg.free_ram)().ok());
         let mut v = json!({"copies": copies, "budget": budget, "serve": true});
         if !inner.orphans.is_empty() {
             v["orphans"] = json!(inner.orphans);
@@ -787,13 +837,29 @@ fn names_file_under(o: &Orphan, root: &Path) -> bool {
     line.contains(&format!("{root}\\")) && line.contains(&file)
 }
 
+/// `studios`: copy Studios, the ones `maxStudios` limits; `testStudios`: `gate test` Studios
+/// running now (RAM only, no slot).
+fn budget_with_tests(b: &Budget, held: &BTreeMap<String, Held>, free: Option<u64>) -> Value {
+    let studios = copy_studios(held);
+    let mut v = budget_json(b, studios, free);
+    v["testStudios"] = json!(held.len() - studios);
+    v
+}
+
 pub fn budget_json(b: &Budget, studios: usize, free: Option<u64>) -> Value {
     json!({
-        "studios": studios, "maxStudios": b.max_studios, "freeRamMb": free,
+        "studios": studios, "testStudios": 0, "maxStudios": b.max_studios, "freeRamMb": free,
         "minFreeAfterLaunchMb": b.min_free_after_launch_mb, "launchEstimateMb": b.launch_estimate_mb,
         "processMemoryCapMb": b.process_memory_cap_mb, "watchdogFloorMb": b.watchdog_floor_mb,
         "idleAfterSecs": b.idle_after_secs, "cpuCapPercent": b.cpu_cap_percent,
     })
+}
+
+/// Whether a copy serve holds no Studio for is left over, for `gate copy prune`: its worktree
+/// is gone (`orphan`), or it is a `gate test` place whose run has ended (`live_test` false;
+/// without a serve no run is live).
+pub fn is_stale(c: &CopyEntry, live_test: bool) -> bool {
+    resting_state(c) == CopyState::Orphan || (crate::testrun::is_test(c) && !live_test)
 }
 
 /// A copy's state when serve holds no Studio for it: `orphan` when its worktree is gone,

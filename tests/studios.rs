@@ -200,7 +200,7 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     // up: booting (ready needs the plugin), the fake runs hidden, again is a no-op
     let (code, v) = serve.gate(&["studio", "up", "a"]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!((v["state"].as_str(), v["studioName"].as_str(), v["alreadyUp"].as_bool()), (Some("booting"), Some("gate-a"), Some(false)), "{v}");
+    assert_eq!((v["state"].as_str(), v["studioName"].as_str(), v["alreadyUp"].as_bool()), (Some("booting"), Some("gate-a.rbxl"), Some(false)), "{v}");
     assert!(v["note"].as_str().unwrap().contains("waiting for the Gate plugin"), "{v}");
     assert_eq!(v["desktop"], TEST_DESKTOP);
     let pid_a = v["pid"].as_u64().unwrap() as u32;

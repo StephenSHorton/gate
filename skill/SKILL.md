@@ -37,10 +37,11 @@ Throughout this skill:
 ```sh
 git worktree add ../<repo>-<card> -b <card> main
 cd ../<repo>-<card>
+rokit install                     # the project's tools (blink, rojo, ...) when it has a rokit.toml
 bun install && bun run build      # or the project's own build; a Luau project has none
 ```
 
-Build before the copy's Studio starts: serve pushes the worktree's built project into the copy as soon as its plugin connects.
+Build before the copy's Studio starts: serve pushes the worktree's built project into the copy as soon as its plugin connects. Build tools come from rokit (`rokit install`), not from whatever happens to be on PATH: a build that says `'blink' is not recognized` (or `command not found`) is a missing tool, so run `rokit install` and build again.
 
 ### 2. Copy
 
@@ -48,7 +49,7 @@ Build before the copy's Studio starts: serve pushes the worktree's built project
 gate copy new --id <card> --json
 ```
 
-Run it from the worktree. The place is the one in the project's `servePlaceIds` (`--place <id>` if there are several; `--project <file>` if the project isn't `default.project.json`). It downloads the place's latest Team Create save (cached; at most one autosave, about 4 minutes, behind the shared place), marks it, and registers it for this worktree. Note `studioName`.
+Run it from the worktree. The place is the one in the project's `servePlaceIds` (`--place <id>` if there are several; `--project <file>` if the project isn't `default.project.json`). It downloads the place's latest Team Create save (cached; at most one autosave, about 4 minutes, behind the shared place), marks it, and registers it for this worktree. Note `studioName`: the copy's file name, `gate-<card>.rbxl`.
 
 - Exit 1 "gate isn't signed in to Roblox and has no API key": ask the person to run `gate login` (it needs their browser). Never run `gate login` yourself while they're away: it waits five minutes for a click.
 - Exit 2 (401/403/409): Roblox refused the sign-in or key for this place. Tell the person; don't retry.
@@ -60,7 +61,7 @@ Run it from the worktree. The place is the one in the project's `servePlaceIds` 
 gate studio up <card> --wait --json
 ```
 
-Serve starts Studio on the copy on its hidden desktop. `--wait` waits for a free slot or RAM instead of failing at once (it does not wait for the boot). The copy boots in about 5-11 s: `gate copy list --json` shows `state: "up"` once the Gate plugin in it connected, and `firstPush` shows the first push of your project (`pushed` with its `ops` and `refused`).
+Serve starts Studio on the copy on its hidden desktop. `--wait` waits for a free copy slot or RAM instead of failing at once; it does **not** wait for the boot. The copy boots in about 5-11 s, and its row isn't in `list_roblox_studios` until then. So after `gate studio up <card> --wait`, check `gate copy list --json` every few seconds (`Start-Sleep -Seconds 3` between checks) until your copy shows `state: "up"` (the Gate plugin in it connected); `firstPush` then shows the first push of your project (`pushed` with its `ops` and `refused`). Only then go to step 4.
 
 Exit 1 with "no gate serve": the serve isn't running. Ask the person, or in your card's thread; don't start one yourself unless the card says to.
 
@@ -68,9 +69,9 @@ Exit 1 with "no gate serve": the serve isn't running. Ask the person, or in your
 
 Load the Studio MCP tools in one `ToolSearch` first (`select:mcp__Roblox_Studio__list_roblox_studios,mcp__Roblox_Studio__execute_luau,mcp__Roblox_Studio__get_studio_state,mcp__Roblox_Studio__start_stop_play,mcp__Roblox_Studio__get_console_output,mcp__Roblox_Studio__screen_capture,mcp__Roblox_Studio__script_read,mcp__Roblox_Studio__inspect_instance,mcp__Roblox_Studio__search_game_tree`).
 
-Call `list_roblox_studios` and take the row whose name is **`gate-<card>.rbxl`** (its placeId is 0). That `studio_id` goes on every call from now on. Look it up again after every restart of the copy; don't reuse an old id.
+Call `list_roblox_studios` and take the row whose `file` or `name` is your copy's `studioName`, **`gate-<card>.rbxl`** (its placeId is 0). Match on either: `file` is there from the start, while `name` can be null while Studio is still loading the place. That `studio_id` goes on every call from now on. Every restart of the copy (`gate studio down` then `up`, a low-RAM stop) gives it a new `studio_id`: look it up again, never reuse an old one.
 
-`execute_luau`, `screen_capture`, `start_stop_play`, `get_console_output` and the read tools work in a hidden copy as in any Studio. Rows named `gate-test-*` belong to `gate test`: leave them alone.
+`execute_luau`, `screen_capture`, `start_stop_play`, `get_console_output` and the read tools work in a hidden copy as in any Studio. Rows whose file is `gate-test-*.rbxl` belong to `gate test`: leave them alone.
 
 ### 5. Code
 
@@ -100,7 +101,8 @@ There is no lock and no queue: the copy is yours. Still:
 - **A lighter load test:** one client, plus extra state made through the game's debug hooks, instead of more players.
 - **Never `require` the Blink client from a test command.** A second copy of it in a Client datamodel has no listeners, and once that player has state it floods `Event queue of "..." exceeded 256`, which looks like a game bug but isn't. To send as a client, fire the Blink reliable remote yourself (a buffer: the u8 event number, then the event's fields), or click the real button.
 - **Assets load lazily.** Right after Play starts, `ContentProvider:GetAssetFetchStatus` can say Loading or Failure for assets that are fine; check again in a later call.
-- **Known console noise** (report only errors with a script name in the stack): "Asset type does not match" for ids `16888522xxx` (engine and avatar loads).
+- **Known console noise** (report only errors with a script name in the stack): "Asset type does not match" for ids `16888522xxx` (engine and avatar loads) and for `rbxassetid://203785492`.
+- **Return one table from `execute_luau`:** only the first of several return values comes back (`return a, b` gives you `a`). Write `return { a = a, b = b }`.
 - **Drive like a player** in driving tests: full throttle on straights, steer along waypoints with lookahead; report route time and top speed; log every hit with its position, and fix your own steering before calling a hit a layout problem.
 - **Cloud services don't work in a copy** (`PlaceId` is 0): DataStores, MemoryStores, Teleports and MessagingService fail ("publish this place to the web"). The game's own Studio fallback (an in-memory store) is what runs. Data paths can't be proven in a copy; say so in `not_proven`. Never `SetPlaceId`/`SetUniverseId` a copy to real ids: it would write live data.
 - **`require` caches by instance** in Edit-mode `execute_luau`: it returns whatever was loaded first. After a push, use `require(module:Clone())` (or `Coord.fresh(module)`), and refresh the modules it requires first. Requiring a module that builds things at load (a world module) runs that code: clean up what it made. Playtests always load fresh code.
@@ -111,22 +113,37 @@ Everything you do in the copy's Studio other than `gate push` is lost when it st
 ### 7. Test
 
 ```sh
-bun run build && gate test --json                        # every spec
+bun run test                                             # the templates define it as: bun run build && gate test
+bun run build && gate test --json                        # every spec, one JSON object
 gate test src/shared/ecs --json                          # only the specs under a folder (or one .spec.ts file)
 gate test -t "spin stops" --json                         # only tests whose full name matches
 ```
 
-Flags: `[paths...] [-t <regex>] [--project <file>] [--timeout 300] [--wait] [--json]`. Build first: it pushes what the build wrote. The default project is `test.project.json`, else `default.project.json`. `--wait` waits (up to 10 minutes) for a free Studio slot instead of failing.
+Flags: `[paths...] [-t <regex>] [--project <file>] [--timeout 300] [--wait] [--json]`. Build first: it pushes what the build wrote. The default project is `test.project.json`, else `default.project.json`; it should map `rbxts_include` to the real `include` folder (gate patches RuntimeLib itself). One that maps it to `.jest-roblox/include` fails in a fresh worktree, since only the old jest-roblox prep made that folder: fix the mapping in your branch.
 
-It is a one-shot run of the project's specs in a fresh hidden test Studio (`gate-test-<n>`) that serve starts, pushes into and kills: exit 0 all passed, 2 some failed or a spec file failed to load (`failures` names file, test and message; `suiteErrors` the spec files that didn't load), 1 it couldn't run (`error` says why: no serve, no specs, no Jest, a changed RuntimeLib, no slot, the Studio didn't start, `--timeout`, or no test ran). It doesn't touch your copy, so run it with your copy up. Exit 1 "run gate plugin install": the Gate plugin in Studio is older than this gate; tell the person (installing it needs a Studio restart). Snapshots (`toMatchSnapshot`) and coverage aren't supported.
+**Test Studios don't take a copy slot,** so run `gate test` with your copy up; never `gate studio down` your copy to make room for a test. A test Studio still needs RAM: if there isn't enough, `gate test` exits 1 ("not enough free RAM"); run it again with `--wait`, which waits (up to 10 minutes) for RAM instead of failing.
+
+It is a one-shot run of the project's specs in a fresh hidden test Studio (`gate-test-<n>`) that serve starts, pushes into and kills: exit 0 all passed, 2 some failed or a spec file failed to load (`failures` names file, test and message; `suiteErrors` the spec files that didn't load), 1 it couldn't run (`error` says why: no serve, no specs, no Jest, a changed RuntimeLib, not enough RAM, the Studio didn't start, `--timeout`, or no test ran). It doesn't touch your copy, so run it with your copy up. Exit 1 "run gate plugin install": the Gate plugin in Studio is older than this gate; tell the person (installing it needs a Studio restart). Snapshots (`toMatchSnapshot`) and coverage aren't supported.
 
 ### 8. Land
 
 You land your own card:
 
-1. `git merge main` into your branch, build, `gate push` (into the copy), `gate test`, and playtest whatever the merge touched.
-2. Fast-forward `main` to your branch: `git push . HEAD:main` from your worktree (or `git merge --ff-only <card>` where `main` is checked out). If it isn't a fast-forward, someone moved `main`: go back to 1.
+1. Merge `main` into your branch, with a message that ends in your commits' `Co-Authored-By` trailer (a plain `git merge main` writes a message without it):
+   ```sh
+   git merge main -m "Merge main into <card>" -m "Co-Authored-By: <your model> <noreply@anthropic.com>"
+   ```
+   (the same trailer line your other commits end with). Then build, `gate push` (into the copy), `gate test`, and playtest whatever the merge touched.
+2. Fast-forward `main` to your branch where `main` is checked out (the main worktree):
+   ```sh
+   git -C <main worktree> merge --ff-only <card>
+   ```
+   (`git worktree list` shows the main worktree first). Don't use `git push . HEAD:main`: git refuses to update a branch checked out in another worktree. If it isn't a fast-forward, someone moved `main`: go back to 1.
 3. `gate land --json` (from any worktree of the repo). It builds `main`'s tip in a clean checkout (`<main worktree>/.gate/land`), pushes it into the **shared place** (never your copy), and on a fully applied push records it in the place itself (`ServerStorage.GateLanded_<repoId>`: commit, branch, who, which PC, when; cached in `refs/gate/landed/<placeId>`). Lands take turns: in a repo through a local lock ("waiting: another gate land in this repo is running"), and across PCs through a lease in the place (`GateLandLease_<repoId>`; "waiting: another land into place ... holds the lease"). `--wait <seconds>` (default 900) is how long it waits for the lease. `gate status` shows the place's record, the lease and `GateMinGate`.
+
+- **Already landed** (exit 0, `state: "alreadyLanded"`): the place's record already names `main`'s tip, so nothing was built or pushed. That's success; don't re-land with `--again` unless the person asks (it rebuilds and pushes the same `main`).
+- **The build runs with your PATH.** The tools come from rokit: if land's build fails with `'blink' is not recognized` (or `command not found`), run `rokit install` in the repo and land again.
+- **`warnings`** with `--json` are only in the JSON (not on stderr too). The `GateMinGate` one ("place ... has no ServerStorage.GateMinGate") comes with every land until the person sets it: it's theirs to act on, mention it once in your hand-in at most.
 
 The shared place has to be open in the person's Studio with the Gate plugin connected. If it isn't (exit 1, "place <id> isn't connected to this gate serve: no Studio is connected ..."), hand in without landing and say so; never open it yourself.
 
@@ -147,7 +164,7 @@ The shared place has to be open in the person's Studio with the Gate plugin conn
 | `the build ... failed` (exit 1) | `main` doesn't build in a clean checkout (a file you didn't commit, say). | Fix it on your branch, fast-forward `main`, land again. |
 | `pushed, but couldn't record the land` (exit 1) | The record or the lease changed during the push (another PC's land got in). | `gate land` again; it re-checks against that land. |
 
-The record lives in the place, so a land from another PC (a collaborator's own gate) is guarded the same way as one from yours, as long as their gate is 0.4.0 or newer. Never set `--min-gate` yourself: raising `GateMinGate` locks out the other PCs until they update, so it's the person's call. A land warns when the place has no `GateMinGate`; leave that warning to the person.
+The record lives in the place, so a land from another PC (a collaborator's own gate) is guarded the same way as one from yours, as long as their gate is 0.4.0 or newer. Never set `--min-gate` yourself: raising `GateMinGate` locks out the other PCs until they update, so it's the person's call.
 
 ### 9. Finish
 
@@ -155,6 +172,8 @@ The record lives in the place, so a land from another PC (a collaborator's own g
 gate copy rm <card>      # stops its Studio and deletes the copy
 git worktree remove ../<repo>-<card>     # when the card's work is merged and landed
 ```
+
+`gate copy list` marks left-over copies `stale` (down with their worktree gone, or a `gate test` place whose run ended); `gate copy prune` removes all of them. Prune only removes stale ones, so it never touches a copy in use.
 
 - Release any Coord claims you took in the shared place (`Coord.release(card)` returns the cards waiting; name them in your hand-in).
 - Hand in the commit with `hand_in`:
@@ -168,7 +187,7 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 
 - **CPU is capped.** Each hidden Studio (a copy, or a `gate test` run) and its multiplayer-test processes together get at most `cpuCapPercent` of the whole machine once it has booted (default 12, about 2 of 16 cores; `gate copy list` shows it and `cpuSecs`). Play and multiplayer tests in a copy can run slower than in a normal Studio: allow for that in timing checks, and don't read a low frame rate there as a game bug.
 
-- **At most 3 hidden Studios** run at once (copies and test runs together), and a start is refused unless about 8 GB stays free after it. `gate studio up --wait` waits for room; don't loop on starts yourself.
+- **At most 3 copy Studios** run at once (`maxStudios`; `gate test` Studios don't count against it), and any start, copy or test, is refused unless about 8 GB stays free after it. `gate studio up --wait` and `gate test --wait` wait for room; don't loop on starts yourself.
 - **Stop your copy when you aren't using it** for a while (`gate studio down <card>`): waiting on a review, on another card, on the person. `gate studio up <card>` later restarts it and pushes your worktree's project again.
 - **Multiplayer tests: at most 2 players,** stopped with `EndTest` as soon as the check is done.
 - **Low RAM.** Below 4 GB free, serve stops idle copies first (no push, edit, Play or multiplayer test for 2 minutes; `gate copy list --json` shows `idleSecs`, `playing` and `lastActivity`), then the multiplayer-test processes of the newest copy. You see it as Studio MCP calls failing or your rows gone. `gate copy list --json` says why in `lastKill` (`low RAM: ...`). Wait for RAM, `gate studio up <card> --wait`, pick the new `studio_id`, carry on. If the person's PC is short of RAM, tell them at once.
@@ -180,7 +199,8 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 | `up` | plugin connected | work |
 | `stuck` | Studio runs, plugin unheard for 30 s: a dialog on the hidden desktop, or a script hanging Studio (an endless loop of yours?) | `gate studio down <card>`, then `up` |
 | `down` | no Studio | `gate studio up <card>` |
-| `orphan` | its worktree is gone | `gate copy rm <id>` if it's yours |
+| `orphan` | its worktree is gone (`stale: true`) | `gate copy rm <id>` if it's yours, or `gate copy prune` |
+| `stale: true` | left over: worktree gone, or a `gate test` place whose run ended | `gate copy prune` |
 | `lastKill: boot timeout: ...` | plugin didn't connect within 45 s; the Studio log tail follows | usually Studio isn't signed in or a dialog is up: tell the person |
 | `lastKill: boot timeout: ... connected ... but gate serve refused it: plugin speaks protocol ...` | the Gate plugin installed in Studio is older (or newer) than this gate | tell the person: `gate plugin install` (copy Studios load it at their next start) |
 | `lastKill: Studio exited by itself (exit code 0x80000003)` | Studio crashed (often out of graphics memory) | `gate studio up` again; if it repeats, fewer copies |
@@ -243,17 +263,19 @@ local _, waitingForMe = Coord.release("boxes#7") -- finishing
 
 Lint only what you built, and fix everything it reports before you finish.
 
+**`ServerStorage.AgentTools` (`LintGeometry`, `Ground`, `Coord`) and `Style` exist only in places that installed them.** Check with `search_game_tree` or `game.ServerStorage:FindFirstChild("AgentTools")` first. Where they're missing (Test Gate, for one), check geometry by hand in `execute_luau`: for each part or model, raycast down from its bottom (`workspace:Raycast(origin, Vector3.new(0, -50, 0), params)` with your own model excluded) and report the gap between its bottom face and the hit (within 0.2 studs; negative is sunk in); find overlaps with `workspace:GetPartBoundsInBox(part.CFrame, part.Size - Vector3.new(0.05, 0.05, 0.05), params)` (the shrink skips flush neighbours), excluding the part itself. Return the counts and the worst offenders in one table. Pick colours and materials by hand, consistent with what's around them.
+
 - **Neon only for parts that give off light** (attribute `LightSource = true`).
 - **No overlapping parts and no coplanar faces** (z-fighting).
 - **Touching parts are flush; nothing floats** unless meant to (attribute `IntentionalFloat = true`). Compute every position from the faces of what it touches, never by eye.
-- **Everything sits on the ground:** never sunk in, never floating. After placing or moving anything, raycast down from its lowest contacts (each wheel, each building corner) and set its pivot so it touches the surface within 0.2 studs. Vehicles tilt with the slope; buildings on slopes get a foundation down to the ground; runtime spawners ground at spawn too. Use `ServerStorage.AgentTools.Ground.groundModel(model)` where it exists. Check from player eye height.
-- **Colours and materials come from Style** (`Style.apply(part, role)`), not hand-picked `Color3`s. When you rebuild or resize a styled part, apply its `StyleRole` again.
+- **Everything sits on the ground:** never sunk in, never floating. After placing or moving anything, raycast down from its lowest contacts (each wheel, each building corner) and set its pivot so it touches the surface within 0.2 studs. Vehicles tilt with the slope; buildings on slopes get a foundation down to the ground; runtime spawners ground at spawn too. Use `ServerStorage.AgentTools.Ground.groundModel(model)` where it exists; elsewhere, the raycast check above. Check from player eye height.
+- **Colours and materials come from Style** (`Style.apply(part, role)`) where the place has it, not hand-picked `Color3`s. When you rebuild or resize a styled part, apply its `StyleRole` again.
 - **Text on a SurfaceGui stays inside its part.** SurfaceGuis don't clip, and a Top face's canvas x follows the part's local Z.
 - **Vehicles and other jointed assemblies:** wheels rest flush on the ground; the lint doesn't follow hinges, so tag the parts carried by joints `IntentionalFloat` and say so in your hand-in.
 - **Real-world size:** measure imported, generated or Store models with `GetExtentsSize()` against a player (5 studs per player, 3.6 studs per metre: a door is 7.5, a car 16). Say the final size in your hand-in.
 - **Extraction Ops (Brennen's rules):** no flat crossed-card ("X") grass (never place `Grass.Card` or `CoastFlora.DryCard`, never re-run the tall-grass builders; `TallGrass` folders stay empty); cover in open fields about every 50-100 studs in loose clusters, no solid fields of objects, no pale pink or salmon rocks; every building reads as American (made-up American-style English names, no other scripts or real brands).
 
-Lint (in the copy for things you're trying, in the shared place for what you built there):
+Lint, where the place has `LintGeometry` (in the copy for things you're trying, in the shared place for what you built there):
 
 ```lua
 local lint = require(game.ServerStorage.AgentTools.LintGeometry:Clone())
@@ -289,7 +311,7 @@ Cards running together depend on each other's names: an attribute, a world hook,
 ## Studio MCP gotchas
 
 - The tools may start deferred: load them in one `ToolSearch` (step 4). Every `execute_luau` needs `datamodel_type` (`"Edit"`, `"Server"` or `"Client"`).
-- Keep `execute_luau` calls short; wrap property probes in `pcall` (one unknown property fails the whole call).
+- Keep `execute_luau` calls short; wrap property probes in `pcall` (one unknown property fails the whole call). Return one table: only the first of several return values comes back.
 - Errors arrive wrapped in Studio assistant paths (`...ExecuteLuauTool:101: ...`); the real message follows the last colon.
 - Folders have no `GetBoundingBox` or `GetPivot`; compute their bounds from their parts.
 - `script_read` of a range needs `start_line_one_indexed` and `end_line_one_indexed_inclusive` with `should_read_entire_file: false`.
@@ -302,7 +324,7 @@ Cards running together depend on each other's names: an attribute, a world hook,
 - **Check each card against `main` and the live place:** the exact files and systems it will change (including existing ones it rewrites), the world paths it may claim live, and drop asks that are already done. Quote decisions; don't cite design docs by number.
 - **Give out what's unowned,** and write each cross-card contract (attribute names, hooks, Config keys) on every card involved, with one owner.
 - **Gym slots and world territory:** give each card that adds an exhibit its slot (centre and footprint).
-- **Budget:** at most 3 hidden Studios on the PC. Run no more Studio cards at once than fit (`gate copy list` shows the budget); the rest wait with `gate studio up --wait` or stay held.
+- **Budget:** at most 3 copy Studios on the PC (`gate test` Studios come on top, limited by RAM only). Run no more Studio cards at once than fit (`gate copy list` shows the budget); the rest wait with `gate studio up --wait` or stay held. After a run, `gate copy prune` clears left-over copies.
 - **Pin every card to the computer that runs `gate serve`** (the one with Studio; a Mac has none), and hold it (`p_held`) until you start it on purpose.
 - **Landing order:** cards land themselves, one at a time per repo. When two cards change the same shared file, the second merges `main` and re-tests before it lands; that's the whole protocol.
 - **While they run:** quote `gate copy list`, `gate status` and `Coord.summary()`; don't state from memory. Re-read the board before saying it's clear.

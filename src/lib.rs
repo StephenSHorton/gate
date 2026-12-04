@@ -133,7 +133,7 @@ mod skill_tests {
         for gone in ["copy new --up", "copy refresh", "gate doctor", "gate auth", "test --copy", "gate world", "--set-min-gate", "lockPlaytest(", "PlayLock.<"] {
             assert!(!skill.contains(gone), "SKILL.md mentions {gone:?}");
         }
-        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "EndTest"] {
+        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "EndTest"] {
             assert!(skill.contains(cmd), "SKILL.md lacks {cmd:?}");
         }
     }

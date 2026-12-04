@@ -83,7 +83,7 @@ fn dead_port() -> String {
 
 fn gate(home: &Path, cwd: &Path, args: &[&str]) -> (i32, Value) {
     let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    if args.len() >= 2 && args[0] == "copy" && (args[1] == "list" || args[1] == "rm") {
+    if args.len() >= 2 && args[0] == "copy" && (args[1] == "list" || args[1] == "rm" || args[1] == "prune") {
         args.extend(["--port".into(), dead_port()]);
     }
     let out = Command::new(env!("CARGO_BIN_EXE_gate"))
@@ -114,7 +114,7 @@ fn copy_carries_the_marker_and_nothing_else_changes() {
     let a = c.create(&req, &base).unwrap();
     assert_eq!(a.id, "my-wt");
     assert_eq!(a.file, dot.join("copies").join("my-wt").join("gate-my-wt.rbxl"));
-    assert_eq!(a.studio_name(), "gate-my-wt");
+    assert_eq!(a.studio_name(), "gate-my-wt.rbxl");
     assert_eq!((a.source_place, a.version, a.state, a.base.clone()), (place, Some(3), CopyState::Down, base.sha256.clone()));
 
     let copy = std::fs::read(&a.file).unwrap();
@@ -160,7 +160,7 @@ fn copy_carries_the_marker_and_nothing_else_changes() {
     assert_eq!(list.len(), 2);
     assert_eq!(list[0]["id"], "my-wt");
     assert_eq!(list[0]["state"], "down");
-    assert_eq!(list[0]["studioName"], "gate-my-wt");
+    assert_eq!(list[0]["studioName"], "gate-my-wt.rbxl");
     assert_eq!(list[0]["sourcePlace"], place);
     assert_eq!(list[0]["version"], 3);
     assert_eq!(list[0]["commit"], "abc");
@@ -215,5 +215,45 @@ fn copy_new_says_which_place_to_pass() {
     // empty list
     let (code, v) = gate(&home, &work, &["copy", "list", "--json"]);
     assert_eq!((code, v["copies"].as_array().unwrap().len()), (0, 0));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Without a serve, `gate copy list` marks stale copies (a down copy whose worktree is gone, a
+/// gate test place left behind) and `gate copy prune` removes exactly those.
+#[test]
+fn prune_removes_stale_copies_only() {
+    let home = tmp("prune");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    let place = 77;
+    let base = base_of(&c, place, &fixture());
+    let live_wt = home.join("wt-live");
+    let gone_wt = home.join("wt-gone");
+    std::fs::create_dir_all(&live_wt).unwrap();
+    std::fs::create_dir_all(&gone_wt).unwrap();
+    let req = |id: &str, wt: &Path| NewCopy { id: Some(id.into()), default_id: "x".into(), place, worktree: Some(wt.to_path_buf()), commit: None, project: None };
+    c.create(&req("keep", &live_wt), &base).unwrap();
+    c.create(&req("gone", &gone_wt), &base).unwrap();
+    std::fs::remove_dir_all(&gone_wt).unwrap();
+    let t = gate::testrun::create_copy(&c, &home.join("p.json"), 3).unwrap();
+    // a killed test Studio leaves its lock file behind
+    std::fs::write(t.lock_file(), b"").unwrap();
+
+    let (code, v) = gate(&home, &home, &["copy", "list", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    let stale = |id: &str| v["copies"].as_array().unwrap().iter().find(|x| x["id"] == id).unwrap()["stale"].clone();
+    assert_eq!((stale("keep"), stale("gone"), stale("test-3")), (Value::Bool(false), Value::Bool(true), Value::Bool(true)), "{v}");
+
+    let (code, v) = gate(&home, &home, &["copy", "prune", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    let mut removed: Vec<&str> = v["removed"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    removed.sort();
+    assert_eq!(removed, vec!["gone", "test-3"], "{v}");
+    let left: Vec<String> = c.load().unwrap().copies.iter().map(|x| x.id.clone()).collect();
+    assert_eq!(left, vec!["keep".to_string()]);
+    assert!(!c.dir("gone").exists() && !c.dir("test-3").exists() && c.dir("keep").exists());
+    // nothing left to prune
+    let (code, v) = gate(&home, &home, &["copy", "prune", "--json"]);
+    assert_eq!((code, v["removed"].as_array().unwrap().len()), (0, 0), "{v}");
     let _ = std::fs::remove_dir_all(&home);
 }
