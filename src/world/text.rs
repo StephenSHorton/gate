@@ -4,7 +4,8 @@
 //! The dump is one block per instance (depth-first, as in the file): a header line with its
 //! path, class and `GateId`, then its properties sorted by name (`@name` for attributes, `tags`
 //! for the tag set). Properties nobody can read as text (`SharedString`, binary) show their size
-//! and a short hash; opaque chunks (types gate doesn't decode) close the dump. It only reads.
+//! and a short hash; opaque chunks (types gate doesn't decode) close the dump. A derived subtree
+//! (`tree::DERIVED`) is one line with its instance count. It only reads.
 
 use super::rbxm::sha256_hex;
 use super::tree::{db, Tree};
@@ -146,6 +147,19 @@ fn round(x: f64) -> String {
 pub fn dump(tree: &Tree) -> String {
     let mut out = String::from("# gate world unit: one block per instance; `gate world textconv` (diff driver gate-world)\n");
     for (i, n) in tree.nodes.iter().enumerate() {
+        if n.derived {
+            // a derived subtree is one line: Studio regenerates it, nobody edits it
+            if n.parent.is_some_and(|p| !tree.nodes[p].derived) {
+                let mut count = 0;
+                let mut stack = vec![i];
+                while let Some(x) = stack.pop() {
+                    count += 1;
+                    stack.extend(&tree.nodes[x].children);
+                }
+                out.push_str(&format!("{}  [{}]  derived: {count} instances (Studio regenerates it; not compared)\n", tree.path(i), n.class));
+            }
+            continue;
+        }
         out.push_str(&format!("{}  [{}]  id {}\n", tree.path(i), n.class, n.gid.as_deref().unwrap_or("(none)")));
         let mut lines: Vec<(String, String)> = vec![];
         for (k, v) in &n.props {

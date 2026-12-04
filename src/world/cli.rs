@@ -4,10 +4,10 @@
 //! The CLI does the thinking (reads files, diffs, plans); serve queues a world job for the
 //! copy's plugin and moves bytes; the plugin finds units, sets ids, applies ops and serializes.
 //! Every command works in the worktree's copy: world edits reach the shared place only through
-//! `gate land` once it carries world (W4).
+//! `gate land`, which lands owned units (W4a, `super::land`).
 
 use super::diff::{changes, plan};
-use super::files::{id_from_path, overlapping, split_path, valid_unit_id, UnitDecl, World};
+use super::files::{id_from_path, overlapping, split_path, valid_unit_id, OutRef, UnitDecl, World};
 use super::ids::base_nodes;
 use super::text::dump;
 use super::tree::Tree;
@@ -50,7 +50,7 @@ const WARN_BYTES: usize = 4 * 1024 * 1024;
 // ---------------------------------------------------------------------------------------------
 // talking to serve
 
-fn http(port: u16, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+pub(crate) fn http(port: u16, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
     let no_serve = |e: std::io::Error| format!("can't reach gate serve on 127.0.0.1:{port} ({e}). Start it (gate serve) in the project's repo, or pass --port");
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(no_serve)?;
     s.set_read_timeout(Some(Duration::from_secs(60))).map_err(no_serve)?;
@@ -70,8 +70,8 @@ fn http_json(port: u16, method: &str, path: &str, body: Option<&Value>) -> Resul
     Ok((code, serde_json::from_slice(&out).unwrap_or(Value::Null)))
 }
 
-/// Queues a world job and waits for the copy's plugin to report it. Returns the job report.
-fn run_job(port: u16, body: &Value) -> Result<Value, String> {
+/// Queues a world job and waits for the plugin to report it. Returns the job report.
+pub(crate) fn run_job(port: u16, body: &Value) -> Result<Value, String> {
     let started = Instant::now();
     let mut backoff = Duration::from_millis(250);
     let v = loop {
@@ -82,6 +82,9 @@ fn run_job(port: u16, body: &Value) -> Result<Value, String> {
         let msg = v["error"].as_str().unwrap_or("the world job was refused").to_string();
         if code == 404 && msg.contains("no route") {
             return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate and has no world jobs: stop it and start gate serve again with this gate"));
+        }
+        if code == 400 && msg.contains("works in copies only") && body.get("place").is_some() {
+            return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't land world units: stop it and start gate serve again with this gate"));
         }
         if code == 409 && v["retry"] == true && started.elapsed() < BUSY_WAIT {
             if backoff == Duration::from_millis(250) {
@@ -98,7 +101,11 @@ fn run_job(port: u16, body: &Value) -> Result<Value, String> {
     let waiting = Instant::now();
     while report["state"] == "queued" || report["state"] == "sent" {
         if waiting.elapsed() > JOB_WAIT {
-            return Err("the copy's Studio hasn't finished the world job. Check `gate copy list` (is the copy up, or stuck?)".into());
+            return Err(if body.get("place").is_some() {
+                "the shared Studio hasn't finished the world job. Check `gate status` (is the place connected and Gate on?)".to_string()
+            } else {
+                "the copy's Studio hasn't finished the world job. Check `gate copy list` (is the copy up, or stuck?)".to_string()
+            });
         }
         std::thread::sleep(Duration::from_millis(150));
         let (code, r) = http_json(port, "GET", &format!("/gate/push?id={id}"), None)?;
@@ -114,7 +121,7 @@ fn run_job(port: u16, body: &Value) -> Result<Value, String> {
 }
 
 /// The serialization the plugin uploaded for `unit` in job `job`.
-fn fetch_blob(port: u16, job: u64, unit: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch_blob(port: u16, job: u64, unit: &str) -> Result<Vec<u8>, String> {
     let (code, bytes) = http(port, "GET", &format!("/gate/world/blob?job={job}&unit={unit}"), b"")?;
     if code != 200 {
         let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -123,11 +130,11 @@ fn fetch_blob(port: u16, job: u64, unit: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn results(report: &Value) -> Vec<Value> {
+pub(crate) fn results(report: &Value) -> Vec<Value> {
     report["results"].as_array().cloned().unwrap_or_default()
 }
 
-fn result_for<'a>(rs: &'a [Value], unit: &str) -> Option<&'a Value> {
+pub(crate) fn result_for<'a>(rs: &'a [Value], unit: &str) -> Option<&'a Value> {
     rs.iter().find(|r| r["unit"] == unit)
 }
 
@@ -232,13 +239,19 @@ fn pull_units(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], pick
         }
         let old = read_tree(&file)?;
         let changed: Vec<Value> = match &old {
-            Some((_, t)) => changes(t, &tree),
+            Some((_, t)) => changes(&t.pruned(), &tree.pruned()),
             None => vec![json!({"kind": "added", "text": format!("{} [{}]: new unit, {} instances", tree.path(0), tree.nodes[0].class, tree.nodes.len())})],
         };
         let same = old.as_ref().is_some_and(|(b, _)| *b == bytes);
         if !same {
             world.write_unit(&u.id, &bytes)?;
         }
+        // references to outside the unit came out nil in the bytes: the plugin listed them
+        let refs: Vec<OutRef> = match r.get("refs") {
+            Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's references for {} didn't read ({e}); run gate plugin install", u.id))?,
+            None => world.load_refs(&u.id)?,
+        };
+        world.save_refs(&u.id, &refs)?;
         if tree.nodes.len() > WARN_INSTANCES || bytes.len() > WARN_BYTES {
             warnings.push(format!("unit {} is {} instances, {} bytes: serializing it freezes a Studio for the land; split it into smaller units", u.id, tree.nodes.len(), bytes.len()));
         }
@@ -255,7 +268,7 @@ fn pull_units(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], pick
         }
         out.push(json!({
             "id": u.id, "state": if same { "unchanged" } else { "pulled" }, "file": file, "bytes": bytes.len(), "hash": tree.hash,
-            "instances": tree.nodes.len(), "idsSet": r["idsSet"], "changes": texts(&changed),
+            "instances": tree.nodes.len(), "idsSet": r["idsSet"], "changes": texts(&changed), "refs": refs, "derived": tree.derived_count(),
         }));
     }
     Ok((out, warnings))
@@ -306,6 +319,9 @@ fn units_text(verb: &str, units: &[Value], warnings: &[String]) -> String {
         if changes.len() > 40 {
             t.push_str(&format!("  ... {} more\n", changes.len() - 40));
         }
+        for r in u["refs"].as_array().into_iter().flatten() {
+            t.push_str(&format!("  ref {}.{} -> {}\n", r["instance"].as_str().unwrap_or("?"), r["property"].as_str().unwrap_or("?"), r["target"].as_str().unwrap_or("?")));
+        }
         for f in u["failed"].as_array().into_iter().flatten() {
             t.push_str(&format!("  not applied: {} {}: {}\n", f["op"].as_str().unwrap_or(""), f["path"].as_str().unwrap_or(""), f["reason"].as_str().unwrap_or("")));
         }
@@ -322,7 +338,7 @@ fn units_text(verb: &str, units: &[Value], warnings: &[String]) -> String {
 /// `gate world pull [unit...]`: serialize units in the copy into `world/units/<id>.rbxm`.
 pub fn pull(ctx: &Ctx, ids: &[String], from_shared: bool) -> Out {
     if from_shared {
-        return Out::err(1, "gate world pull --from shared comes with world lands (W4); until then a person's live edits reach git by building them in a copy");
+        return Out::err(1, "gate world pull --from shared comes later (W4); until then a person's live edits reach git by building them in a copy, and owned units aren't edited in the shared place");
     }
     let run = || -> Result<Out, String> {
         let (world, mut decls) = world_of(ctx)?;
@@ -343,7 +359,7 @@ pub fn pull(ctx: &Ctx, ids: &[String], from_shared: bool) -> Out {
 
 /// `gate world add <path> [--id] [--class]`: declare a unit; when the copy has it, mark it and
 /// pull it.
-pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>) -> Out {
+pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>, owned: bool) -> Out {
     let run = || -> Result<Out, String> {
         let (world, mut decls) = world_of(ctx)?;
         split_path(path)?;
@@ -361,7 +377,7 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>) -> Out 
                 format!("{path} is inside, above or at unit {} ({}): units don't nest (a unit's serialization holds everything in it). Declare a sibling, or split {} instead", o.id, o.path, o.id),
             ));
         }
-        let decl = UnitDecl { id: id.clone(), path: path.to_string(), class: class.unwrap_or("").to_string(), note: None };
+        let decl = UnitDecl { id: id.clone(), path: path.to_string(), class: class.unwrap_or("").to_string(), owned, note: None };
         let mut warnings = vec![];
         let copy = match copy_for(ctx) {
             Ok(c) => Some(c),
@@ -371,8 +387,9 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>) -> Out 
             }
             Err(e) => return Ok(Out::err(1, e)),
         };
-        if !decls.iter().any(|d| d.id == id) {
-            decls.push(decl.clone());
+        match decls.iter_mut().find(|d| d.id == id) {
+            Some(d) => d.owned |= owned,
+            None => decls.push(decl.clone()),
         }
         let mut units = vec![];
         if let Some(copy) = &copy {
@@ -399,7 +416,7 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>) -> Out 
         world.save_units(&decls)?;
         warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
         let decl = decls.iter().find(|d| d.id == id).cloned().unwrap();
-        let text = format!("declared unit {} at {} [{}]\n{}", decl.id, decl.path, decl.class, units_text("pull", &units, &warnings));
+        let text = format!("declared unit {} at {} [{}]{}\n{}", decl.id, decl.path, decl.class, if decl.owned { ", owned (gate land lands it)" } else { "" }, units_text("pull", &units, &warnings));
         Ok(Out { code: 0, v: json!({"unit": decl, "copy": copy, "units": units, "warnings": warnings, "exitCode": 0}), text })
     };
     run().unwrap_or_else(|e| Out::err(1, e))
@@ -442,10 +459,10 @@ fn read_live(port: u16, copy: &str, picked: &[UnitDecl]) -> Result<Vec<(UnitDecl
 
 /// One unit's work for an apply job: the spec the plugin gets, ours' bytes when the plugin
 /// needs them, and ours' bytes to compare with afterwards.
-struct Work {
-    spec: Value,
-    blob: bool,
-    ours: Vec<u8>,
+pub(crate) struct Work {
+    pub spec: Value,
+    pub blob: bool,
+    pub ours: Vec<u8>,
 }
 
 /// `gate world push [unit...]`: make the copy's units match the worktree's files.
@@ -457,7 +474,9 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
         let lives = read_live(ctx.port, &copy, &picked)?;
         let mut units: Vec<Value> = vec![];
         let mut work: Vec<Work> = vec![];
+        let mut warnings: Vec<String> = vec![];
         for (u, live) in &lives {
+            let refs = world.load_refs(&u.id)?;
             let Some((ours_bytes, ours)) = read_tree(&world.unit_file(&u.id))? else {
                 units.push(json!({"id": u.id, "state": "missing", "error": format!("{} has no file in the worktree ({}): gate world pull {} first", u.id, world.unit_file(&u.id).display(), u.id)}));
                 continue;
@@ -468,32 +487,32 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
                     continue;
                 }
                 units.push(json!({"id": u.id, "state": "planned", "ops": 1, "plan": [format!("insert the whole unit at {}", u.path)]}));
-                work.push(Work { spec: json!({"id": u.id, "path": u.path, "insertUnit": true, "ops": []}), blob: true, ours: ours_bytes });
+                work.push(Work { spec: json!({"id": u.id, "path": u.path, "insertUnit": true, "ops": [], "refs": refs}), blob: true, ours: ours_bytes });
                 continue;
             }
             let live_bytes = live.bytes.clone().unwrap_or_default();
             let lt = Tree::read(&live_bytes).map_err(|e| format!("the copy's serialization of {} didn't read: {e}", u.id))?;
-            if lt.hash == ours.hash {
+            if lt.hash == ours.hash || lt.fingerprint() == ours.fingerprint() {
                 units.push(json!({"id": u.id, "state": "unchanged", "ops": 0}));
                 continue;
             }
             if let (Some(fp), Some(stamp)) = (&live.fp, &live.stamp) {
                 if fp != stamp && !force {
-                    let edits = texts(&changes(&ours, &lt));
+                    let edits = texts(&changes(&ours.pruned(), &lt.pruned()));
                     units.push(json!({"id": u.id, "state": "refused", "changes": edits, "error": format!(
                         "{} was edited in copy {copy} since its last pull or push; pushing would replace those edits. Pull them first (gate world pull {}), or --force to replace them",
                         u.id, u.id)}));
                     continue;
                 }
             }
-            let p = plan(&lt, &ours);
+            let p = plan(&lt.pruned(), &ours.pruned());
             let words: Vec<String> = match &p.whole {
                 Some(w) => vec![format!("replace the whole unit: {w}")],
                 None => p.ops.iter().map(op_words).collect(),
             };
             units.push(json!({"id": u.id, "state": "planned", "ops": p.ops.len().max(usize::from(p.whole.is_some())), "whole": p.whole, "plan": words}));
             work.push(Work {
-                spec: json!({"id": u.id, "path": u.path, "ops": p.ops, "whole": p.whole.is_some(), "expectFp": live.fp}),
+                spec: json!({"id": u.id, "path": u.path, "ops": p.ops, "whole": p.whole.is_some(), "expectFp": live.fp, "refs": refs}),
                 blob: p.needs_blob(),
                 ours: ours_bytes,
             });
@@ -501,7 +520,7 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
         if dry_run || work.is_empty() {
             let code = exit_of(&units);
             let text = units_text("push", &units, &[]);
-            return Ok(Out { code, v: json!({"copy": copy, "dryRun": dry_run, "units": units, "exitCode": code}), text });
+            return Ok(Out { code, v: json!({"copy": copy, "dryRun": dry_run, "units": units, "warnings": warnings, "exitCode": code}), text });
         }
         // apply, then check the bytes; a unit that still differs (sibling order after an
         // insert or move) is replaced whole once, which a copy can always take
@@ -514,7 +533,7 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
             })
             .map(|w| {
                 let id = w.spec["id"].as_str().unwrap_or("");
-                Work { spec: json!({"id": id, "path": w.spec["path"], "ops": [], "whole": true, "expectFp": first[id].fp}), blob: true, ours: w.ours.clone() }
+                Work { spec: json!({"id": id, "path": w.spec["path"], "ops": [], "whole": true, "expectFp": first[id].fp, "refs": w.spec["refs"]}), blob: true, ours: w.ours.clone() }
             })
             .collect();
         let second = if again.is_empty() { BTreeMap::new() } else { apply(ctx.port, &copy, &again)? };
@@ -525,6 +544,9 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
             let fin = second.get(&id).unwrap_or(r);
             u["applied"] = json!(r.applied);
             u["failed"] = json!(r.failed);
+            for w in fin.ref_warnings.iter() {
+                warnings.push(format!("{id}: {w}"));
+            }
             u["replacedWhole"] = json!(second.contains_key(&id) || u["whole"].is_string());
             if let Some(e) = &fin.error {
                 u["state"] = json!("failed");
@@ -545,7 +567,7 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
             if !exact {
                 if let (Some(a), Ok(ot)) = (fin.after.as_deref(), Tree::read(ours)) {
                     if let Ok(at) = Tree::read(a) {
-                        u["changes"] = json!(texts(&changes(&ot, &at)));
+                        u["changes"] = json!(texts(&changes(&ot.pruned(), &at.pruned())));
                     }
                 }
                 if not_applied {
@@ -556,26 +578,37 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
             }
         }
         let code = exit_of(&units);
-        let text = units_text("push", &units, &[]);
-        Ok(Out { code, v: json!({"copy": copy, "dryRun": false, "units": units, "exitCode": code}), text })
+        let text = units_text("push", &units, &warnings);
+        Ok(Out { code, v: json!({"copy": copy, "dryRun": false, "units": units, "warnings": warnings, "exitCode": code}), text })
     };
     run().unwrap_or_else(|e| Out::err(1, e))
 }
 
-/// Same unit bytes, as far as the hash goes (packing aside).
-fn same_unit(a: &[u8], b: &[u8]) -> bool {
-    a == b || matches!((super::rbxm::unpacked_hash(a), super::rbxm::unpacked_hash(b)), (Ok(x), Ok(y)) if x == y)
+/// Same unit, as far as the hash goes (packing aside) or, failing that, the fingerprint
+/// (derived subtrees aside).
+pub(crate) fn same_unit(a: &[u8], b: &[u8]) -> bool {
+    a == b
+        || matches!((super::rbxm::unpacked_hash(a), super::rbxm::unpacked_hash(b)), (Ok(x), Ok(y)) if x == y)
+        || matches!((Tree::read(a), Tree::read(b)), (Ok(x), Ok(y)) if x.fingerprint() == y.fingerprint())
 }
 
-struct Applied {
-    applied: usize,
-    failed: Vec<Value>,
-    after: Option<Vec<u8>>,
-    fp: Option<String>,
-    error: Option<String>,
+pub(crate) struct Applied {
+    pub applied: usize,
+    pub failed: Vec<Value>,
+    pub after: Option<Vec<u8>>,
+    pub fp: Option<String>,
+    pub error: Option<String>,
+    /// References the plugin couldn't point again (their target is missing).
+    pub ref_warnings: Vec<String>,
 }
 
 fn apply(port: u16, copy: &str, work: &[Work]) -> Result<BTreeMap<String, Applied>, String> {
+    apply_job(port, &json!({"copy": copy}), "apply", work)
+}
+
+/// Runs an apply job (`target` is `{copy}` or `{place, shared: true, gate}`) and collects each
+/// unit's results and its serialization afterwards.
+pub(crate) fn apply_job(port: u16, target: &Value, kind: &str, work: &[Work]) -> Result<BTreeMap<String, Applied>, String> {
     use base64::Engine;
     let mut blobs = serde_json::Map::new();
     let mut specs = vec![];
@@ -587,7 +620,11 @@ fn apply(port: u16, copy: &str, work: &[Work]) -> Result<BTreeMap<String, Applie
         }
         specs.push(s);
     }
-    let report = run_job(port, &json!({"copy": copy, "kind": "apply", "units": specs, "blobs": blobs}))?;
+    let mut body = target.clone();
+    body["kind"] = json!(kind);
+    body["units"] = json!(specs);
+    body["blobs"] = Value::Object(blobs);
+    let report = run_job(port, &body)?;
     let job = report["job"].as_u64().unwrap_or(0);
     let rs = results(&report);
     let mut out = BTreeMap::new();
@@ -606,7 +643,8 @@ fn apply(port: u16, copy: &str, work: &[Work]) -> Result<BTreeMap<String, Applie
             }
         }
         let after = if r["blob"] == true { Some(fetch_blob(port, job, &id)?) } else { None };
-        out.insert(id, Applied { applied, failed, after, fp: r["fp"].as_str().map(String::from), error: r["error"].as_str().map(String::from) });
+        let ref_warnings = r["refWarnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+        out.insert(id, Applied { applied, failed, after, fp: r["fp"].as_str().map(String::from), error: r["error"].as_str().map(String::from), ref_warnings });
     }
     Ok(out)
 }
@@ -644,8 +682,8 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
         for u in &picked {
             let file = read_tree(&world.unit_file(&u.id))?;
             let live = lives.iter().find(|(d, _)| d.id == u.id).map(|(_, l)| l);
-            let mut v = json!({"id": u.id, "path": u.path, "class": u.class,
-                "file": file.as_ref().map(|(b, t)| json!({"bytes": b.len(), "hash": t.hash, "instances": t.nodes.len()}))});
+            let mut v = json!({"id": u.id, "path": u.path, "class": u.class, "owned": u.owned, "refs": world.load_refs(&u.id)?,
+                "file": file.as_ref().map(|(b, t)| json!({"bytes": b.len(), "hash": t.hash, "fingerprint": t.fingerprint(), "instances": t.nodes.len(), "derived": t.derived_count()}))});
             let state = match (&file, live) {
                 (_, None) => "noCopy",
                 (None, Some(l)) if l.found => "notPulled",
@@ -659,10 +697,10 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
                 (Some((_, ft)), Some(l)) => {
                     let lt = Tree::read(l.bytes.as_deref().unwrap_or_default()).map_err(|e| format!("the copy's serialization of {} didn't read: {e}", u.id))?;
                     v["copy"] = json!({"bytes": l.bytes.as_ref().map(Vec::len), "hash": lt.hash, "instances": lt.nodes.len()});
-                    if lt.hash == ft.hash {
+                    if lt.hash == ft.hash || lt.fingerprint() == ft.fingerprint() {
                         "clean"
                     } else {
-                        v["changes"] = json!(texts(&changes(ft, &lt)));
+                        v["changes"] = json!(texts(&changes(&ft.pruned(), &lt.pruned())));
                         match (&l.fp, &l.stamp) {
                             (Some(f), Some(s)) if f == s => "ahead",
                             (_, Some(_)) => "editedInCopy",
@@ -686,7 +724,11 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
         };
         let mut text = String::new();
         for u in &units {
-            text.push_str(&format!("{} ({}): {}\n", u["id"].as_str().unwrap_or("?"), u["path"].as_str().unwrap_or("?"), words(u["state"].as_str().unwrap_or(""))));
+            let owned = if u["owned"] == true { ", owned" } else { "" };
+            text.push_str(&format!("{} ({}{owned}): {}\n", u["id"].as_str().unwrap_or("?"), u["path"].as_str().unwrap_or("?"), words(u["state"].as_str().unwrap_or(""))));
+            for r in u["refs"].as_array().into_iter().flatten() {
+                text.push_str(&format!("  ref {}.{} -> {}\n", r["instance"].as_str().unwrap_or("?"), r["property"].as_str().unwrap_or("?"), r["target"].as_str().unwrap_or("?")));
+            }
             if let Some(e) = u["error"].as_str() {
                 text.push_str(&format!("  {e}\n"));
             }
@@ -706,7 +748,7 @@ pub fn diff(ctx: &Ctx, args: &[String]) -> Out {
         if args.len() == 2 && args.iter().all(|a| a.to_lowercase().ends_with(".rbxm")) {
             let (a, b) = (read_tree(&ctx.cwd.join(&args[0]))?, read_tree(&ctx.cwd.join(&args[1]))?);
             let (Some((_, a)), Some((_, b))) = (a, b) else { return Ok(Out::err(1, "both files must exist")) };
-            let c = changes(&a, &b);
+            let c = changes(&a.pruned(), &b.pruned());
             let text = if c.is_empty() { "no changes\n".to_string() } else { texts(&c).join("\n") + "\n" };
             return Ok(Out { code: 0, v: json!({"changes": c, "exitCode": 0}), text });
         }
@@ -719,16 +761,20 @@ pub fn diff(ctx: &Ctx, args: &[String]) -> Out {
         for (u, l) in &lives {
             let file = read_tree(&world.unit_file(&u.id))?;
             let c = match (&file, l.bytes.as_deref()) {
-                (Some((_, f)), Some(b)) => changes(f, &Tree::read(b)?),
+                (Some((_, f)), Some(b)) => changes(&f.pruned(), &Tree::read(b)?.pruned()),
                 (None, Some(_)) => vec![json!({"kind": "added", "text": "in the copy only (no file yet)"})],
                 (Some(_), None) => vec![json!({"kind": "removed", "text": "in the file only (not in the copy)"})],
                 (None, None) => vec![],
             };
-            text.push_str(&format!("{}:\n", u.id));
+            let refs = world.load_refs(&u.id)?;
+            text.push_str(&format!("{}{}:\n", u.id, if u.owned { " (owned)" } else { "" }));
             for t in texts(&c) {
                 text.push_str(&format!("  {t}\n"));
             }
-            units.push(json!({"id": u.id, "changes": c}));
+            for r in &refs {
+                text.push_str(&format!("  ref {}.{} -> {}\n", r.instance, r.property, r.target));
+            }
+            units.push(json!({"id": u.id, "owned": u.owned, "refs": refs, "changes": c}));
         }
         Ok(Out { code: 0, v: json!({"copy": copy, "units": units, "exitCode": 0}), text })
     };

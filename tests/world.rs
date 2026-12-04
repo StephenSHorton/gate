@@ -1,7 +1,9 @@
-//! `gate world` end to end (design world.md W2/W3): a real `serve` on 127.0.0.1:0, the CLI as a
-//! process, and a fake copy plugin that keeps its place as an `rbx_dom_weak` tree and
-//! serializes units with `rbx_binary` (standing in for `SerializeInstancesAsync`). Uses a
-//! temporary home and repos, never ~/.gate, never Studio.
+//! `gate world` end to end (design world.md W2/W3, W4a owned units): a real `serve` on
+//! 127.0.0.1:0, the CLI as a process, and a fake plugin that keeps its place as an
+//! `rbx_dom_weak` tree and serializes units with `rbx_binary` (standing in for
+//! `SerializeInstancesAsync`, which also writes references out of the unit as nil). The same
+//! fake plays the shared place for `gate land` (record jobs on a `ServerStorage` attribute map).
+//! Uses a temporary home and repos, never ~/.gate, never Studio.
 #![cfg(windows)]
 
 use gate::copies::{CopyEntry, Copies};
@@ -12,7 +14,7 @@ use gate::world::value::decode;
 use rbx_dom_weak::types::{Attributes, CFrame, Color3uint8, Enum, Matrix3, Ref, Tags, Variant, Vector3};
 use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -142,12 +144,17 @@ fn connect(r: &Running, copy: &str, features: &[&str]) -> String {
 }
 
 fn cli(r: &Running, cwd: &Path, args: &[&str]) -> (i32, Value, String) {
+    cli_env(r, cwd, args, &[])
+}
+
+fn cli_env(r: &Running, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
         .args(args)
         .args(["--json", "--port", &r.port.to_string()])
         .current_dir(cwd)
         .env("USERPROFILE", &r.home)
         .env("HOME", &r.home)
+        .envs(env.iter().copied())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -209,6 +216,86 @@ fn subtree(dom: &WeakDom, r: Ref) -> Vec<Ref> {
         out.extend(subtree(dom, *c));
     }
     out
+}
+
+/// The plugin's `DERIVED` rule: a `GeneratedFolder` right under a `ProceduralModel`.
+fn derived_root(dom: &WeakDom, r: Ref) -> bool {
+    let i = dom.get_by_ref(r).unwrap();
+    i.class.as_str() == "GeneratedFolder" && dom.get_by_ref(i.parent()).is_some_and(|p| p.class.as_str() == "ProceduralModel")
+}
+
+/// The plugin's scan: the subtree, parent first, derived subtrees left out.
+fn scan(dom: &WeakDom, r: Ref) -> Vec<Ref> {
+    if derived_root(dom, r) {
+        return vec![];
+    }
+    let mut out = vec![r];
+    for c in dom.get_by_ref(r).unwrap().children() {
+        out.extend(scan(dom, *c));
+    }
+    out
+}
+
+/// `r`'s path from the unit's root, the root's name first.
+fn path_in_unit(dom: &WeakDom, root: Ref, r: Ref) -> String {
+    let above = path_of(dom, dom.get_by_ref(root).unwrap().parent());
+    let full = path_of(dom, r);
+    if above.is_empty() {
+        full
+    } else {
+        full[above.len() + 1..].to_string()
+    }
+}
+
+/// The plugin at pull: references from the unit (derived subtrees left out) to outside it.
+fn outside_refs(dom: &WeakDom, root: Ref) -> Vec<Value> {
+    let inside: HashSet<Ref> = subtree(dom, root).into_iter().collect();
+    let mut out = vec![];
+    for r in scan(dom, root) {
+        let mut props: Vec<(String, Ref)> = dom
+            .get_by_ref(r)
+            .unwrap()
+            .properties
+            .iter()
+            .filter_map(|(k, v)| match v {
+                Variant::Ref(t) if t.is_some() && !inside.contains(t) && dom.get_by_ref(*t).is_some() => Some((k.to_string(), *t)),
+                _ => None,
+            })
+            .collect();
+        props.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, t) in props {
+            let inst = gid_of(dom, r).unwrap_or_else(|| format!("path:{}", path_in_unit(dom, root, r)));
+            out.push(json!({"instance": inst, "property": k, "target": path_of(dom, t)}));
+        }
+    }
+    out
+}
+
+/// The plugin after an insert or replace: points the unit's outside references again; the ones
+/// it can't are warnings.
+fn point_refs(dom: &mut WeakDom, root: Ref, refs: &Value) -> Vec<String> {
+    let ids = by_gid(dom, root);
+    let mut warnings = vec![];
+    for x in refs.as_array().into_iter().flatten() {
+        let (inst, prop, target) = (x["instance"].as_str().unwrap(), x["property"].as_str().unwrap(), x["target"].as_str().unwrap());
+        let holder = match inst.strip_prefix("path:") {
+            Some(rel) => {
+                let above = path_of(dom, dom.get_by_ref(root).unwrap().parent());
+                resolve_path(dom, &if above.is_empty() { rel.to_string() } else { format!("{above}.{rel}") })
+            }
+            None => ids.get(inst).copied(),
+        };
+        let Some(h) = holder else {
+            warnings.push(format!("{prop} of {inst}: no such instance in the unit"));
+            continue;
+        };
+        let Some(t) = resolve_path(dom, target) else {
+            warnings.push(format!("{}.{prop}: {target} isn't in the place, so it stays empty", path_of(dom, h)));
+            continue;
+        };
+        dom.get_by_ref_mut(h).unwrap().properties.insert(ustr(prop), Variant::Ref(t));
+    }
+    warnings
 }
 
 fn by_gid(dom: &WeakDom, root: Ref) -> HashMap<String, Ref> {
@@ -496,7 +583,7 @@ fn world_unit(base: &str, session: &str, job: u64, kind: &str, u: &Value, place:
     }
     let root = root.unwrap();
     if kind == "pull" {
-        let all = subtree(&p.dom, root);
+        let all = scan(&p.dom, root);
         let index: HashMap<Ref, i64> = all.iter().enumerate().map(|(i, r)| (*r, i as i64)).collect();
         let nodes: Vec<Value> = all
             .iter()
@@ -515,6 +602,11 @@ fn world_unit(base: &str, session: &str, job: u64, kind: &str, u: &Value, place:
         }
         r["idsSet"] = json!(v["set"].as_array().unwrap().len());
         r["refused"] = json!(v["refused"].as_array().unwrap().iter().map(|x| json!({"path": path_of(&p.dom, all[x[0].as_u64().unwrap() as usize]), "why": x[1]})).collect::<Vec<_>>());
+        r["refs"] = json!(outside_refs(&p.dom, root));
+    }
+    if kind == "apply" {
+        let w = point_refs(&mut p.dom, root, &u["refs"]);
+        r["refWarnings"] = json!(w);
     }
     let bytes = serialize(&p.dom, root);
     let fp = fingerprint(&bytes);
@@ -534,8 +626,87 @@ fn world_unit(base: &str, session: &str, job: u64, kind: &str, u: &Value, place:
     r
 }
 
+/// `ServerStorage`'s attributes of the shared place, as every PC's Studio sees them.
+type Attrs = Arc<Mutex<BTreeMap<String, String>>>;
+
+/// The plugin's record ops (see `tests/land.rs`), on a fixed server clock.
+fn record_ops(attrs: &mut BTreeMap<String, String>, ops: &[Value]) -> Vec<Value> {
+    let now = 1_764_806_400.0;
+    let mut out = vec![];
+    let mut failed = false;
+    for op in ops {
+        if failed {
+            out.push(json!({"ok": false, "reason": "skipped", "now": now}));
+            continue;
+        }
+        let name = op["name"].as_str().unwrap_or("");
+        let held = |t: Option<&String>| -> Option<String> {
+            let l: Value = serde_json::from_str(t?).ok()?;
+            (l["until"].as_f64()? > now).then(|| l["landId"].as_str().unwrap_or("").to_string())
+        };
+        let (ok, mut a) = match op["op"].as_str().unwrap() {
+            "landRead" => {
+                let mut values = serde_json::Map::new();
+                for n in op["names"].as_array().unwrap().iter().filter_map(Value::as_str) {
+                    if let Some(v) = attrs.get(n) {
+                        values.insert(n.into(), json!(v));
+                    }
+                }
+                (true, json!({"values": values}))
+            }
+            "landLease" => match held(attrs.get(name)) {
+                Some(h) if h != op["landId"].as_str().unwrap() => (false, json!({"reason": "held", "value": attrs.get(name)})),
+                _ => {
+                    let text = json!({"holder": op["holder"], "landId": op["landId"], "until": now + op["ttl"].as_f64().unwrap()}).to_string();
+                    attrs.insert(name.into(), text.clone());
+                    (true, json!({"value": text}))
+                }
+            },
+            "landRelease" => {
+                let ours = attrs.get(name).and_then(|t| serde_json::from_str::<Value>(t).ok()).is_none_or(|l| l["landId"] == op["landId"]);
+                if ours {
+                    attrs.remove(name);
+                }
+                (ours, json!({}))
+            }
+            "landRecord" => {
+                let l: Value = attrs.get(op["lease"].as_str().unwrap()).and_then(|t| serde_json::from_str(t).ok()).unwrap_or(Value::Null);
+                if l["landId"] != op["landId"] {
+                    (false, json!({"reason": "lease lost"}))
+                } else if attrs.get(name).map(String::as_str) != op["expect"].as_str() {
+                    (false, json!({"reason": "record changed", "value": attrs.get(name)}))
+                } else {
+                    let mut rec = op["value"].clone();
+                    rec["at"] = json!(now);
+                    attrs.insert(name.into(), rec.to_string());
+                    (true, json!({"value": rec.to_string()}))
+                }
+            }
+            "landMinGate" => {
+                attrs.insert("GateMinGate".into(), op["value"].as_str().unwrap().into());
+                (true, json!({"value": op["value"]}))
+            }
+            other => (false, json!({"reason": format!("unknown record op {other}")})),
+        };
+        a["ok"] = json!(ok);
+        a["now"] = json!(now);
+        out.push(a);
+        failed = !ok;
+    }
+    out
+}
+
 impl Plugin {
     fn run(base: &str, session: &str, place: Arc<Mutex<Place>>) -> Plugin {
+        Plugin::run_with(base, session, place, None)
+    }
+
+    /// The shared place's plugin: world jobs, pushes and record jobs.
+    fn shared(base: &str, session: &str, place: Arc<Mutex<Place>>, attrs: Attrs) -> Plugin {
+        Plugin::run_with(base, session, place, Some(attrs))
+    }
+
+    fn run_with(base: &str, session: &str, place: Arc<Mutex<Place>>, attrs: Option<Attrs>) -> Plugin {
         let stop = Arc::new(AtomicBool::new(false));
         let (base, session, st) = (base.to_string(), session.to_string(), stop.clone());
         let handle = std::thread::spawn(move || {
@@ -543,6 +714,17 @@ impl Plugin {
                 std::thread::sleep(Duration::from_millis(30));
                 let out = get(&base, &format!("/gate/outbox?session={session}"));
                 let Some(job) = out["job"].as_u64() else { continue };
+                if out["record"] == true {
+                    let attrs = attrs.as_ref().expect("a record job in a copy");
+                    let results = record_ops(&mut attrs.lock().unwrap(), out["ops"].as_array().unwrap());
+                    let ga = json!(attrs.lock().unwrap().clone());
+                    post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results, "gateAttrs": ga}));
+                    continue;
+                }
+                if let Some(w) = out.get("world") {
+                    // as the plugin: shared jobs only in the real place, copy jobs only in copies
+                    assert_eq!(w["shared"] == true, attrs.is_some(), "a world job in the wrong kind of place: {out}");
+                }
                 let results: Vec<Value> = match out.get("world") {
                     Some(w) => w["units"].as_array().unwrap().iter().map(|u| world_unit(&base, &session, job, w["kind"].as_str().unwrap(), u, &place)).collect(),
                     None => out["ops"].as_array().unwrap().iter().map(|_| json!({"ok": true})).collect(),
@@ -716,6 +898,24 @@ fn world_jobs_go_only_into_copies_with_a_world_plugin() {
     // a test place
     let (code, v) = post(&r.base, "/gate/world", json!({"copy": "test-3", "kind": "read", "units": []}));
     assert_eq!(code, 409, "{v}");
+    // gate land's shared jobs: a place with shared, never a copy, never a pull
+    for bad in [
+        json!({"copy": "old", "shared": true, "kind": "read", "units": []}),
+        json!({"copy": "old", "place": 1, "shared": true, "kind": "read", "units": []}),
+        json!({"place": 1, "kind": "read", "units": []}),
+        json!({"place": 1, "shared": true, "kind": "pull", "units": []}),
+    ] {
+        let (code, v) = post(&r.base, "/gate/world", bad.clone());
+        assert_eq!(code, 400, "{bad}: {v}");
+    }
+    // the real place's Studio with a plugin that can't land units
+    let (code, v) = post(&r.base, "/gate/begin", json!({"protocol": gate::PROTOCOL, "placeId": 1, "placeName": "Shared", "userId": 7, "client": "studio", "features": ["test", "world"]}));
+    assert_eq!(code, 200, "{v}");
+    let s = v["session"].as_str().unwrap().to_string();
+    post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    let (code, v) = post(&r.base, "/gate/world", json!({"place": 1, "shared": true, "kind": "read", "units": []}));
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("can't land owned units"), "{v}");
     // a copy whose plugin predates world
     let place = Arc::new(Mutex::new(Place::new()));
     let _p = Plugin::run(&r.base, &connect(&r, "old", &["test"]), place);
@@ -809,4 +1009,291 @@ fn textconv_never_makes_git_die_and_units_json_ids_are_checked() {
     let (code, v, _) = cli(&r, &wt, &["world", "status"]);
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("can't be a unit id"), "{v}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// owned units landed into the shared place (W4a)
+
+/// A repo on branch `main` whose project lands into place 1 and has a world folder.
+fn land_repo(home: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let wt = home.join(name);
+    std::fs::create_dir_all(wt.join("out")).unwrap();
+    git(&wt, &["init", "-q", "-b", "main"]);
+    git(&wt, &["config", "user.name", "test"]);
+    git(&wt, &["config", "user.email", "test@localhost"]);
+    git(&wt, &["config", "core.autocrlf", "false"]);
+    std::fs::write(
+        wt.join("default.project.json"),
+        r#"{"name":"t","servePlaceIds":[1],"gate":{"world":"world"},"tree":{"$className":"DataModel","ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(wt.join("out/A.luau"), "return 'a'\n").unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "init"]);
+    let top = gate::copies::worktree_of(&wt).0.unwrap();
+    let project = top.join("default.project.json");
+    (top, project)
+}
+
+/// `ReplicatedStorage.Generators.Shelf`, the generator module the shelf's `Generator` names.
+fn add_generator(p: &mut Place) -> Ref {
+    let root = p.dom.root_ref();
+    let rs = match child_named(&p.dom, root, "ReplicatedStorage") {
+        Some(r) => r,
+        None => p.dom.insert(root, InstanceBuilder::new("Folder").with_name("ReplicatedStorage")),
+    };
+    let gens = match child_named(&p.dom, rs, "Generators") {
+        Some(r) => r,
+        None => p.dom.insert(rs, InstanceBuilder::new("Folder").with_name("Generators")),
+    };
+    p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name("Shelf"))
+}
+
+/// Workspace.Shelf: a ProceduralModel whose generator lives outside it, three generated boards
+/// (derived) and a sign of its own.
+fn build_shelf(p: &mut Place, generator: Ref) {
+    let ws = p.at("Workspace");
+    let model = p.dom.insert(ws, InstanceBuilder::new("ProceduralModel").with_name("Shelf").with_property("Generator", generator));
+    let generated = p.dom.insert(model, InstanceBuilder::new("GeneratedFolder").with_name("Generated"));
+    for i in 0..3 {
+        p.dom.insert(generated, part(&format!("Board{i}"), [0.0, i as f32, 0.0], [140, 100, 60]));
+    }
+    p.dom.insert(model, part("Sign", [0.0, 4.0, 0.0], [200, 0, 0]));
+}
+
+/// The shared place's Studio on `r`'s serve (place 1, a Roblox user, a plugin that lands).
+fn connect_place(r: &Running, attrs: &Attrs, machine: &str) -> String {
+    let ga = json!(attrs.lock().unwrap().clone());
+    let b = json!({"protocol": gate::PROTOCOL, "placeId": 1, "placeName": "Shared", "userId": 7, "client": format!("studio-{machine}"), "features": ["test", "world", "worldLand"], "gateAttrs": ga});
+    let (code, v) = post(&r.base, "/gate/begin", b);
+    assert_eq!(code, 200, "{v}");
+    let s = v["session"].as_str().unwrap().to_string();
+    let (code, v) = post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    assert_eq!(code, 200, "{v}");
+    s
+}
+
+fn land(r: &Running, repo: &Path, machine: &str, args: &[&str]) -> (i32, Value, String) {
+    let mut a = vec!["land"];
+    a.extend(args);
+    cli_env(r, repo, &a, &[("GATE_LAND_SETTLE_MS", "0"), ("GATE_MACHINE", machine)])
+}
+
+fn world_units(v: &Value) -> &Vec<Value> {
+    v["world"]["units"].as_array().unwrap_or_else(|| panic!("no world.units in {v}"))
+}
+
+fn ref_prop(p: &Place, path: &str, prop: &str) -> Ref {
+    match p.dom.get_by_ref(p.at(path)).unwrap().properties.get(&ustr(prop)) {
+        Some(Variant::Ref(r)) => *r,
+        _ => Ref::none(),
+    }
+}
+
+fn record(attrs: &Attrs) -> Value {
+    let a = attrs.lock().unwrap();
+    let (_, text) = a.iter().find(|(k, _)| k.starts_with("GateLanded_")).expect("no landed record");
+    serde_json::from_str(text).unwrap()
+}
+
+/// In the copy: change the sign, pull, commit.
+fn sign_change(r: &Running, repo: &Path, copy: &Mutex<Place>, color: [u8; 3]) {
+    copy.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(color[0], color[1], color[2])));
+    let (code, v, _) = cli(r, repo, &["world", "pull", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    git(repo, &["commit", "-qam", &format!("sign {color:?}")]);
+}
+
+fn sign_color(p: &Mutex<Place>) -> Variant {
+    let p = p.lock().unwrap();
+    p.dom.get_by_ref(p.at("Workspace.Shelf.Sign")).unwrap().properties.get(&ustr("Color")).cloned().unwrap()
+}
+
+/// The shelf built in a copy, added as an owned unit and committed to main.
+fn owned_shelf(home: &Path) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
+    let (repo, project) = land_repo(home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let r = start(home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = copy.lock().unwrap();
+        let g = add_generator(&mut p);
+        build_shelf(&mut p, g);
+    }
+    let pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Shelf", "--owned"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "shelf"]);
+    (repo, r, copy, pa)
+}
+
+#[test]
+fn owned_units_land_whole_into_the_shared_place_and_a_persons_edit_is_refused() {
+    let home = temp_home("land");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    let decl = std::fs::read_to_string(repo.join("world/units.json")).unwrap();
+    assert!(decl.contains(r#""owned":true"#), "{decl}");
+    // the pull recorded the reference out of the unit (it serializes as nil)
+    let refs = std::fs::read_to_string(repo.join("world/units/shelf.refs.json")).unwrap();
+    assert!(refs.contains(r#""property":"Generator""#) && refs.contains(r#""target":"ReplicatedStorage.Generators.Shelf""#), "{refs}");
+    // the generated boards stay in the bytes, without ids, shown collapsed
+    let (code, v, _) = cli(&r, &repo, &["world", "status"]);
+    assert_eq!(code, 0, "{v}");
+    let u = &units(&v)[0];
+    assert_eq!((u["state"].as_str(), u["owned"].as_bool(), u["file"]["derived"].as_u64()), (Some("clean"), Some(true), Some(4)), "{v}");
+    assert_eq!(u["refs"][0]["property"], "Generator", "{v}");
+    let (code, v, _) = cli(&r, &repo, &["world", "diff"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((units(&v)[0]["owned"].as_bool(), units(&v)[0]["refs"][0]["target"].as_str()), (Some(true), Some("ReplicatedStorage.Generators.Shelf")), "{v}");
+    let shown = git(&repo, &["show", "HEAD", "--", "world/units/shelf.rbxm"]);
+    assert!(shown.contains("derived: 4 instances") && !shown.contains("Board1"), "{shown}");
+
+    // the shared place has the generator but no shelf yet
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+
+    // a dry run plans the insert and writes nothing
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init", "--dry-run"]);
+    assert_eq!((code, world_units(&v)[0]["action"].as_str()), (0, Some("insert")), "{v}");
+    assert!(shared.lock().unwrap().unit_root("shelf").is_empty());
+    // first land: the code, then the unit inserted from main's exact bytes, its Generator
+    // pointed again, its stamp in the record
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(world_units(&v)[0]["state"], "inserted", "{v}");
+    let blob = git_bytes(&repo, &["cat-file", "-p", "HEAD:world/units/shelf.rbxm"]);
+    assert_eq!(shared.lock().unwrap().unit_bytes("shelf"), blob, "the landed unit isn't main's file");
+    {
+        let p = shared.lock().unwrap();
+        assert_eq!(ref_prop(&p, "Workspace.Shelf", "Generator"), p.at("ReplicatedStorage.Generators.Shelf"));
+    }
+    let rec = record(&attrs);
+    let main = git(&repo, &["rev-parse", "main"]).trim().to_string();
+    assert_eq!((rec["sha"].as_str(), rec["world"]["units"]["shelf"]["path"].as_str()), (Some(main.as_str()), Some("Workspace.Shelf")), "{rec}");
+    // an unchanged blob is a no-op
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+
+    // Studio regenerating the boards in the shared place isn't a person's edit
+    {
+        let mut p = shared.lock().unwrap();
+        let g = p.at("Workspace.Shelf.Generated");
+        p.dom.insert(g, part("Board3", [0.0, 3.0, 0.0], [140, 100, 60]));
+    }
+    sign_change(&r, &repo, &copy, [0, 200, 0]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("replaced")), "{v}");
+    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 200, 0)));
+
+    // a person's edit in the shared place: that unit is refused (exit 2), the code still lands
+    shared.lock().unwrap().set("Workspace.Shelf.Sign", "Anchored", Variant::Bool(false));
+    std::fs::write(repo.join("out/A.luau"), "return 'b'\n").unwrap();
+    git(&repo, &["commit", "-qam", "code b"]);
+    sign_change(&r, &repo, &copy, [0, 0, 200]);
+    let main = git(&repo, &["rev-parse", "main"]).trim().to_string();
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!(code, 2, "{v}");
+    let u = &world_units(&v)[0];
+    assert_eq!(u["state"], "refused", "{v}");
+    assert!(u["changes"].to_string().contains("Shelf.Sign: Anchored true -> false"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("1 owned unit(s) didn't land"), "{v}");
+    assert_eq!(v["landed"].as_str(), Some(main.as_str()), "the code didn't land: {v}");
+    assert_eq!(record(&attrs)["sha"].as_str(), Some(main.as_str()));
+    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 200, 0)), "a refused unit was written");
+    // landing again retries just the unit (the code is in already), still refused
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, v["codeAlreadyLanded"].as_bool(), world_units(&v)[0]["state"].as_str()), (2, Some(true), Some("refused")), "{v}");
+    // --replace with the person's yes lands it over the edit
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "nope"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("owned: shelf"), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((world_units(&v)[0]["state"].as_str(), world_units(&v)[0]["overEdits"].as_bool()), (Some("replaced"), Some(true)), "{v}");
+    assert_eq!(shared.lock().unwrap().unit_bytes("shelf"), git_bytes(&repo, &["cat-file", "-p", "HEAD:world/units/shelf.rbxm"]));
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+
+    // a unit main moved: gate land doesn't move units, even with --replace
+    let decl = std::fs::read_to_string(repo.join("world/units.json")).unwrap();
+    std::fs::write(repo.join("world/units.json"), decl.replace("Workspace.Shelf", "Workspace.Moved")).unwrap();
+    git(&repo, &["commit", "-qam", "move"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(world_units(&v)[0]["error"].as_str().unwrap().contains("doesn't move units"), "{v}");
+    assert_eq!(record(&attrs)["world"]["units"]["shelf"]["path"], "Workspace.Shelf");
+    git(&repo, &["revert", "--no-edit", "HEAD"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v).len()), (0, 0), "{v}");
+
+    // a reference whose target is gone: landed, with a warning
+    {
+        let mut p = shared.lock().unwrap();
+        let g = p.at("ReplicatedStorage.Generators.Shelf");
+        p.dom.destroy(g);
+    }
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(v["warnings"].to_string().contains("ReplicatedStorage.Generators.Shelf isn't in the place"), "{v}");
+    assert!(ref_prop(&shared.lock().unwrap(), "Workspace.Shelf", "Generator").is_none());
+
+    // deleted in the shared place since it landed: refused, never brought back by itself
+    {
+        let mut p = shared.lock().unwrap();
+        let s = p.at("Workspace.Shelf");
+        p.dom.destroy(s);
+    }
+    sign_change(&r, &repo, &copy, [9, 9, 9]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(world_units(&v)[0]["error"].as_str().unwrap().contains("deleted in the shared place"), "{v}");
+
+    // a copy push points the reference again too: the unit inserted into a copy that lacks it
+    {
+        let mut p = copy.lock().unwrap();
+        let s = p.at("Workspace.Shelf");
+        p.dom.destroy(s);
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "push", "shelf"]);
+    assert_eq!(code, 0, "{v}");
+    let p = copy.lock().unwrap();
+    assert_eq!(ref_prop(&p, "Workspace.Shelf", "Generator"), p.at("ReplicatedStorage.Generators.Shelf"));
+}
+
+#[test]
+fn a_second_pc_lands_on_top_of_the_first_ones_stamp() {
+    let home = temp_home("land2");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
+
+    // PC-B: its own clone, serve and Studio, in the same Team Create place
+    let home_b = temp_home("land2b");
+    let repo_b = home_b.join("repo");
+    git(&home_b, &["clone", "-q", "-b", "main", &repo.to_string_lossy(), "repo"]);
+    git(&repo_b, &["config", "core.autocrlf", "false"]);
+    let repo_b = gate::server::canonical(&repo_b).unwrap();
+    let rb = start(&home_b, &repo_b.join("default.project.json"));
+    let _pb = Plugin::shared(&rb.base, &connect_place(&rb, &attrs, "PC-B"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&rb, &repo_b, "PC-B", &[]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "PC-B didn't see PC-A's stamp: {v}");
+
+    // a new shelf in main, landed from PC-B: a replace over PC-A's land, not a person's edit
+    sign_change(&r, &repo, &copy, [0, 200, 0]);
+    git(&repo_b, &["pull", "-q", "--ff-only"]);
+    let (code, v, _) = land(&rb, &repo_b, "PC-B", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("replaced")), "{v}");
+    assert_eq!(record(&attrs)["by"]["machine"], "PC-B");
+    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 200, 0)));
+    // and PC-A sees PC-B's
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
 }

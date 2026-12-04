@@ -49,6 +49,7 @@ pub struct Assignment {
 pub fn base_nodes(tree: &Tree) -> Vec<BaseNode> {
     tree.nodes
         .iter()
+        .filter(|n| !n.derived)
         .filter_map(|n| {
             Some(BaseNode { gid: n.gid.clone()?, parent: n.parent.and_then(|p| tree.nodes[p].gid.clone()), name: n.name.clone(), class: n.class.clone() })
         })

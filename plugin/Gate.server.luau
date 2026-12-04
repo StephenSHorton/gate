@@ -583,7 +583,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world" }
+	body.features = { "test", "world", "worldLand" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -1326,9 +1326,15 @@ end
 --   pull:  marks the instance at the unit's path if no instance is marked yet, gives ids
 --          (POST world/ids with the scan; gate decides), serializes, uploads, stamps.
 --   apply: ops (insert, move, replace, set, attr, tags, delete; each a compare-and-swap), or the
---          whole unit (whole, insertUnit) from the file gate sends (GET world/blob); then
---          serializes, uploads and stamps.
+--          whole unit (whole, insertUnit) from the file gate sends (GET world/blob); then points
+--          the unit's references out of it again (u.refs, by target path), serializes, uploads
+--          and stamps.
 -- The serialization counts once two in a row agree (0.5 s apart), as W-S1 found.
+-- `gate land` sends owned units to the real place (W4a) as {kind = read | apply, shared = true}:
+-- the same read and whole-unit apply, never in a copy, never stamped here (gate keeps the
+-- stamps in the landed record), all of one land in one ChangeHistory recording.
+-- Derived subtrees (DERIVED: a GeneratedFolder under a ProceduralModel, which Studio regenerates)
+-- are never scanned, given ids or merged; they stay in the bytes.
 local CollectionService = game:GetService("CollectionService")
 local SerializationService = game:GetService("SerializationService")
 local GATE_ID = "GateId"
@@ -1338,7 +1344,15 @@ local WORLD_FOLDER = "GateWorld"
 local ASSEMBLY = { CFrame = true, C0 = true, C1 = true, PivotOffset = true }
 -- Reference properties re-pointed after inserts and replaces (from the file's instances, or
 -- from a replaced instance, to the copy's instance with the same GateId).
-local REF_PROPS = { "Part0", "Part1", "PrimaryPart", "Attachment0", "Attachment1", "Adornee", "Value" }
+local REF_PROPS = { "Part0", "Part1", "PrimaryPart", "Attachment0", "Attachment1", "Adornee", "Value", "Generator" }
+-- parent class -> child class whose subtree is derived (src/world/tree.rs DERIVED)
+local DERIVED = { ProceduralModel = { GeneratedFolder = true } }
+
+local function derivedRoot(i: Instance): boolean
+	local p = i.Parent
+	local kids = p and DERIVED[p.ClassName]
+	return kids ~= nil and kids[i.ClassName] == true
+end
 
 local function requestRaw(method: string, path: string, body: string?): (boolean, number, string)
 	local ok, res = pcall(HttpService.RequestAsync, HttpService, {
@@ -1501,7 +1515,7 @@ end
 local function scan(root: Instance): ({ any }, { Instance })
 	local nodes, insts = {}, {}
 	local function visit(i: Instance, parent: number)
-		if not i.Archivable then
+		if not i.Archivable or derivedRoot(i) then
 			return
 		end
 		table.insert(insts, i)
@@ -1873,15 +1887,85 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { a
 	return results
 end
 
--- One unit of a world job. Returns its result for gate serve.
-local function worldUnit(forSession: string, job: number, kind: string, u: any): { [string]: any }
+-- `i`'s path from the unit's root, the root's name first.
+local function pathInUnit(root: Instance, i: Instance): string
+	local names = {}
+	local at: Instance? = i
+	while at and at ~= root do
+		table.insert(names, 1, at.Name)
+		at = at.Parent
+	end
+	table.insert(names, 1, root.Name)
+	return table.concat(names, ".")
+end
+
+-- References from the unit's instances (derived subtrees left out) to instances outside it:
+-- serialization writes them as nil, so gate records them at pull (units/<id>.refs.json).
+local function outsideRefs(root: Instance, insts: { Instance }): { any }
+	local out = {}
+	for _, i in insts do
+		for _, prop in REF_PROPS do
+			local ok, v = pcall(function()
+				return (i :: any)[prop]
+			end)
+			if ok and typeof(v) == "Instance" and v ~= root and not v:IsDescendantOf(root) and v:IsDescendantOf(game) then
+				table.insert(out, { instance = gidOf(i) or ("path:" .. pathInUnit(root, i)), property = prop, target = pathOf(v) })
+			end
+		end
+	end
+	return out
+end
+
+-- Points the unit's outside references again after an insert or replace. Returns warnings for
+-- the ones it can't (their target isn't in the place).
+local function pointRefs(root: Instance, refs: any): { string }
+	local warnings = {}
+	if type(refs) ~= "table" then
+		return warnings
+	end
+	local live = byGid(root)
+	for _, x in refs do
+		local holder: Instance? = nil
+		local rel = if type(x.instance) == "string" then string.match(x.instance, "^path:(.*)$") else nil
+		if rel then
+			local parts = string.split(rel, ".")
+			holder = root
+			for k = 2, #parts do
+				holder = holder and (holder :: Instance):FindFirstChild(parts[k])
+			end
+		else
+			holder = live[tostring(x.instance)]
+		end
+		if not holder then
+			table.insert(warnings, tostring(x.property) .. " of " .. tostring(x.instance) .. ": no such instance in the unit")
+		else
+			local target = resolveUnitPath(tostring(x.target))
+			if not target then
+				table.insert(warnings, pathOf(holder :: Instance) .. "." .. tostring(x.property) .. ": " .. tostring(x.target) .. " isn't in the place, so it stays empty")
+			else
+				local ok, err = pcall(function()
+					(holder :: any)[x.property] = target
+				end)
+				if not ok then
+					table.insert(warnings, pathOf(holder :: Instance) .. "." .. tostring(x.property) .. ": " .. cleanMessage(err))
+				end
+			end
+		end
+	end
+	return warnings
+end
+
+-- One unit of a world job. Returns its result for gate serve. `shared`: gate land in the real
+-- place (no stamps here; the landed record keeps them).
+local function worldUnit(forSession: string, job: number, kind: string, u: any, shared: boolean): { [string]: any }
 	local root, why = findUnit(u, kind == "pull")
+	local where = if shared then "the place" else "the copy"
 	local r: { [string]: any } = { unit = u.id }
 	if kind == "apply" and (u.insertUnit or u.whole) then
 		local ours = download(forSession, job, u.id)
 		if u.insertUnit then
 			if root or why then
-				error(why or ("unit " .. u.id .. " is already in the copy at " .. pathOf(root :: Instance)), 0)
+				error(why or ("unit " .. u.id .. " is already in " .. where .. " at " .. pathOf(root :: Instance)), 0)
 			end
 			local parts = string.split(u.path, ".")
 			local parent: Instance? = nil
@@ -1904,10 +1988,10 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any):
 			ours.Parent = parent
 		else
 			if not root then
-				error(why or ("unit " .. u.id .. " isn't in the copy"), 0)
+				error(why or ("unit " .. u.id .. " isn't in " .. where), 0)
 			end
 			if u.expectFp and fingerprint(serializeSettled(root :: Instance)) ~= u.expectFp then
-				error("unit " .. u.id .. " changed in the copy since gate read it; run the command again", 0)
+				error("unit " .. u.id .. " changed in " .. where .. " since gate read it; run the command again", 0)
 			end
 			ours.Parent = (root :: Instance).Parent;
 			(root :: Instance):Destroy()
@@ -1933,6 +2017,8 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any):
 		end
 		r.idsSet = #(v.set or {})
 		r.refused = refused
+		local _, after = scan(root :: Instance)
+		r.refs = outsideRefs(root :: Instance, after)
 	elseif kind == "apply" then
 		-- the whole unit as gate read it, or nothing: an edit made in the copy since the read
 		-- (on a property no op touches) would otherwise be stamped as pushed, or replaced by the
@@ -1950,6 +2036,9 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any):
 			ours:Destroy()
 		end
 	end
+	if kind == "apply" then
+		r.refWarnings = pointRefs(root :: Instance, u.refs)
+	end
 	local b = serializeSettled(root :: Instance)
 	upload(forSession, job, u.id, b)
 	local fp = fingerprint(b)
@@ -1962,7 +2051,9 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any):
 	-- blessed for the next push. (An apply's ops can't race an edit: the unit check above runs
 	-- with no yield before them, so a failed op is gate's own and the copy holds what it wrote.)
 	local clean = not (r.refused and #r.refused > 0)
-	if kind == "read" then
+	if shared then
+		return r
+	elseif kind == "read" then
 		r.stamp = stamps()[u.id]
 	elseif clean then
 		setStamp(u.id, fp)
@@ -1974,23 +2065,41 @@ end
 local function runWorld(forSession: string, job: number, w: any): { any }
 	local results = {}
 	local units = if type(w.units) == "table" then w.units else {}
-	-- a copy is never published (gate serve refuses a GateCopy marker in a place with a PlaceId)
-	if not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
+	local shared = w.shared == true
+	-- gate world: only in an agent's copy (a copy is never published: gate serve refuses a
+	-- GateCopy marker in a place with a PlaceId). gate land: only in the real place, read and
+	-- whole-unit apply only.
+	local refusal = nil
+	if shared then
+		if IS_COPY or game.PlaceId == 0 then
+			refusal = "gate land's world jobs run only in the real place, never in a copy"
+		elseif w.kind ~= "read" and w.kind ~= "apply" then
+			refusal = "gate land only reads and lands whole units in the real place"
+		end
+	elseif not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
+		refusal = "world jobs run only in an agent's copy"
+	end
+	if refusal then
 		for _, u in units do
-			table.insert(results, { unit = u.id, error = "world jobs run only in an agent's copy" })
+			table.insert(results, { unit = u.id, error = refusal })
 		end
 		return results
 	end
 	local function body()
 		for _, u in units do
-			local ok, r = pcall(worldUnit, forSession, job, tostring(w.kind), u)
+			local ok, r
+			if shared and w.kind == "apply" and not (u.insertUnit or u.whole) then
+				ok, r = false, "gate land lands whole units only"
+			else
+				ok, r = pcall(worldUnit, forSession, job, tostring(w.kind), u, shared)
+			end
 			table.insert(results, if ok then r else { unit = u.id, error = cleanMessage(r) })
 		end
 	end
 	if w.kind == "read" then
 		body()
 	else
-		recorded("Gate world " .. tostring(w.kind), body)
+		recorded(if shared then "Gate land world" else "Gate world " .. tostring(w.kind), body)
 	end
 	say(string.format("world %s %d: %d unit(s)", tostring(w.kind), job, #results), true)
 	return results

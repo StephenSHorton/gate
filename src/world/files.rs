@@ -2,9 +2,14 @@
 //!
 //! ```text
 //! world/
-//!   units.json            [{id, path, class, note?}]: the declared units
+//!   units.json            [{id, path, class, owned?, note?}]: the declared units
 //!   units/<id>.rbxm       the unit as Studio serialized it (bytes kept exactly)
+//!   units/<id>.refs.json  [{instance, property, target}]: references from inside the unit to
+//!                         instances outside it (they serialize as nil), recorded at pull
 //! ```
+//!
+//! An **owned** unit (`"owned": true`) belongs to the code: `gate land` lands it into the shared
+//! place whole, and people don't hand-edit inside it there (a land refuses a unit changed live).
 //!
 //! A project has a world when its project file says where: `"gate": {"world": "world"}` (a
 //! folder relative to the project file). `.gitattributes` keeps unit bytes exact and diffs them
@@ -22,8 +27,51 @@ pub struct UnitDecl {
     /// Where its root lives: `Workspace.Map.Harbor` (a service, then names).
     pub path: String,
     pub class: String,
+    /// Code owns it: `gate land` lands it into the shared place (whole, compare-and-swap against
+    /// what the last land left there).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// A reference from inside a unit to an instance outside it (`ProceduralModel.Generator` -> a
+/// ModuleScript in ReplicatedStorage, an `ObjectValue` -> a spawn). Serialization writes those
+/// as nil, so the pull records them and every insert or replace (world push into a copy, land
+/// into the shared place) points them again.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OutRef {
+    /// The instance holding the reference: its `GateId`, else `path:<path from the unit's root,
+    /// the root's name first>`.
+    pub instance: String,
+    /// The reference property (`Generator`, `Value`, `Part1`, ...).
+    pub property: String,
+    /// What it points at: a dot path from the DataModel, service first
+    /// (`ReplicatedStorage.Generators.Shelf`). Resolved by path, so a target in another unit
+    /// works too.
+    pub target: String,
+}
+
+/// Parses a `units.json` text (`label` names it in errors), checking ids and paths: a merged or
+/// hand-edited id names a file (`units/<id>.rbxm`).
+pub fn parse_units(text: &str, label: &str) -> Result<Vec<UnitDecl>, String> {
+    let units: Vec<UnitDecl> = serde_json::from_str(text).map_err(|e| format!("{label} isn't a list of units ({e}); fix it by hand or take it from main"))?;
+    let mut seen = std::collections::HashSet::new();
+    for u in &units {
+        if !valid_unit_id(&u.id) {
+            return Err(format!("{label}: {:?} can't be a unit id (1-40 of a-z, 0-9, _ and -, starting with a letter or digit); fix it by hand or take it from main", u.id));
+        }
+        if !seen.insert(u.id.as_str()) {
+            return Err(format!("{label}: unit {} is declared twice; keep one", u.id));
+        }
+        split_path(&u.path).map_err(|e| format!("{label}: unit {}: {e}", u.id))?;
+    }
+    Ok(units)
+}
+
+/// Parses a `units/<id>.refs.json` text.
+pub fn parse_refs(text: &str, label: &str) -> Result<Vec<OutRef>, String> {
+    serde_json::from_str(text).map_err(|e| format!("{label} isn't a list of references ({e}); pull the unit again (gate world pull) or take the file from main"))
 }
 
 /// A project's world folder.
@@ -103,26 +151,42 @@ impl World {
     /// `gate world add`: a merged or hand-edited id names a file (`units/<id>.rbxm`).
     pub fn load_units(&self) -> Result<Vec<UnitDecl>, String> {
         let f = self.units_file();
-        let units: Vec<UnitDecl> = match std::fs::read_to_string(&f) {
-            Ok(t) => serde_json::from_str(&t).map_err(|e| format!("{} isn't a list of units ({e}); fix it by hand or take it from main", f.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(e) => return Err(format!("read {}: {e}", f.display())),
-        };
-        let mut seen = std::collections::HashSet::new();
-        for u in &units {
-            if !valid_unit_id(&u.id) {
-                return Err(format!(
-                    "{}: {:?} can't be a unit id (1-40 of a-z, 0-9, _ and -, starting with a letter or digit); fix it by hand or take it from main",
-                    f.display(),
-                    u.id
-                ));
-            }
-            if !seen.insert(u.id.as_str()) {
-                return Err(format!("{}: unit {} is declared twice; keep one", f.display(), u.id));
-            }
-            split_path(&u.path).map_err(|e| format!("{}: unit {}: {e}", f.display(), u.id))?;
+        match std::fs::read_to_string(&f) {
+            Ok(t) => parse_units(&t, &f.display().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(format!("read {}: {e}", f.display())),
         }
-        Ok(units)
+    }
+
+    pub fn refs_file(&self, id: &str) -> PathBuf {
+        self.dir.join("units").join(format!("{id}.refs.json"))
+    }
+
+    /// The unit's outside references (none when there is no sidecar).
+    pub fn load_refs(&self, id: &str) -> Result<Vec<OutRef>, String> {
+        let f = self.refs_file(id);
+        match std::fs::read_to_string(&f) {
+            Ok(t) => parse_refs(&t, &f.display().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(format!("read {}: {e}", f.display())),
+        }
+    }
+
+    /// Writes the sidecar sorted, one reference per line; with none, removes it.
+    pub fn save_refs(&self, id: &str, refs: &[OutRef]) -> Result<(), String> {
+        let f = self.refs_file(id);
+        if refs.is_empty() {
+            return match std::fs::remove_file(&f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("remove {}: {e}", f.display())),
+                _ => Ok(()),
+            };
+        }
+        let mut list = refs.to_vec();
+        list.sort();
+        list.dedup();
+        let lines: Vec<String> = list.iter().map(|r| format!("  {}", serde_json::to_string(r).unwrap())).collect();
+        std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| format!("create {}: {e}", f.parent().unwrap().display()))?;
+        std::fs::write(&f, format!("[\n{}\n]\n", lines.join(",\n"))).map_err(|e| format!("write {}: {e}", f.display()))
     }
 
     /// Writes `units.json`, sorted by id, one unit per line.
@@ -221,7 +285,7 @@ mod tests {
         assert!(valid_unit_id("harbor-2") && !valid_unit_id("Harbor") && !valid_unit_id("-x") && !valid_unit_id(""));
         assert_eq!(id_from_path("Workspace.Map.Harbor Crane"), "harbor-crane");
         assert!(split_path("Workspace").is_err() && split_path("Workspace..X").is_err());
-        let units = vec![UnitDecl { id: "map".into(), path: "Workspace.Map".into(), class: "Folder".into(), note: None }];
+        let units = vec![UnitDecl { id: "map".into(), path: "Workspace.Map".into(), class: "Folder".into(), owned: false, note: None }];
         assert_eq!(overlapping(&units, "Workspace.Map.Harbor", None).map(|u| u.id.as_str()), Some("map"));
         assert_eq!(overlapping(&units, "Workspace", None).map(|u| u.id.as_str()), Some("map"));
         assert!(overlapping(&units, "Workspace.Mapper", None).is_none());

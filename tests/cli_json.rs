@@ -165,10 +165,10 @@ fn push_json_prints_one_object_on_every_path() {
     stop.store(true, Ordering::SeqCst);
     // a usage error (clap) with --json
     let (code, v, _) = run(&home, &wt, &["push", "--json", "--shared", "--copy", "x"], &[]);
-    assert_eq!(code, 1, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("--help"), "{v}");
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("-h lists"), "{v}");
     let (code, v, _) = run(&home, &wt, &["land", "--json", "--no-such-flag"], &[]);
-    assert_eq!(code, 1, "{v}");
+    assert_eq!(code, 2, "{v}");
 
     // a copy whose Studio is still starting: the push waits, then gives up with one object
     register(&home, "a", &wt, Some(&project));
