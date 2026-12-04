@@ -936,3 +936,48 @@ fn land_without_a_connected_studio_fails_fast() {
     let _ = std::fs::remove_dir_all(&mirror_dir);
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn land_json_keeps_the_builds_output_off_stdout() {
+    // A build that talks on stdout and stderr, as bun and rbxtsc do: with --json, stdout is only
+    // the JSON object and the build's output is on stderr.
+    let build = if cfg!(windows) { "echo BUILD-SAYS-HI& echo BUILD-ERR 1>&2& cmd /C echo NESTED-SAYS-HI" } else { "echo BUILD-SAYS-HI; echo BUILD-ERR 1>&2; sh -c 'echo NESTED-SAYS-HI'" };
+    let repo = project_repo(json!({"gate": {"land": {"build": build}}}));
+    let r = rig(repo.clone());
+    let (code, v, err) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["build"], build);
+    for mark in ["BUILD-SAYS-HI", "BUILD-ERR", "NESTED-SAYS-HI"] {
+        assert!(err.contains(mark), "{mark} should be on stderr: {err}");
+    }
+    // a failed build: the same
+    let (code, v, err) = gate_json(&r, &repo, &["land", "--again", "--build", if cfg!(windows) { "echo FAIL-SAYS-HI& exit 3" } else { "echo FAIL-SAYS-HI; exit 3" }]);
+    assert_eq!(code, 1, "{v}");
+    assert!(err.contains("FAIL-SAYS-HI"), "{err}");
+}
+
+#[test]
+fn land_json_keeps_a_bun_builds_output_off_stdout() {
+    // The trial's path: package.json's build script run by bun (install first). Skipped where
+    // bun isn't installed.
+    let has_bun = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+        .args(if cfg!(windows) { ["/C", "bun --version"] } else { ["-c", "bun --version"] })
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_bun {
+        eprintln!("bun isn't installed: skipped");
+        return;
+    }
+    let repo = project_repo(json!({}));
+    std::fs::write(repo.join("package.json"), r#"{"name":"t","private":true,"scripts":{"build":"echo BUN-SAYS-HI && node -e \"console.log('NODE-SAYS-HI'); console.error('NODE-ERR')\""}}"#).unwrap();
+    std::fs::write(repo.join("bun.lock"), "{\n  \"lockfileVersion\": 1,\n  \"workspaces\": {\n    \"\": {\n      \"name\": \"t\",\n    },\n  },\n  \"packages\": {},\n}\n").unwrap();
+    g(&repo, &["add", "-A"]);
+    g(&repo, &["commit", "-q", "-m", "bun build"]);
+    let r = rig(repo.clone());
+    let (code, v, err) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["buildFrom"], "package.json");
+    for mark in ["BUN-SAYS-HI", "NODE-SAYS-HI", "NODE-ERR"] {
+        assert!(err.contains(mark), "{mark} should be on stderr: {err}");
+    }
+}

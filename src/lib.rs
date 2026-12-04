@@ -24,6 +24,7 @@ pub mod server;
 pub mod settings_guard;
 pub mod studios;
 pub mod testrun;
+pub mod world;
 
 /// Wire protocol version shared with `plugin/Gate.server.luau`.
 pub const PROTOCOL: u64 = 6;
@@ -130,10 +131,10 @@ mod skill_tests {
     fn skill_uses_only_commands_gate_has() {
         let skill = SKILL_FILES[0].1;
         // design-only commands and flags, and the shared-studio playtest lock this skill replaces
-        for gone in ["copy new --up", "copy refresh", "gate doctor", "gate auth", "test --copy", "gate world", "--set-min-gate", "lockPlaytest(", "PlayLock.<"] {
+        for gone in ["copy new --up", "copy refresh", "gate doctor", "gate auth", "test --copy", "world adopt", "world merge", "pull --from shared", "--set-min-gate", "lockPlaytest(", "PlayLock.<"] {
             assert!(!skill.contains(gone), "SKILL.md mentions {gone:?}");
         }
-        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "EndTest"] {
+        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status"] {
             assert!(skill.contains(cmd), "SKILL.md lacks {cmd:?}");
         }
     }

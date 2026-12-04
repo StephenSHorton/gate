@@ -1,0 +1,751 @@
+//! `gate world ...`: the CLI side. Each command returns an [`Out`]: the exit code (0 ok, 1
+//! error, 2 refused or not applied), the `--json` object and the text for people.
+//!
+//! The CLI does the thinking (reads files, diffs, plans); serve queues a world job for the
+//! copy's plugin and moves bytes; the plugin finds units, sets ids, applies ops and serializes.
+//! Every command works in the worktree's copy: world edits reach the shared place only through
+//! `gate land` once it carries world (W4).
+
+use super::diff::{changes, plan};
+use super::files::{id_from_path, overlapping, split_path, valid_unit_id, UnitDecl, World};
+use super::ids::base_nodes;
+use super::text::dump;
+use super::tree::Tree;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// What a command ends with.
+pub struct Out {
+    pub code: i32,
+    pub v: Value,
+    pub text: String,
+}
+
+impl Out {
+    pub fn err(code: i32, msg: impl Into<String>) -> Out {
+        let msg = msg.into();
+        Out { code, v: json!({"error": msg, "exitCode": code}), text: msg }
+    }
+}
+
+/// Where a command runs.
+pub struct Ctx {
+    pub port: u16,
+    pub project: PathBuf,
+    /// `--copy`; else the worktree's one copy.
+    pub copy: Option<String>,
+    pub cwd: PathBuf,
+}
+
+/// How long to wait for a busy copy, and for its plugin to finish a job.
+const BUSY_WAIT: Duration = Duration::from_secs(120);
+const JOB_WAIT: Duration = Duration::from_secs(180);
+/// Units above these sizes freeze a Studio noticeably when serialized (design 3.2).
+const WARN_INSTANCES: usize = 5000;
+const WARN_BYTES: usize = 4 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------------------------
+// talking to serve
+
+fn http(port: u16, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let no_serve = |e: std::io::Error| format!("can't reach gate serve on 127.0.0.1:{port} ({e}). Start it (gate serve) in the project's repo, or pass --port");
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(no_serve)?;
+    s.set_read_timeout(Some(Duration::from_secs(60))).map_err(no_serve)?;
+    let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+    s.write_all(head.as_bytes()).and_then(|_| s.write_all(body)).map_err(no_serve)?;
+    let mut out = vec![];
+    s.read_to_end(&mut out).map_err(no_serve)?;
+    let split = out.windows(4).position(|w| w == b"\r\n\r\n").ok_or("gate serve sent a reply gate can't read")?;
+    let head = String::from_utf8_lossy(&out[..split]);
+    let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    Ok((code, out[split + 4..].to_vec()))
+}
+
+fn http_json(port: u16, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
+    let b = body.map(|b| b.to_string()).unwrap_or_default();
+    let (code, out) = http(port, method, path, b.as_bytes())?;
+    Ok((code, serde_json::from_slice(&out).unwrap_or(Value::Null)))
+}
+
+/// Queues a world job and waits for the copy's plugin to report it. Returns the job report.
+fn run_job(port: u16, body: &Value) -> Result<Value, String> {
+    let started = Instant::now();
+    let mut backoff = Duration::from_millis(250);
+    let v = loop {
+        let (code, v) = http_json(port, "POST", "/gate/world", Some(body))?;
+        if code == 200 {
+            break v;
+        }
+        let msg = v["error"].as_str().unwrap_or("the world job was refused").to_string();
+        if code == 404 && msg.contains("no route") {
+            return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate and has no world jobs: stop it and start gate serve again with this gate"));
+        }
+        if code == 409 && v["retry"] == true && started.elapsed() < BUSY_WAIT {
+            if backoff == Duration::from_millis(250) {
+                eprintln!("waiting: {msg}");
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(4));
+            continue;
+        }
+        return Err(msg);
+    };
+    let id = v["job"].as_u64().unwrap_or(0);
+    let mut report = v;
+    let waiting = Instant::now();
+    while report["state"] == "queued" || report["state"] == "sent" {
+        if waiting.elapsed() > JOB_WAIT {
+            return Err("the copy's Studio hasn't finished the world job. Check `gate copy list` (is the copy up, or stuck?)".into());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let (code, r) = http_json(port, "GET", &format!("/gate/push?id={id}"), None)?;
+        if code != 200 {
+            return Err(r["error"].as_str().unwrap_or("the world job was lost; run the command again").to_string());
+        }
+        report = r;
+    }
+    if report["state"] == "failed" {
+        return Err(report["error"].as_str().unwrap_or("the world job failed").to_string());
+    }
+    Ok(report)
+}
+
+/// The serialization the plugin uploaded for `unit` in job `job`.
+fn fetch_blob(port: u16, job: u64, unit: &str) -> Result<Vec<u8>, String> {
+    let (code, bytes) = http(port, "GET", &format!("/gate/world/blob?job={job}&unit={unit}"), b"")?;
+    if code != 200 {
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        return Err(v["error"].as_str().unwrap_or("the unit's bytes didn't arrive").to_string());
+    }
+    Ok(bytes)
+}
+
+fn results(report: &Value) -> Vec<Value> {
+    report["results"].as_array().cloned().unwrap_or_default()
+}
+
+fn result_for<'a>(rs: &'a [Value], unit: &str) -> Option<&'a Value> {
+    rs.iter().find(|r| r["unit"] == unit)
+}
+
+// ---------------------------------------------------------------------------------------------
+// the copy and the units
+
+/// The copy world commands go into: `--copy`, else the one copy registered for this worktree.
+pub fn copy_for(ctx: &Ctx) -> Result<String, String> {
+    if let Some(c) = &ctx.copy {
+        return Ok(c.clone());
+    }
+    let none = "this worktree has no copy. World commands work in your copy: `gate copy new --id <card>` and `gate studio up <card>` first (or pass --copy <id>). The shared place takes world edits through gate land once it carries world (W4); until then through Coord in the shared Studio";
+    let (Some(top), _) = crate::copies::worktree_of(&ctx.cwd) else { return Err(none.into()) };
+    let reg = crate::copies::Copies::open()?.load()?;
+    let norm = |p: &Path| crate::server::canonical(p).unwrap_or(p.to_path_buf()).to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let mine: Vec<String> = reg.copies.iter().filter(|c| c.worktree.as_deref().is_some_and(|w| norm(w) == norm(&top))).map(|c| c.id.clone()).collect();
+    match mine.as_slice() {
+        [] => Err(none.into()),
+        [one] => Ok(one.clone()),
+        many => Err(format!("this worktree has several copies ({}); pass --copy <id>", many.join(", "))),
+    }
+}
+
+fn world_of(ctx: &Ctx) -> Result<(World, Vec<UnitDecl>), String> {
+    let w = World::find(&ctx.project)?;
+    let units = w.load_units()?;
+    Ok((w, units))
+}
+
+/// The declared units named (all when none are).
+fn pick(units: &[UnitDecl], ids: &[String]) -> Result<Vec<UnitDecl>, String> {
+    if ids.is_empty() {
+        if units.is_empty() {
+            return Err("the world declares no units yet: `gate world add <path>` (e.g. Workspace.Map.Harbor) first".into());
+        }
+        return Ok(units.to_vec());
+    }
+    ids.iter()
+        .map(|id| units.iter().find(|u| &u.id == id).cloned().ok_or_else(|| format!("{id} isn't a declared unit (world/units.json); declare it with gate world add <path> --id {id}")))
+        .collect()
+}
+
+fn read_tree(path: &Path) -> Result<Option<(Vec<u8>, Tree)>, String> {
+    match std::fs::read(path) {
+        Ok(b) => {
+            let t = Tree::read(&b).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(Some((b, t)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
+}
+
+fn texts(list: &[Value]) -> Vec<String> {
+    list.iter().filter_map(|c| c["text"].as_str().map(String::from)).collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// pull
+
+/// Pulls `picked` from the copy into the worktree (with `adopt`, a unit not yet marked in the
+/// copy is found by its path and marked). Returns per unit a JSON summary, and warnings.
+fn pull_units(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool) -> Result<(Vec<Value>, Vec<String>), String> {
+    let mut bases = serde_json::Map::new();
+    for u in picked {
+        if let Some((_, t)) = read_tree(&world.unit_file(&u.id))? {
+            bases.insert(u.id.clone(), json!(base_nodes(&t)));
+        }
+    }
+    let spec: Vec<Value> = picked.iter().map(|u| json!({"id": u.id, "path": u.path, "adopt": adopt})).collect();
+    let report = run_job(port, &json!({"copy": copy, "kind": "pull", "units": spec, "bases": bases}))?;
+    let job = report["job"].as_u64().unwrap_or(0);
+    let rs = results(&report);
+    let mut out = vec![];
+    let mut warnings = vec![];
+    for u in picked {
+        let file = world.unit_file(&u.id);
+        let Some(r) = result_for(&rs, &u.id) else {
+            out.push(json!({"id": u.id, "state": "failed", "error": "the plugin didn't report this unit"}));
+            continue;
+        };
+        if let Some(e) = r["error"].as_str() {
+            out.push(json!({"id": u.id, "state": "failed", "error": e}));
+            continue;
+        }
+        if r["found"] != true {
+            let why = r["why"].as_str().map(String::from).unwrap_or_else(|| format!("copy {copy} has no unit {} (no instance with GateUnit = {:?}) and nothing at {}", u.id, u.id, u.path));
+            out.push(json!({"id": u.id, "state": "missing", "error": why}));
+            continue;
+        }
+        if let Some(list) = r["refused"].as_array().filter(|l| !l.is_empty()) {
+            out.push(json!({"id": u.id, "state": "refused", "refused": list, "error": format!("{} instance(s) hold an id another instance holds too; nothing was written", list.len())}));
+            continue;
+        }
+        let bytes = fetch_blob(port, job, &u.id)?;
+        let tree = Tree::read(&bytes).map_err(|e| format!("the copy's serialization of {} didn't read: {e}", u.id))?;
+        if !tree.without_gid().is_empty() || !tree.duplicate_gids().is_empty() {
+            out.push(json!({"id": u.id, "state": "failed", "error": format!(
+                "the serialization of {} has {} instance(s) without a GateId and {} duplicate id(s) after the pull (an instance changed during it?); pull again",
+                u.id, tree.without_gid().len(), tree.duplicate_gids().len())}));
+            continue;
+        }
+        let old = read_tree(&file)?;
+        let changed: Vec<Value> = match &old {
+            Some((_, t)) => changes(t, &tree),
+            None => vec![json!({"kind": "added", "text": format!("{} [{}]: new unit, {} instances", tree.path(0), tree.nodes[0].class, tree.nodes.len())})],
+        };
+        let same = old.as_ref().is_some_and(|(b, _)| *b == bytes);
+        if !same {
+            world.write_unit(&u.id, &bytes)?;
+        }
+        if tree.nodes.len() > WARN_INSTANCES || bytes.len() > WARN_BYTES {
+            warnings.push(format!("unit {} is {} instances, {} bytes: serializing it freezes a Studio for the land; split it into smaller units", u.id, tree.nodes.len(), bytes.len()));
+        }
+        for w in r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            warnings.push(format!("{}: {w}", u.id));
+        }
+        // the path and class as the copy has them now (a renamed root moves its path)
+        if let Some(d) = decls.iter_mut().find(|d| d.id == u.id) {
+            // (not a path units.json can hold: a name with a dot, an empty name; keep the old one)
+            if let Some(p) = r["path"].as_str().filter(|p| split_path(p).is_ok()) {
+                d.path = p.to_string();
+            }
+            d.class = tree.nodes[0].class.clone();
+        }
+        out.push(json!({
+            "id": u.id, "state": if same { "unchanged" } else { "pulled" }, "file": file, "bytes": bytes.len(), "hash": tree.hash,
+            "instances": tree.nodes.len(), "idsSet": r["idsSet"], "changes": texts(&changed),
+        }));
+    }
+    Ok((out, warnings))
+}
+
+fn exit_of(units: &[Value]) -> i32 {
+    if units.iter().any(|u| u["state"] == "failed") {
+        1
+    } else if units.iter().any(|u| matches!(u["state"].as_str(), Some("missing" | "refused" | "drift" | "notApplied"))) {
+        2
+    } else {
+        0
+    }
+}
+
+fn units_text(verb: &str, units: &[Value], warnings: &[String]) -> String {
+    let mut t = String::new();
+    for u in units {
+        let id = u["id"].as_str().unwrap_or("?");
+        let state = u["state"].as_str().unwrap_or("?");
+        t.push_str(&format!("{id}: {state}"));
+        if let Some(n) = u["instances"].as_u64() {
+            t.push_str(&format!(" ({n} instances, {} bytes)", u["bytes"]));
+        }
+        if let Some(n) = u["ops"].as_u64() {
+            t.push_str(&format!(", {n} op(s)"));
+        }
+        if let Some(w) = u["whole"].as_str() {
+            t.push_str(&format!(", whole unit ({w})"));
+        }
+        if u["replacedWhole"] == true && u["whole"].is_null() {
+            t.push_str(", then replaced whole (sibling order)");
+        }
+        t.push('\n');
+        if let Some(e) = u["error"].as_str() {
+            t.push_str(&format!("  {e}\n"));
+        }
+        for r in u["refused"].as_array().into_iter().flatten() {
+            t.push_str(&format!("  refused {}: {}\n", r["path"].as_str().unwrap_or("?"), r["why"].as_str().unwrap_or("")));
+        }
+        for p in u["plan"].as_array().into_iter().flatten().take(40) {
+            t.push_str(&format!("  {}\n", p.as_str().unwrap_or("")));
+        }
+        let changes = u["changes"].as_array().cloned().unwrap_or_default();
+        for c in changes.iter().take(40) {
+            t.push_str(&format!("  {}\n", c.as_str().unwrap_or("")));
+        }
+        if changes.len() > 40 {
+            t.push_str(&format!("  ... {} more\n", changes.len() - 40));
+        }
+        for f in u["failed"].as_array().into_iter().flatten() {
+            t.push_str(&format!("  not applied: {} {}: {}\n", f["op"].as_str().unwrap_or(""), f["path"].as_str().unwrap_or(""), f["reason"].as_str().unwrap_or("")));
+        }
+    }
+    if t.is_empty() {
+        t = format!("nothing to {verb}\n");
+    }
+    for w in warnings {
+        t.push_str(&format!("WARNING: {w}\n"));
+    }
+    t
+}
+
+/// `gate world pull [unit...]`: serialize units in the copy into `world/units/<id>.rbxm`.
+pub fn pull(ctx: &Ctx, ids: &[String], from_shared: bool) -> Out {
+    if from_shared {
+        return Out::err(1, "gate world pull --from shared comes with world lands (W4); until then a person's live edits reach git by building them in a copy");
+    }
+    let run = || -> Result<Out, String> {
+        let (world, mut decls) = world_of(ctx)?;
+        let picked = pick(&decls, ids)?;
+        let copy = copy_for(ctx)?;
+        let (units, mut warnings) = pull_units(ctx.port, &copy, &world, &mut decls, &picked, false)?;
+        world.save_units(&decls)?;
+        warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
+        let code = exit_of(&units);
+        let text = units_text("pull", &units, &warnings);
+        Ok(Out { code, v: json!({"copy": copy, "units": units, "warnings": warnings, "exitCode": code}), text })
+    };
+    run().unwrap_or_else(|e| Out::err(1, e))
+}
+
+// ---------------------------------------------------------------------------------------------
+// add
+
+/// `gate world add <path> [--id] [--class]`: declare a unit; when the copy has it, mark it and
+/// pull it.
+pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>) -> Out {
+    let run = || -> Result<Out, String> {
+        let (world, mut decls) = world_of(ctx)?;
+        split_path(path)?;
+        let id = id.map(String::from).unwrap_or_else(|| id_from_path(path));
+        if !valid_unit_id(&id) {
+            return Ok(Out::err(1, format!("{id:?} can't be a unit id: 1-40 of a-z, 0-9, _ and -, starting with a letter or digit (--id)")));
+        }
+        if let Some(d) = decls.iter().find(|d| d.id == id) {
+            if d.path != path {
+                return Ok(Out::err(2, format!("unit {id} is already declared at {}; pick another --id", d.path)));
+            }
+        } else if let Some(o) = overlapping(&decls, path, None) {
+            return Ok(Out::err(
+                2,
+                format!("{path} is inside, above or at unit {} ({}): units don't nest (a unit's serialization holds everything in it). Declare a sibling, or split {} instead", o.id, o.path, o.id),
+            ));
+        }
+        let decl = UnitDecl { id: id.clone(), path: path.to_string(), class: class.unwrap_or("").to_string(), note: None };
+        let mut warnings = vec![];
+        let copy = match copy_for(ctx) {
+            Ok(c) => Some(c),
+            Err(e) if class.is_some() => {
+                warnings.push(format!("declared only: {e}"));
+                None
+            }
+            Err(e) => return Ok(Out::err(1, e)),
+        };
+        if !decls.iter().any(|d| d.id == id) {
+            decls.push(decl.clone());
+        }
+        let mut units = vec![];
+        if let Some(copy) = &copy {
+            let (u, w) = pull_units(ctx.port, copy, &world, &mut decls, std::slice::from_ref(&decl), true)?;
+            warnings.extend(w);
+            if u[0]["state"] == "missing" {
+                if class.is_none() {
+                    return Ok(Out::err(
+                        2,
+                        format!(
+                            "nothing at {path} in copy {copy} ({}): build it there first (then gate world add again), or pass --class <ClassName> to only declare it; nothing was declared",
+                            u[0]["error"].as_str().unwrap_or("")
+                        ),
+                    ));
+                }
+                warnings.push(format!("declared only: {} (build it in the copy, then gate world pull {id})", u[0]["error"].as_str().unwrap_or("")));
+            } else if u[0]["state"] != "pulled" && u[0]["state"] != "unchanged" {
+                let code = exit_of(&u);
+                let text = units_text("add", &u, &warnings);
+                return Ok(Out { code, v: json!({"copy": copy, "units": u, "warnings": warnings, "exitCode": code}), text });
+            }
+            units = u;
+        }
+        world.save_units(&decls)?;
+        warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
+        let decl = decls.iter().find(|d| d.id == id).cloned().unwrap();
+        let text = format!("declared unit {} at {} [{}]\n{}", decl.id, decl.path, decl.class, units_text("pull", &units, &warnings));
+        Ok(Out { code: 0, v: json!({"unit": decl, "copy": copy, "units": units, "warnings": warnings, "exitCode": 0}), text })
+    };
+    run().unwrap_or_else(|e| Out::err(1, e))
+}
+
+// ---------------------------------------------------------------------------------------------
+// reading the copy
+
+struct Live {
+    found: bool,
+    bytes: Option<Vec<u8>>,
+    fp: Option<String>,
+    stamp: Option<String>,
+    why: Option<String>,
+}
+
+fn read_live(port: u16, copy: &str, picked: &[UnitDecl]) -> Result<Vec<(UnitDecl, Live)>, String> {
+    let spec: Vec<Value> = picked.iter().map(|u| json!({"id": u.id, "path": u.path})).collect();
+    let report = run_job(port, &json!({"copy": copy, "kind": "read", "units": spec}))?;
+    let job = report["job"].as_u64().unwrap_or(0);
+    let rs = results(&report);
+    let mut out = vec![];
+    for u in picked {
+        let r = result_for(&rs, &u.id).cloned().unwrap_or(Value::Null);
+        if let Some(e) = r["error"].as_str() {
+            return Err(format!("reading unit {} in copy {copy}: {e}", u.id));
+        }
+        let found = r["found"] == true;
+        let bytes = if found { Some(fetch_blob(port, job, &u.id)?) } else { None };
+        out.push((
+            u.clone(),
+            Live { found, bytes, fp: r["fp"].as_str().map(String::from), stamp: r["stamp"].as_str().map(String::from), why: r["why"].as_str().map(String::from) },
+        ));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// push
+
+/// One unit's work for an apply job: the spec the plugin gets, ours' bytes when the plugin
+/// needs them, and ours' bytes to compare with afterwards.
+struct Work {
+    spec: Value,
+    blob: bool,
+    ours: Vec<u8>,
+}
+
+/// `gate world push [unit...]`: make the copy's units match the worktree's files.
+pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
+    let run = || -> Result<Out, String> {
+        let (world, decls) = world_of(ctx)?;
+        let picked = pick(&decls, ids)?;
+        let copy = copy_for(ctx)?;
+        let lives = read_live(ctx.port, &copy, &picked)?;
+        let mut units: Vec<Value> = vec![];
+        let mut work: Vec<Work> = vec![];
+        for (u, live) in &lives {
+            let Some((ours_bytes, ours)) = read_tree(&world.unit_file(&u.id))? else {
+                units.push(json!({"id": u.id, "state": "missing", "error": format!("{} has no file in the worktree ({}): gate world pull {} first", u.id, world.unit_file(&u.id).display(), u.id)}));
+                continue;
+            };
+            if !live.found {
+                if let Some(why) = &live.why {
+                    units.push(json!({"id": u.id, "state": "refused", "error": why}));
+                    continue;
+                }
+                units.push(json!({"id": u.id, "state": "planned", "ops": 1, "plan": [format!("insert the whole unit at {}", u.path)]}));
+                work.push(Work { spec: json!({"id": u.id, "path": u.path, "insertUnit": true, "ops": []}), blob: true, ours: ours_bytes });
+                continue;
+            }
+            let live_bytes = live.bytes.clone().unwrap_or_default();
+            let lt = Tree::read(&live_bytes).map_err(|e| format!("the copy's serialization of {} didn't read: {e}", u.id))?;
+            if lt.hash == ours.hash {
+                units.push(json!({"id": u.id, "state": "unchanged", "ops": 0}));
+                continue;
+            }
+            if let (Some(fp), Some(stamp)) = (&live.fp, &live.stamp) {
+                if fp != stamp && !force {
+                    let edits = texts(&changes(&ours, &lt));
+                    units.push(json!({"id": u.id, "state": "refused", "changes": edits, "error": format!(
+                        "{} was edited in copy {copy} since its last pull or push; pushing would replace those edits. Pull them first (gate world pull {}), or --force to replace them",
+                        u.id, u.id)}));
+                    continue;
+                }
+            }
+            let p = plan(&lt, &ours);
+            let words: Vec<String> = match &p.whole {
+                Some(w) => vec![format!("replace the whole unit: {w}")],
+                None => p.ops.iter().map(op_words).collect(),
+            };
+            units.push(json!({"id": u.id, "state": "planned", "ops": p.ops.len().max(usize::from(p.whole.is_some())), "whole": p.whole, "plan": words}));
+            work.push(Work {
+                spec: json!({"id": u.id, "path": u.path, "ops": p.ops, "whole": p.whole.is_some(), "expectFp": live.fp}),
+                blob: p.needs_blob(),
+                ours: ours_bytes,
+            });
+        }
+        if dry_run || work.is_empty() {
+            let code = exit_of(&units);
+            let text = units_text("push", &units, &[]);
+            return Ok(Out { code, v: json!({"copy": copy, "dryRun": dry_run, "units": units, "exitCode": code}), text });
+        }
+        // apply, then check the bytes; a unit that still differs (sibling order after an
+        // insert or move) is replaced whole once, which a copy can always take
+        let first = apply(ctx.port, &copy, &work)?;
+        let again: Vec<Work> = work
+            .iter()
+            .filter(|w| {
+                let id = w.spec["id"].as_str().unwrap_or("");
+                first.get(id).is_some_and(|r| r.error.is_none() && r.after.as_deref().is_some_and(|a| !same_unit(a, &w.ours)) && w.spec["whole"] != true)
+            })
+            .map(|w| {
+                let id = w.spec["id"].as_str().unwrap_or("");
+                Work { spec: json!({"id": id, "path": w.spec["path"], "ops": [], "whole": true, "expectFp": first[id].fp}), blob: true, ours: w.ours.clone() }
+            })
+            .collect();
+        let second = if again.is_empty() { BTreeMap::new() } else { apply(ctx.port, &copy, &again)? };
+        for u in units.iter_mut() {
+            let id = u["id"].as_str().unwrap_or("").to_string();
+            let Some(r) = first.get(&id) else { continue };
+            let ours = &work.iter().find(|w| w.spec["id"] == id.as_str()).unwrap().ours;
+            let fin = second.get(&id).unwrap_or(r);
+            u["applied"] = json!(r.applied);
+            u["failed"] = json!(r.failed);
+            u["replacedWhole"] = json!(second.contains_key(&id) || u["whole"].is_string());
+            if let Some(e) = &fin.error {
+                u["state"] = json!("failed");
+                u["error"] = json!(e);
+                continue;
+            }
+            let exact = fin.after.as_deref().is_some_and(|a| same_unit(a, ours));
+            u["exact"] = json!(exact);
+            // ops that failed are made good by the whole-unit pass when it lands exact
+            let not_applied = !r.failed.is_empty() && !second.contains_key(&id);
+            u["state"] = json!(if exact {
+                "pushed"
+            } else if not_applied {
+                "notApplied"
+            } else {
+                "drift"
+            });
+            if !exact {
+                if let (Some(a), Ok(ot)) = (fin.after.as_deref(), Tree::read(ours)) {
+                    if let Ok(at) = Tree::read(a) {
+                        u["changes"] = json!(texts(&changes(&ot, &at)));
+                    }
+                }
+                if not_applied {
+                    u["error"] = json!("some ops weren't applied (reasons under failed) and the whole-unit pass didn't run: gate world push --force replaces the unit whole");
+                } else {
+                    u["error"] = json!("after the push the copy's unit still serializes differently from the file (shown under changes)");
+                }
+            }
+        }
+        let code = exit_of(&units);
+        let text = units_text("push", &units, &[]);
+        Ok(Out { code, v: json!({"copy": copy, "dryRun": false, "units": units, "exitCode": code}), text })
+    };
+    run().unwrap_or_else(|e| Out::err(1, e))
+}
+
+/// Same unit bytes, as far as the hash goes (packing aside).
+fn same_unit(a: &[u8], b: &[u8]) -> bool {
+    a == b || matches!((super::rbxm::unpacked_hash(a), super::rbxm::unpacked_hash(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+struct Applied {
+    applied: usize,
+    failed: Vec<Value>,
+    after: Option<Vec<u8>>,
+    fp: Option<String>,
+    error: Option<String>,
+}
+
+fn apply(port: u16, copy: &str, work: &[Work]) -> Result<BTreeMap<String, Applied>, String> {
+    use base64::Engine;
+    let mut blobs = serde_json::Map::new();
+    let mut specs = vec![];
+    for w in work {
+        let mut s = w.spec.clone();
+        s["blob"] = json!(w.blob);
+        if w.blob {
+            blobs.insert(w.spec["id"].as_str().unwrap_or("").to_string(), json!(base64::engine::general_purpose::STANDARD.encode(&w.ours)));
+        }
+        specs.push(s);
+    }
+    let report = run_job(port, &json!({"copy": copy, "kind": "apply", "units": specs, "blobs": blobs}))?;
+    let job = report["job"].as_u64().unwrap_or(0);
+    let rs = results(&report);
+    let mut out = BTreeMap::new();
+    for w in work {
+        let id = w.spec["id"].as_str().unwrap_or("").to_string();
+        let r = result_for(&rs, &id).cloned().unwrap_or(json!({"error": "the plugin didn't report this unit"}));
+        let ops = w.spec["ops"].as_array().cloned().unwrap_or_default();
+        let mut failed = vec![];
+        let mut applied = 0;
+        for (i, x) in r["results"].as_array().into_iter().flatten().enumerate() {
+            if x["ok"] == true {
+                applied += 1;
+            } else {
+                let op = ops.get(i).cloned().unwrap_or(Value::Null);
+                failed.push(json!({"op": op["op"], "path": op["path"].as_str().or(op["gid"].as_str()), "prop": op["prop"], "reason": x["reason"]}));
+            }
+        }
+        let after = if r["blob"] == true { Some(fetch_blob(port, job, &id)?) } else { None };
+        out.insert(id, Applied { applied, failed, after, fp: r["fp"].as_str().map(String::from), error: r["error"].as_str().map(String::from) });
+    }
+    Ok(out)
+}
+
+/// An op in words, for `--dry-run`.
+fn op_words(o: &Value) -> String {
+    let gid = o["gid"].as_str().unwrap_or("?");
+    let path = o["path"].as_str().unwrap_or(gid);
+    match o["op"].as_str().unwrap_or("") {
+        "insert" => format!("insert {path} [{}]", o["class"].as_str().unwrap_or("")),
+        "delete" => format!("delete {path} [{}]", o["class"].as_str().unwrap_or("")),
+        "move" => format!("move {path} under {}", o["parent"].as_str().unwrap_or("?")),
+        "replace" => format!("replace {path} [{}] (a property ops can't set differs)", o["class"].as_str().unwrap_or("")),
+        "set" => format!("set {gid}.{}", o["prop"].as_str().unwrap_or("?")),
+        "attr" => format!("set attribute {gid}@{}", o["name"].as_str().unwrap_or("?")),
+        "tags" => format!("set tags of {gid} to {}", o["value"]),
+        other => format!("{other} {path}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// status, diff, textconv
+
+/// `gate world status [unit...]`: per unit, the worktree file against the copy.
+pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
+    let run = || -> Result<Out, String> {
+        let (world, decls) = world_of(ctx)?;
+        let picked = pick(&decls, ids)?;
+        let copy = copy_for(ctx).ok();
+        let lives = match &copy {
+            Some(c) => read_live(ctx.port, c, &picked)?,
+            None => vec![],
+        };
+        let mut units = vec![];
+        for u in &picked {
+            let file = read_tree(&world.unit_file(&u.id))?;
+            let live = lives.iter().find(|(d, _)| d.id == u.id).map(|(_, l)| l);
+            let mut v = json!({"id": u.id, "path": u.path, "class": u.class,
+                "file": file.as_ref().map(|(b, t)| json!({"bytes": b.len(), "hash": t.hash, "instances": t.nodes.len()}))});
+            let state = match (&file, live) {
+                (_, None) => "noCopy",
+                (None, Some(l)) if l.found => "notPulled",
+                (None, Some(_)) => "nowhere",
+                (Some(_), Some(l)) if !l.found => {
+                    if let Some(w) = &l.why {
+                        v["error"] = json!(w);
+                    }
+                    "missingInCopy"
+                }
+                (Some((_, ft)), Some(l)) => {
+                    let lt = Tree::read(l.bytes.as_deref().unwrap_or_default()).map_err(|e| format!("the copy's serialization of {} didn't read: {e}", u.id))?;
+                    v["copy"] = json!({"bytes": l.bytes.as_ref().map(Vec::len), "hash": lt.hash, "instances": lt.nodes.len()});
+                    if lt.hash == ft.hash {
+                        "clean"
+                    } else {
+                        v["changes"] = json!(texts(&changes(ft, &lt)));
+                        match (&l.fp, &l.stamp) {
+                            (Some(f), Some(s)) if f == s => "ahead",
+                            (_, Some(_)) => "editedInCopy",
+                            _ => "differs",
+                        }
+                    }
+                }
+            };
+            v["state"] = json!(state);
+            units.push(v);
+        }
+        let words = |s: &str| match s {
+            "clean" => "clean: the copy holds the file's bytes",
+            "ahead" => "the file changed (merge, checkout) and the copy didn't: gate world push",
+            "editedInCopy" => "edited in the copy since the last pull or push: gate world pull",
+            "differs" => "the copy and the file differ: pull what you built, or push the file",
+            "notPulled" => "in the copy, no file yet: gate world pull",
+            "missingInCopy" => "file only, not in the copy: gate world push",
+            "nowhere" => "declared, but in neither the copy nor a file",
+            _ => "no copy (gate copy new)",
+        };
+        let mut text = String::new();
+        for u in &units {
+            text.push_str(&format!("{} ({}): {}\n", u["id"].as_str().unwrap_or("?"), u["path"].as_str().unwrap_or("?"), words(u["state"].as_str().unwrap_or(""))));
+            if let Some(e) = u["error"].as_str() {
+                text.push_str(&format!("  {e}\n"));
+            }
+            for c in u["changes"].as_array().into_iter().flatten().take(20) {
+                text.push_str(&format!("  {}\n", c.as_str().unwrap_or("")));
+            }
+        }
+        Ok(Out { code: 0, v: json!({"copy": copy, "units": units, "exitCode": 0}), text })
+    };
+    run().unwrap_or_else(|e| Out::err(1, e))
+}
+
+/// `gate world diff [unit...]` (the copy against the worktree's files) or `gate world diff
+/// <a.rbxm> <b.rbxm>`: what changed, keyed by `GateId`, in words. Read-only.
+pub fn diff(ctx: &Ctx, args: &[String]) -> Out {
+    let run = || -> Result<Out, String> {
+        if args.len() == 2 && args.iter().all(|a| a.to_lowercase().ends_with(".rbxm")) {
+            let (a, b) = (read_tree(&ctx.cwd.join(&args[0]))?, read_tree(&ctx.cwd.join(&args[1]))?);
+            let (Some((_, a)), Some((_, b))) = (a, b) else { return Ok(Out::err(1, "both files must exist")) };
+            let c = changes(&a, &b);
+            let text = if c.is_empty() { "no changes\n".to_string() } else { texts(&c).join("\n") + "\n" };
+            return Ok(Out { code: 0, v: json!({"changes": c, "exitCode": 0}), text });
+        }
+        let (world, decls) = world_of(ctx)?;
+        let picked = pick(&decls, args)?;
+        let copy = copy_for(ctx)?;
+        let lives = read_live(ctx.port, &copy, &picked)?;
+        let mut units = vec![];
+        let mut text = String::new();
+        for (u, l) in &lives {
+            let file = read_tree(&world.unit_file(&u.id))?;
+            let c = match (&file, l.bytes.as_deref()) {
+                (Some((_, f)), Some(b)) => changes(f, &Tree::read(b)?),
+                (None, Some(_)) => vec![json!({"kind": "added", "text": "in the copy only (no file yet)"})],
+                (Some(_), None) => vec![json!({"kind": "removed", "text": "in the file only (not in the copy)"})],
+                (None, None) => vec![],
+            };
+            text.push_str(&format!("{}:\n", u.id));
+            for t in texts(&c) {
+                text.push_str(&format!("  {t}\n"));
+            }
+            units.push(json!({"id": u.id, "changes": c}));
+        }
+        Ok(Out { code: 0, v: json!({"copy": copy, "units": units, "exitCode": 0}), text })
+    };
+    run().unwrap_or_else(|e| Out::err(1, e))
+}
+
+/// `gate world textconv <file>`: the dump git diffs. A file gate can't read as a unit (cut
+/// short, conflict-marked, from a newer Studio) still gives a line, with its size and hash:
+/// a textconv that fails makes `git diff`, `git log -p` and `git show` die.
+pub fn textconv(file: &Path) -> Result<String, String> {
+    let b = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    if b.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(match Tree::read(&b) {
+        Ok(t) => dump(&t),
+        Err(e) => format!("(not a unit gate can read: {e}; {} bytes, sha256 {})
+", b.len(), super::rbxm::sha256_hex(&b)),
+    })
+}

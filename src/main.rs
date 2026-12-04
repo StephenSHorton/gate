@@ -251,6 +251,98 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SkillCmd,
     },
+    /// The place's world (parts, models, terrain-free units) in git: world/units/<id>.rbxm,
+    /// pulled from and pushed into your copy. The shared place takes world through Coord until
+    /// world lands (W4).
+    World {
+        #[command(subcommand)]
+        cmd: WorldCmd,
+    },
+}
+
+const WORLD_EXIT_CODES: &str = "\
+Exit codes:
+  0  ok
+  1  error: no gate serve, no copy for this worktree, the copy's Studio isn't up or never
+     finished the job, a bad project or unit file
+  2  refused or not applied: a unit missing in the copy, duplicate ids, a unit edited in the
+     copy since its last pull or push (push without --force), ops refused by their
+     compare-and-swap, or a push that still serializes differently (drift)
+
+`--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
+Guide for AI agents: docs/agents.md";
+
+#[derive(clap::Args)]
+struct WorldCommon {
+    /// Project file whose "gate": {"world": "<dir>"} names the world folder.
+    #[arg(long, default_value = "default.project.json")]
+    project: PathBuf,
+    /// Copy to work in (default: this worktree's one copy).
+    #[arg(long)]
+    copy: Option<String>,
+    #[arg(long)]
+    json: bool,
+    #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+    port: u16,
+}
+
+#[derive(Subcommand)]
+enum WorldCmd {
+    /// Declare a unit at a path (e.g. Workspace.Map.Harbor) and, when your copy has it, give its
+    /// instances ids and pull it into world/units/<id>.rbxm.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Add {
+        path: String,
+        /// Unit id (default: from the path's last name).
+        #[arg(long)]
+        id: Option<String>,
+        /// Declare only, with this root class, when the copy doesn't have it yet.
+        #[arg(long)]
+        class: Option<String>,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Serialize units in your copy into the worktree (ids for new instances; bytes as Studio
+    /// wrote them).
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Pull {
+        units: Vec<String>,
+        /// Pull from the shared place (comes with world lands, W4).
+        #[arg(long)]
+        from: Option<String>,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Make your copy's units match the worktree's files: per-instance ops, each a
+    /// compare-and-swap, whole units where ops can't. Copies only.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Push {
+        units: Vec<String>,
+        /// Show the plan; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Replace units edited in the copy since their last pull or push.
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Per unit: the worktree's file against your copy.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Status {
+        units: Vec<String>,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// What changed, in words, keyed by GateId: your copy against the files, or two .rbxm files.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Diff {
+        args: Vec<String>,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Print a unit file as text (git's textconv for world/**/*.rbxm).
+    Textconv { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -523,6 +615,7 @@ fn main() {
         Cmd::Studio { cmd: StudioCmd::Up { id, wait, wait_secs, json, port } } => studio_up(&id, wait, Duration::from_secs(wait_secs), json, port),
         Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
         Cmd::Skill { cmd: SkillCmd::Install { path, json } } => skill_install(path, json),
+        Cmd::World { cmd } => world(cmd),
         Cmd::Plugin { cmd: PluginCmd::Install { path } } => {
             let dir = path.map(Ok).unwrap_or_else(gate::plugins_dir).unwrap_or_else(|e| fail(e));
             let (file, what) = gate::install_plugin(&dir).unwrap_or_else(|e| fail(e));
@@ -539,6 +632,46 @@ fn main() {
             }
         }
     }
+}
+
+fn world(cmd: WorldCmd) {
+    use gate::world::cli;
+    let ctx = |c: &WorldCommon| cli::Ctx {
+        port: c.port,
+        project: c.project.clone(),
+        copy: c.copy.clone(),
+        cwd: std::env::current_dir().unwrap_or_default(),
+    };
+    let (out, json_mode) = match &cmd {
+        WorldCmd::Textconv { file } => match cli::textconv(file) {
+            Ok(t) => {
+                print!("{t}");
+                return;
+            }
+            Err(e) => fail(e),
+        },
+        WorldCmd::Add { path, id, class, common } => (cli::add(&ctx(common), path, id.as_deref(), class.as_deref()), common.json),
+        WorldCmd::Pull { units, from, common } => {
+            if let Some(f) = from.as_deref().filter(|f| *f != "shared") {
+                finish_err(common.json, 1, format!("--from takes only \"shared\" (got {f:?})"));
+            }
+            (cli::pull(&ctx(common), units, from.is_some()), common.json)
+        }
+        WorldCmd::Push { units, dry_run, force, common } => (cli::push(&ctx(common), units, *dry_run, *force), common.json),
+        WorldCmd::Status { units, common } => (cli::status(&ctx(common), units), common.json),
+        WorldCmd::Diff { args, common } => (cli::diff(&ctx(common), args), common.json),
+    };
+    if json_mode {
+        println!("{}", out.v);
+    } else if out.code == 0 {
+        print!("{}", out.text);
+    } else {
+        eprint!("{}", out.text);
+        if !out.text.ends_with('\n') {
+            eprintln!();
+        }
+    }
+    std::process::exit(out.code);
 }
 
 fn skill_install(path: Option<PathBuf>, json_mode: bool) {

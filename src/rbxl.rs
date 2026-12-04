@@ -247,6 +247,20 @@ pub fn set_marker(b: &[u8], m: &Marker) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// A chunk's name and its unpacked payload.
+pub type Unpacked = ([u8; 4], Vec<u8>);
+
+/// The file's 32-byte header and every chunk unpacked, in file order: `(name, payload)`. For
+/// `world` (unit files are rbxm, the same chunk format).
+pub fn unpacked_chunks(b: &[u8]) -> Result<(Vec<u8>, Vec<Unpacked>), String> {
+    let list = chunks(b)?;
+    let mut out = Vec::with_capacity(list.len());
+    for c in &list {
+        out.push((c.name, payload(b, c)?));
+    }
+    Ok((b[..HEADER].to_vec(), out))
+}
+
 /// The file's chunks as (name, raw bytes), for tests and diagnostics.
 pub fn raw_chunks(b: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(chunks(b)?.iter().map(|c| (String::from_utf8_lossy(&c.name).into_owned(), b[c.start..c.end].to_vec())).collect())
