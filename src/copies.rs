@@ -385,13 +385,16 @@ impl Copies {
             let Some(entry) = reg.get(id).cloned() else {
                 return Ok(Err(RemoveError::NotFound(format!("no copy {id}. gate copy list shows the copies there are"))));
             };
-            if entry.lock_file().exists() {
+            if entry.lock_file().exists() && studio_has_file(&entry.file) {
                 return Ok(Err(RemoveError::InUse(format!(
                     "a Studio still has {} open ({} exists). Close that Studio (one gate didn't start; gate copy rm stops gate's own through serve), then run gate copy rm {id} again",
                     entry.file.display(),
                     entry.lock_file().display()
                 ))));
             }
+            // a lock no running Studio explains is left over from a Studio that was killed
+            // (gate stops copies by killing them, and Studio only deletes its lock on a clean exit)
+            let _ = std::fs::remove_file(entry.lock_file());
             // the id names a folder to delete: never one outside ~/.gate/copies
             if let Err(e) = check_id(id) {
                 return Ok(Err(RemoveError::Failed(e)));
@@ -558,6 +561,23 @@ pub fn worktree_of(dir: &Path) -> (Option<PathBuf>, Option<String>) {
     let top = git(&["rev-parse", "--show-toplevel"]).map(PathBuf::from);
     let head = top.as_ref().and_then(|_| git(&["rev-parse", "HEAD"]));
     (top, head)
+}
+
+/// Whether a running Studio names `file` (its `gate-<id>.rbxl` name) on its command line. Studio
+/// keeps `<file>.lock` while the file is open but leaves it behind when killed, so the lock alone
+/// doesn't say the file is in use. The Studio executable is `GATE_STUDIO_EXE`'s file name when
+/// set (tests), else `RobloxStudioBeta.exe`. When processes can't be listed, the file counts as
+/// in use.
+pub fn studio_has_file(file: &Path) -> bool {
+    let exe = std::env::var_os(crate::studios::STUDIO_EXE_ENV)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| PathBuf::from(v).file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| crate::runner::STUDIO_EXE.to_string());
+    let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return true };
+    match crate::runner::list_processes_named(&exe) {
+        Ok(procs) => procs.iter().any(|(_, line)| line.to_ascii_lowercase().contains(&name)),
+        Err(_) => true,
+    }
 }
 
 #[cfg(test)]

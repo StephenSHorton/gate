@@ -81,6 +81,13 @@ fn dead_port() -> String {
     l.local_addr().unwrap().port().to_string()
 }
 
+fn fake_studio() -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let fake = exe.parent().unwrap().parent().unwrap().join("examples").join("gate-fake-studio.exe");
+    assert!(fake.is_file(), "{} is missing: run plain `cargo test`", fake.display());
+    fake
+}
+
 fn gate(home: &Path, cwd: &Path, args: &[&str]) -> (i32, Value) {
     let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     if args.len() >= 2 && args[0] == "copy" && (args[1] == "list" || args[1] == "rm" || args[1] == "prune") {
@@ -92,6 +99,7 @@ fn gate(home: &Path, cwd: &Path, args: &[&str]) -> (i32, Value) {
         .env("USERPROFILE", home)
         .env("HOME", home)
         .env_remove("ROBLOX_API_KEY")
+        .env("GATE_STUDIO_EXE", fake_studio())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -165,14 +173,18 @@ fn copy_carries_the_marker_and_nothing_else_changes() {
     assert_eq!(list[0]["version"], 3);
     assert_eq!(list[0]["commit"], "abc");
 
-    // rm is refused while Studio holds the file, then works
+    // rm is refused while a Studio has the file open (its lock plus a process naming the file),
+    // then works once that Studio is gone even though it left its lock behind (killed)
     let lock = a.lock_file();
     std::fs::write(&lock, b"").unwrap();
+    let mut studio = Command::new(fake_studio()).arg(&a.file).args(["--sleep-ms", "60000"]).spawn().unwrap();
     let (code, v) = gate(&home, &home, &["copy", "rm", "my-wt", "--json"]);
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("Studio still has"), "{v}");
     assert!(a.file.exists());
-    std::fs::remove_file(&lock).unwrap();
+    studio.kill().unwrap();
+    studio.wait().unwrap();
+    assert!(lock.exists(), "a killed Studio leaves its lock");
     let (code, v) = gate(&home, &home, &["copy", "rm", "my-wt", "--json"]);
     assert_eq!((code, &v["removed"], &v["id"]), (0, &Value::Bool(true), &Value::from("my-wt")), "{v}");
     assert!(!dot.join("copies").join("my-wt").exists());
