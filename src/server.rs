@@ -50,6 +50,17 @@
 //!   (sets `GateFolder`) when it carries no attributes or tags and holds only stamped scripts and
 //!   plain Folders; either way it answers `existed: true` when it was there. `rmdir {path}` deletes
 //!   a Folder carrying `GateFolder` only if it is empty and carries no other attribute or tag.
+//!
+//! Protocol 4 adds swaps (an index file appeared or went, or a script changed class):
+//! - `FolderMsg` gains `extras`: the folder carries attributes (besides `GateFolder`) or tags of
+//!   its own. Missing counts as true.
+//! - Op `swap {path, from, class, source?, stamp?, expect?}`: replaces the instance at `path` (of
+//!   class `from`) with a new `class` one and moves every child of the old one into it, then
+//!   destroys the old one. From a Folder: only one carrying `GateFolder` and no other attribute
+//!   or tag; the new script gets `source` and `stamp`. From a script: only if its Source equals
+//!   `expect`, it isn't open in an editor and it carries no attribute or tag but `GateHash`; the
+//!   new instance is a Folder marked `GateFolder`, or a script with `source` and `stamp`.
+//!   Children keep their ids; their chains change, so the plugin re-sends them.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -206,7 +217,7 @@ fn op_path(op: &Op) -> String {
     op.path().join(".")
 }
 
-/// What an op will do, in words an agent can match on: dir, create, update, delete or rmdir.
+/// What an op will do, in words an agent can match on: dir, create, update, delete, rmdir or swap.
 fn op_kind(op: &Op) -> &'static str {
     match op {
         Op::Dir { .. } => "dir",
@@ -214,6 +225,7 @@ fn op_kind(op: &Op) -> &'static str {
         Op::Put { .. } => "update",
         Op::Del { .. } => "delete",
         Op::Rmdir { .. } => "rmdir",
+        Op::Swap { .. } => "swap",
     }
 }
 
@@ -446,7 +458,14 @@ fn plan_push(snap: &PushSnapshot, target: &Target, opts: PushOpts, dry_run: bool
 
 /// The answer to a `dryRun` push: the job report's shape, plus `plan`, with nothing queued.
 fn dry_report(target: &Target, plan: &deliver::PlanOut) -> Value {
-    let ops: Vec<Value> = plan.ops.iter().map(|o| json!({"op": op_kind(o), "path": op_path(o)})).collect();
+    let ops: Vec<Value> = plan
+        .ops
+        .iter()
+        .map(|o| match o {
+            Op::Swap { from, class, .. } => json!({"op": "swap", "path": op_path(o), "from": from, "to": class}),
+            _ => json!({"op": op_kind(o), "path": op_path(o)}),
+        })
+        .collect();
     json!({
         "dryRun": true, "job": null, "state": "planned", "placeId": target.place,
         "ops": plan.ops.len(), "plan": ops, "applied": 0, "failed": [], "refused": plan.refused,

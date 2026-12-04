@@ -22,6 +22,17 @@
 //! gate didn't write (`foreign`) stays. A `dir` op that finds an unmarked container of the
 //! right class marks it when everything in it is gate's (stamped scripts, plain folders):
 //! that adopts the folders gate 0.2.x created before folders were marked.
+//!
+//! Swaps: an index file appearing (`init.luau`, roblox-ts `index.ts`) turns a folder into a
+//! script, one going turns a script into a folder, and a renamed `foo.server` -> `foo.client`
+//! changes a script's class. A `swap` op replaces the instance and moves its children into the
+//! new one (they keep their identity, so their stamps and anyone else's content survive). Only
+//! gate's own instances are swapped: a gate Folder with no attributes or tags of its own (what
+//! it holds doesn't matter), or a script under the same rules as a write (stamped and not
+//! edited since, or Studio already holds the project's text; `--force` drops an edit, `--adopt`
+//! takes over an unstamped script). The plugin checks the rest (open in an editor, attributes
+//! or tags on the script). The swap is ordered like a create, so it lands before anything the
+//! push writes inside it.
 
 use crate::layout::{FolderMsg, Place, ScriptMsg};
 use crate::project::Desired;
@@ -45,12 +56,30 @@ pub enum Op {
     Del { path: Vec<String>, expect: String },
     /// Delete a Folder gate created (`GateFolder`) that is empty and carries nothing else.
     Rmdir { path: Vec<String> },
+    /// Replace the instance at `path` (of class `from`) with a new one of class `class`, moving
+    /// every child of the old one into the new one (they keep their identity), then destroying
+    /// the old one. `from` "Folder": a marked Folder with no attributes or tags of its own
+    /// becomes a script (`source`, `stamp`). `class` "Folder": a script whose Source equals
+    /// `expect`, not open in an editor and carrying nothing but `GateHash`, becomes a marked
+    /// Folder. Otherwise a script changes class (`source`, `stamp`, `expect`).
+    Swap {
+        path: Vec<String>,
+        from: String,
+        class: String,
+        source: Option<String>,
+        stamp: Option<String>,
+        expect: Option<String>,
+    },
 }
 
 impl Op {
     pub fn path(&self) -> &[String] {
         match self {
-            Op::Dir { path, .. } | Op::Put { path, .. } | Op::Del { path, .. } | Op::Rmdir { path } => path,
+            Op::Dir { path, .. }
+            | Op::Put { path, .. }
+            | Op::Del { path, .. }
+            | Op::Rmdir { path }
+            | Op::Swap { path, .. } => path,
         }
     }
 }
@@ -422,6 +451,28 @@ pub fn merge3(tmp: &std::path::Path, base: &str, studio: &str, project: &str) ->
     }
 }
 
+/// Why the live script `l` may not be replaced by an instance of class `want` (a Folder, or a
+/// script of another class whose text is `desired`), or None when it may: gate wrote it and
+/// nobody edited it since, or Studio already holds the project's text. Like a put, `--force`
+/// drops a Studio edit and `--adopt` (or `--force`) takes over a script gate didn't write.
+fn swap_refusal(l: &ScriptMsg, want: &str, desired: Option<&str>, opts: PushOpts) -> Option<String> {
+    let same = desired == Some(l.source.as_str());
+    match &l.stamp {
+        Some(s) if stamp_matches(s, &l.source) || same || opts.force => None,
+        Some(_) => Some(format!(
+            "is a {} script in Studio but the project wants a {want}, and it was edited in Studio since gate \
+             wrote it; bring the edit into the project and push again (--force replaces it and loses the edit)",
+            l.class()
+        )),
+        None if same || opts.adopt || opts.force => None,
+        None => Some(format!(
+            "is a {} script in Studio but the project wants a {want}, and gate didn't write it \
+             (gate push --adopt replaces it)",
+            l.class()
+        )),
+    }
+}
+
 fn names(s: &ScriptMsg) -> Vec<String> {
     s.chain.iter().map(|l| l.name.clone()).collect()
 }
@@ -480,9 +531,27 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
         }
         let Some(source) = &want.source else {
             if let Some(l) = by_path.get(path) {
-                let why = format!("is a {} script in Studio but the project wants a {}", l.class(), want.class);
-                out.refused.push(Refusal { path: dotted, reason: why.clone() });
-                blocked.push((path.clone(), why));
+                // An index file went (init.luau, index.ts): the script becomes a Folder, its
+                // children moved into it, when gate wrote it and nobody edited it since.
+                let refusal = if want.class != "Folder" {
+                    Some(format!("is a {} script in Studio but the project wants a {}", l.class(), want.class))
+                } else {
+                    swap_refusal(l, &want.class, None, opts)
+                };
+                match refusal {
+                    None => out.ops.push(Op::Swap {
+                        path: path.clone(),
+                        from: l.class().to_string(),
+                        class: want.class.clone(),
+                        source: None,
+                        stamp: None,
+                        expect: Some(l.source.clone()),
+                    }),
+                    Some(why) => {
+                        out.refused.push(Refusal { path: dotted, reason: why.clone() });
+                        blocked.push((path.clone(), why));
+                    }
+                }
             } else if let Some(f) = folders.get(path).filter(|f| f.class() != want.class) {
                 // a class change gate doesn't make (it would mean deleting the old container)
                 out.refused.push(Refusal {
@@ -498,11 +567,20 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             }
             continue;
         };
-        if !by_path.contains_key(path) && known.contains(path) {
-            // a container with scripts in it: a Put (expect None) could only fail
+        // A gate Folder where the project now has a script (an index file appeared: init.luau,
+        // index.ts): swapped for the script, its children moved into it.
+        let swap_folder = !by_path.contains_key(path)
+            && folders.get(path).is_some_and(|f| f.gate && f.class() == "Folder" && !f.extras);
+        if !by_path.contains_key(path) && known.contains(path) && !swap_folder {
+            // a container gate didn't make (or one carrying attributes or tags): a Put (expect
+            // None) could only fail
+            let why = match folders.get(path) {
+                Some(f) if f.gate && f.class() == "Folder" => "carries attributes or tags gate didn't set; move them off it in Studio, then push again",
+                _ => "only a Folder gate created becomes a script; ask the person to delete or replace it in Studio, then push again",
+            };
             out.refused.push(Refusal {
                 path: dotted,
-                reason: format!("is a container in Studio but the project wants a {}", want.class),
+                reason: format!("is a container in Studio but the project wants a {} ({why})", want.class),
             });
             continue;
         }
@@ -523,15 +601,35 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             stamp: stamp.clone(),
             expect,
         };
+        if swap_folder {
+            puts.push(Op::Swap {
+                path: path.clone(),
+                from: "Folder".into(),
+                class: want.class.clone(),
+                source: Some(source.clone()),
+                stamp: Some(stamp.clone()),
+                expect: None,
+            });
+            continue;
+        }
         let Some(l) = by_path.get(path) else {
             puts.push(put(source.clone(), None));
             continue;
         };
         if l.class() != want.class {
-            out.refused.push(Refusal {
-                path: dotted,
-                reason: format!("is a {} in Studio but the project wants a {}", l.class(), want.class),
-            });
+            // Script <-> LocalScript <-> ModuleScript (foo.server.ts became foo.client.ts, say):
+            // a new script of the new class takes the old one's place and children.
+            match swap_refusal(l, &want.class, Some(source), opts) {
+                None => puts.push(Op::Swap {
+                    path: path.clone(),
+                    from: l.class().to_string(),
+                    class: want.class.clone(),
+                    source: Some(source.clone()),
+                    stamp: Some(stamp.clone()),
+                    expect: Some(l.source.clone()),
+                }),
+                Some(why) => out.refused.push(Refusal { path: dotted, reason: why }),
+            }
             continue;
         }
         let expect = Some(l.source.clone());
@@ -710,6 +808,7 @@ mod tests {
                     Op::Put { .. } => "put",
                     Op::Del { .. } => "del",
                     Op::Rmdir { .. } => "rmdir",
+                    Op::Swap { from, class, .. } => return format!("swap {from}->{class} {}", o.path().join(".")),
                 };
                 format!("{k} {}", o.path().join("."))
             })
@@ -718,8 +817,15 @@ mod tests {
 
     /// Adds reported folders: (id, dotted path, gate, foreign). Ancestor links get ids from the
     /// same scheme as `live`, so a folder and a script under it agree.
-    fn with_folders(mut place: Place, items: &[(u64, &str, bool, bool)]) -> Place {
-        for (id, p, gate, foreign) in items {
+    fn with_folders(place: Place, items: &[(u64, &str, bool, bool)]) -> Place {
+        let items: Vec<(u64, &str, bool, bool, bool)> = items.iter().map(|&(i, p, g, f)| (i, p, g, f, f)).collect();
+        with_folders_x(place, &items)
+    }
+
+    /// `with_folders` with `extras` given apart from `foreign`: (id, dotted path, gate,
+    /// foreign, extras).
+    fn with_folders_x(mut place: Place, items: &[(u64, &str, bool, bool, bool)]) -> Place {
+        for (id, p, gate, foreign, extras) in items {
             let parts: Vec<&str> = p.split('.').collect();
             let chain = parts
                 .iter()
@@ -730,7 +836,7 @@ mod tests {
                     class: if i == 0 { n.to_string() } else { "Folder".into() },
                 })
                 .collect();
-            place.upsert_folder(FolderMsg { id: *id, chain, gate: *gate, foreign: *foreign }).unwrap();
+            place.upsert_folder(FolderMsg { id: *id, chain, gate: *gate, foreign: *foreign, extras: *extras }).unwrap();
         }
         place
     }
@@ -873,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_the_project_still_has_or_wants_as_a_script_stays() {
+    fn a_folder_the_project_still_has_stays_and_one_it_wants_as_a_script_is_swapped() {
         let o = objects();
         let d = desired(&[("ReplicatedStorage.TS.keep", "Folder", None), ("ReplicatedStorage.TS.now", "ModuleScript", Some("m"))]);
         let l = with_folders(
@@ -881,9 +987,122 @@ mod tests {
             &[(1, "ReplicatedStorage.TS.keep", true, false), (2, "ReplicatedStorage.TS.now", true, false)],
         );
         let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        assert_eq!(kinds(&p), vec!["swap Folder->ModuleScript ReplicatedStorage.TS.now"]);
+    }
+
+    #[test]
+    fn marked_folder_becomes_a_module_before_its_children_are_written() {
+        let o = objects();
+        let s = Some(o.put("a").unwrap());
+        // index.ts appeared in out/: TS (the $path mount itself) is now a ModuleScript
+        let d = desired(&[
+            ("ReplicatedStorage.TS", "ModuleScript", Some("return 'index'\n")),
+            ("ReplicatedStorage.TS.A", "ModuleScript", Some("a2")),
+            ("ReplicatedStorage.TS.sub", "Folder", None),
+        ]);
+        let l = live(&[(10, "ReplicatedStorage.TS.A", "ModuleScript", "a", s)]);
+        // a Part in it (foreign) is fine: children move, they don't die
+        let l = with_folders_x(
+            l,
+            &[(1, "ReplicatedStorage.TS", true, true, false), (2, "ReplicatedStorage.TS.sub", true, false, false)],
+        );
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        assert_eq!(kinds(&p), vec!["swap Folder->ModuleScript ReplicatedStorage.TS", "put ReplicatedStorage.TS.A"]);
+        match &p.ops[0] {
+            Op::Swap { source, stamp, expect, .. } => {
+                assert_eq!(source.as_deref(), Some("return 'index'\n"));
+                assert_eq!(stamp.as_deref(), Some(hash("return 'index'\n").as_str()));
+                assert_eq!(*expect, None);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn unmarked_or_decorated_folders_are_not_swapped() {
+        let o = objects();
+        let d = desired(&[
+            ("ReplicatedStorage.TS.attrs", "ModuleScript", Some("m")),
+            ("ReplicatedStorage.TS.hand", "ModuleScript", Some("m")),
+            ("ReplicatedStorage.TS.chain", "ModuleScript", Some("m")),
+            ("ReplicatedStorage.TS.model", "ModuleScript", Some("m")),
+        ]);
+        // chain: known only as the parent of a script (never reported, so not gate's)
+        let l = live(&[(10, "ReplicatedStorage.TS.chain.A", "ModuleScript", "a", None)]);
+        let mut l = with_folders_x(
+            l,
+            &[
+                (1, "ReplicatedStorage.TS.attrs", true, false, true),
+                (2, "ReplicatedStorage.TS.hand", false, false, false),
+                (3, "ReplicatedStorage.TS.model", true, false, false),
+            ],
+        );
+        l.folders.get_mut(&3).unwrap().chain[2].class = "Model".into();
+        let p = plan(&d, &l, &o, PushOpts { adopt: true, force: true });
         assert!(p.ops.is_empty(), "{:?}", p.ops);
-        assert_eq!(p.refused.len(), 1);
-        assert!(p.refused[0].reason.contains("is a container in Studio"), "{:?}", p.refused);
+        let refused: Vec<(&str, &str)> = p.refused.iter().map(|r| (r.path.as_str(), r.reason.as_str())).collect();
+        assert_eq!(refused.len(), 4, "{refused:?}");
+        assert!(refused[0].1.contains("attributes or tags"), "{refused:?}");
+        for (_, why) in &refused[1..] {
+            assert!(why.contains("is a container in Studio but the project wants a ModuleScript (only a Folder gate created"), "{why}");
+        }
+    }
+
+    #[test]
+    fn clean_script_becomes_a_folder_and_an_edited_one_needs_force() {
+        let o = objects();
+        let s = Some(o.put("return {}\n").unwrap());
+        // init.luau removed: the project wants a Folder where gate put a ModuleScript
+        let d = desired(&[
+            ("ReplicatedStorage.TS.Lib", "Folder", None),
+            ("ReplicatedStorage.TS.Lib.Util", "ModuleScript", Some("util")),
+        ]);
+        let l = live(&[(1, "ReplicatedStorage.TS.Lib", "ModuleScript", "return {}\n", s.clone())]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        assert_eq!(kinds(&p), vec!["swap ModuleScript->Folder ReplicatedStorage.TS.Lib", "put ReplicatedStorage.TS.Lib.Util"]);
+        assert!(matches!(&p.ops[0], Op::Swap { source: None, stamp: None, expect: Some(e), .. } if e == "return {}\n"));
+        // edited in Studio: refused (with what's inside), unless --force
+        let l = live(&[(1, "ReplicatedStorage.TS.Lib", "ModuleScript", "return { edited = true }\n", s)]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        assert_eq!(p.refused.len(), 2);
+        assert!(p.refused[0].reason.contains("edited in Studio") && p.refused[0].reason.contains("--force"), "{:?}", p.refused);
+        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true });
+        assert_eq!(kinds(&p), vec!["swap ModuleScript->Folder ReplicatedStorage.TS.Lib", "put ReplicatedStorage.TS.Lib.Util"]);
+        assert!(matches!(&p.ops[0], Op::Swap { expect: Some(e), .. } if e == "return { edited = true }\n"));
+    }
+
+    #[test]
+    fn script_class_change_swaps_when_clean() {
+        let o = objects();
+        let old = "print('x')\n";
+        let s = Some(o.put(old).unwrap());
+        // foo.server.luau became foo.client.luau (Script -> LocalScript), same text
+        let d = desired(&[("ReplicatedStorage.TS.foo", "LocalScript", Some(old)), ("ReplicatedStorage.TS.foo.Child", "ModuleScript", Some("c"))]);
+        let cs = Some(o.put("c").unwrap());
+        let l = live(&[(1, "ReplicatedStorage.TS.foo", "Script", old, s.clone()), (2, "ReplicatedStorage.TS.foo.Child", "ModuleScript", "c", cs)]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        assert_eq!(kinds(&p), vec!["swap Script->LocalScript ReplicatedStorage.TS.foo"]);
+        assert_eq!(p.unchanged, 1);
+        assert!(
+            matches!(&p.ops[0], Op::Swap { source: Some(t), stamp: Some(h), expect: Some(e), .. } if t == old && e == old && *h == hash(old))
+        );
+        // edited in Studio, project text differs: refused unless --force
+        let d = desired(&[("ReplicatedStorage.TS.foo", "ModuleScript", Some("return 1\n"))]);
+        let l = live(&[(1, "ReplicatedStorage.TS.foo", "Script", "print('edited')\n", s.clone())]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        assert!(p.refused[0].reason.contains("is a Script script in Studio but the project wants a ModuleScript, and it was edited"), "{:?}", p.refused);
+        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true });
+        assert_eq!(kinds(&p), vec!["swap Script->ModuleScript ReplicatedStorage.TS.foo"]);
+        // edited in Studio to exactly the project's text: swapped
+        let l = live(&[(1, "ReplicatedStorage.TS.foo", "Script", "return 1\n", s)]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert_eq!(kinds(&p), vec!["swap Script->ModuleScript ReplicatedStorage.TS.foo"]);
     }
 
     #[test]
@@ -900,7 +1119,7 @@ mod tests {
             .map(|o| match o {
                 Op::Dir { path, .. } => format!("dir {}", path.join(".")),
                 Op::Put { path, expect, .. } => format!("put {} {}", path.join("."), expect.is_none()),
-                Op::Del { path, .. } | Op::Rmdir { path } => format!("del {}", path.join(".")),
+                Op::Del { path, .. } | Op::Rmdir { path } | Op::Swap { path, .. } => format!("del {}", path.join(".")),
             })
             .collect();
         assert_eq!(
@@ -962,17 +1181,18 @@ mod tests {
     }
 
     #[test]
-    fn unstamped_needs_adopt_and_wrong_class_refuses() {
+    fn unstamped_needs_adopt_even_for_a_class_change() {
         let o = objects();
         let d = desired(&[("ReplicatedStorage.TS.A", "ModuleScript", Some("new")), ("ReplicatedStorage.TS.B", "Script", Some("b"))]);
-        let l = live(&[(1, "ReplicatedStorage.TS.A", "ModuleScript", "old", None), (2, "ReplicatedStorage.TS.B", "ModuleScript", "b", None)]);
+        let l = live(&[(1, "ReplicatedStorage.TS.A", "ModuleScript", "old", None), (2, "ReplicatedStorage.TS.B", "ModuleScript", "old b", None)]);
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty());
         assert_eq!(p.refused.len(), 2);
+        assert!(p.refused[1].reason.contains("wants a Script, and gate didn't write it (gate push --adopt"), "{:?}", p.refused);
+        // --adopt takes over both, the wrong class through a swap
         let p = plan(&d, &l, &o, PushOpts { adopt: true, force: false });
-        assert_eq!(p.ops.len(), 1);
-        assert_eq!(p.refused.len(), 1);
-        assert!(p.refused[0].reason.contains("wants a Script"));
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        assert_eq!(kinds(&p), vec!["put ReplicatedStorage.TS.A", "swap ModuleScript->Script ReplicatedStorage.TS.B"]);
     }
 
     #[test]
@@ -998,7 +1218,8 @@ mod tests {
             ("ReplicatedStorage.TS.Lib.Util", "ModuleScript", Some("util")),
             ("ReplicatedStorage.TS.Other", "ModuleScript", Some("other")),
         ]);
-        let l = live(&[(1, "ReplicatedStorage.TS.Lib", "ModuleScript", "return {}\n", s)]);
+        // edited in Studio since gate wrote it (a clean one is swapped instead)
+        let l = live(&[(1, "ReplicatedStorage.TS.Lib", "ModuleScript", "return { edited = true }\n", s)]);
         let p = plan(&d, &l, &o, PushOpts::default());
         let paths: Vec<&str> = p.refused.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, vec!["ReplicatedStorage.TS.Lib", "ReplicatedStorage.TS.Lib.Deep", "ReplicatedStorage.TS.Lib.Util"]);

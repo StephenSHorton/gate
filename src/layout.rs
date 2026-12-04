@@ -63,6 +63,15 @@ pub struct FolderMsg {
     /// that is neither a script nor a gate folder. Gate never deletes such a folder.
     #[serde(default)]
     pub foreign: bool,
+    /// Carries attributes (other than `GateFolder`) or tags of its own. Such a folder is never
+    /// swapped for a script (its children could move, its own attributes couldn't). Unknown
+    /// counts as yes.
+    #[serde(default = "yes")]
+    pub extras: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl FolderMsg {

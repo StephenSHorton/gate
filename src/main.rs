@@ -396,7 +396,11 @@ fn push_text(r: &Value, took: Duration) -> String {
             merged.len()
         );
         for op in r["plan"].as_array().into_iter().flatten() {
-            out += &format!("  {} {}\n", op["op"].as_str().unwrap_or("?"), op["path"].as_str().unwrap_or("?"));
+            let kind = match op["op"].as_str().unwrap_or("?") {
+                "swap" => format!("swap {} -> {}", op["from"].as_str().unwrap_or("?"), op["to"].as_str().unwrap_or("?")),
+                k => k.to_string(),
+            };
+            out += &format!("  {kind} {}\n", op["path"].as_str().unwrap_or("?"));
         }
     } else {
         out += &format!(

@@ -6,7 +6,8 @@
 -- compare-and-swap: it lands only if the script's text is still exactly what gate saw, so a
 -- teammate's edit is never overwritten (gate merged it in already, or refused that script).
 -- Gate only ever deletes scripts it stamped and whose text it saw, and empty folders it created
--- (marked GateFolder) that carry nothing else.
+-- (marked GateFolder) that carry nothing else. A swap (an index file appeared or went, or a
+-- script changed class) replaces one of gate's own instances and moves its children across.
 --
 -- On by default: it connects whenever a gate serve is running, and stays quiet when none is.
 -- Turn it off per place with the Gate toolbar button (Plugins tab); it remembers that.
@@ -22,7 +23,7 @@ if RunService:IsRunning() then
 	return -- playtest Server/Client DataModels: nothing to mirror
 end
 
-local PROTOCOL = 3
+local PROTOCOL = 4
 local STAMP = "GateHash"
 -- Set on every container gate creates (or adopts): gate may delete it again once it is empty.
 local DIR_MARK = "GateFolder"
@@ -455,9 +456,19 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 		else
 			local gate = f:GetAttribute(DIR_MARK) == true
 			local foreign = foreignOf(f)
-			local fkey = (key :: string) .. "\0g:" .. tostring(gate) .. "\0f:" .. tostring(foreign)
+			local extras = hasExtras(f)
+			local fkey = (key :: string)
+				.. "\0g:"
+				.. tostring(gate)
+				.. "\0f:"
+				.. tostring(foreign)
+				.. "\0x:"
+				.. tostring(extras)
 			if fkey ~= sentFolderKey[f] then
-				table.insert(folderBatch, { id = idOf(f), chain = chain, gate = gate, foreign = foreign })
+				table.insert(
+					folderBatch,
+					{ id = idOf(f), chain = chain, gate = gate, foreign = foreign, extras = extras }
+				)
 				table.insert(folderInsts, f)
 				table.insert(folderKeys, fkey)
 			end
@@ -541,6 +552,75 @@ local function resolve(path: { string }, upTo: number, leafMark: string?): (Inst
 		end
 	end
 	return node, nil
+end
+
+-- Puts `new` where `old` is under the name `name`, moves every child of `old` into it (they
+-- keep their identity) and destroys `old`. Nothing in here yields, so nobody sees both, and
+-- nothing lands in `old` meanwhile. If a child won't move, everything goes back and `new` goes.
+local function replaceWith(old: Instance, new: Instance, name: string): string?
+	local parent = old.Parent
+	local okAdd, addErr = pcall(function()
+		new.Name = name
+		new.Parent = parent
+	end)
+	if not okAdd then
+		new:Destroy()
+		return "couldn't add the new " .. new.ClassName .. ": " .. tostring(addErr)
+	end
+	local moved = {}
+	for _, c in old:GetChildren() do
+		local okMove, moveErr = pcall(function()
+			c.Parent = new
+		end)
+		if not okMove then
+			for _, m in moved do
+				pcall(function()
+					m.Parent = old
+				end)
+			end
+			new:Destroy()
+			return "couldn't move " .. c.Name .. " across: " .. tostring(moveErr)
+		end
+		table.insert(moved, c)
+	end
+	old:Destroy()
+	return nil
+end
+
+-- Why the swap op `op` may not replace `old` (under `parent`) right now, or nil.
+local function swapBlocker(op: any, old: Instance, parent: Instance): string?
+	if old.Parent ~= parent then
+		return "moved or deleted in Studio since gate looked"
+	end
+	if old.ClassName ~= op.from then
+		return "is a " .. old.ClassName .. " in Studio, not a " .. tostring(op.from)
+	end
+	if op.from == "Folder" then
+		if old:GetAttribute(DIR_MARK) ~= true then
+			return "gate didn't create it"
+		end
+		if hasExtras(old) then
+			return "has attributes or tags gate didn't set"
+		end
+		return nil
+	end
+	if sourceOf(old) ~= op.expect then
+		return "changed in Studio since gate looked"
+	end
+	for name in old:GetAttributes() do
+		if name ~= STAMP then
+			return "has attributes gate didn't set"
+		end
+	end
+	if #old:GetTags() > 0 then
+		return "has tags gate didn't set"
+	end
+	-- An open document can hold text .Source doesn't show yet: never replace it.
+	local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, old)
+	if okDoc and doc then
+		return "open in an editor"
+	end
+	return nil
 end
 
 -- One op. Returns nil on success, or why it wasn't applied.
@@ -717,6 +797,58 @@ local function applyOp(op: any): (string?, boolean?)
 		end
 		inst:Destroy()
 		return nil
+	elseif op.op == "swap" then
+		local parent, why = resolve(path, #path - 1)
+		if not parent then
+			return why
+		end
+		local name = path[#path]
+		local old = childNamed(parent, name, if op.from == "Folder" then DIR_MARK else STAMP)
+		if not old then
+			return "deleted in Studio since gate looked"
+		end
+		local blocked = swapBlocker(op, old, parent)
+		if blocked then
+			return blocked
+		end
+		local okNew, new = pcall(Instance.new, op.class)
+		if not okNew then
+			return "can't create a " .. tostring(op.class)
+		end
+		if op.class == "Folder" then
+			new:SetAttribute(DIR_MARK, true)
+			folders[new] = true
+		elseif type(op.source) == "string" and #op.source < SOURCE_LIMIT then
+			(new :: any).Source = op.source
+			new:SetAttribute(STAMP, op.stamp)
+			tracked[new] = true
+		elseif type(op.source) == "string" then
+			-- Too big for .Source: UpdateSourceAsync wants it in the place, and yields. Write it
+			-- beside the old one under a name nobody uses, then check the old one again: the
+			-- children stay put until that check passes with no yield after it.
+			new.Name = name .. " (gate swap)"
+			new.Parent = parent
+			local okBig, bigErr = pcall(function()
+				ScriptEditorService:UpdateSourceAsync(new, function(): string
+					return op.source
+				end)
+			end)
+			if not (okBig and sourceOf(new) == op.source) then
+				new:Destroy()
+				return "couldn't write a " .. #op.source .. "-character script: " .. tostring(bigErr)
+			end
+			blocked = swapBlocker(op, old, parent)
+			if blocked then
+				new:Destroy()
+				return blocked
+			end
+			new:SetAttribute(STAMP, op.stamp)
+			tracked[new] = true
+		else
+			new:Destroy()
+			return "swap to a " .. tostring(op.class) .. " came without a source"
+		end
+		return replaceWith(old, new, name)
 	end
 	return "unknown op " .. tostring(op.op)
 end
