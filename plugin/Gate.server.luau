@@ -516,7 +516,8 @@ function Panel.log(level: string, text: string, at: number?, dup: boolean?)
 	Panel.count += 1
 	local entry = { at = at or DateTime.now().UnixTimestampMillis / 1000, level = level, text = text, n = Panel.count, dup = dup }
 	table.insert(Panel.lines, entry)
-	if #Panel.lines > LOG_KEEP then
+	-- `merging`: a first fetch sorts and trims the whole ring itself
+	if #Panel.lines > LOG_KEEP and not Panel.merging then
 		table.remove(Panel.lines, 1)
 	end
 	if Panel.onLine then
@@ -673,7 +674,7 @@ local function post(
 		problem("gate serve skipped scripts: " .. table.concat(v.errors, "; "))
 	elseif lastProblem then
 		lastProblem = nil
-		say("connected again", true)
+		say("connected again")
 	end
 	lastSent = os.clock()
 	return true
@@ -2619,6 +2620,7 @@ local function makePanel()
 		Panel.serveEvents = true
 		if first then
 			Panel.onLine = nil -- one rebuild below, not a label per event
+			Panel.merging = true
 		end
 		for _, ev in e.events do
 			if type(ev) == "table" and type(ev.text) == "string" then
@@ -2643,10 +2645,14 @@ local function makePanel()
 				end
 				return a.n < b.n
 			end)
+			while #kept > LOG_KEEP do
+				table.remove(kept, 1)
+			end
 			Panel.lines = kept
+			Panel.merging = false
 			clearLabels()
-			for i = math.max(1, #kept - LOG_KEEP + 1), #kept do
-				addLine(kept[i])
+			for _, entry in kept do
+				addLine(entry)
 			end
 			Panel.onLine = addLine
 		end
@@ -2673,6 +2679,7 @@ local function makePanel()
 		end
 		polling = true
 		pcall(pollOnce)
+		Panel.merging = false
 		Panel.onLine = addLine
 		polling = false
 		dirty = true
@@ -2688,11 +2695,14 @@ local function makePanel()
 		end
 		-- header
 		local word, tone
+		local live = session ~= nil and not lastProblem
+		-- serve unreachable and no live session: the state word says it, once
+		local noServe = running and serveDown and not live
 		if not running then
 			word, tone = "Off", "DimmedText"
-		elseif session and not lastProblem then
+		elseif live then
 			word, tone = "Connected", "DiffTextAddition"
-		elseif serveDown then
+		elseif noServe then
 			word, tone = "Not running", "DimmedText"
 		elseif lastProblem then
 			word, tone = "Problem", "ErrorText"
@@ -2705,7 +2715,7 @@ local function makePanel()
 		paint(switch, "BackgroundColor3", if running then "MainButton" else "Button")
 		paint(switch, "TextColor3", if running then "BrightText" else "ButtonText")
 		local subParts = {}
-		if running and serveDown and not session then
+		if noServe then
 			table.insert(subParts, "no gate serve")
 		elseif running and status then
 			local v = "gate " .. tostring(status.gate) .. ", protocol " .. tostring(status.protocol)
@@ -2717,7 +2727,7 @@ local function makePanel()
 		table.insert(subParts, game.Name)
 		sub.Text = table.concat(subParts, "  |  ")
 		-- with serve down the state word already says it
-		problemLine.Visible = running and lastProblem ~= nil and not (serveDown and not session)
+		problemLine.Visible = running and lastProblem ~= nil and not noServe
 		problemLine.Text = lastProblem or ""
 
 		-- place: serve's view of this place (or, in a test copy, of the copy)
@@ -2869,6 +2879,9 @@ local function makePanel()
 	switch.Activated:Connect(function()
 		setOn(not running)
 		refresh()
+		if running then
+			task.spawn(poll)
+		end
 	end)
 	studio.ThemeChanged:Connect(function()
 		repaint()
