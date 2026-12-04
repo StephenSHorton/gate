@@ -499,12 +499,24 @@ local function sourceOf(s: Instance): string?
 	return if ok then src else nil
 end
 
--- The child named `name`; when several share it, the one gate stamped or marked.
-local function childNamed(parent: Instance, name: string): Instance?
+-- Whether gate wrote `c`: stamped (mark STAMP), marked (mark DIR_MARK), or either (no mark).
+local function gateOwned(c: Instance, mark: string?): boolean
+	if mark == STAMP then
+		return c:GetAttribute(STAMP) ~= nil
+	elseif mark == DIR_MARK then
+		return c:GetAttribute(DIR_MARK) == true
+	end
+	return c:GetAttribute(STAMP) ~= nil or c:GetAttribute(DIR_MARK) == true
+end
+
+-- The child named `name`; when several share it, the one carrying `mark` (a script op looks
+-- for a stamped script, a folder op for a marked folder, a step on the way for either), else
+-- the first.
+local function childNamed(parent: Instance, name: string, mark: string?): Instance?
 	local found = nil
 	for _, c in parent:GetChildren() do
 		if c.Name == name then
-			if c:GetAttribute(STAMP) ~= nil or c:GetAttribute(DIR_MARK) == true then
+			if gateOwned(c, mark) then
 				return c
 			end
 			found = found or c
@@ -513,7 +525,8 @@ local function childNamed(parent: Instance, name: string): Instance?
 	return found
 end
 
-local function resolve(path: { string }, upTo: number): (Instance?, string?)
+-- The instance at path[1..upTo]; `leafMark` picks among same-named siblings at the last step.
+local function resolve(path: { string }, upTo: number, leafMark: string?): (Instance?, string?)
 	local ok, node = pcall(game.GetService, game, path[1])
 	if not ok or not node then
 		node = game:FindFirstChild(path[1])
@@ -522,7 +535,7 @@ local function resolve(path: { string }, upTo: number): (Instance?, string?)
 		return nil, "no service " .. path[1]
 	end
 	for i = 2, upTo do
-		node = childNamed(node, path[i])
+		node = childNamed(node, path[i], if i == upTo then leafMark else nil)
 		if not node then
 			return nil, "missing " .. table.concat(path, ".", 1, i)
 		end
@@ -538,7 +551,7 @@ local function applyOp(op: any): (string?, boolean?)
 		if not parent then
 			return why
 		end
-		local there = childNamed(parent, path[#path])
+		local there = childNamed(parent, path[#path], DIR_MARK)
 		if there then
 			if there.ClassName ~= op.class then
 				return "is a " .. there.ClassName .. " in Studio, not a " .. tostring(op.class)
@@ -565,7 +578,7 @@ local function applyOp(op: any): (string?, boolean?)
 		if not parent then
 			return why
 		end
-		local existing = childNamed(parent, path[#path])
+		local existing = childNamed(parent, path[#path], STAMP)
 		if existing == nil then
 			if op.expect ~= nil then
 				return "deleted in Studio since gate looked"
@@ -661,7 +674,7 @@ local function applyOp(op: any): (string?, boolean?)
 		end
 		return "open in an editor; couldn't write safely"
 	elseif op.op == "del" then
-		local inst = resolve(path, #path)
+		local inst = resolve(path, #path, STAMP)
 		if not inst then
 			return nil -- already gone
 		end
@@ -685,7 +698,7 @@ local function applyOp(op: any): (string?, boolean?)
 		inst:Destroy()
 		return nil
 	elseif op.op == "rmdir" then
-		local inst = resolve(path, #path)
+		local inst = resolve(path, #path, DIR_MARK)
 		if not inst then
 			return nil -- already gone
 		end
