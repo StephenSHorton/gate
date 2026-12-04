@@ -423,7 +423,27 @@ pub struct KeyringStore {
     pub service: String,
 }
 
+/// UTF-16 units per chunk entry: 2000 bytes as Windows stores it, under the 2560-byte cap.
 const CHUNK: usize = 1000;
+
+/// Splits `s` into pieces of at most `units` UTF-16 units, never inside a character (a byte
+/// split would corrupt a non-ASCII name).
+fn chunk_utf16(s: &str, units: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut n) = (0, 0);
+    for (i, c) in s.char_indices() {
+        if n + c.len_utf16() > units {
+            out.push(&s[start..i]);
+            start = i;
+            n = 0;
+        }
+        n += c.len_utf16();
+    }
+    if start < s.len() || out.is_empty() {
+        out.push(&s[start..]);
+    }
+    out
+}
 
 #[derive(Serialize, Deserialize)]
 struct Head {
@@ -453,21 +473,39 @@ impl KeyringStore {
 
 impl TokenStore for KeyringStore {
     fn load(&self) -> Result<Option<Tokens>, String> {
-        let Some(h) = self.head()? else { return Ok(None) };
-        let mut s = String::new();
-        for i in 0..h.n {
-            s += &self
-                .entry(&format!("oauth.{}.{i}", h.gen))?
-                .get_password()
-                .map_err(|e| format!("credential store: part {i} of the gate sign-in is missing ({e}); run gate login"))?;
+        // a save in another gate may replace the head and delete the old chunks between our
+        // reads: read the head again and retry once before calling it damaged
+        let mut tries = 0;
+        loop {
+            let Some(h) = self.head()? else { return Ok(None) };
+            let mut s = String::new();
+            let mut missing = None;
+            for i in 0..h.n {
+                match self.entry(&format!("oauth.{}.{i}", h.gen))?.get_password() {
+                    Ok(p) => s += &p,
+                    Err(e) => {
+                        missing = Some(format!("credential store: part {i} of the gate sign-in is missing ({e}); run gate login"));
+                        break;
+                    }
+                }
+            }
+            match missing {
+                Some(_) if tries == 0 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Some(e) => return Err(e),
+                None => {
+                    return serde_json::from_str(&s).map(Some).map_err(|e| format!("credential store: the gate sign-in is damaged ({e}); run gate login"))
+                }
+            }
         }
-        serde_json::from_str(&s).map(Some).map_err(|e| format!("credential store: the gate sign-in is damaged ({e}); run gate login"))
     }
     fn save(&self, t: &Tokens) -> Result<(), String> {
         let old = self.head().ok().flatten();
         let json = serde_json::to_string(t).unwrap();
         let gen = random_token(6);
-        let chunks: Vec<&str> = json.as_bytes().chunks(CHUNK).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
+        let chunks = chunk_utf16(&json, CHUNK);
         for (i, c) in chunks.iter().enumerate() {
             self.entry(&format!("oauth.{gen}.{i}"))?.set_password(c).map_err(|e| format!("credential store: {e}"))?;
         }
@@ -581,6 +619,12 @@ pub(crate) fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout(Duration::from_secs(120)).redirects(0).build()
 }
 
+/// For token calls: a refresh must finish well inside the 30 s after which another gate treats
+/// the refresh lock as stale, or both would spend the same single-use refresh token.
+fn token_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(20)).redirects(0).build()
+}
+
 fn oauth_error(e: ureq::Error) -> OAuthError {
     match e {
         ureq::Error::Status(status, resp) => {
@@ -604,7 +648,7 @@ fn token_call(ep: &Endpoints, client: &Client, form: &[(&str, &str)]) -> Result<
     if let Some(s) = &client.secret {
         f.push(("client_secret", s));
     }
-    let resp = agent().post(&ep.token()).send_form(&f).map_err(oauth_error)?;
+    let resp = token_agent().post(&ep.token()).send_form(&f).map_err(oauth_error)?;
     resp.into_json().map_err(|e| OAuthError { status: 200, error: "bad response".into(), description: e.to_string() })
 }
 
@@ -856,7 +900,7 @@ impl Auth<'_> {
             if let Some(s) = &self.secret {
                 f.push(("client_secret", s));
             }
-            agent().post(&self.ep.revoke()).send_form(&f).map(|_| ()).map_err(|e| oauth_error(e).to_string())
+            token_agent().post(&self.ep.revoke()).send_form(&f).map(|_| ()).map_err(|e| oauth_error(e).to_string())
         });
         self.store.delete()?;
         Ok((t.is_some(), revoked))
@@ -1144,6 +1188,17 @@ mod tests {
         s.delete().unwrap();
         assert_eq!(s.load().unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunks_never_split_a_character() {
+        let s = format!("{}é\u{1F600}{}", "a".repeat(998), "b".repeat(5));
+        let parts = chunk_utf16(&s, 1000);
+        assert_eq!(parts.concat(), s);
+        assert!(parts.iter().all(|p| p.encode_utf16().count() <= 1000), "{:?}", parts.iter().map(|p| p.len()).collect::<Vec<_>>());
+        assert_eq!(parts[0], format!("{}é", "a".repeat(998)));
+        assert_eq!(chunk_utf16("", 10), vec![""]);
+        assert_eq!(chunk_utf16("abcd", 2), vec!["ab", "cd"]);
     }
 
     #[test]

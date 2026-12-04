@@ -150,6 +150,9 @@ fn start_mock() -> Mock {
                     } else if id == "409" {
                         // what Roblox really sends: 200 with the code in the body
                         respond_json(req, 200, json!({"assetTypeId": 0, "errors": [{"code": 409, "customErrorCode": 1, "message": "User is not authorized to access Asset."}], "requestId": "r"}));
+                    } else if id == "77" {
+                        // a pre-signed CDN link that fails
+                        respond_json(req, 200, json!({"location": format!("{b2}/gone/77?sig=SIGNED-SECRET"), "requestId": "r"}));
                     } else if id == "403" {
                         respond_json(req, 403, json!({"errors": [{"code": 403, "message": "Forbidden"}]}));
                     } else {
@@ -367,6 +370,21 @@ fn download_denied_is_exit_2_with_what_to_do() {
     let bad = Credential::ApiKey { key: "wrong".into(), source: auth::KeySource::Env };
     match place::download(&mock.endpoints(), &bad, 1, None, &out) {
         Err(e @ DownloadError::Denied { status: 401, .. }) => assert!(e.to_string().contains("API key"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_cdn_fetch_never_shows_the_signed_link() {
+    let mock = start_mock();
+    let dir = temp_dir();
+    let cred = Credential::ApiKey { key: "good-key".into(), source: auth::KeySource::Env };
+    match place::download(&mock.endpoints(), &cred, 77, None, &dir.join("x.rbxl")) {
+        Err(e @ DownloadError::Failed(_)) => {
+            let m = e.to_string();
+            assert!(m.contains("CDN") && m.contains("404") && !m.contains("SIGNED-SECRET") && !m.contains("good-key"), "{m}");
+        }
         other => panic!("{other:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);

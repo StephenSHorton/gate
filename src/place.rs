@@ -146,7 +146,7 @@ pub fn download(ep: &Endpoints, cred: &Credential, place: u64, version: Option<u
         .build()
         .get(&location)
         .call()
-        .map_err(|e| DownloadError::Failed(format!("downloading {what} from Roblox's CDN failed: {e}. Try again (the link lasts a few minutes)")))?;
+        .map_err(|e| DownloadError::Failed(format!("downloading {what} from Roblox's CDN failed: {}. Try again (the link lasts a few minutes)", cdn_error(&e))))?;
     let mut data = Vec::new();
     resp.into_reader().read_to_end(&mut data).map_err(|e| DownloadError::Failed(format!("downloading {what}: {e}. Try again")))?;
     // ureq unpacks Content-Encoding: gzip; a file stored gzipped without the header is unpacked here
@@ -176,6 +176,17 @@ pub fn download(ep: &Endpoints, cred: &Credential, place: u64, version: Option<u
         DownloadError::Failed(format!("write {}: {e}", out.display()))
     })?;
     Ok(Downloaded { file: out.to_path_buf(), bytes: data.len() as u64, format, latest: latest_version(ep, cred, place) })
+}
+
+/// A CDN failure without its URL: the link is pre-signed (it grants the file to whoever holds it).
+fn cdn_error(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, _) => format!("it answered {code}"),
+        ureq::Error::Transport(t) => match t.message() {
+            Some(m) => format!("{}: {}", t.kind(), clip(m)),
+            None => t.kind().to_string(),
+        },
+    }
 }
 
 /// `<placeId>.rbxl`, or `<placeId>-v<n>.rbxl` for one version.
