@@ -48,7 +48,7 @@ gate sourcemap --project game.project.json -o sourcemap.json
 | Command | Flags |
 |---|---|
 | `gate serve` | `--project <file>` (repeatable, one per place's project), `--mirror <repo>`, `--place <id>` (repeatable; with one project it adds to its `servePlaceIds`, with none it limits a mirror-only serve), `--port` (34880), `--quiet <s>` (15), `--git-push` (push mirror branches to `origin`), `--share-bases` |
-| `gate push` | `--project <file>` (default `default.project.json`), `--place <id>` (when the project could go to several connected places), `--dry-run`, `--json`, `--adopt` (replace scripts gate didn't write), `--force` (replace Studio edits: loses them), `--port` |
+| `gate push` | `--project <file>` (default `default.project.json`), `--place <id>` (when the project could go to several connected places; implies `--shared`), `--shared` (the shared place even from a worktree with a copy), `--copy <id>`, `--dry-run`, `--json`, `--adopt` (replace scripts gate didn't write), `--force` (replace Studio edits: loses them), `--port`. From a worktree with a copy it goes into the copy |
 | `gate status` | `--json`, `--port` |
 | `gate sourcemap` | `--project <file>`, `-o <file>` (default `sourcemap.json`) |
 | `gate plugin install` | `--path <dir>` |
@@ -59,7 +59,7 @@ gate sourcemap --project game.project.json -o sourcemap.json
 
 A pushed project must be a served project or live in the same git repo as one (another worktree is fine), and its `servePlaceIds` must list a connected place. When several connected places qualify, the one bound to that same served project file wins; otherwise gate asks for `--place`.
 
-Exit codes: **0** ok; **1** error (no serve, no Studio connected, bad project, Studio never applied the push, not signed in and no API key); **2** some scripts were refused or not applied, or Roblox refused a place download to this sign-in or key. `--json` prints exactly one JSON object on stdout, errors included (`{"error", "exitCode"}`). Every error says what to do next.
+Exit codes: **0** ok; **1** error (no serve, no Studio connected, bad project, Studio never applied the push, not signed in and no API key); **2** some scripts were refused or not applied, Roblox refused a place download to this sign-in or key, or `gate land` was refused (see "Landing main"). `--json` prints exactly one JSON object on stdout, errors included (`{"error", "exitCode"}`). Every error says what to do next.
 
 The plugin's port is the plugin setting `GatePort`.
 
@@ -92,7 +92,7 @@ gate studio down boxes-7
 gate copy rm boxes-7                        # stops its Studio first
 ```
 
-`gate copy new` takes the place's latest Team Create save (cached in `~/.gate/bases/<placeId>/`, downloaded only when Roblox has a newer saved version), writes it to `~/.gate/copies/<id>/gate-<id>.rbxl` with `ServerStorage` attributes `GateCopy` and `GateCopySourcePlace`, and registers it in `~/.gate/copies.json` with the worktree and commit it was made from. The rest of the file is kept byte for byte: gate edits that one attribute chunk and copies every other chunk as it is, because reading and rewriting a place through rbx-dom loses data (see "S2 result" in [docs/design/place-copies.md](docs/design/place-copies.md)). `gate studio up` asks the running `gate serve` to start Studio on the copy on a hidden desktop, below normal priority, inside a job object, so it never shows on your screen and dies with serve. Serve keeps at most three running, refuses a start that would leave less than about 8 GB free, and stops idle copies (then multiplayer-test processes) when free RAM drops under 4 GB; `~/.gate/budget.json` changes the limits. Pushing into a copy and noticing when its Studio has loaded come with the next step (plugin protocol 5): until then a started copy reads `booting`.
+`gate copy new` takes the place's latest Team Create save (cached in `~/.gate/bases/<placeId>/`, downloaded only when Roblox has a newer saved version), writes it to `~/.gate/copies/<id>/gate-<id>.rbxl` with `ServerStorage` attributes `GateCopy` and `GateCopySourcePlace`, and registers it in `~/.gate/copies.json` with the worktree and commit it was made from. The rest of the file is kept byte for byte: gate edits that one attribute chunk and copies every other chunk as it is, because reading and rewriting a place through rbx-dom loses data (see "S2 result" in [docs/design/place-copies.md](docs/design/place-copies.md)). `gate studio up` asks the running `gate serve` to start Studio on the copy on a hidden desktop, below normal priority, inside a job object, so it never shows on your screen and dies with serve. Serve keeps at most three running, refuses a start that would leave less than about 8 GB free, and stops idle copies (then multiplayer-test processes) when free RAM drops under 4 GB; `~/.gate/budget.json` changes the limits. The Gate plugin in the copy reads the marker and connects as that copy (plugin protocol 5): the copy reads `up`, and serve pushes the worktree's project into it. From then on `gate push` in that worktree goes into the copy, never the shared place, unless you pass `--shared`; serve never commits a copy to the mirror. A copy whose plugin doesn't connect within 45 s is killed with the end of Studio's log in `gate copy list`, one whose plugin goes quiet reads `stuck`, and `gate studio down` asks the plugin to close Studio before it kills it. Serve refuses a published place that carries the copy marker, so a copy saved over the real place can't pass itself off as one.
 
 | Command | Flags |
 |---|---|
@@ -101,6 +101,27 @@ gate copy rm boxes-7                        # stops its Studio first
 | `gate copy rm <id>` | `--json`, `--port`; stops its Studio through serve; refused while a Studio gate didn't start has the file open |
 | `gate studio up <id>` | `--wait` (for a slot or RAM), `--wait-secs`, `--json`, `--port` |
 | `gate studio down <id>` | `--json`, `--port` |
+
+## Landing main
+
+When agents work on branches, `main` is what goes into the shared place, through `gate land`:
+
+```sh
+gate land --init      # once per place: what it holds now counts as landed, then lands main
+gate land             # every time after: build main's tip, push it, record it
+gate land --dry-run   # check, build and plan; push nothing, record nothing
+```
+
+`gate land` always goes into the shared place, never a copy, even run from a worktree that has one. It checks `main`'s tip out (detached) in a worktree of its own, `.gate/land` in the main worktree (kept out of `git status` through `.git/info/exclude`), cleans it (except `node_modules`), runs the build, and pushes the project at the same path through the running serve, with every refusal and merge of `gate push`. When the push is fully applied, `refs/gate/landed/<placeId>` moves to that commit.
+
+- **The guard:** a land is refused (exit 2) when `main`'s tip doesn't contain the commit last landed into the place: landing it would delete or revert what that land delivered. Merge `main` into your branch, re-test, fast-forward `main`, land again. `--force` skips the check (and says so loudly); only with the person's yes.
+- **The build:** `--build "<cmd>"` (`""` for none), else the project file's `"gate": {"land": {"build": "<cmd>"}}`, else `bun install && bun run build` (or `npm`) when `package.json` has a `build` script, else nothing (a Luau project is its own build). It runs in the project's folder through the shell.
+- **One at a time:** lands in a repo take turns on `.git/gate/land.lock`, held from checkout to the ref move; a second one waits.
+- **Direct pushes still work:** `gate push` into a landed place goes in, with a warning: whatever it changes that `main` lacks, the next land overwrites. Pushes into a copy never warn.
+
+| Command | Flags |
+|---|---|
+| `gate land` | `--project <file>` (default `default.project.json`; the same path in `main` is used), `--place <id>` (default: the one in `servePlaceIds`), `--branch` (`main`), `--build <cmd>`, `--dry-run`, `--force`, `--init`, `--json`, `--port` |
 
 ## The mirror
 

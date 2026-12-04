@@ -12,6 +12,7 @@
 pub mod auth;
 pub mod copies;
 pub mod deliver;
+pub mod land;
 pub mod layout;
 pub mod mirror;
 pub mod place;
@@ -22,7 +23,7 @@ pub mod server;
 pub mod studios;
 
 /// Wire protocol version shared with `plugin/Gate.server.luau`.
-pub const PROTOCOL: u64 = 4;
+pub const PROTOCOL: u64 = 5;
 
 /// Default localhost port. Rojo uses 34872; this stays clear of it.
 pub const DEFAULT_PORT: u16 = 34880;

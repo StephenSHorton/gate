@@ -110,7 +110,7 @@ fn copy_carries_the_marker_and_nothing_else_changes() {
     assert_eq!((base.version, base.cached), (Some(3), false));
     assert_eq!(std::fs::read(&base.file).unwrap(), original, "the cached base is the download, byte for byte");
 
-    let req = NewCopy { id: None, default_id: "my-wt".into(), place, worktree: Some(home.clone()), commit: Some("abc".into()) };
+    let req = NewCopy { id: None, default_id: "my-wt".into(), place, worktree: Some(home.clone()), commit: Some("abc".into()), project: None };
     let a = c.create(&req, &base).unwrap();
     assert_eq!(a.id, "my-wt");
     assert_eq!(a.file, dot.join("copies").join("my-wt").join("gate-my-wt.rbxl"));
@@ -146,7 +146,7 @@ fn copy_carries_the_marker_and_nothing_else_changes() {
     // an explicit id that's taken is refused, a bad one too
     let taken = NewCopy { id: Some("my-wt".into()), ..req };
     assert!(c.create(&taken, &again).unwrap_err().contains("already exists"));
-    let bad = NewCopy { id: Some("My_WT".into()), default_id: "x".into(), place, worktree: None, commit: None };
+    let bad = NewCopy { id: Some("My_WT".into()), default_id: "x".into(), place, worktree: None, commit: None, project: None };
     assert!(c.create(&bad, &again).unwrap_err().contains("isn't valid"));
     assert_eq!(c.load().unwrap().copies.len(), 2);
 

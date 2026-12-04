@@ -199,7 +199,7 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     let (code, v) = serve.gate(&["studio", "up", "a"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!((v["state"].as_str(), v["studioName"].as_str(), v["alreadyUp"].as_bool()), (Some("booting"), Some("gate-a"), Some(false)), "{v}");
-    assert!(v["note"].as_str().unwrap().contains("protocol 5"));
+    assert!(v["note"].as_str().unwrap().contains("waiting for the Gate plugin"), "{v}");
     assert_eq!(v["desktop"], TEST_DESKTOP);
     let pid_a = v["pid"].as_u64().unwrap() as u32;
     let a_w = Watch::new(pid_a);
@@ -291,7 +291,10 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
 
 fn in_process(home: &Path, budget: Budget, free: Arc<AtomicU64>) -> Studios {
     let free_ram: gate::studios::FreeRam = Arc::new(move || Ok(free.load(Ordering::Relaxed)));
-    Studios::new(Copies::new(home), Config { exe: Some(fake_studio()), desktop: TEST_DESKTOP.into(), budget, free_ram })
+    let mut cfg = Config::new(budget, free_ram);
+    cfg.exe = Some(fake_studio());
+    cfg.desktop = TEST_DESKTOP.into();
+    Studios::new(Copies::new(home), cfg)
 }
 
 #[test]

@@ -1,0 +1,386 @@
+//! `gate land`: deliver `main`'s tip into the shared place, guarded so one land can't revert
+//! another (design `docs/design/place-copies.md` section 5, step 5).
+//!
+//! - `refs/gate/landed/<placeId>` (in the project repo, shared by every worktree) records the
+//!   commit of `main` last landed into that place.
+//! - A land builds `main`'s tip in a dedicated worktree, `<main worktree>/.gate/land`, and
+//!   refuses when that tip doesn't descend from the landed commit: some other land put code into
+//!   the place that this `main` lacks, and pushing it would delete or revert that code.
+//! - The first land of a place has no ref; `--init` records what the place holds now as landed.
+//! - Lands in one repo take turns under `<git common dir>/gate/land.lock` (a file lock across
+//!   processes), held across checkout, build, push and the ref move. The ref moves by
+//!   compare-and-swap too.
+//!
+//! This module is the git side; the CLI (`src/main.rs`) runs the push through `gate serve`.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// The ref recording the commit last landed into `place`.
+pub fn landed_ref(place: u64) -> String {
+    format!("refs/gate/landed/{place}")
+}
+
+/// What a direct `gate push` into a landed place prints.
+pub const DIRECT_PUSH_WARNING: &str = "this place is landed from main through gate land; scripts this push changes that main lacks will be overwritten by the next land. Merge them into main and run gate land instead";
+
+/// Runs git in `dir`; stdout on success, else an error naming the command.
+pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    } else {
+        Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// `git <args>` that answers yes (exit 0) or no (exit 1); anything else is an error.
+fn git_yes(dir: &Path, args: &[&str]) -> Result<bool, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())),
+    }
+}
+
+fn clean_path(p: PathBuf) -> PathBuf {
+    crate::server::canonical(&p).unwrap_or(p)
+}
+
+/// The repo a land works in: found from any worktree of it.
+#[derive(Clone, Debug)]
+pub struct Repo {
+    /// The git dir every worktree shares (refs live here).
+    pub common: PathBuf,
+    /// The top of the worktree the command ran in.
+    pub here: PathBuf,
+    /// The main worktree's top (where `.gate/land` goes).
+    pub main_worktree: PathBuf,
+}
+
+impl Repo {
+    /// The repo holding `dir`, or an error saying land needs one.
+    pub fn find(dir: &Path) -> Result<Repo, String> {
+        let not_git = |e: String| format!("{} isn't in a git repo ({e}). gate land builds main from git: run it in the project's repo", dir.display());
+        let here = clean_path(PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"]).map_err(not_git)?));
+        let common = clean_path(PathBuf::from(git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(not_git)?));
+        let list = git(dir, &["worktree", "list", "--porcelain"])?;
+        let first = list.lines().find_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from);
+        let bare = list.lines().take_while(|l| !l.is_empty()).any(|l| l == "bare");
+        let main_worktree = match first {
+            Some(p) if !bare => clean_path(p),
+            _ => common.clone(),
+        };
+        Ok(Repo { common, here, main_worktree })
+    }
+
+    /// Where `gate land` builds: `<main worktree>/.gate/land`.
+    pub fn land_dir(&self) -> PathBuf {
+        self.main_worktree.join(".gate").join("land")
+    }
+
+    /// The commit `branch` points at.
+    pub fn tip(&self, branch: &str) -> Result<String, String> {
+        let spec = format!("refs/heads/{branch}^{{commit}}");
+        git(&self.here, &["rev-parse", "--verify", "--quiet", &spec])
+            .map_err(|_| format!("there is no branch {branch} in this repo. gate land builds the branch every land comes from (--branch <name> if it isn't main)"))
+    }
+
+    /// `servePlaceIds` of the project file at `rel` (relative to the worktree top) in `commit`,
+    /// read from git without checking anything out.
+    pub fn serve_place_ids_at(&self, commit: &str, rel: &Path) -> Result<Vec<u64>, String> {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let text = git(&self.here, &["show", &format!("{commit}:{rel}")])
+            .map_err(|_| format!("{} has no {rel}: commit the project file there (or pass --project with one it has)", &commit[..commit.len().min(7)]))?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{rel} in {}: {e}", &commit[..commit.len().min(7)]))?;
+        Ok(v.get("servePlaceIds").and_then(serde_json::Value::as_array).map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect()).unwrap_or_default())
+    }
+
+    /// The commit last landed into `place`, if any.
+    pub fn landed(&self, place: u64) -> Result<Option<String>, String> {
+        let spec = format!("{}^{{commit}}", landed_ref(place));
+        match git_yes(&self.here, &["rev-parse", "--verify", "--quiet", &spec])? {
+            false => Ok(None),
+            true => Ok(Some(git(&self.here, &["rev-parse", "--verify", "--quiet", &spec])?)),
+        }
+    }
+
+    /// Whether `descendant` has `ancestor` in its history (equal counts).
+    pub fn descends(&self, ancestor: &str, descendant: &str) -> Result<bool, String> {
+        git_yes(&self.here, &["merge-base", "--is-ancestor", ancestor, descendant])
+    }
+
+    /// Moves the landed ref from `old` (None: it must not exist yet) to `new`. Fails if it
+    /// moved meanwhile.
+    pub fn set_landed(&self, place: u64, new: &str, old: Option<&str>) -> Result<(), String> {
+        git(&self.here, &["update-ref", &landed_ref(place), new, old.unwrap_or("")]).map(|_| ())
+    }
+
+    /// Checks `commit` out, detached, in `.gate/land`, adding the worktree when needed, and
+    /// removes everything else from it except `node_modules` and `.gate` (so stale build output
+    /// from an earlier land can't be pushed). Returns the worktree's folder.
+    pub fn prepare_worktree(&self, commit: &str) -> Result<PathBuf, String> {
+        let dir = self.land_dir();
+        self.exclude_gate_dir();
+        let registered = dir.join(".git").exists() && git(&dir, &["rev-parse", "--show-toplevel"]).map(|t| clean_path(PathBuf::from(t)) == clean_path(dir.clone())).unwrap_or(false);
+        if registered {
+            git(&dir, &["checkout", "--quiet", "--detach", "--force", commit])?;
+        } else {
+            let _ = git(&self.here, &["worktree", "prune"]);
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).map_err(|e| format!("{} is in the way and can't be removed ({e}); delete it and land again", dir.display()))?;
+            }
+            std::fs::create_dir_all(dir.parent().unwrap()).map_err(|e| format!("create {}: {e}", dir.display()))?;
+            let d = dir.to_string_lossy().to_string();
+            git(&self.here, &["worktree", "add", "--quiet", "--force", "--detach", &d, commit])?;
+        }
+        git(&dir, &["clean", "-ffdxq", "-e", "node_modules", "-e", ".gate"])?;
+        Ok(clean_path(dir))
+    }
+
+    /// Keeps `.gate/` out of `git status` in the main worktree (`info/exclude`, never a
+    /// tracked file). Best effort.
+    fn exclude_gate_dir(&self) {
+        let f = self.common.join("info").join("exclude");
+        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        if text.lines().any(|l| l.trim() == "/.gate/") {
+            return;
+        }
+        let _ = std::fs::create_dir_all(self.common.join("info"));
+        let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+        let _ = std::fs::write(&f, format!("{text}{sep}/.gate/\n"));
+    }
+
+    /// Takes the land lock, waiting up to `limit`; `waiting` is called once if it has to wait.
+    pub fn lock(&self, limit: Duration, waiting: &dyn Fn()) -> Result<LandLock, String> {
+        let dir = self.common.join("gate");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let path = dir.join("land.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        let started = Instant::now();
+        let mut said = false;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(LandLock { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if !said {
+                        waiting();
+                        said = true;
+                    }
+                    if started.elapsed() > limit {
+                        return Err(format!(
+                            "another gate land in this repo has held {} for {} s; wait for it to finish and land again",
+                            path.display(),
+                            limit.as_secs()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(format!("lock {}: {e}", path.display())),
+            }
+        }
+    }
+}
+
+/// Held while a land runs; dropping it (or the process ending) lets the next one in.
+pub struct LandLock {
+    _file: File,
+}
+
+/// The guard's answer for one land.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// `main` is the landed commit or descends from it.
+    FastForward,
+    /// No ref yet and `--init`: what the place holds now counts as landed.
+    Init,
+    /// The ancestry check was skipped (`--force`).
+    Forced,
+    /// Refused (exit 2), with what to do.
+    Refused(String),
+}
+
+impl Verdict {
+    pub fn word(&self) -> &'static str {
+        match self {
+            Verdict::FastForward => "fastForward",
+            Verdict::Init => "init",
+            Verdict::Forced => "forced",
+            Verdict::Refused(_) => "refused",
+        }
+    }
+}
+
+/// Decides whether `main` may land on top of `landed`.
+pub fn guard(repo: &Repo, place: u64, branch: &str, main: &str, landed: Option<&str>, init: bool, force: bool) -> Result<Verdict, String> {
+    let short = |c: &str| c.chars().take(7).collect::<String>();
+    match landed {
+        None if init => Ok(Verdict::Init),
+        None if force => Ok(Verdict::Forced),
+        None => Ok(Verdict::Refused(format!(
+            "place {place} has never been landed (no {}). Run `gate land --init` once: it treats what the place holds now as landed and lands {branch} {}",
+            landed_ref(place),
+            short(main)
+        ))),
+        Some(prev) if init => Ok(Verdict::Refused(format!(
+            "place {place} is already landed ({branch} {} is recorded in {}); run gate land without --init",
+            short(prev),
+            landed_ref(place)
+        ))),
+        Some(prev) => {
+            if repo.descends(prev, main)? {
+                Ok(Verdict::FastForward)
+            } else if force {
+                Ok(Verdict::Forced)
+            } else {
+                Ok(Verdict::Refused(format!(
+                    "{branch} moved since the last land: {branch} {} doesn't contain {}, the commit last landed into place {place}, so landing it would revert what that land delivered. Merge {branch} into your branch, re-test, fast-forward {branch}, land again",
+                    short(main),
+                    short(prev)
+                )))
+            }
+        }
+    }
+}
+
+/// The build command for a land, and where it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Build {
+    /// None: nothing to build (a Luau project whose files are the build).
+    pub command: Option<String>,
+    /// `flag`, `project` (`gate.land.build` in the project file), `package.json`, or `none`.
+    pub source: &'static str,
+}
+
+/// Picks the build command: `--build` first (empty means none), then the project file's
+/// `gate.land.build`, then package.json's `build` script (with an install first), else none.
+pub fn build_command(project_file: &Path, flag: Option<&str>) -> Result<Build, String> {
+    let some = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
+    if let Some(f) = flag {
+        return Ok(Build { command: some(f), source: "flag" });
+    }
+    let text = std::fs::read_to_string(project_file).map_err(|e| format!("read {}: {e}", project_file.display()))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", project_file.display()))?;
+    if let Some(b) = v.pointer("/gate/land/build") {
+        let s = b.as_str().ok_or_else(|| format!("{}: gate.land.build must be a string (a shell command, or \"\" for none)", project_file.display()))?;
+        return Ok(Build { command: some(s), source: "project" });
+    }
+    let folder = project_file.parent().unwrap_or(Path::new("."));
+    let pkg = folder.join("package.json");
+    if let Ok(text) = std::fs::read_to_string(&pkg) {
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", pkg.display()))?;
+        if v.pointer("/scripts/build").is_some() {
+            let bun = folder.join("bun.lock").exists() || folder.join("bun.lockb").exists();
+            let cmd = if bun { "bun install && bun run build" } else { "npm install && npm run build" };
+            return Ok(Build { command: Some(cmd.into()), source: "package.json" });
+        }
+    }
+    Ok(Build { command: None, source: "none" })
+}
+
+/// Runs `command` through the shell in `dir`. Its output goes to stderr (stdout stays one JSON
+/// object in `--json` mode).
+pub fn run_build(command: &str, dir: &Path) -> Result<(), String> {
+    let mut c = shell(command);
+    c.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::from(std::io::stderr())).stderr(Stdio::inherit());
+    let status = c.status().map_err(|e| format!("couldn't run the build `{command}`: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the build `{command}` failed in {} ({status}); its output is above. Fix main's build (or set the command with --build or gate.land.build in the project file) and land again",
+            dir.display()
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn shell(command: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = Command::new("cmd");
+    c.raw_arg(format!("/D /S /C \"{command}\""));
+    c
+}
+
+#[cfg(not(windows))]
+fn shell(command: &str) -> Command {
+    let mut c = Command::new("sh");
+    c.arg("-c").arg(command);
+    c
+}
+
+/// The commit last landed into `place` from the repo holding `project_file`, if any. For the
+/// direct-push warning; any git trouble reads as "not landed".
+pub fn landed_for_project(project_file: &Path, place: u64) -> Option<String> {
+    let folder = project_file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let spec = format!("{}^{{commit}}", landed_ref(place));
+    git(folder, &["rev-parse", "--verify", "--quiet", &spec]).ok().filter(|s| !s.is_empty())
+}
+
+/// `project` (in the worktree at `here`) relative to the worktree's top.
+pub fn project_rel(here: &Path, project: &Path) -> Result<PathBuf, String> {
+    project.strip_prefix(here).map(Path::to_path_buf).map_err(|_| {
+        format!("{} isn't inside this worktree ({}); pass --project with a project file in the repo", project.display(), here.display())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gate-land-unit-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn build_command_order() {
+        let d = scratch("build");
+        let pf = d.join("default.project.json");
+        std::fs::write(&pf, r#"{"name":"t","tree":{}}"#).unwrap();
+        // nothing to build in a Luau project
+        assert_eq!(build_command(&pf, None).unwrap(), Build { command: None, source: "none" });
+        // package.json with a build script: npm, or bun when bun's lockfile is there
+        std::fs::write(d.join("package.json"), r#"{"scripts":{"build":"rbxtsc"}}"#).unwrap();
+        assert_eq!(build_command(&pf, None).unwrap().command.as_deref(), Some("npm install && npm run build"));
+        std::fs::write(d.join("bun.lock"), "").unwrap();
+        assert_eq!(build_command(&pf, None).unwrap(), Build { command: Some("bun install && bun run build".into()), source: "package.json" });
+        // the project file's gate.land.build wins, "" meaning none
+        std::fs::write(&pf, r#"{"name":"t","gate":{"land":{"build":"make out"}},"tree":{}}"#).unwrap();
+        assert_eq!(build_command(&pf, None).unwrap(), Build { command: Some("make out".into()), source: "project" });
+        std::fs::write(&pf, r#"{"name":"t","gate":{"land":{"build":""}},"tree":{}}"#).unwrap();
+        assert_eq!(build_command(&pf, None).unwrap(), Build { command: None, source: "project" });
+        std::fs::write(&pf, r#"{"name":"t","gate":{"land":{"build":3}},"tree":{}}"#).unwrap();
+        assert!(build_command(&pf, None).unwrap_err().contains("must be a string"));
+        // and --build wins over everything
+        assert_eq!(build_command(&pf, Some("x")).unwrap(), Build { command: Some("x".into()), source: "flag" });
+        assert_eq!(build_command(&pf, Some(" ")).unwrap(), Build { command: None, source: "flag" });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
