@@ -26,7 +26,7 @@ cargo install --git https://github.com/StephenSHorton/gate gate
 gate plugin install        # writes Gate.lua into Studio's Plugins folder; restart Studio
 ```
 
-`gate plugin install` writes to `%LOCALAPPDATA%\Roblox\Plugins\Gate.lua` (Windows) or `~/Documents/Roblox/Plugins/Gate.lua` (Mac); `--path <dir>` writes elsewhere. The plugin is on by default: it connects by itself whenever a gate serve is running. The first request asks Studio for permission to reach `127.0.0.1`; allow it. The Gate button (Plugins tab) turns it off per place.
+`gate plugin install` writes to `%LOCALAPPDATA%\Roblox\Plugins\Gate.lua` (Windows) or `~/Documents/Roblox/Plugins/Gate.lua` (Mac); `--path <dir>` writes elsewhere. The plugin is on by default: it connects by itself whenever a gate serve is running. The first request asks Studio for permission to reach `127.0.0.1`; allow it. The Gate button (Plugins tab) opens the Gate panel: connection state, the gate version, the place's mirror and last push, what was landed and by whom, who else is in the place, the agents' copies on this PC and a log of what gate and its agents did. Its switch turns Gate off per place. (In copies the button is the switch and there is no panel.)
 
 ## Use
 

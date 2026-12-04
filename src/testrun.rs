@@ -736,6 +736,14 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
         push: None,
     };
     let reply = run.json();
+    let project_name = {
+        let p = &req.project;
+        match (p.parent().and_then(Path::file_name), p.file_name()) {
+            (Some(d), Some(f)) => format!("{}/{}", d.to_string_lossy(), f.to_string_lossy()),
+            _ => p.display().to_string(),
+        }
+    };
+    st.events.info(format!("gate test {id} started ({project_name})"));
     {
         let mut all = runs.lock();
         all.insert(id.clone(), run);
@@ -761,6 +769,7 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
         }
         gate.lock().unwrap_or_else(|e| e.into_inner()).forget_copy(&id);
         st.test_run(&id, false);
+        let mut line = None;
         runs.update(&id, |r| {
             if let Err(e) = outcome {
                 r.error.get_or_insert(e);
@@ -769,7 +778,21 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
                 r.error = Some("the test run ended without a result".into());
             }
             r.state = "done";
+            line = Some(match (&r.error, &r.result) {
+                (Some(e), _) => (true, format!("gate test {id}: {}", e.lines().next().unwrap_or(""))),
+                (None, Some(res)) => {
+                    let n = |k: &str| res[k].as_u64().unwrap_or(0);
+                    let failed = n("numFailed") + n("numFailedSuites");
+                    (failed > 0, format!("gate test {id}: {} passed, {} failed, {} suites", n("numPassed"), n("numFailed"), n("numSuites")))
+                }
+                (None, None) => (true, format!("gate test {id}: no result")),
+            });
         });
+        match line {
+            Some((true, l)) => st.events.warn(l),
+            Some((false, l)) => st.events.info(l),
+            None => {}
+        }
     });
     (200, reply)
 }

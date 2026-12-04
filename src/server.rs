@@ -143,6 +143,19 @@
 //!   jestPath, testPathPattern, testNamePattern, timeoutSecs}}`; no other session ever gets it.
 //! - `POST /gate/test` (CLI) starts a run, `GET /gate/test?id=` reads it, `POST /gate/test/result
 //!   {id, nonce, result}` (plugin) delivers the result; the first one wins.
+//!
+//! Protocol 7 adds the event log, for the Gate panel in the real place's Studio:
+//! - `GET /gate/events?since=<seq>` -> `{events: [{seq, at, level, text}], next}`: what serve saw
+//!   happen, oldest first (`events`, the last 500 kept): plugin sessions connected, refused and
+//!   gone quiet; pushes queued, applied (with counts) and refused; the landed record written;
+//!   world jobs; `gate test` runs started and their results; copy Studios starting, stopped (and
+//!   why: watchdog, boot timeout, exited) and stuck; mirror commits; mirror and git errors.
+//!   `seq` counts up from 1 for the serve's life, `at` is unix seconds, `level` is `info` or
+//!   `warn`. Ask again with `since=<next>` for only the new ones; a `since` beyond `next` (an
+//!   earlier serve's) answers from the oldest kept. Older serves answer 404: the panel then shows
+//!   no serve events.
+//! - Job reports (`gate push --json`, `gate status`) gain `queuedAt` and `finishedAt` (unix
+//!   seconds; `finishedAt` null while in flight). Additive.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -262,6 +275,8 @@ pub struct Session {
     pub features: Vec<String>,
     /// A one-shot `gate test` place (copy kind `test`): its pushes get the test changes.
     pub test: bool,
+    /// Its going quiet is in the event log already.
+    gone_noted: bool,
 }
 
 impl Session {
@@ -341,6 +356,80 @@ pub struct Job {
     late_ok: bool,
     /// Studio's report came after gate had marked the job failed.
     pub late: bool,
+    /// When the job was made, and when it finished (done or failed); `queuedAt`/`finishedAt`
+    /// in reports, unix seconds.
+    pub queued_at: SystemTime,
+    pub finished_at: Option<SystemTime>,
+}
+
+/// "push" or what else a job is, for the event log.
+fn job_noun(j: &Job) -> &'static str {
+    if j.world.is_some() {
+        "world job"
+    } else if !j.record.is_empty() {
+        "land record job"
+    } else {
+        "push"
+    }
+}
+
+/// The event line for a job Studio reported on, and whether it is a warning. None for record
+/// jobs that only read or lease (a land runs several; the one that writes the record says it).
+fn done_line(j: &Job) -> Option<(bool, String)> {
+    let ok = |r: &Value| r.get("ok").and_then(Value::as_bool) == Some(true);
+    let target = &j.target;
+    if let Some(w) = &j.world {
+        let failed = j.results.iter().filter(|r| r.get("error").is_some_and(|e| !e.is_null())).count();
+        let more = if failed > 0 { format!(", {failed} failed") } else { String::new() };
+        return Some((failed > 0, format!("world {} {} in {target}: {} unit(s){more}", w.kind, j.id, j.results.len())));
+    }
+    if !j.record.is_empty() {
+        for (i, op) in j.record.iter().enumerate() {
+            let r = j.results.get(i);
+            match op {
+                crate::record::RecordOp::LandRecord { value, .. } => {
+                    let sha: String = value.get("sha").and_then(Value::as_str).unwrap_or("?").chars().take(7).collect();
+                    let branch = value.get("branch").and_then(Value::as_str).map(|b| format!(" ({b})")).unwrap_or_default();
+                    return Some(match r {
+                        Some(r) if ok(r) => (false, format!("landed {sha}{branch} into {target}")),
+                        r => {
+                            let why = r.and_then(|r| r.get("reason")).and_then(Value::as_str).unwrap_or("no answer");
+                            (true, format!("land record {sha} for {target} not written: {why}"))
+                        }
+                    });
+                }
+                crate::record::RecordOp::LandMinGate { value, .. } if r.is_some_and(ok) => {
+                    return Some((false, format!("{target}: GateMinGate set to {value}")));
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+    let mut applied = 0;
+    let mut existed = 0;
+    let mut failed = 0;
+    for r in &j.results {
+        if r.get("existed").and_then(Value::as_bool) == Some(true) {
+            existed += 1;
+        } else if ok(r) {
+            applied += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    let mut line = format!("push {} applied in {target}: {applied} changed", j.id);
+    if existed > 0 {
+        line += &format!(", {existed} already there");
+    }
+    if failed > 0 {
+        line += &format!(", {failed} not applied");
+    }
+    Some((failed > 0, line))
+}
+
+fn unix(t: SystemTime) -> f64 {
+    t.duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
 /// A world job's payload (`gate world`, design `world.md` W2/W3): what the plugin is sent,
@@ -399,6 +488,7 @@ impl Job {
             return json!({
                 "kind": "world", "worldKind": w.kind, "job": self.id, "state": self.state, "target": self.target.to_string(),
                 "copy": self.target.copy(), "results": self.results, "blobs": blobs, "error": self.error, "late": self.late,
+                "queuedAt": unix(self.queued_at), "finishedAt": self.finished_at.map(unix),
             });
         }
         if !self.record.is_empty() {
@@ -406,7 +496,7 @@ impl Job {
             return json!({
                 "kind": "record", "job": self.id, "state": self.state, "placeId": self.target.place(),
                 "target": self.target.to_string(), "ops": self.record.len(), "results": self.results,
-                "error": self.error, "late": self.late,
+                "error": self.error, "late": self.late, "queuedAt": unix(self.queued_at), "finishedAt": self.finished_at.map(unix),
             });
         }
         json!({
@@ -415,6 +505,7 @@ impl Job {
             "ops": self.ops.len(), "applied": applied,
             "failed": failed, "refused": self.refused, "unchanged": self.unchanged + existed,
             "merged": self.merged, "error": self.error, "project": self.project, "late": self.late,
+            "queuedAt": unix(self.queued_at), "finishedAt": self.finished_at.map(unix),
         })
     }
 
@@ -432,7 +523,7 @@ const JOB_TIMEOUT: Duration = Duration::from_secs(120);
 const HISTORY: usize = 32;
 
 /// What to tell someone whose push found no Studio.
-pub const NO_STUDIO: &str = "no Studio is connected to this gate serve. Open the place in Studio; the Gate plugin connects by itself (run `gate plugin install` and restart Studio if it isn't installed, and check the Gate button on the Plugins tab is on)";
+pub const NO_STUDIO: &str = "no Studio is connected to this gate serve. Open the place in Studio; the Gate plugin connects by itself (run `gate plugin install` and restart Studio if it isn't installed, and check Gate is on: the switch in the Gate panel, opened by the Gate button on the Plugins tab)";
 
 /// `fs::canonicalize` without Windows' `\\?\` prefix, which git and people don't read.
 pub fn canonical(p: &Path) -> std::io::Result<PathBuf> {
@@ -711,6 +802,22 @@ fn dry_report(route: &Route, plan: &deliver::PlanOut) -> Value {
 /// `POST /gate/push` for a shared Gate: route and plan without the lock, then install the job
 /// only if nothing changed meanwhile.
 pub fn push(gate: &Mutex<Gate>, body: &[u8]) -> (u16, Value) {
+    let (code, v) = push_planned(gate, body);
+    // A refusal is news; a `retry` is a wait the caller is already handling.
+    if code != 200 && v["retry"] != true {
+        let why = v["error"].as_str().unwrap_or("refused");
+        let project = serde_json::from_slice::<Value>(body).ok().and_then(|b| b["project"].as_str().map(String::from)).unwrap_or_default();
+        let project = Path::new(&project);
+        let name = match (project.parent().and_then(Path::file_name), project.file_name()) {
+            (Some(d), Some(f)) => format!(" from {}/{}", d.to_string_lossy(), f.to_string_lossy()),
+            _ => String::new(),
+        };
+        gate.lock().unwrap().events().warn(format!("push{name} refused: {why}"));
+    }
+    (code, v)
+}
+
+fn push_planned(gate: &Mutex<Gate>, body: &[u8]) -> (u16, Value) {
     let req = match push_request(body) {
         Ok(r) => r,
         Err(e) => return e,
@@ -803,6 +910,10 @@ pub struct Gate {
     pub tests: Arc<crate::testrun::Runs>,
     /// The `test` op waiting for each test copy's plugin (sent once, by `outbox`).
     test_ops: BTreeMap<String, Value>,
+    /// The event log when no `studios` holds one (see [`Gate::events`]).
+    own_events: Arc<crate::events::Events>,
+    /// The last refusal logged per place or copy: a plugin retrying every 5 s logs it once.
+    refusals: BTreeMap<String, String>,
 }
 
 /// The `copy` part of a protocol 5 `begin`: the copy's `ServerStorage` marker.
@@ -928,6 +1039,17 @@ impl Gate {
             first_pushes: vec![],
             tests: Arc::new(crate::testrun::Runs::default()),
             test_ops: BTreeMap::new(),
+            own_events: Arc::default(),
+            refusals: BTreeMap::new(),
+        }
+    }
+
+    /// Serve's event log (`GET /gate/events`): the copy supervisor's when this serve runs
+    /// copies, so its Studio events and the Gate's share one sequence; else the Gate's own.
+    pub fn events(&self) -> &crate::events::Events {
+        match &self.studios {
+            Some(st) => &st.events,
+            None => &self.own_events,
         }
     }
 
@@ -940,6 +1062,10 @@ impl Gate {
                 json!({"gate": env!("CARGO_PKG_VERSION"), "protocol": crate::PROTOCOL, "places": self.places}),
             ),
             ("GET", "/gate/status") => (200, self.status()),
+            ("GET", "/gate/events") => {
+                let since = query(url, "since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                (200, self.events().json_since(since))
+            }
             ("POST", "/gate/begin") => match serde_json::from_slice::<Begin>(body) {
                 Ok(b) => self.begin(b),
                 Err(e) => (400, json!({"error": format!("bad begin: {e}")})),
@@ -1070,7 +1196,30 @@ impl Gate {
         Ok(entry)
     }
 
+    /// `begin`, and its event: who connected, or why not (once per refusal, not per retry).
     fn begin(&mut self, b: Begin) -> (u16, Value) {
+        let (key, what) = match &b.copy {
+            Some(m) => (format!("copy:{}", m.id), format!("copy {}", m.id)),
+            None if b.place_name.is_empty() => (format!("place:{}", b.place_id), format!("place {}", b.place_id)),
+            None => (format!("place:{}", b.place_id), format!("{} ({})", b.place_name, b.place_id)),
+        };
+        let user = b.user_id.filter(|u| *u != 0);
+        let (code, v) = self.begin_session(b);
+        if code == 200 {
+            self.refusals.remove(&key);
+            let by = user.map(|u| format!(" (user {u})")).unwrap_or_default();
+            self.events().info(format!("{what} connected{by}"));
+        } else {
+            let why = v["error"].as_str().unwrap_or("refused").to_string();
+            if self.refusals.get(&key) != Some(&why) {
+                self.events().warn(format!("refused {what}: {why}"));
+                self.refusals.insert(key, why);
+            }
+        }
+        (code, v)
+    }
+
+    fn begin_session(&mut self, b: Begin) -> (u16, Value) {
         if b.protocol != crate::PROTOCOL {
             let todo = if b.protocol < crate::PROTOCOL {
                 "run `gate plugin install` and restart Studio"
@@ -1175,6 +1324,7 @@ impl Gate {
                 gate_attrs: if source_place.is_none() { record_attrs(b.gate_attrs) } else { BTreeMap::new() },
                 features: b.features,
                 test,
+                gone_noted: false,
             },
         );
         let mut v = json!({"ok": true, "session": id, "target": target.to_string()});
@@ -1336,7 +1486,21 @@ impl Gate {
         for (target, why) in expired {
             let mut j = self.jobs.remove(&target).unwrap();
             j.give_up(why);
+            self.events().warn(format!("{} {} to {target} failed: {why}", job_noun(&j), j.id));
             self.archive(j);
+        }
+        let mut lost = vec![];
+        for s in self.sessions.values_mut() {
+            if !s.gone_noted && !s.live() {
+                s.gone_noted = true;
+                lost.push(match &s.target {
+                    Target::Copy(id) => format!("copy {id}"),
+                    Target::Place(_) => label(s),
+                });
+            }
+        }
+        for what in lost {
+            self.events().info(format!("{what} disconnected"));
         }
         let due: Vec<(Target, String)> = self
             .sessions
@@ -1380,7 +1544,13 @@ impl Gate {
                 if let Some(sha) = done {
                     self.commits += 1;
                     st.commits += 1;
+                    let first = message.lines().next().unwrap_or("").to_string();
+                    let short: String = sha.chars().take(7).collect();
                     st.last_commit = Some(sha);
+                    match &self.studios {
+                        Some(x) => x.events.info(format!("mirror {short}: {first}")),
+                        None => self.own_events.info(format!("mirror {short}: {first}")),
+                    }
                     if self.push {
                         self.push_owed.insert(branch);
                     }
@@ -1395,12 +1565,26 @@ impl Gate {
                 s.mark_dirty();
                 s.first_dirty = Some(Instant::now());
                 st.last_error = Some(e.clone());
+                match &self.studios {
+                    Some(x) => x.events.warn_once(format!("mirror commit for place {place_id} failed: {e}")),
+                    None => self.own_events.warn_once(format!("mirror commit for place {place_id} failed: {e}")),
+                }
                 self.last_error = Some(e);
             }
         }
     }
 
+    /// A job's report came in: one event saying what it did.
+    fn note_done(&self, j: &Job) {
+        match done_line(j) {
+            Some((true, line)) => self.events().warn(line),
+            Some((false, line)) => self.events().info(line),
+            None => {}
+        }
+    }
+
     fn archive(&mut self, mut job: Job) {
+        job.finished_at.get_or_insert_with(SystemTime::now);
         if let Some(w) = job.world.as_deref_mut() {
             w.outgoing.clear();
             w.parts.clear();
@@ -1506,11 +1690,18 @@ impl Gate {
             project: route.project,
             late_ok: false,
             late: false,
+            queued_at: SystemTime::now(),
+            finished_at: None,
         };
         let report = job.report();
+        let from = job.project.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let parent = job.project.parent().and_then(Path::file_name).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let refused = if job.refused.is_empty() { String::new() } else { format!(", {} refused", job.refused.len()) };
         if job.state == JobState::Done {
+            self.events().info(format!("push {} to {target} from {parent}/{from}: nothing to change{refused}", job.id));
             self.archive(job);
         } else {
+            self.events().info(format!("push {} to {target} from {parent}/{from}: {} ops queued{refused}", job.id, job.ops.len()));
             self.jobs.insert(target, job);
         }
         (200, report)
@@ -1580,6 +1771,8 @@ impl Gate {
             project: PathBuf::new(),
             late_ok: false,
             late: false,
+            queued_at: SystemTime::now(),
+            finished_at: None,
         };
         let report = job.report();
         self.jobs.insert(target, job);
@@ -1672,6 +1865,8 @@ impl Gate {
             project: PathBuf::new(),
             late_ok: false,
             late: false,
+            queued_at: SystemTime::now(),
+            finished_at: None,
         };
         let report = job.report();
         self.jobs.insert(target, job);
@@ -1818,6 +2013,7 @@ impl Gate {
             let mut j = self.jobs.remove(&target).unwrap();
             j.results = results;
             j.state = JobState::Done;
+            self.note_done(&j);
             self.archive(j);
             return (200, json!({"ok": true}));
         }
@@ -1828,6 +2024,10 @@ impl Gate {
             j.late = true;
             j.late_ok = false;
             j.error = None;
+            j.finished_at = Some(SystemTime::now());
+            if let Some((_, line)) = done_line(j) {
+                self.events().info(format!("{line} (late)"));
+            }
             return (200, json!({"ok": true, "late": true}));
         }
         if current.is_none() {
@@ -2046,7 +2246,9 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
                     for branch in branches {
                         let result = git_push(&dir, &branch);
                         if let Err(e) = result {
-                            gate.lock().unwrap().last_error = Some(e);
+                            let mut g = gate.lock().unwrap();
+                            g.events().warn_once(format!("git push of {branch} failed: {e}"));
+                            g.last_error = Some(e);
                         }
                     }
                 }

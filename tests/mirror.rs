@@ -1086,3 +1086,29 @@ fn old_plugin_protocol_is_refused_with_what_to_do() {
     assert_eq!(code, 400);
     assert!(v["error"].as_str().unwrap().contains("start `gate serve` again"), "{v}");
 }
+
+/// Protocol 7's event log on a serve without copies: sessions, refusals (once, not per retry)
+/// and mirror commits, with `since` paging.
+#[test]
+fn events_log_sessions_refusals_and_commits() {
+    let r = start(Some(100), 50);
+    assert_eq!(get(&r, "/gate/events"), json!({"events": [], "next": 1}));
+    for _ in 0..3 {
+        let (code, _) = post(&r, "/gate/begin", json!({"protocol": gate::PROTOCOL, "placeId": 200, "placeName": "Other"}));
+        assert_eq!(code, 409);
+    }
+    let s = begin(&r, 100);
+    let (c, v) = post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "Config", "return 1")], "initialDone": true}));
+    assert_eq!(c, 200, "{v}");
+    let ev = get(&r, "/gate/events?since=0");
+    let texts: Vec<String> = ev["events"].as_array().unwrap().iter().map(|e| format!("{} {}", e["level"].as_str().unwrap(), e["text"].as_str().unwrap())).collect();
+    assert_eq!(texts.iter().filter(|t| t.starts_with("warn refused Other (200): this gate serves places [100]")).count(), 1, "{texts:#?}");
+    assert!(texts.iter().any(|t| t == "info Test Place (100) connected (user 7)"), "{texts:#?}");
+    assert!(texts.iter().any(|t| t.starts_with("info mirror ") && t.contains("Snapshot of Test Place (100)")), "{texts:#?}");
+    assert!(ev["events"][0]["at"].as_f64().unwrap() > 1.7e9);
+    let next = ev["next"].as_u64().unwrap();
+    assert_eq!(next as usize, texts.len() + 1);
+    assert_eq!(get(&r, &format!("/gate/events?since={next}"))["events"], json!([]));
+    // a since from an earlier serve (beyond next) starts over
+    assert_eq!(get(&r, "/gate/events?since=99999")["events"].as_array().unwrap().len(), texts.len());
+}

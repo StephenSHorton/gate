@@ -490,6 +490,37 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     up("quiet");
     assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": true}));
     assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": false}));
+
+    // the event log (protocol 7): the Gate's and the copy supervisor's events in one sequence
+    let ev = get(&r.base, "/gate/events?since=0");
+    let texts: Vec<(String, String)> = ev["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["level"].as_str().unwrap().to_string(), e["text"].as_str().unwrap().to_string()))
+        .collect();
+    let has = |level: &str, part: &str| texts.iter().any(|(l, t)| l == level && t.contains(part));
+    for (level, part) in [
+        ("info", "copy boot: Studio starting"),
+        ("warn", "refused copy boot: plugin speaks protocol 5"),
+        ("warn", "copy boot: Studio stopped: boot timeout"),
+        ("info", "copy live connected"),
+        ("info", "to copy:live from wt/default.project.json"),
+        ("info", "applied in copy:live"),
+        ("warn", "copy quiet: stuck"),
+        ("info", "copy live: Studio stopped"),
+    ] {
+        assert!(has(level, part), "no {level} event with {part:?} in {texts:#?}");
+    }
+    // the boot timeout's log tail stays out of the one-line event
+    assert!(!texts.iter().any(|(_, t)| t.contains("log line")), "{texts:#?}");
+    let seqs: Vec<u64> = ev["events"].as_array().unwrap().iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1) && seqs[0] == 1, "{seqs:?}");
+    let next = ev["next"].as_u64().unwrap();
+    assert_eq!(next, seqs.last().unwrap() + 1);
+    assert_eq!(get(&r.base, &format!("/gate/events?since={next}"))["events"], json!([]));
+    let tail = get(&r.base, &format!("/gate/events?since={}", next - 2));
+    assert_eq!(tail["events"].as_array().unwrap().len(), 2, "{tail}");
 }
 
 /// Activity over the wire: a copy's plugin reports play and edits in its `scripts` posts, the

@@ -10,7 +10,8 @@
 -- script changed class) replaces one of gate's own instances and moves its children across.
 --
 -- On by default: it connects whenever a gate serve is running, and stays quiet when none is.
--- Turn it off per place with the Gate toolbar button (Plugins tab); it remembers that.
+-- In the real place the Gate toolbar button (Plugins tab) opens the Gate panel, whose switch
+-- turns it off per place (remembered); in copies there is no panel and the button is the switch.
 -- Only one Studio per place needs it: Team Create already brings everyone's edits to that one.
 --
 -- Copies (protocol 5): a local copy gate made carries ServerStorage attributes GateCopy (its id)
@@ -40,6 +41,14 @@
 -- and calls EndTest. The edit-mode side posts what ExecuteRunModeAsync returned as well; gate
 -- serve takes the first. The args are under `gate` and never set `test = true`, so other test
 -- runner plugins (jest-roblox's) stand down.
+--
+-- The Gate panel (protocol 7): a dock widget, made only in the real place's edit DataModel
+-- (never in copies, test places or Play), showing the connection, the place's mirror and last
+-- push, the landed record (read from ServerStorage itself), who is in the place (Players in
+-- Team Create), the agents' copies on this PC and a log: this plugin's own lines and serve's
+-- events (GET /gate/events). It polls serve only while it is open and Gate is on, on its own
+-- task, and writes nothing to the place. Tests: in a copy, ServerStorage attribute
+-- GatePanelTest = true makes it there too, open.
 
 local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
@@ -215,7 +224,7 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 	return
 end
 
-local PROTOCOL = 6
+local PROTOCOL = 7
 local STAMP = "GateHash"
 -- Set on every container gate creates (or adopts): gate may delete it again once it is empty.
 local DIR_MARK = "GateFolder"
@@ -496,14 +505,31 @@ local function serverNow(): number
 	return DateTime.now().UnixTimestampMillis / 1000
 end
 
+-- The panel's shared state: its log ring (this plugin's lines, then serve's events) and the
+-- widget once made. The UI lives in makePanel at the bottom.
+local Panel: { [string]: any } = { lines = {}, widget = nil, onLine = nil }
+local LOG_KEEP = 300
+function Panel.log(level: string, text: string, at: number?)
+	local entry = { at = at or os.time(), level = level, text = text }
+	table.insert(Panel.lines, entry)
+	if #Panel.lines > LOG_KEEP then
+		table.remove(Panel.lines, 1)
+	end
+	if Panel.onLine then
+		Panel.onLine(entry)
+	end
+end
+
 local function say(msg: string)
 	print("[Gate] " .. msg)
+	Panel.log("info", msg)
 end
 
 local function problem(msg: string)
 	if msg ~= lastProblem then
 		lastProblem = msg
 		warn("[Gate] " .. msg)
+		Panel.log("warn", msg)
 	end
 end
 
@@ -2063,7 +2089,9 @@ local function start()
 	running = true
 	generation += 1
 	local my = generation
-	button:SetActive(true)
+	if not Panel.widget then
+		button:SetActive(true)
+	end
 	for _, svc in rootList do
 		for _, d in svc:GetDescendants() do
 			if isScript(d) then
@@ -2138,7 +2166,9 @@ local function stop()
 	running = false
 	generation += 1
 	session = nil
-	button:SetActive(false)
+	if not Panel.widget then
+		button:SetActive(false)
+	end
 	for _, c in connections do
 		c:Disconnect()
 	end
@@ -2147,8 +2177,9 @@ local function stop()
 	table.clear(folders)
 end
 
-button.Click:Connect(function()
-	if running then
+-- Gate on or off for this place (remembered).
+local function setOn(on: boolean)
+	if not on then
 		stop()
 		plugin:SetSetting(SETTING, false)
 		say("off for this place")
@@ -2156,9 +2187,659 @@ button.Click:Connect(function()
 		plugin:SetSetting(SETTING, true)
 		start()
 	end
+end
+
+button.Click:Connect(function()
+	if Panel.widget then
+		Panel.widget.Enabled = not Panel.widget.Enabled
+	else
+		setOn(not running)
+	end
 end)
 
-plugin.Unloading:Connect(stop)
+plugin.Unloading:Connect(function()
+	Panel.unloading = true
+	stop()
+end)
+
+-- The Gate panel ---------------------------------------------------------------------------------
+-- A dock widget for the person at the real place. Reads only: serve's status and events (while
+-- open and on), the place's own landed record and Players. Writes nothing to the place.
+
+local function makePanel()
+	local Players = game:GetService("Players")
+	local studio = settings().Studio
+	local info = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Right, false, false, 320, 420, 240, 200)
+	local widget = plugin:CreateDockWidgetPluginGui("GatePanel", info)
+	widget.Title = "Gate"
+	widget.Name = "GatePanel"
+	widget.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+	-- Colours come from Studio's theme, and are painted again when it changes.
+	local FALLBACK = {
+		MainBackground = Color3.fromRGB(46, 46, 46),
+		DiffTextAddition = Color3.fromRGB(92, 184, 92),
+		WarningText = Color3.fromRGB(255, 196, 0),
+		ErrorText = Color3.fromRGB(255, 68, 68),
+	}
+	local function color(name: string, modifier: string?): Color3
+		local ok, c = pcall(function()
+			local mod = if modifier
+				then (Enum.StudioStyleGuideModifier :: any)[modifier]
+				else Enum.StudioStyleGuideModifier.Default
+			return studio.Theme:GetColor((Enum.StudioStyleGuideColor :: any)[name], mod)
+		end)
+		if ok and typeof(c) == "Color3" then
+			return c
+		end
+		return FALLBACK[name] or Color3.fromRGB(204, 204, 204)
+	end
+	local painted: { [Instance]: { [string]: { any } } } = setmetatable({}, { __mode = "k" }) :: any
+	local function paint(inst: Instance, prop: string, name: string, modifier: string?)
+		local props = painted[inst]
+		if not props then
+			props = {}
+			painted[inst] = props
+		end
+		props[prop] = { name, modifier }
+		(inst :: any)[prop] = color(name, modifier)
+	end
+	local function repaint()
+		for inst, props in painted do
+			for prop, p in props do
+				pcall(function()
+					(inst :: any)[prop] = color(p[1], p[2])
+				end)
+			end
+		end
+	end
+
+	local function new(class: string, props: { [string]: any }, parent: Instance?): any
+		local i = Instance.new(class)
+		for k, v in props do
+			(i :: any)[k] = v
+		end
+		if parent then
+			i.Parent = parent
+		end
+		return i
+	end
+	local function text(parent: Instance, props: { [string]: any }?, colorName: string?): any
+		local l = new("TextLabel", {
+			BackgroundTransparency = 1,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Font = Enum.Font.SourceSans,
+			TextSize = 14,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			TextWrapped = true,
+			Text = "",
+		})
+		for k, v in props or {} do
+			(l :: any)[k] = v
+		end
+		paint(l, "TextColor3", colorName or "MainText")
+		l.Parent = parent
+		return l
+	end
+	local function vbox(parent: Instance, gap: number, order: number): any
+		local f = new("Frame", {
+			BackgroundTransparency = 1,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			LayoutOrder = order,
+		}, parent)
+		new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, gap) }, f)
+		return f
+	end
+	local function pad(parent: Instance, px: number)
+		new("UIPadding", {
+			PaddingLeft = UDim.new(0, px),
+			PaddingRight = UDim.new(0, px),
+			PaddingTop = UDim.new(0, px),
+			PaddingBottom = UDim.new(0, px),
+		}, parent)
+	end
+	local function smallButton(parent: Instance, label: string, props: { [string]: any }): any
+		local b = new("TextButton", {
+			Text = label,
+			Font = Enum.Font.SourceSans,
+			TextSize = 13,
+			BorderSizePixel = 0,
+			AutoButtonColor = true,
+		}, nil)
+		for k, v in props do
+			(b :: any)[k] = v
+		end
+		new("UICorner", { CornerRadius = UDim.new(0, 3) }, b)
+		local stroke = new("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Thickness = 1 }, b)
+		paint(stroke, "Color", "ButtonBorder")
+		paint(b, "BackgroundColor3", "Button")
+		paint(b, "TextColor3", "ButtonText")
+		b.Parent = parent
+		return b
+	end
+
+	local bg = new("Frame", { Size = UDim2.fromScale(1, 1), BorderSizePixel = 0 }, widget)
+	paint(bg, "BackgroundColor3", "MainBackground")
+	local body = new("ScrollingFrame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 6,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		VerticalScrollBarInset = Enum.ScrollBarInset.ScrollBar,
+	}, bg)
+	paint(body, "ScrollBarImageColor3", "ScrollBar")
+	pad(body, 8)
+	new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 12) }, body)
+
+	-- Header: state, version, the on/off switch, and the current problem.
+	local header = vbox(body, 2, 1)
+	local top = new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 24), LayoutOrder = 1 }, header)
+	local dot = new("Frame", { Size = UDim2.fromOffset(10, 10), Position = UDim2.new(0, 0, 0.5, -5), BorderSizePixel = 0 }, top)
+	new("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
+	local stateLabel = text(top, {
+		Font = Enum.Font.SourceSansBold,
+		TextSize = 17,
+		Position = UDim2.fromOffset(17, 0),
+		Size = UDim2.new(1, -77, 1, 0),
+		AutomaticSize = Enum.AutomaticSize.None,
+		TextYAlignment = Enum.TextYAlignment.Center,
+		TextWrapped = false,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+	local switch = smallButton(top, "", {
+		Size = UDim2.fromOffset(52, 22),
+		Position = UDim2.new(1, -52, 0.5, -11),
+		Font = Enum.Font.SourceSansBold,
+		TextSize = 14,
+	})
+	local sub = text(header, { LayoutOrder = 2, TextSize = 13 }, "DimmedText")
+	local problemLine = text(header, { LayoutOrder = 3, Visible = false }, "ErrorText")
+
+	-- Sections: a title (with a count or a button at its right) over rows.
+	local function section(title: string, order: number): (any, any, any, any)
+		local f = vbox(body, 4, order)
+		local head = new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 1 }, f)
+		local t = text(head, {
+			Font = Enum.Font.SourceSansBold,
+			TextSize = 14,
+			Text = title,
+			Size = UDim2.new(1, -60, 1, -2),
+			AutomaticSize = Enum.AutomaticSize.None,
+			TextYAlignment = Enum.TextYAlignment.Center,
+			TextWrapped = false,
+		}, "DimmedText")
+		local rule = new("Frame", { Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1), BorderSizePixel = 0 }, head)
+		paint(rule, "BackgroundColor3", "Border")
+		local content = vbox(f, 2, 2)
+		return f, t, content, head
+	end
+	-- Rows {key, value, colour?}; key "" makes a full-width line. Rebuilt only when they change.
+	local sigs: { [Instance]: string } = {}
+	local function setRows(content: Instance, rows: { { any } })
+		local parts = {}
+		for _, r in rows do
+			table.insert(parts, tostring(r[1]) .. "\1" .. tostring(r[2]) .. "\1" .. tostring(r[3]))
+		end
+		local sig = table.concat(parts, "\2")
+		if sigs[content] == sig then
+			return
+		end
+		sigs[content] = sig
+		for _, c in content:GetChildren() do
+			if c:IsA("GuiObject") then
+				c:Destroy()
+			end
+		end
+		for i, r in rows do
+			local row = new("Frame", {
+				BackgroundTransparency = 1,
+				Size = UDim2.new(1, 0, 0, 0),
+				AutomaticSize = Enum.AutomaticSize.Y,
+				LayoutOrder = i,
+			}, content)
+			if r[1] == "" then
+				text(row, { Text = tostring(r[2]) }, r[3] or "MainText")
+			else
+				text(row, {
+					Text = tostring(r[1]),
+					Size = UDim2.new(0, 92, 0, 0),
+					TextWrapped = false,
+					TextTruncate = Enum.TextTruncate.AtEnd,
+				}, "DimmedText")
+				text(row, { Text = tostring(r[2]), Position = UDim2.fromOffset(96, 0), Size = UDim2.new(1, -96, 0, 0) }, r[3] or "MainText")
+			end
+		end
+	end
+
+	local _, _, placeRows = section("Place", 2)
+	local landedSection, _, landedRows = section("Landed", 3)
+	local peopleSection, peopleTitle, peopleRows = section("People here", 4)
+	local agentsSection, agentsTitle, agentsRows = section("Agents on this PC", 5)
+	local _, _, logContent, logHead = section("Log", 6)
+
+	-- Log: newest at the bottom; follows new lines unless scrolled up.
+	local clear = smallButton(logHead, "Clear", { Size = UDim2.fromOffset(44, 16), Position = UDim2.new(1, -44, 0, 0) })
+	local logFrame = new("ScrollingFrame", {
+		Size = UDim2.new(1, 0, 0, 260),
+		BorderSizePixel = 0,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollBarThickness = 6,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		VerticalScrollBarInset = Enum.ScrollBarInset.ScrollBar,
+	}, logContent)
+	paint(logFrame, "BackgroundColor3", "InputFieldBackground")
+	paint(logFrame, "ScrollBarImageColor3", "ScrollBar")
+	pad(logFrame, 4)
+	new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 1) }, logFrame)
+	local logLabels: { Instance } = {}
+	local logOrder = 0
+	local stick = true
+	local function bottom(): number
+		return math.max(0, logFrame.AbsoluteCanvasSize.Y - logFrame.AbsoluteWindowSize.Y)
+	end
+	local function addLine(e: { [string]: any })
+		logOrder += 1
+		local stamp = os.date("%H:%M:%S", math.floor(tonumber(e.at) or os.time()))
+		local l = text(logFrame, {
+			Font = Enum.Font.Code,
+			TextSize = 12,
+			LayoutOrder = logOrder,
+			Text = tostring(stamp) .. "  " .. tostring(e.text),
+		}, if e.level == "warn" then "WarningText" else "MainText")
+		table.insert(logLabels, l)
+		while #logLabels > LOG_KEEP do
+			table.remove(logLabels, 1):Destroy()
+		end
+	end
+	logFrame:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+		stick = logFrame.CanvasPosition.Y >= bottom() - 4
+	end)
+	logFrame:GetPropertyChangedSignal("AbsoluteCanvasSize"):Connect(function()
+		if stick then
+			logFrame.CanvasPosition = Vector2.new(0, bottom())
+		end
+	end)
+	clear.Activated:Connect(function()
+		for _, l in logLabels do
+			l:Destroy()
+		end
+		table.clear(logLabels)
+		table.clear(Panel.lines)
+		stick = true
+	end)
+
+	-- What the panel knows ------------------------------------------------------------------
+	local status: any = nil
+	local serveDown = false
+	local nextSeq = 0
+	local dirty = true
+	local me = 0
+	pcall(function()
+		me = StudioService:GetUserId()
+	end)
+	local names: { [number]: string | false } = {}
+	local function nameOf(userId: number): string?
+		local n = names[userId]
+		if n == nil then
+			names[userId] = false
+			task.spawn(function()
+				local ok, got = pcall(Players.GetNameFromUserIdAsync, Players, userId)
+				names[userId] = if ok and type(got) == "string" then got else "user " .. userId
+				dirty = true
+			end)
+			return nil
+		end
+		return if n then n else nil
+	end
+	local function nowUnix(): number
+		return DateTime.now().UnixTimestampMillis / 1000
+	end
+	local function ago(secs: number): string
+		secs = math.max(0, math.floor(secs))
+		if secs < 60 then
+			return secs .. "s ago"
+		elseif secs < 3600 then
+			return math.floor(secs / 60) .. "m ago"
+		elseif secs < 86400 then
+			return math.floor(secs / 3600) .. "h ago"
+		end
+		return math.floor(secs / 86400) .. "d ago"
+	end
+	local function short(path: any): string
+		if type(path) ~= "string" then
+			return ""
+		end
+		local parts = string.split(string.gsub(path, "\\", "/"), "/")
+		if #parts >= 2 then
+			return parts[#parts - 1] .. "/" .. parts[#parts]
+		end
+		return path
+	end
+	local function decode(textValue: string?): any
+		if not textValue then
+			return nil
+		end
+		local ok, v = pcall(HttpService.JSONDecode, HttpService, textValue)
+		return if ok and type(v) == "table" then v else nil
+	end
+	-- A push report in one line, and whether it needs a look.
+	local function pushLine(p: any): (string, boolean)
+		local failed = if type(p.failed) == "table" then #p.failed else 0
+		local refused = if type(p.refused) == "table" then #p.refused else 0
+		local line = "#" .. tostring(p.job) .. " " .. tostring(p.state)
+		if p.state == "done" then
+			line ..= ", " .. tostring(p.applied or 0) .. " changed"
+		end
+		if failed > 0 then
+			line ..= ", " .. failed .. " not applied"
+		end
+		if refused > 0 then
+			line ..= ", " .. refused .. " refused"
+		end
+		local at = tonumber(p.finishedAt) or tonumber(p.queuedAt)
+		if at then
+			line ..= ", " .. ago(nowUnix() - at)
+		end
+		return line, failed > 0 or refused > 0 or p.state == "failed"
+	end
+
+	local function poll()
+		local ok, code, v = request("GET", "status")
+		if ok and type(v) == "table" then
+			status = v
+			serveDown = false
+		else
+			status = nil
+			serveDown = code == 0
+			return
+		end
+		-- an older serve has no event log (404): it just shows none
+		local okE, _, e = request("GET", "events?since=" .. nextSeq)
+		if okE and type(e) == "table" and type(e.events) == "table" then
+			for _, ev in e.events do
+				if type(ev) == "table" and type(ev.text) == "string" then
+					Panel.log(if ev.level == "warn" then "warn" else "info", ev.text, tonumber(ev.at))
+				end
+			end
+			if type(e.next) == "number" then
+				nextSeq = e.next
+			end
+		end
+	end
+
+	-- Drawing --------------------------------------------------------------------------------
+	local function refresh()
+		dirty = false
+		-- header
+		local word, tone
+		if not running then
+			word, tone = "Off", "DimmedText"
+		elseif session and not lastProblem then
+			word, tone = "Connected", "DiffTextAddition"
+		elseif not session and serveDown then
+			word, tone = "Not running (no gate serve)", "DimmedText"
+		elseif lastProblem then
+			word, tone = "Problem", "ErrorText"
+		else
+			word, tone = "Connecting", "WarningText"
+		end
+		stateLabel.Text = word
+		paint(dot, "BackgroundColor3", tone)
+		switch.Text = if running then "On" else "Off"
+		paint(switch, "BackgroundColor3", if running then "MainButton" else "Button")
+		paint(switch, "TextColor3", if running then "BrightText" else "ButtonText")
+		local subParts = {}
+		if running and status then
+			local v = "gate " .. tostring(status.gate) .. ", protocol " .. tostring(status.protocol)
+			if status.protocol ~= PROTOCOL then
+				v ..= " (plugin " .. PROTOCOL .. ")"
+			end
+			table.insert(subParts, v)
+		end
+		table.insert(subParts, game.Name)
+		sub.Text = table.concat(subParts, "  |  ")
+		problemLine.Visible = running and lastProblem ~= nil
+		problemLine.Text = lastProblem or ""
+
+		-- place: serve's view of this place (or, in a test copy, of the copy)
+		local entry: any = nil
+		if status then
+			if IS_COPY then
+				for _, c in status.copies or {} do
+					if c.id == COPY_ID then
+						entry = if type(c.session) == "table" then c.session else {}
+						entry.push = c.push
+						entry.project = c.project
+					end
+				end
+			else
+				for _, p in status.places or {} do
+					if p.placeId == game.PlaceId then
+						entry = p
+					end
+				end
+			end
+		end
+		local rows = {}
+		local count = 0
+		for _ in tracked do
+			count += 1
+		end
+		table.insert(rows, { "Scripts", if entry and entry.scripts then entry.scripts else count })
+		if entry and not IS_COPY then
+			local commits = tostring(entry.commits or 0)
+			if type(entry.lastCommit) == "string" then
+				commits ..= ", last " .. string.sub(entry.lastCommit, 1, 7)
+			end
+			table.insert(rows, { "Mirror", commits })
+		end
+		if entry and type(entry.push) == "table" then
+			local line, bad = pushLine(entry.push)
+			table.insert(rows, { "Last push", line, if bad then "WarningText" else nil })
+		end
+		if entry and entry.project then
+			table.insert(rows, { "Project", short(entry.project) })
+		end
+		if entry and type(entry.lastError) == "string" then
+			table.insert(rows, { "Mirror error", entry.lastError, "ErrorText" })
+		end
+		if status and type(status.lastError) == "string" and not (entry and entry.lastError == status.lastError) then
+			table.insert(rows, { "Serve error", status.lastError, "ErrorText" })
+		end
+		setRows(placeRows, rows)
+
+		-- landed: the place's own record
+		rows = {}
+		local now = serverNow()
+		local repos = {}
+		for name in ServerStorage:GetAttributes() do
+			local repo = string.match(name, "^GateLanded_(.+)$")
+			if repo and isRecordAttr(name) then
+				table.insert(repos, repo)
+			end
+		end
+		table.sort(repos)
+		for _, repo in repos do
+			local r = decode(attrText("GateLanded_" .. repo))
+			if #repos > 1 then
+				table.insert(rows, { "Repo", repo })
+			end
+			if r then
+				local what = string.sub(tostring(r.sha or "?"), 1, 7)
+				if type(r.branch) == "string" then
+					what ..= " " .. r.branch
+				end
+				if type(r.at) == "number" then
+					what ..= ", " .. ago(now - r.at)
+				end
+				table.insert(rows, { "Landed", what })
+				local by = type(r.by) == "table" and r.by or {}
+				local who = if type(by.userId) == "number" and by.userId ~= 0 then nameOf(by.userId) or "..." else nil
+				if type(by.machine) == "string" then
+					who = (if who then who .. " on " else "") .. by.machine
+				end
+				if who then
+					table.insert(rows, { "By", who })
+				end
+				if type(r.project) == "string" then
+					table.insert(rows, { "Project", r.project })
+				end
+			else
+				table.insert(rows, { "Landed", "unreadable record", "WarningText" })
+			end
+			local lease = decode(attrText("GateLandLease_" .. repo))
+			if lease and type(lease["until"]) == "number" and lease["until"] > now then
+				table.insert(rows, { "Landing now", tostring(lease.holder or lease.landId or "?"), "WarningText" })
+			end
+		end
+		local minGate = attrText(MIN_GATE)
+		if minGate then
+			table.insert(rows, { "Min gate", minGate })
+		end
+		landedSection.Visible = #rows > 0
+		setRows(landedRows, rows)
+
+		-- people in the place (Team Create collaborators are Players in edit)
+		rows = {}
+		local people = Players:GetPlayers()
+		for _, p in people do
+			local n = if p.DisplayName ~= "" and p.DisplayName ~= p.Name then p.DisplayName .. " (@" .. p.Name .. ")" else p.Name
+			if p.UserId == me then
+				n ..= "  (you)"
+			end
+			table.insert(rows, { "", n })
+		end
+		peopleTitle.Text = "People here  " .. #people
+		peopleSection.Visible = #people > 0
+		setRows(peopleRows, rows)
+
+		-- agents: copy Studios serve holds on this PC
+		rows = {}
+		local agents = 0
+		for _, c in (status and status.copies) or {} do
+			if type(c) == "table" and c.state ~= "down" and c.state ~= nil then
+				agents += 1
+				local parts = { tostring(c.state) }
+				if c.playing == true then
+					table.insert(parts, "playing")
+				elseif type(c.lastActivity) == "string" then
+					table.insert(parts, c.lastActivity)
+				end
+				if type(c.worktree) == "string" then
+					local folders = string.split(string.gsub(c.worktree, "\\", "/"), "/")
+					table.insert(parts, folders[#folders])
+				end
+				if type(c.session) == "table" and c.session.connected == false then
+					table.insert(parts, "plugin quiet")
+				end
+				if type(c.push) == "table" then
+					table.insert(parts, "push " .. (pushLine(c.push)))
+				end
+				local rowTone = if c.state == "stuck" then "WarningText" else nil
+				table.insert(rows, { tostring(c.id), table.concat(parts, ", "), rowTone })
+			end
+		end
+		agentsTitle.Text = "Agents on this PC  " .. agents
+		agentsSection.Visible = agents > 0
+		setRows(agentsRows, rows)
+	end
+
+	-- Wiring -----------------------------------------------------------------------------------
+	switch.Activated:Connect(function()
+		setOn(not running)
+		refresh()
+	end)
+	studio.ThemeChanged:Connect(function()
+		repaint()
+		dirty = true
+	end)
+	ServerStorage.AttributeChanged:Connect(function(name)
+		if isRecordAttr(name) then
+			dirty = true
+		end
+	end)
+	Players.PlayerAdded:Connect(function()
+		dirty = true
+	end)
+	Players.PlayerRemoving:Connect(function()
+		task.defer(function()
+			dirty = true
+		end)
+	end)
+	widget:BindToClose(function()
+		widget.Enabled = false
+	end)
+	widget:GetPropertyChangedSignal("Enabled"):Connect(function()
+		button:SetActive(widget.Enabled)
+		dirty = true
+	end)
+
+	for _, e in Panel.lines do
+		addLine(e)
+	end
+	Panel.onLine = addLine
+	Panel.widget = widget
+	button:SetActive(widget.Enabled)
+
+	-- Serve, every 2 s while open and on, on its own task (never the push loop's).
+	task.spawn(function()
+		while not Panel.unloading do
+			if widget.Enabled and running then
+				pcall(poll)
+				dirty = true
+			end
+			task.wait(2)
+		end
+	end)
+	-- Drawing: at once on changes, else every second (ages, the problem line) while open.
+	task.spawn(function()
+		local last = 0
+		while not Panel.unloading do
+			if widget.Enabled and (dirty or os.clock() - last >= 1) then
+				last = os.clock()
+				local ok, err = pcall(refresh)
+				if not ok then
+					warn("[Gate] panel: " .. tostring(err))
+					task.wait(5)
+				end
+			end
+			task.wait(0.2)
+		end
+	end)
+end
+
+-- Only in the real place (this is its edit DataModel: Play returned at the top). In a copy only
+-- for tests (ServerStorage.GatePanelTest = true), never in a gate test place.
+local function tryPanel()
+	if Panel.widget then
+		return
+	end
+	local ok, err = pcall(makePanel)
+	if not ok then
+		warn("[Gate] couldn't make the Gate panel: " .. tostring(err))
+	end
+end
+if not IS_COPY then
+	tryPanel()
+elseif not string.match(COPY_ID, "^test%-") then
+	local function panelTest()
+		if ServerStorage:GetAttribute("GatePanelTest") == true and not Panel.widget then
+			tryPanel()
+			if Panel.widget then
+				Panel.widget.Enabled = true
+			end
+		end
+	end
+	ServerStorage:GetAttributeChangedSignal("GatePanelTest"):Connect(panelTest)
+	panelTest()
+end
 
 if plugin:GetSetting(SETTING) ~= false then
 	start()

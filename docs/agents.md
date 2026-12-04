@@ -75,6 +75,8 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
   "failed": [{"path": "ReplicatedStorage.TS.Util", "reason": "changed in Studio since gate looked"}],
   "error": null,
   "late": false,
+  "queuedAt": 1764850000.2,
+  "finishedAt": 1764850001.0,
   "target": "place:1234567",
   "copy": null,
   "warnings": [],
@@ -90,6 +92,7 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
 - `merged`: scripts where a Studio edit and the project's change were merged line by line.
 - `refused`: scripts gate would not write (Studio keeps its text), and folders it would not delete.
 - `late`: Studio reported after gate had given up on it; the results are real.
+- `queuedAt`, `finishedAt`: when gate made the job and when it finished, unix seconds (`finishedAt` null while in flight).
 
 `--dry-run` gives the same shape with `"dryRun": true`, `"job": null`, `"state": "planned"`, and `plan`, every write it would make:
 
@@ -133,7 +136,7 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 ```json
 {
   "gate": "0.4.0",
-  "protocol": 6,
+  "protocol": 7,
   "connected": true,
   "projects": [{"project": "C:/work/game/lobby.project.json", "places": [111]},
                {"project": "C:/work/game/game.project.json", "places": [222]}],
@@ -152,6 +155,8 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
   ]
 }
 ```
+
+Serve also keeps an event log for the Gate panel in Studio: `GET /gate/events?since=<seq>` answers `{events: [{seq, at, level, text}], next}` (last 500; `level` `info` or `warn`; ask again with `since=<next>`). It is for people; agents read `gate status` and the `--json` answers.
 
 `copies` and `budget` are as in `gate copy list --json`; each copy also has `session` (its plugin's connection, like a place's: `connected`, `secondsSinceSeen`, `scripts`, `initialDone`, ...; null before its plugin began) and `push` (its last push report). A place is listed when it's bound to a served project or a Studio has connected for it. `connected: true` with `initialDone: true` means the plugin is connected and has sent everything: pushes to it will work. A place with no `placeName` never connected. `gateAttrs` (a connected place; `{}` in a copy) is the place's landed record as its plugin last reported it: every `GateLanded_<repoId>` (who landed what, JSON as in `gate land --json`'s `record`), any `GateLandLease_<repoId>` (a land in progress: `{holder, landId, until}`, server time) and `GateMinGate`.
 
@@ -408,7 +413,7 @@ Run `gate status`. If the place shows `no Studio connected`:
 
 1. Is the place open in Studio? Gate only sees places that are open.
 2. Is the plugin installed? `gate plugin install`, then the person restarts Studio.
-3. Is the Gate button on (Plugins tab)? It's on by default and remembered per place.
+3. Is Gate on? The switch is in the Gate panel (the Gate button on the Plugins tab opens it; in a copy the button itself is the switch). It's on by default and remembered per place.
 4. Is the place's id in a served project's `servePlaceIds`? Otherwise the serve refuses it; Studio's Output says `gate serve refused this place`.
 
 Ask the person for steps 1 to 3; don't click in their Studio.

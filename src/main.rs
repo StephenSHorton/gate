@@ -952,7 +952,7 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
         while report["state"] == "queued" || report["state"] == "sent" {
             std::thread::sleep(Duration::from_millis(150));
             if waiting.elapsed() > APPLY_WAIT {
-                finish_err(json_mode, 1, "Studio hasn't applied the push. Check `gate status`: is the place connected and the Gate button on?");
+                finish_err(json_mode, 1, "Studio hasn't applied the push. Check `gate status`: is the place connected and Gate on (the switch in the Gate panel)?");
             }
             report = match http(port, "GET", &format!("/gate/push?id={id}"), None) {
                 Ok((200, r)) => r,
@@ -1047,7 +1047,7 @@ fn record_job(port: u16, place: u64, ops: &Value) -> Result<Vec<Value>, String> 
     while report["state"] == "queued" || report["state"] == "sent" {
         std::thread::sleep(Duration::from_millis(80));
         if started.elapsed() > APPLY_WAIT {
-            return Err("Studio hasn't answered gate's read of the landed record. Check `gate status`: is the place connected and the Gate button on?".into());
+            return Err("Studio hasn't answered gate's read of the landed record. Check `gate status`: is the place connected and Gate on (the switch in the Gate panel)?".into());
         }
         report = match http(port, "GET", &format!("/gate/push?id={id}"), None) {
             Ok((200, r)) => r,

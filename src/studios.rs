@@ -275,6 +275,19 @@ pub struct Studios {
     pub copies: Copies,
     pub cfg: Config,
     inner: Mutex<Inner>,
+    /// Serve's event log (`GET /gate/events`), shared with the Gate (see `Gate::events`).
+    pub events: std::sync::Arc<crate::events::Events>,
+}
+
+/// A copy or test place, as the event log names it.
+fn noun(id: &str) -> String {
+    if id.starts_with("test-") { format!("test place {id}") } else { format!("copy {id}") }
+}
+
+/// The first line of a long reason (a boot timeout carries Studio's log tail), cut short.
+fn first_line(why: &str) -> String {
+    let line = why.lines().next().unwrap_or("");
+    if line.chars().count() > 300 { line.chars().take(300).collect::<String>() + "..." } else { line.to_string() }
 }
 
 /// An HTTP status and JSON body.
@@ -325,7 +338,7 @@ impl Studios {
             live_tests: Default::default(),
             guard: SettingsGuard::new(cfg.roblox_dir.clone()),
         };
-        Studios { copies, cfg, inner: Mutex::new(inner) }
+        Studios { copies, cfg, inner: Mutex::new(inner), events: Default::default() }
     }
 
     /// Serve start: every registry state a dead serve left (booting/up/stuck) goes back to down,
@@ -444,6 +457,7 @@ impl Studios {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
         }
         inner.last_kill.remove(id);
+        self.events.info(format!("{}: Studio starting", noun(id)));
         let reply = up_reply(&entry, &h, false);
         inner.held.insert(id.to_string(), h);
         (200, reply)
@@ -495,8 +509,12 @@ impl Studios {
         // A killed Studio leaves its lock file behind: it would block `copy rm` and the next `up`.
         let lock = crate::copies::lock_file(&self.copies.file(id));
         let _ = std::fs::remove_file(lock);
-        if let Some(w) = why {
-            inner.last_kill.insert(id.to_string(), w.to_string());
+        match why {
+            Some(w) => {
+                inner.last_kill.insert(id.to_string(), w.to_string());
+                self.events.warn(format!("{}: Studio stopped: {}", noun(id), first_line(w)));
+            }
+            None => self.events.info(format!("{}: Studio stopped", noun(id))),
         }
         let _ = self.copies.set_state(id, CopyState::Down, None);
         let left = inner.held.len();
@@ -663,6 +681,7 @@ impl Studios {
                 if h.state == CopyState::Up && h.seen.is_none_or(|t| t.elapsed() >= self.cfg.stuck_after) && h.job.is_alive() {
                     h.state = CopyState::Stuck;
                     let _ = self.copies.set_state(id, CopyState::Stuck, Some(h.job.pid()));
+                    self.events.warn(format!("{}: stuck (its Gate plugin stopped reporting)", noun(id)));
                 }
             }
             if inner.held.is_empty() {
@@ -700,6 +719,7 @@ impl Studios {
                             }
                         }
                         inner.last_kill.insert(id.clone(), format!("{reason}; its multiplayer test processes were killed"));
+                        self.events.warn(format!("{}: multiplayer test processes killed: {reason}", noun(id)));
                     }
                 }
             }
