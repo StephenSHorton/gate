@@ -724,6 +724,9 @@ impl Studios {
             ("POST", "/gate/activity") => match id() {
                 Ok(id) => {
                     let held = self.playing(&id, PLAY_FROM_TEST_SERVER);
+                    // Studio is alive and running a test: if the edit DataModel's plugin goes
+                    // quiet during Play, the copy still isn't `stuck`.
+                    self.heartbeat(&id);
                     (200, json!({"id": id, "held": held}))
                 }
                 Err(e) => e,
