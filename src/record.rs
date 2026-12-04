@@ -10,7 +10,7 @@
 //! - `GateLandLease_<repoId>` = JSON `{holder, landId, until}`: who is landing now. Taken only
 //!   when absent, expired (`until` <= server time) or already ours; `until` is server time too.
 //! - `GateMinGate` = the lowest gate version allowed to push into the place. A gate older than it
-//!   refuses to push or land ("update gate"). A person (or `gate land --set-min-gate`) sets it.
+//!   refuses to push or land ("update gate"). A person (or `gate land --min-gate <version>`) sets it.
 //!
 //! Every write is a compare-and-swap the plugin runs in one step (no yield between the check and
 //! the write), through the existing outbox/job path (`POST /gate/record`). The local ref stays,

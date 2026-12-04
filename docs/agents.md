@@ -356,7 +356,7 @@ The record lives in the place, so every PC in the Team Create session sees the s
 - **Paths:** `gate test src/shared/ecs` or `gate test src/shared/ecs/spin.spec.ts` (TypeScript under `src/`, or the compiled files under `out/`) runs just those specs, and only loads their roots. Anything that isn't a spec file or folder is passed to Jest as a path regex (`gate test spin`).
 - **`-t <regex>`:** only tests whose full name (describe blocks + test name) matches.
 - **Timeouts:** the Studio has `bootTimeoutSecs` (45) to connect, the push about 2 minutes to be applied (serve's push job timeout), the tests `--timeout` seconds (300). Any of them ends the run with exit 1 and the Studio killed.
-- **Budget:** a test Studio takes one of the `maxStudios` slots like a copy, and is never stopped as idle. No slot: exit 1, or `--wait` to wait up to 10 minutes for one.
+- **Budget:** a test Studio takes one of the `maxStudios` slots like a copy, gets the same CPU cap (`cpuCapPercent`), and is never stopped as idle. No slot: exit 1, or `--wait` to wait up to 10 minutes for one.
 - **While it runs** `gate copy list` shows the test place (`kind: "test"`, `gate-test-<n>`). Leave it alone: never drive it through Studio MCP. Serve removes test places a dead serve left when it starts.
 - **Not supported yet:** snapshot files (`toMatchSnapshot` can't write `.snap` files), coverage, and running in an existing copy (`--copy`, later).
 - **The Gate plugin must be current** in copy Studios (`gate plugin install`): an older plugin can't run tests, and the run says so.

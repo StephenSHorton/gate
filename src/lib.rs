@@ -130,7 +130,7 @@ mod skill_tests {
     fn skill_uses_only_commands_gate_has() {
         let skill = SKILL_FILES[0].1;
         // design-only commands and flags, and the shared-studio playtest lock this skill replaces
-        for gone in ["copy new --up", "copy refresh", "gate doctor", "gate auth", "test --copy", "gate world", "lockPlaytest(", "PlayLock.<"] {
+        for gone in ["copy new --up", "copy refresh", "gate doctor", "gate auth", "test --copy", "gate world", "--set-min-gate", "lockPlaytest(", "PlayLock.<"] {
             assert!(!skill.contains(gone), "SKILL.md mentions {gone:?}");
         }
         for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "EndTest"] {

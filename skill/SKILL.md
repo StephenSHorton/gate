@@ -111,10 +111,14 @@ Everything you do in the copy's Studio other than `gate push` is lost when it st
 ### 7. Test
 
 ```sh
-gate test --json
+bun run build && gate test --json                        # every spec
+gate test src/shared/ecs --json                          # only the specs under a folder (or one .spec.ts file)
+gate test -t "spin stops" --json                         # only tests whose full name matches
 ```
 
-A one-shot run of the project's specs in a fresh hidden test Studio: exit 0 all passed, 2 some failed (`failures` names file, test and message), 1 it couldn't run. If your gate doesn't have `gate test` yet (`gate -h` doesn't list it), run the project's own test script (`bun run test`).
+Flags: `[paths...] [-t <regex>] [--project <file>] [--timeout 300] [--wait] [--json]`. Build first: it pushes what the build wrote. The default project is `test.project.json`, else `default.project.json`. `--wait` waits (up to 10 minutes) for a free Studio slot instead of failing.
+
+It is a one-shot run of the project's specs in a fresh hidden test Studio (`gate-test-<n>`) that serve starts, pushes into and kills: exit 0 all passed, 2 some failed or a spec file failed to load (`failures` names file, test and message; `suiteErrors` the spec files that didn't load), 1 it couldn't run (`error` says why: no serve, no specs, no Jest, a changed RuntimeLib, no slot, the Studio didn't start, `--timeout`, or no test ran). It doesn't touch your copy, so run it with your copy up. Exit 1 "run gate plugin install": the Gate plugin in Studio is older than this gate; tell the person (installing it needs a Studio restart). Snapshots (`toMatchSnapshot`) and coverage aren't supported.
 
 ### 8. Land
 
@@ -122,7 +126,7 @@ You land your own card:
 
 1. `git merge main` into your branch, build, `gate push` (into the copy), `gate test`, and playtest whatever the merge touched.
 2. Fast-forward `main` to your branch: `git push . HEAD:main` from your worktree (or `git merge --ff-only <card>` where `main` is checked out). If it isn't a fast-forward, someone moved `main`: go back to 1.
-3. `gate land --json` (from any worktree of the repo). It builds `main`'s tip in a clean checkout (`<main worktree>/.gate/land`), pushes it into the **shared place** (never your copy), and on a fully applied push records it in `refs/gate/landed/<placeId>`. Lands in a repo take turns; a second one waits ("waiting: another gate land in this repo is running").
+3. `gate land --json` (from any worktree of the repo). It builds `main`'s tip in a clean checkout (`<main worktree>/.gate/land`), pushes it into the **shared place** (never your copy), and on a fully applied push records it in the place itself (`ServerStorage.GateLanded_<repoId>`: commit, branch, who, which PC, when; cached in `refs/gate/landed/<placeId>`). Lands take turns: in a repo through a local lock ("waiting: another gate land in this repo is running"), and across PCs through a lease in the place (`GateLandLease_<repoId>`; "waiting: another land into place ... holds the lease"). `--wait <seconds>` (default 900) is how long it waits for the lease. `gate status` shows the place's record, the lease and `GateMinGate`.
 
 The shared place has to be open in the person's Studio with the Gate plugin connected. If it isn't (exit 1, "no Studio connected"), hand in without landing and say so; never open it yourself.
 
@@ -131,14 +135,19 @@ The shared place has to be open in the person's Studio with the Gate plugin conn
 | Message | Why | What to do |
 |---|---|---|
 | `main moved since the last land: main <sha> doesn't contain <sha>, the commit last landed ...` (exit 2) | Someone landed a `main` yours doesn't contain; landing would revert their change. | Step 1 again (fetch first if `main` comes from elsewhere), fast-forward, land. Never `--force` without the person's yes. |
-| `place <id> has never been landed` (exit 2) | No landed ref yet. | Ask the person (or the lead) before the first `gate land --init`. |
+| `... was landed into place <id>, and this clone doesn't have that commit` (exit 2) | Someone landed from another clone or PC. | `git fetch` (or pull `main` from where they push), merge their `main` into your branch, re-test, fast-forward `main`, land again. |
+| `another land into place <id> holds the lease ...` (exit 2) | Another PC is landing right now. | Land again in a few minutes, or with a longer `--wait`. A lease from a land that died runs out by itself. |
+| `... took the lease at the same moment` / `the land lease ran out during the build` (exit 1 or 2; nothing was pushed) | Two lands raced. | `gate land` again. |
+| `this place needs gate <v> or newer` / `update gate` (exit 1) | The place's `GateMinGate` is newer than this gate. | Tell the person: gate needs updating on this PC (new gate, `gate plugin install`, restart Studio and `gate serve`). Hand in without landing. |
+| `this clone is shallow` (exit 1) | gate names the record by the repo's root commit. | `git fetch --unshallow`, land again. |
+| `place <id> has never been landed` (exit 2) | The place has no landed record yet (and no local ref). | Ask the person (or the lead) before the first `gate land --init`. |
 | `place <id> is already landed` (exit 2) | `--init` on a landed place. | `gate land` without `--init`. |
-| `not landed: Studio kept some scripts` (exit 2) | Someone edited those scripts in the shared Studio on the same lines; the ref didn't move. | Read the `refused` paths. See what Studio has (the mirror branch `studio/<placeId>`, or `script_read` on the shared `studio_id`, read-only). Bring their edit into the source in your branch, re-test, fast-forward `main`, land again. Never `--force`/`--adopt` without the person's yes. |
+| `not landed: Studio kept some scripts` (exit 2) | Someone edited those scripts in the shared Studio on the same lines; the record didn't move. | Read the `refused` paths. See what Studio has (the mirror branch `studio/<placeId>`, or `script_read` on the shared `studio_id`, read-only). Bring their edit into the source in your branch, re-test, fast-forward `main`, land again. Never `--force`/`--adopt` without the person's yes. |
 | `failed` entries (ops not applied) | Someone was typing in the script, or it was open in an editor. | `gate land` again. |
 | `the build ... failed` (exit 1) | `main` doesn't build in a clean checkout (a file you didn't commit, say). | Fix it on your branch, fast-forward `main`, land again. |
-| `pushed, but couldn't record the land` (exit 1) | The ref moved during the push. | `gate land` again; it re-checks. |
+| `pushed, but couldn't record the land` (exit 1) | The record or the lease changed during the push (another PC's land got in). | `gate land` again; it re-checks against that land. |
 
-The landed ref lives in this PC's repo. Lands from another computer (a collaborator's own gate) aren't guarded against yours: if someone else also lands into the place, agree who lands, and say in your hand-in that you landed.
+The record lives in the place, so a land from another PC (a collaborator's own gate) is guarded the same way as one from yours, as long as their gate is 0.4.0 or newer. Never set `--min-gate` yourself: raising `GateMinGate` locks out the other PCs until they update, so it's the person's call. A land warns when the place has no `GateMinGate`; leave that warning to the person.
 
 ### 9. Finish
 
@@ -157,10 +166,12 @@ git worktree remove ../<repo>-<card>     # when the card's work is merged and la
 
 Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 GB of GPU memory, half a core idle and about one core while playing. The person's own Studio and games run on the same PC.
 
+- **CPU is capped.** Each hidden Studio (a copy, or a `gate test` run) and its multiplayer-test processes together get at most `cpuCapPercent` of the whole machine (default 12, about 2 of 16 cores; `gate copy list` shows it and `cpuSecs`). Play and multiplayer tests in a copy can run slower than in a normal Studio: allow for that in timing checks, and don't read a low frame rate there as a game bug.
+
 - **At most 3 hidden Studios** run at once (copies and test runs together), and a start is refused unless about 8 GB stays free after it. `gate studio up --wait` waits for room; don't loop on starts yourself.
 - **Stop your copy when you aren't using it** for a while (`gate studio down <card>`): waiting on a review, on another card, on the person. `gate studio up <card>` later restarts it and pushes your worktree's project again.
 - **Multiplayer tests: at most 2 players,** stopped with `EndTest` as soon as the check is done.
-- **Low RAM.** Below 4 GB free, serve stops idle copies first (no use for 2 minutes), then the multiplayer-test processes of the newest copy. You see it as Studio MCP calls failing or your rows gone. `gate copy list --json` says why in `lastKill` (`low RAM: ...`). Wait for RAM, `gate studio up <card> --wait`, pick the new `studio_id`, carry on. If the person's PC is short of RAM, tell them at once.
+- **Low RAM.** Below 4 GB free, serve stops idle copies first (no push, edit, Play or multiplayer test for 2 minutes; `gate copy list --json` shows `idleSecs`, `playing` and `lastActivity`), then the multiplayer-test processes of the newest copy. You see it as Studio MCP calls failing or your rows gone. `gate copy list --json` says why in `lastKill` (`low RAM: ...`). Wait for RAM, `gate studio up <card> --wait`, pick the new `studio_id`, carry on. If the person's PC is short of RAM, tell them at once.
 - **Copy states** (`gate copy list --json`):
 
 | State / field | Meaning | Do |
