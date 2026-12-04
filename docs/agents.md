@@ -1,6 +1,6 @@
 # gate for AI agents
 
-gate puts code from git into live Team Create places without overwriting anyone's edits, and (with `--mirror`) records what Studio holds in git. This page is what an agent needs to drive it.
+gate puts code from git into live Team Create places without overwriting anyone's edits, and (with `--mirror`) records what Studio holds in git. This page is what an agent needs to drive it. How agents work on a gate place day to day (branch, copy, push, playtest, test, land) is the `roblox-gate` skill: `skill/SKILL.md`, installed with `gate skill install`.
 
 ## Commands
 
@@ -20,7 +20,8 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate copy list [--json] [--port]` | Every copy: id, state, pid, RAM, idle seconds, place, version, worktree, file; plus the hidden-Studio budget. Asks the running serve; without one every copy is `down`. |
 | `gate copy rm <id> [--json] [--port]` | Stop the copy's Studio (through serve), delete its files and unregister it. Refused while a Studio gate didn't start has it open. |
 | `gate studio up <id> [--wait] [--wait-secs 600] [--json] [--port]` | Start the copy's Studio on gate's hidden desktop, held by the running serve. `--wait` waits for a free slot or RAM instead of failing. |
-| `gate studio down <id> [--json] [--port]` | Stop the copy's Studio: asks the Gate plugin in it to close Studio first, then ends it either way (up to about 25 s). The copy stays. |
+| `gate studio down <id> [--json] [--port]` | Stop the copy's Studio: serve kills it at once and saves nothing (a plugin can't close Studio). The copy's file stays. |
+| `gate skill install [--path <dir>] [--json]` | Write the `roblox-gate` agent skill (`SKILL.md` and `scripts/`) into `~/.claude/skills/roblox-gate` (or `--path`). Files already current are left alone; other files in the folder are kept. |
 
 Rules of thumb:
 
@@ -232,6 +233,15 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 ```
 
 `alreadyUp: true` when serve already runs a Studio for that copy (same pid, nothing started). `bootMs` is null until the plugin connects (see `gate copy list`). `project`: what serve pushes into it once the plugin connects. In Studio MCP, pick the studio named `studioName`. `gate studio up` doesn't wait for the boot: a `gate push` right after waits by itself (up to two minutes) while the copy is `booting`.
+
+### `gate skill install --json`
+
+```json
+{"skill": "roblox-gate", "dir": "C:\Users\me\.claude\skills\roblox-gate", "changed": true,
+ "files": [{"file": "...\SKILL.md", "state": "updated"}, {"file": "...\scripts\AgentCoord.luau", "state": "current"}], "exitCode": 0}
+```
+
+`state` is `new`, `updated` or `current` (already this version, not written). `changed`: any file was written. Claude Code picks the skill up in sessions started afterwards.
 
 ### `gate studio down --json`
 

@@ -92,7 +92,7 @@ gate studio down boxes-7
 gate copy rm boxes-7                        # stops its Studio first
 ```
 
-`gate copy new` takes the place's latest Team Create save (cached in `~/.gate/bases/<placeId>/`, downloaded only when Roblox has a newer saved version), writes it to `~/.gate/copies/<id>/gate-<id>.rbxl` with `ServerStorage` attributes `GateCopy` and `GateCopySourcePlace`, and registers it in `~/.gate/copies.json` with the worktree and commit it was made from. The rest of the file is kept byte for byte: gate edits that one attribute chunk and copies every other chunk as it is, because reading and rewriting a place through rbx-dom loses data (see "S2 result" in [docs/design/place-copies.md](docs/design/place-copies.md)). `gate studio up` asks the running `gate serve` to start Studio on the copy on a hidden desktop, below normal priority, inside a job object, so it never shows on your screen and dies with serve. Serve keeps at most three running, refuses a start that would leave less than about 8 GB free, and stops idle copies (then multiplayer-test processes) when free RAM drops under 4 GB; `~/.gate/budget.json` changes the limits. The Gate plugin in the copy reads the marker and connects as that copy (plugin protocol 5): the copy reads `up`, and serve pushes the worktree's project into it. From then on `gate push` in that worktree goes into the copy, never the shared place, unless you pass `--shared`; serve never commits a copy to the mirror. A copy whose plugin doesn't connect within 45 s is killed with the end of Studio's log in `gate copy list`, one whose plugin goes quiet reads `stuck`, and `gate studio down` asks the plugin to close Studio before it kills it. Serve refuses a published place that carries the copy marker, so a copy saved over the real place can't pass itself off as one.
+`gate copy new` takes the place's latest Team Create save (cached in `~/.gate/bases/<placeId>/`, downloaded only when Roblox has a newer saved version), writes it to `~/.gate/copies/<id>/gate-<id>.rbxl` with `ServerStorage` attributes `GateCopy` and `GateCopySourcePlace`, and registers it in `~/.gate/copies.json` with the worktree and commit it was made from. The rest of the file is kept byte for byte: gate edits that one attribute chunk and copies every other chunk as it is, because reading and rewriting a place through rbx-dom loses data (see "S2 result" in [docs/design/place-copies.md](docs/design/place-copies.md)). `gate studio up` asks the running `gate serve` to start Studio on the copy on a hidden desktop, below normal priority, inside a job object, so it never shows on your screen and dies with serve. Serve keeps at most three running, refuses a start that would leave less than about 8 GB free, and stops idle copies (then multiplayer-test processes) when free RAM drops under 4 GB; `~/.gate/budget.json` changes the limits. The Gate plugin in the copy reads the marker and connects as that copy (plugin protocol 5): the copy reads `up`, and serve pushes the worktree's project into it. From then on `gate push` in that worktree goes into the copy, never the shared place, unless you pass `--shared`; serve never commits a copy to the mirror. A copy whose plugin doesn't connect within 45 s is killed with the end of Studio's log in `gate copy list`, one whose plugin goes quiet reads `stuck`, and `gate studio down` kills it at once (a plugin can't close Studio; nothing in a copy is saved). Serve refuses a published place that carries the copy marker, so a copy saved over the real place can't pass itself off as one.
 
 | Command | Flags |
 |---|---|
@@ -122,6 +122,17 @@ gate land --dry-run   # check, build and plan; push nothing, record nothing
 | Command | Flags |
 |---|---|
 | `gate land` | `--project <file>` (default `default.project.json`; the same path in `main` is used), `--place <id>` (default: the one in `servePlaceIds`), `--branch` (`main`), `--build <cmd>`, `--dry-run`, `--force`, `--init`, `--json`, `--port` |
+
+## The agent skill
+
+The rules agents follow on a gate place (branch and worktree, `gate copy new`, `gate studio up`, the `gate-<id>.rbxl` Studio MCP row, push and playtest in the copy, `gate test`, merge `main`, `gate land`, `gate copy rm`, resource limits, and the live-only world edits under Coord claims) are a Claude Code skill in [`skill/SKILL.md`](skill/SKILL.md), built into gate:
+
+```sh
+gate skill install            # ~/.claude/skills/roblox-gate/SKILL.md and scripts/
+gate skill install --path <dir> --json
+```
+
+It replaces the `roblox-shared-studio` skill for places that use gate.
 
 ## The mirror
 

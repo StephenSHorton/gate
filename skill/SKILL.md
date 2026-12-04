@@ -1,0 +1,304 @@
+---
+name: roblox-gate
+description: How to work on a Roblox place that uses gate (the repo has a gate project file with `servePlaceIds`, and `gate serve` runs on the PC). Code is edited in git, pushed and playtested in your own hidden copy of the place, and reaches the shared Team Create place only through `gate land`. Use before the first gate command or Studio MCP call of any such card, and as the lead before starting several. Places without gate still follow `roblox-shared-studio`.
+---
+
+# Working on a gate place
+
+One Team Create place, the **shared place**, is where everything merges. You don't work in it. You work in:
+
+- **your branch**, in its own git worktree: all code, edited as files.
+- **your copy**: a local `.rbxl` of the shared place (`gate-<card>.rbxl`), opened by a hidden Studio that `gate serve` starts on its own desktop. You push into it, playtest in it and break it freely. Nobody else sees it, and nothing in it reaches the shared place.
+
+Code reaches the shared place only through `main` and `gate land`. World edits (parts, models, terrain, lighting, UI instances) are the exception: gate doesn't deliver them yet, so they are still made live in the shared place under Coord claims (see "World edits").
+
+Throughout this skill:
+- "your card" is your Hearth card ref (for example `boxes#7`); `<card>` is its id form for gate (`boxes-7`: lowercase letters, digits and `-`)
+- "you" is your session name
+- "the person" is whoever owns the place (Stephen on his PC)
+
+`gate <command> -h` lists every flag (never `--help` on Windows: it opens a browser). `--json` prints exactly one JSON object; exit codes are 0 ok, 1 error (the message says what to do next), 2 refused or not applied.
+
+## Rules
+
+1. **Your copy's Studio is yours; the shared Studio is not.** Every Studio MCP call carries your copy's `studio_id`. The shared place's `studio_id` is for claimed world edits only: never play, test, `start_stop_play`, script edits or experiments there.
+2. **Code lives in git.** Edit files in your worktree, build, `gate push`. Never `multi_edit` or `execute_luau` a script's `Source` in any Studio: in your copy it's lost at the next restart, and in the shared place it is overwritten by the next land.
+3. **One copy per card,** removed when the card is done (`gate copy rm <card>`).
+4. **Never save or publish.** Never save the shared place (one save writes everyone's half-done work into version history). Never `save_place`, publish, or publish a package from a copy: the copy marker (`ServerStorage.GateCopy`) would go with it, and gate then refuses the real place's own Studio.
+5. **Never start or open a Studio yourself.** Only `gate studio up` starts one (hidden). Never open the shared place in a second Studio (one Roblox account gets one session per place; a second one kicks the first with RCC-276).
+6. **No input tests while the person is at the PC.** No `user_keyboard_input`, `user_mouse_input` or focus-grabbing harnesses unless they said they're away. Never use the Studio MCP `subagent` tool (Roblox's own playtest agent): it spends the person's capped Roblox AI usage and can't be steered.
+7. **Never `Player:Kick()` in a test.** It pops a "Disconnected" modal. To end a test, stop play (below).
+8. **Nothing that overrides gate's guards on the shared place without the person's yes:** no `gate land --force`, no `--force` or `--adopt` push into the shared place, no first `gate land --init` on a place someone else runs. Each can throw away someone's work. (In your own copy, `--force` is fine.)
+
+## The workflow
+
+### 1. Branch
+
+```sh
+git worktree add ../<repo>-<card> -b <card> main
+cd ../<repo>-<card>
+bun install && bun run build      # or the project's own build; a Luau project has none
+```
+
+Build before the copy's Studio starts: serve pushes the worktree's built project into the copy as soon as its plugin connects.
+
+### 2. Copy
+
+```sh
+gate copy new --id <card> --json
+```
+
+Run it from the worktree. The place is the one in the project's `servePlaceIds` (`--place <id>` if there are several; `--project <file>` if the project isn't `default.project.json`). It downloads the place's latest Team Create save (cached; at most one autosave, about 4 minutes, behind the shared place), marks it, and registers it for this worktree. Note `studioName`.
+
+- Exit 1 "gate isn't signed in to Roblox and has no API key": ask the person to run `gate login` (it needs their browser). Never run `gate login` yourself while they're away: it waits five minutes for a click.
+- Exit 2 (401/403/409): Roblox refused the sign-in or key for this place. Tell the person; don't retry.
+- Exit 1 "a copy named <card> already exists": `gate copy list` shows whose. If it's yours from an earlier run of this card, reuse it.
+
+### 3. Start its Studio
+
+```sh
+gate studio up <card> --wait --json
+```
+
+Serve starts Studio on the copy on its hidden desktop. `--wait` waits for a free slot or RAM instead of failing at once (it does not wait for the boot). The copy boots in about 5-11 s: `gate copy list --json` shows `state: "up"` once the Gate plugin in it connected, and `firstPush` shows the first push of your project (`pushed` with its `ops` and `refused`).
+
+Exit 1 with "no gate serve": the serve isn't running. Ask the person, or in your card's thread; don't start one yourself unless the card says to.
+
+### 4. Pick the Studio
+
+Load the Studio MCP tools in one `ToolSearch` first (`select:mcp__Roblox_Studio__list_roblox_studios,mcp__Roblox_Studio__execute_luau,mcp__Roblox_Studio__get_studio_state,mcp__Roblox_Studio__start_stop_play,mcp__Roblox_Studio__get_console_output,mcp__Roblox_Studio__screen_capture,mcp__Roblox_Studio__script_read,mcp__Roblox_Studio__inspect_instance,mcp__Roblox_Studio__search_game_tree`).
+
+Call `list_roblox_studios` and take the row whose name is **`gate-<card>.rbxl`** (its placeId is 0). That `studio_id` goes on every call from now on. Look it up again after every restart of the copy; don't reuse an old id.
+
+`execute_luau`, `screen_capture`, `start_stop_play`, `get_console_output` and the read tools work in a hidden copy as in any Studio. Rows named `gate-test-*` belong to `gate test`: leave them alone.
+
+### 5. Code
+
+Edit in git, build, then:
+
+```sh
+gate push --json
+```
+
+From a worktree with one copy, `gate push` goes into the copy (`target: "copy:<card>"`). It is the same compare-and-swap as a push into the shared place, so a push after an unchanged build plans nothing. In your copy nobody else edits, so a refusal there means you changed a script in the copy's Studio by hand: don't; push again with `--force` in **your copy only** (`gate push --copy <card> --force`), which is fine because the copy is yours.
+
+- Push exit 1 "copy <card> has no Studio connected": `gate studio up <card>`, then push again. A copy still booting makes the push wait by itself (up to two minutes).
+- Never `gate push --shared` (or `--place`) from a card. It works but warns, and the next land overwrites whatever it put there that `main` lacks.
+
+**Shared files are git files.** Config, Style, HUD, the server's world module, the Blink definition: edit them in your branch like any file. Keep to the old conventions because they keep merges clean: **only add** (a key, a component, a helper, an event) unless the card or the lead says to change existing behaviour; put additions at the end of their block; mark them `-- added by <card>`. Conflicts are resolved in git when you merge `main`, not by holding anything.
+
+**Blink** (networking): the source is a `.blink` file in git (for example `net/net.blink`); the build regenerates the Luau (in test-gate, `bun run net`, run by `prebuild`). Add events, never reorder or remove other cards' events, mark yours `-- added by <card>`, and never edit or commit the generated files (they're gitignored). Event numbers change when events are added: anything that reads one (a test sending a raw buffer) reads it from the generated client module of the current build.
+
+### 6. Playtest, freely, in your copy
+
+There is no lock and no queue: the copy is yours. Still:
+
+- **Edit-mode checks first,** because they're faster than play: that your code loads (in `pcall`), your logic with test data, geometry with the lint.
+- **Play:** `start_stop_play(true)`, then `execute_luau` with `datamodel_type` `"Server"` or `"Client"`; `start_stop_play(false)` when done. Play-mode changes are thrown away.
+- **How to wait:** not inside `execute_luau` (Studio-side `task.wait` loops are refused in play and freeze Studio otherwise). Wait between tool calls with a short `Start-Sleep -Seconds 5`, then check again.
+- **Several players, at most 2:** in the Edit datamodel, `task.spawn(function() game:GetService("StudioTestService"):ExecuteMultiplayerTestAsync(2, {}) end)` (the second argument is required). The server and each client get their own rows in `list_roblox_studios` (rows that appear after the start); drive each with `execute_luau` in its datamodel. **Stop it** with `game:GetService("StudioTestService"):EndTest("done")` in the **Server** datamodel of the server row; `start_stop_play(false)` there can say "Game Stopped" and leave every test process running. Then `list_roblox_studios` again and check only your copy's Edit row is left. Each player is a separate Studio process counted against the PC's RAM.
+- **A lighter load test:** one client, plus extra state made through the game's debug hooks, instead of more players.
+- **Never `require` the Blink client from a test command.** A second copy of it in a Client datamodel has no listeners, and once that player has state it floods `Event queue of "..." exceeded 256`, which looks like a game bug but isn't. To send as a client, fire the Blink reliable remote yourself (a buffer: the u8 event number, then the event's fields), or click the real button.
+- **Assets load lazily.** Right after Play starts, `ContentProvider:GetAssetFetchStatus` can say Loading or Failure for assets that are fine; check again in a later call.
+- **Known console noise** (report only errors with a script name in the stack): "Asset type does not match" for ids `16888522xxx` (engine and avatar loads).
+- **Drive like a player** in driving tests: full throttle on straights, steer along waypoints with lookahead; report route time and top speed; log every hit with its position, and fix your own steering before calling a hit a layout problem.
+- **Cloud services don't work in a copy** (`PlaceId` is 0): DataStores, MemoryStores, Teleports and MessagingService fail ("publish this place to the web"). The game's own Studio fallback (an in-memory store) is what runs. Data paths can't be proven in a copy; say so in `not_proven`. Never `SetPlaceId`/`SetUniverseId` a copy to real ids: it would write live data.
+- **`require` caches by instance** in Edit-mode `execute_luau`: it returns whatever was loaded first. After a push, use `require(module:Clone())` (or `Coord.fresh(module)`), and refresh the modules it requires first. Requiring a module that builds things at load (a world module) runs that code: clean up what it made. Playtests always load fresh code.
+- **Proof:** `screen_capture` works in a hidden copy. Record camera positions, take "before" shots before your first change and "after" shots from the same positions; copy the images from tool-results into the card's files folder.
+
+Everything you do in the copy's Studio other than `gate push` is lost when it stops: a stop is a kill and saves nothing. That's expected; the copy is scratch.
+
+### 7. Test
+
+```sh
+gate test --json
+```
+
+A one-shot run of the project's specs in a fresh hidden test Studio: exit 0 all passed, 2 some failed (`failures` names file, test and message), 1 it couldn't run. If your gate doesn't have `gate test` yet (`gate -h` doesn't list it), run the project's own test script (`bun run test`).
+
+### 8. Land
+
+You land your own card:
+
+1. `git merge main` into your branch, build, `gate push` (into the copy), `gate test`, and playtest whatever the merge touched.
+2. Fast-forward `main` to your branch: `git push . HEAD:main` from your worktree (or `git merge --ff-only <card>` where `main` is checked out). If it isn't a fast-forward, someone moved `main`: go back to 1.
+3. `gate land --json` (from any worktree of the repo). It builds `main`'s tip in a clean checkout (`<main worktree>/.gate/land`), pushes it into the **shared place** (never your copy), and on a fully applied push records it in `refs/gate/landed/<placeId>`. Lands in a repo take turns; a second one waits ("waiting: another gate land in this repo is running").
+
+The shared place has to be open in the person's Studio with the Gate plugin connected. If it isn't (exit 1, "no Studio connected"), hand in without landing and say so; never open it yourself.
+
+**When land refuses:**
+
+| Message | Why | What to do |
+|---|---|---|
+| `main moved since the last land: main <sha> doesn't contain <sha>, the commit last landed ...` (exit 2) | Someone landed a `main` yours doesn't contain; landing would revert their change. | Step 1 again (fetch first if `main` comes from elsewhere), fast-forward, land. Never `--force` without the person's yes. |
+| `place <id> has never been landed` (exit 2) | No landed ref yet. | Ask the person (or the lead) before the first `gate land --init`. |
+| `place <id> is already landed` (exit 2) | `--init` on a landed place. | `gate land` without `--init`. |
+| `not landed: Studio kept some scripts` (exit 2) | Someone edited those scripts in the shared Studio on the same lines; the ref didn't move. | Read the `refused` paths. See what Studio has (the mirror branch `studio/<placeId>`, or `script_read` on the shared `studio_id`, read-only). Bring their edit into the source in your branch, re-test, fast-forward `main`, land again. Never `--force`/`--adopt` without the person's yes. |
+| `failed` entries (ops not applied) | Someone was typing in the script, or it was open in an editor. | `gate land` again. |
+| `the build ... failed` (exit 1) | `main` doesn't build in a clean checkout (a file you didn't commit, say). | Fix it on your branch, fast-forward `main`, land again. |
+| `pushed, but couldn't record the land` (exit 1) | The ref moved during the push. | `gate land` again; it re-checks. |
+
+The landed ref lives in this PC's repo. Lands from another computer (a collaborator's own gate) aren't guarded against yours: if someone else also lands into the place, agree who lands, and say in your hand-in that you landed.
+
+### 9. Finish
+
+```sh
+gate copy rm <card>      # stops its Studio and deletes the copy
+git worktree remove ../<repo>-<card>     # when the card's work is merged and landed
+```
+
+- Release any Coord claims you took in the shared place (`Coord.release(card)` returns the cards waiting; name them in your hand-in).
+- Hand in the commit with `hand_in`:
+  - `what_changed`: files and systems changed, every **Interface** you added (below), and any world paths you changed live
+  - `how_checked`: `gate test` JSON counts, lint counts, what the playtest showed, and the land (`main` sha, `landed`)
+  - `not_proven`: a one-line reason for each done-when point with no proof (data paths in a copy, an interface another card hasn't landed yet, a land you couldn't do)
+
+## Resources: share the PC
+
+Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 GB of GPU memory, half a core idle and about one core while playing. The person's own Studio and games run on the same PC.
+
+- **At most 3 hidden Studios** run at once (copies and test runs together), and a start is refused unless about 8 GB stays free after it. `gate studio up --wait` waits for room; don't loop on starts yourself.
+- **Stop your copy when you aren't using it** for a while (`gate studio down <card>`): waiting on a review, on another card, on the person. `gate studio up <card>` later restarts it and pushes your worktree's project again.
+- **Multiplayer tests: at most 2 players,** stopped with `EndTest` as soon as the check is done.
+- **Low RAM.** Below 4 GB free, serve stops idle copies first (no use for 2 minutes), then the multiplayer-test processes of the newest copy. You see it as Studio MCP calls failing or your rows gone. `gate copy list --json` says why in `lastKill` (`low RAM: ...`). Wait for RAM, `gate studio up <card> --wait`, pick the new `studio_id`, carry on. If the person's PC is short of RAM, tell them at once.
+- **Copy states** (`gate copy list --json`):
+
+| State / field | Meaning | Do |
+|---|---|---|
+| `booting` | Studio started, plugin not connected yet | wait a few seconds; `gate push` waits by itself |
+| `up` | plugin connected | work |
+| `stuck` | Studio runs, plugin unheard for 30 s: a dialog on the hidden desktop, or a script hanging Studio (an endless loop of yours?) | `gate studio down <card>`, then `up` |
+| `down` | no Studio | `gate studio up <card>` |
+| `orphan` | its worktree is gone | `gate copy rm <id>` if it's yours |
+| `lastKill: boot timeout: ...` | plugin didn't connect within 45 s; the Studio log tail follows | usually Studio isn't signed in or a dialog is up: tell the person |
+| `lastKill: Studio exited by itself (exit code 0x80000003)` | Studio crashed (often out of graphics memory) | `gate studio up` again; if it repeats, fewer copies |
+
+## World edits
+
+gate delivers scripts only. A model, part, terrain or lighting change made in your copy is lost when the copy stops, and there's no way to carry it to the shared place. So world edits are made **live in the shared place** (its `studio_id`) under Coord claims, as before. Keep them as small and as few as you can:
+
+- **Generated content stays code:** builder code in git (`tools/*.luau`). Run it in your copy to try it and lint it, then in the shared place under a claim to land it. It checks `Coord.mayEdit` at the top, rebuilds only paths you hold, and is safe to re-run.
+- **A world change shows up in a copy** only after the shared place's next autosave (about 4 minutes) and a new copy: `gate copy rm <card>` then `gate copy new --id <card>` and `gate studio up <card>`.
+- **Short Studio scripts in the shared place.** `execute_luau` freezes that Studio (the person's, maybe while they're in it) until it yields: keep calls short, `task.wait()` between chunks of heavy work.
+- **Never use undo** (Ctrl+Z, ChangeHistoryService undo) and don't create ChangeHistoryService recordings: undo history is shared.
+- **Never rebuild, move or delete anything outside your claim,** even to tidy. **Never run a generator** that rebuilds shared content (on Boxes Inc, `ServerStorage.PlotTools.BuildPlots`).
+- **Shared parent folders** (`Workspace.Gym.Exhibits` and the like) are nobody's: find-or-create in one `execute_luau` call, never delete, rename or rebuild one.
+
+### Coord claims (shared place only)
+
+Coord (`ServerStorage.AgentTools.Coord`) is the only truth about who holds what in the shared place. Call it with `execute_luau` in the shared place's **Edit** datamodel.
+
+- Coord in your copy is a stale copy of the shared one: claims there protect nothing. Never claim, release or read claims in a copy.
+- Claim before your first live edit, and claim anything new before you create it. A claim covers everything below its path: claim your own model or folder, never a parent of other people's work.
+- A claim is all or nothing; a refusal changes nothing. Claim your own area on its own first.
+- Refused: don't edit there. Line up with `Coord.want(card, you, path)` and keep working elsewhere; retry between steps (a freed path is kept for the first waiter for 2 minutes). For a small change inside someone else's claim, ask in the holder's card thread (`to_agent`) with the exact paths and change.
+- **Property edits in one call:** claim, change and `releasePath` inside one `execute_luau`, returning before and after values.
+- Sweep cards: one sub-tree at a time, `Coord.claimAvailable` for lists; hold only your own territory between steps.
+- Something outside your territory that nobody holds: post its exact path and the change to the lead and keep building in your area until you get a yes.
+- Release with `Coord.releasePath(card, path)` as soon as you're done; `Coord.release(card)` at the end.
+- Ignore Coord's playtest lock, queue and edit windows (`lockPlaytest`, `PlayLock.*`, `editWindow`): they were for playtests in the shared place, which no longer happen. Script paths no longer need claims either; they're git files.
+
+```lua
+local Coord = require(game.ServerStorage.AgentTools.Coord)
+local ok, conflicts = Coord.claim("boxes#7", "your-session-name", { "Workspace.Gym.Exhibits.Forklift" })
+return { ok = ok, conflicts = conflicts, summary = Coord.summary() }
+
+-- refused, need it later: line up (returns your place in line)
+Coord.want("boxes#7", "your-session-name", "Workspace.Gym.Walkway")
+
+-- a sweep: take what's free, report what's held
+local got, held = Coord.claimAvailable("boxes#10", "your-session-name", { "ServerStorage.PlotTemplate.WallBack" })
+
+Coord.mayEdit("boxes#7", "Workspace.Gym.Exhibits.Forklift.Mast") -- true if yours or unclaimed
+Coord.touch("boxes#7")   -- refresh a long-running claim (stale after 3 hours)
+Coord.summary()          -- who holds what, who waits
+Coord.log(30)            -- the last 30 claim / release events
+
+-- a property edit: claim, change, release, all in ONE call
+local okP = Coord.claim("boxes#10", "your-session-name", { "ServerStorage.PlotTemplate.DockDoor" })
+if okP then
+	local door = game.ServerStorage.PlotTemplate.DockDoor
+	local before = door.Material
+	-- ... change it ...
+	Coord.releasePath("boxes#10", "ServerStorage.PlotTemplate.DockDoor")
+	return { before = before, after = door.Material }
+end
+
+local _, waitingForMe = Coord.release("boxes#7") -- finishing
+```
+
+## Building rules
+
+Lint only what you built, and fix everything it reports before you finish.
+
+- **Neon only for parts that give off light** (attribute `LightSource = true`).
+- **No overlapping parts and no coplanar faces** (z-fighting).
+- **Touching parts are flush; nothing floats** unless meant to (attribute `IntentionalFloat = true`). Compute every position from the faces of what it touches, never by eye.
+- **Everything sits on the ground:** never sunk in, never floating. After placing or moving anything, raycast down from its lowest contacts (each wheel, each building corner) and set its pivot so it touches the surface within 0.2 studs. Vehicles tilt with the slope; buildings on slopes get a foundation down to the ground; runtime spawners ground at spawn too. Use `ServerStorage.AgentTools.Ground.groundModel(model)` where it exists. Check from player eye height.
+- **Colours and materials come from Style** (`Style.apply(part, role)`), not hand-picked `Color3`s. When you rebuild or resize a styled part, apply its `StyleRole` again.
+- **Text on a SurfaceGui stays inside its part.** SurfaceGuis don't clip, and a Top face's canvas x follows the part's local Z.
+- **Vehicles and other jointed assemblies:** wheels rest flush on the ground; the lint doesn't follow hinges, so tag the parts carried by joints `IntentionalFloat` and say so in your hand-in.
+- **Real-world size:** measure imported, generated or Store models with `GetExtentsSize()` against a player (5 studs per player, 3.6 studs per metre: a door is 7.5, a car 16). Say the final size in your hand-in.
+- **Extraction Ops (Brennen's rules):** no flat crossed-card ("X") grass (never place `Grass.Card` or `CoastFlora.DryCard`, never re-run the tall-grass builders; `TallGrass` folders stay empty); cover in open fields about every 50-100 studs in loose clusters, no solid fields of objects, no pale pink or salmon rocks; every building reads as American (made-up American-style English names, no other scripts or real brands).
+
+Lint (in the copy for things you're trying, in the shared place for what you built there):
+
+```lua
+local lint = require(game.ServerStorage.AgentTools.LintGeometry:Clone())
+local res = lint({ workspace.Gym.Exhibits.Forklift })
+return res -- res.counts: overlap, zfight, gap, floating, neon all 0; res.examples names the parts
+```
+
+To lint or screenshot a template stored in ServerStorage, do it **in your copy**: place it anywhere in Workspace there, lint, look, done. The copy is thrown away, so no cleanup dance.
+
+## Assets and images
+
+- **Creator Store inserts:** `insert_asset` into a scratch folder first. Before anything moves out, count its `LuaSourceContainer`, `RemoteEvent` and `RemoteFunction` descendants; destroy any asset that has them, then search for same-named leftovers. Try inserts in your copy; an insert into the shared place is a world edit (claim a scratch folder, delete it before hand-in). Prefer images or self-made textures: they can't carry code.
+- **Your own images:** generate the PNGs locally, serve them with `python -I -m http.server <port> --bind 127.0.0.1` in the background, `upload_image` those URLs, then stop the server. Uploads go to the person's Roblox account; keep the generator script and list the asset ids in your hand-in.
+
+## Switching things on last
+
+Anything players can see or buy (a shop item, a button, a feature gate) is switched on last, after the playtest that proves it works. Until then it stays off in Config in `main`. Turn it on in your copy to test it. A half-finished card must never land something on sale that does nothing.
+
+## Interfaces between cards
+
+Cards running together depend on each other's names: an attribute, a world hook, a Config key.
+
+- **Find before you ask:** grep `main` and the other card's branch, and read its thread.
+- **Propose, don't ask open questions:** post the exact names, types, owner and call order in the **providing** card's thread (`to_agent`). The provider answers there with the final names.
+- **Code against what isn't there yet** with a guarded fallback (`if W.statOf then v = W.statOf(plot, "BoxValue") else v = 1 end`), and put the dependency in `not_proven`.
+- **A provider adds a stub first** and lands it early, so callers can merge `main` and use it.
+- **Record interfaces where later cards look:** the header comment of the shared module, plus an **Interface** post in your thread (`Added:` each name with a one-line how-to; `Changed:` anything an earlier yes allowed).
+
+**A new server system is a new file**, not an edit to a shared one, where the game is split that way (Boxes Inc: one ModuleScript per system under `Warehouse.Systems` with `order`, `init(W)` and `step(dt)`; read the world module's header for the current interface). Unfinished systems stay out of the systems folder in `main` (the `SystemsWip` convention): `main` must never land a system that errors at startup.
+
+**jecs (0.11):** set a component's hooks right after creating it; don't add or remove components while iterating a query (collect, then change); an uncached `world:query(...)` is single-use; never `world:remove(e, pair(Rel, jecs.Wildcard))` (it corrupts archetype tables), remove the exact pair with `world:target(e, Rel)`.
+
+## Studio MCP gotchas
+
+- The tools may start deferred: load them in one `ToolSearch` (step 4). Every `execute_luau` needs `datamodel_type` (`"Edit"`, `"Server"` or `"Client"`).
+- Keep `execute_luau` calls short; wrap property probes in `pcall` (one unknown property fails the whole call).
+- Errors arrive wrapped in Studio assistant paths (`...ExecuteLuauTool:101: ...`); the real message follows the last colon.
+- Folders have no `GetBoundingBox` or `GetPivot`; compute their bounds from their parts.
+- `script_read` of a range needs `start_line_one_indexed` and `end_line_one_indexed_inclusive` with `should_read_entire_file: false`.
+- Studio Comments pins are invisible to MCP and Luau: leave notes as attributes or `--` comments.
+- `game:Shutdown()` isn't allowed from a plugin or `execute_luau`; to stop your copy, `gate studio down <card>`.
+- Studio's assistant HTTP allowlist blocks `HttpService` fetches from localhost.
+
+## For the lead: before starting several cards
+
+- **Check each card against `main` and the live place:** the exact files and systems it will change (including existing ones it rewrites), the world paths it may claim live, and drop asks that are already done. Quote decisions; don't cite design docs by number.
+- **Give out what's unowned,** and write each cross-card contract (attribute names, hooks, Config keys) on every card involved, with one owner.
+- **Gym slots and world territory:** give each card that adds an exhibit its slot (centre and footprint).
+- **Budget:** at most 3 hidden Studios on the PC. Run no more Studio cards at once than fit (`gate copy list` shows the budget); the rest wait with `gate studio up --wait` or stay held.
+- **Pin every card to the computer that runs `gate serve`** (the one with Studio; a Mac has none), and hold it (`p_held`) until you start it on purpose.
+- **Landing order:** cards land themselves, one at a time per repo. When two cards change the same shared file, the second merges `main` and re-tests before it lands; that's the whole protocol.
+- **While they run:** quote `gate copy list`, `gate status` and `Coord.summary()`; don't state from memory. Re-read the board before saying it's clear.
+- **Saving the shared place:** Team Create autosaves; don't save by hand.
+
+## Setting up a new place for gate
+
+- The project file lists the place in `servePlaceIds`; `gate serve --project <file>` runs on the PC with the shared place open in the person's Studio and the Gate plugin installed (`gate plugin install`, then they restart Studio).
+- The first land of the place needs the person's yes: `gate land --init`.
+- If `ServerStorage.AgentTools` is missing (needed only for live world edits), create `Coord` and `LintGeometry` from this skill's `scripts/AgentCoord.luau` and `scripts/LintGeometry.luau` as ModuleScripts in the shared place (paste the sources; HTTP to localhost is blocked). Set the `SharedPaths` attribute on `AgentTools` if the place's shared world paths differ from Coord's defaults.
+- **Updating Coord while agents run:** create the new version beside it as `AgentTools.CoordNext`, test it, then in one `execute_luau` destroy `Coord` and rename `CoordNext` to `Coord`. Claims live in `AgentTools.Claims`, so they survive the swap.
