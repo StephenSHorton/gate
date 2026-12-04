@@ -368,6 +368,8 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     for id in ["play", "idle", "test"] {
         let (code, v) = st.up(id);
         assert_eq!(code, 200, "{v}");
+        let booting = st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+        assert!(booting["cpuCapPercent"].is_null(), "Studio boots uncapped: {booting}");
         assert!(st.copy_began(id));
         watch.insert(id, Watch::new(v["pid"].as_u64().unwrap() as u32));
     }

@@ -249,6 +249,9 @@ struct Held {
     first_push: Option<Value>,
     /// A one-shot `gate test` place: never stopped as idle by the watchdog.
     test: bool,
+    /// Why serve refused the copy plugin's last `begin` (an old plugin, say): told with a boot
+    /// timeout, since nobody sees the hidden Studio's own message.
+    refused: Option<String>,
 }
 
 struct Inner {
@@ -373,7 +376,9 @@ impl Studios {
         let mut opts = LaunchOptions::new(exe, runner::interactive_args(&entry.file));
         opts.desktop = self.cfg.desktop.clone();
         opts.process_memory_cap_mb = Some(self.cfg.budget.process_memory_cap_mb);
-        opts.cpu_cap_percent = runner::cpu_cap(self.cfg.budget.cpu_cap_percent);
+        // The CPU cap goes on once the plugin connected (`copy_began`): Studio boots uncapped,
+        // so a slow capped boot can never run into the boot timeout.
+        opts.cpu_cap_percent = None;
         opts.cwd = entry.file.parent().map(Path::to_path_buf);
         let held = inner.held.len();
         inner.guard.before_launch(held);
@@ -398,6 +403,7 @@ impl Studios {
             seen: None,
             first_push: None,
             test: crate::testrun::is_test(&entry),
+            refused: None,
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
@@ -471,6 +477,14 @@ impl Studios {
     pub fn copy_began(&self, id: &str) -> bool {
         let mut inner = self.inner();
         let Some(h) = inner.held.get_mut(id) else { return false };
+        if h.state == CopyState::Booting {
+            if let Some(pct) = runner::cpu_cap(self.cfg.budget.cpu_cap_percent) {
+                if let Err(e) = h.job.set_cpu_cap(pct) {
+                    eprintln!("gate: copy {id}: {e}");
+                }
+            }
+        }
+        h.refused = None;
         h.state = CopyState::Up;
         h.active = Instant::now();
         h.seen = Some(Instant::now());
@@ -478,6 +492,13 @@ impl Studios {
         let pid = h.job.pid();
         let _ = self.copies.set_state(id, CopyState::Up, Some(pid));
         true
+    }
+
+    /// Serve refused copy `id`'s plugin `begin` with `why` (kept for the boot timeout's message).
+    pub fn begin_refused(&self, id: &str, why: &str) {
+        if let Some(h) = self.inner().held.get_mut(id) {
+            h.refused = Some(why.to_string());
+        }
     }
 
     /// A request from copy `id`'s plugin session: it is alive. A `stuck` copy is `up` again.
@@ -572,14 +593,14 @@ impl Studios {
                 eprintln!("gate: Studio setting file {} changed outside any copy's exit: kept", d["file"].as_str().unwrap_or("?"));
             }
             // Boot timeout: Studio started but the plugin never began.
-            let late: Vec<(String, SystemTime)> = inner
+            let late: Vec<(String, SystemTime, Option<String>)> = inner
                 .held
                 .iter()
                 .filter(|(_, h)| h.state == CopyState::Booting && h.started.elapsed() >= self.cfg.boot_timeout)
-                .map(|(id, h)| (id.clone(), h.started_at))
+                .map(|(id, h)| (id.clone(), h.started_at, h.refused.clone()))
                 .collect();
-            for (id, since) in late {
-                let why = self.boot_timeout_message(since);
+            for (id, since, refused) in late {
+                let why = self.boot_timeout_message(since, refused.as_deref());
                 eprintln!("gate: copy {id}: {why}");
                 self.stop(&mut inner, &id, Some(&why));
             }
@@ -632,11 +653,14 @@ impl Studios {
         }
     }
 
-    fn boot_timeout_message(&self, since: SystemTime) -> String {
+    fn boot_timeout_message(&self, since: SystemTime, refused: Option<&str>) -> String {
         let secs = self.cfg.boot_timeout.as_secs_f64();
-        let mut why = format!(
-            "boot timeout: the Gate plugin in the copy didn't connect within {secs} s, so gate killed its Studio. Usually Studio isn't signed in, a dialog is waiting on the hidden desktop, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission"
-        );
+        let mut why = match refused {
+            Some(r) => format!("boot timeout: the Gate plugin in the copy connected within {secs} s but gate serve refused it, so gate killed its Studio: {r}"),
+            None => format!(
+                "boot timeout: the Gate plugin in the copy didn't connect within {secs} s, so gate killed its Studio. Usually Studio isn't signed in, a dialog is waiting on the hidden desktop, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission"
+            ),
+        };
         match self.cfg.logs().and_then(|d| newest_log_tail(&d, since, LOG_TAIL_LINES)) {
             Some((file, lines)) => why += &format!(". Last lines of Studio's newest log ({}):\n{}", file.display(), lines.join("\n")),
             None => why += ". No Studio log written since the launch was found",

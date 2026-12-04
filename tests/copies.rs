@@ -148,6 +148,9 @@ fn copy_carries_the_marker_and_nothing_else_changes() {
     assert!(c.create(&taken, &again).unwrap_err().contains("already exists"));
     let bad = NewCopy { id: Some("My_WT".into()), default_id: "x".into(), place, worktree: None, commit: None, project: None };
     assert!(c.create(&bad, &again).unwrap_err().contains("isn't valid"));
+    // `test-*` ids belong to gate test's places (the plugin runs Jest in those)
+    let reserved = NewCopy { id: Some("test-1".into()), default_id: "x".into(), place, worktree: None, commit: None, project: None };
+    assert!(c.create(&reserved, &again).unwrap_err().contains("gate test"));
     assert_eq!(c.load().unwrap().copies.len(), 2);
 
     // the CLI sees them

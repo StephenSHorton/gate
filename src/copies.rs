@@ -155,6 +155,29 @@ pub fn check_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Ids of `gate test`'s one-shot test places start with this (`test-<n>`); the Gate plugin
+/// treats such a copy as a test place, so `gate copy new` never makes one.
+pub const TEST_ID_PREFIX: &str = "test-";
+
+/// Whether `id` is reserved for a `gate test` place.
+pub fn is_test_id(id: &str) -> bool {
+    id.starts_with(TEST_ID_PREFIX)
+}
+
+/// The base a default copy id is made unique from: `test` and `test-*` (a worktree named so)
+/// become `copy-test...`, since `unique_id` would turn `test` into `test-2`.
+pub fn user_copy_base(default_id: &str) -> String {
+    if default_id == "test" || is_test_id(default_id) {
+        let mut out: String = format!("copy-{default_id}").chars().take(MAX_ID - 4).collect();
+        while out.ends_with('-') {
+            out.pop();
+        }
+        out
+    } else {
+        default_id.to_string()
+    }
+}
+
 /// `name` made into an id: lowercased, runs of anything else turned into one '-', trimmed,
 /// cut to fit. Empty or reserved names become `copy`.
 pub fn sanitize_id(name: &str) -> String {
@@ -304,6 +327,11 @@ impl Copies {
             let id = match &req.id {
                 Some(id) => {
                     check_id(id)?;
+                    if is_test_id(id) {
+                        return Err(format!(
+                            "copy ids starting with {TEST_ID_PREFIX:?} are gate test's one-shot test places; pick another --id"
+                        ));
+                    }
                     if self.taken(reg, id) {
                         return Err(format!(
                             "a copy named {id} already exists. Use it, remove it first (gate copy rm {id}), or pick another --id"
@@ -311,7 +339,7 @@ impl Copies {
                     }
                     id.clone()
                 }
-                None => unique_id(&req.default_id, &|id| self.taken(reg, id)),
+                None => unique_id(&user_copy_base(&req.default_id), &|id| self.taken(reg, id)),
             };
             let marked = crate::rbxl::set_marker(&bytes, &crate::rbxl::Marker { id: id.clone(), source_place: req.place })
                 .map_err(|e| format!("can't mark the base of place {}: {e}", req.place))?;
@@ -555,6 +583,18 @@ mod tests {
         let taken = |id: &str| ["x", "x-2"].contains(&id);
         assert_eq!(unique_id("x", &taken), "x-3");
         assert_eq!(unique_id("y", &taken), "y");
+    }
+
+    #[test]
+    fn user_copies_never_get_a_test_place_id() {
+        assert_eq!(user_copy_base("boxes-7"), "boxes-7");
+        assert_eq!(user_copy_base("test"), "copy-test");
+        assert_eq!(user_copy_base("test-ui"), "copy-test-ui");
+        assert_eq!(user_copy_base("testing"), "testing");
+        let long = user_copy_base(&format!("test-{}", "a".repeat(40)));
+        assert!(check_id(&long).is_ok() && !is_test_id(&long), "{long}");
+        // `test` taken: the next one is never `test-2`
+        assert!(!is_test_id(&unique_id(&user_copy_base("test"), &|id| id == "copy-test")));
     }
 
     #[test]

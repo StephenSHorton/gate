@@ -1027,10 +1027,12 @@ impl Gate {
             } else {
                 "this gate serve is older than the plugin: stop it and start `gate serve` again with the gate that installed the plugin"
             };
-            return (
-                400,
-                json!({"error": format!("plugin speaks protocol {}, gate speaks {}; {todo}", b.protocol, crate::PROTOCOL)}),
-            );
+            let msg = format!("plugin speaks protocol {}, gate speaks {}; {todo}", b.protocol, crate::PROTOCOL);
+            // A hidden copy's Studio shows this to nobody: keep it for its boot timeout.
+            if let (Some(m), Some(st)) = (&b.copy, &self.studios) {
+                st.begin_refused(&m.id, &msg);
+            }
+            return (400, json!({"error": msg}));
         }
         let mut test = false;
         let (target, source_place) = match &b.copy {
@@ -1041,7 +1043,12 @@ impl Gate {
                     (Target::Copy(m.id.clone()), None)
                 }
                 Ok(entry) => (Target::Copy(m.id.clone()), Some(entry.source_place)),
-                Err(e) => return e,
+                Err(e) => {
+                    if let (Some(st), Some(why)) = (&self.studios, e.1["error"].as_str()) {
+                        st.begin_refused(&m.id, why);
+                    }
+                    return e;
+                }
             },
             None => {
                 if b.place_id == 0 {

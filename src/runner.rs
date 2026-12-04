@@ -542,6 +542,26 @@ mod win {
         }
     }
 
+    /// Sets a hard CPU cap of `pct` percent of the whole machine (clamped to 1-100) on `job`.
+    /// Windows takes the rate in 1/100 of a percent (`CpuRate` 1-10000). Works on a job whose
+    /// processes already run.
+    fn set_job_cpu_cap(job: HANDLE, pct: u32) -> Result<(), String> {
+        let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            ..Default::default()
+        };
+        rate.Anonymous.CpuRate = pct.clamp(1, 100) * 100;
+        unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectCpuRateControlInformation,
+                &rate as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            )
+        }
+        .map_err(|e| format!("set the job's CPU cap ({pct}%): {e}"))
+    }
+
     /// Start `opts.exe` hidden: on `WinSta0\<desktop>`, created suspended, below-normal
     /// priority, assigned to a fresh job (kill on close, per-process memory cap, priority
     /// class forced on every process in it, no crash dialogs, the hard CPU cap), then resumed. Nothing of it
@@ -577,20 +597,7 @@ mod win {
         // it is resumed). Its own info class: JOB_OBJECT_LIMIT_CPU_RATE_CONTROL is not a
         // LimitFlags bit for this.
         if let Some(pct) = opts.cpu_cap_percent {
-            let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
-                ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
-                ..Default::default()
-            };
-            rate.Anonymous.CpuRate = pct.clamp(1, 100) * 100;
-            unsafe {
-                SetInformationJobObject(
-                    job.0,
-                    JobObjectCpuRateControlInformation,
-                    &rate as *const _ as *const _,
-                    std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
-                )
-            }
-            .map_err(|e| format!("set the job's CPU cap ({pct}%): {e}"))?;
+            set_job_cpu_cap(job.0, pct)?;
         }
 
         let mut desktop = wide(std::ffi::OsStr::new(&format!("WinSta0\\{}", opts.desktop)));
@@ -654,6 +661,12 @@ mod win {
         /// The desktop name inside `WinSta0` it runs on.
         pub fn desktop(&self) -> &str {
             &self.desktop
+        }
+
+        /// Puts a hard CPU cap of `pct` percent of the whole machine on the running job (serve
+        /// does it once the copy's plugin connected, so Studio boots uncapped).
+        pub fn set_cpu_cap(&self, pct: u32) -> Result<(), String> {
+            set_job_cpu_cap(self.job, pct)
         }
 
         /// Every live process in the job: the Studio and everything it started (multiplayer
@@ -993,6 +1006,9 @@ mod stub {
             match self.never {}
         }
         pub fn cpu_cap_percent(&self) -> Result<Option<u32>, String> {
+            match self.never {}
+        }
+        pub fn set_cpu_cap(&self, _pct: u32) -> Result<(), String> {
             match self.never {}
         }
         pub fn cpu_time(&self) -> Result<Duration, String> {

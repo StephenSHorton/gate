@@ -1262,7 +1262,12 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 		return nil, nil
 	end
 	if type(v) == "table" and type(v.test) == "table" then
-		-- gate test: run the tests in run mode, beside the poll loop (it is the heartbeat)
+		-- gate test: run the tests in run mode, beside the poll loop (it is the heartbeat).
+		-- Only ever in a test place: never run test code in a real place or an agent's copy.
+		if not (IS_COPY and string.match(COPY_ID, "^test%-")) then
+			warn("[Gate] ignored a gate test request: this isn't a gate test place")
+			return nil, nil
+		end
 		local args = v.test
 		task.spawn(function()
 			say("gate test: running Jest in run mode")

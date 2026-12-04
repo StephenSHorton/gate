@@ -563,13 +563,16 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
     }
     let gate = gate.clone();
     std::thread::spawn(move || {
-        let outcome = drive(&gate, &st, &runs, &id, &req);
+        // A panic in the run still ends it (the Studio killed, the run `done`), never a run
+        // that hangs until the CLI's own deadline with a Studio still held.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drive(&gate, &st, &runs, &id, &req)))
+            .unwrap_or_else(|_| Err("gate serve hit an internal error during the test run (see serve's output); run gate test again".into()));
         // Every path ends here: Studio killed, copy and session gone.
         st.down(&id);
         if let Err(e) = st.copies.remove(&id) {
             eprintln!("gate: test {id}: couldn't remove its copy: {e}");
         }
-        gate.lock().unwrap().forget_copy(&id);
+        gate.lock().unwrap_or_else(|e| e.into_inner()).forget_copy(&id);
         runs.update(&id, |r| {
             if let Err(e) = outcome {
                 r.error.get_or_insert(e);

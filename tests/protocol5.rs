@@ -424,6 +424,10 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     let boot_pid = v["pid"].as_u64().unwrap() as u32;
     let lines: String = (0..20).map(|i| format!("log line {i}\n")).collect();
     std::fs::write(home.join("logs").join("studio_x_last.log"), lines).unwrap();
+    // an older plugin in it begins and is refused: nobody sees that in a hidden Studio, so the
+    // boot timeout says it
+    let (code, v) = post(&r.base, "/gate/begin", json!({"protocol": 5, "placeId": 0, "client": "boot", "copy": marker("boot")}));
+    assert_eq!(code, 400, "{v}");
 
     // a copy that boots: push waits (retry) while booting, then begin flips it to up
     let v = up("live");
@@ -449,7 +453,9 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     wait_until("the boot timeout", Duration::from_secs(10), || copy_of(&list(), "boot")["state"] == "down");
     let l = list();
     let k = copy_of(&l, "boot")["lastKill"].as_str().unwrap().to_string();
-    assert!(k.contains("boot timeout") && k.contains("log line 19") && k.contains("log line 5") && !k.contains("log line 4\n"), "{k}");
+    assert!(k.contains("boot timeout") && k.contains("log line 19") && k.contains("log line 5") && !k.contains("log line 4
+"), "{k}");
+    assert!(k.contains("refused") && k.contains("protocol 5") && k.contains("gate plugin install"), "{k}");
     assert!(!gate::runner::list_processes_named("gate-fake-studio.exe").unwrap().iter().any(|(p, _)| *p == boot_pid));
     // the live copy kept its heartbeat, so it isn't stuck
     assert_eq!(copy_of(&l, "live")["state"], "up", "{l}");

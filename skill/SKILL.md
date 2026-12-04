@@ -166,7 +166,7 @@ git worktree remove ../<repo>-<card>     # when the card's work is merged and la
 
 Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 GB of GPU memory, half a core idle and about one core while playing. The person's own Studio and games run on the same PC.
 
-- **CPU is capped.** Each hidden Studio (a copy, or a `gate test` run) and its multiplayer-test processes together get at most `cpuCapPercent` of the whole machine (default 12, about 2 of 16 cores; `gate copy list` shows it and `cpuSecs`). Play and multiplayer tests in a copy can run slower than in a normal Studio: allow for that in timing checks, and don't read a low frame rate there as a game bug.
+- **CPU is capped.** Each hidden Studio (a copy, or a `gate test` run) and its multiplayer-test processes together get at most `cpuCapPercent` of the whole machine once it has booted (default 12, about 2 of 16 cores; `gate copy list` shows it and `cpuSecs`). Play and multiplayer tests in a copy can run slower than in a normal Studio: allow for that in timing checks, and don't read a low frame rate there as a game bug.
 
 - **At most 3 hidden Studios** run at once (copies and test runs together), and a start is refused unless about 8 GB stays free after it. `gate studio up --wait` waits for room; don't loop on starts yourself.
 - **Stop your copy when you aren't using it** for a while (`gate studio down <card>`): waiting on a review, on another card, on the person. `gate studio up <card>` later restarts it and pushes your worktree's project again.
