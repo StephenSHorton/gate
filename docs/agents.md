@@ -59,24 +59,30 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
 - `state`: `done` or `failed` (`failed` comes with `error`, exit 1). A dry run says `planned`.
 - `ops`: how many writes were sent. `applied` of them landed; `failed` lists the ones Studio didn't take.
 - `merged`: scripts where a Studio edit and the project's change were merged line by line.
-- `refused`: scripts gate would not write. Studio keeps its text.
+- `refused`: scripts gate would not write (Studio keeps its text), and folders it would not delete.
 - `late`: Studio reported after gate had given up on it; the results are real.
 
 `--dry-run` gives the same shape with `"dryRun": true`, `"job": null`, `"state": "planned"`, and `plan`, every write it would make:
 
 ```json
 "plan": [{"op": "dir", "path": "ReplicatedStorage.TS"}, {"op": "create", "path": "ReplicatedStorage.TS.A"},
-         {"op": "update", "path": "ReplicatedStorage.TS.B"}, {"op": "delete", "path": "ReplicatedStorage.TS.Old"}]
+         {"op": "update", "path": "ReplicatedStorage.TS.B"}, {"op": "delete", "path": "ReplicatedStorage.TS.Old"},
+         {"op": "rmdir", "path": "ReplicatedStorage.TS.OldPackage"}]
 ```
 
+- `dir`: a container the project wants that Studio hasn't reported. It is created, or, when it's already there, counted in `unchanged` (and adopted, see "Folders" below).
+- `delete`: a script gate wrote that the project no longer has. `rmdir`: a folder gate created that the project no longer has, once everything in it goes too.
+
 A dry run queues nothing and changes nothing in Studio. Its exit code is 2 when the plan has refusals.
+
+With Studio up to date and nothing changed in the project, the plan is empty: `"ops": 0, "plan": []`. The plugin reports every folder gate created, even ones with no scripts in them, so they don't show up as `dir` again.
 
 ### `gate status --json`
 
 ```json
 {
   "gate": "0.1.0",
-  "protocol": 2,
+  "protocol": 3,
   "connected": true,
   "projects": [{"project": "C:/work/game/lobby.project.json", "places": [111]},
                {"project": "C:/work/game/game.project.json", "places": [222]}],
@@ -85,7 +91,7 @@ A dry run queues nothing and changes nothing in Studio. Its exit code is 2 when 
   "lastError": null,
   "places": [
     {"placeId": 111, "project": "C:/work/game/lobby.project.json", "connected": true, "placeName": "Lobby",
-     "userId": 1, "secondsSinceSeen": 0, "scripts": 80, "initialDone": true, "pending": 0, "claims": 0,
+     "userId": 1, "secondsSinceSeen": 0, "scripts": 80, "folders": 12, "initialDone": true, "pending": 0, "claims": 0,
      "commits": 6, "lastCommit": "a1b2c3d", "lastError": null, "push": {"job": 7, "state": "done", "...": "..."}},
     {"placeId": 222, "project": "C:/work/game/game.project.json", "connected": false,
      "commits": 0, "lastCommit": null, "lastError": null, "push": null}
@@ -113,7 +119,14 @@ Every write is a compare-and-swap per script: it lands only if the script's text
 - **Merged:** Studio edited a script since gate last wrote it, and the project changed other lines. Both edits are kept.
 - **Refused:** Studio and the project changed the same lines, or Studio has a script gate didn't write where the project wants one (needs `--adopt`), or a script stands where the project wants a folder. Studio keeps its text.
 - **Not applied (`failed`):** someone typed into the script between the plan and the write, or it was open in an editor. Push again.
-- **Never deleted:** scripts gate didn't write, and scripts edited in Studio since gate wrote them.
+- **Never deleted:** scripts gate didn't write, scripts edited in Studio since gate wrote them, folders gate didn't create, and folders that hold or carry anything gate didn't write.
+
+### Folders
+
+- Every container gate creates carries a `GateFolder` attribute. The plugin reports those (`folders` in `gate status`), so a push knows they exist even with no scripts in them.
+- When the project drops a folder (a removed package, say), gate deletes it (`rmdir`) once nothing is left in it: its scripts go in the same push, deepest first. Deletes happen only inside `$path` mounts, as for scripts.
+- A gate folder the project dropped that holds something gate didn't write (a Part, a hand-made folder) or carries attributes or tags is refused: "removed from the project but holds or carries things gate didn't write; left in place". Move or delete that content in Studio (ask the person), then push again. A folder kept only because a script in it stays (refused, or not gate's) isn't listed again.
+- Places pushed by gate 0.2.x have folders without the attribute. The first push after updating plans a `dir` for each folder the project has: the plugin adopts it (sets `GateFolder`) when it carries no attributes or tags and holds only scripts gate wrote and plain folders; otherwise it stays someone else's, and its `dir` comes back once per Studio session. Folders 0.2.x left behind that the project no longer has are not gate's as far as it can tell: delete them in Studio by hand.
 
 ### What to do about a refusal
 

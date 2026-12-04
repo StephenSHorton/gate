@@ -11,7 +11,7 @@ Your Roblox code in git, delivered into live Team Create places without overwrit
 
 ## What it does
 
-- **Push (replaces Rojo):** `gate push` delivers a Rojo-format project into Studio script by script. Each write is a compare-and-swap: where Studio was edited since gate wrote a script, gate merges both edits line by line, or refuses that script and leaves Studio's text alone. It never deletes scripts it didn't write.
+- **Push (replaces Rojo):** `gate push` delivers a Rojo-format project into Studio script by script. Each write is a compare-and-swap: where Studio was edited since gate wrote a script, gate merges both edits line by line, or refuses that script and leaves Studio's text alone. It never deletes scripts it didn't write, and deletes folders only when it created them (they carry a `GateFolder` attribute) and nothing else is in them.
 - **Mirror:** with `--mirror`, what Studio holds is committed to the branch `studio/<placeId>` once Studio has been quiet for 15 seconds. Each commit lists the scripts that changed, plus a `Claimed-By:` line for every Coord claim that covered them.
 - **Several places, one serve:** one `gate serve` per computer handles a lobby and a game place (or more) at once, one `--project` per place.
 

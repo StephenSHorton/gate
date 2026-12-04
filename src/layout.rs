@@ -47,6 +47,33 @@ impl ScriptMsg {
     }
 }
 
+/// A container the plugin reports by itself (not only as a link on some script's chain): one
+/// gate created or adopted (it carries the `GateFolder` attribute), or one a push's `dir` op
+/// found already there. Folders produce no mirror files; they let a push see containers that
+/// hold no scripts, and delete gate's own empty ones.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct FolderMsg {
+    pub id: Id,
+    /// From the service down to the folder itself.
+    pub chain: Vec<Link>,
+    /// Carries the `GateFolder` attribute: gate created (or adopted) it.
+    #[serde(default)]
+    pub gate: bool,
+    /// Holds or carries something gate didn't write: attributes or tags of its own, or a child
+    /// that is neither a script nor a gate folder. Gate never deletes such a folder.
+    #[serde(default)]
+    pub foreign: bool,
+}
+
+impl FolderMsg {
+    pub fn path(&self) -> Vec<String> {
+        self.chain.iter().map(|l| l.name.clone()).collect()
+    }
+    pub fn class(&self) -> &str {
+        self.chain.last().map(|l| l.class.as_str()).unwrap_or("")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct TreeEntry {
     pub file: String,
@@ -63,10 +90,11 @@ pub struct Plan {
     pub tree: Vec<TreeEntry>,
 }
 
-/// Every script of one place, keyed by plugin id.
+/// Every script of one place, keyed by plugin id, plus the folders the plugin reports.
 #[derive(Clone, Debug, Default)]
 pub struct Place {
     pub scripts: BTreeMap<Id, ScriptMsg>,
+    pub folders: BTreeMap<Id, FolderMsg>,
 }
 
 const SCRIPT_CLASSES: [&str; 3] = ["Script", "LocalScript", "ModuleScript"];
@@ -86,6 +114,26 @@ impl Place {
 
     pub fn remove(&mut self, id: Id) -> Option<ScriptMsg> {
         self.scripts.remove(&id)
+    }
+
+    pub fn upsert_folder(&mut self, f: FolderMsg) -> Result<(), String> {
+        let last = f.chain.last().ok_or_else(|| format!("folder {} has an empty chain", f.id))?;
+        if last.id != f.id {
+            return Err(format!("folder {}: last chain link is {}, not the folder", f.id, last.id));
+        }
+        if f.chain.len() < 2 {
+            return Err(format!("folder {}: a service is not a folder", f.id));
+        }
+        if self.scripts.contains_key(&f.id) {
+            return Err(format!("folder {}: already known as a script", f.id));
+        }
+        self.folders.insert(f.id, f);
+        Ok(())
+    }
+
+    /// Forgets a folder. Returns whether it was known.
+    pub fn remove_folder(&mut self, id: Id) -> bool {
+        self.folders.remove(&id).is_some()
     }
 
     pub fn plan(&self) -> Plan {

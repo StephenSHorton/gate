@@ -40,9 +40,19 @@
 //! - `POST /gate/applied` `{session, job, results:[{ok, reason?}]}` (plugin) -> closes the job.
 //!   A job that gate gave up on (no report within 120 s, or Studio reconnected) still takes its
 //!   results from the session it was sent to; its report then says `late: true`.
+//!
+//! Protocol 3 adds folders:
+//! - `POST /gate/scripts` also takes `folders: [FolderMsg]` (`{id, chain, gate, foreign}`): every
+//!   container carrying the `GateFolder` attribute, and every one a `dir` op found, whether or not
+//!   it holds scripts. Their ids share `removed` with scripts. Folders produce no mirror files and
+//!   never make the mirror dirty.
+//! - Ops: `dir` creates its container with `GateFolder` set, or, finding one there, adopts it
+//!   (sets `GateFolder`) when it carries no attributes or tags and holds only stamped scripts and
+//!   plain Folders; either way it answers `existed: true` when it was there. `rmdir {path}` deletes
+//!   a Folder carrying `GateFolder` only if it is empty and carries no other attribute or tag.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
-use crate::layout::{Id, Place, ScriptMsg};
+use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
 use crate::mirror::Mirror;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -193,18 +203,17 @@ pub struct Job {
 }
 
 fn op_path(op: &Op) -> String {
-    match op {
-        Op::Dir { path, .. } | Op::Put { path, .. } | Op::Del { path, .. } => path.join("."),
-    }
+    op.path().join(".")
 }
 
-/// What an op will do, in words an agent can match on: dir, create, update or delete.
+/// What an op will do, in words an agent can match on: dir, create, update, delete or rmdir.
 fn op_kind(op: &Op) -> &'static str {
     match op {
         Op::Dir { .. } => "dir",
         Op::Put { expect: None, .. } => "create",
         Op::Put { .. } => "update",
         Op::Del { .. } => "delete",
+        Op::Rmdir { .. } => "rmdir",
     }
 }
 
@@ -545,6 +554,8 @@ struct Scripts {
     #[serde(default)]
     removed: Vec<Id>,
     #[serde(default)]
+    folders: Vec<FolderMsg>,
+    #[serde(default)]
     claims: Option<Vec<Value>>,
     #[serde(default)]
     initial_done: bool,
@@ -723,7 +734,11 @@ impl Gate {
         let mut errors = vec![];
         let mut touched = false;
         for id in m.removed {
-            let Some(old) = s.place.remove(id) else { continue };
+            let Some(old) = s.place.remove(id) else {
+                // a folder: nothing in the mirror changes
+                s.place.remove_folder(id);
+                continue;
+            };
             touched = true;
             if s.initial_done {
                 let path = old.dotted();
@@ -772,6 +787,11 @@ impl Gate {
                 }
             };
             s.pending.insert(id, next);
+        }
+        for f in m.folders {
+            if let Err(e) = s.place.upsert_folder(f) {
+                errors.push(e);
+            }
         }
         let count = s.place.scripts.len();
         if m.initial_done && !s.initial_done {
@@ -1027,6 +1047,7 @@ impl Gate {
                         "placeName": s.place_name,
                         "userId": s.user_id,
                         "scripts": s.place.scripts.len(),
+                        "folders": s.place.folders.len(),
                         "initialDone": s.initial_done,
                         "pending": s.pending.len(),
                         "claims": s.claims.len(),

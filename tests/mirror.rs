@@ -87,7 +87,7 @@ fn module(id: u64, folder: u64, name: &str, src: &str) -> Value {
 }
 
 fn begin(r: &Running, place: u64) -> String {
-    let (code, v) = post(r, "/gate/begin", json!({"protocol": 2, "placeId": place, "placeName": "Test Place", "userId": 7, "client": "studio-a"}));
+    let (code, v) = post(r, "/gate/begin", json!({"protocol": 3, "placeId": place, "placeName": "Test Place", "userId": 7, "client": "studio-a"}));
     assert_eq!(code, 200, "{v}");
     v["session"].as_str().unwrap().to_string()
 }
@@ -105,7 +105,7 @@ fn wait_for(mut f: impl FnMut() -> bool) {
 #[test]
 fn snapshot_then_quiet_commits() {
     let r = start(None, 200);
-    assert_eq!(get(&r, "/gate/hello")["protocol"], 2);
+    assert_eq!(get(&r, "/gate/hello")["protocol"], 3);
     let s = begin(&r, 42);
 
     // first upload in two chunks: nothing is committed until initialDone
@@ -166,10 +166,10 @@ fn rename_folder_moves_files_in_one_commit() {
 #[test]
 fn refuses_wrong_place_and_stale_session() {
     let r = start(Some(100), 100);
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 200}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 3, "placeId": 200}));
     assert_eq!(code, 409);
     assert!(v["error"].as_str().unwrap().contains("serves places [100]"));
-    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 0}));
+    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 3, "placeId": 0}));
     assert_eq!(code, 409);
     let (code, _) = post(&r, "/gate/begin", json!({"protocol": 99, "placeId": 100}));
     assert_eq!(code, 400);
@@ -242,10 +242,10 @@ fn second_studio_cannot_take_over_a_live_session() {
     let s = begin(&r, 3);
     post(&r, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
     // another place is its own session
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 4, "client": "studio-b"}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 3, "placeId": 4, "client": "studio-b"}));
     assert_eq!(code, 200, "{v}");
     // a second Studio for the same place is not
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 3, "client": "studio-c"}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 3, "placeId": 3, "client": "studio-c"}));
     assert_eq!(code, 409, "{v}");
     assert!(v["error"].as_str().unwrap().contains("one Studio per place"), "{v}");
     // the same Studio starting over is fine
@@ -324,6 +324,7 @@ fn apply(r: &Running, s: &str, place: &mut std::collections::BTreeMap<String, (S
                 place.remove(&path);
                 json!({"ok": true})
             }
+            "rmdir" => json!({"ok": true}),
             other => panic!("{other}"),
         };
         results.push(res);
@@ -402,7 +403,9 @@ fn push_delivers_merges_and_refuses() {
     post(&r, "/gate/scripts", json!({"session": s, "scripts": scripts_of(&place)}));
     let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
     assert_eq!(v["refused"][0]["path"], "ReplicatedStorage.TS.lib.A", "{v}");
-    assert_eq!(v["state"], "done");
+    // only the dir op for lib goes out: this simulated Studio never reports folders
+    assert_eq!(v["ops"], 1, "{v}");
+    apply(&r, &s, &mut place);
     assert_eq!(place["ReplicatedStorage.TS.lib.A"].0, "local a = 11\nlocal b = 2\nlocal c = 30\nreturn a\n");
 
     // an edit landing after the plan is caught by expect at apply time
@@ -590,7 +593,7 @@ fn served(pf: &str) -> Served {
 }
 
 fn begin_as(r: &Running, place: u64, client: &str) -> String {
-    let (code, v) = post(r, "/gate/begin", json!({"protocol": 2, "placeId": place, "placeName": format!("P{place}"), "client": client}));
+    let (code, v) = post(r, "/gate/begin", json!({"protocol": 3, "placeId": place, "placeName": format!("P{place}"), "client": client}));
     assert_eq!(code, 200, "{v}");
     let s = v["session"].as_str().unwrap().to_string();
     let (code, v) = post(r, "/gate/scripts", json!({"session": s, "scripts": [module(10 + place, 2, &format!("M{place}"), "return 0")], "initialDone": true}));
@@ -614,9 +617,9 @@ fn multi_place_serve_routes_pushes_and_mirrors_per_place() {
     // The lobby's plugin speaks first, as it would every few seconds: under a loaded test run
     // the two begins above can take longer than a session stays live without a request.
     post(&r, "/gate/scripts", json!({"session": s1, "scripts": []}));
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 1, "client": "studio-other"}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 3, "placeId": 1, "client": "studio-other"}));
     assert_eq!(code, 409, "{v}");
-    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 3, "client": "studio-other"}));
+    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 3, "placeId": 3, "client": "studio-other"}));
     assert_eq!(code, 409);
 
     // each place's snapshot is on its own branch of the one mirror
@@ -780,4 +783,161 @@ fn plugin_install_writes_the_embedded_plugin() {
     let (_, out, _) = gate_cli(&["plugin", "install", "--path", &d]);
     assert!(out.contains("updated"), "{out}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Plays the plugin with folders: a place of scripts and gate-marked folders by dotted path,
+/// with stable ids, reported the way the plugin reports them.
+#[derive(Default)]
+struct FolderPlace {
+    ids: std::collections::BTreeMap<String, u64>,
+    scripts: std::collections::BTreeMap<String, (String, Option<String>)>,
+    folders: std::collections::BTreeSet<String>,
+    removed: Vec<u64>,
+}
+
+impl FolderPlace {
+    fn id(&mut self, path: &str) -> u64 {
+        let next = 100 + self.ids.len() as u64;
+        *self.ids.entry(path.to_string()).or_insert(next)
+    }
+
+    fn chain(&mut self, path: &str, last_class: &str) -> Vec<Value> {
+        let parts: Vec<&str> = path.split('.').collect();
+        (0..parts.len())
+            .map(|i| {
+                let p = parts[..=i].join(".");
+                let class = if i == 0 { parts[0] } else if i + 1 == parts.len() { last_class } else { "Folder" };
+                json!({"id": self.id(&p), "name": parts[i], "class": class})
+            })
+            .collect()
+    }
+
+    /// Applies the queued job like the plugin, then reports the place and the results.
+    fn apply(&mut self, r: &Running, s: &str) -> usize {
+        let out = get(r, &format!("/gate/outbox?session={s}"));
+        let Some(job) = out["job"].as_u64() else { return 0 };
+        let mut results = vec![];
+        for op in out["ops"].as_array().unwrap() {
+            let path = op["path"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect::<Vec<_>>().join(".");
+            let res = match op["op"].as_str().unwrap() {
+                "dir" => {
+                    let existed = !self.folders.insert(path);
+                    json!({"ok": true, "existed": existed})
+                }
+                "put" => {
+                    self.scripts.insert(path, (op["source"].as_str().unwrap().into(), op["stamp"].as_str().map(String::from)));
+                    json!({"ok": true})
+                }
+                "del" => {
+                    self.scripts.remove(&path);
+                    let id = self.id(&path);
+                    self.removed.push(id);
+                    json!({"ok": true})
+                }
+                "rmdir" => {
+                    let prefix = format!("{path}.");
+                    assert!(!self.scripts.keys().chain(self.folders.iter()).any(|k| k.starts_with(&prefix)), "rmdir {path} isn't empty");
+                    self.folders.remove(&path);
+                    let id = self.id(&path);
+                    self.removed.push(id);
+                    json!({"ok": true})
+                }
+                other => panic!("{other}"),
+            };
+            results.push(res);
+        }
+        // the plugin mirrors the result before it reports the job
+        self.report(r, s);
+        let n = results.len();
+        let (code, v) = post(r, "/gate/applied", json!({"session": s, "job": job, "results": results}));
+        assert_eq!(code, 200, "{v}");
+        n
+    }
+
+    fn report(&mut self, r: &Running, s: &str) {
+        let scripts: Vec<(String, (String, Option<String>))> = self.scripts.clone().into_iter().collect();
+        let scripts: Vec<Value> = scripts
+            .into_iter()
+            .map(|(p, (src, stamp))| json!({"id": self.id(&p), "chain": self.chain(&p, "ModuleScript"), "source": src, "stamp": stamp}))
+            .collect();
+        let folders: Vec<String> = self.folders.iter().cloned().collect();
+        let folders: Vec<Value> = folders
+            .into_iter()
+            .map(|p| json!({"id": self.id(&p), "chain": self.chain(&p, "Folder"), "gate": true, "foreign": false}))
+            .collect();
+        let removed = std::mem::take(&mut self.removed);
+        let (code, v) = post(r, "/gate/scripts", json!({"session": s, "scripts": scripts, "folders": folders, "removed": removed}));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["ok"], true, "{v}");
+    }
+}
+
+fn dry_plan(r: &Running, pf: &str) -> Value {
+    let (code, v) = post(r, "/gate/push", json!({"project": pf, "dryRun": true}));
+    assert_eq!(code, 200, "{v}");
+    v["plan"].clone()
+}
+
+#[test]
+fn folders_without_scripts_stay_quiet_and_removed_packages_take_their_folders() {
+    let repo = temp_dir();
+    std::fs::create_dir_all(repo.join("out/pkg/src")).unwrap();
+    std::fs::create_dir_all(repo.join("out/types/generated")).unwrap();
+    let pf = write_project(&repo, &[3], &[("pkg/src/A.luau", "return 'a'\n")]);
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let s = connected(&r);
+    let mut place = FolderPlace::default();
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["ops"], 6, "{v}"); // dir TS, pkg, types, pkg.src, types.generated; create A
+    assert_eq!(place.apply(&r, &s), 6);
+    let committed = || {
+        wait_for(|| get(&r, "/gate/status")["places"][0]["pending"] == 0);
+        get(&r, "/gate/status")["places"][0]["commits"].as_u64().unwrap()
+    };
+    let commits = committed();
+
+    // Studio reported every folder, scripts or not: nothing left to do
+    assert_eq!(dry_plan(&r, &pf), json!([]));
+    let st = get(&r, "/gate/status");
+    assert_eq!(st["places"][0]["folders"], 5, "{st}");
+
+    // the package goes from the project: its script, then its folders, deepest first
+    std::fs::remove_dir_all(repo.join("out/pkg")).unwrap();
+    let want = json!([
+        {"op": "delete", "path": "ReplicatedStorage.TS.pkg.src.A"},
+        {"op": "rmdir", "path": "ReplicatedStorage.TS.pkg.src"},
+        {"op": "rmdir", "path": "ReplicatedStorage.TS.pkg"},
+    ]);
+    assert_eq!(dry_plan(&r, &pf), want);
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
+    let id = v["job"].as_u64().unwrap();
+    assert_eq!(place.apply(&r, &s), 3);
+    let rep = get(&r, &format!("/gate/push?id={id}"));
+    assert_eq!(rep["applied"], 3, "{rep}");
+    assert_eq!(dry_plan(&r, &pf), json!([]));
+    assert_eq!(get(&r, "/gate/status")["places"][0]["folders"], 3);
+
+    // folder-only changes never make a mirror commit; the script's removal does
+    let after = committed();
+    assert_eq!(after, commits + 1);
+    assert!(!r.dir.join("src/ReplicatedStorage/TS/pkg").exists());
+    let folder_id = place.id("ReplicatedStorage.TS.types.generated");
+    place.removed.push(folder_id);
+    place.folders.remove("ReplicatedStorage.TS.types.generated");
+    place.report(&r, &s);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(committed(), after);
+    assert_eq!(get(&r, "/gate/status")["places"][0]["folders"], 2);
+    // and a folder Studio lost is planned again
+    assert_eq!(dry_plan(&r, &pf), json!([{"op": "dir", "path": "ReplicatedStorage.TS.types.generated"}]));
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn old_plugin_protocol_is_refused_with_what_to_do() {
+    let r = start(None, 100);
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 5}));
+    assert_eq!(code, 400);
+    assert!(v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
 }

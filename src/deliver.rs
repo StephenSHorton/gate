@@ -13,8 +13,17 @@
 //!
 //! Each op also carries `expect`, the exact text gate saw. The plugin checks it right before
 //! writing, so an edit that lands between the plan and the write refuses instead of being lost.
+//!
+//! Folders: every container gate creates carries a `GateFolder` attribute, and the mirror
+//! reports those (and the ones a `dir` op found already there) even when they hold no scripts.
+//! So a `dir` op is planned only for a container the plugin hasn't reported, and a gate folder
+//! the project no longer has is deleted (`rmdir`, deepest first) once nothing but other such
+//! folders and scripts this same push deletes is in it. A folder holding or carrying anything
+//! gate didn't write (`foreign`) stays. A `dir` op that finds an unmarked container of the
+//! right class marks it when everything in it is gate's (stamped scripts, plain folders):
+//! that adopts the folders gate 0.2.x created before folders were marked.
 
-use crate::layout::{Place, ScriptMsg};
+use crate::layout::{FolderMsg, Place, ScriptMsg};
 use crate::project::Desired;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -33,6 +42,16 @@ pub enum Op {
     Put { path: Vec<String>, class: String, source: String, stamp: String, expect: Option<String> },
     /// Delete a gate-written script whose Source still equals expect.
     Del { path: Vec<String>, expect: String },
+    /// Delete a Folder gate created (`GateFolder`) that is empty and carries nothing else.
+    Rmdir { path: Vec<String> },
+}
+
+impl Op {
+    pub fn path(&self) -> &[String] {
+        match self {
+            Op::Dir { path, .. } | Op::Put { path, .. } | Op::Del { path, .. } | Op::Rmdir { path } => path,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -422,14 +441,30 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
         }
     }
     out.keep.extend(live.scripts.values().filter_map(|s| s.stamp.clone()));
-    // containers known to exist: every ancestor of a live script
+    // containers known to exist: every ancestor of a live script, and every reported folder
+    // with its ancestors
     let mut known: BTreeSet<Vec<String>> = BTreeSet::new();
+    // the class a script's chain gives each container
+    let mut chain_class: HashMap<Vec<String>, &str> = HashMap::new();
     for s in live.scripts.values() {
         let p = names(s);
         for i in 1..p.len() {
             known.insert(p[..i].to_vec());
+            chain_class.insert(p[..i].to_vec(), s.chain[i - 1].class.as_str());
         }
     }
+    // reported folders by path; prefer gate's when names repeat
+    let mut folders: HashMap<Vec<String>, &FolderMsg> = HashMap::new();
+    for f in live.folders.values() {
+        let p = f.path();
+        for i in 1..=p.len() {
+            known.insert(p[..i].to_vec());
+        }
+        if folders.get(&p).is_none_or(|old| !old.gate && f.gate) {
+            folders.insert(p, f);
+        }
+    }
+    let in_mount = |path: &Vec<String>| desired.mounts.iter().any(|m| path.starts_with(m) && path != m);
 
     let mut puts = vec![];
     // Containers the project wants where Studio has a script: (path, why). Nothing is sent
@@ -447,7 +482,17 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                 let why = format!("is a {} script in Studio but the project wants a {}", l.class(), want.class);
                 out.refused.push(Refusal { path: dotted, reason: why.clone() });
                 blocked.push((path.clone(), why));
-            } else if !known.contains(path) {
+            } else if let Some(f) = folders.get(path).filter(|f| f.class() != want.class) {
+                // a class change gate doesn't make (it would mean deleting the old container)
+                out.refused.push(Refusal {
+                    path: dotted,
+                    reason: format!("is a {} in Studio but the project wants a {}", f.class(), want.class),
+                });
+            } else if !folders.contains_key(path) && chain_class.get(path).is_none_or(|c| *c == want.class) {
+                // Missing, or known only as a link on a script's chain (made by hand or by gate
+                // 0.2.x, unmarked): the op creates it, or finds it and adopts it when it holds
+                // nothing but gate's. Either way the plugin reports it from then on. (A container
+                // of another class is left alone, as before: the op could only fail.)
                 out.ops.push(Op::Dir { path: path.clone(), class: want.class.clone() });
             }
             continue;
@@ -546,12 +591,15 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
 
     // deletions: only stamped scripts inside a $path mount that the project no longer has
     let mut dels = vec![];
+    // ids of the scripts this push deletes
+    let mut going: HashSet<u64> = HashSet::new();
     for (path, l) in &by_path {
-        if desired.insts.contains_key(path) || !desired.mounts.iter().any(|m| path.starts_with(m) && path != m) {
+        if desired.insts.contains_key(path) || !in_mount(path) {
             continue;
         }
         let Some(s) = &l.stamp else { continue };
         if stamp_matches(s, &l.source) || opts.force {
+            going.insert(l.id);
             dels.push(Op::Del { path: path.clone(), expect: l.source.clone() });
         } else {
             out.refused.push(Refusal {
@@ -561,13 +609,42 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
         }
     }
 
+    // folders gate created that the project no longer has: deepest first, so a folder goes
+    // only when everything in it goes too (its scripts deleted above, its folders here)
+    let mut by_depth: Vec<&FolderMsg> = live.folders.values().collect();
+    by_depth.sort_by(|a, b| b.chain.len().cmp(&a.chain.len()).then(a.id.cmp(&b.id)));
+    let mut gone: HashSet<u64> = HashSet::new();
+    for f in by_depth {
+        let p = f.path();
+        if !f.gate || f.class() != "Folder" || desired.insts.contains_key(&p) || !in_mount(&p) {
+            continue;
+        }
+        // a same-named sibling: the plugin resolves the path to the one reported here
+        if folders.get(&p).map(|r| r.id) != Some(f.id) {
+            continue;
+        }
+        if f.foreign {
+            out.refused.push(Refusal {
+                path: p.join("."),
+                reason: "removed from the project but holds or carries things gate didn't write; left in place".into(),
+            });
+            continue;
+        }
+        let under = |q: &[String]| q.len() > p.len() && q.starts_with(&p);
+        // Scripts or folders that stay keep it. Those are reported where they stand (refused
+        // scripts) or are someone else's, so the folder itself isn't reported.
+        let stays = live.scripts.values().any(|s| !going.contains(&s.id) && under(&names(s)))
+            || live.folders.values().any(|g| !gone.contains(&g.id) && under(&g.path()));
+        if stays {
+            continue;
+        }
+        gone.insert(f.id);
+        dels.push(Op::Rmdir { path: p });
+    }
+
     // containers first (shallow to deep), then scripts (shallow to deep), deletions deepest first
-    let depth = |op: &Op| match op {
-        Op::Dir { path, .. } | Op::Put { path, .. } | Op::Del { path, .. } => path.len(),
-    };
-    let key = |op: &Op| match op {
-        Op::Dir { path, .. } | Op::Put { path, .. } | Op::Del { path, .. } => path.clone(),
-    };
+    let depth = |op: &Op| op.path().len();
+    let key = |op: &Op| op.path().to_vec();
     // a container and a script both live in one shallow-to-deep order, since a script with
     // children (init) must exist before its children
     let mut creates: Vec<Op> = out.ops.drain(..).chain(puts).collect();
@@ -582,7 +659,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{Link, ScriptMsg};
+    use crate::layout::{FolderMsg, Link, ScriptMsg};
     use crate::project::DInst;
 
     fn objects() -> Objects {
@@ -623,6 +700,163 @@ mod tests {
         place
     }
 
+    fn kinds(p: &PlanOut) -> Vec<String> {
+        p.ops
+            .iter()
+            .map(|o| {
+                let k = match o {
+                    Op::Dir { .. } => "dir",
+                    Op::Put { .. } => "put",
+                    Op::Del { .. } => "del",
+                    Op::Rmdir { .. } => "rmdir",
+                };
+                format!("{k} {}", o.path().join("."))
+            })
+            .collect()
+    }
+
+    /// Adds reported folders: (id, dotted path, gate, foreign). Ancestor links get ids from the
+    /// same scheme as `live`, so a folder and a script under it agree.
+    fn with_folders(mut place: Place, items: &[(u64, &str, bool, bool)]) -> Place {
+        for (id, p, gate, foreign) in items {
+            let parts: Vec<&str> = p.split('.').collect();
+            let chain = parts
+                .iter()
+                .enumerate()
+                .map(|(i, n)| Link {
+                    id: if i + 1 == parts.len() { *id } else { 1000 + i as u64 },
+                    name: n.to_string(),
+                    class: if i == 0 { n.to_string() } else { "Folder".into() },
+                })
+                .collect();
+            place.upsert_folder(FolderMsg { id: *id, chain, gate: *gate, foreign: *foreign }).unwrap();
+        }
+        place
+    }
+
+    #[test]
+    fn reported_folders_need_no_dir_op() {
+        let o = objects();
+        let d = desired(&[
+            ("ReplicatedStorage.TS", "Folder", None),
+            ("ReplicatedStorage.TS.include", "Folder", None),
+            ("ReplicatedStorage.TS.include.generated", "Folder", None),
+            ("ReplicatedStorage.TS.rules", "Folder", None),
+        ]);
+        // generated holds no scripts; TS and include are reported too (gate's or found by a dir op)
+        let l = with_folders(
+            Place::default(),
+            &[
+                (1, "ReplicatedStorage.TS", true, false),
+                (2, "ReplicatedStorage.TS.include", false, false),
+                (3, "ReplicatedStorage.TS.include.generated", true, false),
+            ],
+        );
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert_eq!(kinds(&p), vec!["dir ReplicatedStorage.TS.rules"]);
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        // a reported folder of another class than the project wants is refused, not re-created
+        let d = desired(&[("ReplicatedStorage.TS", "Configuration", None)]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(!kinds(&p).iter().any(|k| k.starts_with("dir")), "{:?}", p.ops);
+        assert!(p.refused[0].reason.contains("is a Folder in Studio but the project wants a Configuration"), "{:?}", p.refused);
+    }
+
+    #[test]
+    fn container_of_another_class_on_a_chain_gets_no_dir_op() {
+        let o = objects();
+        let s = Some(o.put("x").unwrap());
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None), ("ReplicatedStorage.TS.A", "ModuleScript", Some("x"))]);
+        let mut l = live(&[(1, "ReplicatedStorage.TS.A", "ModuleScript", "x", s)]);
+        l.scripts.get_mut(&1).unwrap().chain[1].class = "Configuration".into();
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+    }
+
+    #[test]
+    fn removed_package_deletes_its_scripts_then_its_gate_folders() {
+        let o = objects();
+        let s = Some(o.put("x").unwrap());
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let l = live(&[
+            (10, "ReplicatedStorage.TS.pkg.src.A", "ModuleScript", "x", s.clone()),
+            (11, "ReplicatedStorage.TS.pkg.B", "ModuleScript", "x", s.clone()),
+        ]);
+        let l = with_folders(
+            l,
+            &[
+                (1, "ReplicatedStorage.TS", true, false),
+                (2, "ReplicatedStorage.TS.pkg", true, false),
+                (3, "ReplicatedStorage.TS.pkg.src", true, false),
+                (4, "ReplicatedStorage.TS.pkg.empty", true, false),
+                (5, "ReplicatedStorage.TS.pkg.empty.deeper", true, false),
+            ],
+        );
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        assert_eq!(
+            kinds(&p),
+            vec![
+                "rmdir ReplicatedStorage.TS.pkg.empty.deeper",
+                "del ReplicatedStorage.TS.pkg.src.A",
+                "del ReplicatedStorage.TS.pkg.B",
+                "rmdir ReplicatedStorage.TS.pkg.empty",
+                "rmdir ReplicatedStorage.TS.pkg.src",
+                "rmdir ReplicatedStorage.TS.pkg",
+            ]
+        );
+    }
+
+    #[test]
+    fn folders_gate_did_not_make_or_that_hold_others_things_stay() {
+        let o = objects();
+        let s = Some(o.put("x").unwrap());
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let l = live(&[
+            // edited in Studio: refused, and keeps its folder without a second refusal
+            (10, "ReplicatedStorage.TS.edited.A", "ModuleScript", "x edited", s.clone()),
+            // someone else's script: stays silently, and keeps its folder
+            (11, "ReplicatedStorage.TS.theirs.B", "ModuleScript", "mine", None),
+        ]);
+        let l = with_folders(
+            l,
+            &[
+                (7, "ReplicatedStorage.TS", true, false),
+                (1, "ReplicatedStorage.TS.edited", true, false),
+                (2, "ReplicatedStorage.TS.theirs", true, false),
+                // a Part (or an attribute) in it: refused, and its parent stays
+                (3, "ReplicatedStorage.TS.outer", true, false),
+                (4, "ReplicatedStorage.TS.outer.parts", true, true),
+                // never marked (by hand, or gate 0.2.x)
+                (5, "ReplicatedStorage.TS.handmade", false, false),
+                // outside every $path mount
+                (6, "ReplicatedStorage.Elsewhere", true, false),
+            ],
+        );
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        let refused: Vec<&str> = p.refused.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(refused, vec!["ReplicatedStorage.TS.edited.A", "ReplicatedStorage.TS.outer.parts"]);
+        assert!(p.refused[1].reason.contains("didn't write"), "{:?}", p.refused);
+        // --force deletes the edited script, and then its folder can go
+        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true });
+        assert_eq!(kinds(&p), vec!["del ReplicatedStorage.TS.edited.A", "rmdir ReplicatedStorage.TS.edited"]);
+    }
+
+    #[test]
+    fn a_folder_the_project_still_has_or_wants_as_a_script_stays() {
+        let o = objects();
+        let d = desired(&[("ReplicatedStorage.TS.keep", "Folder", None), ("ReplicatedStorage.TS.now", "ModuleScript", Some("m"))]);
+        let l = with_folders(
+            Place::default(),
+            &[(1, "ReplicatedStorage.TS.keep", true, false), (2, "ReplicatedStorage.TS.now", true, false)],
+        );
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        assert_eq!(p.refused.len(), 1);
+        assert!(p.refused[0].reason.contains("is a container in Studio"), "{:?}", p.refused);
+    }
+
     #[test]
     fn creates_containers_then_scripts() {
         let d = desired(&[
@@ -637,7 +871,7 @@ mod tests {
             .map(|o| match o {
                 Op::Dir { path, .. } => format!("dir {}", path.join(".")),
                 Op::Put { path, expect, .. } => format!("put {} {}", path.join("."), expect.is_none()),
-                Op::Del { path, .. } => format!("del {}", path.join(".")),
+                Op::Del { path, .. } | Op::Rmdir { path } => format!("del {}", path.join(".")),
             })
             .collect();
         assert_eq!(
@@ -741,9 +975,9 @@ mod tests {
         assert_eq!(paths, vec!["ReplicatedStorage.TS.Lib", "ReplicatedStorage.TS.Lib.Deep", "ReplicatedStorage.TS.Lib.Util"]);
         assert!(p.refused[0].reason.contains("is a ModuleScript script in Studio but the project wants a Folder"), "{:?}", p.refused);
         assert!(p.refused[2].reason.contains("inside ReplicatedStorage.TS.Lib"), "{:?}", p.refused);
-        // only the unrelated script goes out (TS already exists as Lib's parent)
-        assert_eq!(p.ops.len(), 1, "{:?}", p.ops);
-        assert!(matches!(&p.ops[0], Op::Put { path, .. } if path.join(".") == "ReplicatedStorage.TS.Other"));
+        // only the unrelated script goes out, after a dir op for TS: Studio has it (Lib's
+        // parent) but hasn't reported it as a folder, so the op finds it and may adopt it
+        assert_eq!(kinds(&p), vec!["dir ReplicatedStorage.TS", "put ReplicatedStorage.TS.Other"]);
     }
 
     #[test]

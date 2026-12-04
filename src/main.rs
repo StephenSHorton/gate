@@ -272,7 +272,7 @@ fn status_text(port: u16, s: &Value) -> String {
         let name = p["placeName"].as_str().filter(|n| !n.is_empty()).map(|n| format!(" {n}")).unwrap_or_default();
         let state = if p["connected"] == true {
             if p["initialDone"] == true {
-                format!("connected, {} scripts", p["scripts"])
+                format!("connected, {} scripts, {} folders", p["scripts"], p["folders"])
             } else {
                 "connected, uploading".to_string()
             }

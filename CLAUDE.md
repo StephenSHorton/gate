@@ -1,7 +1,7 @@
 # gate: notes for agents
 
 - **Where it stands:** read-only mirror and safe delivery (`gate push`, replacing Rojo) are built and proven live (Test Gate, Dec 2026). Next: local place copies for agents (playtest without a queue, push back to the shared place), then models/`$properties` delivery.
-- **Writes to the place** happen only through push jobs: a per-script compare-and-swap (`expect`), and deletes only of scripts gate stamped. The mirror side only reads scripts and `ServerStorage.AgentTools.Claims`.
+- **Writes to the place** happen only through push jobs: a per-script compare-and-swap (`expect`), and deletes only of scripts gate stamped and of empty folders gate marked (`GateFolder`). The mirror side only reads scripts and `ServerStorage.AgentTools.Claims`.
 - **Several places, one serve:** sessions, in-flight jobs and mirror stats are keyed by place id (`Gate.sessions`, `Gate.jobs`). Mirror commits for different places share one working tree and run under the Gate lock, each switching to `studio/<placeId>` first.
 - **Agent interface:** `docs/agents.md` documents the CLI, exit codes (0 ok, 1 error, 2 refused/not applied) and the `--json` shapes. Keep it in step with `src/main.rs` and `Job::report` / `Gate::status` in `src/server.rs`. Every error message says what to do next.
 - **Plugin install:** `gate plugin install` writes the `include_str!`'d `plugin/Gate.server.luau`; rebuild after editing the plugin.
