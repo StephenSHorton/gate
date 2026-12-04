@@ -230,7 +230,8 @@ fn ts_layout(root: &Path) -> Option<(String, Vec<String>)> {
     let mut file = first;
     for _ in 0..8 {
         let dir = file.parent()?.to_path_buf();
-        let v = read_jsonc(&file)?;
+        // an `extends` gate can't read (a package's config): keep what was found so far
+        let Some(v) = read_jsonc(&file) else { break };
         let opts = v.get("compilerOptions");
         let at = |s: &str| norm(&std::path::absolute(dir.join(s)).unwrap_or(dir.join(s)));
         if out_dir.is_none() {
@@ -265,23 +266,24 @@ fn read_jsonc(file: &Path) -> Option<serde_json::Value> {
     if let Ok(v) = serde_json::from_str(&text) {
         return Some(v);
     }
-    let mut out = String::with_capacity(text.len());
+    // bytes, not chars: comments are ASCII, and non-ASCII text (a path) stays valid UTF-8
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
     let b = text.as_bytes();
     let mut i = 0;
     let mut in_str = false;
     while i < b.len() {
         let c = b[i];
         if in_str {
-            out.push(c as char);
+            out.push(c);
             if c == b'\\' && i + 1 < b.len() {
-                out.push(b[i + 1] as char);
+                out.push(b[i + 1]);
                 i += 1;
             } else if c == b'"' {
                 in_str = false;
             }
         } else if c == b'"' {
             in_str = true;
-            out.push('"');
+            out.push(b'"');
         } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
@@ -295,13 +297,13 @@ fn read_jsonc(file: &Path) -> Option<serde_json::Value> {
             i += 2;
             continue;
         } else {
-            out.push(c as char);
+            out.push(c);
         }
         i += 1;
     }
     // trailing commas
     let mut cleaned = String::with_capacity(out.len());
-    let chars: Vec<char> = out.chars().collect();
+    let chars: Vec<char> = String::from_utf8(out).ok()?.chars().collect();
     for (k, &c) in chars.iter().enumerate() {
         if c == ',' {
             let next = chars[k + 1..].iter().find(|c| !c.is_whitespace());

@@ -732,11 +732,17 @@ pub fn diff(ctx: &Ctx, args: &[String]) -> Out {
     run().unwrap_or_else(|e| Out::err(1, e))
 }
 
-/// `gate world textconv <file>`: the dump git diffs.
+/// `gate world textconv <file>`: the dump git diffs. A file gate can't read as a unit (cut
+/// short, conflict-marked, from a newer Studio) still gives a line, with its size and hash:
+/// a textconv that fails makes `git diff`, `git log -p` and `git show` die.
 pub fn textconv(file: &Path) -> Result<String, String> {
     let b = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
     if b.is_empty() {
         return Ok(String::new());
     }
-    Ok(dump(&Tree::read(&b).map_err(|e| format!("{}: {e}", file.display()))?))
+    Ok(match Tree::read(&b) {
+        Ok(t) => dump(&t),
+        Err(e) => format!("(not a unit gate can read: {e}; {} bytes, sha256 {})
+", b.len(), super::rbxm::sha256_hex(&b)),
+    })
 }

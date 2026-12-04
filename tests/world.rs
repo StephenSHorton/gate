@@ -485,6 +485,12 @@ fn world_unit(base: &str, session: &str, job: u64, kind: &str, u: &Value, place:
             None => return json!({"unit": id, "found": false}),
         }
     } else if kind == "apply" {
+        // as the plugin: the whole unit as gate read it, or nothing
+        if let Some(fp) = u["expectFp"].as_str() {
+            if fingerprint(&serialize(&p.dom, root.unwrap())) != fp {
+                return json!({"unit": id, "error": "changed since gate read it"});
+            }
+        }
         let file = if u["blob"] == true { Some(download(base, session, job, id)) } else { None };
         r["results"] = json!(p.apply_ops(root.unwrap(), u["ops"].as_array().unwrap(), file.as_ref()));
     }
@@ -516,9 +522,11 @@ fn world_unit(base: &str, session: &str, job: u64, kind: &str, u: &Value, place:
     r["blob"] = json!(true);
     r["fp"] = json!(fp);
     r["path"] = json!(path_of(&p.dom, root));
+    // as the plugin: stamp only when nothing was refused and every op applied
+    let clean = r["refused"].as_array().is_none_or(Vec::is_empty) && r["results"].as_array().into_iter().flatten().all(|x| x["ok"] == true);
     if kind == "read" {
         r["stamp"] = json!(p.stamps.get(id));
-    } else {
+    } else if clean {
         p.stamps.insert(id.to_string(), fp);
     }
     drop(p);
@@ -730,4 +738,75 @@ fn world_jobs_go_only_into_copies_with_a_world_plugin() {
     let (code, v, _) = cli(&r, &wt, &["world", "status", "--project", "other.project.json"]);
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains(r#""gate": {"world": "world"}"#), "{v}");
+}
+
+#[test]
+fn a_refused_pull_leaves_the_stamp_so_the_next_push_still_refuses() {
+    let home = temp_home("stamp");
+    let (wt, _project) = worktree(&home, "wt");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt));
+    let r = start(&home, &wt.join("default.project.json"));
+    let place = Arc::new(Mutex::new(Place::new()));
+    build_plinth(&mut place.lock().unwrap());
+    let _p = Plugin::run(&r.base, &connect(&r, "a", &["world"]), place.clone());
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!(code, 0, "{v}");
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "plinth"]);
+    // in the copy: an edit, and Step duplicated beside itself (Ctrl+D: same GateId, parent, name)
+    {
+        let mut p = place.lock().unwrap();
+        p.set("Workspace.Plinth.Base", "Anchored", Variant::Bool(false));
+        let step = p.at("Workspace.Plinth.Step");
+        let s = p.dom.get_by_ref(step).unwrap();
+        let b = InstanceBuilder::new(s.class).with_name(s.name.clone()).with_properties(s.properties.iter().map(|(k, v)| (*k, v.clone())));
+        let model = p.at("Workspace.Plinth");
+        p.dom.insert(model, b);
+    }
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    // nothing reached the worktree, and the copy's edits aren't blessed: push refuses them
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "");
+    let (code, v, _) = cli(&r, &wt, &["world", "push"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(!place.lock().unwrap().unit_root("plinth").is_empty());
+}
+
+#[test]
+fn textconv_never_makes_git_die_and_units_json_ids_are_checked() {
+    let home = temp_home("textconv");
+    let (wt, _project) = worktree(&home, "wt");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt));
+    let r = start(&home, &wt.join("default.project.json"));
+    let place = Arc::new(Mutex::new(Place::new()));
+    build_plinth(&mut place.lock().unwrap());
+    let _p = Plugin::run(&r.base, &connect(&r, "a", &["world"]), place.clone());
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!(code, 0, "{v}");
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "plinth"]);
+    // a unit file gate can't read (cut short): git diff, log -p and show still work
+    let file = wt.join("world/units/plinth.rbxm");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+    let diff = git(&wt, &["diff", "--", "world/units/plinth.rbxm"]);
+    assert!(diff.contains("not a unit gate can read"), "{diff}");
+    git(&wt, &["commit", "-qam", "cut"]);
+    git(&wt, &["log", "-p", "-2"]);
+    // the gate the config names is gone (a deleted worktree build): git still shows the change
+    let key = "diff.gate-world.textconv";
+    let cmd = git(&wt, &["config", "--get", key]).trim().to_string();
+    let exe = gate::server::canonical(Path::new(env!("CARGO_BIN_EXE_gate"))).unwrap().to_string_lossy().replace('\\', "/");
+    let dead = if cmd.contains(&exe) { cmd.replace(&exe, "C:/nowhere/gate-gone.exe") } else { cmd.replace("gate world textconv", "gate-gone world textconv") };
+    assert_ne!(dead, cmd, "{cmd}");
+    git(&wt, &["config", key, &dead]);
+    let shown = git(&wt, &["show", "HEAD", "--", "world/units/plinth.rbxm"]);
+    assert!(shown.contains("unavailable") || shown.contains("not a unit gate can read"), "{shown}");
+    // a hand-edited units.json id that would name a file outside units/
+    std::fs::write(wt.join("world/units.json"), r#"[{"id":"../x","path":"Workspace.X","class":"Model"}]"#).unwrap();
+    let (code, v, _) = cli(&r, &wt, &["world", "status"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("can't be a unit id"), "{v}");
 }

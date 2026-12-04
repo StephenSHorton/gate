@@ -90,7 +90,8 @@ pub fn encode(v: &Variant, tree: &Tree, enum_name: Option<&str>) -> Option<Value
     Some(match v {
         Variant::Bool(b) => json!({"t": "bool", "v": b}),
         Variant::Int32(n) => json!({"t": "int", "v": n}),
-        Variant::Int64(n) => json!({"t": "int", "v": n}),
+        // past 2^53 a JSON number (a Luau double) isn't exact: a `replace` delivers it
+        Variant::Int64(n) if n.unsigned_abs() <= 1 << 53 => json!({"t": "int", "v": n}),
         Variant::Float32(x) => json!({"t": "num", "v": f(*x)}),
         Variant::Float64(x) => json!({"t": "num", "v": num(*x)}),
         Variant::String(s) => json!({"t": "str", "v": s}),

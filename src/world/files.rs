@@ -99,14 +99,30 @@ impl World {
         self.dir.join("units").join(format!("{id}.rbxm"))
     }
 
-    /// `units.json`; none yet is an empty list.
+    /// `units.json`; none yet is an empty list. Ids and paths are checked here, not only by
+    /// `gate world add`: a merged or hand-edited id names a file (`units/<id>.rbxm`).
     pub fn load_units(&self) -> Result<Vec<UnitDecl>, String> {
         let f = self.units_file();
-        match std::fs::read_to_string(&f) {
-            Ok(t) => serde_json::from_str(&t).map_err(|e| format!("{} isn't a list of units ({e}); fix it by hand or take it from main", f.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-            Err(e) => Err(format!("read {}: {e}", f.display())),
+        let units: Vec<UnitDecl> = match std::fs::read_to_string(&f) {
+            Ok(t) => serde_json::from_str(&t).map_err(|e| format!("{} isn't a list of units ({e}); fix it by hand or take it from main", f.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(format!("read {}: {e}", f.display())),
+        };
+        let mut seen = std::collections::HashSet::new();
+        for u in &units {
+            if !valid_unit_id(&u.id) {
+                return Err(format!(
+                    "{}: {:?} can't be a unit id (1-40 of a-z, 0-9, _ and -, starting with a letter or digit); fix it by hand or take it from main",
+                    f.display(),
+                    u.id
+                ));
+            }
+            if !seen.insert(u.id.as_str()) {
+                return Err(format!("{}: unit {} is declared twice; keep one", f.display(), u.id));
+            }
+            split_path(&u.path).map_err(|e| format!("{}: unit {}: {e}", f.display(), u.id))?;
         }
+        Ok(units)
     }
 
     /// Writes `units.json`, sorted by id, one unit per line.
@@ -166,9 +182,22 @@ impl World {
     }
 }
 
-/// The textconv command: `gate world textconv` when the `gate` on PATH is this gate, else this
-/// gate's full path (a gate on PATH from before `world` wouldn't know the command).
+/// The textconv command. The config is the repo's (every worktree shares it) and outlives the
+/// gate that wrote it, and a textconv that fails makes `git diff`, `git log -p` and `git show`
+/// die. So it is a shell function (git runs textconv through `sh`, Git for Windows too): this
+/// gate's full path when PATH's `gate` is another one, then PATH's `gate`, and when neither can
+/// (a deleted worktree build, a gate from before `world`) a line with the file's git hash.
 pub fn textconv_command() -> String {
+    let fallback = r#"echo "(unit file; gate world textconv unavailable) $(git hash-object "$1")""#;
+    let tries = match textconv_exe() {
+        Some(exe) => format!(r#""{exe}" world textconv "$1" 2>/dev/null || gate world textconv "$1" 2>/dev/null"#),
+        None => r#"gate world textconv "$1" 2>/dev/null"#.to_string(),
+    };
+    format!("f() {{ {tries} || {fallback}; }}; f")
+}
+
+/// This gate's full path, when the `gate` on PATH isn't this gate.
+fn textconv_exe() -> Option<String> {
     let me = std::env::current_exe().ok().and_then(|p| crate::server::canonical(&p).ok());
     let on_path = std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths).find_map(|d| {
@@ -177,9 +206,9 @@ pub fn textconv_command() -> String {
         })
     });
     match (me, on_path) {
-        (Some(a), Some(b)) if a == b => "gate world textconv".into(),
-        (Some(a), _) => format!("\"{}\" world textconv", a.to_string_lossy().replace('\\', "/")),
-        (None, _) => "gate world textconv".into(),
+        (Some(a), Some(b)) if a == b => None,
+        (Some(a), _) => Some(a.to_string_lossy().replace('\\', "/")),
+        (None, _) => None,
     }
 }
 

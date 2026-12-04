@@ -63,6 +63,52 @@ pub fn fresh_id() -> String {
     bytes.iter().map(|b| ABC[(*b as usize) % ABC.len()] as char).collect()
 }
 
+/// Duplicate ids, resolved from the root down: a holder is a candidate for its id when its
+/// `Name` and its parent's id *after resolution* match base's record (so the children of a
+/// duplicated subtree whose root lost the id don't count as the original's).
+struct Dups<'a> {
+    scan: &'a [ScanNode],
+    base: &'a HashMap<&'a str, &'a BaseNode>,
+    holders: HashMap<&'a str, Vec<usize>>,
+    /// Per id: None while being decided (a copy pasted inside itself), then its candidates.
+    decided: HashMap<&'a str, Option<Vec<usize>>>,
+}
+
+impl<'a> Dups<'a> {
+    fn candidates(&mut self, g: &'a str) -> Vec<usize> {
+        if let Some(c) = self.decided.get(g) {
+            return c.clone().unwrap_or_default();
+        }
+        self.decided.insert(g, None);
+        let mut out = vec![];
+        if let Some(b) = self.base.get(g).copied() {
+            for i in self.holders[g].clone() {
+                if self.scan[i].name != b.name {
+                    continue;
+                }
+                let parent = usize::try_from(self.scan[i].parent).ok().filter(|p| *p < i);
+                if parent.and_then(|p| self.effective(p)).as_deref() == b.parent.as_deref() {
+                    out.push(i);
+                }
+            }
+        }
+        self.decided.insert(g, Some(out.clone()));
+        out
+    }
+
+    /// The id instance `i` holds after duplicates are resolved (a refused one keeps its own).
+    fn effective(&mut self, i: usize) -> Option<String> {
+        let g: &'a str = self.scan[i].gid.as_deref().filter(|g| !g.is_empty())?;
+        if !self.holders.contains_key(g) {
+            return Some(g.to_string());
+        }
+        if self.decided.get(g).is_some_and(Option::is_none) {
+            return None;
+        }
+        self.candidates(g).contains(&i).then(|| g.to_string())
+    }
+}
+
 /// Ids for a pull (see the module doc). `fresh` makes new ids (tests pass a counter).
 pub fn assign(scan: &[ScanNode], base: &[BaseNode], fresh: &mut dyn FnMut() -> String) -> Assignment {
     let parent = |i: usize| usize::try_from(scan[i].parent).ok().filter(|p| *p < i);
@@ -82,19 +128,13 @@ pub fn assign(scan: &[ScanNode], base: &[BaseNode], fresh: &mut dyn FnMut() -> S
     }
     let mut keep: Vec<Option<String>> = scan.iter().map(|n| n.gid.clone().filter(|g| !g.is_empty())).collect();
     let mut refused: HashSet<usize> = HashSet::new();
-    for (g, list) in &holders {
-        if list.len() < 2 {
-            continue;
-        }
-        let candidates: Vec<usize> = match base_by_gid.get(g) {
-            Some(b) => list
-                .iter()
-                .copied()
-                .filter(|i| scan[*i].name == b.name && parent(*i).and_then(|p| scan[p].gid.as_deref()) == b.parent.as_deref())
-                .collect(),
-            None => vec![],
-        };
-        for i in list {
+    let mut dups = Dups { scan, base: &base_by_gid, holders: holders.into_iter().filter(|(_, l)| l.len() > 1).collect(), decided: HashMap::new() };
+    let mut groups: Vec<&str> = dups.holders.keys().copied().collect();
+    groups.sort_unstable();
+    for g in groups {
+        let candidates = dups.candidates(g);
+        let list = dups.holders[g].clone();
+        for i in &list {
             keep[*i] = None;
         }
         match candidates.as_slice() {
@@ -108,6 +148,7 @@ pub fn assign(scan: &[ScanNode], base: &[BaseNode], fresh: &mut dyn FnMut() -> S
             }
         }
     }
+    out.refused.sort_by_key(|r| r.0);
     // 2. inheritance and fresh ids, parents first
     let mut held: HashSet<String> = keep.iter().flatten().cloned().collect();
     let mut final_gid: Vec<Option<String>> = vec![None; scan.len()];
@@ -196,6 +237,26 @@ mod tests {
         let a = assign(&scan, &base, &mut counter());
         assert_eq!(a.refused.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2]);
         assert!(a.refused[0].1.contains("Ctrl+D"));
+    }
+
+    #[test]
+    fn a_duplicated_model_renamed_as_told_keeps_the_original_subtree() {
+        // Model M (with child P) was Ctrl+D'd under the root R, and the copy renamed to M2 as the
+        // refusal says: the copy's subtree counts as new, the original keeps every id
+        let base = vec![b("r", None, "R", "Model"), b("m", Some("r"), "M", "Model"), b("p", Some("m"), "P", "Part")];
+        let scan = vec![n("R", "Model", Some("r"), -1), n("M", "Model", Some("m"), 0), n("P", "Part", Some("p"), 1), n("M2", "Model", Some("m"), 0), n("P", "Part", Some("p"), 3)];
+        let a = assign(&scan, &base, &mut counter());
+        assert!(a.refused.is_empty(), "{a:?}");
+        assert_eq!(a.set, vec![(3, "new1".into()), (4, "new2".into())]);
+        // not renamed: both models refused, and their children with them (rename, pull again)
+        let scan = vec![n("R", "Model", Some("r"), -1), n("M", "Model", Some("m"), 0), n("P", "Part", Some("p"), 1), n("M", "Model", Some("m"), 0), n("P", "Part", Some("p"), 3)];
+        let a = assign(&scan, &base, &mut counter());
+        assert_eq!(a.refused.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        // a copy pasted inside itself: the outer one keeps the id
+        let scan = vec![n("R", "Model", Some("r"), -1), n("M", "Model", Some("m"), 0), n("P", "Part", Some("p"), 1), n("M", "Model", Some("m"), 1), n("P", "Part", Some("p"), 3)];
+        let a = assign(&scan, &base, &mut counter());
+        assert!(a.refused.is_empty(), "{a:?}");
+        assert_eq!(a.set, vec![(3, "new1".into()), (4, "new2".into())]);
     }
 
     #[test]

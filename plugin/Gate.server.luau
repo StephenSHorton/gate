@@ -1661,7 +1661,8 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { a
 		if not okRead then
 			return "can't read " .. op.prop
 		end
-		if not sameAs(cur, op.expect, decodeValue(op.expect, live)) then
+		-- `any`: the copy's file has no value for it (decodeValue doesn't know `any`)
+		if op.expect.t ~= "any" and not sameAs(cur, op.expect, decodeValue(op.expect, live)) then
 			return op.prop .. " changed in the copy meanwhile"
 		end
 		return nil
@@ -1898,6 +1899,12 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any):
 		r.idsSet = #(v.set or {})
 		r.refused = refused
 	elseif kind == "apply" then
+		-- the whole unit as gate read it, or nothing: an edit made in the copy since the read
+		-- (on a property no op touches) would otherwise be stamped as pushed, or replaced by the
+		-- whole-unit pass that follows a drift
+		if u.expectFp and fingerprint(serializeSettled(root :: Instance)) ~= u.expectFp then
+			error("unit " .. u.id .. " changed in the copy since gate read it; run the command again", 0)
+		end
 		local ours = if u.blob then download(forSession, job, u.id) else nil
 		r.results = applyWorldOps(root :: Instance, u.ops or {}, ours)
 		if ours then
@@ -1911,9 +1918,18 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any):
 	r.blob = true
 	r.fp = fp
 	r.path = pathOf(root :: Instance)
+	-- The stamp says "the copy holds what gate last pulled or pushed": only when it does. After
+	-- refused ids (nothing is written to the worktree) or an op refused by its compare-and-swap
+	-- (an edit made in the copy), the old stamp stays, so the next push refuses without --force.
+	local clean = not (r.refused and #r.refused > 0)
+	for _, x in r.results or {} do
+		if not x.ok then
+			clean = false
+		end
+	end
 	if kind == "read" then
 		r.stamp = stamps()[u.id]
-	else
+	elseif clean then
 		setStamp(u.id, fp)
 	end
 	return r
@@ -1923,7 +1939,8 @@ end
 local function runWorld(forSession: string, job: number, w: any): { any }
 	local results = {}
 	local units = if type(w.units) == "table" then w.units else {}
-	if not IS_COPY or string.match(COPY_ID, "^test%-") then
+	-- a copy is never published (gate serve refuses a GateCopy marker in a place with a PlaceId)
+	if not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
 		for _, u in units do
 			table.insert(results, { unit = u.id, error = "world jobs run only in an agent's copy" })
 		end
