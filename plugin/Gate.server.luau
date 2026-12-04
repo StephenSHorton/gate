@@ -546,8 +546,11 @@ local function applyOp(op: any): (string?, boolean?)
 		if sourceOf(inst) ~= op.expect then
 			return "changed in Studio since gate looked"
 		end
-		if #inst:GetChildren() > 0 then
-			return "has children gate didn't write"
+		-- Empty folders left by deeper deletes go with it; anything else under it stays.
+		for _, d in inst:GetDescendants() do
+			if d.ClassName ~= "Folder" then
+				return "has children gate didn't write"
+			end
 		end
 		-- An open document can hold text .Source doesn't show yet: never delete under it.
 		local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, inst)
