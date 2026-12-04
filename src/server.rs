@@ -654,9 +654,14 @@ impl Gate {
 
     fn begin(&mut self, b: Begin) -> (u16, Value) {
         if b.protocol != crate::PROTOCOL {
+            let todo = if b.protocol < crate::PROTOCOL {
+                "run `gate plugin install` and restart Studio"
+            } else {
+                "this gate serve is older than the plugin: stop it and start `gate serve` again with the gate that installed the plugin"
+            };
             return (
                 400,
-                json!({"error": format!("plugin speaks protocol {}, gate speaks {}; run `gate plugin install` and restart Studio", b.protocol, crate::PROTOCOL)}),
+                json!({"error": format!("plugin speaks protocol {}, gate speaks {}; {todo}", b.protocol, crate::PROTOCOL)}),
             );
         }
         if b.place_id == 0 {

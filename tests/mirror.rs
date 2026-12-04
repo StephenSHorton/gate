@@ -940,4 +940,8 @@ fn old_plugin_protocol_is_refused_with_what_to_do() {
     let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 5}));
     assert_eq!(code, 400);
     assert!(v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
+    // a plugin newer than the serve: the serve is what needs restarting
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 99, "placeId": 5}));
+    assert_eq!(code, 400);
+    assert!(v["error"].as_str().unwrap().contains("start `gate serve` again"), "{v}");
 }

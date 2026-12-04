@@ -36,7 +36,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Op {
-    /// Make sure a container exists (created as `class` if missing, left alone if present).
+    /// Make sure a container exists: created as `class` (marked `GateFolder`) if missing; if
+    /// present, adopted (marked) when it holds only gate's things, else left alone.
     Dir { path: Vec<String>, class: String },
     /// Create (expect None: must not exist) or replace (Source must equal expect) a script.
     Put { path: Vec<String>, class: String, source: String, stamp: String, expect: Option<String> },
@@ -841,6 +842,34 @@ mod tests {
         // --force deletes the edited script, and then its folder can go
         let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true });
         assert_eq!(kinds(&p), vec!["del ReplicatedStorage.TS.edited.A", "rmdir ReplicatedStorage.TS.edited"]);
+    }
+
+    #[test]
+    fn a_gate_folder_inside_a_script_that_goes_goes_first() {
+        let o = objects();
+        let s = Some(o.put("x").unwrap());
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let l = live(&[(10, "ReplicatedStorage.TS.mod", "ModuleScript", "x", s)]);
+        let l = with_folders(l, &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.TS.mod.sub", true, false)]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert_eq!(kinds(&p), vec!["rmdir ReplicatedStorage.TS.mod.sub", "del ReplicatedStorage.TS.mod"]);
+    }
+
+    #[test]
+    fn same_named_gate_folders_go_one_per_push_and_a_script_in_either_keeps_them() {
+        let o = objects();
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let dup = &[
+            (3, "ReplicatedStorage.TS", true, false),
+            (1, "ReplicatedStorage.TS.dup", true, false),
+            (2, "ReplicatedStorage.TS.dup", true, false),
+        ];
+        let p = plan(&d, &with_folders(Place::default(), dup), &o, PushOpts::default());
+        assert_eq!(kinds(&p), vec!["rmdir ReplicatedStorage.TS.dup"]);
+        // someone else's script in one of them: the plugin may resolve the path to either, so both stay
+        let l = with_folders(live(&[(10, "ReplicatedStorage.TS.dup.Theirs", "ModuleScript", "m", None)]), dup);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused.is_empty(), "{:?} {:?}", p.ops, p.refused);
     }
 
     #[test]
