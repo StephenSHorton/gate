@@ -1,0 +1,345 @@
+//! Copy Studios through `gate serve`, end to end, with `examples/gate-fake-studio.rs` standing
+//! in for Studio (`GATE_STUDIO_EXE`). Never starts Studio, never shows a window (the fake is a
+//! windowless GUI-subsystem program, started on a private desktop), listens on 127.0.0.1 only,
+//! and uses a temporary home, never ~/.gate.
+#![cfg(windows)]
+
+use gate::copies::{CopyEntry, CopyState, Copies};
+use gate::runner::Budget;
+use gate::studios::{Config, Studios};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Not `gate-studio`, so a gate serve running on this PC and the tests don't share a desktop.
+const TEST_DESKTOP: &str = "gate-studios-test";
+
+fn fake_studio() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let profile = exe.parent().unwrap().parent().unwrap();
+    let fake = profile.join("examples").join("gate-fake-studio.exe");
+    assert!(
+        fake.is_file(),
+        "{} is missing: run plain `cargo test` (it builds examples), or `cargo build --example gate-fake-studio` first",
+        fake.display()
+    );
+    fake
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("gate-it-studios-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// Registers copy `id` with an (empty) file; the fake never reads it.
+fn register(c: &Copies, id: &str, worktree: Option<&Path>) -> CopyEntry {
+    let file = c.file(id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"").unwrap();
+    let e: CopyEntry = serde_json::from_value(json!({
+        "id": id, "file": file, "sourcePlace": 1, "version": 7, "base": "00", "worktree": worktree,
+        "commit": null, "created": "2026-12-03T00:00:00Z"
+    }))
+    .unwrap();
+    let e2 = e.clone();
+    c.update(move |reg| {
+        reg.copies.push(e2);
+        Ok(())
+    })
+    .unwrap();
+    e
+}
+
+/// A handle to wait on, opened while the process surely lives.
+struct Watch(windows::Win32::Foundation::HANDLE);
+
+impl Watch {
+    fn new(pid: u32) -> Watch {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        Watch(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.expect("open process to watch"))
+    }
+
+    fn exited_within(&self, timeout: Duration) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        unsafe { WaitForSingleObject(self.0, timeout.as_millis() as u32) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// The fake started outside gate (as an earlier serve's leftover would be), naming `file`.
+fn stray(file: &Path) -> Child {
+    use std::os::windows::process::CommandExt;
+    Command::new(fake_studio())
+        .arg(file)
+        .args(["--sleep-ms", "60000"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+struct Serve {
+    child: Child,
+    port: u16,
+    home: PathBuf,
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Serve {
+    fn gate(&self, args: &[&str]) -> (i32, Value) {
+        let out = Command::new(env!("CARGO_BIN_EXE_gate"))
+            .args(args)
+            .args(["--port", &self.port.to_string(), "--json"])
+            .current_dir(&self.home)
+            .env("USERPROFILE", &self.home)
+            .env("HOME", &self.home)
+            .env_remove("ROBLOX_API_KEY")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let v: Value = serde_json::from_str(text.trim()).unwrap_or_else(|_| panic!("not one JSON object: {text:?}"));
+        (out.status.code().unwrap(), v)
+    }
+}
+
+fn start_serve(home: &Path) -> Serve {
+    let project = home.join("default.project.json");
+    std::fs::write(&project, r#"{"name": "g", "servePlaceIds": [1], "tree": {"$className": "DataModel"}}"#).unwrap();
+    let port = free_port();
+    let child = Command::new(env!("CARGO_BIN_EXE_gate"))
+        .args(["serve", "--project"])
+        .arg(&project)
+        .args(["--port", &port.to_string()])
+        .current_dir(home)
+        .env("USERPROFILE", home)
+        .env("HOME", home)
+        .env("GATE_STUDIO_EXE", fake_studio())
+        .env("GATE_STUDIO_DESKTOP", TEST_DESKTOP)
+        .env_remove("ROBLOX_API_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let s = Serve { child, port, home: home.to_path_buf() };
+    let start = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(20), "gate serve didn't start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    s
+}
+
+fn copy<'a>(list: &'a Value, id: &str) -> &'a Value {
+    list["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("no {id} in {list}"))
+}
+
+#[test]
+fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
+    let home = tmp("serve");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    // no RAM rule, so the test doesn't depend on this PC's free memory; two slots
+    std::fs::create_dir_all(&dot).unwrap();
+    std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0}"#).unwrap();
+    register(&c, "a", Some(&home));
+    register(&c, "b", Some(&home.join("gone-worktree")));
+    let ce = register(&c, "c", None);
+    // a dead serve's state is reset at start
+    c.set_state("c", CopyState::Up, Some(4)).unwrap();
+
+    // leftovers: one of an earlier serve's copies (killed), one gate-*.rbxl elsewhere (left alone)
+    let mut old = stray(&dot.join("copies").join("old").join("gate-old.rbxl"));
+    let mut elsewhere = stray(&home.join("elsewhere").join("gate-stray.rbxl"));
+    let old_w = Watch::new(old.id());
+    let elsewhere_w = Watch::new(elsewhere.id());
+    // let both fakes come up before serve looks for them
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mut serve = start_serve(&home);
+    assert!(old_w.exited_within(Duration::from_secs(10)), "the orphan copy Studio was swept");
+    assert!(!elsewhere_w.exited_within(Duration::from_millis(300)), "a gate-*.rbxl outside ~/.gate/copies is left alone");
+    let _ = elsewhere.kill();
+    let _ = elsewhere.wait();
+    let _ = old.wait();
+
+    let (code, v) = serve.gate(&["copy", "list"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["serve"], true);
+    assert_eq!(copy(&v, "c")["state"], "down", "reset at serve start: {v}");
+    assert_eq!(copy(&v, "b")["state"], "orphan", "its worktree is gone: {v}");
+    assert!(v["orphans"].as_array().unwrap().iter().any(|o| o["killed"] == true && o["gateCopy"] == true), "{v}");
+
+    // up: booting (ready needs the plugin), the fake runs hidden, again is a no-op
+    let (code, v) = serve.gate(&["studio", "up", "a"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((v["state"].as_str(), v["studioName"].as_str(), v["alreadyUp"].as_bool()), (Some("booting"), Some("gate-a"), Some(false)), "{v}");
+    assert!(v["note"].as_str().unwrap().contains("protocol 5"));
+    assert_eq!(v["desktop"], TEST_DESKTOP);
+    let pid_a = v["pid"].as_u64().unwrap() as u32;
+    let a_w = Watch::new(pid_a);
+    let (code, again) = serve.gate(&["studio", "up", "a"]);
+    assert_eq!((code, again["alreadyUp"].as_bool(), again["pid"].as_u64()), (0, Some(true), Some(pid_a as u64)), "{again}");
+    // the hidden Studio's command line names its copy file
+    let procs = gate::runner::list_processes_named("gate-fake-studio.exe").unwrap();
+    let line = &procs.iter().find(|(p, _)| *p == pid_a).unwrap().1;
+    assert!(line.contains("gate-a.rbxl"), "{line}");
+
+    let (code, v) = serve.gate(&["copy", "list"]);
+    assert_eq!(code, 0);
+    let a = copy(&v, "a");
+    assert_eq!((a["state"].as_str(), a["pid"].as_u64()), (Some("booting"), Some(pid_a as u64)), "{v}");
+    assert!(a["ramMb"].as_u64().unwrap() >= 1 && a["idleSecs"].is_u64() && a["processes"].as_u64() == Some(1), "{a}");
+    assert_eq!((v["budget"]["studios"].as_u64(), v["budget"]["maxStudios"].as_u64()), (Some(1), Some(2)), "{v}");
+    assert!(v["budget"]["freeRamMb"].as_u64().unwrap() > 0);
+    assert_eq!(c.get("a").unwrap().unwrap().state, CopyState::Booting, "the registry follows");
+
+    let (code, st) = serve.gate(&["status"]);
+    assert_eq!(code, 0);
+    assert_eq!(st["copies"].as_array().unwrap().len(), 3, "{st}");
+    assert_eq!(st["budget"]["studios"], 1);
+
+    // a second slot, then the budget says no (and --wait gives up after its time)
+    let (code, v) = serve.gate(&["studio", "up", "b"]);
+    assert_eq!(code, 0, "{v}");
+    let b_w = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    let (code, v) = serve.gate(&["studio", "up", "c"]);
+    assert_eq!(code, 1);
+    assert!(v["error"].as_str().unwrap().contains("no slot"), "{v}");
+    let t = Instant::now();
+    let (code, v) = serve.gate(&["studio", "up", "c", "--wait", "--wait-secs", "2"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(t.elapsed() >= Duration::from_secs(2));
+    let (code, v) = serve.gate(&["studio", "up", "nope"]);
+    assert_eq!(code, 1);
+    assert!(v["error"].as_str().unwrap().contains("no copy nope"), "{v}");
+
+    // down stops it and frees the slot; again is a no-op
+    let (code, v) = serve.gate(&["studio", "down", "b"]);
+    assert_eq!((code, &v["stopped"]), (0, &Value::Bool(true)), "{v}");
+    assert!(b_w.exited_within(Duration::from_secs(10)));
+    let (code, v) = serve.gate(&["studio", "down", "b"]);
+    assert_eq!((code, &v["stopped"]), (0, &Value::Bool(false)), "{v}");
+    assert_eq!(c.get("b").unwrap().unwrap().state, CopyState::Down);
+    // a Studio gate didn't start holding the file (its lock file) is refused
+    let lock = gate::copies::lock_file(&c.file("b"));
+    std::fs::write(&lock, b"").unwrap();
+    let (code, v) = serve.gate(&["studio", "up", "b"]);
+    assert_eq!(code, 1);
+    assert!(v["error"].as_str().unwrap().contains("another Studio"), "{v}");
+    std::fs::remove_file(&lock).unwrap();
+
+    // copy rm stops the Studio through serve, then deletes
+    let (code, v) = serve.gate(&["copy", "rm", "a"]);
+    assert_eq!((code, &v["removed"], &v["stoppedStudio"]), (0, &Value::Bool(true), &Value::Bool(true)), "{v}");
+    assert!(a_w.exited_within(Duration::from_secs(10)));
+    assert!(!c.dir("a").exists());
+
+    // copies die with serve
+    let (code, v) = serve.gate(&["studio", "up", "c"]);
+    assert_eq!(code, 0, "{v}");
+    let c_w = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    // a second serve on another port (same home) runs no copies: it neither resets the
+    // registry nor sweeps the first one's Studio, and its copy routes say where copies run
+    let second = start_serve(&home);
+    assert!(!c_w.exited_within(Duration::from_millis(500)), "a second serve swept the first one's copy Studio");
+    assert_eq!(c.get("c").unwrap().unwrap().state, CopyState::Booting, "a second serve reset the registry");
+    let (code, v) = second.gate(&["studio", "up", "c"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains(&format!("another gate serve (127.0.0.1:{})", serve.port)), "{v}");
+    drop(second);
+    assert!(!c_w.exited_within(Duration::from_millis(300)), "stopping the second serve stopped the first one's copy");
+    serve.child.kill().unwrap();
+    let _ = serve.child.wait();
+    assert!(c_w.exited_within(Duration::from_secs(10)), "a copy Studio outlived serve");
+    // without a serve every copy reads down, and studio up says to start one
+    let (code, v) = serve.gate(&["copy", "list"]);
+    assert_eq!((code, &v["serve"]), (0, &Value::Bool(false)), "{v}");
+    assert_eq!(copy(&v, "c")["state"], "down");
+    let (code, v) = serve.gate(&["studio", "up", "c"]);
+    assert_eq!(code, 1);
+    assert!(v["error"].as_str().unwrap().contains("no gate serve"), "{v}");
+    assert!(ce.file.exists(), "the copy file stays");
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+fn in_process(home: &Path, budget: Budget, free: Arc<AtomicU64>) -> Studios {
+    let free_ram: gate::studios::FreeRam = Arc::new(move || Ok(free.load(Ordering::Relaxed)));
+    Studios::new(Copies::new(home), Config { exe: Some(fake_studio()), desktop: TEST_DESKTOP.into(), budget, free_ram })
+}
+
+#[test]
+fn watchdog_stops_idle_copies_when_ram_runs_low_and_admission_counts_ram() {
+    let home = tmp("watchdog").join(".gate");
+    let c = Copies::new(&home);
+    register(&c, "w", None);
+    let free = Arc::new(AtomicU64::new(64 * 1024));
+    let budget = Budget { idle_after_secs: 0, ..Budget::default() };
+    let st = in_process(&home, budget, free.clone());
+
+    let (code, v) = st.up("w");
+    assert_eq!(code, 200, "{v}");
+    let w = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    // plenty of RAM: nothing happens
+    st.tick();
+    assert!(!w.exited_within(Duration::from_millis(200)));
+    // the plugin hook flips it to up
+    assert!(st.copy_began("w"));
+    assert!(!st.copy_began("unknown"));
+    assert_eq!(st.list().1["copies"][0]["state"], "up");
+    assert_eq!(c.get("w").unwrap().unwrap().state, CopyState::Up);
+
+    // below the floor: the idle copy is stopped, with the reason kept
+    free.store(1024, Ordering::Relaxed);
+    st.tick();
+    assert!(w.exited_within(Duration::from_secs(10)), "the watchdog stopped it");
+    let (_, list) = st.list();
+    assert_eq!(list["copies"][0]["state"], "down");
+    assert!(list["copies"][0]["lastKill"].as_str().unwrap().contains("low RAM"), "{list}");
+    assert!(list["lastWatchdog"]["plan"]["stops"].as_array().unwrap().len() == 1, "{list}");
+
+    // admission: not enough RAM after a launch is a retryable refusal
+    let (code, v) = st.up("w");
+    assert_eq!(code, 409, "{v}");
+    assert_eq!(v["retry"], true);
+    assert!(v["error"].as_str().unwrap().contains("not enough free RAM"), "{v}");
+    free.store(64 * 1024, Ordering::Relaxed);
+    let (code, v) = st.up("w");
+    assert_eq!(code, 200, "{v}");
+    let w2 = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    // a Studio that exits by itself (here: killed from outside) is noticed
+    gate::runner::kill_pid(v["pid"].as_u64().unwrap() as u32).unwrap();
+    assert!(w2.exited_within(Duration::from_secs(10)));
+    let (_, list) = st.list();
+    assert_eq!(list["copies"][0]["state"], "down", "{list}");
+    assert!(list["copies"][0]["lastKill"].as_str().unwrap().contains("exited by itself"), "{list}");
+    assert_eq!(list["budget"]["studios"], 0);
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}

@@ -12,9 +12,10 @@ const EXIT_CODES: &str = "\
 Exit codes:
   0  ok
   1  error: no gate serve, no Studio connected, a bad project, Studio never applied the push,
-     not signed in and no API key, a failed sign-in or download
+     not signed in and no API key, a failed sign-in or download, no such copy, a copy still
+     open in Studio, no slot or RAM for a hidden Studio, a Studio that failed to start
   2  refused: push scripts refused (clash with a Studio edit) or not applied; place download
-     denied for this sign-in or key (401/403/409)
+     or copy new denied for this sign-in or key (401/403/409)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -142,6 +143,93 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PluginCmd,
     },
+    /// Local copies of a place for agents: marked .rbxl files made from its latest Team
+    /// Create save, in ~/.gate/copies.
+    Copy {
+        #[command(subcommand)]
+        cmd: CopyCmd,
+    },
+    /// A copy's hidden Studio, started and held by the running gate serve (it dies with serve).
+    Studio {
+        #[command(subcommand)]
+        cmd: StudioCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum StudioCmd {
+    /// Start copy <id>'s Studio on gate's hidden desktop (never on your screen). Studio MCP
+    /// lists it as gate-<id>.
+    #[command(after_help = EXIT_CODES)]
+    Up {
+        id: String,
+        /// When there's no free slot or RAM, wait for one (up to --wait-secs) instead of failing.
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 600)]
+        wait_secs: u64,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Stop copy <id>'s Studio. The copy's file stays.
+    #[command(after_help = EXIT_CODES)]
+    Down {
+        id: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
+}
+
+#[derive(Subcommand)]
+enum CopyCmd {
+    /// Make a copy: download the place's latest save (or reuse the cached one), mark it as copy
+    /// <id> (ServerStorage attributes GateCopy, GateCopySourcePlace) and register it for this
+    /// worktree. Uses the signed-in user (gate login), else an API key.
+    #[command(after_help = EXIT_CODES)]
+    New {
+        /// The copy's id (lowercase letters, digits, '-'). Default: this worktree's folder name,
+        /// made unique.
+        #[arg(long)]
+        id: Option<String>,
+        /// The place to copy. Default: the project's servePlaceIds (when it lists one).
+        #[arg(long)]
+        place: Option<u64>,
+        /// Project whose servePlaceIds names the place (default default.project.json).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// A saved version of the place instead of the latest save.
+        #[arg(long)]
+        version: Option<u64>,
+        /// Cloud base only, no live snapshot from the shared Studio. Accepted now; every copy
+        /// is cloud-base only until the live overlay exists.
+        #[arg(long)]
+        no_live: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Every registered copy and its state (from the running gate serve; without one every
+    /// copy is down), plus the hidden-Studio budget.
+    #[command(after_help = EXIT_CODES)]
+    List {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Stop the copy's Studio (through gate serve), delete its files and unregister it.
+    /// Refused while a Studio gate didn't start has it open.
+    #[command(after_help = EXIT_CODES)]
+    Rm {
+        id: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
 }
 
 #[derive(Subcommand)]
@@ -253,6 +341,7 @@ fn main() {
                 ))
             });
             println!("gate {} on 127.0.0.1:{port}", env!("CARGO_PKG_VERSION"));
+            let (studios, _copies_owner) = start_studios(port);
             for s in &served {
                 println!("  project {} -> places {:?}", s.project.display(), s.places);
                 if gate::deliver::Objects::for_project(&s.project, false).repo.is_none() {
@@ -267,6 +356,10 @@ fn main() {
             }
             let mut g = Gate::new(mirror, served, if projects.is_empty() { place } else { vec![] }, Duration::from_secs(quiet), git_push);
             g.share_bases = share_bases;
+            match studios {
+                Ok(st) => g.studios = Some(st),
+                Err(why) => g.copies_elsewhere = Some(why),
+            }
             let gate = Arc::new(Mutex::new(g));
             serve(server, gate, Arc::new(AtomicBool::new(false)));
         }
@@ -295,6 +388,11 @@ fn main() {
         Cmd::Logout { json } => logout(json),
         Cmd::Whoami { json } => whoami(json),
         Cmd::Place { cmd: PlaceCmd::Download { place_id, version, output, json } } => place_download(place_id, version, output, json),
+        Cmd::Copy { cmd: CopyCmd::New { id, place, project, version, no_live: _, json } } => copy_new(id, place, project, version, json),
+        Cmd::Copy { cmd: CopyCmd::List { json, port } } => copy_list(json, port),
+        Cmd::Copy { cmd: CopyCmd::Rm { id, json, port } } => copy_rm(&id, json, port),
+        Cmd::Studio { cmd: StudioCmd::Up { id, wait, wait_secs, json, port } } => studio_up(&id, wait, Duration::from_secs(wait_secs), json, port),
+        Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
         Cmd::Plugin { cmd: PluginCmd::Install { path } } => {
             let dir = path.map(Ok).unwrap_or_else(gate::plugins_dir).unwrap_or_else(|e| fail(e));
             let (file, what) = gate::install_plugin(&dir).unwrap_or_else(|e| fail(e));
@@ -360,6 +458,30 @@ fn status_text(port: u16, s: &Value) -> String {
                 j["refused"].as_array().map(Vec::len).unwrap_or(0),
                 j["failed"].as_array().map(Vec::len).unwrap_or(0)
             );
+        }
+    }
+    if s["budget"].is_object() {
+        out += &copies_text(s);
+    }
+    out
+}
+
+/// The copies part of `gate status` / `gate copy list`, as text.
+fn copies_text(s: &Value) -> String {
+    let b = &s["budget"];
+    let free = b["freeRamMb"].as_u64().map(|f| format!(", {f} MB RAM free")).unwrap_or_default();
+    let mut out = format!("copies: {} of {} hidden Studios running{free}\n", b["studios"], b["maxStudios"]);
+    for c in s["copies"].as_array().into_iter().flatten() {
+        let state = c["state"].as_str().unwrap_or("?");
+        let live = match c["pid"].as_u64() {
+            Some(pid) => format!(" pid {pid}, {} MB, idle {} s", c["ramMb"], c["idleSecs"]),
+            None => String::new(),
+        };
+        let version = c["version"].as_u64().map(|v| format!(" v{v}")).unwrap_or_default();
+        let worktree = c["worktree"].as_str().unwrap_or("(no worktree)");
+        out += &format!("  {}  {state}{live}  place {}{version}  {worktree}\n", c["id"].as_str().unwrap_or("?"), c["sourcePlace"]);
+        if let Some(k) = c["lastKill"].as_str() {
+            out += &format!("    last stopped: {k}\n");
         }
     }
     out
@@ -646,8 +768,8 @@ fn whoami(json_mode: bool) {
     std::process::exit(code);
 }
 
-fn place_download(place: u64, version: Option<u64>, output: Option<PathBuf>, json_mode: bool) {
-    let started = Instant::now();
+/// The credential downloads use (sign-in, else API key), or exit 1 saying how to get one.
+fn credential(json_mode: bool) -> (gate::auth::Endpoints, gate::auth::Credential) {
     let dir = gate_home(json_mode);
     let store = gate::auth::SystemStore::new(&dir);
     let ep = gate::auth::Endpoints::default();
@@ -655,6 +777,12 @@ fn place_download(place: u64, version: Option<u64>, output: Option<PathBuf>, jso
     let cred_reader = gate::auth::read_key_credential;
     let warn = |m: &str| eprintln!("gate: {m}");
     let cred = gate::auth::resolve(&auth, &key_lookup(&dir, &env_var, &cred_reader), &warn).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    (ep, cred)
+}
+
+fn place_download(place: u64, version: Option<u64>, output: Option<PathBuf>, json_mode: bool) {
+    let started = Instant::now();
+    let (ep, cred) = credential(json_mode);
     let out = output.unwrap_or_else(|| gate::place::default_file(place, version));
     match gate::place::download(&ep, &cred, place, version, &out) {
         Ok(d) => {
@@ -682,3 +810,238 @@ fn place_download(place: u64, version: Option<u64>, output: Option<PathBuf>, jso
         Err(e) => finish_err(json_mode, e.exit_code(), e),
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Copies
+
+/// The place a copy is made of: `--place`, else the project's one `servePlaceIds` entry.
+fn copy_place(place: Option<u64>, project: Option<&Path>) -> Result<u64, String> {
+    if let Some(p) = place {
+        return Ok(p);
+    }
+    let project = match project {
+        Some(p) if !p.exists() => return Err(format!("project file {} doesn't exist. Pass --project <file>, or --place <placeId>", p.display())),
+        Some(p) => p.to_path_buf(),
+        None => {
+            let d = PathBuf::from("default.project.json");
+            if !d.exists() {
+                return Err("which place? There's no default.project.json here: pass --place <placeId> (the number in the place's URL), or --project <file> whose servePlaceIds lists it".into());
+            }
+            d
+        }
+    };
+    match gate::project::serve_place_ids(&project)?.as_slice() {
+        [] => Err(format!("{} has no servePlaceIds: pass --place <placeId>, or add \"servePlaceIds\": [<placeId>] to it", project.display())),
+        [one] => Ok(*one),
+        many => Err(format!("{} lists several places {many:?}: pass --place <one of them>", project.display())),
+    }
+}
+
+use gate::copies::{copy_json, display_path};
+
+fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, version: Option<u64>, json_mode: bool) {
+    let started = Instant::now();
+    let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    // a bad or taken --id fails before any download
+    if let Some(id) = &id {
+        gate::copies::check_id(id).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+        if copies.get(id).unwrap_or_else(|e| finish_err(json_mode, 1, e)).is_some() || copies.dir(id).exists() {
+            finish_err(json_mode, 1, format!("a copy named {id} already exists. Use it, remove it first (gate copy rm {id}), or pick another --id"));
+        }
+    }
+    let place = copy_place(place, project.as_deref()).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
+    let (worktree, commit) = gate::copies::worktree_of(&cwd);
+    let folder = worktree.as_deref().unwrap_or(&cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+
+    let (ep, cred) = credential(json_mode);
+    let latest = || gate::place::latest_version(&ep, &cred, place).map(|v| v.version);
+    let download = |want: Option<u64>, tmp: &Path| gate::place::download(&ep, &cred, place, want, tmp).map(|d| d.latest.map(|l| l.version));
+    let base = copies.ensure_base(place, version, &latest, &download).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
+    let req = gate::copies::NewCopy { id, default_id: gate::copies::sanitize_id(&folder), place, worktree, commit };
+    let c = copies.create(&req, &base).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    if json_mode {
+        let mut v = copy_json(&c);
+        v["baseFile"] = json!(display_path(&base.file));
+        v["cached"] = json!(base.cached);
+        v["live"] = json!(false);
+        v["fidelity"] = json!("full");
+        v["auth"] = json!(cred.kind());
+        v["exitCode"] = json!(0);
+        v["ms"] = json!(started.elapsed().as_millis() as u64);
+        println!("{v}");
+    } else {
+        let which = match (base.version, version) {
+            (Some(n), Some(_)) => format!("version {n}"),
+            (Some(n), None) => format!("latest save, version {n}"),
+            (None, _) => "latest save".to_string(),
+        };
+        println!(
+            "Made copy {} of place {place} ({which}, {}): {}",
+            c.id,
+            if base.cached { "cached" } else { "downloaded" },
+            display_path(&c.file)
+        );
+        println!("  Studio shows it as {}. Remove it with gate copy rm {} when done.", c.studio_name(), c.id);
+    }
+}
+
+fn copy_list(json_mode: bool, port: u16) {
+    let mut v = match http(port, "GET", "/gate/copies", None) {
+        Ok((200, v)) => v,
+        Ok((code, v)) if !old_serve(code, &v) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+        // No serve (or one older than copies): no copy Studio runs, so every copy is down (or orphan).
+        _ => {
+            let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+            let reg = copies.load().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+            let budget = gate::studios::Config::load(&copies.home).map(|c| c.budget).unwrap_or_default();
+            let list: Vec<Value> = reg
+                .copies
+                .iter()
+                .map(|c| {
+                    let mut v = copy_json(c);
+                    v["state"] = json!(gate::studios::resting_state(c).as_str());
+                    v["pid"] = Value::Null;
+                    v["ramMb"] = Value::Null;
+                    v["idleSecs"] = Value::Null;
+                    v
+                })
+                .collect();
+            json!({"copies": list, "budget": gate::studios::budget_json(&budget, 0, gate::runner::free_ram_mb().ok()), "serve": false})
+        }
+    };
+    if json_mode {
+        v["exitCode"] = json!(0);
+        println!("{v}");
+        return;
+    }
+    if v["copies"].as_array().is_none_or(Vec::is_empty) {
+        println!("No copies. gate copy new makes one (from a worktree whose project lists the place, or with --place).");
+        return;
+    }
+    print!("{}", copies_text(&v));
+    if v["serve"] == false {
+        println!("(no gate serve on 127.0.0.1:{port}, so no copy Studio is running; gate studio up needs one)");
+    }
+}
+
+fn copy_rm(id: &str, json_mode: bool, port: u16) {
+    // A Studio gate started holds the file: stop it through serve first. No serve means none runs.
+    let mut stopped = false;
+    match http(port, "POST", "/gate/studio/down", Some(json!({"id": id}))) {
+        Ok((200, v)) => stopped = v["stopped"] == true,
+        Ok((code, v)) if !old_serve(code, &v) => finish_err(
+            json_mode,
+            1,
+            format!("gate serve couldn't stop copy {id}'s Studio ({code}: {}). Try gate studio down {id}", v.get("error").and_then(Value::as_str).unwrap_or("?")),
+        ),
+        _ => {}
+    }
+    let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    match copies.remove(id) {
+        Ok(c) => {
+            if json_mode {
+                println!("{}", json!({"id": c.id, "removed": true, "stoppedStudio": stopped, "file": display_path(&c.file), "exitCode": 0}));
+            } else {
+                let how = if stopped { "Stopped its Studio and removed" } else { "Removed" };
+                println!("{how} copy {} ({}).", c.id, display_path(&copies.dir(&c.id)));
+            }
+        }
+        Err(e) => finish_err(json_mode, 1, e),
+    }
+}
+
+/// A gate serve from before copies answers their routes with 404 "no route".
+fn old_serve(code: u16, v: &Value) -> bool {
+    code == 404 && v["error"].as_str().is_some_and(|e| e.starts_with("no route"))
+}
+
+/// Serve start: the copy supervisor, with the registry reset and orphans swept, plus the lock
+/// that makes this serve the one that runs copies. Only one serve per home may: a second one
+/// (another `--port`) would reset the registry and sweep the first one's Studios as orphans.
+/// So a serve that can't take the lock runs without copies, and the error says where they are.
+fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Option<std::fs::File>) {
+    let copies = gate::copies::Copies::open().unwrap_or_else(|e| fail(e));
+    let cfg = gate::studios::Config::load(&copies.home).unwrap_or_else(|e| fail(e));
+    let owner = match gate::studios::own_copies(&copies.home, port) {
+        Ok(f) => f,
+        Err(why) => {
+            println!("  copies: {why}");
+            return (Err(why), None);
+        }
+    };
+    let st = gate::studios::Studios::new(copies, cfg);
+    if let Err(e) = st.reset_registry() {
+        eprintln!("gate: copies: {e}");
+    }
+    match st.sweep() {
+        Ok(found) => {
+            for o in &found {
+                let what = if o["killed"] == true {
+                    "stopped it (an earlier gate serve's copy)"
+                } else if o["onScreen"] == true {
+                    "left it alone: it's open on your screen"
+                } else if o["gateCopy"] == true {
+                    "couldn't stop it; close it by hand"
+                } else {
+                    "left it alone: its file isn't under ~/.gate/copies"
+                };
+                println!("  orphan Studio pid {} on {}: {what}", o["pid"], o["file"].as_str().unwrap_or("?"));
+            }
+        }
+        Err(e) if e == gate::runner::NEEDS_WINDOWS => {}
+        Err(e) => eprintln!("gate: orphan sweep: {e}"),
+    }
+    (Ok(Arc::new(st)), Some(owner))
+}
+
+fn studio_up(id: &str, wait: bool, wait_for: Duration, json_mode: bool, port: u16) {
+    let started = Instant::now();
+    let mut said = false;
+    let mut v = loop {
+        match http(port, "POST", "/gate/studio/up", Some(json!({"id": id}))) {
+            Ok((200, v)) => break v,
+            Ok((409, v)) if wait && v["retry"] == true && started.elapsed() < wait_for => {
+                if !said {
+                    eprintln!("waiting: {}", v["error"].as_str().unwrap_or("no slot"));
+                    said = true;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            Ok((code, v)) if old_serve(code, &v) => finish_err(json_mode, 1, OLD_SERVE),
+            Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+            Err(e) => finish_err(json_mode, 1, no_serve(port, e)),
+        }
+    };
+    if json_mode {
+        v["exitCode"] = json!(0);
+        v["ms"] = json!(started.elapsed().as_millis() as u64);
+        println!("{v}");
+    } else {
+        let verb = if v["alreadyUp"] == true { "is already running" } else { "started" };
+        println!("Copy {id}'s Studio {verb} hidden (pid {}). In Studio MCP pick the studio named {}.", v["pid"], v["studioName"].as_str().unwrap_or("?"));
+        if let Some(n) = v["note"].as_str() {
+            println!("  {n}");
+        }
+    }
+}
+
+fn studio_down(id: &str, json_mode: bool, port: u16) {
+    match http(port, "POST", "/gate/studio/down", Some(json!({"id": id}))) {
+        Ok((200, mut v)) => {
+            if json_mode {
+                v["exitCode"] = json!(0);
+                println!("{v}");
+            } else if v["stopped"] == true {
+                println!("Stopped copy {id}'s Studio. The copy stays (gate studio up {id} starts it again).");
+            } else {
+                println!("Copy {id} has no Studio running.");
+            }
+        }
+        Ok((code, v)) if old_serve(code, &v) => finish_err(json_mode, 1, OLD_SERVE),
+        Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+        Err(e) => finish_err(json_mode, 1, no_serve(port, e)),
+    }
+}
+
+const OLD_SERVE: &str = "the running gate serve is older than copy Studios. Stop it and start gate serve again with this gate";

@@ -6,14 +6,20 @@
 //!   script, merging or refusing where Studio was edited (see `deliver`). It replaces Rojo.
 //! - Roblox access: `gate login` signs in with Roblox (OAuth + PKCE, see `auth`) so
 //!   `gate place download` can fetch a place file (see `place`); an API key also works.
+//! - Copies: `gate copy new` makes a local, marked `.rbxl` of a place for an agent (see
+//!   `copies`, and `rbxl` for the marker).
 
 pub mod auth;
+pub mod copies;
 pub mod deliver;
 pub mod layout;
 pub mod mirror;
 pub mod place;
 pub mod project;
+pub mod rbxl;
+pub mod runner;
 pub mod server;
+pub mod studios;
 
 /// Wire protocol version shared with `plugin/Gate.server.luau`.
 pub const PROTOCOL: u64 = 4;

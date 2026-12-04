@@ -61,6 +61,10 @@
 //!   `expect`, it isn't open in an editor and it carries no attribute or tag but `GateHash`; the
 //!   new instance is a Folder marked `GateFolder`, or a script with `source` and `stamp`.
 //!   Children keep their ids; their chains change, so the plugin re-sends them.
+//!
+//! Copies (CLI only, no protocol change; see `studios`): `POST /gate/studio/up {id}`,
+//! `POST /gate/studio/down {id}`, `GET /gate/copies`. They run outside the Gate lock. Serve holds
+//! every copy Studio's job, runs the watchdog every 5 s, and stops them all when it stops.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -549,6 +553,10 @@ pub struct Gate {
     pub last_error: Option<String>,
     pub commits: u64,
     sessions_started: u64,
+    /// The copy supervisor (hidden Studios), when this serve runs copies.
+    pub studios: Option<Arc<crate::studios::Studios>>,
+    /// Why this serve runs no copies (another serve does); copy routes answer 409 with it.
+    pub copies_elsewhere: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -613,6 +621,8 @@ impl Gate {
             last_error: None,
             commits: 0,
             sessions_started: 0,
+            studios: None,
+            copies_elsewhere: None,
         }
     }
 
@@ -1083,7 +1093,7 @@ impl Gate {
                 v
             })
             .collect();
-        json!({
+        let mut v = json!({
             "gate": env!("CARGO_PKG_VERSION"),
             "protocol": crate::PROTOCOL,
             "connected": self.sessions.values().any(Session::live),
@@ -1092,7 +1102,13 @@ impl Gate {
             "commits": self.commits,
             "lastError": self.last_error,
             "places": places,
-        })
+        });
+        if let Some(st) = &self.studios {
+            let (_, list) = st.list();
+            v["copies"] = list.get("copies").cloned().unwrap_or(json!([]));
+            v["budget"] = list.get("budget").cloned().unwrap_or(Value::Null);
+        }
+        v
     }
 }
 
@@ -1162,6 +1178,24 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 
 /// Serves requests until `stop` is set. Binds nothing itself: pass a server on 127.0.0.1.
 pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<AtomicBool>) {
+    let (studios, copies_elsewhere) = {
+        let g = gate.lock().unwrap();
+        (g.studios.clone(), g.copies_elsewhere.clone())
+    };
+    // The copy watchdog: its own thread, so a slow process query never stalls the plugins.
+    let watchdog = studios.clone().map(|st| {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut last = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                if last.elapsed() >= crate::studios::WATCHDOG_EVERY {
+                    last = Instant::now();
+                    st.tick();
+                }
+            }
+        })
+    });
     let ticker = {
         let gate = gate.clone();
         let stop = stop.clone();
@@ -1196,9 +1230,15 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
         } else {
             let method = req.method().as_str().to_string();
             let url = req.url().to_string();
-            if method == "POST" && url.split('?').next() == Some("/gate/push") {
+            let path = url.split('?').next().unwrap_or(&url);
+            if method == "POST" && path == "/gate/push" {
                 // Plans without the lock: git can be slow, and the plugins must keep talking.
                 push(&gate, &body)
+            } else if let Some(r) = studios.as_ref().and_then(|st| st.handle(&method, path, &body)) {
+                // Copy Studios start and stop outside the Gate lock.
+                r
+            } else if let (Some(why), true) = (&copies_elsewhere, crate::studios::is_route(&method, path)) {
+                (409, serde_json::json!({"error": why}))
             } else {
                 gate.lock().unwrap().handle(&method, &url, &body)
             }
@@ -1208,6 +1248,13 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
         let _ = req.respond(resp);
     }
     let _ = ticker.join();
+    if let Some(w) = watchdog {
+        let _ = w.join();
+    }
+    // Copies die with serve.
+    if let Some(st) = &studios {
+        st.stop_all();
+    }
 }
 
 #[cfg(test)]

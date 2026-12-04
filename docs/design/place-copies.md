@@ -1,6 +1,6 @@
 # Design: agent place copies, `gate test`, and the gate skill
 
-Status: design, nothing built. Studio 0.749.x, Windows PC only (the Mac has no Studio).
+Status: S1 and S2 done (results at the end); step 1 built (`gate copy new/list/rm`, cloud base + marker, no Studio yet). Studio 0.749.x, Windows PC only (the Mac has no Studio).
 
 ## 1. Goal
 
@@ -250,3 +250,65 @@ Step 7 can run in parallel with 3-6; until it lands, copies are up to one autosa
 - **Group API keys can't do it**: the Creator Dashboard won't offer Legacy Assets for a group key (Roblox staff confirm asset delivery takes user keys only). A group member's own user key reaches group places when their role allows it; reports differ on which role ("Create and edit community experiences" vs legacy Admin), so gate reports a 409 with that hint.
 - **OAuth later**: an OAuth app ("Creation & Productivity Tools") may request `legacy-asset:manage` with PKCE and a `localhost` redirect; it acts as the signing-in user (same rights as their user key), refresh tokens last 90 days, private apps allow 10 users without review. Worth it if pasting a key proves a hurdle.
 - **Where gate reads the key**: `ROBLOX_API_KEY` from the environment, else `~/.gate/.env` (`ROBLOX_API_KEY=...`), else Windows Credential Manager `gate-opencloud`. Any key that reaches the place; how people get it is up to them.
+
+## S2 result (2026-12-03, Test Gate version 18, rbx_binary 3.0.1)
+
+Spike: `cargo run --release --example s2_roundtrip -- <in.rbxl> <out.rbxl>` reads a place with `rbx_binary`, writes it back, and diffs the two files per chunk and per (class, property) chunk after unpacking; then it applies gate's marker edit and diffs that too. Input: `gate place download 96587548194166` (246,460 bytes; 88 classes, 355 instances, 1,603 property chunks, 1,694 chunks, every one zstd but `END`).
+
+**A read + write through rbx_binary is not faithful.** Same classes and instance counts, but only 1,494 of 1,603 property chunks come back byte-equal:
+
+- **Lost:** `Terrain.VoxelGridAssetContentMap` (property type `0x23`, which rbx_binary doesn't know). A terrain property, gone silently.
+- **Rewritten:** `Tags` on all 88 classes, from SharedString (`0x1c`, what Studio 0.749 writes) to String (`0x01`); the SharedString table rebuilt (437 -> 714 bytes) and the `ModelMeshData`/`SlimHash`/`SlimNormalizationData` SharedString references renumbered; `Part.CFrame` re-encoded (345 -> 273 bytes); `CustomPhysicalProperties` bytes changed; `Workspace.CurrentCamera` referent renumbered.
+- **Reordered:** instances within a class (`Folder`/`ModuleScript` `Name`, `Source`, `UniqueId`, `AttributesSerialize`, `ScriptGuid` chunks keep their length, not their order). Values such as `UniqueId` and attributes survive as values.
+- The file grows from 246 KB to 356 KB (different compression).
+
+Any of these could matter to Studio or to gate (stamps, unique ids, terrain), and the next Studio release can add more unknown types. So **gate never round-trips a place through rbx-dom.**
+
+**What gate does instead (`src/rbxl.rs`):** a targeted chunk edit. It walks the chunks, copies every one verbatim, and rewrites exactly one: the `ServerStorage` `AttributesSerialize` property chunk. Only that attribute blob goes through `rbx_types::Attributes` (ServerStorage's own attributes are kept); the new chunk is packed like its neighbours (zstd). Studio 0.749 already writes that chunk (empty) for ServerStorage; for a file without it, gate adds a new `PROP` chunk right before `PRNT`. The header is untouched (no instances are added). Measured on Test Gate: 1 of 1,694 chunks changed (57 -> 118 bytes), header byte-equal, file +61 bytes, 2.4 ms; `rbx_binary` reads the result and sees both attributes. No Studio was opened (not allowed in this step); S3 opens a marked file in a hidden Studio.
+
+**The marker, as built:** `ServerStorage` attributes `GateCopy` = the copy id (string) and `GateCopySourcePlace` = the shared place id (number; place ids are < 2^53, exact as a double). The rest of the JSON marker in section 2 (`kind`, `version`, `live`, `commit`) lives in `~/.gate/copies.json` instead, where serve looks a copy up by id; a test copy can add `GateCopyKind` the same way when step 4 needs it.
+
+**Dependencies:** `rbx_types` (the attribute blob), `lz4_flex` and `zstd` (chunk packing; the versions rbx_binary uses). `rbx_binary` and `rbx_dom_weak` are dev-dependencies only (fixtures and the spike). The live overlay (step 7) has to splice the same way, by chunk, or first prove its rbx-dom path keeps unknown properties. A `SerializeInstancesAsync` buffer was not checked (step 7).
+
+## Runner (step 2 core, `src/runner.rs`)
+
+The OS layer and the pure budget/watchdog policy. Wired into serve by `src/studios.rs` (next section).
+
+**Implemented**
+- `find_studio(root)`: newest `<root>\*\RobloxStudioBeta.exe` by the exe's modified time, folders without one skipped; `default_versions_root()` = `%LOCALAPPDATA%\Roblox\Versions`. Called per launch.
+- `launch(&LaunchOptions) -> StudioJob`: `CreateDesktopW` once per process per name (opened, never closed; refuses `Default`/`Winlogon`), a job with `KILL_ON_JOB_CLOSE`, `PROCESS_MEMORY` (per process, default 4 GB), `PRIORITY_CLASS` = below normal (forced on every process in the job, so multiplayer children can't climb back to normal) and `DIE_ON_UNHANDLED_EXCEPTION` (no WER crash dialog on a desktop nobody sees); then `CreateProcessW` with `CREATE_SUSPENDED | CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS`, `lpDesktop = WinSta0\<name>`, no inherited handles; assign; resume. Nothing runs before it is in the job.
+  - `CREATE_NO_WINDOW` does nothing for Studio (a GUI program); the hidden desktop is what hides it. It is kept because a console program launched this way would otherwise get a console window, which Windows 11 can hand to Windows Terminal on the visible desktop. No `SW_HIDE`: Studio's main window would start hidden, which may stop rendering and Studio MCP screenshots.
+  - Nested jobs (Windows 8+) mean this works when serve itself runs inside a terminal's or tool's job; no breakaway is asked for.
+- `StudioJob`: `pid`, `desktop`, `processes()` (`JobObjectBasicProcessIdList`: Studio and every descendant; an exited process can stay listed for a moment), `memory()` (`GetProcessMemoryInfo`: working set and `PrivateUsage` per process), `is_alive`, `exit_code`, `wait(timeout)`, `kill()` (`TerminateJobObject`), `kill_process(pid)` (only a process `IsProcessInJob` confirms is this job's: the watchdog's child kill). Drop closes the job and kills the tree.
+- Arguments: `interactive_args(file)`, `edit_file_args(file)`, `run_script_args(file, boot, log)`, and `command_line`/`quote_arg` (C runtime quoting rules).
+- Budget (pure): `Budget` defaults `maxStudios` 3, 8 GB free after a launch estimated at 3.5 GB, 4 GB per-process cap, watchdog floor 4 GB, idle after 120 s. `admit(budget, running, freeMb)` refuses with the numbers. `watchdog(budget, freeMb, running) -> WatchdogPlan` stops idle interactive copies (longest idle first), then the multiplayer children of the newest launches, never an active copy's Edit Studio or a one-shot test, and reports what is still short. `free_ram_mb()` = `GlobalMemoryStatusEx.ullAvailPhys`.
+- Orphans: `sweep_orphans(heldPids)` lists `RobloxStudioBeta.exe` processes (Toolhelp snapshot) and reads each command line with `NtQueryInformationProcess(ProcessCommandLineInformation)` (needs only `PROCESS_QUERY_LIMITED_INFORMATION`; no WMI/COM, no reading the other process's memory); a command line naming `gate-<id>.rbxl` whose pid isn't held is a candidate. `kill_pid` is there; killing is the caller's choice.
+- Off Windows every call returns "hidden copies need Windows ..."; the pure parts work everywhere.
+
+**Proven by tests** (`tests/runner.rs`, with `examples/gate-fake-studio.rs`, a windowless GUI-subsystem stand-in launched through the same `launch`; an example so it is never installed): the fake and the grandchild it starts both report their thread desktop as the private one (`GetThreadDesktop` + `UOI_NAME`), both run below normal, the job lists both with their memory, and dropping the `StudioJob` kills both; a 256 MB commit under a 64 MB cap is refused (the fake exits 3) while 96 MB under 256 MB commits and shows in private bytes; `kill_process` kills a child but refuses another job's process; the sweep reads the fake's real command line and skips held pids; wait and exit codes. Pure logic (find, arguments, quoting, admission, watchdog order, gate-file matching) has unit tests. Studio itself is never started.
+
+**S3 still has to confirm** (live, Stephen away)
+- Studio on the hidden desktop: logs in, loads the place, the Gate plugin connects; plain path vs `--task EditFile`; nothing reaches the visible desktop (including any console helper Studio might start, which `CREATE_NO_WINDOW` can't cover for a GUI parent).
+- Studio under `JOB_OBJECT_LIMIT_PRIORITY_CLASS` and `DIE_ON_UNHANDLED_EXCEPTION` behaves (its own crash reporter may expect to run); the 4 GB per-process cap doesn't kill a normal copy or a 2-player test.
+- Multiplayer test children: in the job (expected), on the hidden desktop, and which pids they are. The watchdog treats every non-main pid as a test child; if Studio keeps helper processes (crash handler, web view), the caller has to tell them apart (by command line), or a low-RAM kill could hit a helper.
+- The real numbers for the launch estimate, `maxStudios`, the floors and the cap; desktop heap with `maxStudios` Studios on one hidden desktop (R4).
+- That the orphan sweep sees a real Studio's command line with the `gate-*.rbxl` path in it (its form depends on the argument choice above).
+
+## Step 2 wiring (`src/studios.rs`, branch `copies`)
+
+What step 2 delivers without the plugin, and how.
+
+- **Serve owns every copy Studio.** `Studios` (one per serve, `Gate.studios`) holds each `StudioJob`. CLI endpoints `POST /gate/studio/up {id}`, `POST /gate/studio/down {id}`, `GET /gate/copies` run outside the Gate lock (lock order Gate -> Studios; `Gate::status` reads Studios). When serve stops, `stop_all` kills them, and if serve dies the job handles close and `KILL_ON_JOB_CLOSE` does it.
+- **`gate studio up <id> [--wait]`**: 404 no such copy; 409 when `<file>.lock` exists and serve holds no Studio for it (a visible Studio has it open); admission (`runner::admit`) refusals are 409 `retry: true`, which `--wait` polls every 2 s up to `--wait-secs` (600). Launch: `interactive_args(file)` (the plain path; S3 decides between that and `--task EditFile`), cwd the copy's folder, the budget's per-process cap, desktop `gate-studio`. A second `up` returns the running one (`alreadyUp`). The registry records `booting` + pid.
+- **Ready is not detected yet.** State goes `down -> booting` and stays there with a note. Hook for protocol 5: `Studios::copy_began(id)` flips it to `up` (the plugin's `begin` with a `GateCopy` id calls it), `Studios::touch(id)` resets idle time on a push, test, play or edit. `stuck` (heartbeat lost) and the 45 s boot timeout need the plugin too.
+- **`gate studio down <id>`** kills the job (TODO protocol 5: the plugin's `quit` first, then wait up to 15 s for the lock file), deletes the stale `<file>.lock` the killed Studio leaves, and sets `down`.
+- **`gate copy rm`** asks serve to stop the copy's Studio first (no serve, or one older than copies, means none runs), then removes. A lock file from a Studio gate didn't start still refuses.
+- **Watchdog**: a thread in serve runs `Studios::tick` every 5 s: forget Studios that exited by themselves (`lastKill: "Studio exited by itself (exit code N)"`), then `runner::watchdog` on free RAM and each job's process memory, applying its stops (`lastKill: "low RAM: ..."`). Idle time counts from `up` until the plugin reports activity, so under low RAM a copy started more than `idleAfterSecs` (120 s) ago counts as idle. That is the intended order (idle copies before test children), but until protocol 5 "idle" means "not just started".
+- **Orphan sweep at serve start**: every `RobloxStudioBeta.exe` (or `GATE_STUDIO_EXE`'s name) whose command line names a `gate-*.rbxl` is reported; it is killed only when the command line names a path under `~/.gate/copies\` and the process has no top-level window on serve's own (the person's) desktop; a copy someone double-clicked open is left alone (`onScreen`). Only one serve per home runs copies: it holds `~/.gate/copies-serve.lock` (port in `copies-serve.port`); a second serve on another port skips the reset and the sweep and answers the copy routes 409 naming the first, so it can't kill the first one's Studios as orphans. Registry states a dead serve left (`booting`/`up`) are reset to `down` first. Copies whose worktree folder is gone read `orphan` (files are not deleted; `gate copy rm` does that). Deleting test files older than a day comes with `gate test`.
+- **`gate copy list` / `gate status`**: per copy `state`, `pid`, `ramMb` (private bytes of every process in the job), `workingSetMb`, `processes`, `idleSecs`, `upSecs`, `lastKill`, `note`; `budget {studios, maxStudios, freeRamMb, ...limits}`. Without a serve, `copy list` reads the registry and says `serve: false`.
+- **Budget overrides**: `~/.gate/budget.json` (camelCase `Budget` fields), so S3's numbers can be set without a rebuild.
+- **Test seams**: `GATE_STUDIO_EXE` (the fake Studio) and `GATE_STUDIO_DESKTOP` (a private test desktop); `Config.free_ram` is injectable in-process. `tests/studios.rs` drives a real `gate serve` process with the fake: sweep (kills a leftover under the temp home's `copies`, leaves one elsewhere), up/again/list/status, slot refusal and `--wait` giving up, down, the lock-file refusal, `copy rm` stopping through serve, a second serve on another port leaving the first one's copy and registry alone, and killing serve killing the copy; and in-process: low RAM stops an idle copy, admission refuses on RAM, `copy_began` flips to `up`, an externally killed Studio is reaped.
+
+**Still needs protocol 5 (step 3)**: `up`/`stuck` states, `bootMs`, the boot timeout with the log tail, idle from real activity, plugin `quit` before the kill, the masquerade refusals.
+
+**Still needs S3 (live, Stephen away)**: everything in the Runner section's list, plus whether killing a copy's Studio hard leaves a recovery prompt (stop is a hard kill until protocol 5), and the real budget numbers for `~/.gate/budget.json`/the defaults.

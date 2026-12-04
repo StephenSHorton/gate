@@ -65,7 +65,7 @@ The plugin's port is the plugin setting `GatePort`.
 
 ## Signing in
 
-`gate place download` (and the place copies to come) fetch the place file from Roblox as you. Sign in once with your Roblox account in the browser; no API key to make or paste:
+`gate place download` and `gate copy new` fetch the place file from Roblox as you. Sign in once with your Roblox account in the browser; no API key to make or paste:
 
 ```sh
 gate login                                   # opens Roblox's sign-in page; click Allow
@@ -79,6 +79,28 @@ gate logout                                  # revoke and forget the sign-in
 - **Where tokens live:** Windows Credential Manager or the macOS Keychain (service `gate`), else `~/.gate/token.json`. The access token lasts 15 minutes and gate renews it by itself; the sign-in lasts 90 days from its last use. Remove gate at any time from Roblox Settings > Security, or `gate logout`.
 - **API keys still work:** without a sign-in, gate uses `ROBLOX_API_KEY` from the environment, else `ROBLOX_API_KEY=...` in `~/.gate/.env`, else the Windows credential `gate-opencloud`. It needs to be a user key (group keys can't download places) with Legacy Assets `legacy-asset:manage`, plus `asset:read`.
 - **The OAuth app:** gate's client id is built in once the app is registered (`GATE_OAUTH_CLIENT_ID` in `src/auth.rs`). Until then, or for your own app, pass `--client-id`, set `GATE_OAUTH_CLIENT_ID`, or put `GATE_OAUTH_CLIENT_ID=<id>` in `~/.gate/config`. The app (Creator Dashboard > OAuth 2.0 Apps, category Creation & Productivity Tools) needs the redirect URL `http://localhost:34881/callback` (plus one per `--port` you use) and the four scopes above. Private apps allow 10 users; more need Roblox's review.
+
+## Copies for agents
+
+A copy is a local file of a shared place that one agent (or one worktree) works in, so playtests and pushes don't queue on the shared place or touch it.
+
+```sh
+gate copy new --id boxes-7                  # from the worktree; place from servePlaceIds, or --place <id>
+gate studio up boxes-7                      # its Studio, hidden, held by the running gate serve
+gate copy list                              # state, pid, RAM, idle time, and the hidden-Studio budget
+gate studio down boxes-7
+gate copy rm boxes-7                        # stops its Studio first
+```
+
+`gate copy new` takes the place's latest Team Create save (cached in `~/.gate/bases/<placeId>/`, downloaded only when Roblox has a newer saved version), writes it to `~/.gate/copies/<id>/gate-<id>.rbxl` with `ServerStorage` attributes `GateCopy` and `GateCopySourcePlace`, and registers it in `~/.gate/copies.json` with the worktree and commit it was made from. The rest of the file is kept byte for byte: gate edits that one attribute chunk and copies every other chunk as it is, because reading and rewriting a place through rbx-dom loses data (see "S2 result" in [docs/design/place-copies.md](docs/design/place-copies.md)). `gate studio up` asks the running `gate serve` to start Studio on the copy on a hidden desktop, below normal priority, inside a job object, so it never shows on your screen and dies with serve. Serve keeps at most three running, refuses a start that would leave less than about 8 GB free, and stops idle copies (then multiplayer-test processes) when free RAM drops under 4 GB; `~/.gate/budget.json` changes the limits. Pushing into a copy and noticing when its Studio has loaded come with the next step (plugin protocol 5): until then a started copy reads `booting`.
+
+| Command | Flags |
+|---|---|
+| `gate copy new` | `--id <id>` (default: the worktree folder's name), `--place <id>`, `--project <file>`, `--version <n>`, `--no-live` (no-op for now), `--json` |
+| `gate copy list` | `--json`, `--port` |
+| `gate copy rm <id>` | `--json`, `--port`; stops its Studio through serve; refused while a Studio gate didn't start has the file open |
+| `gate studio up <id>` | `--wait` (for a slot or RAM), `--wait-secs`, `--json`, `--port` |
+| `gate studio down <id>` | `--json`, `--port` |
 
 ## The mirror
 
