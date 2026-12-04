@@ -1,3 +1,5 @@
+<img src="docs/logo.png" alt="gate logo: a gateway arch with a code symbol passing through it" width="96" align="right">
+
 # gate
 
 <picture>
