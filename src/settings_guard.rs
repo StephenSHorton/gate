@@ -186,7 +186,7 @@ impl SettingsGuard {
     /// when gate killed it. Restores what such a copy wrote, adopts what someone else wrote,
     /// and drops the snapshot when no copy is left. Returns what it did (one entry per file).
     pub fn copy_exited(&mut self, id: &str, exits: &[SystemTime], still_running: usize) -> Vec<Value> {
-        let done = self.compare(Some(id), |m| decide_any(m, exits));
+        let done = self.compare(Some(id), true, |m| decide_any(m, exits));
         if still_running == 0 {
             self.snapshot = None;
             self.unknown.clear();
@@ -196,19 +196,21 @@ impl SettingsGuard {
 
     /// Every remaining copy is alive at `now` (serve reaped first): a change last written
     /// before `now - WRITTEN_BEFORE_EXIT` can't be any later exit's write, so it is the
-    /// person's and becomes the snapshot now. Returns what it did.
+    /// person's and becomes the snapshot now. A missing file is left for the next exit to
+    /// judge: a pass can land between a save's delete and its rewrite, and adopting "absent"
+    /// would let a later restore delete the file. Returns what it did.
     pub fn settle(&mut self, now: SystemTime) -> Vec<Value> {
         let Some(before) = now.checked_sub(WRITTEN_BEFORE_EXIT) else { return vec![] };
-        self.compare(None, |m| match m {
+        self.compare(None, false, |m| match m {
             Some(m) if m < before => Some(Verdict::Adopt),
-            None => Some(Verdict::Adopt), // gone: decide adopts it too
-            _ => None,                    // recent: wait for the next exit or pass
+            _ => None, // recent: wait for the next exit or pass
         })
     }
 
     /// Compares every guarded file with the snapshot. `verdict(modified)` says what to do with
-    /// a changed, readable file (None: leave it for now). Logs and returns what it did.
-    fn compare(&mut self, id: Option<&str>, verdict: impl Fn(Option<SystemTime>) -> Option<Verdict>) -> Vec<Value> {
+    /// a changed, readable file (None: leave it for now); `absent_too`: whether a file that is
+    /// gone may be judged at all. Logs and returns what it did.
+    fn compare(&mut self, id: Option<&str>, absent_too: bool, verdict: impl Fn(Option<SystemTime>) -> Option<Verdict>) -> Vec<Value> {
         let (Some(dir), Some(snap)) = (&self.dir, &mut self.snapshot) else { return vec![] };
         let mut files: Vec<PathBuf> = snap.keys().cloned().collect();
         for f in guarded_files(dir).into_iter().chain(self.unknown.iter().cloned()) {
@@ -221,6 +223,7 @@ impl SettingsGuard {
             let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let (now, modified) = match read(&f) {
                 Read::Unreadable => continue,
+                Read::Absent if !absent_too => continue,
                 Read::Absent => (None, None),
                 Read::Bytes(b, m) => (Some(b), m),
             };
@@ -400,6 +403,60 @@ mod tests {
         let done = guard.copy_exited("y", &[exit2], 0);
         assert_eq!(done[0]["action"], "restored", "{done:?}");
         assert_eq!(std::fs::read_to_string(&g).unwrap(), "mine-3");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file another process holds without sharing is skipped, never taken as missing (which
+    /// could have deleted it on a restore), and a file unreadable at snapshot time is only ever
+    /// adopted.
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_files_are_skipped_not_taken_as_missing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let hold = |p: &Path| std::fs::File::options().read(true).share_mode(0).open(p).unwrap();
+        let dir = tmp("locked");
+        let g = dir.join("GlobalSettings_13.xml");
+        let f = dir.join("frm.cfg");
+        std::fs::write(&g, "mine").unwrap();
+        std::fs::write(&f, "frm-1").unwrap();
+        let mut guard = SettingsGuard::new(Some(dir.clone()));
+        let held = hold(&g);
+        guard.before_launch(0); // g can't be read: unknown
+        drop(held);
+        // a copy exits by itself having written both
+        let exit = SystemTime::now();
+        std::fs::write(&g, "copy").unwrap();
+        std::fs::write(&f, "frm-copy").unwrap();
+        // frm.cfg is held while the guard looks: skipped this time, untouched
+        let held = hold(&f);
+        let done = guard.copy_exited("x", &[exit], 1);
+        drop(held);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!((done[0]["file"].as_str(), done[0]["action"].as_str()), (Some("GlobalSettings_13.xml"), Some("adopted")));
+        assert_eq!(std::fs::read_to_string(&g).unwrap(), "copy", "no bytes to put back, so kept");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "frm-copy");
+        // readable again at the next exit: put back as usual
+        let done = guard.copy_exited("y", &[exit], 0);
+        assert_eq!(done[0]["action"], "restored", "{done:?}");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "frm-1");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settle_never_adopts_a_missing_file() {
+        let dir = tmp("gone");
+        let g = dir.join("GlobalSettings_13.xml");
+        std::fs::write(&g, "mine").unwrap();
+        let mut guard = SettingsGuard::new(Some(dir.clone()));
+        guard.before_launch(0);
+        std::fs::remove_file(&g).unwrap();
+        assert!(guard.settle(SystemTime::now() + Duration::from_secs(60)).is_empty());
+        // rewritten by a copy closing: the snapshot still has the bytes to put back
+        let exit = SystemTime::now();
+        std::fs::write(&g, "copy").unwrap();
+        let done = guard.copy_exited("x", &[exit], 0);
+        assert_eq!(done[0]["action"], "restored", "{done:?}");
+        assert_eq!(std::fs::read_to_string(&g).unwrap(), "mine");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
