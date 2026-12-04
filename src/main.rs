@@ -660,6 +660,16 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
         body["place"] = json!(p);
     }
     if let Some(c) = copy {
+        // A serve before protocol 5 ignores `copy` and would push into the shared place.
+        let (_, hello) = http(port, "GET", "/gate/hello", None).unwrap_or_else(|e| finish_err(json_mode, 1, no_serve(port, e)));
+        let theirs = hello["protocol"].as_u64().unwrap_or(0);
+        if theirs < 5 {
+            finish_err(
+                json_mode,
+                1,
+                format!("the gate serve on 127.0.0.1:{port} speaks protocol {theirs}, too old to push into copy {c} (it would push into the shared place instead); nothing was pushed. Stop it and start gate serve again with this gate"),
+            );
+        }
         body["copy"] = json!(c);
     }
     let mut backoff = Duration::from_millis(250);

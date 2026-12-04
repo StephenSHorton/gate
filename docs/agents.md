@@ -268,6 +268,7 @@ A copy is a local `.rbxl` of a shared place, for one agent's worktree: the agent
 | `--shared`, or `--place <id>` | the shared place; from a worktree with a copy `warnings` names the copy (plus the landed-place warning when the place is landed). A push into a copy never warns |
 
 - A copy whose Studio isn't running is exit 1 (`gate studio up <id>`); one still `booting` makes the push wait (up to two minutes).
+- A push into a copy first asks the serve its protocol: a serve older than protocol 5 would ignore the copy and push into the shared place, so gate pushes nothing and exits 1 ("too old to push into copy ..."): restart `gate serve` with this gate.
 - **Pushing into the shared place directly is allowed, but warned about.** Once a place is landed through `gate land`, each land delivers `main`, so code that reached the shared place without being in `main` gets overwritten by the next land. Get such a change into `main` too.
 - **Cloud services don't work in a copy** (DataStores, Teleports, MessagingService: `PlaceId` is 0). Games use an in-memory fallback when a DataStore call fails; that's the game's code, not gate's.
 

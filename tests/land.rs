@@ -194,8 +194,11 @@ fn rig(repo: PathBuf) -> Rig {
 }
 
 fn gate_cmd(dir: &Path, args: &[&str]) -> std::process::Command {
+    // An empty home of its own: never the real ~/.gate (copies.json decides push targets).
+    let home = std::env::temp_dir().join(format!("gate-land-home-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
     let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_gate"));
-    c.current_dir(dir).args(args);
+    c.current_dir(dir).args(args).env("USERPROFILE", &home).env("HOME", &home).env_remove("ROBLOX_API_KEY");
     c
 }
 

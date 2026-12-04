@@ -547,3 +547,50 @@ fn land_from_a_copy_worktree_targets_the_real_place_and_only_place_pushes_warn()
     // and the copy never took a mirror commit
     assert!(!branches(&r.mirror).contains("copy"), "{}", branches(&r.mirror));
 }
+
+/// A protocol 4 serve ignores `copy` and would deliver into the shared place: the CLI asks the
+/// serve's protocol first and pushes nothing into an old one.
+#[test]
+fn a_copy_push_never_reaches_a_serve_older_than_protocol_5() {
+    let home = temp_home("oldserve");
+    let (wt, _project) = worktree(&home);
+    register(&Copies::new(&home.join(".gate")), "a", Some(&wt), None);
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let pushes = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let (pushes, stop) = (pushes.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(50)) else { continue };
+                let body = if req.url().starts_with("/gate/hello") {
+                    json!({"gate": "0.3.0", "protocol": 4, "places": [1]})
+                } else {
+                    pushes.fetch_add(1, Ordering::SeqCst);
+                    json!({"job": 1, "state": "done", "placeId": 1, "applied": 1, "refused": [], "failed": []})
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body.to_string()));
+            }
+        })
+    };
+    for args in [&["push"][..], &["push", "--copy", "a"][..], &["push", "--copy", "a", "--dry-run"][..]] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+            .args(args)
+            .args(["--json", "--port", &port.to_string()])
+            .current_dir(&wt)
+            .env("USERPROFILE", &home)
+            .env("HOME", &home)
+            .env_remove("ROBLOX_API_KEY")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {text}");
+        let v: Value = serde_json::from_str(text.trim()).unwrap();
+        assert!(v["error"].as_str().unwrap().contains("too old to push into copy a"), "{v}");
+    }
+    assert_eq!(pushes.load(Ordering::SeqCst), 0, "nothing reached the old serve's push route");
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}

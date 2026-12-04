@@ -695,7 +695,16 @@ fn port_of(r: &Running) -> String {
 }
 
 fn gate_cli(args: &[&str]) -> (i32, String, String) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate")).args(args).output().unwrap();
+    // An empty home of its own: never the real ~/.gate (copies.json decides push targets).
+    let home = std::env::temp_dir().join(format!("gate-mirror-home-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .args(args)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env_remove("ROBLOX_API_KEY")
+        .output()
+        .unwrap();
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
 }
 
