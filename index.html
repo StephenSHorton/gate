@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>gate: your Roblox code in git, delivered into live Team Create places</title>
+  <meta name="description" content="gate is an open-source Rojo replacement. gate push delivers a roblox-ts or Luau project into a live Team Create place script by script, merges with edits made in Studio, refuses real clashes, and mirrors the place into git.">
+  <meta name="theme-color" content="#181b20">
+  <link rel="canonical" href="https://stephenshorton.github.io/gate/">
+  <link rel="icon" href="favicon.png" type="image/png" sizes="64x64">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="stylesheet" href="site.css">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="gate">
+  <meta property="og:title" content="gate: your Roblox code in git, delivered into live Team Create places">
+  <meta property="og:description" content="Push a roblox-ts or Luau project into a live Team Create place without overwriting anyone. Studio edits are merged, real clashes refused, and the place gets a git history.">
+  <meta property="og:url" content="https://stephenshorton.github.io/gate/">
+  <meta property="og:image" content="https://stephenshorton.github.io/gate/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="The gate logo, a torii gateway with a glowing code symbol passing through it, beside the name gate and its tagline.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="gate: your Roblox code in git, delivered into live Team Create places">
+  <meta name="twitter:description" content="Push a roblox-ts or Luau project into a live Team Create place without overwriting anyone.">
+  <meta name="twitter:image" content="https://stephenshorton.github.io/gate/og-image.png">
+
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <!-- The mark, drawn once and reused: torii beams in off-white, </> in teal-green -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <symbol id="torii" viewBox="190 200 644 620">
+      <g class="beam">
+        <polygon points="213,230 810,230 778,297 245,297"/>
+        <rect x="245" y="357" width="533" height="48"/>
+        <rect x="485" y="297" width="55" height="60"/>
+        <polygon points="302,297 358,297 340,793 280,793"/>
+        <polygon points="665,297 722,297 743,793 683,793"/>
+      </g>
+    </symbol>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="14"/></filter>
+    <symbol id="code" viewBox="190 200 644 620">
+      <path class="code-glow" filter="url(#glow)" d="M468 468 L418 515 L468 562 M532 452 L492 580 M556 468 L606 515 L556 562"/>
+      <path class="code" d="M468 468 L418 515 L468 562 M532 452 L492 580 M556 468 L606 515 L556 562"/>
+    </symbol>
+  </svg>
+
+  <header class="site-head wrap">
+    <a class="brand" href="./" aria-label="gate home">
+      <svg class="mark" viewBox="0 0 644 620" aria-hidden="true"><use href="#torii"/></svg>
+      gate
+    </a>
+    <nav aria-label="Main">
+      <ul>
+        <li><a href="#how">How it works</a></li>
+        <li><a href="#start">Quick start</a></li>
+        <li><a href="#agents">For agents</a></li>
+        <li><a href="https://github.com/StephenSHorton/gate">GitHub</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main id="main">
+    <div class="hero wrap">
+      <div>
+        <h1>gate</h1>
+        <p class="promise">Your Roblox code in git, delivered into live Team Create places without overwriting anyone.</p>
+        <p class="lede">An open-source Rojo replacement. People and agents keep editing the place together in Studio while <code>gate push</code> writes your project in, script by script.</p>
+        <div class="actions">
+          <div class="snippet">
+            <pre><code id="hero-install"><span class="prompt" aria-hidden="true">$ </span>rokit add StephenSHorton/gate</code></pre>
+            <span class="copy">
+              <button type="button" class="copy-button" command="--copy" commandfor="hero-install" aria-label="Copy install command">
+                <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
+                <svg class="i-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
+              </button>
+              <span class="tip" role="status"></span>
+            </span>
+          </div>
+          <a class="button" href="https://github.com/StephenSHorton/gate">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+            Source on GitHub
+          </a>
+        </div>
+      </div>
+      <svg class="mark" viewBox="0 0 644 620" role="img" aria-label="The gate logo: a torii gateway with a glowing code symbol passing through it">
+        <use href="#torii"/><use href="#code"/>
+      </svg>
+    </div>
+
+    <section id="how" aria-labelledby="how-title">
+      <div class="wrap">
+        <p class="eyebrow">How it works</p>
+        <h2 id="how-title">Code passes through. Nothing gets trampled.</h2>
+        <p class="section-intro">Your project lives in git. <code>gate serve</code> runs on your computer and talks to a small Studio plugin over 127.0.0.1. Only one Studio per place needs the plugin: Team Create already brings everyone's edits to that one.</p>
+
+        <figure class="diagram" aria-hidden="true">
+          <svg viewBox="0 0 1000 350" focusable="false">
+            <defs>
+              <marker id="arrow-up" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0 0 L10 5 L0 10 z" fill="#a9adb4"/>
+              </marker>
+            </defs>
+
+            <!-- forward path: git -> gate -> place -->
+            <line class="path" x1="260" y1="165" x2="740" y2="165"/>
+
+            <!-- git -->
+            <text class="label-strong" x="60" y="62">git</text>
+            <rect class="node" x="60" y="85" width="200" height="160" rx="6"/>
+            <line class="path" x1="95" y1="140" x2="225" y2="140" style="stroke:#e7e6e2"/>
+            <path class="path" d="M125 140 C150 140 150 195 180 195 L225 195" style="stroke:#a9adb4"/>
+            <circle class="node-fill" cx="95" cy="140" r="8"/>
+            <circle class="node-fill" cx="140" cy="140" r="8"/>
+            <circle class="node-fill" cx="185" cy="140" r="8"/>
+            <circle cx="225" cy="140" r="8" fill="#19c39a"/>
+            <circle cx="225" cy="195" r="7" fill="none" stroke="#a9adb4" stroke-width="3"/>
+            <text class="label" x="60" y="276">main</text>
+
+            <!-- gate -->
+            <use href="#torii" x="400" y="40" width="200" height="193"/>
+            <text class="label-strong" x="500" y="270" text-anchor="middle">gate</text>
+
+            <!-- place -->
+            <text class="label-strong" x="740" y="62">live place</text>
+            <rect class="node" x="740" y="85" width="200" height="160" rx="6"/>
+            <path class="path" d="M760 215 H920 M760 190 H920" style="stroke:#2e333b"/>
+            <g class="node-fill">
+              <circle cx="795" cy="128" r="11"/><rect x="783" y="143" width="24" height="30" rx="4"/>
+              <circle cx="885" cy="128" r="11"/><rect x="873" y="143" width="24" height="30" rx="4"/>
+            </g>
+            <text class="label" x="740" y="276">Team Create</text>
+
+            <!-- the code chip: rests in the gate's opening; travels when scroll-driven animation runs -->
+            <g class="chip">
+              <rect x="462" y="145" width="76" height="40" rx="6"/>
+              <text x="500" y="173" text-anchor="middle">&lt;/&gt;</text>
+            </g>
+
+            <!-- mirror back: place -> studio/<placeId> branch -->
+            <path class="path-back" d="M915 245 V305 H225 V215" marker-end="url(#arrow-up)"/>
+            <text class="label" x="532" y="336" text-anchor="middle">Studio edits, mirrored back to studio/&lt;placeId&gt;</text>
+          </svg>
+        </figure>
+
+        <ol class="steps">
+          <li>
+            <h3>Write in git</h3>
+            <p>Keep your roblox-ts or Luau project in a repo with its Rojo-format project file. Each project lists the places it may be delivered into.</p>
+          </li>
+          <li>
+            <h3>Push through the gate</h3>
+            <p><code>gate push</code> writes each script into the live place. Every write is a compare-and-swap: where Studio was edited, gate merges both edits line by line, or refuses that script and leaves Studio's text alone.</p>
+          </li>
+          <li>
+            <h3>Mirror back</h3>
+            <p>With <code>--mirror</code>, what Studio holds is committed to the branch <code>studio/&lt;placeId&gt;</code> once Studio has been quiet for 15 seconds, so the place has a git history.</p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section id="why" aria-labelledby="why-title">
+      <div class="wrap">
+        <p class="eyebrow">Why gate</p>
+        <h2 id="why-title">Built for places people are standing in.</h2>
+        <ul class="reasons">
+          <li>
+            <span class="tick" aria-hidden="true"></span>
+            <h3>Merges instead of overwriting</h3>
+            <p>Someone fixed a line in Studio while you worked? gate merges their edit with yours, script by script, instead of replacing the whole place.</p>
+          </li>
+          <li>
+            <span class="tick" aria-hidden="true"></span>
+            <h3>Refuses real clashes</h3>
+            <p>When two edits truly collide, gate refuses that script and keeps Studio's text. It never deletes scripts it didn't write.</p>
+          </li>
+          <li>
+            <span class="tick" aria-hidden="true"></span>
+            <h3>A git history of the place</h3>
+            <p>The mirror commits what Studio holds, one branch per place, each commit listing the scripts that changed.</p>
+          </li>
+          <li>
+            <span class="tick" aria-hidden="true"></span>
+            <h3>roblox-ts and Luau as they are</h3>
+            <p>gate reads Rojo-format project files and writes Rojo sourcemaps for luau-lsp, so existing projects work without changes.</p>
+          </li>
+          <li>
+            <span class="tick" aria-hidden="true"></span>
+            <h3>Several places, one serve</h3>
+            <p>One <code>gate serve</code> per computer handles a lobby and a game place (or more) at once, one <code>--project</code> per place.</p>
+          </li>
+          <li>
+            <span class="tick" aria-hidden="true"></span>
+            <h3>Made for AI agents too</h3>
+            <p>Plain exit codes, one JSON object per command with <code>--json</code>, and every error says what to do next.</p>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="start" aria-labelledby="start-title">
+      <div class="wrap">
+        <p class="eyebrow">Quick start</p>
+        <h2 id="start-title">From repo to live place.</h2>
+        <ol class="quick">
+          <li>
+            <h3>Install gate</h3>
+            <p>Add it to your project's <code>rokit.toml</code>, then install:</p>
+            <div class="snippet">
+              <pre><code id="qs-rokit">[tools]
+gate = "StephenSHorton/gate@0.2.2"</code></pre>
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="qs-rokit" aria-label="Copy rokit.toml entry">
+                  <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
+                  <svg class="i-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+            </div>
+            <div class="snippet" style="margin-top:.75rem">
+              <pre><code id="qs-install">rokit install</code></pre>
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="qs-install" aria-label="Copy rokit install command">
+                  <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
+                  <svg class="i-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+            </div>
+            <p>Or build it with Cargo: <code class="long">cargo install --git https://github.com/StephenSHorton/gate gate</code></p>
+          </li>
+          <li>
+            <h3>Install the Studio plugin</h3>
+            <p>Writes <code>Gate.lua</code> into Studio's Plugins folder. Restart Studio, and allow the plugin to reach 127.0.0.1 when Studio asks.</p>
+            <div class="snippet">
+              <pre><code id="qs-plugin">gate plugin install</code></pre>
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="qs-plugin" aria-label="Copy plugin install command">
+                  <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
+                  <svg class="i-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+            </div>
+          </li>
+          <li>
+            <h3>Name the place</h3>
+            <p>Each project lists the places it may be delivered into, with Rojo's <code>servePlaceIds</code> field:</p>
+            <div class="snippet">
+              <pre><code id="qs-project">{ "name": "game", "servePlaceIds": [1234567], "tree": { "$className": "DataModel" } }</code></pre>
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="qs-project" aria-label="Copy project file example">
+                  <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
+                  <svg class="i-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+            </div>
+          </li>
+          <li>
+            <h3>Start the serve</h3>
+            <p>One serve per computer. Open the place in Studio and the plugin connects by itself. Add <code>--mirror &lt;repo&gt;</code> to commit the place to git.</p>
+            <div class="snippet">
+              <pre><code id="qs-serve">gate serve</code></pre>
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="qs-serve" aria-label="Copy serve command">
+                  <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
+                  <svg class="i-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+            </div>
+          </li>
+          <li>
+            <h3>See what would change</h3>
+            <p>A dry run lists every write gate would make, and changes nothing in Studio.</p>
+            <div class="snippet">
+              <pre><code id="qs-dry">gate push --dry-run</code></pre>
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="qs-dry" aria-label="Copy dry run command">
+                  <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
+                  <svg class="i-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+            </div>
+          </li>
+          <li>
+            <h3>Push</h3>
+            <p>Deliver the project into its place. Merged scripts and refusals are listed by name.</p>
+            <div class="snippet">
+              <pre><code id="qs-push">gate push</code></pre>
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="qs-push" aria-label="Copy push command">
+                  <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
+                  <svg class="i-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+            </div>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section id="agents" aria-labelledby="agents-title">
+      <div class="wrap agents">
+        <div>
+          <p class="eyebrow">For agents</p>
+          <h2 id="agents-title">An agent can drive it end to end.</h2>
+          <p class="section-intro">Commands, exit codes, JSON shapes and what to do about a refusal are written down in one page for AI agents.</p>
+          <div class="actions">
+            <a class="button" href="https://github.com/StephenSHorton/gate/blob/main/docs/agents.md">Read docs/agents.md</a>
+          </div>
+        </div>
+        <dl>
+          <div><dt>exit 0</dt><dd>ok</dd></div>
+          <div><dt>exit 1</dt><dd>error: no serve, no Studio connected, bad project, or Studio never applied the push. The message says what to do next.</dd></div>
+          <div><dt>exit 2</dt><dd>some scripts were refused or not applied.</dd></div>
+          <div><dt>--json</dt><dd>exactly one JSON object on stdout, errors included.</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section id="next" aria-labelledby="next-title">
+      <div class="wrap">
+        <p class="eyebrow">Coming next</p>
+        <h2 id="next-title">Being built now.</h2>
+        <ul class="next">
+          <li>
+            <span class="badge">In progress</span>
+            <h3>Sign in with Roblox</h3>
+            <p><code>gate login</code> will sign you in with your Roblox account, with tokens kept in your operating system's credential store.</p>
+          </li>
+          <li>
+            <span class="badge">In progress</span>
+            <h3>Place copies for agents</h3>
+            <p>Each agent will get its own private copy of the place in a hidden Studio, to playtest without waiting on anyone. <code>gate land</code> will then deliver main into the shared place.</p>
+          </li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-foot">
+    <div class="wrap">
+      <ul>
+        <li><a href="https://github.com/StephenSHorton/gate/blob/main/LICENSE">MIT license</a></li>
+        <li><a href="privacy.html">Privacy</a></li>
+        <li><a href="terms.html">Terms</a></li>
+        <li><a href="https://github.com/StephenSHorton/gate">GitHub</a></li>
+      </ul>
+      <p>gate is an independent open-source project, not affiliated with, made, endorsed or supported by Roblox Corporation.</p>
+    </div>
+  </footer>
+</body>
+</html>
