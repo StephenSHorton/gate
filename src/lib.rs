@@ -13,6 +13,7 @@ pub mod layout;
 pub mod mirror;
 pub mod place;
 pub mod project;
+pub mod runner;
 pub mod server;
 
 /// Wire protocol version shared with `plugin/Gate.server.luau`.
