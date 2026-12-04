@@ -87,7 +87,7 @@
 //! - No `quit`: serve stops a copy's Studio by killing its job, since a plugin can't close
 //!   Studio (`game:Shutdown()` lacks the LocalUser capability, S3). The earlier outbox op
 //!   `{job: null, op: "quit"}` and `POST /gate/quitting` are gone; plugins that know them
-//!   still work (they are never sent `quit`), so `PROTOCOL` stays 5.
+//!   still work (they are never sent `quit`), so `PROTOCOL` stayed 5 for it.
 //! - The plugin keeps polling the outbox every 0.5 s and posts `scripts` at least every 10 s;
 //!   any of them is the heartbeat.
 //! - Activity (added without a `PROTOCOL` bump: optional on both sides). A copy's `scripts`

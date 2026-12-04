@@ -128,7 +128,7 @@ You land your own card:
 2. Fast-forward `main` to your branch: `git push . HEAD:main` from your worktree (or `git merge --ff-only <card>` where `main` is checked out). If it isn't a fast-forward, someone moved `main`: go back to 1.
 3. `gate land --json` (from any worktree of the repo). It builds `main`'s tip in a clean checkout (`<main worktree>/.gate/land`), pushes it into the **shared place** (never your copy), and on a fully applied push records it in the place itself (`ServerStorage.GateLanded_<repoId>`: commit, branch, who, which PC, when; cached in `refs/gate/landed/<placeId>`). Lands take turns: in a repo through a local lock ("waiting: another gate land in this repo is running"), and across PCs through a lease in the place (`GateLandLease_<repoId>`; "waiting: another land into place ... holds the lease"). `--wait <seconds>` (default 900) is how long it waits for the lease. `gate status` shows the place's record, the lease and `GateMinGate`.
 
-The shared place has to be open in the person's Studio with the Gate plugin connected. If it isn't (exit 1, "no Studio connected"), hand in without landing and say so; never open it yourself.
+The shared place has to be open in the person's Studio with the Gate plugin connected. If it isn't (exit 1, "place <id> isn't connected to this gate serve: no Studio is connected ..."), hand in without landing and say so; never open it yourself.
 
 **When land refuses:**
 
