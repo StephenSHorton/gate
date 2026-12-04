@@ -11,10 +11,15 @@
 //!   kills the job at once: a plugin can't close Studio (`game:Shutdown()` lacks the
 //!   capability, S3), so there is nothing to wait for. The copy's file stays.
 //! - `GET  /gate/copies` -> `{copies:[...], budget:{studios, maxStudios, freeRamMb, ...}}`.
+//! - `POST /gate/activity {id}` (the Gate plugin in Play's server DataModel of copy `id`, every
+//!   5 s while Play runs) -> `{id, held}`: the copy is playing, so it isn't idle.
 //!
 //! The plugin side (protocol 5, see `server`): a copy's plugin `begin`s with `copy:{id}`, which
 //! calls [`Studios::copy_began`] (state `up`, `bootMs`); every request from its session is a
-//! heartbeat ([`Studios::heartbeat`]); pushes and edits reset idle time ([`Studios::touch`]).
+//! heartbeat ([`Studios::heartbeat`]); pushes, edits and play reset idle time
+//! ([`Studios::touch`], [`Studios::playing`]). The plugin reports Play and edits in its
+//! `scripts` posts and from Play's server DataModel (`POST /gate/activity`); each watchdog pass
+//! also counts a copy whose job holds a second Studio process (a multiplayer test) as in use.
 //! A copy still `booting` after `bootTimeoutSecs` (45) is killed with the tail of Studio's
 //! newest log in `lastKill`; an `up` copy whose plugin went quiet for `stuckAfterSecs` (30)
 //! while Studio lives is `stuck` until the plugin is heard again.
@@ -178,6 +183,10 @@ pub fn apply_budget(b: &mut Budget, v: &Value) -> Result<(), String> {
             "processMemoryCapMb" => b.process_memory_cap_mb = n,
             "watchdogFloorMb" => b.watchdog_floor_mb = n,
             "idleAfterSecs" => b.idle_after_secs = n,
+            "cpuCapPercent" if n > 100 => {
+                return Err(format!("cpuCapPercent is a share of the whole machine: 1-100, or 0 for no cap (got {n})"))
+            }
+            "cpuCapPercent" => b.cpu_cap_percent = n,
             _ => return Err(format!("unknown budget field {k}")),
         }
     }
@@ -209,14 +218,28 @@ pub fn newest_log_tail(dir: &Path, since: SystemTime, n: usize) -> Option<(PathB
     Some((newest, tail))
 }
 
+/// `lastActivity` for a `POST /gate/activity` (the plugin in Play's server DataModel).
+pub const PLAY_FROM_TEST_SERVER: &str = "play (test server)";
+
+/// A play report this recent means the copy is still playing (the plugin reports at least
+/// every 10 s while Play runs).
+const PLAYING_FRESH: Duration = Duration::from_secs(25);
+
 /// One Studio serve started and holds.
 struct Held {
     job: StudioJob,
     seq: u64,
     started: Instant,
     started_at: SystemTime,
-    /// Last sign of use (a push, an edit); idle seconds count from here.
+    /// Last sign of use (a push, an edit, play, a multiplayer test); idle seconds count from here.
     active: Instant,
+    /// What that last sign of use was (`push`, `edit`, `play`, `multiplayer test`).
+    activity: Option<&'static str>,
+    /// Last report that the copy is in a play session (from its plugin).
+    play_seen: Option<Instant>,
+    /// Other Studio processes in the job at the last watchdog pass (multiplayer test server
+    /// and clients).
+    test_processes: usize,
     state: CopyState,
     /// Launch to the plugin's first `begin`.
     boot_ms: Option<u64>,
@@ -224,6 +247,11 @@ struct Held {
     seen: Option<Instant>,
     /// The push serve makes into the copy when its plugin first connects: None until then.
     first_push: Option<Value>,
+    /// A one-shot `gate test` place: never stopped as idle by the watchdog.
+    test: bool,
+    /// Why serve refused the copy plugin's last `begin` (an old plugin, say): told with a boot
+    /// timeout, since nobody sees the hidden Studio's own message.
+    refused: Option<String>,
 }
 
 struct Inner {
@@ -348,6 +376,9 @@ impl Studios {
         let mut opts = LaunchOptions::new(exe, runner::interactive_args(&entry.file));
         opts.desktop = self.cfg.desktop.clone();
         opts.process_memory_cap_mb = Some(self.cfg.budget.process_memory_cap_mb);
+        // The CPU cap goes on once the plugin connected (`copy_began`): Studio boots uncapped,
+        // so a slow capped boot can never run into the boot timeout.
+        opts.cpu_cap_percent = None;
         opts.cwd = entry.file.parent().map(Path::to_path_buf);
         let held = inner.held.len();
         inner.guard.before_launch(held);
@@ -364,10 +395,15 @@ impl Studios {
             started: now,
             started_at,
             active: now,
+            activity: None,
+            play_seen: None,
+            test_processes: 0,
             state: CopyState::Booting,
             boot_ms: None,
             seen: None,
             first_push: None,
+            test: crate::testrun::is_test(&entry),
+            refused: None,
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
@@ -441,6 +477,14 @@ impl Studios {
     pub fn copy_began(&self, id: &str) -> bool {
         let mut inner = self.inner();
         let Some(h) = inner.held.get_mut(id) else { return false };
+        if h.state == CopyState::Booting {
+            if let Some(pct) = runner::cpu_cap(self.cfg.budget.cpu_cap_percent) {
+                if let Err(e) = h.job.set_cpu_cap(pct) {
+                    eprintln!("gate: copy {id}: {e}");
+                }
+            }
+        }
+        h.refused = None;
         h.state = CopyState::Up;
         h.active = Instant::now();
         h.seen = Some(Instant::now());
@@ -448,6 +492,13 @@ impl Studios {
         let pid = h.job.pid();
         let _ = self.copies.set_state(id, CopyState::Up, Some(pid));
         true
+    }
+
+    /// Serve refused copy `id`'s plugin `begin` with `why` (kept for the boot timeout's message).
+    pub fn begin_refused(&self, id: &str, why: &str) {
+        if let Some(h) = self.inner().held.get_mut(id) {
+            h.refused = Some(why.to_string());
+        }
     }
 
     /// A request from copy `id`'s plugin session: it is alive. A `stuck` copy is `up` again.
@@ -462,10 +513,52 @@ impl Studios {
         }
     }
 
-    /// A push, test, play or edit in copy `id` (resets its idle time).
-    pub fn touch(&self, id: &str) {
+    /// A push, test, play or edit in copy `id` (resets its idle time); `what` is shown as
+    /// `lastActivity`.
+    pub fn touch(&self, id: &str, what: &'static str) {
         if let Some(h) = self.inner().held.get_mut(id) {
             h.active = Instant::now();
+            h.activity = Some(what);
+        }
+    }
+
+    /// Copy `id`'s plugin says it is in a play session (Play, Run or a test): in use. `from`
+    /// names which plugin said so (shown as `lastActivity`). False when serve holds no Studio
+    /// for it.
+    pub fn playing(&self, id: &str, from: &'static str) -> bool {
+        let mut inner = self.inner();
+        let Some(h) = inner.held.get_mut(id) else { return false };
+        let now = Instant::now();
+        h.active = now;
+        h.activity = Some(from);
+        h.play_seen = Some(now);
+        true
+    }
+
+    /// Copy `id`'s edit plugin says no play session runs: `playing` reads false at once
+    /// (idle time still counts from the last activity).
+    pub fn play_ended(&self, id: &str) {
+        if let Some(h) = self.inner().held.get_mut(id) {
+            h.play_seen = None;
+        }
+    }
+
+    /// Counts the other Studio processes in each held job (a multiplayer test's server and
+    /// clients run as more `RobloxStudioBeta.exe` in the copy's job) and treats a copy with
+    /// any as in use. Only processes with Studio's own image count, so a helper of another
+    /// kind (a crash handler) never keeps a copy busy. Skipped when the process list can't be
+    /// read.
+    fn note_test_processes(&self, inner: &mut Inner) {
+        let Ok(studios) = runner::pids_named(&self.exe_name()) else { return };
+        let now = Instant::now();
+        for h in inner.held.values_mut() {
+            let main = h.job.pid();
+            let n = h.job.processes().unwrap_or_default().iter().filter(|p| **p != main && studios.contains(p)).count();
+            h.test_processes = n;
+            if n > 0 {
+                h.active = now;
+                h.activity = Some("multiplayer test");
+            }
         }
     }
 
@@ -500,14 +593,14 @@ impl Studios {
                 eprintln!("gate: Studio setting file {} changed outside any copy's exit: kept", d["file"].as_str().unwrap_or("?"));
             }
             // Boot timeout: Studio started but the plugin never began.
-            let late: Vec<(String, SystemTime)> = inner
+            let late: Vec<(String, SystemTime, Option<String>)> = inner
                 .held
                 .iter()
                 .filter(|(_, h)| h.state == CopyState::Booting && h.started.elapsed() >= self.cfg.boot_timeout)
-                .map(|(id, h)| (id.clone(), h.started_at))
+                .map(|(id, h)| (id.clone(), h.started_at, h.refused.clone()))
                 .collect();
-            for (id, since) in late {
-                let why = self.boot_timeout_message(since);
+            for (id, since, refused) in late {
+                let why = self.boot_timeout_message(since, refused.as_deref());
                 eprintln!("gate: copy {id}: {why}");
                 self.stop(&mut inner, &id, Some(&why));
             }
@@ -521,6 +614,7 @@ impl Studios {
             if inner.held.is_empty() {
                 return;
             }
+            self.note_test_processes(&mut inner);
             let Ok(free) = (self.cfg.free_ram)() else { return };
             let running: Vec<Running> = inner
                 .held
@@ -528,7 +622,7 @@ impl Studios {
                 .map(|(id, h)| Running {
                     id: id.clone(),
                     started_seq: h.seq,
-                    interactive: true,
+                    interactive: !h.test,
                     idle_secs: h.active.elapsed().as_secs(),
                     main_pid: h.job.pid(),
                     processes: h.job.memory().unwrap_or_default(),
@@ -559,11 +653,14 @@ impl Studios {
         }
     }
 
-    fn boot_timeout_message(&self, since: SystemTime) -> String {
+    fn boot_timeout_message(&self, since: SystemTime, refused: Option<&str>) -> String {
         let secs = self.cfg.boot_timeout.as_secs_f64();
-        let mut why = format!(
-            "boot timeout: the Gate plugin in the copy didn't connect within {secs} s, so gate killed its Studio. Usually Studio isn't signed in, a dialog is waiting on the hidden desktop, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission"
-        );
+        let mut why = match refused {
+            Some(r) => format!("boot timeout: the Gate plugin in the copy connected within {secs} s but gate serve refused it, so gate killed its Studio: {r}"),
+            None => format!(
+                "boot timeout: the Gate plugin in the copy didn't connect within {secs} s, so gate killed its Studio. Usually Studio isn't signed in, a dialog is waiting on the hidden desktop, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission"
+            ),
+        };
         match self.cfg.logs().and_then(|d| newest_log_tail(&d, since, LOG_TAIL_LINES)) {
             Some((file, lines)) => why += &format!(". Last lines of Studio's newest log ({}):\n{}", file.display(), lines.join("\n")),
             None => why += ". No Studio log written since the launch was found",
@@ -650,6 +747,17 @@ impl Studios {
                 Ok(id) => self.down(&id),
                 Err(e) => e,
             },
+            // The plugin in a copy's Play server DataModel: the copy is playing.
+            ("POST", "/gate/activity") => match id() {
+                Ok(id) => {
+                    let held = self.playing(&id, PLAY_FROM_TEST_SERVER);
+                    // Studio is alive and running a test: if the edit DataModel's plugin goes
+                    // quiet during Play, the copy still isn't `stuck`.
+                    self.heartbeat(&id);
+                    (200, json!({"id": id, "held": held}))
+                }
+                Err(e) => e,
+            },
             _ => return None,
         })
     }
@@ -661,9 +769,13 @@ impl Drop for Studios {
     }
 }
 
-/// The supervisor's routes (`GET /gate/copies`, `POST /gate/studio/up|down`).
+/// The supervisor's routes (`GET /gate/copies`, `POST /gate/studio/up|down`, and the
+/// plugin's `POST /gate/activity`).
 pub fn is_route(method: &str, path: &str) -> bool {
-    matches!((method, path), ("GET", "/gate/copies") | ("POST", "/gate/studio/up") | ("POST", "/gate/studio/down"))
+    matches!(
+        (method, path),
+        ("GET", "/gate/copies") | ("POST", "/gate/studio/up") | ("POST", "/gate/studio/down") | ("POST", "/gate/activity")
+    )
 }
 
 fn names_file_under(o: &Orphan, root: &Path) -> bool {
@@ -680,7 +792,7 @@ pub fn budget_json(b: &Budget, studios: usize, free: Option<u64>) -> Value {
         "studios": studios, "maxStudios": b.max_studios, "freeRamMb": free,
         "minFreeAfterLaunchMb": b.min_free_after_launch_mb, "launchEstimateMb": b.launch_estimate_mb,
         "processMemoryCapMb": b.process_memory_cap_mb, "watchdogFloorMb": b.watchdog_floor_mb,
-        "idleAfterSecs": b.idle_after_secs,
+        "idleAfterSecs": b.idle_after_secs, "cpuCapPercent": b.cpu_cap_percent,
     })
 }
 
@@ -716,6 +828,11 @@ fn live_json(c: &CopyEntry, h: Option<&Held>, last_kill: Option<&String>) -> Val
             v["workingSetMb"] = json!(mb(procs.iter().map(|p| p.working_set_bytes).sum()));
             v["processes"] = json!(procs.len());
             v["idleSecs"] = json!(h.active.elapsed().as_secs());
+            v["playing"] = json!(h.play_seen.is_some_and(|t| t.elapsed() < PLAYING_FRESH));
+            v["lastActivity"] = json!(h.activity);
+            v["testProcesses"] = json!(h.test_processes);
+            v["cpuCapPercent"] = json!(h.job.cpu_cap_percent().ok().flatten());
+            v["cpuSecs"] = json!(h.job.cpu_time().ok().map(|d| (d.as_secs_f64() * 10.0).round() / 10.0));
             v["upSecs"] = json!(h.started.elapsed().as_secs());
             v["bootMs"] = json!(h.boot_ms);
             v["secondsSinceSeen"] = json!(h.seen.map(|t| t.elapsed().as_secs()));
@@ -727,6 +844,11 @@ fn live_json(c: &CopyEntry, h: Option<&Held>, last_kill: Option<&String>) -> Val
             v["pid"] = Value::Null;
             v["ramMb"] = Value::Null;
             v["idleSecs"] = Value::Null;
+            v["playing"] = json!(false);
+            v["lastActivity"] = Value::Null;
+            v["testProcesses"] = Value::Null;
+            v["cpuCapPercent"] = Value::Null;
+            v["cpuSecs"] = Value::Null;
             v["bootMs"] = Value::Null;
             v["firstPush"] = Value::Null;
         }
@@ -755,6 +877,20 @@ mod tests {
         assert!(apply_budget(&mut b, &json!({"nope": 1})).unwrap_err().contains("unknown"));
         assert!(apply_budget(&mut b, &json!({"maxStudios": "x"})).unwrap_err().contains("whole number"));
         assert!(apply_budget(&mut b, &json!([1])).is_err());
+    }
+
+    #[test]
+    fn cpu_cap_budget_is_a_share_of_the_machine() {
+        let mut b = Budget::default();
+        assert_eq!(b.cpu_cap_percent, 12);
+        assert_eq!(budget_json(&b, 0, None)["cpuCapPercent"], 12);
+        apply_budget(&mut b, &json!({"cpuCapPercent": 25})).unwrap();
+        assert_eq!(b.cpu_cap_percent, 25);
+        apply_budget(&mut b, &json!({"cpuCapPercent": 0})).unwrap();
+        assert_eq!(runner::cpu_cap(b.cpu_cap_percent), None, "0 = no cap");
+        let e = apply_budget(&mut b, &json!({"cpuCapPercent": 101})).unwrap_err();
+        assert!(e.contains("1-100"), "{e}");
+        assert_eq!(b.cpu_cap_percent, 0, "a refused value changes nothing");
     }
 
     #[test]

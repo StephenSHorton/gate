@@ -174,6 +174,9 @@ pub struct LaunchOptions {
     /// Per-process committed-memory cap in MB (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`). Each
     /// process in the job gets the whole cap, so a 2-player test (3 Studios) fits.
     pub process_memory_cap_mb: Option<u64>,
+    /// Hard CPU cap for the whole job, in percent of the whole machine (every logical
+    /// processor together), 1-100 (`JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP`). `None` = no cap.
+    pub cpu_cap_percent: Option<u32>,
 }
 
 impl LaunchOptions {
@@ -185,6 +188,7 @@ impl LaunchOptions {
             cwd: None,
             desktop: DESKTOP_NAME.into(),
             process_memory_cap_mb: Some(Budget::default().process_memory_cap_mb),
+            cpu_cap_percent: cpu_cap(Budget::default().cpu_cap_percent),
         }
     }
 }
@@ -232,6 +236,21 @@ pub struct Budget {
     pub watchdog_floor_mb: u64,
     /// A copy with no push, test, play or edit for this long is "idle" to the watchdog.
     pub idle_after_secs: u64,
+    /// Hard CPU cap per copy (its job: the Studio and any multiplayer-test children
+    /// together), in percent of the whole machine. 12 is about 2 of 16 logical processors.
+    /// 0 = no cap. See [`cpu_cap`].
+    pub cpu_cap_percent: u64,
+}
+
+/// The job's CPU cap for a budget's `cpuCapPercent`: `None` for 0 (no cap), else clamped to
+/// 1-100. Windows takes the rate in 1/100 of a percent of the whole machine (`CpuRate`
+/// 1-10000), so 12 becomes 1200.
+pub fn cpu_cap(percent: u64) -> Option<u32> {
+    if percent == 0 {
+        None
+    } else {
+        Some(percent.min(100) as u32)
+    }
 }
 
 impl Default for Budget {
@@ -243,6 +262,7 @@ impl Default for Budget {
             process_memory_cap_mb: 12 * 1024,
             watchdog_floor_mb: 4 * 1024,
             idle_after_secs: 120,
+            cpu_cap_percent: 12,
         }
     }
 }
@@ -421,8 +441,8 @@ pub fn sweep_orphans_named(exe_name: &str, held_pids: &[u32]) -> Result<Vec<Orph
 
 #[cfg(windows)]
 pub use win::{
-    current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named, priority_class,
-    process_memory, StudioJob,
+    current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named, pids_named,
+    priority_class, process_memory, StudioJob,
 };
 
 #[cfg(windows)]
@@ -440,9 +460,11 @@ mod win {
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicProcessIdList,
-        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-        JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
+        JobObjectBasicProcessIdList, JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT,
         JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
         JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
@@ -520,9 +542,29 @@ mod win {
         }
     }
 
+    /// Sets a hard CPU cap of `pct` percent of the whole machine (clamped to 1-100) on `job`.
+    /// Windows takes the rate in 1/100 of a percent (`CpuRate` 1-10000). Works on a job whose
+    /// processes already run.
+    fn set_job_cpu_cap(job: HANDLE, pct: u32) -> Result<(), String> {
+        let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            ..Default::default()
+        };
+        rate.Anonymous.CpuRate = pct.clamp(1, 100) * 100;
+        unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectCpuRateControlInformation,
+                &rate as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            )
+        }
+        .map_err(|e| format!("set the job's CPU cap ({pct}%): {e}"))
+    }
+
     /// Start `opts.exe` hidden: on `WinSta0\<desktop>`, created suspended, below-normal
     /// priority, assigned to a fresh job (kill on close, per-process memory cap, priority
-    /// class forced on every process in it, no crash dialogs), then resumed. Nothing of it
+    /// class forced on every process in it, no crash dialogs, the hard CPU cap), then resumed. Nothing of it
     /// runs before it is in the job, so no child escapes.
     pub fn launch(opts: &LaunchOptions) -> Result<StudioJob, String> {
         ensure_desktop(&opts.desktop)?;
@@ -551,6 +593,12 @@ mod win {
             )
         }
         .map_err(|e| format!("set the job's limits: {e}"))?;
+        // A hard CPU cap for everything in the job, set before the process exists (so before
+        // it is resumed). Its own info class: JOB_OBJECT_LIMIT_CPU_RATE_CONTROL is not a
+        // LimitFlags bit for this.
+        if let Some(pct) = opts.cpu_cap_percent {
+            set_job_cpu_cap(job.0, pct)?;
+        }
 
         let mut desktop = wide(std::ffi::OsStr::new(&format!("WinSta0\\{}", opts.desktop)));
         let si = STARTUPINFOW {
@@ -615,6 +663,12 @@ mod win {
             &self.desktop
         }
 
+        /// Puts a hard CPU cap of `pct` percent of the whole machine on the running job (serve
+        /// does it once the copy's plugin connected, so Studio boots uncapped).
+        pub fn set_cpu_cap(&self, pct: u32) -> Result<(), String> {
+            set_job_cpu_cap(self.job, pct)
+        }
+
         /// Every live process in the job: the Studio and everything it started (multiplayer
         /// test servers and clients, any helpers), however deep. A process that has just
         /// exited can stay listed for a moment after its exit is signalled.
@@ -653,6 +707,44 @@ mod win {
         /// between the listing and the query are left out).
         pub fn memory(&self) -> Result<Vec<ProcessMemory>, String> {
             Ok(self.processes()?.into_iter().filter_map(|pid| process_memory(pid).ok()).collect())
+        }
+
+        /// The job's hard CPU cap in percent of the whole machine, as Windows holds it; `None`
+        /// when it has none.
+        pub fn cpu_cap_percent(&self) -> Result<Option<u32>, String> {
+            let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+            unsafe {
+                QueryInformationJobObject(
+                    Some(self.job),
+                    JobObjectCpuRateControlInformation,
+                    &mut rate as *mut _ as *mut _,
+                    std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+                    None,
+                )
+            }
+            .map_err(|e| format!("read the job's CPU cap: {e}"))?;
+            let on = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+            if rate.ControlFlags & on != on {
+                return Ok(None);
+            }
+            Ok(Some(unsafe { rate.Anonymous.CpuRate } / 100))
+        }
+
+        /// CPU time every process of the job has used so far, exited ones included.
+        pub fn cpu_time(&self) -> Result<Duration, String> {
+            let mut acct = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            unsafe {
+                QueryInformationJobObject(
+                    Some(self.job),
+                    JobObjectBasicAccountingInformation,
+                    &mut acct as *mut _ as *mut _,
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    None,
+                )
+            }
+            .map_err(|e| format!("read the job's CPU time: {e}"))?;
+            let ticks = (acct.TotalUserTime.max(0) + acct.TotalKernelTime.max(0)) as u64;
+            Ok(Duration::from_nanos(ticks.saturating_mul(100)))
         }
 
         /// Whether the Studio gate started is still running (its children don't count).
@@ -849,6 +941,12 @@ mod win {
     /// (pid, command line) of every process whose exe file name is `exe_name`
     /// (case-insensitive). Processes gate can't open (another user's, elevated) are skipped.
     pub fn list_processes_named(exe_name: &str) -> Result<Vec<(u32, String)>, String> {
+        Ok(pids_named(exe_name)?.into_iter().filter_map(|pid| command_line_of(pid).ok().map(|l| (pid, l))).collect())
+    }
+
+    /// Pids of every running process whose image is `exe_name` (case-insensitive). Opens no
+    /// process: a Toolhelp snapshot only.
+    pub fn pids_named(exe_name: &str) -> Result<Vec<u32>, String> {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
             .map(Owned)
             .map_err(|e| format!("list processes: {e}"))?;
@@ -859,9 +957,7 @@ mod win {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
             if name.eq_ignore_ascii_case(exe_name) {
-                if let Ok(line) = command_line_of(entry.th32ProcessID) {
-                    out.push((entry.th32ProcessID, line));
-                }
+                out.push(entry.th32ProcessID);
             }
             more = unsafe { Process32NextW(snap.0, &mut entry) }.is_ok();
         }
@@ -874,8 +970,8 @@ mod win {
 
 #[cfg(not(windows))]
 pub use stub::{
-    current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named, priority_class,
-    process_memory, StudioJob,
+    current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named, pids_named,
+    priority_class, process_memory, StudioJob,
 };
 
 #[cfg(not(windows))]
@@ -907,6 +1003,15 @@ mod stub {
             match self.never {}
         }
         pub fn is_alive(&self) -> bool {
+            match self.never {}
+        }
+        pub fn cpu_cap_percent(&self) -> Result<Option<u32>, String> {
+            match self.never {}
+        }
+        pub fn set_cpu_cap(&self, _pct: u32) -> Result<(), String> {
+            match self.never {}
+        }
+        pub fn cpu_time(&self) -> Result<Duration, String> {
             match self.never {}
         }
         pub fn exit_code(&self) -> Option<u32> {
@@ -945,6 +1050,9 @@ mod stub {
         false
     }
     pub fn list_processes_named(_exe_name: &str) -> Result<Vec<(u32, String)>, String> {
+        Err(NEEDS_WINDOWS.into())
+    }
+    pub fn pids_named(_exe_name: &str) -> Result<Vec<u32>, String> {
         Err(NEEDS_WINDOWS.into())
     }
 }
@@ -1040,6 +1148,16 @@ mod tests {
         assert_eq!(q(r"C:\a b\"), r#""C:\a b\\""#);
         assert_eq!(q(r#"say "hi""#), r#""say \"hi\"""#);
         assert_eq!(q(r#"a\"b c"#), r#""a\\\"b c""#);
+    }
+
+    #[test]
+    fn cpu_cap_turns_a_budget_into_the_jobs_percent() {
+        assert_eq!(cpu_cap(0), None);
+        assert_eq!(cpu_cap(1), Some(1));
+        assert_eq!(cpu_cap(12), Some(12));
+        assert_eq!(cpu_cap(100), Some(100));
+        assert_eq!(cpu_cap(250), Some(100));
+        assert_eq!(LaunchOptions::new("x", vec![]).cpu_cap_percent, Some(12), "the default budget's cap");
     }
 
     #[test]

@@ -18,13 +18,15 @@ pub mod mirror;
 pub mod place;
 pub mod project;
 pub mod rbxl;
+pub mod record;
 pub mod runner;
 pub mod server;
 pub mod settings_guard;
 pub mod studios;
+pub mod testrun;
 
 /// Wire protocol version shared with `plugin/Gate.server.luau`.
-pub const PROTOCOL: u64 = 5;
+pub const PROTOCOL: u64 = 6;
 
 /// Default localhost port. Rojo uses 34872; this stays clear of it.
 pub const DEFAULT_PORT: u16 = 34880;
@@ -69,4 +71,89 @@ pub fn install_plugin(dir: &std::path::Path) -> Result<(std::path::PathBuf, Inst
     };
     std::fs::write(&file, PLUGIN_SOURCE).map_err(|e| format!("write {}: {e}", file.display()))?;
     Ok((file, what))
+}
+
+/// The `roblox-gate` agent skill (`skill/`), built in so `gate skill install` needs no checkout:
+/// each file's path inside the skill folder and its text.
+pub const SKILL_FILES: &[(&str, &str)] = &[
+    ("SKILL.md", include_str!("../skill/SKILL.md")),
+    ("scripts/AgentCoord.luau", include_str!("../skill/scripts/AgentCoord.luau")),
+    ("scripts/LintGeometry.luau", include_str!("../skill/scripts/LintGeometry.luau")),
+];
+
+/// The skill's folder name, which is also its `name`.
+pub const SKILL_NAME: &str = "roblox-gate";
+
+/// Where Claude Code looks for personal skills: `~/.claude/skills/roblox-gate`.
+pub fn skill_dir() -> Result<std::path::PathBuf, String> {
+    let home = if cfg!(windows) { std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) } else { std::env::var_os("HOME") };
+    let home = home.ok_or("can't find your home folder (USERPROFILE/HOME isn't set); pass --path <skill folder>")?;
+    Ok(std::path::PathBuf::from(home).join(".claude").join("skills").join(SKILL_NAME))
+}
+
+/// Writes every skill file into `dir` (created if missing), leaving files already current alone.
+/// Files in `dir` that aren't the skill's are kept. Returns each file and what changed.
+pub fn install_skill(dir: &std::path::Path) -> Result<Vec<(std::path::PathBuf, Installed)>, String> {
+    let mut out = Vec::new();
+    for (rel, text) in SKILL_FILES {
+        let file = dir.join(rel);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let what = match std::fs::read(&file) {
+            Ok(old) if old == text.as_bytes() => {
+                out.push((file, Installed::AlreadyCurrent));
+                continue;
+            }
+            Ok(_) => Installed::Updated,
+            Err(_) => Installed::New,
+        };
+        std::fs::write(&file, text).map_err(|e| format!("write {}: {e}", file.display()))?;
+        out.push((file, what));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+
+    #[test]
+    fn skill_frontmatter_names_it() {
+        // a checkout may have turned the file's line ends into CRLF
+        let skill = SKILL_FILES[0].1.replace("\r\n", "\n");
+        assert!(skill.starts_with("---\nname: roblox-gate\ndescription: "), "{}", &skill[..60]);
+        assert!(skill[4..].contains("\n---\n"));
+    }
+
+    #[test]
+    fn skill_uses_only_commands_gate_has() {
+        let skill = SKILL_FILES[0].1;
+        // design-only commands and flags, and the shared-studio playtest lock this skill replaces
+        for gone in ["copy new --up", "copy refresh", "gate doctor", "gate auth", "test --copy", "gate world", "--set-min-gate", "lockPlaytest(", "PlayLock.<"] {
+            assert!(!skill.contains(gone), "SKILL.md mentions {gone:?}");
+        }
+        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "EndTest"] {
+            assert!(skill.contains(cmd), "SKILL.md lacks {cmd:?}");
+        }
+    }
+
+    #[test]
+    fn install_skill_writes_updates_and_keeps_current() {
+        let dir = std::env::temp_dir().join(format!("gate-skill-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r = install_skill(&dir).unwrap();
+        assert_eq!(r.len(), SKILL_FILES.len());
+        assert!(r.iter().all(|(_, w)| *w == Installed::New));
+        for (rel, text) in SKILL_FILES {
+            assert_eq!(std::fs::read_to_string(dir.join(rel)).unwrap(), *text);
+        }
+        std::fs::write(dir.join("SKILL.md"), "old").unwrap();
+        std::fs::write(dir.join("notes.md"), "mine").unwrap();
+        let r = install_skill(&dir).unwrap();
+        assert_eq!(r[0].1, Installed::Updated);
+        assert!(r[1..].iter().all(|(_, w)| *w == Installed::AlreadyCurrent));
+        assert_eq!(std::fs::read_to_string(dir.join("notes.md")).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

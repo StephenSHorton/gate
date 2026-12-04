@@ -349,6 +349,82 @@ fn watchdog_stops_idle_copies_when_ram_runs_low_and_admission_counts_ram() {
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
+/// Activity keeps a copy from idling: under low RAM the watchdog stops the copy nobody uses and
+/// keeps one that is playing, one that was just edited, and one running a multiplayer test (a
+/// second Studio process in its job), whose test processes go instead.
+#[test]
+fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
+    let home = tmp("activity").join(".gate");
+    let c = Copies::new(&home);
+    register(&c, "play", None);
+    register(&c, "idle", None);
+    let test = register(&c, "test", None);
+    let gc_report = home.join("gc.txt");
+    std::fs::write(PathBuf::from(format!("{}.fake-args", test.file.display())), format!("--grandchild\n{}\n", gc_report.display())).unwrap();
+    let free = Arc::new(AtomicU64::new(64 * 1024));
+    let budget = Budget { idle_after_secs: 1, ..Budget::default() };
+    let st = in_process(&home, budget, free.clone());
+    let mut watch = std::collections::HashMap::new();
+    for id in ["play", "idle", "test"] {
+        let (code, v) = st.up(id);
+        assert_eq!(code, 200, "{v}");
+        let booting = st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+        assert!(booting["cpuCapPercent"].is_null(), "Studio boots uncapped: {booting}");
+        assert!(st.copy_began(id));
+        watch.insert(id, Watch::new(v["pid"].as_u64().unwrap() as u32));
+    }
+    let start = Instant::now();
+    while !gc_report.exists() {
+        assert!(start.elapsed() < Duration::from_secs(20), "the test copy's child never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let gc_pid: u32 = std::fs::read_to_string(&gc_report).unwrap().lines().find_map(|l| l.strip_prefix("pid=")).unwrap().parse().unwrap();
+    let gc = Watch::new(gc_pid);
+
+    std::thread::sleep(Duration::from_millis(1300)); // everything is idle now...
+    assert!(st.playing("play", gate::studios::PLAY_FROM_TEST_SERVER)); // ...but this one plays
+    assert!(!st.playing("unknown", gate::studios::PLAY_FROM_TEST_SERVER));
+    free.store(1024, Ordering::Relaxed);
+    st.tick();
+    assert!(watch["idle"].exited_within(Duration::from_secs(10)), "the idle copy is stopped");
+    assert!(gc.exited_within(Duration::from_secs(10)), "the test's extra process is killed instead of its Studio");
+    assert!(!watch["play"].exited_within(Duration::from_millis(200)), "the playing copy lives");
+    assert!(!watch["test"].exited_within(Duration::from_millis(1)), "the testing copy's Studio lives");
+    let (_, list) = st.list();
+    let copy = |id: &str| list["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+    assert_eq!(copy("idle")["state"], "down", "{list}");
+    let p = copy("play");
+    assert_eq!((p["playing"].as_bool(), p["lastActivity"].as_str()), (Some(true), Some("play (test server)")), "{p}");
+    assert_eq!(p["idleSecs"], 0, "{p}");
+    let t = copy("test");
+    assert_eq!((t["testProcesses"].as_u64(), t["lastActivity"].as_str()), (Some(1), Some("multiplayer test")), "{t}");
+    assert_eq!(t["cpuCapPercent"], 12, "the default cap is on the job: {t}");
+    assert!(t["cpuSecs"].is_number(), "{t}");
+    st.play_ended("play");
+    assert_eq!(st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == "play").unwrap()["playing"], false);
+
+    // An edit counts the same: now the edited copy stays and the formerly playing one goes.
+    free.store(64 * 1024, Ordering::Relaxed);
+    st.down("test");
+    std::thread::sleep(Duration::from_millis(1300));
+    st.touch("idle", "edit"); // down: nothing to touch, no panic
+    let (code, v) = st.up("idle");
+    assert_eq!(code, 200, "{v}");
+    let edited = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    assert!(st.copy_began("idle"));
+    std::thread::sleep(Duration::from_millis(1300));
+    st.touch("idle", "edit");
+    free.store(1024, Ordering::Relaxed);
+    st.tick();
+    assert!(watch["play"].exited_within(Duration::from_secs(10)), "the copy that stopped playing is idle now");
+    assert!(!edited.exited_within(Duration::from_millis(200)), "the edited copy lives");
+    let (_, list) = st.list();
+    let e = list["copies"].as_array().unwrap().iter().find(|c| c["id"] == "idle").unwrap().clone();
+    assert_eq!((e["state"].as_str(), e["lastActivity"].as_str()), (Some("up"), Some("edit")), "{e}");
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
 /// The settings guard end to end: a copy's Studio that rewrites a settings file as it closes
 /// gets it put back; a change the person's own Studio made while the copy ran is kept. Uses a
 /// temporary folder for `%LOCALAPPDATA%\Roblox`, never the real one.

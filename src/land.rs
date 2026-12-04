@@ -1,12 +1,17 @@
 //! `gate land`: deliver `main`'s tip into the shared place, guarded so one land can't revert
 //! another (design `docs/design/place-copies.md` section 5, step 5).
 //!
-//! - `refs/gate/landed/<placeId>` (in the project repo, shared by every worktree) records the
-//!   commit of `main` last landed into that place.
+//! - The place itself records the commit last landed from each repo (`ServerStorage`
+//!   `GateLanded_<repoId>`, see `record`), so lands from every PC check against one record.
+//!   `refs/gate/landed/<placeId>` (in the project repo, shared by every worktree) is this repo's
+//!   cache of it, and the fallback when the place has no record yet.
 //! - A land builds `main`'s tip in a dedicated worktree, `<main worktree>/.gate/land`, and
 //!   refuses when that tip doesn't descend from the landed commit: some other land put code into
-//!   the place that this `main` lacks, and pushing it would delete or revert that code.
-//! - The first land of a place has no ref; `--init` records what the place holds now as landed.
+//!   the place that this `main` lacks, and pushing it would delete or revert that code. A landed
+//!   commit this clone doesn't have (landed from another clone) is refused too: fetch it.
+//! - The first land of a place has no record and no ref; `--init` records what the place holds
+//!   now as landed.
+//! - Between PCs, lands take turns through the place's lease (`GateLandLease_<repoId>`).
 //! - Lands in one repo take turns under `<git common dir>/gate/land.lock` (a file lock across
 //!   processes), held across checkout, build, push and the ref move. The ref moves by
 //!   compare-and-swap too.
@@ -129,7 +134,7 @@ impl Repo {
     }
 
     /// Moves the landed ref from `old` (None: it must not exist yet) to `new`. Fails if it
-    /// moved meanwhile.
+    /// moved meanwhile. The ref is a cache of the place's record (`record`).
     pub fn set_landed(&self, place: u64, new: &str, old: Option<&str>) -> Result<(), String> {
         git(&self.here, &["update-ref", &landed_ref(place), new, old.unwrap_or("")]).map(|_| ())
     }
@@ -235,32 +240,86 @@ impl Verdict {
     }
 }
 
+/// The commit a land goes on top of, and where gate read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Previous {
+    pub sha: String,
+    /// The place's record (`GateLanded_<repoId>`), or only this repo's local ref (the place
+    /// has no record yet).
+    pub from: PreviousFrom,
+    /// "landed by Roblox user 7 on PC-B at ..." when it came from the place.
+    pub who: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviousFrom {
+    Place,
+    LocalRef,
+}
+
+impl PreviousFrom {
+    pub fn word(self) -> &'static str {
+        match self {
+            PreviousFrom::Place => "place",
+            PreviousFrom::LocalRef => "localRef",
+        }
+    }
+}
+
+/// Whether `sha` is a full commit id (anyone can edit the attribute holding it).
+pub fn is_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl Repo {
+    /// Whether this clone has commit `sha`.
+    pub fn has_commit(&self, sha: &str) -> bool {
+        is_sha(sha) && git_yes(&self.here, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).unwrap_or(false)
+    }
+}
+
 /// Decides whether `main` may land on top of `landed`.
-pub fn guard(repo: &Repo, place: u64, branch: &str, main: &str, landed: Option<&str>, init: bool, force: bool) -> Result<Verdict, String> {
+pub fn guard(repo: &Repo, place: u64, branch: &str, main: &str, landed: Option<&Previous>, init: bool, force: bool) -> Result<Verdict, String> {
     let short = |c: &str| c.chars().take(7).collect::<String>();
+    let whose = |p: &Previous| match (&p.from, &p.who) {
+        (PreviousFrom::Place, Some(w)) => format!("the place's landed record (landed by {w})"),
+        (PreviousFrom::Place, None) => "the place's landed record".to_string(),
+        (PreviousFrom::LocalRef, _) => landed_ref(place),
+    };
     match landed {
         None if init => Ok(Verdict::Init),
         None if force => Ok(Verdict::Forced),
         None => Ok(Verdict::Refused(format!(
-            "place {place} has never been landed (no {}). Run `gate land --init` once: it treats what the place holds now as landed and lands {branch} {}",
+            "place {place} has never been landed from this repo (the place has no landed record and there is no {}). Run `gate land --init` once: it treats what the place holds now as landed and lands {branch} {}",
             landed_ref(place),
             short(main)
         ))),
         Some(prev) if init => Ok(Verdict::Refused(format!(
             "place {place} is already landed ({branch} {} is recorded in {}); run gate land without --init",
-            short(prev),
-            landed_ref(place)
+            short(&prev.sha),
+            whose(prev)
         ))),
+        Some(prev) if !repo.has_commit(&prev.sha) => {
+            if force {
+                return Ok(Verdict::Forced);
+            }
+            Ok(Verdict::Refused(format!(
+                "{} says {} was landed into place {place}, and this clone doesn't have that commit: someone landed from another clone. Run `git fetch` (or pull {branch} from where they push), merge their {branch} into yours, re-test, fast-forward {branch}, land again",
+                whose(prev),
+                short(&prev.sha)
+            )))
+        }
         Some(prev) => {
-            if repo.descends(prev, main)? {
+            if repo.descends(&prev.sha, main)? {
                 Ok(Verdict::FastForward)
             } else if force {
                 Ok(Verdict::Forced)
             } else {
                 Ok(Verdict::Refused(format!(
-                    "{branch} moved since the last land: {branch} {} doesn't contain {}, the commit last landed into place {place}, so landing it would revert what that land delivered. Merge {branch} into your branch, re-test, fast-forward {branch}, land again",
+                    "{branch} moved since the last land: {branch} {} doesn't contain {}, the commit last landed into place {place} ({}), so landing it would revert what that land delivered. Merge {branch} into your branch, re-test, fast-forward {branch}, land again",
                     short(main),
-                    short(prev)
+                    short(&prev.sha),
+                    whose(prev)
                 )))
             }
         }

@@ -16,7 +16,19 @@ Exit codes:
      open in Studio, no slot or RAM for a hidden Studio, a Studio that failed to start
   2  refused: push scripts refused (clash with a Studio edit) or not applied; place download
      or copy new denied for this sign-in or key (401/403/409); land refused (main moved since
-     the last land, or the place was never landed: gate land --init)
+     the last land, the place's record names a commit this clone lacks, another land holds
+     the lease, or the place was never landed: gate land --init)
+
+`--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
+Guide for AI agents: docs/agents.md";
+
+const TEST_EXIT_CODES: &str = "\
+Exit codes:
+  0  every test passed
+  1  the tests couldn't run: no gate serve, a bad project (no specs, no Jest, RuntimeLib
+     changed), no Studio slot or RAM, Studio didn't start, the push failed, the run timed out,
+     or no test ran
+  2  a test failed, or a spec file failed to load
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -101,7 +113,8 @@ enum Cmd {
         port: u16,
     },
     /// Deliver main's tip into the shared place: build it in .gate/land, push it, and record it
-    /// in refs/gate/landed/<placeId>. Refused when main doesn't contain the last land.
+    /// in the place (ServerStorage.GateLanded_<repoId>, cached in refs/gate/landed/<placeId>).
+    /// Refused when main doesn't contain the last land, whichever PC made it.
     #[command(after_help = EXIT_CODES)]
     Land {
         /// The project file, as a path in this worktree; land uses the same path in main.
@@ -127,6 +140,37 @@ enum Cmd {
         /// First land of a place: treat what it holds now as landed, then land main.
         #[arg(long)]
         init: bool,
+        /// Seconds to wait while another land (from any PC) holds the place's land lease.
+        #[arg(long, default_value_t = 900)]
+        wait: u64,
+        /// After landing, set the place's ServerStorage.GateMinGate to this version: gates older
+        /// than it refuse to push there. Only once everyone who pushes to the place has updated.
+        #[arg(long, value_name = "VERSION")]
+        min_gate: Option<String>,
+        /// Print one JSON object on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Run the project's Jest specs in a fresh test place, in a hidden Studio the running gate
+    /// serve starts and stops (replaces jest-roblox). Build first. Needs gate serve.
+    #[command(after_help = TEST_EXIT_CODES)]
+    Test {
+        /// Spec files or folders (src/ or out/), or Jest path regexes. Default: every spec.
+        paths: Vec<String>,
+        /// Only tests whose full name matches this regex (Jest's testNamePattern).
+        #[arg(short = 't', long = "test-name-pattern")]
+        test_name_pattern: Option<String>,
+        /// The test project (default test.project.json, else default.project.json).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Seconds the tests may run (after the place is built).
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+        /// When there's no free Studio slot or RAM, wait for one instead of failing.
+        #[arg(long)]
+        wait: bool,
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -196,6 +240,24 @@ enum Cmd {
     Studio {
         #[command(subcommand)]
         cmd: StudioCmd,
+    },
+    /// The roblox-gate skill for Claude Code: how agents work on a gate place.
+    Skill {
+        #[command(subcommand)]
+        cmd: SkillCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCmd {
+    /// Write the roblox-gate skill (SKILL.md and its scripts) into ~/.claude/skills/roblox-gate.
+    /// Other files in that folder are kept.
+    Install {
+        /// Skill folder to write to instead of ~/.claude/skills/roblox-gate.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -311,6 +373,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 
 /// Ends a command: in JSON mode one object on stdout, else the message on stderr.
 fn finish_err(json_mode: bool, code: i32, msg: impl std::fmt::Display) -> ! {
+    release_held_lease();
     if json_mode {
         println!("{}", json!({"error": msg.to_string(), "exitCode": code}));
     } else {
@@ -410,8 +473,11 @@ fn main() {
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
-        Cmd::Land { project, place, branch, build, dry_run, force, init, json, port } => {
-            land(&LandArgs { project, place, branch, build, dry_run, force, init, json, port })
+        Cmd::Land { project, place, branch, build, dry_run, force, init, wait, min_gate, json, port } => {
+            land(&LandArgs { project, place, branch, build, dry_run, force, init, wait: Duration::from_secs(wait), min_gate, json, port })
+        }
+        Cmd::Test { paths, test_name_pattern, project, timeout, wait, json, port } => {
+            run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, json, port)
         }
         Cmd::Sourcemap { project, output } => {
             let d = gate::project::load(&project).unwrap_or_else(|e| fail(e));
@@ -440,6 +506,7 @@ fn main() {
         Cmd::Copy { cmd: CopyCmd::Rm { id, json, port } } => copy_rm(&id, json, port),
         Cmd::Studio { cmd: StudioCmd::Up { id, wait, wait_secs, json, port } } => studio_up(&id, wait, Duration::from_secs(wait_secs), json, port),
         Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
+        Cmd::Skill { cmd: SkillCmd::Install { path, json } } => skill_install(path, json),
         Cmd::Plugin { cmd: PluginCmd::Install { path } } => {
             let dir = path.map(Ok).unwrap_or_else(gate::plugins_dir).unwrap_or_else(|e| fail(e));
             let (file, what) = gate::install_plugin(&dir).unwrap_or_else(|e| fail(e));
@@ -455,6 +522,30 @@ fn main() {
                 ),
             }
         }
+    }
+}
+
+fn skill_install(path: Option<PathBuf>, json_mode: bool) {
+    let dir = path.map(Ok).unwrap_or_else(gate::skill_dir).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let files = gate::install_skill(&dir).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let state = |w: &gate::Installed| match w {
+        gate::Installed::New => "new",
+        gate::Installed::Updated => "updated",
+        gate::Installed::AlreadyCurrent => "current",
+    };
+    if json_mode {
+        let list: Vec<Value> = files.iter().map(|(f, w)| json!({"file": f.display().to_string(), "state": state(w)})).collect();
+        let changed = files.iter().any(|(_, w)| *w != gate::Installed::AlreadyCurrent);
+        println!("{}", json!({"skill": gate::SKILL_NAME, "dir": dir.display().to_string(), "changed": changed, "files": list, "exitCode": 0}));
+    } else if files.iter().all(|(_, w)| *w == gate::Installed::AlreadyCurrent) {
+        println!("{} already holds this version of the {} skill", dir.display(), gate::SKILL_NAME);
+    } else {
+        for (f, w) in &files {
+            if *w != gate::Installed::AlreadyCurrent {
+                println!("{} {}", state(w), f.display());
+            }
+        }
+        println!("installed the {} skill in {}. Claude Code sessions started from now on can use it", gate::SKILL_NAME, dir.display());
     }
 }
 
@@ -494,6 +585,19 @@ fn status_text(port: u16, s: &Value) -> String {
         }
         if let Some(e) = p["lastError"].as_str() {
             out += &format!("  mirror error: {e}\n");
+        }
+        for (k, v) in p["gateAttrs"].as_object().into_iter().flatten() {
+            let text = v.as_str().unwrap_or("");
+            if let Some(id) = k.strip_prefix(gate::record::LANDED_PREFIX) {
+                match gate::record::parse_record(Some(text)) {
+                    Ok(Some(r)) => out += &format!("  landed (repo {id}): {} {} by {}\n", r.branch, short(&r.sha), r.who()),
+                    _ => out += &format!("  landed (repo {id}): unreadable record {text:?}\n"),
+                }
+            } else if let Some(id) = k.strip_prefix(gate::record::LEASE_PREFIX) {
+                out += &format!("  landing now (repo {id}): {}\n", lease_words(Some(text)));
+            } else {
+                out += &format!("  {k}: {text}\n");
+            }
         }
         if p["push"].is_object() {
             let j = &p["push"];
@@ -622,8 +726,8 @@ fn push(port: u16, project: &Path, to: &PushTo, dry_run: bool, json_mode: bool, 
         // A place landed from main through `gate land`: a direct push still goes in, but the
         // next land overwrites whatever of it main lacks.
         if let (Some(p), Some(file)) = (report["placeId"].as_u64(), report["project"].as_str()) {
-            if let Some(c) = gate::land::landed_for_project(Path::new(file), p) {
-                warnings.push(format!("{} (place {p}, last land {})", gate::land::DIRECT_PUSH_WARNING, short(&c)));
+            if let Some(last) = last_land(port, Path::new(file), p) {
+                warnings.push(format!("{} (place {p}, last land {last})", gate::land::DIRECT_PUSH_WARNING));
             }
         }
         warnings.extend(shared_warning);
@@ -655,7 +759,8 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
     let project = gate::server::canonical(project).unwrap_or_else(|e| {
         finish_err(json_mode, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", project.display()))
     });
-    let mut body = json!({"project": project.to_string_lossy(), "adopt": adopt, "force": force, "dryRun": dry_run});
+    // `gate`: the serve checks it against the place's GateMinGate too.
+    let mut body = json!({"project": project.to_string_lossy(), "adopt": adopt, "force": force, "dryRun": dry_run, "gate": env!("CARGO_PKG_VERSION")});
     if let Some(p) = place {
         body["place"] = json!(p);
     }
@@ -708,6 +813,20 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
     report
 }
 
+/// The last land into `place` from the repo holding `project_file`, in words: the place's
+/// record when the serve reports one, else the local ref. None: not landed (no warning).
+fn last_land(port: u16, project_file: &Path, place: u64) -> Option<String> {
+    if let Some(id) = gate::record::repo_id_for_project(project_file) {
+        let status = http(port, "GET", "/gate/status", None).ok().map(|(_, v)| v).unwrap_or(Value::Null);
+        let attrs = status["places"].as_array().into_iter().flatten().find(|x| x["placeId"] == place).map(|x| x["gateAttrs"].clone());
+        let raw = attrs.as_ref().and_then(|a| a[gate::record::landed_attr(&id)].as_str().map(String::from));
+        if let Ok(Some(rec)) = gate::record::parse_record(raw.as_deref()) {
+            return Some(format!("{} by {}", short(&rec.sha), rec.who()));
+        }
+    }
+    gate::land::landed_for_project(project_file, place).map(|c| short(&c))
+}
+
 struct LandArgs {
     project: PathBuf,
     place: Option<u64>,
@@ -716,20 +835,96 @@ struct LandArgs {
     dry_run: bool,
     force: bool,
     init: bool,
+    wait: Duration,
+    min_gate: Option<String>,
     json: bool,
     port: u16,
 }
 
 /// How long a land waits for another land in the same repo.
 const LAND_WAIT: Duration = Duration::from_secs(900);
+/// The lease a land renews right before its push: it covers the push's wait for Studio.
+const PUSH_LEASE_SECS: f64 = 900.0;
 
 fn short(c: &str) -> String {
     c.chars().take(7).collect()
 }
 
-/// `gate land`: see `gate::land`.
+/// The land lease this process holds: (port, place, lease attribute, landId). Every exit path
+/// of `gate land` (`land_end`, `finish_err`) gives it back.
+static HELD_LEASE: Mutex<Option<(u16, u64, String, String)>> = Mutex::new(None);
+
+fn release_held_lease() {
+    let held = HELD_LEASE.lock().ok().and_then(|mut h| h.take());
+    if let Some((port, place, name, land_id)) = held {
+        let ops = json!([{"op": "landRelease", "name": name, "landId": land_id}]);
+        if let Err(e) = record_job(port, place, &ops) {
+            eprintln!("gate: WARNING: couldn't give back the land lease {name} ({e}); it expires by itself");
+        }
+    }
+}
+
+/// Runs a record job (`POST /gate/record`) in `place`'s Studio and waits for its answers, one
+/// per op (`{ok, value?, values?, now, reason?}`).
+fn record_job(port: u16, place: u64, ops: &Value) -> Result<Vec<Value>, String> {
+    let started = Instant::now();
+    let body = json!({"place": place, "ops": ops, "gate": env!("CARGO_PKG_VERSION")});
+    let mut backoff = Duration::from_millis(100);
+    let mut said = false;
+    let mut report = loop {
+        let (code, v) = http(port, "POST", "/gate/record", Some(body.clone())).map_err(|e| no_serve(port, e))?;
+        if code == 200 {
+            break v;
+        }
+        if code == 404 && v["error"].as_str().is_some_and(|e| e.starts_with("no route")) {
+            return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't read the place's landed record. Stop it and start gate serve again with this gate (and run gate plugin install, then restart Studio)"));
+        }
+        let msg = v.get("error").and_then(Value::as_str).unwrap_or("record request refused").to_string();
+        if code == 409 && v["retry"] == true && started.elapsed() < BUSY_WAIT {
+            if !said {
+                eprintln!("waiting: {msg}");
+                said = true;
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+            continue;
+        }
+        return Err(msg);
+    };
+    let id = report["job"].as_u64().unwrap_or(0);
+    while report["state"] == "queued" || report["state"] == "sent" {
+        std::thread::sleep(Duration::from_millis(80));
+        if started.elapsed() > APPLY_WAIT {
+            return Err("Studio hasn't answered gate's read of the landed record. Check `gate status`: is the place connected and the Gate button on?".into());
+        }
+        report = match http(port, "GET", &format!("/gate/push?id={id}"), None) {
+            Ok((200, r)) => r,
+            Ok((_, r)) => return Err(r.get("error").and_then(Value::as_str).unwrap_or("record job lost; land again").to_string()),
+            Err(e) => return Err(no_serve(port, e)),
+        };
+    }
+    if let Some(e) = report["error"].as_str() {
+        return Err(e.to_string());
+    }
+    let results = report["results"].as_array().cloned().unwrap_or_default();
+    if results.len() != ops.as_array().map(Vec::len).unwrap_or(0) {
+        return Err(format!("Studio answered {} of gate's record ops: the Gate plugin is too old. Run gate plugin install and restart Studio", results.len()));
+    }
+    Ok(results)
+}
+
+/// What a lease attribute's text says, for messages.
+fn lease_words(raw: Option<&str>) -> String {
+    match gate::record::parse_lease(raw) {
+        Some(l) => format!("{} (until server time {})", if l.holder.is_empty() { "someone" } else { &l.holder }, gate::record::server_time_words(l.until)),
+        None => "someone".into(),
+    }
+}
+
+/// `gate land`: see `gate::land` and `gate::record`.
 fn land(a: &LandArgs) {
-    use gate::land::Verdict;
+    use gate::land::{Previous, PreviousFrom, Verdict};
+    use gate::record;
     let started = Instant::now();
     let jm = a.json;
     let project = gate::server::canonical(&a.project).unwrap_or_else(|e| {
@@ -740,6 +935,14 @@ fn land(a: &LandArgs) {
     let rel = gate::land::project_rel(&repo.here, &project).unwrap_or_else(|e| finish_err(jm, 1, e));
     let dir = repo.land_dir();
     let in_land = dir.join(&rel);
+    if let Some(m) = &a.min_gate {
+        if record::parse_version(m).is_none() {
+            finish_err(jm, 1, format!("--min-gate {m:?} isn't a version (like 0.4.0)"));
+        }
+        if let Some(why) = record::min_gate_refusal(Some(m), env!("CARGO_PKG_VERSION")) {
+            finish_err(jm, 1, format!("--min-gate {m} is newer than this gate, so it would lock this gate out too: {why}"));
+        }
+    }
     let _lock = repo
         .lock(LAND_WAIT, &|| eprintln!("waiting: another gate land in this repo is running"))
         .unwrap_or_else(|e| finish_err(jm, 1, e));
@@ -755,13 +958,97 @@ fn land(a: &LandArgs) {
             }
         }
     };
-    let previous = repo.landed(place).unwrap_or_else(|e| finish_err(jm, 1, e));
-    let verdict = gate::land::guard(&repo, place, &a.branch, &main, previous.as_deref(), a.init, a.force).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let (repo_id, repo_id_from) = record::repo_id(&repo, &main, &rel).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let landed_name = record::landed_attr(&repo_id);
+    let lease_name = record::lease_attr(&repo_id);
+    let land_id = record::new_land_id();
+    let machine = record::machine();
     let mut out = json!({
-        "dryRun": a.dry_run, "placeId": place, "branch": a.branch, "main": main, "previous": previous,
-        "landed": null, "ancestry": verdict.word(), "worktree": dir, "project": in_land, "warnings": [],
+        "dryRun": a.dry_run, "placeId": place, "branch": a.branch, "main": main, "previous": null, "previousFrom": null,
+        "landed": null, "ancestry": null, "worktree": dir, "project": in_land, "warnings": [],
+        "repoId": repo_id, "repoIdFrom": repo_id_from, "record": null, "minGate": null,
     });
+    let mut warnings: Vec<String> = vec![];
+
+    // 1. Read the place's record, taking the lease in the same step (a dry run only reads).
+    let read = json!({"op": "landRead", "names": [&landed_name, &lease_name, record::MIN_GATE_ATTR]});
+    let lease_op = |ttl: f64| json!({"op": "landLease", "name": &lease_name, "holder": &machine, "landId": &land_id, "ttl": ttl});
+    let ops = if a.dry_run { json!([read]) } else { json!([read, lease_op(record::LEASE_SECS)]) };
+    let mut said = false;
+    let values = loop {
+        let res = record_job(a.port, place, &ops).unwrap_or_else(|e| finish_err(jm, 1, e));
+        let values = res[0]["values"].clone();
+        if a.dry_run || res[1]["ok"] == true {
+            if !a.dry_run {
+                *HELD_LEASE.lock().unwrap() = Some((a.port, place, lease_name.clone(), land_id.clone()));
+            }
+            break values;
+        }
+        if res[1]["reason"] != "held" {
+            let why = format!("Studio wouldn't take the land lease {lease_name}: {}", res[1]["reason"].as_str().unwrap_or("?"));
+            land_end(jm, out, 1, Some(&why), started);
+        }
+        let who = lease_words(res[1]["value"].as_str());
+        if !said {
+            eprintln!("waiting: another land into place {place} holds the lease: {who}");
+            said = true;
+        }
+        if started.elapsed() > a.wait {
+            let why = format!(
+                "another land into place {place} holds the lease {lease_name}: {who}. Wait for it to finish and land again (a lease from a land that died expires by itself; --wait <seconds> waits longer)"
+            );
+            land_end(jm, out, 2, Some(&why), started);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    let attr = |name: &str| values[name].as_str().map(String::from);
+    let raw_record = attr(&landed_name);
+    let min_gate = attr(record::MIN_GATE_ATTR);
+    out["minGate"] = json!(min_gate);
+    if let Some(why) = record::min_gate_refusal(min_gate.as_deref(), env!("CARGO_PKG_VERSION")) {
+        land_end(jm, out, 1, Some(&why), started);
+    }
+    if min_gate.is_none() && a.min_gate.is_none() {
+        warnings.push(format!(
+            "place {place} has no ServerStorage.{}, so a gate older than the landed record (before 0.4.0) can still push over landed code without looking. Once everyone who pushes to it has updated gate, land once with --min-gate {}",
+            record::MIN_GATE_ATTR,
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+
+    // 2. Layer 2's settle wait: Team Create may carry another PC's lease over ours a moment late.
+    if !a.dry_run {
+        let settle = std::env::var("GATE_LAND_SETTLE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000u64);
+        std::thread::sleep(Duration::from_millis(settle));
+        let res = record_job(a.port, place, &json!([{"op": "landRead", "names": [&lease_name]}])).unwrap_or_else(|e| finish_err(jm, 1, e));
+        let now = res[0]["values"][&lease_name].as_str().map(String::from);
+        if record::parse_lease(now.as_deref()).map(|l| l.land_id) != Some(land_id.clone()) {
+            HELD_LEASE.lock().unwrap().take(); // not ours to give back
+            let why = format!("another land into place {place} took the lease at the same moment ({}); nothing was pushed. Land again", lease_words(now.as_deref()));
+            land_end(jm, out, 2, Some(&why), started);
+        }
+    }
+
+    // 3. What the land goes on top of: the place's record, else (no record yet) the local ref.
+    let local = repo.landed(place).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let previous = match record::parse_record(raw_record.as_deref()) {
+        Ok(Some(rec)) if gate::land::is_sha(&rec.sha) => Some(Previous { sha: rec.sha.to_lowercase(), from: PreviousFrom::Place, who: Some(rec.who()) }),
+        Ok(Some(_)) | Err(_) if !a.force => {
+            let why = format!(
+                "the place's ServerStorage.{landed_name} isn't a landed record gate can read ({:?}). Remove that attribute in Studio and land again with --init, or (with the person's yes) --force",
+                raw_record.as_deref().unwrap_or("")
+            );
+            land_end(jm, out, 1, Some(&why), started);
+        }
+        Ok(Some(_)) | Err(_) => None,
+        Ok(None) => local.clone().map(|sha| Previous { sha, from: PreviousFrom::LocalRef, who: None }),
+    };
+    out["previous"] = json!(previous.as_ref().map(|p| &p.sha));
+    out["previousFrom"] = json!(previous.as_ref().map(|p| p.from.word()));
+    let verdict = gate::land::guard(&repo, place, &a.branch, &main, previous.as_ref(), a.init, a.force).unwrap_or_else(|e| finish_err(jm, 1, e));
+    out["ancestry"] = json!(verdict.word());
     if let Verdict::Refused(why) = &verdict {
+        out["warnings"] = json!(warnings);
         land_end(jm, out, 2, Some(why), started);
     }
     if verdict == Verdict::Forced {
@@ -769,22 +1056,30 @@ fn land(a: &LandArgs) {
             "--force: landing {} {} without checking that it contains the last land ({}); whatever that land delivered and {} lacks is reverted",
             a.branch,
             short(&main),
-            previous.as_deref().map(short).unwrap_or_else(|| "none".into()),
+            previous.as_ref().map(|p| short(&p.sha)).unwrap_or_else(|| "none".into()),
             a.branch
         );
-        eprintln!("gate: WARNING: {w}");
-        out["warnings"] = json!([w]);
+        warnings.push(w);
     }
+    for w in &warnings {
+        eprintln!("gate: WARNING: {w}");
+    }
+    out["warnings"] = json!(warnings);
     if !jm {
         let what = match (&verdict, &previous) {
             (Verdict::Init, _) => "first land, --init".to_string(),
             (Verdict::Forced, _) => "forced".to_string(),
-            (_, Some(p)) if *p == main => format!("already landed at {}", short(p)),
-            (_, Some(p)) => format!("on top of {}", short(p)),
+            (_, Some(p)) if p.sha == main => format!("already landed at {}", short(&p.sha)),
+            (_, Some(p)) => match &p.who {
+                Some(w) => format!("on top of {}, landed by {w}", short(&p.sha)),
+                None => format!("on top of {}", short(&p.sha)),
+            },
             _ => String::new(),
         };
         eprintln!("landing {} {} into place {place} ({what})", a.branch, short(&main));
     }
+
+    // 4. Build.
     if let Err(e) = repo.prepare_worktree(&main) {
         land_end(jm, out, 1, Some(&e), started);
     }
@@ -803,7 +1098,24 @@ fn land(a: &LandArgs) {
         }
         out["buildMs"] = json!(b.elapsed().as_millis() as u64);
     }
-    // Always the real place, never a copy: no `copy`, whatever copies the repo's worktrees have.
+
+    // 5. Renew the lease to cover the push, and check nobody's record went in meanwhile (a
+    // long build can outlive the lease).
+    if !a.dry_run {
+        let ops = json!([lease_op(PUSH_LEASE_SECS), {"op": "landRead", "names": [&landed_name]}]);
+        let res = record_job(a.port, place, &ops).unwrap_or_else(|e| finish_err(jm, 1, e));
+        if res[0]["ok"] != true {
+            HELD_LEASE.lock().unwrap().take();
+            let why = format!("the land lease ran out during the build and another land took it ({}); nothing was pushed. Land again", lease_words(res[0]["value"].as_str()));
+            land_end(jm, out, 2, Some(&why), started);
+        }
+        if res[1]["values"][&landed_name].as_str() != raw_record.as_deref() {
+            let why = format!("another land recorded itself in place {place} during this land's build; nothing was pushed. Land again (it re-checks against that land)");
+            land_end(jm, out, 2, Some(&why), started);
+        }
+    }
+
+    // 6. Push. Always the real place, never a copy: no `copy`, whatever copies the repo has.
     let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false);
     let code = push_exit(&report);
     let mut merged = report;
@@ -813,26 +1125,61 @@ fn land(a: &LandArgs) {
     if a.dry_run || code != 0 {
         let why = (code == 2 && !a.dry_run).then(|| {
             format!(
-                "not landed: Studio kept some scripts (refused or not applied, listed above), so {} stays at {}. See agents.md \"What to do about a refusal\", then land again",
-                gate::land::landed_ref(place),
-                previous.as_deref().map(short).unwrap_or_else(|| "nothing".into())
+                "not landed: Studio kept some scripts (refused or not applied, listed above), so the place's record stays at {}. See agents.md \"What to do about a refusal\", then land again",
+                previous.as_ref().map(|p| short(&p.sha)).unwrap_or_else(|| "nothing".into())
             )
         });
         land_end(jm, merged, code, why.as_deref(), started);
     }
-    if let Err(e) = repo.set_landed(place, &main, previous.as_deref()) {
+
+    // 7. Record the land in the place (only while the lease is ours and the record is what we
+    // read), give the lease back, then the local cache.
+    let value = json!({
+        "sha": main, "prev": previous.as_ref().map(|p| &p.sha), "branch": a.branch,
+        "by": {"machine": machine}, "gate": env!("CARGO_PKG_VERSION"), "landId": land_id,
+    });
+    let ops = json!([
+        {"op": "landRecord", "name": &landed_name, "expect": raw_record, "value": value, "lease": &lease_name, "landId": &land_id},
+        {"op": "landRelease", "name": &lease_name, "landId": &land_id},
+    ]);
+    let res = record_job(a.port, place, &ops).unwrap_or_else(|e| finish_err(jm, 1, format!("pushed, but couldn't record the land in the place: {e}. Run gate land again")));
+    if res[0]["ok"] != true {
         let why = format!(
-            "pushed, but couldn't record the land in {} ({e}); something else moved it meanwhile. Run gate land again",
-            gate::land::landed_ref(place)
+            "pushed, but couldn't record the land in the place ({}: now {}); another land got in. Run gate land again: it re-checks against that land",
+            res[0]["reason"].as_str().unwrap_or("?"),
+            res[0]["value"].as_str().unwrap_or("nothing")
         );
         land_end(jm, merged, 1, Some(&why), started);
     }
+    if res[1]["ok"] == true {
+        HELD_LEASE.lock().unwrap().take();
+    }
+    merged["record"] = res[0]["value"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()).unwrap_or(Value::Null);
     merged["landed"] = json!(main);
+    // The local ref is a cache of the record: move it from whatever it holds.
+    let cache = repo.landed(place).ok().flatten();
+    if let Err(e) = repo.set_landed(place, &main, cache.as_deref()) {
+        let w = format!("landed, but couldn't update the local cache {} ({e}); the place's record is what counts", gate::land::landed_ref(place));
+        eprintln!("gate: WARNING: {w}");
+        merged["warnings"].as_array_mut().unwrap().push(json!(w));
+    }
+    if let Some(m) = &a.min_gate {
+        let ops = json!([{"op": "landMinGate", "expect": min_gate, "value": m}]);
+        match record_job(a.port, place, &ops) {
+            Ok(r) if r[0]["ok"] == true => merged["minGate"] = json!(m),
+            Ok(r) => {
+                let why = format!("landed, but GateMinGate changed meanwhile (now {}); left as is. Check it in Studio", r[0]["value"].as_str().unwrap_or("nothing"));
+                land_end(jm, merged, 1, Some(&why), started);
+            }
+            Err(e) => land_end(jm, merged, 1, Some(&format!("landed, but couldn't set GateMinGate: {e}")), started),
+        }
+    }
     land_end(jm, merged, 0, None, started);
 }
 
 /// Ends `gate land`: one JSON object, or the push text plus a line.
 fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Instant) -> ! {
+    release_held_lease();
     out["exitCode"] = json!(code);
     out["ms"] = json!(started.elapsed().as_millis() as u64);
     if let Some(e) = err {
@@ -850,9 +1197,13 @@ fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Ins
         if let Some(e) = out["error"].as_str() {
             eprintln!("gate: {e}");
         } else if out["dryRun"] == true {
-            println!("Dry run: would land {branch} {main} into place {place} ({}); {} not moved", out["ancestry"].as_str().unwrap_or("?"), gate::land::landed_ref(place));
+            println!("Dry run: would land {branch} {main} into place {place} ({}); the landed record not moved", out["ancestry"].as_str().unwrap_or("?"));
         } else if code == 0 {
-            println!("Landed {branch} {main} into place {place}; {} -> {main}", gate::land::landed_ref(place));
+            println!(
+                "Landed {branch} {main} into place {place}; ServerStorage.GateLanded_{} and {} -> {main}",
+                out["repoId"].as_str().unwrap_or("?"),
+                gate::land::landed_ref(place)
+            );
         }
     }
     std::process::exit(code)
@@ -1148,7 +1499,7 @@ fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, ve
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
     // a bad or taken --id fails before any download
     if let Some(id) = &id {
-        gate::copies::check_id(id).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+        gate::copies::check_user_id(id).unwrap_or_else(|e| finish_err(json_mode, 1, e));
         if copies.get(id).unwrap_or_else(|e| finish_err(json_mode, 1, e)).is_some() || copies.dir(id).exists() {
             finish_err(json_mode, 1, format!("a copy named {id} already exists. Use it, remove it first (gate copy rm {id}), or pick another --id"));
         }
@@ -1298,6 +1649,10 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
         Err(e) if e == gate::runner::NEEDS_WINDOWS => {}
         Err(e) => eprintln!("gate: orphan sweep: {e}"),
     }
+    // Test places of a serve that died (the sweep above stopped their Studios).
+    for id in gate::testrun::remove_stale(&st.copies) {
+        println!("  removed test place {id} an earlier gate serve left");
+    }
     (Ok(Arc::new(st)), Some(owner))
 }
 
@@ -1351,3 +1706,127 @@ fn studio_down(id: &str, json_mode: bool, port: u16) {
 }
 
 const OLD_SERVE: &str = "the running gate serve is older than copy Studios. Stop it and start gate serve again with this gate";
+
+// ---------------------------------------------------------------------------------------------
+// gate test
+
+/// `gate test`: checks the project here, asks serve to run it, waits, reports.
+fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, timeout: Duration, wait: bool, json_mode: bool, port: u16) {
+    let started = Instant::now();
+    let project = project.unwrap_or_else(|| {
+        let t = PathBuf::from("test.project.json");
+        if t.is_file() {
+            t
+        } else {
+            PathBuf::from("default.project.json")
+        }
+    });
+    let project = gate::server::canonical(&project).unwrap_or_else(|e| {
+        finish_err(json_mode, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", project.display()))
+    });
+    let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
+    // Everything that can be checked here is, before a Studio starts.
+    let mut d = gate::project::load(&project).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let filter = gate::testrun::filter(&d, &cwd, paths).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let jest = gate::testrun::jest_path(&d).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    gate::testrun::prepare(&mut d).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let need_serve = |e: &dyn std::fmt::Display| {
+        format!(
+            "gate test needs a running gate serve on 127.0.0.1:{port} ({e}): serve starts the hidden test Studio and stops it. Start one (gate serve --project default.project.json) and run gate test again"
+        )
+    };
+    let body = json!({
+        "project": project.to_string_lossy(),
+        "roots": filter.roots.iter().map(|r| r.join("/")).collect::<Vec<_>>(),
+        "jestPath": jest,
+        "testPathPattern": filter.patterns,
+        "testNamePattern": name,
+        "timeoutSecs": timeout.as_secs(),
+        "wait": wait,
+    });
+    let v = match http(port, "POST", "/gate/test", Some(body)) {
+        Ok((200, v)) => v,
+        Ok((code, v)) if old_serve(code, &v) => finish_err(
+            json_mode,
+            1,
+            format!("the gate serve on 127.0.0.1:{port} is older than gate test. Stop it and start gate serve again with this gate"),
+        ),
+        Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+        Err(e) => finish_err(json_mode, 1, need_serve(&e)),
+    };
+    let id = v["id"].as_str().unwrap_or_default().to_string();
+    if !json_mode {
+        eprintln!("gate: test place {} ({})", v["studioName"].as_str().unwrap_or("?"), display_path(&project));
+    }
+    // Serve ends every run itself (boot timeout, push wait, --timeout); this only guards
+    // against a serve that stopped answering.
+    let limit = timeout + Duration::from_secs(1200);
+    let mut said = String::new();
+    let run = loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let v = match http(port, "GET", &format!("/gate/test?id={id}"), None) {
+            Ok((200, v)) => v,
+            Ok((_, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).unwrap_or("the test run was lost; run gate test again")),
+            Err(e) => finish_err(json_mode, 1, need_serve(&e)),
+        };
+        let state = v["state"].as_str().unwrap_or("").to_string();
+        if state == "done" {
+            break v;
+        }
+        if !json_mode && state != said {
+            eprintln!("gate: {state}");
+            said = state;
+        }
+        if started.elapsed() > limit {
+            finish_err(json_mode, 1, "gate serve hasn't finished the test run; check gate copy list");
+        }
+    };
+    let code = gate::testrun::exit_code(&run);
+    if json_mode {
+        let mut run = run;
+        run["exitCode"] = json!(code);
+        run["ms"] = json!(started.elapsed().as_millis() as u64);
+        println!("{run}");
+    } else {
+        print!("{}", test_text(&run, code));
+    }
+    std::process::exit(code);
+}
+
+fn test_text(r: &Value, code: i32) -> String {
+    let mut out = String::new();
+    for t in r["tests"].as_array().into_iter().flatten() {
+        let mark = match t["status"].as_str() {
+            Some("passed") => "PASS",
+            Some("failed") => "FAIL",
+            _ => "SKIP",
+        };
+        out += &format!("{mark}  {}  {}\n", t["file"].as_str().unwrap_or(""), t["name"].as_str().unwrap_or(""));
+    }
+    for f in r["failures"].as_array().into_iter().flatten() {
+        out += &format!("\n--- {} > {}\n{}\n", f["file"].as_str().unwrap_or(""), f["test"].as_str().unwrap_or(""), f["message"].as_str().unwrap_or(""));
+    }
+    for f in r["suiteErrors"].as_array().into_iter().flatten() {
+        out += &format!("\n--- {} failed to run\n{}\n", f["file"].as_str().unwrap_or(""), f["message"].as_str().unwrap_or(""));
+    }
+    if r["numTotal"].is_u64() {
+        let n = |k: &str| r[k].as_u64().unwrap_or(0);
+        out += &format!(
+            "\nTests: {} failed, {} passed, {} skipped, {} total (spec files: {} failed of {})\n",
+            n("numFailed"),
+            n("numPassed"),
+            n("numSkipped"),
+            n("numTotal"),
+            n("numFailedSuites"),
+            n("numSuites")
+        );
+    }
+    let ms = |k: &str| r[k].as_u64().map(|x| format!("{:.1} s", x as f64 / 1000.0)).unwrap_or("-".into());
+    out += &format!("Studio boot {}, push {}, run {}\n", ms("bootMs"), ms("pushMs"), ms("runMs"));
+    if let Some(e) = r["error"].as_str() {
+        out += &format!("gate: {e}\n");
+    } else if code == 1 {
+        out += "gate: no test ran (check the paths and -t)\n";
+    }
+    out
+}

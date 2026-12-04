@@ -187,6 +187,7 @@ impl Plugin {
         let (base, session) = (base.to_string(), session.to_string());
         let (st, pa, jo, ot) = (stop.clone(), paused.clone(), jobs.clone(), others.clone());
         let handle = std::thread::spawn(move || {
+            let mut attrs: std::collections::BTreeMap<String, String> = Default::default();
             while !st.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(50));
                 if pa.load(Ordering::SeqCst) {
@@ -198,12 +199,45 @@ impl Plugin {
                     continue;
                 }
                 let Some(job) = out["job"].as_u64() else { continue };
+                if out["record"] == true {
+                    // the landed record (protocol 6), kept just well enough for one land at a time
+                    let results: Vec<Value> = out["ops"].as_array().unwrap().iter().map(|op| record_op(&mut attrs, op)).collect();
+                    post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
+                    continue;
+                }
                 let results: Vec<Value> = out["ops"].as_array().unwrap().iter().map(|_| json!({"ok": true})).collect();
                 post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
                 jo.fetch_add(1, Ordering::SeqCst);
             }
         });
         Plugin { stop, paused, jobs, others, handle: Some(handle) }
+    }
+}
+
+/// One record op against `attrs`, without leases from anyone else (tests/land.rs has the full fake).
+fn record_op(attrs: &mut std::collections::BTreeMap<String, String>, op: &Value) -> Value {
+    let name = op["name"].as_str().unwrap_or("").to_string();
+    match op["op"].as_str().unwrap_or("") {
+        "landRead" => {
+            let values: serde_json::Map<String, Value> =
+                op["names"].as_array().unwrap().iter().filter_map(|n| n.as_str()).filter_map(|n| attrs.get(n).map(|v| (n.to_string(), json!(v)))).collect();
+            json!({"ok": true, "values": values})
+        }
+        "landLease" => {
+            let text = json!({"holder": op["holder"], "landId": op["landId"], "until": 1e12}).to_string();
+            attrs.insert(name, text.clone());
+            json!({"ok": true, "value": text})
+        }
+        "landRelease" => {
+            attrs.remove(&name);
+            json!({"ok": true})
+        }
+        "landRecord" => {
+            let text = op["value"].to_string();
+            attrs.insert(name, text.clone());
+            json!({"ok": true, "value": text})
+        }
+        _ => json!({"ok": false, "reason": "unknown"}),
     }
 }
 
@@ -286,6 +320,7 @@ fn cli(r: &Running, cwd: &Path, args: &[&str]) -> (i32, Value, String) {
         .env("USERPROFILE", &r.home)
         .env("HOME", &r.home)
         .env_remove("ROBLOX_API_KEY")
+        .env("GATE_LAND_SETTLE_MS", "0")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -389,6 +424,10 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     let boot_pid = v["pid"].as_u64().unwrap() as u32;
     let lines: String = (0..20).map(|i| format!("log line {i}\n")).collect();
     std::fs::write(home.join("logs").join("studio_x_last.log"), lines).unwrap();
+    // an older plugin in it begins and is refused: nobody sees that in a hidden Studio, so the
+    // boot timeout says it
+    let (code, v) = post(&r.base, "/gate/begin", json!({"protocol": 5, "placeId": 0, "client": "boot", "copy": marker("boot")}));
+    assert_eq!(code, 400, "{v}");
 
     // a copy that boots: push waits (retry) while booting, then begin flips it to up
     let v = up("live");
@@ -414,7 +453,9 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     wait_until("the boot timeout", Duration::from_secs(10), || copy_of(&list(), "boot")["state"] == "down");
     let l = list();
     let k = copy_of(&l, "boot")["lastKill"].as_str().unwrap().to_string();
-    assert!(k.contains("boot timeout") && k.contains("log line 19") && k.contains("log line 5") && !k.contains("log line 4\n"), "{k}");
+    assert!(k.contains("boot timeout") && k.contains("log line 19") && k.contains("log line 5") && !k.contains("log line 4
+"), "{k}");
+    assert!(k.contains("refused") && k.contains("protocol 5") && k.contains("gate plugin install"), "{k}");
     assert!(!gate::runner::list_processes_named("gate-fake-studio.exe").unwrap().iter().any(|(p, _)| *p == boot_pid));
     // the live copy kept its heartbeat, so it isn't stuck
     assert_eq!(copy_of(&l, "live")["state"], "up", "{l}");
@@ -449,6 +490,72 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     up("quiet");
     assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": true}));
     assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": false}));
+}
+
+/// Activity over the wire: a copy's plugin reports play and edits in its `scripts` posts, the
+/// plugin in Play's server DataModel posts `/gate/activity`; each resets the copy's idle time,
+/// so under low RAM the watchdog stops only the copy that reported nothing.
+#[test]
+fn reported_play_and_edits_keep_copies_from_idling() {
+    let home = temp_home("activity");
+    let c = Copies::new(&home.join(".gate"));
+    for id in ["p", "e", "s", "q"] {
+        register(&c, id, None, None);
+    }
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(64 * 1024));
+    let f2 = free.clone();
+    let r = start(&home, None, true, move |cfg| {
+        cfg.budget.max_studios = 4;
+        cfg.budget.idle_after_secs = 2;
+        cfg.free_ram = Arc::new(move || Ok(f2.load(Ordering::Relaxed)));
+    });
+    let list = || get(&r.base, "/gate/copies");
+    let mut sessions = std::collections::HashMap::new();
+    for id in ["p", "e", "s", "q"] {
+        let (code, v) = post(&r.base, "/gate/studio/up", json!({"id": id}));
+        assert_eq!(code, 200, "{v}");
+        sessions.insert(id, connect(&r, 0, Some(json!({"id": id, "sourcePlace": 1})), id));
+    }
+    let scripts = |id: &str, activity: Value| {
+        let (code, v) = post(&r.base, "/gate/scripts", json!({"session": sessions[id], "scripts": [], "activity": activity}));
+        assert_eq!(code, 200, "{v}");
+    };
+    // a place session's `activity` is ignored
+    let place = connect(&r, 1, None, "place");
+    let (code, v) = post(&r.base, "/gate/scripts", json!({"session": place, "scripts": [], "activity": {"playing": true, "edits": 9}}));
+    assert_eq!(code, 200, "{v}");
+
+    std::thread::sleep(Duration::from_millis(2300)); // every copy is idle now
+    scripts("p", json!({"playing": true, "edits": 0}));
+    scripts("e", json!({"edits": 3}));
+    let (code, v) = post(&r.base, "/gate/activity", json!({"id": "s"}));
+    assert_eq!((code, &v), (200, &json!({"id": "s", "held": true})));
+    let (code, v) = post(&r.base, "/gate/activity", json!({"id": "nope"}));
+    assert_eq!((code, &v), (200, &json!({"id": "nope", "held": false})));
+    let l = list();
+    let seen = |id: &str| {
+        let c = copy_of(&l, id);
+        (c["playing"].as_bool().unwrap(), c["lastActivity"].as_str().map(String::from), c["idleSecs"].as_u64().unwrap())
+    };
+    assert_eq!(seen("p"), (true, Some("play (edit plugin)".into()), 0), "{l}");
+    assert_eq!(seen("e"), (false, Some("edit".into()), 0), "{l}");
+    assert_eq!(seen("s"), (true, Some("play (test server)".into()), 0), "{l}");
+    let (playing, last, idle) = seen("q");
+    assert!(!playing && last.is_none() && idle >= 2, "{l}");
+
+    // low RAM: only the copy that reported nothing goes
+    free.store(1024, Ordering::Relaxed);
+    wait_until("the idle copy stopped", Duration::from_secs(5), || copy_of(&list(), "q")["state"] == "down");
+    free.store(64 * 1024, Ordering::Relaxed);
+    let l = list();
+    for id in ["p", "e", "s"] {
+        assert_eq!(copy_of(&l, id)["state"], "up", "{id}: {l}");
+    }
+    assert!(copy_of(&l, "q")["lastKill"].as_str().unwrap().contains("low RAM"), "{l}");
+
+    // the edit DataModel saying play ended clears `playing` at once
+    scripts("p", json!({"playing": false, "edits": 0}));
+    assert_eq!(copy_of(&list(), "p")["playing"], false);
 }
 
 /// `gate land` and copies together: a land from a worktree that has a copy still goes into

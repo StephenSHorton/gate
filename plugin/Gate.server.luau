@@ -20,18 +20,202 @@
 -- gate serve stops a copy by killing its Studio.
 -- Every request it makes is gate serve's heartbeat for the copy: the outbox poll every 0.5 s,
 -- and a scripts post at least every 10 s.
+--
+-- The landed record (protocol 6, `gate land`): in a real place (never a copy) ServerStorage
+-- carries GateLanded_<repoId> (the commit last landed from that repo), GateLandLease_<repoId>
+-- (who is landing now) and GateMinGate (the oldest gate allowed to push). The plugin reports
+-- them with begin, every scripts post and every record job's report, and runs record jobs:
+-- reads and compare-and-swap writes of only these attributes, all in one step (no yield between
+-- a check and its write), timed with workspace:GetServerTimeNow().
+--
+-- Activity (copies only): each scripts post says whether Studio is in a play session
+-- (StudioTestService.EditModeActive false, or RunService running for Run) and how many edits it
+-- saw since the last post (a change of either posts at the next sweep), and while
+-- Play runs the plugin in Play's server DataModel posts /gate/activity every 5 s. gate serve
+-- then never counts the copy as idle, so its low-RAM watchdog stops a copy nobody uses first.
+--
+-- gate test: a test place (copy id test-<n>) gets an outbox answer {test = args}. The plugin
+-- then calls StudioTestService:ExecuteRunModeAsync({gate = args}); in the run-mode DataModel
+-- this plugin runs Jest (runCLI over args.roots), posts a compact result to /gate/test/result
+-- and calls EndTest. The edit-mode side posts what ExecuteRunModeAsync returned as well; gate
+-- serve takes the first. The args are under `gate` and never set `test = true`, so other test
+-- runner plugins (jest-roblox's) stand down.
 
 local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
 local StudioService = game:GetService("StudioService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
 local ServerStorage = game:GetService("ServerStorage")
+local ChangeHistoryService = game:GetService("ChangeHistoryService")
+local StudioTestService = game:GetService("StudioTestService")
 
-if RunService:IsRunning() then
-	return -- playtest Server/Client DataModels: nothing to mirror
+-- gate test, run-mode side ---------------------------------------------------------------------
+
+local function gateTestArgs(): any
+	local ok, args = pcall(function()
+		return StudioTestService:GetTestArgs()
+	end)
+	if ok and type(args) == "table" and type(args.gate) == "table" then
+		return args.gate
+	end
+	return nil
 end
 
-local PROTOCOL = 5
+local function cleanMessage(s: any): string
+	local text = string.gsub(tostring(s or ""), "\27%[[%d;]*m", "")
+	if #text > 4000 then
+		text = string.sub(text, 1, 4000) .. "\n..."
+	end
+	return text
+end
+
+local function findPath(path: string): Instance
+	local parts = string.split(path, "/")
+	local current: Instance? = nil
+	pcall(function()
+		current = game:FindService(parts[1])
+	end)
+	current = current or game:FindFirstChild(parts[1])
+	assert(current, "the test place has no " .. parts[1])
+	for i = 2, #parts do
+		current = (current :: Instance):FindFirstChild(parts[i])
+		assert(current, "the test place has no " .. table.concat(parts, "/", 1, i))
+	end
+	return current :: Instance
+end
+
+-- Runs Jest over the test roots and returns the compact result gate serve reads.
+local function runJest(g: any): { [string]: any }
+	if not pcall(function()
+		loadstring("return true")
+	end) then
+		error("loadstring is off in the test place (ServerScriptService.LoadStringEnabled); Jest needs it")
+	end
+	local jestModule = findPath(g.jestPath)
+	local Jest = (require :: any)(jestModule)
+	local projects = {}
+	for _, r in g.roots do
+		table.insert(projects, findPath(r))
+	end
+	local argv: { [string]: any } = { ci = true, passWithNoTests = true }
+	if type(g.testNamePattern) == "string" then
+		argv.testNamePattern = g.testNamePattern
+	end
+	if type(g.testPathPattern) == "table" and #g.testPathPattern > 0 then
+		argv.testPathPattern = g.testPathPattern
+	end
+	local out = Jest.runCLI(script, argv, projects):expect()
+	local res = out.results
+	local tests, suites = {}, {}
+	for _, suite in res.testResults or {} do
+		local file = tostring(suite.testFilePath)
+		local execError = suite.testExecError
+		local err = nil
+		if execError ~= nil then
+			err = cleanMessage(if type(execError) == "table" then execError.message or suite.failureMessage else execError)
+		end
+		table.insert(suites, { file = file, error = err })
+		for _, t in suite.testResults or {} do
+			local msgs = {}
+			for _, m in t.failureMessages or {} do
+				table.insert(msgs, cleanMessage(m))
+			end
+			table.insert(tests, {
+				file = file,
+				name = t.fullName,
+				status = t.status,
+				failureMessages = msgs,
+				durationMs = t.duration,
+			})
+		end
+	end
+	return {
+		numPassed = res.numPassedTests,
+		numFailed = res.numFailedTests,
+		numPending = res.numPendingTests,
+		numTodo = res.numTodoTests,
+		numTotal = res.numTotalTests,
+		numSuites = res.numTotalTestSuites,
+		numFailedSuites = res.numFailedTestSuites,
+		tests = tests,
+		suites = suites,
+	}
+end
+
+local function runGateTest(g: any)
+	local port = tonumber(plugin:GetSetting("GatePort")) or 34880
+	local ok, result = pcall(runJest, g)
+	if not ok then
+		result = { error = tostring(result) }
+	end
+	local okEncode, encoded = pcall(HttpService.JSONEncode, HttpService, { id = g.id, nonce = g.nonce, result = result, via = "run" })
+	if not okEncode then
+		-- a result Jest filled with something JSON can't carry: still report, never hang the run
+		result = { error = "couldn't encode the test result: " .. tostring(encoded) }
+		encoded = HttpService:JSONEncode({ id = g.id, nonce = g.nonce, result = result, via = "run" })
+	end
+	local posted, err = pcall(HttpService.RequestAsync, HttpService, {
+		Url = "http://127.0.0.1:" .. port .. "/gate/test/result",
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+		Body = encoded,
+	})
+	if not posted then
+		warn("[Gate] couldn't send the test result to gate serve: " .. tostring(err))
+	end
+	pcall(function()
+		StudioTestService:EndTest({ gateResult = result })
+	end)
+end
+
+if RunService:IsRunning() or not RunService:IsEdit() then
+	-- Playtest Server/Client DataModels: nothing to mirror. In a gate test place's run mode,
+	-- run the tests gate serve asked for. The plugin may load before the run-mode DataModel
+	-- is running (as jest-roblox's runner allows for): wait for it. In any other gate copy, the
+	-- Play server DataModel tells gate serve every few seconds that the copy is playing (the
+	-- DataModel, and this loop with it, goes away when the test stops).
+	local copyId = ServerStorage:GetAttribute("GateCopy")
+	if type(copyId) == "string" and string.match(copyId, "^test%-") then
+		local runningBy = os.clock() + 10
+		while not RunService:IsRunning() and os.clock() < runningBy do
+			task.wait(0.05)
+		end
+		if not (RunService:IsRunning() and RunService:IsServer()) then
+			return
+		end
+		local args = gateTestArgs()
+		local deadline = os.clock() + 5
+		while args == nil and os.clock() < deadline do
+			task.wait(0.1)
+			args = gateTestArgs()
+		end
+		if args then
+			runGateTest(args)
+		end
+	elseif
+		RunService:IsServer()
+		and type(copyId) == "string"
+		and copyId ~= ""
+		and plugin:GetSetting("GateCopy_" .. copyId) ~= false
+	then
+		local url = "http://127.0.0.1:" .. (tonumber(plugin:GetSetting("GatePort")) or 34880) .. "/gate/activity"
+		local body = HttpService:JSONEncode({ id = copyId })
+		task.spawn(function()
+			while true do
+				pcall(HttpService.RequestAsync, HttpService, {
+					Url = url,
+					Method = "POST",
+					Headers = { ["Content-Type"] = "application/json" },
+					Body = body,
+				})
+				task.wait(5)
+			end
+		end)
+	end
+	return
+end
+
+local PROTOCOL = 6
 local STAMP = "GateHash"
 -- Set on every container gate creates (or adopts): gate may delete it again once it is empty.
 local DIR_MARK = "GateFolder"
@@ -49,6 +233,9 @@ local CLAIM_MEMORY_SECONDS = 120
 local COPY_ID = ServerStorage:GetAttribute("GateCopy")
 local COPY_SOURCE = ServerStorage:GetAttribute("GateCopySourcePlace")
 local IS_COPY = type(COPY_ID) == "string" and COPY_ID ~= ""
+-- The landed record's attributes (see the top); record ops touch nothing else.
+local MIN_GATE = "GateMinGate"
+local RECORD_PREFIXES = { "GateLanded_", "GateLandLease_" }
 -- Every copy has PlaceId 0, so a copy's setting is keyed by its id.
 local SETTING = if IS_COPY then "GateCopy_" .. COPY_ID else "GateMirror_" .. tostring(game.PlaceId)
 -- Tells gate serve this Studio apart from another one on the same computer.
@@ -239,7 +426,75 @@ local running = false
 local generation = 0
 local lastProblem: string? = nil
 local lastSent = 0
+-- Edits seen since the last successful scripts post (reported as activity in a copy).
+local editCount = 0
+local function noteEdit()
+	editCount += 1
+end
+for _, name in { "OnRecordingFinished", "OnUndo", "OnRedo" } do
+	pcall(function()
+		(ChangeHistoryService :: any)[name]:Connect(noteEdit)
+	end)
+end
+
+-- True while Studio is in a play session, nil if it can't be read. Play and multiplayer tests
+-- run in other DataModels, so this (edit) one sees them only through
+-- StudioTestService.EditModeActive (false while a test runs); Run simulates here, so
+-- RunService:IsRunning() turns true.
+local function playingNow(): boolean?
+	if RunService:IsRunning() then
+		return true
+	end
+	local ok, active = pcall(function()
+		return (game:GetService("StudioTestService") :: any).EditModeActive
+	end)
+	if ok and type(active) == "boolean" then
+		return not active
+	end
+	return nil
+end
+-- The play state the last successful scripts post reported (a change posts at once).
+local reportedPlaying: boolean? = nil
 local everConnected = false
+
+-- Whether `name` is one of the landed record's attributes (a repoId: 1-40 letters, digits, _).
+local function isRecordAttr(name: string): boolean
+	if name == MIN_GATE then
+		return true
+	end
+	for _, prefix in RECORD_PREFIXES do
+		if string.sub(name, 1, #prefix) == prefix then
+			local id = string.sub(name, #prefix + 1)
+			return #id >= 1 and #id <= 40 and string.match(id, "^[%w_]+$") ~= nil
+		end
+	end
+	return false
+end
+
+-- The record attributes as text, for gate serve; nil in a copy (a copy has no landed record).
+local function gateAttrs(): { [string]: string }?
+	if IS_COPY then
+		return nil
+	end
+	local out = {}
+	for name, value in ServerStorage:GetAttributes() do
+		if isRecordAttr(name) and (type(value) == "string" or type(value) == "number") then
+			out[name] = tostring(value)
+		end
+	end
+	return out
+end
+
+-- Server time in seconds (PC clocks drift from it); the PC clock only if Studio has none.
+local function serverNow(): number
+	local ok, t = pcall(function()
+		return workspace:GetServerTimeNow()
+	end)
+	if ok and type(t) == "number" and t > 1e9 then
+		return t
+	end
+	return DateTime.now().UnixTimestampMillis / 1000
+end
 
 local function say(msg: string)
 	print("[Gate] " .. msg)
@@ -288,10 +543,12 @@ local function begin(): boolean
 		placeName = game.Name,
 		userId = userId,
 		client = CLIENT,
+		gateAttrs = gateAttrs(),
 	}
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
+	body.features = { "test" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -335,14 +592,21 @@ local function post(
 	for id in pendingRemoved do
 		table.insert(removed, id)
 	end
-	local ok, code, v = request("POST", "scripts", {
+	local body: { [string]: any } = {
 		session = forSession,
 		scripts = batch,
 		folders = folderBatch,
 		removed = removed,
 		claims = claimsNow(),
 		initialDone = initialDone,
-	})
+		gateAttrs = gateAttrs(),
+	}
+	local edits = editCount
+	local playing = playingNow()
+	if IS_COPY then
+		body.activity = { playing = playing, edits = edits }
+	end
+	local ok, code, v = request("POST", "scripts", body)
 	if session ~= forSession then
 		return false -- stopped or restarted while the request was out
 	end
@@ -359,6 +623,8 @@ local function post(
 	for _, id in removed do
 		pendingRemoved[id] = nil
 	end
+	editCount = math.max(0, editCount - edits)
+	reportedPlaying = playing
 	for i, inst in insts do
 		sentSource[inst] = batch[i].source
 		sentKey[inst] = keys[i]
@@ -503,6 +769,7 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 		or #folderBatch > 0
 		or next(pendingRemoved) ~= nil
 		or os.clock() - lastSent > HEARTBEAT_SECONDS
+		or (IS_COPY and (editCount > 0 or playingNow() ~= reportedPlaying))
 	then
 		if not flush(true) then
 			return false
@@ -878,10 +1145,120 @@ local function applyOp(op: any): (string?, boolean?)
 	return "unknown op " .. tostring(op.op)
 end
 
+local function attrText(name: string): string?
+	local v = ServerStorage:GetAttribute(name)
+	if type(v) == "string" or type(v) == "number" then
+		return tostring(v)
+	end
+	return nil
+end
+
+-- A lease's landId, if it is one and holds at `now` (unreadable or expired: free).
+local function leaseHolder(text: string?, now: number): string?
+	if not text then
+		return nil
+	end
+	local ok, lease = pcall(HttpService.JSONDecode, HttpService, text)
+	if not ok or type(lease) ~= "table" or type(lease["until"]) ~= "number" or lease["until"] <= now then
+		return nil
+	end
+	return if type(lease.landId) == "string" then lease.landId else ""
+end
+
+-- One record op (`gate land`, see src/record.rs). Never yields. Returns ok and the answer.
+local function applyRecordOp(op: any, now: number): (boolean, { [string]: any })
+	local function check(name: any): boolean
+		return type(name) == "string" and isRecordAttr(name)
+	end
+	if op.op == "landRead" then
+		local values = {}
+		for _, name in op.names do
+			if check(name) then
+				values[name] = attrText(name)
+			end
+		end
+		return true, { values = values }
+	elseif op.op == "landLease" then
+		if not (check(op.name) and string.sub(op.name, 1, 14) == "GateLandLease_") then
+			return false, { reason = "not a lease attribute" }
+		end
+		local cur = attrText(op.name)
+		local holder = leaseHolder(cur, now)
+		if holder ~= nil and holder ~= op.landId then
+			return false, { reason = "held", value = cur }
+		end
+		local text = HttpService:JSONEncode({ holder = op.holder, landId = op.landId, ["until"] = now + op.ttl })
+		ServerStorage:SetAttribute(op.name, text)
+		return true, { value = text }
+	elseif op.op == "landRelease" then
+		if not (check(op.name) and string.sub(op.name, 1, 14) == "GateLandLease_") then
+			return false, { reason = "not a lease attribute" }
+		end
+		local cur = attrText(op.name)
+		if cur == nil then
+			return true, {}
+		end
+		local ok, lease = pcall(HttpService.JSONDecode, HttpService, cur)
+		if ok and type(lease) == "table" and lease.landId == op.landId then
+			ServerStorage:SetAttribute(op.name, nil)
+			return true, {}
+		end
+		return false, { reason = "not ours", value = cur }
+	elseif op.op == "landRecord" then
+		if not (check(op.name) and check(op.lease)) or type(op.value) ~= "table" then
+			return false, { reason = "bad landRecord" }
+		end
+		local lease = attrText(op.lease)
+		local okL, l = pcall(HttpService.JSONDecode, HttpService, lease or "")
+		if not (okL and type(l) == "table" and l.landId == op.landId) then
+			return false, { reason = "lease lost", value = lease }
+		end
+		local cur = attrText(op.name)
+		if cur ~= op.expect then
+			return false, { reason = "record changed", value = cur }
+		end
+		local record = op.value
+		record.at = now
+		local text = HttpService:JSONEncode(record)
+		ServerStorage:SetAttribute(op.name, text)
+		return true, { value = text }
+	elseif op.op == "landMinGate" then
+		local cur = attrText(MIN_GATE)
+		if cur ~= op.expect then
+			return false, { reason = "min gate changed", value = cur }
+		end
+		ServerStorage:SetAttribute(MIN_GATE, op.value)
+		return true, { value = op.value }
+	end
+	return false, { reason = "unknown record op " .. tostring(op.op) }
+end
+
+-- A record job: every op in one step, no yield, stopping at the first that fails.
+local function applyRecord(ops: { any }): { any }
+	local results = {}
+	local now = serverNow()
+	local failed = false
+	for i, op in ops do
+		if failed then
+			results[i] = { ok = false, reason = "skipped", now = now }
+			continue
+		end
+		local okCall, ok, answer = pcall(applyRecordOp, op, now)
+		if not okCall then
+			ok, answer = false, { reason = "error: " .. tostring(ok) }
+		end
+		answer.ok = ok
+		answer.now = now
+		results[i] = answer
+		failed = not ok
+	end
+	return results
+end
+
 -- Applies a queued push, if any. Returns the job's results to report, or nil.
 -- Stops at the first op after Gate is turned off, restarted or loses the session; that op and
 -- the rest are reported as not applied.
-local function takePush(forSession: string, myGeneration: number): (number?, { any }?)
+local function takePush(forSession: string, myGeneration: number): (number?, { any }?, boolean?)
 	local ok, code, v = request("GET", "outbox?session=" .. HttpService:UrlEncode(forSession))
 	if not ok then
 		if code == 409 and session == forSession then
@@ -889,8 +1266,43 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 		end
 		return nil, nil
 	end
+	if type(v) == "table" and type(v.test) == "table" then
+		-- gate test: run the tests in run mode, beside the poll loop (it is the heartbeat).
+		-- Only ever in a test place: never run test code in a real place or an agent's copy.
+		if not (IS_COPY and string.match(COPY_ID, "^test%-")) then
+			warn("[Gate] ignored a gate test request: this isn't a gate test place")
+			return nil, nil
+		end
+		local args = v.test
+		task.spawn(function()
+			say("gate test: running Jest in run mode")
+			local okRun, res = pcall(function()
+				return StudioTestService:ExecuteRunModeAsync({ gate = args })
+			end)
+			local result = nil
+			if not okRun then
+				result = { error = "ExecuteRunModeAsync failed: " .. tostring(res) }
+			elseif type(res) == "table" and type(res.gateResult) == "table" then
+				result = res.gateResult
+			end
+			if result then
+				request("POST", "test/result", { id = args.id, nonce = args.nonce, result = result, via = "edit" })
+			end
+		end)
+		return nil, nil
+	end
 	if type(v) ~= "table" or type(v.job) ~= "number" or type(v.ops) ~= "table" then
 		return nil, nil
+	end
+	if v.record then
+		if IS_COPY or not (running and generation == myGeneration and session == forSession) then
+			local results = {}
+			for i in v.ops do
+				results[i] = { ok = false, reason = if IS_COPY then "a copy has no landed record" else "Gate was turned off" }
+			end
+			return v.job, results, true
+		end
+		return v.job, applyRecord(v.ops), true
 	end
 	local results = {}
 	local applied, failed = 0, 0
@@ -949,6 +1361,8 @@ local function start()
 			end
 		end
 		table.insert(connections, svc.DescendantAdded:Connect(track))
+		table.insert(connections, svc.DescendantAdded:Connect(noteEdit))
+		table.insert(connections, svc.DescendantRemoving:Connect(noteEdit))
 	end
 	task.spawn(function()
 		local lastSweep = 0
@@ -962,8 +1376,13 @@ local function start()
 					return
 				end
 				local forSession = session :: string
-				local job, results = takePush(forSession, my)
-				if job then
+				local job, results, isRecord = takePush(forSession, my)
+				if job and isRecord then
+					-- No scripts changed: report at once, with the attributes as they are now.
+					if session == forSession then
+						request("POST", "applied", { session = forSession, job = job, results = results, gateAttrs = gateAttrs() })
+					end
+				elseif job then
 					-- Mirror the result first (new scripts are already tracked through
 					-- DescendantAdded), so gate's view and the next push see the new stamps
 					-- before the push counts as done. Retry a failed sweep once; if the mirror

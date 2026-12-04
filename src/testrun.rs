@@ -1,0 +1,866 @@
+//! `gate test`: runs a project's Jest specs in a fresh one-shot test place, in a hidden Studio
+//! held by `gate serve`. Design: docs/design/place-copies.md section 6.
+//!
+//! How a run goes (serve, [`run`]):
+//! 1. A test copy `test-<n>` is made from gate's blank template ([`TEMPLATE`]) with the copy
+//!    marker (source place 0) and registered with `kind: "test"` and no worktree, so `gate push`
+//!    never routes to it.
+//! 2. Its hidden Studio starts like any copy (`Studios::up`); its Gate plugin `begin`s with
+//!    `features: ["test"]`.
+//! 3. Once the plugin's first upload is done, serve pushes the test project into the copy. That
+//!    push alone gets the test changes ([`prepare`]): the roblox-ts#3011 RuntimeLib patch and a
+//!    `jest.config` module under each test root. The project's files and every real place are
+//!    never touched; no merge bases are kept for it.
+//! 4. Serve sends the plugin a `test` outbox op; the plugin calls
+//!    `StudioTestService:ExecuteRunModeAsync({gate = args})`. The Gate plugin in the run-mode
+//!    DataModel runs Jest (`runCLI`) and posts a compact result to `POST /gate/test/result`,
+//!    then calls `EndTest`; the edit-mode plugin posts what `ExecuteRunModeAsync` returned too
+//!    (the first result wins).
+//! 5. Serve kills the Studio and removes the copy, on every path (pass, fail, timeout, error).
+//!
+//! Routes: `POST /gate/test` (start, returns `{id}`), `GET /gate/test?id=` (the run so far; the
+//! CLI polls it), `POST /gate/test/result` (the plugin).
+
+use crate::copies::{CopyEntry, CopyState, Copies};
+use crate::project::{DInst, Desired};
+use crate::server::Gate;
+use crate::studios::Studios;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The blank place every test place starts from (`examples/gen-test-template.rs`).
+pub const TEMPLATE: &[u8] = include_bytes!("../assets/test-template.rbxl");
+
+/// The copy `kind` of a test place.
+pub const KIND: &str = "test";
+
+/// What a plugin that can run tests says in `begin`'s `features`.
+pub const FEATURE: &str = "test";
+
+/// The line RuntimeLib's "multiple TS runtimes" check starts with (roblox-ts#3011).
+pub const RUNTIME_ANCHOR: &str = "\t\tif _G[module] then\n";
+/// What the test place gets instead.
+pub const RUNTIME_PATCH: &str = "\t\tif false then -- roblox-ts#3011: Jest sandboxes re-register\n";
+const PATCHED_MARK: &str = "if false then -- roblox-ts#3011";
+
+/// Name of the config module Jest reads from each test root.
+pub const JEST_CONFIG: &str = "jest.config";
+
+/// The `jest.config` gate puts under a test root that has none.
+pub const JEST_CONFIG_SOURCE: &str = "-- gate test: written into the test place only\nreturn {\n\ttestMatch = { \"**/*.spec\", \"**/*.test\" },\n\ttestPathIgnorePatterns = { \"/node_modules/\" },\n}\n";
+
+/// Default run timeout (from the start of the run, after the push).
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long the push of the test project may take to be applied.
+const PUSH_WAIT: Duration = Duration::from_secs(300);
+
+// ---------------------------------------------------------------------------------------------
+// The project side (pure)
+
+fn is_spec_name(name: &str) -> bool {
+    name.ends_with(".spec") || name.ends_with(".test")
+}
+
+/// Paths inside packages, never test roots.
+fn in_packages(path: &[String]) -> bool {
+    path.iter().any(|s| s == "node_modules" || s == "rbxts_include" || s.starts_with('@'))
+}
+
+/// The spec modules of a project (`*.spec`/`*.test` ModuleScripts outside packages).
+fn specs(d: &Desired) -> impl Iterator<Item = (&Vec<String>, &DInst)> {
+    d.insts.iter().filter(|(p, i)| i.class == "ModuleScript" && p.last().is_some_and(|n| is_spec_name(n)) && !in_packages(p))
+}
+
+/// The mount a spec belongs to: the longest `$path` node above it.
+fn root_of<'a>(d: &'a Desired, spec: &[String]) -> Option<&'a Vec<String>> {
+    d.mounts.iter().filter(|m| m.len() < spec.len() && spec.starts_with(m)).max_by_key(|m| m.len())
+}
+
+/// The test roots: every mount holding a spec module. Err when the project has none.
+pub fn roots(d: &Desired) -> Result<Vec<Vec<String>>, String> {
+    let mut out: Vec<Vec<String>> = specs(d).filter_map(|(p, _)| root_of(d, p).cloned()).collect();
+    out.sort();
+    out.dedup();
+    if out.is_empty() {
+        return Err(format!(
+            "{} has no spec modules (ModuleScripts named *.spec or *.test, outside node_modules), so there is nothing to test. Build first (the specs are compiled into the project's out folder)",
+            d.name
+        ));
+    }
+    Ok(out)
+}
+
+/// Patches every RuntimeLib under `rbxts_include` for Jest (roblox-ts#3011): Jest loads each
+/// spec in its own sandbox, each runs RuntimeLib again, and its "multiple TS runtimes" check
+/// then fails every spec file after the first. Already patched files (a project that points at
+/// jest-roblox's patched copy) are left as they are. Returns how many it patched.
+pub fn patch_runtime(d: &mut Desired) -> Result<usize, String> {
+    let mut n = 0;
+    for (path, inst) in d.insts.iter_mut() {
+        if inst.class != "ModuleScript" || path.last().map(String::as_str) != Some("RuntimeLib") || !path.iter().any(|s| s == "rbxts_include") {
+            continue;
+        }
+        let Some(src) = inst.source.as_mut() else { continue };
+        if src.contains(PATCHED_MARK) {
+            continue;
+        }
+        if !src.contains(RUNTIME_ANCHOR) {
+            let file = inst.file.as_deref().map(|f| f.display().to_string()).unwrap_or_else(|| path.join("."));
+            return Err(format!(
+                "{file}: RuntimeLib changed, so gate test can't apply the roblox-ts#3011 patch (it looks for `if _G[module] then`). Re-check roblox-ts#3011 and update gate"
+            ));
+        }
+        *src = src.replacen(RUNTIME_ANCHOR, RUNTIME_PATCH, 1);
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Everything a test place gets that the project doesn't have: the RuntimeLib patch and a
+/// `jest.config` under each test root that has none. Only ever applied to a test copy's push.
+pub fn prepare(d: &mut Desired) -> Result<(), String> {
+    let roots = roots(d)?;
+    patch_runtime(d)?;
+    for r in roots {
+        let mut p = r.clone();
+        p.push(JEST_CONFIG.into());
+        d.insts.entry(p).or_insert(DInst { class: "ModuleScript".into(), source: Some(JEST_CONFIG_SOURCE.into()), file: None });
+    }
+    Ok(())
+}
+
+/// Where Jest is in the test place, as `Service/child/...`: the project's `jest.config.json`
+/// `jestPath` when it has one, else `@rbxts/jest/src`, else a `Jest` module under `@rbxts-js`.
+pub fn jest_path(d: &Desired) -> Result<String, String> {
+    if let Ok(text) = std::fs::read_to_string(d.root.join("jest.config.json")) {
+        if let Some(p) = serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("jestPath").and_then(Value::as_str).map(String::from)) {
+            return Ok(p);
+        }
+    }
+    let ends = |p: &Vec<String>, tail: &[&str]| p.len() >= tail.len() && p[p.len() - tail.len()..].iter().zip(tail).all(|(a, b)| a == b);
+    let found = d
+        .insts
+        .iter()
+        .find(|(p, i)| i.class == "ModuleScript" && ends(p, &["@rbxts", "jest", "src"]))
+        .or_else(|| d.insts.iter().find(|(p, i)| i.class == "ModuleScript" && p.last().is_some_and(|n| n == "Jest") && p.iter().any(|s| s == "@rbxts-js")));
+    match found {
+        Some((p, _)) => Ok(p.join("/")),
+        None => Err(format!(
+            "{} has no Jest: add @rbxts/jest (and @rbxts/jest-globals) to the package's devDependencies and map node_modules/@rbxts and node_modules/@rbxts-js into rbxts_include, as test.project.json in roblox-ts-template does",
+            d.name
+        )),
+    }
+}
+
+/// A regex matching `s` literally.
+fn escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if "\\^$.|?*+()[]{}-".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `a/b/../c` -> `a/c`, forward slashes, lowercase (Windows paths).
+fn norm(p: &Path) -> String {
+    let mut parts: Vec<String> = vec![];
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => parts.push(other.as_os_str().to_string_lossy().trim_end_matches(['\\', '/']).to_string()),
+        }
+    }
+    parts.join("/").replace('\\', "/").to_lowercase()
+}
+
+fn strip_ext(s: &str) -> &str {
+    for ext in [".tsx", ".ts", ".luau", ".lua"] {
+        if let Some(x) = s.strip_suffix(ext) {
+            return x;
+        }
+    }
+    s
+}
+
+/// What the run is limited to.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// Jest `testPathPattern`s (regexes, any of them matches).
+    pub patterns: Vec<String>,
+    /// The test roots to run (a subset of [`roots`] when every path named specs in some roots).
+    pub roots: Vec<Vec<String>>,
+}
+
+/// Turns `gate test` path arguments into Jest path patterns. A path (relative to `cwd`) that is
+/// a spec file or a folder of them, in `out/` or in the TypeScript `src/` it is compiled from,
+/// becomes a pattern for exactly those spec modules (Jest names a test by its instance path
+/// below the root, `TS/ecs/spin.spec`), and the run only loads the roots holding them. Anything
+/// else is passed to Jest as a regex as given, over every root.
+pub fn filter(d: &Desired, cwd: &Path, paths: &[String]) -> Result<Filter, String> {
+    let all = roots(d)?;
+    if paths.is_empty() {
+        return Ok(Filter { patterns: vec![], roots: all });
+    }
+    let root = norm(&std::path::absolute(&d.root).unwrap_or(d.root.clone()));
+    let mut patterns = vec![];
+    let mut used: Vec<Vec<String>> = vec![];
+    let mut raw = false;
+    for p in paths {
+        let abs = norm(&std::path::absolute(cwd.join(p)).unwrap_or(cwd.join(p)));
+        let abs = strip_ext(&abs).to_string();
+        let mut wants = vec![abs.clone()];
+        if let Some(rest) = abs.strip_prefix(&format!("{root}/src")) {
+            if rest.is_empty() || rest.starts_with('/') {
+                wants.push(format!("{root}/out{rest}"));
+            }
+        }
+        let mut hit = false;
+        for (path, inst) in specs(d) {
+            let Some(f) = inst.file.as_deref() else { continue };
+            let f = norm(f);
+            let f = strip_ext(&f);
+            if !wants.iter().any(|w| f == w || f.starts_with(&format!("{w}/"))) {
+                continue;
+            }
+            let Some(r) = root_of(d, path) else { continue };
+            hit = true;
+            let rel: Vec<String> = path[r.len() - 1..].iter().map(|s| escape(s)).collect();
+            patterns.push(format!("(^|/){}$", rel.join("/")));
+            if !used.contains(r) {
+                used.push(r.clone());
+            }
+        }
+        if !hit {
+            raw = true;
+            patterns.push(p.clone());
+        }
+    }
+    patterns.sort();
+    patterns.dedup();
+    used.sort();
+    Ok(Filter { patterns, roots: if raw { all } else { used } })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The result
+
+/// The exit code a finished run means: 0 every test passed, 2 a test or a spec file failed,
+/// 1 it couldn't run (an error, or no tests ran at all).
+pub fn exit_code(run: &Value) -> i32 {
+    if run["error"].is_string() {
+        return 1;
+    }
+    let n = |k: &str| run[k].as_u64().unwrap_or(0);
+    if n("numFailed") > 0 || n("numFailedSuites") > 0 {
+        return 2;
+    }
+    if n("numTotal") == 0 {
+        return 1;
+    }
+    0
+}
+
+/// Drops terminal colour codes (Jest's messages carry them).
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' && it.peek() == Some(&'[') {
+            it.next();
+            for d in it.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The plugin's result as `gate test --json` reports it: counts, every test, and the failures
+/// (failed tests and spec files that failed to load) on their own.
+pub fn report(result: &Value) -> Value {
+    let n = |k: &str| result[k].as_u64().unwrap_or(0);
+    let mut tests = vec![];
+    let mut failures = vec![];
+    let mut suite_errors = vec![];
+    for t in result["tests"].as_array().into_iter().flatten() {
+        let msgs: Vec<Value> = t["failureMessages"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|m| json!(strip_ansi(m))).collect();
+        if t["status"] == "failed" {
+            let message = msgs.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+            failures.push(json!({"file": t["file"], "test": t["name"], "message": message}));
+        }
+        tests.push(json!({"file": t["file"], "name": t["name"], "status": t["status"], "failureMessages": msgs, "durationMs": t["durationMs"]}));
+    }
+    for s in result["suites"].as_array().into_iter().flatten() {
+        if let Some(m) = s["error"].as_str().filter(|m| !m.is_empty()) {
+            suite_errors.push(json!({"file": s["file"], "message": strip_ansi(m)}));
+        }
+    }
+    json!({
+        "numPassed": n("numPassed"), "numFailed": n("numFailed"),
+        "numSkipped": n("numPending") + n("numTodo"), "numTotal": n("numTotal"),
+        "numSuites": n("numSuites"), "numFailedSuites": n("numFailedSuites"),
+        "tests": tests, "failures": failures, "suiteErrors": suite_errors,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serve: the runs
+
+/// A test run serve holds.
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub id: String,
+    /// The nonce the plugin's result must carry.
+    pub nonce: String,
+    pub state: &'static str,
+    pub started: Instant,
+    pub boot_ms: Option<u64>,
+    pub push_ms: Option<u64>,
+    pub run_ms: Option<u64>,
+    pub run_started: Option<Instant>,
+    /// The plugin's result, as it posted it.
+    pub result: Option<Value>,
+    pub error: Option<String>,
+    pub project: PathBuf,
+    pub push: Option<Value>,
+}
+
+impl Run {
+    pub fn json(&self) -> Value {
+        let mut v = json!({
+            "id": self.id, "studioName": format!("gate-{}", self.id), "target": format!("copy:{}", self.id),
+            "state": self.state, "project": crate::copies::display_path(&self.project),
+            "bootMs": self.boot_ms, "pushMs": self.push_ms, "runMs": self.run_ms,
+            "ms": self.started.elapsed().as_millis() as u64, "error": self.error,
+        });
+        if let Some(p) = &self.push {
+            v["push"] = p.clone();
+        }
+        if let Some(r) = &self.result {
+            if let (Some(o), Value::Object(rep)) = (v.as_object_mut(), report(r)) {
+                o.extend(rep);
+            }
+        }
+        v
+    }
+}
+
+/// Every test run of this serve (finished ones stay readable).
+#[derive(Default)]
+pub struct Runs {
+    runs: Mutex<BTreeMap<String, Run>>,
+    /// The next test id number: ids are never reused within a serve, so a finished run stays
+    /// readable under its own id.
+    next: Mutex<u64>,
+}
+
+/// A request to start a run (`POST /gate/test`).
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub project: PathBuf,
+    /// Test roots as `Service/child/...`.
+    pub roots: Vec<String>,
+    pub jest_path: String,
+    pub patterns: Vec<String>,
+    pub name_pattern: Option<String>,
+    pub timeout: Duration,
+    /// Wait for a Studio slot instead of failing at once.
+    pub wait: bool,
+}
+
+impl Request {
+    pub fn parse(body: &[u8]) -> Result<Request, String> {
+        let v: Value = serde_json::from_slice(body).map_err(|e| format!("bad test request: {e}"))?;
+        let strings = |k: &str| -> Vec<String> { v[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() };
+        let project = v["project"].as_str().filter(|p| !p.is_empty()).ok_or("the test request names no project file")?;
+        let roots = strings("roots");
+        if roots.is_empty() {
+            return Err("the test request names no test roots (update the gate CLI)".into());
+        }
+        Ok(Request {
+            project: PathBuf::from(project),
+            roots,
+            jest_path: v["jestPath"].as_str().ok_or("the test request names no jestPath (update the gate CLI)")?.to_string(),
+            patterns: strings("testPathPattern"),
+            name_pattern: v["testNamePattern"].as_str().filter(|s| !s.is_empty()).map(String::from),
+            timeout: Duration::from_secs(v["timeoutSecs"].as_u64().unwrap_or(DEFAULT_TIMEOUT.as_secs()).max(1)),
+            wait: v["wait"].as_bool().unwrap_or(false),
+        })
+    }
+}
+
+impl Runs {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Run>> {
+        self.runs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn get(&self, id: &str) -> Option<Value> {
+        self.lock().get(id).map(Run::json)
+    }
+
+    fn update(&self, id: &str, f: impl FnOnce(&mut Run)) {
+        if let Some(r) = self.lock().get_mut(id) {
+            f(r);
+        }
+    }
+
+    fn result_of(&self, id: &str) -> Option<Value> {
+        self.lock().get(id).and_then(|r| r.result.clone())
+    }
+
+    /// `POST /gate/test/result` from a plugin: `{id, nonce, result}`. The first result wins.
+    pub fn post_result(&self, body: &[u8]) -> (u16, Value) {
+        let Ok(v) = serde_json::from_slice::<Value>(body) else { return (400, json!({"error": "bad result"})) };
+        let id = v["id"].as_str().unwrap_or("");
+        let mut runs = self.lock();
+        let Some(r) = runs.get_mut(id) else { return (404, json!({"error": format!("no test run {id}")})) };
+        if v["nonce"].as_str() != Some(r.nonce.as_str()) {
+            return (409, json!({"error": "this result belongs to another run"}));
+        }
+        if r.result.is_some() || r.state == "done" {
+            return (200, json!({"ok": true, "duplicate": true}));
+        }
+        r.result = Some(v["result"].clone());
+        (200, json!({"ok": true}))
+    }
+}
+
+/// `test-<n>`: the first free one from `from` on.
+fn new_test_id(copies: &Copies, reg: &crate::copies::Registry, from: u64) -> String {
+    (from.max(1)..).map(|n| format!("test-{n}")).find(|id| reg.get(id).is_none() && !copies.dir(id).exists()).unwrap()
+}
+
+/// The `n` of `test-<n>`.
+fn id_number(id: &str) -> u64 {
+    id.strip_prefix("test-").and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// Makes and registers a test copy of the template, as `test-<n>` with `n >= from`.
+pub fn create_copy(copies: &Copies, project: &Path, from: u64) -> Result<CopyEntry, String> {
+    copies.update(|reg| {
+        let id = new_test_id(copies, reg, from);
+        let marked = crate::rbxl::set_marker(TEMPLATE, &crate::rbxl::Marker { id: id.clone(), source_place: 0 })?;
+        let file = copies.file(&id);
+        if let Err(e) = crate::copies::write_atomic(&file, &marked) {
+            let _ = std::fs::remove_dir_all(copies.dir(&id));
+            return Err(e);
+        }
+        let mut extra = Map::new();
+        extra.insert("kind".into(), json!(KIND));
+        let entry = CopyEntry {
+            id,
+            file,
+            source_place: 0,
+            version: None,
+            base: "test-template".into(),
+            worktree: None,
+            commit: None,
+            project: Some(project.to_path_buf()),
+            created: crate::auth::iso(crate::auth::now()),
+            state: CopyState::Down,
+            pid: None,
+            extra,
+        };
+        reg.copies.push(entry.clone());
+        Ok(entry)
+    })
+}
+
+/// Whether a registered copy is a one-shot test place.
+pub fn is_test(c: &CopyEntry) -> bool {
+    c.extra.get("kind").and_then(Value::as_str) == Some(KIND)
+}
+
+/// Serve start (after the orphan sweep killed their Studios): test copies a dead serve left
+/// behind are removed, with the lock file a killed Studio leaves.
+pub fn remove_stale(copies: &Copies) -> Vec<String> {
+    let Ok(reg) = copies.load() else { return vec![] };
+    reg.copies
+        .iter()
+        .filter(|c| is_test(c))
+        .filter(|c| {
+            let _ = std::fs::remove_file(c.lock_file());
+            copies.remove(&c.id).is_ok()
+        })
+        .map(|c| c.id.clone())
+        .collect()
+}
+
+/// Finished runs kept readable.
+const KEEP_RUNS: usize = 32;
+
+/// `POST /gate/test`: makes the test copy, registers the run and starts it on its own thread.
+pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
+    let req = match Request::parse(body) {
+        Ok(r) => r,
+        Err(e) => return (400, json!({"error": e})),
+    };
+    let (studios, runs, elsewhere) = {
+        let g = gate.lock().unwrap();
+        (g.studios.clone(), g.tests.clone(), g.copies_elsewhere.clone())
+    };
+    let Some(st) = studios else {
+        let why = elsewhere.unwrap_or_else(|| "this gate serve runs no copies".into());
+        return (409, json!({"error": format!("gate test needs the gate serve that runs copies: {why}")}));
+    };
+    if !req.project.is_file() {
+        return (400, json!({"error": format!("project file {} doesn't exist", req.project.display())}));
+    }
+    // Ids are never reused within a serve: a finished run stays readable under its id.
+    let entry = {
+        let mut next = runs.next.lock().unwrap_or_else(|e| e.into_inner());
+        match create_copy(&st.copies, &req.project, *next) {
+            Ok(e) => {
+                *next = id_number(&e.id) + 1;
+                e
+            }
+            Err(e) => return (500, json!({"error": format!("couldn't make the test place: {e}")})),
+        }
+    };
+    let id = entry.id.clone();
+    let mut nonce_bytes = [0u8; 12];
+    let _ = getrandom::getrandom(&mut nonce_bytes);
+    let run = Run {
+        id: id.clone(),
+        nonce: nonce_bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        state: "starting",
+        started: Instant::now(),
+        boot_ms: None,
+        push_ms: None,
+        run_ms: None,
+        run_started: None,
+        result: None,
+        error: None,
+        project: req.project.clone(),
+        push: None,
+    };
+    let reply = run.json();
+    {
+        let mut all = runs.lock();
+        all.insert(id.clone(), run);
+        // drop the oldest finished runs (their ids are never handed out again)
+        let mut done: Vec<(Instant, String)> = all.values().filter(|r| r.state == "done").map(|r| (r.started, r.id.clone())).collect();
+        if done.len() > KEEP_RUNS {
+            done.sort();
+            for (_, old) in &done[..done.len() - KEEP_RUNS] {
+                all.remove(old);
+            }
+        }
+    }
+    let gate = gate.clone();
+    std::thread::spawn(move || {
+        // A panic in the run still ends it (the Studio killed, the run `done`), never a run
+        // that hangs until the CLI's own deadline with a Studio still held.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drive(&gate, &st, &runs, &id, &req)))
+            .unwrap_or_else(|_| Err("gate serve hit an internal error during the test run (see serve's output); run gate test again".into()));
+        // Every path ends here: Studio killed, copy and session gone.
+        st.down(&id);
+        if let Err(e) = st.copies.remove(&id) {
+            eprintln!("gate: test {id}: couldn't remove its copy: {e}");
+        }
+        gate.lock().unwrap_or_else(|e| e.into_inner()).forget_copy(&id);
+        runs.update(&id, |r| {
+            if let Err(e) = outcome {
+                r.error.get_or_insert(e);
+            }
+            if r.result.is_none() && r.error.is_none() {
+                r.error = Some("the test run ended without a result".into());
+            }
+            r.state = "done";
+        });
+    });
+    (200, reply)
+}
+
+fn wait_for(timeout: Duration, mut f: impl FnMut() -> Option<Result<(), String>>) -> Option<Result<(), String>> {
+    let t = Instant::now();
+    loop {
+        if let Some(r) = f() {
+            return Some(r);
+        }
+        if t.elapsed() >= timeout {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Why a held test Studio went away, for the error.
+fn gone(st: &Studios, id: &str) -> String {
+    let (_, list) = st.list();
+    let kill = list["copies"].as_array().into_iter().flatten().find(|c| c["id"] == id).and_then(|c| c["lastKill"].as_str().map(String::from));
+    match kill {
+        Some(k) => format!("the test Studio stopped: {k}"),
+        None => "the test Studio stopped before the run finished".into(),
+    }
+}
+
+/// One run, start to result. Err is what went wrong (exit 1).
+fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Request) -> Result<(), String> {
+    // 1. Studio, waiting for a slot when asked
+    let slot_wait = Instant::now();
+    loop {
+        let (code, v) = st.up(id);
+        if code == 200 {
+            break;
+        }
+        let msg = v["error"].as_str().unwrap_or("couldn't start the test Studio").to_string();
+        if req.wait && v["retry"] == true && slot_wait.elapsed() < Duration::from_secs(600) {
+            runs.update(id, |r| r.state = "waiting");
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+        return Err(msg);
+    }
+    runs.update(id, |r| r.state = "booting");
+    let booted = Instant::now();
+    let target = crate::server::Target::Copy(id.to_string());
+    // 2. the plugin begins and finishes its first upload (the watchdog's boot timeout kills a
+    //    Studio whose plugin never begins)
+    let up = wait_for(st.cfg.boot_timeout + Duration::from_secs(60), || {
+        if st.hold(id) == crate::studios::Hold::NotHeld {
+            return Some(Err(gone(st, id)));
+        }
+        let g = gate.lock().unwrap();
+        match g.sessions.get(&target) {
+            Some(s) if s.initial_done => Some(if s.features.iter().any(|f| f == FEATURE) {
+                Ok(())
+            } else {
+                Err("the Gate plugin in the test Studio can't run tests (it is older than this gate). Run gate plugin install; copy Studios load it at their next start".into())
+            }),
+            _ => None,
+        }
+    });
+    match up {
+        Some(r) => r?,
+        None => return Err(format!("the test Studio's Gate plugin didn't connect within {} s", (st.cfg.boot_timeout + Duration::from_secs(60)).as_secs())),
+    }
+    runs.update(id, |r| {
+        r.boot_ms = Some(booted.elapsed().as_millis() as u64);
+        r.state = "pushing";
+    });
+    // 3. the project, with the test changes
+    let pushed = Instant::now();
+    let body = json!({"project": req.project.to_string_lossy(), "copy": id}).to_string();
+    let report = loop {
+        let (code, v) = crate::server::push(gate, body.as_bytes());
+        if code == 409 && v["retry"] == true && pushed.elapsed() < Duration::from_secs(120) {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        if code != 200 {
+            return Err(format!("couldn't push the project into the test place: {}", v["error"].as_str().unwrap_or("?")));
+        }
+        break v;
+    };
+    let job = report["job"].as_u64();
+    let mut report = report;
+    if let Some(job) = job {
+        let done = wait_for(PUSH_WAIT, || {
+            if st.hold(id) == crate::studios::Hold::NotHeld {
+                return Some(Err(gone(st, id)));
+            }
+            let r = gate.lock().unwrap().job_report(job)?;
+            match r["state"].as_str() {
+                Some("done") | Some("failed") => {
+                    report = r;
+                    Some(Ok(()))
+                }
+                _ => None,
+            }
+        });
+        match done {
+            Some(r) => r?,
+            None => return Err(format!("the test Studio didn't apply the push within {} s", PUSH_WAIT.as_secs())),
+        }
+    }
+    let failed = report["failed"].as_array().map_or(0, Vec::len) + report["refused"].as_array().map_or(0, Vec::len);
+    runs.update(id, |r| {
+        r.push_ms = Some(pushed.elapsed().as_millis() as u64);
+        r.push = Some(json!({"job": report["job"], "ops": report["ops"], "applied": report["applied"], "failed": report["failed"], "refused": report["refused"]}));
+    });
+    if let Some(e) = report["error"].as_str() {
+        return Err(format!("the push into the test place failed: {e}"));
+    }
+    if failed > 0 {
+        return Err(format!("{failed} scripts of the project didn't go into the test place (see push.failed / push.refused)"));
+    }
+    // 4. run
+    let nonce = runs.lock().get(id).map(|r| r.nonce.clone()).unwrap_or_default();
+    let op = json!({
+        "id": id, "nonce": nonce, "roots": req.roots, "jestPath": req.jest_path,
+        "testPathPattern": req.patterns, "testNamePattern": req.name_pattern,
+        "timeoutSecs": req.timeout.as_secs(),
+    });
+    gate.lock().unwrap().queue_test(id, op);
+    let ran = Instant::now();
+    runs.update(id, |r| {
+        r.state = "running";
+        r.run_started = Some(ran);
+    });
+    let out = wait_for(req.timeout, || {
+        if runs.result_of(id).is_some() {
+            return Some(Ok(()));
+        }
+        if st.hold(id) == crate::studios::Hold::NotHeld {
+            return Some(Err(gone(st, id)));
+        }
+        None
+    });
+    runs.update(id, |r| r.run_ms = Some(ran.elapsed().as_millis() as u64));
+    match out {
+        Some(r) => r?,
+        None => return Err(format!("the tests didn't finish within {} s (--timeout); gate stopped the test Studio", req.timeout.as_secs())),
+    }
+    if let Some(e) = runs.result_of(id).and_then(|r| r["error"].as_str().map(String::from)) {
+        return Err(format!("the test place couldn't run Jest: {e}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desired(root: &Path, insts: &[(&str, &str, Option<&str>, Option<&str>)], mounts: &[&str]) -> Desired {
+        let mut d = Desired { name: "t".into(), root: root.to_path_buf(), ..Default::default() };
+        for (path, class, src, file) in insts {
+            let p: Vec<String> = path.split('/').map(String::from).collect();
+            d.insts.insert(p, DInst { class: (*class).into(), source: src.map(String::from), file: file.map(|f| root.join(f)) });
+        }
+        d.mounts = mounts.iter().map(|m| m.split('/').map(String::from).collect()).collect();
+        d
+    }
+
+    fn sample(root: &Path) -> Desired {
+        desired(
+            root,
+            &[
+                ("ReplicatedStorage/TS", "Folder", None, None),
+                ("ReplicatedStorage/TS/ecs", "Folder", None, None),
+                ("ReplicatedStorage/TS/ecs/spin.spec", "ModuleScript", Some("x"), Some("out/shared/ecs/spin.spec.luau")),
+                ("ReplicatedStorage/TS/ecs/spin", "ModuleScript", Some("x"), Some("out/shared/ecs/spin.luau")),
+                ("ServerScriptService/TS/data/utils.spec", "ModuleScript", Some("x"), Some("out/server/data/utils.spec.luau")),
+                ("ReplicatedStorage/rbxts_include/RuntimeLib", "ModuleScript", Some("local x\n\t\tif _G[module] then\n\t\t\terror()\n"), Some("include/RuntimeLib.lua")),
+                ("ReplicatedStorage/rbxts_include/node_modules/@rbxts/jest/src", "ModuleScript", Some("j"), None),
+                ("ReplicatedStorage/rbxts_include/node_modules/@rbxts/x/a.spec", "ModuleScript", Some("j"), None),
+            ],
+            &["ReplicatedStorage/TS", "ServerScriptService/TS", "ReplicatedStorage/rbxts_include", "ReplicatedStorage/rbxts_include/node_modules/@rbxts"],
+        )
+    }
+
+    fn v(s: &str) -> Vec<String> {
+        s.split('/').map(String::from).collect()
+    }
+
+    #[test]
+    fn roots_are_the_mounts_holding_specs_outside_packages() {
+        let d = sample(Path::new("C:/p"));
+        assert_eq!(roots(&d).unwrap(), vec![v("ReplicatedStorage/TS"), v("ServerScriptService/TS")]);
+        let empty = desired(Path::new("C:/p"), &[("ReplicatedStorage/TS/a", "ModuleScript", Some("x"), None)], &["ReplicatedStorage/TS"]);
+        assert!(roots(&empty).unwrap_err().contains("no spec modules"));
+    }
+
+    #[test]
+    fn prepare_patches_runtime_and_adds_configs_once() {
+        let mut d = sample(Path::new("C:/p"));
+        d.insts.insert(v("ServerScriptService/TS/jest.config"), DInst { class: "ModuleScript".into(), source: Some("return {mine=true}".into()), file: None });
+        prepare(&mut d).unwrap();
+        let rt = d.insts[&v("ReplicatedStorage/rbxts_include/RuntimeLib")].source.clone().unwrap();
+        assert_eq!(rt, "local x\n\t\tif false then -- roblox-ts#3011: Jest sandboxes re-register\n\t\t\terror()\n");
+        assert_eq!(d.insts[&v("ReplicatedStorage/TS/jest.config")].source.as_deref(), Some(JEST_CONFIG_SOURCE));
+        // a project's own config is kept
+        assert_eq!(d.insts[&v("ServerScriptService/TS/jest.config")].source.as_deref(), Some("return {mine=true}"));
+        // already patched (jest-roblox's .jest-roblox/include): left alone
+        let before = d.insts.clone();
+        prepare(&mut d).unwrap();
+        assert_eq!(d.insts, before);
+    }
+
+    #[test]
+    fn a_changed_runtime_lib_is_refused() {
+        let mut d = sample(Path::new("C:/p"));
+        d.insts.get_mut(&v("ReplicatedStorage/rbxts_include/RuntimeLib")).unwrap().source = Some("if _G[module] ~= nil then\n".into());
+        let e = prepare(&mut d).unwrap_err();
+        assert!(e.contains("RuntimeLib changed") && e.contains("roblox-ts#3011") && e.contains("RuntimeLib.lua"), "{e}");
+        // a project without roblox-ts has nothing to patch
+        let mut plain = desired(Path::new("C:/p"), &[("ReplicatedStorage/T/a.spec", "ModuleScript", Some("x"), None)], &["ReplicatedStorage/T"]);
+        assert_eq!(patch_runtime(&mut plain).unwrap(), 0);
+    }
+
+    #[test]
+    fn jest_is_found_in_the_packages() {
+        let d = sample(Path::new("Z:/no/such/dir"));
+        assert_eq!(jest_path(&d).unwrap(), "ReplicatedStorage/rbxts_include/node_modules/@rbxts/jest/src");
+        let none = desired(Path::new("Z:/no/such/dir"), &[], &[]);
+        assert!(jest_path(&none).unwrap_err().contains("@rbxts/jest"));
+    }
+
+    #[test]
+    fn paths_become_patterns_for_their_specs() {
+        let root = Path::new("C:/p");
+        let d = sample(root);
+        // a TypeScript source file, from the project folder
+        let f = filter(&d, root, &["src/shared/ecs/spin.spec.ts".into()]).unwrap();
+        assert_eq!(f, Filter { patterns: vec![r"(^|/)TS/ecs/spin\.spec$".into()], roots: vec![v("ReplicatedStorage/TS")] });
+        // a folder, from a subfolder, and an out file
+        let f = filter(&d, &root.join("src"), &["shared".into(), "../out/server/data/utils.spec.luau".into()]).unwrap();
+        assert_eq!(f.roots, vec![v("ReplicatedStorage/TS"), v("ServerScriptService/TS")]);
+        assert_eq!(f.patterns.len(), 2);
+        // anything else is Jest's regex, over every root
+        let f = filter(&d, root, &["spin".into()]).unwrap();
+        assert_eq!(f, Filter { patterns: vec!["spin".into()], roots: vec![v("ReplicatedStorage/TS"), v("ServerScriptService/TS")] });
+        assert_eq!(filter(&d, root, &[]).unwrap().patterns, Vec::<String>::new());
+    }
+
+    #[test]
+    fn exit_codes_and_report() {
+        let result = json!({
+            "numPassed": 1, "numFailed": 1, "numPending": 1, "numTodo": 0, "numTotal": 3, "numSuites": 2, "numFailedSuites": 1,
+            "tests": [
+                {"file": "TS/a.spec", "name": "a works", "status": "passed", "failureMessages": [], "durationMs": 2},
+                {"file": "TS/a.spec", "name": "a breaks", "status": "failed", "failureMessages": ["\u{1b}[31mexpected\u{1b}[39m 1"], "durationMs": 1},
+            ],
+            "suites": [{"file": "TS/b.spec", "error": "boom"}, {"file": "TS/a.spec"}],
+        });
+        let r = report(&result);
+        assert_eq!((r["numPassed"].as_u64(), r["numFailed"].as_u64(), r["numSkipped"].as_u64()), (Some(1), Some(1), Some(1)));
+        assert_eq!(r["failures"], json!([{"file": "TS/a.spec", "test": "a breaks", "message": "expected 1"}]));
+        assert_eq!(r["suiteErrors"], json!([{"file": "TS/b.spec", "message": "boom"}]));
+        assert_eq!(exit_code(&r), 2);
+        assert_eq!(exit_code(&json!({"numPassed": 3, "numTotal": 3})), 0);
+        assert_eq!(exit_code(&json!({"numTotal": 0})), 1, "no tests ran");
+        assert_eq!(exit_code(&json!({"numTotal": 2, "numFailedSuites": 1})), 2, "a spec file failed to load");
+        assert_eq!(exit_code(&json!({"error": "x", "numTotal": 2})), 1);
+    }
+
+    #[test]
+    fn template_is_a_place_with_a_marker_slot() {
+        let marked = crate::rbxl::set_marker(TEMPLATE, &crate::rbxl::Marker { id: "test-1".into(), source_place: 0 }).unwrap();
+        assert_eq!(crate::rbxl::read_marker(&marked).unwrap(), Some(crate::rbxl::Marker { id: "test-1".into(), source_place: 0 }));
+        let dom = rbx_binary::from_reader(TEMPLATE).unwrap();
+        let svc = |name: &str| dom.root().children().iter().map(|r| dom.get_by_ref(*r).unwrap()).find(|i| i.class == name).unwrap_or_else(|| panic!("no {name}"));
+        for s in ["Workspace", "ReplicatedStorage", "ServerStorage", "ReplicatedFirst", "StarterGui", "StarterPack"] {
+            svc(s);
+        }
+        let sss = svc("ServerScriptService");
+        assert_eq!(sss.properties.get(&rbx_dom_weak::ustr("LoadStringEnabled")), Some(&rbx_dom_weak::types::Variant::Bool(true)));
+        let sp = svc("StarterPlayer");
+        let kids: Vec<&str> = sp.children().iter().map(|r| dom.get_by_ref(*r).unwrap().class.as_str()).collect();
+        assert!(kids.contains(&"StarterPlayerScripts") && kids.contains(&"StarterCharacterScripts"), "{kids:?}");
+    }
+}
