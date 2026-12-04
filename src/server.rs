@@ -145,15 +145,17 @@
 //!   {id, nonce, result}` (plugin) delivers the result; the first one wins.
 //!
 //! Protocol 7 adds the event log, for the Gate panel in the real place's Studio:
-//! - `GET /gate/events?since=<seq>` -> `{events: [{seq, at, level, text}], next}`: what serve saw
+//! - `GET /gate/events?since=<seq>` -> `{events: [{seq, at, level, text}], next, serve}`: what serve saw
 //!   happen, oldest first (`events`, the last 500 kept): plugin sessions connected, refused and
 //!   gone quiet; pushes queued, applied (with counts) and refused; the landed record written;
 //!   world jobs; `gate test` runs started and their results; copy Studios starting, stopped (and
 //!   why: watchdog, boot timeout, exited) and stuck; mirror commits; mirror and git errors.
 //!   `seq` counts up from 1 for the serve's life, `at` is unix seconds, `level` is `info` or
 //!   `warn`. Ask again with `since=<next>` for only the new ones; a `since` beyond `next` (an
-//!   earlier serve's) answers from the oldest kept. Older serves answer 404: the panel then shows
-//!   no serve events.
+//!   earlier serve's) answers from the oldest kept. `serve` identifies this serve process (its
+//!   start, unix milliseconds): when it changes, the caller's `since` belonged to an earlier
+//!   serve and it asks again from 0. Older serves answer 404: the panel then shows no serve
+//!   events.
 //! - Job reports (`gate push --json`, `gate status`) gain `queuedAt` and `finishedAt` (unix
 //!   seconds; `finishedAt` null while in flight). Additive.
 
@@ -1291,7 +1293,9 @@ impl Gate {
         // A job sent to the old session may never be reported: close it (a late report from
         // that session is still taken, see `applied`).
         if let Some(mut j) = self.jobs.remove(&target) {
-            j.give_up("Studio reconnected before the push was applied; push again");
+            let why = "Studio reconnected before the push was applied; push again";
+            j.give_up(why);
+            self.events().warn(format!("{} {} to {target} failed: {why}", job_noun(&j), j.id));
             self.archive(j);
         }
         let held = match (&target, &self.studios) {
@@ -1993,7 +1997,9 @@ impl Gate {
         self.test_ops.remove(id);
         let _ = std::fs::remove_dir_all(test_objects(id));
         if let Some(mut j) = self.jobs.remove(&t) {
-            j.give_up("the test place was stopped");
+            let why = "the test place was stopped";
+            j.give_up(why);
+            self.events().warn(format!("{} {} to {t} failed: {why}", job_noun(&j), j.id));
             self.archive(j);
         }
     }
@@ -2031,8 +2037,10 @@ impl Gate {
             j.late_ok = false;
             j.error = None;
             j.finished_at = Some(SystemTime::now());
-            if let Some((_, line)) = done_line(j) {
-                self.events().info(format!("{line} (late)"));
+            match done_line(j) {
+                Some((true, line)) => self.events().warn(format!("{line} (late)")),
+                Some((false, line)) => self.events().info(format!("{line} (late)")),
+                None => {}
             }
             return (200, json!({"ok": true, "late": true}));
         }

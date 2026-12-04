@@ -156,7 +156,7 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 }
 ```
 
-Serve also keeps an event log for the Gate panel in Studio: `GET /gate/events?since=<seq>` answers `{events: [{seq, at, level, text}], next}` (last 500; `level` `info` or `warn`; ask again with `since=<next>`). It is for people; agents read `gate status` and the `--json` answers.
+Serve also keeps an event log for the Gate panel in Studio: `GET /gate/events?since=<seq>` answers `{events: [{seq, at, level, text}], next, serve}` (last 500; `level` `info` or `warn`; ask again with `since=<next>`; `serve` names the serve process, and when it changes ask again from 0). It is for people; agents read `gate status` and the `--json` answers.
 
 `copies` and `budget` are as in `gate copy list --json`; each copy also has `session` (its plugin's connection, like a place's: `connected`, `secondsSinceSeen`, `scripts`, `initialDone`, ...; null before its plugin began) and `push` (its last push report). A place is listed when it's bound to a served project or a Studio has connected for it. `connected: true` with `initialDone: true` means the plugin is connected and has sent everything: pushes to it will work. A place with no `placeName` never connected. `gateAttrs` (a connected place; `{}` in a copy) is the place's landed record as its plugin last reported it: every `GateLanded_<repoId>` (who landed what, JSON as in `gate land --json`'s `record`), any `GateLandLease_<repoId>` (a land in progress: `{holder, landId, until}`, server time) and `GateMinGate`.
 

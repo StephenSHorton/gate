@@ -543,6 +543,11 @@ fn late_applied_is_accepted() {
     let s2 = begin(&r, 3);
     let rep = get(&r, &format!("/gate/push?id={id}"));
     assert_eq!(rep["state"], "failed", "{rep}");
+    let texts = |r: &Running| -> Vec<String> {
+        get(r, "/gate/events?since=0")["events"].as_array().unwrap().iter().map(|e| format!("{} {}", e["level"].as_str().unwrap(), e["text"].as_str().unwrap())).collect()
+    };
+    let t = texts(&r);
+    assert!(t.iter().any(|t| t == &format!("warn push {id} to place:3 failed: Studio reconnected before the push was applied; push again")), "{t:#?}");
     let results: Vec<Value> = out["ops"].as_array().unwrap().iter().map(|_| json!({"ok": true})).collect();
     // a session the job never went to can't close it
     let (code, _) = post(&r, "/gate/applied", json!({"session": "someone-else", "job": id, "results": results}));
@@ -555,6 +560,8 @@ fn late_applied_is_accepted() {
     assert_eq!(rep["late"], true, "{rep}");
     assert_eq!(rep["applied"], results.len(), "{rep}");
     assert!(rep["error"].is_null(), "{rep}");
+    let t = texts(&r);
+    assert!(t.iter().any(|t| t.starts_with("info push") && t.ends_with("(late)")), "{t:#?}");
     // a second report for the same job is not taken
     let (code, _) = post(&r, "/gate/applied", json!({"session": s2, "job": id, "results": results}));
     assert_eq!(code, 404);
@@ -1092,7 +1099,9 @@ fn old_plugin_protocol_is_refused_with_what_to_do() {
 #[test]
 fn events_log_sessions_refusals_and_commits() {
     let r = start(Some(100), 50);
-    assert_eq!(get(&r, "/gate/events"), json!({"events": [], "next": 1}));
+    let empty = get(&r, "/gate/events");
+    assert_eq!((&empty["events"], &empty["next"]), (&json!([]), &json!(1)));
+    let serve_id = empty["serve"].as_u64().expect("serve id");
     for _ in 0..3 {
         let (code, _) = post(&r, "/gate/begin", json!({"protocol": gate::PROTOCOL, "placeId": 200, "placeName": "Other"}));
         assert_eq!(code, 409);
@@ -1111,4 +1120,11 @@ fn events_log_sessions_refusals_and_commits() {
     assert_eq!(get(&r, &format!("/gate/events?since={next}"))["events"], json!([]));
     // a since from an earlier serve (beyond next) starts over
     assert_eq!(get(&r, "/gate/events?since=99999")["events"].as_array().unwrap().len(), texts.len());
+    // the serve id stays for this serve; another serve has its own, so a panel holding an
+    // earlier serve's `since` knows to start over
+    assert_eq!(get(&r, "/gate/events?since=3")["serve"].as_u64(), Some(serve_id));
+    std::thread::sleep(Duration::from_millis(5));
+    let other = start(Some(100), 50);
+    let other_id = get(&other, "/gate/events")["serve"].as_u64().expect("serve id");
+    assert_ne!(other_id, serve_id);
 }

@@ -507,24 +507,30 @@ end
 
 -- The panel's shared state: its log ring (this plugin's lines, then serve's events) and the
 -- widget once made. The UI lives in makePanel at the bottom.
-local Panel: { [string]: any } = { lines = {}, widget = nil, onLine = nil }
+-- `serveEvents`: serve's event log is reaching the panel, so lines serve logs too (pushes,
+-- world jobs, reconnects) stay out of the panel's ring (their Output prints stay).
+local Panel: { [string]: any } = { lines = {}, widget = nil, onLine = nil, serveEvents = false }
 local LOG_KEEP = 300
 Panel.count = 0
-function Panel.log(level: string, text: string, at: number?)
+function Panel.log(level: string, text: string, at: number?, dup: boolean?)
 	Panel.count += 1
-	local entry = { at = at or DateTime.now().UnixTimestampMillis / 1000, level = level, text = text, n = Panel.count }
+	local entry = { at = at or DateTime.now().UnixTimestampMillis / 1000, level = level, text = text, n = Panel.count, dup = dup }
 	table.insert(Panel.lines, entry)
 	if #Panel.lines > LOG_KEEP then
 		table.remove(Panel.lines, 1)
 	end
 	if Panel.onLine then
-		Panel.onLine(entry)
+		-- never let the panel break the push or connect path that logged this
+		pcall(Panel.onLine, entry)
 	end
 end
 
-local function say(msg: string)
+-- `servedToo`: serve's event log says the same, so the panel shows serve's line instead.
+local function say(msg: string, servedToo: boolean?)
 	print("[Gate] " .. msg)
-	Panel.log("info", msg)
+	if not (servedToo and Panel.serveEvents) then
+		Panel.log("info", msg, nil, servedToo)
+	end
 end
 
 local function problem(msg: string)
@@ -667,7 +673,7 @@ local function post(
 		problem("gate serve skipped scripts: " .. table.concat(v.errors, "; "))
 	elseif lastProblem then
 		lastProblem = nil
-		say("connected again")
+		say("connected again", true)
 	end
 	lastSent = os.clock()
 	return true
@@ -1985,7 +1991,7 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	else
 		recorded("Gate world " .. tostring(w.kind), body)
 	end
-	say(string.format("world %s %d: %d unit(s)", tostring(w.kind), job, #results))
+	say(string.format("world %s %d: %d unit(s)", tostring(w.kind), job, #results), true)
 	return results
 end
 
@@ -2074,12 +2080,16 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 			end
 		end
 	end)
-	say(string.format("push %d: %d applied%s", v.job, applied, if failed > 0 then ", " .. failed .. " not applied" else ""))
+	say(string.format("push %d: %d applied%s", v.job, applied, if failed > 0 then ", " .. failed .. " not applied" else ""), true)
 	return v.job, results
 end
 
 local toolbar = plugin:CreateToolbar("Gate")
-local button = toolbar:CreateButton("Gate", "Connect this place to gate serve (mirror + push)", "")
+local button = toolbar:CreateButton(
+	"Gate",
+	if IS_COPY then "Connect this place to gate serve (mirror + push)" else "Gate panel",
+	""
+)
 button.ClickableWhenViewportHidden = true
 
 local connections: { RBXScriptConnection } = {}
@@ -2346,7 +2356,24 @@ local function makePanel()
 	}, bg)
 	paint(body, "ScrollBarImageColor3", "ScrollBar")
 	pad(body, 8)
-	new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 12) }, body)
+	local bodyList = new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 12) }, body)
+	-- The log fills what the sections leave (they take at most 55% and scroll past that), so
+	-- its newest lines are always in view.
+	local logArea = new("Frame", { BackgroundTransparency = 1, BorderSizePixel = 0 }, bg)
+	new("UIPadding", {
+		PaddingLeft = UDim.new(0, 8),
+		PaddingRight = UDim.new(0, 8),
+		PaddingBottom = UDim.new(0, 8),
+	}, logArea)
+	local function fit()
+		local h = bg.AbsoluteSize.Y
+		local top = math.min(bodyList.AbsoluteContentSize.Y + 16, math.floor(h * 0.55))
+		body.Size = UDim2.new(1, 0, 0, top)
+		logArea.Position = UDim2.fromOffset(0, top)
+		logArea.Size = UDim2.new(1, 0, 1, -top)
+	end
+	bg:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)
+	bodyList:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(fit)
 
 	-- Header: state, version, the on/off switch, and the current problem.
 	local header = vbox(body, 2, 1)
@@ -2373,8 +2400,8 @@ local function makePanel()
 	local problemLine = text(header, { LayoutOrder = 3, Visible = false }, "ErrorText")
 
 	-- Sections: a title (with a count or a button at its right) over rows.
-	local function section(title: string, order: number): (any, any, any, any)
-		local f = vbox(body, 4, order)
+	local function section(title: string, order: number, parent: Instance?): (any, any, any, any)
+		local f = vbox(parent or body, 4, order)
 		local head = new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 1 }, f)
 		local t = text(head, {
 			Font = Enum.Font.SourceSansBold,
@@ -2428,16 +2455,21 @@ local function makePanel()
 		end
 	end
 
-	local _, _, placeRows = section("Place", 2)
+	local placeSection, _, placeRows = section("Place", 2)
 	local landedSection, _, landedRows = section("Landed", 3)
 	local peopleSection, peopleTitle, peopleRows = section("People here", 4)
 	local agentsSection, agentsTitle, agentsRows = section("Agents on this PC", 5)
-	local _, _, logContent, logHead = section("Log", 6)
+	local logSection, _, logContent, logHead = section("Log", 1, logArea)
+	logSection.AutomaticSize = Enum.AutomaticSize.None
+	logSection.Size = UDim2.fromScale(1, 1)
+	logContent.AutomaticSize = Enum.AutomaticSize.None
+	logContent.Size = UDim2.new(1, 0, 1, -22)
+	fit()
 
 	-- Log: newest at the bottom; follows new lines unless scrolled up.
 	local clear = smallButton(logHead, "Clear", { Size = UDim2.fromOffset(44, 16), Position = UDim2.new(1, -44, 0, 0) })
 	local logFrame = new("ScrollingFrame", {
-		Size = UDim2.new(1, 0, 0, 260),
+		Size = UDim2.fromScale(1, 1),
 		BorderSizePixel = 0,
 		CanvasSize = UDim2.new(),
 		AutomaticCanvasSize = Enum.AutomaticSize.Y,
@@ -2493,6 +2525,7 @@ local function makePanel()
 	local status: any = nil
 	local serveDown = false
 	local nextSeq = 0
+	local serveId: any = nil
 	local dirty = true
 	local me = 0
 	pcall(function()
@@ -2517,7 +2550,9 @@ local function makePanel()
 	end
 	local function ago(secs: number): string
 		secs = math.max(0, math.floor(secs))
-		if secs < 60 then
+		if secs < 5 then
+			return "just now"
+		elseif secs < 60 then
 			return secs .. "s ago"
 		elseif secs < 3600 then
 			return math.floor(secs / 60) .. "m ago"
@@ -2564,55 +2599,101 @@ local function makePanel()
 		return line, failed > 0 or refused > 0 or p.state == "failed"
 	end
 
-	local function poll()
+	local function fetchEvents(): boolean
+		-- an older serve has no event log (404): it just shows none
+		local okE, _, e = request("GET", "events?since=" .. nextSeq)
+		if not (okE and type(e) == "table" and type(e.events) == "table") then
+			Panel.serveEvents = false
+			return true
+		end
+		if e.serve ~= nil and e.serve ~= serveId then
+			local restarted = serveId ~= nil
+			serveId = e.serve
+			if restarted and nextSeq ~= 0 then
+				-- a new serve: our `since` was the old one's, ask it from the start
+				nextSeq = 0
+				return false
+			end
+		end
+		local first = nextSeq == 0
+		Panel.serveEvents = true
+		if first then
+			Panel.onLine = nil -- one rebuild below, not a label per event
+		end
+		for _, ev in e.events do
+			if type(ev) == "table" and type(ev.text) == "string" then
+				Panel.log(if ev.level == "warn" then "warn" else "info", ev.text, tonumber(ev.at))
+			end
+		end
+		if type(e.next) == "number" then
+			nextSeq = e.next
+		end
+		if first then
+			-- serve's history came after this plugin's newer lines: put the log in time order,
+			-- without this plugin's lines that serve logged too
+			local kept = {}
+			for _, entry in Panel.lines do
+				if not entry.dup then
+					table.insert(kept, entry)
+				end
+			end
+			table.sort(kept, function(a, b)
+				if a.at ~= b.at then
+					return a.at < b.at
+				end
+				return a.n < b.n
+			end)
+			Panel.lines = kept
+			clearLabels()
+			for i = math.max(1, #kept - LOG_KEEP + 1), #kept do
+				addLine(kept[i])
+			end
+			Panel.onLine = addLine
+		end
+		return true
+	end
+	local function pollOnce()
 		local ok, code, v = request("GET", "status")
 		if ok and type(v) == "table" then
 			status = v
 			serveDown = false
+			if not fetchEvents() then
+				fetchEvents()
+			end
 		else
 			status = nil
 			serveDown = code == 0
+		end
+	end
+	-- One at a time (the loop and a reopen can both ask); never throws.
+	local polling = false
+	local function poll()
+		if polling then
 			return
 		end
-		-- an older serve has no event log (404): it just shows none
-		local okE, _, e = request("GET", "events?since=" .. nextSeq)
-		if okE and type(e) == "table" and type(e.events) == "table" then
-			local first = nextSeq == 0
-			for _, ev in e.events do
-				if type(ev) == "table" and type(ev.text) == "string" then
-					Panel.log(if ev.level == "warn" then "warn" else "info", ev.text, tonumber(ev.at))
-				end
-			end
-			if type(e.next) == "number" then
-				nextSeq = e.next
-			end
-			if first and #e.events > 0 then
-				-- serve's history came after this plugin's newer lines: put the log in time order
-				table.sort(Panel.lines, function(a, b)
-					if a.at ~= b.at then
-						return a.at < b.at
-					end
-					return a.n < b.n
-				end)
-				clearLabels()
-				for _, entry in Panel.lines do
-					addLine(entry)
-				end
-			end
-		end
+		polling = true
+		pcall(pollOnce)
+		Panel.onLine = addLine
+		polling = false
+		dirty = true
 	end
 
 	-- Drawing --------------------------------------------------------------------------------
 	local function refresh()
 		dirty = false
+		if not running then
+			-- what serve said before going off is stale; the place's own record and Players stay
+			status = nil
+			serveDown = false
+		end
 		-- header
 		local word, tone
 		if not running then
 			word, tone = "Off", "DimmedText"
-		elseif serveDown then
-			word, tone = "Not running (no gate serve)", "DimmedText"
 		elseif session and not lastProblem then
 			word, tone = "Connected", "DiffTextAddition"
+		elseif serveDown then
+			word, tone = "Not running", "DimmedText"
 		elseif lastProblem then
 			word, tone = "Problem", "ErrorText"
 		else
@@ -2624,7 +2705,9 @@ local function makePanel()
 		paint(switch, "BackgroundColor3", if running then "MainButton" else "Button")
 		paint(switch, "TextColor3", if running then "BrightText" else "ButtonText")
 		local subParts = {}
-		if running and status then
+		if running and serveDown and not session then
+			table.insert(subParts, "no gate serve")
+		elseif running and status then
 			local v = "gate " .. tostring(status.gate) .. ", protocol " .. tostring(status.protocol)
 			if status.protocol ~= PROTOCOL then
 				v ..= " (plugin " .. PROTOCOL .. ")"
@@ -2633,7 +2716,8 @@ local function makePanel()
 		end
 		table.insert(subParts, game.Name)
 		sub.Text = table.concat(subParts, "  |  ")
-		problemLine.Visible = running and lastProblem ~= nil
+		-- with serve down the state word already says it
+		problemLine.Visible = running and lastProblem ~= nil and not (serveDown and not session)
 		problemLine.Text = lastProblem or ""
 
 		-- place: serve's view of this place (or, in a test copy, of the copy)
@@ -2681,6 +2765,7 @@ local function makePanel()
 		if status and type(status.lastError) == "string" and not (entry and entry.lastError == status.lastError) then
 			table.insert(rows, { "Serve error", status.lastError, "ErrorText" })
 		end
+		placeSection.Visible = running
 		setRows(placeRows, rows)
 
 		-- landed: the place's own record
@@ -2752,7 +2837,8 @@ local function makePanel()
 		rows = {}
 		local agents = 0
 		for _, c in (status and status.copies) or {} do
-			if type(c) == "table" and c.state ~= "down" and c.state ~= nil then
+			-- only copies serve holds a Studio for (not resting or orphaned ones)
+			if type(c) == "table" and (c.state == "booting" or c.state == "up" or c.state == "stuck") then
 				agents += 1
 				local parts = { tostring(c.state) }
 				if c.playing == true then
@@ -2807,6 +2893,10 @@ local function makePanel()
 	widget:GetPropertyChangedSignal("Enabled"):Connect(function()
 		button:SetActive(widget.Enabled)
 		dirty = true
+		if widget.Enabled and running then
+			-- what it showed when last open is old: ask serve now, not at the next tick
+			task.spawn(poll)
+		end
 	end)
 
 	for _, e in Panel.lines do
@@ -2820,8 +2910,7 @@ local function makePanel()
 	task.spawn(function()
 		while not Panel.unloading do
 			if widget.Enabled and running then
-				pcall(poll)
-				dirty = true
+				poll()
 			end
 			task.wait(2)
 		end
@@ -2829,13 +2918,19 @@ local function makePanel()
 	-- Drawing: at once on changes, else every second (ages, the problem line) while open.
 	task.spawn(function()
 		local last = 0
+		local lastErr = nil
 		while not Panel.unloading do
 			if widget.Enabled and (dirty or os.clock() - last >= 1) then
 				last = os.clock()
 				local ok, err = pcall(refresh)
 				if not ok then
-					warn("[Gate] panel: " .. tostring(err))
+					if tostring(err) ~= lastErr then
+						lastErr = tostring(err)
+						warn("[Gate] panel: " .. lastErr)
+					end
 					task.wait(5)
+				else
+					lastErr = nil
 				end
 			end
 			task.wait(0.2)

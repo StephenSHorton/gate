@@ -29,9 +29,18 @@ struct Ring {
     items: VecDeque<Event>,
 }
 
-#[derive(Default)]
 pub struct Events {
     ring: Mutex<Ring>,
+    /// This serve process (its start, unix milliseconds): a caller whose `since` came from an
+    /// earlier serve sees it change and asks again from 0.
+    serve: u64,
+}
+
+impl Default for Events {
+    fn default() -> Self {
+        let serve = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        Events { ring: Mutex::default(), serve }
+    }
 }
 
 fn now() -> f64 {
@@ -82,10 +91,10 @@ impl Events {
         (r.items.iter().filter(|e| e.seq >= from).cloned().collect(), next)
     }
 
-    /// `GET /gate/events?since=` answer: `{events, next}`.
+    /// `GET /gate/events?since=` answer: `{events, next, serve}`.
     pub fn json_since(&self, since: u64) -> Value {
         let (events, next) = self.since(since);
-        json!({"events": events, "next": next})
+        json!({"events": events, "next": next, "serve": self.serve})
     }
 }
 
@@ -121,6 +130,14 @@ mod tests {
         ev.info("x");
         let (got, next) = ev.since(900);
         assert_eq!((got.len(), next), (1, 2));
+    }
+
+    #[test]
+    fn the_answer_names_this_serve() {
+        let ev = Events::default();
+        let v = ev.json_since(0);
+        assert!(v["serve"].as_u64().is_some_and(|s| s > 0));
+        assert_eq!(v["serve"], ev.json_since(5)["serve"]);
     }
 
     #[test]
