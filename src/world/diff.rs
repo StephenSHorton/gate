@@ -5,7 +5,7 @@
 //! bytes, and when it differs every instance of that class counts as changed on it (4.1).
 
 use super::text::{change_words, enum_of};
-use super::tree::{Node, Tree};
+use super::tree::{same_value, Node, Tree};
 use super::value::{encode, settable};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -48,7 +48,7 @@ pub fn changes(old: &Tree, new: &Tree) -> Vec<Value> {
         let keys: BTreeSet<&String> = o.props.keys().chain(n.props.keys()).collect();
         for k in keys {
             let (a, b) = (o.props.get(k), n.props.get(k));
-            if a != b {
+            if !same_value(a, old, b, new) {
                 out.push(line("prop", path.clone(), g, Some(k), format!("{path}: {k} {}", change_words(a, b, old, new, &n.class, k))));
             }
         }
@@ -133,15 +133,12 @@ pub fn plan(live: &Tree, ours: &Tree) -> Plan {
         let ok: HashMap<(&str, &str), &str> = ours.opaque.iter().map(|o| ((o.class.as_str(), o.prop.as_str()), o.sha.as_str())).collect();
         lk.keys().chain(ok.keys()).filter(|k| lk.get(*k) != ok.get(*k)).map(|k| k.0).collect()
     };
-    // inserted subtrees: only their top goes as an op
-    let mut new_top: Vec<usize> = vec![];
     let is_new = |i: usize| !lb.contains_key(ours.nodes[i].gid.as_deref().unwrap_or(""));
     for (i, n) in ours.nodes.iter().enumerate() {
         let g = gid_of(n);
         if is_new(i) {
             let parent_new = n.parent.is_some_and(is_new);
             if !parent_new {
-                new_top.push(i);
                 inserts.push(json!({"op": "insert", "gid": g, "parent": gid_of(&ours.nodes[n.parent.unwrap_or(0)]), "class": n.class, "path": ours.path(i)}));
             }
             continue;
@@ -167,7 +164,7 @@ pub fn plan(live: &Tree, ours: &Tree) -> Plan {
         let keys: BTreeSet<&String> = l.props.keys().chain(n.props.keys()).collect();
         for k in keys {
             let (lv, ov) = (l.props.get(k), n.props.get(k));
-            if lv == ov {
+            if same_value(lv, live, ov, ours) {
                 continue;
             }
             let Some(e) = settable(&n.class, k) else {
@@ -175,7 +172,7 @@ pub fn plan(live: &Tree, ours: &Tree) -> Plan {
                 break;
             };
             let e = e.or_else(|| enum_of(&n.class, k));
-            let (Some(ov), Some(value)) = (ov, ov.and_then(|v| encode(v, ours, e))) else {
+            let Some(value) = ov.and_then(|v| encode(v, ours, e)) else {
                 can = false;
                 break;
             };
@@ -189,7 +186,6 @@ pub fn plan(live: &Tree, ours: &Tree) -> Plan {
                 },
                 None => json!({"t": "any"}),
             };
-            let _ = ov;
             ops.push(json!({"op": "set", "gid": g, "prop": k, "value": value, "expect": expect}));
         }
         if can {
@@ -237,7 +233,6 @@ pub fn plan(live: &Tree, ours: &Tree) -> Plan {
         }
         deletes.push(json!({"op": "delete", "gid": g, "class": l.class, "name": l.name, "parent": gid_of(&live.nodes[l.parent.unwrap_or(0)]), "path": live.path(i)}));
     }
-    let _ = new_top;
     let mut ops = inserts;
     ops.extend(moves);
     ops.extend(replaces);

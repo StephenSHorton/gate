@@ -156,6 +156,16 @@ impl Tree {
         self.refs.get(r).copied()
     }
 
+    /// What a reference points at, comparable across trees: the target's `GateId` (its path
+    /// when it has none), `""` for nil, `None` outside the unit.
+    pub fn ref_key(&self, r: &Ref) -> Option<String> {
+        if r.is_none() {
+            return Some(String::new());
+        }
+        let i = self.node_of_ref(r)?;
+        Some(self.nodes[i].gid.clone().unwrap_or_else(|| format!("path:{}", self.path(i))))
+    }
+
     /// `GateId` -> node, for ids held by exactly one node.
     pub fn by_gid(&self) -> HashMap<&str, usize> {
         let mut count: HashMap<&str, usize> = HashMap::new();
@@ -199,7 +209,18 @@ impl Tree {
     pub fn unit_id(&self) -> Option<String> {
         match self.nodes.first()?.attrs.get(GATE_UNIT)? {
             Variant::String(s) => Some(s.clone()),
+            Variant::BinaryString(b) => std::str::from_utf8(b.as_ref()).ok().map(String::from),
             _ => None,
         }
+    }
+}
+
+/// Whether two values (of `ta` and `tb`) are the same: exactly, references by their target.
+pub fn same_value(a: Option<&Variant>, ta: &Tree, b: Option<&Variant>, tb: &Tree) -> bool {
+    match (a, b) {
+        (Some(Variant::Ref(x)), Some(Variant::Ref(y))) => ta.ref_key(x) == tb.ref_key(y),
+        // the cached face is the engine's (filled in when the font loads), not an edit
+        (Some(Variant::Font(x)), Some(Variant::Font(y))) => (&x.family, x.weight, x.style) == (&y.family, y.weight, y.style),
+        _ => a == b,
     }
 }

@@ -548,7 +548,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test" }
+	body.features = { "test", "world" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -1255,6 +1255,695 @@ local function applyRecord(ops: { any }): { any }
 	return results
 end
 
+-- ChangeHistory: every push, record and world job that writes runs in its own recording
+-- (W-S10), so it is one undo step of its own and never folds into someone's open recording.
+-- Waits up to 3 s for another recording (an MCP call's, say) to finish; then writes without one.
+local function recorded(name: string, fn: () -> ...any): ...any
+	local id = nil
+	local t0 = os.clock()
+	while true do
+		local ok, r = pcall(ChangeHistoryService.TryBeginRecording, ChangeHistoryService, name)
+		if not ok then
+			break
+		end
+		id = r
+		if id or os.clock() - t0 > 3 then
+			break
+		end
+		task.wait(0.1)
+	end
+	local res = table.pack(pcall(fn))
+	if id then
+		pcall(ChangeHistoryService.FinishRecording, ChangeHistoryService, id, Enum.FinishRecordingOperation.Commit)
+	end
+	if not res[1] then
+		error(res[2], 0)
+	end
+	return table.unpack(res, 2, res.n)
+end
+
+-- World (`gate world`, design world.md W2/W3; copies only). A unit is an instance tree whose
+-- root carries attribute and tag GateUnit = <unit id>; every instance in it carries GateId.
+-- Jobs come as the outbox's {job, world = {kind, units}}:
+--   read:  per unit, the settled serialization (uploaded to world/blob), its fingerprint and
+--          the copy's stamp (ServerStorage.GateWorld attribute Stamps, JSON {unit: fp}: the
+--          fingerprint after the last pull or push, so gate tells edits made in the copy).
+--   pull:  marks the instance at the unit's path if no instance is marked yet, gives ids
+--          (POST world/ids with the scan; gate decides), serializes, uploads, stamps.
+--   apply: ops (insert, move, replace, set, attr, tags, delete; each a compare-and-swap), or the
+--          whole unit (whole, insertUnit) from the file gate sends (GET world/blob); then
+--          serializes, uploads and stamps.
+-- The serialization counts once two in a row agree (0.5 s apart), as W-S1 found.
+local CollectionService = game:GetService("CollectionService")
+local SerializationService = game:GetService("SerializationService")
+local GATE_ID = "GateId"
+local GATE_UNIT = "GateUnit"
+local WORLD_FOLDER = "GateWorld"
+-- Written together with the joints off, so welded parts don't drag each other (W-S2 step 3).
+local ASSEMBLY = { CFrame = true, C0 = true, C1 = true, PivotOffset = true }
+-- Reference properties re-pointed after inserts and replaces (from the file's instances, or
+-- from a replaced instance, to the copy's instance with the same GateId).
+local REF_PROPS = { "Part0", "Part1", "PrimaryPart", "Attachment0", "Attachment1", "Adornee", "Value" }
+
+local function requestRaw(method: string, path: string, body: string?): (boolean, number, string)
+	local ok, res = pcall(HttpService.RequestAsync, HttpService, {
+		Url = BASE .. path,
+		Method = method,
+		Headers = { ["Content-Type"] = "application/octet-stream" },
+		Body = body,
+	})
+	if not ok then
+		return false, 0, tostring(res)
+	end
+	return res.Success, res.StatusCode, res.Body
+end
+
+local function pathOf(i: Instance): string
+	local names = {}
+	local at: Instance? = i
+	while at and at ~= game do
+		table.insert(names, 1, at.Name)
+		at = at.Parent
+	end
+	return table.concat(names, ".")
+end
+
+-- FNV-1a over the bytes, and the length: tells a changed serialization apart.
+local function fingerprint(b: buffer): string
+	local h = 2166136261
+	for i = 0, buffer.len(b) - 1 do
+		h = bit32.bxor(h, buffer.readu8(b, i))
+		-- h * 16777619 mod 2^32, without losing bits in a double
+		h = (bit32.lshift(h, 24) + h * 403) % 4294967296
+	end
+	return string.format("%08x-%d", h, buffer.len(b))
+end
+
+local function serializeSettled(root: Instance): buffer
+	local prev = SerializationService:SerializeInstancesAsync({ root })
+	for _ = 1, 20 do
+		task.wait(0.5)
+		local cur = SerializationService:SerializeInstancesAsync({ root })
+		if buffer.tostring(cur) == buffer.tostring(prev) then
+			return cur
+		end
+		prev = cur
+	end
+	return prev
+end
+
+local function stamps(): { [string]: string }
+	local f = ServerStorage:FindFirstChild(WORLD_FOLDER)
+	local text = f and f:GetAttribute("Stamps")
+	local t = nil
+	if type(text) == "string" then
+		pcall(function()
+			t = HttpService:JSONDecode(text)
+		end)
+	end
+	return if type(t) == "table" then t else {}
+end
+
+local function setStamp(unit: string, fp: string)
+	local f = ServerStorage:FindFirstChild(WORLD_FOLDER)
+	if not f then
+		f = Instance.new("Configuration")
+		f.Name = WORLD_FOLDER
+		f.Parent = ServerStorage
+	end
+	local t = stamps()
+	t[unit] = fp
+	f:SetAttribute("Stamps", HttpService:JSONEncode(t))
+end
+
+local function resolveUnitPath(path: string): (Instance?, string?)
+	local parts = string.split(path, ".")
+	local cur: Instance? = nil
+	pcall(function()
+		cur = game:FindService(parts[1])
+	end)
+	cur = cur or game:FindFirstChild(parts[1])
+	if not cur then
+		return nil, nil
+	end
+	for i = 2, #parts do
+		local hits, found = 0, nil
+		for _, c in (cur :: Instance):GetChildren() do
+			if c.Name == parts[i] then
+				hits += 1
+				found = c
+			end
+		end
+		if hits == 0 then
+			return nil, nil
+		elseif hits > 1 then
+			return nil, hits .. " instances are at " .. table.concat(parts, ".", 1, i) .. ": rename all but one"
+		end
+		cur = found
+	end
+	return cur, nil
+end
+
+-- The unit's root in this place: the one instance marked with its id, else (with `adopt`) the
+-- instance at its path, which it then marks.
+local function findUnit(u: any, adopt: boolean): (Instance?, string?)
+	local marked = {}
+	for _, i in CollectionService:GetTagged(GATE_UNIT) do
+		if i:GetAttribute(GATE_UNIT) == u.id and i:IsDescendantOf(game) then
+			table.insert(marked, i)
+		end
+	end
+	if #marked > 1 then
+		local paths = {}
+		for _, i in marked do
+			table.insert(paths, pathOf(i))
+		end
+		return nil, "several instances are marked as unit " .. u.id .. " (" .. table.concat(paths, ", ") .. "): remove the extra ones (or their GateUnit tag)"
+	elseif #marked == 1 then
+		return marked[1], nil
+	end
+	local at, why = resolveUnitPath(u.path)
+	if why or not at then
+		return nil, why
+	end
+	local other = at:GetAttribute(GATE_UNIT)
+	if type(other) == "string" and other ~= "" and other ~= u.id then
+		return nil, u.path .. " is marked as unit " .. other .. ", not " .. u.id
+	end
+	if not adopt then
+		return nil, "the instance at " .. u.path .. " isn't marked as unit " .. u.id .. " yet: gate world pull " .. u.id .. " marks it and pulls it"
+	end
+	at:SetAttribute(GATE_UNIT, u.id)
+	CollectionService:AddTag(at, GATE_UNIT)
+	return at, nil
+end
+
+local function upload(forSession: string, job: number, unit: string, b: buffer)
+	local s = buffer.tostring(b)
+	local parts = math.max(1, math.ceil(#s / CHUNK_BYTES))
+	for p = 0, parts - 1 do
+		local q = string.format("world/blob?session=%s&job=%d&unit=%s&part=%d&parts=%d", HttpService:UrlEncode(forSession), job, HttpService:UrlEncode(unit), p, parts)
+		local ok, code, body = requestRaw("POST", q, string.sub(s, p * CHUNK_BYTES + 1, (p + 1) * CHUNK_BYTES))
+		if not ok then
+			error("uploading unit " .. unit .. " to gate serve failed (" .. tostring(code) .. "): " .. tostring(body), 0)
+		end
+	end
+end
+
+-- The unit as the worktree's file has it, deserialized (not parented).
+local function download(forSession: string, job: number, unit: string): Instance
+	local q = string.format("world/blob?session=%s&job=%d&unit=%s", HttpService:UrlEncode(forSession), job, HttpService:UrlEncode(unit))
+	local ok, code, body = requestRaw("GET", q, nil)
+	if not ok then
+		error("fetching unit " .. unit .. "'s file from gate serve failed (" .. tostring(code) .. "): " .. tostring(body), 0)
+	end
+	local list = SerializationService:DeserializeInstancesAsync(buffer.fromstring(body))
+	assert(#list == 1, "the file of unit " .. unit .. " holds " .. #list .. " root instances, not one")
+	return list[1]
+end
+
+-- The instances that serialize (Archivable ones under Archivable parents), parent first.
+local function scan(root: Instance): ({ any }, { Instance })
+	local nodes, insts = {}, {}
+	local function visit(i: Instance, parent: number)
+		if not i.Archivable then
+			return
+		end
+		table.insert(insts, i)
+		local idx = #insts - 1
+		local g = i:GetAttribute(GATE_ID)
+		table.insert(nodes, { name = i.Name, class = i.ClassName, gid = if type(g) == "string" then g else nil, parent = parent })
+		for _, c in i:GetChildren() do
+			visit(c, idx)
+		end
+	end
+	visit(root, -1)
+	return nodes, insts
+end
+
+local function byGid(root: Instance): { [string]: Instance }
+	local m = {}
+	local function add(i: Instance)
+		local g = i:GetAttribute(GATE_ID)
+		if type(g) == "string" and m[g] == nil then
+			m[g] = i
+		end
+	end
+	add(root)
+	for _, d in root:GetDescendants() do
+		add(d)
+	end
+	return m
+end
+
+local function num(x: any): number
+	if type(x) == "number" then
+		return x
+	elseif x == "inf" then
+		return math.huge
+	elseif x == "-inf" then
+		return -math.huge
+	elseif x == "nan" then
+		return 0 / 0
+	end
+	return assert(tonumber(x), "not a number: " .. tostring(x))
+end
+
+-- A tagged value (see src/world/value.rs) as a Luau value; refs through `live` (GateId -> the
+-- copy's instance).
+local function decodeValue(tv: any, live: { [string]: Instance }): any
+	if tv == nil then
+		return nil
+	end
+	local t, v = tv.t, tv.v
+	if t == "bool" or t == "str" or t == "int" then
+		return v
+	elseif t == "num" then
+		return num(v)
+	elseif t == "content" then
+		return if v == nil then Content.none else Content.fromUri(v)
+	elseif t == "V2" then
+		return Vector2.new(num(v[1]), num(v[2]))
+	elseif t == "V3" then
+		return Vector3.new(num(v[1]), num(v[2]), num(v[3]))
+	elseif t == "V2i16" then
+		return Vector2int16.new(v[1], v[2])
+	elseif t == "V3i16" then
+		return Vector3int16.new(v[1], v[2], v[3])
+	elseif t == "CF" then
+		local c = {}
+		for i = 1, 12 do
+			c[i] = num(v[i])
+		end
+		return CFrame.new(table.unpack(c))
+	elseif t == "C3" then
+		return Color3.new(num(v[1]), num(v[2]), num(v[3]))
+	elseif t == "C3u8" then
+		return Color3.fromRGB(v[1], v[2], v[3])
+	elseif t == "BC" then
+		return BrickColor.new(v)
+	elseif t == "enum" then
+		return (Enum :: any)[tv.e]:FromValue(v)
+	elseif t == "UD" then
+		return UDim.new(num(v[1]), v[2])
+	elseif t == "UD2" then
+		return UDim2.new(num(v[1]), v[2], num(v[3]), v[4])
+	elseif t == "Rect" then
+		return Rect.new(num(v[1]), num(v[2]), num(v[3]), num(v[4]))
+	elseif t == "NR" then
+		return NumberRange.new(num(v[1]), num(v[2]))
+	elseif t == "NS" then
+		local k = {}
+		for _, p in v do
+			table.insert(k, NumberSequenceKeypoint.new(num(p[1]), num(p[2]), num(p[3])))
+		end
+		return NumberSequence.new(k)
+	elseif t == "CS" then
+		local k = {}
+		for _, p in v do
+			table.insert(k, ColorSequenceKeypoint.new(num(p[1]), Color3.new(num(p[2]), num(p[3]), num(p[4]))))
+		end
+		return ColorSequence.new(k)
+	elseif t == "Font" then
+		return Font.new(v[1], Enum.FontWeight:FromValue(v[2]), Enum.FontStyle:FromValue(v[3]))
+	elseif t == "PP" then
+		if v == nil then
+			return nil
+		end
+		local ok, pp = pcall(PhysicalProperties.new, num(v[1]), num(v[2]), num(v[3]), num(v[4]), num(v[5]), num(v[6]))
+		return if ok then pp else PhysicalProperties.new(num(v[1]), num(v[2]), num(v[3]), num(v[4]), num(v[5]))
+	elseif t == "ref" then
+		if v == nil then
+			return nil
+		end
+		return assert(live[v], "the reference target " .. tostring(v) .. " isn't in the copy's unit")
+	end
+	error("unknown value type " .. tostring(t), 0)
+end
+
+local function keypointsSame(a: any, b: any, fields: { string }): boolean
+	if #a.Keypoints ~= #b.Keypoints then
+		return false
+	end
+	for i, k in a.Keypoints do
+		for _, f in fields do
+			if k[f] ~= b.Keypoints[i][f] then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+-- Whether `cur` (read from Studio) is exactly what the tagged `tv` describes (`want` decoded).
+local function sameAs(cur: any, tv: any, want: any): boolean
+	local t = tv.t
+	if t == "any" then
+		return true
+	elseif t == "C3u8" then
+		return typeof(cur) == "Color3" and math.round(cur.R * 255) == tv.v[1] and math.round(cur.G * 255) == tv.v[2] and math.round(cur.B * 255) == tv.v[3]
+	elseif t == "enum" then
+		return typeof(cur) == "EnumItem" and cur.Value == tv.v
+	elseif t == "num" then
+		return cur == want or (cur ~= cur and want ~= want)
+	elseif t == "content" then
+		return typeof(cur) == "Content" and cur.Uri == want.Uri
+	elseif t == "NS" then
+		return typeof(cur) == "NumberSequence" and keypointsSame(cur, want, { "Time", "Value", "Envelope" })
+	elseif t == "CS" then
+		return typeof(cur) == "ColorSequence" and keypointsSame(cur, want, { "Time", "Value" })
+	elseif t == "PP" then
+		if cur == nil or want == nil then
+			return cur == want
+		end
+		return cur.Density == want.Density and cur.Friction == want.Friction and cur.Elasticity == want.Elasticity
+			and cur.FrictionWeight == want.FrictionWeight and cur.ElasticityWeight == want.ElasticityWeight
+	elseif t == "Font" then
+		return typeof(cur) == "Font" and cur.Family == want.Family and cur.Weight == want.Weight and cur.Style == want.Style
+	end
+	return cur == want
+end
+
+local function gidOf(i: Instance?): string?
+	if not i then
+		return nil
+	end
+	local g = i:GetAttribute(GATE_ID)
+	return if type(g) == "string" then g else nil
+end
+
+-- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes;
+-- the assembly sets together with the joints off). Returns one result per op.
+local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { any }
+	local live = byGid(root)
+	local file = if ours then byGid(ours) else {}
+	local results = {}
+	local function track(i: Instance)
+		local g = gidOf(i)
+		if g then
+			live[g] = i
+		end
+		for _, d in i:GetDescendants() do
+			g = gidOf(d)
+			if g then
+				live[g] = d
+			end
+		end
+	end
+	local function setOne(op: any): string?
+		local inst = live[op.gid]
+		if not inst then
+			return "not in the copy's unit"
+		end
+		local okRead, cur = pcall(function()
+			return (inst :: any)[op.prop]
+		end)
+		if not okRead then
+			return "can't read " .. op.prop
+		end
+		if not sameAs(cur, op.expect, decodeValue(op.expect, live)) then
+			return op.prop .. " changed in the copy meanwhile"
+		end
+		return nil
+	end
+	local function one(op: any): string?
+		local kind = op.op
+		local inst = live[op.gid]
+		if kind == "insert" then
+			if inst then
+				return "already in the copy's unit"
+			end
+			local src, parent = file[op.gid], live[op.parent]
+			if not src then
+				return "the file has no instance " .. op.gid
+			elseif not parent then
+				return "its parent " .. tostring(op.parent) .. " isn't in the copy's unit"
+			end
+			local c = src:Clone()
+			if not c then
+				return "can't clone it (not Archivable)"
+			end
+			c.Parent = parent
+			track(c)
+		elseif not inst then
+			return "not in the copy's unit"
+		elseif kind == "move" then
+			if gidOf(inst.Parent) ~= op.expect then
+				return "moved in the copy meanwhile"
+			end
+			local parent = live[op.parent]
+			if not parent then
+				return "the new parent " .. tostring(op.parent) .. " isn't in the copy's unit"
+			end
+			inst.Parent = parent
+		elseif kind == "replace" then
+			local src = file[op.gid]
+			if not src then
+				return "the file has no instance " .. op.gid
+			end
+			local new = src:Clone()
+			if not new then
+				return "can't clone it (not Archivable)"
+			end
+			for _, c in new:GetChildren() do
+				c:Destroy()
+			end
+			new.Parent = inst.Parent
+			for _, c in inst:GetChildren() do
+				c.Parent = new
+			end
+			inst:Destroy()
+			live[op.gid] = new
+		elseif kind == "set" then
+			local why = setOne(op)
+			if why then
+				return why
+			end
+			local v = decodeValue(op.value, live);
+			(inst :: any)[op.prop] = v
+		elseif kind == "attr" then
+			local cur = inst:GetAttribute(op.name)
+			if op.expect == nil then
+				if cur ~= nil then
+					return "attribute " .. op.name .. " was added in the copy meanwhile"
+				end
+			elseif not sameAs(cur, op.expect, decodeValue(op.expect, live)) then
+				return "attribute " .. op.name .. " changed in the copy meanwhile"
+			end
+			inst:SetAttribute(op.name, decodeValue(op.value, live))
+		elseif kind == "tags" then
+			local cur = inst:GetTags()
+			table.sort(cur)
+			local want = op.expect or {}
+			if table.concat(cur, "\0") ~= table.concat(want, "\0") then
+				return "tags changed in the copy meanwhile"
+			end
+			local keep = {}
+			for _, t in op.value do
+				keep[t] = true
+			end
+			for _, t in cur do
+				if not keep[t] then
+					inst:RemoveTag(t)
+				end
+			end
+			for _, t in op.value do
+				if not inst:HasTag(t) then
+					inst:AddTag(t)
+				end
+			end
+		elseif kind == "delete" then
+			if inst.ClassName ~= op.class or inst.Name ~= op.name or gidOf(inst.Parent) ~= op.parent then
+				return "changed in the copy meanwhile"
+			end
+			inst:Destroy()
+			live[op.gid] = nil
+		else
+			return "unknown op " .. tostring(kind)
+		end
+		return nil
+	end
+	local function run(i: number, op: any)
+		local ok, why = pcall(one, op)
+		if not ok then
+			why = "error: " .. cleanMessage(why)
+		end
+		results[i] = if why then { ok = false, reason = why } else { ok = true }
+	end
+	local assembly, deletes = {}, {}
+	for i, op in ops do
+		if op.op == "set" and ASSEMBLY[op.prop] then
+			table.insert(assembly, i)
+		elseif op.op == "delete" then
+			table.insert(deletes, i)
+		else
+			run(i, op)
+		end
+	end
+	if #assembly > 0 then
+		-- check every expect first; write all or none, with the unit's joints off meanwhile
+		local why = nil
+		for _, i in assembly do
+			local ok, w = pcall(setOne, ops[i])
+			why = why or (if ok then w else "error: " .. cleanMessage(w))
+		end
+		if why then
+			for _, i in assembly do
+				results[i] = { ok = false, reason = "assembly group not written: " .. why }
+			end
+		else
+			local off = {}
+			for _, d in root:GetDescendants() do
+				if d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint") then
+					local okE, enabled = pcall(function()
+						return (d :: any).Enabled
+					end)
+					if okE and enabled then
+						(d :: any).Enabled = false
+						table.insert(off, d)
+					end
+				end
+			end
+			for _, i in assembly do
+				local ok, err = pcall(function()
+					(live[ops[i].gid] :: any)[ops[i].prop] = decodeValue(ops[i].value, live)
+				end)
+				results[i] = if ok then { ok = true } else { ok = false, reason = "error: " .. cleanMessage(err) }
+			end
+			for _, d in off do
+				(d :: any).Enabled = true
+			end
+		end
+	end
+	for _, i in deletes do
+		run(i, ops[i])
+	end
+	-- references still pointing at the file's instances or at replaced ones
+	local all = root:GetDescendants()
+	table.insert(all, root)
+	for _, d in all do
+		for _, prop in REF_PROPS do
+			pcall(function()
+				local v = (d :: any)[prop]
+				if typeof(v) == "Instance" and not v:IsDescendantOf(game) then
+					local target = live[gidOf(v) or ""]
+					if target then
+						(d :: any)[prop] = target
+					end
+				end
+			end)
+		end
+	end
+	return results
+end
+
+-- One unit of a world job. Returns its result for gate serve.
+local function worldUnit(forSession: string, job: number, kind: string, u: any): { [string]: any }
+	local root, why = findUnit(u, kind == "pull")
+	local r: { [string]: any } = { unit = u.id }
+	if kind == "apply" and (u.insertUnit or u.whole) then
+		local ours = download(forSession, job, u.id)
+		if u.insertUnit then
+			if root or why then
+				error(why or ("unit " .. u.id .. " is already in the copy at " .. pathOf(root :: Instance)), 0)
+			end
+			local parts = string.split(u.path, ".")
+			local parent: Instance? = nil
+			pcall(function()
+				parent = game:FindService(parts[1])
+			end)
+			parent = parent or game:FindFirstChild(parts[1])
+			assert(parent, "the place has no " .. parts[1])
+			for i = 2, #parts - 1 do
+				local nextOne = (parent :: Instance):FindFirstChild(parts[i])
+				if not nextOne then
+					nextOne = Instance.new("Folder")
+					nextOne.Name = parts[i];
+					(nextOne :: Instance):SetAttribute(DIR_MARK, true)
+					nextOne.Parent = parent
+				end
+				parent = nextOne
+			end
+			ours.Name = parts[#parts]
+			ours.Parent = parent
+		else
+			if not root then
+				error(why or ("unit " .. u.id .. " isn't in the copy"), 0)
+			end
+			if u.expectFp and fingerprint(serializeSettled(root :: Instance)) ~= u.expectFp then
+				error("unit " .. u.id .. " changed in the copy since gate read it; run the command again", 0)
+			end
+			ours.Parent = (root :: Instance).Parent;
+			(root :: Instance):Destroy()
+		end
+		root = ours
+		r.results = {}
+	elseif not root then
+		r.found = false
+		r.why = why
+		return r
+	elseif kind == "pull" then
+		local nodes, insts = scan(root :: Instance)
+		local ok, code, v = request("POST", "world/ids", { session = forSession, job = job, unit = u.id, nodes = nodes })
+		if not ok or type(v) ~= "table" then
+			error("gate serve didn't give ids (" .. tostring(code) .. "): " .. tostring(if type(v) == "table" then v.error else v), 0)
+		end
+		for _, pair in v.set or {} do
+			insts[pair[1] + 1]:SetAttribute(GATE_ID, pair[2])
+		end
+		local refused = {}
+		for _, pair in v.refused or {} do
+			table.insert(refused, { path = pathOf(insts[pair[1] + 1]), why = pair[2] })
+		end
+		r.idsSet = #(v.set or {})
+		r.refused = refused
+	elseif kind == "apply" then
+		local ours = if u.blob then download(forSession, job, u.id) else nil
+		r.results = applyWorldOps(root :: Instance, u.ops or {}, ours)
+		if ours then
+			ours:Destroy()
+		end
+	end
+	local b = serializeSettled(root :: Instance)
+	upload(forSession, job, u.id, b)
+	local fp = fingerprint(b)
+	r.found = true
+	r.blob = true
+	r.fp = fp
+	r.path = pathOf(root :: Instance)
+	if kind == "read" then
+		r.stamp = stamps()[u.id]
+	else
+		setStamp(u.id, fp)
+	end
+	return r
+end
+
+-- A world job: one result per unit, in the order asked.
+local function runWorld(forSession: string, job: number, w: any): { any }
+	local results = {}
+	local units = if type(w.units) == "table" then w.units else {}
+	if not IS_COPY or string.match(COPY_ID, "^test%-") then
+		for _, u in units do
+			table.insert(results, { unit = u.id, error = "world jobs run only in an agent's copy" })
+		end
+		return results
+	end
+	local function body()
+		for _, u in units do
+			local ok, r = pcall(worldUnit, forSession, job, tostring(w.kind), u)
+			table.insert(results, if ok then r else { unit = u.id, error = cleanMessage(r) })
+		end
+	end
+	if w.kind == "read" then
+		body()
+	else
+		recorded("Gate world " .. tostring(w.kind), body)
+	end
+	say(string.format("world %s %d: %d unit(s)", tostring(w.kind), job, #results))
+	return results
+end
+
 -- Applies a queued push, if any. Returns the job's results to report, or nil.
 -- Stops at the first op after Gate is turned off, restarted or loses the session; that op and
 -- the rest are reported as not applied.
@@ -1291,6 +1980,9 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 		end)
 		return nil, nil
 	end
+	if type(v) == "table" and type(v.job) == "number" and type(v.world) == "table" then
+		return v.job, runWorld(forSession, v.job, v.world)
+	end
 	if type(v) ~= "table" or type(v.job) ~= "number" or type(v.ops) ~= "table" then
 		return nil, nil
 	end
@@ -1302,37 +1994,41 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 			end
 			return v.job, results, true
 		end
-		return v.job, applyRecord(v.ops), true
+		return v.job, recorded("Gate land record", function()
+			return applyRecord(v.ops)
+		end), true
 	end
 	local results = {}
 	local applied, failed = 0, 0
 	local stopped = false
-	for i, op in v.ops do
-		if not stopped and not (running and generation == myGeneration and session == forSession) then
-			stopped = true
+	recorded("Gate push", function()
+		for i, op in v.ops do
+			if not stopped and not (running and generation == myGeneration and session == forSession) then
+				stopped = true
+			end
+			if stopped then
+				failed += 1
+				results[i] = { ok = false, reason = "Gate was turned off" }
+				continue
+			end
+			local okOp, why, existed = pcall(applyOp, op)
+			if not okOp then
+				why = "error: " .. tostring(why)
+			end
+			if why then
+				failed += 1
+				results[i] = { ok = false, reason = why }
+			elseif existed then
+				results[i] = { ok = true, existed = true }
+			else
+				applied += 1
+				results[i] = { ok = true }
+			end
+			if i % PER_FRAME == 0 then
+				task.wait()
+			end
 		end
-		if stopped then
-			failed += 1
-			results[i] = { ok = false, reason = "Gate was turned off" }
-			continue
-		end
-		local okOp, why, existed = pcall(applyOp, op)
-		if not okOp then
-			why = "error: " .. tostring(why)
-		end
-		if why then
-			failed += 1
-			results[i] = { ok = false, reason = why }
-		elseif existed then
-			results[i] = { ok = true, existed = true }
-		else
-			applied += 1
-			results[i] = { ok = true }
-		end
-		if i % PER_FRAME == 0 then
-			task.wait()
-		end
-	end
+	end)
 	say(string.format("push %d: %d applied%s", v.job, applied, if failed > 0 then ", " .. failed .. " not applied" else ""))
 	return v.job, results
 end

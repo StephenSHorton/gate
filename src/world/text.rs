@@ -66,7 +66,10 @@ pub fn words(v: &Variant, tree: &Tree, class: &str, prop: &str) -> String {
             Some(u) => format!("Content({u:?})"),
             None => "Content(none)".into(),
         },
-        Variant::BinaryString(b) => blob("binary", b.as_ref()),
+        Variant::BinaryString(b) => match std::str::from_utf8(b.as_ref()) {
+            Ok(t) if t.len() <= 200 && !t.chars().any(|c| c.is_control() && c != '\n' && c != '\t') => format!("{t:?}"),
+            _ => blob("binary", b.as_ref()),
+        },
         Variant::SharedString(s) => blob("shared", s.data()),
         Variant::Vector2(p) => format!("({}, {})", p.x, p.y),
         Variant::Vector3(p) => v3(p),
@@ -104,8 +107,8 @@ pub fn words(v: &Variant, tree: &Tree, class: &str, prop: &str) -> String {
         ),
         Variant::Ref(r) if r.is_none() => "nil".into(),
         Variant::Ref(r) => match tree.node_of_ref(r) {
-            Some(i) => format!("-> {}{}", tree.path(i), tree.nodes[i].gid.as_deref().map(|g| format!(" ({g})")).unwrap_or_default()),
-            None => "-> (outside the unit)".into(),
+            Some(i) => format!("ref {}{}", tree.path(i), tree.nodes[i].gid.as_deref().map(|g| format!(" ({g})")).unwrap_or_default()),
+            None => "ref (outside the unit)".into(),
         },
         Variant::Tags(t) => format!("[{}]", t.iter().collect::<Vec<_>>().join(", ")),
         other => format!("<{:?}>", other.ty()),

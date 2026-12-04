@@ -1,0 +1,733 @@
+//! `gate world` end to end (design world.md W2/W3): a real `serve` on 127.0.0.1:0, the CLI as a
+//! process, and a fake copy plugin that keeps its place as an `rbx_dom_weak` tree and
+//! serializes units with `rbx_binary` (standing in for `SerializeInstancesAsync`). Uses a
+//! temporary home and repos, never ~/.gate, never Studio.
+#![cfg(windows)]
+
+use gate::copies::{CopyEntry, Copies};
+use gate::runner::Budget;
+use gate::server::{serve, Gate, Served};
+use gate::studios::{Config, Studios};
+use gate::world::value::decode;
+use rbx_dom_weak::types::{Attributes, CFrame, Color3uint8, Enum, Matrix3, Ref, Tags, Variant, Vector3};
+use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+fn temp_home(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("gate-world-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    gate::server::canonical(&d).unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
+    let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    out.stdout
+}
+
+/// A worktree whose project has a world folder. `core.autocrlf=true`, the worst case for bytes.
+fn worktree(home: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let wt = home.join(name);
+    std::fs::create_dir_all(wt.join("out")).unwrap();
+    git(&wt, &["init", "-q"]);
+    git(&wt, &["config", "user.name", "test"]);
+    git(&wt, &["config", "user.email", "test@localhost"]);
+    git(&wt, &["config", "core.autocrlf", "true"]);
+    let project = wt.join("default.project.json");
+    std::fs::write(
+        &project,
+        r#"{"name":"t","servePlaceIds":[1],"gate":{"world":"world"},"tree":{"$className":"DataModel","ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(wt.join("out/A.luau"), "return 'a'\n").unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "init"]);
+    let (top, _) = gate::copies::worktree_of(&wt);
+    (top.unwrap(), project)
+}
+
+fn register(c: &Copies, id: &str, worktree: Option<&Path>) {
+    let file = c.file(id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"").unwrap();
+    let e: CopyEntry = serde_json::from_value(json!({
+        "id": id, "file": file, "sourcePlace": 1, "version": 7, "base": "00", "worktree": worktree,
+        "commit": null, "created": "2026-12-04T00:00:00Z", "project": null,
+    }))
+    .unwrap();
+    c.update(move |reg| {
+        reg.copies.push(e);
+        Ok(())
+    })
+    .unwrap();
+}
+
+struct Running {
+    base: String,
+    port: u16,
+    home: PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn start(home: &Path, project: &Path) -> Running {
+    let served = vec![Served { project: project.to_path_buf(), places: vec![1] }];
+    let mut g = Gate::new(None, served, vec![1], Duration::from_millis(100), false);
+    // the copy supervisor (it starts no Studio here: the fake plugins connect by themselves)
+    let budget = Budget { min_free_after_launch_mb: 0, launch_estimate_mb: 0, ..Budget::default() };
+    let mut cfg = Config::new(budget, Arc::new(|| Ok(64 * 1024)));
+    cfg.exe = Some(home.join("no-studio.exe"));
+    cfg.desktop = "gate-world-test".into();
+    cfg.log_dir = Some(home.join("logs"));
+    g.studios = Some(Arc::new(Studios::new(Copies::new(&home.join(".gate")), cfg)));
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    let gate = Arc::new(Mutex::new(g));
+    let handle = std::thread::spawn(move || serve(server, gate, s2));
+    Running { base: format!("http://{addr}"), port: addr.port(), home: home.to_path_buf(), stop, handle: Some(handle) }
+}
+
+fn post(base: &str, path: &str, body: Value) -> (u16, Value) {
+    match ureq::post(&format!("{base}{path}")).timeout(Duration::from_secs(60)).send_json(body) {
+        Ok(resp) => (resp.status(), resp.into_json().unwrap()),
+        Err(ureq::Error::Status(code, resp)) => (code, resp.into_json().unwrap()),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn get(base: &str, path: &str) -> Value {
+    match ureq::get(&format!("{base}{path}")).call() {
+        Ok(resp) => resp.into_json().unwrap(),
+        Err(ureq::Error::Status(_, resp)) => resp.into_json().unwrap(),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Begins a copy session with `features` and finishes its first upload; returns the session.
+fn connect(r: &Running, copy: &str, features: &[&str]) -> String {
+    let b = json!({"protocol": gate::PROTOCOL, "placeId": 0, "placeName": "P", "client": copy, "copy": {"id": copy, "sourcePlace": 1}, "features": features});
+    let (code, v) = post(&r.base, "/gate/begin", b);
+    assert_eq!(code, 200, "{v}");
+    let s = v["session"].as_str().unwrap().to_string();
+    let (code, v) = post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    assert_eq!(code, 200, "{v}");
+    s
+}
+
+fn cli(r: &Running, cwd: &Path, args: &[&str]) -> (i32, Value, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .args(args)
+        .args(["--json", "--port", &r.port.to_string()])
+        .current_dir(cwd)
+        .env("USERPROFILE", &r.home)
+        .env("HOME", &r.home)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let v: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(text.trim()).unwrap_or_else(|_| panic!("not one JSON object: {text:?}")) };
+    (out.status.code().unwrap(), v, String::from_utf8_lossy(&out.stderr).to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
+// the fake copy: a place as a WeakDom
+
+struct Place {
+    dom: WeakDom,
+    stamps: BTreeMap<String, String>,
+    /// GateIds of instances destroyed by replaces, for re-pointing references to them.
+    gone: HashMap<Ref, String>,
+}
+
+fn attrs_of(dom: &WeakDom, r: Ref) -> Attributes {
+    match dom.get_by_ref(r).and_then(|i| i.properties.get(&ustr("Attributes"))) {
+        Some(Variant::Attributes(a)) => a.clone(),
+        _ => Attributes::new(),
+    }
+}
+
+fn attr_str(dom: &WeakDom, r: Ref, name: &str) -> Option<String> {
+    match attrs_of(dom, r).get(name)? {
+        Variant::String(s) => Some(s.clone()),
+        Variant::BinaryString(b) => Some(String::from_utf8_lossy(b.as_ref()).into_owned()),
+        _ => None,
+    }
+}
+
+fn set_attr(dom: &mut WeakDom, r: Ref, name: &str, v: Option<Variant>) {
+    let mut a = attrs_of(dom, r);
+    match v {
+        Some(v) => {
+            a.insert(name.to_string(), v);
+        }
+        None => {
+            a.remove(name);
+        }
+    }
+    dom.get_by_ref_mut(r).unwrap().properties.insert(ustr("Attributes"), Variant::Attributes(a));
+}
+
+fn tags_of(dom: &WeakDom, r: Ref) -> Vec<String> {
+    let mut t: Vec<String> = match dom.get_by_ref(r).and_then(|i| i.properties.get(&ustr("Tags"))) {
+        Some(Variant::Tags(t)) => t.iter().map(String::from).collect(),
+        _ => vec![],
+    };
+    t.sort();
+    t
+}
+
+/// The instance and its descendants, parent first.
+fn subtree(dom: &WeakDom, r: Ref) -> Vec<Ref> {
+    let mut out = vec![r];
+    for c in dom.get_by_ref(r).unwrap().children() {
+        out.extend(subtree(dom, *c));
+    }
+    out
+}
+
+fn by_gid(dom: &WeakDom, root: Ref) -> HashMap<String, Ref> {
+    let mut m = HashMap::new();
+    for r in subtree(dom, root) {
+        if let Some(g) = attr_str(dom, r, "GateId") {
+            m.entry(g).or_insert(r);
+        }
+    }
+    m
+}
+
+fn gid_of(dom: &WeakDom, r: Ref) -> Option<String> {
+    attr_str(dom, r, "GateId")
+}
+
+fn child_named(dom: &WeakDom, parent: Ref, name: &str) -> Option<Ref> {
+    dom.get_by_ref(parent)?.children().iter().copied().find(|c| dom.get_by_ref(*c).unwrap().name == name)
+}
+
+fn resolve_path(dom: &WeakDom, path: &str) -> Option<Ref> {
+    let mut at = dom.root_ref();
+    for name in path.split('.') {
+        at = child_named(dom, at, name)?;
+    }
+    Some(at)
+}
+
+fn path_of(dom: &WeakDom, r: Ref) -> String {
+    let mut names = vec![];
+    let mut at = r;
+    while at != dom.root_ref() {
+        let i = dom.get_by_ref(at).unwrap();
+        names.push(i.name.clone());
+        at = i.parent();
+    }
+    names.reverse();
+    names.join(".")
+}
+
+fn serialize(dom: &WeakDom, r: Ref) -> Vec<u8> {
+    let mut out = vec![];
+    rbx_binary::to_writer(&mut out, dom, &[r]).unwrap();
+    out
+}
+
+fn fingerprint(b: &[u8]) -> String {
+    gate::world::rbxm::sha256_hex(b)
+}
+
+/// Copies `src` (from `from`) and its subtree under `parent`, references kept as they are (so
+/// they point into `from` until re-pointed).
+fn copy_in(from: &WeakDom, src: Ref, dom: &mut WeakDom, parent: Ref) -> Ref {
+    let i = from.get_by_ref(src).unwrap();
+    let b = InstanceBuilder::new(i.class).with_name(i.name.clone()).with_properties(i.properties.iter().map(|(k, v)| (*k, v.clone())));
+    let new = dom.insert(parent, b);
+    for c in i.children().to_vec() {
+        copy_in(from, c, dom, new);
+    }
+    new
+}
+
+impl Place {
+    /// A place with Workspace and ServerStorage (as folders: only their names matter here).
+    fn new() -> Place {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        dom.insert(root, InstanceBuilder::new("Folder").with_name("Workspace"));
+        dom.insert(root, InstanceBuilder::new("Folder").with_name("ServerStorage"));
+        Place { dom, stamps: BTreeMap::new(), gone: HashMap::new() }
+    }
+
+    fn unit_root(&self, id: &str) -> Vec<Ref> {
+        subtree(&self.dom, self.dom.root_ref()).into_iter().filter(|r| attr_str(&self.dom, *r, "GateUnit").as_deref() == Some(id) && tags_of(&self.dom, *r).iter().any(|t| t == "GateUnit")).collect()
+    }
+
+    fn unit_bytes(&self, id: &str) -> Vec<u8> {
+        serialize(&self.dom, self.unit_root(id)[0])
+    }
+
+    /// A ref inside `root` by its path below the root (`Base.Weld`).
+    fn at(&self, path: &str) -> Ref {
+        resolve_path(&self.dom, path).unwrap_or_else(|| panic!("no {path}"))
+    }
+
+    fn set(&mut self, path: &str, prop: &str, v: Variant) {
+        let r = self.at(path);
+        self.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr(prop), v);
+    }
+
+    /// References that point outside the dom (into a file's tree, or at a replaced instance)
+    /// go to the instance with the same GateId.
+    fn repoint(&mut self, root: Ref, file: Option<&WeakDom>) {
+        let live = by_gid(&self.dom, root);
+        for r in subtree(&self.dom, root) {
+            let props: Vec<(rbx_dom_weak::Ustr, Ref)> = self
+                .dom
+                .get_by_ref(r)
+                .unwrap()
+                .properties
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    Variant::Ref(t) if t.is_some() && self.dom.get_by_ref(*t).is_none() => Some((*k, *t)),
+                    _ => None,
+                })
+                .collect();
+            for (k, t) in props {
+                let g = self.gone.get(&t).cloned().or_else(|| file.and_then(|f| f.get_by_ref(t).and_then(|_| gid_of(f, t))));
+                let to = g.and_then(|g| live.get(&g).copied()).unwrap_or(Ref::none());
+                self.dom.get_by_ref_mut(r).unwrap().properties.insert(k, Variant::Ref(to));
+            }
+        }
+    }
+
+    fn apply_ops(&mut self, root: Ref, ops: &[Value], file: Option<&WeakDom>) -> Vec<Value> {
+        let file_ids = file.map(|f| by_gid(f, f.get_by_ref(f.root_ref()).unwrap().children()[0])).unwrap_or_default();
+        let mut results = vec![];
+        for op in ops {
+            let live = by_gid(&self.dom, root);
+            let resolve = |g: &str| live.get(g).copied();
+            let gid = op["gid"].as_str().unwrap_or("");
+            let inst = live.get(gid).copied();
+            let res: Result<(), String> = (|| {
+                match op["op"].as_str().unwrap() {
+                    "insert" => {
+                        let (f, src) = (file.unwrap(), file_ids[gid]);
+                        let parent = resolve(op["parent"].as_str().unwrap()).ok_or("no parent")?;
+                        copy_in(f, src, &mut self.dom, parent);
+                    }
+                    "move" => {
+                        let inst = inst.ok_or("missing")?;
+                        let p = self.dom.get_by_ref(inst).unwrap().parent();
+                        if gid_of(&self.dom, p).as_deref() != op["expect"].as_str() {
+                            return Err("moved meanwhile".into());
+                        }
+                        self.dom.transfer_within(inst, resolve(op["parent"].as_str().unwrap()).ok_or("no parent")?);
+                    }
+                    "replace" => {
+                        let inst = inst.ok_or("missing")?;
+                        let f = file.unwrap();
+                        let parent = self.dom.get_by_ref(inst).unwrap().parent();
+                        let i = f.get_by_ref(file_ids[gid]).unwrap();
+                        let b = InstanceBuilder::new(i.class).with_name(i.name.clone()).with_properties(i.properties.iter().map(|(k, v)| (*k, v.clone())));
+                        let new = self.dom.insert(parent, b);
+                        for c in self.dom.get_by_ref(inst).unwrap().children().to_vec() {
+                            self.dom.transfer_within(c, new);
+                        }
+                        self.gone.insert(inst, gid.to_string());
+                        self.dom.destroy(inst);
+                    }
+                    "set" => {
+                        let inst = inst.ok_or("missing")?;
+                        let prop = op["prop"].as_str().unwrap();
+                        let cur = if prop == "Name" { Some(Variant::String(self.dom.get_by_ref(inst).unwrap().name.clone())) } else { self.dom.get_by_ref(inst).unwrap().properties.get(&ustr(prop)).cloned() };
+                        if op["expect"]["t"] != "any" && decode(&op["expect"], cur.as_ref(), &resolve) != cur {
+                            return Err(format!("{prop} changed meanwhile"));
+                        }
+                        let v = decode(&op["value"], cur.as_ref(), &resolve).ok_or("can't decode")?;
+                        match (prop, v) {
+                            ("Name", Variant::String(s)) => self.dom.get_by_ref_mut(inst).unwrap().name = s,
+                            (_, v) => {
+                                self.dom.get_by_ref_mut(inst).unwrap().properties.insert(ustr(prop), v);
+                            }
+                        }
+                    }
+                    "attr" => {
+                        let inst = inst.ok_or("missing")?;
+                        let name = op["name"].as_str().unwrap();
+                        let cur = attrs_of(&self.dom, inst).get(name).cloned();
+                        let want = if op["expect"].is_null() { None } else { decode(&op["expect"], cur.as_ref(), &resolve) };
+                        if want != cur {
+                            return Err("attribute changed meanwhile".into());
+                        }
+                        let v = if op["value"].is_null() { None } else { decode(&op["value"], cur.as_ref(), &resolve) };
+                        set_attr(&mut self.dom, inst, name, v);
+                    }
+                    "tags" => {
+                        let inst = inst.ok_or("missing")?;
+                        if json!(tags_of(&self.dom, inst)) != op["expect"] {
+                            return Err("tags changed meanwhile".into());
+                        }
+                        let t: Vec<String> = op["value"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_string()).collect();
+                        self.dom.get_by_ref_mut(inst).unwrap().properties.insert(ustr("Tags"), Variant::Tags(Tags::from(t)));
+                    }
+                    "delete" => {
+                        let inst = inst.ok_or("missing")?;
+                        self.dom.destroy(inst);
+                    }
+                    other => return Err(format!("unknown op {other}")),
+                }
+                Ok(())
+            })();
+            results.push(match res {
+                Ok(()) => json!({"ok": true}),
+                Err(e) => json!({"ok": false, "reason": e}),
+            });
+        }
+        self.repoint(root, file);
+        results
+    }
+}
+
+/// The fake plugin of a copy: polls the outbox and runs world jobs against `place`.
+struct Plugin {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Plugin {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn download(base: &str, session: &str, job: u64, unit: &str) -> WeakDom {
+    let resp = ureq::get(&format!("{base}/gate/world/blob?session={session}&job={job}&unit={unit}")).call().unwrap();
+    let mut b = vec![];
+    resp.into_reader().read_to_end(&mut b).unwrap();
+    rbx_binary::from_reader(&b[..]).unwrap()
+}
+
+fn upload(base: &str, session: &str, job: u64, unit: &str, bytes: &[u8]) {
+    // two parts, as the plugin sends 1 MB parts
+    let mid = bytes.len() / 2;
+    for (k, part) in [&bytes[..mid], &bytes[mid..]].iter().enumerate() {
+        let url = format!("{base}/gate/world/blob?session={session}&job={job}&unit={unit}&part={k}&parts=2");
+        ureq::post(&url).send_bytes(part).unwrap();
+    }
+}
+
+fn world_unit(base: &str, session: &str, job: u64, kind: &str, u: &Value, place: &Mutex<Place>) -> Value {
+    let id = u["id"].as_str().unwrap();
+    let path = u["path"].as_str().unwrap();
+    let mut p = place.lock().unwrap();
+    let marked = p.unit_root(id);
+    let mut r = json!({"unit": id});
+    let mut root = marked.first().copied();
+    if kind == "apply" && (u["insertUnit"] == true || u["whole"] == true) {
+        let file = download(base, session, job, id);
+        let src = file.get_by_ref(file.root_ref()).unwrap().children()[0];
+        let parent = if u["insertUnit"] == true {
+            assert!(root.is_none());
+            let parent_path = path.rsplit_once('.').unwrap().0;
+            resolve_path(&p.dom, parent_path).unwrap()
+        } else {
+            let old = root.unwrap();
+            if let Some(fp) = u["expectFp"].as_str() {
+                if fingerprint(&serialize(&p.dom, old)) != fp {
+                    return json!({"unit": id, "error": "changed since gate read it"});
+                }
+            }
+            let parent = p.dom.get_by_ref(old).unwrap().parent();
+            p.dom.destroy(old);
+            parent
+        };
+        let new = copy_in(&file, src, &mut p.dom, parent);
+        p.repoint(new, Some(&file));
+        root = Some(new);
+        r["results"] = json!([]);
+    } else if root.is_none() {
+        // adopt the instance at the path on a pull
+        match resolve_path(&p.dom, path) {
+            Some(at) if kind == "pull" => {
+                set_attr(&mut p.dom, at, "GateUnit", Some(Variant::String(id.into())));
+                let mut t = tags_of(&p.dom, at);
+                t.push("GateUnit".into());
+                p.dom.get_by_ref_mut(at).unwrap().properties.insert(ustr("Tags"), Variant::Tags(Tags::from(t)));
+                root = Some(at);
+            }
+            Some(_) => return json!({"unit": id, "found": false, "why": format!("the instance at {path} isn't marked as unit {id} yet")}),
+            None => return json!({"unit": id, "found": false}),
+        }
+    } else if kind == "apply" {
+        let file = if u["blob"] == true { Some(download(base, session, job, id)) } else { None };
+        r["results"] = json!(p.apply_ops(root.unwrap(), u["ops"].as_array().unwrap(), file.as_ref()));
+    }
+    let root = root.unwrap();
+    if kind == "pull" {
+        let all = subtree(&p.dom, root);
+        let index: HashMap<Ref, i64> = all.iter().enumerate().map(|(i, r)| (*r, i as i64)).collect();
+        let nodes: Vec<Value> = all
+            .iter()
+            .map(|r| {
+                let i = p.dom.get_by_ref(*r).unwrap();
+                json!({"name": i.name, "class": i.class.as_str(), "gid": gid_of(&p.dom, *r), "parent": index.get(&i.parent()).copied().unwrap_or(-1)})
+            })
+            .collect();
+        drop(p);
+        let (code, v) = post(base, "/gate/world/ids", json!({"session": session, "job": job, "unit": id, "nodes": nodes}));
+        assert_eq!(code, 200, "{v}");
+        p = place.lock().unwrap();
+        for pair in v["set"].as_array().unwrap() {
+            let r = all[pair[0].as_u64().unwrap() as usize];
+            set_attr(&mut p.dom, r, "GateId", Some(Variant::String(pair[1].as_str().unwrap().into())));
+        }
+        r["idsSet"] = json!(v["set"].as_array().unwrap().len());
+        r["refused"] = json!(v["refused"].as_array().unwrap().iter().map(|x| json!({"path": path_of(&p.dom, all[x[0].as_u64().unwrap() as usize]), "why": x[1]})).collect::<Vec<_>>());
+    }
+    let bytes = serialize(&p.dom, root);
+    let fp = fingerprint(&bytes);
+    r["found"] = json!(true);
+    r["blob"] = json!(true);
+    r["fp"] = json!(fp);
+    r["path"] = json!(path_of(&p.dom, root));
+    if kind == "read" {
+        r["stamp"] = json!(p.stamps.get(id));
+    } else {
+        p.stamps.insert(id.to_string(), fp);
+    }
+    drop(p);
+    upload(base, session, job, id, &bytes);
+    r
+}
+
+impl Plugin {
+    fn run(base: &str, session: &str, place: Arc<Mutex<Place>>) -> Plugin {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (base, session, st) = (base.to_string(), session.to_string(), stop.clone());
+        let handle = std::thread::spawn(move || {
+            while !st.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(30));
+                let out = get(&base, &format!("/gate/outbox?session={session}"));
+                let Some(job) = out["job"].as_u64() else { continue };
+                let results: Vec<Value> = match out.get("world") {
+                    Some(w) => w["units"].as_array().unwrap().iter().map(|u| world_unit(&base, &session, job, w["kind"].as_str().unwrap(), u, &place)).collect(),
+                    None => out["ops"].as_array().unwrap().iter().map(|_| json!({"ok": true})).collect(),
+                };
+                post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
+            }
+        });
+        Plugin { stop, handle: Some(handle) }
+    }
+}
+
+fn part(name: &str, pos: [f32; 3], color: [u8; 3]) -> InstanceBuilder {
+    InstanceBuilder::new("Part")
+        .with_name(name)
+        .with_property("Anchored", true)
+        .with_property("Size", Vector3::new(4.0, 1.0, 4.0))
+        .with_property("CFrame", CFrame::new(Vector3::new(pos[0], pos[1], pos[2]), Matrix3::identity()))
+        .with_property("Color", Color3uint8::new(color[0], color[1], color[2]))
+        .with_property("Material", Enum::from_u32(256))
+}
+
+/// Builds Workspace.Plinth: a base, a top welded to it, and a step (last, so an insert of it
+/// lands back in its place).
+fn build_plinth(p: &mut Place) {
+    let ws = p.at("Workspace");
+    let model = p.dom.insert(ws, InstanceBuilder::new("Model").with_name("Plinth"));
+    let base = p.dom.insert(model, part("Base", [0.0, 0.5, 0.0], [120, 120, 120]).with_property("Attributes", Attributes::new().with("label", "plinth")));
+    let top = p.dom.insert(model, part("Top", [0.0, 1.5, 0.0], [200, 180, 40]).with_property("Tags", Tags::from(vec!["Shiny".to_string()])));
+    p.dom.insert(base, InstanceBuilder::new("WeldConstraint").with_name("Weld").with_property("Part0", base).with_property("Part1", top));
+    p.dom.insert(model, part("Step", [3.0, 0.25, 0.0], [90, 90, 90]));
+    p.dom.get_by_ref_mut(model).unwrap().properties.insert(ustr("PrimaryPart"), Variant::Ref(base));
+}
+
+fn units(v: &Value) -> &Vec<Value> {
+    v["units"].as_array().unwrap_or_else(|| panic!("no units in {v}"))
+}
+
+#[test]
+fn a_unit_built_in_a_copy_reaches_git_in_words_and_pushes_back_byte_equal() {
+    let home = temp_home("flow");
+    let (wt, project) = worktree(&home, "wt");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt));
+    register(&c, "b", None);
+    let r = start(&home, &project);
+    let place_a = Arc::new(Mutex::new(Place::new()));
+    build_plinth(&mut place_a.lock().unwrap());
+    let _pa = Plugin::run(&r.base, &connect(&r, "a", &["test", "world"]), place_a.clone());
+
+    // nothing declared yet
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate world add"), "{v}");
+    // add: marks, gives ids, pulls; the file holds exactly what the copy serialized
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((v["unit"]["id"].as_str(), v["unit"]["class"].as_str(), v["copy"].as_str()), (Some("plinth"), Some("Model"), Some("a")), "{v}");
+    assert_eq!((units(&v)[0]["state"].as_str(), units(&v)[0]["idsSet"].as_u64()), (Some("pulled"), Some(5)), "{v}");
+    let file = wt.join("world/units/plinth.rbxm");
+    let v1 = std::fs::read(&file).unwrap();
+    assert_eq!(v1, place_a.lock().unwrap().unit_bytes("plinth"), "the file isn't what the copy wrote");
+    let decl = std::fs::read_to_string(wt.join("world/units.json")).unwrap();
+    assert!(decl.contains(r#""id":"plinth""#) && decl.contains(r#""path":"Workspace.Plinth""#), "{decl}");
+    let ga = std::fs::read_to_string(wt.join(".gitattributes")).unwrap();
+    assert!(ga.contains("world/**/*.rbxm -text diff=gate-world -merge"), "{ga}");
+    assert!(git(&wt, &["config", "--get", "diff.gate-world.textconv"]).contains("textconv"));
+    // pulling again changes nothing
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["world", "status"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("clean")), "{v}");
+
+    // commit: git keeps the bytes exactly, even with autocrlf on
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "plinth v1"]);
+    assert_eq!(git_bytes(&wt, &["cat-file", "-p", "HEAD:world/units/plinth.rbxm"]), v1);
+    let shown = git(&wt, &["show", "HEAD", "--", "world/units/plinth.rbxm"]);
+    assert!(shown.contains("+Plinth.Top  [Part]  id "), "textconv didn't run: {shown}");
+
+    // build more in the copy: move the top, recolour the base, add a lamp, remove the step
+    {
+        let mut p = place_a.lock().unwrap();
+        p.set("Workspace.Plinth.Top", "CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 3.5, 0.0), Matrix3::identity())));
+        p.set("Workspace.Plinth.Base", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+        let model = p.at("Workspace.Plinth");
+        p.dom.insert(model, part("Lamp", [0.0, 5.0, 0.0], [255, 255, 200]));
+        let step = p.at("Workspace.Plinth.Step");
+        p.dom.destroy(step);
+    }
+    let (code, v, _) = cli(&r, &wt, &["world", "status"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("editedInCopy")), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "plinth"]);
+    assert_eq!(code, 0, "{v}");
+    let u = &units(&v)[0];
+    assert_eq!((u["state"].as_str(), u["idsSet"].as_u64()), (Some("pulled"), Some(1)), "{v}");
+    let words = u["changes"].to_string();
+    assert!(words.contains("Plinth.Top: CFrame moved 2 studs"), "{words}");
+    assert!(words.contains("Plinth.Base: Color RGB(120, 120, 120) -> RGB(10, 20, 30)"), "{words}");
+    assert!(words.contains("Plinth.Lamp [Part]: added") && words.contains("Plinth.Step [Part]: removed"), "{words}");
+    let v2 = std::fs::read(&file).unwrap();
+    assert_eq!(v2, place_a.lock().unwrap().unit_bytes("plinth"));
+    // git diff reads in words
+    let diff = git(&wt, &["diff", "--", "world/units/plinth.rbxm"]);
+    assert!(diff.contains("-  CFrame = pos (0, 1.5, 0) rot identity") && diff.contains("+  CFrame = pos (0, 3.5, 0) rot identity"), "{diff}");
+    assert!(diff.contains("+Plinth.Lamp  [Part]") && diff.contains("-Plinth.Step  [Part]"), "{diff}");
+    git(&wt, &["commit", "-qam", "plinth v2"]);
+    assert_eq!(git_bytes(&wt, &["cat-file", "-p", "HEAD:world/units/plinth.rbxm"]), v2);
+
+    // a fresh copy made from main: push inserts the unit, byte-equal; the next push is a no-op
+    let place_b = Arc::new(Mutex::new(Place::new()));
+    let _pb = Plugin::run(&r.base, &connect(&r, "b", &["world"]), place_b.clone());
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b", "--dry-run"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("planned")), "{v}");
+    assert!(place_b.lock().unwrap().unit_root("plinth").is_empty(), "a dry run changed the copy");
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((units(&v)[0]["state"].as_str(), units(&v)[0]["exact"].as_bool()), (Some("pushed"), Some(true)), "{v}");
+    assert_eq!(place_b.lock().unwrap().unit_bytes("plinth"), v2, "the pushed unit doesn't serialize to the committed blob");
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), units(&v)[0]["ops"].as_u64()), (0, Some("unchanged"), Some(0)), "{v}");
+
+    // back to v1 in the worktree: ops (an assembly move, a colour, an insert, a delete) make
+    // copy b serialize to v1 exactly
+    git(&wt, &["checkout", "HEAD~1", "--", "world/units/plinth.rbxm"]);
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b", "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    let plan = units(&v)[0]["plan"].to_string();
+    assert!(plan.contains("insert Plinth.Step [Part]") && plan.contains("delete Plinth.Lamp [Part]") && plan.contains(".CFrame") && plan.contains(".Color"), "{plan}");
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b"]);
+    assert_eq!(code, 0, "{v}");
+    let u = &units(&v)[0];
+    assert_eq!((u["state"].as_str(), u["exact"].as_bool(), u["applied"].as_u64(), u["replacedWhole"].as_bool()), (Some("pushed"), Some(true), Some(4), Some(false)), "{v}");
+    assert_eq!(place_b.lock().unwrap().unit_bytes("plinth"), v1);
+    {
+        // the weld still joins base and top
+        let p = place_b.lock().unwrap();
+        let weld = p.dom.get_by_ref(p.at("Workspace.Plinth.Base.Weld")).unwrap();
+        assert_eq!((weld.properties.get(&ustr("Part0")), weld.properties.get(&ustr("Part1"))), (Some(&Variant::Ref(p.at("Workspace.Plinth.Base"))), Some(&Variant::Ref(p.at("Workspace.Plinth.Top")))));
+    }
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+
+    // an edit made in copy b since the push: refused (exit 2) unless --force
+    place_b.lock().unwrap().set("Workspace.Plinth.Base", "Anchored", Variant::Bool(false));
+    git(&wt, &["checkout", "HEAD", "--", "world/units/plinth.rbxm"]);
+    let (code, v, _) = cli(&r, &wt, &["world", "status", "--copy", "b"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("editedInCopy")), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(units(&v)[0]["changes"].to_string().contains("Anchored true -> false"), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b", "--force"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pushed")), "{v}");
+    assert_eq!(place_b.lock().unwrap().unit_bytes("plinth"), v2);
+
+    // diff of two files: read-only, in words
+    let (code, v, _) = cli(&r, &wt, &["world", "diff", "world/units/plinth.rbxm", "world/units/plinth.rbxm"]);
+    assert_eq!((code, v["changes"].as_array().map(Vec::len)), (0, Some(0)), "{v}");
+}
+
+#[test]
+fn world_jobs_go_only_into_copies_with_a_world_plugin() {
+    let home = temp_home("refuse");
+    let (wt, project) = worktree(&home, "wt");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "old", Some(&wt));
+    let r = start(&home, &project);
+    // the shared place: no copy named
+    let (code, v) = post(&r.base, "/gate/world", json!({"kind": "read", "units": []}));
+    assert_eq!(code, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("copies only"), "{v}");
+    // a test place
+    let (code, v) = post(&r.base, "/gate/world", json!({"copy": "test-3", "kind": "read", "units": []}));
+    assert_eq!(code, 409, "{v}");
+    // a copy whose plugin predates world
+    let place = Arc::new(Mutex::new(Place::new()));
+    let _p = Plugin::run(&r.base, &connect(&r, "old", &["test"]), place);
+    std::fs::create_dir_all(wt.join("world")).unwrap();
+    std::fs::write(wt.join("world/units.json"), r#"[{"id":"x","path":"Workspace.X","class":"Model"}]"#).unwrap();
+    let (code, v, _) = cli(&r, &wt, &["world", "push"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
+    // --from shared waits for W4
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "--from", "shared"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("W4"), "{v}");
+    // outside any copy's worktree, the error says how to get a copy
+    let (code, v, _) = cli(&r, &home, &["world", "push", "--project", &project.to_string_lossy()]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate copy new"), "{v}");
+    // a project without a world says how to add one
+    let other = wt.join("other.project.json");
+    std::fs::write(&other, r#"{"name":"o","tree":{"$className":"DataModel"}}"#).unwrap();
+    let (code, v, _) = cli(&r, &wt, &["world", "status", "--project", "other.project.json"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains(r#""gate": {"world": "world"}"#), "{v}");
+}

@@ -94,6 +94,8 @@ pub fn encode(v: &Variant, tree: &Tree, enum_name: Option<&str>) -> Option<Value
         Variant::Float32(x) => json!({"t": "num", "v": f(*x)}),
         Variant::Float64(x) => json!({"t": "num", "v": num(*x)}),
         Variant::String(s) => json!({"t": "str", "v": s}),
+        // string attributes decode as BinaryString; Studio sets and reads them as strings
+        Variant::BinaryString(b) => json!({"t": "str", "v": std::str::from_utf8(b.as_ref()).ok()?}),
         Variant::ContentId(c) => json!({"t": "str", "v": c.as_str()}),
         Variant::Content(c) => match c.as_uri() {
             Some(u) => json!({"t": "content", "v": u}),
@@ -165,6 +167,7 @@ pub fn decode(tv: &Value, like: Option<&Variant>, resolve: &dyn Fn(&str) -> Opti
         }
         "str" => match like {
             Some(Variant::ContentId(_)) => Variant::ContentId(ContentId::from(v.as_str()?)),
+            Some(Variant::BinaryString(_)) => Variant::BinaryString(v.as_str()?.as_bytes().to_vec().into()),
             _ => Variant::String(v.as_str()?.to_string()),
         },
         "content" => Variant::Content(match v.as_str() {
