@@ -449,6 +449,15 @@ impl Studios {
         (200, reply)
     }
 
+    /// Makes a `gate test` place with `make` and marks its run live in the same step (under the
+    /// Studios lock), so no copy list in between can call the new place stale.
+    pub fn new_test_place(&self, make: impl FnOnce() -> Result<CopyEntry, String>) -> Result<CopyEntry, String> {
+        let mut inner = self.inner();
+        let entry = make()?;
+        inner.live_tests.insert(entry.id.clone());
+        Ok(entry)
+    }
+
     /// A `gate test` run starts (`true`) or ends (`false`) on test place `id`.
     pub fn test_run(&self, id: &str, live: bool) {
         let mut inner = self.inner();

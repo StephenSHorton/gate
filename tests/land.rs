@@ -515,6 +515,25 @@ fn an_unchanged_main_is_already_landed() {
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["state"], "done");
     assert_eq!(v["landed"], main.as_str());
+    assert_eq!(v["record"]["project"], "default.project.json", "the record names the project it built: {v}");
+
+    // the local ref is only a cache: a clone whose ref lags (another clone landed) catches up
+    g(&repo, &["update-ref", "-d", &gate::land::landed_ref(3)]);
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+    assert_eq!(landed(&repo).as_deref(), Some(main.as_str()), "alreadyLanded updates the local cache");
+
+    // a record that doesn't name this project (an older gate's, or another project file of the
+    // repo landing into the same place) is never already landed
+    let name = gate::record::landed_attr(&id);
+    let mut rec: Value = serde_json::from_str(&r.world.attr(&name).unwrap()).unwrap();
+    rec.as_object_mut().unwrap().remove("project");
+    r.world.set_attr(&name, Some(&rec.to_string()));
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    assert_eq!(v["record"]["project"], "default.project.json", "{v}");
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
 }
 
 #[test]

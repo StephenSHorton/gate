@@ -341,7 +341,8 @@ enum CopyCmd {
         port: u16,
     },
     /// Remove every stale copy (`stale: true` in gate copy list): down copies whose worktree is
-    /// gone, and gate test places whose run has ended.
+    /// gone, and gate test places whose run has ended (known only while gate serve runs; serve
+    /// start removes the ones a dead serve left).
     #[command(after_help = EXIT_CODES)]
     Prune {
         #[arg(long)]
@@ -719,7 +720,7 @@ fn push_target(to: &PushTo, cwd: &Path) -> Result<(Option<String>, Option<String
     if to.shared || to.place.is_some() {
         let warning = (!mine.is_empty()).then(|| {
             format!(
-                "pushed into the shared place from a worktree with copy {}. Code should reach the shared place through main: once the place is landed with gate land, the next land overwrites whatever main lacks, so get this change into main too",
+                "pushed into the shared place from a worktree with copy {}. Code should reach the shared place through main: once the place is landed with gate land, the next land of a new main (or gate land --again) overwrites whatever main lacks, so get this change into main too",
                 mine.join(", ")
             )
         });
@@ -1071,7 +1072,16 @@ fn land(a: &LandArgs) {
     }
     // Already landed: the place's own record names main's tip, so the place holds it (or someone
     // changed it since by hand, which a re-land wouldn't merge either). Nothing to build or push.
-    if let Some(p) = previous.as_ref().filter(|p| already_landed(p, &main, &verdict, a)) {
+    let rel_s = rel.to_string_lossy().replace('\\', "/");
+    let record_project = record::parse_record(raw_record.as_deref()).ok().flatten().and_then(|r| r.project);
+    if let Some(p) = previous.as_ref().filter(|p| already_landed(p, &main, &verdict, record_project.as_deref(), &rel_s, a)) {
+        // the local ref caches the record: bring it along when another clone landed this main
+        let cache = repo.landed(place).ok().flatten();
+        if !a.dry_run && cache.as_deref() != Some(main.as_str()) {
+            if let Err(e) = repo.set_landed(place, &main, cache.as_deref()) {
+                warnings.push(format!("already landed, but couldn't update the local cache {} ({e}); the place's record is what counts", gate::land::landed_ref(place)));
+            }
+        }
         if !jm {
             for w in &warnings {
                 eprintln!("gate: WARNING: {w}");
@@ -1171,7 +1181,7 @@ fn land(a: &LandArgs) {
     // read), give the lease back, then the local cache.
     let value = json!({
         "sha": main, "prev": previous.as_ref().map(|p| &p.sha), "branch": a.branch,
-        "by": {"machine": machine}, "gate": env!("CARGO_PKG_VERSION"), "landId": land_id,
+        "by": {"machine": machine}, "gate": env!("CARGO_PKG_VERSION"), "landId": land_id, "project": rel_s,
     });
     let ops = json!([
         {"op": "landRecord", "name": &landed_name, "expect": raw_record, "value": value, "lease": &lease_name, "landId": &land_id},
@@ -1216,10 +1226,16 @@ fn land(a: &LandArgs) {
 
 /// Whether a land can stop at once because the place's record already names `main`: only a
 /// record read from the place itself (a local ref alone means the place has no record yet, which
-/// this land writes), a plain fast-forward, and nothing asked that needs the land to run
+/// this land writes) that names this land's project file (a record without one, from an older
+/// gate, doesn't count), a plain fast-forward, and nothing asked that needs the land to run
 /// (`--again`, `--min-gate`).
-fn already_landed(prev: &gate::land::Previous, main: &str, verdict: &gate::land::Verdict, a: &LandArgs) -> bool {
-    prev.from == gate::land::PreviousFrom::Place && prev.sha == main && *verdict == gate::land::Verdict::FastForward && !a.again && a.min_gate.is_none()
+fn already_landed(prev: &gate::land::Previous, main: &str, verdict: &gate::land::Verdict, record_project: Option<&str>, project: &str, a: &LandArgs) -> bool {
+    prev.from == gate::land::PreviousFrom::Place
+        && prev.sha == main
+        && record_project == Some(project)
+        && *verdict == gate::land::Verdict::FastForward
+        && !a.again
+        && a.min_gate.is_none()
 }
 
 /// Ends `gate land`: one JSON object, or the push text plus a line.
@@ -1597,7 +1613,7 @@ fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, ve
 }
 
 /// The copy list: from the running serve, else from the registry (no serve: every copy is
-/// down, and every test place is stale since no run is live).
+/// down; test places are never stale there, since only a serve knows whether its run is live).
 fn copies_now(json_mode: bool, port: u16) -> Value {
     match http(port, "GET", "/gate/copies", None) {
         Ok((200, v)) => v,
@@ -1616,7 +1632,9 @@ fn copies_now(json_mode: bool, port: u16) -> Value {
                     v["pid"] = Value::Null;
                     v["ramMb"] = Value::Null;
                     v["idleSecs"] = Value::Null;
-                    v["stale"] = json!(gate::studios::is_stale(c, false));
+                    // a test place counts as live here: a serve on another port may be running
+                    // it, and serve start removes the ones a dead serve left
+                    v["stale"] = json!(gate::studios::is_stale(c, true));
                     v
                 })
                 .collect();

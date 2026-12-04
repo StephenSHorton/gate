@@ -141,7 +141,7 @@ Replaces jest-roblox-cli (studio-cli backend), keeping what it got right: hidden
 
 **Output:** text like jest's (PASS/FAIL per test, failures, totals, boot/push/run times). `--json`:
 ```json
-{"id": "test-12", "studioName": "gate-test-12", "target": "copy:test-12", "state": "done", "project": "...",
+{"id": "test-12", "studioName": "gate-test-12.rbxl", "target": "copy:test-12", "state": "done", "project": "...",
  "numPassed": 41, "numFailed": 1, "numSkipped": 0, "numTotal": 42, "numSuites": 9, "numFailedSuites": 1,
  "tests": [{"file": "TS/ecs/spin.spec", "name": "spin turns entities", "status": "failed", "failureMessages": ["..."], "durationMs": 3}],
  "failures": [{"file": "TS/ecs/spin.spec", "test": "spin turns entities", "message": "..."}], "suiteErrors": [],

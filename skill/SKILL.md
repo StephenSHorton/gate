@@ -84,7 +84,7 @@ gate push --json
 From a worktree with one copy, `gate push` goes into the copy (`target: "copy:<card>"`). It is the same compare-and-swap as a push into the shared place, so a push after an unchanged build plans nothing. In your copy nobody else edits, so a refusal there means you changed a script in the copy's Studio by hand: don't; push again with `--force` in **your copy only** (`gate push --copy <card> --force`), which is fine because the copy is yours.
 
 - Push exit 1 "copy <card> has no Studio connected": `gate studio up <card>`, then push again. A copy still booting makes the push wait by itself (up to two minutes).
-- Never `gate push --shared` (or `--place`) from a card. It works but warns, and the next land overwrites whatever it put there that `main` lacks.
+- Never `gate push --shared` (or `--place`) from a card. It works but warns, and the next land of a new `main` overwrites whatever it put there that `main` lacks (an unchanged `main` is `alreadyLanded` and leaves it there).
 
 **Shared files are git files.** Config, Style, HUD, the server's world module, the Blink definition: edit them in your branch like any file. Keep to the old conventions because they keep merges clean: **only add** (a key, a component, a helper, an event) unless the card or the lead says to change existing behaviour; put additions at the end of their block; mark them `-- added by <card>`. Conflicts are resolved in git when you merge `main`, not by holding anything.
 
@@ -115,7 +115,7 @@ Everything you do in the copy's Studio other than `gate push` is lost when it st
 ```sh
 bun run test                                             # the templates define it as: bun run build && gate test
 bun run build && gate test --json                        # every spec, one JSON object
-gate test src/shared/ecs --json                          # only the specs under a folder (or one .spec.ts file)
+gate test src/shared/ecs --json                          # only the specs under a folder (or one .spec.ts file; in a multi-place repo, places/<place>/src/...)
 gate test -t "spin stops" --json                         # only tests whose full name matches
 ```
 
@@ -123,7 +123,7 @@ Flags: `[paths...] [-t <regex>] [--project <file>] [--timeout 300] [--wait] [--j
 
 **Test Studios don't take a copy slot,** so run `gate test` with your copy up; never `gate studio down` your copy to make room for a test. A test Studio still needs RAM: if there isn't enough, `gate test` exits 1 ("not enough free RAM"); run it again with `--wait`, which waits (up to 10 minutes) for RAM instead of failing.
 
-It is a one-shot run of the project's specs in a fresh hidden test Studio (`gate-test-<n>`) that serve starts, pushes into and kills: exit 0 all passed, 2 some failed or a spec file failed to load (`failures` names file, test and message; `suiteErrors` the spec files that didn't load), 1 it couldn't run (`error` says why: no serve, no specs, no Jest, a changed RuntimeLib, not enough RAM, the Studio didn't start, `--timeout`, or no test ran). It doesn't touch your copy, so run it with your copy up. Exit 1 "run gate plugin install": the Gate plugin in Studio is older than this gate; tell the person (installing it needs a Studio restart). Snapshots (`toMatchSnapshot`) and coverage aren't supported.
+It is a one-shot run of the project's specs in a fresh hidden test Studio (`gate-test-<n>.rbxl`) that serve starts, pushes into and kills: exit 0 all passed, 2 some failed or a spec file failed to load (`failures` names file, test and message; `suiteErrors` the spec files that didn't load), 1 it couldn't run (`error` says why: no serve, no specs, no Jest, a changed RuntimeLib, not enough RAM, the Studio didn't start, `--timeout`, or no test ran). It doesn't touch your copy, so run it with your copy up. Exit 1 "run gate plugin install": the Gate plugin in Studio is older than this gate; tell the person (installing it needs a Studio restart). Snapshots (`toMatchSnapshot`) and coverage aren't supported.
 
 ### 8. Land
 
@@ -141,7 +141,7 @@ You land your own card:
    (`git worktree list` shows the main worktree first). Don't use `git push . HEAD:main`: git refuses to update a branch checked out in another worktree. If it isn't a fast-forward, someone moved `main`: go back to 1.
 3. `gate land --json` (from any worktree of the repo). It builds `main`'s tip in a clean checkout (`<main worktree>/.gate/land`), pushes it into the **shared place** (never your copy), and on a fully applied push records it in the place itself (`ServerStorage.GateLanded_<repoId>`: commit, branch, who, which PC, when; cached in `refs/gate/landed/<placeId>`). Lands take turns: in a repo through a local lock ("waiting: another gate land in this repo is running"), and across PCs through a lease in the place (`GateLandLease_<repoId>`; "waiting: another land into place ... holds the lease"). `--wait <seconds>` (default 900) is how long it waits for the lease. `gate status` shows the place's record, the lease and `GateMinGate`.
 
-- **Already landed** (exit 0, `state: "alreadyLanded"`): the place's record already names `main`'s tip, so nothing was built or pushed. That's success; don't re-land with `--again` unless the person asks (it rebuilds and pushes the same `main`).
+- **Already landed** (exit 0, `state: "alreadyLanded"`): the place's record already names `main`'s tip (and this project file), so nothing was built or pushed. That's success; don't re-land with `--again` unless the person asks (it rebuilds and pushes the same `main`).
 - **The build runs with your PATH.** The tools come from rokit: if land's build fails with `'blink' is not recognized` (or `command not found`), run `rokit install` in the repo and land again.
 - **`warnings`** with `--json` are only in the JSON (not on stderr too). The `GateMinGate` one ("place ... has no ServerStorage.GateMinGate") comes with every land until the person sets it: it's theirs to act on, mention it once in your hand-in at most.
 
@@ -173,7 +173,7 @@ gate copy rm <card>      # stops its Studio and deletes the copy
 git worktree remove ../<repo>-<card>     # when the card's work is merged and landed
 ```
 
-`gate copy list` marks left-over copies `stale` (down with their worktree gone, or a `gate test` place whose run ended); `gate copy prune` removes all of them. Prune only removes stale ones, so it never touches a copy in use.
+`gate copy list` marks left-over copies `stale` (down with their worktree gone, or a `gate test` place whose run ended, which only a running serve can tell); `gate copy prune` removes all of them. Prune only removes stale ones, so it never touches a copy in use.
 
 - Release any Coord claims you took in the shared place (`Coord.release(card)` returns the cards waiting; name them in your hand-in).
 - Hand in the commit with `hand_in`:

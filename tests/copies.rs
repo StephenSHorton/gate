@@ -218,8 +218,8 @@ fn copy_new_says_which_place_to_pass() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// Without a serve, `gate copy list` marks stale copies (a down copy whose worktree is gone, a
-/// gate test place left behind) and `gate copy prune` removes exactly those.
+/// Without a serve, `gate copy list` marks stale copies (a down copy whose worktree is gone; never
+/// a gate test place, which only a serve can tell is done) and `gate copy prune` removes exactly those.
 #[test]
 fn prune_removes_stale_copies_only() {
     let home = tmp("prune");
@@ -242,16 +242,19 @@ fn prune_removes_stale_copies_only() {
     let (code, v) = gate(&home, &home, &["copy", "list", "--json"]);
     assert_eq!(code, 0, "{v}");
     let stale = |id: &str| v["copies"].as_array().unwrap().iter().find(|x| x["id"] == id).unwrap()["stale"].clone();
-    assert_eq!((stale("keep"), stale("gone"), stale("test-3")), (Value::Bool(false), Value::Bool(true), Value::Bool(true)), "{v}");
+    // a test place isn't stale without a serve: a serve on another port may be running it
+    // (serve start removes the ones a dead serve left)
+    assert_eq!((stale("keep"), stale("gone"), stale("test-3")), (Value::Bool(false), Value::Bool(true), Value::Bool(false)), "{v}");
 
     let (code, v) = gate(&home, &home, &["copy", "prune", "--json"]);
     assert_eq!(code, 0, "{v}");
-    let mut removed: Vec<&str> = v["removed"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
-    removed.sort();
-    assert_eq!(removed, vec!["gone", "test-3"], "{v}");
-    let left: Vec<String> = c.load().unwrap().copies.iter().map(|x| x.id.clone()).collect();
-    assert_eq!(left, vec!["keep".to_string()]);
-    assert!(!c.dir("gone").exists() && !c.dir("test-3").exists() && c.dir("keep").exists());
+    assert_eq!(v["removed"], serde_json::json!(["gone"]), "{v}");
+    let mut left: Vec<String> = c.load().unwrap().copies.iter().map(|x| x.id.clone()).collect();
+    left.sort();
+    assert_eq!(left, vec!["keep".to_string(), "test-3".to_string()]);
+    assert!(!c.dir("gone").exists() && c.dir("test-3").exists() && t.lock_file().exists() && c.dir("keep").exists());
+    // serve start's sweep removes the test place
+    assert_eq!(gate::testrun::remove_stale(&c), vec!["test-3".to_string()]);
     // nothing left to prune
     let (code, v) = gate(&home, &home, &["copy", "prune", "--json"]);
     assert_eq!((code, v["removed"].as_array().unwrap().len()), (0, 0), "{v}");

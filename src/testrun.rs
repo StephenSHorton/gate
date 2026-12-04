@@ -224,6 +224,14 @@ pub fn filter(d: &Desired, cwd: &Path, paths: &[String]) -> Result<Filter, Strin
                 wants.push(format!("{root}/out{rest}"));
             }
         }
+        // a multi-place repo compiles each `<name>/src` (its own and a shared one beside it,
+        // `../common/src`) to `out/<name>/src`
+        let segs: Vec<&str> = abs.split('/').collect();
+        for i in 1..segs.len() {
+            if segs[i] == "src" {
+                wants.push(format!("{root}/out/{}/{}", segs[i - 1], segs[i..].join("/")));
+            }
+        }
         let mut hit = false;
         for (path, inst) in specs(d) {
             let Some(f) = inst.file.as_deref() else { continue };
@@ -492,6 +500,9 @@ const REMOVE_TRIES: u32 = 40;
 /// Deletes a test place whose Studio is stopped, with the lock file a killed Studio leaves,
 /// trying again while Windows still holds the file. Never anything but a test place.
 pub fn remove_test_copy(copies: &Copies, id: &str, tries: u32) -> Result<(), String> {
+    if !crate::copies::is_test_id(id) {
+        return Err(format!("{id} isn't a gate test place"));
+    }
     let mut last = String::new();
     for i in 0..tries.max(1) {
         match copies.get(id) {
@@ -544,7 +555,7 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
     // Ids are never reused within a serve: a finished run stays readable under its id.
     let entry = {
         let mut next = runs.next.lock().unwrap_or_else(|e| e.into_inner());
-        match create_copy(&st.copies, &req.project, *next) {
+        match st.new_test_place(|| create_copy(&st.copies, &req.project, *next)) {
             Ok(e) => {
                 *next = id_number(&e.id) + 1;
                 e
@@ -553,7 +564,6 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
         }
     };
     let id = entry.id.clone();
-    st.test_run(&id, true);
     let mut nonce_bytes = [0u8; 12];
     let _ = getrandom::getrandom(&mut nonce_bytes);
     let run = Run {
@@ -848,6 +858,30 @@ mod tests {
         let f = filter(&d, root, &["spin".into()]).unwrap();
         assert_eq!(f, Filter { patterns: vec!["spin".into()], roots: vec![v("ReplicatedStorage/TS"), v("ServerScriptService/TS")] });
         assert_eq!(filter(&d, root, &[]).unwrap().patterns, Vec::<String>::new());
+    }
+
+    /// roblox-ts-multiplace-template: `places/game/src` compiles to `places/game/out/game/src`,
+    /// the shared `places/common/src` to `places/game/out/common/src`; paths are given from the
+    /// repo root.
+    #[test]
+    fn multi_place_src_paths_find_their_specs() {
+        let root = Path::new("C:/r/places/game");
+        let d = desired(
+            root,
+            &[
+                ("ReplicatedStorage/TS/ecs/spin.spec", "ModuleScript", Some("x"), Some("out/game/src/shared/ecs/spin.spec.luau")),
+                ("ReplicatedStorage/common/util.spec", "ModuleScript", Some("x"), Some("out/common/src/shared/util.spec.luau")),
+            ],
+            &["ReplicatedStorage/TS", "ReplicatedStorage/common"],
+        );
+        let repo = Path::new("C:/r");
+        let f = filter(&d, repo, &["places/game/src/shared/ecs/spin.spec.ts".into()]).unwrap();
+        assert_eq!(f, Filter { patterns: vec![r"(^|/)TS/ecs/spin\.spec$".into()], roots: vec![v("ReplicatedStorage/TS")] });
+        let f = filter(&d, repo, &["places/common/src".into()]).unwrap();
+        assert_eq!(f, Filter { patterns: vec![r"(^|/)common/util\.spec$".into()], roots: vec![v("ReplicatedStorage/common")] });
+        // the compiled path still works
+        let f = filter(&d, repo, &["places/game/out/game/src/shared/ecs/spin.spec.luau".into()]).unwrap();
+        assert_eq!(f.roots, vec![v("ReplicatedStorage/TS")]);
     }
 
     #[test]
