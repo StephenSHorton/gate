@@ -87,7 +87,7 @@ fn module(id: u64, folder: u64, name: &str, src: &str) -> Value {
 }
 
 fn begin(r: &Running, place: u64) -> String {
-    let (code, v) = post(r, "/gate/begin", json!({"protocol": 2, "placeId": place, "placeName": "Test Place", "userId": 7, "client": "studio-a"}));
+    let (code, v) = post(r, "/gate/begin", json!({"protocol": 4, "placeId": place, "placeName": "Test Place", "userId": 7, "client": "studio-a"}));
     assert_eq!(code, 200, "{v}");
     v["session"].as_str().unwrap().to_string()
 }
@@ -105,7 +105,7 @@ fn wait_for(mut f: impl FnMut() -> bool) {
 #[test]
 fn snapshot_then_quiet_commits() {
     let r = start(None, 200);
-    assert_eq!(get(&r, "/gate/hello")["protocol"], 2);
+    assert_eq!(get(&r, "/gate/hello")["protocol"], 4);
     let s = begin(&r, 42);
 
     // first upload in two chunks: nothing is committed until initialDone
@@ -166,10 +166,10 @@ fn rename_folder_moves_files_in_one_commit() {
 #[test]
 fn refuses_wrong_place_and_stale_session() {
     let r = start(Some(100), 100);
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 200}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 4, "placeId": 200}));
     assert_eq!(code, 409);
     assert!(v["error"].as_str().unwrap().contains("serves places [100]"));
-    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 0}));
+    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 4, "placeId": 0}));
     assert_eq!(code, 409);
     let (code, _) = post(&r, "/gate/begin", json!({"protocol": 99, "placeId": 100}));
     assert_eq!(code, 400);
@@ -242,10 +242,10 @@ fn second_studio_cannot_take_over_a_live_session() {
     let s = begin(&r, 3);
     post(&r, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
     // another place is its own session
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 4, "client": "studio-b"}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 4, "placeId": 4, "client": "studio-b"}));
     assert_eq!(code, 200, "{v}");
     // a second Studio for the same place is not
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 3, "client": "studio-c"}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 4, "placeId": 3, "client": "studio-c"}));
     assert_eq!(code, 409, "{v}");
     assert!(v["error"].as_str().unwrap().contains("one Studio per place"), "{v}");
     // the same Studio starting over is fine
@@ -324,6 +324,7 @@ fn apply(r: &Running, s: &str, place: &mut std::collections::BTreeMap<String, (S
                 place.remove(&path);
                 json!({"ok": true})
             }
+            "rmdir" => json!({"ok": true}),
             other => panic!("{other}"),
         };
         results.push(res);
@@ -402,7 +403,9 @@ fn push_delivers_merges_and_refuses() {
     post(&r, "/gate/scripts", json!({"session": s, "scripts": scripts_of(&place)}));
     let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
     assert_eq!(v["refused"][0]["path"], "ReplicatedStorage.TS.lib.A", "{v}");
-    assert_eq!(v["state"], "done");
+    // only the dir op for lib goes out: this simulated Studio never reports folders
+    assert_eq!(v["ops"], 1, "{v}");
+    apply(&r, &s, &mut place);
     assert_eq!(place["ReplicatedStorage.TS.lib.A"].0, "local a = 11\nlocal b = 2\nlocal c = 30\nreturn a\n");
 
     // an edit landing after the plan is caught by expect at apply time
@@ -590,7 +593,7 @@ fn served(pf: &str) -> Served {
 }
 
 fn begin_as(r: &Running, place: u64, client: &str) -> String {
-    let (code, v) = post(r, "/gate/begin", json!({"protocol": 2, "placeId": place, "placeName": format!("P{place}"), "client": client}));
+    let (code, v) = post(r, "/gate/begin", json!({"protocol": 4, "placeId": place, "placeName": format!("P{place}"), "client": client}));
     assert_eq!(code, 200, "{v}");
     let s = v["session"].as_str().unwrap().to_string();
     let (code, v) = post(r, "/gate/scripts", json!({"session": s, "scripts": [module(10 + place, 2, &format!("M{place}"), "return 0")], "initialDone": true}));
@@ -610,10 +613,13 @@ fn multi_place_serve_routes_pushes_and_mirrors_per_place() {
 
     let s1 = begin_as(&r, 1, "studio-lobby");
     let s2 = begin_as(&r, 2, "studio-game");
-    // a second Studio for the lobby is refused while the first is live; a third place isn't served
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 1, "client": "studio-other"}));
+    // a second Studio for the lobby is refused while the first is live; a third place isn't served.
+    // The lobby's plugin speaks first, as it would every few seconds: under a loaded test run
+    // the two begins above can take longer than a session stays live without a request.
+    post(&r, "/gate/scripts", json!({"session": s1, "scripts": []}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 4, "placeId": 1, "client": "studio-other"}));
     assert_eq!(code, 409, "{v}");
-    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 3, "client": "studio-other"}));
+    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 4, "placeId": 3, "client": "studio-other"}));
     assert_eq!(code, 409);
 
     // each place's snapshot is on its own branch of the one mirror
@@ -777,4 +783,297 @@ fn plugin_install_writes_the_embedded_plugin() {
     let (_, out, _) = gate_cli(&["plugin", "install", "--path", &d]);
     assert!(out.contains("updated"), "{out}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Plays the plugin with folders: a place of scripts and gate-marked folders by dotted path,
+/// with stable ids, reported the way the plugin reports them.
+#[derive(Default)]
+struct FolderPlace {
+    ids: std::collections::BTreeMap<String, u64>,
+    last_id: u64,
+    scripts: std::collections::BTreeMap<String, (String, Option<String>)>,
+    /// Script classes other than ModuleScript.
+    classes: std::collections::BTreeMap<String, String>,
+    folders: std::collections::BTreeSet<String>,
+    removed: Vec<u64>,
+}
+
+impl FolderPlace {
+    fn id(&mut self, path: &str) -> u64 {
+        if let Some(id) = self.ids.get(path) {
+            return *id;
+        }
+        self.last_id = self.last_id.max(99) + 1;
+        self.ids.insert(path.to_string(), self.last_id);
+        self.last_id
+    }
+
+    fn class(&self, path: &str) -> String {
+        match self.scripts.contains_key(path) {
+            true => self.classes.get(path).cloned().unwrap_or_else(|| "ModuleScript".into()),
+            false => "Folder".into(),
+        }
+    }
+
+    fn chain(&mut self, path: &str) -> Vec<Value> {
+        let parts: Vec<&str> = path.split('.').collect();
+        (0..parts.len())
+            .map(|i| {
+                let p = parts[..=i].join(".");
+                let class = if i == 0 { parts[0].to_string() } else { self.class(&p) };
+                json!({"id": self.id(&p), "name": parts[i], "class": class})
+            })
+            .collect()
+    }
+
+    /// Replaces the instance at `path` like the plugin's swap: a new id for the path, the old
+    /// one removed, children kept (their ids are by path, their chains now go through the new id).
+    fn swap(&mut self, path: String, op: &Value) {
+        let (from, to) = (op["from"].as_str().unwrap(), op["class"].as_str().unwrap());
+        assert_eq!(self.class(&path), from, "swap {path}: Studio has a {}", self.class(&path));
+        if from == "Folder" {
+            assert!(self.folders.remove(&path), "swap {path}: not a gate folder");
+        } else {
+            let (src, _) = self.scripts.remove(&path).unwrap();
+            assert_eq!(op["expect"].as_str(), Some(src.as_str()), "swap {path}: expect");
+            self.classes.remove(&path);
+        }
+        let old = self.ids.remove(&path).unwrap();
+        self.removed.push(old);
+        if to == "Folder" {
+            self.folders.insert(path.clone());
+        } else {
+            self.scripts.insert(path.clone(), (op["source"].as_str().unwrap().into(), op["stamp"].as_str().map(String::from)));
+            if to != "ModuleScript" {
+                self.classes.insert(path.clone(), to.into());
+            }
+        }
+        self.id(&path);
+    }
+
+    /// Applies the queued job like the plugin, then reports the place and the results.
+    fn apply(&mut self, r: &Running, s: &str) -> usize {
+        let out = get(r, &format!("/gate/outbox?session={s}"));
+        let Some(job) = out["job"].as_u64() else { return 0 };
+        let mut results = vec![];
+        for op in out["ops"].as_array().unwrap() {
+            let path = op["path"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect::<Vec<_>>().join(".");
+            let res = match op["op"].as_str().unwrap() {
+                "dir" => {
+                    let existed = !self.folders.insert(path);
+                    json!({"ok": true, "existed": existed})
+                }
+                "put" => {
+                    let class = op["class"].as_str().unwrap();
+                    if class != "ModuleScript" {
+                        self.classes.insert(path.clone(), class.into());
+                    }
+                    self.scripts.insert(path, (op["source"].as_str().unwrap().into(), op["stamp"].as_str().map(String::from)));
+                    json!({"ok": true})
+                }
+                "swap" => {
+                    self.swap(path, op);
+                    json!({"ok": true})
+                }
+                "del" => {
+                    self.scripts.remove(&path);
+                    let id = self.id(&path);
+                    self.removed.push(id);
+                    json!({"ok": true})
+                }
+                "rmdir" => {
+                    let prefix = format!("{path}.");
+                    assert!(!self.scripts.keys().chain(self.folders.iter()).any(|k| k.starts_with(&prefix)), "rmdir {path} isn't empty");
+                    self.folders.remove(&path);
+                    let id = self.id(&path);
+                    self.removed.push(id);
+                    json!({"ok": true})
+                }
+                other => panic!("{other}"),
+            };
+            results.push(res);
+        }
+        // the plugin mirrors the result before it reports the job
+        self.report(r, s);
+        let n = results.len();
+        let (code, v) = post(r, "/gate/applied", json!({"session": s, "job": job, "results": results}));
+        assert_eq!(code, 200, "{v}");
+        n
+    }
+
+    /// Pushes `pf` and applies the job.
+    fn apply_push(&mut self, r: &Running, s: &str, pf: &str) -> usize {
+        let (code, v) = post(r, "/gate/push", json!({"project": pf}));
+        assert_eq!(code, 200, "{v}");
+        self.apply(r, s)
+    }
+
+    fn report(&mut self, r: &Running, s: &str) {
+        let scripts: Vec<(String, (String, Option<String>))> = self.scripts.clone().into_iter().collect();
+        let scripts: Vec<Value> = scripts
+            .into_iter()
+            .map(|(p, (src, stamp))| json!({"id": self.id(&p), "chain": self.chain(&p), "source": src, "stamp": stamp}))
+            .collect();
+        let folders: Vec<String> = self.folders.iter().cloned().collect();
+        let folders: Vec<Value> = folders
+            .into_iter()
+            .map(|p| json!({"id": self.id(&p), "chain": self.chain(&p), "gate": true, "foreign": false, "extras": false}))
+            .collect();
+        let removed = std::mem::take(&mut self.removed);
+        let (code, v) = post(r, "/gate/scripts", json!({"session": s, "scripts": scripts, "folders": folders, "removed": removed}));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["ok"], true, "{v}");
+    }
+}
+
+fn dry_plan(r: &Running, pf: &str) -> Value {
+    let (code, v) = post(r, "/gate/push", json!({"project": pf, "dryRun": true}));
+    assert_eq!(code, 200, "{v}");
+    v["plan"].clone()
+}
+
+#[test]
+fn folders_without_scripts_stay_quiet_and_removed_packages_take_their_folders() {
+    let repo = temp_dir();
+    std::fs::create_dir_all(repo.join("out/pkg/src")).unwrap();
+    std::fs::create_dir_all(repo.join("out/types/generated")).unwrap();
+    let pf = write_project(&repo, &[3], &[("pkg/src/A.luau", "return 'a'\n")]);
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let s = connected(&r);
+    let mut place = FolderPlace::default();
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["ops"], 6, "{v}"); // dir TS, pkg, types, pkg.src, types.generated; create A
+    assert_eq!(place.apply(&r, &s), 6);
+    let committed = || {
+        wait_for(|| get(&r, "/gate/status")["places"][0]["pending"] == 0);
+        get(&r, "/gate/status")["places"][0]["commits"].as_u64().unwrap()
+    };
+    let commits = committed();
+
+    // Studio reported every folder, scripts or not: nothing left to do
+    assert_eq!(dry_plan(&r, &pf), json!([]));
+    let st = get(&r, "/gate/status");
+    assert_eq!(st["places"][0]["folders"], 5, "{st}");
+
+    // the package goes from the project: its script, then its folders, deepest first
+    std::fs::remove_dir_all(repo.join("out/pkg")).unwrap();
+    let want = json!([
+        {"op": "delete", "path": "ReplicatedStorage.TS.pkg.src.A"},
+        {"op": "rmdir", "path": "ReplicatedStorage.TS.pkg.src"},
+        {"op": "rmdir", "path": "ReplicatedStorage.TS.pkg"},
+    ]);
+    assert_eq!(dry_plan(&r, &pf), want);
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
+    let id = v["job"].as_u64().unwrap();
+    assert_eq!(place.apply(&r, &s), 3);
+    let rep = get(&r, &format!("/gate/push?id={id}"));
+    assert_eq!(rep["applied"], 3, "{rep}");
+    assert_eq!(dry_plan(&r, &pf), json!([]));
+    assert_eq!(get(&r, "/gate/status")["places"][0]["folders"], 3);
+
+    // folder-only changes never make a mirror commit; the script's removal does
+    let after = committed();
+    assert_eq!(after, commits + 1);
+    assert!(!r.dir.join("src/ReplicatedStorage/TS/pkg").exists());
+    let folder_id = place.id("ReplicatedStorage.TS.types.generated");
+    place.removed.push(folder_id);
+    place.folders.remove("ReplicatedStorage.TS.types.generated");
+    place.report(&r, &s);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(committed(), after);
+    assert_eq!(get(&r, "/gate/status")["places"][0]["folders"], 2);
+    // and a folder Studio lost is planned again
+    assert_eq!(dry_plan(&r, &pf), json!([{"op": "dir", "path": "ReplicatedStorage.TS.types.generated"}]));
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn index_files_swap_folders_and_scripts_and_children_move_with_them() {
+    let repo = temp_dir();
+    std::fs::create_dir_all(repo.join("out/lib")).unwrap();
+    let pf = write_project(&repo, &[3], &[("lib/A.luau", "return 'a'\n"), ("B.server.luau", "print('b')\n")]);
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let s = connected(&r);
+    let mut place = FolderPlace::default();
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(place.apply(&r, &s), 4); // dir TS, dir lib, create A, create B
+    assert_eq!(dry_plan(&r, &pf), json!([]));
+    let a_id = place.id("ReplicatedStorage.TS.lib.A");
+    let mirrored = |file: &str| {
+        let f = r.dir.join(file);
+        wait_for(|| f.exists());
+    };
+
+    // lib/init.luau appears: the gate folder lib becomes a ModuleScript, A moves into it
+    std::fs::write(repo.join("out/lib/init.luau"), "return 'lib'\n").unwrap();
+    // index.ts at the mount root too: TS itself becomes a ModuleScript
+    std::fs::write(repo.join("out/init.luau"), "return 'ts'\n").unwrap();
+    let want = json!([
+        {"op": "swap", "path": "ReplicatedStorage.TS", "from": "Folder", "to": "ModuleScript"},
+        {"op": "swap", "path": "ReplicatedStorage.TS.lib", "from": "Folder", "to": "ModuleScript"},
+    ]);
+    assert_eq!(dry_plan(&r, &pf), want);
+    // the CLI's text names the swap
+    let (code, out, err) = gate_cli(&["push", "--project", &pf, "--dry-run", "--port", &port_of(&r)]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("swap Folder -> ModuleScript ReplicatedStorage.TS.lib"), "{out}");
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
+    let job = v["job"].as_u64().unwrap();
+    assert_eq!(place.apply(&r, &s), 2);
+    let rep = get(&r, &format!("/gate/push?id={job}"));
+    assert_eq!(rep["applied"], 2, "{rep}");
+    assert_eq!(place.id("ReplicatedStorage.TS.lib.A"), a_id, "A kept its identity");
+    // a push right after plans nothing, and the mirror shows the new shape
+    assert_eq!(dry_plan(&r, &pf), json!([]));
+    mirrored("src/ReplicatedStorage/TS/lib/init.luau");
+    mirrored("src/ReplicatedStorage/TS/init.luau");
+    assert!(r.dir.join("src/ReplicatedStorage/TS/lib/A.luau").exists());
+    let st = get(&r, "/gate/status");
+    assert_eq!(st["places"][0]["folders"], 0, "{st}");
+    assert_eq!(st["places"][0]["scripts"], 4, "{st}");
+
+    // the index file goes again: back to a gate folder, A still inside
+    std::fs::remove_file(repo.join("out/lib/init.luau")).unwrap();
+    assert_eq!(dry_plan(&r, &pf), json!([{"op": "swap", "path": "ReplicatedStorage.TS.lib", "from": "ModuleScript", "to": "Folder"}]));
+    assert_eq!(place.apply_push(&r, &s, &pf), 1);
+    assert_eq!(place.id("ReplicatedStorage.TS.lib.A"), a_id);
+    assert_eq!(dry_plan(&r, &pf), json!([]));
+    assert_eq!(get(&r, "/gate/status")["places"][0]["folders"], 1);
+    // the mirror drops lib's init file, and A stays where it was
+    let lib_init = r.dir.join("src/ReplicatedStorage/TS/lib/init.luau");
+    wait_for(|| !lib_init.exists());
+    assert!(r.dir.join("src/ReplicatedStorage/TS/lib/A.luau").exists());
+
+    // B.server.luau renamed to B.client.luau: Script -> LocalScript in place
+    std::fs::rename(repo.join("out/B.server.luau"), repo.join("out/B.client.luau")).unwrap();
+    assert_eq!(dry_plan(&r, &pf), json!([{"op": "swap", "path": "ReplicatedStorage.TS.B", "from": "Script", "to": "LocalScript"}]));
+    assert_eq!(place.apply_push(&r, &s, &pf), 1);
+    assert_eq!(dry_plan(&r, &pf), json!([]));
+    mirrored("src/ReplicatedStorage/TS/B.local.luau");
+    let b_server = r.dir.join("src/ReplicatedStorage/TS/B.server.luau");
+    wait_for(|| !b_server.exists());
+
+    // edited in Studio, then the class changes: refused (exit 2), Studio keeps its text
+    place.scripts.get_mut("ReplicatedStorage.TS.B").unwrap().0 = "print('edited')\n".into();
+    place.report(&r, &s);
+    std::fs::rename(repo.join("out/B.client.luau"), repo.join("out/B.luau")).unwrap();
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf, "dryRun": true}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["plan"], json!([]));
+    assert!(v["refused"][0]["reason"].as_str().unwrap().contains("edited in Studio"), "{v}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn old_plugin_protocol_is_refused_with_what_to_do() {
+    let r = start(None, 100);
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 5}));
+    assert_eq!(code, 400);
+    assert!(v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
+    // a plugin newer than the serve: the serve is what needs restarting
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 99, "placeId": 5}));
+    assert_eq!(code, 400);
+    assert!(v["error"].as_str().unwrap().contains("start `gate serve` again"), "{v}");
 }

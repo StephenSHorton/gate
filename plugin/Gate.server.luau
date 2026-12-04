@@ -5,7 +5,9 @@
 -- Delivery: polls gate serve for pushes and applies them script by script. Every write is a
 -- compare-and-swap: it lands only if the script's text is still exactly what gate saw, so a
 -- teammate's edit is never overwritten (gate merged it in already, or refused that script).
--- Gate only ever deletes scripts it stamped and whose text it saw.
+-- Gate only ever deletes scripts it stamped and whose text it saw, and empty folders it created
+-- (marked GateFolder) that carry nothing else. A swap (an index file appeared or went, or a
+-- script changed class) replaces one of gate's own instances and moves its children across.
 --
 -- On by default: it connects whenever a gate serve is running, and stays quiet when none is.
 -- Turn it off per place with the Gate toolbar button (Plugins tab); it remembers that.
@@ -21,8 +23,10 @@ if RunService:IsRunning() then
 	return -- playtest Server/Client DataModels: nothing to mirror
 end
 
-local PROTOCOL = 2
+local PROTOCOL = 4
 local STAMP = "GateHash"
+-- Set on every container gate creates (or adopts): gate may delete it again once it is empty.
+local DIR_MARK = "GateFolder"
 -- Studio refuses .Source assignments of this many characters or more; UpdateSourceAsync takes them.
 local SOURCE_LIMIT = 200000
 local POLL_SECONDS = 0.5
@@ -78,6 +82,11 @@ local function idOf(i: Instance): number
 end
 
 local tracked: { [Instance]: boolean } = {}
+-- Containers reported to gate serve besides scripts: every one marked DIR_MARK, and every one a
+-- dir op found, so serve sees folders that hold no scripts.
+local folders: { [Instance]: boolean } = {}
+local sentFolderKey: { [Instance]: string } = {}
+local sentFolderId: { [Instance]: number } = {}
 local sentSource: { [Instance]: string } = {}
 local sentKey: { [Instance]: string } = {}
 local sentStamp: { [Instance]: string | false } = {} -- false = sent without a stamp
@@ -122,7 +131,55 @@ end
 local function track(i: Instance)
 	if isScript(i) then
 		tracked[i] = true
+	elseif i:GetAttribute(DIR_MARK) == true then
+		folders[i] = true
 	end
+end
+
+-- Attributes (other than DIR_MARK) or tags: things gate never sets on a container.
+local function hasExtras(i: Instance): boolean
+	for name in i:GetAttributes() do
+		if name ~= DIR_MARK then
+			return true
+		end
+	end
+	return #i:GetTags() > 0
+end
+
+local function isGateFolder(i: Instance): boolean
+	return i.ClassName == "Folder" and i:GetAttribute(DIR_MARK) == true
+end
+
+-- Whether a folder holds or carries something gate didn't write. Scripts don't count: gate
+-- serve sees those itself.
+local function foreignOf(f: Instance): boolean
+	if hasExtras(f) then
+		return true
+	end
+	for _, c in f:GetChildren() do
+		if not isScript(c) and not isGateFolder(c) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Whether an unmarked container is gate's to take over: no attributes or tags, and nothing in
+-- it but stamped scripts and plain folders (gate 0.2.x created folders without marking them).
+local function adoptable(i: Instance): boolean
+	if hasExtras(i) then
+		return false
+	end
+	for _, d in i:GetDescendants() do
+		if isScript(d) then
+			if d:GetAttribute(STAMP) == nil then
+				return false
+			end
+		elseif d.ClassName ~= "Folder" or hasExtras(d) then
+			return false
+		end
+	end
+	return true
 end
 
 -- Coord claims seen recently, so an edit made under a claim released a moment later is still
@@ -236,13 +293,24 @@ local function begin(): boolean
 	table.clear(sentKey)
 	table.clear(sentStamp)
 	table.clear(sentId)
+	table.clear(sentFolderKey)
+	table.clear(sentFolderId)
 	table.clear(pendingRemoved)
 	lastProblem = nil
 	return true
 end
 
--- Sends one batch to `forSession`. On success the scripts in it count as sent.
-local function post(forSession: string, batch: { any }, insts: { Instance }, keys: { string }, initialDone: boolean): boolean
+-- Sends one batch to `forSession`. On success the scripts and folders in it count as sent.
+local function post(
+	forSession: string,
+	batch: { any },
+	insts: { Instance },
+	keys: { string },
+	initialDone: boolean,
+	folderBatch: { any },
+	folderInsts: { Instance },
+	folderKeys: { string }
+): boolean
 	if session ~= forSession then
 		return false
 	end
@@ -253,6 +321,7 @@ local function post(forSession: string, batch: { any }, insts: { Instance }, key
 	local ok, code, v = request("POST", "scripts", {
 		session = forSession,
 		scripts = batch,
+		folders = folderBatch,
 		removed = removed,
 		claims = claimsNow(),
 		initialDone = initialDone,
@@ -279,6 +348,10 @@ local function post(forSession: string, batch: { any }, insts: { Instance }, key
 		sentStamp[inst] = batch[i].stamp or false
 		sentId[inst] = batch[i].id
 	end
+	for i, inst in folderInsts do
+		sentFolderKey[inst] = folderKeys[i]
+		sentFolderId[inst] = folderBatch[i].id
+	end
 	if type(v) == "table" and v.errors and #v.errors > 0 then
 		problem("gate serve skipped scripts: " .. table.concat(v.errors, "; "))
 	elseif lastProblem then
@@ -301,8 +374,15 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 		table.insert(list, s)
 	end
 	local batch, insts, keys, bytes = {}, {}, {}, 0
+	-- folders go out with the last chunk, after every script they may hold
+	local folderBatch, folderInsts, folderKeys = {}, {}, {}
 	local function flush(last: boolean): boolean
-		local okSend = post(forSession, batch, insts, keys, initial and last)
+		local okSend
+		if last then
+			okSend = post(forSession, batch, insts, keys, initial, folderBatch, folderInsts, folderKeys)
+		else
+			okSend = post(forSession, batch, insts, keys, false, {}, {}, {})
+		end
 		batch, insts, keys, bytes = {}, {}, {}, 0
 		return okSend
 	end
@@ -352,13 +432,61 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 	if not current() then
 		return false
 	end
-	-- Forget ids of instances no longer on any script's chain.
+	local folderList = {}
+	for f in folders do
+		table.insert(folderList, f)
+	end
+	for n, f in folderList do
+		if n % PER_FRAME == 0 then
+			task.wait()
+			if not current() then
+				return false
+			end
+		end
+		local chain, key = nil, nil
+		if f.Parent then
+			chain, key = chainOf(f)
+		end
+		if not chain or isScript(f) then
+			folders[f] = nil
+			if sentFolderId[f] then
+				pendingRemoved[sentFolderId[f]] = true
+				sentFolderKey[f], sentFolderId[f] = nil, nil
+			end
+		else
+			local gate = f:GetAttribute(DIR_MARK) == true
+			local foreign = foreignOf(f)
+			local extras = hasExtras(f)
+			local fkey = (key :: string)
+				.. "\0g:"
+				.. tostring(gate)
+				.. "\0f:"
+				.. tostring(foreign)
+				.. "\0x:"
+				.. tostring(extras)
+			if fkey ~= sentFolderKey[f] then
+				table.insert(
+					folderBatch,
+					{ id = idOf(f), chain = chain, gate = gate, foreign = foreign, extras = extras }
+				)
+				table.insert(folderInsts, f)
+				table.insert(folderKeys, fkey)
+			end
+		end
+	end
+	-- Forget ids of instances no longer on any script's or reported folder's chain.
 	for inst in ids do
 		if not seen[inst] then
 			ids[inst] = nil
 		end
 	end
-	if initial or #batch > 0 or next(pendingRemoved) ~= nil or os.clock() - lastSent > HEARTBEAT_SECONDS then
+	if
+		initial
+		or #batch > 0
+		or #folderBatch > 0
+		or next(pendingRemoved) ~= nil
+		or os.clock() - lastSent > HEARTBEAT_SECONDS
+	then
 		if not flush(true) then
 			return false
 		end
@@ -382,12 +510,24 @@ local function sourceOf(s: Instance): string?
 	return if ok then src else nil
 end
 
--- The child named `name`; when several share it, the one gate stamped.
-local function childNamed(parent: Instance, name: string): Instance?
+-- Whether gate wrote `c`: stamped (mark STAMP), marked (mark DIR_MARK), or either (no mark).
+local function gateOwned(c: Instance, mark: string?): boolean
+	if mark == STAMP then
+		return c:GetAttribute(STAMP) ~= nil
+	elseif mark == DIR_MARK then
+		return c:GetAttribute(DIR_MARK) == true
+	end
+	return c:GetAttribute(STAMP) ~= nil or c:GetAttribute(DIR_MARK) == true
+end
+
+-- The child named `name`; when several share it, the one carrying `mark` (a script op looks
+-- for a stamped script, a folder op for a marked folder, a step on the way for either), else
+-- the first.
+local function childNamed(parent: Instance, name: string, mark: string?): Instance?
 	local found = nil
 	for _, c in parent:GetChildren() do
 		if c.Name == name then
-			if c:GetAttribute(STAMP) ~= nil then
+			if gateOwned(c, mark) then
 				return c
 			end
 			found = found or c
@@ -396,7 +536,8 @@ local function childNamed(parent: Instance, name: string): Instance?
 	return found
 end
 
-local function resolve(path: { string }, upTo: number): (Instance?, string?)
+-- The instance at path[1..upTo]; `leafMark` picks among same-named siblings at the last step.
+local function resolve(path: { string }, upTo: number, leafMark: string?): (Instance?, string?)
 	local ok, node = pcall(game.GetService, game, path[1])
 	if not ok or not node then
 		node = game:FindFirstChild(path[1])
@@ -405,12 +546,81 @@ local function resolve(path: { string }, upTo: number): (Instance?, string?)
 		return nil, "no service " .. path[1]
 	end
 	for i = 2, upTo do
-		node = childNamed(node, path[i])
+		node = childNamed(node, path[i], if i == upTo then leafMark else nil)
 		if not node then
 			return nil, "missing " .. table.concat(path, ".", 1, i)
 		end
 	end
 	return node, nil
+end
+
+-- Puts `new` where `old` is under the name `name`, moves every child of `old` into it (they
+-- keep their identity) and destroys `old`. Nothing in here yields, so nobody sees both, and
+-- nothing lands in `old` meanwhile. If a child won't move, everything goes back and `new` goes.
+local function replaceWith(old: Instance, new: Instance, name: string): string?
+	local parent = old.Parent
+	local okAdd, addErr = pcall(function()
+		new.Name = name
+		new.Parent = parent
+	end)
+	if not okAdd then
+		new:Destroy()
+		return "couldn't add the new " .. new.ClassName .. ": " .. tostring(addErr)
+	end
+	local moved = {}
+	for _, c in old:GetChildren() do
+		local okMove, moveErr = pcall(function()
+			c.Parent = new
+		end)
+		if not okMove then
+			for _, m in moved do
+				pcall(function()
+					m.Parent = old
+				end)
+			end
+			new:Destroy()
+			return "couldn't move " .. c.Name .. " across: " .. tostring(moveErr)
+		end
+		table.insert(moved, c)
+	end
+	old:Destroy()
+	return nil
+end
+
+-- Why the swap op `op` may not replace `old` (under `parent`) right now, or nil.
+local function swapBlocker(op: any, old: Instance, parent: Instance): string?
+	if old.Parent ~= parent then
+		return "moved or deleted in Studio since gate looked"
+	end
+	if old.ClassName ~= op.from then
+		return "is a " .. old.ClassName .. " in Studio, not a " .. tostring(op.from)
+	end
+	if op.from == "Folder" then
+		if old:GetAttribute(DIR_MARK) ~= true then
+			return "gate didn't create it"
+		end
+		if hasExtras(old) then
+			return "has attributes or tags gate didn't set"
+		end
+		return nil
+	end
+	if sourceOf(old) ~= op.expect then
+		return "changed in Studio since gate looked"
+	end
+	for name in old:GetAttributes() do
+		if name ~= STAMP then
+			return "has attributes gate didn't set"
+		end
+	end
+	if #old:GetTags() > 0 then
+		return "has tags gate didn't set"
+	end
+	-- An open document can hold text .Source doesn't show yet: never replace it.
+	local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, old)
+	if okDoc and doc then
+		return "open in an editor"
+	end
+	return nil
 end
 
 -- One op. Returns nil on success, or why it wasn't applied.
@@ -421,11 +631,17 @@ local function applyOp(op: any): (string?, boolean?)
 		if not parent then
 			return why
 		end
-		local there = childNamed(parent, path[#path])
+		local there = childNamed(parent, path[#path], DIR_MARK)
 		if there then
 			if there.ClassName ~= op.class then
 				return "is a " .. there.ClassName .. " in Studio, not a " .. tostring(op.class)
 			end
+			-- Take over an unmarked one that holds only gate's things (made by gate 0.2.x);
+			-- anything else stays someone else's. Either way report it from now on.
+			if there:GetAttribute(DIR_MARK) ~= true and adoptable(there) then
+				there:SetAttribute(DIR_MARK, true)
+			end
+			folders[there] = true
 			return nil, true -- already there
 		end
 		local okNew, inst = pcall(Instance.new, op.class)
@@ -433,14 +649,16 @@ local function applyOp(op: any): (string?, boolean?)
 			return "can't create a " .. tostring(op.class)
 		end
 		inst.Name = path[#path]
+		inst:SetAttribute(DIR_MARK, true)
 		inst.Parent = parent
+		folders[inst] = true
 		return nil
 	elseif op.op == "put" then
 		local parent, why = resolve(path, #path - 1)
 		if not parent then
 			return why
 		end
-		local existing = childNamed(parent, path[#path])
+		local existing = childNamed(parent, path[#path], STAMP)
 		if existing == nil then
 			if op.expect ~= nil then
 				return "deleted in Studio since gate looked"
@@ -454,6 +672,9 @@ local function applyOp(op: any): (string?, boolean?)
 				(inst :: any).Source = op.source
 				inst:SetAttribute(STAMP, op.stamp)
 				inst.Parent = parent
+				-- Track it now: DescendantAdded is deferred, and the sweep right after this push
+				-- must already report it, or the next plan creates it again.
+				tracked[inst] = true
 				return nil
 			end
 			-- Too big for .Source: parent it empty, then write through ScriptEditorService.
@@ -465,6 +686,7 @@ local function applyOp(op: any): (string?, boolean?)
 			end)
 			if okBig and sourceOf(inst) == op.source then
 				inst:SetAttribute(STAMP, op.stamp)
+				tracked[inst] = true
 				return nil
 			end
 			inst:Destroy()
@@ -536,7 +758,7 @@ local function applyOp(op: any): (string?, boolean?)
 		end
 		return "open in an editor; couldn't write safely"
 	elseif op.op == "del" then
-		local inst = resolve(path, #path)
+		local inst = resolve(path, #path, STAMP)
 		if not inst then
 			return nil -- already gone
 		end
@@ -559,6 +781,82 @@ local function applyOp(op: any): (string?, boolean?)
 		end
 		inst:Destroy()
 		return nil
+	elseif op.op == "rmdir" then
+		local inst = resolve(path, #path, DIR_MARK)
+		if not inst then
+			return nil -- already gone
+		end
+		if inst:GetAttribute(DIR_MARK) ~= true then
+			return "gate didn't create it"
+		end
+		if inst.ClassName ~= "Folder" then
+			return "is a " .. inst.ClassName .. ", not a Folder"
+		end
+		-- Checked and destroyed with no yield in between, so nothing can land in it meanwhile.
+		if #inst:GetChildren() > 0 then
+			return "isn't empty"
+		end
+		if hasExtras(inst) then
+			return "has attributes or tags gate didn't set"
+		end
+		inst:Destroy()
+		return nil
+	elseif op.op == "swap" then
+		local parent, why = resolve(path, #path - 1)
+		if not parent then
+			return why
+		end
+		local name = path[#path]
+		local old = childNamed(parent, name, if op.from == "Folder" then DIR_MARK else STAMP)
+		if not old then
+			return "deleted in Studio since gate looked"
+		end
+		local blocked = swapBlocker(op, old, parent)
+		if blocked then
+			return blocked
+		end
+		local okNew, new = pcall(Instance.new, op.class)
+		if not okNew then
+			return "can't create a " .. tostring(op.class)
+		end
+		if op.class == "Folder" then
+			new:SetAttribute(DIR_MARK, true)
+			folders[new] = true
+		elseif type(op.source) == "string" and #op.source < SOURCE_LIMIT then
+			(new :: any).Source = op.source
+			new:SetAttribute(STAMP, op.stamp)
+			tracked[new] = true
+		elseif type(op.source) == "string" then
+			-- Too big for .Source: UpdateSourceAsync wants it in the place, and yields. Write it
+			-- beside the old one under a name nobody uses, then check the old one again: the
+			-- children stay put until that check passes with no yield after it.
+			new.Name = name .. " (gate swap)"
+			new.Parent = parent
+			local okBig, bigErr = pcall(function()
+				ScriptEditorService:UpdateSourceAsync(new, function(): string
+					return op.source
+				end)
+			end)
+			if not (okBig and sourceOf(new) == op.source) then
+				new:Destroy()
+				return "couldn't write a " .. #op.source .. "-character script: " .. tostring(bigErr)
+			end
+			blocked = swapBlocker(op, old, parent)
+			if blocked then
+				new:Destroy()
+				return blocked
+			end
+			new:SetAttribute(STAMP, op.stamp)
+			tracked[new] = true
+		else
+			new:Destroy()
+			return "swap to a " .. tostring(op.class) .. " came without a source"
+		end
+		-- Script <-> LocalScript: a script someone disabled in Studio stays disabled.
+		if old:IsA("BaseScript") and new:IsA("BaseScript") then
+			(new :: any).Enabled = (old :: any).Enabled
+		end
+		return replaceWith(old, new, name)
 	end
 	return "unknown op " .. tostring(op.op)
 end
@@ -629,6 +927,8 @@ local function start()
 			if isScript(d) then
 				tracked[d] = true
 				chainOf(d) -- hands out ids in Studio's child order
+			elseif d:GetAttribute(DIR_MARK) == true then
+				folders[d] = true
 			end
 		end
 		table.insert(connections, svc.DescendantAdded:Connect(track))
@@ -695,6 +995,7 @@ local function stop()
 	end
 	table.clear(connections)
 	table.clear(tracked)
+	table.clear(folders)
 end
 
 button.Click:Connect(function()

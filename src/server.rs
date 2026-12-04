@@ -40,9 +40,30 @@
 //! - `POST /gate/applied` `{session, job, results:[{ok, reason?}]}` (plugin) -> closes the job.
 //!   A job that gate gave up on (no report within 120 s, or Studio reconnected) still takes its
 //!   results from the session it was sent to; its report then says `late: true`.
+//!
+//! Protocol 3 adds folders:
+//! - `POST /gate/scripts` also takes `folders: [FolderMsg]` (`{id, chain, gate, foreign}`): every
+//!   container carrying the `GateFolder` attribute, and every one a `dir` op found, whether or not
+//!   it holds scripts. Their ids share `removed` with scripts. Folders produce no mirror files and
+//!   never make the mirror dirty.
+//! - Ops: `dir` creates its container with `GateFolder` set, or, finding one there, adopts it
+//!   (sets `GateFolder`) when it carries no attributes or tags and holds only stamped scripts and
+//!   plain Folders; either way it answers `existed: true` when it was there. `rmdir {path}` deletes
+//!   a Folder carrying `GateFolder` only if it is empty and carries no other attribute or tag.
+//!
+//! Protocol 4 adds swaps (an index file appeared or went, or a script changed class):
+//! - `FolderMsg` gains `extras`: the folder carries attributes (besides `GateFolder`) or tags of
+//!   its own. Missing counts as true.
+//! - Op `swap {path, from, class, source?, stamp?, expect?}`: replaces the instance at `path` (of
+//!   class `from`) with a new `class` one and moves every child of the old one into it, then
+//!   destroys the old one. From a Folder: only one carrying `GateFolder` and no other attribute
+//!   or tag; the new script gets `source` and `stamp`. From a script: only if its Source equals
+//!   `expect`, it isn't open in an editor and it carries no attribute or tag but `GateHash`; the
+//!   new instance is a Folder marked `GateFolder`, or a script with `source` and `stamp`.
+//!   Children keep their ids; their chains change, so the plugin re-sends them.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
-use crate::layout::{Id, Place, ScriptMsg};
+use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
 use crate::mirror::Mirror;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -193,18 +214,18 @@ pub struct Job {
 }
 
 fn op_path(op: &Op) -> String {
-    match op {
-        Op::Dir { path, .. } | Op::Put { path, .. } | Op::Del { path, .. } => path.join("."),
-    }
+    op.path().join(".")
 }
 
-/// What an op will do, in words an agent can match on: dir, create, update or delete.
+/// What an op will do, in words an agent can match on: dir, create, update, delete, rmdir or swap.
 fn op_kind(op: &Op) -> &'static str {
     match op {
         Op::Dir { .. } => "dir",
         Op::Put { expect: None, .. } => "create",
         Op::Put { .. } => "update",
         Op::Del { .. } => "delete",
+        Op::Rmdir { .. } => "rmdir",
+        Op::Swap { .. } => "swap",
     }
 }
 
@@ -437,7 +458,14 @@ fn plan_push(snap: &PushSnapshot, target: &Target, opts: PushOpts, dry_run: bool
 
 /// The answer to a `dryRun` push: the job report's shape, plus `plan`, with nothing queued.
 fn dry_report(target: &Target, plan: &deliver::PlanOut) -> Value {
-    let ops: Vec<Value> = plan.ops.iter().map(|o| json!({"op": op_kind(o), "path": op_path(o)})).collect();
+    let ops: Vec<Value> = plan
+        .ops
+        .iter()
+        .map(|o| match o {
+            Op::Swap { from, class, .. } => json!({"op": "swap", "path": op_path(o), "from": from, "to": class}),
+            _ => json!({"op": op_kind(o), "path": op_path(o)}),
+        })
+        .collect();
     json!({
         "dryRun": true, "job": null, "state": "planned", "placeId": target.place,
         "ops": plan.ops.len(), "plan": ops, "applied": 0, "failed": [], "refused": plan.refused,
@@ -545,6 +573,8 @@ struct Scripts {
     #[serde(default)]
     removed: Vec<Id>,
     #[serde(default)]
+    folders: Vec<FolderMsg>,
+    #[serde(default)]
     claims: Option<Vec<Value>>,
     #[serde(default)]
     initial_done: bool,
@@ -643,9 +673,14 @@ impl Gate {
 
     fn begin(&mut self, b: Begin) -> (u16, Value) {
         if b.protocol != crate::PROTOCOL {
+            let todo = if b.protocol < crate::PROTOCOL {
+                "run `gate plugin install` and restart Studio"
+            } else {
+                "this gate serve is older than the plugin: stop it and start `gate serve` again with the gate that installed the plugin"
+            };
             return (
                 400,
-                json!({"error": format!("plugin speaks protocol {}, gate speaks {}; run `gate plugin install` and restart Studio", b.protocol, crate::PROTOCOL)}),
+                json!({"error": format!("plugin speaks protocol {}, gate speaks {}; {todo}", b.protocol, crate::PROTOCOL)}),
             );
         }
         if b.place_id == 0 {
@@ -723,7 +758,11 @@ impl Gate {
         let mut errors = vec![];
         let mut touched = false;
         for id in m.removed {
-            let Some(old) = s.place.remove(id) else { continue };
+            let Some(old) = s.place.remove(id) else {
+                // a folder: nothing in the mirror changes
+                s.place.remove_folder(id);
+                continue;
+            };
             touched = true;
             if s.initial_done {
                 let path = old.dotted();
@@ -772,6 +811,11 @@ impl Gate {
                 }
             };
             s.pending.insert(id, next);
+        }
+        for f in m.folders {
+            if let Err(e) = s.place.upsert_folder(f) {
+                errors.push(e);
+            }
         }
         let count = s.place.scripts.len();
         if m.initial_done && !s.initial_done {
@@ -1027,6 +1071,7 @@ impl Gate {
                         "placeName": s.place_name,
                         "userId": s.user_id,
                         "scripts": s.place.scripts.len(),
+                        "folders": s.place.folders.len(),
                         "initialDone": s.initial_done,
                         "pending": s.pending.len(),
                         "claims": s.claims.len(),

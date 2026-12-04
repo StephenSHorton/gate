@@ -272,7 +272,11 @@ fn status_text(port: u16, s: &Value) -> String {
         let name = p["placeName"].as_str().filter(|n| !n.is_empty()).map(|n| format!(" {n}")).unwrap_or_default();
         let state = if p["connected"] == true {
             if p["initialDone"] == true {
-                format!("connected, {} scripts", p["scripts"])
+                // a serve still running gate 0.2.x reports no folders
+                match p.get("folders") {
+                    Some(f) => format!("connected, {} scripts, {f} folders", p["scripts"]),
+                    None => format!("connected, {} scripts", p["scripts"]),
+                }
             } else {
                 "connected, uploading".to_string()
             }
@@ -392,7 +396,11 @@ fn push_text(r: &Value, took: Duration) -> String {
             merged.len()
         );
         for op in r["plan"].as_array().into_iter().flatten() {
-            out += &format!("  {} {}\n", op["op"].as_str().unwrap_or("?"), op["path"].as_str().unwrap_or("?"));
+            let kind = match op["op"].as_str().unwrap_or("?") {
+                "swap" => format!("swap {} -> {}", op["from"].as_str().unwrap_or("?"), op["to"].as_str().unwrap_or("?")),
+                k => k.to_string(),
+            };
+            out += &format!("  {kind} {}\n", op["path"].as_str().unwrap_or("?"));
         }
     } else {
         out += &format!(

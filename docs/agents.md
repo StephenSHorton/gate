@@ -59,24 +59,32 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
 - `state`: `done` or `failed` (`failed` comes with `error`, exit 1). A dry run says `planned`.
 - `ops`: how many writes were sent. `applied` of them landed; `failed` lists the ones Studio didn't take.
 - `merged`: scripts where a Studio edit and the project's change were merged line by line.
-- `refused`: scripts gate would not write. Studio keeps its text.
+- `refused`: scripts gate would not write (Studio keeps its text), and folders it would not delete.
 - `late`: Studio reported after gate had given up on it; the results are real.
 
 `--dry-run` gives the same shape with `"dryRun": true`, `"job": null`, `"state": "planned"`, and `plan`, every write it would make:
 
 ```json
 "plan": [{"op": "dir", "path": "ReplicatedStorage.TS"}, {"op": "create", "path": "ReplicatedStorage.TS.A"},
-         {"op": "update", "path": "ReplicatedStorage.TS.B"}, {"op": "delete", "path": "ReplicatedStorage.TS.Old"}]
+         {"op": "update", "path": "ReplicatedStorage.TS.B"}, {"op": "delete", "path": "ReplicatedStorage.TS.Old"},
+         {"op": "rmdir", "path": "ReplicatedStorage.TS.OldPackage"},
+         {"op": "swap", "path": "ReplicatedStorage.TS.Lib", "from": "Folder", "to": "ModuleScript"}]
 ```
 
+- `dir`: a container the project wants that Studio hasn't reported. It is created, or, when it's already there, counted in `unchanged` (and adopted, see "Folders" below).
+- `delete`: a script gate wrote that the project no longer has. `rmdir`: a folder gate created that the project no longer has, once everything in it goes too.
+- `swap` (with `from` and `to` classes): the instance at `path` is replaced by one of another class, and everything in it moves into the new one (see "Swaps" below). The text output says `swap Folder -> ModuleScript ReplicatedStorage.TS.Lib`.
+
 A dry run queues nothing and changes nothing in Studio. Its exit code is 2 when the plan has refusals.
+
+With Studio up to date and nothing changed in the project, the plan is empty: `"ops": 0, "plan": []`. The plugin reports every folder gate created, even ones with no scripts in them, so they don't show up as `dir` again.
 
 ### `gate status --json`
 
 ```json
 {
   "gate": "0.1.0",
-  "protocol": 2,
+  "protocol": 4,
   "connected": true,
   "projects": [{"project": "C:/work/game/lobby.project.json", "places": [111]},
                {"project": "C:/work/game/game.project.json", "places": [222]}],
@@ -85,7 +93,7 @@ A dry run queues nothing and changes nothing in Studio. Its exit code is 2 when 
   "lastError": null,
   "places": [
     {"placeId": 111, "project": "C:/work/game/lobby.project.json", "connected": true, "placeName": "Lobby",
-     "userId": 1, "secondsSinceSeen": 0, "scripts": 80, "initialDone": true, "pending": 0, "claims": 0,
+     "userId": 1, "secondsSinceSeen": 0, "scripts": 80, "folders": 12, "initialDone": true, "pending": 0, "claims": 0,
      "commits": 6, "lastCommit": "a1b2c3d", "lastError": null, "push": {"job": 7, "state": "done", "...": "..."}},
     {"placeId": 222, "project": "C:/work/game/game.project.json", "connected": false,
      "commits": 0, "lastCommit": null, "lastError": null, "push": null}
@@ -111,9 +119,24 @@ Ask the person for steps 1 to 3; don't click in their Studio.
 Every write is a compare-and-swap per script: it lands only if the script's text is still what gate last saw.
 
 - **Merged:** Studio edited a script since gate last wrote it, and the project changed other lines. Both edits are kept.
-- **Refused:** Studio and the project changed the same lines, or Studio has a script gate didn't write where the project wants one (needs `--adopt`), or a script stands where the project wants a folder. Studio keeps its text.
+- **Refused:** Studio and the project changed the same lines, or Studio has a script gate didn't write where the project wants one (needs `--adopt`), or a script edited in Studio stands where the project wants a folder or another class of script, or a container gate can't swap stands where the project wants a script. Studio keeps its text.
 - **Not applied (`failed`):** someone typed into the script between the plan and the write, or it was open in an editor. Push again.
-- **Never deleted:** scripts gate didn't write, and scripts edited in Studio since gate wrote them.
+- **Never deleted:** scripts gate didn't write, scripts edited in Studio since gate wrote them, folders gate didn't create, and folders that hold or carry anything gate didn't write.
+
+### Folders
+
+- Every container gate creates carries a `GateFolder` attribute. The plugin reports those (`folders` in `gate status`), so a push knows they exist even with no scripts in them.
+- When the project drops a folder (a removed package, say), gate deletes it (`rmdir`) once nothing is left in it: its scripts go in the same push, deepest first. Deletes happen only inside `$path` mounts, as for scripts.
+- A gate folder the project dropped that holds something gate didn't write (a Part, a hand-made folder) or carries attributes or tags is refused: "removed from the project but holds or carries things gate didn't write; left in place". Move or delete that content in Studio (ask the person), then push again. A folder kept only because a script in it stays (refused, or not gate's) isn't listed again.
+- Places pushed by gate 0.2.x have folders without the attribute. The first push after updating plans a `dir` for each folder the project has: the plugin adopts it (sets `GateFolder`) when it carries no attributes or tags and holds only scripts gate wrote and plain folders; otherwise it stays someone else's, and its `dir` comes back once per Studio session. Folders 0.2.x left behind that the project no longer has are not gate's as far as it can tell: delete them in Studio by hand.
+
+### Swaps
+
+When a project folder gains an index file (`init.luau`, or roblox-ts `index.ts`), the place's Folder there has to become a ModuleScript; when the index file goes, the script has to become a Folder; and a renamed `foo.server.luau` -> `foo.client.luau` changes a script's class. gate does these with a `swap` op: it makes the new instance, moves every child of the old one into it (the children keep their identity, so their stamps and anyone else's content in there survive), and destroys the old one, all in one step nobody can type into.
+
+- **Folder -> script:** only a Folder gate created (`GateFolder`) that carries no attributes or tags of its own. What it holds doesn't matter: it all moves. An unmarked Folder, or a Model, Configuration or other container, is refused: "is a container in Studio but the project wants a ModuleScript (...)". Ask the person to delete or replace it in Studio, then push again.
+- **Script -> Folder, or a script changing class (Script, LocalScript, ModuleScript):** like a write. A script gate wrote and nobody edited is swapped; one edited in Studio is refused ("... and it was edited in Studio since gate wrote it") unless Studio already holds the project's text, or `--force`; one gate didn't write needs `--adopt`. Studio also won't swap a script that is open in an editor or carries attributes or tags besides `GateHash`: that comes back as `failed`; close the script or move them off it, then push again.
+- Swaps happen before anything the push writes inside the swapped instance (paths don't change, since names don't). The next push plans nothing for it.
 
 ### What to do about a refusal
 
