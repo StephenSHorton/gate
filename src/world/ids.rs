@@ -150,7 +150,8 @@ pub fn assign(scan: &[ScanNode], base: &[BaseNode], fresh: &mut dyn FnMut() -> S
     }
     out.refused.sort_by_key(|r| r.0);
     // 2. inheritance and fresh ids, parents first
-    let mut held: HashSet<String> = keep.iter().flatten().cloned().collect();
+    // refused instances keep their id for now: nobody else may inherit it
+    let mut held: HashSet<String> = keep.iter().flatten().cloned().chain(refused.iter().filter_map(|i| scan[*i].gid.clone())).collect();
     let mut final_gid: Vec<Option<String>> = vec![None; scan.len()];
     for i in 0..scan.len() {
         if refused.contains(&i) {
@@ -257,6 +258,15 @@ mod tests {
         let a = assign(&scan, &base, &mut counter());
         assert!(a.refused.is_empty(), "{a:?}");
         assert_eq!(a.set, vec![(3, "new1".into()), (4, "new2".into())]);
+    }
+
+    #[test]
+    fn a_refused_id_is_not_handed_to_a_sibling_by_ordinal() {
+        let base = vec![b("m", None, "M", "Model"), b("p", Some("m"), "P", "Part")];
+        let scan = vec![n("M", "Model", Some("m"), -1), n("P", "Part", None, 0), n("P", "Part", Some("p"), 0), n("P", "Part", Some("p"), 0)];
+        let a = assign(&scan, &base, &mut counter());
+        assert_eq!(a.refused.iter().map(|r| r.0).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(a.set, vec![(1, "new1".into())]);
     }
 
     #[test]

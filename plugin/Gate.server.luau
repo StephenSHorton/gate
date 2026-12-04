@@ -1902,10 +1902,14 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any):
 		-- the whole unit as gate read it, or nothing: an edit made in the copy since the read
 		-- (on a property no op touches) would otherwise be stamped as pushed, or replaced by the
 		-- whole-unit pass that follows a drift
+		-- (the file is fetched first: nothing yields between the check and the ops)
+		local ours = if u.blob then download(forSession, job, u.id) else nil
 		if u.expectFp and fingerprint(serializeSettled(root :: Instance)) ~= u.expectFp then
+			if ours then
+				ours:Destroy()
+			end
 			error("unit " .. u.id .. " changed in the copy since gate read it; run the command again", 0)
 		end
-		local ours = if u.blob then download(forSession, job, u.id) else nil
 		r.results = applyWorldOps(root :: Instance, u.ops or {}, ours)
 		if ours then
 			ours:Destroy()
@@ -1918,15 +1922,11 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any):
 	r.blob = true
 	r.fp = fp
 	r.path = pathOf(root :: Instance)
-	-- The stamp says "the copy holds what gate last pulled or pushed": only when it does. After
-	-- refused ids (nothing is written to the worktree) or an op refused by its compare-and-swap
-	-- (an edit made in the copy), the old stamp stays, so the next push refuses without --force.
+	-- The stamp says "the copy holds what gate last pulled or pushed". After refused ids
+	-- (nothing is written to the worktree) the old stamp stays, so the copy's edits aren't
+	-- blessed for the next push. (An apply's ops can't race an edit: the unit check above runs
+	-- with no yield before them, so a failed op is gate's own and the copy holds what it wrote.)
 	local clean = not (r.refused and #r.refused > 0)
-	for _, x in r.results or {} do
-		if not x.ok then
-			clean = false
-		end
-	end
 	if kind == "read" then
 		r.stamp = stamps()[u.id]
 	elseif clean then

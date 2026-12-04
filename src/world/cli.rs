@@ -247,7 +247,8 @@ fn pull_units(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], pick
         }
         // the path and class as the copy has them now (a renamed root moves its path)
         if let Some(d) = decls.iter_mut().find(|d| d.id == u.id) {
-            if let Some(p) = r["path"].as_str() {
+            // (not a path units.json can hold: a name with a dot, an empty name; keep the old one)
+            if let Some(p) = r["path"].as_str().filter(|p| split_path(p).is_ok()) {
                 d.path = p.to_string();
             }
             d.class = tree.nodes[0].class.clone();
@@ -509,7 +510,7 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
             .iter()
             .filter(|w| {
                 let id = w.spec["id"].as_str().unwrap_or("");
-                first.get(id).is_some_and(|r| r.error.is_none() && r.failed.is_empty() && r.after.as_deref().is_some_and(|a| !same_unit(a, &w.ours)) && w.spec["whole"] != true)
+                first.get(id).is_some_and(|r| r.error.is_none() && r.after.as_deref().is_some_and(|a| !same_unit(a, &w.ours)) && w.spec["whole"] != true)
             })
             .map(|w| {
                 let id = w.spec["id"].as_str().unwrap_or("");
@@ -532,10 +533,12 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
             }
             let exact = fin.after.as_deref().is_some_and(|a| same_unit(a, ours));
             u["exact"] = json!(exact);
-            u["state"] = json!(if !r.failed.is_empty() {
-                "notApplied"
-            } else if exact {
+            // ops that failed are made good by the whole-unit pass when it lands exact
+            let not_applied = !r.failed.is_empty() && !second.contains_key(&id);
+            u["state"] = json!(if exact {
                 "pushed"
+            } else if not_applied {
+                "notApplied"
             } else {
                 "drift"
             });
@@ -545,10 +548,10 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
                         u["changes"] = json!(texts(&changes(&ot, &at)));
                     }
                 }
-                if r.failed.is_empty() {
-                    u["error"] = json!("after the push the copy's unit still serializes differently from the file (shown under changes)");
+                if not_applied {
+                    u["error"] = json!("some ops weren't applied (reasons under failed) and the whole-unit pass didn't run: gate world push --force replaces the unit whole");
                 } else {
-                    u["error"] = json!("some ops weren't applied (someone edited the copy meanwhile?): gate world status, then pull or push again");
+                    u["error"] = json!("after the push the copy's unit still serializes differently from the file (shown under changes)");
                 }
             }
         }

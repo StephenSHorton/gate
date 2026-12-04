@@ -522,8 +522,8 @@ fn world_unit(base: &str, session: &str, job: u64, kind: &str, u: &Value, place:
     r["blob"] = json!(true);
     r["fp"] = json!(fp);
     r["path"] = json!(path_of(&p.dom, root));
-    // as the plugin: stamp only when nothing was refused and every op applied
-    let clean = r["refused"].as_array().is_none_or(Vec::is_empty) && r["results"].as_array().into_iter().flatten().all(|x| x["ok"] == true);
+    // as the plugin: no stamp after refused ids
+    let clean = r["refused"].as_array().is_none_or(Vec::is_empty);
     if kind == "read" {
         r["stamp"] = json!(p.stamps.get(id));
     } else if clean {
