@@ -20,15 +20,151 @@
 -- gate serve stops a copy by killing its Studio.
 -- Every request it makes is gate serve's heartbeat for the copy: the outbox poll every 0.5 s,
 -- and a scripts post at least every 10 s.
+--
+-- gate test: a test place (copy id test-<n>) gets an outbox answer {test = args}. The plugin
+-- then calls StudioTestService:ExecuteRunModeAsync({gate = args}); in the run-mode DataModel
+-- this plugin runs Jest (runCLI over args.roots), posts a compact result to /gate/test/result
+-- and calls EndTest. The edit-mode side posts what ExecuteRunModeAsync returned as well; gate
+-- serve takes the first. The args are under `gate` and never set `test = true`, so other test
+-- runner plugins (jest-roblox's) stand down.
 
 local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
 local StudioService = game:GetService("StudioService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
 local ServerStorage = game:GetService("ServerStorage")
+local StudioTestService = game:GetService("StudioTestService")
+
+-- gate test, run-mode side ---------------------------------------------------------------------
+
+local function gateTestArgs(): any
+	local ok, args = pcall(function()
+		return StudioTestService:GetTestArgs()
+	end)
+	if ok and type(args) == "table" and type(args.gate) == "table" then
+		return args.gate
+	end
+	return nil
+end
+
+local function cleanMessage(s: any): string
+	local text = string.gsub(tostring(s or ""), "\27%[[%d;]*m", "")
+	if #text > 4000 then
+		text = string.sub(text, 1, 4000) .. "\n..."
+	end
+	return text
+end
+
+local function findPath(path: string): Instance
+	local parts = string.split(path, "/")
+	local current: Instance? = nil
+	pcall(function()
+		current = game:FindService(parts[1])
+	end)
+	current = current or game:FindFirstChild(parts[1])
+	assert(current, "the test place has no " .. parts[1])
+	for i = 2, #parts do
+		current = (current :: Instance):FindFirstChild(parts[i])
+		assert(current, "the test place has no " .. table.concat(parts, "/", 1, i))
+	end
+	return current :: Instance
+end
+
+-- Runs Jest over the test roots and returns the compact result gate serve reads.
+local function runJest(g: any): { [string]: any }
+	if not pcall(function()
+		loadstring("return true")
+	end) then
+		error("loadstring is off in the test place (ServerScriptService.LoadStringEnabled); Jest needs it")
+	end
+	local jestModule = findPath(g.jestPath)
+	local Jest = (require :: any)(jestModule)
+	local projects = {}
+	for _, r in g.roots do
+		table.insert(projects, findPath(r))
+	end
+	local argv: { [string]: any } = { ci = true, passWithNoTests = true }
+	if type(g.testNamePattern) == "string" then
+		argv.testNamePattern = g.testNamePattern
+	end
+	if type(g.testPathPattern) == "table" and #g.testPathPattern > 0 then
+		argv.testPathPattern = g.testPathPattern
+	end
+	local out = Jest.runCLI(script, argv, projects):expect()
+	local res = out.results
+	local tests, suites = {}, {}
+	for _, suite in res.testResults or {} do
+		local file = tostring(suite.testFilePath)
+		local execError = suite.testExecError
+		local err = nil
+		if execError ~= nil then
+			err = cleanMessage(if type(execError) == "table" then execError.message or suite.failureMessage else execError)
+		end
+		table.insert(suites, { file = file, error = err })
+		for _, t in suite.testResults or {} do
+			local msgs = {}
+			for _, m in t.failureMessages or {} do
+				table.insert(msgs, cleanMessage(m))
+			end
+			table.insert(tests, {
+				file = file,
+				name = t.fullName,
+				status = t.status,
+				failureMessages = msgs,
+				durationMs = t.duration,
+			})
+		end
+	end
+	return {
+		numPassed = res.numPassedTests,
+		numFailed = res.numFailedTests,
+		numPending = res.numPendingTests,
+		numTodo = res.numTodoTests,
+		numTotal = res.numTotalTests,
+		numSuites = res.numTotalTestSuites,
+		numFailedSuites = res.numFailedTestSuites,
+		tests = tests,
+		suites = suites,
+	}
+end
+
+local function runGateTest(g: any)
+	local port = tonumber(plugin:GetSetting("GatePort")) or 34880
+	local ok, result = pcall(runJest, g)
+	if not ok then
+		result = { error = tostring(result) }
+	end
+	local encoded = HttpService:JSONEncode({ id = g.id, nonce = g.nonce, result = result, via = "run" })
+	local posted, err = pcall(HttpService.RequestAsync, HttpService, {
+		Url = "http://127.0.0.1:" .. port .. "/gate/test/result",
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+		Body = encoded,
+	})
+	if not posted then
+		warn("[Gate] couldn't send the test result to gate serve: " .. tostring(err))
+	end
+	pcall(function()
+		StudioTestService:EndTest({ gateResult = result })
+	end)
+end
 
 if RunService:IsRunning() then
-	return -- playtest Server/Client DataModels: nothing to mirror
+	-- Playtest Server/Client DataModels: nothing to mirror. In a gate test place's run mode,
+	-- run the tests gate serve asked for.
+	local copyId = ServerStorage:GetAttribute("GateCopy")
+	if RunService:IsServer() and type(copyId) == "string" and string.match(copyId, "^test%-") then
+		local args = gateTestArgs()
+		local deadline = os.clock() + 5
+		while args == nil and os.clock() < deadline do
+			task.wait(0.1)
+			args = gateTestArgs()
+		end
+		if args then
+			runGateTest(args)
+		end
+	end
+	return
 end
 
 local PROTOCOL = 5
@@ -292,6 +428,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
+	body.features = { "test" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -887,6 +1024,26 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 		if code == 409 and session == forSession then
 			session = nil
 		end
+		return nil, nil
+	end
+	if type(v) == "table" and type(v.test) == "table" then
+		-- gate test: run the tests in run mode, beside the poll loop (it is the heartbeat)
+		local args = v.test
+		task.spawn(function()
+			say("gate test: running Jest in run mode")
+			local okRun, res = pcall(function()
+				return StudioTestService:ExecuteRunModeAsync({ gate = args })
+			end)
+			local result = nil
+			if not okRun then
+				result = { error = "ExecuteRunModeAsync failed: " .. tostring(res) }
+			elseif type(res) == "table" and type(res.gateResult) == "table" then
+				result = res.gateResult
+			end
+			if result then
+				request("POST", "test/result", { id = args.id, nonce = args.nonce, result = result, via = "edit" })
+			end
+		end)
 		return nil, nil
 	end
 	if type(v) ~= "table" or type(v.job) ~= "number" or type(v.ops) ~= "table" then
