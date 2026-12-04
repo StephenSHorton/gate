@@ -2093,8 +2093,15 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		r.results = {}
 		if shared then
 			-- what gate wrote, before an edit can get in: the land stamps this (src/world/land.rs);
-			-- references out of the unit serialize as nil, so re-pointing them changes nothing here
-			upload(forSession, job, u.id .. "~written", SerializationService:SerializeInstancesAsync({ ours }))
+			-- references out of the unit serialize as nil, so re-pointing them changes nothing here.
+			-- A failure here must not skip the second half (references, the settled upload): the
+			-- land then stamps the settled serialization, with a warning.
+			local okNow, errNow = pcall(function()
+				upload(forSession, job, u.id .. "~written", SerializationService:SerializeInstancesAsync({ ours }))
+			end)
+			if not okNow then
+				r.writtenWarning = cleanMessage(errNow)
+			end
 		end
 	elseif not root then
 		r.found = false

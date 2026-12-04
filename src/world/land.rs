@@ -19,7 +19,7 @@
 //! - **The stamp is what gate wrote.** The plugin serializes each unit right after writing it,
 //!   before anything yields; the stamp records that. If the settled serialization differs
 //!   outside derived subtrees, someone edited it during the land: `changedDuringLand`, exit 2,
-//!   and the next land refuses it with the edit as the diff.
+//!   and the next land that changes the unit refuses it with the edit as the diff.
 //! - **Per unit, code first.** Code lands first (as before); a refused unit doesn't stop the
 //!   others or the code: the record moves to `main` with the stamps of what landed, the refused
 //!   units keep their old stamps, and the land exits 2 listing them. The next land retries just
@@ -457,6 +457,11 @@ pub fn land_world(c: &LandCtx, owned: &[Owned], pending: &[&Owned], stamps: &Sta
                     continue;
                 }
                 // the stamp: what gate wrote, serialized before anything could change it
+                if a.now.is_none() {
+                    out.warnings.push(format!(
+                        "{id}: the plugin didn't upload what it wrote before reading it back, so the stamp is the settled serialization (an edit made during the land would count as gate's)"
+                    ));
+                }
                 let Some(now_bytes) = a.now.as_deref().or(a.after.as_deref()) else {
                     unstamped(v, "the plugin didn't upload what it wrote".to_string());
                     continue;
@@ -487,7 +492,7 @@ pub fn land_world(c: &LandCtx, owned: &[Owned], pending: &[&Owned], stamps: &Sta
                         v["state"] = json!("changedDuringLand");
                         v["landed"] = json!(action);
                         v["error"] = json!(format!(
-                            "{id} was {action}, then changed in the shared place while gate read it back ({} change(s) under changes): a person's edit. The stamp records what gate wrote, so the next land refuses {id} and shows that edit; ask who changed it",
+                            "{id} was {action}, then changed in the shared place while gate read it back ({} change(s) under changes): a person's edit. The stamp records what gate wrote, so the next land that changes {id} refuses it and shows that edit; ask who changed it, and build the change into the unit if it should stay",
                             during.len()
                         ));
                         v["changes"] = json!(during);
