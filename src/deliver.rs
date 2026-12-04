@@ -460,13 +460,13 @@ fn swap_refusal(l: &ScriptMsg, want: &str, desired: Option<&str>, opts: PushOpts
     match &l.stamp {
         Some(s) if stamp_matches(s, &l.source) || same || opts.force => None,
         Some(_) => Some(format!(
-            "is a {} script in Studio but the project wants a {want}, and it was edited in Studio since gate \
+            "is a {} in Studio but the project wants a {want}, and it was edited in Studio since gate \
              wrote it; bring the edit into the project and push again (--force replaces it and loses the edit)",
             l.class()
         )),
         None if same || opts.adopt || opts.force => None,
         None => Some(format!(
-            "is a {} script in Studio but the project wants a {want}, and gate didn't write it \
+            "is a {} in Studio but the project wants a {want}, and gate didn't write it \
              (gate push --adopt replaces it)",
             l.class()
         )),
@@ -1096,7 +1096,7 @@ mod tests {
         let l = live(&[(1, "ReplicatedStorage.TS.foo", "Script", "print('edited')\n", s.clone())]);
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", p.ops);
-        assert!(p.refused[0].reason.contains("is a Script script in Studio but the project wants a ModuleScript, and it was edited"), "{:?}", p.refused);
+        assert!(p.refused[0].reason.contains("is a Script in Studio but the project wants a ModuleScript, and it was edited"), "{:?}", p.refused);
         let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true });
         assert_eq!(kinds(&p), vec!["swap Script->ModuleScript ReplicatedStorage.TS.foo"]);
         // edited in Studio to exactly the project's text: swapped
@@ -1223,7 +1223,7 @@ mod tests {
         let p = plan(&d, &l, &o, PushOpts::default());
         let paths: Vec<&str> = p.refused.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, vec!["ReplicatedStorage.TS.Lib", "ReplicatedStorage.TS.Lib.Deep", "ReplicatedStorage.TS.Lib.Util"]);
-        assert!(p.refused[0].reason.contains("is a ModuleScript script in Studio but the project wants a Folder"), "{:?}", p.refused);
+        assert!(p.refused[0].reason.contains("is a ModuleScript in Studio but the project wants a Folder"), "{:?}", p.refused);
         assert!(p.refused[2].reason.contains("inside ReplicatedStorage.TS.Lib"), "{:?}", p.refused);
         // only the unrelated script goes out, after a dir op for TS: Studio has it (Lib's
         // parent) but hasn't reported it as a folder, so the op finds it and may adopt it

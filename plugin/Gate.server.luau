@@ -848,6 +848,10 @@ local function applyOp(op: any): (string?, boolean?)
 			new:Destroy()
 			return "swap to a " .. tostring(op.class) .. " came without a source"
 		end
+		-- Script <-> LocalScript: a script someone disabled in Studio stays disabled.
+		if old:IsA("BaseScript") and new:IsA("BaseScript") then
+			(new :: any).Enabled = (old :: any).Enabled
+		end
 		return replaceWith(old, new, name)
 	end
 	return "unknown op " .. tostring(op.op)

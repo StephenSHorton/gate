@@ -1041,6 +1041,10 @@ fn index_files_swap_folders_and_scripts_and_children_move_with_them() {
     assert_eq!(place.id("ReplicatedStorage.TS.lib.A"), a_id);
     assert_eq!(dry_plan(&r, &pf), json!([]));
     assert_eq!(get(&r, "/gate/status")["places"][0]["folders"], 1);
+    // the mirror drops lib's init file, and A stays where it was
+    let lib_init = r.dir.join("src/ReplicatedStorage/TS/lib/init.luau");
+    wait_for(|| !lib_init.exists());
+    assert!(r.dir.join("src/ReplicatedStorage/TS/lib/A.luau").exists());
 
     // B.server.luau renamed to B.client.luau: Script -> LocalScript in place
     std::fs::rename(repo.join("out/B.server.luau"), repo.join("out/B.client.luau")).unwrap();
@@ -1048,6 +1052,8 @@ fn index_files_swap_folders_and_scripts_and_children_move_with_them() {
     assert_eq!(place.apply_push(&r, &s, &pf), 1);
     assert_eq!(dry_plan(&r, &pf), json!([]));
     mirrored("src/ReplicatedStorage/TS/B.local.luau");
+    let b_server = r.dir.join("src/ReplicatedStorage/TS/B.server.luau");
+    wait_for(|| !b_server.exists());
 
     // edited in Studio, then the class changes: refused (exit 2), Studio keeps its text
     place.scripts.get_mut("ReplicatedStorage.TS.B").unwrap().0 = "print('edited')\n".into();
