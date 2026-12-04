@@ -1,0 +1,1117 @@
+//! The copy runner: starts hidden Roblox Studios for place copies and tests, and keeps them
+//! inside a RAM budget (design `docs/design/place-copies.md`, section 3 and "Runner").
+//!
+//! - [`find_studio`]: the newest `RobloxStudioBeta.exe` under `%LOCALAPPDATA%\Roblox\Versions`.
+//! - [`launch`]: one Studio on a hidden desktop (`WinSta0\gate-studio`), below-normal
+//!   priority, in its own job object that kills every process in it when the [`StudioJob`] is
+//!   dropped and caps each process's committed memory. Children Studio starts (the server and
+//!   clients of a multiplayer test) inherit the job, the desktop and the priority.
+//! - [`interactive_args`], [`edit_file_args`], [`run_script_args`]: Studio command lines.
+//! - [`admit`] and [`watchdog`]: pure budget logic (slots, free RAM before and after launch).
+//! - [`sweep_orphans`]: Studios whose command line names a `gate-*.rbxl` this process doesn't
+//!   hold a job for. Killing them is the caller's choice ([`kill_pid`]).
+//!
+//! Windows only. On other systems the same functions exist and return [`NEEDS_WINDOWS`], so
+//! the Mac build compiles and its tests pass; the pure logic works everywhere.
+
+use serde::Serialize;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+/// Studio's executable name inside each `Versions\version-*` folder.
+pub const STUDIO_EXE: &str = "RobloxStudioBeta.exe";
+
+/// The hidden desktop every gate Studio runs on (`WinSta0\gate-studio`).
+pub const DESKTOP_NAME: &str = "gate-studio";
+
+/// What every runner call says on a system without hidden-desktop support.
+pub const NEEDS_WINDOWS: &str = "hidden copies need Windows: gate starts hidden Roblox Studios \
+only on a Windows PC with Studio installed. Run this on the Windows PC.";
+
+/// `BELOW_NORMAL_PRIORITY_CLASS`, what [`priority_class`] reports for a gate Studio.
+pub const BELOW_NORMAL_PRIORITY: u32 = 0x4000;
+
+const MB: u64 = 1024 * 1024;
+
+// ---------------------------------------------------------------------------------------------
+// Finding Studio
+
+/// `%LOCALAPPDATA%\Roblox\Versions`, where Studio's per-user install keeps one folder per
+/// version (updates add a new folder and later remove the old one).
+pub fn default_versions_root() -> Result<PathBuf, String> {
+    if !cfg!(windows) {
+        return Err(NEEDS_WINDOWS.into());
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .ok_or("LOCALAPPDATA isn't set, so gate can't find Roblox Studio. Run gate from a normal Windows user session.")?;
+    Ok(PathBuf::from(base).join("Roblox").join("Versions"))
+}
+
+/// The newest `<root>\*\RobloxStudioBeta.exe`, by the exe's modified time. Call it for every
+/// launch: a Studio update swaps the folder.
+pub fn find_studio(versions_root: &Path) -> Result<PathBuf, String> {
+    let entries = std::fs::read_dir(versions_root).map_err(|e| {
+        format!(
+            "no Roblox Studio found: can't read {} ({e}). Install Studio on this PC and open it once.",
+            versions_root.display()
+        )
+    })?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let exe = entry.path().join(STUDIO_EXE);
+        let Ok(meta) = std::fs::metadata(&exe) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        // Ties (same second) go to the later path so the answer doesn't depend on read_dir order.
+        let newer = match &best {
+            None => true,
+            Some((t, p)) => modified > *t || (modified == *t && exe > *p),
+        };
+        if newer {
+            best = Some((modified, exe));
+        }
+    }
+    best.map(|(_, p)| p).ok_or_else(|| {
+        format!(
+            "no Roblox Studio found: no {}\\*\\{STUDIO_EXE}. Install Studio on this PC and open it once.",
+            versions_root.display()
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Studio command lines
+
+/// An interactive copy: the file as the only argument, which is what Windows' own `.rbxl`
+/// association runs (`RobloxStudioBeta.exe "%1"`).
+pub fn interactive_args(file: &Path) -> Vec<OsString> {
+    vec![file.as_os_str().to_owned()]
+}
+
+/// The alternative form for an interactive copy, if S3 finds the plain form shows a start
+/// page or prompt: `--task EditFile --localPlaceFile <file>`.
+pub fn edit_file_args(file: &Path) -> Vec<OsString> {
+    vec!["--task".into(), "EditFile".into(), "--localPlaceFile".into(), file.as_os_str().to_owned()]
+}
+
+/// A one-shot test: run `boot` in the place, write Studio's output to `log`, then quit.
+pub fn run_script_args(file: &Path, boot: &Path, log: &Path) -> Vec<OsString> {
+    vec![
+        "--task".into(),
+        "RunScript".into(),
+        "--localPlaceFile".into(),
+        file.as_os_str().to_owned(),
+        "--runScriptFile".into(),
+        boot.as_os_str().to_owned(),
+        "--outputFile".into(),
+        log.as_os_str().to_owned(),
+        "--quitAfterExecution".into(),
+    ]
+}
+
+/// The command line `CreateProcessW` gets: the exe quoted, then each argument quoted by the
+/// Microsoft C runtime's rules (what `CommandLineToArgvW` and Studio's own parser undo).
+pub fn command_line(exe: &Path, args: &[OsString]) -> OsString {
+    let mut line = OsString::new();
+    // The program name is parsed differently (up to the next quote, no escapes); paths
+    // can't hold quotes, so plain quotes are always right.
+    line.push("\"");
+    line.push(exe.as_os_str());
+    line.push("\"");
+    for arg in args {
+        line.push(" ");
+        line.push(quote_arg(arg));
+    }
+    line
+}
+
+/// One argument quoted so `CommandLineToArgvW` gives it back unchanged.
+pub fn quote_arg(arg: &OsStr) -> OsString {
+    let s = arg.to_string_lossy();
+    if !s.is_empty() && !s.contains([' ', '\t', '\n', '\x0b', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in s.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                // Backslashes before a quote are doubled, and the quote escaped.
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    // Trailing backslashes are doubled so the closing quote stays a quote.
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out.into()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Launching
+
+/// How to start one hidden Studio (or, in tests, a stand-in).
+#[derive(Debug, Clone)]
+pub struct LaunchOptions {
+    pub exe: PathBuf,
+    pub args: Vec<OsString>,
+    /// Working directory; `None` keeps gate's.
+    pub cwd: Option<PathBuf>,
+    /// Desktop name inside `WinSta0`, created on first use and kept for the life of the
+    /// process. Never `Default` (that's the person's screen).
+    pub desktop: String,
+    /// Per-process committed-memory cap in MB (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`). Each
+    /// process in the job gets the whole cap, so a 2-player test (3 Studios) fits.
+    pub process_memory_cap_mb: Option<u64>,
+}
+
+impl LaunchOptions {
+    /// `exe args` on the gate desktop with the default per-process cap.
+    pub fn new(exe: impl Into<PathBuf>, args: Vec<OsString>) -> Self {
+        LaunchOptions {
+            exe: exe.into(),
+            args,
+            cwd: None,
+            desktop: DESKTOP_NAME.into(),
+            process_memory_cap_mb: Some(Budget::default().process_memory_cap_mb),
+        }
+    }
+}
+
+/// One process's memory, from `GetProcessMemoryInfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessMemory {
+    pub pid: u32,
+    pub working_set_bytes: u64,
+    /// Committed private bytes (`PrivateUsage`): what the job's per-process cap counts.
+    pub private_bytes: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check_desktop_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains('\\') || name.eq_ignore_ascii_case("Default") || name.eq_ignore_ascii_case("Winlogon") {
+        return Err(format!(
+            "desktop name {name:?} isn't a private desktop: give a plain name such as {DESKTOP_NAME:?}"
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Budget and admission (pure)
+
+/// The RAM and slot budget for hidden Studios (copies and tests; the shared Studio isn't
+/// counted). Placeholders until spike S3 measures a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Budget {
+    /// Hidden Studios (launches) at once.
+    pub max_studios: usize,
+    /// Free RAM that must remain after a launch has grown to `launch_estimate_mb`.
+    pub min_free_after_launch_mb: u64,
+    /// What one Studio is expected to take (Studio is 1.5-3.5 GB).
+    pub launch_estimate_mb: u64,
+    /// Per-process committed-memory cap in each job.
+    pub process_memory_cap_mb: u64,
+    /// The watchdog acts when free RAM drops below this.
+    pub watchdog_floor_mb: u64,
+    /// A copy with no push, test, play or edit for this long is "idle" to the watchdog.
+    pub idle_after_secs: u64,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget {
+            max_studios: 3,
+            min_free_after_launch_mb: 8 * 1024,
+            launch_estimate_mb: 3584,
+            process_memory_cap_mb: 4 * 1024,
+            watchdog_floor_mb: 4 * 1024,
+            idle_after_secs: 120,
+        }
+    }
+}
+
+/// May one more hidden Studio start? `running` is how many gate launches are up now;
+/// `free_mb` is free physical RAM now ([`free_ram_mb`]). The error has the numbers and what
+/// to do next.
+pub fn admit(budget: &Budget, running: usize, free_mb: u64) -> Result<(), String> {
+    if running >= budget.max_studios {
+        return Err(format!(
+            "no slot for another hidden Studio: {running} of {} in use. Stop a copy you're done with \
+             (gate studio down <id>), or wait for a slot (--wait).",
+            budget.max_studios
+        ));
+    }
+    let after = free_mb.saturating_sub(budget.launch_estimate_mb);
+    if after < budget.min_free_after_launch_mb {
+        return Err(format!(
+            "not enough free RAM for another hidden Studio: {free_mb} MB free, a Studio takes about {} MB, \
+             and gate keeps {} MB free after a launch (would leave {after} MB). Stop a copy or close \
+             something, or wait (--wait).",
+            budget.launch_estimate_mb, budget.min_free_after_launch_mb
+        ));
+    }
+    Ok(())
+}
+
+/// What the watchdog knows about one running launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Running {
+    pub id: String,
+    /// Launch order (bigger = started later); the watchdog picks the newest first.
+    pub started_seq: u64,
+    /// An interactive copy (`true`) can be stopped when idle; a one-shot test can't.
+    pub interactive: bool,
+    /// Seconds since the last push, test, play or plugin-reported edit.
+    pub idle_secs: u64,
+    /// The Studio gate launched; every other process in the job is a child (multiplayer
+    /// test server and clients).
+    pub main_pid: u32,
+    /// Every process in the job, main included ([`StudioJob::memory`]).
+    pub processes: Vec<ProcessMemory>,
+}
+
+/// One thing the watchdog wants stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "stop", rename_all = "camelCase")]
+pub enum Stop {
+    /// Stop the whole Studio (plugin `quit` first, then the job). The copy's file stays.
+    Studio { id: String, reason: String },
+    /// Kill these child processes of the launch (its multiplayer test); its Edit Studio lives.
+    Children { id: String, pids: Vec<u32>, reason: String },
+}
+
+/// The watchdog's answer: stops in order, and how far short of the floor RAM still is after
+/// them (by private bytes; non-zero means gate has nothing more it's allowed to stop).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchdogPlan {
+    pub stops: Vec<Stop>,
+    pub freed_mb: u64,
+    pub still_short_mb: u64,
+}
+
+/// Low-RAM watchdog, sampled every few seconds by serve. Below `budget.watchdog_floor_mb`
+/// free it stops idle interactive copies first (longest idle first), then kills the
+/// multiplayer-test children of the newest launches. It never stops an active copy's own
+/// Studio or a one-shot test: those are within the admission budget; children aren't
+/// admitted by gate, so they are what overruns it. Pure: the caller does the stopping.
+pub fn watchdog(budget: &Budget, free_mb: u64, running: &[Running]) -> WatchdogPlan {
+    let mut plan = WatchdogPlan { stops: vec![], freed_mb: 0, still_short_mb: 0 };
+    if free_mb >= budget.watchdog_floor_mb {
+        return plan;
+    }
+    let need = budget.watchdog_floor_mb - free_mb;
+    let reason = format!("low RAM: {free_mb} MB free, below the {} MB floor", budget.watchdog_floor_mb);
+    let mb = |bytes: u64| bytes.div_ceil(MB);
+    let mut freed = 0u64;
+    let mut stopped: Vec<&str> = vec![];
+
+    let mut idle: Vec<&Running> =
+        running.iter().filter(|r| r.interactive && r.idle_secs >= budget.idle_after_secs).collect();
+    idle.sort_by(|a, b| b.idle_secs.cmp(&a.idle_secs).then(a.started_seq.cmp(&b.started_seq)));
+    for r in idle {
+        if freed >= need {
+            break;
+        }
+        freed += r.processes.iter().map(|p| mb(p.private_bytes)).sum::<u64>();
+        stopped.push(&r.id);
+        plan.stops.push(Stop::Studio { id: r.id.clone(), reason: reason.clone() });
+    }
+
+    let mut newest: Vec<&Running> = running.iter().filter(|r| !stopped.contains(&r.id.as_str())).collect();
+    newest.sort_by_key(|r| std::cmp::Reverse(r.started_seq));
+    for r in newest {
+        if freed >= need {
+            break;
+        }
+        let children: Vec<&ProcessMemory> = r.processes.iter().filter(|p| p.pid != r.main_pid).collect();
+        if children.is_empty() {
+            continue;
+        }
+        freed += children.iter().map(|p| mb(p.private_bytes)).sum::<u64>();
+        plan.stops.push(Stop::Children {
+            id: r.id.clone(),
+            pids: children.iter().map(|p| p.pid).collect(),
+            reason: reason.clone(),
+        });
+    }
+
+    plan.freed_mb = freed;
+    plan.still_short_mb = need.saturating_sub(freed);
+    plan
+}
+
+// ---------------------------------------------------------------------------------------------
+// Orphans (pure part)
+
+/// A Studio gate didn't start in this process (or lost track of) that runs a gate copy file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Orphan {
+    pub pid: u32,
+    /// The `gate-*.rbxl` file name its command line names.
+    pub file: String,
+    pub command_line: String,
+}
+
+/// The `gate-<id>.rbxl` file name a command line names, if any (case-insensitive, any
+/// directory, quoted or not; `.rbxlx` and names without an id don't count).
+pub fn gate_place_file(command_line: &str) -> Option<String> {
+    let lower = command_line.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(".rbxl") {
+        let end = from + at + ".rbxl".len();
+        from = end;
+        if bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-') {
+            continue;
+        }
+        let start = lower[..end]
+            .rfind(['\\', '/', '"', '\'', ' ', '\t', '='])
+            .map_or(0, |i| i + 1);
+        let name = &lower[start..end];
+        if name.starts_with("gate-") && name.len() > "gate-.rbxl".len() {
+            return Some(command_line[start..end].to_string());
+        }
+    }
+    None
+}
+
+/// Which of `processes` (pid, command line) run a gate copy file and aren't in `held_pids`
+/// (every process of every job this serve holds: [`StudioJob::processes`]).
+pub fn orphan_candidates(processes: &[(u32, String)], held_pids: &[u32]) -> Vec<Orphan> {
+    processes
+        .iter()
+        .filter(|(pid, _)| !held_pids.contains(pid))
+        .filter_map(|(pid, line)| {
+            gate_place_file(line).map(|file| Orphan { pid: *pid, file, command_line: line.clone() })
+        })
+        .collect()
+}
+
+/// Running `RobloxStudioBeta.exe` processes that name a `gate-*.rbxl` and aren't held.
+pub fn sweep_orphans(held_pids: &[u32]) -> Result<Vec<Orphan>, String> {
+    sweep_orphans_named(STUDIO_EXE, held_pids)
+}
+
+/// [`sweep_orphans`] for another executable name (tests use the fake Studio).
+pub fn sweep_orphans_named(exe_name: &str, held_pids: &[u32]) -> Result<Vec<Orphan>, String> {
+    Ok(orphan_candidates(&list_processes_named(exe_name)?, held_pids))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows
+
+#[cfg(windows)]
+pub use win::{current_desktop_name, free_ram_mb, kill_pid, launch, list_processes_named, priority_class, process_memory, StudioJob};
+
+#[cfg(windows)]
+mod win {
+    use super::{check_desktop_name, command_line, LaunchOptions, ProcessMemory, MB};
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use windows::core::{BOOL, PCWSTR, PWSTR};
+    use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, GENERIC_ALL, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicProcessIdList,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT,
+        JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    };
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::StationsAndDesktops::{
+        CreateDesktopW, GetThreadDesktop, GetUserObjectInformationW, DESKTOP_CONTROL_FLAGS, UOI_NAME,
+    };
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows::Win32::System::Threading::{
+        CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass, OpenProcess, ResumeThread,
+        TerminateProcess, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+        PROCESS_ACCESS_RIGHTS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        PROCESS_VM_READ, STARTUPINFOW,
+    };
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// A kernel handle closed on drop.
+    struct Owned(HANDLE);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<Owned, String> {
+        unsafe { OpenProcess(access, false, pid) }.map(Owned).map_err(|e| format!("open process {pid}: {e}"))
+    }
+
+    /// Desktops this process created, kept open for its whole life (a desktop goes away when
+    /// its last handle closes; the processes on it hold handles of their own too).
+    static DESKTOPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn ensure_desktop(name: &str) -> Result<(), String> {
+        check_desktop_name(name)?;
+        let mut made = DESKTOPS.lock().unwrap_or_else(|e| e.into_inner());
+        if made.iter().any(|n| n == name) {
+            return Ok(());
+        }
+        let wname = wide(std::ffi::OsStr::new(name));
+        // Opens the desktop when it already exists (another serve, an earlier run).
+        let desk = unsafe {
+            CreateDesktopW(PCWSTR(wname.as_ptr()), PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None)
+        }
+        .map_err(|e| format!("create the hidden desktop {name:?}: {e}. Too many desktops open? Restart gate serve."))?;
+        // Deliberately never closed: see DESKTOPS.
+        let _ = desk;
+        made.push(name.to_string());
+        Ok(())
+    }
+
+    /// A hidden Studio gate started, and the job that holds it and everything it starts.
+    /// Dropping it closes the job, which kills every process in it (`KILL_ON_JOB_CLOSE`).
+    pub struct StudioJob {
+        pid: u32,
+        process: HANDLE,
+        job: HANDLE,
+        desktop: String,
+    }
+
+    // Kernel handles may be used from any thread; StudioJob only reads through them,
+    // except kill/drop, which the kernel serializes.
+    unsafe impl Send for StudioJob {}
+    unsafe impl Sync for StudioJob {}
+
+    impl std::fmt::Debug for StudioJob {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("StudioJob").field("pid", &self.pid).field("desktop", &self.desktop).finish()
+        }
+    }
+
+    /// Start `opts.exe` hidden: on `WinSta0\<desktop>`, created suspended, below-normal
+    /// priority, assigned to a fresh job (kill on close, per-process memory cap, priority
+    /// class forced on every process in it, no crash dialogs), then resumed. Nothing of it
+    /// runs before it is in the job, so no child escapes.
+    pub fn launch(opts: &LaunchOptions) -> Result<StudioJob, String> {
+        ensure_desktop(&opts.desktop)?;
+        if !opts.exe.is_file() {
+            return Err(format!("{} doesn't exist. Reinstall Roblox Studio or check the path.", opts.exe.display()));
+        }
+
+        let job = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(|e| format!("create a job object: {e}"))?;
+        let job = Owned(job);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let mut flags: JOB_OBJECT_LIMIT = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+            | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        limits.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS.0;
+        if let Some(cap) = opts.process_memory_cap_mb {
+            flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            limits.ProcessMemoryLimit = (cap * MB) as usize;
+        }
+        limits.BasicLimitInformation.LimitFlags = flags;
+        unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
+        .map_err(|e| format!("set the job's limits: {e}"))?;
+
+        let mut desktop = wide(std::ffi::OsStr::new(&format!("WinSta0\\{}", opts.desktop)));
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            ..Default::default()
+        };
+        let exe = wide(opts.exe.as_os_str());
+        let mut line = wide(&command_line(&opts.exe, &opts.args));
+        let cwd = opts.cwd.as_ref().map(|c| wide(c.as_os_str()));
+        let mut pi = PROCESS_INFORMATION::default();
+        // CREATE_NO_WINDOW only means "no console window" and is ignored for GUI programs
+        // such as Studio: the hidden desktop is what hides Studio's windows. It stays because
+        // a console program launched here (a wrapper, a stand-in) would otherwise get a
+        // console window, which Windows 11 may hand to Windows Terminal on the person's
+        // desktop. No STARTF_USESHOWWINDOW/SW_HIDE: Studio would start with a hidden main
+        // window, which can stop it rendering (and Studio MCP screenshots); nobody can see
+        // the hidden desktop anyway. No handles are inherited.
+        let flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS;
+        unsafe {
+            CreateProcessW(
+                PCWSTR(exe.as_ptr()),
+                Some(PWSTR(line.as_mut_ptr())),
+                None,
+                None,
+                false,
+                flags,
+                None,
+                cwd.as_ref().map_or(PCWSTR::null(), |c| PCWSTR(c.as_ptr())),
+                &si,
+                &mut pi,
+            )
+        }
+        .map_err(|e| format!("start {}: {e}", opts.exe.display()))?;
+        let thread = Owned(pi.hThread);
+        let process = Owned(pi.hProcess);
+
+        if let Err(e) = unsafe { AssignProcessToJobObject(job.0, process.0) } {
+            unsafe {
+                let _ = TerminateProcess(process.0, 1);
+            }
+            return Err(format!("put {} in its job object (not started): {e}", opts.exe.display()));
+        }
+        if unsafe { ResumeThread(thread.0) } == u32::MAX {
+            let e = windows::core::Error::from_thread();
+            // Closing the job (on return) kills the suspended process.
+            return Err(format!("resume {}: {e}", opts.exe.display()));
+        }
+        drop(thread);
+        let (process, job) = (std::mem::ManuallyDrop::new(process), std::mem::ManuallyDrop::new(job));
+        Ok(StudioJob { pid: pi.dwProcessId, process: process.0, job: job.0, desktop: opts.desktop.clone() })
+    }
+
+    impl StudioJob {
+        /// The Studio gate started (the Edit Studio of a copy).
+        pub fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        /// The desktop name inside `WinSta0` it runs on.
+        pub fn desktop(&self) -> &str {
+            &self.desktop
+        }
+
+        /// Every live process in the job: the Studio and everything it started (multiplayer
+        /// test servers and clients, any helpers), however deep. A process that has just
+        /// exited can stay listed for a moment after its exit is signalled.
+        pub fn processes(&self) -> Result<Vec<u32>, String> {
+            let mut cap = 64usize;
+            loop {
+                // usize-aligned buffer: two u32 counts, then `cap` ids.
+                let words = 1 + cap + std::mem::size_of::<u64>() / std::mem::size_of::<usize>();
+                let mut buf = vec![0usize; words];
+                let bytes = (words * std::mem::size_of::<usize>()) as u32;
+                let r = unsafe {
+                    QueryInformationJobObject(
+                        Some(self.job),
+                        JobObjectBasicProcessIdList,
+                        buf.as_mut_ptr() as *mut _,
+                        bytes,
+                        None,
+                    )
+                };
+                match r {
+                    Ok(()) => {
+                        let list = buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST;
+                        unsafe {
+                            let n = (*list).NumberOfProcessIdsInList as usize;
+                            let ids = std::ptr::addr_of!((*list).ProcessIdList) as *const usize;
+                            return Ok(std::slice::from_raw_parts(ids, n).iter().map(|&p| p as u32).collect());
+                        }
+                    }
+                    Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() && cap < 65536 => cap *= 4,
+                    Err(e) => return Err(format!("list the job's processes: {e}")),
+                }
+            }
+        }
+
+        /// Working set and private bytes of every process in the job (processes that exit
+        /// between the listing and the query are left out).
+        pub fn memory(&self) -> Result<Vec<ProcessMemory>, String> {
+            Ok(self.processes()?.into_iter().filter_map(|pid| process_memory(pid).ok()).collect())
+        }
+
+        /// Whether the Studio gate started is still running (its children don't count).
+        pub fn is_alive(&self) -> bool {
+            (unsafe { WaitForSingleObject(self.process, 0) }) == WAIT_TIMEOUT
+        }
+
+        /// The Studio's exit code once it has exited.
+        pub fn exit_code(&self) -> Option<u32> {
+            if self.is_alive() {
+                return None;
+            }
+            let mut code = 0u32;
+            unsafe { GetExitCodeProcess(self.process, &mut code) }.ok()?;
+            Some(code)
+        }
+
+        /// Wait up to `timeout` for the Studio to exit; its exit code, or `None` on timeout.
+        pub fn wait(&self, timeout: Duration) -> Option<u32> {
+            let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+            if unsafe { WaitForSingleObject(self.process, ms) } != WAIT_OBJECT_0 {
+                return None;
+            }
+            self.exit_code()
+        }
+
+        /// Kill every process in the job now (exit code 1). The job stays open, empty.
+        pub fn kill(&self) -> Result<(), String> {
+            unsafe { TerminateJobObject(self.job, 1) }.map_err(|e| format!("kill job of Studio {}: {e}", self.pid))
+        }
+
+        /// Kill one process of this job (a multiplayer-test child the watchdog picked).
+        /// Refuses a process that isn't in the job, so a reused pid can't hit a stranger.
+        pub fn kill_process(&self, pid: u32) -> Result<(), String> {
+            let h = open(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION)?;
+            let mut inside = BOOL(0);
+            unsafe { IsProcessInJob(h.0, Some(self.job), &mut inside) }
+                .map_err(|e| format!("check process {pid} is in the job: {e}"))?;
+            if !inside.as_bool() {
+                return Err(format!("process {pid} isn't one of Studio {}'s; not killed", self.pid));
+            }
+            unsafe { TerminateProcess(h.0, 1) }.map_err(|e| format!("kill process {pid}: {e}"))
+        }
+    }
+
+    impl Drop for StudioJob {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.process);
+                // KILL_ON_JOB_CLOSE: this kills the Studio and every child.
+                let _ = CloseHandle(self.job);
+            }
+        }
+    }
+
+    /// Working set and committed private bytes of one process.
+    pub fn process_memory(pid: u32) -> Result<ProcessMemory, String> {
+        let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)?;
+        let mut c = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetProcessMemoryInfo(h.0, &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb) }
+            .map_err(|e| format!("memory of process {pid}: {e}"))?;
+        Ok(ProcessMemory { pid, working_set_bytes: c.WorkingSetSize as u64, private_bytes: c.PrivateUsage as u64 })
+    }
+
+    /// A process's priority class (`0x4000` = below normal, see [`super::BELOW_NORMAL_PRIORITY`]).
+    pub fn priority_class(pid: u32) -> Result<u32, String> {
+        let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        match unsafe { GetPriorityClass(h.0) } {
+            0 => Err(format!("priority of process {pid}: {}", windows::core::Error::from_thread())),
+            p => Ok(p),
+        }
+    }
+
+    /// Free physical RAM in MB (`GlobalMemoryStatusEx`'s `ullAvailPhys`).
+    pub fn free_ram_mb() -> Result<u64, String> {
+        let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        unsafe { GlobalMemoryStatusEx(&mut m) }.map_err(|e| format!("read free RAM: {e}"))?;
+        Ok(m.ullAvailPhys / MB)
+    }
+
+    /// The name of the desktop the calling thread is on (`Default` on the person's screen).
+    /// The fake Studio in the tests reports it, proving where a launch landed.
+    pub fn current_desktop_name() -> Result<String, String> {
+        let desk = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.map_err(|e| format!("this thread's desktop: {e}"))?;
+        let mut buf = [0u16; 256];
+        let mut needed = 0u32;
+        unsafe {
+            GetUserObjectInformationW(
+                HANDLE(desk.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr() as *mut _),
+                (buf.len() * 2) as u32,
+                Some(&mut needed),
+            )
+        }
+        .map_err(|e| format!("this desktop's name: {e}"))?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Ok(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    /// Kill one process by pid (an orphan from [`super::sweep_orphans`]).
+    pub fn kill_pid(pid: u32) -> Result<(), String> {
+        let h = open(pid, PROCESS_TERMINATE)?;
+        unsafe { TerminateProcess(h.0, 1) }.map_err(|e| format!("kill process {pid}: {e}"))
+    }
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
+    /// A process's command line (`NtQueryInformationProcess` class 60,
+    /// `ProcessCommandLineInformation`, Windows 8.1+). Needs only
+    /// `PROCESS_QUERY_LIMITED_INFORMATION`, and no reading of the other process's memory.
+    fn command_line_of(pid: u32) -> Result<String, String> {
+        let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let mut words = 512usize; // u64 words
+        loop {
+            let mut buf = vec![0u64; words];
+            let mut ret = 0u32;
+            let status = unsafe {
+                NtQueryInformationProcess(
+                    h.0,
+                    ProcessCommandLineInformation,
+                    buf.as_mut_ptr() as *mut _,
+                    (words * 8) as u32,
+                    &mut ret,
+                )
+            };
+            if status.is_ok() {
+                let us = buf.as_ptr() as *const UnicodeString;
+                return unsafe {
+                    let n = (*us).length as usize / 2;
+                    if n == 0 || (*us).buffer.is_null() {
+                        return Ok(String::new());
+                    }
+                    Ok(String::from_utf16_lossy(std::slice::from_raw_parts((*us).buffer, n)))
+                };
+            }
+            // STATUS_INFO_LENGTH_MISMATCH / BUFFER_TOO_SMALL / BUFFER_OVERFLOW: grow once to `ret`.
+            let want = (ret as usize).div_ceil(8);
+            if want > words && want < 1 << 20 {
+                words = want;
+                continue;
+            }
+            return Err(format!("command line of process {pid}: NTSTATUS {:#x}", status.0));
+        }
+    }
+
+    /// (pid, command line) of every process whose exe file name is `exe_name`
+    /// (case-insensitive). Processes gate can't open (another user's, elevated) are skipped.
+    pub fn list_processes_named(exe_name: &str) -> Result<Vec<(u32, String)>, String> {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+            .map(Owned)
+            .map_err(|e| format!("list processes: {e}"))?;
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut out = vec![];
+        let mut more = unsafe { Process32FirstW(snap.0, &mut entry) }.is_ok();
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if name.eq_ignore_ascii_case(exe_name) {
+                if let Ok(line) = command_line_of(entry.th32ProcessID) {
+                    out.push((entry.th32ProcessID, line));
+                }
+            }
+            more = unsafe { Process32NextW(snap.0, &mut entry) }.is_ok();
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Not Windows: same API, every call says so.
+
+#[cfg(not(windows))]
+pub use stub::{current_desktop_name, free_ram_mb, kill_pid, launch, list_processes_named, priority_class, process_memory, StudioJob};
+
+#[cfg(not(windows))]
+mod stub {
+    use super::{LaunchOptions, ProcessMemory, NEEDS_WINDOWS};
+    use std::time::Duration;
+
+    /// Never constructed off Windows.
+    #[derive(Debug)]
+    pub struct StudioJob {
+        never: std::convert::Infallible,
+    }
+
+    pub fn launch(_opts: &LaunchOptions) -> Result<StudioJob, String> {
+        Err(NEEDS_WINDOWS.into())
+    }
+
+    impl StudioJob {
+        pub fn pid(&self) -> u32 {
+            match self.never {}
+        }
+        pub fn desktop(&self) -> &str {
+            match self.never {}
+        }
+        pub fn processes(&self) -> Result<Vec<u32>, String> {
+            match self.never {}
+        }
+        pub fn memory(&self) -> Result<Vec<ProcessMemory>, String> {
+            match self.never {}
+        }
+        pub fn is_alive(&self) -> bool {
+            match self.never {}
+        }
+        pub fn exit_code(&self) -> Option<u32> {
+            match self.never {}
+        }
+        pub fn wait(&self, _timeout: Duration) -> Option<u32> {
+            match self.never {}
+        }
+        pub fn kill(&self) -> Result<(), String> {
+            match self.never {}
+        }
+        pub fn kill_process(&self, _pid: u32) -> Result<(), String> {
+            match self.never {}
+        }
+    }
+
+    pub fn process_memory(_pid: u32) -> Result<ProcessMemory, String> {
+        Err(NEEDS_WINDOWS.into())
+    }
+    pub fn priority_class(_pid: u32) -> Result<u32, String> {
+        Err(NEEDS_WINDOWS.into())
+    }
+    pub fn free_ram_mb() -> Result<u64, String> {
+        Err(NEEDS_WINDOWS.into())
+    }
+    pub fn current_desktop_name() -> Result<String, String> {
+        Err(NEEDS_WINDOWS.into())
+    }
+    pub fn kill_pid(_pid: u32) -> Result<(), String> {
+        Err(NEEDS_WINDOWS.into())
+    }
+    pub fn list_processes_named(_exe_name: &str) -> Result<Vec<(u32, String)>, String> {
+        Err(NEEDS_WINDOWS.into())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pm(pid: u32, private_mb: u64) -> ProcessMemory {
+        ProcessMemory { pid, working_set_bytes: private_mb * MB, private_bytes: private_mb * MB }
+    }
+
+    fn copy(id: &str, seq: u64, interactive: bool, idle: u64, procs: &[(u32, u64)]) -> Running {
+        Running {
+            id: id.into(),
+            started_seq: seq,
+            interactive,
+            idle_secs: idle,
+            main_pid: procs[0].0,
+            processes: procs.iter().map(|&(p, m)| pm(p, m)).collect(),
+        }
+    }
+
+    #[test]
+    fn finds_the_newest_studio_and_skips_folders_without_one() {
+        let dir = std::env::temp_dir().join(format!("gate-runner-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for (name, age) in [("version-old", 0u64), ("version-new", 600), ("version-mid", 300)] {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            let f = std::fs::File::create(d.join(STUDIO_EXE)).unwrap();
+            f.set_modified(t0 + std::time::Duration::from_secs(age)).unwrap();
+        }
+        // A newer folder that has no Studio in it (an update half-done) is skipped.
+        std::fs::create_dir_all(dir.join("version-empty")).unwrap();
+        assert_eq!(find_studio(&dir).unwrap(), dir.join("version-new").join(STUDIO_EXE));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_studio_says_what_to_do() {
+        let dir = std::env::temp_dir().join(format!("gate-runner-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = find_studio(&dir).unwrap_err();
+        assert!(e.contains("no Roblox Studio found") && e.contains("Install Studio"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let e = find_studio(&dir.join("missing")).unwrap_err();
+        assert!(e.contains("can't read"), "{e}");
+    }
+
+    #[test]
+    fn studio_arguments() {
+        let f = Path::new(r"C:\Users\a b\.gate\copies\x\gate-x.rbxl");
+        assert_eq!(interactive_args(f), vec![OsString::from(f)]);
+        assert_eq!(
+            edit_file_args(f),
+            ["--task", "EditFile", "--localPlaceFile", f.to_str().unwrap()].map(OsString::from).to_vec()
+        );
+        let a = run_script_args(f, Path::new("boot.luau"), Path::new("out.log"));
+        assert_eq!(
+            a,
+            [
+                "--task",
+                "RunScript",
+                "--localPlaceFile",
+                f.to_str().unwrap(),
+                "--runScriptFile",
+                "boot.luau",
+                "--outputFile",
+                "out.log",
+                "--quitAfterExecution"
+            ]
+            .map(OsString::from)
+            .to_vec()
+        );
+        let line = command_line(Path::new(r"C:\R\RobloxStudioBeta.exe"), &a);
+        assert_eq!(
+            line.to_str().unwrap(),
+            r#""C:\R\RobloxStudioBeta.exe" --task RunScript --localPlaceFile "C:\Users\a b\.gate\copies\x\gate-x.rbxl" --runScriptFile boot.luau --outputFile out.log --quitAfterExecution"#
+        );
+    }
+
+    #[test]
+    fn quoting_follows_the_c_runtime_rules() {
+        let q = |s: &str| quote_arg(OsStr::new(s)).into_string().unwrap();
+        assert_eq!(q("plain"), "plain");
+        assert_eq!(q(r"C:\a\b"), r"C:\a\b");
+        assert_eq!(q(""), r#""""#);
+        assert_eq!(q("a b"), r#""a b""#);
+        assert_eq!(q(r"C:\a b\"), r#""C:\a b\\""#);
+        assert_eq!(q(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(q(r#"a\"b c"#), r#""a\\\"b c""#);
+    }
+
+    #[test]
+    fn admission_counts_slots_and_ram_after_launch() {
+        let b = Budget::default();
+        assert_eq!(admit(&b, 0, 32 * 1024), Ok(()));
+        let e = admit(&b, 3, 32 * 1024).unwrap_err();
+        assert!(e.contains("3 of 3") && e.contains("gate studio down"), "{e}");
+        // 8 GB must remain after a 3.5 GB launch: 11.5 GB free is just enough.
+        assert_eq!(admit(&b, 1, 8 * 1024 + 3584), Ok(()));
+        let e = admit(&b, 1, 8 * 1024 + 3583).unwrap_err();
+        assert!(e.contains("11775 MB free") && e.contains("would leave 8191 MB"), "{e}");
+        assert!(admit(&b, 0, 1000).unwrap_err().contains("would leave 0 MB"));
+    }
+
+    #[test]
+    fn watchdog_does_nothing_above_the_floor() {
+        let b = Budget::default();
+        let r = [copy("a", 1, true, 9999, &[(10, 3000), (11, 2000)])];
+        assert_eq!(watchdog(&b, 4096, &r), WatchdogPlan { stops: vec![], freed_mb: 0, still_short_mb: 0 });
+    }
+
+    #[test]
+    fn watchdog_stops_idle_copies_first_longest_idle_first() {
+        let b = Budget::default();
+        let r = [
+            copy("busy", 1, true, 5, &[(10, 3000), (11, 2000)]),
+            copy("idle-short", 2, true, 200, &[(20, 1500)]),
+            copy("idle-long", 3, true, 900, &[(30, 1500)]),
+            copy("test", 4, false, 9999, &[(40, 2500)]),
+        ];
+        // 3000 MB free: 1096 short. The longest-idle copy covers it.
+        let p = watchdog(&b, 3000, &r);
+        assert_eq!(p.stops.len(), 1);
+        assert!(matches!(&p.stops[0], Stop::Studio { id, reason } if id == "idle-long" && reason.contains("low RAM")));
+        assert_eq!((p.freed_mb, p.still_short_mb), (1500, 0));
+        // 1000 MB free: 3096 short. Both idle copies (3000), then the newest launch with
+        // children: "test" has none, "busy" gives its child 11. Its Edit Studio (10) lives.
+        let p = watchdog(&b, 1000, &r);
+        let ids: Vec<_> = p
+            .stops
+            .iter()
+            .map(|s| match s {
+                Stop::Studio { id, .. } => format!("studio:{id}"),
+                Stop::Children { id, pids, .. } => format!("children:{id}:{pids:?}"),
+            })
+            .collect();
+        assert_eq!(ids, ["studio:idle-long", "studio:idle-short", "children:busy:[11]"]);
+        assert_eq!((p.freed_mb, p.still_short_mb), (5000, 0));
+    }
+
+    #[test]
+    fn watchdog_kills_children_of_the_newest_launch_first_and_never_an_active_edit_studio() {
+        let b = Budget::default();
+        let r = [
+            copy("old", 1, true, 0, &[(10, 3000), (11, 2000), (12, 2000)]),
+            copy("new", 2, true, 0, &[(20, 3000), (21, 1000), (22, 1000)]),
+        ];
+        let p = watchdog(&b, 3000, &r);
+        assert_eq!(
+            p.stops,
+            vec![Stop::Children { id: "new".into(), pids: vec![21, 22], reason: p.stops[0].reason().into() }]
+        );
+        // Far short: every child goes, no Edit Studio does, and the shortfall is reported.
+        let p = watchdog(&b, 0, &r);
+        assert_eq!(p.stops.len(), 2);
+        assert!(p.stops.iter().all(|s| matches!(s, Stop::Children { .. })));
+        assert_eq!((p.freed_mb, p.still_short_mb), (6000, 0));
+        let p = watchdog(&Budget { watchdog_floor_mb: 10_000, ..b }, 0, &r);
+        assert_eq!((p.freed_mb, p.still_short_mb), (6000, 4000));
+    }
+
+    impl Stop {
+        fn reason(&self) -> &str {
+            match self {
+                Stop::Studio { reason, .. } | Stop::Children { reason, .. } => reason,
+            }
+        }
+    }
+
+    #[test]
+    fn gate_place_files_in_command_lines() {
+        let g = |s: &str| gate_place_file(s);
+        assert_eq!(
+            g(r#""C:\R\RobloxStudioBeta.exe" "C:\Users\me\.gate\copies\boxes-7\gate-boxes-7.rbxl""#).as_deref(),
+            Some("gate-boxes-7.rbxl")
+        );
+        assert_eq!(
+            g(r"RobloxStudioBeta.exe --task RunScript --localPlaceFile C:\t\GATE-test-12.RBXL --quitAfterExecution")
+                .as_deref(),
+            Some("GATE-test-12.RBXL")
+        );
+        assert_eq!(g("RobloxStudioBeta.exe --localPlaceFile=/tmp/gate-x.rbxl").as_deref(), Some("gate-x.rbxl"));
+        assert_eq!(g(r#"RobloxStudioBeta.exe "C:\work\Boxes Inc.rbxl""#), None);
+        assert_eq!(g(r"RobloxStudioBeta.exe C:\work\mygate-x.rbxl"), None);
+        assert_eq!(g(r"RobloxStudioBeta.exe C:\work\gate-x.rbxlx"), None);
+        assert_eq!(g(r"RobloxStudioBeta.exe C:\work\gate-.rbxl"), None);
+        assert_eq!(g("RobloxStudioBeta.exe -protocolString roblox-studio:1+task:EditPlace"), None);
+        // The first gate file wins when a non-gate one comes before it.
+        assert_eq!(g(r"x C:\a\b.rbxl C:\a\gate-y.rbxl").as_deref(), Some("gate-y.rbxl"));
+    }
+
+    #[test]
+    fn orphans_are_gate_files_not_held() {
+        let procs = vec![
+            (1, r#""RobloxStudioBeta.exe" "C:\x\gate-a.rbxl""#.to_string()),
+            (2, r#""RobloxStudioBeta.exe" "C:\x\gate-b.rbxl""#.to_string()),
+            (3, r#""RobloxStudioBeta.exe" "C:\work\Boxes.rbxl""#.to_string()),
+            (4, r#""RobloxStudioBeta.exe""#.to_string()),
+        ];
+        let o = orphan_candidates(&procs, &[2]);
+        assert_eq!(o.len(), 1);
+        assert_eq!((o[0].pid, o[0].file.as_str()), (1, "gate-a.rbxl"));
+    }
+
+    #[test]
+    fn private_desktops_only() {
+        assert!(check_desktop_name("gate-studio").is_ok());
+        for bad in ["", "Default", "default", "Winlogon", r"WinSta0\gate"] {
+            assert!(check_desktop_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn off_windows_every_call_says_windows() {
+        let e = launch(&LaunchOptions::new("/bin/true", vec![])).unwrap_err();
+        assert!(e.contains("need Windows"), "{e}");
+        assert!(free_ram_mb().unwrap_err().contains("need Windows"));
+        assert!(sweep_orphans(&[]).unwrap_err().contains("need Windows"));
+        assert!(default_versions_root().unwrap_err().contains("need Windows"));
+    }
+}

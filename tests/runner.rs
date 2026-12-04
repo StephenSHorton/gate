@@ -1,0 +1,228 @@
+//! The runner's Windows path, end to end, with `examples/gate-fake-studio.rs` standing in for
+//! Studio. Never starts Studio and never shows a window: the fake is a windowless GUI-subsystem
+//! program on a private desktop.
+#![cfg(windows)]
+
+use gate::runner::{self, LaunchOptions, StudioJob, BELOW_NORMAL_PRIORITY};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Not `gate-studio`, so a gate serve running on this PC and the tests don't share a desktop.
+const TEST_DESKTOP: &str = "gate-runner-test";
+
+/// `cargo test` builds examples next to the test binaries: target/<profile>/examples.
+fn fake_studio() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let profile = exe.parent().unwrap().parent().unwrap();
+    let fake = profile.join("examples").join("gate-fake-studio.exe");
+    assert!(
+        fake.is_file(),
+        "{} is missing: run plain `cargo test` (it builds examples), or `cargo build --example gate-fake-studio` first",
+        fake.display()
+    );
+    fake
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gate-runner-it-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn launch_fake(args: &[&str], cap_mb: Option<u64>) -> StudioJob {
+    let mut opts = LaunchOptions::new(fake_studio(), args.iter().map(OsString::from).collect());
+    opts.desktop = TEST_DESKTOP.into();
+    opts.process_memory_cap_mb = cap_mb;
+    runner::launch(&opts).expect("launch the fake Studio")
+}
+
+/// The fake's report as key=value pairs, once it has written it.
+fn report(file: &Path) -> std::collections::HashMap<String, String> {
+    let start = Instant::now();
+    loop {
+        if let Ok(text) = std::fs::read_to_string(file) {
+            return text
+                .lines()
+                .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+                .collect();
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "no report at {}", file.display());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A handle to wait on, opened while the process surely lives (so a reused pid can't fool
+/// the check, and an exited process still held open elsewhere counts as exited).
+struct Watch(windows::Win32::Foundation::HANDLE);
+
+impl Watch {
+    fn new(pid: u32) -> Watch {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        Watch(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.expect("open process to watch"))
+    }
+
+    fn exited_within(&self, timeout: Duration) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        unsafe { WaitForSingleObject(self.0, timeout.as_millis() as u32) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[test]
+fn runs_hidden_below_normal_and_the_job_holds_the_grandchild_until_dropped() {
+    let dir = scratch("tree");
+    let (me, gc) = (dir.join("me.txt"), dir.join("gc.txt"));
+    let job = launch_fake(
+        &[
+            r"C:\nowhere\gate-tree.rbxl",
+            "--report",
+            me.to_str().unwrap(),
+            "--grandchild",
+            gc.to_str().unwrap(),
+        ],
+        Some(512),
+    );
+    let mine = report(&me);
+    let theirs = report(&gc);
+    let gc_pid: u32 = mine["grandchild"].parse().expect("grandchild pid");
+    assert_eq!(mine["pid"].parse::<u32>().unwrap(), job.pid());
+    assert_eq!(theirs["pid"].parse::<u32>().unwrap(), gc_pid);
+
+    // Both run on the private desktop, not the person's ("Default").
+    assert_eq!(mine["desktop"], TEST_DESKTOP);
+    assert_eq!(theirs["desktop"], TEST_DESKTOP);
+    assert_eq!(job.desktop(), TEST_DESKTOP);
+
+    // Below normal, the grandchild too (the job forces the class on every process).
+    assert_eq!(runner::priority_class(job.pid()).unwrap(), BELOW_NORMAL_PRIORITY);
+    assert_eq!(runner::priority_class(gc_pid).unwrap(), BELOW_NORMAL_PRIORITY);
+
+    // The job lists both, and their memory.
+    let mut pids = job.processes().unwrap();
+    pids.sort();
+    let mut want = vec![job.pid(), gc_pid];
+    want.sort();
+    assert_eq!(pids, want);
+    let mem = job.memory().unwrap();
+    assert_eq!(mem.len(), 2);
+    assert!(mem.iter().all(|m| m.working_set_bytes > 0 && m.private_bytes > 0), "{mem:?}");
+    assert!(job.is_alive());
+    assert_eq!(job.exit_code(), None);
+
+    // Dropping the handle kills the whole tree (KILL_ON_JOB_CLOSE).
+    let (main, grand) = (Watch::new(job.pid()), Watch::new(gc_pid));
+    assert!(!grand.exited_within(Duration::from_millis(100)));
+    drop(job);
+    assert!(main.exited_within(Duration::from_secs(10)), "fake Studio outlived its job");
+    assert!(grand.exited_within(Duration::from_secs(10)), "grandchild {gc_pid} outlived the job");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_per_process_memory_cap_refuses_a_big_commit() {
+    let dir = scratch("cap");
+    let file = dir.join("r.txt");
+    let job = launch_fake(&["--report", file.to_str().unwrap(), "--alloc-mb", "256"], Some(64));
+    assert_eq!(job.wait(Duration::from_secs(20)), Some(3), "the fake should have been refused its 256 MB");
+    assert_eq!(report(&file)["alloc"], "refused");
+    assert!(!job.is_alive());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn under_the_cap_memory_is_committed_and_reported() {
+    let dir = scratch("mem");
+    let file = dir.join("r.txt");
+    let job = launch_fake(&["--report", file.to_str().unwrap(), "--alloc-mb", "96"], Some(256));
+    assert_eq!(report(&file)["alloc"], "ok");
+    let m = runner::process_memory(job.pid()).unwrap();
+    assert!(m.private_bytes >= 96 * 1024 * 1024, "{m:?}");
+    assert!(m.working_set_bytes >= 96 * 1024 * 1024, "{m:?}");
+    job.kill().unwrap();
+    assert_eq!(job.wait(Duration::from_secs(10)), Some(1));
+}
+
+#[test]
+fn wait_and_exit_code() {
+    let job = launch_fake(&["--sleep-ms", "100"], Some(256));
+    assert_eq!(job.wait(Duration::from_secs(20)), Some(0));
+    assert_eq!(job.exit_code(), Some(0));
+    // The job drops an exited process from its list a moment after the exit is signalled.
+    let start = Instant::now();
+    while !job.processes().unwrap().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?} still listed", job.processes());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn kill_process_only_touches_its_own_job() {
+    let dir = scratch("killone");
+    let (me, gc) = (dir.join("me.txt"), dir.join("gc.txt"));
+    let job = launch_fake(&["--report", me.to_str().unwrap(), "--grandchild", gc.to_str().unwrap()], Some(256));
+    let gc_pid: u32 = report(&me)["grandchild"].parse().unwrap();
+    report(&gc);
+    let other = launch_fake(&[], Some(256));
+    let e = job.kill_process(other.pid()).unwrap_err();
+    assert!(e.contains("isn't one of"), "{e}");
+    assert!(other.is_alive());
+
+    // The watchdog's move: kill the child, the main process lives on.
+    let grand = Watch::new(gc_pid);
+    job.kill_process(gc_pid).unwrap();
+    assert!(grand.exited_within(Duration::from_secs(10)));
+    assert!(job.is_alive());
+    let start = Instant::now();
+    while job.processes().unwrap() != vec![job.pid()] {
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", job.processes());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn orphan_sweep_reads_command_lines_and_skips_held_pids() {
+    let dir = scratch("orphan");
+    let file = dir.join("r.txt");
+    let place = format!(r"C:\nowhere\gate-orphan-{}.rbxl", std::process::id());
+    let job = launch_fake(&[&place, "--report", file.to_str().unwrap()], Some(256));
+    report(&file);
+
+    let all = runner::list_processes_named("gate-fake-studio.exe").unwrap();
+    let (_, line) = all.iter().find(|(p, _)| *p == job.pid()).expect("the fake in the process list");
+    assert!(line.contains(&place), "{line}");
+
+    let found = runner::sweep_orphans_named("GATE-FAKE-STUDIO.EXE", &[]).unwrap();
+    let o = found.iter().find(|o| o.pid == job.pid()).expect("an orphan candidate");
+    assert_eq!(o.file, format!("gate-orphan-{}.rbxl", std::process::id()));
+
+    let held = runner::sweep_orphans_named("gate-fake-studio.exe", &[job.pid()]).unwrap();
+    assert!(held.iter().all(|o| o.pid != job.pid()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn free_ram_is_plausible() {
+    let free = runner::free_ram_mb().unwrap();
+    assert!(free > 0 && free < 16 * 1024 * 1024, "{free}");
+}
+
+#[test]
+fn launch_refuses_the_persons_desktop_and_a_missing_exe() {
+    let mut opts = LaunchOptions::new(fake_studio(), vec![]);
+    opts.desktop = "Default".into();
+    assert!(runner::launch(&opts).unwrap_err().contains("isn't a private desktop"));
+    let mut opts = LaunchOptions::new(r"C:\nowhere\RobloxStudioBeta.exe", vec![]);
+    opts.desktop = TEST_DESKTOP.into();
+    assert!(runner::launch(&opts).unwrap_err().contains("doesn't exist"));
+}
