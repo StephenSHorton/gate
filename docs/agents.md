@@ -7,7 +7,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | Command | What it does |
 |---|---|
 | `gate serve [--project <file>]... [--mirror <repo>] [--place <id>]... [--port 34880]` | The one long-running process per computer. Give one `--project` per place's project (lobby + game = two). Each project is bound to the places in its `servePlaceIds`; `--place` adds to it only when there is exactly one `--project`. |
-| `gate push [--project <file>] [--place <id>] [--dry-run] [--json] [--adopt] [--force] [--port]` | Deliver a built project into its place now. Default project `./default.project.json`. |
+| `gate push [--project <file>] [--place <id>] [--shared] [--copy <id>] [--dry-run] [--json] [--adopt] [--force] [--port]` | Deliver a built project now: into this worktree's copy when it has one, else into its place. `--shared` (or `--place`) pushes into the shared place instead; `--copy` names a copy. Default project `./default.project.json`. See "Push targets". |
 | `gate status [--json] [--port]` | Every place: connected or not, scripts, mirror commits, last push. |
 | `gate sourcemap [--project <file>] [-o sourcemap.json]` | Rojo-format sourcemap for luau-lsp. |
 | `gate plugin install [--path <dir>]` | Write the Gate Studio plugin into Studio's Plugins folder. Studio loads it on its next start. |
@@ -19,7 +19,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate copy list [--json] [--port]` | Every copy: id, state, pid, RAM, idle seconds, place, version, worktree, file; plus the hidden-Studio budget. Asks the running serve; without one every copy is `down`. |
 | `gate copy rm <id> [--json] [--port]` | Stop the copy's Studio (through serve), delete its files and unregister it. Refused while a Studio gate didn't start has it open. |
 | `gate studio up <id> [--wait] [--wait-secs 600] [--json] [--port]` | Start the copy's Studio on gate's hidden desktop, held by the running serve. `--wait` waits for a free slot or RAM instead of failing. |
-| `gate studio down <id> [--json] [--port]` | Stop the copy's Studio. The copy stays. |
+| `gate studio down <id> [--json] [--port]` | Stop the copy's Studio: asks the Gate plugin in it to close Studio first, then ends it either way (up to about 25 s). The copy stays. |
 
 Rules of thumb:
 
@@ -62,11 +62,15 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
   "failed": [{"path": "ReplicatedStorage.TS.Util", "reason": "changed in Studio since gate looked"}],
   "error": null,
   "late": false,
+  "target": "place:1234567",
+  "copy": null,
   "exitCode": 2,
   "ms": 840
 }
 ```
 
+- `target`: where it went: `"place:<placeId>"` (the shared place) or `"copy:<id>"`. For a copy, `copy` is the id and `placeId` is null.
+- `warning` (only when there is one): e.g. `--shared` from a worktree that has a copy. The push still happened.
 - `state`: `done` or `failed` (`failed` comes with `error`, exit 1). A dry run says `planned`.
 - `ops`: how many writes were sent. `applied` of them landed; `failed` lists the ones Studio didn't take.
 - `merged`: scripts where a Studio edit and the project's change were merged line by line.
@@ -95,7 +99,7 @@ With Studio up to date and nothing changed in the project, the plan is empty: `"
 ```json
 {
   "gate": "0.1.0",
-  "protocol": 4,
+  "protocol": 5,
   "connected": true,
   "projects": [{"project": "C:/work/game/lobby.project.json", "places": [111]},
                {"project": "C:/work/game/game.project.json", "places": [222]}],
@@ -114,7 +118,7 @@ With Studio up to date and nothing changed in the project, the plan is empty: `"
 }
 ```
 
-`copies` and `budget` are as in `gate copy list --json`. A place is listed when it's bound to a served project or a Studio has connected for it. `connected: true` with `initialDone: true` means the plugin is connected and has sent everything: pushes to it will work. A place with no `placeName` never connected.
+`copies` and `budget` are as in `gate copy list --json`; each copy also has `session` (its plugin's connection, like a place's: `connected`, `secondsSinceSeen`, `scripts`, `initialDone`, ...; null before its plugin began) and `push` (its last push report). A place is listed when it's bound to a served project or a Studio has connected for it. `connected: true` with `initialDone: true` means the plugin is connected and has sent everything: pushes to it will work. A place with no `placeName` never connected.
 
 ### `gate login --json`
 
@@ -185,7 +189,10 @@ With Studio up to date and nothing changed in the project, the plan is empty: `"
  "serve": true, "exitCode": 0}
 ```
 
-- `state`: `down` (no Studio), `booting` (Studio started; for now a copy stays `booting`, because only the Gate plugin can say it has loaded, which comes with protocol 5), `up` (the plugin in it connected; protocol 5), `stuck` (the plugin stopped reporting while Studio lives; protocol 5), `orphan` (down, and the worktree it was made for is gone: remove it).
+- `state`: `down` (no Studio), `booting` (Studio started, its Gate plugin hasn't connected yet; usually about 8 s), `up` (the plugin in it connected), `stuck` (Studio runs but its plugin hasn't been heard from for 30 s: a dialog on the hidden desktop, or a script hanging Studio; it goes back to `up` when the plugin is heard again; `gate studio down` then `up` restarts it), `orphan` (down, and the worktree it was made for is gone: remove it).
+- `bootMs`: launch to the plugin's first connect. `secondsSinceSeen`: since the plugin's last request (it sends one at least every 10 s).
+- `firstPush`: the push serve makes into the copy when its plugin first connects: `{"state": "planning"}`, `{"state": "pushed", "job", "ops", "refused", "project"}`, `{"state": "failed", "error", "project"}`, or `{"state": "skipped", "error"}` (no project recorded and no `default.project.json` in its worktree). null until then.
+- A copy still `booting` 45 s after launch is killed: `lastKill` starts with `boot timeout:` and carries the last 15 lines of Studio's newest log (`%LOCALAPPDATA%\Roblox\logs`). Usually Studio isn't signed in, a dialog is up, or the plugin isn't installed.
 - `pid`, `ramMb` (committed private memory of Studio and everything it started, such as multiplayer test processes), `processes`, `idleSecs`: null when down.
 - `lastKill`: why gate last stopped something of this copy, e.g. `low RAM: ...` or `Studio exited by itself (exit code 0)`.
 - `serve: false`: no gate serve answered, so nothing of gate's runs and every copy is `down`/`orphan`; `budget.studios` is 0.
@@ -204,31 +211,46 @@ With Studio up to date and nothing changed in the project, the plan is empty: `"
  "bootMs": null, "desktop": "gate-studio", "note": "booting: ...", "exitCode": 0, "ms": 35}
 ```
 
-`alreadyUp: true` when serve already runs a Studio for that copy (same pid, nothing started). `bootMs` stays null until the plugin reports ready (protocol 5). In Studio MCP, pick the studio named `studioName`.
+`alreadyUp: true` when serve already runs a Studio for that copy (same pid, nothing started). `bootMs` is null until the plugin connects (see `gate copy list`). `project`: what serve pushes into it once the plugin connects. In Studio MCP, pick the studio named `studioName`. `gate studio up` doesn't wait for the boot: a `gate push` right after waits by itself (up to two minutes) while the copy is `booting`.
 
 ### `gate studio down --json`
 
 ```json
-{"id": "boxes-7", "stopped": true, "exitCode": 0}
+{"id": "boxes-7", "stopped": true, "quitAsked": true, "closedBy": "plugin", "quitReport": {"closed": true}, "exitCode": 0}
 ```
 
-`stopped: false`: serve had no Studio running for it.
+`stopped: false`: serve had no Studio running for it. `quitAsked`: the copy's plugin was connected and was asked to close Studio (it saves nothing). `closedBy`: `plugin` (Studio exited, or let go of the file, within 15 s) or `kill` (serve ended it). `quitReport`: what the plugin said it did, or null.
 
 ## Copies
 
-A copy is a local `.rbxl` of a shared place, for one agent's worktree: the agent pushes and playtests in it without touching the shared place. gate makes, lists and removes the files, and starts and stops a hidden Studio on each. Pushing into a copy, and knowing when its Studio has loaded, come with protocol 5 (next step).
+A copy is a local `.rbxl` of a shared place, for one agent's worktree: the agent pushes and playtests in it without touching the shared place. gate makes, lists and removes the files, starts and stops a hidden Studio on each, and pushes into it.
 
-- **Make one from the worktree:** `gate copy new --id <card>`. The place is `--place`, else the one place in the project's `servePlaceIds` (`--project`, default `default.project.json`). Without `--id` the id is the worktree folder's name, lowercased, with `-2`, `-3` added when taken.
+- **Make one from the worktree:** `gate copy new --id <card>`. The place is `--place`, else the one place in the project's `servePlaceIds` (`--project`, default `default.project.json`). Without `--id` the id is the worktree folder's name, lowercased, with `-2`, `-3` added when taken. The project file is recorded too: serve pushes it into the copy whenever the copy's Studio starts.
+- **Then:** `gate studio up <id>`; `gate copy list` shows `up` once the plugin in it connected (and `firstPush`); then `gate push` from the worktree goes into the copy.
 - **Ids:** 1-40 lowercase letters, digits and `-`, starting and ending with a letter or digit.
 - **What's in it:** the place's latest Team Create save (at most one autosave, about 4 minutes, behind), byte for byte, plus `ServerStorage` attributes `GateCopy` (the id) and `GateCopySourcePlace`. Nothing else in the file is changed. Studio shows it as `gate-<id>`.
 - **Downloads:** as `gate place download` (sign-in, else API key). The base is cached in `~/.gate/bases/<placeId>/`; when Roblox's newest saved version is already there, nothing is downloaded.
 - **Registry:** `~/.gate/copies.json`. Don't edit it by hand while gate runs.
 - **Remove it when the card is done:** `gate copy rm <id>`. If a Studio still has the file open (`gate-<id>.rbxl.lock` exists) it is refused: stop that Studio first.
 - **Its Studio:** `gate studio up <id>` asks the running `gate serve` to start Studio on the copy, on a hidden desktop (never on the person's screen), below normal priority, in a job object that holds it and everything it starts. Serve owns it: `gate studio down <id>`, `gate copy rm <id>`, or serve stopping ends it. Only `gate serve` can start one; there is no way to start a copy Studio without serve.
-- **Budget:** at most `maxStudios` (3) hidden Studios, and a start is refused (exit 1, or `--wait`) unless about 8 GB stays free after it. Every 5 s serve checks free RAM; below 4 GB it stops idle copies first (no use for 2 minutes), then kills the multiplayer-test processes of the newest copy, never a copy's own Studio while it's in use. `gate copy list` shows why in `lastKill`. Limits can be changed in `~/.gate/budget.json`, e.g. `{"maxStudios": 2}` (fields as in `budget`).
+- **Budget:** at most `maxStudios` (3) hidden Studios, and a start is refused (exit 1, or `--wait`) unless about 8 GB stays free after it. Every 5 s serve checks free RAM; below 4 GB it stops idle copies first (no use for 2 minutes), then kills the multiplayer-test processes of the newest copy, never a copy's own Studio while it's in use. `gate copy list` shows why in `lastKill`. Limits can be changed in `~/.gate/budget.json`, e.g. `{"maxStudios": 2}` (fields as in `budget`, plus `bootTimeoutSecs` 45, `stuckAfterSecs` 30 and `quitWaitSecs` 15).
 - **Orphans:** when serve starts, it stops Studios still running a `gate-*.rbxl` under `~/.gate/copies` (an earlier serve's), and only reports ones elsewhere and ones with a window on your screen (a copy you opened yourself).
 - **One serve runs copies.** The first `gate serve` on the PC holds `~/.gate/copies-serve.lock`; a second one (another `--port`) runs without copies, and its `gate studio`/`gate copy list`/`copy rm` routes answer exit 1 naming the serve that has them (`another gate serve (127.0.0.1:<port>) runs the copy Studios`). Use that serve's `--port`.
-- **Never publish a copy** or save it over a real place: the marker would go with it.
+- **Never publish a copy** or save it over a real place: the marker would go with it, and serve then refuses that place's own Studio ("carries ServerStorage.GateCopy"). If that happened, someone removes the `GateCopy` and `GateCopySourcePlace` attributes from the real place's `ServerStorage`. A file marked as a copy gate didn't make (not in `copies.json`) is refused too.
+- **A copy's pushes stay in the copy.** Its plugin uploads its scripts so pushes can plan against them, but serve never commits a copy to the mirror (`studio/<placeId>` is the shared place's history), and nothing in a copy reaches the shared place.
+
+### Push targets
+
+| From | `gate push` goes into |
+|---|---|
+| a git worktree with one registered copy (`copies.json` `worktree` is the worktree's toplevel) | that copy |
+| a worktree with several copies | nothing: exit 1, pass `--copy <id>` or `--shared` |
+| anywhere else | the shared place, as before |
+| `--copy <id>` | that copy (its project must list the copy's place in `servePlaceIds`) |
+| `--shared`, or `--place <id>` | the shared place; from a worktree with a copy the report carries a `warning` |
+
+- A copy whose Studio isn't running is exit 1 (`gate studio up <id>`); one still `booting` makes the push wait (up to two minutes).
+- **Pushing into the shared place directly is allowed, but warned about.** Once a place is landed through `gate land` (coming), each land delivers `main`, so code that reached the shared place without being in `main` gets overwritten by the next land. Get such a change into `main` too.
 - **Cloud services don't work in a copy** (DataStores, Teleports, MessagingService: `PlaceId` is 0). Games use an in-memory fallback when a DataStore call fails; that's the game's code, not gate's.
 
 ## Signing in and downloads
