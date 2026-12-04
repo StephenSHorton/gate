@@ -140,6 +140,8 @@ fn start_serve(home: &Path) -> Serve {
         .env("HOME", home)
         .env("GATE_STUDIO_EXE", fake_studio())
         .env("GATE_STUDIO_DESKTOP", TEST_DESKTOP)
+        // never the person's real Studio settings
+        .env("GATE_ROBLOX_DIR", home.join("roblox"))
         .env_remove("ROBLOX_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -343,6 +345,77 @@ fn watchdog_stops_idle_copies_when_ram_runs_low_and_admission_counts_ram() {
     assert_eq!(list["copies"][0]["state"], "down", "{list}");
     assert!(list["copies"][0]["lastKill"].as_str().unwrap().contains("exited by itself"), "{list}");
     assert_eq!(list["budget"]["studios"], 0);
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// The settings guard end to end: a copy's Studio that rewrites a settings file as it closes
+/// gets it put back; a change the person's own Studio made while the copy ran is kept. Uses a
+/// temporary folder for `%LOCALAPPDATA%\Roblox`, never the real one.
+#[test]
+fn copies_closing_never_change_the_persons_studio_settings() {
+    let home = tmp("settings").join(".gate");
+    let roblox = home.parent().unwrap().join("roblox");
+    std::fs::create_dir_all(&roblox).unwrap();
+    let settings = roblox.join("GlobalSettings_13.xml");
+    let basic = roblox.join("GlobalBasicSettings_13_Studio.xml");
+    std::fs::write(&settings, "<CameraNavigationModel>1</CameraNavigationModel>").unwrap();
+    std::fs::write(&basic, "basic-mine").unwrap();
+    let c = Copies::new(&home);
+    let e = register(&c, "s", None);
+    let fake_args = PathBuf::from(format!("{}.fake-args", e.file.display()));
+    let free = Arc::new(AtomicU64::new(64 * 1024));
+    let free_ram: gate::studios::FreeRam = Arc::new(move || Ok(free.load(Ordering::Relaxed)));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(fake_studio());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.roblox_dir = Some(roblox.clone());
+    let st = Studios::new(Copies::new(&home), cfg);
+
+    // 1. the copy closes by itself and writes its settings over the person's: put back
+    std::fs::write(
+        &fake_args,
+        format!("--sleep-ms
+800
+--write-on-exit
+{}
+<CameraNavigationModel>0</CameraNavigationModel>
+", settings.display()),
+    )
+    .unwrap();
+    let (code, v) = st.up("s");
+    assert_eq!(code, 200, "{v}");
+    let w = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    assert!(w.exited_within(Duration::from_secs(10)));
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "<CameraNavigationModel>0</CameraNavigationModel>", "the fake wrote");
+    st.tick(); // notices the exit
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "<CameraNavigationModel>1</CameraNavigationModel>");
+    assert_eq!(std::fs::read_to_string(&basic).unwrap(), "basic-mine");
+    let (_, list) = st.list();
+    let last = &list["settingsGuard"]["last"];
+    assert_eq!((last[0]["file"].as_str(), last[0]["action"].as_str()), (Some("GlobalSettings_13.xml"), Some("restored")), "{list}");
+    assert_eq!(list["settingsGuard"]["holding"], false, "{list}");
+    assert!(list["copies"][0]["lastKill"].as_str().unwrap().contains("exited by itself"), "{list}");
+
+    // 2. the person's own Studio saves a second before gate stops the copy: kept (a kill
+    // writes nothing, so nothing near it is put back)
+    std::fs::write(&fake_args, "").unwrap();
+    let (code, v) = st.up("s");
+    assert_eq!(code, 200, "{v}");
+    std::fs::write(&basic, "basic-changed-by-the-person").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&basic)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(1))
+        .unwrap();
+    let (_, v) = st.down("s");
+    assert_eq!(v["stopped"], true, "{v}");
+    assert_eq!(std::fs::read_to_string(&basic).unwrap(), "basic-changed-by-the-person");
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "<CameraNavigationModel>1</CameraNavigationModel>");
+    let (_, list) = st.list();
+    assert_eq!(list["settingsGuard"]["last"][1]["action"], "adopted", "{list}");
+
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }

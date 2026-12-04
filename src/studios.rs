@@ -7,10 +7,9 @@
 //! - `POST /gate/studio/up {id}` -> `{id, pid, studioName, state, file, alreadyUp, bootMs, note}`;
 //!   404 no such copy, 409 another Studio holds the file, 409 `retry: true` no slot or RAM
 //!   (`gate studio up --wait` retries), 500 the launch failed.
-//! - `POST /gate/studio/down {id}` -> `{id, stopped, quitAsked, closedBy, quitReport}` (stopped
-//!   false: it wasn't running). When the copy's plugin is connected, serve first asks it to close
-//!   Studio (outbox op `quit`) and waits up to `quitWaitSecs` (15) for Studio to exit or its
-//!   `<file>.lock` to go; then it kills the job either way. `closedBy`: `plugin` or `kill`.
+//! - `POST /gate/studio/down {id}` -> `{id, stopped}` (stopped false: it wasn't running). Serve
+//!   kills the job at once: a plugin can't close Studio (`game:Shutdown()` lacks the
+//!   capability, S3), so there is nothing to wait for. The copy's file stays.
 //! - `GET  /gate/copies` -> `{copies:[...], budget:{studios, maxStudios, freeRamMb, ...}}`.
 //!
 //! The plugin side (protocol 5, see `server`): a copy's plugin `begin`s with `copy:{id}`, which
@@ -19,9 +18,15 @@
 //! A copy still `booting` after `bootTimeoutSecs` (45) is killed with the tail of Studio's
 //! newest log in `lastKill`; an `up` copy whose plugin went quiet for `stuckAfterSecs` (30)
 //! while Studio lives is `stuck` until the plugin is heard again.
+//!
+//! Settings guard (`settings_guard`): before a launch serve snapshots the person's Studio
+//! settings files; when a copy's Studio closes by itself it puts back what that copy wrote as it
+//! closed (a Studio gate kills writes nothing), and each watchdog pass keeps older changes as
+//! the person's.
 
 use crate::copies::{copy_json, CopyEntry, CopyState, Copies};
 use crate::runner::{self, Budget, LaunchOptions, Orphan, Running, Stop, StudioJob};
+use crate::settings_guard::SettingsGuard;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -38,6 +43,9 @@ pub const STUDIO_EXE_ENV: &str = "GATE_STUDIO_EXE";
 pub const STUDIO_DESKTOP_ENV: &str = "GATE_STUDIO_DESKTOP";
 /// Env var naming the folder of Studio's logs (default `%LOCALAPPDATA%\Roblox\logs`).
 pub const STUDIO_LOGS_ENV: &str = "GATE_STUDIO_LOGS";
+/// Env var naming the folder of the person's Studio settings files the guard keeps (default
+/// `%LOCALAPPDATA%\Roblox`). Tests that start serve set it to a temporary folder.
+pub const ROBLOX_DIR_ENV: &str = "GATE_ROBLOX_DIR";
 
 /// Lines of Studio's log a boot timeout reports.
 const LOG_TAIL_LINES: usize = 15;
@@ -60,20 +68,23 @@ pub struct Config {
     pub boot_timeout: Duration,
     /// An `up` copy whose plugin hasn't been heard from this long is `stuck`.
     pub stuck_after: Duration,
-    /// How long a stop waits for Studio to close after asking the plugin (`quit`).
-    pub quit_wait: Duration,
     /// How often serve runs [`Studios::tick`].
     pub watchdog_every: Duration,
     /// Studio's log folder, for the boot-timeout report. None = `%LOCALAPPDATA%\Roblox\logs`.
     pub log_dir: Option<PathBuf>,
+    /// Folder of the person's Studio settings files (`%LOCALAPPDATA%\Roblox`) that
+    /// `settings_guard` keeps copies from changing. None: the guard is off (`Config::new`, so
+    /// tests never touch the real files); `Config::load` sets it.
+    pub roblox_dir: Option<PathBuf>,
 }
 
-/// The timing fields `~/.gate/budget.json` may also set (seconds).
+/// The timing fields `~/.gate/budget.json` may also set (seconds). `quitWaitSecs` is accepted
+/// and ignored: stops no longer wait for the plugin (S3).
 const TIMING_FIELDS: [&str; 3] = ["bootTimeoutSecs", "stuckAfterSecs", "quitWaitSecs"];
 
 impl Config {
     /// Defaults: no exe override, the `gate-studio` desktop, boot timeout 45 s, stuck after
-    /// 30 s without a heartbeat (the plugin sends one at least every 10 s), quit wait 15 s.
+    /// 30 s without a heartbeat (the plugin sends one at least every 10 s), settings guard off.
     pub fn new(budget: Budget, free_ram: FreeRam) -> Config {
         Config {
             exe: None,
@@ -82,14 +93,15 @@ impl Config {
             free_ram,
             boot_timeout: Duration::from_secs(45),
             stuck_after: Duration::from_secs(30),
-            quit_wait: Duration::from_secs(15),
             watchdog_every: WATCHDOG_EVERY,
             log_dir: None,
+            roblox_dir: None,
         }
     }
 
     /// Defaults, then `~/.gate/budget.json` (any of the `Budget` fields, camelCase, plus
-    /// `bootTimeoutSecs`, `stuckAfterSecs`, `quitWaitSecs`), then the `GATE_STUDIO_*` env vars.
+    /// `bootTimeoutSecs`, `stuckAfterSecs`), then the `GATE_STUDIO_*` env vars and
+    /// `GATE_ROBLOX_DIR` (else `%LOCALAPPDATA%\Roblox`) for the settings guard.
     pub fn load(home: &Path) -> Result<Config, String> {
         let mut cfg = Config::new(Budget::default(), Arc::new(runner::free_ram_mb));
         let f = home.join("budget.json");
@@ -103,7 +115,7 @@ impl Config {
                     match k {
                         "bootTimeoutSecs" => cfg.boot_timeout = d,
                         "stuckAfterSecs" => cfg.stuck_after = d,
-                        _ => cfg.quit_wait = d,
+                        _ => {} // quitWaitSecs: no longer used
                     }
                 }
             }
@@ -114,6 +126,10 @@ impl Config {
             cfg.desktop = d;
         }
         cfg.log_dir = std::env::var_os(STUDIO_LOGS_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
+        cfg.roblox_dir = std::env::var_os(ROBLOX_DIR_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)).map(|l| PathBuf::from(l).join("Roblox")));
         Ok(cfg)
     }
 
@@ -206,21 +222,10 @@ struct Held {
     boot_ms: Option<u64>,
     /// Last request from the copy's plugin session (the heartbeat).
     seen: Option<Instant>,
-    /// When serve asked the plugin to close Studio (`quit`).
-    quit_asked: Option<Instant>,
-    /// What the plugin said about closing (`POST /gate/quitting`).
-    quit_report: Option<Value>,
     /// The push serve makes into the copy when its plugin first connects: None until then.
     first_push: Option<Value>,
 }
 
-impl Held {
-    fn plugin_live(&self, stuck_after: Duration) -> bool {
-        self.state == CopyState::Up && self.seen.is_some_and(|t| t.elapsed() < stuck_after)
-    }
-}
-
-#[derive(Default)]
 struct Inner {
     held: BTreeMap<String, Held>,
     seq: u64,
@@ -230,6 +235,8 @@ struct Inner {
     orphans: Vec<Value>,
     /// The last watchdog plan that stopped anything.
     last_watchdog: Option<Value>,
+    /// The person's Studio settings, kept from copies.
+    guard: SettingsGuard,
 }
 
 pub struct Studios {
@@ -260,7 +267,15 @@ pub enum Hold {
 
 impl Studios {
     pub fn new(copies: Copies, cfg: Config) -> Studios {
-        Studios { copies, cfg, inner: Mutex::new(Inner::default()) }
+        let inner = Inner {
+            held: BTreeMap::new(),
+            seq: 0,
+            last_kill: BTreeMap::new(),
+            orphans: vec![],
+            last_watchdog: None,
+            guard: SettingsGuard::new(cfg.roblox_dir.clone()),
+        };
+        Studios { copies, cfg, inner: Mutex::new(inner) }
     }
 
     /// Serve start: every registry state a dead serve left (booting/up/stuck) goes back to down,
@@ -334,6 +349,8 @@ impl Studios {
         opts.desktop = self.cfg.desktop.clone();
         opts.process_memory_cap_mb = Some(self.cfg.budget.process_memory_cap_mb);
         opts.cwd = entry.file.parent().map(Path::to_path_buf);
+        let held = inner.held.len();
+        inner.guard.before_launch(held);
         let started_at = SystemTime::now();
         let job = match runner::launch(&opts) {
             Ok(j) => j,
@@ -350,8 +367,6 @@ impl Studios {
             state: CopyState::Booting,
             boot_ms: None,
             seen: None,
-            quit_asked: None,
-            quit_report: None,
             first_push: None,
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
@@ -363,72 +378,27 @@ impl Studios {
         (200, reply)
     }
 
-    /// Stops copy `id`'s Studio, if serve holds one: asks its plugin to close Studio first when
-    /// it is connected, then kills the job. The file stays.
+    /// Stops copy `id`'s Studio, if serve holds one: kills its job at once (a plugin can't
+    /// close Studio, S3). The file stays.
     pub fn down(&self, id: &str) -> Reply {
-        match self.stop_gracefully(id, None) {
-            Some(mut v) => {
-                v["id"] = json!(id);
-                v["stopped"] = json!(true);
-                (200, v)
-            }
-            None => (200, json!({"id": id, "stopped": false, "quitAsked": false, "closedBy": null, "quitReport": null})),
-        }
-    }
-
-    /// Asks the copy's plugin to close Studio (when it is connected), waits up to
-    /// `cfg.quit_wait` for Studio to exit or its lock file to go, then kills the job. Never holds
-    /// the supervisor's lock while it waits (the plugin's outbox poll needs it). None when serve
-    /// holds no Studio for `id`.
-    fn stop_gracefully(&self, id: &str, why: Option<&str>) -> Option<Value> {
-        let lock = crate::copies::lock_file(&self.copies.file(id));
-        let ask = {
-            let mut inner = self.inner();
-            let h = inner.held.get_mut(id)?;
-            let live = h.plugin_live(self.cfg.stuck_after) && h.job.is_alive();
-            if live {
-                h.quit_asked = Some(Instant::now());
-            }
-            live
-        };
-        let had_lock = lock.exists();
-        let mut closed = false;
-        if ask {
-            let t = Instant::now();
-            while t.elapsed() < self.cfg.quit_wait {
-                std::thread::sleep(Duration::from_millis(100));
-                let alive = self.inner().held.get(id).map(|h| h.job.is_alive());
-                match alive {
-                    None => break, // stopped by someone else meanwhile
-                    Some(false) => {
-                        closed = true;
-                        break;
-                    }
-                    Some(true) if had_lock && !lock.exists() => {
-                        closed = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let mut inner = self.inner();
-        let report = inner.held.get(id).and_then(|h| h.quit_report.clone());
-        if !self.stop(&mut inner, id, why) {
-            return None;
-        }
-        Some(json!({
-            "quitAsked": ask,
-            "closedBy": if closed { "plugin" } else { "kill" },
-            "quitReport": report,
-        }))
+        let stopped = self.stop(&mut self.inner(), id, None);
+        (200, json!({"id": id, "stopped": stopped}))
     }
 
     /// Kills and forgets one held Studio; true if there was one.
     fn stop(&self, inner: &mut Inner, id: &str, why: Option<&str>) -> bool {
         let Some(h) = inner.held.remove(id) else { return false };
+        // Exit times of Studios that closed by themselves: this one if it already had, and any
+        // other held one found dead too (reaped next), so the guard judges a write against all
+        // of them. A Studio gate kills writes nothing (S3), so a kill adds none.
+        let mut exits: Vec<SystemTime> =
+            inner.held.values().filter(|o| !o.job.is_alive()).filter_map(|o| o.job.exit_time()).collect();
+        let exited_itself = !h.job.is_alive();
         let _ = h.job.kill();
         let _ = h.job.wait(Duration::from_secs(10));
+        if exited_itself {
+            exits.push(h.job.exit_time().unwrap_or_else(SystemTime::now));
+        }
         // Closes the job handle (the stub off Windows has nothing to close).
         #[cfg_attr(not(windows), allow(dropping_copy_types, clippy::drop_non_drop))]
         drop(h);
@@ -439,24 +409,20 @@ impl Studios {
             inner.last_kill.insert(id.to_string(), w.to_string());
         }
         let _ = self.copies.set_state(id, CopyState::Down, None);
+        let left = inner.held.len();
+        for d in inner.guard.copy_exited(id, &exits, left) {
+            eprintln!("gate: copy {id}'s Studio exited: Studio setting file {} {}", d["file"].as_str().unwrap_or("?"), d["action"].as_str().unwrap_or("?"));
+        }
         true
     }
 
     /// Forgets Studios that exited by themselves (closed, crashed, killed from outside).
     fn reap(&self, inner: &mut Inner) {
-        let gone: Vec<(String, Option<u32>, bool)> = inner
-            .held
-            .iter()
-            .filter(|(_, h)| !h.job.is_alive())
-            .map(|(id, h)| (id.clone(), h.job.exit_code(), h.quit_asked.is_some()))
-            .collect();
-        for (id, code, asked) in gone {
-            let code = code.map(|c| c.to_string()).unwrap_or_else(|| "?".into());
-            let why = if asked {
-                format!("Studio closed when gate asked it to (exit code {code})")
-            } else {
-                format!("Studio exited by itself (exit code {code})")
-            };
+        let gone: Vec<(String, Option<u32>)> =
+            inner.held.iter().filter(|(_, h)| !h.job.is_alive()).map(|(id, h)| (id.clone(), h.job.exit_code())).collect();
+        for (id, code) in gone {
+            let code = code.map(|c| format!("{c:#x}")).unwrap_or_else(|| "?".into());
+            let why = format!("Studio exited by itself (exit code {code})");
             self.stop(inner, &id, Some(&why));
         }
     }
@@ -503,18 +469,6 @@ impl Studios {
         }
     }
 
-    /// Whether serve has asked copy `id`'s plugin to close Studio (the outbox then says `quit`).
-    pub fn quit_wanted(&self, id: &str) -> bool {
-        self.inner().held.get(id).is_some_and(|h| h.quit_asked.is_some())
-    }
-
-    /// What the plugin said when it tried to close Studio.
-    pub fn quit_reported(&self, id: &str, report: Value) {
-        if let Some(h) = self.inner().held.get_mut(id) {
-            h.quit_report = Some(report);
-        }
-    }
-
     /// True once per launch, for the plugin's first full upload: serve then pushes the copy's
     /// project into it.
     pub fn take_first_push(&self, id: &str) -> bool {
@@ -538,10 +492,13 @@ impl Studios {
     /// tail); mark ones whose plugin went quiet `stuck`; then, below the RAM floor, stop what
     /// the runner's policy picks. Serve calls it every `cfg.watchdog_every`.
     pub fn tick(&self) {
-        let mut stops: Vec<(String, String)> = vec![];
+        let mut inner = self.inner();
         {
-            let mut inner = self.inner();
             self.reap(&mut inner);
+            // Every held Studio is alive now: older settings changes are the person's.
+            for d in inner.guard.settle(SystemTime::now()) {
+                eprintln!("gate: Studio setting file {} changed outside any copy's exit: kept", d["file"].as_str().unwrap_or("?"));
+            }
             // Boot timeout: Studio started but the plugin never began.
             let late: Vec<(String, SystemTime)> = inner
                 .held
@@ -583,7 +540,10 @@ impl Studios {
             }
             for s in &plan.stops {
                 match s {
-                    Stop::Studio { id, reason } => stops.push((id.clone(), reason.clone())),
+                    Stop::Studio { id, reason } => {
+                        eprintln!("gate: stopping copy {id}'s Studio: {reason}");
+                        self.stop(&mut inner, id, Some(reason));
+                    }
                     Stop::Children { id, pids, reason } => {
                         eprintln!("gate: killing copy {id}'s test processes {pids:?}: {reason}");
                         if let Some(h) = inner.held.get(id) {
@@ -596,11 +556,6 @@ impl Studios {
                 }
             }
             inner.last_watchdog = Some(json!({"at": crate::auth::iso(crate::auth::now()), "freeRamMb": free, "plan": plan}));
-        }
-        // Outside the lock: a graceful stop waits for the plugin, whose outbox poll needs it.
-        for (id, reason) in stops {
-            eprintln!("gate: stopping copy {id}'s Studio: {reason}");
-            self.stop_gracefully(&id, Some(&reason));
         }
     }
 
@@ -671,6 +626,10 @@ impl Studios {
         }
         if let Some(w) = &inner.last_watchdog {
             v["lastWatchdog"] = w.clone();
+        }
+        let guard = inner.guard.status();
+        if !guard.is_null() {
+            v["settingsGuard"] = guard;
         }
         (200, v)
     }

@@ -1339,8 +1339,7 @@ fn studio_down(id: &str, json_mode: bool, port: u16) {
                 v["exitCode"] = json!(0);
                 println!("{v}");
             } else if v["stopped"] == true {
-                let how = if v["closedBy"] == "plugin" { "it closed when asked" } else { "killed it" };
-                println!("Stopped copy {id}'s Studio ({how}). The copy stays (gate studio up {id} starts it again).");
+                println!("Stopped copy {id}'s Studio. The copy stays (gate studio up {id} starts it again).");
             } else {
                 println!("Copy {id} has no Studio running.");
             }

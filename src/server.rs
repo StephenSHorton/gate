@@ -84,9 +84,10 @@
 //!   The project's `servePlaceIds` must list the copy's source place; it needn't be a served
 //!   project. 409 `retry: true` while the copy's Studio is still booting. Reports gain
 //!   `target` (`"copy:<id>"` or `"place:<id>"`) and `copy`; `placeId` is null for a copy.
-//! - `GET /gate/outbox` can answer `{job: null, op: "quit"}` in a copy whose Studio serve is
-//!   stopping: the plugin closes Studio (only in a copy, never saving), and may report how it
-//!   went with `POST /gate/quitting {session, closed, error?}`.
+//! - No `quit`: serve stops a copy's Studio by killing its job, since a plugin can't close
+//!   Studio (`game:Shutdown()` lacks the LocalUser capability, S3). The earlier outbox op
+//!   `{job: null, op: "quit"}` and `POST /gate/quitting` are gone; plugins that know them
+//!   still work (they are never sent `quit`), so `PROTOCOL` stays 5.
 //! - The plugin keeps polling the outbox every 0.5 s and posts `scripts` at least every 10 s;
 //!   any of them is the heartbeat.
 
@@ -814,10 +815,6 @@ impl Gate {
                 Ok(v) => self.applied(v),
                 Err(e) => (400, json!({"error": format!("bad applied: {e}")})),
             },
-            ("POST", "/gate/quitting") => match serde_json::from_slice::<Value>(body) {
-                Ok(v) => self.quitting(v),
-                Err(e) => (400, json!({"error": format!("bad quitting: {e}")})),
-            },
             _ => (404, json!({"error": format!("no route {method} {path}")})),
         }
     }
@@ -1294,12 +1291,6 @@ impl Gate {
         };
         self.heard(&target);
         self.sessions.get_mut(&target).unwrap().last_seen = Instant::now();
-        // Serve is stopping this copy's Studio: closing comes before any push.
-        if let (Some(id), Some(st)) = (target.copy(), &self.studios) {
-            if st.quit_wanted(id) {
-                return (200, json!({"job": null, "op": "quit"}));
-            }
-        }
         match self.jobs.get_mut(&target).filter(|j| j.state == JobState::Queued) {
             Some(j) => {
                 j.state = JobState::Sent;
@@ -1341,22 +1332,6 @@ impl Gate {
             return (409, json!({"error": "unknown session"}));
         }
         (404, json!({"error": "no such push in flight"}))
-    }
-
-    /// `POST /gate/quitting {session, closed, error?}`: what the copy's plugin did about `quit`.
-    fn quitting(&mut self, v: Value) -> (u16, Value) {
-        let session = v.get("session").and_then(Value::as_str).unwrap_or("");
-        let Some(target) = self.target_of_session(session) else {
-            return (409, json!({"error": "unknown session"}));
-        };
-        if let (Some(id), Some(st)) = (target.copy(), &self.studios) {
-            let mut report = v.clone();
-            if let Some(o) = report.as_object_mut() {
-                o.remove("session");
-            }
-            st.quit_reported(id, report);
-        }
-        (200, json!({"ok": true}))
     }
 
     /// The served project a place is bound to.

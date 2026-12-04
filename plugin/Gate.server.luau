@@ -15,8 +15,9 @@
 --
 -- Copies (protocol 5): a local copy gate made carries ServerStorage attributes GateCopy (its id)
 -- and GateCopySourcePlace. The plugin then begins a copy session (gate serve pushes the agent's
--- code into it and never commits it to the mirror), keys its on/off setting by the copy id, and
--- obeys gate serve's `quit` (close Studio, saving nothing), which it ignores in a real place.
+-- code into it and never commits it to the mirror) and keys its on/off setting by the copy id.
+-- It never closes Studio: plugins can't (game:Shutdown() lacks the LocalUser capability), so
+-- gate serve stops a copy by killing its Studio.
 -- Every request it makes is gate serve's heartbeat for the copy: the outbox poll every 0.5 s,
 -- and a scripts post at least every 10 s.
 
@@ -877,32 +878,6 @@ local function applyOp(op: any): (string?, boolean?)
 	return "unknown op " .. tostring(op.op)
 end
 
-local quitting = false
-
--- gate serve is stopping this copy's Studio: close it without saving. Only in a copy (marker
--- set and PlaceId 0): a real place's Studio is never closed by gate. Plugins have no documented
--- way to close Studio; DataModel:Shutdown is tried and gate serve kills the Studio after its
--- wait whether or not it worked.
-local function quit(forSession: string)
-	if not (IS_COPY and game.PlaceId == 0) then
-		problem("gate serve asked this Studio to close; ignored, it isn't a gate copy")
-		return
-	end
-	if quitting then
-		return
-	end
-	quitting = true
-	say("gate serve is stopping this copy; closing Studio (nothing is saved)")
-	local okClose, closeErr = pcall(function()
-		(game :: any):Shutdown()
-	end)
-	request("POST", "quitting", {
-		session = forSession,
-		closed = okClose,
-		error = if okClose then nil else tostring(closeErr),
-	})
-end
-
 -- Applies a queued push, if any. Returns the job's results to report, or nil.
 -- Stops at the first op after Gate is turned off, restarted or loses the session; that op and
 -- the rest are reported as not applied.
@@ -912,10 +887,6 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 		if code == 409 and session == forSession then
 			session = nil
 		end
-		return nil, nil
-	end
-	if type(v) == "table" and v.op == "quit" then
-		quit(forSession)
 		return nil, nil
 	end
 	if type(v) ~= "table" or type(v.job) ~= "number" or type(v.ops) ~= "table" then

@@ -202,8 +202,9 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
              "base": "2eb6bf9e...", "worktree": "C:/work/game-boxes-7", "commit": "9eae6d8...", "created": "2026-12-04T06:23:33Z",
              "state": "booting", "pid": 4242, "ramMb": 1830, "workingSetMb": 1610, "processes": 1, "idleSecs": 40, "upSecs": 40,
              "lastKill": null, "note": "booting: gate can't tell when Studio has loaded the copy ..."}],
- "budget": {"studios": 1, "maxStudios": 3, "freeRamMb": 41200, "minFreeAfterLaunchMb": 8192, "launchEstimateMb": 3584,
-            "processMemoryCapMb": 4096, "watchdogFloorMb": 4096, "idleAfterSecs": 120},
+ "budget": {"studios": 1, "maxStudios": 3, "freeRamMb": 41200, "minFreeAfterLaunchMb": 8192, "launchEstimateMb": 4608,
+            "processMemoryCapMb": 12288, "watchdogFloorMb": 4096, "idleAfterSecs": 120},
+ "settingsGuard": {"dir": "C:\Users\me\AppData\Local\Roblox", "holding": true, "last": []},
  "serve": true, "exitCode": 0}
 ```
 
@@ -212,7 +213,8 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 - `firstPush`: the push serve makes into the copy when its plugin first connects: `{"state": "planning"}`, `{"state": "pushed", "job", "ops", "refused", "project"}`, `{"state": "failed", "error", "project"}`, or `{"state": "skipped", "error"}` (no project recorded and no `default.project.json` in its worktree). null until then.
 - A copy still `booting` 45 s after launch is killed: `lastKill` starts with `boot timeout:` and carries the last 15 lines of Studio's newest log (`%LOCALAPPDATA%\Roblox\logs`). Usually Studio isn't signed in, a dialog is up, or the plugin isn't installed.
 - `pid`, `ramMb` (committed private memory of Studio and everything it started, such as multiplayer test processes), `processes`, `idleSecs`: null when down.
-- `lastKill`: why gate last stopped something of this copy, e.g. `low RAM: ...` or `Studio exited by itself (exit code 0)`.
+- `lastKill`: why gate last stopped something of this copy, e.g. `low RAM: ...` or `Studio exited by itself (exit code 0x80000003)` (that code is a Studio crash, such as `OutOfMemoryGraphics`).
+- `settingsGuard` (serve only): copies share your Studio settings files in `%LOCALAPPDATA%\Roblox` (`GlobalSettings_*.xml`, `GlobalBasicSettings_*_Studio.xml`, `frm.cfg`). Serve snapshots them before a copy starts and, when a copy's Studio exits by itself (a crash or close, not a gate stop), puts back any file written within seconds of that exit; a change made at another time (your own Studio) is kept. `holding`: a snapshot is held; `last`: the latest `{copy?, file, action: restored|adopted, error?, at}` (no `copy` when a watchdog pass kept a change of yours).
 - `serve: false`: no gate serve answered, so nothing of gate's runs and every copy is `down`/`orphan`; `budget.studios` is 0.
 - Also, when there's something to say: `orphans` (Studios on `gate-*.rbxl` files the serve found at start; `killed` true for ones under `~/.gate/copies`, `onScreen` true for one open on your screen, which is left alone), `lastWatchdog` (the last low-RAM action).
 
@@ -234,10 +236,10 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 ### `gate studio down --json`
 
 ```json
-{"id": "boxes-7", "stopped": true, "quitAsked": true, "closedBy": "plugin", "quitReport": {"closed": true}, "exitCode": 0}
+{"id": "boxes-7", "stopped": true, "exitCode": 0}
 ```
 
-`stopped: false`: serve had no Studio running for it. `quitAsked`: the copy's plugin was connected and was asked to close Studio (it saves nothing). `closedBy`: `plugin` (Studio exited, or let go of the file, within 15 s) or `kill` (serve ended it). `quitReport`: what the plugin said it did, or null.
+`stopped: false`: serve had no Studio running for it. Serve kills the copy's Studio at once (a plugin can't close Studio) and saves nothing; the copy's file stays. Killing leaves no recovery prompt.
 
 ## Copies
 
@@ -251,7 +253,7 @@ A copy is a local `.rbxl` of a shared place, for one agent's worktree: the agent
 - **Registry:** `~/.gate/copies.json`. Don't edit it by hand while gate runs.
 - **Remove it when the card is done:** `gate copy rm <id>`. If a Studio still has the file open (`gate-<id>.rbxl.lock` exists) it is refused: stop that Studio first.
 - **Its Studio:** `gate studio up <id>` asks the running `gate serve` to start Studio on the copy, on a hidden desktop (never on the person's screen), below normal priority, in a job object that holds it and everything it starts. Serve owns it: `gate studio down <id>`, `gate copy rm <id>`, or serve stopping ends it. Only `gate serve` can start one; there is no way to start a copy Studio without serve.
-- **Budget:** at most `maxStudios` (3) hidden Studios, and a start is refused (exit 1, or `--wait`) unless about 8 GB stays free after it. Every 5 s serve checks free RAM; below 4 GB it stops idle copies first (no use for 2 minutes), then kills the multiplayer-test processes of the newest copy, never a copy's own Studio while it's in use. `gate copy list` shows why in `lastKill`. Limits can be changed in `~/.gate/budget.json`, e.g. `{"maxStudios": 2}` (fields as in `budget`, plus `bootTimeoutSecs` 45, `stuckAfterSecs` 30 and `quitWaitSecs` 15).
+- **Budget:** at most `maxStudios` (3) hidden Studios, and a start is refused (exit 1, or `--wait`) unless about 8 GB stays free after it (a copy is counted as 4.5 GB: measured about 3.8 GB in edit mode and 4.5 GB in Play, plus about 1.3 GB of GPU memory). Each Studio process may commit up to 12 GB (`processMemoryCapMb`; at 4 GB Play crashed). Every 5 s serve checks free RAM; below 4 GB it stops idle copies first (no use for 2 minutes), then kills the multiplayer-test processes of the newest copy, never a copy's own Studio while it's in use. `gate copy list` shows why in `lastKill`. Limits can be changed in `~/.gate/budget.json`, e.g. `{"maxStudios": 2}` (fields as in `budget`, plus `bootTimeoutSecs` 45 and `stuckAfterSecs` 30; `quitWaitSecs` is accepted and ignored). A copy boots in about 5-6 s.
 - **Orphans:** when serve starts, it stops Studios still running a `gate-*.rbxl` under `~/.gate/copies` (an earlier serve's), and only reports ones elsewhere and ones with a window on your screen (a copy you opened yourself).
 - **One serve runs copies.** The first `gate serve` on the PC holds `~/.gate/copies-serve.lock`; a second one (another `--port`) runs without copies, and its `gate studio`/`gate copy list`/`copy rm` routes answer exit 1 naming the serve that has them (`another gate serve (127.0.0.1:<port>) runs the copy Studios`). Use that serve's `--port`.
 - **Never publish a copy** or save it over a real place: the marker would go with it, and serve then refuses that place's own Studio ("carries ServerStorage.GateCopy"). If that happened, someone removes the `GateCopy` and `GateCopySourcePlace` attributes from the real place's `ServerStorage`. A file marked as a copy gate didn't make (not in `copies.json`) is refused too.
