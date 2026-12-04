@@ -116,6 +116,24 @@
 //!   other than pure reads are refused the same way (the record request carries `gate` too).
 //!   A record request for a place with no live Studio is 409 without `retry`.
 //!
+//! `gate world` (design `world.md` W2/W3; no protocol bump: additive, copies only):
+//! - `begin` gains `"world"` in `features`. `POST /gate/world {copy, kind, units, bases?,
+//!   blobs?}` (the CLI) queues a world job in the copy's push slot: refused for no `copy` (400),
+//!   a `test-*` copy or a plugin without `world` (409), 409 `retry` while the copy boots,
+//!   uploads or runs another job. `kind` is `read`, `pull` or `apply`; `units` are `{id, path}`
+//!   (plus `ops`, `whole`, `insertUnit`, `expectFp`, `blob` for apply); `bases` the unit files'
+//!   ids before a pull (`world::ids::BaseNode`); `blobs` the unit files, base64, for apply.
+//! - The outbox sends `{job, world: {kind, units}}`. During the job the plugin calls
+//!   `POST /gate/world/ids {session, job, unit, nodes}` (pull: the scan, parent first) for
+//!   `{set: [[i, id]], refused: [[i, why]]}`, `GET /gate/world/blob?session&job&unit` for the
+//!   unit file (raw bytes) and `POST /gate/world/blob?session&job&unit&part&parts` to upload its
+//!   settled serialization in raw parts of up to 1 MB. It reports `/gate/applied` with one
+//!   result per unit: `{unit, found, why?, fp, stamp?, path, idsSet?, refused?, results?,
+//!   blob, error?}`. The CLI reads the report at `GET /gate/push?id=N` (`kind: "world"`) and the
+//!   upload at `GET /gate/world/blob?job&unit` (no session). World jobs never show as a push.
+//! - The plugin refuses world jobs outside a copy. Every push, record and world job that writes
+//!   runs in its own ChangeHistory recording (W-S10).
+//!
 //! `gate test` (no protocol bump of its own; see `testrun`):
 //! - `begin` gains `features: ["test"]` (a plugin that can run tests). A test copy (registry
 //!   `kind: "test"`) has no source place: its pushes skip the `servePlaceIds` check, get

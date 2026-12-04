@@ -23,6 +23,11 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate copy prune [--json] [--port]` | Remove every stale copy: down copies whose worktree is gone, and `gate test` places whose run has ended (known only while serve runs). |
 | `gate studio up <id> [--wait] [--wait-secs 600] [--json] [--port]` | Start the copy's Studio on gate's hidden desktop, held by the running serve. `--wait` waits for a free slot or RAM instead of failing (not for the boot: `gate copy list` shows `up` once its plugin connected). |
 | `gate studio down <id> [--json] [--port]` | Stop the copy's Studio: serve kills it at once and saves nothing (a plugin can't close Studio). The copy's file stays. |
+| `gate world add <path> [--id <id>] [--class <Class>] [--copy <id>] [--project <file>] [--json] [--port]` | Declare a world unit at an instance path (`Workspace.Map.Harbor`) in `world/units.json` and, when your copy has it, mark it, give its instances ids and pull it. `--class` declares only when the copy doesn't have it yet. See "World". |
+| `gate world pull [units...] [--copy <id>] [--json] [--port]` | Serialize units in your copy into `world/units/<id>.rbxm`: the bytes Studio wrote, ids for new instances. |
+| `gate world push [units...] [--dry-run] [--force] [--copy <id>] [--json] [--port]` | Make your copy's units match the worktree's files, by per-instance ops (each a compare-and-swap) or whole units. Copies only. |
+| `gate world status [units...]` / `gate world diff [units...]` / `gate world diff <a.rbxm> <b.rbxm>` | Per unit, the file against the copy (`clean`, `ahead`, `editedInCopy`, ...); what changed, in words, keyed by `GateId`. Read-only. |
+| `gate world textconv <file>` | A unit file as text: git's diff driver for `world/**/*.rbxm` (set up by `add`/`pull`). |
 | `gate skill install [--path <dir>] [--json]` | Write the `roblox-gate` agent skill (`SKILL.md` and `scripts/`) into `~/.claude/skills/roblox-gate` (or `--path`). Files already current are left alone; other files in the folder are kept. |
 
 Rules of thumb:
@@ -40,6 +45,8 @@ Rules of thumb:
 | 2 | push: some scripts were refused or not applied; place download or copy new: Roblox refused this sign-in or key for the place (401/403/409); land: refused by the guard (also: the place's record names a commit this clone lacks, another land holds the lease), or the push had refusals | push: see "Refusals" below; download: see "Signing in and downloads"; land: see "What to do when land refuses" |
 
 `gate test` has its own meaning for 2: **0** every test passed, **2** a test failed or a spec file failed to load, **1** the tests couldn't run (no serve, no specs, no Jest, RuntimeLib changed, not enough free RAM for the test Studio, Studio didn't start, the push into the test place failed, `--timeout`, or no test ran at all).
+
+`gate world`: **0** ok, **1** an error (no serve, no copy for this worktree, the copy's Studio not up or the job never finished, a bad project or unit file), **2** refused or not applied (a unit missing in the copy, duplicate ids, a unit edited in the copy since its last pull or push and no `--force`, ops whose compare-and-swap failed, or a push that still serializes differently: `drift`).
 
 `gate copy` and `gate studio` errors (no such copy, an id that is taken or invalid, no place given, a copy still open in a Studio gate didn't start, no gate serve, no free slot or RAM, Studio failed to start) are exit 1.
 
@@ -324,6 +331,18 @@ A copy is a local `.rbxl` of a shared place, for one agent's worktree: the agent
 - A push into a copy first asks the serve its protocol: a serve older than protocol 5 would ignore the copy and push into the shared place, so gate pushes nothing and exits 1 ("too old to push into copy ..."): restart `gate serve` with this gate.
 - **Pushing into the shared place directly is allowed, but warned about.** Once a place is landed through `gate land`, each land delivers `main`, so code that reached the shared place without being in `main` gets overwritten by the next land of a new `main` (an unchanged `main` is `alreadyLanded` and pushes nothing unless `--again`). Get such a change into `main` too.
 - **Cloud services don't work in a copy** (DataStores, Teleports, MessagingService: `PlaceId` is 0). Games use an in-memory fallback when a DataStore call fails; that's the game's code, not gate's.
+
+## World
+
+Parts, models and other instances (not scripts, terrain or lighting yet) live in git as **units**: an instance tree at a declared path, one file `world/units/<id>.rbxm` each, listed in `world/units.json`. The project file names the folder: `"gate": {"world": "world"}`. Every instance in a unit carries a `GateId` attribute; its root carries attribute and tag `GateUnit = <id>`. Built in W2/W3 of `docs/design/world.md`: everything happens **in your copy**. World edits reach the shared place only through `gate land` once it carries world (W4); until then they are made live in the shared Studio under Coord claims.
+
+- **Build in the copy, then `gate world add <path>`** (first time) or **`gate world pull`**. The file is the exact bytes Studio's `SerializeInstancesAsync` wrote (taken once two serializations in a row agree), so `git cat-file` gives back what Studio wrote. `add`/`pull` add `world/**/*.rbxm -text diff=gate-world -merge` to the repo's `.gitattributes` and set `diff.gate-world.textconv`, so `git diff` and `git show` print units as text: one block per instance (`Harbor.P0  [Part]  id <GateId>`, then `  Prop = value` lines, `@attr`, `tags`), and `gate world diff` says it in words ("Harbor.Top: CFrame moved 2 studs (0, 1.5, 0) -> (0, 3.5, 0)").
+- **Ids at pull:** an instance without a `GateId` inherits one from the unit's last file by ordinal (same parent, same Name + ClassName, k-th to k-th), so a builder script that rebuilds a model keeps its ids; past that, a fresh id. A duplicated part keeps the id where parent and name match the file; the other copy gets a fresh one.
+- **`gate world push`** makes the copy's units match the worktree's files (after a merge, a checkout, a new copy): a missing unit is inserted whole; otherwise ops in this order: `insert`, `move`, `replace` (a property ops can't set differs), `set`/`attr`/`tags`, `delete`, each checking the value it expects first. `CFrame`/`C0`/`C1`/`PivotOffset` sets are written together with the unit's joints off. If the copy then still serializes differently (sibling order after an insert), the unit is replaced whole once. A unit edited in the copy since its last pull or push is refused (`refused`, with the edits under `changes`): pull them, or `--force`. A push of what the copy already holds is `unchanged` with 0 ops.
+- **Hashes** are sha256 over the unit's chunks unpacked, so a change of compression isn't a change. Values compare exactly (no tolerance); properties gate can't decode compare by their chunk's bytes.
+- `--json` of `pull`/`push`: `{copy, units: [{id, state, ...}], warnings, exitCode}`. `state`: pull `pulled`, `unchanged`, `missing`, `refused`, `failed` (with `bytes`, `hash`, `instances`, `idsSet`, `changes`); push `pushed`, `unchanged`, `planned` (dry run), `refused`, `missing`, `drift`, `notApplied`, `failed` (with `ops`, `plan`, `applied`, `failed`, `exact`, `replacedWhole`, `whole`). `status`: `{copy, units: [{id, path, state, file, copy, changes}]}` with `clean`, `ahead`, `editedInCopy`, `differs`, `notPulled`, `missingInCopy`, `nowhere`, `noCopy`.
+- Keep units small: above 5000 instances or 4 MB, pull warns (serializing freezes a Studio).
+- Units don't nest; names containing dots can't be on a unit's path yet.
 
 ## Landing
 

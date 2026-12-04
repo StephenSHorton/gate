@@ -10,7 +10,7 @@ One Team Create place, the **shared place**, is where everything merges. You don
 - **your branch**, in its own git worktree: all code, edited as files.
 - **your copy**: a local `.rbxl` of the shared place (`gate-<card>.rbxl`), opened by a hidden Studio that `gate serve` starts on its own desktop. You push into it, playtest in it and break it freely. Nobody else sees it, and nothing in it reaches the shared place.
 
-Code reaches the shared place only through `main` and `gate land`. World edits (parts, models, terrain, lighting, UI instances) are the exception: gate doesn't deliver them yet, so they are still made live in the shared place under Coord claims (see "World edits").
+Code reaches the shared place only through `main` and `gate land`. World edits (parts, models, terrain, lighting, UI instances) are the exception: they can be built in your copy and kept in git as units (`gate world`), but they don't reach the shared place through `gate land` yet, so there they are still made live under Coord claims (see "World edits").
 
 Throughout this skill:
 - "your card" is your Hearth card ref (for example `boxes#7`); `<card>` is its id form for gate (`boxes-7`: lowercase letters, digits and `-`)
@@ -207,7 +207,9 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 
 ## World edits
 
-gate delivers scripts only. A model, part, terrain or lighting change made in your copy is lost when the copy stops, and there's no way to carry it to the shared place. So world edits are made **live in the shared place** (its `studio_id`) under Coord claims, as before. Keep them as small and as few as you can:
+**In your copy, world goes in git as units.** Build a model in your copy, then `gate world add Workspace.Map.Harbor` (needs `"gate": {"world": "world"}` in the project file) and commit `world/`. After that, `gate world pull` takes what you built since, `gate world status` says whether the copy and the file differ, and `gate world push` puts the files into a copy (a new copy, after merging `main`, after a checkout). `git diff` reads units in words. A push refuses a unit edited in the copy since its last pull or push: pull it first, or `--force` to throw those edits away. Details: docs/agents.md "World".
+
+**In the shared place, world still goes live.** `gate land` doesn't carry units yet, so the change reaches the shared place only by making it **live in the shared place** (its `studio_id`) under Coord claims, as before. Keep those edits as small and as few as you can:
 
 - **Generated content stays code:** builder code in git (`tools/*.luau`). Run it in your copy to try it and lint it, then in the shared place under a claim to land it. It checks `Coord.mayEdit` at the top, rebuilds only paths you hold, and is safe to re-run.
 - **A world change shows up in a copy** only after the shared place's next autosave (about 4 minutes) and a new copy: `gate copy rm <card>` then `gate copy new --id <card>` and `gate studio up <card>`.
