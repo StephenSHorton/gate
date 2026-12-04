@@ -509,8 +509,10 @@ end
 -- widget once made. The UI lives in makePanel at the bottom.
 local Panel: { [string]: any } = { lines = {}, widget = nil, onLine = nil }
 local LOG_KEEP = 300
+Panel.count = 0
 function Panel.log(level: string, text: string, at: number?)
-	local entry = { at = at or os.time(), level = level, text = text }
+	Panel.count += 1
+	local entry = { at = at or DateTime.now().UnixTimestampMillis / 1000, level = level, text = text, n = Panel.count }
 	table.insert(Panel.lines, entry)
 	if #Panel.lines > LOG_KEEP then
 		table.remove(Panel.lines, 1)
@@ -2234,7 +2236,8 @@ local function makePanel()
 		end
 		return FALLBACK[name] or Color3.fromRGB(204, 204, 204)
 	end
-	local painted: { [Instance]: { [string]: { any } } } = setmetatable({}, { __mode = "k" }) :: any
+	-- Strong keys: whatever is destroyed leaves through `drop`.
+	local painted: { [Instance]: { [string]: { any } } } = {}
 	local function paint(inst: Instance, prop: string, name: string, modifier: string?)
 		local props = painted[inst]
 		if not props then
@@ -2252,6 +2255,14 @@ local function makePanel()
 				end)
 			end
 		end
+	end
+
+	local function drop(inst: Instance)
+		painted[inst] = nil
+		for _, d in inst:GetDescendants() do
+			painted[d] = nil
+		end
+		inst:Destroy()
 	end
 
 	local function new(class: string, props: { [string]: any }, parent: Instance?): any
@@ -2393,7 +2404,7 @@ local function makePanel()
 		sigs[content] = sig
 		for _, c in content:GetChildren() do
 			if c:IsA("GuiObject") then
-				c:Destroy()
+				drop(c)
 			end
 		end
 		for i, r in rows do
@@ -2455,7 +2466,7 @@ local function makePanel()
 		}, if e.level == "warn" then "WarningText" else "MainText")
 		table.insert(logLabels, l)
 		while #logLabels > LOG_KEEP do
-			table.remove(logLabels, 1):Destroy()
+			drop(table.remove(logLabels, 1) :: Instance)
 		end
 	end
 	logFrame:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
@@ -2466,13 +2477,16 @@ local function makePanel()
 			logFrame.CanvasPosition = Vector2.new(0, bottom())
 		end
 	end)
-	clear.Activated:Connect(function()
+	local function clearLabels()
 		for _, l in logLabels do
-			l:Destroy()
+			drop(l)
 		end
 		table.clear(logLabels)
-		table.clear(Panel.lines)
 		stick = true
+	end
+	clear.Activated:Connect(function()
+		clearLabels()
+		table.clear(Panel.lines)
 	end)
 
 	-- What the panel knows ------------------------------------------------------------------
@@ -2563,6 +2577,7 @@ local function makePanel()
 		-- an older serve has no event log (404): it just shows none
 		local okE, _, e = request("GET", "events?since=" .. nextSeq)
 		if okE and type(e) == "table" and type(e.events) == "table" then
+			local first = nextSeq == 0
 			for _, ev in e.events do
 				if type(ev) == "table" and type(ev.text) == "string" then
 					Panel.log(if ev.level == "warn" then "warn" else "info", ev.text, tonumber(ev.at))
@@ -2570,6 +2585,19 @@ local function makePanel()
 			end
 			if type(e.next) == "number" then
 				nextSeq = e.next
+			end
+			if first and #e.events > 0 then
+				-- serve's history came after this plugin's newer lines: put the log in time order
+				table.sort(Panel.lines, function(a, b)
+					if a.at ~= b.at then
+						return a.at < b.at
+					end
+					return a.n < b.n
+				end)
+				clearLabels()
+				for _, entry in Panel.lines do
+					addLine(entry)
+				end
 			end
 		end
 	end
@@ -2581,10 +2609,10 @@ local function makePanel()
 		local word, tone
 		if not running then
 			word, tone = "Off", "DimmedText"
+		elseif serveDown then
+			word, tone = "Not running (no gate serve)", "DimmedText"
 		elseif session and not lastProblem then
 			word, tone = "Connected", "DiffTextAddition"
-		elseif not session and serveDown then
-			word, tone = "Not running (no gate serve)", "DimmedText"
 		elseif lastProblem then
 			word, tone = "Problem", "ErrorText"
 		else

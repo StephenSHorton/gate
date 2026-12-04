@@ -1341,6 +1341,7 @@ impl Gate {
         self.heard(&target);
         let s = self.sessions.get_mut(&target).unwrap();
         s.last_seen = Instant::now();
+        let back = std::mem::take(&mut s.gone_noted).then(|| session_noun(s));
         // Claims first, so credit goes to whoever held the path when this change arrived.
         if let Some(c) = m.claims {
             s.claims = parse_claims(c);
@@ -1433,6 +1434,9 @@ impl Gate {
                 self.queue_first_push(id);
             }
         }
+        if let Some(what) = back {
+            self.events().info(format!("{what} back"));
+        }
         let st = target.place().and_then(|p| self.stats.get(&p));
         (
             200,
@@ -1493,10 +1497,7 @@ impl Gate {
         for s in self.sessions.values_mut() {
             if !s.gone_noted && !s.live() {
                 s.gone_noted = true;
-                lost.push(match &s.target {
-                    Target::Copy(id) => format!("copy {id}"),
-                    Target::Place(_) => label(s),
-                });
+                lost.push(session_noun(s));
             }
         }
         for what in lost {
@@ -1948,7 +1949,12 @@ impl Gate {
             return (409, json!({"error": "unknown session"}));
         };
         self.heard(&target);
-        self.sessions.get_mut(&target).unwrap().last_seen = Instant::now();
+        let s = self.sessions.get_mut(&target).unwrap();
+        s.last_seen = Instant::now();
+        if std::mem::take(&mut s.gone_noted) {
+            let what = session_noun(s);
+            self.events().info(format!("{what} back"));
+        }
         match self.jobs.get_mut(&target).filter(|j| j.state == JobState::Queued) {
             Some(j) => {
                 j.state = JobState::Sent;
@@ -2106,6 +2112,14 @@ fn session_json(s: &Session) -> Value {
         // The landed record attributes (`GateLanded_*`, `GateLandLease_*`, `GateMinGate`).
         "gateAttrs": s.gate_attrs,
     })
+}
+
+/// A session's place or copy, as the event log names it.
+fn session_noun(s: &Session) -> String {
+    match &s.target {
+        Target::Copy(id) => format!("copy {id}"),
+        Target::Place(_) => label(s),
+    }
 }
 
 fn label(s: &Session) -> String {
