@@ -20,7 +20,9 @@
 //! while Studio lives is `stuck` until the plugin is heard again.
 //!
 //! Settings guard (`settings_guard`): before a launch serve snapshots the person's Studio
-//! settings files; whenever a copy's Studio exits it puts back what that copy wrote.
+//! settings files; when a copy's Studio closes by itself it puts back what that copy wrote as it
+//! closed (a Studio gate kills writes nothing), and each watchdog pass keeps older changes as
+//! the person's.
 
 use crate::copies::{copy_json, CopyEntry, CopyState, Copies};
 use crate::runner::{self, Budget, LaunchOptions, Orphan, Running, Stop, StudioJob};
@@ -386,9 +388,17 @@ impl Studios {
     /// Kills and forgets one held Studio; true if there was one.
     fn stop(&self, inner: &mut Inner, id: &str, why: Option<&str>) -> bool {
         let Some(h) = inner.held.remove(id) else { return false };
+        // Exit times of Studios that closed by themselves: this one if it already had, and any
+        // other held one found dead too (reaped next), so the guard judges a write against all
+        // of them. A Studio gate kills writes nothing (S3), so a kill adds none.
+        let mut exits: Vec<SystemTime> =
+            inner.held.values().filter(|o| !o.job.is_alive()).filter_map(|o| o.job.exit_time()).collect();
+        let exited_itself = !h.job.is_alive();
         let _ = h.job.kill();
         let _ = h.job.wait(Duration::from_secs(10));
-        let exit = h.job.exit_time().unwrap_or_else(SystemTime::now);
+        if exited_itself {
+            exits.push(h.job.exit_time().unwrap_or_else(SystemTime::now));
+        }
         // Closes the job handle (the stub off Windows has nothing to close).
         #[cfg_attr(not(windows), allow(dropping_copy_types, clippy::drop_non_drop))]
         drop(h);
@@ -400,7 +410,7 @@ impl Studios {
         }
         let _ = self.copies.set_state(id, CopyState::Down, None);
         let left = inner.held.len();
-        for d in inner.guard.copy_exited(id, exit, left) {
+        for d in inner.guard.copy_exited(id, &exits, left) {
             eprintln!("gate: copy {id}'s Studio exited: Studio setting file {} {}", d["file"].as_str().unwrap_or("?"), d["action"].as_str().unwrap_or("?"));
         }
         true
@@ -485,6 +495,10 @@ impl Studios {
         let mut inner = self.inner();
         {
             self.reap(&mut inner);
+            // Every held Studio is alive now: older settings changes are the person's.
+            for d in inner.guard.settle(SystemTime::now()) {
+                eprintln!("gate: Studio setting file {} changed outside any copy's exit: kept", d["file"].as_str().unwrap_or("?"));
+            }
             // Boot timeout: Studio started but the plugin never began.
             let late: Vec<(String, SystemTime)> = inner
                 .held

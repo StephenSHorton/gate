@@ -11,9 +11,18 @@
 //! [`SettingsGuard::copy_exited`] compares each file with the snapshot ([`decide`]):
 //! - unchanged: nothing;
 //! - changed, last written within [`WRITTEN_BEFORE_EXIT`] before to [`WRITTEN_AFTER_EXIT`]
-//!   after the copy's exit: the copy wrote it, so the snapshot bytes go back;
+//!   after the exit of a copy that closed by itself: that copy wrote it, so the snapshot bytes
+//!   go back;
 //! - changed at another time (the person's own Studio closed and saved): the new bytes become
 //!   the snapshot.
+//!
+//! Only Studios that exited by themselves count: one gate killed (`down`, `copy rm`, the
+//! watchdog, serve stopping) writes nothing (S3 checked), so a change near a kill is the
+//! person's and is kept. Serve's watchdog also calls [`SettingsGuard::settle`] after reaping:
+//! with every remaining copy alive, a change written more than [`WRITTEN_BEFORE_EXIT`] ago can't
+//! fall in any later exit's window, so it is adopted at once rather than at the next exit.
+//! A file the guard can't read (Studio holding it mid-write) is skipped for that pass, never
+//! taken as missing.
 //!
 //! When the last copy is gone the snapshot is dropped, so the next launch reads fresh bytes.
 //! Never on unless serve gives it a directory (`studios::Config::roblox_dir`); tests give a
@@ -67,38 +76,63 @@ pub enum Verdict {
 }
 
 /// The decision for one file. `snapshot`/`current`: its bytes then and now (None = no file);
-/// `modified`: its last write time now; `exit`: when the copy's Studio exited.
-pub fn decide(snapshot: Option<&[u8]>, current: Option<&[u8]>, modified: Option<SystemTime>, exit: SystemTime) -> Verdict {
+/// `modified`: its last write time now; `exits`: when copies that closed by themselves exited
+/// (empty when gate killed the copy: a kill writes nothing, so nothing is put back).
+pub fn decide(snapshot: Option<&[u8]>, current: Option<&[u8]>, modified: Option<SystemTime>, exits: &[SystemTime]) -> Verdict {
     if snapshot == current {
         return Verdict::Same;
     }
     // A file that went away wasn't written by a Studio closing; leave the person's choice.
     let (Some(_), Some(m)) = (current, modified) else { return Verdict::Adopt };
-    let from = exit.checked_sub(WRITTEN_BEFORE_EXIT).unwrap_or(std::time::UNIX_EPOCH);
-    let to = exit + WRITTEN_AFTER_EXIT;
-    if m >= from && m <= to {
+    let in_window = |exit: &SystemTime| {
+        let from = exit.checked_sub(WRITTEN_BEFORE_EXIT).unwrap_or(std::time::UNIX_EPOCH);
+        m >= from && m <= *exit + WRITTEN_AFTER_EXIT
+    };
+    if exits.iter().any(in_window) {
         Verdict::Restore
     } else {
         Verdict::Adopt
     }
 }
 
+/// One guarded file as read now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Read {
+    /// Not there.
+    Absent,
+    /// Its bytes and last write time.
+    Bytes(Vec<u8>, Option<SystemTime>),
+    /// Couldn't be read (another process holds it): neither restored nor adopted this pass.
+    Unreadable,
+}
+
+/// [`decide`]'s verdict for a changed, readable file last written at `modified`.
+fn decide_any(modified: Option<SystemTime>, exits: &[SystemTime]) -> Option<Verdict> {
+    // Any two different byte strings: decide only looks at times once they differ.
+    Some(decide(Some(b"a"), Some(b"b"), modified, exits))
+}
+
 /// The snapshot and what the guard last did.
 #[derive(Debug, Default)]
 pub struct SettingsGuard {
     dir: Option<PathBuf>,
-    /// File -> bytes when the snapshot was taken (None: it didn't exist).
+    /// File -> bytes when the snapshot was taken (None: it didn't exist). A file unreadable
+    /// then is left out and added the first time it can be read without a copy's exit near.
     snapshot: Option<BTreeMap<PathBuf, Option<Vec<u8>>>>,
+    /// Files that couldn't be read when the snapshot was taken: never put back (no bytes),
+    /// adopted once readable.
+    unknown: Vec<PathBuf>,
     /// The last restores/adoptions, newest last (for `gate copy list`).
     log: Vec<Value>,
 }
 
 const LOG_KEEP: usize = 10;
 
-fn read(path: &Path) -> (Option<Vec<u8>>, Option<SystemTime>) {
+fn read(path: &Path) -> Read {
     match std::fs::read(path) {
-        Ok(b) => (Some(b), std::fs::metadata(path).and_then(|m| m.modified()).ok()),
-        Err(_) => (None, None),
+        Ok(b) => Read::Bytes(b, std::fs::metadata(path).and_then(|m| m.modified()).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Read::Absent,
+        Err(_) => Read::Unreadable,
     }
 }
 
@@ -121,7 +155,7 @@ fn put_back(path: &Path, bytes: Option<&[u8]>) -> Result<(), String> {
 impl SettingsGuard {
     /// A guard over `dir` (`%LOCALAPPDATA%\Roblox`); None turns it off.
     pub fn new(dir: Option<PathBuf>) -> SettingsGuard {
-        SettingsGuard { dir, snapshot: None, log: vec![] }
+        SettingsGuard { dir, snapshot: None, unknown: vec![], log: vec![] }
     }
 
     /// Serve is about to launch a copy and `held` copies run already. With none running (or no
@@ -131,45 +165,93 @@ impl SettingsGuard {
         if held > 0 && self.snapshot.is_some() {
             return;
         }
-        self.snapshot = Some(guarded_files(dir).into_iter().map(|f| {
-            let bytes = read(&f).0;
-            (f, bytes)
-        }).collect());
+        let mut snap = BTreeMap::new();
+        self.unknown.clear();
+        for f in guarded_files(dir) {
+            match read(&f) {
+                Read::Absent => {
+                    snap.insert(f, None);
+                }
+                Read::Bytes(b, _) => {
+                    snap.insert(f, Some(b));
+                }
+                Read::Unreadable => self.unknown.push(f),
+            }
+        }
+        self.snapshot = Some(snap);
     }
 
-    /// A copy's Studio exited at `exit`; `still_running` copies remain. Restores what the copy
-    /// wrote, adopts what someone else wrote, and drops the snapshot when no copy is left.
-    /// Returns what it did (one entry per changed file).
-    pub fn copy_exited(&mut self, id: &str, exit: SystemTime, still_running: usize) -> Vec<Value> {
+    /// A copy's Studio is gone; `still_running` copies remain. `exits`: exit times of copies
+    /// that closed by themselves (this one, if it did, and any other found dead with it), empty
+    /// when gate killed it. Restores what such a copy wrote, adopts what someone else wrote,
+    /// and drops the snapshot when no copy is left. Returns what it did (one entry per file).
+    pub fn copy_exited(&mut self, id: &str, exits: &[SystemTime], still_running: usize) -> Vec<Value> {
+        let done = self.compare(Some(id), |m| decide_any(m, exits));
+        if still_running == 0 {
+            self.snapshot = None;
+            self.unknown.clear();
+        }
+        done
+    }
+
+    /// Every remaining copy is alive at `now` (serve reaped first): a change last written
+    /// before `now - WRITTEN_BEFORE_EXIT` can't be any later exit's write, so it is the
+    /// person's and becomes the snapshot now. Returns what it did.
+    pub fn settle(&mut self, now: SystemTime) -> Vec<Value> {
+        let Some(before) = now.checked_sub(WRITTEN_BEFORE_EXIT) else { return vec![] };
+        self.compare(None, |m| match m {
+            Some(m) if m < before => Some(Verdict::Adopt),
+            None => Some(Verdict::Adopt), // gone: decide adopts it too
+            _ => None,                    // recent: wait for the next exit or pass
+        })
+    }
+
+    /// Compares every guarded file with the snapshot. `verdict(modified)` says what to do with
+    /// a changed, readable file (None: leave it for now). Logs and returns what it did.
+    fn compare(&mut self, id: Option<&str>, verdict: impl Fn(Option<SystemTime>) -> Option<Verdict>) -> Vec<Value> {
         let (Some(dir), Some(snap)) = (&self.dir, &mut self.snapshot) else { return vec![] };
         let mut files: Vec<PathBuf> = snap.keys().cloned().collect();
-        for f in guarded_files(dir) {
+        for f in guarded_files(dir).into_iter().chain(self.unknown.iter().cloned()) {
             if !files.contains(&f) {
                 files.push(f);
             }
         }
         let mut done = vec![];
         for f in files {
-            let then = snap.get(&f).cloned().flatten();
-            let (now, modified) = read(&f);
             let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            match decide(then.as_deref(), now.as_deref(), modified, exit) {
-                Verdict::Same => {}
-                Verdict::Restore => {
+            let (now, modified) = match read(&f) {
+                Read::Unreadable => continue,
+                Read::Absent => (None, None),
+                Read::Bytes(b, m) => (Some(b), m),
+            };
+            let known = !self.unknown.contains(&f);
+            let then = snap.get(&f).cloned().flatten();
+            if known && then == now {
+                continue;
+            }
+            // Unknown at snapshot time: there are no bytes to put back, so only ever adopt.
+            let v = if known { verdict(modified) } else { Some(Verdict::Adopt) };
+            let mut entry = json!({"file": name});
+            if let Some(id) = id {
+                entry["copy"] = json!(id);
+            }
+            match v {
+                None | Some(Verdict::Same) => continue,
+                Some(Verdict::Restore) => {
                     let r = put_back(&f, then.as_deref());
                     if let Err(e) = &r {
-                        eprintln!("gate: copy {id} changed Studio's {name} and gate couldn't put it back: {e}");
+                        eprintln!("gate: a copy changed Studio's {name} and gate couldn't put it back: {e}");
                     }
-                    done.push(json!({"copy": id, "file": name, "action": "restored", "error": r.err()}));
+                    entry["action"] = json!("restored");
+                    entry["error"] = json!(r.err());
                 }
-                Verdict::Adopt => {
+                Some(Verdict::Adopt) => {
                     snap.insert(f.clone(), now);
-                    done.push(json!({"copy": id, "file": name, "action": "adopted"}));
+                    self.unknown.retain(|u| u != &f);
+                    entry["action"] = json!("adopted");
                 }
             }
-        }
-        if still_running == 0 {
-            self.snapshot = None;
+            done.push(entry);
         }
         let at = crate::auth::iso(crate::auth::now());
         for d in &done {
@@ -211,22 +293,26 @@ mod tests {
 
     #[test]
     fn decisions() {
-        let exit = t(100);
+        let exit = [t(100)];
         // unchanged, whenever written
-        assert_eq!(decide(Some(b"a"), Some(b"a"), Some(t(100)), exit), Verdict::Same);
-        assert_eq!(decide(None, None, None, exit), Verdict::Same);
+        assert_eq!(decide(Some(b"a"), Some(b"a"), Some(t(100)), &exit), Verdict::Same);
+        assert_eq!(decide(None, None, None, &exit), Verdict::Same);
         // changed around the copy's exit: the copy wrote it
         for m in [t(100), t(91), t(90), t(102)] {
-            assert_eq!(decide(Some(b"a"), Some(b"b"), Some(m), exit), Verdict::Restore, "{m:?}");
+            assert_eq!(decide(Some(b"a"), Some(b"b"), Some(m), &exit), Verdict::Restore, "{m:?}");
         }
         // created by the copy as it closed
-        assert_eq!(decide(None, Some(b"b"), Some(t(99)), exit), Verdict::Restore);
+        assert_eq!(decide(None, Some(b"b"), Some(t(99)), &exit), Verdict::Restore);
         // changed at another time: the person's own Studio
         for m in [t(89), t(103), t(0), t(5000)] {
-            assert_eq!(decide(Some(b"a"), Some(b"b"), Some(m), exit), Verdict::Adopt, "{m:?}");
+            assert_eq!(decide(Some(b"a"), Some(b"b"), Some(m), &exit), Verdict::Adopt, "{m:?}");
         }
         // gone: never recreated
-        assert_eq!(decide(Some(b"a"), None, None, exit), Verdict::Adopt);
+        assert_eq!(decide(Some(b"a"), None, None, &exit), Verdict::Adopt);
+        // gate killed the copy (no self-exit): never put back, even a write a second before
+        assert_eq!(decide(Some(b"a"), Some(b"b"), Some(t(99)), &[]), Verdict::Adopt);
+        // two copies found dead in one pass: a write in either one's window is put back
+        assert_eq!(decide(Some(b"a"), Some(b"b"), Some(t(199)), &[t(100), t(200)]), Verdict::Restore);
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -261,7 +347,7 @@ mod tests {
         for p in [&g, &b] {
             set_time(p, exit - Duration::from_secs(1));
         }
-        let done = guard.copy_exited("x", exit, 1);
+        let done = guard.copy_exited("x", &[exit], 1);
         assert_eq!(done.len(), 2, "{done:?}");
         assert!(done.iter().all(|d| d["action"] == "restored" && d["error"].is_null()), "{done:?}");
         assert_eq!(std::fs::read_to_string(&g).unwrap(), "mine-1");
@@ -272,17 +358,48 @@ mod tests {
         // the person's Studio saved a minute before copy y exits: adopted, not undone
         std::fs::write(&g, "mine-2").unwrap();
         set_time(&g, exit - Duration::from_secs(60));
-        let done = guard.copy_exited("y", exit, 0);
+        let done = guard.copy_exited("y", &[exit], 0);
         assert_eq!(done.len(), 1, "{done:?}");
         assert_eq!((done[0]["file"].as_str(), done[0]["action"].as_str()), (Some("GlobalSettings_13.xml"), Some("adopted")));
         assert_eq!(std::fs::read_to_string(&g).unwrap(), "mine-2");
         // no copy left: the snapshot is gone, so an exit now changes nothing
         assert!(guard.status()["holding"] == false);
         std::fs::write(&g, "later").unwrap();
-        assert!(guard.copy_exited("z", SystemTime::now(), 0).is_empty());
+        assert!(guard.copy_exited("z", &[SystemTime::now()], 0).is_empty());
         assert_eq!(std::fs::read_to_string(&g).unwrap(), "later");
         assert_eq!(guard.status()["last"].as_array().unwrap().len(), 3);
         assert!(!dir.join("GlobalSettings_13.gate-restore.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn kills_and_settle_keep_the_persons_writes() {
+        let dir = tmp("kill");
+        let g = dir.join("GlobalSettings_13.xml");
+        std::fs::write(&g, "mine-1").unwrap();
+        let mut guard = SettingsGuard::new(Some(dir.clone()));
+        guard.before_launch(0);
+        // the person's Studio saves a second before gate kills copy x: kept
+        let exit = SystemTime::now();
+        std::fs::write(&g, "mine-2").unwrap();
+        set_time(&g, exit - Duration::from_secs(1));
+        guard.before_launch(1);
+        let done = guard.copy_exited("x", &[], 1);
+        assert_eq!(done[0]["action"], "adopted", "{done:?}");
+        assert_eq!(std::fs::read_to_string(&g).unwrap(), "mine-2");
+        // a save while copies run: settle adopts it once it is older than the window...
+        std::fs::write(&g, "mine-3").unwrap();
+        set_time(&g, exit - Duration::from_secs(5));
+        assert!(guard.settle(exit).is_empty(), "too recent to tell");
+        let done = guard.settle(exit + Duration::from_secs(6));
+        assert_eq!(done[0]["action"], "adopted", "{done:?}");
+        // ...so a later self-exit that wrote over it puts back the person's save, not mine-1
+        let exit2 = exit + Duration::from_secs(60);
+        std::fs::write(&g, "copy").unwrap();
+        set_time(&g, exit2 - Duration::from_secs(1));
+        let done = guard.copy_exited("y", &[exit2], 0);
+        assert_eq!(done[0]["action"], "restored", "{done:?}");
+        assert_eq!(std::fs::read_to_string(&g).unwrap(), "mine-3");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -293,13 +410,14 @@ mod tests {
         guard.before_launch(0);
         let exit = SystemTime::now();
         std::fs::write(dir.join("frm.cfg"), "x").unwrap();
-        let done = guard.copy_exited("x", exit, 0);
+        let done = guard.copy_exited("x", &[exit], 0);
         assert_eq!(done[0]["action"], "restored");
         assert!(!dir.join("frm.cfg").exists());
 
         let mut off = SettingsGuard::new(None);
         off.before_launch(0);
-        assert!(off.copy_exited("x", exit, 0).is_empty());
+        assert!(off.copy_exited("x", &[exit], 0).is_empty());
+        assert!(off.settle(exit).is_empty());
         assert!(off.status().is_null());
         std::fs::remove_dir_all(&dir).unwrap();
     }

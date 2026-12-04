@@ -397,7 +397,8 @@ fn copies_closing_never_change_the_persons_studio_settings() {
     assert_eq!(list["settingsGuard"]["holding"], false, "{list}");
     assert!(list["copies"][0]["lastKill"].as_str().unwrap().contains("exited by itself"), "{list}");
 
-    // 2. the person's own Studio saves while the copy runs; the copy is then stopped: kept
+    // 2. the person's own Studio saves a second before gate stops the copy: kept (a kill
+    // writes nothing, so nothing near it is put back)
     std::fs::write(&fake_args, "").unwrap();
     let (code, v) = st.up("s");
     assert_eq!(code, 200, "{v}");
@@ -406,7 +407,7 @@ fn copies_closing_never_change_the_persons_studio_settings() {
         .write(true)
         .open(&basic)
         .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(1))
         .unwrap();
     let (_, v) = st.down("s");
     assert_eq!(v["stopped"], true, "{v}");
