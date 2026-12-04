@@ -20,15 +20,45 @@
 -- gate serve stops a copy by killing its Studio.
 -- Every request it makes is gate serve's heartbeat for the copy: the outbox poll every 0.5 s,
 -- and a scripts post at least every 10 s.
+-- Activity (copies only): each scripts post says whether Studio is in a play session
+-- (StudioTestService.EditModeActive false, or RunService running for Run) and how many edits it
+-- saw since the last post (a change of either posts at the next sweep), and while
+-- Play runs the plugin in Play's server DataModel posts /gate/activity every 5 s. gate serve
+-- then never counts the copy as idle, so its low-RAM watchdog stops a copy nobody uses first.
 
 local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
 local StudioService = game:GetService("StudioService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
 local ServerStorage = game:GetService("ServerStorage")
+local ChangeHistoryService = game:GetService("ChangeHistoryService")
 
 if RunService:IsRunning() then
-	return -- playtest Server/Client DataModels: nothing to mirror
+	-- Playtest Server/Client DataModels: nothing to mirror. In a gate copy, the server one
+	-- tells gate serve every few seconds that the copy is playing (the DataModel, and this
+	-- loop with it, goes away when the test stops).
+	local copyId = ServerStorage:GetAttribute("GateCopy")
+	if
+		RunService:IsServer()
+		and type(copyId) == "string"
+		and copyId ~= ""
+		and plugin:GetSetting("GateCopy_" .. copyId) ~= false
+	then
+		local url = "http://127.0.0.1:" .. (tonumber(plugin:GetSetting("GatePort")) or 34880) .. "/gate/activity"
+		local body = HttpService:JSONEncode({ id = copyId })
+		task.spawn(function()
+			while true do
+				pcall(HttpService.RequestAsync, HttpService, {
+					Url = url,
+					Method = "POST",
+					Headers = { ["Content-Type"] = "application/json" },
+					Body = body,
+				})
+				task.wait(5)
+			end
+		end)
+	end
+	return
 end
 
 local PROTOCOL = 5
@@ -239,6 +269,35 @@ local running = false
 local generation = 0
 local lastProblem: string? = nil
 local lastSent = 0
+-- Edits seen since the last successful scripts post (reported as activity in a copy).
+local editCount = 0
+local function noteEdit()
+	editCount += 1
+end
+for _, name in { "OnRecordingFinished", "OnUndo", "OnRedo" } do
+	pcall(function()
+		(ChangeHistoryService :: any)[name]:Connect(noteEdit)
+	end)
+end
+
+-- True while Studio is in a play session, nil if it can't be read. Play and multiplayer tests
+-- run in other DataModels, so this (edit) one sees them only through
+-- StudioTestService.EditModeActive (false while a test runs); Run simulates here, so
+-- RunService:IsRunning() turns true.
+local function playingNow(): boolean?
+	if RunService:IsRunning() then
+		return true
+	end
+	local ok, active = pcall(function()
+		return (game:GetService("StudioTestService") :: any).EditModeActive
+	end)
+	if ok and type(active) == "boolean" then
+		return not active
+	end
+	return nil
+end
+-- The play state the last successful scripts post reported (a change posts at once).
+local reportedPlaying: boolean? = nil
 local everConnected = false
 
 local function say(msg: string)
@@ -335,14 +394,20 @@ local function post(
 	for id in pendingRemoved do
 		table.insert(removed, id)
 	end
-	local ok, code, v = request("POST", "scripts", {
+	local body: { [string]: any } = {
 		session = forSession,
 		scripts = batch,
 		folders = folderBatch,
 		removed = removed,
 		claims = claimsNow(),
 		initialDone = initialDone,
-	})
+	}
+	local edits = editCount
+	local playing = playingNow()
+	if IS_COPY then
+		body.activity = { playing = playing, edits = edits }
+	end
+	local ok, code, v = request("POST", "scripts", body)
 	if session ~= forSession then
 		return false -- stopped or restarted while the request was out
 	end
@@ -359,6 +424,8 @@ local function post(
 	for _, id in removed do
 		pendingRemoved[id] = nil
 	end
+	editCount = math.max(0, editCount - edits)
+	reportedPlaying = playing
 	for i, inst in insts do
 		sentSource[inst] = batch[i].source
 		sentKey[inst] = keys[i]
@@ -503,6 +570,7 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 		or #folderBatch > 0
 		or next(pendingRemoved) ~= nil
 		or os.clock() - lastSent > HEARTBEAT_SECONDS
+		or (IS_COPY and (editCount > 0 or playingNow() ~= reportedPlaying))
 	then
 		if not flush(true) then
 			return false
@@ -949,6 +1017,8 @@ local function start()
 			end
 		end
 		table.insert(connections, svc.DescendantAdded:Connect(track))
+		table.insert(connections, svc.DescendantAdded:Connect(noteEdit))
+		table.insert(connections, svc.DescendantRemoving:Connect(noteEdit))
 	end
 	task.spawn(function()
 		local lastSweep = 0

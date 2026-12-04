@@ -451,6 +451,72 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": false}));
 }
 
+/// Activity over the wire: a copy's plugin reports play and edits in its `scripts` posts, the
+/// plugin in Play's server DataModel posts `/gate/activity`; each resets the copy's idle time,
+/// so under low RAM the watchdog stops only the copy that reported nothing.
+#[test]
+fn reported_play_and_edits_keep_copies_from_idling() {
+    let home = temp_home("activity");
+    let c = Copies::new(&home.join(".gate"));
+    for id in ["p", "e", "s", "q"] {
+        register(&c, id, None, None);
+    }
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(64 * 1024));
+    let f2 = free.clone();
+    let r = start(&home, None, true, move |cfg| {
+        cfg.budget.max_studios = 4;
+        cfg.budget.idle_after_secs = 2;
+        cfg.free_ram = Arc::new(move || Ok(f2.load(Ordering::Relaxed)));
+    });
+    let list = || get(&r.base, "/gate/copies");
+    let mut sessions = std::collections::HashMap::new();
+    for id in ["p", "e", "s", "q"] {
+        let (code, v) = post(&r.base, "/gate/studio/up", json!({"id": id}));
+        assert_eq!(code, 200, "{v}");
+        sessions.insert(id, connect(&r, 0, Some(json!({"id": id, "sourcePlace": 1})), id));
+    }
+    let scripts = |id: &str, activity: Value| {
+        let (code, v) = post(&r.base, "/gate/scripts", json!({"session": sessions[id], "scripts": [], "activity": activity}));
+        assert_eq!(code, 200, "{v}");
+    };
+    // a place session's `activity` is ignored
+    let place = connect(&r, 1, None, "place");
+    let (code, v) = post(&r.base, "/gate/scripts", json!({"session": place, "scripts": [], "activity": {"playing": true, "edits": 9}}));
+    assert_eq!(code, 200, "{v}");
+
+    std::thread::sleep(Duration::from_millis(2300)); // every copy is idle now
+    scripts("p", json!({"playing": true, "edits": 0}));
+    scripts("e", json!({"edits": 3}));
+    let (code, v) = post(&r.base, "/gate/activity", json!({"id": "s"}));
+    assert_eq!((code, &v), (200, &json!({"id": "s", "held": true})));
+    let (code, v) = post(&r.base, "/gate/activity", json!({"id": "nope"}));
+    assert_eq!((code, &v), (200, &json!({"id": "nope", "held": false})));
+    let l = list();
+    let seen = |id: &str| {
+        let c = copy_of(&l, id);
+        (c["playing"].as_bool().unwrap(), c["lastActivity"].as_str().map(String::from), c["idleSecs"].as_u64().unwrap())
+    };
+    assert_eq!(seen("p"), (true, Some("play (edit plugin)".into()), 0), "{l}");
+    assert_eq!(seen("e"), (false, Some("edit".into()), 0), "{l}");
+    assert_eq!(seen("s"), (true, Some("play (test server)".into()), 0), "{l}");
+    let (playing, last, idle) = seen("q");
+    assert!(!playing && last.is_none() && idle >= 2, "{l}");
+
+    // low RAM: only the copy that reported nothing goes
+    free.store(1024, Ordering::Relaxed);
+    wait_until("the idle copy stopped", Duration::from_secs(5), || copy_of(&list(), "q")["state"] == "down");
+    free.store(64 * 1024, Ordering::Relaxed);
+    let l = list();
+    for id in ["p", "e", "s"] {
+        assert_eq!(copy_of(&l, id)["state"], "up", "{id}: {l}");
+    }
+    assert!(copy_of(&l, "q")["lastKill"].as_str().unwrap().contains("low RAM"), "{l}");
+
+    // the edit DataModel saying play ended clears `playing` at once
+    scripts("p", json!({"playing": false, "edits": 0}));
+    assert_eq!(copy_of(&list(), "p")["playing"], false);
+}
+
 /// `gate land` and copies together: a land from a worktree that has a copy still goes into
 /// the real place; a push into the copy never warns, a push into the landed real place does.
 #[test]

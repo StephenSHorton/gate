@@ -90,6 +90,13 @@
 //!   still work (they are never sent `quit`), so `PROTOCOL` stays 5.
 //! - The plugin keeps polling the outbox every 0.5 s and posts `scripts` at least every 10 s;
 //!   any of them is the heartbeat.
+//! - Activity (added without a `PROTOCOL` bump: optional on both sides). A copy's `scripts`
+//!   post may carry `activity: {playing?, edits}`: `playing` true while Studio is in a play
+//!   session (`StudioTestService.EditModeActive` false; left out when unreadable), `edits` the
+//!   edits since the last post (undo recordings, undo/redo, instances added or removed under
+//!   the mirrored services). Either resets the copy's idle time. While Play runs, the plugin in
+//!   the Play server DataModel also posts `POST /gate/activity {id}` every 5 s (served by
+//!   `studios`, outside the Gate lock). Places ignore `activity`.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -718,7 +725,26 @@ struct Scripts {
     claims: Option<Vec<Value>>,
     #[serde(default)]
     initial_done: bool,
+    /// What the plugin saw happen in Studio since its last post (copies; protocol 5, optional).
+    #[serde(default)]
+    activity: Option<Activity>,
 }
+
+/// The `activity` of a `scripts` post: whether Studio is in a play session now
+/// (`StudioTestService.EditModeActive` is false; absent when the plugin couldn't read it), and
+/// how many edits it saw since its last successful post (Studio's undo recordings, undo/redo,
+/// instances added or removed under the mirrored services).
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Activity {
+    #[serde(default)]
+    playing: Option<bool>,
+    #[serde(default)]
+    edits: u64,
+}
+
+/// `lastActivity` for a play report in a copy's `scripts` post (the edit DataModel's plugin).
+pub const PLAY_FROM_EDIT: &str = "play (edit plugin)";
 
 /// How long a session counts as live after its last request (the plugin sends at least every 10 s).
 const LIVE: Duration = Duration::from_secs(30);
@@ -831,9 +857,25 @@ impl Gate {
     }
 
     /// A push or an edit in a copy: not idle.
-    fn touched(&self, target: &Target) {
+    fn touched(&self, target: &Target, what: &'static str) {
         if let (Some(id), Some(st)) = (target.copy(), &self.studios) {
-            st.touch(id);
+            st.touch(id, what);
+        }
+    }
+
+    /// The plugin's `activity` report from copy `target`: play or edits keep it from idling.
+    fn activity(&self, target: &Target, a: &Activity) {
+        let (Some(id), Some(st)) = (target.copy(), &self.studios) else { return };
+        match a.playing {
+            Some(true) => {
+                st.playing(id, PLAY_FROM_EDIT);
+            }
+            // The edit DataModel saw the test end: stop showing `playing` at once.
+            Some(false) => st.play_ended(id),
+            None => {}
+        }
+        if a.playing != Some(true) && a.edits > 0 {
+            st.touch(id, "edit");
         }
     }
 
@@ -1072,7 +1114,10 @@ impl Gate {
         }
         if let Target::Copy(id) = &target {
             if edited {
-                self.touched(&target);
+                self.touched(&target, "edit");
+            }
+            if let Some(a) = &m.activity {
+                self.activity(&target, a);
             }
             if first_upload {
                 self.queue_first_push(id);
@@ -1257,7 +1302,7 @@ impl Gate {
             return retry("another push to this place landed while this one was planned; push again");
         }
         *self.landed.entry(target.clone()).or_default() += 1;
-        self.touched(&target);
+        self.touched(&target, "push");
         self.next_job += 1;
         let state = if plan.ops.is_empty() { JobState::Done } else { JobState::Queued };
         let job = Job {

@@ -10,6 +10,8 @@
 //!   memory cap says no.
 //! - `--grandchild <file>`: start a copy of itself with `--report <file>` and the same sleep.
 //! - `--sleep-ms <n>`: then sleep this long (default 60 s) and exit 0.
+//! - `--spin-threads <n>`: keep n threads busy (pure CPU) for the whole sleep, so tests can see
+//!   the job's CPU cap hold it back.
 //! - `--write-on-exit <file> <text>`: write `<text>` to `<file>` just before exiting (as Studio
 //!   rewrites its settings files when it closes).
 //! - A `<place>.rbxl` argument whose `<place>.rbxl.fake-args` exists: that file's lines are
@@ -24,6 +26,7 @@ fn main() {
     let mut grandchild: Option<PathBuf> = None;
     let mut alloc_mb = 0usize;
     let mut sleep_ms = 60_000u64;
+    let mut spin_threads = 0usize;
     let mut write_on_exit: Option<(PathBuf, String)> = None;
     let mut all: Vec<String> = vec![];
     for a in std::env::args().skip(1) {
@@ -44,6 +47,7 @@ fn main() {
             "--report" => report = args.next().map(PathBuf::from),
             "--grandchild" => grandchild = args.next().map(PathBuf::from),
             "--alloc-mb" => alloc_mb = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--spin-threads" => spin_threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--sleep-ms" => sleep_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(sleep_ms),
             _ => {}
         }
@@ -81,6 +85,17 @@ fn main() {
         }
     }
 
+    let until = std::time::Instant::now() + Duration::from_millis(sleep_ms);
+    for _ in 0..spin_threads {
+        std::thread::spawn(move || {
+            let mut x = 0u64;
+            while std::time::Instant::now() < until {
+                for _ in 0..10_000 {
+                    x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+                }
+            }
+        });
+    }
     write_report(report.as_ref(), &lines);
     std::thread::sleep(Duration::from_millis(sleep_ms));
     std::hint::black_box(&held);
