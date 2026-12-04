@@ -8,6 +8,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 |---|---|
 | `gate serve [--project <file>]... [--mirror <repo>] [--place <id>]... [--port 34880]` | The one long-running process per computer. Give one `--project` per place's project (lobby + game = two). Each project is bound to the places in its `servePlaceIds`; `--place` adds to it only when there is exactly one `--project`. |
 | `gate push [--project <file>] [--place <id>] [--dry-run] [--json] [--adopt] [--force] [--port]` | Deliver a built project into its place now. Default project `./default.project.json`. |
+| `gate land [--project <file>] [--place <id>] [--branch main] [--build <cmd>] [--dry-run] [--force] [--init] [--json] [--port]` | Build `main`'s tip in `.gate/land`, push it into the shared place, record it in `refs/gate/landed/<placeId>`. See "Landing". |
 | `gate status [--json] [--port]` | Every place: connected or not, scripts, mirror commits, last push. |
 | `gate sourcemap [--project <file>] [-o sourcemap.json]` | Rojo-format sourcemap for luau-lsp. |
 | `gate plugin install [--path <dir>]` | Write the Gate Studio plugin into Studio's Plugins folder. Studio loads it on its next start. |
@@ -33,7 +34,7 @@ Rules of thumb:
 |---|---|---|
 | 0 | ok | nothing |
 | 1 | error: no serve, no Studio connected, bad or foreign project, Studio never applied the push, not signed in and no API key, sign-in failed or timed out, place not found, network | read the message: each says what to do next |
-| 2 | push: some scripts were refused or not applied; place download or copy new: Roblox refused this sign-in or key for the place (401/403/409) | push: see "Refusals" below; download: see "Signing in and downloads" |
+| 2 | push: some scripts were refused or not applied; place download or copy new: Roblox refused this sign-in or key for the place (401/403/409); land: refused by the guard, or the push had refusals | push: see "Refusals" below; download: see "Signing in and downloads"; land: see "What to do when land refuses" |
 
 `gate copy` and `gate studio` errors (no such copy, an id that is taken or invalid, no place given, a copy still open in a Studio gate didn't start, no gate serve, no free slot or RAM, Studio failed to start) are exit 1.
 
@@ -62,11 +63,13 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
   "failed": [{"path": "ReplicatedStorage.TS.Util", "reason": "changed in Studio since gate looked"}],
   "error": null,
   "late": false,
+  "warnings": [],
   "exitCode": 2,
   "ms": 840
 }
 ```
 
+- `warnings`: always there, usually `[]`. A push into a place that has been landed (`refs/gate/landed/<placeId>` exists in the project's repo) still goes in, with `"this place is landed from main through gate land; scripts this push changes that main lacks will be overwritten by the next land ..."`; text mode prints it on stderr as `gate: WARNING: ...`.
 - `state`: `done` or `failed` (`failed` comes with `error`, exit 1). A dry run says `planned`.
 - `ops`: how many writes were sent. `applied` of them landed; `failed` lists the ones Studio didn't take.
 - `merged`: scripts where a Studio edit and the project's change were merged line by line.
@@ -89,6 +92,22 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
 A dry run queues nothing and changes nothing in Studio. Its exit code is 2 when the plan has refusals.
 
 With Studio up to date and nothing changed in the project, the plan is empty: `"ops": 0, "plan": []`. The plugin reports every folder gate created, even ones with no scripts in them, so they don't show up as `dir` again.
+
+### `gate land --json`
+
+The push report of the land (as `gate push --json`, `plan` included on a dry run), plus:
+
+```json
+{"placeId": 1234567, "branch": "main", "main": "9eae6d8...", "previous": "4c1f0a2...", "landed": "9eae6d8...",
+ "ancestry": "fastForward", "worktree": "C:/work/game/.gate/land", "project": "C:/work/game/.gate/land/default.project.json",
+ "build": "bun install && bun run build", "buildFrom": "package.json", "buildMs": 5210, "warnings": [],
+ "dryRun": false, "state": "done", "applied": 3, "refused": [], "failed": [], "...": "as gate push", "exitCode": 0, "ms": 7400}
+```
+
+- `main`: the commit built and pushed. `previous`: what `refs/gate/landed/<placeId>` held before (null on a first land). `landed`: where the ref is now, or null when it didn't move (dry run, refusal, failure).
+- `ancestry`: `fastForward` (`main` contains `previous`, or equals it), `init` (`--init`, no earlier land), `forced` (`--force` skipped the check; `warnings` says what it reverts), `refused`.
+- `build`: the command run, or null; `buildFrom`: `flag`, `project` (`gate.land.build`), `package.json`, or `none`.
+- A guard refusal is exit 2 with `error`, the fields above, and no push fields (nothing was built or pushed). A failed build is exit 1 with `error`. A push with refusals or ops not applied is exit 2, `landed: null`, and `error` saying the ref stays.
 
 ### `gate status --json`
 
@@ -230,6 +249,31 @@ A copy is a local `.rbxl` of a shared place, for one agent's worktree: the agent
 - **One serve runs copies.** The first `gate serve` on the PC holds `~/.gate/copies-serve.lock`; a second one (another `--port`) runs without copies, and its `gate studio`/`gate copy list`/`copy rm` routes answer exit 1 naming the serve that has them (`another gate serve (127.0.0.1:<port>) runs the copy Studios`). Use that serve's `--port`.
 - **Never publish a copy** or save it over a real place: the marker would go with it.
 - **Cloud services don't work in a copy** (DataStores, Teleports, MessagingService: `PlaceId` is 0). Games use an in-memory fallback when a DataStore call fails; that's the game's code, not gate's.
+
+## Landing
+
+`main` is what goes into the shared place; `gate land` is how. It works the same from any worktree of the repo, and always lands `main`'s tip, never your branch.
+
+1. Bring your branch up to date: `git merge main`, build, test (push and playtest in your copy).
+2. Fast-forward `main` to your branch (`git push . HEAD:main` from the worktree, or `git merge --ff-only <branch>` where `main` is checked out).
+3. `gate land`. It takes the repo's land lock (`.git/gate/land.lock`; a second land waits, saying `waiting: another gate land in this repo is running`), checks `main`'s tip against `refs/gate/landed/<placeId>`, checks the tip out in `<main worktree>/.gate/land`, cleans it (keeping `node_modules`), builds, pushes the project at the same path, and on a fully applied push moves the ref to the tip.
+
+- **The place:** `--place`, else the one place in `main`'s project `servePlaceIds`. The shared place has to be open in Studio with the Gate plugin connected, as for `gate push` (exit 1 otherwise: hand in without landing and say so).
+- **The build:** `--build "<cmd>"` (`""` for none), else the project file's `"gate": {"land": {"build": "<cmd>"}}`, else `bun install && bun run build` (`npm install && npm run build` without `bun.lock`) when the project's `package.json` has a `build` script, else none (Luau). Its output goes to stderr.
+- **First land of a place:** `gate land` exits 2 with "has never been landed ... Run `gate land --init` once". `--init` treats what the place holds now as landed and lands `main`. Ask the person before the first `--init` on a place someone else runs.
+- **Direct pushes:** `gate push` into a landed place still works but warns (`warnings`, stderr): anything it changes that `main` lacks, the next land overwrites. For a hotfix, put it in `main` and land.
+- `--dry-run` takes the lock, checks, builds and plans (`plan`), pushes nothing and leaves the ref.
+
+### What to do when land refuses
+
+| Message | Why | What to do |
+|---|---|---|
+| `main moved since the last land: main <sha> doesn't contain <sha>, ...` (exit 2) | Someone landed a `main` your `main` doesn't contain (it was rewound, or reset to an older branch). Landing would revert their change. | `git merge main` into your branch (fetch first if `main` comes from elsewhere), re-test, fast-forward `main`, `gate land` again. Never `--force` without the person's yes: it reverts what the last land delivered. |
+| `place <id> has never been landed ...` (exit 2) | No `refs/gate/landed/<placeId>` yet. | `gate land --init` (with the person's yes if it's not your place). |
+| `place <id> is already landed ...` (exit 2) | `--init` on a landed place. | `gate land` without `--init`. |
+| `not landed: Studio kept some scripts ...` (exit 2) | The push had refusals or ops not applied; the ref did not move. | As for a push: "What to do about a refusal" below, then land again. |
+| `the build ... failed` (exit 1) | `main`'s build fails in a clean checkout. | Fix it on a branch, fast-forward `main`, land again. |
+| `pushed, but couldn't record the land ...` (exit 1) | Something moved the ref during the push (a land outside the lock, or by hand). | `gate land` again; it re-checks. |
 
 ## Signing in and downloads
 

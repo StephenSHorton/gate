@@ -59,7 +59,7 @@ gate sourcemap --project game.project.json -o sourcemap.json
 
 A pushed project must be a served project or live in the same git repo as one (another worktree is fine), and its `servePlaceIds` must list a connected place. When several connected places qualify, the one bound to that same served project file wins; otherwise gate asks for `--place`.
 
-Exit codes: **0** ok; **1** error (no serve, no Studio connected, bad project, Studio never applied the push, not signed in and no API key); **2** some scripts were refused or not applied, or Roblox refused a place download to this sign-in or key. `--json` prints exactly one JSON object on stdout, errors included (`{"error", "exitCode"}`). Every error says what to do next.
+Exit codes: **0** ok; **1** error (no serve, no Studio connected, bad project, Studio never applied the push, not signed in and no API key); **2** some scripts were refused or not applied, Roblox refused a place download to this sign-in or key, or `gate land` was refused (see "Landing main"). `--json` prints exactly one JSON object on stdout, errors included (`{"error", "exitCode"}`). Every error says what to do next.
 
 The plugin's port is the plugin setting `GatePort`.
 
@@ -101,6 +101,27 @@ gate copy rm boxes-7                        # stops its Studio first
 | `gate copy rm <id>` | `--json`, `--port`; stops its Studio through serve; refused while a Studio gate didn't start has the file open |
 | `gate studio up <id>` | `--wait` (for a slot or RAM), `--wait-secs`, `--json`, `--port` |
 | `gate studio down <id>` | `--json`, `--port` |
+
+## Landing main
+
+When agents work on branches, `main` is what goes into the shared place, through `gate land`:
+
+```sh
+gate land --init      # once per place: what it holds now counts as landed, then lands main
+gate land             # every time after: build main's tip, push it, record it
+gate land --dry-run   # check, build and plan; push nothing, record nothing
+```
+
+`gate land` checks `main`'s tip out (detached) in a worktree of its own, `.gate/land` in the main worktree (kept out of `git status` through `.git/info/exclude`), cleans it (except `node_modules`), runs the build, and pushes the project at the same path through the running serve, with every refusal and merge of `gate push`. When the push is fully applied, `refs/gate/landed/<placeId>` moves to that commit.
+
+- **The guard:** a land is refused (exit 2) when `main`'s tip doesn't contain the commit last landed into the place: landing it would delete or revert what that land delivered. Merge `main` into your branch, re-test, fast-forward `main`, land again. `--force` skips the check (and says so loudly); only with the person's yes.
+- **The build:** `--build "<cmd>"` (`""` for none), else the project file's `"gate": {"land": {"build": "<cmd>"}}`, else `bun install && bun run build` (or `npm`) when `package.json` has a `build` script, else nothing (a Luau project is its own build). It runs in the project's folder through the shell.
+- **One at a time:** lands in a repo take turns on `.git/gate/land.lock`, held from checkout to the ref move; a second one waits.
+- **Direct pushes still work:** `gate push` into a landed place goes in, with a warning: whatever it changes that `main` lacks, the next land overwrites.
+
+| Command | Flags |
+|---|---|
+| `gate land` | `--project <file>` (default `default.project.json`; the same path in `main` is used), `--place <id>` (default: the one in `servePlaceIds`), `--branch` (`main`), `--build <cmd>`, `--dry-run`, `--force`, `--init`, `--json`, `--port` |
 
 ## The mirror
 
