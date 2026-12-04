@@ -15,7 +15,8 @@ Exit codes:
      not signed in and no API key, a failed sign-in or download, no such copy, a copy still
      open in Studio, no slot or RAM for a hidden Studio, a Studio that failed to start
   2  refused: push scripts refused (clash with a Studio edit) or not applied; place download
-     or copy new denied for this sign-in or key (401/403/409)
+     or copy new denied for this sign-in or key (401/403/409); land refused (main moved since
+     the last land, or the place was never landed: gate land --init)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -96,6 +97,39 @@ enum Cmd {
         /// the person's yes.
         #[arg(long)]
         force: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Deliver main's tip into the shared place: build it in .gate/land, push it, and record it
+    /// in refs/gate/landed/<placeId>. Refused when main doesn't contain the last land.
+    #[command(after_help = EXIT_CODES)]
+    Land {
+        /// The project file, as a path in this worktree; land uses the same path in main.
+        #[arg(long, default_value = "default.project.json")]
+        project: PathBuf,
+        /// The place to land into (default: the one place in the project's servePlaceIds).
+        #[arg(long)]
+        place: Option<u64>,
+        /// The branch every land comes from.
+        #[arg(long, default_value = "main")]
+        branch: String,
+        /// Build command, run in the project's folder in .gate/land ("" for none). Default: the
+        /// project file's gate.land.build, else package.json's build script, else none.
+        #[arg(long)]
+        build: Option<String>,
+        /// Check out, build and plan, but push nothing and leave the landed ref.
+        #[arg(long)]
+        dry_run: bool,
+        /// Land even when main doesn't contain the last land. That reverts what the last land
+        /// delivered and main lacks: only with the person's yes.
+        #[arg(long)]
+        force: bool,
+        /// First land of a place: treat what it holds now as landed, then land main.
+        #[arg(long)]
+        init: bool,
+        /// Print one JSON object on stdout instead of text.
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
         port: u16,
     },
@@ -376,6 +410,9 @@ fn main() {
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
+        Cmd::Land { project, place, branch, build, dry_run, force, init, json, port } => {
+            land(&LandArgs { project, place, branch, build, dry_run, force, init, json, port })
+        }
         Cmd::Sourcemap { project, output } => {
             let d = gate::project::load(&project).unwrap_or_else(|e| fail(e));
             let services = gate::project::services(&project).unwrap_or_else(|e| fail(e));
@@ -576,16 +613,53 @@ fn push_target(to: &PushTo, cwd: &Path) -> Result<(Option<String>, Option<String
 
 fn push(port: u16, project: &Path, to: &PushTo, dry_run: bool, json_mode: bool, adopt: bool, force: bool) {
     let started = Instant::now();
+    let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
+    let (copy, shared_warning) = push_target(to, &cwd).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let mut report = push_report(port, project, to.place, copy.as_deref(), dry_run, json_mode, adopt, force);
+    // Warnings only ever concern the real place: a push into a copy never warns.
+    let mut warnings: Vec<String> = vec![];
+    if copy.is_none() {
+        // A place landed from main through `gate land`: a direct push still goes in, but the
+        // next land overwrites whatever of it main lacks.
+        if let (Some(p), Some(file)) = (report["placeId"].as_u64(), report["project"].as_str()) {
+            if let Some(c) = gate::land::landed_for_project(Path::new(file), p) {
+                warnings.push(format!("{} (place {p}, last land {})", gate::land::DIRECT_PUSH_WARNING, short(&c)));
+            }
+        }
+        warnings.extend(shared_warning);
+    }
+    let code = push_exit(&report);
+    report["warnings"] = json!(warnings);
+    if json_mode {
+        report["exitCode"] = json!(code);
+        report["ms"] = json!(started.elapsed().as_millis() as u64);
+        println!("{report}");
+    } else {
+        for w in &warnings {
+            eprintln!("gate: WARNING: {w}");
+        }
+        print!("{}", push_text(&report, started.elapsed()));
+        if let Some(e) = report["error"].as_str() {
+            eprintln!("gate: {e}");
+        }
+    }
+    std::process::exit(code);
+}
+
+/// Sends a push to the serve and waits for Studio's report (not for a dry run). `copy` None
+/// is the real place (`place`, else the one the project routes to). Errors end the process
+/// (exit 1).
+#[allow(clippy::too_many_arguments)]
+fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>, dry_run: bool, json_mode: bool, adopt: bool, force: bool) -> Value {
+    let started = Instant::now();
     let project = gate::server::canonical(project).unwrap_or_else(|e| {
         finish_err(json_mode, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", project.display()))
     });
-    let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
-    let (copy, warning) = push_target(to, &cwd).unwrap_or_else(|e| finish_err(json_mode, 1, e));
     let mut body = json!({"project": project.to_string_lossy(), "adopt": adopt, "force": force, "dryRun": dry_run});
-    if let Some(p) = to.place {
+    if let Some(p) = place {
         body["place"] = json!(p);
     }
-    if let Some(c) = &copy {
+    if let Some(c) = copy {
         body["copy"] = json!(c);
     }
     let mut backoff = Duration::from_millis(250);
@@ -621,24 +695,157 @@ fn push(port: u16, project: &Path, to: &PushTo, dry_run: bool, json_mode: bool, 
             };
         }
     }
+    report
+}
+
+struct LandArgs {
+    project: PathBuf,
+    place: Option<u64>,
+    branch: String,
+    build: Option<String>,
+    dry_run: bool,
+    force: bool,
+    init: bool,
+    json: bool,
+    port: u16,
+}
+
+/// How long a land waits for another land in the same repo.
+const LAND_WAIT: Duration = Duration::from_secs(900);
+
+fn short(c: &str) -> String {
+    c.chars().take(7).collect()
+}
+
+/// `gate land`: see `gate::land`.
+fn land(a: &LandArgs) {
+    use gate::land::Verdict;
+    let started = Instant::now();
+    let jm = a.json;
+    let project = gate::server::canonical(&a.project).unwrap_or_else(|e| {
+        finish_err(jm, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", a.project.display()))
+    });
+    let folder = project.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let repo = gate::land::Repo::find(&folder).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let rel = gate::land::project_rel(&repo.here, &project).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let dir = repo.land_dir();
+    let in_land = dir.join(&rel);
+    let _lock = repo
+        .lock(LAND_WAIT, &|| eprintln!("waiting: another gate land in this repo is running"))
+        .unwrap_or_else(|e| finish_err(jm, 1, e));
+    let main = repo.tip(&a.branch).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let place = match a.place {
+        Some(p) => p,
+        None => {
+            let ids = repo.serve_place_ids_at(&main, &rel).unwrap_or_else(|e| finish_err(jm, 1, format!("{} {e}", a.branch)));
+            match ids.as_slice() {
+                [one] => *one,
+                [] => finish_err(jm, 1, format!("{}'s project lists no servePlaceIds; add the shared place's id to it, or pass --place <id>", a.branch)),
+                _ => finish_err(jm, 1, format!("the project lists several places {ids:?}; pass --place <id> to pick the one to land into")),
+            }
+        }
+    };
+    let previous = repo.landed(place).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let verdict = gate::land::guard(&repo, place, &a.branch, &main, previous.as_deref(), a.init, a.force).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let mut out = json!({
+        "dryRun": a.dry_run, "placeId": place, "branch": a.branch, "main": main, "previous": previous,
+        "landed": null, "ancestry": verdict.word(), "worktree": dir, "project": in_land, "warnings": [],
+    });
+    if let Verdict::Refused(why) = &verdict {
+        land_end(jm, out, 2, Some(why), started);
+    }
+    if verdict == Verdict::Forced {
+        let w = format!(
+            "--force: landing {} {} without checking that it contains the last land ({}); whatever that land delivered and {} lacks is reverted",
+            a.branch,
+            short(&main),
+            previous.as_deref().map(short).unwrap_or_else(|| "none".into()),
+            a.branch
+        );
+        eprintln!("gate: WARNING: {w}");
+        out["warnings"] = json!([w]);
+    }
+    if !jm {
+        let what = match (&verdict, &previous) {
+            (Verdict::Init, _) => "first land, --init".to_string(),
+            (Verdict::Forced, _) => "forced".to_string(),
+            (_, Some(p)) if *p == main => format!("already landed at {}", short(p)),
+            (_, Some(p)) => format!("on top of {}", short(p)),
+            _ => String::new(),
+        };
+        eprintln!("landing {} {} into place {place} ({what})", a.branch, short(&main));
+    }
+    if let Err(e) = repo.prepare_worktree(&main) {
+        land_end(jm, out, 1, Some(&e), started);
+    }
+    if !in_land.exists() {
+        let why = format!("{} {} has no {}: commit the project file to {} (or pass --project with one it has)", a.branch, short(&main), rel.display(), a.branch);
+        land_end(jm, out, 1, Some(&why), started);
+    }
+    let build = gate::land::build_command(&in_land, a.build.as_deref()).unwrap_or_else(|e| finish_err(jm, 1, e));
+    out["build"] = json!(build.command);
+    out["buildFrom"] = json!(build.source);
+    if let Some(cmd) = &build.command {
+        let b = Instant::now();
+        eprintln!("building: {cmd}");
+        if let Err(e) = gate::land::run_build(cmd, in_land.parent().unwrap_or(&dir)) {
+            land_end(jm, out, 1, Some(&e), started);
+        }
+        out["buildMs"] = json!(b.elapsed().as_millis() as u64);
+    }
+    // Always the real place, never a copy: no `copy`, whatever copies the repo's worktrees have.
+    let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false);
     let code = push_exit(&report);
-    if let Some(w) = &warning {
-        report["warning"] = json!(w);
+    let mut merged = report;
+    for (k, v) in out.as_object().unwrap() {
+        merged[k] = v.clone();
     }
-    if json_mode {
-        report["exitCode"] = json!(code);
-        report["ms"] = json!(started.elapsed().as_millis() as u64);
-        println!("{report}");
+    if a.dry_run || code != 0 {
+        let why = (code == 2 && !a.dry_run).then(|| {
+            format!(
+                "not landed: Studio kept some scripts (refused or not applied, listed above), so {} stays at {}. See agents.md \"What to do about a refusal\", then land again",
+                gate::land::landed_ref(place),
+                previous.as_deref().map(short).unwrap_or_else(|| "nothing".into())
+            )
+        });
+        land_end(jm, merged, code, why.as_deref(), started);
+    }
+    if let Err(e) = repo.set_landed(place, &main, previous.as_deref()) {
+        let why = format!(
+            "pushed, but couldn't record the land in {} ({e}); something else moved it meanwhile. Run gate land again",
+            gate::land::landed_ref(place)
+        );
+        land_end(jm, merged, 1, Some(&why), started);
+    }
+    merged["landed"] = json!(main);
+    land_end(jm, merged, 0, None, started);
+}
+
+/// Ends `gate land`: one JSON object, or the push text plus a line.
+fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Instant) -> ! {
+    out["exitCode"] = json!(code);
+    out["ms"] = json!(started.elapsed().as_millis() as u64);
+    if let Some(e) = err {
+        out["error"] = json!(e);
+    }
+    if jm {
+        println!("{out}");
     } else {
-        print!("{}", push_text(&report, started.elapsed()));
-        if let Some(e) = report["error"].as_str() {
-            eprintln!("gate: {e}");
+        if out.get("state").is_some() {
+            print!("{}", push_text(&out, started.elapsed()));
         }
-        if let Some(w) = &warning {
-            eprintln!("gate: warning: {w}");
+        let branch = out["branch"].as_str().unwrap_or("main").to_string();
+        let place = out["placeId"].as_u64().unwrap_or(0);
+        let main = out["main"].as_str().map(short).unwrap_or_default();
+        if let Some(e) = out["error"].as_str() {
+            eprintln!("gate: {e}");
+        } else if out["dryRun"] == true {
+            println!("Dry run: would land {branch} {main} into place {place} ({}); {} not moved", out["ancestry"].as_str().unwrap_or("?"), gate::land::landed_ref(place));
+        } else if code == 0 {
+            println!("Landed {branch} {main} into place {place}; {} -> {main}", gate::land::landed_ref(place));
         }
     }
-    std::process::exit(code);
+    std::process::exit(code)
 }
 
 /// "copy boxes-7" or "place 123", from a push report.

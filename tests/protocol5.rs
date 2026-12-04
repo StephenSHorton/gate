@@ -330,7 +330,7 @@ fn pushes_go_to_the_worktrees_copy_and_shared_only_when_asked() {
     // the CLI from the worktree goes into its copy by default (subfolders too)
     let (code, v, _) = cli(&r, &wt.join("out"), &["push", "--project", &pf]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!(v["target"], "copy:a", "{v}");
+    assert_eq!((v["target"].as_str(), &v["warnings"]), (Some("copy:a"), &json!([])), "a copy push never warns: {v}");
     assert_eq!((copy.jobs.load(Ordering::SeqCst), shared.jobs.load(Ordering::SeqCst)), (2, 0));
     let (code, v, _) = cli(&r, &wt, &["push", "--dry-run"]);
     assert_eq!((code, v["target"].as_str(), v["dryRun"].as_bool()), (0, Some("copy:a"), Some(true)), "{v}");
@@ -339,7 +339,7 @@ fn pushes_go_to_the_worktrees_copy_and_shared_only_when_asked() {
     let (code, v, _) = cli(&r, &wt, &["push", "--shared"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!((v["target"].as_str(), v["placeId"].as_u64()), (Some("place:1"), Some(1)), "{v}");
-    assert!(v["warning"].as_str().unwrap().contains("copy a"), "{v}");
+    assert!(v["warnings"][0].as_str().unwrap().contains("copy a"), "{v}");
     assert_eq!((copy.jobs.load(Ordering::SeqCst), shared.jobs.load(Ordering::SeqCst)), (2, 1));
     // --place implies the shared place
     let (code, v, _) = cli(&r, &wt, &["push", "--place", "1", "--dry-run"]);
@@ -347,7 +347,7 @@ fn pushes_go_to_the_worktrees_copy_and_shared_only_when_asked() {
 
     // outside the worktree: the shared place, no warning
     let (code, v, _) = cli(&r, &home, &["push", "--project", &pf, "--dry-run"]);
-    assert_eq!((code, v["target"].as_str(), v.get("warning")), (0, Some("place:1"), None), "{v}");
+    assert_eq!((code, v["target"].as_str(), &v["warnings"]), (0, Some("place:1"), &json!([])), "{v}");
     // --copy names one explicitly; an unknown one is exit 1
     let (code, v, _) = cli(&r, &home, &["push", "--project", &pf, "--copy", "a", "--dry-run"]);
     assert_eq!((code, v["target"].as_str()), (0, Some("copy:a")), "{v}");
@@ -466,4 +466,84 @@ fn copy_studios_boot_get_their_project_go_stuck_and_quit() {
     up("quiet");
     let v = down("quiet");
     assert_eq!((v["quitAsked"].as_bool(), v["closedBy"].as_str()), (Some(false), Some("kill")), "{v}");
+}
+
+/// `gate land` and copies together: a land from a worktree that has a copy still goes into
+/// the real place; a push into the copy never warns, a push into the landed real place does.
+#[test]
+fn land_from_a_copy_worktree_targets_the_real_place_and_only_place_pushes_warn() {
+    let home = temp_home("land");
+    let (main_wt, project) = worktree(&home);
+    let git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&main_wt, &["branch", "-M", "main"]);
+    let feat = home.join("feat");
+    git(&main_wt, &["worktree", "add", "-q", "-b", "feat", &feat.to_string_lossy()]);
+    let (feat, _) = gate::copies::worktree_of(&feat);
+    let feat = feat.unwrap();
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&feat), None);
+    let r = start(&home, Some(&project), true, |_| {});
+    let shared = Plugin::run(&r.base, &connect(&r, 1, None, "shared"), None);
+    let copy = Plugin::run(&r.base, &connect(&r, 0, Some(json!({"id": "a", "sourcePlace": 1})), "copy"), None);
+    let jobs = || (copy.jobs.load(Ordering::SeqCst), shared.jobs.load(Ordering::SeqCst));
+
+    // a plain push from the copy's worktree goes into the copy, without a warning
+    let (code, v, _) = cli(&r, &feat, &["push"]);
+    assert_eq!((code, v["target"].as_str(), &v["warnings"]), (0, Some("copy:a"), &json!([])), "{v}");
+    assert_eq!(jobs(), (1, 0));
+
+    // the first land, from that same worktree: the real place, never the copy
+    let (code, v, _) = cli(&r, &feat, &["land", "--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((v["target"].as_str(), v["placeId"].as_u64(), v["ancestry"].as_str()), (Some("place:1"), Some(1), Some("init")), "{v}");
+    assert_eq!(v["copy"], Value::Null, "{v}");
+    assert_eq!(jobs(), (1, 1), "the land reached the copy");
+
+    // a copy push still never warns, though the place it copies is now landed
+    let (code, v, _) = cli(&r, &feat, &["push"]);
+    assert_eq!((code, v["target"].as_str(), &v["warnings"]), (0, Some("copy:a"), &json!([])), "{v}");
+    assert_eq!(jobs(), (2, 1));
+
+    // --shared from the copy's worktree: both warnings, and the push still goes in
+    let (code, v, _) = cli(&r, &feat, &["push", "--shared"]);
+    assert_eq!((code, v["target"].as_str()), (0, Some("place:1")), "{v}");
+    let w: Vec<&str> = v["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    assert_eq!(w.len(), 2, "{v}");
+    assert!(w[0].contains(gate::land::DIRECT_PUSH_WARNING) && w[1].contains("copy a"), "{v}");
+    assert_eq!(jobs(), (2, 2));
+
+    // from the main worktree (no copy): the landed-place warning alone
+    let (code, v, _) = cli(&r, &main_wt, &["push"]);
+    assert_eq!((code, v["target"].as_str()), (0, Some("place:1")), "{v}");
+    assert_eq!(v["warnings"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(jobs(), (2, 3));
+
+    // the same in text mode: warnings go to stderr for place pushes only
+    let text = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+            .args(args)
+            .args(["--port", &r.port.to_string()])
+            .current_dir(&feat)
+            .env("USERPROFILE", &r.home)
+            .env("HOME", &r.home)
+            .output()
+            .unwrap();
+        (out.status.code().unwrap(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let (code, out, err) = text(&["push", "--dry-run"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("copy a") && !err.contains("WARNING"), "{out}{err}");
+    let (code, out, err) = text(&["push", "--shared", "--dry-run"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("place 1") && err.matches("gate: WARNING:").count() == 2, "{out}{err}");
+
+    // the next land from the copy's worktree: the real place again, fast-forward
+    let (code, v, _) = cli(&r, &feat, &["land"]);
+    assert_eq!((code, v["target"].as_str(), v["ancestry"].as_str()), (0, Some("place:1"), Some("fastForward")), "{v}");
+    assert_eq!(jobs(), (2, 4));
+    // and the copy never took a mirror commit
+    assert!(!branches(&r.mirror).contains("copy"), "{}", branches(&r.mirror));
 }
