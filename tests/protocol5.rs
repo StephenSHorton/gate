@@ -170,24 +170,22 @@ fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// A fake Gate plugin: polls the outbox (the heartbeat), applies every op as ok, and on `quit`
-/// deletes `lock` (as a closing Studio would) and reports.
+/// A fake Gate plugin: polls the outbox (the heartbeat) and applies every op as ok. It counts
+/// any outbox answer that isn't a job or nothing (`others`): serve sends no `quit` any more.
 struct Plugin {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
-    /// Ignore `quit` (a plugin that can't close Studio).
-    deaf: Arc<AtomicBool>,
     jobs: Arc<AtomicUsize>,
-    quits: Arc<AtomicUsize>,
+    others: Arc<AtomicUsize>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Plugin {
-    fn run(base: &str, session: &str, lock: Option<PathBuf>) -> Plugin {
-        let (stop, paused, deaf) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let (jobs, quits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    fn run(base: &str, session: &str) -> Plugin {
+        let (stop, paused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (jobs, others) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (base, session) = (base.to_string(), session.to_string());
-        let (st, pa, de, jo, qu) = (stop.clone(), paused.clone(), deaf.clone(), jobs.clone(), quits.clone());
+        let (st, pa, jo, ot) = (stop.clone(), paused.clone(), jobs.clone(), others.clone());
         let handle = std::thread::spawn(move || {
             while !st.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(50));
@@ -195,16 +193,8 @@ impl Plugin {
                     continue;
                 }
                 let out = get(&base, &format!("/gate/outbox?session={session}"));
-                if out["op"] == "quit" {
-                    if de.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    if qu.fetch_add(1, Ordering::SeqCst) == 0 {
-                        if let Some(l) = &lock {
-                            let _ = std::fs::remove_file(l);
-                        }
-                        post(&base, "/gate/quitting", json!({"session": session, "closed": false, "error": "fake plugin"}));
-                    }
+                if out.get("op").is_some() {
+                    ot.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 let Some(job) = out["job"].as_u64() else { continue };
@@ -213,7 +203,7 @@ impl Plugin {
                 jo.fetch_add(1, Ordering::SeqCst);
             }
         });
-        Plugin { stop, paused, deaf, jobs, quits, handle: Some(handle) }
+        Plugin { stop, paused, jobs, others, handle: Some(handle) }
     }
 }
 
@@ -313,12 +303,12 @@ fn pushes_go_to_the_worktrees_copy_and_shared_only_when_asked() {
     let r = start(&home, Some(&project), true, |_| {});
     let pf = project.to_string_lossy().to_string();
 
-    let shared = Plugin::run(&r.base, &connect(&r, 1, None, "shared"), None);
+    let shared = Plugin::run(&r.base, &connect(&r, 1, None, "shared"));
     // pushing into a copy with no Studio says how to start one
     let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "a"}));
     assert_eq!(code, 409, "{v}");
     assert!(v["error"].as_str().unwrap().contains("gate studio up a"), "{v}");
-    let copy = Plugin::run(&r.base, &connect(&r, 0, Some(json!({"id": "a", "sourcePlace": 1})), "copy"), None);
+    let copy = Plugin::run(&r.base, &connect(&r, 0, Some(json!({"id": "a", "sourcePlace": 1})), "copy"));
 
     // over HTTP: copy names the target
     let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "a"}));
@@ -372,7 +362,7 @@ fn pushes_go_to_the_worktrees_copy_and_shared_only_when_asked() {
 }
 
 #[test]
-fn copy_studios_boot_get_their_project_go_stuck_and_quit() {
+fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     let home = temp_home("life");
     let (wt, project) = worktree(&home);
     let c = Copies::new(&home.join(".gate"));
@@ -383,7 +373,6 @@ fn copy_studios_boot_get_their_project_go_stuck_and_quit() {
     let r = start(&home, Some(&project), true, |cfg| {
         cfg.boot_timeout = Duration::from_secs(3);
         cfg.stuck_after = Duration::from_secs(1);
-        cfg.quit_wait = Duration::from_secs(3);
     });
     let list = || get(&r.base, "/gate/copies");
     let up = |id: &str| {
@@ -414,7 +403,7 @@ fn copy_studios_boot_get_their_project_go_stuck_and_quit() {
     assert_eq!(copy_of(&l, "live")["state"], "up", "{l}");
     assert!(copy_of(&l, "live")["bootMs"].is_u64(), "{l}");
     // first upload done: serve pushes the copy's project into it by itself
-    let plugin = Plugin::run(&r.base, &s, None);
+    let plugin = Plugin::run(&r.base, &s);
     post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
     wait_until("the first push", Duration::from_secs(15), || plugin.jobs.load(Ordering::SeqCst) == 1);
     wait_until("firstPush recorded", Duration::from_secs(5), || copy_of(&list(), "live")["firstPush"]["state"] == "pushed");
@@ -432,40 +421,34 @@ fn copy_studios_boot_get_their_project_go_stuck_and_quit() {
 
     // stuck: the plugin goes quiet while Studio lives; heard again, it's up
     up("quiet");
-    let q = Plugin::run(&r.base, &connect(&r, 0, marker("quiet"), "quiet"), None);
+    let q = Plugin::run(&r.base, &connect(&r, 0, marker("quiet"), "quiet"));
     q.paused.store(true, Ordering::SeqCst);
     wait_until("stuck", Duration::from_secs(5), || copy_of(&list(), "quiet")["state"] == "stuck");
     assert!(copy_of(&list(), "quiet")["note"].as_str().unwrap().contains("stuck"));
     q.paused.store(false, Ordering::SeqCst);
     wait_until("up again", Duration::from_secs(5), || copy_of(&list(), "quiet")["state"] == "up");
 
-    // down with a plugin that can't close Studio: asked, waited quitWait, then killed
-    q.deaf.store(true, Ordering::SeqCst);
-    let t = Instant::now();
-    let v = down("quiet");
-    assert_eq!((v["stopped"].as_bool(), v["quitAsked"].as_bool(), v["closedBy"].as_str()), (Some(true), Some(true), Some("kill")), "{v}");
-    assert!(t.elapsed() >= Duration::from_secs(3), "waited for the plugin");
-    drop(q);
-
-    // down with a plugin that closes Studio: the lock file goes, serve stops waiting at once
+    // down with the plugin connected: killed at once (a plugin can't close Studio), and the
+    // lock file the killed Studio leaves is cleaned up
     let lock = gate::copies::lock_file(&c.file("live"));
     std::fs::write(&lock, b"").unwrap();
-    drop(plugin);
-    let plugin = Plugin::run(&r.base, &s, Some(lock.clone()));
     let t = Instant::now();
     let v = down("live");
-    assert_eq!((v["quitAsked"].as_bool(), v["closedBy"].as_str()), (Some(true), Some("plugin")), "{v}");
-    assert_eq!(v["quitReport"]["error"], "fake plugin", "{v}");
+    assert_eq!(v, json!({"id": "live", "stopped": true}));
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
-    assert_eq!(plugin.quits.load(Ordering::SeqCst), 1);
     assert!(!lock.exists());
     assert_eq!(copy_of(&list(), "live")["state"], "down");
+    assert_eq!(plugin.others.load(Ordering::SeqCst), 0, "no quit op");
     drop(plugin);
 
-    // down with no plugin connected: no quit asked, killed at once
+    // down with a paused plugin and with none: the same
+    q.paused.store(true, Ordering::SeqCst);
+    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": true}));
+    assert_eq!(q.others.load(Ordering::SeqCst), 0);
+    drop(q);
     up("quiet");
-    let v = down("quiet");
-    assert_eq!((v["quitAsked"].as_bool(), v["closedBy"].as_str()), (Some(false), Some("kill")), "{v}");
+    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": true}));
+    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": false}));
 }
 
 /// `gate land` and copies together: a land from a worktree that has a copy still goes into
@@ -486,8 +469,8 @@ fn land_from_a_copy_worktree_targets_the_real_place_and_only_place_pushes_warn()
     let c = Copies::new(&home.join(".gate"));
     register(&c, "a", Some(&feat), None);
     let r = start(&home, Some(&project), true, |_| {});
-    let shared = Plugin::run(&r.base, &connect(&r, 1, None, "shared"), None);
-    let copy = Plugin::run(&r.base, &connect(&r, 0, Some(json!({"id": "a", "sourcePlace": 1})), "copy"), None);
+    let shared = Plugin::run(&r.base, &connect(&r, 1, None, "shared"));
+    let copy = Plugin::run(&r.base, &connect(&r, 0, Some(json!({"id": "a", "sourcePlace": 1})), "copy"));
     let jobs = || (copy.jobs.load(Ordering::SeqCst), shared.jobs.load(Ordering::SeqCst));
 
     // a plain push from the copy's worktree goes into the copy, without a warning

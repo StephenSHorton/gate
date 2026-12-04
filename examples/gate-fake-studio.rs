@@ -10,6 +10,10 @@
 //!   memory cap says no.
 //! - `--grandchild <file>`: start a copy of itself with `--report <file>` and the same sleep.
 //! - `--sleep-ms <n>`: then sleep this long (default 60 s) and exit 0.
+//! - `--write-on-exit <file> <text>`: write `<text>` to `<file>` just before exiting (as Studio
+//!   rewrites its settings files when it closes).
+//! - A `<place>.rbxl` argument whose `<place>.rbxl.fake-args` exists: that file's lines are
+//!   read as more arguments (serve launches a copy with the place file alone).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::PathBuf;
@@ -20,9 +24,23 @@ fn main() {
     let mut grandchild: Option<PathBuf> = None;
     let mut alloc_mb = 0usize;
     let mut sleep_ms = 60_000u64;
-    let mut args = std::env::args().skip(1);
+    let mut write_on_exit: Option<(PathBuf, String)> = None;
+    let mut all: Vec<String> = vec![];
+    for a in std::env::args().skip(1) {
+        let extra = std::path::Path::new(&format!("{a}.fake-args")).to_path_buf();
+        all.push(a);
+        if let Ok(text) = std::fs::read_to_string(&extra) {
+            all.extend(text.lines().filter(|l| !l.is_empty()).map(String::from));
+        }
+    }
+    let mut args = all.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--write-on-exit" => {
+                if let (Some(f), Some(t)) = (args.next(), args.next()) {
+                    write_on_exit = Some((PathBuf::from(f), t));
+                }
+            }
             "--report" => report = args.next().map(PathBuf::from),
             "--grandchild" => grandchild = args.next().map(PathBuf::from),
             "--alloc-mb" => alloc_mb = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -66,6 +84,9 @@ fn main() {
     write_report(report.as_ref(), &lines);
     std::thread::sleep(Duration::from_millis(sleep_ms));
     std::hint::black_box(&held);
+    if let Some((f, t)) = write_on_exit {
+        let _ = std::fs::write(f, t);
+    }
 }
 
 fn write_report(report: Option<&PathBuf>, lines: &[String]) {

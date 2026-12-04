@@ -213,7 +213,9 @@ fn check_desktop_name(name: &str) -> Result<(), String> {
 // Budget and admission (pure)
 
 /// The RAM and slot budget for hidden Studios (copies and tests; the shared Studio isn't
-/// counted). Placeholders until spike S3 measures a copy.
+/// counted). Defaults from spike S3 (Studio 0.749, Test Gate copy): about 3.8 GB private bytes
+/// in edit mode and 4.5 GB in Play; a 4 GB per-process cap crashed Play (design
+/// `docs/design/place-copies.md`, "S3 result").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Budget {
@@ -221,9 +223,10 @@ pub struct Budget {
     pub max_studios: usize,
     /// Free RAM that must remain after a launch has grown to `launch_estimate_mb`.
     pub min_free_after_launch_mb: u64,
-    /// What one Studio is expected to take (Studio is 1.5-3.5 GB).
+    /// What one Studio is expected to take: a copy in Play measured about 4.5 GB.
     pub launch_estimate_mb: u64,
-    /// Per-process committed-memory cap in each job.
+    /// Per-process committed-memory cap in each job. Well above a copy's 4.5 GB in Play: at
+    /// 4 GB Play died with `OutOfMemoryGraphics`. It only stops a runaway Studio.
     pub process_memory_cap_mb: u64,
     /// The watchdog acts when free RAM drops below this.
     pub watchdog_floor_mb: u64,
@@ -236,8 +239,8 @@ impl Default for Budget {
         Budget {
             max_studios: 3,
             min_free_after_launch_mb: 8 * 1024,
-            launch_estimate_mb: 3584,
-            process_memory_cap_mb: 4 * 1024,
+            launch_estimate_mb: 4608,
+            process_memory_cap_mb: 12 * 1024,
             watchdog_floor_mb: 4 * 1024,
             idle_after_secs: 120,
         }
@@ -288,7 +291,7 @@ pub struct Running {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "stop", rename_all = "camelCase")]
 pub enum Stop {
-    /// Stop the whole Studio (plugin `quit` first, then the job). The copy's file stays.
+    /// Stop the whole Studio (kill its job). The copy's file stays.
     Studio { id: String, reason: String },
     /// Kill these child processes of the launch (its multiplayer test); its Edit Studio lives.
     Children { id: String, pids: Vec<u32>, reason: String },
@@ -430,7 +433,9 @@ mod win {
     use std::time::Duration;
     use windows::core::{BOOL, PCWSTR, PWSTR};
     use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
-    use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, GENERIC_ALL, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_MORE_DATA, FILETIME, GENERIC_ALL, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
@@ -449,7 +454,7 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::System::Threading::{
-        CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass, OpenProcess, ResumeThread,
+        CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass, GetProcessTimes, OpenProcess, ResumeThread,
         TerminateProcess, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED,
         PROCESS_ACCESS_RIGHTS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
         PROCESS_VM_READ, STARTUPINFOW,
@@ -663,6 +668,20 @@ mod win {
             let mut code = 0u32;
             unsafe { GetExitCodeProcess(self.process, &mut code) }.ok()?;
             Some(code)
+        }
+
+        /// When the Studio exited (`GetProcessTimes`), once it has.
+        pub fn exit_time(&self) -> Option<std::time::SystemTime> {
+            if self.is_alive() {
+                return None;
+            }
+            let (mut created, mut exited, mut kernel, mut user) =
+                (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            unsafe { GetProcessTimes(self.process, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+            // 100 ns ticks since 1601-01-01; the Unix epoch is 11644473600 s later.
+            let ticks = ((exited.dwHighDateTime as u64) << 32) | exited.dwLowDateTime as u64;
+            let unix_ticks = ticks.checked_sub(11_644_473_600 * 10_000_000)?;
+            Some(std::time::UNIX_EPOCH + Duration::from_nanos(unix_ticks.saturating_mul(100)))
         }
 
         /// Wait up to `timeout` for the Studio to exit; its exit code, or `None` on timeout.
@@ -893,6 +912,9 @@ mod stub {
         pub fn exit_code(&self) -> Option<u32> {
             match self.never {}
         }
+        pub fn exit_time(&self) -> Option<std::time::SystemTime> {
+            match self.never {}
+        }
         pub fn wait(&self, _timeout: Duration) -> Option<u32> {
             match self.never {}
         }
@@ -1026,10 +1048,10 @@ mod tests {
         assert_eq!(admit(&b, 0, 32 * 1024), Ok(()));
         let e = admit(&b, 3, 32 * 1024).unwrap_err();
         assert!(e.contains("3 of 3") && e.contains("gate studio down"), "{e}");
-        // 8 GB must remain after a 3.5 GB launch: 11.5 GB free is just enough.
-        assert_eq!(admit(&b, 1, 8 * 1024 + 3584), Ok(()));
-        let e = admit(&b, 1, 8 * 1024 + 3583).unwrap_err();
-        assert!(e.contains("11775 MB free") && e.contains("would leave 8191 MB"), "{e}");
+        // 8 GB must remain after a 4.5 GB launch: 12.5 GB free is just enough.
+        assert_eq!(admit(&b, 1, 8 * 1024 + 4608), Ok(()));
+        let e = admit(&b, 1, 8 * 1024 + 4607).unwrap_err();
+        assert!(e.contains("12799 MB free") && e.contains("would leave 8191 MB"), "{e}");
         assert!(admit(&b, 0, 1000).unwrap_err().contains("would leave 0 MB"));
     }
 
