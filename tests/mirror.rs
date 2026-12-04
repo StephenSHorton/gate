@@ -610,7 +610,10 @@ fn multi_place_serve_routes_pushes_and_mirrors_per_place() {
 
     let s1 = begin_as(&r, 1, "studio-lobby");
     let s2 = begin_as(&r, 2, "studio-game");
-    // a second Studio for the lobby is refused while the first is live; a third place isn't served
+    // a second Studio for the lobby is refused while the first is live; a third place isn't served.
+    // The lobby's plugin speaks first, as it would every few seconds: under a loaded test run
+    // the two begins above can take longer than a session stays live without a request.
+    post(&r, "/gate/scripts", json!({"session": s1, "scripts": []}));
     let (code, v) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 1, "client": "studio-other"}));
     assert_eq!(code, 409, "{v}");
     let (code, _) = post(&r, "/gate/begin", json!({"protocol": 2, "placeId": 3, "client": "studio-other"}));
