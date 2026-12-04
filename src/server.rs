@@ -555,6 +555,8 @@ pub struct Gate {
     sessions_started: u64,
     /// The copy supervisor (hidden Studios), when this serve runs copies.
     pub studios: Option<Arc<crate::studios::Studios>>,
+    /// Why this serve runs no copies (another serve does); copy routes answer 409 with it.
+    pub copies_elsewhere: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -620,6 +622,7 @@ impl Gate {
             commits: 0,
             sessions_started: 0,
             studios: None,
+            copies_elsewhere: None,
         }
     }
 
@@ -1175,7 +1178,10 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 
 /// Serves requests until `stop` is set. Binds nothing itself: pass a server on 127.0.0.1.
 pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<AtomicBool>) {
-    let studios = gate.lock().unwrap().studios.clone();
+    let (studios, copies_elsewhere) = {
+        let g = gate.lock().unwrap();
+        (g.studios.clone(), g.copies_elsewhere.clone())
+    };
     // The copy watchdog: its own thread, so a slow process query never stalls the plugins.
     let watchdog = studios.clone().map(|st| {
         let stop = stop.clone();
@@ -1231,6 +1237,8 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
             } else if let Some(r) = studios.as_ref().and_then(|st| st.handle(&method, path, &body)) {
                 // Copy Studios start and stop outside the Gate lock.
                 r
+            } else if let (Some(why), true) = (&copies_elsewhere, crate::studios::is_route(&method, path)) {
+                (409, serde_json::json!({"error": why}))
             } else {
                 gate.lock().unwrap().handle(&method, &url, &body)
             }

@@ -341,7 +341,7 @@ fn main() {
                 ))
             });
             println!("gate {} on 127.0.0.1:{port}", env!("CARGO_PKG_VERSION"));
-            let studios = start_studios();
+            let (studios, _copies_owner) = start_studios(port);
             for s in &served {
                 println!("  project {} -> places {:?}", s.project.display(), s.places);
                 if gate::deliver::Objects::for_project(&s.project, false).repo.is_none() {
@@ -356,7 +356,10 @@ fn main() {
             }
             let mut g = Gate::new(mirror, served, if projects.is_empty() { place } else { vec![] }, Duration::from_secs(quiet), git_push);
             g.share_bases = share_bases;
-            g.studios = Some(studios);
+            match studios {
+                Ok(st) => g.studios = Some(st),
+                Err(why) => g.copies_elsewhere = Some(why),
+            }
             let gate = Arc::new(Mutex::new(g));
             serve(server, gate, Arc::new(AtomicBool::new(false)));
         }
@@ -953,10 +956,20 @@ fn old_serve(code: u16, v: &Value) -> bool {
     code == 404 && v["error"].as_str().is_some_and(|e| e.starts_with("no route"))
 }
 
-/// Serve start: the copy supervisor, with the registry reset and orphans swept.
-fn start_studios() -> Arc<gate::studios::Studios> {
+/// Serve start: the copy supervisor, with the registry reset and orphans swept, plus the lock
+/// that makes this serve the one that runs copies. Only one serve per home may: a second one
+/// (another `--port`) would reset the registry and sweep the first one's Studios as orphans.
+/// So a serve that can't take the lock runs without copies, and the error says where they are.
+fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Option<std::fs::File>) {
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| fail(e));
     let cfg = gate::studios::Config::load(&copies.home).unwrap_or_else(|e| fail(e));
+    let owner = match gate::studios::own_copies(&copies.home, port) {
+        Ok(f) => f,
+        Err(why) => {
+            println!("  copies: {why}");
+            return (Err(why), None);
+        }
+    };
     let st = gate::studios::Studios::new(copies, cfg);
     if let Err(e) = st.reset_registry() {
         eprintln!("gate: copies: {e}");
@@ -966,6 +979,8 @@ fn start_studios() -> Arc<gate::studios::Studios> {
             for o in &found {
                 let what = if o["killed"] == true {
                     "stopped it (an earlier gate serve's copy)"
+                } else if o["onScreen"] == true {
+                    "left it alone: it's open on your screen"
                 } else if o["gateCopy"] == true {
                     "couldn't stop it; close it by hand"
                 } else {
@@ -977,7 +992,7 @@ fn start_studios() -> Arc<gate::studios::Studios> {
         Err(e) if e == gate::runner::NEEDS_WINDOWS => {}
         Err(e) => eprintln!("gate: orphan sweep: {e}"),
     }
-    Arc::new(st)
+    (Ok(Arc::new(st)), Some(owner))
 }
 
 fn studio_up(id: &str, wait: bool, wait_for: Duration, json_mode: bool, port: u16) {

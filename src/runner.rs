@@ -417,7 +417,10 @@ pub fn sweep_orphans_named(exe_name: &str, held_pids: &[u32]) -> Result<Vec<Orph
 // Windows
 
 #[cfg(windows)]
-pub use win::{current_desktop_name, free_ram_mb, kill_pid, launch, list_processes_named, priority_class, process_memory, StudioJob};
+pub use win::{
+    current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named, priority_class,
+    process_memory, StudioJob,
+};
 
 #[cfg(windows)]
 mod win {
@@ -443,6 +446,8 @@ mod win {
         CreateDesktopW, GetThreadDesktop, GetUserObjectInformationW, DESKTOP_CONTROL_FLAGS, UOI_NAME,
     };
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
+    use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::System::Threading::{
         CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass, OpenProcess, ResumeThread,
         TerminateProcess, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED,
@@ -746,6 +751,31 @@ mod win {
         Ok(String::from_utf16_lossy(&buf[..len]))
     }
 
+    /// Whether `pid` owns a top-level window on the calling thread's desktop. Run from the
+    /// person's desktop (gate serve in a terminal), true means the process is on their screen:
+    /// a Studio they opened themselves, never one gate started (those are on the hidden desktop,
+    /// and a window can't change desktops).
+    pub fn has_window_on_this_desktop(pid: u32) -> bool {
+        struct Search {
+            pid: u32,
+            found: bool,
+        }
+        unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+            let s = unsafe { &mut *(lp.0 as *mut Search) };
+            let mut owner = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+            if owner == s.pid {
+                s.found = true;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        let mut s = Search { pid, found: false };
+        // EnumWindows "fails" when the callback stops it early; `found` is the answer.
+        let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut s as *mut Search as isize)) };
+        s.found
+    }
+
     /// Kill one process by pid (an orphan from [`super::sweep_orphans`]).
     pub fn kill_pid(pid: u32) -> Result<(), String> {
         let h = open(pid, PROCESS_TERMINATE)?;
@@ -824,7 +854,10 @@ mod win {
 // Not Windows: same API, every call says so.
 
 #[cfg(not(windows))]
-pub use stub::{current_desktop_name, free_ram_mb, kill_pid, launch, list_processes_named, priority_class, process_memory, StudioJob};
+pub use stub::{
+    current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named, priority_class,
+    process_memory, StudioJob,
+};
 
 #[cfg(not(windows))]
 mod stub {
@@ -885,6 +918,9 @@ mod stub {
     }
     pub fn kill_pid(_pid: u32) -> Result<(), String> {
         Err(NEEDS_WINDOWS.into())
+    }
+    pub fn has_window_on_this_desktop(_pid: u32) -> bool {
+        false
     }
     pub fn list_processes_named(_exe_name: &str) -> Result<Vec<(u32, String)>, String> {
         Err(NEEDS_WINDOWS.into())

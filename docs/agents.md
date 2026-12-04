@@ -189,7 +189,7 @@ With Studio up to date and nothing changed in the project, the plan is empty: `"
 - `pid`, `ramMb` (committed private memory of Studio and everything it started, such as multiplayer test processes), `processes`, `idleSecs`: null when down.
 - `lastKill`: why gate last stopped something of this copy, e.g. `low RAM: ...` or `Studio exited by itself (exit code 0)`.
 - `serve: false`: no gate serve answered, so nothing of gate's runs and every copy is `down`/`orphan`; `budget.studios` is 0.
-- Also, when there's something to say: `orphans` (Studios on `gate-*.rbxl` files the serve found at start; `killed` true for ones under `~/.gate/copies`), `lastWatchdog` (the last low-RAM action).
+- Also, when there's something to say: `orphans` (Studios on `gate-*.rbxl` files the serve found at start; `killed` true for ones under `~/.gate/copies`, `onScreen` true for one open on your screen, which is left alone), `lastWatchdog` (the last low-RAM action).
 
 ### `gate copy rm --json`
 
@@ -226,7 +226,8 @@ A copy is a local `.rbxl` of a shared place, for one agent's worktree: the agent
 - **Remove it when the card is done:** `gate copy rm <id>`. If a Studio still has the file open (`gate-<id>.rbxl.lock` exists) it is refused: stop that Studio first.
 - **Its Studio:** `gate studio up <id>` asks the running `gate serve` to start Studio on the copy, on a hidden desktop (never on the person's screen), below normal priority, in a job object that holds it and everything it starts. Serve owns it: `gate studio down <id>`, `gate copy rm <id>`, or serve stopping ends it. Only `gate serve` can start one; there is no way to start a copy Studio without serve.
 - **Budget:** at most `maxStudios` (3) hidden Studios, and a start is refused (exit 1, or `--wait`) unless about 8 GB stays free after it. Every 5 s serve checks free RAM; below 4 GB it stops idle copies first (no use for 2 minutes), then kills the multiplayer-test processes of the newest copy, never a copy's own Studio while it's in use. `gate copy list` shows why in `lastKill`. Limits can be changed in `~/.gate/budget.json`, e.g. `{"maxStudios": 2}` (fields as in `budget`).
-- **Orphans:** when serve starts, it stops Studios still running a `gate-*.rbxl` under `~/.gate/copies` (an earlier serve's), and only reports ones elsewhere.
+- **Orphans:** when serve starts, it stops Studios still running a `gate-*.rbxl` under `~/.gate/copies` (an earlier serve's), and only reports ones elsewhere and ones with a window on your screen (a copy you opened yourself).
+- **One serve runs copies.** The first `gate serve` on the PC holds `~/.gate/copies-serve.lock`; a second one (another `--port`) runs without copies, and its `gate studio`/`gate copy list`/`copy rm` routes answer exit 1 naming the serve that has them (`another gate serve (127.0.0.1:<port>) runs the copy Studios`). Use that serve's `--port`.
 - **Never publish a copy** or save it over a real place: the marker would go with it.
 - **Cloud services don't work in a copy** (DataStores, Teleports, MessagingService: `PlaceId` is 0). Games use an in-memory fallback when a DataStore call fails; that's the game's code, not gate's.
 

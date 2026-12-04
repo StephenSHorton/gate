@@ -65,6 +65,34 @@ impl Config {
     }
 }
 
+/// Makes this process the gate serve that runs copies: takes `~/.gate/copies-serve.lock`
+/// (held while the returned file stays open; the OS lets go when the process dies) and notes
+/// `port` in `copies-serve.port`. Err (with where copies are run) when another serve holds it.
+pub fn own_copies(home: &Path, port: u16) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    let lf = home.join("copies-serve.lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lf)
+        .map_err(|e| format!("open {}: {e}", lf.display()))?;
+    let pf = home.join("copies-serve.port");
+    match f.try_lock() {
+        Ok(()) => {
+            let _ = std::fs::write(&pf, port.to_string());
+            Ok(f)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let at = std::fs::read_to_string(&pf).ok().map(|p| format!(" (127.0.0.1:{})", p.trim())).unwrap_or_default();
+            Err(format!(
+                "another gate serve{at} runs the copy Studios (one serve per PC does), so this one doesn't. Use that serve's --port for gate studio/copy commands, or stop it and start this one again"
+            ))
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("lock {}: {e}", lf.display())),
+    }
+}
+
 /// Overrides budget fields from a JSON object such as `{"maxStudios": 2}`.
 pub fn apply_budget(b: &mut Budget, v: &Value) -> Result<(), String> {
     let Some(o) = v.as_object() else { return Err("expected a JSON object such as {\"maxStudios\": 2}".into()) };
@@ -229,6 +257,8 @@ impl Studios {
         // wait up to 15 s for `<file>.lock` to go; a hard kill looks like a crash to Studio.
         let _ = h.job.kill();
         let _ = h.job.wait(Duration::from_secs(10));
+        // Closes the job handle (the stub off Windows has nothing to close).
+        #[cfg_attr(not(windows), allow(dropping_copy_types, clippy::drop_non_drop))]
         drop(h);
         // Studio died holding the file: its lock file is stale, and would block `copy rm` and
         // the next `up`.
@@ -317,7 +347,8 @@ impl Studios {
 
     /// Serve start: finds Studios running a `gate-*.rbxl` that this serve doesn't hold, and
     /// kills those whose command line names a file under `~/.gate/copies` (an earlier serve's
-    /// copies). Others are only reported. Returns what it found.
+    /// copies) and that have no window on the caller's (the person's) desktop. Others are only
+    /// reported. Returns what it found.
     pub fn sweep(&self) -> Result<Vec<Value>, String> {
         let held: Vec<u32> = self.inner().held.values().flat_map(|h| h.job.processes().unwrap_or_default()).collect();
         let found = runner::sweep_orphans_named(&self.exe_name(), &held)?;
@@ -326,8 +357,12 @@ impl Studios {
             .into_iter()
             .map(|o| {
                 let ours = names_file_under(&o, &root);
-                let killed = ours && runner::kill_pid(o.pid).is_ok();
-                json!({"pid": o.pid, "file": o.file, "gateCopy": ours, "killed": killed})
+                // A copy file someone opened in a Studio on their own screen (double-click) is
+                // theirs, unsaved work and all: only Studios off-screen (a dead serve's, on the
+                // hidden desktop) are killed.
+                let on_screen = ours && runner::has_window_on_this_desktop(o.pid);
+                let killed = ours && !on_screen && runner::kill_pid(o.pid).is_ok();
+                json!({"pid": o.pid, "file": o.file, "gateCopy": ours, "onScreen": on_screen, "killed": killed})
             })
             .collect();
         self.inner().orphans = out.clone();
@@ -394,6 +429,11 @@ impl Drop for Studios {
     fn drop(&mut self) {
         self.stop_all();
     }
+}
+
+/// The supervisor's routes (`GET /gate/copies`, `POST /gate/studio/up|down`).
+pub fn is_route(method: &str, path: &str) -> bool {
+    matches!((method, path), ("GET", "/gate/copies") | ("POST", "/gate/studio/up") | ("POST", "/gate/studio/down"))
 }
 
 fn names_file_under(o: &Orphan, root: &Path) -> bool {

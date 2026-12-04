@@ -226,3 +226,14 @@ fn launch_refuses_the_persons_desktop_and_a_missing_exe() {
     opts.desktop = TEST_DESKTOP.into();
     assert!(runner::launch(&opts).unwrap_err().contains("doesn't exist"));
 }
+
+#[test]
+fn window_check_sees_the_persons_screen_only() {
+    // Explorer owns the taskbar on this desktop when tests run in a normal session.
+    if runner::current_desktop_name().as_deref() == Ok("Default") {
+        if let Some((pid, _)) = runner::list_processes_named("explorer.exe").unwrap().first() {
+            assert!(runner::has_window_on_this_desktop(*pid), "explorer {pid} has no window here");
+        }
+    }
+    assert!(!runner::has_window_on_this_desktop(std::process::id()), "the test process has no windows");
+}

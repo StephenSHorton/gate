@@ -264,6 +264,16 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     let (code, v) = serve.gate(&["studio", "up", "c"]);
     assert_eq!(code, 0, "{v}");
     let c_w = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    // a second serve on another port (same home) runs no copies: it neither resets the
+    // registry nor sweeps the first one's Studio, and its copy routes say where copies run
+    let second = start_serve(&home);
+    assert!(!c_w.exited_within(Duration::from_millis(500)), "a second serve swept the first one's copy Studio");
+    assert_eq!(c.get("c").unwrap().unwrap().state, CopyState::Booting, "a second serve reset the registry");
+    let (code, v) = second.gate(&["studio", "up", "c"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains(&format!("another gate serve (127.0.0.1:{})", serve.port)), "{v}");
+    drop(second);
+    assert!(!c_w.exited_within(Duration::from_millis(300)), "stopping the second serve stopped the first one's copy");
     serve.child.kill().unwrap();
     let _ = serve.child.wait();
     assert!(c_w.exited_within(Duration::from_secs(10)), "a copy Studio outlived serve");
