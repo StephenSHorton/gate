@@ -8,7 +8,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 |---|---|
 | `gate serve [--project <file>]... [--mirror <repo>] [--place <id>]... [--port 34880]` | The one long-running process per computer. Give one `--project` per place's project (lobby + game = two). Each project is bound to the places in its `servePlaceIds`; `--place` adds to it only when there is exactly one `--project`. |
 | `gate push [--project <file>] [--place <id>] [--shared] [--copy <id>] [--dry-run] [--json] [--adopt] [--force] [--port]` | Deliver a built project now: into this worktree's copy when it has one, else into its place. `--shared` (or `--place`) pushes into the shared place instead; `--copy` names a copy. Default project `./default.project.json`. See "Push targets". |
-| `gate land [--project <file>] [--place <id>] [--branch main] [--build <cmd>] [--dry-run] [--force] [--init] [--wait <s>] [--min-gate <version>] [--json] [--port]` | Build `main`'s tip in `.gate/land`, push it into the shared place (never a copy, even from a worktree that has one), record it in the place (`ServerStorage.GateLanded_<repoId>`, cached in `refs/gate/landed/<placeId>`). See "Landing". |
+| `gate land [--project <file>] [--place <id>] [--branch main] [--build <cmd>] [--dry-run] [--force] [--init] [--wait <s>] [--again] [--min-gate <version>] [--json] [--port]` | Build `main`'s tip in `.gate/land`, push it into the shared place (never a copy, even from a worktree that has one), record it in the place (`ServerStorage.GateLanded_<repoId>`, cached in `refs/gate/landed/<placeId>`). A `main` the place's record already names pushes nothing (`alreadyLanded`, exit 0) unless `--again`. See "Landing". |
 | `gate test [paths...] [-t <regex>] [--project <file>] [--timeout 300] [--wait] [--json] [--port]` | Run the project's Jest specs in a fresh test place in a hidden Studio that the running serve starts and stops. Build first. Replaces jest-roblox. Default project `./test.project.json`, else `./default.project.json`. See "Testing". |
 | `gate status [--json] [--port]` | Every place: connected or not, scripts, mirror commits, last push. |
 | `gate sourcemap [--project <file>] [-o sourcemap.json]` | Rojo-format sourcemap for luau-lsp. |
@@ -18,9 +18,10 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate whoami [--json]` | Who gate acts as: signed-in user, token expiry, any API key found (never the key itself). No network. |
 | `gate place download <placeId> [--version <n>] [-o <file>] [--json]` | Download the place file: the latest Team Create save (about every 4 minutes), or a saved version. Default file `<placeId>.rbxl`. |
 | `gate copy new [--id <id>] [--place <id>] [--project <file>] [--version <n>] [--no-live] [--json]` | Make a local copy of the place for this worktree: `~/.gate/copies/<id>/gate-<id>.rbxl`, marked as a copy. See "Copies". |
-| `gate copy list [--json] [--port]` | Every copy: id, state, pid, RAM, idle seconds, place, version, worktree, file; plus the hidden-Studio budget. Asks the running serve; without one every copy is `down`. |
+| `gate copy list [--json] [--port]` | Every copy: id, state, pid, RAM, idle seconds, place, version, worktree, file, `stale`; plus the hidden-Studio budget. Asks the running serve; without one every copy is `down`. |
 | `gate copy rm <id> [--json] [--port]` | Stop the copy's Studio (through serve), delete its files and unregister it. Refused while a Studio gate didn't start has it open. |
-| `gate studio up <id> [--wait] [--wait-secs 600] [--json] [--port]` | Start the copy's Studio on gate's hidden desktop, held by the running serve. `--wait` waits for a free slot or RAM instead of failing. |
+| `gate copy prune [--json] [--port]` | Remove every stale copy: down copies whose worktree is gone, and `gate test` places whose run has ended (known only while serve runs). |
+| `gate studio up <id> [--wait] [--wait-secs 600] [--json] [--port]` | Start the copy's Studio on gate's hidden desktop, held by the running serve. `--wait` waits for a free slot or RAM instead of failing (not for the boot: `gate copy list` shows `up` once its plugin connected). |
 | `gate studio down <id> [--json] [--port]` | Stop the copy's Studio: serve kills it at once and saves nothing (a plugin can't close Studio). The copy's file stays. |
 | `gate skill install [--path <dir>] [--json]` | Write the `roblox-gate` agent skill (`SKILL.md` and `scripts/`) into `~/.claude/skills/roblox-gate` (or `--path`). Files already current are left alone; other files in the folder are kept. |
 
@@ -38,7 +39,7 @@ Rules of thumb:
 | 1 | error: no serve, no Studio connected, bad or foreign project, Studio never applied the push, not signed in and no API key, sign-in failed or timed out, place not found, network | read the message: each says what to do next |
 | 2 | push: some scripts were refused or not applied; place download or copy new: Roblox refused this sign-in or key for the place (401/403/409); land: refused by the guard (also: the place's record names a commit this clone lacks, another land holds the lease), or the push had refusals | push: see "Refusals" below; download: see "Signing in and downloads"; land: see "What to do when land refuses" |
 
-`gate test` has its own meaning for 2: **0** every test passed, **2** a test failed or a spec file failed to load, **1** the tests couldn't run (no serve, no specs, no Jest, RuntimeLib changed, no Studio slot, Studio didn't start, the push into the test place failed, `--timeout`, or no test ran at all).
+`gate test` has its own meaning for 2: **0** every test passed, **2** a test failed or a spec file failed to load, **1** the tests couldn't run (no serve, no specs, no Jest, RuntimeLib changed, not enough free RAM for the test Studio, Studio didn't start, the push into the test place failed, `--timeout`, or no test ran at all).
 
 `gate copy` and `gate studio` errors (no such copy, an id that is taken or invalid, no place given, a copy still open in a Studio gate didn't start, no gate serve, no free slot or RAM, Studio failed to start) are exit 1.
 
@@ -76,7 +77,7 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
 ```
 
 - `target`: where it went: `"place:<placeId>"` (the shared place) or `"copy:<id>"`. For a copy, `copy` is the id and `placeId` is null.
-- `warnings`: always there, usually `[]`. Only pushes into the shared place ever warn; a push into a copy never does. The push still happened either way. Three warnings exist: a push into a place that has been landed (the place holds a landed record for the project's repo, or `refs/gate/landed/<placeId>` exists in it) gets `"this place is landed from main through gate land; scripts this push changes that main lacks will be overwritten by the next land ..."`, and `--shared`/`--place` from a worktree that has a copy gets one naming the copy; `gate land` into a place without `GateMinGate` gets the third (see "Landing"). Text mode prints each on stderr as `gate: WARNING: ...`.
+- `warnings`: always there, usually `[]`. Only pushes into the shared place ever warn; a push into a copy never does. The push still happened either way. Three warnings exist: a push into a place that has been landed (the place holds a landed record for the project's repo, or `refs/gate/landed/<placeId>` exists in it) gets `"this place is landed from main through gate land; scripts this push changes that main lacks will be overwritten by the next land of a new main (or gate land --again) ..."`, and `--shared`/`--place` from a worktree that has a copy gets one naming the copy; `gate land` into a place without `GateMinGate` gets the third (see "Landing"). Text mode prints each on stderr as `gate: WARNING: ...`; with `--json` they are only in `warnings`, never on stderr too.
 - `state`: `done` or `failed` (`failed` comes with `error`, exit 1). A dry run says `planned`.
 - `ops`: how many writes were sent. `applied` of them landed; `failed` lists the ones Studio didn't take.
 - `merged`: scripts where a Studio edit and the project's change were merged line by line.
@@ -114,9 +115,10 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 ```
 
 - `main`: the commit built and pushed. `previous`: the commit last landed (null on a first land); `previousFrom`: `place` (the place's record) or `localRef` (the place had no record yet, so this repo's `refs/gate/landed/<placeId>`). `landed`: where the record is now, or null when it didn't move (dry run, refusal, failure).
-- `repoId`: names the record (`GateLanded_<repoId>`); `repoIdFrom`: `root` (first 12 hex of the root commit) or `project` (`gate.repoId` in the project file). `record`: the record as written (null unless landed). `minGate`: the place's `GateMinGate`, or null.
+- `repoId`: names the record (`GateLanded_<repoId>`); `repoIdFrom`: `root` (first 12 hex of the root commit) or `project` (`gate.repoId` in the project file). `record`: the record as written (null unless landed; on `alreadyLanded` the record the place holds). `minGate`: the place's `GateMinGate`, or null.
 - `ancestry`: `fastForward` (`main` contains `previous`, or equals it), `init` (`--init`, no earlier land), `forced` (`--force` skipped the check; `warnings` says what it reverts), `refused`.
 - `build`: the command run, or null; `buildFrom`: `flag`, `project` (`gate.land.build`), `package.json`, or `none`.
+- `state: "alreadyLanded"` (exit 0, no push fields, `build` null): the place's own record already names `main`'s tip, so nothing was built or pushed and the record didn't move (`landed` and `previous` are that commit). Only when the record came from the place (`previousFrom: "place"`) and names the same project file (`record.project`; a record from before 0.4.0 has none, so its first land runs), and not with `--again` (build and push anyway, as after a hand edit in the shared Studio) or `--min-gate` (which needs the land to run). A `--dry-run` of such a `main` says `alreadyLanded` too; `--dry-run --again` plans the push.
 - A guard refusal is exit 2 with `error`, the fields above, and no push fields (nothing was built or pushed). A failed build is exit 1 with `error`. A push with refusals or ops not applied is exit 2, `landed: null`, and `error` saying the ref stays.
 
 ### `gate status --json`
@@ -192,7 +194,7 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 ### `gate copy new --json`
 
 ```json
-{"id": "boxes-7", "file": "C:\\Users\\me\\.gate\\copies\\boxes-7\\gate-boxes-7.rbxl", "studioName": "gate-boxes-7",
+{"id": "boxes-7", "file": "C:\\Users\\me\\.gate\\copies\\boxes-7\\gate-boxes-7.rbxl", "studioName": "gate-boxes-7.rbxl",
  "sourcePlace": 96587548194166, "version": 18, "base": "2eb6bf9e...", "baseFile": "C:\\Users\\me\\.gate\\bases\\96587548194166\\2eb6bf9e....rbxl",
  "cached": true, "live": false, "fidelity": "full", "worktree": "C:/work/game-boxes-7", "commit": "9eae6d8...",
  "created": "2026-12-04T06:23:33Z", "state": "down", "pid": null, "auth": "oauth", "exitCode": 0, "ms": 944}
@@ -206,17 +208,20 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 ### `gate copy list --json`
 
 ```json
-{"copies": [{"id": "boxes-7", "file": "...", "studioName": "gate-boxes-7", "sourcePlace": 96587548194166, "version": 18,
+{"copies": [{"id": "boxes-7", "file": "...", "studioName": "gate-boxes-7.rbxl", "sourcePlace": 96587548194166, "version": 18,
              "base": "2eb6bf9e...", "worktree": "C:/work/game-boxes-7", "commit": "9eae6d8...", "created": "2026-12-04T06:23:33Z",
              "state": "booting", "pid": 4242, "ramMb": 1830, "workingSetMb": 1610, "processes": 1, "idleSecs": 40, "upSecs": 40,
-             "lastKill": null, "note": "booting: gate can't tell when Studio has loaded the copy ..."}],
- "budget": {"studios": 1, "maxStudios": 3, "freeRamMb": 41200, "minFreeAfterLaunchMb": 8192, "launchEstimateMb": 4608,
+             "lastKill": null, "stale": false, "note": "booting: gate can't tell when Studio has loaded the copy ..."}],
+ "budget": {"studios": 1, "testStudios": 0, "maxStudios": 3, "freeRamMb": 41200, "minFreeAfterLaunchMb": 8192, "launchEstimateMb": 4608,
             "processMemoryCapMb": 12288, "watchdogFloorMb": 4096, "idleAfterSecs": 120, "cpuCapPercent": 12},
  "settingsGuard": {"dir": "C:\Users\me\AppData\Local\Roblox", "holding": true, "last": []},
  "serve": true, "exitCode": 0}
 ```
 
 - `state`: `down` (no Studio), `booting` (Studio started, its Gate plugin hasn't connected yet; usually about 8 s), `up` (the plugin in it connected), `stuck` (Studio runs but its plugin hasn't been heard from for 30 s: a dialog on the hidden desktop, or a script hanging Studio; it goes back to `up` when the plugin is heard again; `gate studio down` then `up` restarts it), `orphan` (down, and the worktree it was made for is gone: remove it).
+- `studioName`: the copy's file name, `gate-<id>.rbxl`. Studio MCP's `list_roblox_studios` row for its Studio has that as `file`, and as `name` once Studio has loaded the place (`name` can be null while it boots): pick the row whose `file` or `name` is `studioName`.
+- `stale`: the copy is left over and `gate copy prune` removes it: it is down and its worktree is gone (`orphan`), or it is a `gate test` place whose run has ended (a serve that died mid-run, or a delete Windows refused). A test place whose run is still waiting for RAM is not stale. Without a serve no test place is stale (only a serve knows whether its run is live; serve start removes the ones a dead serve left).
+- `budget.studios`: copy Studios running, the ones `maxStudios` limits; `budget.testStudios`: `gate test` Studios running (they take no slot, only RAM).
 - `bootMs`: launch to the plugin's first connect. `secondsSinceSeen`: since the plugin's last request (it sends one at least every 10 s).
 - `firstPush`: the push serve makes into the copy when its plugin first connects: `{"state": "planning"}`, `{"state": "pushed", "job", "ops", "refused", "project"}`, `{"state": "failed", "error", "project"}`, or `{"state": "skipped", "error"}` (no project recorded and no `default.project.json` in its worktree). null until then.
 - A copy still `booting` 45 s after launch is killed: `lastKill` starts with `boot timeout:` and carries the last 15 lines of Studio's newest log (`%LOCALAPPDATA%\Roblox\logs`). Usually Studio isn't signed in, a dialog is up, or the plugin isn't installed. When the plugin did connect but serve refused its `begin` (another protocol: run `gate plugin install`; a marker gate didn't make), `lastKill` says `connected ... but gate serve refused it:` and the refusal.
@@ -234,19 +239,27 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 {"id": "boxes-7", "removed": true, "stoppedStudio": true, "file": "...", "exitCode": 0}
 ```
 
+### `gate copy prune --json`
+
+```json
+{"removed": ["old-card", "test-3"], "kept": [], "exitCode": 0}
+```
+
+`kept`: stale copies it couldn't remove, each `{id, error}` (a Studio gate didn't start still has the file open, say); then exit 1.
+
 ### `gate studio up --json`
 
 ```json
-{"id": "boxes-7", "pid": 4242, "studioName": "gate-boxes-7", "state": "booting", "file": "...", "alreadyUp": false,
+{"id": "boxes-7", "pid": 4242, "studioName": "gate-boxes-7.rbxl", "state": "booting", "file": "...", "alreadyUp": false,
  "bootMs": null, "desktop": "gate-studio", "note": "booting: ...", "exitCode": 0, "ms": 35}
 ```
 
-`alreadyUp: true` when serve already runs a Studio for that copy (same pid, nothing started). `bootMs` is null until the plugin connects (see `gate copy list`). `project`: what serve pushes into it once the plugin connects. In Studio MCP, pick the studio named `studioName`. `gate studio up` doesn't wait for the boot: a `gate push` right after waits by itself (up to two minutes) while the copy is `booting`.
+`alreadyUp: true` when serve already runs a Studio for that copy (same pid, nothing started). `bootMs` is null until the plugin connects (see `gate copy list`). `project`: what serve pushes into it once the plugin connects. In Studio MCP, pick the `list_roblox_studios` row whose `file` or `name` is `studioName` (`gate-<id>.rbxl`; it appears once Studio is up, about 7 s, and `name` can be null while it boots). `gate studio up` doesn't wait for the boot: a `gate push` right after waits by itself (up to two minutes) while the copy is `booting`.
 
 ### `gate test --json`
 
 ```json
-{"id": "test-1", "studioName": "gate-test-1", "target": "copy:test-1", "state": "done",
+{"id": "test-1", "studioName": "gate-test-1.rbxl", "target": "copy:test-1", "state": "done",
  "project": "C:/work/game/test.project.json",
  "numPassed": 6, "numFailed": 1, "numSkipped": 0, "numTotal": 7, "numSuites": 4, "numFailedSuites": 1,
  "tests": [{"file": "TS/ecs/spin.spec", "name": "spin turns entities by speed * dt", "status": "passed", "failureMessages": [], "durationMs": 1}, ...],
@@ -286,12 +299,12 @@ A copy is a local `.rbxl` of a shared place, for one agent's worktree: the agent
 - **Make one from the worktree:** `gate copy new --id <card>`. The place is `--place`, else the one place in the project's `servePlaceIds` (`--project`, default `default.project.json`). Without `--id` the id is the worktree folder's name, lowercased, with `-2`, `-3` added when taken. Ids starting with `test-` belong to `gate test` and are refused (a worktree named `test` or `test-*` gets `copy-test...`). The project file is recorded too: serve pushes it into the copy whenever the copy's Studio starts.
 - **Then:** `gate studio up <id>`; `gate copy list` shows `up` once the plugin in it connected (and `firstPush`); then `gate push` from the worktree goes into the copy.
 - **Ids:** 1-40 lowercase letters, digits and `-`, starting and ending with a letter or digit.
-- **What's in it:** the place's latest Team Create save (at most one autosave, about 4 minutes, behind), byte for byte, plus `ServerStorage` attributes `GateCopy` (the id) and `GateCopySourcePlace`. Nothing else in the file is changed. Studio shows it as `gate-<id>`.
+- **What's in it:** the place's latest Team Create save (at most one autosave, about 4 minutes, behind), byte for byte, plus `ServerStorage` attributes `GateCopy` (the id) and `GateCopySourcePlace`. Nothing else in the file is changed. Studio MCP lists its Studio as `gate-<id>.rbxl` (`studioName`).
 - **Downloads:** as `gate place download` (sign-in, else API key). The base is cached in `~/.gate/bases/<placeId>/`; when Roblox's newest saved version is already there, nothing is downloaded.
 - **Registry:** `~/.gate/copies.json`. Don't edit it by hand while gate runs.
-- **Remove it when the card is done:** `gate copy rm <id>`. If a Studio still has the file open (`gate-<id>.rbxl.lock` exists) it is refused: stop that Studio first.
+- **Remove it when the card is done:** `gate copy rm <id>`. If a Studio still has the file open (`gate-<id>.rbxl.lock` exists) it is refused: stop that Studio first. `gate copy prune` removes every stale copy at once (`stale: true` in `gate copy list`: down with its worktree gone, or a `gate test` place whose run ended).
 - **Its Studio:** `gate studio up <id>` asks the running `gate serve` to start Studio on the copy, on a hidden desktop (never on the person's screen), below normal priority, in a job object that holds it and everything it starts. Serve owns it: `gate studio down <id>`, `gate copy rm <id>`, or serve stopping ends it. Only `gate serve` can start one; there is no way to start a copy Studio without serve.
-- **Budget:** at most `maxStudios` (3) hidden Studios, and a start is refused (exit 1, or `--wait`) unless about 8 GB stays free after it (a copy is counted as 4.5 GB: measured about 3.8 GB in edit mode and 4.5 GB in Play, plus about 1.3 GB of GPU memory). Each Studio process may commit up to 12 GB (`processMemoryCapMb`; at 4 GB Play crashed). Every 5 s serve checks free RAM; below 4 GB it stops idle copies first (no use for 2 minutes), then kills the multiplayer-test processes of the newest copy, never a copy's own Studio while it's in use. `gate copy list` shows why in `lastKill`. Once its Gate plugin has connected (Studio boots uncapped), each copy's job is hard-capped at `cpuCapPercent` (12) percent of the whole machine, about 2 of 16 logical processors, shared by its Studio and any multiplayer-test processes, so one copy can't take the machine from the person's own apps; with `maxStudios` (3) copies running that is up to 36% together (0 = no cap; a copy playing a heavy scene runs slower rather than faster). Limits can be changed in `~/.gate/budget.json`, e.g. `{"maxStudios": 2}` (fields as in `budget`, plus `bootTimeoutSecs` 45 and `stuckAfterSecs` 30; `quitWaitSecs` is accepted and ignored). A copy boots in about 5-6 s.
+- **Budget:** at most `maxStudios` (3) copy Studios (`gate test` Studios don't count, see "Testing"), and any start is refused (exit 1, or `--wait`) unless about 8 GB stays free after it, counting what Studios still booting will take (a copy is counted as 4.5 GB: measured about 3.8 GB in edit mode and 4.5 GB in Play, plus about 1.3 GB of GPU memory). Each Studio process may commit up to 12 GB (`processMemoryCapMb`; at 4 GB Play crashed). Every 5 s serve checks free RAM; below 4 GB it stops idle copies first (no use for 2 minutes), then kills the multiplayer-test processes of the newest copy, never a copy's own Studio while it's in use. `gate copy list` shows why in `lastKill`. Once its Gate plugin has connected (Studio boots uncapped), each copy's job is hard-capped at `cpuCapPercent` (12) percent of the whole machine, about 2 of 16 logical processors, shared by its Studio and any multiplayer-test processes, so one copy can't take the machine from the person's own apps; with `maxStudios` (3) copies running that is up to 36% together (0 = no cap; a copy playing a heavy scene runs slower rather than faster). Limits can be changed in `~/.gate/budget.json`, e.g. `{"maxStudios": 2}` (fields as in `budget`, plus `bootTimeoutSecs` 45 and `stuckAfterSecs` 30; `quitWaitSecs` is accepted and ignored). A copy boots in about 5-6 s.
 - **Orphans:** when serve starts, it stops Studios still running a `gate-*.rbxl` under `~/.gate/copies` (an earlier serve's), and only reports ones elsewhere and ones with a window on your screen (a copy you opened yourself).
 - **One serve runs copies.** The first `gate serve` on the PC holds `~/.gate/copies-serve.lock`; a second one (another `--port`) runs without copies, and its `gate studio`/`gate copy list`/`copy rm` routes answer exit 1 naming the serve that has them (`another gate serve (127.0.0.1:<port>) runs the copy Studios`). Use that serve's `--port`.
 - **Never publish a copy** or save it over a real place: the marker would go with it, and serve then refuses that place's own Studio ("carries ServerStorage.GateCopy"). If that happened, someone removes the `GateCopy` and `GateCopySourcePlace` attributes from the real place's `ServerStorage`. A file marked as a copy gate didn't make (not in `copies.json`) is refused too.
@@ -309,7 +322,7 @@ A copy is a local `.rbxl` of a shared place, for one agent's worktree: the agent
 
 - A copy whose Studio isn't running is exit 1 (`gate studio up <id>`); one still `booting` makes the push wait (up to two minutes).
 - A push into a copy first asks the serve its protocol: a serve older than protocol 5 would ignore the copy and push into the shared place, so gate pushes nothing and exits 1 ("too old to push into copy ..."): restart `gate serve` with this gate.
-- **Pushing into the shared place directly is allowed, but warned about.** Once a place is landed through `gate land`, each land delivers `main`, so code that reached the shared place without being in `main` gets overwritten by the next land. Get such a change into `main` too.
+- **Pushing into the shared place directly is allowed, but warned about.** Once a place is landed through `gate land`, each land delivers `main`, so code that reached the shared place without being in `main` gets overwritten by the next land of a new `main` (an unchanged `main` is `alreadyLanded` and pushes nothing unless `--again`). Get such a change into `main` too.
 - **Cloud services don't work in a copy** (DataStores, Teleports, MessagingService: `PlaceId` is 0). Games use an in-memory fallback when a DataStore call fails; that's the game's code, not gate's.
 
 ## Landing
@@ -317,7 +330,7 @@ A copy is a local `.rbxl` of a shared place, for one agent's worktree: the agent
 `main` is what goes into the shared place; `gate land` is how. It works the same from any worktree of the repo, and always lands `main`'s tip into the shared place: never your branch, and never your copy (even from a worktree that has one).
 
 1. Bring your branch up to date: `git merge main`, build, test (push and playtest in your copy).
-2. Fast-forward `main` to your branch (`git push . HEAD:main` from the worktree, or `git merge --ff-only <branch>` where `main` is checked out).
+2. Fast-forward `main` to your branch: `git -C <main worktree> merge --ff-only <branch>` (where `main` is checked out). `git push . HEAD:main` from your worktree fails while `main` is checked out in the main worktree.
 3. `gate land`. It takes the repo's land lock (`.git/gate/land.lock`; a second land waits, saying `waiting: another gate land in this repo is running`), then the place's land lease (`ServerStorage.GateLandLease_<repoId>`; a land from another PC holding it makes this one wait, saying `waiting: another land into place <id> holds the lease: <PC>`), reads the place's landed record (`ServerStorage.GateLanded_<repoId>`) and checks `main`'s tip against it, checks the tip out in `<main worktree>/.gate/land`, cleans it (keeping `node_modules`), builds, pushes the project at the same path, and on a fully applied push writes the record, gives the lease back and moves the local cache `refs/gate/landed/<placeId>` to the tip.
 
 The record lives in the place, so every PC in the Team Create session sees the same one: a land from another clone of the repo is checked against what this one landed. `repoId` is the first 12 hex of the repo's root commit (every clone of one history computes the same one), or the project file's `"gate": {"repoId": "<letters, digits, _>"}` for a history that was rewritten. A place with no record yet falls back to the local ref once, then gets a record.
@@ -325,9 +338,11 @@ The record lives in the place, so every PC in the Team Create session sees the s
 - **The place:** `--place`, else the one place in `main`'s project `servePlaceIds`. The shared place has to be open in Studio with the Gate plugin connected, as for `gate push` (exit 1 otherwise: hand in without landing and say so).
 - **The build:** `--build "<cmd>"` (`""` for none), else the project file's `"gate": {"land": {"build": "<cmd>"}}`, else `bun install && bun run build` (`npm install && npm run build` without `bun.lock`) when the project's `package.json` has a `build` script, else none (Luau). Its output goes to stderr.
 - **First land of a place:** `gate land` exits 2 with "has never been landed ... Run `gate land --init` once" (only when the place has no record and the repo no local ref). `--init` treats what the place holds now as landed and lands `main`. Ask the person before the first `--init` on a place someone else runs. A second PC never needs `--init`: the place's record is there.
-- **Direct pushes:** `gate push` into a landed place still works but warns (`warnings`, stderr), naming the last land and who made it: anything it changes that `main` lacks, the next land overwrites. For a hotfix, put it in `main` and land.
+- **Direct pushes:** `gate push` into a landed place still works but warns (`warnings`, stderr), naming the last land and who made it: anything it changes that `main` lacks, the next land of a new `main` (or `gate land --again`) overwrites. For a hotfix, put it in `main` and land.
 - **`GateMinGate`:** a place's `ServerStorage.GateMinGate` (a version) is the oldest gate allowed to push or land there; an older gate exits 1 with "... update gate". A land into a place without one warns. Once everyone who pushes to the place has updated, `gate land --min-gate <version>` sets it (never above this gate's own version). Ask the person first: it locks out everyone who hasn't updated.
 - `--dry-run` takes the lock, reads the record (no lease), checks, builds and plans (`plan`), pushes nothing and moves nothing.
+- **Already landed:** when the place's record already names `main`'s tip, `gate land` builds and pushes nothing and exits 0 with `state: "alreadyLanded"` ("Already landed: ..." in text mode). `--again` builds and pushes it anyway (to put back a hand edit in the shared Studio, say).
+- **Build tools** come from the PATH of whoever runs `gate land`: in a roblox-ts project install the toolchain with rokit (`rokit install` in the repo) so `blink`, `rojo` and the like are on it. A build that fails with "not recognized" / "command not found" is a missing tool, not a code error.
 - `--wait <seconds>` (default 900): how long to wait for another PC's lease. A lease from a land that died expires by itself (5 min, 15 min once its push started).
 
 ### What to do when land refuses
@@ -347,17 +362,17 @@ The record lives in the place, so every PC in the Team Create session sees the s
 
 ## Testing
 
-`gate test` replaces jest-roblox (`scripts/test-runtime.ts` and the `.jest-roblox` folder are no longer needed). In a roblox-ts project: `bun run build && gate test`.
+`gate test` replaces jest-roblox (`scripts/test-runtime.ts` and the `.jest-roblox` folder are no longer needed). In a roblox-ts project: `bun run build && gate test` (the templates define it as `bun run test`). The test project maps `rbxts_include` to the real `include` folder: one still pointing at `.jest-roblox/include` fails in a fresh worktree, where only the old jest-roblox prep made that folder.
 
 - **Needs the running `gate serve`** (the one that runs copies): serve starts the test Studio, holds it and kills it. Without one, exit 1 "gate test needs a running gate serve". It does not need the place open, a served project, a copy or a sign-in.
 - **What happens:** gate reads the project here (default `test.project.json`) and checks it first: it must have spec modules (`*.spec`/`*.test` ModuleScripts outside packages), Jest (`@rbxts/jest`, or `jestPath` in `jest.config.json`) and, in roblox-ts projects, a RuntimeLib it can patch. Serve then makes a fresh test place `gate-test-<n>` from gate's blank template (no world, no cloud download), starts a hidden Studio on it, pushes the project into it, runs Jest there in run mode (`StudioTestService:ExecuteRunModeAsync`), and kills the Studio and deletes the place when it's done, failed or timed out.
-- **Test-only changes, never in your files or any real place:** the roblox-ts#3011 RuntimeLib patch (`if _G[module] then` becomes `if false then`, so Jest can load several spec files), and a `jest.config` module (`testMatch` `**/*.spec`, `**/*.test`) under each test root that has none. A project still pointing at jest-roblox's patched `.jest-roblox/include` works too.
+- **Test-only changes, never in your files or any real place:** the roblox-ts#3011 RuntimeLib patch (`if _G[module] then` becomes `if false then`, so Jest can load several spec files), and a `jest.config` module (`testMatch` `**/*.spec`, `**/*.test`) under each test root that has none. A project still pointing at jest-roblox's patched `.jest-roblox/include` works too, but only where that folder was made; map the real `include` instead.
 - **Test roots:** every `$path` mount holding a spec module (`ServerScriptService/TS`, `ReplicatedStorage/TS`, ...). Server scripts in the project run in the test place like in a playtest; DataStores and other cloud services fail there (`PlaceId` 0), as with jest-roblox.
 - **Paths:** `gate test src/shared/ecs` or `gate test src/shared/ecs/spin.spec.ts` (TypeScript under `src/`, or the compiled files under `out/`) runs just those specs, and only loads their roots. Anything that isn't a spec file or folder is passed to Jest as a path regex (`gate test spin`).
 - **`-t <regex>`:** only tests whose full name (describe blocks + test name) matches.
 - **Timeouts:** the Studio has `bootTimeoutSecs` (45) to connect, the push about 2 minutes to be applied (serve's push job timeout), the tests `--timeout` seconds (300). Any of them ends the run with exit 1 and the Studio killed.
-- **Budget:** a test Studio takes one of the `maxStudios` slots like a copy, gets the same CPU cap (`cpuCapPercent`), and is never stopped as idle. No slot: exit 1, or `--wait` to wait up to 10 minutes for one.
-- **While it runs** `gate copy list` shows the test place (`kind: "test"`, `gate-test-<n>`). Leave it alone: never drive it through Studio MCP. Serve removes test places a dead serve left when it starts.
+- **Budget:** a test Studio takes no copy slot (`maxStudios` counts copies only; `budget.testStudios` shows test Studios), so it runs with every copy up. It still needs the RAM check (about 8 GB free after a 4.5 GB launch, counting Studios still booting): not enough is exit 1, or `--wait` to wait up to 10 minutes for RAM. It gets the same CPU cap (`cpuCapPercent`) and is never stopped as idle.
+- **While it runs** `gate copy list` shows the test place (`kind: "test"`, `gate-test-<n>.rbxl`). Leave it alone: never drive it through Studio MCP. Its run removes it from the registry and disk when it ends (retrying while Windows still holds the file a killed Studio had open); serve removes test places a dead serve left when it starts, and `gate copy prune` (with serve running) any that are left (`stale: true`).
 - **Not supported yet:** snapshot files (`toMatchSnapshot` can't write `.snap` files), coverage, and running in an existing copy (`--copy`, later).
 - **The Gate plugin must be current** in copy Studios (`gate plugin install`): an older plugin can't run tests, and the run says so.
 

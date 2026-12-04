@@ -267,17 +267,23 @@ impl Default for Budget {
     }
 }
 
-/// May one more hidden Studio start? `running` is how many gate launches are up now;
-/// `free_mb` is free physical RAM now ([`free_ram_mb`]). The error has the numbers and what
-/// to do next.
+/// May one more copy Studio start? `running` is how many copy Studios (not `gate test` ones) are
+/// up now; `free_mb` is free physical RAM now ([`free_ram_mb`]), less what Studios still booting
+/// will take. The error has the numbers and what to do next.
 pub fn admit(budget: &Budget, running: usize, free_mb: u64) -> Result<(), String> {
     if running >= budget.max_studios {
         return Err(format!(
-            "no slot for another hidden Studio: {running} of {} in use. Stop a copy you're done with \
+            "no slot for another copy Studio: {running} of {} in use. Stop a copy you're done with \
              (gate studio down <id>), or wait for a slot (--wait).",
             budget.max_studios
         ));
     }
+    admit_ram(budget, free_mb)
+}
+
+/// May one more hidden Studio start as far as RAM goes? A `gate test` Studio takes no copy slot
+/// (`maxStudios`) but still needs this.
+pub fn admit_ram(budget: &Budget, free_mb: u64) -> Result<(), String> {
     let after = free_mb.saturating_sub(budget.launch_estimate_mb);
     if after < budget.min_free_after_launch_mb {
         return Err(format!(
@@ -1171,6 +1177,9 @@ mod tests {
         let e = admit(&b, 1, 8 * 1024 + 4607).unwrap_err();
         assert!(e.contains("12799 MB free") && e.contains("would leave 8191 MB"), "{e}");
         assert!(admit(&b, 0, 1000).unwrap_err().contains("would leave 0 MB"));
+        // a gate test Studio: RAM only, no slot
+        assert_eq!(admit_ram(&b, 32 * 1024), Ok(()));
+        assert!(admit_ram(&b, 1000).unwrap_err().contains("not enough free RAM"));
     }
 
     #[test]

@@ -200,7 +200,7 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     // up: booting (ready needs the plugin), the fake runs hidden, again is a no-op
     let (code, v) = serve.gate(&["studio", "up", "a"]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!((v["state"].as_str(), v["studioName"].as_str(), v["alreadyUp"].as_bool()), (Some("booting"), Some("gate-a"), Some(false)), "{v}");
+    assert_eq!((v["state"].as_str(), v["studioName"].as_str(), v["alreadyUp"].as_bool()), (Some("booting"), Some("gate-a.rbxl"), Some(false)), "{v}");
     assert!(v["note"].as_str().unwrap().contains("waiting for the Gate plugin"), "{v}");
     assert_eq!(v["desktop"], TEST_DESKTOP);
     let pid_a = v["pid"].as_u64().unwrap() as u32;
@@ -492,6 +492,29 @@ fn copies_closing_never_change_the_persons_studio_settings() {
     let (_, list) = st.list();
     assert_eq!(list["settingsGuard"]["last"][1]["action"], "adopted", "{list}");
 
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// Studios still booting count as the RAM they will take: with free RAM for exactly one launch,
+/// a second start waits (retry) while the first boots, and goes once it is up.
+#[test]
+fn a_booting_studio_holds_its_ram_for_admission() {
+    let home = tmp("reserve").join(".gate");
+    let c = Copies::new(&home);
+    register(&c, "a", None);
+    register(&c, "b", None);
+    let budget = Budget::default();
+    let free = Arc::new(AtomicU64::new(budget.min_free_after_launch_mb + budget.launch_estimate_mb));
+    let st = in_process(&home, budget, free);
+    let (code, v) = st.up("a");
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = st.up("b");
+    assert_eq!((code, v["retry"].as_bool()), (409, Some(true)), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("still booting"), "{v}");
+    assert!(st.copy_began("a"));
+    let (code, v) = st.up("b");
+    assert_eq!(code, 200, "{v}");
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }

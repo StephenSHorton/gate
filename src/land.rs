@@ -29,7 +29,7 @@ pub fn landed_ref(place: u64) -> String {
 }
 
 /// What a direct `gate push` into a landed place prints.
-pub const DIRECT_PUSH_WARNING: &str = "this place is landed from main through gate land; scripts this push changes that main lacks will be overwritten by the next land. Merge them into main and run gate land instead";
+pub const DIRECT_PUSH_WARNING: &str = "this place is landed from main through gate land; scripts this push changes that main lacks will be overwritten by the next land of a new main (or gate land --again). Merge them into main and run gate land instead";
 
 /// Runs git in `dir`; stdout on success, else an error naming the command.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {

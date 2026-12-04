@@ -224,6 +224,14 @@ pub fn filter(d: &Desired, cwd: &Path, paths: &[String]) -> Result<Filter, Strin
                 wants.push(format!("{root}/out{rest}"));
             }
         }
+        // a multi-place repo compiles each `<name>/src` (its own and a shared one beside it,
+        // `../common/src`) to `out/<name>/src`
+        let segs: Vec<&str> = abs.split('/').collect();
+        for i in 1..segs.len() {
+            if segs[i] == "src" {
+                wants.push(format!("{root}/out/{}/{}", segs[i - 1], segs[i..].join("/")));
+            }
+        }
         let mut hit = false;
         for (path, inst) in specs(d) {
             let Some(f) = inst.file.as_deref() else { continue };
@@ -342,7 +350,7 @@ pub struct Run {
 impl Run {
     pub fn json(&self) -> Value {
         let mut v = json!({
-            "id": self.id, "studioName": format!("gate-{}", self.id), "target": format!("copy:{}", self.id),
+            "id": self.id, "studioName": crate::copies::studio_name(&self.id), "target": format!("copy:{}", self.id),
             "state": self.state, "project": crate::copies::display_path(&self.project),
             "bootMs": self.boot_ms, "pushMs": self.push_ms, "runMs": self.run_ms,
             "ms": self.started.elapsed().as_millis() as u64, "error": self.error,
@@ -485,19 +493,43 @@ pub fn is_test(c: &CopyEntry) -> bool {
     c.extra.get("kind").and_then(Value::as_str) == Some(KIND)
 }
 
+/// How often a run's end tries to delete its test place: a Studio just killed can hold the file
+/// a moment longer (Windows refuses the delete while it does), 250 ms apart.
+const REMOVE_TRIES: u32 = 40;
+
+/// Deletes a test place whose Studio is stopped, with the lock file a killed Studio leaves,
+/// trying again while Windows still holds the file. Never anything but a test place.
+pub fn remove_test_copy(copies: &Copies, id: &str, tries: u32) -> Result<(), String> {
+    if !crate::copies::is_test_id(id) {
+        return Err(format!("{id} isn't a gate test place"));
+    }
+    let mut last = String::new();
+    for i in 0..tries.max(1) {
+        match copies.get(id) {
+            Ok(Some(c)) if is_test(&c) => {
+                let _ = std::fs::remove_file(c.lock_file());
+            }
+            Ok(Some(_)) => return Err(format!("{id} isn't a gate test place")),
+            Ok(None) => return Ok(()),
+            // the registry unreadable for a moment: the remove below says why if it stays so
+            Err(_) => {}
+        }
+        match copies.remove(id) {
+            Ok(_) | Err(crate::copies::RemoveError::NotFound(_)) => return Ok(()),
+            Err(e) => last = e.to_string(),
+        }
+        if i + 1 < tries {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    Err(last)
+}
+
 /// Serve start (after the orphan sweep killed their Studios): test copies a dead serve left
 /// behind are removed, with the lock file a killed Studio leaves.
 pub fn remove_stale(copies: &Copies) -> Vec<String> {
     let Ok(reg) = copies.load() else { return vec![] };
-    reg.copies
-        .iter()
-        .filter(|c| is_test(c))
-        .filter(|c| {
-            let _ = std::fs::remove_file(c.lock_file());
-            copies.remove(&c.id).is_ok()
-        })
-        .map(|c| c.id.clone())
-        .collect()
+    reg.copies.iter().filter(|c| is_test(c)).filter(|c| remove_test_copy(copies, &c.id, 4).is_ok()).map(|c| c.id.clone()).collect()
 }
 
 /// Finished runs kept readable.
@@ -523,7 +555,7 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
     // Ids are never reused within a serve: a finished run stays readable under its id.
     let entry = {
         let mut next = runs.next.lock().unwrap_or_else(|e| e.into_inner());
-        match create_copy(&st.copies, &req.project, *next) {
+        match st.new_test_place(|| create_copy(&st.copies, &req.project, *next)) {
             Ok(e) => {
                 *next = id_number(&e.id) + 1;
                 e
@@ -569,10 +601,11 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
             .unwrap_or_else(|_| Err("gate serve hit an internal error during the test run (see serve's output); run gate test again".into()));
         // Every path ends here: Studio killed, copy and session gone.
         st.down(&id);
-        if let Err(e) = st.copies.remove(&id) {
-            eprintln!("gate: test {id}: couldn't remove its copy: {e}");
+        if let Err(e) = remove_test_copy(&st.copies, &id, REMOVE_TRIES) {
+            eprintln!("gate: test {id}: couldn't remove its copy: {e} (gate copy prune removes it later)");
         }
         gate.lock().unwrap_or_else(|e| e.into_inner()).forget_copy(&id);
+        st.test_run(&id, false);
         runs.update(&id, |r| {
             if let Err(e) = outcome {
                 r.error.get_or_insert(e);
@@ -825,6 +858,30 @@ mod tests {
         let f = filter(&d, root, &["spin".into()]).unwrap();
         assert_eq!(f, Filter { patterns: vec!["spin".into()], roots: vec![v("ReplicatedStorage/TS"), v("ServerScriptService/TS")] });
         assert_eq!(filter(&d, root, &[]).unwrap().patterns, Vec::<String>::new());
+    }
+
+    /// roblox-ts-multiplace-template: `places/game/src` compiles to `places/game/out/game/src`,
+    /// the shared `places/common/src` to `places/game/out/common/src`; paths are given from the
+    /// repo root.
+    #[test]
+    fn multi_place_src_paths_find_their_specs() {
+        let root = Path::new("C:/r/places/game");
+        let d = desired(
+            root,
+            &[
+                ("ReplicatedStorage/TS/ecs/spin.spec", "ModuleScript", Some("x"), Some("out/game/src/shared/ecs/spin.spec.luau")),
+                ("ReplicatedStorage/common/util.spec", "ModuleScript", Some("x"), Some("out/common/src/shared/util.spec.luau")),
+            ],
+            &["ReplicatedStorage/TS", "ReplicatedStorage/common"],
+        );
+        let repo = Path::new("C:/r");
+        let f = filter(&d, repo, &["places/game/src/shared/ecs/spin.spec.ts".into()]).unwrap();
+        assert_eq!(f, Filter { patterns: vec![r"(^|/)TS/ecs/spin\.spec$".into()], roots: vec![v("ReplicatedStorage/TS")] });
+        let f = filter(&d, repo, &["places/common/src".into()]).unwrap();
+        assert_eq!(f, Filter { patterns: vec![r"(^|/)common/util\.spec$".into()], roots: vec![v("ReplicatedStorage/common")] });
+        // the compiled path still works
+        let f = filter(&d, repo, &["places/game/out/game/src/shared/ecs/spin.spec.luau".into()]).unwrap();
+        assert_eq!(f.roots, vec![v("ReplicatedStorage/TS")]);
     }
 
     #[test]

@@ -160,6 +160,10 @@ pub struct Record {
     pub gate: String,
     #[serde(default)]
     pub land_id: String,
+    /// The project file the land built (relative to the repo, `/`-separated). Absent in records
+    /// from before `alreadyLanded`, which a land then never counts as already landed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 impl Record {
