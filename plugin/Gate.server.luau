@@ -23,6 +23,8 @@ end
 
 local PROTOCOL = 2
 local STAMP = "GateHash"
+-- Studio refuses .Source assignments of this many characters or more; UpdateSourceAsync takes them.
+local SOURCE_LIMIT = 200000
 local POLL_SECONDS = 0.5
 local PORT = tonumber(plugin:GetSetting("GatePort")) or 34880
 local BASE = "http://127.0.0.1:" .. PORT .. "/gate/"
@@ -78,6 +80,7 @@ end
 local tracked: { [Instance]: boolean } = {}
 local sentSource: { [Instance]: string } = {}
 local sentKey: { [Instance]: string } = {}
+local sentStamp: { [Instance]: string | false } = {} -- false = sent without a stamp
 local sentId: { [Instance]: number } = {}
 -- Ids of deleted scripts not yet acknowledged by gate serve; resent until a post succeeds.
 local pendingRemoved: { [number]: boolean } = {}
@@ -231,6 +234,7 @@ local function begin(): boolean
 	everConnected = true
 	table.clear(sentSource)
 	table.clear(sentKey)
+	table.clear(sentStamp)
 	table.clear(sentId)
 	table.clear(pendingRemoved)
 	lastProblem = nil
@@ -272,6 +276,7 @@ local function post(forSession: string, batch: { any }, insts: { Instance }, key
 	for i, inst in insts do
 		sentSource[inst] = batch[i].source
 		sentKey[inst] = keys[i]
+		sentStamp[inst] = batch[i].stamp or false
 		sentId[inst] = batch[i].id
 	end
 	if type(v) == "table" and v.errors and #v.errors > 0 then
@@ -318,19 +323,21 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 			tracked[s] = nil
 			if sentId[s] then
 				pendingRemoved[sentId[s]] = true
-				sentSource[s], sentKey[s], sentId[s] = nil, nil, nil
+				sentSource[s], sentKey[s], sentStamp[s], sentId[s] = nil, nil, nil, nil
 			end
 		else
 			local okSrc, src = pcall(function()
 				return (s :: any).Source
 			end)
-			if okSrc and (src ~= sentSource[s] or key ~= sentKey[s]) then
-				local stamp = s:GetAttribute(STAMP)
+			local stamp = s:GetAttribute(STAMP)
+			stamp = if type(stamp) == "string" then stamp else nil
+			-- a push that finds Studio already holding its text changes only the stamp: send that too
+			if okSrc and (src ~= sentSource[s] or key ~= sentKey[s] or (stamp or false) ~= sentStamp[s]) then
 				table.insert(batch, {
 					id = idOf(s),
 					chain = chain,
 					runContext = runContextOf(s),
-					stamp = if type(stamp) == "string" then stamp else nil,
+					stamp = stamp,
 					source = src,
 				})
 				table.insert(insts, s)
@@ -442,11 +449,26 @@ local function applyOp(op: any): (string?, boolean?)
 			if not okNew then
 				return "can't create a " .. tostring(op.class)
 			end
-			inst.Name = path[#path];
-			(inst :: any).Source = op.source
-			inst:SetAttribute(STAMP, op.stamp)
+			inst.Name = path[#path]
+			if #op.source < SOURCE_LIMIT then
+				(inst :: any).Source = op.source
+				inst:SetAttribute(STAMP, op.stamp)
+				inst.Parent = parent
+				return nil
+			end
+			-- Too big for .Source: parent it empty, then write through ScriptEditorService.
 			inst.Parent = parent
-			return nil
+			local okBig, bigErr = pcall(function()
+				ScriptEditorService:UpdateSourceAsync(inst, function(): string
+					return op.source
+				end)
+			end)
+			if okBig and sourceOf(inst) == op.source then
+				inst:SetAttribute(STAMP, op.stamp)
+				return nil
+			end
+			inst:Destroy()
+			return "couldn't write a " .. #op.source .. "-character script: " .. tostring(bigErr)
 		end
 		if existing.ClassName ~= op.class then
 			return "is a " .. existing.ClassName .. " in Studio, not a " .. op.class
@@ -463,9 +485,9 @@ local function applyOp(op: any): (string?, boolean?)
 			return nil
 		end
 		local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, existing)
-		if not (okDoc and doc) then
+		if not (okDoc and doc) and #op.source < SOURCE_LIMIT then
 			-- Not open in any editor: a plain compare-and-swap, checked above with no yield
-			-- since, so nothing can land in between.
+			-- since, so nothing can land in between. (Bigger scripts take the path below.)
 			local okSet, setErr = pcall(function()
 				(existing :: any).Source = op.source
 			end)
@@ -475,7 +497,7 @@ local function applyOp(op: any): (string?, boolean?)
 			existing:SetAttribute(STAMP, op.stamp)
 			return nil
 		end
-		-- Open in an editor: compare-and-swap against the live document. The callback runs with
+		-- Open in an editor, or too big for .Source: compare-and-swap against the document. The callback runs with
 		-- the document's text and nothing can land between its compare and its return.
 		local changed, wrote = false, false
 		local okUpd, err = pcall(function()
