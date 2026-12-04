@@ -62,9 +62,33 @@
 //!   new instance is a Folder marked `GateFolder`, or a script with `source` and `stamp`.
 //!   Children keep their ids; their chains change, so the plugin re-sends them.
 //!
-//! Copies (CLI only, no protocol change; see `studios`): `POST /gate/studio/up {id}`,
-//! `POST /gate/studio/down {id}`, `GET /gate/copies`. They run outside the Gate lock. Serve holds
-//! every copy Studio's job, runs the watchdog every 5 s, and stops them all when it stops.
+//! Copies (CLI, see `studios`): `POST /gate/studio/up {id}`, `POST /gate/studio/down {id}`,
+//! `GET /gate/copies`. They run outside the Gate lock. Serve holds every copy Studio's job, runs
+//! the watchdog every 5 s, and stops them all when it stops.
+//!
+//! Protocol 5 adds copy sessions. A session belongs to a [`Target`]: `Place(placeId)` or
+//! `Copy(id)`; sessions, in-flight jobs and push counters are keyed by it.
+//! - `begin` gains `copy: {id, sourcePlace}`, which the plugin sends whenever
+//!   `ServerStorage.GateCopy` is set (with `GateCopySourcePlace`). Refused (409): PlaceId 0
+//!   without `copy` (an unpublished place); PlaceId != 0 *with* `copy` (a copy pretending to be
+//!   the place, or a copy published over it: remove the attribute, never publish from a copy);
+//!   a copy id not in `~/.gate/copies.json`, or made of another place than the marker says; a
+//!   copy whose session is live from another Studio; a serve that runs no copies. A good copy
+//!   begin calls `Studios::copy_began` (state `up`, `bootMs`).
+//! - Copy sessions upload scripts like places (pushes plan against them) but never commit to
+//!   the mirror. Every request from one is a heartbeat for the copy; edits and pushes reset its
+//!   idle time. Once a copy Studio serve started finishes its first upload, serve pushes the
+//!   copy's project (`gate copy new` recorded it; else `<worktree>/default.project.json`) into
+//!   it, once per launch (`firstPush` in `gate copy list`).
+//! - `POST /gate/push` gains `copy: "<id>"`: plan against that copy's session instead of a place.
+//!   The project's `servePlaceIds` must list the copy's source place; it needn't be a served
+//!   project. 409 `retry: true` while the copy's Studio is still booting. Reports gain
+//!   `target` (`"copy:<id>"` or `"place:<id>"`) and `copy`; `placeId` is null for a copy.
+//! - `GET /gate/outbox` can answer `{job: null, op: "quit"}` in a copy whose Studio serve is
+//!   stopping: the plugin closes Studio (only in a copy, never saving), and may report how it
+//!   went with `POST /gate/quitting {session, closed, error?}`.
+//! - The plugin keeps polling the outbox every 0.5 s and posts `scripts` at least every 10 s;
+//!   any of them is the heartbeat.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -123,10 +147,47 @@ impl Pending {
     }
 }
 
+/// What a plugin session is: a real place, or a local copy serve made.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Target {
+    Place(u64),
+    Copy(String),
+}
+
+impl Target {
+    pub fn place(&self) -> Option<u64> {
+        match self {
+            Target::Place(p) => Some(*p),
+            Target::Copy(_) => None,
+        }
+    }
+
+    pub fn copy(&self) -> Option<&str> {
+        match self {
+            Target::Copy(id) => Some(id),
+            Target::Place(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Target {
+    /// `place:<id>` or `copy:<id>`, as `--json` reports it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Target::Place(p) => write!(f, "place:{p}"),
+            Target::Copy(id) => write!(f, "copy:{id}"),
+        }
+    }
+}
+
 pub struct Session {
     pub id: String,
     pub client: String,
+    pub target: Target,
+    /// `game.PlaceId` (0 in a copy).
     pub place_id: u64,
+    /// The place a copy was made of.
+    pub source_place: Option<u64>,
     pub place_name: String,
     pub user_id: Option<u64>,
     pub place: Place,
@@ -198,7 +259,7 @@ pub enum JobState {
 
 pub struct Job {
     pub id: u64,
-    pub place_id: u64,
+    pub target: Target,
     pub ops: Vec<Op>,
     pub refused: Vec<Refusal>,
     pub unchanged: usize,
@@ -249,7 +310,8 @@ impl Job {
             }
         }
         json!({
-            "dryRun": false, "job": self.id, "state": self.state, "placeId": self.place_id,
+            "dryRun": false, "job": self.id, "state": self.state, "placeId": self.target.place(),
+            "target": self.target.to_string(), "copy": self.target.copy(),
             "ops": self.ops.len(), "applied": applied,
             "failed": failed, "refused": self.refused, "unchanged": self.unchanged + existed,
             "merged": self.merged, "error": self.error, "project": self.project, "late": self.late,
@@ -302,12 +364,22 @@ fn common_dir(file: &Path) -> Option<PathBuf> {
     canonical(&dir).ok()
 }
 
-/// The push request body: `{project, adopt, force, dryRun?, place?}`.
+/// The push request body: `{project, adopt, force, dryRun?, place?, copy?}`.
 struct PushRequest {
     project: PathBuf,
     opts: PushOpts,
     dry_run: bool,
     place: Option<u64>,
+    copy: Option<String>,
+}
+
+/// A copy as push routing sees it.
+struct CopyView {
+    source: Option<u64>,
+    /// A live, fully uploaded session.
+    connected: bool,
+    /// Its Studio is starting, or its plugin is still uploading: worth waiting for.
+    starting: bool,
 }
 
 /// What routing a push needs from the Gate, taken under the lock.
@@ -315,11 +387,13 @@ struct PushView {
     served: Vec<Served>,
     /// Places with a live, fully uploaded session.
     connected: Vec<u64>,
+    /// The copy the push names, if any.
+    copy: Option<CopyView>,
 }
 
-/// Where a push goes.
-struct Target {
-    place: u64,
+/// Where a push goes, and what it delivers.
+struct Route {
+    target: Target,
     project: PathBuf,
 }
 
@@ -327,7 +401,7 @@ struct Target {
 struct PushSnapshot {
     share: bool,
     session: String,
-    place_id: u64,
+    target: Target,
     place: Place,
     /// Pushes installed for this place so far; a change means the plan is stale.
     landed: u64,
@@ -357,11 +431,45 @@ fn push_request(body: &[u8]) -> Result<PushRequest, (u16, Value)> {
         opts,
         dry_run: v.get("dryRun").and_then(Value::as_bool).unwrap_or(false),
         place: v.get("place").and_then(Value::as_u64),
+        copy: v.get("copy").and_then(Value::as_str).filter(|c| !c.is_empty()).map(String::from),
     })
 }
 
+/// Checks a push into copy `id`: its Studio is connected, and the project is one for the
+/// copy's place. Reads the project file, so never call it with the Gate lock held.
+fn route_copy(view: &PushView, requested: &Path, id: &str) -> Result<Route, (u16, Value)> {
+    let project = canonical(requested)
+        .map_err(|e| refuse(400, format!("project file {}: {e}. Pass --project <file> with the project to push", requested.display())))?;
+    let not_up = || {
+        refuse(
+            409,
+            format!("copy {id} has no Studio connected. Start it with gate studio up {id} (gate copy list shows the copies), or push into the shared place with --shared"),
+        )
+    };
+    let Some(c) = view.copy.as_ref() else { return Err(not_up()) };
+    if !c.connected {
+        if c.starting {
+            return Err(retry(format!("copy {id}'s Studio is still starting; the push goes in once its Gate plugin has connected")));
+        }
+        return Err(not_up());
+    }
+    let ids = crate::project::serve_place_ids(&project).map_err(|e| refuse(400, e))?;
+    if let Some(src) = c.source {
+        if !ids.contains(&src) {
+            return Err(refuse(
+                400,
+                format!(
+                    "copy {id} is a copy of place {src}, but {} lists servePlaceIds {ids:?}. Push the project for place {src} (--project), or add {src} to its servePlaceIds",
+                    project.display()
+                ),
+            ));
+        }
+    }
+    Ok(Route { target: Target::Copy(id.to_string()), project })
+}
+
 /// Picks the place a project goes to. Runs git, so never call it with the Gate lock held.
-fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Target, (u16, Value)> {
+fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route, (u16, Value)> {
     if view.served.is_empty() {
         return Err(refuse(
             409,
@@ -406,7 +514,7 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Target
     let candidates: Vec<u64> = view.connected.iter().copied().filter(allowed).collect();
     if let Some(p) = place {
         if candidates.contains(&p) {
-            return Ok(Target { place: p, project });
+            return Ok(Route { target: Target::Place(p), project });
         }
         if !view.connected.contains(&p) {
             return Err(refuse(
@@ -432,11 +540,11 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Target
                 view.connected
             ),
         )),
-        1 => Ok(Target { place: candidates[0], project }),
+        1 => Ok(Route { target: Target::Place(candidates[0]), project }),
         _ => {
             let bound: Vec<u64> = candidates.iter().copied().filter(|p| same.is_some_and(|s| s.places.contains(p))).collect();
             if bound.len() == 1 {
-                return Ok(Target { place: bound[0], project });
+                return Ok(Route { target: Target::Place(bound[0]), project });
             }
             Err(refuse(
                 409,
@@ -448,7 +556,7 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Target
 
 /// Loads the project and plans the push. Runs git (possibly a network fetch for a missing
 /// base), so never call it with the Gate lock held.
-fn plan_push(snap: &PushSnapshot, target: &Target, opts: PushOpts, dry_run: bool) -> Result<deliver::PlanOut, (u16, Value)> {
+fn plan_push(snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool) -> Result<deliver::PlanOut, (u16, Value)> {
     let desired = crate::project::load(&target.project).map_err(|e| refuse(400, e))?;
     let objects = Objects::for_project(&target.project, snap.share);
     let plan = deliver::plan(&desired, &snap.place, &objects, opts);
@@ -461,7 +569,7 @@ fn plan_push(snap: &PushSnapshot, target: &Target, opts: PushOpts, dry_run: bool
 }
 
 /// The answer to a `dryRun` push: the job report's shape, plus `plan`, with nothing queued.
-fn dry_report(target: &Target, plan: &deliver::PlanOut) -> Value {
+fn dry_report(route: &Route, plan: &deliver::PlanOut) -> Value {
     let ops: Vec<Value> = plan
         .ops
         .iter()
@@ -471,9 +579,10 @@ fn dry_report(target: &Target, plan: &deliver::PlanOut) -> Value {
         })
         .collect();
     json!({
-        "dryRun": true, "job": null, "state": "planned", "placeId": target.place,
+        "dryRun": true, "job": null, "state": "planned", "placeId": route.target.place(),
+        "target": route.target.to_string(), "copy": route.target.copy(),
         "ops": plan.ops.len(), "plan": ops, "applied": 0, "failed": [], "refused": plan.refused,
-        "unchanged": plan.unchanged, "merged": plan.merged, "error": null, "project": target.project, "late": false,
+        "unchanged": plan.unchanged, "merged": plan.merged, "error": null, "project": route.project, "late": false,
     })
 }
 
@@ -484,12 +593,12 @@ pub fn push(gate: &Mutex<Gate>, body: &[u8]) -> (u16, Value) {
         Ok(r) => r,
         Err(e) => return e,
     };
-    let view = gate.lock().unwrap().push_view();
-    let target = match route(&view, &req.project, req.place) {
+    let view = gate.lock().unwrap().push_view(req.copy.as_deref());
+    let target = match pick_route(&view, &req) {
         Ok(t) => t,
         Err(e) => return e,
     };
-    let snap = match gate.lock().unwrap().push_snapshot(target.place, req.dry_run) {
+    let snap = match gate.lock().unwrap().push_snapshot(&target.target, req.dry_run) {
         Ok(s) => s,
         Err(e) => return e,
     };
@@ -497,6 +606,13 @@ pub fn push(gate: &Mutex<Gate>, body: &[u8]) -> (u16, Value) {
         Ok(plan) if req.dry_run => (200, dry_report(&target, &plan)),
         Ok(plan) => gate.lock().unwrap().install(&snap, target, plan),
         Err(e) => e,
+    }
+}
+
+fn pick_route(view: &PushView, req: &PushRequest) -> Result<Route, (u16, Value)> {
+    match &req.copy {
+        Some(id) => route_copy(view, &req.project, id),
+        None => route(view, &req.project, req.place),
     }
 }
 
@@ -532,13 +648,13 @@ pub struct Gate {
     pub projects: Vec<Served>,
     /// Push `refs/gate/bases` to origin after each push (`--share-bases`).
     pub share_bases: bool,
-    /// The push in flight (queued or sent) per place.
-    jobs: BTreeMap<u64, Job>,
+    /// The push in flight (queued or sent) per target.
+    jobs: BTreeMap<Target, Job>,
     /// Finished jobs by id, the last `HISTORY` of them.
     history: BTreeMap<u64, Job>,
     next_job: u64,
-    /// Pushes installed per place.
-    landed: BTreeMap<u64, u64>,
+    /// Pushes installed per target.
+    landed: BTreeMap<Target, u64>,
     /// Places this gate serves. Empty means any (mirror-only serves without --place).
     pub places: Vec<u64>,
     pub quiet: Duration,
@@ -546,8 +662,9 @@ pub struct Gate {
     pub push: bool,
     /// Mirror branches committed since the last `git push`.
     push_owed: BTreeSet<String>,
-    /// One session per place.
-    pub sessions: BTreeMap<u64, Session>,
+    /// One session per target (a place, or a copy).
+    pub sessions: BTreeMap<Target, Session>,
+    /// Mirror stats per place (copies have no mirror).
     stats: BTreeMap<u64, PlaceStats>,
     /// The most recent mirror error of any place (cleared by the next good commit).
     pub last_error: Option<String>,
@@ -557,6 +674,18 @@ pub struct Gate {
     pub studios: Option<Arc<crate::studios::Studios>>,
     /// Why this serve runs no copies (another serve does); copy routes answer 409 with it.
     pub copies_elsewhere: Option<String>,
+    /// Copies whose plugin just finished its first upload: (id, project) to push into them.
+    /// `serve` takes them and pushes outside the lock.
+    first_pushes: Vec<(String, PathBuf)>,
+}
+
+/// The `copy` part of a protocol 5 `begin`: the copy's `ServerStorage` marker.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CopyMarker {
+    id: String,
+    #[serde(default)]
+    source_place: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -570,6 +699,8 @@ struct Begin {
     user_id: Option<u64>,
     #[serde(default)]
     client: String,
+    #[serde(default)]
+    copy: Option<CopyMarker>,
 }
 
 #[derive(Deserialize)]
@@ -594,6 +725,15 @@ const LIVE: Duration = Duration::from_secs(30);
 /// "A.B" covers "A.B" and "A.B.C" (segment-wise, as Coord does).
 pub fn covers(claim: &str, path: &str) -> bool {
     claim == path || (path.len() > claim.len() && path.starts_with(claim) && path.as_bytes()[claim.len()] == b'.')
+}
+
+/// The project a copy's first push delivers: the one `gate copy new` recorded, else
+/// `<worktree>/default.project.json` when it exists.
+fn copy_project(c: &crate::copies::CopyEntry) -> Option<PathBuf> {
+    c.project
+        .clone()
+        .filter(|p| p.is_file())
+        .or_else(|| c.worktree.as_ref().map(|w| w.join("default.project.json")).filter(|p| p.is_file()))
 }
 
 impl Gate {
@@ -623,6 +763,7 @@ impl Gate {
             sessions_started: 0,
             studios: None,
             copies_elsewhere: None,
+            first_pushes: vec![],
         }
     }
 
@@ -650,11 +791,11 @@ impl Gate {
                     Ok(r) => r,
                     Err(e) => return e,
                 };
-                let target = match route(&self.push_view(), &req.project, req.place) {
+                let target = match pick_route(&self.push_view(req.copy.as_deref()), &req) {
                     Ok(t) => t,
                     Err(e) => return e,
                 };
-                let snap = match self.push_snapshot(target.place, req.dry_run) {
+                let snap = match self.push_snapshot(&target.target, req.dry_run) {
                     Ok(s) => s,
                     Err(e) => return e,
                 };
@@ -673,12 +814,80 @@ impl Gate {
                 Ok(v) => self.applied(v),
                 Err(e) => (400, json!({"error": format!("bad applied: {e}")})),
             },
+            ("POST", "/gate/quitting") => match serde_json::from_slice::<Value>(body) {
+                Ok(v) => self.quitting(v),
+                Err(e) => (400, json!({"error": format!("bad quitting: {e}")})),
+            },
             _ => (404, json!({"error": format!("no route {method} {path}")})),
         }
     }
 
-    fn place_of_session(&self, id: &str) -> Option<u64> {
-        self.sessions.values().find(|s| s.id == id).map(|s| s.place_id)
+    fn target_of_session(&self, id: &str) -> Option<Target> {
+        self.sessions.values().find(|s| s.id == id).map(|s| s.target.clone())
+    }
+
+    /// A request from a copy's plugin: tell the supervisor it is alive.
+    fn heard(&self, target: &Target) {
+        if let (Some(id), Some(st)) = (target.copy(), &self.studios) {
+            st.heartbeat(id);
+        }
+    }
+
+    /// A push or an edit in a copy: not idle.
+    fn touched(&self, target: &Target) {
+        if let (Some(id), Some(st)) = (target.copy(), &self.studios) {
+            st.touch(id);
+        }
+    }
+
+    /// Checks a copy's `begin`; Err is the refusal.
+    fn check_copy_begin(&self, b: &Begin, m: &CopyMarker) -> Result<crate::copies::CopyEntry, (u16, Value)> {
+        if b.place_id != 0 {
+            return Err(refuse(
+                409,
+                format!(
+                    "place {} carries ServerStorage.GateCopy = {:?}, the marker of a local gate copy, so gate won't serve it: either this is a copy pretending to be the place, or a copy was published or saved over the place. If this really is the shared place, remove the GateCopy and GateCopySourcePlace attributes from ServerStorage. Never publish, or save to Roblox, from a copy",
+                    b.place_id, m.id
+                ),
+            ));
+        }
+        let Some(st) = &self.studios else {
+            let why = self.copies_elsewhere.clone().unwrap_or_else(|| "this gate serve runs no copies".into());
+            return Err(refuse(409, format!("this Studio has copy {} open, but {why}", m.id)));
+        };
+        let entry = match st.copies.get(&m.id) {
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                return Err(refuse(
+                    409,
+                    format!(
+                        "this Studio has a file marked as copy {:?}, which gate didn't make (it isn't in ~/.gate/copies.json). Make copies with gate copy new; don't copy gate-*.rbxl files by hand",
+                        m.id
+                    ),
+                ))
+            }
+            Err(e) => return Err(refuse(500, e)),
+        };
+        if let Some(src) = m.source_place {
+            if src != entry.source_place {
+                return Err(refuse(
+                    409,
+                    format!(
+                        "this file says it is copy {} of place {src}, but gate made copy {} of place {}. Remove the copy (gate copy rm {}) and make it again",
+                        m.id, m.id, entry.source_place, m.id
+                    ),
+                ));
+            }
+        }
+        if let Some(s) = self.sessions.get(&Target::Copy(m.id.clone())) {
+            if s.live() && s.client != b.client {
+                return Err(refuse(
+                    409,
+                    format!("another Studio is connected as copy {} right now; one Studio per copy (gate copy list shows the one gate runs)", m.id),
+                ));
+            }
+        }
+        Ok(entry)
     }
 
     fn begin(&mut self, b: Begin) -> (u16, Value) {
@@ -693,51 +902,71 @@ impl Gate {
                 json!({"error": format!("plugin speaks protocol {}, gate speaks {}; {todo}", b.protocol, crate::PROTOCOL)}),
             );
         }
-        if b.place_id == 0 {
-            return (409, json!({"error": "this place isn't published (PlaceId 0); gate serves published places only"}));
-        }
-        if !self.places.is_empty() && !self.places.contains(&b.place_id) {
-            return (
-                409,
-                json!({"error": format!("this gate serves places {:?}, not {}; add {} to a project's servePlaceIds and restart gate serve", self.places, b.place_id, b.place_id)}),
-            );
-        }
-        if let Some(s) = self.sessions.get(&b.place_id) {
-            if s.live() && s.client != b.client {
-                return (
-                    409,
-                    json!({"error": format!("another Studio is connected to {} through this gate right now; one Studio per place", label(s))}),
-                );
+        let (target, source_place) = match &b.copy {
+            Some(m) => match self.check_copy_begin(&b, m) {
+                Ok(entry) => (Target::Copy(m.id.clone()), Some(entry.source_place)),
+                Err(e) => return e,
+            },
+            None => {
+                if b.place_id == 0 {
+                    return (
+                        409,
+                        json!({"error": "this place isn't published (PlaceId 0) and isn't a gate copy; gate serves published places and copies made by gate copy new"}),
+                    );
+                }
+                if !self.places.is_empty() && !self.places.contains(&b.place_id) {
+                    return (
+                        409,
+                        json!({"error": format!("this gate serves places {:?}, not {}; add {} to a project's servePlaceIds and restart gate serve", self.places, b.place_id, b.place_id)}),
+                    );
+                }
+                if let Some(s) = self.sessions.get(&Target::Place(b.place_id)) {
+                    if s.live() && s.client != b.client {
+                        return (
+                            409,
+                            json!({"error": format!("another Studio is connected to {} through this gate right now; one Studio per place", label(s))}),
+                        );
+                    }
+                }
+                (Target::Place(b.place_id), None)
             }
-        }
-        // Don't drop what the old session had waiting.
-        if self.sessions.get(&b.place_id).is_some_and(|s| s.initial_done && s.dirty) {
-            let msg = change_message(&self.sessions[&b.place_id]);
-            self.commit_now(b.place_id, msg);
-        }
-        if let Some(m) = &self.mirror {
-            // Commits switch branches themselves; switching now shows the place's branch early.
-            // A failure here (uncommitted mirror files) is retried by the first commit.
-            if let Err(e) = m.ensure_branch(&format!("studio/{}", b.place_id)) {
-                self.stats.entry(b.place_id).or_default().last_error = Some(e.clone());
-                self.last_error = Some(e);
+        };
+        if let Target::Place(place_id) = target {
+            // Don't drop what the old session had waiting.
+            if self.sessions.get(&target).is_some_and(|s| s.initial_done && s.dirty) {
+                let msg = change_message(&self.sessions[&target]);
+                self.commit_now(&target, msg);
+            }
+            if let Some(m) = &self.mirror {
+                // Commits switch branches themselves; switching now shows the place's branch early.
+                // A failure here (uncommitted mirror files) is retried by the first commit.
+                if let Err(e) = m.ensure_branch(&format!("studio/{place_id}")) {
+                    self.stats.entry(place_id).or_default().last_error = Some(e.clone());
+                    self.last_error = Some(e);
+                }
             }
         }
         // A job sent to the old session may never be reported: close it (a late report from
         // that session is still taken, see `applied`).
-        if let Some(mut j) = self.jobs.remove(&b.place_id) {
+        if let Some(mut j) = self.jobs.remove(&target) {
             j.give_up("Studio reconnected before the push was applied; push again");
             self.archive(j);
         }
+        let held = match (&target, &self.studios) {
+            (Target::Copy(id), Some(st)) => st.copy_began(id),
+            _ => false,
+        };
         self.sessions_started += 1;
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let id = format!("{:x}-{}", nanos, self.sessions_started);
         self.sessions.insert(
-            b.place_id,
+            target.clone(),
             Session {
                 id: id.clone(),
                 client: b.client,
+                target: target.clone(),
                 place_id: b.place_id,
+                source_place,
                 place_name: b.place_name,
                 user_id: b.user_id,
                 place: Place::default(),
@@ -752,14 +981,19 @@ impl Gate {
                 last_seen: Instant::now(),
             },
         );
-        (200, json!({"ok": true, "session": id}))
+        let mut v = json!({"ok": true, "session": id, "target": target.to_string()});
+        if target.copy().is_some() {
+            v["held"] = json!(held);
+        }
+        (200, v)
     }
 
     fn scripts(&mut self, m: Scripts) -> (u16, Value) {
-        let Some(place_id) = self.place_of_session(&m.session) else {
+        let Some(target) = self.target_of_session(&m.session) else {
             return (409, json!({"error": "unknown session"}));
         };
-        let s = self.sessions.get_mut(&place_id).unwrap();
+        self.heard(&target);
+        let s = self.sessions.get_mut(&target).unwrap();
         s.last_seen = Instant::now();
         // Claims first, so credit goes to whoever held the path when this change arrived.
         if let Some(c) = m.claims {
@@ -828,15 +1062,26 @@ impl Gate {
             }
         }
         let count = s.place.scripts.len();
+        let mut first_upload = false;
+        let edited = touched && s.initial_done;
         if m.initial_done && !s.initial_done {
             s.initial_done = true;
             s.snapshot_pending = true;
+            first_upload = true;
             let msg = snapshot_message(s);
-            self.commit_now(place_id, msg);
-        } else if touched && s.initial_done {
+            self.commit_now(&target, msg);
+        } else if edited {
             s.mark_dirty();
         }
-        let st = self.stats.get(&place_id);
+        if let Target::Copy(id) = &target {
+            if edited {
+                self.touched(&target);
+            }
+            if first_upload {
+                self.queue_first_push(id);
+            }
+        }
+        let st = target.place().and_then(|p| self.stats.get(&p));
         (
             200,
             json!({"ok": errors.is_empty(), "scripts": count, "errors": errors,
@@ -844,11 +1089,32 @@ impl Gate {
         )
     }
 
+    /// The plugin in copy `id` finished its first upload: once per launch of a Studio serve
+    /// holds, queue the push of the copy's project into it.
+    fn queue_first_push(&mut self, id: &str) {
+        let Some(st) = self.studios.clone() else { return };
+        if !st.take_first_push(id) {
+            return;
+        }
+        match st.copies.get(id).ok().flatten().as_ref().and_then(copy_project) {
+            Some(p) => self.first_pushes.push((id.to_string(), p)),
+            None => st.set_first_push(
+                id,
+                json!({"state": "skipped", "error": "the copy records no project and its worktree has no default.project.json: push yourself (gate push --copy <id> --project <file>)"}),
+            ),
+        }
+    }
+
+    /// The first pushes due (see [`Gate::first_pushes`]); `serve` runs them outside the lock.
+    pub fn take_first_pushes(&mut self) -> Vec<(String, PathBuf)> {
+        std::mem::take(&mut self.first_pushes)
+    }
+
     /// Commits pending snapshots or changes when it's time, and fails pushes Studio dropped.
     pub fn tick(&mut self) {
         let mut expired = vec![];
-        for (place, j) in &self.jobs {
-            let gone = !self.sessions.get(place).is_some_and(Session::live);
+        for (target, j) in &self.jobs {
+            let gone = !self.sessions.get(target).is_some_and(Session::live);
             let why = match j.state {
                 JobState::Sent if j.sent_at.is_some_and(|t| t.elapsed() > JOB_TIMEOUT) => {
                     Some("Studio didn't report back on the push. Check `gate status` (is the place still connected?), then push again")
@@ -858,35 +1124,37 @@ impl Gate {
                 _ => None,
             };
             if let Some(why) = why {
-                expired.push((*place, why));
+                expired.push((target.clone(), why));
             }
         }
-        for (place, why) in expired {
-            let mut j = self.jobs.remove(&place).unwrap();
+        for (target, why) in expired {
+            let mut j = self.jobs.remove(&target).unwrap();
             j.give_up(why);
             self.archive(j);
         }
-        let due: Vec<(u64, String)> = self
+        let due: Vec<(Target, String)> = self
             .sessions
             .values()
             .filter(|s| s.initial_done && s.dirty)
             .filter(|s| s.last_change.elapsed() >= self.quiet || s.first_dirty.is_some_and(|t| t.elapsed() >= self.max_wait))
-            .map(|s| (s.place_id, if s.snapshot_pending { snapshot_message(s) } else { change_message(s) }))
+            .map(|s| (s.target.clone(), if s.snapshot_pending { snapshot_message(s) } else { change_message(s) }))
             .collect();
-        for (place, msg) in due {
-            self.commit_now(place, msg);
+        for (target, msg) in due {
+            self.commit_now(&target, msg);
         }
     }
 
     /// Writes one place to the mirror on its own branch and commits it. Runs under the
-    /// serve's lock, so places take turns with the shared working tree.
-    fn commit_now(&mut self, place_id: u64, message: String) {
-        let Some(s) = self.sessions.get_mut(&place_id) else { return };
-        let Some(mirror) = &self.mirror else {
+    /// serve's lock, so places take turns with the shared working tree. A copy is never
+    /// committed: the mirror is the shared place's history.
+    fn commit_now(&mut self, target: &Target, message: String) {
+        let Some(s) = self.sessions.get_mut(target) else { return };
+        let (Some(mirror), Target::Place(place_id)) = (&self.mirror, target) else {
             s.snapshot_pending = false;
             s.clear_pending();
             return;
         };
+        let place_id = *place_id;
         let plan = s.place.plan();
         let place_json = serde_json::to_string_pretty(&json!({
             "placeId": s.place_id,
@@ -937,55 +1205,67 @@ impl Gate {
         self.jobs.values().find(|j| j.id == id).or_else(|| self.history.get(&id))
     }
 
-    /// A place's in-flight job, else its last finished one.
-    fn latest_job(&self, place: u64) -> Option<&Job> {
-        self.jobs.get(&place).or_else(|| self.history.values().rev().find(|j| j.place_id == place))
+    /// A target's in-flight job, else its last finished one.
+    fn latest_job(&self, target: &Target) -> Option<&Job> {
+        self.jobs.get(target).or_else(|| self.history.values().rev().find(|j| &j.target == target))
     }
 
-    fn push_view(&self) -> PushView {
+    fn push_view(&self, copy: Option<&str>) -> PushView {
+        let copy = copy.map(|id| {
+            let t = Target::Copy(id.to_string());
+            let s = self.sessions.get(&t).filter(|s| s.live());
+            let booting = self.studios.as_ref().is_some_and(|st| st.hold(id) == crate::studios::Hold::Booting);
+            CopyView {
+                source: s.and_then(|s| s.source_place),
+                connected: s.is_some_and(|s| s.initial_done),
+                starting: booting || s.is_some_and(|s| !s.initial_done),
+            }
+        });
         PushView {
             served: self.projects.clone(),
-            connected: self.sessions.values().filter(|s| s.initial_done && s.live()).map(|s| s.place_id).collect(),
+            connected: self.sessions.values().filter(|s| s.initial_done && s.live()).filter_map(|s| s.target.place()).collect(),
+            copy,
         }
     }
 
-    fn push_snapshot(&self, place: u64, dry_run: bool) -> Result<PushSnapshot, (u16, Value)> {
+    fn push_snapshot(&self, target: &Target, dry_run: bool) -> Result<PushSnapshot, (u16, Value)> {
         if !dry_run {
-            if let Some(j) = self.jobs.get(&place) {
-                return Err(retry(format!("push {} to place {place} is still being applied", j.id)));
+            if let Some(j) = self.jobs.get(target) {
+                return Err(retry(format!("push {} to {target} is still being applied", j.id)));
             }
         }
-        let Some(s) = self.sessions.get(&place).filter(|s| s.initial_done && s.live()) else {
-            return Err(retry(format!("Studio for place {place} disconnected while gate looked; push again")));
+        let Some(s) = self.sessions.get(target).filter(|s| s.initial_done && s.live()) else {
+            return Err(retry(format!("Studio for {target} disconnected while gate looked; push again")));
         };
         Ok(PushSnapshot {
             share: self.share_bases,
             session: s.id.clone(),
-            place_id: place,
+            target: target.clone(),
             place: s.place.clone(),
-            landed: self.landed.get(&place).copied().unwrap_or(0),
+            landed: self.landed.get(target).copied().unwrap_or(0),
         })
     }
 
     /// Installs a plan made from `snap`, unless Studio reconnected or another push to the same
-    /// place was installed while it was being made.
-    fn install(&mut self, snap: &PushSnapshot, target: Target, plan: deliver::PlanOut) -> (u16, Value) {
-        let place = snap.place_id;
-        if !self.sessions.get(&place).is_some_and(|s| s.id == snap.session) {
+    /// target was installed while it was being made.
+    fn install(&mut self, snap: &PushSnapshot, route: Route, plan: deliver::PlanOut) -> (u16, Value) {
+        let target = snap.target.clone();
+        if !self.sessions.get(&target).is_some_and(|s| s.id == snap.session) {
             return retry("Studio reconnected while gate planned the push; push again");
         }
-        if let Some(j) = self.jobs.get(&place) {
-            return retry(format!("push {} to place {place} is still being applied", j.id));
+        if let Some(j) = self.jobs.get(&target) {
+            return retry(format!("push {} to {target} is still being applied", j.id));
         }
-        if self.landed.get(&place).copied().unwrap_or(0) != snap.landed {
+        if self.landed.get(&target).copied().unwrap_or(0) != snap.landed {
             return retry("another push to this place landed while this one was planned; push again");
         }
-        *self.landed.entry(place).or_default() += 1;
+        *self.landed.entry(target.clone()).or_default() += 1;
+        self.touched(&target);
         self.next_job += 1;
         let state = if plan.ops.is_empty() { JobState::Done } else { JobState::Queued };
         let job = Job {
             id: self.next_job,
-            place_id: place,
+            target: target.clone(),
             ops: plan.ops,
             refused: plan.refused,
             unchanged: plan.unchanged,
@@ -995,7 +1275,7 @@ impl Gate {
             sent_session: None,
             results: vec![],
             error: None,
-            project: target.project,
+            project: route.project,
             late_ok: false,
             late: false,
         };
@@ -1003,17 +1283,24 @@ impl Gate {
         if job.state == JobState::Done {
             self.archive(job);
         } else {
-            self.jobs.insert(place, job);
+            self.jobs.insert(target, job);
         }
         (200, report)
     }
 
     fn outbox(&mut self, session: &str) -> (u16, Value) {
-        let Some(place) = self.place_of_session(session) else {
+        let Some(target) = self.target_of_session(session) else {
             return (409, json!({"error": "unknown session"}));
         };
-        self.sessions.get_mut(&place).unwrap().last_seen = Instant::now();
-        match self.jobs.get_mut(&place).filter(|j| j.state == JobState::Queued) {
+        self.heard(&target);
+        self.sessions.get_mut(&target).unwrap().last_seen = Instant::now();
+        // Serve is stopping this copy's Studio: closing comes before any push.
+        if let (Some(id), Some(st)) = (target.copy(), &self.studios) {
+            if st.quit_wanted(id) {
+                return (200, json!({"job": null, "op": "quit"}));
+            }
+        }
+        match self.jobs.get_mut(&target).filter(|j| j.state == JobState::Queued) {
             Some(j) => {
                 j.state = JobState::Sent;
                 j.sent_at = Some(Instant::now());
@@ -1026,13 +1313,16 @@ impl Gate {
 
     fn applied(&mut self, v: Value) -> (u16, Value) {
         let session = v.get("session").and_then(Value::as_str).unwrap_or("");
-        let current = self.place_of_session(session);
+        let current = self.target_of_session(session);
+        if let Some(t) = &current {
+            self.heard(t);
+        }
         let id = v.get("job").and_then(Value::as_u64);
-        let from_ok = |j: &Job| current == Some(j.place_id) || j.sent_session.as_deref() == Some(session);
+        let from_ok = |j: &Job| current.as_ref() == Some(&j.target) || j.sent_session.as_deref() == Some(session);
         let results = v.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
-        let live = self.jobs.iter().find(|(_, j)| Some(j.id) == id && j.state == JobState::Sent && from_ok(j)).map(|(p, _)| *p);
-        if let Some(place) = live {
-            let mut j = self.jobs.remove(&place).unwrap();
+        let live = self.jobs.iter().find(|(_, j)| Some(j.id) == id && j.state == JobState::Sent && from_ok(j)).map(|(t, _)| t.clone());
+        if let Some(target) = live {
+            let mut j = self.jobs.remove(&target).unwrap();
             j.results = results;
             j.state = JobState::Done;
             self.archive(j);
@@ -1053,18 +1343,35 @@ impl Gate {
         (404, json!({"error": "no such push in flight"}))
     }
 
+    /// `POST /gate/quitting {session, closed, error?}`: what the copy's plugin did about `quit`.
+    fn quitting(&mut self, v: Value) -> (u16, Value) {
+        let session = v.get("session").and_then(Value::as_str).unwrap_or("");
+        let Some(target) = self.target_of_session(session) else {
+            return (409, json!({"error": "unknown session"}));
+        };
+        if let (Some(id), Some(st)) = (target.copy(), &self.studios) {
+            let mut report = v.clone();
+            if let Some(o) = report.as_object_mut() {
+                o.remove("session");
+            }
+            st.quit_reported(id, report);
+        }
+        (200, json!({"ok": true}))
+    }
+
     /// The served project a place is bound to.
     fn project_of(&self, place: u64) -> Option<&PathBuf> {
         self.projects.iter().find(|p| p.places.contains(&place)).map(|p| &p.project)
     }
 
     pub fn status(&self) -> Value {
-        let mut ids: BTreeSet<u64> = self.sessions.keys().copied().collect();
+        let mut ids: BTreeSet<u64> = self.sessions.keys().filter_map(Target::place).collect();
         ids.extend(self.projects.iter().flat_map(|p| p.places.iter().copied()));
         let places: Vec<Value> = ids
             .into_iter()
             .map(|id| {
                 let st = self.stats.get(&id);
+                let t = Target::Place(id);
                 let mut v = json!({
                     "placeId": id,
                     "project": self.project_of(id),
@@ -1072,23 +1379,13 @@ impl Gate {
                     "commits": st.map(|s| s.commits).unwrap_or(0),
                     "lastCommit": st.and_then(|s| s.last_commit.clone()),
                     "lastError": st.and_then(|s| s.last_error.clone()),
-                    "push": self.latest_job(id).map(Job::report),
+                    "push": self.latest_job(&t).map(Job::report),
                 });
-                if let Some(s) = self.sessions.get(&id) {
-                    let extra = json!({
-                        "connected": s.live(),
-                        "secondsSinceSeen": s.last_seen.elapsed().as_secs(),
-                        "placeName": s.place_name,
-                        "userId": s.user_id,
-                        "scripts": s.place.scripts.len(),
-                        "folders": s.place.folders.len(),
-                        "initialDone": s.initial_done,
-                        "pending": s.pending.len(),
-                        "claims": s.claims.len(),
-                    });
-                    for (k, x) in extra.as_object().unwrap() {
+                if let Some(s) = self.sessions.get(&t) {
+                    for (k, x) in session_json(s).as_object().unwrap() {
                         v[k] = x.clone();
                     }
+                    v["claims"] = json!(s.claims.len());
                 }
                 v
             })
@@ -1105,11 +1402,31 @@ impl Gate {
         });
         if let Some(st) = &self.studios {
             let (_, list) = st.list();
-            v["copies"] = list.get("copies").cloned().unwrap_or(json!([]));
+            let mut copies = list.get("copies").cloned().unwrap_or(json!([]));
+            for c in copies.as_array_mut().into_iter().flatten() {
+                let t = Target::Copy(c["id"].as_str().unwrap_or("").to_string());
+                c["session"] = self.sessions.get(&t).map(session_json).unwrap_or(Value::Null);
+                c["push"] = self.latest_job(&t).map(Job::report).unwrap_or(Value::Null);
+            }
+            v["copies"] = copies;
             v["budget"] = list.get("budget").cloned().unwrap_or(Value::Null);
         }
         v
     }
+}
+
+/// A session as `gate status` shows it.
+fn session_json(s: &Session) -> Value {
+    json!({
+        "connected": s.live(),
+        "secondsSinceSeen": s.last_seen.elapsed().as_secs(),
+        "placeName": s.place_name,
+        "userId": s.user_id,
+        "scripts": s.place.scripts.len(),
+        "folders": s.place.folders.len(),
+        "initialDone": s.initial_done,
+        "pending": s.pending.len(),
+    })
 }
 
 fn label(s: &Session) -> String {
@@ -1176,6 +1493,37 @@ fn git_push(dir: &PathBuf, branch: &str) -> Result<(), String> {
 
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
+/// How long the first push into a copy keeps retrying a busy target.
+const FIRST_PUSH_PATIENCE: Duration = Duration::from_secs(120);
+
+/// Pushes copy `id`'s project into it (its plugin just finished the first upload), retrying
+/// while another push to it is in flight, and records the outcome for `gate copy list`.
+fn first_push(gate: &Mutex<Gate>, studios: &crate::studios::Studios, id: &str, project: &Path) {
+    let body = json!({"project": project.to_string_lossy(), "copy": id}).to_string();
+    let started = Instant::now();
+    let mut wait = Duration::from_millis(250);
+    let outcome = loop {
+        let (code, v) = push(gate, body.as_bytes());
+        if code == 409 && v["retry"] == true && started.elapsed() < FIRST_PUSH_PATIENCE {
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(Duration::from_secs(4));
+            continue;
+        }
+        break if code == 200 {
+            json!({"state": "pushed", "job": v["job"], "ops": v["ops"], "refused": v["refused"], "project": project})
+        } else {
+            json!({"state": "failed", "error": v["error"], "project": project})
+        };
+    };
+    studios.set_first_push(id, outcome);
+}
+
+fn respond(req: tiny_http::Request, status: u16, value: Value) {
+    let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
+    let resp = tiny_http::Response::from_string(value.to_string()).with_status_code(status).with_header(header);
+    let _ = req.respond(resp);
+}
+
 /// Serves requests until `stop` is set. Binds nothing itself: pass a server on 127.0.0.1.
 pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<AtomicBool>) {
     let (studios, copies_elsewhere) = {
@@ -1188,8 +1536,8 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
         std::thread::spawn(move || {
             let mut last = Instant::now();
             while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(250));
-                if last.elapsed() >= crate::studios::WATCHDOG_EVERY {
+                std::thread::sleep(Duration::from_millis(50));
+                if last.elapsed() >= st.cfg.watchdog_every {
                     last = Instant::now();
                     st.tick();
                 }
@@ -1199,15 +1547,22 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
     let ticker = {
         let gate = gate.clone();
         let stop = stop.clone();
+        let studios = studios.clone();
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(250));
-                let owed = {
+                let (owed, firsts) = {
                     let mut g = gate.lock().unwrap();
                     g.tick();
                     let branches = std::mem::take(&mut g.push_owed);
-                    g.mirror.as_ref().map(|m| (m.dir.clone(), branches))
+                    (g.mirror.as_ref().map(|m| (m.dir.clone(), branches)), g.take_first_pushes())
                 };
+                if let Some(st) = &studios {
+                    for (id, project) in firsts {
+                        let (gate, st) = (gate.clone(), st.clone());
+                        std::thread::spawn(move || first_push(&gate, &st, &id, &project));
+                    }
+                }
                 if let Some((dir, branches)) = owed {
                     for branch in branches {
                         let result = git_push(&dir, &branch);
@@ -1223,29 +1578,39 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
         let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(250)) else { continue };
         let mut body = Vec::new();
         let read = req.as_reader().take(MAX_BODY as u64 + 1).read_to_end(&mut body);
-        let (status, value) = if read.is_err() {
-            (400, json!({"error": "could not read body"}))
-        } else if body.len() > MAX_BODY {
-            (413, json!({"error": "body too large"}))
+        if read.is_err() {
+            respond(req, 400, json!({"error": "could not read body"}));
+            continue;
+        }
+        if body.len() > MAX_BODY {
+            respond(req, 413, json!({"error": "body too large"}));
+            continue;
+        }
+        let method = req.method().as_str().to_string();
+        let url = req.url().to_string();
+        let path = url.split('?').next().unwrap_or(&url).to_string();
+        if method == "POST" && path == "/gate/push" {
+            // Its own thread, planning without the lock: git can be slow, and the plugins must
+            // keep talking meanwhile.
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let (status, value) = push(&gate, &body);
+                respond(req, status, value);
+            });
+        } else if let (Some(st), true) = (&studios, crate::studios::is_route(&method, &path)) {
+            // Copy Studios start and stop outside the Gate lock, on their own thread: a stop
+            // waits for the copy's plugin, whose outbox poll this loop has to answer.
+            let st = st.clone();
+            std::thread::spawn(move || {
+                let (status, value) = st.handle(&method, &path, &body).unwrap_or((404, json!({"error": "no route"})));
+                respond(req, status, value);
+            });
+        } else if let (Some(why), true) = (&copies_elsewhere, crate::studios::is_route(&method, &path)) {
+            respond(req, 409, json!({"error": why}));
         } else {
-            let method = req.method().as_str().to_string();
-            let url = req.url().to_string();
-            let path = url.split('?').next().unwrap_or(&url);
-            if method == "POST" && path == "/gate/push" {
-                // Plans without the lock: git can be slow, and the plugins must keep talking.
-                push(&gate, &body)
-            } else if let Some(r) = studios.as_ref().and_then(|st| st.handle(&method, path, &body)) {
-                // Copy Studios start and stop outside the Gate lock.
-                r
-            } else if let (Some(why), true) = (&copies_elsewhere, crate::studios::is_route(&method, path)) {
-                (409, serde_json::json!({"error": why}))
-            } else {
-                gate.lock().unwrap().handle(&method, &url, &body)
-            }
-        };
-        let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-        let resp = tiny_http::Response::from_string(value.to_string()).with_status_code(status).with_header(header);
-        let _ = req.respond(resp);
+            let (status, value) = gate.lock().unwrap().handle(&method, &url, &body);
+            respond(req, status, value);
+        }
     }
     let _ = ticker.join();
     if let Some(w) = watchdog {

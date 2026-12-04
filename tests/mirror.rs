@@ -87,7 +87,7 @@ fn module(id: u64, folder: u64, name: &str, src: &str) -> Value {
 }
 
 fn begin(r: &Running, place: u64) -> String {
-    let (code, v) = post(r, "/gate/begin", json!({"protocol": 4, "placeId": place, "placeName": "Test Place", "userId": 7, "client": "studio-a"}));
+    let (code, v) = post(r, "/gate/begin", json!({"protocol": 5, "placeId": place, "placeName": "Test Place", "userId": 7, "client": "studio-a"}));
     assert_eq!(code, 200, "{v}");
     v["session"].as_str().unwrap().to_string()
 }
@@ -105,7 +105,7 @@ fn wait_for(mut f: impl FnMut() -> bool) {
 #[test]
 fn snapshot_then_quiet_commits() {
     let r = start(None, 200);
-    assert_eq!(get(&r, "/gate/hello")["protocol"], 4);
+    assert_eq!(get(&r, "/gate/hello")["protocol"], 5);
     let s = begin(&r, 42);
 
     // first upload in two chunks: nothing is committed until initialDone
@@ -166,10 +166,10 @@ fn rename_folder_moves_files_in_one_commit() {
 #[test]
 fn refuses_wrong_place_and_stale_session() {
     let r = start(Some(100), 100);
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 4, "placeId": 200}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 5, "placeId": 200}));
     assert_eq!(code, 409);
     assert!(v["error"].as_str().unwrap().contains("serves places [100]"));
-    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 4, "placeId": 0}));
+    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 5, "placeId": 0}));
     assert_eq!(code, 409);
     let (code, _) = post(&r, "/gate/begin", json!({"protocol": 99, "placeId": 100}));
     assert_eq!(code, 400);
@@ -242,10 +242,10 @@ fn second_studio_cannot_take_over_a_live_session() {
     let s = begin(&r, 3);
     post(&r, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
     // another place is its own session
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 4, "placeId": 4, "client": "studio-b"}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 5, "placeId": 4, "client": "studio-b"}));
     assert_eq!(code, 200, "{v}");
     // a second Studio for the same place is not
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 4, "placeId": 3, "client": "studio-c"}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 5, "placeId": 3, "client": "studio-c"}));
     assert_eq!(code, 409, "{v}");
     assert!(v["error"].as_str().unwrap().contains("one Studio per place"), "{v}");
     // the same Studio starting over is fine
@@ -593,7 +593,7 @@ fn served(pf: &str) -> Served {
 }
 
 fn begin_as(r: &Running, place: u64, client: &str) -> String {
-    let (code, v) = post(r, "/gate/begin", json!({"protocol": 4, "placeId": place, "placeName": format!("P{place}"), "client": client}));
+    let (code, v) = post(r, "/gate/begin", json!({"protocol": 5, "placeId": place, "placeName": format!("P{place}"), "client": client}));
     assert_eq!(code, 200, "{v}");
     let s = v["session"].as_str().unwrap().to_string();
     let (code, v) = post(r, "/gate/scripts", json!({"session": s, "scripts": [module(10 + place, 2, &format!("M{place}"), "return 0")], "initialDone": true}));
@@ -617,9 +617,9 @@ fn multi_place_serve_routes_pushes_and_mirrors_per_place() {
     // The lobby's plugin speaks first, as it would every few seconds: under a loaded test run
     // the two begins above can take longer than a session stays live without a request.
     post(&r, "/gate/scripts", json!({"session": s1, "scripts": []}));
-    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 4, "placeId": 1, "client": "studio-other"}));
+    let (code, v) = post(&r, "/gate/begin", json!({"protocol": 5, "placeId": 1, "client": "studio-other"}));
     assert_eq!(code, 409, "{v}");
-    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 4, "placeId": 3, "client": "studio-other"}));
+    let (code, _) = post(&r, "/gate/begin", json!({"protocol": 5, "placeId": 3, "client": "studio-other"}));
     assert_eq!(code, 409);
 
     // each place's snapshot is on its own branch of the one mirror

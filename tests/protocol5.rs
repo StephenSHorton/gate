@@ -1,0 +1,469 @@
+//! Protocol 5 end to end: a real `serve` on 127.0.0.1:0 with the copy supervisor, fake plugin
+//! clients over HTTP, and `examples/gate-fake-studio.rs` standing in for Studio (never real
+//! Studio, never a window: the fake is windowless and starts on a private desktop). Uses a
+//! temporary home, never ~/.gate.
+#![cfg(windows)]
+
+use gate::copies::{CopyEntry, Copies};
+use gate::mirror::Mirror;
+use gate::runner::Budget;
+use gate::server::{serve, Gate, Served};
+use gate::studios::{Config, Studios};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const TEST_DESKTOP: &str = "gate-p5-test";
+static N: AtomicU32 = AtomicU32::new(0);
+
+fn fake_studio() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let fake = exe.parent().unwrap().parent().unwrap().join("examples").join("gate-fake-studio.exe");
+    assert!(fake.is_file(), "{} is missing: run plain `cargo test` (it builds examples)", fake.display());
+    fake
+}
+
+fn temp_home(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("gate-p5-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    // canonical, as git and gate report paths
+    gate::server::canonical(&d).unwrap()
+}
+
+/// A worktree (git repo) with a project for place 1 holding one script.
+fn worktree(home: &Path) -> (PathBuf, PathBuf) {
+    let wt = home.join("wt");
+    std::fs::create_dir_all(wt.join("out")).unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git").args(args).current_dir(&wt).output().unwrap().status.success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@localhost"]);
+    let project = wt.join("default.project.json");
+    std::fs::write(
+        &project,
+        r#"{"name":"t","servePlaceIds":[1],"tree":{"$className":"DataModel","ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(wt.join("out/A.luau"), "return 'a'\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+    let (top, _) = gate::copies::worktree_of(&wt);
+    (top.unwrap(), project)
+}
+
+/// Registers copy `id` of place 1, with an (empty) file the fake never reads.
+fn register(c: &Copies, id: &str, worktree: Option<&Path>, project: Option<&Path>) -> CopyEntry {
+    let file = c.file(id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"").unwrap();
+    let e: CopyEntry = serde_json::from_value(json!({
+        "id": id, "file": file, "sourcePlace": 1, "version": 7, "base": "00", "worktree": worktree,
+        "commit": null, "created": "2026-12-03T00:00:00Z", "project": project,
+    }))
+    .unwrap();
+    let e2 = e.clone();
+    c.update(move |reg| {
+        reg.copies.push(e2);
+        Ok(())
+    })
+    .unwrap();
+    e
+}
+
+struct Running {
+    base: String,
+    port: u16,
+    home: PathBuf,
+    mirror: PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+/// Serve with the copy supervisor (`with_copies`) and short timings, a mirror, and `project`
+/// served for place 1.
+fn start(home: &Path, project: Option<&Path>, with_copies: bool, tweak: impl FnOnce(&mut Config)) -> Running {
+    let mirror_dir = home.join("mirror");
+    let mirror = Mirror::new(&mirror_dir);
+    mirror.ensure_repo().unwrap();
+    mirror.git(&["config", "user.name", "test"]).unwrap();
+    mirror.git(&["config", "user.email", "test@localhost"]).unwrap();
+    let served = project.map(|p| vec![Served { project: p.to_path_buf(), places: vec![1] }]).unwrap_or_default();
+    let mut g = Gate::new(Some(mirror), served, vec![1], Duration::from_millis(100), false);
+    if with_copies {
+        let budget = Budget { min_free_after_launch_mb: 0, launch_estimate_mb: 0, ..Budget::default() };
+        let mut cfg = Config::new(budget, Arc::new(|| Ok(64 * 1024)));
+        cfg.exe = Some(fake_studio());
+        cfg.desktop = TEST_DESKTOP.into();
+        cfg.watchdog_every = Duration::from_millis(100);
+        cfg.log_dir = Some(home.join("logs"));
+        tweak(&mut cfg);
+        g.studios = Some(Arc::new(Studios::new(Copies::new(&home.join(".gate")), cfg)));
+    }
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    let gate = Arc::new(Mutex::new(g));
+    let handle = std::thread::spawn(move || serve(server, gate, s2));
+    Running { base: format!("http://{addr}"), port: addr.port(), home: home.to_path_buf(), mirror: mirror_dir, stop, handle: Some(handle) }
+}
+
+fn post(base: &str, path: &str, body: Value) -> (u16, Value) {
+    match ureq::post(&format!("{base}{path}")).timeout(Duration::from_secs(60)).send_json(body) {
+        Ok(resp) => (resp.status(), resp.into_json().unwrap()),
+        Err(ureq::Error::Status(code, resp)) => (code, resp.into_json().unwrap()),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn get(base: &str, path: &str) -> Value {
+    match ureq::get(&format!("{base}{path}")).call() {
+        Ok(resp) => resp.into_json().unwrap(),
+        Err(ureq::Error::Status(_, resp)) => resp.into_json().unwrap(),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn begin(r: &Running, place: u64, copy: Option<Value>, client: &str) -> (u16, Value) {
+    let mut b = json!({"protocol": gate::PROTOCOL, "placeId": place, "placeName": "P", "client": client});
+    if let Some(c) = copy {
+        b["copy"] = c;
+    }
+    post(&r.base, "/gate/begin", b)
+}
+
+/// Begins and finishes the first upload (no scripts); returns the session.
+fn connect(r: &Running, place: u64, copy: Option<Value>, client: &str) -> String {
+    let (code, v) = begin(r, place, copy, client);
+    assert_eq!(code, 200, "{v}");
+    let s = v["session"].as_str().unwrap().to_string();
+    let (code, v) = post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    assert_eq!(code, 200, "{v}");
+    s
+}
+
+fn copy_of<'a>(list: &'a Value, id: &str) -> &'a Value {
+    list["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("no {id} in {list}"))
+}
+
+fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < timeout, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A fake Gate plugin: polls the outbox (the heartbeat), applies every op as ok, and on `quit`
+/// deletes `lock` (as a closing Studio would) and reports.
+struct Plugin {
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    /// Ignore `quit` (a plugin that can't close Studio).
+    deaf: Arc<AtomicBool>,
+    jobs: Arc<AtomicUsize>,
+    quits: Arc<AtomicUsize>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Plugin {
+    fn run(base: &str, session: &str, lock: Option<PathBuf>) -> Plugin {
+        let (stop, paused, deaf) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (jobs, quits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (base, session) = (base.to_string(), session.to_string());
+        let (st, pa, de, jo, qu) = (stop.clone(), paused.clone(), deaf.clone(), jobs.clone(), quits.clone());
+        let handle = std::thread::spawn(move || {
+            while !st.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+                if pa.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let out = get(&base, &format!("/gate/outbox?session={session}"));
+                if out["op"] == "quit" {
+                    if de.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    if qu.fetch_add(1, Ordering::SeqCst) == 0 {
+                        if let Some(l) = &lock {
+                            let _ = std::fs::remove_file(l);
+                        }
+                        post(&base, "/gate/quitting", json!({"session": session, "closed": false, "error": "fake plugin"}));
+                    }
+                    continue;
+                }
+                let Some(job) = out["job"].as_u64() else { continue };
+                let results: Vec<Value> = out["ops"].as_array().unwrap().iter().map(|_| json!({"ok": true})).collect();
+                post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
+                jo.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        Plugin { stop, paused, deaf, jobs, quits, handle: Some(handle) }
+    }
+}
+
+impl Drop for Plugin {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn branches(mirror: &Path) -> String {
+    Mirror::new(mirror).git(&["branch", "--list"]).unwrap_or_default()
+}
+
+#[test]
+fn copy_begin_is_checked_and_never_reaches_the_mirror() {
+    let home = temp_home("begin");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", None, None);
+    let r = start(&home, None, true, |_| {});
+
+    // PlaceId 0 without a marker: an unpublished place
+    let (code, v) = begin(&r, 0, None, "x");
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("isn't published"), "{v}");
+    // a real place carrying the marker: a copy pretending to be the place, or published over it
+    let (code, v) = begin(&r, 1, Some(json!({"id": "a", "sourcePlace": 1})), "x");
+    assert_eq!(code, 409, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("GateCopy") && e.contains("remove") && e.contains("Never publish"), "{v}");
+    // a marker gate didn't make
+    let (code, v) = begin(&r, 0, Some(json!({"id": "ghost", "sourcePlace": 1})), "x");
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("didn't make"), "{v}");
+    // the marker names another source place than the registry
+    let (code, v) = begin(&r, 0, Some(json!({"id": "a", "sourcePlace": 2})), "x");
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("of place 1"), "{v}");
+
+    // a good copy begin; serve holds no Studio for it (opened by hand), so held is false
+    let (code, v) = begin(&r, 0, Some(json!({"id": "a", "sourcePlace": 1})), "x");
+    assert_eq!((code, v["target"].as_str(), v["held"].as_bool()), (200, Some("copy:a"), Some(false)), "{v}");
+    // a second Studio as the same copy is refused while the first is live; the same plugin may begin again
+    let (code, v) = begin(&r, 0, Some(json!({"id": "a", "sourcePlace": 1})), "y");
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("one Studio per copy"), "{v}");
+    let s = connect(&r, 0, Some(json!({"id": "a", "sourcePlace": 1})), "x");
+
+    // the copy uploads scripts and edits them: nothing is committed to the mirror
+    let script = |src: &str| {
+        json!({"id": 5, "chain": [{"id": 1, "name": "ReplicatedStorage", "class": "ReplicatedStorage"},
+                                  {"id": 5, "name": "M", "class": "ModuleScript"}], "source": src})
+    };
+    post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [script("return 1\n")]}));
+    post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [script("return 2\n")]}));
+    std::thread::sleep(Duration::from_millis(600)); // well past quiet (100 ms) and max wait
+    let st = get(&r.base, "/gate/status");
+    assert_eq!(st["commits"], 0, "{st}");
+    assert!(!branches(&r.mirror).contains("studio/"), "{}", branches(&r.mirror));
+    let a = copy_of(&st, "a");
+    assert_eq!((a["session"]["connected"].as_bool(), a["session"]["scripts"].as_u64()), (Some(true), Some(1)), "{st}");
+    assert!(st["places"].as_array().unwrap().iter().all(|p| p["placeId"] != 0), "a copy isn't a place: {st}");
+
+    // a serve without the copy supervisor refuses copies
+    let home2 = temp_home("nocopies");
+    let r2 = start(&home2, None, false, |_| {});
+    let (code, v) = begin(&r2, 0, Some(json!({"id": "a", "sourcePlace": 1})), "x");
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("runs no copies"), "{v}");
+}
+
+/// Runs the gate CLI in `cwd` against serve `r`, with `r`'s temp home.
+fn cli(r: &Running, cwd: &Path, args: &[&str]) -> (i32, Value, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .args(args)
+        .args(["--json", "--port", &r.port.to_string()])
+        .current_dir(cwd)
+        .env("USERPROFILE", &r.home)
+        .env("HOME", &r.home)
+        .env_remove("ROBLOX_API_KEY")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    // clap usage errors (exit 2) print no JSON
+    let v: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(text.trim()).unwrap_or_else(|_| panic!("not one JSON object: {text:?}")) };
+    (out.status.code().unwrap(), v, String::from_utf8_lossy(&out.stderr).to_string())
+}
+
+#[test]
+fn pushes_go_to_the_worktrees_copy_and_shared_only_when_asked() {
+    let home = temp_home("route");
+    let (wt, project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), None);
+    let r = start(&home, Some(&project), true, |_| {});
+    let pf = project.to_string_lossy().to_string();
+
+    let shared = Plugin::run(&r.base, &connect(&r, 1, None, "shared"), None);
+    // pushing into a copy with no Studio says how to start one
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "a"}));
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate studio up a"), "{v}");
+    let copy = Plugin::run(&r.base, &connect(&r, 0, Some(json!({"id": "a", "sourcePlace": 1})), "copy"), None);
+
+    // over HTTP: copy names the target
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "a"}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!((v["target"].as_str(), v["copy"].as_str(), &v["placeId"]), (Some("copy:a"), Some("a"), &Value::Null), "{v}");
+    wait_until("the copy took the push", Duration::from_secs(10), || copy.jobs.load(Ordering::SeqCst) == 1);
+    assert_eq!(shared.jobs.load(Ordering::SeqCst), 0, "a copy push reached the shared place");
+
+    // the CLI from the worktree goes into its copy by default (subfolders too)
+    let (code, v, _) = cli(&r, &wt.join("out"), &["push", "--project", &pf]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["target"], "copy:a", "{v}");
+    assert_eq!((copy.jobs.load(Ordering::SeqCst), shared.jobs.load(Ordering::SeqCst)), (2, 0));
+    let (code, v, _) = cli(&r, &wt, &["push", "--dry-run"]);
+    assert_eq!((code, v["target"].as_str(), v["dryRun"].as_bool()), (0, Some("copy:a"), Some(true)), "{v}");
+
+    // --shared goes into the real place, with the land warning
+    let (code, v, _) = cli(&r, &wt, &["push", "--shared"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((v["target"].as_str(), v["placeId"].as_u64()), (Some("place:1"), Some(1)), "{v}");
+    assert!(v["warning"].as_str().unwrap().contains("copy a"), "{v}");
+    assert_eq!((copy.jobs.load(Ordering::SeqCst), shared.jobs.load(Ordering::SeqCst)), (2, 1));
+    // --place implies the shared place
+    let (code, v, _) = cli(&r, &wt, &["push", "--place", "1", "--dry-run"]);
+    assert_eq!((code, v["target"].as_str()), (0, Some("place:1")), "{v}");
+
+    // outside the worktree: the shared place, no warning
+    let (code, v, _) = cli(&r, &home, &["push", "--project", &pf, "--dry-run"]);
+    assert_eq!((code, v["target"].as_str(), v.get("warning")), (0, Some("place:1"), None), "{v}");
+    // --copy names one explicitly; an unknown one is exit 1
+    let (code, v, _) = cli(&r, &home, &["push", "--project", &pf, "--copy", "a", "--dry-run"]);
+    assert_eq!((code, v["target"].as_str()), (0, Some("copy:a")), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["push", "--copy", "nope"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate studio up nope"), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["push", "--copy", "a", "--shared"]);
+    assert_eq!(code, 2, "clap refuses the pair: {v}");
+
+    // a project for another place can't go into the copy
+    let other = wt.join("other.project.json");
+    std::fs::write(&other, r#"{"name":"o","servePlaceIds":[2],"tree":{"$className":"DataModel"}}"#).unwrap();
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": other.to_string_lossy(), "copy": "a"}));
+    assert_eq!(code, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("copy of place 1"), "{v}");
+
+    // status shows each target's last push
+    let st = get(&r.base, "/gate/status");
+    assert_eq!(copy_of(&st, "a")["push"]["target"], "copy:a", "{st}");
+    assert_eq!(st["places"][0]["push"]["target"], "place:1", "{st}");
+    drop((copy, shared));
+}
+
+#[test]
+fn copy_studios_boot_get_their_project_go_stuck_and_quit() {
+    let home = temp_home("life");
+    let (wt, project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "boot", None, None);
+    register(&c, "live", Some(&wt), Some(&project));
+    register(&c, "quiet", None, None);
+    std::fs::create_dir_all(home.join("logs")).unwrap();
+    let r = start(&home, Some(&project), true, |cfg| {
+        cfg.boot_timeout = Duration::from_secs(3);
+        cfg.stuck_after = Duration::from_secs(1);
+        cfg.quit_wait = Duration::from_secs(3);
+    });
+    let list = || get(&r.base, "/gate/copies");
+    let up = |id: &str| {
+        let (code, v) = post(&r.base, "/gate/studio/up", json!({"id": id}));
+        assert_eq!(code, 200, "{v}");
+        v
+    };
+    let down = |id: &str| post(&r.base, "/gate/studio/down", json!({"id": id})).1;
+    let marker = |id: &str| Some(json!({"id": id, "sourcePlace": 1}));
+
+    // boot timeout: the plugin never begins, so the job is killed and the log's tail reported
+    let v = up("boot");
+    assert_eq!(v["state"], "booting");
+    let boot_pid = v["pid"].as_u64().unwrap() as u32;
+    let lines: String = (0..20).map(|i| format!("log line {i}\n")).collect();
+    std::fs::write(home.join("logs").join("studio_x_last.log"), lines).unwrap();
+
+    // a copy that boots: push waits (retry) while booting, then begin flips it to up
+    let v = up("live");
+    assert_eq!(v["project"].as_str().map(PathBuf::from), Some(project.clone()), "{v}");
+    let pf = project.to_string_lossy().to_string();
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "live"}));
+    assert_eq!((code, v["retry"].as_bool()), (409, Some(true)), "{v}");
+    let (code, v) = begin(&r, 0, marker("live"), "live");
+    assert_eq!((code, v["held"].as_bool()), (200, Some(true)), "{v}");
+    let s = v["session"].as_str().unwrap().to_string();
+    let l = list();
+    assert_eq!(copy_of(&l, "live")["state"], "up", "{l}");
+    assert!(copy_of(&l, "live")["bootMs"].is_u64(), "{l}");
+    // first upload done: serve pushes the copy's project into it by itself
+    let plugin = Plugin::run(&r.base, &s, None);
+    post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    wait_until("the first push", Duration::from_secs(15), || plugin.jobs.load(Ordering::SeqCst) == 1);
+    wait_until("firstPush recorded", Duration::from_secs(5), || copy_of(&list(), "live")["firstPush"]["state"] == "pushed");
+    let st = get(&r.base, "/gate/status");
+    assert_eq!(copy_of(&st, "live")["push"]["target"], "copy:live", "{st}");
+    assert!(copy_of(&st, "live")["push"]["ops"].as_u64().unwrap() >= 1, "{st}");
+
+    wait_until("the boot timeout", Duration::from_secs(10), || copy_of(&list(), "boot")["state"] == "down");
+    let l = list();
+    let k = copy_of(&l, "boot")["lastKill"].as_str().unwrap().to_string();
+    assert!(k.contains("boot timeout") && k.contains("log line 19") && k.contains("log line 5") && !k.contains("log line 4\n"), "{k}");
+    assert!(!gate::runner::list_processes_named("gate-fake-studio.exe").unwrap().iter().any(|(p, _)| *p == boot_pid));
+    // the live copy kept its heartbeat, so it isn't stuck
+    assert_eq!(copy_of(&l, "live")["state"], "up", "{l}");
+
+    // stuck: the plugin goes quiet while Studio lives; heard again, it's up
+    up("quiet");
+    let q = Plugin::run(&r.base, &connect(&r, 0, marker("quiet"), "quiet"), None);
+    q.paused.store(true, Ordering::SeqCst);
+    wait_until("stuck", Duration::from_secs(5), || copy_of(&list(), "quiet")["state"] == "stuck");
+    assert!(copy_of(&list(), "quiet")["note"].as_str().unwrap().contains("stuck"));
+    q.paused.store(false, Ordering::SeqCst);
+    wait_until("up again", Duration::from_secs(5), || copy_of(&list(), "quiet")["state"] == "up");
+
+    // down with a plugin that can't close Studio: asked, waited quitWait, then killed
+    q.deaf.store(true, Ordering::SeqCst);
+    let t = Instant::now();
+    let v = down("quiet");
+    assert_eq!((v["stopped"].as_bool(), v["quitAsked"].as_bool(), v["closedBy"].as_str()), (Some(true), Some(true), Some("kill")), "{v}");
+    assert!(t.elapsed() >= Duration::from_secs(3), "waited for the plugin");
+    drop(q);
+
+    // down with a plugin that closes Studio: the lock file goes, serve stops waiting at once
+    let lock = gate::copies::lock_file(&c.file("live"));
+    std::fs::write(&lock, b"").unwrap();
+    drop(plugin);
+    let plugin = Plugin::run(&r.base, &s, Some(lock.clone()));
+    let t = Instant::now();
+    let v = down("live");
+    assert_eq!((v["quitAsked"].as_bool(), v["closedBy"].as_str()), (Some(true), Some("plugin")), "{v}");
+    assert_eq!(v["quitReport"]["error"], "fake plugin", "{v}");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert_eq!(plugin.quits.load(Ordering::SeqCst), 1);
+    assert!(!lock.exists());
+    assert_eq!(copy_of(&list(), "live")["state"], "down");
+    drop(plugin);
+
+    // down with no plugin connected: no quit asked, killed at once
+    up("quiet");
+    let v = down("quiet");
+    assert_eq!((v["quitAsked"].as_bool(), v["closedBy"].as_str()), (Some(false), Some("kill")), "{v}");
+}

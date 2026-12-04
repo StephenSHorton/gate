@@ -64,16 +64,25 @@ enum Cmd {
         #[arg(long)]
         share_bases: bool,
     },
-    /// Deliver a project into its place in Studio now (after a build).
+    /// Deliver a project into Studio now (after a build): into this worktree's copy when it has
+    /// one (gate copy new), else into its place.
     #[command(after_help = EXIT_CODES)]
     Push {
-        /// The project file to deliver. It must be a served project or one in the same git
-        /// repo (another worktree), and list the place in `servePlaceIds`.
+        /// The project file to deliver. For the shared place it must be a served project or one
+        /// in the same git repo (another worktree); either way it must list the place (for a
+        /// copy: the place it was made of) in `servePlaceIds`.
         #[arg(long, default_value = "default.project.json")]
         project: PathBuf,
         /// The place to deliver to, when the project could go to several connected places.
+        /// Implies --shared.
         #[arg(long)]
         place: Option<u64>,
+        /// Push into the shared (real) place even though this worktree has a copy.
+        #[arg(long, conflicts_with = "copy")]
+        shared: bool,
+        /// Push into this copy (default: the copy registered for this worktree, if any).
+        #[arg(long)]
+        copy: Option<String>,
         /// Show what the push would do (ops, refusals, merges) without changing Studio.
         #[arg(long)]
         dry_run: bool,
@@ -363,8 +372,9 @@ fn main() {
             let gate = Arc::new(Mutex::new(g));
             serve(server, gate, Arc::new(AtomicBool::new(false)));
         }
-        Cmd::Push { project, place, dry_run, json, adopt, force, port } => {
-            push(port, &project, place, dry_run, json, adopt, force)
+        Cmd::Push { project, place, shared, copy, dry_run, json, adopt, force, port } => {
+            let to = PushTo { place, shared, copy };
+            push(port, &project, &to, dry_run, json, adopt, force)
         }
         Cmd::Sourcemap { project, output } => {
             let d = gate::project::load(&project).unwrap_or_else(|e| fail(e));
@@ -479,7 +489,16 @@ fn copies_text(s: &Value) -> String {
         };
         let version = c["version"].as_u64().map(|v| format!(" v{v}")).unwrap_or_default();
         let worktree = c["worktree"].as_str().unwrap_or("(no worktree)");
-        out += &format!("  {}  {state}{live}  place {}{version}  {worktree}\n", c["id"].as_str().unwrap_or("?"), c["sourcePlace"]);
+        let boot = c["bootMs"].as_u64().map(|b| format!(", booted in {:.1} s", b as f64 / 1000.0)).unwrap_or_default();
+        out += &format!("  {}  {state}{live}{boot}  place {}{version}  {worktree}\n", c["id"].as_str().unwrap_or("?"), c["sourcePlace"]);
+        if let Some(n) = c["note"].as_str().filter(|_| state == "stuck") {
+            out += &format!("    {n}\n");
+        }
+        match c["firstPush"]["state"].as_str() {
+            Some("failed") | Some("skipped") => out += &format!("    first push: {}\n", c["firstPush"]["error"].as_str().unwrap_or("failed")),
+            Some("pushed") => out += &format!("    first push: job {}, {} ops\n", c["firstPush"]["job"], c["firstPush"]["ops"]),
+            _ => {}
+        }
         if let Some(k) = c["lastKill"].as_str() {
             out += &format!("    last stopped: {k}\n");
         }
@@ -506,14 +525,68 @@ fn push_exit(report: &Value) -> i32 {
     }
 }
 
-fn push(port: u16, project: &Path, place: Option<u64>, dry_run: bool, json_mode: bool, adopt: bool, force: bool) {
+/// Where `gate push` was told to deliver.
+struct PushTo {
+    place: Option<u64>,
+    shared: bool,
+    copy: Option<String>,
+}
+
+/// Same folder, as far as Windows is concerned (case and slashes don't matter).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let p = gate::server::canonical(p).unwrap_or_else(|_| p.to_path_buf());
+        p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// The copies registered for the git worktree holding `cwd`.
+fn worktree_copies(cwd: &Path) -> Vec<String> {
+    let (Some(top), _) = gate::copies::worktree_of(cwd) else { return vec![] };
+    let Ok(copies) = gate::copies::Copies::open() else { return vec![] };
+    let Ok(reg) = copies.load() else { return vec![] };
+    reg.copies.iter().filter(|c| c.worktree.as_deref().is_some_and(|w| same_dir(w, &top))).map(|c| c.id.clone()).collect()
+}
+
+/// The copy a push goes into (None: the shared place), and a warning to print.
+fn push_target(to: &PushTo, cwd: &Path) -> Result<(Option<String>, Option<String>), String> {
+    if let Some(c) = &to.copy {
+        if to.place.is_some() {
+            return Err("--copy and --place name different targets; give one (--place is for the shared place)".into());
+        }
+        return Ok((Some(c.clone()), None));
+    }
+    let mine = worktree_copies(cwd);
+    if to.shared || to.place.is_some() {
+        let warning = (!mine.is_empty()).then(|| {
+            format!(
+                "pushed into the shared place from a worktree with copy {}. Code should reach the shared place through main: once the place is landed with gate land, the next land overwrites whatever main lacks, so get this change into main too",
+                mine.join(", ")
+            )
+        });
+        return Ok((None, warning));
+    }
+    match mine.as_slice() {
+        [] => Ok((None, None)),
+        [one] => Ok((Some(one.clone()), None)),
+        many => Err(format!("this worktree has several copies ({}); pass --copy <id>, or --shared for the shared place", many.join(", "))),
+    }
+}
+
+fn push(port: u16, project: &Path, to: &PushTo, dry_run: bool, json_mode: bool, adopt: bool, force: bool) {
     let started = Instant::now();
     let project = gate::server::canonical(project).unwrap_or_else(|e| {
         finish_err(json_mode, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", project.display()))
     });
+    let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
+    let (copy, warning) = push_target(to, &cwd).unwrap_or_else(|e| finish_err(json_mode, 1, e));
     let mut body = json!({"project": project.to_string_lossy(), "adopt": adopt, "force": force, "dryRun": dry_run});
-    if let Some(p) = place {
+    if let Some(p) = to.place {
         body["place"] = json!(p);
+    }
+    if let Some(c) = &copy {
+        body["copy"] = json!(c);
     }
     let mut backoff = Duration::from_millis(250);
     let v = loop {
@@ -549,6 +622,9 @@ fn push(port: u16, project: &Path, place: Option<u64>, dry_run: bool, json_mode:
         }
     }
     let code = push_exit(&report);
+    if let Some(w) = &warning {
+        report["warning"] = json!(w);
+    }
     if json_mode {
         report["exitCode"] = json!(code);
         report["ms"] = json!(started.elapsed().as_millis() as u64);
@@ -558,19 +634,30 @@ fn push(port: u16, project: &Path, place: Option<u64>, dry_run: bool, json_mode:
         if let Some(e) = report["error"].as_str() {
             eprintln!("gate: {e}");
         }
+        if let Some(w) = &warning {
+            eprintln!("gate: warning: {w}");
+        }
     }
     std::process::exit(code);
+}
+
+/// "copy boxes-7" or "place 123", from a push report.
+fn target_words(r: &Value) -> String {
+    match r["copy"].as_str() {
+        Some(c) => format!("copy {c}"),
+        None => format!("place {}", r["placeId"]),
+    }
 }
 
 /// A push report as text.
 fn push_text(r: &Value, took: Duration) -> String {
     let project = r["project"].as_str().unwrap_or("?");
+    let target = target_words(r);
     let mut out = String::new();
     let merged = r["merged"].as_array().cloned().unwrap_or_default();
     if r["dryRun"] == true {
         out += &format!(
-            "Dry run of {project} into place {}: {} ops, {} unchanged, {} would merge with Studio edits (nothing sent)\n",
-            r["placeId"],
+            "Dry run of {project} into {target}: {} ops, {} unchanged, {} would merge with Studio edits (nothing sent)\n",
             r["ops"],
             r["unchanged"],
             merged.len()
@@ -584,8 +671,7 @@ fn push_text(r: &Value, took: Duration) -> String {
         }
     } else {
         out += &format!(
-            "Pushed {project} into place {}: {} applied, {} unchanged, {} merged with Studio edits ({} ms)\n",
-            r["placeId"],
+            "Pushed {project} into {target}: {} applied, {} unchanged, {} merged with Studio edits ({} ms)\n",
             r["applied"],
             r["unchanged"],
             merged.len(),
@@ -615,7 +701,8 @@ fn push_text(r: &Value, took: Duration) -> String {
 fn http(port: u16, method: &str, path: &str, body: Option<Value>) -> std::io::Result<(u16, Value)> {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
-    s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    // a studio down can wait 15 s for Studio to close, then up to 10 s for the kill
+    s.set_read_timeout(Some(Duration::from_secs(60)))?;
     let body = body.map(|b| b.to_string()).unwrap_or_default();
     write!(
         s,
@@ -858,7 +945,9 @@ fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, ve
     let latest = || gate::place::latest_version(&ep, &cred, place).map(|v| v.version);
     let download = |want: Option<u64>, tmp: &Path| gate::place::download(&ep, &cred, place, want, tmp).map(|d| d.latest.map(|l| l.version));
     let base = copies.ensure_base(place, version, &latest, &download).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
-    let req = gate::copies::NewCopy { id, default_id: gate::copies::sanitize_id(&folder), place, worktree, commit };
+    // The project serve pushes into the copy when its Studio first connects.
+    let first_project = project.clone().or_else(|| Some(PathBuf::from("default.project.json"))).filter(|p| p.is_file()).and_then(|p| gate::server::canonical(&p).ok());
+    let req = gate::copies::NewCopy { id, default_id: gate::copies::sanitize_id(&folder), place, worktree, commit, project: first_project };
     let c = copies.create(&req, &base).unwrap_or_else(|e| finish_err(json_mode, 1, e));
     if json_mode {
         let mut v = copy_json(&c);
@@ -1033,7 +1122,8 @@ fn studio_down(id: &str, json_mode: bool, port: u16) {
                 v["exitCode"] = json!(0);
                 println!("{v}");
             } else if v["stopped"] == true {
-                println!("Stopped copy {id}'s Studio. The copy stays (gate studio up {id} starts it again).");
+                let how = if v["closedBy"] == "plugin" { "it closed when asked" } else { "killed it" };
+                println!("Stopped copy {id}'s Studio ({how}). The copy stays (gate studio up {id} starts it again).");
             } else {
                 println!("Copy {id} has no Studio running.");
             }

@@ -12,6 +12,13 @@
 -- On by default: it connects whenever a gate serve is running, and stays quiet when none is.
 -- Turn it off per place with the Gate toolbar button (Plugins tab); it remembers that.
 -- Only one Studio per place needs it: Team Create already brings everyone's edits to that one.
+--
+-- Copies (protocol 5): a local copy gate made carries ServerStorage attributes GateCopy (its id)
+-- and GateCopySourcePlace. The plugin then begins a copy session (gate serve pushes the agent's
+-- code into it and never commits it to the mirror), keys its on/off setting by the copy id, and
+-- obeys gate serve's `quit` (close Studio, saving nothing), which it ignores in a real place.
+-- Every request it makes is gate serve's heartbeat for the copy: the outbox poll every 0.5 s,
+-- and a scripts post at least every 10 s.
 
 local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
@@ -23,7 +30,7 @@ if RunService:IsRunning() then
 	return -- playtest Server/Client DataModels: nothing to mirror
 end
 
-local PROTOCOL = 4
+local PROTOCOL = 5
 local STAMP = "GateHash"
 -- Set on every container gate creates (or adopts): gate may delete it again once it is empty.
 local DIR_MARK = "GateFolder"
@@ -37,7 +44,12 @@ local HEARTBEAT_SECONDS = 10
 local CHUNK_BYTES = 1000000
 local PER_FRAME = 250
 local CLAIM_MEMORY_SECONDS = 120
-local SETTING = "GateMirror_" .. tostring(game.PlaceId)
+-- The copy marker gate writes into a copy's file; serve refuses it in a real (published) place.
+local COPY_ID = ServerStorage:GetAttribute("GateCopy")
+local COPY_SOURCE = ServerStorage:GetAttribute("GateCopySourcePlace")
+local IS_COPY = type(COPY_ID) == "string" and COPY_ID ~= ""
+-- Every copy has PlaceId 0, so a copy's setting is keyed by its id.
+local SETTING = if IS_COPY then "GateCopy_" .. COPY_ID else "GateMirror_" .. tostring(game.PlaceId)
 -- Tells gate serve this Studio apart from another one on the same computer.
 local CLIENT = HttpService:GenerateGUID(false)
 
@@ -269,13 +281,17 @@ local function begin(): boolean
 	pcall(function()
 		userId = StudioService:GetUserId()
 	end)
-	local ok, code, v = request("POST", "begin", {
+	local body: { [string]: any } = {
 		protocol = PROTOCOL,
 		placeId = game.PlaceId,
 		placeName = game.Name,
 		userId = userId,
 		client = CLIENT,
-	})
+	}
+	if IS_COPY then
+		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
+	end
+	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
 			-- No gate serve running is the normal state: only say so after losing one.
@@ -861,6 +877,32 @@ local function applyOp(op: any): (string?, boolean?)
 	return "unknown op " .. tostring(op.op)
 end
 
+local quitting = false
+
+-- gate serve is stopping this copy's Studio: close it without saving. Only in a copy (marker
+-- set and PlaceId 0): a real place's Studio is never closed by gate. Plugins have no documented
+-- way to close Studio; DataModel:Shutdown is tried and gate serve kills the Studio after its
+-- wait whether or not it worked.
+local function quit(forSession: string)
+	if not (IS_COPY and game.PlaceId == 0) then
+		problem("gate serve asked this Studio to close; ignored, it isn't a gate copy")
+		return
+	end
+	if quitting then
+		return
+	end
+	quitting = true
+	say("gate serve is stopping this copy; closing Studio (nothing is saved)")
+	local okClose, closeErr = pcall(function()
+		(game :: any):Shutdown()
+	end)
+	request("POST", "quitting", {
+		session = forSession,
+		closed = okClose,
+		error = if okClose then nil else tostring(closeErr),
+	})
+end
+
 -- Applies a queued push, if any. Returns the job's results to report, or nil.
 -- Stops at the first op after Gate is turned off, restarted or loses the session; that op and
 -- the rest are reported as not applied.
@@ -870,6 +912,10 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 		if code == 409 and session == forSession then
 			session = nil
 		end
+		return nil, nil
+	end
+	if type(v) == "table" and v.op == "quit" then
+		quit(forSession)
 		return nil, nil
 	end
 	if type(v) ~= "table" or type(v.job) ~= "number" or type(v.ops) ~= "table" then

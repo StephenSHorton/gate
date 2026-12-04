@@ -62,6 +62,10 @@ pub struct CopyEntry {
     pub worktree: Option<PathBuf>,
     /// HEAD of that worktree when the copy was made.
     pub commit: Option<String>,
+    /// The project `gate copy new` was given (or found): serve pushes it into the copy when the
+    /// copy's Studio first connects. Absent for copies made before protocol 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<PathBuf>,
     /// ISO time it was made.
     pub created: String,
     #[serde(default)]
@@ -324,6 +328,7 @@ impl Copies {
                 base: base.sha256.clone(),
                 worktree: req.worktree.clone(),
                 commit: req.commit.clone(),
+                project: req.project.clone(),
                 created: crate::auth::iso(crate::auth::now()),
                 state: CopyState::Down,
                 pid: None,
@@ -396,6 +401,8 @@ pub struct NewCopy {
     pub place: u64,
     pub worktree: Option<PathBuf>,
     pub commit: Option<String>,
+    /// The project file to push into the copy when its Studio first connects.
+    pub project: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------------------------
