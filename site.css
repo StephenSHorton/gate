@@ -203,6 +203,11 @@ section { padding-block: var(--space) 0; }
 /* how it works */
 .diagram { margin-top: 3.5rem; }
 .diagram svg { width: 100%; height: auto; display: block; overflow: visible; }
+.diagram .tall { display: none; max-width: 24rem; margin-inline: auto; }
+@media (width < 40rem) {
+  .diagram .wide { display: none; }
+  .diagram .tall { display: block; }
+}
 .diagram .node { fill: none; stroke: var(--ink); stroke-width: 3; }
 .diagram .node-fill { fill: var(--ink); }
 .diagram .path { stroke: var(--line); stroke-width: 3; fill: none; }
@@ -214,21 +219,27 @@ section { padding-block: var(--space) 0; }
 .diagram .chip { filter: drop-shadow(0 0 10px rgb(25 195 154 / .5)); }
 
 /* The chip rests in the gate's opening. Where scroll-driven animation exists and motion
-   is welcome, it travels from git through the gate into the place as the diagram scrolls by. */
+   is welcome, it travels along the line from git, pauses in the gate, and goes on into the
+   place as the diagram scrolls by. It never fades out, so a still frame always shows it. */
 @media (prefers-reduced-motion: no-preference) {
   @supports (animation-timeline: view()) {
     .diagram .chip {
       animation: pass linear both;
       animation-timeline: view();
-      animation-range: entry 40% cover 60%;
+      animation-range: entry 60% exit 40%;
     }
+    .diagram .tall .chip { animation-name: pass-down; }
   }
 }
 @keyframes pass {
-  from { transform: translateX(-250px); opacity: 0; }
-  20%  { opacity: 1; }
-  80%  { opacity: 1; }
-  to   { transform: translateX(250px); opacity: 0; }
+  0%   { transform: translateX(-180px); }
+  35%, 65% { transform: translateX(0); }
+  100% { transform: translateX(180px); }
+}
+@keyframes pass-down {
+  0%   { transform: translateY(-120px); }
+  35%, 65% { transform: translateY(0); }
+  100% { transform: translateY(120px); }
 }
 
 .steps {
@@ -244,28 +255,28 @@ section { padding-block: var(--space) 0; }
 }
 .steps p { margin-top: .6rem; color: var(--ink-2); }
 
-/* why */
-.reasons {
-  list-style: none; padding: 0; margin: 3rem 0 0;
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
-  gap: 1px;
-  background: var(--line);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  overflow: hidden;
+/* why: an open ledger, title left, reason right, hairlines between */
+.reasons { list-style: none; padding: 0; margin: 3rem 0 0; border-bottom: 1px solid var(--line); }
+.reasons li {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr); gap: .5rem 2rem;
+  align-items: baseline;
+  border-top: 1px solid var(--line);
+  padding-block: 1.6rem;
 }
-.reasons li { background: var(--ground); padding: 1.75rem; }
-.reasons p { margin-top: .6rem; color: var(--ink-2); }
-.reasons .tick {
-  display: block; width: 1.75rem; height: 3px; background: var(--accent-deep);
-  margin-bottom: 1.1rem; box-shadow: var(--glow);
+.reasons p { color: var(--ink-2); max-width: 58ch; }
+@media (width < 48rem) {
+  .reasons li { grid-template-columns: minmax(0, 1fr); padding-block: 1.35rem; }
 }
 
-/* quick start */
+/* quick start: heading holds still on the left while the steps scroll past */
+.start {
+  display: grid; grid-template-columns: minmax(0, .75fr) minmax(0, 1.5fr);
+  gap: clamp(2rem, 6vw, 5rem); align-items: start;
+}
+.start-head { position: sticky; top: 2.5rem; }
 .quick {
-  list-style: none; padding: 0; margin: 3rem 0 0;
+  list-style: none; padding: 0; margin: .4rem 0 0;
   display: grid; gap: 2.25rem;
-  max-width: 50rem;
   counter-reset: q;
 }
 .quick > li {
@@ -343,7 +354,9 @@ section { padding-block: var(--space) 0; }
   .hero { grid-template-columns: minmax(0, 1fr); padding-top: 2rem; }
   .hero .mark { order: -1; width: min(60%, 14rem); justify-self: start; }
   .steps { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
-  .agents { grid-template-columns: minmax(0, 1fr); }
+  .agents, .start { grid-template-columns: minmax(0, 1fr); }
+  .start { gap: 3rem; }
+  .start-head { position: static; }
 }
 @media (width < 30rem) {
   .site-head nav li:not(:last-child) { display: none; }
@@ -351,11 +364,10 @@ section { padding-block: var(--space) 0; }
   .quick > li::before { grid-row: 1; margin-bottom: .75rem; }
   .quick > li > h3 { margin-bottom: .75rem; }
   .quick > li > :not(h3) { grid-column: 1 / -1; }
-  .reasons li, .next li { padding: 1.4rem; }
+  .next li { padding: 1.4rem; }
 }
 
 @media (forced-colors: active) {
-  .reasons .tick { background: CanvasText; }
   .copy-button { border-color: ButtonText; }
 }
 

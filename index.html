@@ -99,7 +99,7 @@
         <p class="section-intro">Your project lives in git. <code>gate serve</code> runs on your computer and talks to a small Studio plugin over 127.0.0.1. Only one Studio per place needs the plugin: Team Create already brings everyone's edits to that one.</p>
 
         <figure class="diagram" aria-hidden="true">
-          <svg viewBox="0 0 1000 350" focusable="false">
+          <svg class="wide" viewBox="0 0 1000 350" focusable="false">
             <defs>
               <marker id="arrow-up" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
                 <path d="M0 0 L10 5 L0 10 z" fill="#a9adb4"/>
@@ -145,6 +145,48 @@
             <path class="path-back" d="M915 245 V305 H225 V215" marker-end="url(#arrow-up)"/>
             <text class="label" x="532" y="336" text-anchor="middle">Studio edits, mirrored back to studio/&lt;placeId&gt;</text>
           </svg>
+
+          <!-- the same picture stood on end, for narrow screens -->
+          <svg class="tall" viewBox="0 0 400 690" focusable="false">
+            <defs>
+              <marker id="arrow-left" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0 0 L10 5 L0 10 z" fill="#a9adb4"/>
+              </marker>
+            </defs>
+            <line class="path" x1="200" y1="175" x2="200" y2="460"/>
+
+            <text class="label-strong" x="100" y="30">git</text>
+            <rect class="node" x="100" y="45" width="200" height="130" rx="6"/>
+            <line class="path" x1="130" y1="95" x2="265" y2="95" style="stroke:#e7e6e2"/>
+            <path class="path" d="M160 95 C185 95 185 140 215 140 L265 140" style="stroke:#a9adb4"/>
+            <circle class="node-fill" cx="130" cy="95" r="8"/>
+            <circle class="node-fill" cx="175" cy="95" r="8"/>
+            <circle class="node-fill" cx="220" cy="95" r="8"/>
+            <circle cx="265" cy="95" r="8" fill="#19c39a"/>
+            <circle cx="265" cy="140" r="7" fill="none" stroke="#a9adb4" stroke-width="3"/>
+            <text class="label" x="100" y="202">main</text>
+
+            <use href="#torii" x="125" y="235" width="150" height="145"/>
+            <text class="label-strong" x="292" y="330">gate</text>
+
+            <text class="label-strong" x="100" y="445">live place</text>
+            <rect class="node" x="100" y="460" width="200" height="130" rx="6"/>
+            <path class="path" d="M120 555 H280 M120 572 H280" style="stroke:#2e333b"/>
+            <g class="node-fill">
+              <circle cx="155" cy="490" r="11"/><rect x="143" y="505" width="24" height="30" rx="4"/>
+              <circle cx="245" cy="490" r="11"/><rect x="233" y="505" width="24" height="30" rx="4"/>
+            </g>
+            <text class="label" x="100" y="617">Team Create</text>
+
+            <g class="chip">
+              <rect x="170" y="311" width="60" height="36" rx="6"/>
+              <text x="200" y="336" text-anchor="middle">&lt;/&gt;</text>
+            </g>
+
+            <path class="path-back" d="M300 525 H355 V140 H282" marker-end="url(#arrow-left)"/>
+            <text class="label" x="200" y="655" text-anchor="middle">Studio edits, mirrored back</text>
+            <text class="label" x="200" y="679" text-anchor="middle">to studio/&lt;placeId&gt;</text>
+          </svg>
         </figure>
 
         <ol class="steps">
@@ -170,32 +212,26 @@
         <h2 id="why-title">Built for places people are standing in.</h2>
         <ul class="reasons">
           <li>
-            <span class="tick" aria-hidden="true"></span>
             <h3>Merges instead of overwriting</h3>
             <p>Someone fixed a line in Studio while you worked? gate merges their edit with yours, script by script, instead of overwriting their script.</p>
           </li>
           <li>
-            <span class="tick" aria-hidden="true"></span>
             <h3>Refuses real clashes</h3>
             <p>When two edits truly collide, gate refuses that script and keeps Studio's text. It never deletes scripts it didn't write.</p>
           </li>
           <li>
-            <span class="tick" aria-hidden="true"></span>
             <h3>A git history of the place</h3>
             <p>The mirror commits what Studio holds, one branch per place, each commit listing the scripts that changed.</p>
           </li>
           <li>
-            <span class="tick" aria-hidden="true"></span>
             <h3>roblox-ts and Luau as they are</h3>
             <p>gate reads Rojo-format project files and writes Rojo sourcemaps for luau-lsp, so existing projects work as they are: add the place to <code>servePlaceIds</code> and push.</p>
           </li>
           <li>
-            <span class="tick" aria-hidden="true"></span>
             <h3>Several places, one serve</h3>
             <p>One <code>gate serve</code> per computer handles a lobby and a game place (or more) at once, one <code>--project</code> per place.</p>
           </li>
           <li>
-            <span class="tick" aria-hidden="true"></span>
             <h3>Made for AI agents too</h3>
             <p>Plain exit codes, one JSON object per command with <code>--json</code>, and every error says what to do next.</p>
           </li>
@@ -204,9 +240,12 @@
     </section>
 
     <section id="start" aria-labelledby="start-title">
-      <div class="wrap">
-        <p class="eyebrow">Quick start</p>
-        <h2 id="start-title">From repo to live place.</h2>
+      <div class="wrap start">
+        <div class="start-head">
+          <p class="eyebrow">Quick start</p>
+          <h2 id="start-title">From repo to live place.</h2>
+          <p class="section-intro">Install gate and its Studio plugin once. After that, a project goes live with a serve and a push.</p>
+        </div>
         <ol class="quick">
           <li>
             <h3>Install gate</h3>
@@ -252,7 +291,11 @@ gate = "StephenSHorton/gate@0.2.2"</code></pre>
             <h3>Name the place</h3>
             <p>Each project lists the places it may be delivered into, with Rojo's <code>servePlaceIds</code> field:</p>
             <div class="snippet">
-              <pre><code id="qs-project">{ "name": "game", "servePlaceIds": [1234567], "tree": { "$className": "DataModel" } }</code></pre>
+              <pre><code id="qs-project">{
+  "name": "game",
+  "servePlaceIds": [1234567],
+  "tree": { "$className": "DataModel" }
+}</code></pre>
               <span class="copy">
                 <button type="button" class="copy-button" command="--copy" commandfor="qs-project" aria-label="Copy project file example">
                   <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
