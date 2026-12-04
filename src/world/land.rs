@@ -16,12 +16,22 @@
 //!   what differs; `--replace` lands it anyway (the person's yes).
 //! - **Derived subtrees** (`GeneratedFolder` under `ProceduralModel`) are outside the
 //!   fingerprint, so Studio regenerating them is never a person's edit.
+//! - **The stamp is what gate wrote.** The plugin serializes each unit right after writing it,
+//!   before anything yields; the stamp records that. If the settled serialization differs
+//!   outside derived subtrees, someone edited it during the land: `changedDuringLand`, exit 2,
+//!   and the next land refuses it with the edit as the diff.
 //! - **Per unit, code first.** Code lands first (as before); a refused unit doesn't stop the
 //!   others or the code: the record moves to `main` with the stamps of what landed, the refused
 //!   units keep their old stamps, and the land exits 2 listing them. The next land retries just
 //!   those (code already landed: nothing is built or pushed).
-//! - **References out of the unit** (`units/<id>.refs.json`) are pointed again after each insert
-//!   or replace, by target path; a missing target is a warning.
+//! - **References out of the unit** (`units/<id>.refs.json`) are pointed again after every unit
+//!   of the land is written (so references between units resolve), by target path; a missing
+//!   target is a warning. Units this land doesn't write whose references point into a replaced
+//!   one get those (and only those left pointing at the destroyed instance) pointed again. The
+//!   stamp keeps the references the place holds after the land, and a person re-pointing one
+//!   counts as an edit.
+//! - **Nothing after the write fails the land.** A unit written but not read back is
+//!   `unstamped` (its old stamp stays; exit 2), never "nothing was written".
 //!
 //! Stamps live in the record, not on the unit's root: a `ProceduralModel` may regenerate when its
 //! root changes, and the record is already read in the land's first step and written under the
@@ -47,6 +57,11 @@ pub struct Stamp {
     pub fp: String,
     /// The commit it landed from.
     pub sha: String,
+    /// The references out of the unit the place held right after the land (sorted). They
+    /// serialize as nil, so the fingerprint can't see a person re-point one: the next land
+    /// compares these. None in a stamp from before they were kept (not compared).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<Vec<OutRef>>,
 }
 
 pub type Stamps = BTreeMap<String, Stamp>;
@@ -172,18 +187,45 @@ fn texts(list: &[Value]) -> Vec<String> {
     list.iter().filter_map(|c| c["text"].as_str().map(String::from)).collect()
 }
 
+/// A live unit as the read job found it: the plugin's result, its serialization (when found)
+/// and the references out of it (sorted).
+type Live = (Value, Option<Vec<u8>>, Option<Vec<OutRef>>);
+
 /// What one pending unit becomes.
 enum Decision {
     Insert,
     Replace { expect_fp: String, over_edits: bool },
     /// Live already holds `main`'s file (fingerprint): stamp it, write nothing.
-    AlreadyThere { fp: String },
+    AlreadyThere { fp: String, refs: Option<Vec<OutRef>> },
     Refuse { error: String, changes: Vec<String> },
 }
 
-/// Lands the `pending` owned units into the shared place (see the module doc). `stamps` is what
-/// the record holds now. Errors (no serve, the job never finished) end the land with exit 1.
-pub fn land_world(c: &LandCtx, pending: &[&Owned], stamps: &Stamps) -> Result<Outcome, String> {
+/// What changed in the outside references, `was` -> `now`, in words (empty: none).
+fn ref_changes(was: &[OutRef], now: &[OutRef]) -> Vec<String> {
+    let key = |r: &OutRef| (r.instance.clone(), r.property.clone());
+    let mut keys: Vec<(String, String)> = was.iter().chain(now).map(key).collect();
+    keys.sort();
+    keys.dedup();
+    let target = |list: &[OutRef], k: &(String, String)| list.iter().find(|r| key(r) == *k).map(|r| r.target.clone()).unwrap_or_else(|| "(empty)".into());
+    keys.iter()
+        .filter_map(|k| {
+            let (a, b) = (target(was, k), target(now, k));
+            (a != b).then(|| format!("reference {}.{}: {a} -> {b}", k.0, k.1))
+        })
+        .collect()
+}
+
+fn sorted(mut v: Vec<OutRef>) -> Vec<OutRef> {
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Lands the `pending` owned units (of `owned`, every owned unit in main) into the shared place
+/// (see the module doc). `stamps` is what the record holds now. Errors before anything is
+/// written (no serve, a read that never finished) end the land with exit 1, and so does an apply
+/// job that never reported (whether it wrote is unknown then).
+pub fn land_world(c: &LandCtx, owned: &[Owned], pending: &[&Owned], stamps: &Stamps) -> Result<Outcome, String> {
     let mut out = Outcome { units: vec![], stamps: stamps.clone(), warnings: vec![], code: 0 };
     if pending.is_empty() {
         return Ok(out);
@@ -217,7 +259,7 @@ pub fn land_world(c: &LandCtx, pending: &[&Owned], stamps: &Stamps) -> Result<Ou
     }
     // read the live units (the plugin serializes each, settled, and uploads it)
     let readable: Vec<&&Owned> = pending.iter().filter(|o| ours.contains_key(&o.decl.id)).collect();
-    let mut live: BTreeMap<String, (Value, Option<Vec<u8>>)> = BTreeMap::new();
+    let mut live: BTreeMap<String, Live> = BTreeMap::new();
     if !readable.is_empty() {
         let mut body = target.clone();
         body["kind"] = json!("read");
@@ -231,7 +273,8 @@ pub fn land_world(c: &LandCtx, pending: &[&Owned], stamps: &Stamps) -> Result<Ou
                 return Err(format!("reading unit {} in the shared place: {e}", o.decl.id));
             }
             let bytes = if r["found"] == true { Some(fetch_blob(c.port, job, &o.decl.id)?) } else { None };
-            live.insert(o.decl.id.clone(), (r, bytes));
+            let refs: Option<Vec<OutRef>> = r.get("refs").filter(|v| v.is_array()).and_then(|v| serde_json::from_value(v.clone()).ok()).map(sorted);
+            live.insert(o.decl.id.clone(), (r, bytes, refs));
         }
     }
     // decide
@@ -240,7 +283,7 @@ pub fn land_world(c: &LandCtx, pending: &[&Owned], stamps: &Stamps) -> Result<Ou
     for o in &readable {
         let id = &o.decl.id;
         let (ours_bytes, ours_tree) = &ours[id];
-        let (r, bytes) = &live[id];
+        let (r, bytes, live_refs) = &live[id];
         let stamp = stamps.get(id).filter(|s| s.path == o.decl.path);
         let force = forced(c.replace, id);
         let d = match bytes {
@@ -261,6 +304,11 @@ pub fn land_world(c: &LandCtx, pending: &[&Owned], stamps: &Stamps) -> Result<Ou
             Some(b) => {
                 let lt = Tree::read(b).map_err(|e| format!("the shared place's serialization of {id} didn't read: {e}"))?;
                 let live_fp = lt.fingerprint();
+                // a person re-pointing a reference out of the unit: only the stamp can tell
+                let refs_moved = match (stamp.and_then(|s| s.refs.as_deref()), live_refs) {
+                    (Some(was), Some(now)) => ref_changes(was, now),
+                    _ => vec![],
+                };
                 let live_path = r["path"].as_str().unwrap_or(&o.decl.path);
                 let expect_fp = r["fp"].as_str().unwrap_or("").to_string();
                 if live_path != o.decl.path {
@@ -272,9 +320,9 @@ pub fn land_world(c: &LandCtx, pending: &[&Owned], stamps: &Stamps) -> Result<Ou
                         ),
                         changes: vec![],
                     }
-                } else if live_fp == ours_tree.fingerprint() && !force {
-                    Decision::AlreadyThere { fp: live_fp }
-                } else if stamp.is_some_and(|s| s.fp == live_fp) {
+                } else if live_fp == ours_tree.fingerprint() && !force && refs_moved.is_empty() {
+                    Decision::AlreadyThere { fp: live_fp, refs: live_refs.clone() }
+                } else if stamp.is_some_and(|s| s.fp == live_fp) && refs_moved.is_empty() {
                     Decision::Replace { expect_fp, over_edits: false }
                 } else if force {
                     Decision::Replace { expect_fp, over_edits: true }
@@ -285,7 +333,8 @@ pub fn land_world(c: &LandCtx, pending: &[&Owned], stamps: &Stamps) -> Result<Ou
                         Some(bt) => (bt, "what the last land left there"),
                         None => (ours_tree, "main's file (the last land's file isn't in this clone: git fetch)"),
                     };
-                    let list = texts(&changes(&against.pruned(), &lt.pruned()));
+                    let mut list = texts(&changes(&against.pruned(), &lt.pruned()));
+                    list.extend(refs_moved);
                     let error = match stamp {
                         Some(s) => format!(
                             "{id} ({}) was changed in the shared place since it landed from {} ({} change(s) against {what}, under changes); landing main's file would throw those edits away. Owned units aren't edited by hand there: ask who changed it, build the change into the unit in a copy (gate world pull, commit) and land again, or `gate land --replace {id}` with the person's yes",
@@ -317,24 +366,65 @@ pub fn land_world(c: &LandCtx, pending: &[&Owned], stamps: &Stamps) -> Result<Ou
         }
         decided.insert(id.clone(), d);
     }
+    // Units this land doesn't write whose references point into one it does: a replace destroys
+    // the instances they point at, so those references are pointed again too (the plugin only
+    // touches the ones left pointing at a destroyed instance).
+    let written: Vec<&str> = pending
+        .iter()
+        .filter(|o| matches!(decided.get(&o.decl.id), Some(Decision::Insert | Decision::Replace { .. })))
+        .map(|o| o.decl.path.as_str())
+        .collect();
+    let into = |t: &str| written.iter().any(|p| t == *p || t.strip_prefix(*p).is_some_and(|rest| rest.starts_with('.')));
+    for o in owned {
+        let writes = work.iter().any(|w| w.spec["id"] == o.decl.id.as_str());
+        let gone = live.get(&o.decl.id).is_some_and(|(r, _, _)| r["found"] != true);
+        let landed = stamps.get(&o.decl.id).is_some_and(|s| s.path == o.decl.path);
+        let refs: Vec<&OutRef> = o.refs.iter().filter(|r| into(&r.target)).collect();
+        if !writes && !gone && landed && !refs.is_empty() {
+            work.push(Work { spec: json!({"id": o.decl.id, "path": o.decl.path, "refsOnly": true, "ops": [], "refs": refs}), blob: false, ours: vec![] });
+        }
+    }
     // write (one apply job: one ChangeHistory recording in the shared Studio)
-    let applied = if c.dry_run || work.is_empty() { BTreeMap::new() } else { apply_job(c.port, &target, "apply", &work)? };
+    let applied = if c.dry_run || !work.iter().any(|w| w.blob) {
+        BTreeMap::new()
+    } else {
+        apply_job(c.port, &target, "apply", &work).map_err(|e| {
+            format!("{e}. Whether the shared Studio wrote the owned units is unknown (it may still): the next land reads them, stamps the ones that hold main's file and lists the rest")
+        })?
+    };
+    for w in work.iter().filter(|w| w.spec["refsOnly"] == true) {
+        let id = w.spec["id"].as_str().unwrap_or("");
+        if let Some(a) = applied.get(id) {
+            for x in &a.ref_warnings {
+                out.warnings.push(format!("{id}: {x}"));
+            }
+            if let Some(e) = &a.error {
+                out.warnings.push(format!("{id}: its references into replaced units weren't pointed again ({e}); land again with --replace {id} if they stay empty"));
+            }
+        }
+    }
     for (id, d) in decided {
         let v = units.get_mut(&id).unwrap();
         let o = pending.iter().find(|o| o.decl.id == id).unwrap();
         let blob = o.blob.clone().unwrap_or_default();
-        let stamp = |fp: String| Stamp { path: o.decl.path.clone(), blob: blob.clone(), fp, sha: c.tip.to_string() };
+        let stamp = |fp: String, refs: Option<Vec<OutRef>>| Stamp { path: o.decl.path.clone(), blob: blob.clone(), fp, sha: c.tip.to_string(), refs: refs.map(sorted) };
+        let unstamped = |v: &mut Value, why: String| {
+            v["state"] = json!("unstamped");
+            v["error"] = json!(format!(
+                "gate wrote {id} into the shared place, but {why}, so it isn't stamped (its old stamp stays). Land again: if it holds main's file it is stamped then; if that land refuses it, the changes listed may be the shared Studio's own serialization: check them in Studio, then `gate land --replace {id}`"
+            ));
+        };
         match d {
             Decision::Refuse { error, changes } => {
                 v["state"] = json!("refused");
                 v["error"] = json!(error);
                 v["changes"] = json!(changes);
             }
-            Decision::AlreadyThere { fp } => {
+            Decision::AlreadyThere { fp, refs } => {
                 v["state"] = json!("alreadyThere");
                 v["fp"] = json!(fp);
                 if !c.dry_run {
-                    out.stamps.insert(id.clone(), stamp(fp));
+                    out.stamps.insert(id.clone(), stamp(fp, refs));
                 }
             }
             Decision::Insert | Decision::Replace { .. } if c.dry_run => {
@@ -346,43 +436,69 @@ pub fn land_world(c: &LandCtx, pending: &[&Owned], stamps: &Stamps) -> Result<Ou
             }
             Decision::Insert | Decision::Replace { .. } => {
                 let action = if matches!(d, Decision::Insert) { "inserted" } else { "replaced" };
+                if let Decision::Replace { over_edits: true, .. } = d {
+                    v["overEdits"] = json!(true);
+                }
                 let Some(a) = applied.get(&id) else {
                     v["state"] = json!("notApplied");
                     v["error"] = json!("the plugin didn't report this unit; land again");
                     continue;
                 };
-                if let Some(e) = &a.error {
-                    v["state"] = json!("notApplied");
-                    v["error"] = json!(format!("{e} (nothing of {id} was written; land again)"));
-                    continue;
-                }
                 for w in &a.ref_warnings {
                     out.warnings.push(format!("{id}: {w}"));
                 }
-                let Some(after) = a.after.as_deref() else {
-                    v["state"] = json!("notApplied");
-                    v["error"] = json!("the plugin didn't upload the landed unit; land again");
+                if let Some(e) = &a.error {
+                    if a.written {
+                        unstamped(v, format!("then failed ({e})"));
+                    } else {
+                        v["state"] = json!("notApplied");
+                        v["error"] = json!(format!("{e} (nothing of {id} was written; land again)"));
+                    }
+                    continue;
+                }
+                // the stamp: what gate wrote, serialized before anything could change it
+                let Some(now_bytes) = a.now.as_deref().or(a.after.as_deref()) else {
+                    unstamped(v, "the plugin didn't upload what it wrote".to_string());
                     continue;
                 };
-                let at = Tree::read(after).map_err(|e| format!("the shared place's serialization of {id} after the land didn't read: {e}"))?;
-                let fp = at.fingerprint();
+                let nt = match Tree::read(now_bytes) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        unstamped(v, format!("its serialization didn't read ({e})"));
+                        continue;
+                    }
+                };
+                let fp = nt.fingerprint();
                 v["state"] = json!(action);
                 v["fp"] = json!(fp);
-                if let Decision::Replace { over_edits: true, .. } = d {
-                    v["overEdits"] = json!(true);
-                }
                 let (_, ot) = &ours[&id];
                 if fp != ot.fingerprint() {
-                    let drift = texts(&changes(&ot.pruned(), &at.pruned()));
+                    let drift = texts(&changes(&ot.pruned(), &nt.pruned()));
                     out.warnings.push(format!("{id}: landed, but the shared Studio serializes it differently from main's file ({} change(s) under drift); the stamp records what it holds now", drift.len()));
                     v["drift"] = json!(drift);
                 }
-                out.stamps.insert(id.clone(), stamp(fp));
+                // settled differently outside derived subtrees: someone edited it meanwhile
+                if let Some(Ok(at)) = a.after.as_deref().filter(|_| a.now.is_some()).map(Tree::read) {
+                    if at.fingerprint() != fp {
+                        let mut during = texts(&changes(&nt.pruned(), &at.pruned()));
+                        if during.is_empty() {
+                            during.push("a property gate can't decode changed (compared by its bytes)".into());
+                        }
+                        v["state"] = json!("changedDuringLand");
+                        v["landed"] = json!(action);
+                        v["error"] = json!(format!(
+                            "{id} was {action}, then changed in the shared place while gate read it back ({} change(s) under changes): a person's edit. The stamp records what gate wrote, so the next land refuses {id} and shows that edit; ask who changed it",
+                            during.len()
+                        ));
+                        v["changes"] = json!(during);
+                    }
+                }
+                out.stamps.insert(id.clone(), stamp(fp, a.refs.clone()));
             }
         }
     }
     out.units = pending.iter().map(|o| units[&o.decl.id].clone()).collect();
-    if out.units.iter().any(|u| matches!(u["state"].as_str(), Some("refused" | "notApplied"))) {
+    if out.units.iter().any(|u| matches!(u["state"].as_str(), Some("refused" | "notApplied" | "unstamped" | "changedDuringLand"))) {
         out.code = 2;
     }
     Ok(out)
@@ -430,7 +546,7 @@ mod tests {
             Owned { decl: decl("b"), file: "world/units/b.rbxm".into(), blob: Some("b2".into()), refs: vec![] },
         ];
         let mut stamps = Stamps::new();
-        stamps.insert("a".into(), Stamp { path: "Workspace.a".into(), blob: "b1".into(), fp: "f".into(), sha: "s".into() });
+        stamps.insert("a".into(), Stamp { path: "Workspace.a".into(), blob: "b1".into(), fp: "f".into(), sha: "s".into(), refs: None });
         let ids = |v: Vec<&Owned>| v.iter().map(|o| o.decl.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(pending(&owned, &stamps, None)), vec!["b"]);
         assert_eq!(ids(pending(&owned, &stamps, Some(&[]))), vec!["a", "b"]);

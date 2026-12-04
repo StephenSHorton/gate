@@ -576,6 +576,10 @@ fn main() {
             println!("{}", json!({"error": format!("gate crashed{at}: {what}. Run the command again; if it repeats, report it with this message"), "exitCode": 101}));
         }));
     }
+    // tests (debug builds only) reach the crash path on purpose
+    if cfg!(debug_assertions) && std::env::var_os("GATE_TEST_PANIC").is_some() {
+        panic!("GATE_TEST_PANIC is set");
+    }
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) if json_mode && !matches!(e.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion) => {
@@ -1453,7 +1457,7 @@ fn land(a: &LandArgs) {
             }
         }
         let ctx = gate::world::land::LandCtx { port: a.port, place, repo: &repo, tip: &main, dry_run: a.dry_run, replace: a.replace.as_deref() };
-        match gate::world::land::land_world(&ctx, &pending, &stamps) {
+        match gate::world::land::land_world(&ctx, &owned, &pending, &stamps) {
             Ok(o) => {
                 merged["world"]["units"] = json!(o.units);
                 for w in o.warnings {
@@ -1541,9 +1545,9 @@ fn land(a: &LandArgs) {
         land_end(jm, merged, 1, Some(&why), started);
     }
     if world_code != 0 {
-        let n = merged["world"]["units"].as_array().into_iter().flatten().filter(|u| matches!(u["state"].as_str(), Some("refused" | "notApplied"))).count();
+        let n = merged["world"]["units"].as_array().into_iter().flatten().filter(|u| matches!(u["state"].as_str(), Some("refused" | "notApplied" | "unstamped" | "changedDuringLand"))).count();
         let why = format!(
-            "landed {} {}, but {n} owned unit(s) didn't land (listed above, under world.units); the record keeps their last stamps, so the next land retries them. Never hand-place or hand-edit owned units in the shared place",
+            "landed {} {}, but {n} owned unit(s) didn't land cleanly (listed above, under world.units, each with what to do); the next land retries the ones not stamped. Never hand-place or hand-edit owned units in the shared place",
             a.branch,
             short(&main)
         );

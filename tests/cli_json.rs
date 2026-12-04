@@ -116,6 +116,14 @@ fn commands_find_the_project_their_worktrees_copy_was_made_with() {
     assert_eq!(code, 1, "{v}");
     let e = v["error"].as_str().unwrap();
     assert!(!e.contains("no default.project.json") && e.contains("gate serve"), "the project was found, the serve wasn't: {e}");
+    // land and gate world find it the same way
+    for args in [vec!["land", "--json"], vec!["world", "status", "--json"]] {
+        let mut a = args.clone();
+        a.extend(["--port", &port]);
+        let (code, v, _) = run(&home, &wt, &a, &[]);
+        assert_ne!(code, 0, "{args:?}: {v}");
+        assert!(!v["error"].as_str().unwrap().contains("no default.project.json"), "{args:?} didn't use the copy's project: {v}");
+    }
     // from a subfolder of the worktree too
     let (code, v, _) = run(&home, &wt.join("game/out"), &["push", "--json", "--port", &port], &[]);
     assert_eq!(code, 1, "{v}");
@@ -169,6 +177,10 @@ fn push_json_prints_one_object_on_every_path() {
     assert!(v["error"].as_str().unwrap().contains("-h lists"), "{v}");
     let (code, v, _) = run(&home, &wt, &["land", "--json", "--no-such-flag"], &[]);
     assert_eq!(code, 2, "{v}");
+    // a crash (the panic hook)
+    let (code, v, _) = run(&home, &wt, &["push", "--json", "--project", &p, "--port", "1"], &[("GATE_TEST_PANIC", "1")]);
+    assert_eq!((code, v["exitCode"].as_i64()), (101, Some(101)), "{v}");
+    assert!(v["error"].as_str().unwrap().starts_with("gate crashed"), "{v}");
 
     // a copy whose Studio is still starting: the push waits, then gives up with one object
     register(&home, "a", &wt, Some(&project));

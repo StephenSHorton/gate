@@ -204,7 +204,11 @@ fn pull_units(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], pick
             bases.insert(u.id.clone(), json!(base_nodes(&t)));
         }
     }
-    let spec: Vec<Value> = picked.iter().map(|u| json!({"id": u.id, "path": u.path, "adopt": adopt})).collect();
+    let mut spec: Vec<Value> = vec![];
+    for u in picked {
+        // the recorded references: one whose target this copy lacks is kept (plugin)
+        spec.push(json!({"id": u.id, "path": u.path, "adopt": adopt, "oldRefs": world.load_refs(&u.id)?}));
+    }
     let report = run_job(port, &json!({"copy": copy, "kind": "pull", "units": spec, "bases": bases}))?;
     let job = report["job"].as_u64().unwrap_or(0);
     let rs = results(&report);
@@ -598,8 +602,15 @@ pub(crate) struct Applied {
     pub after: Option<Vec<u8>>,
     pub fp: Option<String>,
     pub error: Option<String>,
+    /// Something of the unit was written before `error` (so it isn't "nothing changed").
+    pub written: bool,
     /// References the plugin couldn't point again (their target is missing).
     pub ref_warnings: Vec<String>,
+    /// Shared place: the serialization taken right after the write, before anything yielded
+    /// (what a land stamps; `after` is the settled one).
+    pub now: Option<Vec<u8>>,
+    /// Shared place: the outside references the unit holds after the land.
+    pub refs: Option<Vec<OutRef>>,
 }
 
 fn apply(port: u16, copy: &str, work: &[Work]) -> Result<BTreeMap<String, Applied>, String> {
@@ -642,9 +653,25 @@ pub(crate) fn apply_job(port: u16, target: &Value, kind: &str, work: &[Work]) ->
                 failed.push(json!({"op": op["op"], "path": op["path"].as_str().or(op["gid"].as_str()), "prop": op["prop"], "reason": x["reason"]}));
             }
         }
-        let after = if r["blob"] == true { Some(fetch_blob(port, job, &id)?) } else { None };
+        // past the write: a failure here is this unit's, never the job's (what was written
+        // stays reported, so a land can still stamp the others)
+        let mut error = r["error"].as_str().map(String::from);
+        let written = r["written"] == true || r["blob"] == true;
+        let after = if r["blob"] == true {
+            match fetch_blob(port, job, &id) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    error.get_or_insert(format!("the unit's serialization after the write didn't arrive ({e})"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let now = if target.get("shared") == Some(&json!(true)) && written { fetch_blob(port, job, &format!("{id}~written")).ok() } else { None };
+        let refs = r.get("refs").filter(|v| v.is_array()).and_then(|v| serde_json::from_value(v.clone()).ok());
         let ref_warnings = r["refWarnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
-        out.insert(id, Applied { applied, failed, after, fp: r["fp"].as_str().map(String::from), error: r["error"].as_str().map(String::from), ref_warnings });
+        out.insert(id, Applied { applied, failed, after, fp: r["fp"].as_str().map(String::from), error, written, ref_warnings, now, refs });
     }
     Ok(out)
 }
