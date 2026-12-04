@@ -519,8 +519,12 @@ fn gate_home(json_mode: bool) -> PathBuf {
     gate::auth::gate_dir().unwrap_or_else(|| finish_err(json_mode, 1, "can't find your home folder (USERPROFILE/HOME isn't set)"))
 }
 
+/// `~/.gate/config`, then `~/.gate/.env` (the same file that can hold ROBLOX_API_KEY), joined:
+/// the last match wins, so a key set in `config` beats `.env`.
 fn config_text(dir: &Path) -> Option<String> {
-    std::fs::read_to_string(dir.join("config")).ok()
+    let parts: Vec<String> = [".env", "config"].iter().filter_map(|f| std::fs::read_to_string(dir.join(f)).ok()).collect();
+    (!parts.is_empty()).then(|| parts.join("
+"))
 }
 
 fn login(client_id: Option<String>, port: u16, json_mode: bool) {

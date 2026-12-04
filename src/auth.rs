@@ -18,8 +18,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The gate OAuth app's client id. Empty until the app is registered on the Creator Dashboard;
-/// `--client-id`, `GATE_OAUTH_CLIENT_ID` or `~/.gate/config` override it.
-pub const GATE_OAUTH_CLIENT_ID: &str = "";
+/// `--client-id`, `GATE_OAUTH_CLIENT_ID` or `~/.gate/config` / `~/.gate/.env` override it. Client ids are public.
+pub const GATE_OAUTH_CLIENT_ID: &str = "2137018777191351035";
 
 /// Where the login listener waits for Roblox's redirect: `http://localhost:<port>/callback`.
 /// The redirect URI must be registered with the app exactly, port included.
