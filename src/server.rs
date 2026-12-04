@@ -1990,6 +1990,12 @@ impl Gate {
         self.test_ops.insert(id.to_string(), op);
     }
 
+    /// Ends copy `id`'s session (its Studio was stopped, or a new one is starting), so the next
+    /// Studio for it can begin without waiting for the old session to go quiet.
+    pub fn end_copy_session(&mut self, id: &str) {
+        self.sessions.remove(&Target::Copy(id.to_string()));
+    }
+
     /// Drops everything serve holds for copy `id` (a finished test place).
     pub fn forget_copy(&mut self, id: &str) {
         let t = Target::Copy(id.to_string());
@@ -2332,8 +2338,16 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
             // Copy Studios start and stop outside the Gate lock, on their own thread: a stop
             // waits for the copy's plugin, whose outbox poll this loop has to answer.
             let st = st.clone();
+            let gate = gate.clone();
             std::thread::spawn(move || {
                 let (status, value) = st.handle(&method, &path, &body).unwrap_or((404, json!({"error": "no route"})));
+                // A stopped Studio's session ends now, so the next Studio for that copy (`gate
+                // studio down` then `up`) may begin at once instead of being refused until the
+                // old session goes quiet.
+                let ended = path == "/gate/studio/down" && value["stopped"] == json!(true);
+                if let (true, Some(id)) = (ended, value["id"].as_str()) {
+                    gate.lock().unwrap().end_copy_session(id);
+                }
                 respond(req, status, value);
             });
         } else if let (Some(why), true) = (&copies_elsewhere, crate::studios::is_route(&method, &path)) {

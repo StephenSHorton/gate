@@ -481,6 +481,12 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     assert_eq!(copy_of(&list(), "live")["state"], "down");
     assert_eq!(plugin.others.load(Ordering::SeqCst), 0, "no quit op");
     drop(plugin);
+    // its session ended with it: a Studio started next for that copy begins at once, not
+    // refused as "another Studio is connected" until the old session goes quiet (Gym, 12-04)
+    up("live");
+    let (code, v) = begin(&r, 0, marker("live"), "live-again");
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(down("live"), json!({"id": "live", "stopped": true}));
 
     // down with a paused plugin and with none: the same
     q.paused.store(true, Ordering::SeqCst);
