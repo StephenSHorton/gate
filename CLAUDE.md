@@ -5,6 +5,7 @@
 - **Several places, one serve:** sessions, in-flight jobs and mirror stats are keyed by place id (`Gate.sessions`, `Gate.jobs`). Mirror commits for different places share one working tree and run under the Gate lock, each switching to `studio/<placeId>` first.
 - **Agent interface:** `docs/agents.md` documents the CLI, exit codes (0 ok, 1 error, 2 refused/not applied) and the `--json` shapes. Keep it in step with `src/main.rs` and `Job::report` / `Gate::status` in `src/server.rs`. Every error message says what to do next.
 - **Plugin install:** `gate plugin install` writes the `include_str!`'d `plugin/Gate.server.luau`; rebuild after editing the plugin.
+- **Roblox access** (`src/auth.rs`, `src/place.rs`): `gate login` is OAuth + PKCE as a public client (no secret); tokens in the OS credential store via `TokenStore`, refresh tokens rotate (store the new one first, under the lock); tests inject `MemStore`/`FileStore` and a fake opener, never the real store or a browser. Never print or log a token or key.
 - **Listen on 127.0.0.1 only**, in code and in tests: any other address pops a Windows Firewall dialog on Stephen's PC.
 - **Protocol** lives in `src/server.rs` (doc comment) and `plugin/Gate.server.luau`. Bump `PROTOCOL` in both when it changes.
 - **Instance identity** is the plugin's per-session id, never the name. Many siblings share names (every Part's `Script`).

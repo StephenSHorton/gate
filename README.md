@@ -52,12 +52,33 @@ gate sourcemap --project game.project.json -o sourcemap.json
 | `gate status` | `--json`, `--port` |
 | `gate sourcemap` | `--project <file>`, `-o <file>` (default `sourcemap.json`) |
 | `gate plugin install` | `--path <dir>` |
+| `gate login` | `--client-id <id>`, `--port` (34881), `--json` |
+| `gate logout` | `--json` |
+| `gate whoami` | `--json` |
+| `gate place download <placeId>` | `--version <n>`, `-o <file>` (default `<placeId>.rbxl`), `--json` |
 
 A pushed project must be a served project or live in the same git repo as one (another worktree is fine), and its `servePlaceIds` must list a connected place. When several connected places qualify, the one bound to that same served project file wins; otherwise gate asks for `--place`.
 
-Exit codes: **0** ok; **1** error (no serve, no Studio connected, bad project, Studio never applied the push); **2** some scripts were refused or not applied. `--json` prints exactly one JSON object on stdout, errors included (`{"error", "exitCode"}`). Every error says what to do next.
+Exit codes: **0** ok; **1** error (no serve, no Studio connected, bad project, Studio never applied the push, not signed in and no API key); **2** some scripts were refused or not applied, or Roblox refused a place download to this sign-in or key. `--json` prints exactly one JSON object on stdout, errors included (`{"error", "exitCode"}`). Every error says what to do next.
 
 The plugin's port is the plugin setting `GatePort`.
+
+## Signing in
+
+`gate place download` (and the place copies to come) fetch the place file from Roblox as you. Sign in once with your Roblox account in the browser; no API key to make or paste:
+
+```sh
+gate login                                   # opens Roblox's sign-in page; click Allow
+gate whoami                                  # who gate acts as, and until when
+gate place download 1234567 -o game.rbxl     # the latest Team Create save (or --version <n>)
+gate logout                                  # revoke and forget the sign-in
+```
+
+- **What it is:** OAuth 2.0 with PKCE as a public client: gate holds no secret. The browser comes back to `http://localhost:34881/callback`, where gate listens on 127.0.0.1 for up to five minutes.
+- **What gate may do:** `openid profile` (your name), `legacy-asset:manage` (download places), `asset:read` (list their saved versions). On the consent page, allow access for the place's owner: you, or the group that owns it. Group places need a role that can edit the experience.
+- **Where tokens live:** Windows Credential Manager or the macOS Keychain (service `gate`), else `~/.gate/token.json`. The access token lasts 15 minutes and gate renews it by itself; the sign-in lasts 90 days from its last use. Remove gate at any time from Roblox Settings > Security, or `gate logout`.
+- **API keys still work:** without a sign-in, gate uses `ROBLOX_API_KEY` from the environment, else `ROBLOX_API_KEY=...` in `~/.gate/.env`, else the Windows credential `gate-opencloud`. It needs to be a user key (group keys can't download places) with Legacy Assets `legacy-asset:manage`, plus `asset:read`.
+- **The OAuth app:** gate's client id is built in once the app is registered (`GATE_OAUTH_CLIENT_ID` in `src/auth.rs`). Until then, or for your own app, pass `--client-id`, set `GATE_OAUTH_CLIENT_ID`, or put `GATE_OAUTH_CLIENT_ID=<id>` in `~/.gate/config`. The app (Creator Dashboard > OAuth 2.0 Apps, category Creation & Productivity Tools) needs the redirect URL `http://localhost:34881/callback` (plus one per `--port` you use) and the four scopes above. Private apps allow 10 users; more need Roblox's review.
 
 ## The mirror
 
@@ -80,4 +101,4 @@ One mirror repo holds every place, one branch `studio/<placeId>` each. Commits s
 
 ## Development
 
-`cargo test` runs the unit tests, plus end-to-end tests over HTTP on 127.0.0.1 against a real git repo in a temp folder (several places on one serve, dry runs, the built CLI's `--json` output and exit codes, plugin install). `cargo clippy --all-targets` stays clean. Check the plugin with `luau-compile plugin/Gate.server.luau`.
+`cargo test` runs the unit tests, a mock Roblox for sign-in, refresh and download (it never opens a browser or touches the credential store), plus end-to-end tests over HTTP on 127.0.0.1 against a real git repo in a temp folder (several places on one serve, dry runs, the built CLI's `--json` output and exit codes, plugin install). `cargo clippy --all-targets` stays clean. Check the plugin with `luau-compile plugin/Gate.server.luau`.

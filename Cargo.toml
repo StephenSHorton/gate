@@ -21,6 +21,9 @@ sha1 = "0.10"
 sha2 = "0.10"
 globset = "0.4"
 tiny_http = "0.12"
-
-[dev-dependencies]
-ureq = { version = "2", default-features = false, features = ["json"] }
+ureq = { version = "2", features = ["json"] }
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
+base64 = "0.22"
+getrandom = "0.2"
+webbrowser = "1"
+flate2 = "1"

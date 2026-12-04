@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use gate::auth::TokenStore;
 use gate::mirror::Mirror;
 use gate::server::{serve, Gate, Served};
 use serde_json::{json, Value};
@@ -8,10 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const EXIT_CODES: &str = "\
-Exit codes (push, status, plugin install):
+Exit codes:
   0  ok
-  1  error: no gate serve, no Studio connected, a bad project, or Studio never applied the push
-  2  push only: some scripts were refused (clash with a Studio edit) or not applied
+  1  error: no gate serve, no Studio connected, a bad project, Studio never applied the push,
+     not signed in and no API key, a failed sign-in or download
+  2  refused: push scripts refused (clash with a Studio edit) or not applied; place download
+     denied for this sign-in or key (401/403/409)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -102,10 +105,61 @@ enum Cmd {
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
         port: u16,
     },
+    /// Sign in with Roblox in the browser (OAuth), so gate can download places as you.
+    /// No API key needed. Tokens go to the OS credential store.
+    #[command(after_help = EXIT_CODES)]
+    Login {
+        /// The gate OAuth app's client id (else GATE_OAUTH_CLIENT_ID, ~/.gate/config, built in).
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Port for the sign-in redirect, http://localhost:<port>/callback. The app must have
+        /// that exact URL registered.
+        #[arg(long, default_value_t = gate::auth::DEFAULT_LOGIN_PORT)]
+        port: u16,
+        /// Print one JSON object on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign out: revoke the sign-in at Roblox and delete the stored tokens.
+    #[command(after_help = EXIT_CODES)]
+    Logout {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Who gate acts as: the signed-in Roblox user and token expiry, and any API key found.
+    #[command(after_help = EXIT_CODES)]
+    Whoami {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Places on Roblox.
+    Place {
+        #[command(subcommand)]
+        cmd: PlaceCmd,
+    },
     /// The Gate Studio plugin.
     Plugin {
         #[command(subcommand)]
         cmd: PluginCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PlaceCmd {
+    /// Download a place file (.rbxl): the latest Team Create save, or one saved version.
+    /// Uses the signed-in user (gate login), else an API key (ROBLOX_API_KEY).
+    #[command(after_help = EXIT_CODES)]
+    Download {
+        /// The place id (the number in the place's URL; not the universe id).
+        place_id: u64,
+        /// A saved version number instead of the latest.
+        #[arg(long)]
+        version: Option<u64>,
+        /// File to write (default <placeId>.rbxl, or <placeId>-v<N>.rbxl).
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -237,6 +291,10 @@ fn main() {
             Ok((code, body)) => finish_err(json, 1, format!("gate serve answered {code}: {body}")),
             Err(e) => finish_err(json, 1, no_serve(port, e)),
         },
+        Cmd::Login { client_id, port, json } => login(client_id, port, json),
+        Cmd::Logout { json } => logout(json),
+        Cmd::Whoami { json } => whoami(json),
+        Cmd::Place { cmd: PlaceCmd::Download { place_id, version, output, json } } => place_download(place_id, version, output, json),
         Cmd::Plugin { cmd: PluginCmd::Install { path } } => {
             let dir = path.map(Ok).unwrap_or_else(gate::plugins_dir).unwrap_or_else(|e| fail(e));
             let (file, what) = gate::install_plugin(&dir).unwrap_or_else(|e| fail(e));
@@ -447,4 +505,180 @@ fn http(port: u16, method: &str, path: &str, body: Option<Value>) -> std::io::Re
     let (head, rest) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
     let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     Ok((code, serde_json::from_str(rest).unwrap_or(Value::Null)))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Signing in and downloads
+
+fn env_var(k: &str) -> Option<String> {
+    std::env::var(k).ok()
+}
+
+/// `~/.gate`, or an error that says what to do.
+fn gate_home(json_mode: bool) -> PathBuf {
+    gate::auth::gate_dir().unwrap_or_else(|| finish_err(json_mode, 1, "can't find your home folder (USERPROFILE/HOME isn't set)"))
+}
+
+/// `~/.gate/config`, then `~/.gate/.env` (the same file that can hold ROBLOX_API_KEY), joined:
+/// the last match wins, so a key set in `config` beats `.env`.
+fn config_text(dir: &Path) -> Option<String> {
+    let parts: Vec<String> = [".env", "config"].iter().filter_map(|f| std::fs::read_to_string(dir.join(f)).ok()).collect();
+    (!parts.is_empty()).then(|| parts.join("
+"))
+}
+
+fn login(client_id: Option<String>, port: u16, json_mode: bool) {
+    let dir = gate_home(json_mode);
+    let config = config_text(&dir);
+    let Some((id, _)) = gate::auth::client_id(client_id.as_deref(), &env_var, config.as_deref()) else {
+        finish_err(json_mode, 1, gate::auth::no_client_id_message(port))
+    };
+    let opts = gate::auth::LoginOptions {
+        client: gate::auth::Client { id, secret: gate::auth::client_secret(&env_var, config.as_deref()) },
+        port,
+        timeout: gate::auth::LOGIN_TIMEOUT,
+        scope: gate::auth::SCOPES.into(),
+    };
+    let store = gate::auth::SystemStore::new(&dir);
+    let open = |url: &str| webbrowser::open(url).map_err(|e| e.to_string());
+    let say = |m: &str| eprintln!("{m}");
+    let t = gate::auth::login(&gate::auth::Endpoints::default(), &opts, &store, &open, &say).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let location = store.location();
+    if json_mode {
+        println!(
+            "{}",
+            json!({"signedIn": true, "userId": t.user_id, "name": t.user_name, "displayName": t.display_name, "scope": t.scope,
+                   "expiresAt": gate::auth::iso(t.expires_at), "store": location, "exitCode": 0})
+        );
+    } else {
+        println!(
+            "Signed in to Roblox{}. Tokens are in {location}; gate renews them by itself (sign in again after 90 days unused).",
+            t.user_name.as_deref().map(|n| format!(" as {n}")).unwrap_or_default()
+        );
+    }
+}
+
+fn logout(json_mode: bool) {
+    let dir = gate_home(json_mode);
+    let store = gate::auth::SystemStore::new(&dir);
+    let auth = gate::auth::Auth { ep: gate::auth::Endpoints::default(), store: &store, secret: gate::auth::client_secret(&env_var, config_text(&dir).as_deref()) };
+    let (was, revoked) = auth.logout().unwrap_or_else(|e| finish_err(json_mode, 1, format!("couldn't delete the stored sign-in: {e}")));
+    if json_mode {
+        println!(
+            "{}",
+            json!({"signedOut": was, "revoked": revoked.as_ref().map(|r| r.is_ok()),
+                   "revokeError": revoked.as_ref().and_then(|r| r.as_ref().err()), "exitCode": 0})
+        );
+    } else if !was {
+        println!("gate wasn't signed in.");
+    } else {
+        match revoked {
+            Some(Err(e)) => println!("Signed out: deleted the stored sign-in. Roblox didn't confirm the revoke ({e}); it lapses by itself, or remove gate under Roblox Settings > Security if you want it gone now."),
+            _ => println!("Signed out: revoked at Roblox and deleted the stored sign-in."),
+        }
+    }
+}
+
+fn key_lookup<'a>(dir: &Path, env: &'a dyn Fn(&str) -> Option<String>, cred: &'a dyn Fn() -> Option<String>) -> gate::auth::KeyLookup<'a> {
+    gate::auth::KeyLookup { env, dotenv: Some(dir.join(".env")), credential: cred }
+}
+
+fn whoami(json_mode: bool) {
+    let dir = gate_home(json_mode);
+    let store = gate::auth::SystemStore::new(&dir);
+    let tokens = store.load().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let cred = gate::auth::read_key_credential;
+    let key = gate::auth::find_api_key(&key_lookup(&dir, &env_var, &cred)).map(|(_, source)| source);
+    let uses = if tokens.is_some() { Some("oauth") } else if key.is_some() { Some("apiKey") } else { None };
+    let code = if uses.is_some() { 0 } else { 1 };
+    if json_mode {
+        let mut v = json!({
+            "signedIn": tokens.is_some(),
+            "uses": uses,
+            "apiKey": key.as_ref().map(|s| match s {
+                gate::auth::KeySource::DotEnv(p) => json!({"source": s.tag(), "path": p.display().to_string()}),
+                _ => json!({"source": s.tag()}),
+            }),
+            "exitCode": code,
+        });
+        if let Some(t) = &tokens {
+            v["userId"] = json!(t.user_id);
+            v["name"] = json!(t.user_name);
+            v["displayName"] = json!(t.display_name);
+            v["scope"] = json!(t.scope);
+            v["clientId"] = json!(t.client_id);
+            v["accessTokenExpiresAt"] = json!(gate::auth::iso(t.expires_at));
+            v["refreshTokenExpiresAt"] = json!(t.refresh_token.as_ref().map(|_| gate::auth::iso(t.refreshed_at + gate::auth::REFRESH_LIFETIME)));
+            v["store"] = json!(store.location());
+        }
+        if code != 0 {
+            v["error"] = json!(gate::auth::NO_CREDENTIAL);
+        }
+        println!("{v}");
+    } else {
+        match &tokens {
+            Some(t) => {
+                let now = gate::auth::now();
+                let access = if t.expires_at > now {
+                    format!("access token good for {} more minutes", (t.expires_at - now) / 60)
+                } else {
+                    "access token expired (renewed on next use)".to_string()
+                };
+                println!(
+                    "Signed in to Roblox as {} (user {}); {access}; sign-in lasts until {} unless used. Stored in {}.",
+                    t.user_name.as_deref().unwrap_or("?"),
+                    t.user_id.as_deref().unwrap_or("?"),
+                    gate::auth::iso(t.refreshed_at + gate::auth::REFRESH_LIFETIME),
+                    store.location()
+                );
+            }
+            None => println!("Not signed in to Roblox (gate login signs in)."),
+        }
+        match &key {
+            Some(s) if tokens.is_some() => println!("API key: {} (used only when the sign-in can't be renewed).", s.describe()),
+            Some(s) => println!("API key: {} (downloads use it).", s.describe()),
+            None => println!("API key: none."),
+        }
+        if code != 0 {
+            eprintln!("gate: {}", gate::auth::NO_CREDENTIAL);
+        }
+    }
+    std::process::exit(code);
+}
+
+fn place_download(place: u64, version: Option<u64>, output: Option<PathBuf>, json_mode: bool) {
+    let started = Instant::now();
+    let dir = gate_home(json_mode);
+    let store = gate::auth::SystemStore::new(&dir);
+    let ep = gate::auth::Endpoints::default();
+    let auth = gate::auth::Auth { ep: ep.clone(), store: &store, secret: gate::auth::client_secret(&env_var, config_text(&dir).as_deref()) };
+    let cred_reader = gate::auth::read_key_credential;
+    let warn = |m: &str| eprintln!("gate: {m}");
+    let cred = gate::auth::resolve(&auth, &key_lookup(&dir, &env_var, &cred_reader), &warn).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let out = output.unwrap_or_else(|| gate::place::default_file(place, version));
+    match gate::place::download(&ep, &cred, place, version, &out) {
+        Ok(d) => {
+            let file = std::fs::canonicalize(&d.file).unwrap_or(d.file.clone());
+            let file = file.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+            if json_mode {
+                println!(
+                    "{}",
+                    json!({"placeId": place, "version": version, "file": file, "bytes": d.bytes, "format": d.format,
+                           "auth": cred.kind(), "as": cred.describe(),
+                           "latest": d.latest.as_ref().map(|l| json!({"version": l.version, "createTime": l.create_time})),
+                           "exitCode": 0, "ms": started.elapsed().as_millis() as u64})
+                );
+            } else {
+                let which = match version {
+                    Some(n) => format!("version {n}"),
+                    None => "the latest save".to_string(),
+                };
+                println!("Downloaded place {place} ({which}) to {file}: {} KB, {} ({}).", d.bytes.div_ceil(1024), d.format, cred.describe());
+                if let Some(l) = &d.latest {
+                    println!("  newest saved version: {}{}", l.version, l.create_time.as_deref().map(|t| format!(", saved {t}")).unwrap_or_default());
+                }
+            }
+        }
+        Err(e) => finish_err(json_mode, e.exit_code(), e),
+    }
 }

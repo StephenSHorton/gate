@@ -4,10 +4,14 @@
 //!   it to a `studio/<placeId>` branch (`--mirror`).
 //! - Delivery: `gate push` reads a Rojo-format project and writes it into Studio script by
 //!   script, merging or refusing where Studio was edited (see `deliver`). It replaces Rojo.
+//! - Roblox access: `gate login` signs in with Roblox (OAuth + PKCE, see `auth`) so
+//!   `gate place download` can fetch a place file (see `place`); an API key also works.
 
+pub mod auth;
 pub mod deliver;
 pub mod layout;
 pub mod mirror;
+pub mod place;
 pub mod project;
 pub mod server;
 

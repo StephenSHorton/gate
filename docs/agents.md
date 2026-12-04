@@ -11,6 +11,10 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate status [--json] [--port]` | Every place: connected or not, scripts, mirror commits, last push. |
 | `gate sourcemap [--project <file>] [-o sourcemap.json]` | Rojo-format sourcemap for luau-lsp. |
 | `gate plugin install [--path <dir>]` | Write the Gate Studio plugin into Studio's Plugins folder. Studio loads it on its next start. |
+| `gate login [--client-id <id>] [--port 34881] [--json]` | Sign the person in with Roblox in their browser (OAuth + PKCE). Needs the person: they click Allow. Waits up to five minutes. |
+| `gate logout [--json]` | Revoke the sign-in at Roblox and delete the stored tokens. |
+| `gate whoami [--json]` | Who gate acts as: signed-in user, token expiry, any API key found (never the key itself). No network. |
+| `gate place download <placeId> [--version <n>] [-o <file>] [--json]` | Download the place file: the latest Team Create save (about every 4 minutes), or a saved version. Default file `<placeId>.rbxl`. |
 
 Rules of thumb:
 
@@ -23,8 +27,8 @@ Rules of thumb:
 | Code | Meaning | What to do |
 |---|---|---|
 | 0 | ok | nothing |
-| 1 | error: no serve, no Studio connected, bad or foreign project, Studio never applied the push | read the message: each says what to do next |
-| 2 | push only: some scripts were refused or not applied | see "Refusals" below |
+| 1 | error: no serve, no Studio connected, bad or foreign project, Studio never applied the push, not signed in and no API key, sign-in failed or timed out, place not found, network | read the message: each says what to do next |
+| 2 | push: some scripts were refused or not applied; place download: Roblox refused this sign-in or key for the place (401/403/409) | push: see "Refusals" below; download: see "Signing in and downloads" |
 
 ## JSON
 
@@ -102,6 +106,56 @@ With Studio up to date and nothing changed in the project, the plan is empty: `"
 ```
 
 A place is listed when it's bound to a served project or a Studio has connected for it. `connected: true` with `initialDone: true` means the plugin is connected and has sent everything: pushes to it will work. A place with no `placeName` never connected.
+
+### `gate login --json`
+
+```json
+{"signedIn": true, "userId": "123456", "name": "builderman", "displayName": "Builder", "scope": "openid profile legacy-asset:manage asset:read",
+ "expiresAt": "2026-12-03T22:15:00Z", "store": "Windows Credential Manager", "exitCode": 0}
+```
+
+`expiresAt` is the access token's (15 minutes); gate renews it by itself. `store` is `Windows Credential Manager`, `macOS Keychain`, or the path of `~/.gate/token.json` when the credential store failed.
+
+### `gate logout --json`
+
+```json
+{"signedOut": true, "revoked": true, "revokeError": null, "exitCode": 0}
+```
+
+`signedOut` false means nobody was signed in (`revoked` is then null). The stored tokens are deleted even when the revoke fails (`revoked: false`, `revokeError` says why).
+
+### `gate whoami --json`
+
+```json
+{"signedIn": true, "uses": "oauth", "userId": "123456", "name": "builderman", "displayName": "Builder",
+ "scope": "openid profile legacy-asset:manage asset:read", "clientId": "...",
+ "accessTokenExpiresAt": "2026-12-03T22:15:00Z", "refreshTokenExpiresAt": "2027-03-03T22:00:00Z",
+ "store": "Windows Credential Manager", "apiKey": {"source": "dotenv", "path": "C:/Users/me/.gate/.env"}, "exitCode": 0}
+```
+
+- `uses`: what a download would use: `oauth`, `apiKey`, or null (then exit 1 with `error`).
+- `apiKey.source`: `env` (`ROBLOX_API_KEY`), `dotenv` (`~/.gate/.env`, with `path`), `credentialManager` (credential `gate-opencloud`), or `apiKey` is null.
+- Not signed in: `{"signedIn": false, "uses": "apiKey", "apiKey": {...}, "exitCode": 0}`.
+
+### `gate place download --json`
+
+```json
+{"placeId": 96587548194166, "version": null, "file": "C:/work/96587548194166.rbxl", "bytes": 246460, "format": "binary",
+ "auth": "oauth", "as": "signed in as builderman",
+ "latest": {"version": 18, "createTime": "2026-12-04T04:04:53.450Z"}, "exitCode": 0, "ms": 710}
+```
+
+- `version`: the one asked for with `--version`, else null (the latest save).
+- `format`: `binary` (`<roblox!`) or `xml`. Anything else is refused as not a place file (exit 1).
+- `auth`: `oauth` or `apiKey`; `as` says which user or which key source.
+- `latest`: the newest saved version, or null when Roblox doesn't list versions for this credential (no `asset:read`).
+
+## Signing in and downloads
+
+- **What gets used:** the signed-in user (`gate login`) first, else an API key: `ROBLOX_API_KEY` in the environment, else `ROBLOX_API_KEY=` in `~/.gate/.env`, else the Windows credential `gate-opencloud`. A sign-in that can't be renewed falls back to the key with a note on stderr.
+- **Not signed in, no key (exit 1):** ask the person to run `gate login` (it needs them in the browser), or for a user API key. Don't run `gate login` yourself while they're away: it waits five minutes for a click.
+- **Denied (exit 2):** Roblox refused the place to this user or key. 409: the user (or the key's owner) can't reach the experience; for a group's place they need a role that can edit it ("Create and edit community experiences", or legacy Admin). 403: the sign-in wasn't granted the place's owner on the consent page (sign in again and allow it), or the key lacks Legacy Assets or its IP allowlist excludes this computer. 401: sign in again, or the key is wrong or expired. Group API keys can't download places at all.
+- **Never print, log or commit** a token or key. `gate whoami` shows where they are, not what they are.
 
 ## Is the plugin connected?
 
