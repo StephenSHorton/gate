@@ -211,7 +211,7 @@ section { padding-block: var(--space) 0; }
 }
 .map svg { display: block; width: 100%; height: auto; overflow: visible; }
 .map .tall { display: none; max-width: 23rem; margin-inline: auto; }
-@media (width < 60rem) {
+@media (width < 64rem) {
   .map .wide { display: none; }
   .map .tall { display: block; }
 }
