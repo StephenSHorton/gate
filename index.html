@@ -98,94 +98,63 @@
         <h2 id="how-title">Code passes through. Nothing gets trampled.</h2>
         <p class="section-intro">Your project lives in git. <code>gate serve</code> runs on your computer and talks to a small Studio plugin over 127.0.0.1. Only one Studio per place needs the plugin: Team Create already brings everyone's edits to that one.</p>
 
-        <figure class="diagram" aria-hidden="true">
-          <svg class="wide" viewBox="0 0 1000 350" focusable="false">
-            <defs>
-              <marker id="arrow-up" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-                <path d="M0 0 L10 5 L0 10 z" fill="#a9adb4"/>
-              </marker>
-            </defs>
-
-            <!-- forward path: git -> gate -> place -->
-            <line class="path" x1="260" y1="165" x2="740" y2="165"/>
-
-            <!-- git -->
-            <text class="label-strong" x="60" y="62">git</text>
-            <rect class="node" x="60" y="85" width="200" height="160" rx="6"/>
-            <line class="path" x1="95" y1="140" x2="225" y2="140" style="stroke:#e7e6e2"/>
-            <path class="path" d="M125 140 C150 140 150 195 180 195 L225 195" style="stroke:#a9adb4"/>
-            <circle class="node-fill" cx="95" cy="140" r="8"/>
-            <circle class="node-fill" cx="140" cy="140" r="8"/>
-            <circle class="node-fill" cx="185" cy="140" r="8"/>
-            <circle cx="225" cy="140" r="8" fill="#19c39a"/>
-            <circle cx="225" cy="195" r="7" fill="none" stroke="#a9adb4" stroke-width="3"/>
-            <text class="label" x="60" y="276">main</text>
-
-            <!-- gate -->
-            <use href="#torii" x="400" y="40" width="200" height="193"/>
-            <text class="label-strong" x="500" y="270" text-anchor="middle">gate</text>
-
-            <!-- place -->
-            <text class="label-strong" x="740" y="62">live place</text>
-            <rect class="node" x="740" y="85" width="200" height="160" rx="6"/>
-            <path class="path" d="M760 215 H920 M760 190 H920" style="stroke:#2e333b"/>
-            <g class="node-fill">
-              <circle cx="795" cy="128" r="11"/><rect x="783" y="143" width="24" height="30" rx="4"/>
-              <circle cx="885" cy="128" r="11"/><rect x="873" y="143" width="24" height="30" rx="4"/>
-            </g>
-            <text class="label" x="740" y="276">Team Create</text>
-
-            <!-- the code chip: rests in the gate's opening; travels when scroll-driven animation runs -->
-            <g class="chip">
-              <rect x="462" y="145" width="76" height="40" rx="6"/>
-              <text x="500" y="173" text-anchor="middle">&lt;/&gt;</text>
-            </g>
-
-            <!-- mirror back: place -> studio/<placeId> branch -->
-            <path class="path-back" d="M915 245 V305 H225 V215" marker-end="url(#arrow-up)"/>
-            <text class="label" x="532" y="336" text-anchor="middle">Studio edits, mirrored back to studio/&lt;placeId&gt;</text>
+        <figure class="map">
+          <svg class="wide" viewBox="50 26 1000 360" role="img" aria-labelledby="map-title map-desc" focusable="false">
+            <title id="map-title">How code moves through gate</title>
+            <desc id="map-desc">Code travels along the main line from your editor to project files (build), to gate serve (gate push), to the Gate plugin (outbox), and into the Team Create place (safe write). Agents' worktrees branch off the editor and share the same repo and merge bases. People and agents edit the place live in Studio. A loop mirrors the place back to the studio/&lt;place&gt; branch in git, where it is reviewed and merged back into your project.</desc>
+            <path class="ln amber" d="M66,180 L66,88 L106,48 L330,48"/>
+            <path class="ln red" d="M1034,48 L1034,180"/>
+            <path class="ln green" d="M1034,180 L1034,308 L1006,336 L94,336 L66,308 L66,180"/>
+            <path class="ln main" d="M66,180 L1034,180"/>
+            <circle class="stn ink" cx="66" cy="180" r="13"/>
+            <circle class="stn ink" cx="330" cy="180" r="13"/>
+            <circle class="stn ink" cx="583" cy="180" r="13"/>
+            <circle class="stn ink" cx="825" cy="180" r="13"/>
+            <circle class="stn ink" cx="1034" cy="180" r="13"/>
+            <circle class="stn amber" cx="330" cy="48" r="13"/><circle class="stn red" cx="1034" cy="48" r="13"/><circle class="stn green" cx="583" cy="336" r="13"/>
+            <text class="name" x="54" y="219" text-anchor="start">Your editor</text><text class="sub" x="54" y="239" text-anchor="start">roblox-ts or Luau</text>
+            <text class="name" x="330" y="219" text-anchor="middle">Project files</text><text class="sub" x="330" y="239" text-anchor="middle">default.project.json</text>
+            <text class="name" x="583" y="219" text-anchor="middle">gate serve</text><text class="sub" x="583" y="239" text-anchor="middle">plans and merges</text>
+            <text class="name" x="825" y="219" text-anchor="middle">Gate plugin</text><text class="sub" x="825" y="239" text-anchor="middle">per-script compare-and-swap</text>
+            <text class="name" x="1046" y="219" text-anchor="end">Team Create place</text><text class="sub" x="1046" y="239" text-anchor="end">the shared game</text>
+            <text class="edge" x="198" y="161" text-anchor="middle">build</text>
+            <text class="edge" x="457" y="161" text-anchor="middle">gate push</text>
+            <text class="edge" x="704" y="161" text-anchor="middle">outbox</text>
+            <text class="edge" x="930" y="161" text-anchor="middle">safe write</text>
+            <text class="name" x="354" y="54">Agents’ worktrees</text><text class="sub" x="354" y="74">same repo, same merge bases</text>
+            <text class="name" x="1010" y="54" text-anchor="end">People and agents</text><text class="sub" x="1010" y="74" text-anchor="end">edit live in Studio</text>
+            <text class="name" x="583" y="374" text-anchor="middle">studio/&lt;place&gt; branch</text>
+            <text class="edge green" x="825" y="320" text-anchor="middle">mirror</text><text class="edge green" x="319" y="320" text-anchor="middle">review and merge</text>
+            <circle class="tok" cx="66" cy="180" r="7"/>
           </svg>
-
-          <!-- the same picture stood on end, for narrow screens -->
-          <svg class="tall" viewBox="80 0 300 690" focusable="false">
-            <defs>
-              <marker id="arrow-left" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-                <path d="M0 0 L10 5 L0 10 z" fill="#a9adb4"/>
-              </marker>
-            </defs>
-            <line class="path" x1="200" y1="175" x2="200" y2="460"/>
-
-            <text class="label-strong" x="100" y="30">git</text>
-            <rect class="node" x="100" y="45" width="200" height="130" rx="6"/>
-            <line class="path" x1="130" y1="95" x2="265" y2="95" style="stroke:#e7e6e2"/>
-            <path class="path" d="M160 95 C185 95 185 140 215 140 L265 140" style="stroke:#a9adb4"/>
-            <circle class="node-fill" cx="130" cy="95" r="8"/>
-            <circle class="node-fill" cx="175" cy="95" r="8"/>
-            <circle class="node-fill" cx="220" cy="95" r="8"/>
-            <circle cx="265" cy="95" r="8" fill="#19c39a"/>
-            <circle cx="265" cy="140" r="7" fill="none" stroke="#a9adb4" stroke-width="3"/>
-            <text class="label" x="100" y="202">main</text>
-
-            <use href="#torii" x="125" y="235" width="150" height="145"/>
-            <text class="label-strong" x="292" y="330">gate</text>
-
-            <text class="label-strong" x="100" y="445">live place</text>
-            <rect class="node" x="100" y="460" width="200" height="130" rx="6"/>
-            <path class="path" d="M120 555 H280 M120 572 H280" style="stroke:#2e333b"/>
-            <g class="node-fill">
-              <circle cx="155" cy="490" r="11"/><rect x="143" y="505" width="24" height="30" rx="4"/>
-              <circle cx="245" cy="490" r="11"/><rect x="233" y="505" width="24" height="30" rx="4"/>
-            </g>
-            <text class="label" x="100" y="617">Team Create</text>
-
-            <g class="chip">
-              <rect x="170" y="311" width="60" height="36" rx="6"/>
-              <text x="200" y="336" text-anchor="middle">&lt;/&gt;</text>
-            </g>
-
-            <path class="path-back" d="M300 525 H355 V140 H282" marker-end="url(#arrow-left)"/>
-            <text class="label" x="200" y="655" text-anchor="middle">Studio edits, mirrored back</text>
-            <text class="label" x="200" y="679" text-anchor="middle">to studio/&lt;placeId&gt;</text>
+          <svg class="tall" viewBox="0 0 360 700" role="img" aria-labelledby="map-title-tall map-desc-tall" focusable="false">
+            <title id="map-title-tall">How code moves through gate</title>
+            <desc id="map-desc-tall">Code travels along the main line from your editor to project files (build), to gate serve (gate push), to the Gate plugin (outbox), and into the Team Create place (safe write). Agents' worktrees branch off the editor and share the same repo and merge bases. People and agents edit the place live in Studio. A loop mirrors the place back to the studio/&lt;place&gt; branch in git, where it is reviewed and merged back into your project.</desc>
+            <path class="ln amber" d="M92,124 L92,58 L116,34 L136,34"/>
+            <path class="ln red" d="M92,572 L92,642 L116,666 L136,666"/>
+            <path class="ln green" d="M92,572 L60,572 L36,548 L36,148 L60,124 L92,124"/>
+            <path class="ln main" d="M92,124 L92,572"/>
+            <circle class="stn ink" cx="92" cy="124" r="13"/>
+            <circle class="stn ink" cx="92" cy="236" r="13"/>
+            <circle class="stn ink" cx="92" cy="348" r="13"/>
+            <circle class="stn ink" cx="92" cy="460" r="13"/>
+            <circle class="stn ink" cx="92" cy="572" r="13"/>
+            <circle class="stn amber" cx="136" cy="34" r="13"/><circle class="stn red" cx="136" cy="666" r="13"/><circle class="stn green" cx="36" cy="348" r="13"/>
+            <text class="name" x="120" y="125">Your editor</text><text class="sub" x="120" y="145">roblox-ts or Luau</text>
+            <text class="name" x="120" y="237">Project files</text><text class="sub" x="120" y="257">default.project.json</text>
+            <text class="name" x="120" y="349">gate serve</text><text class="sub" x="120" y="369">plans and merges</text>
+            <text class="name" x="120" y="461">Gate plugin</text><text class="sub" x="120" y="481">per-script compare-and-swap</text>
+            <text class="name" x="120" y="573">Team Create place</text><text class="sub" x="120" y="593">the shared game</text>
+            <text class="edge" x="120" y="192">build</text>
+            <text class="edge" x="120" y="304">gate push</text>
+            <text class="edge" x="120" y="416">outbox</text>
+            <text class="edge" x="120" y="528">safe write</text>
+            <text class="name" x="160" y="31">Agents’ worktrees</text><text class="sub" x="160" y="51">same repo, same merge bases</text>
+            <text class="name" x="160" y="663">People and agents</text><text class="sub" x="160" y="683">edit live in Studio</text>
+            <text class="name" x="16" y="348" text-anchor="middle" transform="rotate(-90 16 348)">studio/&lt;place&gt; branch</text>
+            <text class="edge green" x="65" y="460" text-anchor="middle" transform="rotate(-90 65 460)">mirror</text>
+            <text class="edge green" x="65" y="236" text-anchor="middle" transform="rotate(-90 65 236)">review and merge</text>
+            <circle class="tok" cx="92" cy="124" r="7"/>
           </svg>
         </figure>
 

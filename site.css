@@ -200,46 +200,72 @@ section { padding-block: var(--space) 0; }
 }
 .section-intro { margin-top: 1.25rem; color: var(--ink-2); max-width: var(--measure); font-size: 1.08rem; }
 
-/* how it works */
-.diagram { margin: 3.5rem 0 0; }
-.diagram svg { width: 100%; height: auto; display: block; overflow: visible; }
-.diagram .tall { display: none; max-width: 18rem; margin-inline: auto; }
-@media (width < 40rem) {
-  .diagram .wide { display: none; }
-  .diagram .tall { display: block; }
+/* how it works: the transit map from the README, baked into the page.
+   The main line carries code from your editor into the place; the token rides it. */
+.map {
+  --main: var(--accent);
+  --amber: #e3a73b;   /* 8.1:1 on ground */
+  --red: #e5655c;     /* 5.2:1 */
+  --green: #9cc26a;   /* 8.5:1: a leaf green, kept clear of the teal main line */
+  margin: 3.5rem 0 0;
 }
-.diagram .node { fill: none; stroke: var(--ink); stroke-width: 3; }
-.diagram .node-fill { fill: var(--ink); }
-.diagram .path { stroke: var(--line); stroke-width: 3; fill: none; }
-.diagram .path-back { stroke: var(--ink-2); stroke-width: 2; fill: none; stroke-dasharray: 2 10; stroke-linecap: round; }
-.diagram .label { fill: var(--ink-2); font-family: var(--mono); font-size: 17px; letter-spacing: .04em; }
-.diagram .label-strong { fill: var(--ink); font-family: var(--display); font-size: 24px; font-weight: 600; }
-.diagram .chip rect { fill: var(--ground); stroke: var(--accent); stroke-width: 2; }
-.diagram .chip text { fill: var(--accent); font-family: var(--mono); font-size: 22px; font-weight: 700; }
-.diagram .chip { filter: drop-shadow(0 0 10px rgb(25 195 154 / .5)); }
+.map svg { display: block; width: 100%; height: auto; overflow: visible; }
+.map .tall { display: none; max-width: 23rem; margin-inline: auto; }
+@media (width < 60rem) {
+  .map .wide { display: none; }
+  .map .tall { display: block; }
+}
+.map .ln { fill: none; stroke-width: 8; stroke-linejoin: round; stroke-linecap: round; }
+.map .ln.main { stroke: var(--main); stroke-width: 10; filter: drop-shadow(0 0 6px rgb(25 195 154 / .35)); }
+.map .ln.amber { stroke: var(--amber); }
+.map .ln.red { stroke: var(--red); }
+.map .ln.green { stroke: var(--green); }
+.map .stn { fill: var(--ground); stroke-width: 6; }
+.map .stn.ink { stroke: var(--ink); }
+.map .stn.amber { stroke: var(--amber); }
+.map .stn.red { stroke: var(--red); }
+.map .stn.green { stroke: var(--green); }
+.map text {
+  paint-order: stroke; stroke: var(--ground); stroke-width: 5px; stroke-linejoin: round;
+}
+.map .name { fill: var(--ink); font-family: var(--display); font-size: 17px; font-weight: 600; }
+.map .sub { fill: var(--ink-2); font-family: var(--sans); font-size: 14px; }
+.map .edge { fill: var(--main); font-family: var(--mono); font-size: 14px; font-weight: 600; }
+.map .edge.green { fill: var(--green); }
+.map .wide .name { font-size: 16px; } /* the wide map draws a little above 1:1 */
+.map .wide .sub { font-size: 13.5px; }
+.map .wide .edge { font-size: 13px; }
+.map .tok {
+  fill: var(--ink); stroke: var(--accent-deep); stroke-width: 4;
+  filter: drop-shadow(0 0 5px rgb(25 195 154 / .8));
+  /* still: resting at the place, the end of the line */
+  transform: translateX(968px);
+}
+.map .tall .tok { transform: translateY(448px); }
 
-/* The chip rests in the gate's opening. Where scroll-driven animation exists and motion
-   is welcome, it travels along the line from git, pauses in the gate, and goes on into the
-   place as the diagram scrolls by. It never fades out, so a still frame always shows it. */
+/* Moving: the token leaves your editor, stops at each station, arrives in the place,
+   then fades and starts again. */
 @media (prefers-reduced-motion: no-preference) {
-  @supports (animation-timeline: view()) {
-    .diagram .chip {
-      animation: pass linear both;
-      animation-timeline: view();
-      animation-range: entry 60% exit 40%;
-    }
-    .diagram .tall .chip { animation-name: pass-down; }
-  }
+  .map .wide .tok { animation: ride-x 12s ease-in-out infinite; }
+  .map .tall .tok { animation: ride-y 12s ease-in-out infinite; }
 }
-@keyframes pass {
-  0%   { transform: translateX(-180px); }
-  35%, 65% { transform: translateX(0); }
-  100% { transform: translateX(180px); }
+@keyframes ride-x {
+  0%       { transform: translateX(0); opacity: 0; }
+  4%, 9%   { transform: translateX(0); opacity: 1; }
+  25%, 31% { transform: translateX(264px); }
+  47%, 53% { transform: translateX(517px); }
+  69%, 75% { transform: translateX(759px); }
+  89%, 96% { transform: translateX(968px); opacity: 1; }
+  100%     { transform: translateX(968px); opacity: 0; }
 }
-@keyframes pass-down {
-  0%   { transform: translateY(-118px); }
-  35%, 65% { transform: translateY(0); }
-  100% { transform: translateY(62px); }
+@keyframes ride-y {
+  0%       { transform: translateY(0); opacity: 0; }
+  4%, 9%   { transform: translateY(0); opacity: 1; }
+  25%, 31% { transform: translateY(112px); }
+  47%, 53% { transform: translateY(224px); }
+  69%, 75% { transform: translateY(336px); }
+  89%, 96% { transform: translateY(448px); opacity: 1; }
+  100%     { transform: translateY(448px); opacity: 0; }
 }
 
 .steps {
@@ -383,5 +409,5 @@ section { padding-block: var(--space) 0; }
 
 @media print {
   html { background: #fff; color: #000; }
-  .copy, .site-head nav, .diagram { display: none; }
+  .copy, .site-head nav, .map { display: none; }
 }
