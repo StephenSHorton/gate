@@ -192,6 +192,149 @@ fn strip_ext(s: &str) -> &str {
     s
 }
 
+/// The compiled path (normalized, extension stripped) roblox-ts writes for `abs` (normalized,
+/// extension stripped) in the project folder `root`: from `tsconfig.build.json`, else
+/// `tsconfig.json` (following `extends`), `outDir` joined with the file's path below `rootDir`,
+/// or with `rootDirs` below the folder holding all of them (rbxtsc keeps each root's own path
+/// there: `places/game/src` and `places/common/src` go to `out/game/src` and `out/common/src`).
+fn ts_out(root: &Path, abs: &str) -> Option<String> {
+    let (out_dir, root_dirs) = ts_layout(root)?;
+    let base = match root_dirs.len() {
+        0 => return None,
+        1 => root_dirs[0].clone(),
+        _ => {
+            let split: Vec<Vec<&str>> = root_dirs.iter().map(|r| r.split('/').collect()).collect();
+            let mut common = vec![];
+            for (i, seg) in split[0].iter().enumerate() {
+                if split.iter().all(|s| s.get(i) == Some(seg)) {
+                    common.push(*seg);
+                } else {
+                    break;
+                }
+            }
+            common.join("/")
+        }
+    };
+    if !root_dirs.iter().any(|r| abs == r || abs.starts_with(&format!("{r}/"))) {
+        return None;
+    }
+    let rest = abs.strip_prefix(&base)?;
+    Some(format!("{out_dir}{rest}"))
+}
+
+/// `(outDir, [rootDir or each of rootDirs])`, normalized like `norm`.
+fn ts_layout(root: &Path) -> Option<(String, Vec<String>)> {
+    let first = ["tsconfig.build.json", "tsconfig.json"].iter().map(|f| root.join(f)).find(|f| f.is_file())?;
+    let mut out_dir: Option<String> = None;
+    let mut root_dirs: Option<Vec<String>> = None;
+    let mut file = first;
+    for _ in 0..8 {
+        let dir = file.parent()?.to_path_buf();
+        let v = read_jsonc(&file)?;
+        let opts = v.get("compilerOptions");
+        let at = |s: &str| norm(&std::path::absolute(dir.join(s)).unwrap_or(dir.join(s)));
+        if out_dir.is_none() {
+            out_dir = opts.and_then(|o| o.get("outDir")).and_then(|x| x.as_str()).map(at);
+        }
+        if root_dirs.is_none() {
+            if let Some(rs) = opts.and_then(|o| o.get("rootDirs")).and_then(|x| x.as_array()) {
+                root_dirs = Some(rs.iter().filter_map(|r| r.as_str()).map(at).collect());
+            } else if let Some(r) = opts.and_then(|o| o.get("rootDir")).and_then(|x| x.as_str()) {
+                root_dirs = Some(vec![at(r)]);
+            }
+        }
+        match v.get("extends").and_then(|x| x.as_str()) {
+            Some(e) if out_dir.is_none() || root_dirs.is_none() => {
+                let mut next = dir.join(e);
+                if next.extension().is_none() {
+                    next.set_extension("json");
+                }
+                file = next;
+            }
+            _ => break,
+        }
+    }
+    let root_n = norm(&std::path::absolute(root).unwrap_or(root.to_path_buf()));
+    // roblox-ts's defaults: src -> out
+    Some((out_dir.unwrap_or(format!("{root_n}/out")), root_dirs.unwrap_or(vec![format!("{root_n}/src")])))
+}
+
+/// A tsconfig: JSON with `//` and `/* */` comments and trailing commas allowed.
+fn read_jsonc(file: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(file).ok()?;
+    if let Ok(v) = serde_json::from_str(&text) {
+        return Some(v);
+    }
+    let mut out = String::with_capacity(text.len());
+    let b = text.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            out.push(c as char);
+            if c == b'\\' && i + 1 < b.len() {
+                out.push(b[i + 1] as char);
+                i += 1;
+            } else if c == b'"' {
+                in_str = false;
+            }
+        } else if c == b'"' {
+            in_str = true;
+            out.push('"');
+        } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        } else {
+            out.push(c as char);
+        }
+        i += 1;
+    }
+    // trailing commas
+    let mut cleaned = String::with_capacity(out.len());
+    let chars: Vec<char> = out.chars().collect();
+    for (k, &c) in chars.iter().enumerate() {
+        if c == ',' {
+            let next = chars[k + 1..].iter().find(|c| !c.is_whitespace());
+            if matches!(next, Some('}') | Some(']')) {
+                continue;
+            }
+        }
+        cleaned.push(c);
+    }
+    serde_json::from_str(&cleaned).ok()
+}
+
+/// The error for a path on disk that holds no spec the test project delivers: names the
+/// compiled spec files with the same name, which are the paths to give.
+fn no_spec_for(d: &Desired, given: &str, on_disk: &Path) -> String {
+    let name = on_disk.file_name().map(|n| strip_ext(&n.to_string_lossy().to_lowercase()).to_string()).unwrap_or_default();
+    let mut same: Vec<String> = specs(d)
+        .filter_map(|(_, i)| i.file.as_deref())
+        .filter(|f| f.file_name().is_some_and(|n| strip_ext(&n.to_string_lossy().to_lowercase()) == name))
+        .map(|f| f.strip_prefix(&d.root).unwrap_or(f).to_string_lossy().replace('\\', "/"))
+        .collect();
+    same.sort();
+    let hint = if same.is_empty() {
+        format!("give a spec's compiled path under the project's out folder (as {} maps it), or a Jest path regex", d.name)
+    } else {
+        format!("give the compiled path instead (from the project folder {}): {}", d.root.display(), same.join(", "))
+    };
+    format!(
+        "{given} exists but maps to no spec module in {}: gate looked for its compiled file through the project's tsconfig (outDir, rootDir/rootDirs) and the out/<place>/src layout. Build first if it is new; else {hint}",
+        d.name
+    )
+}
+
 /// What the run is limited to.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Filter {
@@ -224,6 +367,10 @@ pub fn filter(d: &Desired, cwd: &Path, paths: &[String]) -> Result<Filter, Strin
                 wants.push(format!("{root}/out{rest}"));
             }
         }
+        // where the project's tsconfig compiles it (outDir, rootDir or rootDirs)
+        if let Some(out) = ts_out(&d.root, &abs) {
+            wants.push(out);
+        }
         // a multi-place repo compiles each `<name>/src` (its own and a shared one beside it,
         // `../common/src`) to `out/<name>/src`
         let segs: Vec<&str> = abs.split('/').collect();
@@ -249,6 +396,12 @@ pub fn filter(d: &Desired, cwd: &Path, paths: &[String]) -> Result<Filter, Strin
             }
         }
         if !hit {
+            // A file or folder that exists but holds no spec the project delivers: say which
+            // compiled path to give instead of running a regex that matches nothing.
+            let on_disk = cwd.join(p);
+            if on_disk.exists() {
+                return Err(no_spec_for(d, p, &on_disk));
+            }
             raw = true;
             patterns.push(p.clone());
         }
@@ -882,6 +1035,47 @@ mod tests {
         // the compiled path still works
         let f = filter(&d, repo, &["places/game/out/game/src/shared/ecs/spin.spec.luau".into()]).unwrap();
         assert_eq!(f.roots, vec![v("ReplicatedStorage/TS")]);
+    }
+
+    /// The template layout on disk: tsconfig.build.json's rootDirs decide the out path, so a
+    /// place whose folder isn't named like its out folder still maps; a path on disk that maps
+    /// to no spec says which compiled path to give.
+    #[test]
+    fn tsconfig_maps_src_to_out_and_unmapped_paths_say_what_to_give() {
+        let repo = std::env::temp_dir().join(format!("gate-tsmap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        let game = repo.join("places/arena");
+        for d in ["places/arena/src/shared/ecs", "places/common/src/shared", "places/arena/notes"] {
+            std::fs::create_dir_all(repo.join(d)).unwrap();
+        }
+        std::fs::write(game.join("src/shared/ecs/spin.spec.ts"), "").unwrap();
+        std::fs::write(repo.join("places/common/src/shared/util.spec.ts"), "").unwrap();
+        std::fs::write(game.join("notes/spin.spec.ts"), "").unwrap();
+        std::fs::write(game.join("tsconfig.json"), "{
+ // comment
+ \"compilerOptions\": {\"outDir\": \"build\",},
+}
+").unwrap();
+        std::fs::write(game.join("tsconfig.build.json"), r#"{"extends": "./tsconfig.json", "compilerOptions": {"rootDirs": ["src", "../common/src"]}}"#).unwrap();
+        let d = desired(
+            &game,
+            &[
+                ("ReplicatedStorage/TS/ecs/spin.spec", "ModuleScript", Some("x"), Some("build/arena/src/shared/ecs/spin.spec.luau")),
+                ("ReplicatedStorage/common/util.spec", "ModuleScript", Some("x"), Some("build/common/src/shared/util.spec.luau")),
+            ],
+            &["ReplicatedStorage/TS", "ReplicatedStorage/common"],
+        );
+        // from the place folder and from the repo root
+        let f = filter(&d, &game, &["src/shared/ecs/spin.spec.ts".into()]).unwrap();
+        assert_eq!(f, Filter { patterns: vec![r"(^|/)TS/ecs/spin\.spec$".into()], roots: vec![v("ReplicatedStorage/TS")] });
+        let f = filter(&d, &repo, &["places/common/src/shared/util.spec.ts".into()]).unwrap();
+        assert_eq!(f.roots, vec![v("ReplicatedStorage/common")]);
+        // a file on disk that isn't compiled into the project: an error naming the path to give
+        let e = filter(&d, &game, &["notes/spin.spec.ts".into()]).unwrap_err();
+        assert!(e.contains("maps to no spec module") && e.contains("build/arena/src/shared/ecs/spin.spec.luau"), "{e}");
+        // a regex is still a regex
+        assert_eq!(filter(&d, &game, &["spin".into()]).unwrap().patterns, vec!["spin".to_string()]);
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
