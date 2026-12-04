@@ -83,9 +83,10 @@ enum Cmd {
     Push {
         /// The project file to deliver. For the shared place it must be a served project or one
         /// in the same git repo (another worktree); either way it must list the place (for a
-        /// copy: the place it was made of) in `servePlaceIds`.
-        #[arg(long, default_value = "default.project.json")]
-        project: PathBuf,
+        /// copy: the place it was made of) in `servePlaceIds`. Default: ./default.project.json,
+        /// else the project this worktree's copy was made with (gate copy new --project).
+        #[arg(long)]
+        project: Option<PathBuf>,
         /// The place to deliver to, when the project could go to several connected places.
         /// Implies --shared.
         #[arg(long)]
@@ -118,8 +119,9 @@ enum Cmd {
     #[command(after_help = EXIT_CODES)]
     Land {
         /// The project file, as a path in this worktree; land uses the same path in main.
-        #[arg(long, default_value = "default.project.json")]
-        project: PathBuf,
+        /// Default: ./default.project.json, else the project this worktree's copy was made with.
+        #[arg(long)]
+        project: Option<PathBuf>,
         /// The place to land into (default: the one place in the project's servePlaceIds).
         #[arg(long)]
         place: Option<u64>,
@@ -151,6 +153,11 @@ enum Cmd {
         /// than it refuse to push there. Only once everyone who pushes to the place has updated.
         #[arg(long, value_name = "VERSION")]
         min_gate: Option<String>,
+        /// Owned world units (comma-separated ids; no value: every owned unit) to land whole even
+        /// though someone changed or deleted them in Studio since the last land, or even though
+        /// their file didn't change. Throws those Studio edits away: only with the person's yes.
+        #[arg(long, value_delimiter = ',', num_args = 0.., value_name = "UNITS")]
+        replace: Option<Vec<String>>,
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -184,8 +191,9 @@ enum Cmd {
     },
     /// Write a Rojo-format sourcemap (for luau-lsp).
     Sourcemap {
-        #[arg(long, default_value = "default.project.json")]
-        project: PathBuf,
+        /// Default: ./default.project.json, else the project this worktree's copy was made with.
+        #[arg(long)]
+        project: Option<PathBuf>,
         #[arg(long, short, default_value = "sourcemap.json")]
         output: PathBuf,
     },
@@ -274,9 +282,10 @@ Guide for AI agents: docs/agents.md";
 
 #[derive(clap::Args)]
 struct WorldCommon {
-    /// Project file whose "gate": {"world": "<dir>"} names the world folder.
-    #[arg(long, default_value = "default.project.json")]
-    project: PathBuf,
+    /// Project file whose "gate": {"world": "<dir>"} names the world folder. Default:
+    /// ./default.project.json, else the project this worktree's copy was made with.
+    #[arg(long)]
+    project: Option<PathBuf>,
     /// Copy to work in (default: this worktree's one copy).
     #[arg(long)]
     copy: Option<String>,
@@ -495,8 +504,85 @@ fn no_serve(port: u16, e: impl std::fmt::Display) -> String {
     )
 }
 
+/// The project a command works on: `--project`, else `./default.project.json`, else the project
+/// the copy registered for this worktree was made with (`gate copy new --project`, kept in
+/// `copies.json`), when it is inside this worktree. Ends the command with an error that says
+/// what to do when there is none.
+fn project_or_default(given: Option<PathBuf>, json_mode: bool) -> PathBuf {
+    if let Some(p) = given {
+        return p;
+    }
+    let default = PathBuf::from("default.project.json");
+    if default.exists() {
+        return default;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
+    match copy_project(&cwd) {
+        Ok(p) => p,
+        Err(why) => finish_err(json_mode, 1, why),
+    }
+}
+
+/// The project of the copy registered for the git worktree holding `cwd` (see
+/// `project_or_default`), or why there is none, as an error that says what to do.
+fn copy_project(cwd: &Path) -> Result<PathBuf, String> {
+    let none = format!("there's no default.project.json in {}", cwd.display());
+    let pass = "pass --project <file> (the project file this worktree builds), or run gate in the folder that holds default.project.json";
+    let (Some(top), _) = gate::copies::worktree_of(cwd) else { return Err(format!("{none}, and it isn't in a git worktree with a copy: {pass}")) };
+    let reg = gate::copies::Copies::open().and_then(|c| c.load()).map_err(|e| format!("{none}, and the copy registry can't be read ({e}): {pass}"))?;
+    let mine: Vec<&gate::copies::CopyEntry> = reg.copies.iter().filter(|c| c.worktree.as_deref().is_some_and(|w| same_dir(w, &top))).collect();
+    let inside = |p: &Path| {
+        let p = gate::server::canonical(p).unwrap_or_else(|_| p.to_path_buf());
+        let t = gate::server::canonical(&top).unwrap_or_else(|_| top.clone());
+        let low = |x: &Path| x.to_string_lossy().replace('/', "\\").to_lowercase();
+        low(&p).starts_with(&format!("{}\\", low(&t).trim_end_matches('\\')))
+    };
+    let mut found: Vec<PathBuf> = mine.iter().filter_map(|c| c.project.clone()).filter(|p| p.is_file() && inside(p)).collect();
+    found.sort();
+    found.dedup();
+    match (mine.as_slice(), found.as_slice()) {
+        ([], _) => Err(format!("{none}, and no copy is registered for this worktree ({}): {pass}", top.display())),
+        (_, [one]) => Ok(one.clone()),
+        (_, []) => Err(format!(
+            "{none}, and copy {} was made without a project file in this worktree that still exists: {pass}",
+            mine.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+        (_, many) => Err(format!(
+            "{none}, and this worktree's copies were made with different projects ({}): {pass}",
+            many.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// Whether the command line asks for `--json` (read before clap, so even a usage error or a
+/// crash prints the one JSON object).
+fn json_requested() -> bool {
+    std::env::args().skip(1).take_while(|a| a != "--").any(|a| a == "--json")
+}
+
 fn main() {
-    match Cli::parse().cmd {
+    let json_mode = json_requested();
+    if json_mode {
+        // A crash still prints one JSON object on stdout (stderr gets Rust's message too).
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            default_hook(info);
+            let what = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
+            let at = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
+            println!("{}", json!({"error": format!("gate crashed{at}: {what}. Run the command again; if it repeats, report it with this message"), "exitCode": 101}));
+        }));
+    }
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) if json_mode && !matches!(e.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion) => {
+            let msg = e.to_string();
+            let first = msg.lines().next().unwrap_or("").trim_start_matches("error: ").to_string();
+            println!("{}", json!({"error": format!("{first} (see gate <command> --help)"), "exitCode": 1}));
+            std::process::exit(1)
+        }
+        Err(e) => e.exit(),
+    };
+    match cli.cmd {
         Cmd::Serve { project, mirror, place, port, quiet, git_push, share_bases } => {
             let mut projects = project;
             if projects.is_empty() {
@@ -577,16 +663,19 @@ fn main() {
             serve(server, gate, Arc::new(AtomicBool::new(false)));
         }
         Cmd::Push { project, place, shared, copy, dry_run, json, adopt, force, port } => {
+            let project = project_or_default(project, json);
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
-        Cmd::Land { project, place, branch, build, dry_run, force, init, wait, again, min_gate, json, port } => {
-            land(&LandArgs { project, place, branch, build, dry_run, force, init, wait: Duration::from_secs(wait), again, min_gate, json, port })
+        Cmd::Land { project, place, branch, build, dry_run, force, init, wait, again, min_gate, replace, json, port } => {
+            let project = project_or_default(project, json);
+            land(&LandArgs { project, place, branch, build, dry_run, force, init, wait: Duration::from_secs(wait), again, min_gate, replace, json, port })
         }
         Cmd::Test { paths, test_name_pattern, project, timeout, wait, json, port } => {
             run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, json, port)
         }
         Cmd::Sourcemap { project, output } => {
+            let project = project_or_default(project, false);
             let d = gate::project::load(&project).unwrap_or_else(|e| fail(e));
             let services = gate::project::services(&project).unwrap_or_else(|e| fail(e));
             let map = gate::project::sourcemap(&d, &services);
@@ -638,7 +727,7 @@ fn world(cmd: WorldCmd) {
     use gate::world::cli;
     let ctx = |c: &WorldCommon| cli::Ctx {
         port: c.port,
-        project: c.project.clone(),
+        project: project_or_default(c.project.clone(), c.json),
         copy: c.copy.clone(),
         cwd: std::env::current_dir().unwrap_or_default(),
     };
@@ -800,6 +889,11 @@ fn copies_text(s: &Value) -> String {
 
 /// How long `gate push` waits for an earlier push to finish before giving up.
 const BUSY_WAIT: Duration = Duration::from_secs(120);
+
+/// `BUSY_WAIT`, or `GATE_BUSY_WAIT_SECS` (tests).
+fn busy_wait() -> Duration {
+    std::env::var("GATE_BUSY_WAIT_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(BUSY_WAIT)
+}
 /// Safety cap on waiting for Studio; the serve fails a job itself after 120 s without a report.
 const APPLY_WAIT: Duration = Duration::from_secs(600);
 
@@ -935,7 +1029,7 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
             break v;
         }
         let msg = v.get("error").and_then(Value::as_str).unwrap_or("push refused");
-        if code == 409 && v["retry"] == true && started.elapsed() < BUSY_WAIT {
+        if code == 409 && v["retry"] == true && started.elapsed() < busy_wait() {
             if backoff == Duration::from_millis(250) {
                 eprintln!("waiting: {msg}");
             }
@@ -943,8 +1037,25 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
             backoff = (backoff * 2).min(Duration::from_secs(4));
             continue;
         }
+        if code == 409 && v["retry"] == true {
+            finish_err(
+                json_mode,
+                1,
+                format!("{msg} (gate waited {} s and gave up; nothing was pushed). Push again; `gate copy list` or `gate status` shows whether the Studio is up and busy", started.elapsed().as_secs()),
+            );
+        }
         finish_err(json_mode, 1, msg);
     };
+    let unreadable = |what: &str| -> ! {
+        finish_err(
+            json_mode,
+            1,
+            format!("gate serve on 127.0.0.1:{port} sent {what} gate can't read; whether the push happened is unknown. Check `gate status` (or `gate copy list`), then push again"),
+        )
+    };
+    if !v.is_object() {
+        unreadable("a reply to the push");
+    }
     let mut report = v;
     if !dry_run {
         let id = report["job"].as_u64().unwrap_or(0);
@@ -955,7 +1066,8 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
                 finish_err(json_mode, 1, "Studio hasn't applied the push. Check `gate status`: is the place connected and Gate on (the switch in the Gate panel)?");
             }
             report = match http(port, "GET", &format!("/gate/push?id={id}"), None) {
-                Ok((200, r)) => r,
+                Ok((200, r)) if r.is_object() => r,
+                Ok((200, _)) => unreadable("a push report"),
                 Ok((_, r)) => finish_err(json_mode, 1, r.get("error").and_then(Value::as_str).unwrap_or("push lost; push again")),
                 Err(e) => finish_err(json_mode, 1, no_serve(port, e)),
             };
@@ -989,6 +1101,8 @@ struct LandArgs {
     wait: Duration,
     again: bool,
     min_gate: Option<String>,
+    /// `--replace`: None not given, Some(empty) every owned unit, else these unit ids.
+    replace: Option<Vec<String>>,
     json: bool,
     port: u16,
 }
@@ -1032,7 +1146,7 @@ fn record_job(port: u16, place: u64, ops: &Value) -> Result<Vec<Value>, String> 
             return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't read the place's landed record. Stop it and start gate serve again with this gate (and run gate plugin install, then restart Studio)"));
         }
         let msg = v.get("error").and_then(Value::as_str).unwrap_or("record request refused").to_string();
-        if code == 409 && v["retry"] == true && started.elapsed() < BUSY_WAIT {
+        if code == 409 && v["retry"] == true && started.elapsed() < busy_wait() {
             if !said {
                 eprintln!("waiting: {msg}");
                 said = true;

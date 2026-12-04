@@ -1,0 +1,202 @@
+//! `--json` keeps its promise (exactly one JSON object on stdout) on the paths that used to print
+//! nothing or a near-empty object, and commands that default to `default.project.json` find the
+//! project a worktree's copy was made with. A real `serve` on 127.0.0.1:0, fake servers on
+//! 127.0.0.1, temporary homes; never ~/.gate, never Studio.
+#![cfg(windows)]
+
+use gate::copies::{CopyEntry, Copies};
+use gate::runner::Budget;
+use gate::server::{serve, Gate, Served};
+use gate::studios::{Config, Studios};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+fn temp_home(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("gate-clijson-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    gate::server::canonical(&d).unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A worktree whose project file is `game/default.project.json` (nothing at the top).
+fn worktree(home: &Path) -> (PathBuf, PathBuf) {
+    let wt = home.join("wt");
+    std::fs::create_dir_all(wt.join("game/out")).unwrap();
+    git(&wt, &["init", "-q"]);
+    git(&wt, &["config", "user.name", "test"]);
+    git(&wt, &["config", "user.email", "test@localhost"]);
+    let project = wt.join("game/default.project.json");
+    std::fs::write(
+        &project,
+        r#"{"name":"t","servePlaceIds":[1],"tree":{"$className":"DataModel","ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(wt.join("game/out/A.luau"), "return 'a'\n").unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "init"]);
+    (gate::server::canonical(&wt).unwrap(), gate::server::canonical(&project).unwrap())
+}
+
+fn register(home: &Path, id: &str, worktree: &Path, project: Option<&Path>) {
+    let c = Copies::new(&home.join(".gate"));
+    let file = c.file(id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"").unwrap();
+    let e: CopyEntry = serde_json::from_value(json!({
+        "id": id, "file": file, "sourcePlace": 1, "version": 7, "base": "00", "worktree": worktree,
+        "commit": null, "created": "2026-12-04T00:00:00Z", "project": project,
+    }))
+    .unwrap();
+    c.update(move |reg| {
+        reg.copies.push(e);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A port nothing listens on.
+fn dead_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+/// Runs gate in `cwd` with `home`; (exit code, stdout parsed as one JSON object, stderr).
+fn run(home: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_gate"));
+    c.args(args).current_dir(cwd).env("USERPROFILE", home).env("HOME", home);
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let out = c.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let v: Value = serde_json::from_str(text.trim()).unwrap_or_else(|_| panic!("stdout isn't one JSON object: {text:?} (stderr {})", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(text.trim().lines().count(), 1, "one line of JSON: {text:?}");
+    (out.status.code().unwrap(), v, String::from_utf8_lossy(&out.stderr).to_string())
+}
+
+#[test]
+fn commands_find_the_project_their_worktrees_copy_was_made_with() {
+    let home = temp_home("project");
+    let (wt, project) = worktree(&home);
+    let port = dead_port().to_string();
+    // no default.project.json and no copy: the error says to pass --project
+    for args in [vec!["push", "--json"], vec!["land", "--json"], vec!["world", "status", "--json"]] {
+        let mut a = args.clone();
+        a.extend(["--port", &port]);
+        let (code, v, _) = run(&home, &wt, &a, &[]);
+        assert_eq!(code, 1, "{args:?}: {v}");
+        let e = v["error"].as_str().unwrap();
+        assert!(e.contains("no default.project.json") && e.contains("--project"), "{args:?}: {e}");
+    }
+    // a copy registered for the worktree without a project: still says --project, naming it
+    register(&home, "nop", &wt, None);
+    let (code, v, _) = run(&home, &wt, &["push", "--json", "--port", &port], &[]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("copy nop") && v["error"].as_str().unwrap().contains("--project"), "{v}");
+    // a copy made with game/default.project.json: push uses it and goes on to the serve
+    Copies::new(&home.join(".gate"))
+        .update(|reg| {
+            reg.copies.retain(|c| c.id != "nop");
+            Ok(())
+        })
+        .unwrap();
+    register(&home, "a", &wt, Some(&project));
+    let (code, v, _) = run(&home, &wt, &["push", "--json", "--port", &port], &[]);
+    assert_eq!(code, 1, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(!e.contains("no default.project.json") && e.contains("gate serve"), "the project was found, the serve wasn't: {e}");
+    // from a subfolder of the worktree too
+    let (code, v, _) = run(&home, &wt.join("game/out"), &["push", "--json", "--port", &port], &[]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate serve"), "{v}");
+    // sourcemap writes it from that project
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate")).args(["sourcemap", "-o", "sm.json"]).current_dir(&wt).env("USERPROFILE", &home).env("HOME", &home).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(wt.join("sm.json").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A server on 127.0.0.1 that answers every request 200 with an empty body (a serve that died
+/// mid-reply).
+fn empty_server() -> (u16, Arc<AtomicBool>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    l.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = stop.clone();
+    std::thread::spawn(move || {
+        while !st.load(Ordering::SeqCst) {
+            match l.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+                    let mut buf = [0u8; 65536];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+    (port, stop)
+}
+
+#[test]
+fn push_json_prints_one_object_on_every_path() {
+    let home = temp_home("push");
+    let (wt, project) = worktree(&home);
+    let p = project.to_string_lossy().to_string();
+    // a serve whose reply can't be read: an error, not an empty success
+    let (port, stop) = empty_server();
+    let (code, v, _) = run(&home, &wt, &["push", "--json", "--project", &p, "--port", &port.to_string()], &[]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("can't read"), "{v}");
+    stop.store(true, Ordering::SeqCst);
+    // a usage error (clap) with --json
+    let (code, v, _) = run(&home, &wt, &["push", "--json", "--shared", "--copy", "x"], &[]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("--help"), "{v}");
+    let (code, v, _) = run(&home, &wt, &["land", "--json", "--no-such-flag"], &[]);
+    assert_eq!(code, 1, "{v}");
+
+    // a copy whose Studio is still starting: the push waits, then gives up with one object
+    register(&home, "a", &wt, Some(&project));
+    let served = vec![Served { project: project.clone(), places: vec![1] }];
+    let mut g = Gate::new(None, served, vec![1], Duration::from_millis(100), false);
+    let budget = Budget { min_free_after_launch_mb: 0, launch_estimate_mb: 0, ..Budget::default() };
+    let mut cfg = Config::new(budget, Arc::new(|| Ok(64 * 1024)));
+    cfg.exe = Some(home.join("no-studio.exe"));
+    cfg.desktop = "gate-clijson-test".into();
+    cfg.log_dir = Some(home.join("logs"));
+    g.studios = Some(Arc::new(Studios::new(Copies::new(&home.join(".gate")), cfg)));
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    let handle = std::thread::spawn(move || serve(server, Arc::new(Mutex::new(g)), s2));
+    // the copy's plugin has begun but not finished its first upload
+    let b = json!({"protocol": gate::PROTOCOL, "placeId": 0, "placeName": "P", "client": "a", "copy": {"id": "a", "sourcePlace": 1}, "features": ["world"]});
+    let resp: Value = ureq::post(&format!("http://{addr}/gate/begin")).send_json(b).unwrap().into_json().unwrap();
+    assert!(resp["session"].is_string(), "{resp}");
+    let started = std::time::Instant::now();
+    let (code, v, err) = run(&home, &wt, &["push", "--json", "--port", &addr.port().to_string()], &[("GATE_BUSY_WAIT_SECS", "1")]);
+    assert_eq!(code, 1, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("still starting") && e.contains("gave up") && e.contains("Push again"), "{e}");
+    assert!(err.contains("waiting:"), "progress goes to stderr: {err}");
+    assert!(started.elapsed() < Duration::from_secs(30));
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+    let _ = std::fs::remove_dir_all(&home);
+}
