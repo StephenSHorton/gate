@@ -333,32 +333,44 @@ pub struct Build {
     pub command: Option<String>,
     /// `flag`, `project` (`gate.land.build` in the project file), `package.json`, or `none`.
     pub source: &'static str,
+    /// Where it runs: the folder of the package.json it came from, else None (the project
+    /// file's folder).
+    pub dir: Option<std::path::PathBuf>,
 }
 
 /// Picks the build command: `--build` first (empty means none), then the project file's
-/// `gate.land.build`, then package.json's `build` script (with an install first), else none.
-pub fn build_command(project_file: &Path, flag: Option<&str>) -> Result<Build, String> {
+/// `gate.land.build`, then the `build` script of the nearest package.json from the project
+/// file's folder up to `root` (a multi-place repo keeps it at the root; the build then runs
+/// there, with an install first), else none.
+pub fn build_command(project_file: &Path, flag: Option<&str>, root: &Path) -> Result<Build, String> {
     let some = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     if let Some(f) = flag {
-        return Ok(Build { command: some(f), source: "flag" });
+        return Ok(Build { command: some(f), source: "flag", dir: None });
     }
     let text = std::fs::read_to_string(project_file).map_err(|e| format!("read {}: {e}", project_file.display()))?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", project_file.display()))?;
     if let Some(b) = v.pointer("/gate/land/build") {
         let s = b.as_str().ok_or_else(|| format!("{}: gate.land.build must be a string (a shell command, or \"\" for none)", project_file.display()))?;
-        return Ok(Build { command: some(s), source: "project" });
+        return Ok(Build { command: some(s), source: "project", dir: None });
     }
-    let folder = project_file.parent().unwrap_or(Path::new("."));
-    let pkg = folder.join("package.json");
-    if let Ok(text) = std::fs::read_to_string(&pkg) {
-        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", pkg.display()))?;
-        if v.pointer("/scripts/build").is_some() {
-            let bun = folder.join("bun.lock").exists() || folder.join("bun.lockb").exists();
-            let cmd = if bun { "bun install && bun run build" } else { "npm install && npm run build" };
-            return Ok(Build { command: Some(cmd.into()), source: "package.json" });
+    let mut folder = project_file.parent().unwrap_or(Path::new(".")).to_path_buf();
+    loop {
+        let pkg = folder.join("package.json");
+        if let Ok(text) = std::fs::read_to_string(&pkg) {
+            let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", pkg.display()))?;
+            if v.pointer("/scripts/build").is_some() {
+                let bun = folder.join("bun.lock").exists() || folder.join("bun.lockb").exists();
+                let cmd = if bun { "bun install && bun run build" } else { "npm install && npm run build" };
+                return Ok(Build { command: Some(cmd.into()), source: "package.json", dir: Some(folder) });
+            }
+            // the nearest package.json decides, even without a build script
+            break;
+        }
+        if folder == root || !folder.pop() || !folder.starts_with(root) {
+            break;
         }
     }
-    Ok(Build { command: None, source: "none" })
+    Ok(Build { command: None, source: "none", dir: None })
 }
 
 /// Runs `command` through the shell in `dir`. Its output goes to stderr (stdout stays one JSON
@@ -424,22 +436,42 @@ mod tests {
         let pf = d.join("default.project.json");
         std::fs::write(&pf, r#"{"name":"t","tree":{}}"#).unwrap();
         // nothing to build in a Luau project
-        assert_eq!(build_command(&pf, None).unwrap(), Build { command: None, source: "none" });
+        assert_eq!(build_command(&pf, None, &d).unwrap(), Build { command: None, source: "none", dir: None });
         // package.json with a build script: npm, or bun when bun's lockfile is there
         std::fs::write(d.join("package.json"), r#"{"scripts":{"build":"rbxtsc"}}"#).unwrap();
-        assert_eq!(build_command(&pf, None).unwrap().command.as_deref(), Some("npm install && npm run build"));
+        assert_eq!(build_command(&pf, None, &d).unwrap().command.as_deref(), Some("npm install && npm run build"));
         std::fs::write(d.join("bun.lock"), "").unwrap();
-        assert_eq!(build_command(&pf, None).unwrap(), Build { command: Some("bun install && bun run build".into()), source: "package.json" });
+        assert_eq!(build_command(&pf, None, &d).unwrap(), Build { command: Some("bun install && bun run build".into()), source: "package.json", dir: Some(d.clone()) });
         // the project file's gate.land.build wins, "" meaning none
         std::fs::write(&pf, r#"{"name":"t","gate":{"land":{"build":"make out"}},"tree":{}}"#).unwrap();
-        assert_eq!(build_command(&pf, None).unwrap(), Build { command: Some("make out".into()), source: "project" });
+        assert_eq!(build_command(&pf, None, &d).unwrap(), Build { command: Some("make out".into()), source: "project", dir: None });
         std::fs::write(&pf, r#"{"name":"t","gate":{"land":{"build":""}},"tree":{}}"#).unwrap();
-        assert_eq!(build_command(&pf, None).unwrap(), Build { command: None, source: "project" });
+        assert_eq!(build_command(&pf, None, &d).unwrap(), Build { command: None, source: "project", dir: None });
         std::fs::write(&pf, r#"{"name":"t","gate":{"land":{"build":3}},"tree":{}}"#).unwrap();
-        assert!(build_command(&pf, None).unwrap_err().contains("must be a string"));
+        assert!(build_command(&pf, None, &d).unwrap_err().contains("must be a string"));
         // and --build wins over everything
-        assert_eq!(build_command(&pf, Some("x")).unwrap(), Build { command: Some("x".into()), source: "flag" });
-        assert_eq!(build_command(&pf, Some(" ")).unwrap(), Build { command: None, source: "flag" });
+        assert_eq!(build_command(&pf, Some("x"), &d).unwrap(), Build { command: Some("x".into()), source: "flag", dir: None });
+        assert_eq!(build_command(&pf, Some(" "), &d).unwrap(), Build { command: None, source: "flag", dir: None });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn build_command_walks_up_to_the_repo_root() {
+        // a multi-place repo: places/gym/default.project.json, package.json at the root
+        let d = scratch("build-up");
+        let gym = d.join("places").join("gym");
+        std::fs::create_dir_all(&gym).unwrap();
+        let pf = gym.join("default.project.json");
+        std::fs::write(&pf, r#"{"name":"t","tree":{}}"#).unwrap();
+        std::fs::write(d.join("package.json"), r#"{"scripts":{"build":"rbxtsc"}}"#).unwrap();
+        std::fs::write(d.join("bun.lock"), "").unwrap();
+        let b = build_command(&pf, None, &d).unwrap();
+        assert_eq!(b, Build { command: Some("bun install && bun run build".into()), source: "package.json", dir: Some(d.clone()) });
+        // never above the root it is given
+        assert_eq!(build_command(&pf, None, &gym).unwrap(), Build { command: None, source: "none", dir: None });
+        // the nearest package.json decides, even with no build script
+        std::fs::write(gym.join("package.json"), r#"{"name":"x"}"#).unwrap();
+        assert_eq!(build_command(&pf, None, &d).unwrap(), Build { command: None, source: "none", dir: None });
         let _ = std::fs::remove_dir_all(&d);
     }
 }

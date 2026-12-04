@@ -1265,13 +1265,13 @@ fn land(a: &LandArgs) {
         let why = format!("{} {} has no {}: commit the project file to {} (or pass --project with one it has)", a.branch, short(&main), rel.display(), a.branch);
         land_end(jm, out, 1, Some(&why), started);
     }
-    let build = gate::land::build_command(&in_land, a.build.as_deref()).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let build = gate::land::build_command(&in_land, a.build.as_deref(), &dir).unwrap_or_else(|e| finish_err(jm, 1, e));
     out["build"] = json!(build.command);
     out["buildFrom"] = json!(build.source);
     if let Some(cmd) = &build.command {
         let b = Instant::now();
         eprintln!("building: {cmd}");
-        if let Err(e) = gate::land::run_build(cmd, in_land.parent().unwrap_or(&dir)) {
+        if let Err(e) = gate::land::run_build(cmd, build.dir.as_deref().unwrap_or(in_land.parent().unwrap_or(&dir))) {
             land_end(jm, out, 1, Some(&e), started);
         }
         out["buildMs"] = json!(b.elapsed().as_millis() as u64);
