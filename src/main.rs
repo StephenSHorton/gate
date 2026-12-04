@@ -578,7 +578,11 @@ fn main() {
             default_hook(info);
             let what = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
             let at = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
-            println!("{}", json!({"error": format!("gate crashed{at}: {what}. Run the command again; if it repeats, report it with this message"), "exitCode": 101}));
+            let mut v = json!({"error": format!("gate crashed{at}: {what}. Run the command again; if it repeats, report it with this message"), "exitCode": 101});
+            if IN_LAND.load(std::sync::atomic::Ordering::Relaxed) {
+                v["state"] = json!("failed");
+            }
+            println!("{v}");
         }));
     }
     // tests (debug builds only) reach the crash path on purpose

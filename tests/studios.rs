@@ -553,7 +553,7 @@ fn a_boot_timeout_retries_the_boot_once() {
     assert_eq!(s["state"], "booting", "{s}");
     assert_ne!(s["pid"].as_u64(), Some(first_pid), "{s}");
     assert_eq!(st.hold("slow"), gate::studios::Hold::Booting);
-    assert!(s["lastKill"].as_str().unwrap().starts_with("boot timeout:"), "{s}");
+    assert!(s["lastKill"].as_str().unwrap().starts_with("boot timeout:") && s["lastKill"].as_str().unwrap().contains("started Studio once more"), "{s}");
     let second = Watch::new(s["pid"].as_u64().unwrap() as u32);
     assert!(st.copy_began("slow"));
     assert_eq!(state("slow")["state"], "up");

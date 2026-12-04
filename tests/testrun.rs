@@ -370,7 +370,8 @@ fn boot_timeout_and_full_budget_exit_1() {
     writer.join().unwrap();
     assert_eq!(code, 1, "{v}");
     let e = v["error"].as_str().unwrap();
-    assert!(e.contains("boot timeout") && e.contains("sign-in dialog is up"), "{e}");
+    // serve retried the boot once (the run survived the kill and relaunch) before giving up
+    assert!(e.contains("boot timeout") && e.contains("twice") && e.contains("sign-in dialog is up"), "{e}");
     assert_cleaned(&r, v["id"].as_str().unwrap());
     drop(r);
 

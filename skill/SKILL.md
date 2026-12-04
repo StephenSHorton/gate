@@ -201,7 +201,7 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 | `down` | no Studio | `gate studio up <card>` |
 | `orphan` | its worktree is gone (`stale: true`) | `gate copy rm <id>` if it's yours, or `gate copy prune` |
 | `stale: true` | left over: worktree gone, or a `gate test` place whose run ended | `gate copy prune` |
-| `lastKill: boot timeout: ...` | plugin didn't connect within 45 s; the Studio log tail follows | usually Studio isn't signed in or a dialog is up: tell the person |
+| `lastKill: boot timeout: ...` | plugin didn't connect within 45 s; serve starts Studio once more by itself (a copy still `booting` or `up` after that is fine), and only a second timeout leaves it `down`; the Studio log tail follows | usually Studio isn't signed in or a dialog is up: tell the person |
 | `lastKill: boot timeout: ... connected ... but gate serve refused it: plugin speaks protocol ...` | the Gate plugin installed in Studio is older (or newer) than this gate | tell the person: `gate plugin install` (copy Studios load it at their next start) |
 | `lastKill: Studio exited by itself (exit code 0x80000003)` | Studio crashed (often out of graphics memory) | `gate studio up` again; if it repeats, fewer copies |
 

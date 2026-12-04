@@ -705,7 +705,9 @@ impl Studios {
                 self.events.warn(format!("{}: boot timeout after {} s; starting it once more", noun(&id), self.cfg.boot_timeout.as_secs_f64()));
                 eprintln!("gate: copy {id}: starting its Studio once more after the boot timeout");
                 let (code, v) = self.launch(&mut inner, &entry, Some(since));
-                if code != 200 {
+                if code == 200 {
+                    inner.last_kill.insert(id.clone(), format!("{why}\n(gate started Studio once more after this boot timeout)"));
+                } else {
                     let e = v["error"].as_str().unwrap_or("?").to_string();
                     inner.last_kill.insert(id.clone(), format!("{why}. The retry after the boot timeout couldn't start: {e}"));
                     self.events.warn(format!("{}: the boot retry couldn't start: {}", noun(&id), first_line(&e)));
