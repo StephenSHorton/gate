@@ -270,12 +270,13 @@ fn a_passing_run_builds_the_test_place_and_cleans_up() {
     assert_cleaned(&r, &id);
     wait_until_fakes(before);
 
-    // the same serve runs the next one as test-1 again (the first is gone), over every root
+    // the next run gets a new id (the first one's stays readable), over every root
     let (seen, stop, h) = plugin(&r, json!(["test"]), Answer::Result(passing()));
     let (code, v) = cli(r.port, &proj, &home, &[]);
     stop.store(true, Ordering::SeqCst);
     h.join().unwrap();
-    assert_eq!((code, v["id"].as_str()), (0, Some("test-1")), "{v}");
+    assert_eq!((code, v["id"].as_str()), (0, Some("test-2")), "{v}");
+    assert_eq!(get(&r.base, "/gate/test?id=test-1")["numPassed"], 2, "the first run is still readable");
     let op = seen.lock().unwrap().test_op.clone().unwrap();
     assert_eq!(op["roots"], json!(["ReplicatedStorage/TS", "ServerScriptService/TS"]));
     assert_eq!(op["testPathPattern"], json!([]));
@@ -312,7 +313,7 @@ fn failures_exit_2_and_errors_exit_1() {
     assert_eq!((code, v["exitCode"].as_i64()), (2, Some(2)), "{v}");
     assert_eq!(v["failures"], json!([{"file": "TS/ecs/spin.spec", "test": "spin stops", "message": "Expected: 1"}]));
     assert_eq!(v["suiteErrors"][0]["file"], "TS/data.spec");
-    assert_cleaned(&r, "test-1");
+    assert_cleaned(&r, v["id"].as_str().unwrap());
 
     // Jest itself couldn't run in the place: exit 1 with its error
     let (_, stop, h) = plugin(&r, json!(["test"]), Answer::Result(json!({"error": "loadstring is off"})));
@@ -340,7 +341,7 @@ fn failures_exit_2_and_errors_exit_1() {
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("didn't finish within 1 s"), "{v}");
     assert!(t.elapsed() < Duration::from_secs(20));
-    assert_cleaned(&r, "test-1");
+    assert_cleaned(&r, v["id"].as_str().unwrap());
     wait_until_fakes(before.saturating_sub(1));
 
     // a plugin older than gate test (no "test" feature): exit 1, saying how to update it
@@ -350,7 +351,7 @@ fn failures_exit_2_and_errors_exit_1() {
     h.join().unwrap();
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
-    assert_cleaned(&r, "test-1");
+    assert_cleaned(&r, v["id"].as_str().unwrap());
 }
 
 #[test]
@@ -370,7 +371,7 @@ fn boot_timeout_and_full_budget_exit_1() {
     assert_eq!(code, 1, "{v}");
     let e = v["error"].as_str().unwrap();
     assert!(e.contains("boot timeout") && e.contains("sign-in dialog is up"), "{e}");
-    assert_cleaned(&r, "test-1");
+    assert_cleaned(&r, v["id"].as_str().unwrap());
     drop(r);
 
     // no Studio slot: exit 1 with the budget's numbers, and nothing left registered
@@ -380,7 +381,7 @@ fn boot_timeout_and_full_budget_exit_1() {
     let (code, v) = cli(r.port, &proj, &home, &[]);
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("maxStudios") || v["error"].as_str().unwrap().contains("slot"), "{v}");
-    assert_cleaned(&r, "test-1");
+    assert_cleaned(&r, v["id"].as_str().unwrap());
 }
 
 #[test]
@@ -416,13 +417,16 @@ fn bad_projects_and_no_serve_fail_before_any_studio() {
 fn test_places_stay_out_of_push_routing_and_are_swept() {
     let home = temp_home("route");
     let copies = Copies::new(&home.join(".gate"));
-    let e = gate::testrun::create_copy(&copies, &home.join("p.json")).unwrap();
+    let e = gate::testrun::create_copy(&copies, &home.join("p.json"), 0).unwrap();
     assert!(gate::testrun::is_test(&e) && e.worktree.is_none() && e.source_place == 0);
     let again = copies.get(&e.id).unwrap().unwrap();
     assert!(gate::testrun::is_test(&again), "the kind survives the registry: {again:?}");
-    assert_eq!(gate::testrun::create_copy(&copies, &home.join("p.json")).unwrap().id, "test-2");
+    assert_eq!(gate::testrun::create_copy(&copies, &home.join("p.json"), 0).unwrap().id, "test-2");
+    assert_eq!(gate::testrun::create_copy(&copies, &home.join("p.json"), 7).unwrap().id, "test-7");
+    // a Studio killed with its serve leaves the lock file: the sweep removes it anyway
+    std::fs::write(e.lock_file(), b"").unwrap();
     let swept = gate::testrun::remove_stale(&copies);
-    assert_eq!(swept, vec!["test-1".to_string(), "test-2".to_string()]);
+    assert_eq!(swept, vec!["test-1".to_string(), "test-2".to_string(), "test-7".to_string()]);
     assert!(copies.load().unwrap().copies.is_empty() && !copies.dir("test-1").exists());
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -1318,10 +1318,6 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
     if let Err(e) = st.reset_registry() {
         eprintln!("gate: copies: {e}");
     }
-    // Test places of a serve that died: their Studios died with it.
-    for id in gate::testrun::remove_stale(&st.copies) {
-        println!("  removed test place {id} an earlier gate serve left");
-    }
     match st.sweep() {
         Ok(found) => {
             for o in &found {
@@ -1339,6 +1335,10 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
         }
         Err(e) if e == gate::runner::NEEDS_WINDOWS => {}
         Err(e) => eprintln!("gate: orphan sweep: {e}"),
+    }
+    // Test places of a serve that died (the sweep above stopped their Studios).
+    for id in gate::testrun::remove_stale(&st.copies) {
+        println!("  removed test place {id} an earlier gate serve left");
     }
     (Ok(Arc::new(st)), Some(owner))
 }

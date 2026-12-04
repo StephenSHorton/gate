@@ -149,11 +149,19 @@ local function runGateTest(g: any)
 	end)
 end
 
-if RunService:IsRunning() then
+if RunService:IsRunning() or not RunService:IsEdit() then
 	-- Playtest Server/Client DataModels: nothing to mirror. In a gate test place's run mode,
-	-- run the tests gate serve asked for.
+	-- run the tests gate serve asked for. The plugin may load before the run-mode DataModel
+	-- is running (as jest-roblox's runner allows for): wait for it.
 	local copyId = ServerStorage:GetAttribute("GateCopy")
-	if RunService:IsServer() and type(copyId) == "string" and string.match(copyId, "^test%-") then
+	if type(copyId) == "string" and string.match(copyId, "^test%-") then
+		local runningBy = os.clock() + 10
+		while not RunService:IsRunning() and os.clock() < runningBy do
+			task.wait(0.05)
+		end
+		if not (RunService:IsRunning() and RunService:IsServer()) then
+			return
+		end
 		local args = gateTestArgs()
 		local deadline = os.clock() + 5
 		while args == nil and os.clock() < deadline do

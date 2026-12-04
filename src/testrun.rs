@@ -363,6 +363,9 @@ impl Run {
 #[derive(Default)]
 pub struct Runs {
     runs: Mutex<BTreeMap<String, Run>>,
+    /// The next test id number: ids are never reused within a serve, so a finished run stays
+    /// readable under its own id.
+    next: Mutex<u64>,
 }
 
 /// A request to start a run (`POST /gate/test`).
@@ -436,15 +439,20 @@ impl Runs {
     }
 }
 
-/// `test-<n>`, the first one free.
-fn new_test_id(copies: &Copies, reg: &crate::copies::Registry) -> String {
-    (1..).map(|n| format!("test-{n}")).find(|id| reg.get(id).is_none() && !copies.dir(id).exists()).unwrap()
+/// `test-<n>`: the first free one from `from` on.
+fn new_test_id(copies: &Copies, reg: &crate::copies::Registry, from: u64) -> String {
+    (from.max(1)..).map(|n| format!("test-{n}")).find(|id| reg.get(id).is_none() && !copies.dir(id).exists()).unwrap()
 }
 
-/// Makes and registers a test copy of the template.
-pub fn create_copy(copies: &Copies, project: &Path) -> Result<CopyEntry, String> {
+/// The `n` of `test-<n>`.
+fn id_number(id: &str) -> u64 {
+    id.strip_prefix("test-").and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// Makes and registers a test copy of the template, as `test-<n>` with `n >= from`.
+pub fn create_copy(copies: &Copies, project: &Path, from: u64) -> Result<CopyEntry, String> {
     copies.update(|reg| {
-        let id = new_test_id(copies, reg);
+        let id = new_test_id(copies, reg, from);
         let marked = crate::rbxl::set_marker(TEMPLATE, &crate::rbxl::Marker { id: id.clone(), source_place: 0 })?;
         let file = copies.file(&id);
         if let Err(e) = crate::copies::write_atomic(&file, &marked) {
@@ -477,11 +485,23 @@ pub fn is_test(c: &CopyEntry) -> bool {
     c.extra.get("kind").and_then(Value::as_str) == Some(KIND)
 }
 
-/// Serve start: test copies a dead serve left behind are removed (their Studios died with it).
+/// Serve start (after the orphan sweep killed their Studios): test copies a dead serve left
+/// behind are removed, with the lock file a killed Studio leaves.
 pub fn remove_stale(copies: &Copies) -> Vec<String> {
     let Ok(reg) = copies.load() else { return vec![] };
-    reg.copies.iter().filter(|c| is_test(c)).filter(|c| copies.remove(&c.id).is_ok()).map(|c| c.id.clone()).collect()
+    reg.copies
+        .iter()
+        .filter(|c| is_test(c))
+        .filter(|c| {
+            let _ = std::fs::remove_file(c.lock_file());
+            copies.remove(&c.id).is_ok()
+        })
+        .map(|c| c.id.clone())
+        .collect()
 }
+
+/// Finished runs kept readable.
+const KEEP_RUNS: usize = 32;
 
 /// `POST /gate/test`: makes the test copy, registers the run and starts it on its own thread.
 pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
@@ -500,9 +520,16 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
     if !req.project.is_file() {
         return (400, json!({"error": format!("project file {} doesn't exist", req.project.display())}));
     }
-    let entry = match create_copy(&st.copies, &req.project) {
-        Ok(e) => e,
-        Err(e) => return (500, json!({"error": format!("couldn't make the test place: {e}")})),
+    // Ids are never reused within a serve: a finished run stays readable under its id.
+    let entry = {
+        let mut next = runs.next.lock().unwrap_or_else(|e| e.into_inner());
+        match create_copy(&st.copies, &req.project, *next) {
+            Ok(e) => {
+                *next = id_number(&e.id) + 1;
+                e
+            }
+            Err(e) => return (500, json!({"error": format!("couldn't make the test place: {e}")})),
+        }
     };
     let id = entry.id.clone();
     let mut nonce_bytes = [0u8; 12];
@@ -522,7 +549,18 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
         push: None,
     };
     let reply = run.json();
-    runs.lock().insert(id.clone(), run);
+    {
+        let mut all = runs.lock();
+        all.insert(id.clone(), run);
+        // drop the oldest finished runs (their ids are never handed out again)
+        let mut done: Vec<(Instant, String)> = all.values().filter(|r| r.state == "done").map(|r| (r.started, r.id.clone())).collect();
+        if done.len() > KEEP_RUNS {
+            done.sort();
+            for (_, old) in &done[..done.len() - KEEP_RUNS] {
+                all.remove(old);
+            }
+        }
+    }
     let gate = gate.clone();
     std::thread::spawn(move || {
         let outcome = drive(&gate, &st, &runs, &id, &req);
