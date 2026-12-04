@@ -6,7 +6,7 @@
 //! - `bases/<placeId>/<sha256>.rbxl`: downloaded place files, content-addressed, shared by
 //!   every copy made from the same download; `bases/<placeId>/versions.json` maps a saved
 //!   version number to its file so an unchanged place isn't downloaded again.
-//! - `copies/<id>/gate-<id>.rbxl`: the copy (Studio's MCP row and `game.Name` read `gate-<id>`).
+//! - `copies/<id>/gate-<id>.rbxl`: the copy (Studio MCP lists its Studio by this file name, `studioName`).
 //! - `copies.json`: the registry; every change is a read-modify-write under `copies.lock` and
 //!   lands by an atomic rename.
 //!

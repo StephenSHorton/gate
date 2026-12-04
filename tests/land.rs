@@ -498,7 +498,7 @@ fn an_unchanged_main_is_already_landed() {
     let (code, v, err) = gate_json(&r, &repo, &["land"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!((v["state"].as_str(), v["landed"].as_str(), v["previous"].as_str()), (Some("alreadyLanded"), Some(main.as_str()), Some(main.as_str())), "{v}");
-    assert_eq!(v["previousFrom"], "place");
+    assert_eq!((v["previousFrom"].as_str(), v["record"]["sha"].as_str()), (Some("place"), Some(main.as_str())), "{v}");
     assert!(v["build"].is_null() && v["job"].is_null(), "nothing built or pushed: {v}");
     assert_eq!(r.jobs.load(Ordering::SeqCst), jobs, "nothing pushed");
     assert_eq!(r.world.attr(&gate::record::lease_attr(&id)), None, "the lease is given back");

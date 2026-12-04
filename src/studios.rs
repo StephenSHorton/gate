@@ -390,14 +390,18 @@ impl Studios {
         };
         // Studios still booting haven't grown to their size yet: count what they will take, so
         // several starts in one moment don't all see the same free RAM.
-        let free = free.saturating_sub(booting_reserve_mb(&self.cfg.budget, &inner.held));
+        let reserve = booting_reserve_mb(&self.cfg.budget, &inner.held);
+        let free = free.saturating_sub(reserve);
         // `gate test` Studios take no copy slot (maxStudios), only RAM; copy slots count copies.
         let admitted = if crate::testrun::is_test(&entry) {
             runner::admit_ram(&self.cfg.budget, free)
         } else {
             runner::admit(&self.cfg.budget, copy_studios(&inner.held), free)
         };
-        if let Err(e) = admitted {
+        if let Err(mut e) = admitted {
+            if reserve > 0 && e.contains("RAM") {
+                e += &format!(" (The free RAM counted leaves out {reserve} MB that Studios still booting will take.)");
+            }
             return (409, json!({"error": e, "retry": true}));
         }
         let exe = match self.studio_exe() {

@@ -269,7 +269,7 @@ enum SkillCmd {
 #[derive(Subcommand)]
 enum StudioCmd {
     /// Start copy <id>'s Studio on gate's hidden desktop (never on your screen). Studio MCP
-    /// lists it as gate-<id>.
+    /// lists it as gate-<id>.rbxl (the row's file, and its name once loaded).
     #[command(after_help = EXIT_CODES)]
     Up {
         id: String,
@@ -1079,6 +1079,7 @@ fn land(a: &LandArgs) {
         }
         out["warnings"] = json!(warnings);
         out["state"] = json!("alreadyLanded");
+        out["record"] = raw_record.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).unwrap_or(Value::Null);
         out["landed"] = json!(p.sha);
         land_end(jm, out, 0, None, started);
     }
