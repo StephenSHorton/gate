@@ -9,6 +9,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate serve [--project <file>]... [--mirror <repo>] [--place <id>]... [--port 34880]` | The one long-running process per computer. Give one `--project` per place's project (lobby + game = two). Each project is bound to the places in its `servePlaceIds`; `--place` adds to it only when there is exactly one `--project`. |
 | `gate push [--project <file>] [--place <id>] [--shared] [--copy <id>] [--dry-run] [--json] [--adopt] [--force] [--port]` | Deliver a built project now: into this worktree's copy when it has one, else into its place. `--shared` (or `--place`) pushes into the shared place instead; `--copy` names a copy. Default project `./default.project.json`. See "Push targets". |
 | `gate land [--project <file>] [--place <id>] [--branch main] [--build <cmd>] [--dry-run] [--force] [--init] [--wait <s>] [--min-gate <version>] [--json] [--port]` | Build `main`'s tip in `.gate/land`, push it into the shared place (never a copy, even from a worktree that has one), record it in the place (`ServerStorage.GateLanded_<repoId>`, cached in `refs/gate/landed/<placeId>`). See "Landing". |
+| `gate test [paths...] [-t <regex>] [--project <file>] [--timeout 300] [--wait] [--json] [--port]` | Run the project's Jest specs in a fresh test place in a hidden Studio that the running serve starts and stops. Build first. Replaces jest-roblox. Default project `./test.project.json`, else `./default.project.json`. See "Testing". |
 | `gate status [--json] [--port]` | Every place: connected or not, scripts, mirror commits, last push. |
 | `gate sourcemap [--project <file>] [-o sourcemap.json]` | Rojo-format sourcemap for luau-lsp. |
 | `gate plugin install [--path <dir>]` | Write the Gate Studio plugin into Studio's Plugins folder. Studio loads it on its next start. |
@@ -20,7 +21,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate copy list [--json] [--port]` | Every copy: id, state, pid, RAM, idle seconds, place, version, worktree, file; plus the hidden-Studio budget. Asks the running serve; without one every copy is `down`. |
 | `gate copy rm <id> [--json] [--port]` | Stop the copy's Studio (through serve), delete its files and unregister it. Refused while a Studio gate didn't start has it open. |
 | `gate studio up <id> [--wait] [--wait-secs 600] [--json] [--port]` | Start the copy's Studio on gate's hidden desktop, held by the running serve. `--wait` waits for a free slot or RAM instead of failing. |
-| `gate studio down <id> [--json] [--port]` | Stop the copy's Studio: asks the Gate plugin in it to close Studio first, then ends it either way (up to about 25 s). The copy stays. |
+| `gate studio down <id> [--json] [--port]` | Stop the copy's Studio: serve kills it at once (a plugin can't close Studio). The copy stays. |
 
 Rules of thumb:
 
@@ -35,6 +36,8 @@ Rules of thumb:
 | 0 | ok | nothing |
 | 1 | error: no serve, no Studio connected, bad or foreign project, Studio never applied the push, not signed in and no API key, sign-in failed or timed out, place not found, network | read the message: each says what to do next |
 | 2 | push: some scripts were refused or not applied; place download or copy new: Roblox refused this sign-in or key for the place (401/403/409); land: refused by the guard (also: the place's record names a commit this clone lacks, another land holds the lease), or the push had refusals | push: see "Refusals" below; download: see "Signing in and downloads"; land: see "What to do when land refuses" |
+
+`gate test` has its own meaning for 2: **0** every test passed, **2** a test failed or a spec file failed to load, **1** the tests couldn't run (no serve, no specs, no Jest, RuntimeLib changed, no Studio slot, Studio didn't start, the push into the test place failed, `--timeout`, or no test ran at all).
 
 `gate copy` and `gate studio` errors (no such copy, an id that is taken or invalid, no place given, a copy still open in a Studio gate didn't start, no gate serve, no free slot or RAM, Studio failed to start) are exit 1.
 
@@ -239,6 +242,25 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 
 `alreadyUp: true` when serve already runs a Studio for that copy (same pid, nothing started). `bootMs` is null until the plugin connects (see `gate copy list`). `project`: what serve pushes into it once the plugin connects. In Studio MCP, pick the studio named `studioName`. `gate studio up` doesn't wait for the boot: a `gate push` right after waits by itself (up to two minutes) while the copy is `booting`.
 
+### `gate test --json`
+
+```json
+{"id": "test-1", "studioName": "gate-test-1", "target": "copy:test-1", "state": "done",
+ "project": "C:/work/game/test.project.json",
+ "numPassed": 6, "numFailed": 1, "numSkipped": 0, "numTotal": 7, "numSuites": 4, "numFailedSuites": 1,
+ "tests": [{"file": "TS/ecs/spin.spec", "name": "spin turns entities by speed * dt", "status": "passed", "failureMessages": [], "durationMs": 1}, ...],
+ "failures": [{"file": "TS/ecs/spin.spec", "test": "spin stops at zero", "message": "Expected: 0
+Received: 1 ..."}],
+ "suiteErrors": [],
+ "push": {"job": 1, "ops": 1840, "applied": 1840, "failed": [], "refused": []},
+ "bootMs": 6100, "pushMs": 9800, "runMs": 2400, "ms": 18900, "error": null, "exitCode": 2}
+```
+
+- `file` is Jest's test path: the spec's instance path below its test root (`TS/ecs/spin.spec` is `out/shared/ecs/spin.spec.luau`, from `src/shared/ecs/spin.spec.ts`).
+- `status`: `passed`, `failed`, `pending` (skipped) or `todo`; `numSkipped` counts pending and todo.
+- `suiteErrors`: spec files that failed before their tests ran (a require error); they count in `numFailedSuites` and make the exit 2.
+- On exit 1 `error` says why; the counts are missing when Jest never reported. A test Studio that never connected reports Studio's log tail in `error`.
+
 ### `gate studio down --json`
 
 ```json
@@ -312,6 +334,22 @@ The record lives in the place, so every PC in the Team Create session sees the s
 | `not landed: Studio kept some scripts ...` (exit 2) | The push had refusals or ops not applied; the ref did not move. | As for a push: "What to do about a refusal" below, then land again. |
 | `the build ... failed` (exit 1) | `main`'s build fails in a clean checkout. | Fix it on a branch, fast-forward `main`, land again. |
 | `pushed, but couldn't record the land ...` (exit 1) | The record or the lease changed during the push (another PC's land after the lease ran out, or an edit by hand). | `gate land` again; it re-checks. |
+
+## Testing
+
+`gate test` replaces jest-roblox (`scripts/test-runtime.ts` and the `.jest-roblox` folder are no longer needed). In a roblox-ts project: `bun run build && gate test`.
+
+- **Needs the running `gate serve`** (the one that runs copies): serve starts the test Studio, holds it and kills it. Without one, exit 1 "gate test needs a running gate serve". It does not need the place open, a served project, a copy or a sign-in.
+- **What happens:** gate reads the project here (default `test.project.json`) and checks it first: it must have spec modules (`*.spec`/`*.test` ModuleScripts outside packages), Jest (`@rbxts/jest`, or `jestPath` in `jest.config.json`) and, in roblox-ts projects, a RuntimeLib it can patch. Serve then makes a fresh test place `gate-test-<n>` from gate's blank template (no world, no cloud download), starts a hidden Studio on it, pushes the project into it, runs Jest there in run mode (`StudioTestService:ExecuteRunModeAsync`), and kills the Studio and deletes the place when it's done, failed or timed out.
+- **Test-only changes, never in your files or any real place:** the roblox-ts#3011 RuntimeLib patch (`if _G[module] then` becomes `if false then`, so Jest can load several spec files), and a `jest.config` module (`testMatch` `**/*.spec`, `**/*.test`) under each test root that has none. A project still pointing at jest-roblox's patched `.jest-roblox/include` works too.
+- **Test roots:** every `$path` mount holding a spec module (`ServerScriptService/TS`, `ReplicatedStorage/TS`, ...). Server scripts in the project run in the test place like in a playtest; DataStores and other cloud services fail there (`PlaceId` 0), as with jest-roblox.
+- **Paths:** `gate test src/shared/ecs` or `gate test src/shared/ecs/spin.spec.ts` (TypeScript under `src/`, or the compiled files under `out/`) runs just those specs, and only loads their roots. Anything that isn't a spec file or folder is passed to Jest as a path regex (`gate test spin`).
+- **`-t <regex>`:** only tests whose full name (describe blocks + test name) matches.
+- **Timeouts:** the Studio has `bootTimeoutSecs` (45) to connect, the push about 2 minutes to be applied (serve's push job timeout), the tests `--timeout` seconds (300). Any of them ends the run with exit 1 and the Studio killed.
+- **Budget:** a test Studio takes one of the `maxStudios` slots like a copy, and is never stopped as idle. No slot: exit 1, or `--wait` to wait up to 10 minutes for one.
+- **While it runs** `gate copy list` shows the test place (`kind: "test"`, `gate-test-<n>`). Leave it alone: never drive it through Studio MCP. Serve removes test places a dead serve left when it starts.
+- **Not supported yet:** snapshot files (`toMatchSnapshot` can't write `.snap` files), coverage, and running in an existing copy (`--copy`, later).
+- **The Gate plugin must be current** in copy Studios (`gate plugin install`): an older plugin can't run tests, and the run says so.
 
 ## Signing in and downloads
 

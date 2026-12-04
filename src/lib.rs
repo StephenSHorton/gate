@@ -23,6 +23,7 @@ pub mod runner;
 pub mod server;
 pub mod settings_guard;
 pub mod studios;
+pub mod testrun;
 
 /// Wire protocol version shared with `plugin/Gate.server.luau`.
 pub const PROTOCOL: u64 = 6;

@@ -247,6 +247,8 @@ struct Held {
     seen: Option<Instant>,
     /// The push serve makes into the copy when its plugin first connects: None until then.
     first_push: Option<Value>,
+    /// A one-shot `gate test` place: never stopped as idle by the watchdog.
+    test: bool,
 }
 
 struct Inner {
@@ -395,6 +397,7 @@ impl Studios {
             boot_ms: None,
             seen: None,
             first_push: None,
+            test: crate::testrun::is_test(&entry),
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
@@ -598,7 +601,7 @@ impl Studios {
                 .map(|(id, h)| Running {
                     id: id.clone(),
                     started_seq: h.seq,
-                    interactive: true,
+                    interactive: !h.test,
                     idle_secs: h.active.elapsed().as_secs(),
                     main_pid: h.job.pid(),
                     processes: h.job.memory().unwrap_or_default(),

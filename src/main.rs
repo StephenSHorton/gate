@@ -22,6 +22,17 @@ Exit codes:
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
 
+const TEST_EXIT_CODES: &str = "\
+Exit codes:
+  0  every test passed
+  1  the tests couldn't run: no gate serve, a bad project (no specs, no Jest, RuntimeLib
+     changed), no Studio slot or RAM, Studio didn't start, the push failed, the run timed out,
+     or no test ran
+  2  a test failed, or a spec file failed to load
+
+`--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
+Guide for AI agents: docs/agents.md";
+
 #[derive(Parser)]
 #[command(
     name = "gate",
@@ -136,6 +147,30 @@ enum Cmd {
         /// than it refuse to push there. Only once everyone who pushes to the place has updated.
         #[arg(long, value_name = "VERSION")]
         min_gate: Option<String>,
+        /// Print one JSON object on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Run the project's Jest specs in a fresh test place, in a hidden Studio the running gate
+    /// serve starts and stops (replaces jest-roblox). Build first. Needs gate serve.
+    #[command(after_help = TEST_EXIT_CODES)]
+    Test {
+        /// Spec files or folders (src/ or out/), or Jest path regexes. Default: every spec.
+        paths: Vec<String>,
+        /// Only tests whose full name matches this regex (Jest's testNamePattern).
+        #[arg(short = 't', long = "test-name-pattern")]
+        test_name_pattern: Option<String>,
+        /// The test project (default test.project.json, else default.project.json).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Seconds the tests may run (after the place is built).
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+        /// When there's no free Studio slot or RAM, wait for one instead of failing.
+        #[arg(long)]
+        wait: bool,
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -422,6 +457,9 @@ fn main() {
         }
         Cmd::Land { project, place, branch, build, dry_run, force, init, wait, min_gate, json, port } => {
             land(&LandArgs { project, place, branch, build, dry_run, force, init, wait: Duration::from_secs(wait), min_gate, json, port })
+        }
+        Cmd::Test { paths, test_name_pattern, project, timeout, wait, json, port } => {
+            run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, json, port)
         }
         Cmd::Sourcemap { project, output } => {
             let d = gate::project::load(&project).unwrap_or_else(|e| fail(e));
@@ -1568,6 +1606,10 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
         Err(e) if e == gate::runner::NEEDS_WINDOWS => {}
         Err(e) => eprintln!("gate: orphan sweep: {e}"),
     }
+    // Test places of a serve that died (the sweep above stopped their Studios).
+    for id in gate::testrun::remove_stale(&st.copies) {
+        println!("  removed test place {id} an earlier gate serve left");
+    }
     (Ok(Arc::new(st)), Some(owner))
 }
 
@@ -1621,3 +1663,127 @@ fn studio_down(id: &str, json_mode: bool, port: u16) {
 }
 
 const OLD_SERVE: &str = "the running gate serve is older than copy Studios. Stop it and start gate serve again with this gate";
+
+// ---------------------------------------------------------------------------------------------
+// gate test
+
+/// `gate test`: checks the project here, asks serve to run it, waits, reports.
+fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, timeout: Duration, wait: bool, json_mode: bool, port: u16) {
+    let started = Instant::now();
+    let project = project.unwrap_or_else(|| {
+        let t = PathBuf::from("test.project.json");
+        if t.is_file() {
+            t
+        } else {
+            PathBuf::from("default.project.json")
+        }
+    });
+    let project = gate::server::canonical(&project).unwrap_or_else(|e| {
+        finish_err(json_mode, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", project.display()))
+    });
+    let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
+    // Everything that can be checked here is, before a Studio starts.
+    let mut d = gate::project::load(&project).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let filter = gate::testrun::filter(&d, &cwd, paths).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let jest = gate::testrun::jest_path(&d).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    gate::testrun::prepare(&mut d).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let need_serve = |e: &dyn std::fmt::Display| {
+        format!(
+            "gate test needs a running gate serve on 127.0.0.1:{port} ({e}): serve starts the hidden test Studio and stops it. Start one (gate serve --project default.project.json) and run gate test again"
+        )
+    };
+    let body = json!({
+        "project": project.to_string_lossy(),
+        "roots": filter.roots.iter().map(|r| r.join("/")).collect::<Vec<_>>(),
+        "jestPath": jest,
+        "testPathPattern": filter.patterns,
+        "testNamePattern": name,
+        "timeoutSecs": timeout.as_secs(),
+        "wait": wait,
+    });
+    let v = match http(port, "POST", "/gate/test", Some(body)) {
+        Ok((200, v)) => v,
+        Ok((code, v)) if old_serve(code, &v) => finish_err(
+            json_mode,
+            1,
+            format!("the gate serve on 127.0.0.1:{port} is older than gate test. Stop it and start gate serve again with this gate"),
+        ),
+        Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+        Err(e) => finish_err(json_mode, 1, need_serve(&e)),
+    };
+    let id = v["id"].as_str().unwrap_or_default().to_string();
+    if !json_mode {
+        eprintln!("gate: test place {} ({})", v["studioName"].as_str().unwrap_or("?"), display_path(&project));
+    }
+    // Serve ends every run itself (boot timeout, push wait, --timeout); this only guards
+    // against a serve that stopped answering.
+    let limit = timeout + Duration::from_secs(1200);
+    let mut said = String::new();
+    let run = loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let v = match http(port, "GET", &format!("/gate/test?id={id}"), None) {
+            Ok((200, v)) => v,
+            Ok((_, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).unwrap_or("the test run was lost; run gate test again")),
+            Err(e) => finish_err(json_mode, 1, need_serve(&e)),
+        };
+        let state = v["state"].as_str().unwrap_or("").to_string();
+        if state == "done" {
+            break v;
+        }
+        if !json_mode && state != said {
+            eprintln!("gate: {state}");
+            said = state;
+        }
+        if started.elapsed() > limit {
+            finish_err(json_mode, 1, "gate serve hasn't finished the test run; check gate copy list");
+        }
+    };
+    let code = gate::testrun::exit_code(&run);
+    if json_mode {
+        let mut run = run;
+        run["exitCode"] = json!(code);
+        run["ms"] = json!(started.elapsed().as_millis() as u64);
+        println!("{run}");
+    } else {
+        print!("{}", test_text(&run, code));
+    }
+    std::process::exit(code);
+}
+
+fn test_text(r: &Value, code: i32) -> String {
+    let mut out = String::new();
+    for t in r["tests"].as_array().into_iter().flatten() {
+        let mark = match t["status"].as_str() {
+            Some("passed") => "PASS",
+            Some("failed") => "FAIL",
+            _ => "SKIP",
+        };
+        out += &format!("{mark}  {}  {}\n", t["file"].as_str().unwrap_or(""), t["name"].as_str().unwrap_or(""));
+    }
+    for f in r["failures"].as_array().into_iter().flatten() {
+        out += &format!("\n--- {} > {}\n{}\n", f["file"].as_str().unwrap_or(""), f["test"].as_str().unwrap_or(""), f["message"].as_str().unwrap_or(""));
+    }
+    for f in r["suiteErrors"].as_array().into_iter().flatten() {
+        out += &format!("\n--- {} failed to run\n{}\n", f["file"].as_str().unwrap_or(""), f["message"].as_str().unwrap_or(""));
+    }
+    if r["numTotal"].is_u64() {
+        let n = |k: &str| r[k].as_u64().unwrap_or(0);
+        out += &format!(
+            "\nTests: {} failed, {} passed, {} skipped, {} total (spec files: {} failed of {})\n",
+            n("numFailed"),
+            n("numPassed"),
+            n("numSkipped"),
+            n("numTotal"),
+            n("numFailedSuites"),
+            n("numSuites")
+        );
+    }
+    let ms = |k: &str| r[k].as_u64().map(|x| format!("{:.1} s", x as f64 / 1000.0)).unwrap_or("-".into());
+    out += &format!("Studio boot {}, push {}, run {}\n", ms("bootMs"), ms("pushMs"), ms("runMs"));
+    if let Some(e) = r["error"].as_str() {
+        out += &format!("gate: {e}\n");
+    } else if code == 1 {
+        out += "gate: no test ran (check the paths and -t)\n";
+    }
+    out
+}
