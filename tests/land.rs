@@ -818,6 +818,21 @@ fn gate_min_gate_refuses_older_gates() {
     assert_eq!(r.jobs.load(Ordering::SeqCst), jobs, "nothing pushed");
     assert_eq!(r.world.attr(&gate::record::lease_attr(&id)), None, "the refused land gave the lease back");
 
+    // a CLI that sends no version (older than GateMinGate) is refused by the serve
+    let base = format!("http://127.0.0.1:{}", r.port);
+    let pf = gate::server::canonical(&repo.join("default.project.json")).unwrap();
+    let (code, v) = post(&base, "/gate/push", json!({"project": pf.to_string_lossy(), "dryRun": true}));
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("update gate"), "{v}");
+    // and so is a record write from it (reads stay open)
+    let lease = gate::record::lease_attr(&id);
+    let take = json!({"op": "landLease", "name": lease, "holder": "old", "landId": "o", "ttl": 60});
+    let (code, v) = post(&base, "/gate/record", json!({"place": 3, "ops": [take]}));
+    assert_eq!(code, 409, "{v}");
+    let (code, v) = post(&base, "/gate/record", json!({"place": 3, "ops": [{"op": "landRead", "names": ["GateMinGate"]}]}));
+    assert_eq!(code, 200, "{v}");
+    std::thread::sleep(Duration::from_millis(300));
+
     // an unreadable GateMinGate refuses too
     r.world.set_attr("GateMinGate", Some("soon"));
     wait_attr(&r, "GateMinGate", Some("soon"));
@@ -844,4 +859,29 @@ fn gate_min_gate_refuses_older_gates() {
     let (code, v, _) = gate_json(&r, &repo, &["land", "--dry-run"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["warnings"], json!([]));
+}
+
+#[test]
+fn land_without_a_connected_studio_fails_fast() {
+    let repo = project_repo(json!({}));
+    let mirror_dir = temp_dir();
+    let mirror = Mirror::new(&mirror_dir);
+    mirror.ensure_repo().unwrap();
+    let pf = gate::server::canonical(&repo.join("default.project.json")).unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port().to_string();
+    let gate = Arc::new(Mutex::new(Gate::new(Some(mirror), vec![Served { project: pf, places: vec![3] }], vec![], Duration::from_millis(100), false)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    let h = std::thread::spawn(move || serve(server, gate, s2));
+    let started = std::time::Instant::now();
+    let out = gate_cmd(&repo, &["land", "--init", "--json", "--port", &port]).output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("isn't connected") && v["error"].as_str().unwrap().contains("Open the place in Studio"), "{v}");
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    let _ = std::fs::remove_dir_all(&mirror_dir);
+    let _ = std::fs::remove_dir_all(&repo);
 }

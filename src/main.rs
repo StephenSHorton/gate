@@ -787,8 +787,9 @@ fn release_held_lease() {
 /// per op (`{ok, value?, values?, now, reason?}`).
 fn record_job(port: u16, place: u64, ops: &Value) -> Result<Vec<Value>, String> {
     let started = Instant::now();
-    let body = json!({"place": place, "ops": ops});
+    let body = json!({"place": place, "ops": ops, "gate": env!("CARGO_PKG_VERSION")});
     let mut backoff = Duration::from_millis(100);
+    let mut said = false;
     let mut report = loop {
         let (code, v) = http(port, "POST", "/gate/record", Some(body.clone())).map_err(|e| no_serve(port, e))?;
         if code == 200 {
@@ -799,6 +800,10 @@ fn record_job(port: u16, place: u64, ops: &Value) -> Result<Vec<Value>, String> 
         }
         let msg = v.get("error").and_then(Value::as_str).unwrap_or("record request refused").to_string();
         if code == 409 && v["retry"] == true && started.elapsed() < BUSY_WAIT {
+            if !said {
+                eprintln!("waiting: {msg}");
+                said = true;
+            }
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_secs(2));
             continue;

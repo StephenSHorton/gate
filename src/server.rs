@@ -105,7 +105,9 @@
 //!   place's `push` in `gate status`.
 //! - `POST /gate/push` gains `gate` (the CLI's version). A push into a real place whose
 //!   `GateMinGate` is newer than this serve or that CLI is refused (409, "update gate"); an
-//!   unreadable `GateMinGate` refuses too.
+//!   unreadable `GateMinGate`, or one set while the CLI sends no `gate`, refuses too. Record jobs
+//!   other than pure reads are refused the same way (the record request carries `gate` too).
+//!   A record request for a place with no live Studio is 409 without `retry`.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -1294,7 +1296,8 @@ impl Gate {
         // this serve and the CLI that asked must be new enough.
         if target.place().is_some() {
             let min = s.gate_attrs.get(crate::record::MIN_GATE_ATTR).map(String::as_str);
-            for mine in [Some(env!("CARGO_PKG_VERSION")), client_gate].into_iter().flatten() {
+            // A CLI that sends no version is older than GateMinGate itself (before 0.4.0).
+            for mine in [env!("CARGO_PKG_VERSION"), client_gate.unwrap_or("0.0.0")] {
                 if let Some(why) = crate::record::min_gate_refusal(min, mine) {
                     return Err(refuse(409, why));
                 }
@@ -1369,10 +1372,20 @@ impl Gate {
         };
         let target = Target::Place(place);
         let Some(s) = self.sessions.get(&target).filter(|s| s.live()) else {
-            return retry(format!("place {place} isn't connected to this gate serve. {NO_STUDIO}"));
+            return refuse(409, format!("place {place} isn't connected to this gate serve: {NO_STUDIO}"));
         };
         if !s.initial_done {
             return retry(format!("Studio for place {place} is still uploading its scripts"));
+        }
+        // GateMinGate: only reads are open to a gate the place keeps out.
+        if ops.iter().any(|o| !matches!(o, crate::record::RecordOp::LandRead { .. })) {
+            let min = s.gate_attrs.get(crate::record::MIN_GATE_ATTR).map(String::as_str);
+            let client = v.get("gate").and_then(Value::as_str).unwrap_or("0.0.0");
+            for mine in [env!("CARGO_PKG_VERSION"), client] {
+                if let Some(why) = crate::record::min_gate_refusal(min, mine) {
+                    return refuse(409, why);
+                }
+            }
         }
         if let Some(j) = self.jobs.get(&target) {
             return retry(format!("job {} to {target} is still being applied", j.id));
