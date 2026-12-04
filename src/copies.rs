@@ -164,6 +164,15 @@ pub fn is_test_id(id: &str) -> bool {
     id.starts_with(TEST_ID_PREFIX)
 }
 
+/// [`check_id`] for an id a person or agent asks for: `test-*` is refused too.
+pub fn check_user_id(id: &str) -> Result<(), String> {
+    check_id(id)?;
+    if is_test_id(id) {
+        return Err(format!("copy ids starting with {TEST_ID_PREFIX:?} are gate test's one-shot test places; pick another --id"));
+    }
+    Ok(())
+}
+
 /// The base a default copy id is made unique from: `test` and `test-*` (a worktree named so)
 /// become `copy-test...`, since `unique_id` would turn `test` into `test-2`.
 pub fn user_copy_base(default_id: &str) -> String {
@@ -326,12 +335,7 @@ impl Copies {
         self.update(|reg| {
             let id = match &req.id {
                 Some(id) => {
-                    check_id(id)?;
-                    if is_test_id(id) {
-                        return Err(format!(
-                            "copy ids starting with {TEST_ID_PREFIX:?} are gate test's one-shot test places; pick another --id"
-                        ));
-                    }
+                    check_user_id(id)?;
                     if self.taken(reg, id) {
                         return Err(format!(
                             "a copy named {id} already exists. Use it, remove it first (gate copy rm {id}), or pick another --id"

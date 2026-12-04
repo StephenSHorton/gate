@@ -1499,7 +1499,7 @@ fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, ve
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
     // a bad or taken --id fails before any download
     if let Some(id) = &id {
-        gate::copies::check_id(id).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+        gate::copies::check_user_id(id).unwrap_or_else(|e| finish_err(json_mode, 1, e));
         if copies.get(id).unwrap_or_else(|e| finish_err(json_mode, 1, e)).is_some() || copies.dir(id).exists() {
             finish_err(json_mode, 1, format!("a copy named {id} already exists. Use it, remove it first (gate copy rm {id}), or pick another --id"));
         }

@@ -148,7 +148,12 @@ local function runGateTest(g: any)
 	if not ok then
 		result = { error = tostring(result) }
 	end
-	local encoded = HttpService:JSONEncode({ id = g.id, nonce = g.nonce, result = result, via = "run" })
+	local okEncode, encoded = pcall(HttpService.JSONEncode, HttpService, { id = g.id, nonce = g.nonce, result = result, via = "run" })
+	if not okEncode then
+		-- a result Jest filled with something JSON can't carry: still report, never hang the run
+		result = { error = "couldn't encode the test result: " .. tostring(encoded) }
+		encoded = HttpService:JSONEncode({ id = g.id, nonce = g.nonce, result = result, via = "run" })
+	end
 	local posted, err = pcall(HttpService.RequestAsync, HttpService, {
 		Url = "http://127.0.0.1:" .. port .. "/gate/test/result",
 		Method = "POST",
