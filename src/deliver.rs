@@ -202,29 +202,25 @@ pub struct PlanOut {
     /// What the project dropped that stays in the place, each with why (edited in Studio,
     /// holds something that isn't gate's, kept with a sibling): reported, never a failure.
     pub kept: Vec<Refusal>,
+    /// Previous roots the project dropped that still have something in the place after this
+    /// push (`pendingRoots`): the land keeps them in its record so a later land finishes them.
+    #[serde(rename = "pendingRoots", skip_serializing_if = "Vec::is_empty")]
+    pub pending_roots: Vec<Vec<String>>,
     /// Every base a script in the place may carry after this push: keep them reachable.
     #[serde(skip)]
     pub keep: BTreeSet<String>,
 }
 
-/// Containers Roblox itself makes inside services: never a root, whatever the project says.
+/// Containers Roblox itself makes (by name and class): a land never deletes one, even one gate
+/// marked when it adopted it empty.
 const ROBLOX_MADE: &[&str] = &["StarterPlayerScripts", "StarterCharacterScripts", "Terrain", "Camera", "PlayerScripts", "PlayerGui", "Backpack", "StarterGear"];
 
 /// The paths a land may later delete under once the project drops them, kept in its record as
-/// `roots`: every `$path` below a service, and every project node outside one, except
-/// Roblox's own containers (a node named as its class that holds other nodes:
-/// StarterPlayerScripts). A leaf named as its class (Lighting.Sky) is gate's and is a root.
+/// `roots`: every `$path` below a service and every project node outside one.
 pub fn roots(desired: &Desired) -> Vec<Vec<String>> {
     let inside = |p: &Vec<String>| desired.mounts.iter().any(|m| p.starts_with(m) && p != m);
-    let has_child = |p: &Vec<String>| desired.insts.range(p.clone()..).nth(1).is_some_and(|(q, _)| q.len() > p.len() && q.starts_with(p));
     let mut out: BTreeSet<Vec<String>> = desired.mounts.iter().filter(|m| m.len() > 1).cloned().collect();
-    out.extend(
-        desired
-            .insts
-            .iter()
-            .filter(|(p, i)| p.len() > 1 && !inside(p) && !ROBLOX_MADE.contains(&i.class.as_str()) && !(p.last() == Some(&i.class) && has_child(p)))
-            .map(|(p, _)| p.clone()),
-    );
+    out.extend(desired.insts.keys().filter(|p| p.len() > 1 && !inside(p)).cloned());
     out.into_iter().collect()
 }
 
@@ -1342,7 +1338,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
     for f in by_depth {
         let p = f.path();
         let goes = 'goes: {
-            if !f.gate || desired.insts.contains_key(&p) || !in_mount(&p) {
+            if !f.gate || desired.insts.contains_key(&p) || !in_mount(&p) || (p.last().map(String::as_str) == Some(f.class()) && ROBLOX_MADE.contains(&f.class())) {
                 break 'goes false;
             }
             // a same-named sibling: the plugin resolves the path to the one reported here
@@ -1417,6 +1413,15 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             None => true,
         }
     });
+
+    // dropped previous roots something still stands in after this push
+    let gone_now: HashSet<Vec<String>> = dels.iter().map(|op| op.path().to_vec()).collect();
+    let live_paths: Vec<Vec<String>> = live.scripts.values().map(names).chain(live.folders.values().map(|f| f.path())).collect();
+    out.pending_roots = prev_roots
+        .iter()
+        .filter(|r| !desired.insts.contains_key(*r) && live_paths.iter().any(|q| q.starts_with(r) && !gone_now.contains(q)))
+        .cloned()
+        .collect();
 
     // containers first (shallow to deep), then scripts (shallow to deep), deletions deepest first
     let depth = |op: &Op| op.path().len();
@@ -2528,11 +2533,39 @@ mod tests {
         // an intermediate project Folder is a root; StarterPlayerScripts (named as its class) isn't
         let mut d = desired(&[("ReplicatedStorage.Remotes", "Folder", None), ("ReplicatedStorage.Remotes.Hit", "RemoteEvent", None), ("StarterPlayer.StarterPlayerScripts", "StarterPlayerScripts", None)]);
         d.mounts.clear();
-        assert_eq!(roots(&d), vec![v("ReplicatedStorage.Remotes"), v("ReplicatedStorage.Remotes.Hit")]);
+        assert_eq!(roots(&d), vec![v("ReplicatedStorage.Remotes"), v("ReplicatedStorage.Remotes.Hit"), v("StarterPlayer.StarterPlayerScripts")]);
         // a leaf named as its class (a gate-made Sky) is a root
         let mut d = desired(&[("Lighting.Sky", "Sky", None)]);
         d.mounts.clear();
         assert_eq!(roots(&d), vec![v("Lighting.Sky")]);
+    }
+
+    #[test]
+    fn dropped_roots_spare_roblox_containers_and_stay_pending_while_anything_stands() {
+        let o = objects();
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let prov = |roots: &[&str]| Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: roots.iter().map(|r| v(r)).collect(), prev_mounts: vec![] };
+        let rmdirs = |p: &PlanOut| p.ops.iter().filter(|o| matches!(o, Op::Rmdir { .. })).map(|o| o.path().join(".")).collect::<Vec<_>>();
+        // StarterPlayerScripts, adopted empty (gate-marked), dropped: never deleted; a gate-made
+        // Camera under another name is gate's and goes
+        let mut l = with_folders(Place::default(), &[(1, "StarterPlayer.StarterPlayerScripts", true, false), (2, "Workspace.CutsceneCam", true, false)]);
+        l.folders.get_mut(&1).unwrap().chain[1].class = "StarterPlayerScripts".into();
+        l.folders.get_mut(&2).unwrap().chain[1].class = "Camera".into();
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov(&["StarterPlayer.StarterPlayerScripts", "Workspace.CutsceneCam"])));
+        assert_eq!(rmdirs(&p), vec!["Workspace.CutsceneCam"]);
+        assert_eq!(p.pending_roots, vec![v("StarterPlayer.StarterPlayerScripts")]);
+        // a dropped gate folder holding only a person's own script stays, and stays pending
+        let l = live(&[(3, "ReplicatedStorage.Remotes.Mine", "Script", "print(1)
+", None)]);
+        let l = with_folders(l, &[(4, "ReplicatedStorage.Remotes", true, false)]);
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov(&["ReplicatedStorage.Remotes"])));
+        assert!(rmdirs(&p).is_empty());
+        assert_eq!(p.pending_roots, vec![v("ReplicatedStorage.Remotes")]);
+        // once it's empty it goes, and nothing is pending
+        let l = with_folders(Place::default(), &[(4, "ReplicatedStorage.Remotes", true, false)]);
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov(&["ReplicatedStorage.Remotes"])));
+        assert_eq!(rmdirs(&p), vec!["ReplicatedStorage.Remotes"]);
+        assert!(p.pending_roots.is_empty());
     }
 
     #[test]
@@ -2562,7 +2595,7 @@ mod tests {
         let mut d = desired(&[("StarterPlayer.StarterPlayerScripts", "StarterPlayerScripts", None), ("StarterPlayer.StarterPlayerScripts.TS", "Folder", None)]);
         d.mounts = vec![v("StarterPlayer.StarterPlayerScripts.TS")];
         with_props(&mut d, "ReplicatedStorage.Note", "StringValue", &[("Value", s("x"))]);
-        assert_eq!(roots(&d), vec![v("ReplicatedStorage.Note"), v("StarterPlayer.StarterPlayerScripts.TS")]);
+        assert_eq!(roots(&d), vec![v("ReplicatedStorage.Note"), v("StarterPlayer.StarterPlayerScripts"), v("StarterPlayer.StarterPlayerScripts.TS")]);
     }
 }
 

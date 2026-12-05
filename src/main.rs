@@ -1774,25 +1774,14 @@ fn land(a: &LandArgs) {
     if !new_stamps.is_empty() {
         value["world"] = json!({"units": new_stamps});
     }
-    let (mut roots, mut root_mounts) = if roots.is_null() { (prev_roots.clone(), prev_root_mounts.clone()) } else { (roots, root_mounts) };
-    // a previous root that still has something kept under it stays a root (and a mount, if it
-    // was one), so a later land finishes deleting it once nothing there stays
-    let kept: Vec<&str> = merged["kept"].as_array().into_iter().flatten().filter_map(|k| k["path"].as_str()).collect();
-    let under = |r: &Value| {
-        let d: Vec<&str> = r.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let d = d.join(".");
-        kept.iter().any(|k| *k == d || k.starts_with(&format!("{d}.")))
-    };
-    for (old, new) in [(&prev_roots, &mut roots), (&prev_root_mounts, &mut root_mounts)] {
-        for r in old.as_array().into_iter().flatten() {
-            if under(r) {
-                let list = new.as_array_mut();
-                match list {
-                    Some(l) if !l.contains(r) => l.push(r.clone()),
-                    Some(_) => {}
-                    None => *new = json!([r]),
-                }
-            }
+    let (mut roots, root_mounts) = if roots.is_null() { (prev_roots.clone(), prev_root_mounts.clone()) } else { (roots, root_mounts) };
+    // previous roots the project dropped that still have something in the place (serve's
+    // pendingRoots) stay roots, so a later land finishes deleting them
+    for r in merged["pendingRoots"].as_array().into_iter().flatten() {
+        match roots.as_array_mut() {
+            Some(l) if !l.contains(r) => l.push(r.clone()),
+            Some(_) => {}
+            None => roots = json!([r]),
         }
     }
     if !roots.is_null() {

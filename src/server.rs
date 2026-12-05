@@ -427,6 +427,8 @@ pub struct Job {
     pub refused: Vec<Refusal>,
     /// What the project dropped that stays (reported, not a failure).
     pub kept: Vec<Refusal>,
+    /// The plan's `pending_roots` (a land records them).
+    pub pending_roots: Vec<Vec<String>>,
     pub unchanged: usize,
     pub merged: Vec<String>,
     /// Project files (and service `$properties`) the push didn't deliver.
@@ -592,7 +594,7 @@ impl Job {
             "dryRun": false, "job": self.id, "state": self.state, "placeId": self.target.place(),
             "target": self.target.to_string(), "copy": self.target.copy(),
             "ops": self.ops.len(), "applied": applied,
-            "failed": failed, "refused": self.refused, "kept": self.kept, "unchanged": self.unchanged + existed,
+            "failed": failed, "refused": self.refused, "kept": self.kept, "pendingRoots": self.pending_roots, "unchanged": self.unchanged + existed,
             "merged": self.merged, "skipped": self.skipped, "error": self.error, "project": self.project, "late": self.late,
             "queuedAt": unix(self.queued_at), "finishedAt": self.finished_at.map(unix),
         })
@@ -1083,7 +1085,7 @@ fn dry_report(route: &Route, plan: &deliver::PlanOut) -> Value {
     json!({
         "dryRun": true, "job": null, "state": "planned", "placeId": route.target.place(),
         "target": route.target.to_string(), "copy": route.target.copy(),
-        "ops": plan.ops.len(), "plan": ops, "applied": 0, "failed": [], "refused": plan.refused, "kept": plan.kept,
+        "ops": plan.ops.len(), "plan": ops, "applied": 0, "failed": [], "refused": plan.refused, "kept": plan.kept, "pendingRoots": plan.pending_roots,
         "unchanged": plan.unchanged, "merged": plan.merged, "skipped": plan.skipped, "error": null, "project": route.project, "late": false,
     })
 }
@@ -1997,6 +1999,7 @@ impl Gate {
             world: None,
             refused: plan.refused,
             kept: plan.kept,
+            pending_roots: plan.pending_roots,
             unchanged: plan.unchanged,
             merged: plan.merged,
             skipped: plan.skipped,
@@ -2080,6 +2083,7 @@ impl Gate {
             world: None,
             refused: vec![],
             kept: vec![],
+            pending_roots: vec![],
             unchanged: 0,
             merged: vec![],
             skipped: vec![],
@@ -2213,6 +2217,7 @@ impl Gate {
             })),
             refused: vec![],
             kept: vec![],
+            pending_roots: vec![],
             unchanged: 0,
             merged: vec![],
             skipped: vec![],
