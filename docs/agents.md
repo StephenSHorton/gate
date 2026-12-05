@@ -75,7 +75,11 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
   "unchanged": 240,
   "merged": ["ReplicatedStorage.TS.Shop"],
   "skipped": ["src/Map.rbxm"],
-  "refused": [{"path": "ServerScriptService.TS.Main", "reason": "..."}],
+  "refused": [
+    {"path": "ServerScriptService.TS.Main", "reason": "edited in Studio and in the project: 1 conflicting change",
+     "conflicts": [{"line": 12, "base": "local speed = 16\n", "studio": "local speed = 20\n", "git": "local speed = 24\n"}]},
+    {"path": "ServerScriptService.TS.Other", "reason": "..."}
+  ],
   "failed": [{"path": "ReplicatedStorage.TS.Util", "reason": "changed in Studio since gate looked"}],
   "error": null,
   "late": false,
@@ -95,6 +99,7 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
 - `ops`: how many writes were sent. `applied` of them landed; `failed` lists the ones Studio didn't take.
 - `merged`: scripts where a Studio edit and the project's change were merged line by line.
 - `refused`: scripts gate would not write (Studio keeps its text), instances whose properties it would not set (Studio keeps its values), and folders it would not delete.
+- `conflicts` (only on a script refused because Studio and the project changed the same lines; absent otherwise): each clash of the three-way merge, from `git merge-file --diff3`. `line`: the 1-based line in Studio's current text where it starts (for lines Studio deleted, the line now after them). `base`: what gate last wrote there; `studio`: what Studio has; `git`: what the project's build has. Each is the clash's lines, each ending in a newline (`""`: that side has none). At most 12 lines per side and 200 characters per line are kept; `trimmed: true` (else absent) says something was cut. At most 10 clashes per script are listed; `moreConflicts` (else absent) counts the rest. The text output prints the same under the `refused` line (`clash at Studio line N:` then `base   |`, `studio |`, `git    |` lines). `gate land` reports them the same way.
 - `skipped`: project files gate doesn't deliver yet (`.rbxm`, `.rbxmx`, `.csv`, `.toml`, ...), relative to the project folder, and services whose `$properties` it doesn't (`"Lighting ($properties)"`: service properties are world, not code). Nothing in Studio changes for them.
 - `late`: Studio reported after gate had given up on it; the results are real.
 - `queuedAt`, `finishedAt`: when gate made the job and when it finished, unix seconds (`finishedAt` null while in flight).
@@ -499,7 +504,7 @@ When a project folder gains an index file (`init.luau`, or roblox-ts `index.ts`)
 
 ### What to do about a refusal
 
-1. See what Studio has. With `--mirror`, the mirror repo's branch `studio/<placeId>` holds every script as Studio has it (`git show studio/<placeId>:src/...`).
+1. See what Studio has. A same-line clash lists each clashing spot under the refusal (`conflicts`: Studio's line, and the base, Studio and git text there), which is usually all you need; for more context, with `--mirror`, the mirror repo's branch `studio/<placeId>` holds every script as Studio has it (`git show studio/<placeId>:src/...`).
 2. Bring Studio's edit into the project source (for roblox-ts, into the `.ts` file, not the built `.luau`), rebuild, and `gate push` again. The merge then has nothing left to clash on.
 3. `--force` replaces Studio's text and loses the edit. Only use it when the person has said yes to losing that edit.
 4. `--adopt` takes over scripts gate didn't write (such as ones an earlier Rojo sync left). Ask first too: those scripts get replaced.
