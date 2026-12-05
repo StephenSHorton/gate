@@ -1446,6 +1446,9 @@ fn land(a: &LandArgs) {
     if let Some(why) = record::min_gate_refusal(min_gate.as_deref(), env!("CARGO_PKG_VERSION")) {
         land_end(jm, out, 1, Some(&why), started);
     }
+    if let Some(why) = made_gate_lowering(min_gate.as_deref(), a.min_gate.as_deref()) {
+        land_end(jm, out, 1, Some(&why), started);
+    }
     if min_gate.is_none() && a.min_gate.is_none() {
         warnings.push(format!(
             "place {place} has no ServerStorage.{}, so a gate older than the landed record (before 0.4.0) can still push over landed code without looking. Once everyone who pushes to it has updated gate, land once with --min-gate {}",
@@ -1684,12 +1687,22 @@ fn land(a: &LandArgs) {
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
-        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts});
+        // deletes outside a $path (0.6.1) only from the zones this same project's last land
+        // recorded, and never --force (it skips Layer 3); serve adds the rest of the rule
+        let drop_outside = verdict != Verdict::Forced && record_project.as_deref() == Some(rel_s.as_str());
+        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts, "dropOutside": drop_outside});
         let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
         let mut merged = report;
         for (k, v) in out.as_object().unwrap() {
             merged[k] = v.clone();
+        }
+        let pending = merged["pendingRoots"].as_array().is_some_and(|r| !r.is_empty());
+        if let Some(w) = made_gate_warning(a.min_gate.as_deref().or(min_gate.as_deref())).filter(|_| pending) {
+            if !jm {
+                eprintln!("gate: WARNING: {w}");
+            }
+            merged["warnings"].as_array_mut().unwrap().push(json!(w));
         }
         (merged, code)
     };
@@ -1850,6 +1863,38 @@ fn land(a: &LandArgs) {
         land_end(jm, merged, 2, Some(&why), started);
     }
     land_end(jm, merged, 0, None, started);
+}
+
+/// The land warning for a place below [`gate::MADE_MIN_GATE`] (`min`: the land's `--min-gate`,
+/// else the place's `GateMinGate`): gate doesn't mark there, so what lands delivered outside a
+/// `$path` and the project dropped is only reported. Asked only when that left something pending.
+fn made_gate_warning(min: Option<&str>) -> Option<String> {
+    let need = gate::record::parse_version(gate::MADE_MIN_GATE)?;
+    if min.and_then(gate::record::parse_version).is_some_and(|m| m >= need) {
+        return None;
+    }
+    Some(format!(
+        "gate {v} marks what it creates (GateMade) so a land can delete what the project dropped outside a $path (listed under kept); it writes the mark only once the place's GateMinGate is {v}, because older gates read it as someone else's attribute and refuse swaps of it. Once every PC that pushes or lands here runs {v} or newer, land once with --min-gate {v} (ask the person first)",
+        v = gate::MADE_MIN_GATE
+    ))
+}
+
+/// Why `gate land --min-gate <want>` is refused in a place whose `GateMinGate` is `now`: lowering
+/// it below [`gate::MADE_MIN_GATE`] once it is there lets older gates back in among the marks
+/// they read as someone else's attributes.
+fn made_gate_lowering(now: Option<&str>, want: Option<&str>) -> Option<String> {
+    use gate::record::parse_version;
+    let need = parse_version(gate::MADE_MIN_GATE)?;
+    let now_v = parse_version(now?)?;
+    let want_v = parse_version(want?)?;
+    (now_v >= need && want_v < need).then(|| {
+        format!(
+            "--min-gate {} would let gates older than {v} back into this place (GateMinGate is {}), but gate has marked what it made here (GateMade) and the marks stay: older gates read them as someone else's attributes, so their swaps and folder deletes refuse. Update those PCs instead; if the person really wants it, they change ServerStorage.GateMinGate in Studio",
+            want.unwrap_or(""),
+            now.unwrap_or(""),
+            v = gate::MADE_MIN_GATE
+        )
+    })
 }
 
 /// Whether a land can stop at once because the place's record already names `main`: only a

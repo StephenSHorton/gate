@@ -239,6 +239,29 @@
 //! - Kind `adopt` (`{place, shared: true}` only; a copy gets 400): `gate world adopt <unit>
 //!   --shared` marks the unit at its path in the real place and gives it ids, as a pull does in
 //!   a copy. Like `apply`, it is refused by the place's `GateMinGate`.
+//!
+//! The creation mark (gate 0.6.1, no protocol bump: additive, design `docs/design/made-mark.md`):
+//! - `begin` gains `"madeMark"` in `features`: the plugin knows `GateMade` and `dropGroup`. A push
+//!   into a real place whose `GateMinGate` is [`crate::MADE_MIN_GATE`] or newer from a session
+//!   without it is refused (409, "run `gate plugin install`").
+//! - `ScriptMsg` and `FolderMsg` gain `made` (`GateMade = true`; missing is false), `FolderMsg`
+//!   gains `land` (its `GateLand`). `GateMade = true` on an instance carrying `GateFolder` or
+//!   `GateHash`, and `GateLand` on any, are gate's own: they don't count as `extras`, don't make
+//!   a folder `foreign`, and don't stop a swap (the protocol 3 and 4 rules above read "gate's
+//!   own" for "no other attribute"). `GateMade` alone counts as someone's.
+//! - In a real place at `MADE_MIN_GATE` or newer whose plugin has `madeMark`, `dir` and creating
+//!   `put` ops carry `made: true` (the plugin sets `GateMade`); a land's `dir` (and a Folder
+//!   `swap`) carries `land` too (`GateLand` on the container). A `swap`'s new instance inherits
+//!   the old one's `GateMade`. Nothing else ever sets it.
+//! - Op `dropGroup {path, members: [{kind: "script" | "folder", path, class, land, expect?,
+//!   texts?}]}` (only a land with `dropOutside`, `check`, a marking place): delete the group at
+//!   `path` whole, only if every instance in it is a listed member and each is gate-made, of its
+//!   class, landed as `land`, untouched (`expect`, `texts`, its delivered values) and nobody
+//!   else's; otherwise nothing, answering `{ok: false, kept: true, reason}`. Such a result goes
+//!   to the report's `kept` ("left in place: ..."), never `failed`. A plugin without it answers
+//!   "unknown op" and deletes nothing.
+//! - `POST /gate/push`'s `land` gains `dropOutside` (the CLI: the record was written for this
+//!   project file and the land isn't forced; absent is false).
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -497,24 +520,51 @@ fn done_line(j: &Job) -> Option<(bool, String)> {
     }
     let mut applied = 0;
     let mut existed = 0;
+    let mut kept = 0;
     let mut failed = 0;
     for r in &j.results {
-        if r.get("existed").and_then(Value::as_bool) == Some(true) {
-            existed += 1;
-        } else if ok(r) {
-            applied += 1;
-        } else {
-            failed += 1;
+        match outcome(r) {
+            Outcome::Existed => existed += 1,
+            Outcome::Applied => applied += 1,
+            Outcome::Kept => kept += 1,
+            Outcome::Failed => failed += 1,
         }
     }
     let mut line = format!("push {} applied in {target}: {applied} changed", j.id);
     if existed > 0 {
         line += &format!(", {existed} already there");
     }
+    if kept > 0 {
+        line += &format!(", {kept} kept");
+    }
     if failed > 0 {
         line += &format!(", {failed} not applied");
     }
     Some((failed > 0, line))
+}
+
+/// What became of one op, from the plugin's result.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Applied,
+    /// `existed: true`: a `dir` found it there.
+    Existed,
+    /// `kept: true`: a `dropGroup` the plugin left whole on purpose (0.6.1). Reported under
+    /// `kept`, never a failure.
+    Kept,
+    Failed,
+}
+
+fn outcome(r: &Value) -> Outcome {
+    if r.get("existed").and_then(Value::as_bool) == Some(true) {
+        Outcome::Existed
+    } else if r.get("ok").and_then(Value::as_bool) == Some(true) {
+        Outcome::Applied
+    } else if r.get("kept").and_then(Value::as_bool) == Some(true) {
+        Outcome::Kept
+    } else {
+        Outcome::Failed
+    }
 }
 
 fn unix(t: SystemTime) -> f64 {
@@ -559,16 +609,21 @@ fn op_kind(op: &Op) -> &'static str {
 impl Job {
     fn report(&self) -> Value {
         let mut failed = vec![];
+        let mut kept = serde_json::to_value(&self.kept).unwrap_or(Value::Array(vec![]));
         let mut applied = 0;
         let mut existed = 0;
         for (i, r) in self.results.iter().enumerate() {
-            if r.get("existed").and_then(Value::as_bool) == Some(true) {
-                existed += 1;
-            } else if r.get("ok").and_then(Value::as_bool) == Some(true) {
-                applied += 1;
-            } else {
-                let path = self.ops.get(i).map(op_path).unwrap_or_else(|| format!("op {i}"));
-                failed.push(json!({"path": path, "reason": r.get("reason").cloned().unwrap_or(Value::Null)}));
+            let path = || self.ops.get(i).map(op_path).unwrap_or_else(|| format!("op {i}"));
+            let reason = r.get("reason").and_then(Value::as_str).unwrap_or("");
+            match outcome(r) {
+                Outcome::Existed => existed += 1,
+                Outcome::Applied => applied += 1,
+                Outcome::Kept => {
+                    if let Some(k) = kept.as_array_mut() {
+                        k.push(json!({"path": path(), "reason": format!("left in place: {reason}")}));
+                    }
+                }
+                Outcome::Failed => failed.push(json!({"path": path(), "reason": r.get("reason").cloned().unwrap_or(Value::Null)})),
             }
         }
         if let Some(w) = &self.world {
@@ -595,7 +650,7 @@ impl Job {
             "dryRun": false, "job": self.id, "state": self.state, "placeId": self.target.place(),
             "target": self.target.to_string(), "copy": self.target.copy(),
             "ops": self.ops.len(), "applied": applied,
-            "failed": failed, "refused": self.refused, "kept": self.kept, "pendingRoots": self.pending_roots, "unchanged": self.unchanged + existed,
+            "failed": failed, "refused": self.refused, "kept": kept, "pendingRoots": self.pending_roots, "unchanged": self.unchanged + existed,
             "merged": self.merged, "skipped": self.skipped, "error": self.error, "project": self.project, "late": self.late,
             "queuedAt": unix(self.queued_at), "finishedAt": self.finished_at.map(unix),
         })
@@ -755,6 +810,10 @@ struct LandPush {
     prev_roots: Vec<Vec<String>>,
     /// Which of them were `$path` mounts (`prevRootMounts`).
     prev_mounts: Vec<Vec<String>>,
+    /// The CLI's half of whether dropped groups outside a `$path` may be deleted
+    /// (`dropOutside`, 0.6.1): the record was written for this project file and the land isn't
+    /// forced. Absent (an older CLI) is false.
+    drop_outside: bool,
 }
 
 /// A copy as push routing sees it.
@@ -796,6 +855,56 @@ struct PushSnapshot {
     landed: u64,
     /// The place's record attributes (for naming who landed what).
     attrs: BTreeMap<String, String>,
+    /// The plugin's `begin` features (`madeMark`: it knows `GateMade` and `dropGroup`).
+    features: Vec<String>,
+}
+
+/// Whether a push into `snap`'s target marks what it creates (`GateMade`, 0.6.1): a real place
+/// whose `GateMinGate` is [`crate::MADE_MIN_GATE`] or newer (so no older gate pushes there),
+/// with a plugin that knows the mark. Copies and test places never get new marks.
+fn marks(snap: &PushSnapshot) -> bool {
+    let at_least = |v: Option<&String>| {
+        let need = crate::record::parse_version(crate::MADE_MIN_GATE);
+        v.and_then(|m| crate::record::parse_version(m)).zip(need).is_some_and(|(m, n)| m >= n)
+    };
+    snap.target.place().is_some() && snap.features.iter().any(|f| f == "madeMark") && at_least(snap.attrs.get(crate::record::MIN_GATE_ATTR))
+}
+
+/// Whether a land deletes dropped groups outside a `$path`: it isn't forced (`check`), the CLI
+/// says the record is this project's (`drop_outside`), and the push marks.
+fn drop_outside(l: &LandPush, mark: bool) -> bool {
+    l.check && l.drop_outside && mark
+}
+
+/// Every other repo's record roots in `attrs` (`GateLanded_<id>` but `mine`), with its id: a
+/// dropped group overlapping one is another repo's too, and stays.
+fn other_roots(attrs: &BTreeMap<String, String>, mine: &str) -> Vec<(String, Vec<String>)> {
+    let own = crate::record::landed_attr(mine);
+    let mut out = vec![];
+    for (name, raw) in attrs {
+        let Some(id) = name.strip_prefix("GateLanded_").filter(|_| *name != own) else { continue };
+        let Ok(rec) = serde_json::from_str::<Value>(raw) else { continue };
+        for r in rec["roots"].as_array().into_iter().flatten() {
+            if let Ok(root) = serde_json::from_value::<Vec<String>>(r.clone()) {
+                out.push((id.to_string(), root));
+            }
+        }
+    }
+    out
+}
+
+/// Why a push into a place whose `GateMinGate` is `min` is refused for a plugin with `features`:
+/// at [`crate::MADE_MIN_GATE`] or newer, the plugin must know `GateMade` (`madeMark`).
+fn made_plugin_refusal(min: Option<&str>, features: &[String]) -> Option<String> {
+    let need = crate::record::parse_version(crate::MADE_MIN_GATE)?;
+    let at = min.and_then(crate::record::parse_version).is_some_and(|m| m >= need);
+    (at && !features.iter().any(|f| f == "madeMark")).then(|| {
+        format!(
+            "the Gate plugin in this place's Studio is older than gate {} (it doesn't know GateMade), and this place's GateMinGate is {}: run `gate plugin install`, restart Studio, and push again",
+            crate::MADE_MIN_GATE,
+            min.unwrap_or("")
+        )
+    })
 }
 
 fn refuse(code: u16, msg: impl Into<String>) -> (u16, Value) {
@@ -845,6 +954,7 @@ fn land_push(v: Option<&Value>) -> Result<Option<LandPush>, (u16, Value)> {
         partial: l.get("partial").and_then(Value::as_bool).unwrap_or(false),
         prev_roots: l.get("prevRoots").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default(),
         prev_mounts: l.get("prevRootMounts").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default(),
+        drop_outside: l.get("dropOutside").and_then(Value::as_bool).unwrap_or(false),
     }))
 }
 
@@ -1004,7 +1114,8 @@ fn clone_elsewhere(project: &Path, places: &[u64], connected: &[u64]) -> String 
 
 /// Loads the project and plans the push. Runs git (possibly a network fetch for a missing
 /// base), so never call it with the Gate lock held.
-fn plan_push(snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool, land: Option<&LandPush>) -> Result<deliver::PlanOut, (u16, Value)> {
+fn plan_push(snap: &PushSnapshot, target: &Route, mut opts: PushOpts, dry_run: bool, land: Option<&LandPush>) -> Result<deliver::PlanOut, (u16, Value)> {
+    opts.mark = marks(snap);
     if land.is_some() && target.target.place().is_none() {
         return Err(refuse(400, "a land goes into the real place, never a copy"));
     }
@@ -1018,7 +1129,7 @@ fn plan_push(snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool,
         (Target::Copy(id), true) => Objects::new(test_objects(id), None, false),
         _ => Objects::for_project(&target.project, snap.share),
     };
-    let prov = land.map(|l| land_provenance(snap, target, l));
+    let prov = land.map(|l| land_provenance(snap, target, l, opts.mark));
     let plan = deliver::plan_with(&desired, &snap.place, &objects, opts, prov.as_ref());
     // A one-shot test place leaves no merge bases in the project's repo.
     if !dry_run && !target.test {
@@ -1032,8 +1143,13 @@ fn plan_push(snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool,
 /// Layer 3 for a land's push: the stamp it writes, and (unless `--force`) the `GateLand` values
 /// on the place's scripts that aren't the landing branch's history. Runs git (one fetch at most),
 /// so never with the Gate lock held.
-fn land_provenance(snap: &PushSnapshot, target: &Route, l: &LandPush) -> deliver::Provenance {
-    let values: BTreeSet<String> = if l.check { snap.place.scripts.values().filter_map(|s| s.land.clone()).collect() } else { BTreeSet::new() };
+fn land_provenance(snap: &PushSnapshot, target: &Route, l: &LandPush, mark: bool) -> deliver::Provenance {
+    // scripts' GateLand, and (0.6.1) the folders a land made
+    let values: BTreeSet<String> = if l.check {
+        snap.place.scripts.values().filter_map(|s| s.land.clone()).chain(snap.place.folders.values().filter_map(|f| f.land.clone())).collect()
+    } else {
+        BTreeSet::new()
+    };
     let dir = target.project.parent().unwrap_or(Path::new("."));
     let who = |id: &str, sha: &str| {
         let raw = snap.attrs.get(&crate::record::landed_attr(id))?;
@@ -1043,6 +1159,8 @@ fn land_provenance(snap: &PushSnapshot, target: &Route, l: &LandPush) -> deliver
     let mut p = crate::land::provenance(dir, &l.repo_id, &l.branch, &l.sha, &values, &who);
     p.prev_roots = l.prev_roots.clone();
     p.prev_mounts = l.prev_mounts.clone();
+    p.drop_outside = drop_outside(l, mark);
+    p.other_roots = other_roots(&snap.attrs, &l.repo_id);
     p
 }
 
@@ -1082,6 +1200,7 @@ fn dry_report(route: &Route, plan: &deliver::PlanOut) -> Value {
                 let keys: Vec<&String> = set.iter().map(|p| &p.key).chain(unset.iter().map(|p| &p.key)).collect();
                 json!({"op": "props", "path": op_path(o), "keys": keys})
             }
+            Op::DropGroup { members, .. } => json!({"op": "dropGroup", "path": op_path(o), "members": members.len()}),
             _ => json!({"op": op_kind(o), "path": op_path(o)}),
         })
         .collect();
@@ -1966,6 +2085,11 @@ impl Gate {
                     return Err(refuse(409, why));
                 }
             }
+            // A place that keeps out gates older than the mark keeps out their plugins too: an
+            // old plugin under a new serve would read gate's own marks as someone's.
+            if let Some(why) = made_plugin_refusal(min, &s.features) {
+                return Err(refuse(409, why));
+            }
         }
         Ok(PushSnapshot {
             share: self.share_bases,
@@ -1974,6 +2098,7 @@ impl Gate {
             place: s.place.clone(),
             landed: self.landed.get(target).copied().unwrap_or(0),
             attrs: s.gate_attrs.clone(),
+            features: s.features.clone(),
         })
     }
 
@@ -2758,5 +2883,91 @@ mod remote_tests {
         }
         assert_ne!(norm_remote("https://github.com/someone/other-game"), want);
         assert_eq!(norm_remote(r"C:\Users\x\Game\"), "c:/users/x/game");
+    }
+}
+
+#[cfg(test)]
+mod made_tests {
+    use super::*;
+
+    fn snap(target: Target, min: Option<&str>, features: &[&str]) -> PushSnapshot {
+        PushSnapshot {
+            share: false,
+            session: "s".into(),
+            target,
+            place: Place::default(),
+            landed: 0,
+            attrs: min.map(|m| (crate::record::MIN_GATE_ATTR.to_string(), m.to_string())).into_iter().collect(),
+            features: features.iter().map(|f| f.to_string()).collect(),
+        }
+    }
+
+    fn land(check: bool, drop: bool) -> LandPush {
+        LandPush {
+            repo_id: "abc".into(),
+            sha: "a".repeat(40),
+            branch: "main".into(),
+            check,
+            partial: false,
+            prev_roots: vec![],
+            prev_mounts: vec![],
+            drop_outside: drop,
+        }
+    }
+
+    #[test]
+    fn marks_only_real_places_at_the_made_floor_with_a_plugin_that_knows() {
+        assert!(marks(&snap(Target::Place(3), Some(crate::MADE_MIN_GATE), &["madeMark"])));
+        assert!(marks(&snap(Target::Place(3), Some("9.0.0"), &["world", "madeMark"])));
+        assert!(!marks(&snap(Target::Place(3), Some("0.6.0"), &["madeMark"])));
+        assert!(!marks(&snap(Target::Place(3), None, &["madeMark"])));
+        assert!(!marks(&snap(Target::Place(3), Some("soon"), &["madeMark"])));
+        assert!(!marks(&snap(Target::Place(3), Some(crate::MADE_MIN_GATE), &["world"])));
+        assert!(!marks(&snap(Target::Copy("a".into()), Some(crate::MADE_MIN_GATE), &["madeMark"])));
+    }
+
+    #[test]
+    fn drops_outside_need_an_unforced_land_of_the_same_project_that_marks() {
+        assert!(drop_outside(&land(true, true), true));
+        assert!(!drop_outside(&land(false, true), true), "--force");
+        assert!(!drop_outside(&land(true, false), true), "another project's record, or an older CLI");
+        assert!(!drop_outside(&land(true, true), false), "a place that doesn't mark");
+        // an older CLI sends no dropOutside
+        let l = land_push(Some(&json!({"repoId": "abc", "sha": "a".repeat(40)}))).unwrap().unwrap();
+        assert!(!l.drop_outside && l.check);
+        let l = land_push(Some(&json!({"repoId": "abc", "sha": "a".repeat(40), "dropOutside": true}))).unwrap().unwrap();
+        assert!(l.drop_outside);
+    }
+
+    #[test]
+    fn an_old_plugin_is_refused_only_where_the_place_marks() {
+        let old = vec!["test".to_string(), "world".into(), "worldLand".into()];
+        let why = made_plugin_refusal(Some(crate::MADE_MIN_GATE), &old).unwrap();
+        assert!(why.contains("gate plugin install"), "{why}");
+        assert!(made_plugin_refusal(Some("0.6.0"), &old).is_none());
+        assert!(made_plugin_refusal(None, &old).is_none());
+        let new: Vec<String> = old.iter().cloned().chain(["madeMark".to_string()]).collect();
+        assert!(made_plugin_refusal(Some(crate::MADE_MIN_GATE), &new).is_none());
+    }
+
+    #[test]
+    fn other_repos_roots_come_from_their_records() {
+        let attrs: BTreeMap<String, String> = [
+            ("GateLanded_abc".to_string(), json!({"sha": "x", "roots": [["ReplicatedStorage", "Mine"]]}).to_string()),
+            ("GateLanded_zzz".to_string(), json!({"sha": "y", "roots": [["ReplicatedStorage", "Remotes"], ["Workspace", "Map"]]}).to_string()),
+            ("GateLanded_bad".to_string(), "not json".to_string()),
+            ("GateMinGate".to_string(), "0.6.1".to_string()),
+        ]
+        .into();
+        let v = |s: &str| s.split('.').map(String::from).collect::<Vec<_>>();
+        assert_eq!(other_roots(&attrs, "abc"), vec![("zzz".to_string(), v("ReplicatedStorage.Remotes")), ("zzz".to_string(), v("Workspace.Map"))]);
+    }
+
+    #[test]
+    fn a_group_the_plugin_keeps_is_kept_not_failed() {
+        assert_eq!(outcome(&json!({"ok": false, "kept": true, "reason": "x"})), Outcome::Kept);
+        assert_eq!(outcome(&json!({"ok": false, "reason": "x"})), Outcome::Failed);
+        assert_eq!(outcome(&json!({"ok": true, "existed": true})), Outcome::Existed);
+        assert_eq!(outcome(&json!({"ok": true})), Outcome::Applied);
     }
 }
