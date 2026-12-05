@@ -627,6 +627,7 @@ fn a_project_added_to_a_running_serve_is_served_at_once_and_kept() {
     let lobby = project("lobby", "[2]");
     let clash = project("clash", "[1, 3]");
     let none = project("none", "[]");
+    let gone = project("gone", "[5]");
     let mut serve = start_serve(&home);
     let port = serve.port;
 
@@ -654,21 +655,30 @@ fn a_project_added_to_a_running_serve_is_served_at_once_and_kept() {
     let (code, v) = serve.gate(&["serve", "add", lobby.to_str().unwrap(), "--place", "4"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!((&v["added"]["places"], &v["again"]), (&json!([2, 4]), &json!(true)), "{v}");
+    let (code, v) = serve.gate(&["serve", "add", gone.to_str().unwrap()]);
+    assert_eq!(code, 0, "{v}");
     // Saved for the next serve on this port.
-    let saved: Value = serde_json::from_slice(&std::fs::read(home.join(".gate").join(format!("serve-{port}.json"))).unwrap()).unwrap();
+    let saved_file = home.join(".gate").join(format!("serve-{port}.json"));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&saved_file).unwrap()).unwrap();
     let list = saved["projects"].as_array().unwrap();
-    assert_eq!(list.len(), 2, "{saved}");
+    assert_eq!(list.len(), 3, "{saved}");
     assert!(list.iter().any(|p| p["project"].as_str().unwrap().to_lowercase().ends_with("lobby\\default.project.json") && p["places"] == json!([4])), "{saved}");
 
     // A plain restart on the same port (no --project; its folder's default.project.json and the
     // saved ones are served).
+    // One saved project's file is gone meanwhile: skipped, never a failed start, and kept.
     serve.child.kill().unwrap();
     let _ = serve.child.wait();
+    std::fs::remove_file(&gone).unwrap();
     let mut serve = start_serve_with(&home, port, &[]);
     let (_, st) = serve.gate(&["status"]);
     assert_eq!(st["projects"].as_array().map(Vec::len), Some(2), "the saved projects came back: {st}");
     let (code, v) = begin_place(port, 4);
     assert_eq!(code, 200, "the saved --place pin came back: {v}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&saved_file).unwrap()).unwrap();
+    assert_eq!(saved["projects"].as_array().unwrap().len(), 3, "the skipped project was forgotten: {saved}");
+    let (code, v) = serve.gate(&["serve", "remove", gone.to_str().unwrap()]);
+    assert_eq!(code, 0, "remove forgets a skipped one: {v}");
 
     // Removed: its places are refused again, and the next serve won't have it.
     let (code, v) = serve.gate(&["serve", "remove", lobby.to_str().unwrap()]);
@@ -679,8 +689,13 @@ fn a_project_added_to_a_running_serve_is_served_at_once_and_kept() {
     let (code, v) = serve.gate(&["serve", "remove", lobby.to_str().unwrap()]);
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("isn't served"), "{v}");
-    let saved: Value = serde_json::from_slice(&std::fs::read(home.join(".gate").join(format!("serve-{port}.json"))).unwrap()).unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&saved_file).unwrap()).unwrap();
     assert_eq!(saved["projects"].as_array().unwrap().len(), 1, "{saved}");
+    // The last project removed: no place is served (not "any place").
+    let (code, v) = serve.gate(&["serve", "remove", "default.project.json"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = begin_place(port, 1);
+    assert_eq!(code, 409, "{v}");
 
     // An ordinary stop through the CLI: serve exits by itself.
     let (code, v) = serve.gate(&["serve", "stop"]);
@@ -697,7 +712,8 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     let c = Copies::new(&dot);
     std::fs::create_dir_all(&dot).unwrap();
     std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0}"#).unwrap();
-    let a = register(&c, "a", Some(&home));
+    // No worktree or project: its first push is `skipped`, which the handover must carry.
+    let a = register(&c, "a", None);
     // A fake Studio that lives long enough, and has a child (a multiplayer test's server).
     let gc = home.join("gc.txt");
     std::fs::write(format!("{}.fake-args", a.file.display()), format!("--sleep-ms\n600000\n--grandchild\n{}\n", gc.display())).unwrap();
@@ -727,6 +743,8 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     };
     let (code, v) = copy_begin(port, "plugin-a");
     assert_eq!(code, 200, "{v}");
+    let (code, v) = call(port, "POST", "/gate/scripts", json!({"session": v["session"], "scripts": [], "initialDone": true}));
+    assert_eq!(code, 200, "{v}");
     let start = Instant::now();
     let gc_pid: u32 = loop {
         if let Some(p) = std::fs::read_to_string(&gc).ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("pid=").and_then(|p| p.trim().parse().ok()))) {
@@ -738,6 +756,7 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     let gc_w = Watch::new(gc_pid);
     let (_, v) = first.gate(&["copy", "list"]);
     assert_eq!((copy(&v, "a")["state"].as_str(), copy(&v, "a")["cpuCapPercent"].as_u64()), (Some("up"), Some(12)), "{v}");
+    assert_eq!(copy(&v, "a")["firstPush"]["state"], "skipped", "{v}");
 
     // Stop for an upgrade: serve exits by itself, the copy and its child live on.
     let (code, v) = first.gate(&["serve", "stop", "--handover"]);
@@ -761,6 +780,7 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
         (Some("up"), Some(pid), Some(true), Some(12), Some(2)),
         "{v}"
     );
+    assert_eq!(ca["firstPush"]["state"], "skipped", "the first push went across: {v}");
     assert!(!v["orphans"].as_array().into_iter().flatten().any(|o| o["pid"].as_u64() == Some(pid)), "the adopted Studio was swept: {v}");
     assert_eq!(c.get("a").unwrap().unwrap().state, CopyState::Up, "the registry kept it up");
     let (code, v) = copy_begin(port, "plugin-a");

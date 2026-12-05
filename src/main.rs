@@ -713,24 +713,44 @@ fn main() {
             let state_file = gate::auth::gate_dir().map(|h| gate::server::serve_state_file(&h, port));
             let saved = state_file.as_deref().map(gate::server::load_serve_state).unwrap_or_default();
             let mut restored: Vec<String> = vec![];
+            let mut unloaded: Vec<gate::server::SavedProject> = vec![];
             for sp in &saved.projects {
                 if served.iter().any(|s| s.project.to_string_lossy().eq_ignore_ascii_case(&sp.project.to_string_lossy())) {
                     continue;
                 }
                 match gate::server::served_project(&sp.project, &sp.places) {
                     Ok(s) => match gate::server::place_clash(&served, &s) {
-                        Some(e) => restored.push(format!("  saved project {} skipped: {e}", sp.project.display())),
+                        Some(e) => {
+                            restored.push(format!("  saved project {} skipped (kept for the next serve; gate serve remove forgets it): {e}", sp.project.display()));
+                            unloaded.push(sp.clone());
+                        }
                         None => {
+                            restored.push(format!("  saved project {} restored", s.project.display()));
                             if !sp.places.is_empty() {
                                 pins.push((s.project.clone(), sp.places.clone()));
                             }
                             served.push(s);
                         }
                     },
-                    Err(e) => restored.push(format!("  saved project {} skipped: {e}", sp.project.display())),
+                    Err(e) => {
+                        restored.push(format!("  saved project {} skipped (kept for the next serve; gate serve remove forgets it): {e}", sp.project.display()));
+                        unloaded.push(sp.clone());
+                    }
                 }
             }
-            let mirror = mirror.or(saved.mirror.clone());
+            // A saved mirror that's gone is a warning, never a failed start (--mirror still fails).
+            let mirror = match (mirror, &saved.mirror) {
+                (Some(m), _) => Some(m),
+                (None, Some(m)) if Mirror::new(m.clone()).ensure_repo().is_ok() => {
+                    restored.push(format!("  saved mirror {} restored (--git-push, --share-bases and --quiet aren't saved: pass them again)", m.display()));
+                    Some(m.clone())
+                }
+                (None, Some(m)) => {
+                    restored.push(format!("  saved mirror {} skipped: it isn't a repo gate can use. Pass --mirror to set one", m.display()));
+                    None
+                }
+                (None, None) => None,
+            };
             if served.is_empty() && mirror.is_none() {
                 fail("nothing to serve: give --project <file> (or run where default.project.json is) and/or --mirror <repo>");
             }
@@ -766,6 +786,7 @@ fn main() {
             let mut g = Gate::new(mirror, served, if projects.is_empty() { place } else { vec![] }, Duration::from_secs(quiet), git_push);
             g.share_bases = share_bases;
             g.pins = pins.into_iter().collect();
+            g.unloaded = unloaded;
             match studios {
                 Ok(st) => {
                     g.studios = Some(st);

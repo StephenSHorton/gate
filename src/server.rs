@@ -1280,6 +1280,9 @@ pub struct Gate {
     any_place: bool,
     /// `--place` pins of a served project (only a serve's one `--project` has them), by file.
     pub pins: BTreeMap<PathBuf, Vec<u64>>,
+    /// Saved projects this serve couldn't load at start (missing, broken, clashing): kept in the
+    /// saved state so one bad restart doesn't forget them; `gate serve remove` drops one.
+    pub unloaded: Vec<SavedProject>,
     /// Where serve saves its projects and mirror for the next plain `gate serve`
     /// (`~/.gate/serve-<port>.json`); None: not saved (tests, a serve that doesn't own copies).
     pub state_file: Option<PathBuf>,
@@ -1502,6 +1505,7 @@ impl Gate {
             any_place,
             extra_places: extra,
             pins: BTreeMap::new(),
+            unloaded: vec![],
             state_file: None,
         }
     }
@@ -1525,6 +1529,7 @@ impl Gate {
                 .projects
                 .iter()
                 .map(|s| SavedProject { project: s.project.clone(), places: self.pins.get(&s.project).cloned().unwrap_or_default() })
+                .chain(self.unloaded.iter().filter(|u| !self.projects.iter().any(|s| same_file(&s.project, &u.project))).cloned())
                 .collect(),
             mirror: self.mirror.as_ref().map(|m| m.dir.clone()),
         }
@@ -1538,7 +1543,7 @@ impl Gate {
     }
 
     fn projects_json(&self) -> Value {
-        json!({"projects": self.projects, "places": self.places, "anyPlace": self.any_place,
+        json!({"projects": self.projects, "places": self.places, "anyPlace": self.any_place, "unloaded": self.unloaded,
                "saved": self.state_file.as_ref().map(|f| crate::copies::display_path(f))})
     }
 
@@ -1576,6 +1581,16 @@ impl Gate {
     /// their next `begin`). 404 when it isn't served.
     pub fn remove_project(&mut self, project: &Path) -> (u16, Value) {
         let abs = canonical(project).unwrap_or_else(|_| project.to_path_buf());
+        let unloaded = self.unloaded.len();
+        self.unloaded.retain(|u| !same_file(&u.project, &abs) && !same_file(&u.project, project));
+        if self.unloaded.len() < unloaded && !self.projects.iter().any(|o| same_file(&o.project, &abs) || same_file(&o.project, project)) {
+            let mut v = self.projects_json();
+            v["removed"] = json!({"project": abs, "places": []});
+            if let Err(e) = self.save_state() {
+                v["warnings"] = json!([format!("forgot it, but couldn't save that for the next serve: {e}")]);
+            }
+            return (200, v);
+        }
         let Some(i) = self.projects.iter().position(|o| same_file(&o.project, &abs) || same_file(&o.project, project)) else {
             let list: Vec<String> = self.projects.iter().map(|s| s.project.display().to_string()).collect();
             return (404, json!({"error": format!("{} isn't served (served: {list:?}). gate status lists the projects", abs.display())}));
@@ -1821,7 +1836,8 @@ impl Gate {
                         json!({"error": "this place isn't published (PlaceId 0) and isn't a gate copy; gate serves published places and copies made by gate copy new"}),
                     );
                 }
-                if !self.places.is_empty() && !self.places.contains(&b.place_id) {
+                // `any_place`, not an empty list: removing the last project serves no place.
+                if !self.any_place && !self.places.contains(&b.place_id) {
                     return (
                         409,
                         json!({"error": format!("this gate serves places {:?}, not {}; add {} to a project's servePlaceIds and run gate serve add <project.json> (no restart needed)", self.places, b.place_id, b.place_id)}),
