@@ -1355,6 +1355,37 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
     }
     dels.extend(script_dels.into_values().map(|(_, op)| op));
 
+    // A dropped thing goes whole or not at all (Stephen, 12-05): when anything under it is left
+    // in place (edited in Studio), nothing else under it is deleted either. Its "group" is the
+    // shallowest dropped ancestor of the refusal (in the deletable zone, not in the project).
+    let group_of = |path: &[String]| -> Vec<String> {
+        (1..=path.len())
+            .map(|i| path[..i].to_vec())
+            .find(|a| in_mount(a) && !desired.insts.contains_key(a))
+            .unwrap_or_else(|| path.to_vec())
+    };
+    let kept: Vec<(Vec<String>, String)> = out.refused[out.blocking..]
+        .iter()
+        .map(|r| {
+            let p: Vec<String> = r.path.split('.').map(String::from).collect();
+            (group_of(&p), r.path.clone())
+        })
+        .collect();
+    dels.retain(|op| {
+        let p = op.path();
+        match kept.iter().find(|(g, why)| p.starts_with(g) && p.join(".") != *why) {
+            Some((_, why)) => {
+                out.refused.push(Refusal {
+                    path: p.join("."),
+                    reason: format!("removed from the project, but kept with {why}, which stays (see its refusal); a dropped folder goes whole or not at all"),
+                    ..Default::default()
+                });
+                false
+            }
+            None => true,
+        }
+    });
+
     // containers first (shallow to deep), then scripts (shallow to deep), deletions deepest first
     let depth = |op: &Op| op.path().len();
     let key = |op: &Op| op.path().to_vec();
@@ -2378,6 +2409,31 @@ mod tests {
         assert!(p.refused[0].reason.contains("left in place"));
         assert_eq!(p.blocking, 0);
         assert!(!p.refuses_land());
+    }
+
+    #[test]
+    fn a_dropped_folder_goes_whole_or_not_at_all() {
+        let o = objects();
+        let src = "return 1
+";
+        let base: Props = [("Value".to_string(), s("a"))].into();
+        let place = |edited: &[&str]| {
+            let l = live(&[(1, "ReplicatedStorage.TS.Data.config", "ModuleScript", src, Some(o.put(src).unwrap()))]);
+            let mut l = with_folders(l, &[(2, "ReplicatedStorage.TS.Data", true, false), (3, "ReplicatedStorage.TS.Data.motd", true, false)]);
+            stamped(&mut l, 3, "StringValue", &base, edited, &[]);
+            l
+        };
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let dels = |p: &PlanOut| p.ops.iter().filter(|o| matches!(o, Op::Del { .. } | Op::Rmdir { .. })).map(|o| o.path().join(".")).collect::<Vec<_>>();
+        // motd edited in Studio: it stays, and so does everything else in Data
+        let p = plan(&d, &place(&["Value"]), &o, PushOpts::default());
+        assert!(dels(&p).is_empty(), "{:?}", p.ops);
+        assert!(p.refused.iter().any(|r| r.path == "ReplicatedStorage.TS.Data.config" && r.reason.contains("goes whole")), "{:?}", p.refused);
+        assert!(!p.refuses_land(), "a removal left in place doesn't block the land");
+        // nobody edited it: all of it goes
+        let p = plan(&d, &place(&[]), &o, PushOpts::default());
+        assert_eq!(dels(&p), vec!["ReplicatedStorage.TS.Data.config", "ReplicatedStorage.TS.Data.motd", "ReplicatedStorage.TS.Data"]);
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
     }
 
     #[test]
