@@ -566,18 +566,59 @@ pub fn worktree_of(dir: &Path) -> (Option<PathBuf>, Option<String>) {
 /// Whether a running Studio names `file` (its `gate-<id>.rbxl` name) on its command line. Studio
 /// keeps `<file>.lock` while the file is open but leaves it behind when killed, so the lock alone
 /// doesn't say the file is in use. The Studio executable is `GATE_STUDIO_EXE`'s file name when
-/// set (tests), else `RobloxStudioBeta.exe`. When processes can't be listed, the file counts as
-/// in use.
+/// set (tests), else `RobloxStudioBeta.exe` (`RobloxStudio` off Windows, where Studio opened from
+/// Finder names no file: any real Studio running counts there). When processes can't be listed,
+/// the file counts as in use.
 pub fn studio_has_file(file: &Path) -> bool {
-    let exe = std::env::var_os(crate::studios::STUDIO_EXE_ENV)
+    let fake = std::env::var_os(crate::studios::STUDIO_EXE_ENV)
         .filter(|v| !v.is_empty())
-        .and_then(|v| PathBuf::from(v).file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| crate::runner::STUDIO_EXE.to_string());
+        .and_then(|v| PathBuf::from(v).file_name().map(|n| n.to_string_lossy().into_owned()));
     let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return true };
-    match crate::runner::list_processes_named(&exe) {
-        Ok(procs) => procs.iter().any(|(_, line)| line.to_ascii_lowercase().contains(&name)),
-        Err(_) => true,
+    #[cfg(windows)]
+    {
+        let exe = fake.unwrap_or_else(|| crate::runner::STUDIO_EXE.to_string());
+        match crate::runner::list_processes_named(&exe) {
+            Ok(procs) => procs.iter().any(|(_, line)| line.to_ascii_lowercase().contains(&name)),
+            Err(_) => true,
+        }
     }
+    #[cfg(not(windows))]
+    {
+        let real = fake.is_none();
+        let exe = fake.unwrap_or_else(|| "RobloxStudio".to_string());
+        match unix_processes() {
+            Ok(procs) => procs
+                .iter()
+                .filter(|(path, _)| Path::new(path).file_name().is_some_and(|n| n.to_string_lossy() == exe))
+                .any(|(_, line)| real || line.to_ascii_lowercase().contains(&name)),
+            Err(_) => true,
+        }
+    }
+}
+
+/// Every process as (executable path, command line), from `ps`.
+#[cfg(not(windows))]
+fn unix_processes() -> Result<Vec<(String, String)>, String> {
+    let ps = |field: &str| -> Result<BTreeMap<u32, String>, String> {
+        let out = std::process::Command::new("ps")
+            .args(["-axww", "-o", &format!("pid=,{field}=")])
+            .output()
+            .map_err(|e| format!("ps: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("ps exited {}", out.status));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim_start();
+                let (pid, rest) = l.split_once(' ')?;
+                Some((pid.parse().ok()?, rest.trim().to_string()))
+            })
+            .collect())
+    };
+    let comm = ps("comm")?;
+    let mut args = ps("args")?;
+    Ok(comm.into_iter().map(|(pid, c)| (c, args.remove(&pid).unwrap_or_default())).collect())
 }
 
 #[cfg(test)]
