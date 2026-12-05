@@ -21,8 +21,11 @@
 //! ([`Studios::touch`], [`Studios::playing`]). The plugin reports Play and edits in its
 //! `scripts` posts and from Play's server DataModel (`POST /gate/activity`); each watchdog pass
 //! also counts a copy whose job holds a second Studio process (a multiplayer test) as in use.
-//! A copy still `booting` after `bootTimeoutSecs` (45) is killed with the tail of Studio's
-//! newest log in `lastKill`; an `up` copy whose plugin went quiet for `stuckAfterSecs` (30)
+//! A copy still `booting` after `bootTimeoutSecs` (45) is killed and started once more (a newly
+//! updated Studio can take longer than that loading plugins); still `booting` 45 s into that
+//! retry (90 s in all), it is killed for good with the tail of Studio's newest log since the
+//! first launch in `lastKill`. There is no retry when serve refused the plugin's `begin`. An `up`
+//! copy whose plugin went quiet for `stuckAfterSecs` (30)
 //! while Studio lives is `stuck` until the plugin is heard again.
 //!
 //! Settings guard (`settings_guard`): before a launch serve snapshots the person's Studio
