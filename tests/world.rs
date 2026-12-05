@@ -1254,10 +1254,10 @@ fn world_jobs_go_only_into_copies_with_a_world_plugin() {
     let (code, v, _) = cli(&r, &wt, &["world", "push"]);
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
-    // --from shared waits for W4
+    // --from shared isn't built (W4 notes)
     let (code, v, _) = cli(&r, &wt, &["world", "pull", "--from", "shared"]);
     assert_eq!(code, 1, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("W4"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("isn't built"), "{v}");
     // outside any copy's worktree, the error says how to get a copy
     let (code, v, _) = cli(&r, &home, &["world", "push", "--project", &project.to_string_lossy()]);
     assert_eq!(code, 1, "{v}");
@@ -1732,8 +1732,6 @@ fn owned_units_land_one_by_one_and_references_between_them_hold() {
         let p = shared.lock().unwrap();
         assert_eq!(ref_prop(&p, "Workspace.Board.Link", "Value"), p.at("Workspace.Shelf.Sign"), "the board's reference broke when the shelf was replaced");
     }
-    let board_stamp = record(&attrs)["world"]["units"]["board"].clone();
-
     // a person edits the board's plank on another property; main changes both units: merged
     shared.lock().unwrap().set("Workspace.Board.Plank", "Anchored", Variant::Bool(false));
     copy.lock().unwrap().set("Workspace.Board.Plank", "Color", Variant::Color3uint8(Color3uint8::new(1, 2, 3)));
@@ -2016,4 +2014,239 @@ fn a_pull_keeps_a_recorded_reference_whose_target_the_copy_lacks() {
     let (code, v, _) = cli(&r, &repo, &["world", "pull", "shelf"]);
     assert_eq!(code, 0, "{v}");
     assert!(!repo.join("world/units/shelf.refs.json").exists(), "{v}");
+}
+
+/// Workspace.Dock.Post: a part outside every unit.
+fn build_dock(p: &mut Place) {
+    let ws = p.at("Workspace");
+    let dock = p.dom.insert(ws, InstanceBuilder::new("Model").with_name("Dock"));
+    p.dom.insert(dock, part("Post", [10.0, 1.0, 0.0], [80, 60, 40]));
+}
+
+/// Workspace.Crate's children as a builder script makes them (no GateIds): a box welded to the
+/// dock's post, and a lid.
+fn build_crate_children(p: &mut Place, crate_: Ref, color: [u8; 3]) {
+    let post = p.at("Workspace.Dock.Post");
+    let b = p.dom.insert(crate_, part("Box", [8.0, 1.0, 0.0], color));
+    p.dom.insert(b, InstanceBuilder::new("Weld").with_name("ToPost").with_property("Part0", b).with_property("Part1", post));
+    p.dom.insert(crate_, part("Lid", [8.0, 2.0, 0.0], [100, 100, 100]));
+}
+
+fn gid_at(p: &Mutex<Place>, path: &str) -> String {
+    let p = p.lock().unwrap();
+    gid_of(&p.dom, p.at(path)).unwrap_or_else(|| panic!("{path} has no GateId"))
+}
+
+fn children_named(p: &Mutex<Place>, path: &str, name: &str) -> Vec<Ref> {
+    let p = p.lock().unwrap();
+    let at = p.at(path);
+    p.dom.get_by_ref(at).unwrap().children().iter().copied().filter(|c| p.dom.get_by_ref(*c).unwrap().name == name).collect()
+}
+
+#[test]
+fn a_cross_unit_weld_survives_and_a_builder_rebuild_lands_as_property_changes() {
+    let home = temp_home("land-weld");
+    let (repo, project) = land_repo(&home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let r = start(&home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = copy.lock().unwrap();
+        build_dock(&mut p);
+        let ws = p.at("Workspace");
+        let crate_ = p.dom.insert(ws, InstanceBuilder::new("Model").with_name("Crate"));
+        build_crate_children(&mut p, crate_, [150, 90, 30]);
+    }
+    let _pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    // not owned: a unit people may edit live too, landed the same way
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Crate"]);
+    assert_eq!(code, 0, "{v}");
+    // Studio's file drops the weld (its other part is outside); the sidecar keeps it
+    let joints: Value = serde_json::from_slice(&std::fs::read(repo.join("world/units/crate.joints.json")).unwrap()).unwrap();
+    assert_eq!((joints[0]["name"].as_str(), joints[0]["part1"].as_str()), (Some("ToPost"), Some("Workspace.Dock.Post")), "{joints}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "crate"]);
+
+    let shared = Arc::new(Mutex::new(Place::new()));
+    build_dock(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "crate")["state"].as_str(), unit_state(&v, "crate")["owned"].as_bool()), (0, Some("inserted"), Some(false)), "{v}");
+    assert_eq!(v["world"]["owned"], json!([]), "{v}");
+    let weld_ok = |shared: &Mutex<Place>| {
+        let p = shared.lock().unwrap();
+        let welds: Vec<Ref> = p.dom.get_by_ref(p.at("Workspace.Crate.Box")).unwrap().children().iter().copied().filter(|c| p.dom.get_by_ref(*c).unwrap().name == "ToPost").collect();
+        assert_eq!(welds.len(), 1, "the weld across units isn't there once");
+        let w = p.dom.get_by_ref(welds[0]).unwrap();
+        assert_eq!(w.properties.get(&ustr("Part1")), Some(&Variant::Ref(p.at("Workspace.Dock.Post"))));
+        assert_eq!(w.properties.get(&ustr("Part0")), Some(&Variant::Ref(p.at("Workspace.Crate.Box"))));
+    };
+    weld_ok(&shared);
+    let box_ref = p_at(&shared, "Workspace.Crate.Box");
+    let box_gid = gid_at(&shared, "Workspace.Crate.Box");
+
+    // in the shared place: a person points something at the box and unanchors it
+    {
+        let mut p = shared.lock().unwrap();
+        let ws = p.at("Workspace");
+        p.dom.insert(ws, InstanceBuilder::new("ObjectValue").with_name("Pointer").with_property("Value", box_ref));
+        p.set("Workspace.Crate.Box", "Anchored", Variant::Bool(false));
+    }
+    // in the copy: the builder script throws the crate's insides away and builds them again,
+    // with a new box colour
+    {
+        let mut p = copy.lock().unwrap();
+        let crate_ = p.at("Workspace.Crate");
+        for ch in p.dom.get_by_ref(crate_).unwrap().children().to_vec() {
+            p.dom.destroy(ch);
+        }
+        build_crate_children(&mut p, crate_, [0, 0, 255]);
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "crate"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert_eq!(gid_at(&copy, "Workspace.Crate.Box"), box_gid, "the rebuilt box didn't inherit its id");
+    git(&repo, &["commit", "-qam", "rebuild"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let u = unit_state(&v, "crate");
+    assert_eq!((code, u["state"].as_str()), (0, Some("merged")), "{v}");
+    let ops: Vec<&str> = u["ops"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(!ops.is_empty() && ops.iter().all(|o| o.starts_with("set ")), "a rebuild should land as property changes: {ops:?}");
+    {
+        let p = shared.lock().unwrap();
+        let b = p.at("Workspace.Crate.Box");
+        assert_eq!(b, box_ref, "the box was replaced, not changed");
+        let props = &p.dom.get_by_ref(b).unwrap().properties;
+        assert_eq!(props.get(&ustr("Color")), Some(&Variant::Color3uint8(Color3uint8::new(0, 0, 255))));
+        assert_eq!(props.get(&ustr("Anchored")), Some(&Variant::Bool(false)), "the person's edit was lost");
+        assert_eq!(ref_prop(&p, "Workspace.Pointer", "Value"), box_ref);
+    }
+    weld_ok(&shared);
+
+    // a new weld from the lid to the post: only the joints sidecar changes, and it lands
+    {
+        let mut p = copy.lock().unwrap();
+        let (lid, post) = (p.at("Workspace.Crate.Lid"), p.at("Workspace.Dock.Post"));
+        p.dom.insert(lid, InstanceBuilder::new("Weld").with_name("LidToPost").with_property("Part0", lid).with_property("Part1", post));
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "crate"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["commit", "-qam", "lid weld"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "crate")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(children_named(&shared, "Workspace.Crate.Lid", "LidToPost").len(), 1, "the new weld didn't land: {v}");
+    weld_ok(&shared);
+}
+
+#[test]
+fn a_hand_added_part_is_paired_not_inserted_twice_and_deleting_a_live_edit_refuses() {
+    let home = temp_home("land-pair");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+
+    // a person adds a lamp to the shelf in the shared place, and it reaches the copy too
+    for p in [&shared, &copy] {
+        let mut p = p.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        p.dom.insert(shelf, part("Lamp", [0.0, 6.0, 0.0], [255, 255, 200]));
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    git(&repo, &["commit", "-qam", "lamp"]);
+    let lamp_gid = gid_at(&copy, "Workspace.Shelf.Lamp");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let u = unit_state(&v, "shelf");
+    assert_eq!((code, u["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(u["ops"].as_array().unwrap().iter().any(|o| o.as_str().unwrap().starts_with("give ")), "{v}");
+    assert_eq!(children_named(&shared, "Workspace.Shelf", "Lamp").len(), 1, "the lamp went in twice");
+    assert_eq!(gid_at(&shared, "Workspace.Shelf.Lamp"), lamp_gid);
+    // and the next land has nothing to do with it
+    sign_change(&r, &repo, &copy, [1, 2, 3]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let u = unit_state(&v, "shelf");
+    assert_eq!((code, u["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(u["ops"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(children_named(&shared, "Workspace.Shelf", "Lamp").len(), 1);
+
+    // the person recolours the lamp live; main deletes it: refused, nothing written
+    shared.lock().unwrap().set("Workspace.Shelf.Lamp", "Color", Variant::Color3uint8(Color3uint8::new(255, 0, 0)));
+    {
+        let mut p = copy.lock().unwrap();
+        let lamp = p.at("Workspace.Shelf.Lamp");
+        p.dom.destroy(lamp);
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "shelf"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["commit", "-qam", "no lamp"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let u = unit_state(&v, "shelf");
+    assert_eq!((code, u["state"].as_str()), (2, Some("refused")), "{v}");
+    assert_eq!(u["conflicts"][0]["gid"].as_str(), Some(lamp_gid.as_str()), "{v}");
+    assert_eq!(children_named(&shared, "Workspace.Shelf", "Lamp").len(), 1, "a refused land deleted the lamp");
+    // with the person's yes: main's delete wins
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--take-ours", &format!("shelf/{lamp_gid}")]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(children_named(&shared, "Workspace.Shelf", "Lamp").is_empty());
+}
+
+#[test]
+fn adopt_shared_takes_over_a_unit_no_land_put_there() {
+    let home = temp_home("land-adopt");
+    let (repo, r, _copy, _pa) = owned_shelf(&home);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    // someone put a version of the shelf there by hand, and changed it
+    {
+        let mut p = shared.lock().unwrap();
+        paste(&mut p, &repo, "shelf", "Workspace");
+        p.set("Workspace.Shelf.Sign", "Anchored", Variant::Bool(false));
+    }
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
+    // without a landed record there is nothing to stamp in
+    let (code, v, _) = cli(&r, &repo, &["world", "adopt", "shelf", "--shared"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("--code-only"), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init", "--code-only"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v, _) = cli(&r, &repo, &["world", "adopt", "shelf"]);
+    assert_eq!(code, 1, "adopt without --shared: {v}");
+    // adopted on a card branch: main can't land over it until the adopt commit is in main
+    git(&repo, &["checkout", "-q", "-b", "card"]);
+    let (code, v, _) = cli(&r, &repo, &["world", "adopt", "shelf", "--shared"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "main moves on"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(unit_state(&v, "shelf")["error"].as_str().unwrap().contains("main doesn't contain"), "{v}");
+    {
+        let p = shared.lock().unwrap();
+        assert_eq!(p.dom.get_by_ref(p.at("Workspace.Shelf.Sign")).unwrap().properties.get(&ustr("Anchored")), Some(&Variant::Bool(false)), "main's older file went over the adopted unit");
+    }
+    git(&repo, &["merge", "-q", "--no-edit", "card"]);
+    let stamp = &record(&attrs)["world"]["units"]["shelf"];
+    assert_eq!(stamp["path"], "Workspace.Shelf", "{v}");
+    assert_eq!(stamp["sha"].as_str().unwrap(), git(&repo, &["rev-parse", "card"]).trim());
+    assert_eq!(stamp["blob"].as_str().unwrap(), git(&repo, &["rev-parse", "HEAD:world/units/shelf.rbxm"]).trim());
+    assert!(git(&repo, &["log", "-1", "--format=%s", "card"]).contains("adopt shelf"));
+    assert!(git(&repo, &["status", "--porcelain"]).trim().is_empty(), "adopt left changes uncommitted");
+    // the place's version is main's now: the next land has nothing to do, and wrote nothing
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["world"]["pending"], json!([]), "{v}");
+    let p = shared.lock().unwrap();
+    assert_eq!(p.dom.get_by_ref(p.at("Workspace.Shelf.Sign")).unwrap().properties.get(&ustr("Anchored")), Some(&Variant::Bool(false)));
+    drop(p);
+    // adopting it again refuses: it is stamped
+    let (code, v, _) = cli(&r, &repo, &["world", "adopt", "shelf", "--shared"]);
+    assert_eq!(code, 2, "{v}");
 }

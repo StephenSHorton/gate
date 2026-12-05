@@ -336,7 +336,7 @@ enum WorldCmd {
     #[command(after_help = WORLD_EXIT_CODES)]
     Pull {
         units: Vec<String>,
-        /// Pull from the shared place (comes with world lands, W4).
+        /// Pull from the shared place (not built yet: refuses, saying what to do instead).
         #[arg(long)]
         from: Option<String>,
         #[command(flatten)]
@@ -353,6 +353,23 @@ enum WorldCmd {
         /// Replace units edited in the copy since their last pull or push.
         #[arg(long)]
         force: bool,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Take over a unit that is already in the shared place but no land of this repo put there:
+    /// marks it there (at the path world/units.json declares), gives its instances ids, writes
+    /// what the place holds into world/units/<id>.rbxm, commits that on the current branch and
+    /// stamps it in the place's landed record, so the next gate land merges from it. Needs a
+    /// landed record (land the code first) and the land lease.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Adopt {
+        unit: String,
+        /// In the shared place (the only kind there is: in a copy, gate world add adopts).
+        #[arg(long)]
+        shared: bool,
+        /// The place to adopt from (default: the project's one servePlaceId).
+        #[arg(long)]
+        place: Option<u64>,
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -780,6 +797,12 @@ fn world(cmd: WorldCmd) {
             (cli::pull(&ctx(common), units, from.is_some()), common.json)
         }
         WorldCmd::Push { units, dry_run, force, common } => (cli::push(&ctx(common), units, *dry_run, *force), common.json),
+        WorldCmd::Adopt { unit, shared, place, common } => {
+            if !*shared {
+                finish_err(common.json, 1, "gate world adopt takes --shared (it adopts a unit in the shared place); in your copy, gate world add <path> adopts what is there");
+            }
+            world_adopt_shared(&ctx(common), unit, *place, common.json)
+        }
         WorldCmd::Status { units, common } => (cli::status(&ctx(common), units), common.json),
         WorldCmd::Diff { args, common } => (cli::diff(&ctx(common), args), common.json),
     };
@@ -794,6 +817,93 @@ fn world(cmd: WorldCmd) {
         }
     }
     std::process::exit(out.code);
+}
+
+/// `gate world adopt <unit> --shared`: under the land lease, pull the unit from the shared
+/// place, commit it on the current branch and stamp it in the landed record.
+fn world_adopt_shared(ctx: &gate::world::cli::Ctx, id: &str, place: Option<u64>, jm: bool) -> (gate::world::cli::Out, bool) {
+    use gate::record;
+    use gate::world::cli::Out;
+    let project = gate::server::canonical(&ctx.project).unwrap_or_else(|e| finish_err(jm, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", ctx.project.display())));
+    let repo = gate::land::Repo::find(project.parent().unwrap_or(Path::new("."))).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let rel = gate::land::project_rel(&repo.here, &project).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let _lock = repo.lock(LAND_WAIT, &|| eprintln!("waiting: a gate land in this repo is running")).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let tip = gate::land::git(&repo.here, &["rev-parse", "HEAD"]).map(|t| t.trim().to_string()).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let place = match place {
+        Some(p) => p,
+        None => match repo.serve_place_ids_at(&tip, &rel).unwrap_or_else(|e| finish_err(jm, 1, e)).as_slice() {
+            [one] => *one,
+            [] => finish_err(jm, 1, "the project lists no servePlaceIds; pass --place <id>"),
+            ids => finish_err(jm, 1, format!("the project lists several places {ids:?}; pass --place <id>")),
+        },
+    };
+    let (repo_id, _) = record::repo_id(&repo, &tip, &rel).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let landed_name = record::landed_attr(&repo_id);
+    let lease_name = record::lease_attr(&repo_id);
+    let land_id = record::new_land_id();
+    let ops = json!([
+        {"op": "landRead", "names": [&landed_name, record::MIN_GATE_ATTR]},
+        {"op": "landLease", "name": &lease_name, "holder": record::machine(), "landId": &land_id, "ttl": record::LEASE_SECS},
+    ]);
+    let res = record_job(ctx.port, place, &ops).unwrap_or_else(|e| finish_err(jm, 1, e));
+    if res[1]["ok"] != true {
+        let why = match res[1]["reason"].as_str() {
+            Some("held") => format!("a land into place {place} holds the lease {lease_name}: {}. Adopt once it is done", lease_words(res[1]["value"].as_str())),
+            r => format!("Studio wouldn't take the land lease {lease_name}: {}", r.unwrap_or("?")),
+        };
+        finish_err(jm, 2, why);
+    }
+    *HELD_LEASE.lock().unwrap() = Some((ctx.port, place, lease_name.clone(), land_id.clone()));
+    let raw = res[0]["values"][&landed_name].as_str().map(String::from);
+    if let Some(why) = record::min_gate_refusal(res[0]["values"][record::MIN_GATE_ATTR].as_str(), env!("CARGO_PKG_VERSION")) {
+        finish_err(jm, 1, why);
+    }
+    let Some(mut rec) = raw.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).filter(Value::is_object) else {
+        finish_err(jm, 2, format!("place {place} has no landed record of this repo ({landed_name}) to stamp the unit in: land the code first (gate land --init --code-only), then adopt"));
+    };
+    if !rec["world"]["units"][id].is_null() {
+        finish_err(jm, 2, format!("{id} is already stamped in place {place}'s landed record: a land of this repo put it there, so gate land merges it; nothing to adopt"));
+    }
+    let (u, mut warnings) = gate::world::cli::adopt_shared(ctx, place, id).unwrap_or_else(|e| finish_err(jm, 1, e));
+    if u["state"] != "pulled" && u["state"] != "unchanged" {
+        finish_err(jm, 2, format!("{id} wasn't adopted ({}): {}", u["state"].as_str().unwrap_or("?"), u["error"].as_str().unwrap_or("")));
+    }
+    // commit what the place holds, the world folder only
+    let dir = u["dir"].as_str().unwrap_or(".").to_string();
+    let git = |args: &[&str]| gate::land::git(&repo.here, args).unwrap_or_else(|e| finish_err(jm, 1, format!("adopted {id} into {dir}, but git failed: {e}. Commit the world folder yourself; the unit isn't stamped, so adopt again after")));
+    git(&["add", "-A", "--", &dir]);
+    let msg = format!("world: adopt {id} from place {place}");
+    if !git(&["status", "--porcelain", "--", &dir]).trim().is_empty() {
+        git(&["commit", "-q", "-m", &msg, "--", &dir]);
+    }
+    let sha = git(&["rev-parse", "HEAD"]).trim().to_string();
+    let file = std::path::PathBuf::from(&dir).join("units").join(format!("{id}.rbxm"));
+    let blob = git(&["hash-object", "--", &file.to_string_lossy()]).trim().to_string();
+    let decl_path = u["unitPath"].as_str().map(String::from).unwrap_or_default();
+    let mut refs: Vec<gate::world::files::OutRef> = serde_json::from_value(u["refs"].clone()).unwrap_or_default();
+    refs.sort_by(|a, b| (&a.instance, &a.property).cmp(&(&b.instance, &b.property)));
+    let stamp = json!({"path": decl_path, "blob": blob, "fp": u["fp"], "sha": sha, "refs": refs});
+    if !rec["world"].is_object() {
+        rec["world"] = json!({"units": {}});
+    }
+    if !rec["world"]["units"].is_object() {
+        rec["world"]["units"] = json!({});
+    }
+    rec["world"]["units"][id] = stamp.clone();
+    let ops = json!([
+        {"op": "landRecord", "name": &landed_name, "expect": raw, "value": rec, "lease": &lease_name, "landId": &land_id},
+        {"op": "landRelease", "name": &lease_name, "landId": &land_id},
+    ]);
+    let res = record_job(ctx.port, place, &ops).unwrap_or_else(|e| finish_err(jm, 1, format!("adopted {id} and committed it ({}), but couldn't stamp it in the place's record: {e}. Adopt again", short(&sha))));
+    if res[0]["ok"] != true {
+        finish_err(jm, 1, format!("adopted {id} and committed it ({}), but the place's record changed meanwhile ({}); adopt again", short(&sha), res[0]["reason"].as_str().unwrap_or("?")));
+    }
+    if res[1]["ok"] == true {
+        HELD_LEASE.lock().unwrap().take();
+    }
+    warnings.push(format!("{id}'s file is now what the shared place holds; push it into your copy (gate world push {id} --force) before building on it there"));
+    let text = format!("adopted {id} from place {place} ({} instances), committed {} and stamped it: the next gate land merges from it\n{}", u["instances"], short(&sha), warnings.iter().map(|w| format!("WARNING: {w}\n")).collect::<String>());
+    (Out { code: 0, v: json!({"placeId": place, "unit": u, "stamp": stamp, "commit": sha, "warnings": warnings, "exitCode": 0}), text }, jm)
 }
 
 fn skill_install(path: Option<PathBuf>, json_mode: bool) {

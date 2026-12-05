@@ -81,6 +81,8 @@ pub struct LandUnit {
     pub file: String,
     /// `units/<id>.refs.json`, relative to the repo's top (read at other commits too).
     pub refs_file: String,
+    /// `units/<id>.joints.json`, relative to the repo's top (read at other commits too).
+    pub joints_file: String,
     /// Its git blob at the tip; None when the tip has no such file.
     pub blob: Option<String>,
     pub refs: Vec<OutRef>,
@@ -129,7 +131,7 @@ pub fn units_at(repo: &Repo, tip: &str, project_rel: &str) -> Result<Vec<LandUni
             Some(t) => parse_joints(&t, &joints_path)?,
             None => vec![],
         };
-        out.push(LandUnit { decl, file, refs_file, blob, refs, joints });
+        out.push(LandUnit { decl, file, refs_file, joints_file: joints_path, blob, refs, joints });
     }
     Ok(out)
 }
@@ -177,19 +179,28 @@ pub fn parse_take(list: &[String], units: &[LandUnit]) -> Result<Vec<(String, St
     Ok(out)
 }
 
-/// The units this land has work for: never landed, a new file, path or references sidecar since
-/// the last land (the sidecar compared at the stamp's commit, when `repo` has it), or named by
-/// `--replace`.
+/// A unit's references sidecar at `sha` (empty when it has none there).
+fn refs_at(repo: &Repo, sha: &str, file: &str) -> Vec<OutRef> {
+    git(&repo.here, &["show", &format!("{sha}:{file}")]).ok().and_then(|t| parse_refs(&t, file).ok()).unwrap_or_default()
+}
+
+/// A unit's joints sidecar at `sha` (empty when it has none there).
+fn joints_at(repo: &Repo, sha: &str, file: &str) -> Vec<Joint> {
+    git(&repo.here, &["show", &format!("{sha}:{file}")]).ok().and_then(|t| parse_joints(&t, file).ok()).unwrap_or_default()
+}
+
+/// The units this land has work for: never landed, a new file, path, references or joints
+/// sidecar since the last land (the sidecars compared at the stamp's commit, when `repo` has
+/// it), or named by `--replace`.
 pub fn pending<'a>(units: &'a [LandUnit], stamps: &Stamps, replace: Option<&[String]>, repo: Option<&Repo>) -> Vec<&'a LandUnit> {
     units
         .iter()
         .filter(|o| {
             let Some(s) = stamps.get(&o.decl.id).filter(|s| s.path == o.decl.path && o.blob.as_deref() == Some(s.blob.as_str())) else { return true };
-            let refs_moved = repo.filter(|r| r.has_commit(&s.sha)).is_some_and(|r| {
-                let was = git(&r.here, &["show", &format!("{}:{}", s.sha, o.refs_file)]).ok().and_then(|t| parse_refs(&t, &o.refs_file).ok()).unwrap_or_default();
-                sorted(was) != sorted(o.refs.clone())
+            let sidecars_moved = repo.filter(|r| r.has_commit(&s.sha)).is_some_and(|r| {
+                sorted(refs_at(r, &s.sha, &o.refs_file)) != sorted(o.refs.clone()) || joints_at(r, &s.sha, &o.joints_file) != o.joints
             });
-            forced(replace, &o.decl.id) || refs_moved
+            forced(replace, &o.decl.id) || sidecars_moved
         })
         .collect()
 }
@@ -366,6 +377,22 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
             conflicts: vec![],
         });
     };
+    // the stamp must come from main's history: a stamp from a commit main doesn't contain (an
+    // adopt committed on a branch not merged yet, say) would merge main's older file over it
+    let mut has = c.repo.has_commit(&stamp.sha);
+    if !has && !*fetched {
+        *fetched = true;
+        let _ = crate::land::fetch_remotes(&c.repo.here);
+        has = c.repo.has_commit(&stamp.sha);
+    }
+    if !has || !c.repo.descends(&stamp.sha, c.tip).unwrap_or(false) {
+        return Ok(refuse(format!(
+            "{id} was last landed or adopted from {}, which {} (main {}): merging main's file now would undo what that commit put there. Merge that commit into main (fetch it from the PC that made it if this clone lacks it), then land again",
+            short(&stamp.sha),
+            if has { "main doesn't contain" } else { "this clone doesn't have, even after fetching the remotes" },
+            short(c.tip)
+        )));
+    }
     // the merge base: the file the last land delivered
     let Some(base_bytes) = blob_bytes(c.repo, &stamp.blob, fetched) else {
         return Ok(refuse(format!(
@@ -377,13 +404,9 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     let bt = Tree::read(&base_bytes).map_err(|e| format!("the file {id} last landed (blob {}) didn't read: {e}", short(&stamp.blob)))?;
     let take = |g: &str, k: &str| c.take.iter().any(|(u, tg, tk)| u == id && tg == g && (tk == k || tk == "*"));
     let mut m = merge(&bt.pruned(), &ours.pruned(), &lt.pruned(), &take);
-    // references out of the unit, three ways (base: the sidecar the last land delivered, from
-    // its commit; what the place held after it when the clone lacks that commit)
-    let base_refs: Vec<OutRef> = if c.repo.has_commit(&stamp.sha) {
-        git(&c.repo.here, &["show", &format!("{}:{}", stamp.sha, o.refs_file)]).ok().and_then(|t| parse_refs(&t, &o.refs_file).ok()).unwrap_or_default()
-    } else {
-        stamp.refs.clone().unwrap_or_default()
-    };
+    // references out of the unit, three ways (base: the sidecar the last land delivered, at
+    // the stamp's commit)
+    let base_refs: Vec<OutRef> = refs_at(c.repo, &stamp.sha, &o.refs_file);
     let live_refs = live.refs.clone().unwrap_or_default();
     let target = |list: &[OutRef], inst: &str, prop: &str| list.iter().find(|r| r.instance == inst && r.property == prop).map(|r| r.target.clone());
     let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
@@ -477,7 +500,10 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
             conflicts,
         });
     }
-    let joints: Vec<Joint> = o.joints.iter().filter(|j| fresh.contains(&j.parent)).cloned().collect();
+    // joints: all of a fresh instance's, and the ones main added since the last land (made only
+    // where the parent lacks one of that name and class; a changed or removed one isn't touched)
+    let base_joints = joints_at(c.repo, &stamp.sha, &o.joints_file);
+    let joints: Vec<Joint> = o.joints.iter().filter(|j| fresh.contains(&j.parent) || !base_joints.contains(j)).cloned().collect();
     if m.ops.is_empty() && point.is_empty() && joints.is_empty() {
         return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: std::mem::take(&mut m.kept) });
     }
@@ -902,7 +928,7 @@ mod tests {
         assert_eq!(s["shelf"].path, "Workspace.Shelf");
         assert!(stamps_of(Some("{}")).is_empty() && stamps_of(None).is_empty());
         let decl = |id: &str| UnitDecl { id: id.into(), path: format!("Workspace.{id}"), class: "Model".into(), owned: true, note: None };
-        let lu = |id: &str, blob: &str| LandUnit { decl: decl(id), file: format!("world/units/{id}.rbxm"), refs_file: String::new(), blob: Some(blob.into()), refs: vec![], joints: vec![] };
+        let lu = |id: &str, blob: &str| LandUnit { decl: decl(id), file: format!("world/units/{id}.rbxm"), refs_file: String::new(), joints_file: String::new(), blob: Some(blob.into()), refs: vec![], joints: vec![] };
         let units = vec![lu("a", "b1"), lu("b", "b2")];
         let mut stamps = Stamps::new();
         stamps.insert("a".into(), Stamp { path: "Workspace.a".into(), blob: "b1".into(), fp: "f".into(), sha: "s".into(), refs: None });

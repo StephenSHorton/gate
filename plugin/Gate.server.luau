@@ -1344,9 +1344,16 @@ end
 --          the unit's references out of it again (u.refs, by target path), serializes, uploads
 --          and stamps.
 -- The serialization counts once two in a row agree (0.5 s apart), as W-S1 found.
--- `gate land` sends owned units to the real place (W4a) as {kind = read | apply, shared = true}:
--- the same read and whole-unit apply, never in a copy, never stamped here (gate keeps the
--- stamps in the landed record), all of one land in one ChangeHistory recording.
+-- `gate land` sends world units to the real place (W4a, W4) as {kind = read | apply | adopt,
+-- shared = true}, never in a copy, never stamped here (gate keeps the stamps in the landed
+-- record), all of one land in one ChangeHistory recording:
+--   read:  as in a copy, plus u.inbound: the references from elsewhere in the place into those
+--          instances (a land refuses to delete what something still points at).
+--   apply: whole (insertUnit, whole) or u.merge: the unit's fingerprint must still be expectFp,
+--          then the ops (plus pair: a hand-added instance takes main's id), the ~written upload,
+--          the settle wait, then joints (u.joints: Weld/Motor6D to outside parts, which
+--          serialization drops) and references. A replace re-points inbound references.
+--   adopt: `gate world adopt --shared`: marks and gives ids like a pull in a copy.
 -- Derived subtrees (DERIVED: a GeneratedFolder under a ProceduralModel, which Studio regenerates)
 -- are never scanned, given ids or merged; they stay in the bytes.
 local CollectionService = game:GetService("CollectionService")

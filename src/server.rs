@@ -187,6 +187,27 @@
 //!   doesn't contain) unless Studio already holds the land's text. Any such refusal refuses the
 //!   whole push before anything is queued (`state: "refused"`, `job: null`, `wholeRefused:
 //!   true`) unless `partial`.
+//!
+//! Protocol 9 makes `gate land` merge world units into the shared place (design `world.md` W4,
+//! sections 3.2, 3.3, 5.x, 8; `world::merge`, `world::land`):
+//! - Every declared unit lands, not only owned ones. A `read` unit may carry `inbound: [GateId]`:
+//!   the plugin then answers `inbound: [{holder, property, target, targetPath}]`, the references
+//!   from anywhere else in the place into those instances (and below them).
+//! - An `apply` unit may carry `merge: true` with `expectFp`, `ops`, `refs`, `joints` and `settle`
+//!   (seconds, at most 10): the plugin checks the whole unit's fingerprint against `expectFp`
+//!   (else `changed since gate read it`, nothing written), runs the ops (each a compare-and-swap,
+//!   as in a copy, plus `pair {gid, parent, name, class, path}`: give a hand-added instance with
+//!   no `GateId` main's id), uploads `<id>~written` right after, waits `settle`, then restores
+//!   joints and points references. A `replace` op in the shared place re-points references from
+//!   elsewhere at the new instance.
+//! - `joints: [{class, name, parent, part0, part1, c0, c1, enabled}]` (on `insertUnit`, `whole`
+//!   and `merge`): `Weld`/`Motor6D` joints to a part outside the unit, which serialization drops
+//!   whole; the plugin makes each again when its parent lacks one of that name and class
+//!   (`part0`/`part1`: `gid:<GateId>` inside the unit, a path outside, empty for none). A pull's
+//!   (and adopt's) result gains `joints`, the ones it found.
+//! - Kind `adopt` (`{place, shared: true}` only; a copy gets 400): `gate world adopt <unit>
+//!   --shared` marks the unit at its path in the real place and gives it ids, as a pull does in
+//!   a copy. Like `apply`, it is refused by the place's `GateMinGate`.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};

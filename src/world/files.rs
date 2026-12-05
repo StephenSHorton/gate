@@ -6,10 +6,15 @@
 //!   units/<id>.rbxm       the unit as Studio serialized it (bytes kept exactly)
 //!   units/<id>.refs.json  [{instance, property, target}]: references from inside the unit to
 //!                         instances outside it (they serialize as nil), recorded at pull
+//!   units/<id>.joints.json  [{class, name, parent, part0, part1, c0, c1, enabled}]: Weld and
+//!                         Motor6D joints to a part outside the unit, which serialization drops
+//!                         whole (design 5.4); recorded at pull, made again after a land writes
 //! ```
 //!
-//! An **owned** unit (`"owned": true`) belongs to the code: `gate land` lands it into the shared
-//! place whole, and people don't hand-edit inside it there (a land refuses a unit changed live).
+//! `gate land` lands every declared unit into the shared place, merged per property with what
+//! people changed there since the last land (W4, `world::merge`). An **owned** unit
+//! (`"owned": true`) is one the code builds (W4a); people's edits inside it are merged the same
+//! way, and reach git only when someone builds them into the unit in a copy.
 //!
 //! A project has a world when its project file says where: `"gate": {"world": "world"}` (a
 //! folder relative to the project file). `.gitattributes` keeps unit bytes exact and diffs them

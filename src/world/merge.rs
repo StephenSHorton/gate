@@ -193,7 +193,9 @@ impl Cx<'_> {
     }
 
     /// Ours' node `i` against live node `l` (and base node `b`, when base has it).
-    fn three_way(&self, m: &mut Merge, i: usize, b: Option<usize>, l: usize, sets: &mut Vec<Value>, moves: &mut Vec<Value>, replaces: &mut Vec<Value>) {
+    /// (`out`: the sets, moves and replaces lists it adds to.)
+    fn three_way(&self, m: &mut Merge, i: usize, b: Option<usize>, l: usize, out: (&mut Vec<Value>, &mut Vec<Value>, &mut Vec<Value>)) {
+        let (sets, moves, replaces) = out;
         let (base, ours, live) = (self.base, self.ours, self.live);
         let n = &ours.nodes[i];
         let ln = &live.nodes[l];
@@ -443,7 +445,7 @@ pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
                     );
                 }
             }
-            (b, Some(l)) => cx.three_way(&mut m, i, b, l, &mut sets, &mut moves, &mut replaces),
+            (b, Some(l)) => cx.three_way(&mut m, i, b, l, (&mut sets, &mut moves, &mut replaces)),
         }
     }
     // deleted in ours (the top of each deleted subtree)
