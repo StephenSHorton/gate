@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The gate OAuth app's client id. Empty until the app is registered on the Creator Dashboard;
+/// The gate OAuth app's client id (registered on the Creator Dashboard);
 /// `--client-id`, `GATE_OAUTH_CLIENT_ID` or `~/.gate/config` / `~/.gate/.env` override it. Client ids are public.
 pub const GATE_OAUTH_CLIENT_ID: &str = "2137018777191351035";
 
