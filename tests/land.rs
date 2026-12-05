@@ -6,7 +6,7 @@ use gate::land::Repo;
 use gate::mirror::Mirror;
 use gate::server::{serve, Gate, Served};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,20 +23,37 @@ fn temp_dir() -> PathBuf {
 /// path -> (source, stamp, GateLand)
 type Place = BTreeMap<String, (String, Option<String>, Option<String>)>;
 
-/// One shared place as Team Create shows it to every PC: its scripts, its `ServerStorage`
-/// attributes, a server clock the test moves, and a version that changes with any of them.
+/// A container gate made, as the fake plugin keeps it: class, `GateMade`, `GateLand`.
+#[derive(Clone, Debug)]
+struct Folder {
+    class: String,
+    made: bool,
+    land: Option<String>,
+}
+
+/// One shared place as Team Create shows it to every PC: its scripts (and which carry
+/// `GateMade`), the containers `dir` made, its `ServerStorage` attributes, a server clock the
+/// test moves, and a version that changes with any of them. `features` is what its plugins say
+/// in `begin`; `keep_drops` makes them keep every `dropGroup` (as if a person added something).
 #[derive(Default)]
 struct World {
     place: Mutex<Place>,
+    made: Mutex<BTreeSet<String>>,
+    folders: Mutex<BTreeMap<String, Folder>>,
     attrs: Mutex<BTreeMap<String, String>>,
     clock: Mutex<f64>,
     version: AtomicU32,
+    features: Mutex<Vec<String>>,
+    keep_drops: AtomicBool,
+    /// Every push op the plugins got.
+    ops: Mutex<Vec<Value>>,
 }
 
 impl World {
     fn new() -> Arc<World> {
         let w = World::default();
         *w.clock.lock().unwrap() = 1_764_806_400.0;
+        *w.features.lock().unwrap() = vec!["madeMark".into()];
         Arc::new(w)
     }
     fn now(&self) -> f64 {
@@ -97,9 +114,47 @@ fn get(base: &str, path: &str) -> Value {
     AGENT.get(&format!("{base}{path}")).call().unwrap().into_json().unwrap()
 }
 
+/// Scripts and folders as the plugin reports them; ids stay fixed per path (folders' under
+/// `f:`). Also the ids of the ones gone.
+fn report_of(world: &World, ids: &mut BTreeMap<String, u64>, next: &mut u64) -> (Value, Value, Vec<u64>) {
+    let place = world.place.lock().unwrap();
+    let made = world.made.lock().unwrap();
+    let folders = world.folders.lock().unwrap();
+    let gone: Vec<String> = ids
+        .keys()
+        .filter(|p| match p.strip_prefix("f:") {
+            Some(f) => !folders.contains_key(f),
+            None => !place.contains_key(*p),
+        })
+        .cloned()
+        .collect();
+    let removed = gone.iter().filter_map(|p| ids.remove(p)).collect();
+    let (scripts, _) = scripts_list(&place, &made, ids, next);
+    let list: Vec<Value> = folders
+        .iter()
+        .map(|(path, f)| {
+            let id = *ids.entry(format!("f:{path}")).or_insert_with(|| {
+                *next += 1;
+                5000 + *next
+            });
+            let parts: Vec<&str> = path.split('.').collect();
+            let chain: Vec<Value> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    let last = i + 1 == parts.len();
+                    json!({"id": if last { id } else { 10 + i as u64 }, "name": n, "class": if last { f.class.as_str() } else if i == 0 { n } else { "Folder" }})
+                })
+                .collect();
+            json!({"id": id, "chain": chain, "gate": true, "foreign": false, "extras": false, "made": f.made, "land": f.land})
+        })
+        .collect();
+    (scripts, Value::Array(list), removed)
+}
+
 /// Scripts as the plugin reports them; ids stay fixed per path. Also the ids of scripts gone.
-fn scripts_of(place: &Place, ids: &mut BTreeMap<String, u64>, next: &mut u64) -> (Value, Vec<u64>) {
-    let gone: Vec<String> = ids.keys().filter(|p| !place.contains_key(*p)).cloned().collect();
+fn scripts_list(place: &Place, made: &BTreeSet<String>, ids: &mut BTreeMap<String, u64>, next: &mut u64) -> (Value, Vec<u64>) {
+    let gone: Vec<String> = ids.keys().filter(|p| !p.starts_with("f:") && !place.contains_key(*p)).cloned().collect();
     let removed = gone.iter().filter_map(|p| ids.remove(p)).collect();
     let list: Vec<Value> = place
         .iter()
@@ -117,7 +172,7 @@ fn scripts_of(place: &Place, ids: &mut BTreeMap<String, u64>, next: &mut u64) ->
                     json!({"id": if last { id } else { 10 + i as u64 }, "name": n, "class": if last { "ModuleScript" } else { "Folder" }})
                 })
                 .collect();
-            json!({"id": id, "chain": chain, "source": src, "stamp": stamp, "land": land})
+            json!({"id": id, "chain": chain, "source": src, "stamp": stamp, "land": land, "made": made.contains(path)})
         })
         .collect();
     (Value::Array(list), removed)
@@ -242,8 +297,8 @@ fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>
     let mut next = 100;
     let mut seen = world.version.load(Ordering::SeqCst);
     let sync = |ids: &mut BTreeMap<String, u64>, next: &mut u64| {
-        let (scripts, removed) = scripts_of(&world.place.lock().unwrap(), ids, next);
-        let (code, v) = post(&base, "/gate/scripts", json!({"session": session, "scripts": scripts, "removed": removed, "gateAttrs": attrs_json(&world)}));
+        let (scripts, folders, removed) = report_of(&world, ids, next);
+        let (code, v) = post(&base, "/gate/scripts", json!({"session": session, "scripts": scripts, "folders": folders, "removed": removed, "gateAttrs": attrs_json(&world)}));
         assert_eq!(code, 200, "{v}");
     };
     while !stop.load(Ordering::SeqCst) {
@@ -266,10 +321,41 @@ fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>
         let mut results = vec![];
         {
             let mut place = world.place.lock().unwrap();
+            let mut made = world.made.lock().unwrap();
+            let mut folders = world.folders.lock().unwrap();
+            world.ops.lock().unwrap().extend(out["ops"].as_array().unwrap().iter().cloned());
             for op in out["ops"].as_array().unwrap() {
                 let path = op["path"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect::<Vec<_>>().join(".");
                 let res = match op["op"].as_str().unwrap() {
-                    "dir" | "rmdir" => json!({"ok": true}),
+                    // containers below a service: made as the op says (a service is always there)
+                    "dir" if path.contains('.') && !folders.contains_key(&path) => {
+                        let f = Folder { class: op["class"].as_str().unwrap().into(), made: op["made"] == true, land: op["land"].as_str().map(String::from) };
+                        folders.insert(path, f);
+                        json!({"ok": true})
+                    }
+                    "dir" => json!({"ok": true, "existed": true}),
+                    "rmdir" => {
+                        folders.remove(&path);
+                        json!({"ok": true})
+                    }
+                    // the plugin's dropGroup, as far as this place can tell: every member there
+                    // and gate-made, then all of it goes
+                    "dropGroup" if world.keep_drops.load(Ordering::SeqCst) => {
+                        json!({"ok": false, "kept": true, "reason": format!("{path}.Pad is in it and gate didn't plan it (added since gate looked?); nothing in {path} was deleted")})
+                    }
+                    "dropGroup" => {
+                        let members: Vec<String> = op["members"].as_array().unwrap().iter().map(|m| m["path"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect::<Vec<_>>().join(".")).collect();
+                        let ok = members.iter().all(|m| made.contains(m) || folders.get(m).is_some_and(|f| f.made));
+                        if ok {
+                            let under = |p: &str| p == path || p.starts_with(&format!("{path}."));
+                            place.retain(|p, _| !under(p));
+                            made.retain(|p| !under(p));
+                            folders.retain(|p, _| !under(p));
+                            json!({"ok": true})
+                        } else {
+                            json!({"ok": false, "kept": true, "reason": "isn't something gate made"})
+                        }
+                    }
                     "put" => {
                         let cur = place.get(&path).map(|(src, _, _)| src.clone());
                         // GateLand: set by a land's op, else what the script already carried
@@ -277,12 +363,16 @@ fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>
                         if cur != op["expect"].as_str().map(String::from) {
                             json!({"ok": false, "reason": "changed in Studio since gate looked"})
                         } else {
+                            if op["made"] == true {
+                                made.insert(path.clone());
+                            }
                             place.insert(path, (op["source"].as_str().unwrap().into(), op["stamp"].as_str().map(String::from), land));
                             json!({"ok": true})
                         }
                     }
                     "del" => {
                         place.remove(&path);
+                        made.remove(&path);
                         json!({"ok": true})
                     }
                     other => panic!("{other}"),
@@ -357,13 +447,13 @@ fn rig_on(repo: PathBuf, world: Arc<World>, machine: &str, user: u64) -> Rig {
     let (code, v) = post(
         &base,
         "/gate/begin",
-        json!({"protocol": gate::PROTOCOL, "placeId": 3, "placeName": "Shared", "userId": user, "client": format!("studio-{machine}"), "gateAttrs": attrs_json(&world)}),
+        json!({"protocol": gate::PROTOCOL, "placeId": 3, "placeName": "Shared", "userId": user, "client": format!("studio-{machine}"), "gateAttrs": attrs_json(&world), "features": world.features.lock().unwrap().clone()}),
     );
     assert_eq!(code, 200, "{v}");
     let session = v["session"].as_str().unwrap().to_string();
     let mut ids = BTreeMap::new();
-    let (scripts, _) = scripts_of(&world.place.lock().unwrap(), &mut ids, &mut 100);
-    post(&base, "/gate/scripts", json!({"session": session, "scripts": scripts, "initialDone": true}));
+    let (scripts, folders, _) = report_of(&world, &mut ids, &mut 100);
+    post(&base, "/gate/scripts", json!({"session": session, "scripts": scripts, "folders": folders, "initialDone": true}));
     let jobs = Arc::new(AtomicU32::new(0));
     {
         let (b, s, w, j, st) = (base.clone(), session, world.clone(), jobs.clone(), stop.clone());
@@ -1256,4 +1346,127 @@ fn a_landed_commit_the_clone_lacks_is_fetched_before_the_guard_decides() {
     assert!(g(&repo_c, &["branch", "-r"]).contains("origin/b-main"), "the fetch filled remote-tracking refs only");
     assert_eq!(src(&c, "ReplicatedStorage.TS.B").as_deref(), Some("return 'b'\n"));
     drop((a, b));
+}
+
+/// A repo whose project also delivers the folder `ReplicatedStorage.Old` outside any `$path`.
+fn repo_with_old() -> PathBuf {
+    project_repo(json!({"tree": {"$className": "DataModel", "ReplicatedStorage": {"$className": "ReplicatedStorage",
+        "TS": {"$path": "out"}, "Old": {"$className": "Folder"}}}}))
+}
+
+/// Drops `Old` from the project file and commits it.
+fn drop_old(repo: &Path) {
+    let p = json!({"name": "t", "servePlaceIds": [3],
+        "tree": {"$className": "DataModel", "ReplicatedStorage": {"$className": "ReplicatedStorage", "TS": {"$path": "out"}}}});
+    commit(repo, "default.project.json", &p.to_string());
+}
+
+fn dropped_ops(r: &Rig) -> usize {
+    r.world.ops.lock().unwrap().iter().filter(|o| o["op"] == "dropGroup").count()
+}
+
+fn kept_paths(v: &Value) -> Vec<String> {
+    v["kept"].as_array().into_iter().flatten().filter_map(|k| k["path"].as_str().map(String::from)).collect()
+}
+
+#[test]
+fn land_drops_a_dropped_root_gate_made_outside_a_path() {
+    let repo = repo_with_old();
+    let world = World::new();
+    world.set_attr("GateMinGate", Some(gate::MADE_MIN_GATE));
+    let r = rig_on(repo.clone(), world, "PC-A", 7);
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!(code, 0, "{v}");
+    let old = r.world.folders.lock().unwrap().get("ReplicatedStorage.Old").cloned().expect("Old made");
+    assert!(old.made, "{old:?}");
+    assert!(old.land.as_deref().is_some_and(|l| l.starts_with(&repo_id(&repo))), "{old:?}");
+    assert!(r.world.made.lock().unwrap().contains("ReplicatedStorage.TS.A"), "scripts carry GateMade");
+
+    drop_old(&repo);
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(dropped_ops(&r), 1, "{v}");
+    assert!(!r.world.folders.lock().unwrap().contains_key("ReplicatedStorage.Old"), "{v}");
+    assert!(kept_paths(&v).is_empty() && v["failed"] == json!([]), "{v}");
+    assert_eq!(v["pendingRoots"], json!([["ReplicatedStorage", "Old"]]), "{v}");
+    assert!(!v["warnings"].to_string().contains("GateMade"), "{v}");
+    assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"));
+
+    // the next land finds nothing left there
+    commit(&repo, "out/B.luau", "return 'b'\n");
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["pendingRoots"], json!([]), "{v}");
+    assert_eq!(dropped_ops(&r), 1);
+
+    // and GateMinGate never goes back below the mark
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--min-gate", "0.6.0"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("would let gates older than"), "{v}");
+    assert_eq!(r.world.attr("GateMinGate").as_deref(), Some(gate::MADE_MIN_GATE));
+}
+
+#[test]
+fn below_made_min_gate_nothing_is_marked_and_dropped_roots_stay_kept() {
+    let repo = repo_with_old();
+    let world = World::new();
+    world.set_attr("GateMinGate", Some("0.6.0"));
+    let r = rig_on(repo.clone(), world, "PC-A", 7);
+    assert_eq!(gate_json(&r, &repo, &["land", "--init"]).0, 0);
+    let old = r.world.folders.lock().unwrap().get("ReplicatedStorage.Old").cloned().expect("Old made");
+    assert!(!old.made && old.land.is_none(), "{old:?}");
+    assert!(r.world.made.lock().unwrap().is_empty(), "no GateMade below the floor");
+
+    drop_old(&repo);
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(dropped_ops(&r), 0, "{v}");
+    assert_eq!(kept_paths(&v), vec!["ReplicatedStorage.Old".to_string()], "{v}");
+    assert!(r.world.folders.lock().unwrap().contains_key("ReplicatedStorage.Old"));
+    assert_eq!(v["pendingRoots"], json!([["ReplicatedStorage", "Old"]]), "{v}");
+    assert!(v["warnings"].to_string().contains("marks what it creates (GateMade)"), "{v}");
+}
+
+#[test]
+fn a_group_the_plugin_keeps_is_kept_not_failed() {
+    let repo = repo_with_old();
+    let world = World::new();
+    world.set_attr("GateMinGate", Some(gate::MADE_MIN_GATE));
+    let r = rig_on(repo.clone(), world, "PC-A", 7);
+    assert_eq!(gate_json(&r, &repo, &["land", "--init"]).0, 0);
+
+    r.world.keep_drops.store(true, Ordering::SeqCst);
+    drop_old(&repo);
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!(code, 0, "a kept group fails nothing: {v}");
+    assert_eq!(dropped_ops(&r), 1, "{v}");
+    assert_eq!(v["failed"], json!([]), "{v}");
+    let kept = v["kept"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "{v}");
+    assert!(kept[0]["reason"].as_str().unwrap().contains("nothing in ReplicatedStorage.Old was deleted"), "{v}");
+    assert!(r.world.folders.lock().unwrap().contains_key("ReplicatedStorage.Old"));
+    // still a root, so a later land tries again
+    assert_eq!(v["pendingRoots"], json!([["ReplicatedStorage", "Old"]]), "{v}");
+}
+
+#[test]
+fn a_plugin_without_made_mark_gets_no_drop_and_is_refused_at_made_min_gate() {
+    let repo = repo_with_old();
+    let world = World::new();
+    world.set_attr("GateMinGate", Some("0.6.0"));
+    world.features.lock().unwrap().clear();
+    let r = rig_on(repo.clone(), world, "PC-A", 7);
+    assert_eq!(gate_json(&r, &repo, &["land", "--init"]).0, 0);
+    assert!(r.world.ops.lock().unwrap().iter().all(|o| o.get("made").is_none()), "nothing marked");
+
+    r.world.set_attr("GateMinGate", Some(gate::MADE_MIN_GATE));
+    wait_attr(&r, "GateMinGate", Some(gate::MADE_MIN_GATE));
+    let jobs = r.jobs.load(Ordering::SeqCst);
+    drop_old(&repo);
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_ne!(code, 0, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
+    assert_eq!(r.jobs.load(Ordering::SeqCst), jobs, "nothing pushed");
+    assert_eq!(dropped_ops(&r), 0);
+    assert!(r.world.folders.lock().unwrap().contains_key("ReplicatedStorage.Old"));
 }
