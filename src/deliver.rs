@@ -1137,7 +1137,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
                                 path: dotted,
                                 reason: format!("edited in Studio and in the project: {}", c.why),
                                 conflicts: c.conflicts,
-                                more_conflicts: c.more, ..Default::default()
+                                more_conflicts: c.more
                             }),
                         },
                         None => out.refused.push(Refusal {
