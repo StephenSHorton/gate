@@ -42,3 +42,9 @@ fn plugin_scan_swap_and_del_keep_studio_edits() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/ops.luau")).unwrap();
     run(&body, "ops");
 }
+
+#[test]
+fn plugin_made_mark_and_drop_group() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/made.luau")).unwrap();
+    run(&body, "made");
+}

@@ -11,6 +11,13 @@
 -- Properties (protocol 8): a props op sets properties, attributes and tags, each a compare-and-
 -- swap against what gate last delivered, kept in the GateProps attribute; the plugin reports
 -- which of those Studio now holds differently, so gate serve keeps or refuses a person's edit.
+-- The creation mark (0.6.1): in a place whose GateMinGate is 0.6.1 or newer, serve sends `made`
+-- on what a push creates, and the plugin sets GateMade = true on it (a land's containers also get
+-- GateLand). A swap's new instance inherits the old one's mark; nothing adopted ever gets it. A
+-- land deletes what the project dropped outside a $path only with a dropGroup op: the whole group
+-- or nothing, re-checked here first (every instance listed, gate-made, landed by that repo,
+-- untouched); otherwise it answers kept and deletes nothing. A plugin without this answers
+-- "unknown op" and deletes nothing.
 --
 -- On by default: it connects whenever a gate serve is running, and stays quiet when none is.
 -- In the real place the Gate toolbar button (Plugins tab) opens the Gate panel, whose switch
@@ -233,7 +240,18 @@ local STAMP = "GateHash"
 -- Only lands set it; serve refuses a land over a script another land wrote from history it lacks.
 local LAND_STAMP = "GateLand"
 -- Set on every container gate creates (or adopts): gate may delete it again once it is empty.
+-- Adopted ones never get MADE.
 local DIR_MARK = "GateFolder"
+-- Set only on what gate itself created (op.made, in places whose GateMinGate is 0.6.1 or newer),
+-- inherited by a swap's new instance, never set by an adopt: what lets a land delete outside a
+-- $path (dropGroup). Gate's own only beside DIR_MARK or STAMP; alone it is someone's attribute.
+local MADE = "GateMade"
+-- Containers Roblox itself makes (by name and class): never deleted. Same list as serve's.
+local ROBLOX_MADE = { "StarterPlayerScripts", "StarterCharacterScripts", "Terrain", "Camera", "PlayerScripts", "PlayerGui", "Backpack", "StarterGear" }
+-- Classes a dropGroup may delete: none holds state gate can't see. A DROP_VALUE_CLASSES one only
+-- when its GateProps lists Value. Same lists as serve's (deliver::DROP_CLASSES).
+local DROP_CLASSES = { "Folder", "Script", "LocalScript", "ModuleScript", "RemoteEvent", "UnreliableRemoteEvent", "RemoteFunction", "BindableEvent", "BindableFunction", "Configuration" }
+local DROP_VALUE_CLASSES = { "StringValue", "IntValue", "NumberValue", "BoolValue", "Vector3Value", "CFrameValue", "Color3Value", "BrickColorValue", "RayValue" }
 -- Set on every instance gate delivered properties, attributes or tags to: what it delivered.
 local PROPS = "GateProps"
 -- Studio refuses .Source assignments of this many characters or more; UpdateSourceAsync takes them.
@@ -343,6 +361,7 @@ local function chainOf(s: Instance): ({ any }?, string?)
 	table.insert(keyParts, "rc:" .. (runContextOf(s) or ""))
 	table.insert(keyParts, "st:" .. tostring(s:GetAttribute(STAMP) or ""))
 	table.insert(keyParts, "gl:" .. tostring(s:GetAttribute(LAND_STAMP) or ""))
+	table.insert(keyParts, "mk:" .. tostring(s:GetAttribute(MADE) == true))
 	return chain, table.concat(keyParts, "\0")
 end
 
@@ -614,11 +633,15 @@ local function propsReport(i: Instance): (any?, string)
 		raw .. "\0" .. table.concat(edited, ",") .. "\0" .. table.concat(textKeys, "\0") .. "\0" .. table.concat(valueKeys, "\0")
 end
 
--- Attributes or tags on `i` other than `mark`, PROPS and what PROPS lists: things gate never set.
+-- Attributes or tags on `i` other than `mark`, PROPS and what PROPS lists, LAND_STAMP, and MADE
+-- = true beside `mark`: things gate never set. (MADE without the mark counts: so an adopt never
+-- turns a stray MADE into a full mark.)
 local function extrasBeyond(i: Instance, mark: string): boolean
 	local stamp = propsOf(i) or {}
-	for name in i:GetAttributes() do
-		if name ~= mark and name ~= PROPS and name ~= LAND_STAMP and stamp["@" .. name] == nil then
+	local marked = i:GetAttribute(mark) ~= nil
+	for name, value in i:GetAttributes() do
+		local mine = name == MADE and value == true and marked
+		if not mine and name ~= mark and name ~= PROPS and name ~= LAND_STAMP and stamp["@" .. name] == nil then
 			return true
 		end
 	end
@@ -889,7 +912,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand" }
+	body.features = { "test", "world", "worldLand", "madeMark" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -1048,6 +1071,7 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 					land = if landStamp == nil then nil else tostring(landStamp),
 					source = src,
 					props = props,
+					made = if s:GetAttribute(MADE) == true then true else nil,
 				})
 				table.insert(insts, s)
 				table.insert(keys, key :: string)
@@ -1087,6 +1111,9 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 			local foreign = foreignOf(f)
 			local extras = hasExtras(f)
 			local props, propsKey = propsReport(f)
+			local made = f:GetAttribute(MADE) == true
+			local landAttr = f:GetAttribute(LAND_STAMP)
+			local land = if landAttr == nil then nil else tostring(landAttr)
 			local fkey = (key :: string)
 				.. "\0g:"
 				.. tostring(gate)
@@ -1096,11 +1123,21 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 				.. tostring(extras)
 				.. "\0p:"
 				.. propsKey
+				.. "\0m:"
+				.. tostring(made)
+				.. "\0l:"
+				.. tostring(land)
 			if fkey ~= sentFolderKey[f] then
-				table.insert(
-					folderBatch,
-					{ id = idOf(f), chain = chain, gate = gate, foreign = foreign, extras = extras, props = props }
-				)
+				table.insert(folderBatch, {
+					id = idOf(f),
+					chain = chain,
+					gate = gate,
+					foreign = foreign,
+					extras = extras,
+					props = props,
+					made = if made then true else nil,
+					land = land,
+				})
 				table.insert(folderInsts, f)
 				table.insert(folderKeys, fkey)
 			end
@@ -1148,6 +1185,13 @@ local function stampScript(inst: Instance, op: any)
 	inst:SetAttribute(STAMP, op.stamp)
 	if type(op.land) == "string" then
 		inst:SetAttribute(LAND_STAMP, op.land)
+	end
+end
+
+-- Marks an instance a create op just made: GateMade when the op says so (never otherwise).
+local function markMade(inst: Instance, op: any)
+	if op.made == true then
+		inst:SetAttribute(MADE, true)
 	end
 end
 
@@ -1264,9 +1308,158 @@ local function swapBlocker(op: any, old: Instance, parent: Instance): string?
 	return nil
 end
 
--- One op. Returns nil on success, or why it wasn't applied.
-local function applyOp(op: any): (string?, boolean?)
+local function listSet(list: { string }): { [string]: boolean }
+	local set = {}
+	for _, v in list do
+		set[v] = true
+	end
+	return set
+end
+local ROBLOX_MADE_SET = listSet(ROBLOX_MADE)
+local DROP_CLASS_SET = listSet(DROP_CLASSES)
+local DROP_VALUE_CLASS_SET = listSet(DROP_VALUE_CLASSES)
+
+-- Why the dropGroup member `m` (as serve saw it) may not go with its group, or nil.
+local function dropBlocker(inst: Instance, m: any): string?
+	if inst:GetAttribute("GateId") ~= nil or inst:GetAttribute("GateUnit") ~= nil or inst:HasTag("GateUnit") then
+		return "belongs to a world unit"
+	end
+	if inst:GetAttribute(MADE) ~= true then
+		return "isn't something gate made"
+	end
+	if inst.ClassName ~= m.class then
+		return "is a " .. inst.ClassName .. " in Studio, not a " .. tostring(m.class)
+	end
+	local stamp = propsOf(inst) or {}
+	if not DROP_CLASS_SET[inst.ClassName] and not (DROP_VALUE_CLASS_SET[inst.ClassName] and stamp.Value ~= nil) then
+		return "is a " .. inst.ClassName .. ", which may hold Studio edits gate can't see"
+	end
+	local land = inst:GetAttribute(LAND_STAMP)
+	if land == nil or tostring(land) ~= m.land then
+		return "was landed again since gate looked"
+	end
+	-- long strings (stamped by hash): exactly the text serve saw, or it stays
+	local texts = if type(m.texts) == "table" then m.texts else {}
+	for k, tv in stamp do
+		if type(tv) == "table" and tv.t == "hash" then
+			local okRead, cur = readKey(inst, k)
+			if not okRead or type(texts[k]) ~= "string" or cur ~= texts[k] then
+				return k .. " edited in Studio since gate looked"
+			end
+		end
+	end
+	local edited = editedKeys(inst, stamp)
+	if #edited > 0 then
+		return table.concat(edited, ", ") .. " edited in Studio since gate looked"
+	end
+	if m.kind == "script" then
+		if not isScript(inst) or inst:GetAttribute(STAMP) == nil then
+			return "gate didn't write it"
+		end
+		if sourceOf(inst) ~= m.expect then
+			return "changed in Studio since gate looked"
+		end
+		if extrasBeyond(inst, STAMP) then
+			return "has attributes or tags gate didn't set"
+		end
+		local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, inst)
+		if okDoc and doc then
+			return "open in an editor"
+		end
+	elseif m.kind == "folder" then
+		if inst:GetAttribute(DIR_MARK) ~= true then
+			return "gate didn't create it"
+		end
+		if hasExtras(inst) then
+			return "has attributes or tags gate didn't set"
+		end
+		if ROBLOX_MADE_SET[inst.ClassName] and inst.Name == inst.ClassName then
+			return "is a container Roblox makes"
+		end
+	else
+		return "unknown member kind " .. tostring(m.kind)
+	end
+	return nil
+end
+
+-- dropGroup: the group at `path` goes whole (one Destroy) only if every instance in it is a
+-- listed member and every member passes `dropBlocker`; else nothing is touched. Never yields.
+-- Returns nil (deleted, or already gone) or why it stays.
+local function dropGroup(op: any): string?
 	local path = op.path
+	local dotted = table.concat(path, ".")
+	local parent = resolve(path, #path - 1)
+	if not parent then
+		return nil -- already gone
+	end
+	local found = {}
+	for _, c in parent:GetChildren() do
+		if c.Name == path[#path] then
+			table.insert(found, c)
+		end
+	end
+	if #found == 0 then
+		return nil -- already gone
+	elseif #found > 1 then
+		return "two instances at " .. dotted .. " (duplicated?)"
+	end
+	local root = found[1]
+	-- keyed by names from the service down joined with "\0": a name may hold a dot
+	local members = if type(op.members) == "table" then op.members else {}
+	local want = {}
+	for _, m in members do
+		if type(m) ~= "table" or type(m.path) ~= "table" then
+			return "a member gate can't read"
+		end
+		want[table.concat(m.path, "\0")] = m
+	end
+	local base = table.concat(path, "\0")
+	local live = {}
+	local all = root:GetDescendants()
+	table.insert(all, 1, root)
+	for _, inst in all do
+		local names = {}
+		local node: Instance? = inst
+		while node and node ~= root do
+			table.insert(names, 1, (node :: Instance).Name)
+			node = (node :: Instance).Parent
+		end
+		local k = if #names > 0 then base .. "\0" .. table.concat(names, "\0") else base
+		local at = if #names > 0 then dotted .. "." .. table.concat(names, ".") else dotted
+		if live[k] then
+			return "two instances at " .. at .. " (duplicated?)"
+		end
+		live[k] = inst
+		if not want[k] then
+			return at .. " is in it and gate didn't plan it (added since gate looked?)"
+		end
+	end
+	for _, m in members do
+		local at = table.concat(m.path, ".")
+		local inst = live[table.concat(m.path, "\0")]
+		if not inst then
+			return at .. " went since gate looked"
+		end
+		local why = dropBlocker(inst, m)
+		if why then
+			return at .. ": " .. why
+		end
+	end
+	root:Destroy()
+	return nil
+end
+
+-- One op. Returns nil on success, or why it wasn't applied; then whether it was already there,
+-- and whether gate kept it on purpose (a dropGroup that found something it may not delete).
+local function applyOp(op: any): (string?, boolean?, boolean?)
+	local path = op.path
+	if op.op == "dropGroup" then
+		local why = dropGroup(op)
+		if why then
+			return why .. "; nothing in " .. table.concat(path, ".") .. " was deleted", nil, true
+		end
+		return nil
+	end
 	if op.op == "dir" then
 		local parent, why = resolve(path, #path - 1)
 		if not parent then
@@ -1292,6 +1485,10 @@ local function applyOp(op: any): (string?, boolean?)
 		end
 		inst.Name = path[#path]
 		inst:SetAttribute(DIR_MARK, true)
+		markMade(inst, op)
+		if type(op.land) == "string" then
+			inst:SetAttribute(LAND_STAMP, op.land)
+		end
 		inst.Parent = parent
 		folders[inst] = true
 		return nil
@@ -1313,6 +1510,7 @@ local function applyOp(op: any): (string?, boolean?)
 			if #op.source < SOURCE_LIMIT then
 				(inst :: any).Source = op.source
 				stampScript(inst, op)
+				markMade(inst, op)
 				inst.Parent = parent
 				-- Track it now: DescendantAdded is deferred, and the sweep right after this push
 				-- must already report it, or the next plan creates it again.
@@ -1328,6 +1526,7 @@ local function applyOp(op: any): (string?, boolean?)
 			end)
 			if okBig and sourceOf(inst) == op.source then
 				stampScript(inst, op)
+				markMade(inst, op)
 				tracked[inst] = true
 				return nil
 			end
@@ -1343,6 +1542,11 @@ local function applyOp(op: any): (string?, boolean?)
 		local current = sourceOf(existing)
 		if current ~= op.expect then
 			return "changed in Studio since gate looked"
+		end
+		-- taking over a script gate didn't write (--adopt): a GateMade on it was copied along with
+		-- someone's duplicate, not set by gate, so it goes
+		if existing:GetAttribute(STAMP) == nil and existing:GetAttribute(MADE) ~= nil then
+			existing:SetAttribute(MADE, nil)
 		end
 		if current == op.source then
 			stampScript(existing, op) -- same text, new stamp
@@ -1477,6 +1681,9 @@ local function applyOp(op: any): (string?, boolean?)
 		end
 		if op.class == "Folder" then
 			new:SetAttribute(DIR_MARK, true)
+			if type(op.land) == "string" then
+				new:SetAttribute(LAND_STAMP, op.land)
+			end
 			folders[new] = true
 		elseif type(op.source) == "string" and #op.source < SOURCE_LIMIT then
 			(new :: any).Source = op.source
@@ -1511,6 +1718,10 @@ local function applyOp(op: any): (string?, boolean?)
 		-- Script <-> LocalScript: a script someone disabled in Studio stays disabled.
 		if old:IsA("BaseScript") and new:IsA("BaseScript") then
 			(new :: any).Enabled = (old :: any).Enabled
+		end
+		-- the new instance replaces gate's own: it inherits the creation mark, never gets a new one
+		if old:GetAttribute(MADE) == true then
+			new:SetAttribute(MADE, true)
 		end
 		return replaceWith(old, new, name)
 	elseif op.op == "props" then
@@ -2908,7 +3119,7 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 		end), true
 	end
 	local results = {}
-	local applied, failed = 0, 0
+	local applied, failed, kept = 0, 0, 0
 	local stopped = false
 	recorded("Gate push", function()
 		for i, op in v.ops do
@@ -2920,11 +3131,15 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 				results[i] = { ok = false, reason = "Gate was turned off" }
 				continue
 			end
-			local okOp, why, existed = pcall(applyOp, op)
+			local okOp, why, existed, keptIt = pcall(applyOp, op)
 			if not okOp then
 				why = "error: " .. tostring(why)
+				keptIt = false
 			end
-			if why then
+			if why and keptIt then
+				kept += 1
+				results[i] = { ok = false, kept = true, reason = why }
+			elseif why then
 				failed += 1
 				results[i] = { ok = false, reason = why }
 			elseif existed then
@@ -2938,7 +3153,16 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 			end
 		end
 	end)
-	say(string.format("push %d: %d applied%s", v.job, applied, if failed > 0 then ", " .. failed .. " not applied" else ""), true)
+	say(
+		string.format(
+			"push %d: %d applied%s%s",
+			v.job,
+			applied,
+			if kept > 0 then ", " .. kept .. " kept" else "",
+			if failed > 0 then ", " .. failed .. " not applied" else ""
+		),
+		true
+	)
 	return v.job, results
 end
 

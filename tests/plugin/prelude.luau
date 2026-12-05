@@ -428,6 +428,11 @@ task = {
 		return 0
 	end,
 }
+DateTime = {
+	now = function()
+		return { UnixTimestampMillis = math.floor(os.clock() * 1000) }
+	end,
+}
 WARNINGS = {}
 warn = function(...)
 	table.insert(WARNINGS, table.concat({ ... }, " "))

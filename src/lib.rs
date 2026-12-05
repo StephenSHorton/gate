@@ -214,5 +214,6 @@ mod plugin_tests {
         let want = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(plugin_list("ROBLOX_MADE"), want(crate::deliver::ROBLOX_MADE), "plugin ROBLOX_MADE differs from deliver::ROBLOX_MADE");
         assert_eq!(plugin_list("DROP_CLASSES"), want(crate::deliver::DROP_CLASSES), "plugin DROP_CLASSES differs from deliver::DROP_CLASSES");
+        assert_eq!(plugin_list("DROP_VALUE_CLASSES"), want(crate::deliver::DROP_VALUE_CLASSES), "plugin DROP_VALUE_CLASSES differs from deliver::DROP_VALUE_CLASSES");
     }
 }
