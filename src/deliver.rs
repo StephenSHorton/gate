@@ -2700,7 +2700,9 @@ mod store_tests {
         assert_eq!(b.get(&h), None);
         assert_eq!(a.put("later\n").unwrap(), h);
         a.keep_with(&set(&[&h]), false).unwrap();
-        // too soon to fetch again
+        // too soon to fetch again (the time is set here: a loaded PC can spend FETCH_EVERY on
+        // the git work above, and then b rightly fetches)
+        *b.last_fetch.lock().unwrap() = Some(Instant::now());
         assert_eq!(b.get(&h), None);
         *b.last_fetch.lock().unwrap() = Instant::now().checked_sub(FETCH_EVERY + Duration::from_secs(1));
         assert_eq!(b.get(&h).as_deref(), Some("later\n"));
