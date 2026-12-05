@@ -144,6 +144,7 @@ You land your own card:
 - **Already landed** (exit 0, `state: "alreadyLanded"`): the place's record already names `main`'s tip (and this project file), so nothing was built or pushed. That's success; don't re-land with `--again` unless the person asks (it rebuilds and pushes the same `main`).
 - **The build runs with your PATH.** The tools come from rokit: if land's build fails with `'blink' is not recognized` (or `command not found`), run `rokit install` in the repo and land again.
 - **`warnings`** with `--json` are only in the JSON (not on stderr too). The `GateMinGate` one ("place ... has no ServerStorage.GateMinGate") comes with every land until the person sets it: it's theirs to act on, mention it once in your hand-in at most.
+- **Doubled procedural models** are repaired by the land itself: after it wrote, it re-points the `Generator` of every `ProceduralModel` Team Create generated twice (`regenerated` in the JSON). A warning that some are still doubled, or have no `Generator`, goes in your hand-in with their names; don't fix them by hand in the shared place. A warning that the plugin can't do it means the person runs `gate plugin install` and restarts Studio: tell them.
 
 The shared place has to be open in the person's Studio with the Gate plugin connected. If it isn't (exit 1, "place <id> isn't connected to this gate serve: no Studio is connected ..."), hand in without landing and say so; never open it yourself.
 

@@ -889,7 +889,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand" }
+	body.features = { "test", "world", "worldLand", "regen" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -2853,6 +2853,125 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	return results
 end
 
+-- Doubled ProceduralModels (`gate land` after it wrote; feature "regen", no protocol bump).
+-- When a land changes the ModuleScript a ProceduralModel's Generator points at, more than one
+-- Team Create Studio may regenerate it and both outputs stay in its GeneratedFolders: every
+-- generated part twice, same Name, CFrame and Size. ForceGeneration() leaves them; Generator =
+-- nil, a yield, then the very same module again regenerates it once (proven live 12-05). Only
+-- Generator is touched and always restored. Not a record job: it yields between models.
+local Regen = {}
+
+-- How many BaseParts the model's GeneratedFolder children hold, and whether two share Name,
+-- CFrame and Size.
+function Regen.scan(model: Instance): (boolean, number)
+	local seen = {}
+	local n = 0
+	local doubled = false
+	for _, folder in model:GetChildren() do
+		if folder.ClassName ~= "GeneratedFolder" then
+			continue
+		end
+		for _, d in folder:GetDescendants() do
+			if d:IsA("BasePart") then
+				local p: any = d
+				local key = p.Name .. "|" .. tostring(p.CFrame) .. "|" .. tostring(p.Size)
+				n += 1
+				if seen[key] then
+					doubled = true
+				end
+				seen[key] = true
+			end
+		end
+	end
+	return doubled, n
+end
+
+-- Every ProceduralModel in the place whose generated parts are doubled.
+function Regen.find(): { Instance }
+	local out = {}
+	for _, svc in game:GetChildren() do
+		local ok, all = pcall(svc.GetDescendants, svc)
+		if not ok then
+			continue
+		end
+		for _, i in all do
+			if i:IsA("ProceduralModel") then
+				local okScan, doubled = pcall(Regen.scan, i)
+				if okScan and doubled then
+					table.insert(out, i)
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- The regen job: re-points each doubled model's Generator (one model per step, in one
+-- ChangeHistory recording), then waits up to spec.settle seconds for Studio to regenerate
+-- them and looks again. `keepGoing` false stops before the next model (never between the nil
+-- and the restore).
+function Regen.run(spec: any, keepGoing: (() -> boolean)?): { [string]: any }
+	local settle = math.clamp(tonumber(type(spec) == "table" and spec.settle) or 5, 0, 30)
+	local found = Regen.find()
+	local result: { [string]: any } = { doubled = #found, repaired = {}, stillDoubled = {}, skipped = {} }
+	if #found == 0 then
+		return result
+	end
+	local touched = {}
+	recorded("Gate regen", function()
+		for _, m in found do
+			if keepGoing and not keepGoing() then
+				result.error = "Gate was turned off"
+				table.insert(result.stillDoubled, m:GetFullName())
+				continue
+			end
+			local pm: any = m
+			local gen = pm.Generator
+			if not gen then
+				table.insert(result.skipped, m:GetFullName())
+				continue
+			end
+			local okNil, why = pcall(function()
+				pm.Generator = nil
+			end)
+			if okNil then
+				task.wait()
+			end
+			local okBack, whyBack = pcall(function()
+				pm.Generator = gen
+			end)
+			if not (okNil and okBack) then
+				result.error = m:GetFullName() .. ": " .. tostring(if okNil then whyBack else why)
+				table.insert(result.stillDoubled, m:GetFullName())
+				continue
+			end
+			table.insert(touched, m)
+			task.wait()
+		end
+	end)
+	-- Wait while one is still doubled or not regenerated yet (empty), up to settle.
+	local t0 = os.clock()
+	local doubled: { [Instance]: boolean } = {}
+	while true do
+		local waiting = false
+		for _, m in touched do
+			local ok, d, n = pcall(Regen.scan, m)
+			doubled[m] = ok and d == true
+			if ok and (d or n == 0) then
+				waiting = true
+			end
+		end
+		if not waiting or os.clock() - t0 >= settle then
+			break
+		end
+		task.wait(0.5)
+	end
+	for _, m in touched do
+		table.insert(if doubled[m] then result.stillDoubled else result.repaired, m:GetFullName())
+	end
+	return result
+end
+
 -- Applies a queued push, if any. Returns the job's results to report, or nil.
 -- Stops at the first op after Gate is turned off, restarted or loses the session; that op and
 -- the rest are reported as not applied.
@@ -2891,6 +3010,21 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 	end
 	if type(v) == "table" and type(v.job) == "number" and type(v.world) == "table" then
 		return v.job, runWorld(forSession, v.job, v.world)
+	end
+	if type(v) == "table" and type(v.job) == "number" and type(v.regen) == "table" then
+		local result: { [string]: any }
+		if IS_COPY then
+			result = { doubled = 0, repaired = {}, stillDoubled = {}, skipped = {}, error = "a copy gets no regen job" }
+		else
+			local okRun, r = pcall(Regen.run, v.regen, function()
+				return running and generation == myGeneration and session == forSession
+			end)
+			result = if okRun then r else { doubled = 0, repaired = {}, stillDoubled = {}, skipped = {}, error = "error: " .. tostring(r) }
+		end
+		if result.doubled > 0 or result.error then
+			say(string.format("regen %d: %d doubled ProceduralModel(s), %d regenerated", v.job, result.doubled, #result.repaired), true)
+		end
+		return v.job, { result }, true
 	end
 	if type(v) ~= "table" or type(v.job) ~= "number" or type(v.ops) ~= "table" then
 		return nil, nil

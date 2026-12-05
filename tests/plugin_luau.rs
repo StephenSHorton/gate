@@ -42,3 +42,9 @@ fn plugin_scan_swap_and_del_keep_studio_edits() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/ops.luau")).unwrap();
     run(&body, "ops");
 }
+
+#[test]
+fn plugin_regen_repairs_only_doubled_procedural_models() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/regen.luau")).unwrap();
+    run(&body, "regen");
+}

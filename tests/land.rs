@@ -23,14 +23,27 @@ fn temp_dir() -> PathBuf {
 /// path -> (source, stamp, GateLand)
 type Place = BTreeMap<String, (String, Option<String>, Option<String>)>;
 
+/// A `ProceduralModel` in the shared place: the module its `Generator` points at (a script
+/// path), how many copies of its generated parts its `GeneratedFolder`s hold (2: two Team
+/// Create Studios both regenerated it), and whether re-pointing its `Generator` fails to fix it.
+#[derive(Clone, Default)]
+struct Model {
+    generator: Option<String>,
+    copies: u32,
+    stubborn: bool,
+}
+
 /// One shared place as Team Create shows it to every PC: its scripts, its `ServerStorage`
 /// attributes, a server clock the test moves, and a version that changes with any of them.
+/// Also its ProceduralModels (by full name) and how many regen jobs a plugin ran.
 #[derive(Default)]
 struct World {
     place: Mutex<Place>,
     attrs: Mutex<BTreeMap<String, String>>,
     clock: Mutex<f64>,
     version: AtomicU32,
+    models: Mutex<BTreeMap<String, Model>>,
+    regens: AtomicU32,
 }
 
 impl World {
@@ -234,6 +247,26 @@ fn attrs_json(world: &World) -> Value {
     json!(world.attrs.lock().unwrap().clone())
 }
 
+/// The plugin's `Regen.run`: every doubled model with a `Generator` is re-pointed, which
+/// regenerates it once (unless `stubborn`); one without is left (`skipped`).
+fn regen_job(world: &World) -> Value {
+    let mut models = world.models.lock().unwrap();
+    let (mut doubled, mut repaired, mut still, mut skipped) = (0, vec![], vec![], vec![]);
+    for (path, m) in models.iter_mut().filter(|(_, m)| m.copies > 1) {
+        doubled += 1;
+        if m.generator.is_none() {
+            skipped.push(path.clone());
+        } else if m.stubborn {
+            still.push(path.clone());
+        } else {
+            m.copies = 1;
+            repaired.push(path.clone());
+        }
+    }
+    world.regens.fetch_add(1, Ordering::SeqCst);
+    json!({"doubled": doubled, "repaired": repaired, "stillDoubled": still, "skipped": skipped})
+}
+
 /// Plays the plugin: applies queued jobs like the Luau plugin does (expect checks and record
 /// jobs included), reports the scripts and record attributes whenever the shared place changed
 /// (Team Create bringing another PC's land), then the results.
@@ -257,6 +290,12 @@ fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>
             std::thread::sleep(Duration::from_millis(30));
             continue;
         };
+        if out["regen"].is_object() {
+            let results = vec![regen_job(&world)];
+            let (code, v) = post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results, "gateAttrs": attrs_json(&world)}));
+            assert_eq!(code, 200, "{v}");
+            continue;
+        }
         if out["record"] == true {
             let results = record_job(&world, out["ops"].as_array().unwrap());
             let (code, v) = post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results, "gateAttrs": attrs_json(&world)}));
@@ -277,6 +316,10 @@ fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>
                         if cur != op["expect"].as_str().map(String::from) {
                             json!({"ok": false, "reason": "changed in Studio since gate looked"})
                         } else {
+                            // Team Create: two Studios regenerate what this module generates
+                            for m in world.models.lock().unwrap().values_mut().filter(|m| m.generator.as_deref() == Some(path.as_str())) {
+                                m.copies = 2;
+                            }
                             place.insert(path, (op["source"].as_str().unwrap().into(), op["stamp"].as_str().map(String::from), land));
                             json!({"ok": true})
                         }
@@ -340,6 +383,11 @@ fn rig(repo: PathBuf) -> Rig {
 
 /// A PC: its own serve, mirror and clone, its Studio (Roblox user `user`) in the shared `world`.
 fn rig_on(repo: PathBuf, world: Arc<World>, machine: &str, user: u64) -> Rig {
+    rig_with(repo, world, machine, user, &["regen"])
+}
+
+/// `rig_on` with the plugin's `features` (an older plugin lacks `regen`).
+fn rig_with(repo: PathBuf, world: Arc<World>, machine: &str, user: u64, features: &[&str]) -> Rig {
     let mirror_dir = temp_dir();
     let mirror = Mirror::new(&mirror_dir);
     mirror.ensure_repo().unwrap();
@@ -357,7 +405,7 @@ fn rig_on(repo: PathBuf, world: Arc<World>, machine: &str, user: u64) -> Rig {
     let (code, v) = post(
         &base,
         "/gate/begin",
-        json!({"protocol": gate::PROTOCOL, "placeId": 3, "placeName": "Shared", "userId": user, "client": format!("studio-{machine}"), "gateAttrs": attrs_json(&world)}),
+        json!({"protocol": gate::PROTOCOL, "placeId": 3, "placeName": "Shared", "userId": user, "client": format!("studio-{machine}"), "gateAttrs": attrs_json(&world), "features": features}),
     );
     assert_eq!(code, 200, "{v}");
     let session = v["session"].as_str().unwrap().to_string();
@@ -387,7 +435,7 @@ fn gate_cmd(dir: &Path, args: &[&str]) -> std::process::Command {
     let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_gate"));
     c.current_dir(dir).args(args).env("USERPROFILE", &home).env("HOME", &home).env_remove("ROBLOX_API_KEY");
     // the fake plugins share one attribute store: no replication delay to settle
-    c.env("GATE_LAND_SETTLE_MS", "0").env("GATE_MACHINE", "PC-A");
+    c.env("GATE_LAND_SETTLE_MS", "0").env("GATE_LAND_REGEN_WAIT_MS", "0").env("GATE_MACHINE", "PC-A");
     c
 }
 
@@ -1256,4 +1304,92 @@ fn a_landed_commit_the_clone_lacks_is_fetched_before_the_guard_decides() {
     assert!(g(&repo_c, &["branch", "-r"]).contains("origin/b-main"), "the fetch filled remote-tracking refs only");
     assert_eq!(src(&c, "ReplicatedStorage.TS.B").as_deref(), Some("return 'b'\n"));
     drop((a, b));
+}
+
+fn model(world: &World, path: &str, generator: Option<&str>, copies: u32, stubborn: bool) {
+    world.models.lock().unwrap().insert(path.into(), Model { generator: generator.map(String::from), copies, stubborn });
+}
+
+fn copies(world: &World, path: &str) -> u32 {
+    world.models.lock().unwrap()[path].copies
+}
+
+fn warned(v: &Value, what: &str) -> bool {
+    v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(what))
+}
+
+/// Team Create: a land changes a Generator's module, two Studios both regenerate, every part is
+/// there twice. The land re-points each doubled model's Generator and reports what it repaired.
+#[test]
+fn a_land_that_changes_a_generator_repairs_the_doubled_procedural_models() {
+    let repo = project_repo(json!({}));
+    let r = rig(repo.clone());
+    model(&r.world, "Workspace.Boxes.Box1", Some("ReplicatedStorage.TS.Gen"), 1, false);
+    model(&r.world, "Workspace.Boxes.Box2", Some("ReplicatedStorage.TS.Gen"), 1, true);
+    model(&r.world, "Workspace.Rack", Some("ReplicatedStorage.TS.Other"), 1, false);
+
+    // the first land writes A only: nothing doubled, a regen that finds nothing, no warning
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["regenerated"], json!({"doubled": 0, "repaired": [], "stillDoubled": [], "skipped": []}), "{v}");
+    assert!(!warned(&v, "ProceduralModel"), "{v}");
+    assert_eq!(r.world.regens.load(Ordering::SeqCst), 1);
+
+    // the next changes Gen: Box1 and Box2 double; one with no Generator was doubled already
+    model(&r.world, "Workspace.Loose", None, 2, false);
+    commit(&repo, "out/Gen.luau", "return 'gen'\n");
+    let (code, v, err) = gate_json(&r, &repo, &["land"]);
+    assert_eq!(code, 0, "a still-doubled model never fails the land: {v}");
+    assert_eq!(v["state"], "done", "{v}");
+    assert_eq!(
+        v["regenerated"],
+        json!({"doubled": 3, "repaired": ["Workspace.Boxes.Box1"], "stillDoubled": ["Workspace.Boxes.Box2"], "skipped": ["Workspace.Loose"]}),
+        "{v}"
+    );
+    assert!(warned(&v, "still hold every generated part twice") && warned(&v, "Workspace.Boxes.Box2"), "{v}");
+    assert!(warned(&v, "have no Generator") && warned(&v, "Workspace.Loose"), "{v}");
+    assert!(!err.contains("WARNING"), "with --json warnings are only in the JSON: {err}");
+    assert_eq!((copies(&r.world, "Workspace.Boxes.Box1"), copies(&r.world, "Workspace.Boxes.Box2"), copies(&r.world, "Workspace.Rack")), (1, 2, 1));
+    assert_eq!(landed(&repo), Some(g(&repo, &["rev-parse", "main"])), "the land went in and recorded");
+}
+
+/// A plugin from before regen: the land goes in and says how to get the repair.
+#[test]
+fn a_plugin_without_regen_gets_a_warning_and_the_land_still_lands() {
+    let repo = project_repo(json!({}));
+    let r = rig_with(repo.clone(), World::new(), "PC-A", 7, &[]);
+    model(&r.world, "Workspace.Box", Some("ReplicatedStorage.TS.A"), 1, false);
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["state"], "done", "{v}");
+    assert_eq!(v["regenerated"], Value::Null, "{v}");
+    assert!(warned(&v, "doubled ProceduralModels") && warned(&v, "gate plugin install") && warned(&v, "restart"), "{v}");
+    assert_eq!(r.world.regens.load(Ordering::SeqCst), 0);
+    assert_eq!(copies(&r.world, "Workspace.Box"), 2, "nothing repaired it");
+    assert_eq!(landed(&repo), Some(g(&repo, &["rev-parse", "main"])));
+}
+
+/// A dry run and a land that writes nothing (already landed) look for nothing.
+#[test]
+fn a_dry_run_or_a_land_that_writes_nothing_repairs_nothing() {
+    let repo = project_repo(json!({}));
+    let r = rig(repo.clone());
+    model(&r.world, "Workspace.Box", Some("ReplicatedStorage.TS.Gen"), 2, false);
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init", "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["regenerated"], Value::Null, "{v}");
+    assert_eq!((r.world.regens.load(Ordering::SeqCst), copies(&r.world, "Workspace.Box")), (0, 2));
+
+    // the real land wrote A: the doubled box is repaired though A isn't its Generator
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["regenerated"]["repaired"], json!(["Workspace.Box"]), "{v}");
+    assert_eq!((r.world.regens.load(Ordering::SeqCst), copies(&r.world, "Workspace.Box")), (1, 1));
+
+    // main unchanged: already landed, nothing written, so no regen
+    model(&r.world, "Workspace.Box", Some("ReplicatedStorage.TS.Gen"), 2, false);
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+    assert_eq!(v["regenerated"], Value::Null, "{v}");
+    assert_eq!((r.world.regens.load(Ordering::SeqCst), copies(&r.world, "Workspace.Box")), (1, 2));
 }

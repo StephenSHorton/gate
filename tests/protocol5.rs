@@ -321,6 +321,7 @@ fn cli(r: &Running, cwd: &Path, args: &[&str]) -> (i32, Value, String) {
         .env("HOME", &r.home)
         .env_remove("ROBLOX_API_KEY")
         .env("GATE_LAND_SETTLE_MS", "0")
+        .env("GATE_LAND_REGEN_WAIT_MS", "0")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();

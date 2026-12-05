@@ -20,7 +20,11 @@ local CLASS_PROPS = {
 	Configuration = {},
 	StringValue = { Value = "" },
 	BoolValue = { Value = false },
-	Part = { Anchored = false, Transparency = 0 },
+	-- CFrame and Size are strings here: equal values print the same, as in Studio
+	Part = { Anchored = false, Transparency = 0, CFrame = "0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1", Size = "4, 1, 2" },
+	-- Generator's default is nil in Studio; false stands in (a nil default can't be listed)
+	ProceduralModel = { Generator = false },
+	GeneratedFolder = {},
 	Script = { Source = "", Enabled = true, Disabled = false },
 	LocalScript = { Source = "", Enabled = true, Disabled = false },
 	ModuleScript = { Source = "" },
@@ -30,6 +34,7 @@ local IS_A = {
 	LocalScript = { BaseScript = true, LuaSourceContainer = true },
 	ModuleScript = { LuaSourceContainer = true },
 	Part = { BasePart = true },
+	ProceduralModel = { Model = true },
 }
 
 local Inst = {}
@@ -94,6 +99,15 @@ end
 function methods:IsA(class)
 	local cn = rawget(self, "ClassName")
 	return cn == class or class == "Instance" or (IS_A[cn] ~= nil and IS_A[cn][class] == true)
+end
+function methods:GetFullName()
+	local parts = {}
+	local i = self
+	while i and rawget(i, "ClassName") ~= "DataModel" do
+		table.insert(parts, 1, rawget(i, "Name"))
+		i = rawget(i, "_parent")
+	end
+	return table.concat(parts, ".")
 end
 function methods:IsDescendantOf(a)
 	local p = rawget(self, "_parent")
@@ -168,6 +182,9 @@ Inst.__newindex = function(i, k, v)
 	local cp = CLASS_PROPS[rawget(i, "ClassName")]
 	if cp and cp[k] ~= nil then
 		i._props[k] = v
+		if ON_SET then
+			ON_SET(i, k, v) -- a test's stand-in for what Studio does on a write
+		end
 		return
 	end
 	error(tostring(k) .. " is not a valid member of " .. tostring(rawget(i, "ClassName")), 2)
@@ -382,6 +399,7 @@ history._extra.TryBeginRecording = function()
 	return "rec"
 end
 history._extra.FinishRecording = function() end
+Enum = { FinishRecordingOperation = { Commit = "Commit", Cancel = "Cancel" } }
 for _, name in { "ReplicatedStorage", "ServerScriptService", "ServerStorage", "Workspace", "StudioService", "StudioTestService" } do
 	service(name)
 end
@@ -434,6 +452,7 @@ warn = function(...)
 end
 
 -- Test helpers.
+ON_SET = nil
 function make(class: string, name: string, parent: any, props: { [string]: any }?, attrs: { [string]: any }?)
 	local i = Instance.new(class)
 	i.Name = name

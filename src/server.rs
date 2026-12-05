@@ -239,6 +239,28 @@
 //! - Kind `adopt` (`{place, shared: true}` only; a copy gets 400): `gate world adopt <unit>
 //!   --shared` marks the unit at its path in the real place and gives it ids, as a pull does in
 //!   a copy. Like `apply`, it is refused by the place's `GateMinGate`.
+//!
+//! Doubled `ProceduralModel`s (no protocol bump: additive, a feature flag):
+//! - When a land's code changes the ModuleScript a `ProceduralModel`'s `Generator` points at,
+//!   more than one Team Create Studio may regenerate it, and both outputs stay in its
+//!   `GeneratedFolder`s: every generated part twice, same name, CFrame and size.
+//!   `ForceGeneration()` leaves them; pointing `Generator` away and back regenerates it once.
+//! - `begin` gains `"regen"` in `features` (a plugin that repairs them).
+//! - `POST /gate/regen {place, settle?, gate?}` (the CLI's `gate land`, after it wrote code or
+//!   units) queues a regen job in the real place's push slot. Refused: no `place` or a copy
+//!   (400), a plugin without `regen` (409, no `retry`: `gate plugin install` and restart
+//!   Studio), the place's `GateMinGate` (409); 409 `retry` behind another job or while Studio
+//!   uploads. `settle` (seconds, at most 30, default 5) is how long the plugin waits for Studio
+//!   to regenerate before it looks again.
+//! - The outbox sends `{job, regen: {settle}}`. The plugin (never in a copy) finds every
+//!   `ProceduralModel` whose `GeneratedFolder` children hold two `BasePart`s with the same
+//!   name, CFrame and size, sets its `Generator` to nil and, after a yield, back to the same
+//!   instance (one model at a time, a yield between; models with no `Generator` are left and
+//!   listed as `skipped`), all in one ChangeHistory recording, waits up to `settle` and looks
+//!   again. It reports one result `{doubled, repaired: [path], stillDoubled: [path], skipped:
+//!   [path], error?}` (paths are `GetFullName()`). `GET /gate/push?id=N` reads it (`kind:
+//!   "regen"`). Regen jobs never show as a push. Generated content is derived (`tree::DERIVED`),
+//!   so this never shows in world diffs.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -424,6 +446,8 @@ pub struct Job {
     pub record: Vec<crate::record::RecordOp>,
     /// A world job (`POST /gate/world`) carries this instead of `ops`.
     pub world: Option<Box<WorldWork>>,
+    /// A regen job (`POST /gate/regen`) carries its spec (`{settle}`) instead of `ops`.
+    pub regen: Option<Value>,
     pub refused: Vec<Refusal>,
     /// What the project dropped that stays (reported, not a failure).
     pub kept: Vec<Refusal>,
@@ -455,6 +479,8 @@ pub struct Job {
 fn job_noun(j: &Job) -> &'static str {
     if j.world.is_some() {
         "world job"
+    } else if j.regen.is_some() {
+        "regen job"
     } else if !j.record.is_empty() {
         "land record job"
     } else {
@@ -471,6 +497,19 @@ fn done_line(j: &Job) -> Option<(bool, String)> {
         let failed = j.results.iter().filter(|r| r.get("error").is_some_and(|e| !e.is_null())).count();
         let more = if failed > 0 { format!(", {failed} failed") } else { String::new() };
         return Some((failed > 0, format!("world {} {} in {target}: {} unit(s){more}", w.kind, j.id, j.results.len())));
+    }
+    if j.regen.is_some() {
+        let r = j.results.first().cloned().unwrap_or(Value::Null);
+        let n = |k: &str| r[k].as_array().map_or(0, Vec::len);
+        let still = n("stillDoubled") + n("skipped");
+        if r["doubled"].as_u64().unwrap_or(0) == 0 && !r["error"].is_string() {
+            return None; // most lands: nothing doubled, nothing to say
+        }
+        let line = match r["error"].as_str() {
+            Some(e) => format!("regen {} in {target} failed: {e}", j.id),
+            None => format!("regen {} in {target}: {} doubled ProceduralModel(s), {} regenerated, {still} still doubled", j.id, r["doubled"].as_u64().unwrap_or(0), n("repaired")),
+        };
+        return Some((still > 0 || r["error"].is_string(), line));
     }
     if !j.record.is_empty() {
         for (i, op) in j.record.iter().enumerate() {
@@ -556,6 +595,11 @@ fn op_kind(op: &Op) -> &'static str {
 }
 
 impl Job {
+    /// A push (`POST /gate/push`), not a record, world or regen job.
+    fn is_push(&self) -> bool {
+        self.record.is_empty() && self.world.is_none() && self.regen.is_none()
+    }
+
     fn report(&self) -> Value {
         let mut failed = vec![];
         let mut applied = 0;
@@ -579,6 +623,13 @@ impl Job {
             return json!({
                 "kind": "world", "worldKind": w.kind, "job": self.id, "state": self.state, "target": self.target.to_string(),
                 "copy": self.target.copy(), "results": self.results, "blobs": blobs, "error": self.error, "late": self.late,
+                "queuedAt": unix(self.queued_at), "finishedAt": self.finished_at.map(unix),
+            });
+        }
+        if self.regen.is_some() {
+            return json!({
+                "kind": "regen", "job": self.id, "state": self.state, "placeId": self.target.place(),
+                "target": self.target.to_string(), "results": self.results, "error": self.error, "late": self.late,
                 "queuedAt": unix(self.queued_at), "finishedAt": self.finished_at.map(unix),
             });
         }
@@ -1415,6 +1466,7 @@ impl Gate {
             },
             ("POST", "/gate/record") => self.record(body),
             ("POST", "/gate/world") => self.world_job(body),
+            ("POST", "/gate/regen") => self.regen_job(body),
             ("POST", "/gate/world/ids") => self.world_ids(body),
             ("POST", "/gate/world/blob") => self.world_upload(url, body),
             ("GET", "/gate/outbox") => self.outbox(&query(url, "session").unwrap_or_default()),
@@ -1917,12 +1969,12 @@ impl Gate {
     }
 
     /// A target's in-flight job, else its last finished one.
-    /// Record jobs (`gate land`'s reads and writes of the landed record) aren't pushes: left out.
+    /// Record, world and regen jobs (`gate land`'s other work) aren't pushes: left out.
     fn latest_job(&self, target: &Target) -> Option<&Job> {
         self.jobs
             .get(target)
-            .filter(|j| j.record.is_empty() && j.world.is_none())
-            .or_else(|| self.history.values().rev().find(|j| &j.target == target && j.record.is_empty() && j.world.is_none()))
+            .filter(|j| j.is_push())
+            .or_else(|| self.history.values().rev().find(|j| &j.target == target && j.is_push()))
     }
 
     fn push_view(&self, copy: Option<&str>) -> PushView {
@@ -1997,6 +2049,7 @@ impl Gate {
             ops: plan.ops,
             record: vec![],
             world: None,
+            regen: None,
             refused: plan.refused,
             kept: plan.kept,
             pending_roots: plan.pending_roots,
@@ -2081,6 +2134,7 @@ impl Gate {
             ops: vec![],
             record: ops,
             world: None,
+            regen: None,
             refused: vec![],
             kept: vec![],
             pending_roots: vec![],
@@ -2215,6 +2269,75 @@ impl Gate {
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
             })),
+            regen: None,
+            refused: vec![],
+            kept: vec![],
+            pending_roots: vec![],
+            unchanged: 0,
+            merged: vec![],
+            skipped: vec![],
+            state: JobState::Queued,
+            sent_at: None,
+            sent_session: None,
+            results: vec![],
+            error: None,
+            project: PathBuf::new(),
+            late_ok: false,
+            late: false,
+            queued_at: SystemTime::now(),
+            finished_at: None,
+        };
+        let report = job.report();
+        self.jobs.insert(target, job);
+        (200, report)
+    }
+
+    /// `POST /gate/regen {place, settle?, gate?}` (the CLI's `gate land`, after it wrote): queues
+    /// a regen job in the real place's push slot. The plugin finds every `ProceduralModel` whose
+    /// generated parts are doubled (two Team Create Studios both regenerated it) and points its
+    /// `Generator` at the same module again, which regenerates it once. Needs the plugin feature
+    /// `regen`; refused for a copy, and by the place's `GateMinGate` like any write.
+    fn regen_job(&mut self, body: &[u8]) -> (u16, Value) {
+        let v: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return refuse(400, format!("bad regen request: {e}")),
+        };
+        let Some(place) = v.get("place").and_then(Value::as_u64).filter(|p| *p != 0) else {
+            return refuse(400, "a regen request names the real place (`place`); copies don't get one");
+        };
+        let target = Target::Place(place);
+        let Some(s) = self.sessions.get(&target).filter(|s| s.live()) else {
+            return refuse(409, format!("place {place} isn't connected to this gate serve: {NO_STUDIO}"));
+        };
+        if !s.features.iter().any(|f| f == "regen") {
+            return refuse(
+                409,
+                format!("the Gate plugin in {target}'s Studio is older than this gate and can't repair doubled ProceduralModels: run `gate plugin install` on that PC and restart its Studio"),
+            );
+        }
+        if !s.initial_done {
+            return retry(format!("{target}'s Studio is still uploading its scripts"));
+        }
+        let min = s.gate_attrs.get(crate::record::MIN_GATE_ATTR).map(String::as_str);
+        let client = v.get("gate").and_then(Value::as_str).unwrap_or("0.0.0");
+        for mine in [env!("CARGO_PKG_VERSION"), client] {
+            if let Some(why) = crate::record::min_gate_refusal(min, mine) {
+                return refuse(409, why);
+            }
+        }
+        if let Some(j) = self.jobs.get(&target) {
+            return retry(format!("job {} to {target} is still being applied", j.id));
+        }
+        // the plugin's wait for Studio to regenerate before it checks again, at most 30 s
+        let settle = v.get("settle").and_then(Value::as_f64).unwrap_or(5.0).clamp(0.0, 30.0);
+        self.next_job += 1;
+        let job = Job {
+            id: self.next_job,
+            target: target.clone(),
+            ops: vec![],
+            record: vec![],
+            world: None,
+            regen: Some(json!({"settle": settle})),
             refused: vec![],
             kept: vec![],
             pending_roots: vec![],
@@ -2325,6 +2448,8 @@ impl Gate {
                 j.sent_session = Some(session.to_string());
                 if let Some(w) = &j.world {
                     (200, json!({"job": j.id, "world": w.spec}))
+                } else if let Some(r) = &j.regen {
+                    (200, json!({"job": j.id, "regen": r}))
                 } else if j.record.is_empty() {
                     (200, json!({"job": j.id, "ops": j.ops}))
                 } else {

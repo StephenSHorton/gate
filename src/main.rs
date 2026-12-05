@@ -1348,6 +1348,105 @@ fn record_job(port: u16, place: u64, ops: &Value) -> Result<Vec<Value>, String> 
     Ok(results)
 }
 
+/// How long a land waits after writing before it looks for doubled ProceduralModels, and how
+/// long the plugin then waits for the ones it re-points to regenerate:
+/// `GATE_LAND_REGEN_WAIT_MS` (tests set 0), default 5 s.
+fn regen_wait_ms() -> u64 {
+    std::env::var("GATE_LAND_REGEN_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5000)
+}
+
+/// Whether a land wrote into the place: code ops applied, or world units written.
+fn land_wrote(merged: &Value) -> bool {
+    let written = |u: &Value| {
+        matches!(u["state"].as_str(), Some("inserted" | "replaced" | "merged" | "unstamped" | "changedDuringLand" | "contended")) || u["applied"].as_u64().unwrap_or(0) > 0
+    };
+    merged["applied"].as_u64().unwrap_or(0) > 0 || merged["world"]["units"].as_array().into_iter().flatten().any(written)
+}
+
+/// After a land wrote: waits `regen_wait_ms`, then has the landing Studio repair every
+/// ProceduralModel whose generated parts Team Create doubled (`POST /gate/regen`), and reports
+/// it under `regenerated`. Anything that goes wrong is a warning: the land already went in.
+fn regen_after_land(port: u16, place: u64, jm: bool, merged: &mut Value) {
+    let wait = regen_wait_ms();
+    std::thread::sleep(Duration::from_millis(wait));
+    let mut warnings = vec![];
+    match regen_job(port, place, wait as f64 / 1000.0) {
+        Ok(r) => {
+            let list = |k: &str| r[k].as_array().cloned().unwrap_or_default();
+            let (repaired, still, skipped) = (list("repaired"), list("stillDoubled"), list("skipped"));
+            let words = |l: &[Value]| l.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+            if !still.is_empty() {
+                warnings.push(format!(
+                    "{} ProceduralModel(s) still hold every generated part twice after gate re-pointed their Generator: {}. In Studio set each one's Generator to none and back to its module (or land again)",
+                    still.len(),
+                    words(&still)
+                ));
+            }
+            if !skipped.is_empty() {
+                warnings.push(format!("{} ProceduralModel(s) hold every generated part twice but have no Generator, so gate left them: {}", skipped.len(), words(&skipped)));
+            }
+            if let Some(e) = r["error"].as_str() {
+                warnings.push(format!("gate couldn't finish repairing doubled ProceduralModels: {e}"));
+            }
+            if !jm && !repaired.is_empty() {
+                eprintln!("regenerated {} ProceduralModel(s) Team Create had generated twice", repaired.len());
+            }
+            merged["regenerated"] = json!({"doubled": r["doubled"].as_u64().unwrap_or(0), "repaired": repaired, "stillDoubled": still, "skipped": skipped});
+        }
+        Err(e) => warnings.push(format!("gate couldn't check the place for doubled ProceduralModels (Team Create Studios that both regenerated what the land changed): {e}")),
+    }
+    for w in warnings {
+        if !jm {
+            eprintln!("gate: WARNING: {w}");
+        }
+        if let Some(l) = merged["warnings"].as_array_mut() {
+            l.push(json!(w));
+        } else {
+            merged["warnings"] = json!([w]);
+        }
+    }
+}
+
+/// Runs a regen job (`POST /gate/regen`) in `place`'s Studio and waits for its one result
+/// (`{doubled, repaired, stillDoubled, skipped, error?}`).
+fn regen_job(port: u16, place: u64, settle: f64) -> Result<Value, String> {
+    let started = Instant::now();
+    let body = json!({"place": place, "settle": settle, "gate": env!("CARGO_PKG_VERSION")});
+    let mut backoff = Duration::from_millis(100);
+    let mut report = loop {
+        let (code, v) = http(port, "POST", "/gate/regen", Some(body.clone())).map_err(|e| no_serve(port, e))?;
+        if code == 200 {
+            break v;
+        }
+        if code == 404 && v["error"].as_str().is_some_and(|e| e.starts_with("no route")) {
+            return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate. Stop it and start gate serve again with this gate (and run gate plugin install, then restart Studio)"));
+        }
+        let msg = v.get("error").and_then(Value::as_str).unwrap_or("regen request refused").to_string();
+        if code == 409 && v["retry"] == true && started.elapsed() < busy_wait() {
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(2));
+            continue;
+        }
+        return Err(msg);
+    };
+    let id = report["job"].as_u64().unwrap_or(0);
+    while report["state"] == "queued" || report["state"] == "sent" {
+        std::thread::sleep(Duration::from_millis(80));
+        if started.elapsed() > APPLY_WAIT {
+            return Err("Studio hasn't answered. Check `gate status`: is the place connected and Gate on?".into());
+        }
+        report = match http(port, "GET", &format!("/gate/push?id={id}"), None) {
+            Ok((200, r)) => r,
+            Ok((_, r)) => return Err(r.get("error").and_then(Value::as_str).unwrap_or("regen job lost").to_string()),
+            Err(e) => return Err(no_serve(port, e)),
+        };
+    }
+    if let Some(e) = report["error"].as_str() {
+        return Err(e.to_string());
+    }
+    report["results"].get(0).cloned().filter(Value::is_object).ok_or_else(|| "the Gate plugin didn't answer the regen job; run gate plugin install and restart Studio".to_string())
+}
+
 /// What a lease attribute's text says, for messages.
 fn lease_words(raw: Option<&str>) -> String {
     match gate::record::parse_lease(raw) {
@@ -1402,7 +1501,7 @@ fn land(a: &LandArgs) {
     let mut out = json!({
         "dryRun": a.dry_run, "placeId": place, "branch": a.branch, "main": main, "previous": null, "previousFrom": null,
         "landed": null, "ancestry": null, "worktree": dir, "project": in_land, "warnings": [],
-        "repoId": repo_id, "repoIdFrom": repo_id_from, "record": null, "minGate": null,
+        "repoId": repo_id, "repoIdFrom": repo_id_from, "record": null, "minGate": null, "regenerated": null,
     });
     let mut warnings: Vec<String> = vec![];
 
@@ -1736,6 +1835,11 @@ fn land(a: &LandArgs) {
         land_end(jm, merged, 2, Some(why), started);
     }
     if a.dry_run || code != 0 {
+        // some of the code went in all the same: repair what Team Create doubled (lease back first)
+        if !a.dry_run && land_wrote(&merged) {
+            release_held_lease();
+            regen_after_land(a.port, place, jm, &mut merged);
+        }
         let whole = merged["wholeRefused"] == true;
         let provenance = merged["provenanceRefused"].as_u64().unwrap_or(0);
         let why = (code == 2 && !a.dry_run).then(|| if whole && provenance == 0 {
@@ -1835,6 +1939,11 @@ fn land(a: &LandArgs) {
             }
             Err(e) => land_end(jm, merged, 1, Some(&format!("landed, but couldn't set GateMinGate: {e}")), started),
         }
+    }
+    // 9. Team Create: every Studio may regenerate the ProceduralModels whose Generator module
+    // the land changed, doubling their parts. Repair them (never fails the land).
+    if land_wrote(&merged) {
+        regen_after_land(a.port, place, jm, &mut merged);
     }
     if let Some(e) = world_err {
         let why = format!("landed and recorded the code, but not the world units: {e}. Land again: it reads and merges them again");

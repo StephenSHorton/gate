@@ -1498,7 +1498,7 @@ fn connect_place_with(r: &Running, attrs: &Attrs, machine: &str, features: &[&st
 fn land(r: &Running, repo: &Path, machine: &str, args: &[&str]) -> (i32, Value, String) {
     let mut a = vec!["land"];
     a.extend(args);
-    cli_env(r, repo, &a, &[("GATE_LAND_SETTLE_MS", "0"), ("GATE_MACHINE", machine)])
+    cli_env(r, repo, &a, &[("GATE_LAND_SETTLE_MS", "0"), ("GATE_LAND_REGEN_WAIT_MS", "0"), ("GATE_MACHINE", machine)])
 }
 
 fn world_units(v: &Value) -> &Vec<Value> {
