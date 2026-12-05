@@ -2586,7 +2586,7 @@ fn first_push(gate: &Mutex<Gate>, studios: &crate::studios::Studios, id: &str, p
 
 fn respond(req: tiny_http::Request, status: u16, value: Value) {
     let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap();
-    let resp = tiny_http::Response::from_string(value.to_string()).with_status_code(status).with_header(header);
+    let resp = tiny_http::Response::from_string(value.to_string()).with_status_code(status).with_header(header).with_chunked_threshold(usize::MAX);
     let _ = req.respond(resp);
 }
 
@@ -2662,7 +2662,7 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
             match got {
                 Ok(bytes) => {
                     let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..]).unwrap();
-                    let _ = req.respond(tiny_http::Response::from_data(bytes).with_header(header));
+                    let _ = req.respond(tiny_http::Response::from_data(bytes).with_header(header).with_chunked_threshold(usize::MAX));
                 }
                 Err((status, value)) => respond(req, status, value),
             }

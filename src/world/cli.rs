@@ -13,7 +13,6 @@ use super::text::dump;
 use super::tree::Tree;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -51,17 +50,8 @@ const WARN_BYTES: usize = 4 * 1024 * 1024;
 // talking to serve
 
 pub(crate) fn http(port: u16, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
-    let no_serve = |e: std::io::Error| format!("can't reach gate serve on 127.0.0.1:{port} ({e}). Start it (gate serve) in the project's repo, or pass --port");
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(no_serve)?;
-    s.set_read_timeout(Some(Duration::from_secs(60))).map_err(no_serve)?;
-    let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
-    s.write_all(head.as_bytes()).and_then(|_| s.write_all(body)).map_err(no_serve)?;
-    let mut out = vec![];
-    s.read_to_end(&mut out).map_err(no_serve)?;
-    let split = out.windows(4).position(|w| w == b"\r\n\r\n").ok_or("gate serve sent a reply gate can't read")?;
-    let head = String::from_utf8_lossy(&out[..split]);
-    let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-    Ok((code, out[split + 4..].to_vec()))
+    crate::http1::request(port, method, path, body, Duration::from_secs(60))
+        .map_err(|e| format!("can't reach gate serve on 127.0.0.1:{port} ({e}). Start it (gate serve) in the project's repo, or pass --port"))
 }
 
 fn http_json(port: u16, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), String> {

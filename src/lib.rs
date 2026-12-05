@@ -13,6 +13,7 @@ pub mod auth;
 pub mod copies;
 pub mod deliver;
 pub mod events;
+pub mod http1;
 pub mod land;
 pub mod layout;
 pub mod mirror;

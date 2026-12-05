@@ -2008,21 +2008,10 @@ fn conflicts_text(x: &Value) -> String {
 
 /// A tiny HTTP/1.1 client for 127.0.0.1, so the CLI needs no client crate.
 fn http(port: u16, method: &str, path: &str, body: Option<Value>) -> std::io::Result<(u16, Value)> {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
     // a studio down can wait 15 s for Studio to close, then up to 10 s for the kill
-    s.set_read_timeout(Some(Duration::from_secs(60)))?;
     let body = body.map(|b| b.to_string()).unwrap_or_default();
-    write!(
-        s,
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )?;
-    let mut out = String::new();
-    s.read_to_string(&mut out)?;
-    let (head, rest) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
-    let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-    Ok((code, serde_json::from_str(rest).unwrap_or(Value::Null)))
+    let (code, rest) = gate::http1::request(port, method, path, body.as_bytes(), Duration::from_secs(60))?;
+    Ok((code, serde_json::from_slice(&rest).unwrap_or(Value::Null)))
 }
 
 // ---------------------------------------------------------------------------------------------
