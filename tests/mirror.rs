@@ -403,6 +403,11 @@ fn push_delivers_merges_and_refuses() {
     post(&r, "/gate/scripts", json!({"session": s, "scripts": scripts_of(&place)}));
     let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
     assert_eq!(v["refused"][0]["path"], "ReplicatedStorage.TS.lib.A", "{v}");
+    assert_eq!(
+        v["refused"][0]["conflicts"],
+        json!([{"line": 1, "base": "local a = 1\n", "studio": "local a = 11\n", "git": "local a = 99\n"}]),
+        "{v}"
+    );
     // only the dir op for lib goes out: this simulated Studio never reports folders
     assert_eq!(v["ops"], 1, "{v}");
     apply(&r, &s, &mut place);

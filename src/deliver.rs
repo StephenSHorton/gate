@@ -478,8 +478,8 @@ pub struct MergeClash {
 /// Long conflict markers, so a script line like `=======` never reads as one.
 const MARKER: usize = 41;
 
-/// `git merge-file --diff3`: Ok(merged) or Err with every clash, each side's text from git's
-/// own conflict markers (and the Studio line it starts at).
+/// `git merge-file`: Ok(merged) or Err with every clash, each side's text from git's own
+/// `--diff3` conflict markers (and the Studio line it starts at).
 pub fn merge3_clashes(tmp: &std::path::Path, base: &str, studio: &str, project: &str) -> Result<String, MergeClash> {
     let fail = |why: String| MergeClash { why, ..Default::default() };
     fs::create_dir_all(tmp).map_err(|e| fail(e.to_string()))?;
@@ -493,21 +493,28 @@ pub fn merge3_clashes(tmp: &std::path::Path, base: &str, studio: &str, project: 
     for (p, t) in &files {
         fs::write(p, t).map_err(|e| fail(e.to_string()))?;
     }
-    let out = Command::new("git")
-        .args(["merge-file", "-p", "--diff3", &format!("--marker-size={MARKER}")])
-        .args(["-L", "studio", "-L", "base", "-L", "project"])
-        .args(files.iter().map(|(p, _)| p))
-        .output()
-        .map_err(|e| format!("could not run git merge-file: {e}"));
-    let result = match out {
+    let merge = |extra: &[&str]| {
+        Command::new("git")
+            .args(["merge-file", "-p"])
+            .args(extra)
+            .args(["-L", "studio", "-L", "base", "-L", "project"])
+            .args(files.iter().map(|(p, _)| p))
+            .output()
+            .map_err(|e| format!("could not run git merge-file: {e}"))
+    };
+    // The merge itself, as always. Only a clash runs it again with --diff3 to show the clashes:
+    // --diff3 merges less finely, so it never decides what gets merged.
+    let result = match merge(&[]) {
         Err(e) => Err(fail(e)),
         Ok(out) => match out.status.code() {
             Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
             Some(c) if c > 0 => {
-                let text = String::from_utf8_lossy(&out.stdout);
+                let text = merge(&["--diff3", &format!("--marker-size={MARKER}")])
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
                 let (hunks, ours) = diff3_hunks(&text);
                 // git's exit code is capped (at 127); the markers aren't
-                let count = if hunks.is_empty() { c as usize } else { hunks.len() };
+                let count = (c as usize).max(hunks.len());
                 let lines = studio_lines(&files[0].0, &ours, &hunks);
                 let mut conflicts: Vec<Conflict> =
                     hunks.iter().zip(lines).map(|(h, line)| h.conflict(line)).collect();
