@@ -1987,7 +1987,11 @@ fn push_text(r: &Value, took: Duration) -> String {
                 k => k.to_string(),
             };
             let keys: Vec<&str> = op["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            let keys = if keys.is_empty() { String::new() } else { format!(" ({})", keys.join(", ")) };
+            let keys = match op["members"].as_u64() {
+                Some(n) => format!(" ({n} instances)"),
+                None if keys.is_empty() => String::new(),
+                None => format!(" ({})", keys.join(", ")),
+            };
             out += &format!("  {kind} {}{keys}\n", op["path"].as_str().unwrap_or("?"));
         }
     } else {
