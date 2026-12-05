@@ -266,6 +266,9 @@ fn outside_refs(dom: &WeakDom, root: Ref) -> Vec<Value> {
     let inside: HashSet<Ref> = subtree(dom, root).into_iter().collect();
     let mut out = vec![];
     for r in scan(dom, root) {
+        if edge_joint(dom, &inside, r) {
+            continue; // travels in the joints sidecar
+        }
         let mut props: Vec<(String, Ref)> = dom
             .get_by_ref(r)
             .unwrap()
@@ -362,9 +365,138 @@ fn path_of(dom: &WeakDom, r: Ref) -> String {
     names.join(".")
 }
 
+/// A `Weld`/`Motor6D` under `root` with a part outside it: `SerializeInstancesAsync` drops the
+/// joint whole (design 5.4), so the fake does too.
+fn edge_joint(dom: &WeakDom, inside: &HashSet<Ref>, x: Ref) -> bool {
+    let i = dom.get_by_ref(x).unwrap();
+    matches!(i.class.as_str(), "Weld" | "Motor6D")
+        && ["Part0", "Part1"].iter().any(|p| matches!(i.properties.get(&ustr(p)), Some(Variant::Ref(t)) if t.is_some() && !inside.contains(t) && dom.get_by_ref(*t).is_some()))
+}
+
 fn serialize(dom: &WeakDom, r: Ref) -> Vec<u8> {
+    let inside: HashSet<Ref> = subtree(dom, r).into_iter().collect();
     let mut out = vec![];
-    rbx_binary::to_writer(&mut out, dom, &[r]).unwrap();
+    if !inside.iter().any(|x| edge_joint(dom, &inside, *x)) {
+        rbx_binary::to_writer(&mut out, dom, &[r]).unwrap();
+        return out;
+    }
+    // copy the subtree without those joints, references inside kept, the rest nil
+    let mut copy = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let mut map: HashMap<Ref, Ref> = HashMap::new();
+    fn walk(dom: &WeakDom, inside: &HashSet<Ref>, x: Ref, copy: &mut WeakDom, parent: Ref, map: &mut HashMap<Ref, Ref>) {
+        if edge_joint(dom, inside, x) {
+            return;
+        }
+        let i = dom.get_by_ref(x).unwrap();
+        let n = copy.insert(parent, InstanceBuilder::new(i.class).with_name(i.name.clone()).with_properties(i.properties.iter().map(|(k, v)| (*k, v.clone()))));
+        map.insert(x, n);
+        for c in i.children() {
+            walk(dom, inside, *c, copy, n, map);
+        }
+    }
+    let top = copy.root_ref();
+    walk(dom, &inside, r, &mut copy, top, &mut map);
+    for (_, n) in map.clone() {
+        let props: Vec<(rbx_dom_weak::Ustr, Ref)> = copy.get_by_ref(n).unwrap().properties.iter().filter_map(|(k, v)| if let Variant::Ref(t) = v { Some((*k, *t)) } else { None }).collect();
+        for (k, t) in props {
+            let to = map.get(&t).copied().unwrap_or(Ref::none());
+            copy.get_by_ref_mut(n).unwrap().properties.insert(k, Variant::Ref(to));
+        }
+    }
+    rbx_binary::to_writer(&mut out, &copy, &[map[&r]]).unwrap();
+    out
+}
+
+fn cf_json(c: &CFrame) -> Value {
+    let o = &c.orientation;
+    let v: Vec<String> = [c.position.x, c.position.y, c.position.z, o.x.x, o.x.y, o.x.z, o.y.x, o.y.y, o.y.z, o.z.x, o.z.y, o.z.z].iter().map(|x| format!("{:e}", *x as f64)).collect();
+    json!({"t": "CF", "v": v})
+}
+
+/// The plugin at pull: the unit's joints to outside it.
+fn outside_joints(dom: &WeakDom, root: Ref) -> Vec<Value> {
+    let inside: HashSet<Ref> = subtree(dom, root).into_iter().collect();
+    let mut out = vec![];
+    for x in scan(dom, root) {
+        if !edge_joint(dom, &inside, x) {
+            continue;
+        }
+        let i = dom.get_by_ref(x).unwrap();
+        let part = |p: &str| match i.properties.get(&ustr(p)) {
+            Some(Variant::Ref(t)) if t.is_none() => String::new(),
+            Some(Variant::Ref(t)) if inside.contains(t) => format!("gid:{}", gid_of(dom, *t).unwrap()),
+            Some(Variant::Ref(t)) => path_of(dom, *t),
+            _ => String::new(),
+        };
+        let cf = |p: &str| match i.properties.get(&ustr(p)) {
+            Some(Variant::CFrame(c)) => cf_json(c),
+            _ => cf_json(&CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())),
+        };
+        out.push(json!({"class": i.class.as_str(), "name": i.name, "parent": gid_of(dom, i.parent()).unwrap(), "part0": part("Part0"), "part1": part("Part1"), "c0": cf("C0"), "c1": cf("C1"), "enabled": true}));
+    }
+    out
+}
+
+/// The plugin after a write: recorded joints whose parent lacks them are made again.
+fn restore_joints(dom: &mut WeakDom, root: Ref, joints: &Value) -> Vec<String> {
+    let ids = by_gid(dom, root);
+    let mut warnings = vec![];
+    for j in joints.as_array().into_iter().flatten() {
+        let Some(&parent) = ids.get(j["parent"].as_str().unwrap()) else {
+            warnings.push(format!("joint {}: its parent isn't in the unit", j["name"]));
+            continue;
+        };
+        let (name, class) = (j["name"].as_str().unwrap(), j["class"].as_str().unwrap());
+        if dom.get_by_ref(parent).unwrap().children().iter().any(|c| dom.get_by_ref(*c).map(|i| i.name == name && i.class.as_str() == class).unwrap_or(false)) {
+            continue;
+        }
+        let part = |x: &str| -> Option<Ref> {
+            if x.is_empty() {
+                Some(Ref::none())
+            } else if let Some(g) = x.strip_prefix("gid:") {
+                ids.get(g).copied()
+            } else {
+                resolve_path(dom, x)
+            }
+        };
+        let (Some(p0), Some(p1)) = (part(j["part0"].as_str().unwrap()), part(j["part1"].as_str().unwrap())) else {
+            warnings.push(format!("{name}: a part isn't in the place, so the joint wasn't made"));
+            continue;
+        };
+        let none = |_: &str| None;
+        let c0 = decode(&j["c0"], None, &none).unwrap();
+        let c1 = decode(&j["c1"], None, &none).unwrap();
+        dom.insert(parent, InstanceBuilder::new(class).with_name(name).with_property("Part0", p0).with_property("Part1", p1).with_property("C0", c0).with_property("C1", c1));
+    }
+    warnings
+}
+
+/// The plugin's inbound scan: references from outside `root` into the instances `gids` (and
+/// below them).
+fn inbound_refs(dom: &WeakDom, root: Ref, gids: &[Value]) -> Vec<Value> {
+    let ids = by_gid(dom, root);
+    let mut targets: HashMap<Ref, String> = HashMap::new();
+    for g in gids.iter().filter_map(Value::as_str) {
+        if let Some(&r) = ids.get(g) {
+            for d in subtree(dom, r) {
+                targets.entry(d).or_insert_with(|| g.to_string());
+            }
+        }
+    }
+    let inside: HashSet<Ref> = subtree(dom, root).into_iter().collect();
+    let mut out = vec![];
+    for d in subtree(dom, dom.root_ref()) {
+        if inside.contains(&d) {
+            continue;
+        }
+        for (k, v) in &dom.get_by_ref(d).unwrap().properties {
+            if let Variant::Ref(t) = v {
+                if let Some(g) = targets.get(t) {
+                    out.push(json!({"holder": path_of(dom, d), "property": k.as_str(), "target": g, "targetPath": path_of(dom, *t)}));
+                }
+            }
+        }
+    }
     out
 }
 
@@ -436,7 +568,7 @@ impl Place {
         }
     }
 
-    fn apply_ops(&mut self, root: Ref, ops: &[Value], file: Option<&WeakDom>) -> Vec<Value> {
+    fn apply_ops(&mut self, root: Ref, ops: &[Value], file: Option<&WeakDom>, shared: bool) -> Vec<Value> {
         let file_ids = file.map(|f| by_gid(f, f.get_by_ref(f.root_ref()).unwrap().children()[0])).unwrap_or_default();
         let mut results = vec![];
         for op in ops {
@@ -446,6 +578,28 @@ impl Place {
             let inst = live.get(gid).copied();
             let res: Result<(), String> = (|| {
                 match op["op"].as_str().unwrap() {
+                    "pair" => {
+                        if inst.is_some() {
+                            return Err("already in the unit".into());
+                        }
+                        let parent = resolve(op["parent"].as_str().unwrap()).ok_or("no parent")?;
+                        let found: Vec<Ref> = self
+                            .dom
+                            .get_by_ref(parent)
+                            .unwrap()
+                            .children()
+                            .iter()
+                            .copied()
+                            .filter(|c| {
+                                let i = self.dom.get_by_ref(*c).unwrap();
+                                i.name == op["name"].as_str().unwrap() && i.class.as_str() == op["class"].as_str().unwrap() && gid_of(&self.dom, *c).is_none()
+                            })
+                            .collect();
+                        if found.len() != 1 {
+                            return Err(format!("{} instances without a GateId there now", found.len()));
+                        }
+                        set_attr(&mut self.dom, found[0], "GateId", Some(Variant::String(gid.into())));
+                    }
                     "insert" => {
                         let (f, src) = (file.unwrap(), file_ids[gid]);
                         let parent = resolve(op["parent"].as_str().unwrap()).ok_or("no parent")?;
@@ -468,6 +622,19 @@ impl Place {
                         let new = self.dom.insert(parent, b);
                         for c in self.dom.get_by_ref(inst).unwrap().children().to_vec() {
                             self.dom.transfer_within(c, new);
+                        }
+                        if shared {
+                            // as the plugin: references from outside the unit follow the instance
+                            let inside: HashSet<Ref> = subtree(&self.dom, root).into_iter().collect();
+                            for d in subtree(&self.dom, self.dom.root_ref()) {
+                                if inside.contains(&d) {
+                                    continue;
+                                }
+                                let hits: Vec<rbx_dom_weak::Ustr> = self.dom.get_by_ref(d).unwrap().properties.iter().filter(|(_, v)| **v == Variant::Ref(inst)).map(|(k, _)| *k).collect();
+                                for k in hits {
+                                    self.dom.get_by_ref_mut(d).unwrap().properties.insert(k, Variant::Ref(new));
+                                }
+                            }
                         }
                         self.gone.insert(inst, gid.to_string());
                         self.dom.destroy(inst);
@@ -508,6 +675,10 @@ impl Place {
                     }
                     "delete" => {
                         let inst = inst.ok_or("missing")?;
+                        let i = self.dom.get_by_ref(inst).unwrap();
+                        if i.class.as_str() != op["class"].as_str().unwrap_or("") || i.name != op["name"].as_str().unwrap_or("") || gid_of(&self.dom, i.parent()).as_deref() != op["parent"].as_str() {
+                            return Err("changed meanwhile".into());
+                        }
                         self.dom.destroy(inst);
                     }
                     other => return Err(format!("unknown op {other}")),
@@ -631,7 +802,7 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
     } else if root.is_none() {
         // adopt the instance at the path on a pull
         match resolve_path(&p.dom, path) {
-            Some(at) if kind == "pull" => {
+            Some(at) if kind == "pull" || kind == "adopt" => {
                 set_attr(&mut p.dom, at, "GateUnit", Some(Variant::String(id.into())));
                 let mut t = tags_of(&p.dom, at);
                 t.push("GateUnit".into());
@@ -650,10 +821,19 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         }
         let file = if u["blob"] == true { Some(download(base, session, job, id)) } else { None };
         st.written = true;
-        r["results"] = json!(p.apply_ops(root.unwrap(), u["ops"].as_array().unwrap(), file.as_ref()));
+        r["results"] = json!(p.apply_ops(root.unwrap(), u["ops"].as_array().unwrap(), file.as_ref(), shared));
+        if shared {
+            let now = serialize(&p.dom, root.unwrap());
+            drop(p);
+            upload(base, session, job, &format!("{id}~written"), &now);
+            p = place.lock().unwrap();
+            for h in std::mem::take(&mut p.after_write) {
+                h(&mut p);
+            }
+        }
     }
     let root = root.unwrap();
-    if kind == "pull" {
+    if kind == "pull" || kind == "adopt" {
         let all = scan(&p.dom, root);
         let index: HashMap<Ref, i64> = all.iter().enumerate().map(|(i, r)| (*r, i as i64)).collect();
         let nodes: Vec<Value> = all
@@ -690,6 +870,7 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
             }
         }
         r["refs"] = json!(refs);
+        r["joints"] = json!(outside_joints(&p.dom, root));
         r["warnings"] = json!(warnings);
     }
     st.root = Some(root);
@@ -703,11 +884,17 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     let root = st.root.unwrap();
     let mut p = place.lock().unwrap();
     if kind == "apply" {
-        let w = point_refs(&mut p.dom, root, &u["refs"], st.refs_only);
+        let mut w = if st.refs_only { vec![] } else { restore_joints(&mut p.dom, root, &u["joints"]) };
+        w.extend(point_refs(&mut p.dom, root, &u["refs"], st.refs_only));
         r["refWarnings"] = json!(w);
     }
     if st.refs_only {
         return;
+    }
+    if kind == "read" && shared {
+        if let Some(list) = u["inbound"].as_array().filter(|l| !l.is_empty()) {
+            r["inbound"] = json!(inbound_refs(&p.dom, root, list));
+        }
     }
     if st.written && std::mem::take(&mut p.fail_finish) {
         *r = json!({"unit": id, "error": "uploading unit failed", "written": true});
@@ -1058,7 +1245,7 @@ fn world_jobs_go_only_into_copies_with_a_world_plugin() {
     post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
     let (code, v) = post(&r.base, "/gate/world", json!({"place": 1, "shared": true, "kind": "read", "units": []}));
     assert_eq!(code, 409, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("can't land owned units"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("can't land world units"), "{v}");
     // a copy whose plugin predates world
     let place = Arc::new(Mutex::new(Place::new()));
     let _p = Plugin::run(&r.base, &connect(&r, "old", &["test"]), place);
@@ -1237,6 +1424,10 @@ fn ref_prop(p: &Place, path: &str, prop: &str) -> Ref {
     }
 }
 
+fn p_at(p: &Mutex<Place>, path: &str) -> Ref {
+    p.lock().unwrap().at(path)
+}
+
 fn record(attrs: &Attrs) -> Value {
     let a = attrs.lock().unwrap();
     let (_, text) = a.iter().find(|(k, _)| k.starts_with("GateLanded_")).expect("no landed record");
@@ -1334,36 +1525,58 @@ fn owned_units_land_whole_into_the_shared_place_and_a_persons_edit_is_refused() 
     }
     sign_change(&r, &repo, &copy, [0, 200, 0]);
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
-    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("replaced")), "{v}");
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("merged")), "{v}");
     assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 200, 0)));
 
-    // a person's edit in the shared place: that unit is refused (exit 2), the code still lands
+    // a person's edit in the shared place on another property: merged, the code lands too
     shared.lock().unwrap().set("Workspace.Shelf.Sign", "Anchored", Variant::Bool(false));
-    std::fs::write(repo.join("out/A.luau"), "return 'b'\n").unwrap();
+    std::fs::write(repo.join("out/A.luau"), "return 'b'
+").unwrap();
     git(&repo, &["commit", "-qam", "code b"]);
     sign_change(&r, &repo, &copy, [0, 0, 200]);
     let main = git(&repo, &["rev-parse", "main"]).trim().to_string();
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
-    assert_eq!(code, 2, "{v}");
+    assert_eq!((code, world_units(&v)[0]["state"].as_str(), v["landed"].as_str()), (0, Some("merged"), Some(main.as_str())), "{v}");
+    assert!(world_units(&v)[0]["kept"].to_string().contains("Anchored true -> false"), "{v}");
+    assert!(v["warnings"].to_string().contains("1 live edit(s) your copy didn't have"), "{v}");
+    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 0, 200)));
+    {
+        let p = shared.lock().unwrap();
+        assert_eq!(p.dom.get_by_ref(p.at("Workspace.Shelf.Sign")).unwrap().properties.get(&ustr("Anchored")), Some(&Variant::Bool(false)), "the person's edit was lost");
+    }
+
+    // the same property changed live and in main: the whole land is refused, code included,
+    // with three values
+    shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(1, 1, 1)));
+    std::fs::write(repo.join("out/A.luau"), "return 'c'
+").unwrap();
+    git(&repo, &["commit", "-qam", "code c"]);
+    sign_change(&r, &repo, &copy, [2, 2, 2]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("nothing written (code included)"), "{v}");
+    assert!(v.get("job").is_none_or(Value::is_null), "the code was pushed: {v}");
+    assert_eq!(record(&attrs)["sha"].as_str(), Some(main.as_str()), "the record moved");
     let u = &world_units(&v)[0];
     assert_eq!(u["state"], "refused", "{v}");
-    assert!(u["changes"].to_string().contains("Shelf.Sign: Anchored true -> false"), "{v}");
-    assert!(v["error"].as_str().unwrap().contains("1 owned unit(s) didn't land"), "{v}");
-    assert_eq!(v["landed"].as_str(), Some(main.as_str()), "the code didn't land: {v}");
-    assert_eq!(record(&attrs)["sha"].as_str(), Some(main.as_str()));
-    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 200, 0)), "a refused unit was written");
-    // landing again retries just the unit (the code is in already), still refused
-    // every land's JSON has `state`, a units-only land too (live W4a test: it had none): the
-    // record moved (`done`), though the unit was refused
-    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
-    assert_eq!((code, v["codeAlreadyLanded"].as_bool(), world_units(&v)[0]["state"].as_str()), (2, Some(true), Some("refused")), "{v}");
-    assert_eq!((v["state"].as_str(), v["landed"].as_str(), v.get("job")), (Some("done"), Some(main.as_str()), None), "{v}");
+    let c = &u["conflicts"][0];
+    assert_eq!((c["prop"].as_str(), c["base"].as_str(), c["ours"].as_str(), c["live"].as_str()), (Some("Color"), Some("RGB(0, 0, 200)"), Some("RGB(2, 2, 2)"), Some("RGB(1, 1, 1)")), "{v}");
+    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(1, 1, 1)), "a refused unit was written");
     let (code, v, _) = land(&r, &repo, "PC-A", &["--dry-run"]);
-    assert_eq!((code, v["codeAlreadyLanded"].as_bool(), v["state"].as_str()), (2, Some(true), Some("planned")), "{v}");
-    // --replace with the person's yes lands it over the edit
+    assert_eq!((code, v["state"].as_str()), (2, Some("planned")), "{v}");
+    // --take-ours settles that one property main's way (the person's yes)
+    let gid = c["gid"].as_str().unwrap().to_string();
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--take-ours", "nope/x.Color"]);
+    assert_eq!((code, v["state"].as_str()), (1, Some("failed")), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--take-ours", &format!("shelf/{gid}.Color")]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(2, 2, 2)));
+
+    // --replace with the person's yes lands main's file whole over a person's edit
+    shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(1, 1, 1)));
     let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "nope"]);
     assert_eq!((code, v["state"].as_str()), (1, Some("failed")), "{v}");
-    assert!(v["error"].as_str().unwrap().contains("owned: shelf"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("units: shelf"), "{v}");
     let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
     assert_eq!((code, v["codeAlreadyLanded"].as_bool(), v["state"].as_str()), (0, Some(true), Some("done")), "{v}");
     assert_eq!((world_units(&v)[0]["state"].as_str(), world_units(&v)[0]["overEdits"].as_bool()), (Some("replaced"), Some(true)), "{v}");
@@ -1444,11 +1657,11 @@ fn a_second_pc_lands_on_top_of_the_first_ones_stamp() {
     let (code, v, _) = land(&rb, &repo_b, "PC-B", &[]);
     assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "PC-B didn't see PC-A's stamp: {v}");
 
-    // a new shelf in main, landed from PC-B: a replace over PC-A's land, not a person's edit
+    // a new shelf in main, landed from PC-B: merged over PC-A's land, not a person's edit
     sign_change(&r, &repo, &copy, [0, 200, 0]);
     git(&repo_b, &["pull", "-q", "--ff-only"]);
     let (code, v, _) = land(&rb, &repo_b, "PC-B", &[]);
-    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("replaced")), "{v}");
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("merged")), "{v}");
     assert_eq!(record(&attrs)["by"]["machine"], "PC-B");
     assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 200, 0)));
     // and PC-A sees PC-B's
@@ -1508,18 +1721,20 @@ fn owned_units_land_one_by_one_and_references_between_them_hold() {
     }
     assert!(!v["warnings"].to_string().contains("isn't in the place"), "{v}");
 
-    // only the shelf changes: the board isn't landed, but its reference into the replaced shelf
-    // is pointed at the new sign (not left on the destroyed one)
+    // only the shelf changes: the board isn't landed, and its reference into the shelf holds
+    // (merged in place: the sign is the same instance)
+    let sign = shared.lock().unwrap().at("Workspace.Shelf.Sign");
     sign_change(&r, &repo, &copy, [0, 200, 0]);
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
-    assert_eq!((code, world_units(&v).len(), unit_state(&v, "shelf")["state"].as_str()), (0, 1, Some("replaced")), "{v}");
+    assert_eq!((code, world_units(&v).len(), unit_state(&v, "shelf")["state"].as_str()), (0, 1, Some("merged")), "{v}");
+    assert_eq!(shared.lock().unwrap().at("Workspace.Shelf.Sign"), sign, "the sign isn't the same instance");
     {
         let p = shared.lock().unwrap();
         assert_eq!(ref_prop(&p, "Workspace.Board.Link", "Value"), p.at("Workspace.Shelf.Sign"), "the board's reference broke when the shelf was replaced");
     }
     let board_stamp = record(&attrs)["world"]["units"]["board"].clone();
 
-    // a person edits the board; main changes both: board refused, shelf replaced, exit 2
+    // a person edits the board's plank on another property; main changes both units: merged
     shared.lock().unwrap().set("Workspace.Board.Plank", "Anchored", Variant::Bool(false));
     copy.lock().unwrap().set("Workspace.Board.Plank", "Color", Variant::Color3uint8(Color3uint8::new(1, 2, 3)));
     let (code, v, _) = cli(&r, &repo, &["world", "pull", "board"]);
@@ -1527,16 +1742,38 @@ fn owned_units_land_one_by_one_and_references_between_them_hold() {
     git(&repo, &["commit", "-qam", "plank"]);
     sign_change(&r, &repo, &copy, [0, 0, 200]);
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((unit_state(&v, "board")["state"].as_str(), unit_state(&v, "shelf")["state"].as_str()), (Some("merged"), Some("merged")), "{v}");
+
+    // a land that partly clashes: the plank's colour changed live and in main, the sign only in
+    // main. Refused whole by default (nothing written, code included); --partial lands the shelf
+    shared.lock().unwrap().set("Workspace.Board.Plank", "Color", Variant::Color3uint8(Color3uint8::new(9, 9, 9)));
+    copy.lock().unwrap().set("Workspace.Board.Plank", "Color", Variant::Color3uint8(Color3uint8::new(4, 5, 6)));
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "board"]);
+    assert_eq!(code, 0, "{v}");
+    std::fs::write(repo.join("out/A.luau"), "return 'partial'\n").unwrap();
+    git(&repo, &["commit", "-qam", "plank again"]);
+    sign_change(&r, &repo, &copy, [0, 50, 0]);
+    let before = record(&attrs);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    assert_eq!((unit_state(&v, "board")["state"].as_str(), unit_state(&v, "shelf")["state"].as_str()), (Some("refused"), Some("planned")), "{v}");
+    assert_eq!(record(&attrs), before, "a refused land moved the record");
+    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 0, 200)), "a refused land wrote the shelf");
+    let board_stamp = before["world"]["units"]["board"].clone();
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--partial"]);
     assert_eq!(code, 2, "{v}");
-    assert_eq!((unit_state(&v, "board")["state"].as_str(), unit_state(&v, "shelf")["state"].as_str()), (Some("refused"), Some("replaced")), "{v}");
+    assert_eq!((unit_state(&v, "board")["state"].as_str(), unit_state(&v, "shelf")["state"].as_str()), (Some("refused"), Some("merged")), "{v}");
     let rec = record(&attrs);
+    let main = git(&repo, &["rev-parse", "main"]).trim().to_string();
     let shelf_blob = git(&repo, &["rev-parse", "HEAD:world/units/shelf.rbxm"]).trim().to_string();
-    assert_eq!(rec["world"]["units"]["shelf"]["blob"].as_str(), Some(shelf_blob.as_str()), "{rec}");
+    assert_eq!((rec["sha"].as_str(), rec["world"]["units"]["shelf"]["blob"].as_str()), (Some(main.as_str()), Some(shelf_blob.as_str())), "{rec}");
     assert_eq!(rec["world"]["units"]["board"], board_stamp, "a refused unit's stamp moved");
-    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 0, 200)));
+    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 50, 0)));
     {
         let p = shared.lock().unwrap();
-        assert_eq!(ref_prop(&p, "Workspace.Board.Link", "Value"), p.at("Workspace.Shelf.Sign"), "a refused unit's reference into a replaced one");
+        assert_eq!(p.dom.get_by_ref(p.at("Workspace.Board.Plank")).unwrap().properties.get(&ustr("Color")), Some(&Variant::Color3uint8(Color3uint8::new(9, 9, 9))), "the refused unit was written");
+        assert_eq!(ref_prop(&p, "Workspace.Board.Link", "Value"), p.at("Workspace.Shelf.Sign"));
     }
     let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "board"]);
     assert_eq!((code, unit_state(&v, "board")["state"].as_str()), (0, Some("replaced")), "{v}");
@@ -1549,17 +1786,33 @@ fn owned_units_land_one_by_one_and_references_between_them_hold() {
         p.set("Workspace.Shelf", "Generator", Variant::Ref(m));
     }
     sign_change(&r, &repo, &copy, [7, 7, 7]);
+    // main didn't change the reference: the person's re-point is kept
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
-    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
-    assert!(unit_state(&v, "shelf")["changes"].to_string().contains("ReplicatedStorage.Generators.Shelf -> ReplicatedStorage.Generators.Other"), "{v}");
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
     {
         let p = shared.lock().unwrap();
         assert_eq!(ref_prop(&p, "Workspace.Shelf", "Generator"), p.at("ReplicatedStorage.Generators.Other"), "the person's reference was overwritten");
     }
+    // main re-points it too, elsewhere: a clash on the reference
+    {
+        let mut p = copy.lock().unwrap();
+        let gens = p.at("ReplicatedStorage.Generators");
+        let m = p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name("Third"));
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(m));
+    }
+    let gens = p_at(&shared, "ReplicatedStorage.Generators");
+    shared.lock().unwrap().dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name("Third"));
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "shelf"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["commit", "-qam", "third"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
+    let c = &unit_state(&v, "shelf")["conflicts"][0];
+    assert_eq!((c["prop"].as_str(), c["base"].as_str(), c["ours"].as_str(), c["live"].as_str()), (Some("Generator"), Some("ReplicatedStorage.Generators.Shelf"), Some("ReplicatedStorage.Generators.Third"), Some("ReplicatedStorage.Generators.Other")), "{v}");
     let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("replaced")), "{v}");
     let p = shared.lock().unwrap();
-    assert_eq!(ref_prop(&p, "Workspace.Shelf", "Generator"), p.at("ReplicatedStorage.Generators.Shelf"));
+    assert_eq!(ref_prop(&p, "Workspace.Shelf", "Generator"), p.at("ReplicatedStorage.Generators.Third"));
 }
 
 #[test]
@@ -1580,7 +1833,7 @@ fn a_land_never_takes_over_what_it_didnt_put_at_the_path() {
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
     assert!(unit_state(&v, "shelf")["error"].as_str().unwrap().contains("doesn't manage"), "{v}");
     // --replace never takes it over either
-    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init", "--replace"]);
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
     {
         let p = shared.lock().unwrap();
@@ -1594,16 +1847,17 @@ fn a_land_never_takes_over_what_it_didnt_put_at_the_path() {
         paste(&mut p, &repo, "shelf", "Workspace");
         p.set("Workspace.Shelf.Sign", "Anchored", Variant::Bool(false));
     }
-    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
-    assert_eq!((code, v["codeAlreadyLanded"].as_bool(), unit_state(&v, "shelf")["state"].as_str()), (2, Some(true), Some("refused")), "{v}");
+    // (a refused land writes nothing, the code neither: the place still has no record)
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, v["codeAlreadyLanded"].as_bool(), unit_state(&v, "shelf")["state"].as_str()), (2, Some(false), Some("refused")), "{v}");
     assert!(unit_state(&v, "shelf")["error"].as_str().unwrap().contains("no land of this repo"), "{v}");
-    assert!(record(&attrs)["world"]["units"]["shelf"].is_null());
+    assert!(attrs.lock().unwrap().keys().all(|k| !k.starts_with("GateLanded_")));
     // exactly main's file: stamped, nothing written
     {
         let mut p = shared.lock().unwrap();
         p.set("Workspace.Shelf.Sign", "Anchored", Variant::Bool(true));
     }
-    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("alreadyThere")), "{v}");
     assert_eq!(record(&attrs)["world"]["units"]["shelf"]["path"], "Workspace.Shelf");
 }
@@ -1615,48 +1869,65 @@ fn edits_racing_a_land_are_never_stamped_as_gates() {
     let shared = Arc::new(Mutex::new(Place::new()));
     add_generator(&mut shared.lock().unwrap());
     let attrs: Attrs = Arc::default();
-    // an old plugin without worldLand: the code lands, the units don't (exit 1)
+    // an old plugin without worldLand: the world plan can't read, so nothing lands (exit 1)
     let ps = Plugin::shared(&r.base, &connect_place_with(&r, &attrs, "PC-A", &["test", "world"]), shared.clone(), attrs.clone());
     let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
     assert_eq!(code, 1, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("retries just those"), "{v}");
-    let main = git(&repo, &["rev-parse", "main"]).trim().to_string();
-    assert_eq!(record(&attrs)["sha"].as_str(), Some(main.as_str()));
-    assert!(record(&attrs)["world"].is_null());
+    assert!(v["error"].as_str().unwrap().contains("Nothing was written") && v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
+    assert!(attrs.lock().unwrap().keys().all(|k| !k.starts_with("GateLanded_")), "the record moved");
     drop(ps);
     let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
-    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
-    assert_eq!((code, v["codeAlreadyLanded"].as_bool(), unit_state(&v, "shelf")["state"].as_str()), (0, Some(true), Some("inserted")), "{v}");
-    let stamp = record(&attrs)["world"]["units"]["shelf"].clone();
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, v["codeAlreadyLanded"].as_bool(), unit_state(&v, "shelf")["state"].as_str()), (0, Some(false), Some("inserted")), "{v}");
 
-    // a person edits between gate's read and its write: not applied, stamp unchanged
+    // a person edits another property between gate's read and its write: the unit is read and
+    // planned again, and lands merged
     shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| p.set("Workspace.Shelf.Sign", "Anchored", Variant::Bool(false))));
     sign_change(&r, &repo, &copy, [0, 200, 0]);
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
-    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("notApplied")), "{v}");
-    assert!(unit_state(&v, "shelf")["error"].as_str().unwrap().contains("nothing of shelf was written"), "{v}");
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 200, 0)));
+    {
+        let p = shared.lock().unwrap();
+        assert_eq!(p.dom.get_by_ref(p.at("Workspace.Shelf.Sign")).unwrap().properties.get(&ustr("Anchored")), Some(&Variant::Bool(false)));
+    }
+
+    // ... the same property: refused at the second plan (the code is in already), stamp unchanged
+    let stamp = record(&attrs)["world"]["units"]["shelf"].clone();
+    shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| p.set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(3, 3, 3)))));
+    std::fs::write(repo.join("out/A.luau"), "return 'race'
+").unwrap();
+    git(&repo, &["commit", "-qam", "race"]);
+    sign_change(&r, &repo, &copy, [0, 0, 200]);
+    let main = git(&repo, &["rev-parse", "main"]).trim().to_string();
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str(), v["landed"].as_str()), (2, Some("refused"), Some(main.as_str())), "{v}");
+    assert_eq!(record(&attrs)["world"]["units"]["shelf"], stamp);
+    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(3, 3, 3)));
+    let gid = unit_state(&v, "shelf")["conflicts"][0]["gid"].as_str().unwrap().to_string();
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--take-ours", &format!("shelf/{gid}.Color")]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+
+    // someone writes a property gate just wrote, while gate waits to read it back: contended,
+    // the old stamp stays, and the next land shows the clash
+    let stamp = record(&attrs)["world"]["units"]["shelf"].clone();
+    shared.lock().unwrap().after_write.push(Box::new(|p: &mut Place| p.set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(8, 8, 8)))));
+    sign_change(&r, &repo, &copy, [5, 5, 5]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("contended")), "{v}");
+    let c = &unit_state(&v, "shelf")["contended"][0];
+    assert_eq!((c["prop"].as_str(), c["ours"].as_str(), c["now"].as_str()), (Some("Color"), Some("RGB(5, 5, 5)"), Some("RGB(8, 8, 8)")), "{v}");
     assert_eq!(record(&attrs)["world"]["units"]["shelf"], stamp);
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
-    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
-    assert_eq!(code, 0, "{v}");
-
-    // a person edits while gate reads the unit back: the stamp is what gate wrote, so the next
-    // land refuses and shows that edit
-    shared.lock().unwrap().after_write.push(Box::new(|p: &mut Place| p.set("Workspace.Shelf.Sign", "Anchored", Variant::Bool(false))));
-    sign_change(&r, &repo, &copy, [0, 0, 200]);
-    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
-    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("changedDuringLand")), "{v}");
-    assert!(unit_state(&v, "shelf")["changes"].to_string().contains("Anchored true -> false"), "{v}");
-    sign_change(&r, &repo, &copy, [5, 5, 5]);
-    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
-    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
-    assert!(unit_state(&v, "shelf")["changes"].to_string().contains("Anchored true -> false"), "{v}");
-    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
-    assert_eq!(code, 0, "{v}");
+    assert!(unit_state(&v, "shelf")["conflicts"].to_string().contains("RGB(8, 8, 8)"), "{v}");
+    // an edit to another property while gate reads back is just kept
+    shared.lock().unwrap().after_write.push(Box::new(|p: &mut Place| p.set("Workspace.Shelf.Sign", "Anchored", Variant::Bool(true))));
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--take-ours", &format!("shelf/{gid}")]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
 
     // written, then the read-back failed: unstamped (never "nothing was written"); the next
-    // land finds main's file there and stamps it
+    // land finds main's values there and stamps it
     let before = record(&attrs)["world"]["units"]["shelf"].clone();
     shared.lock().unwrap().fail_finish = true;
     sign_change(&r, &repo, &copy, [6, 6, 6]);
@@ -1667,6 +1938,14 @@ fn edits_racing_a_land_are_never_stamped_as_gates() {
     assert_eq!(record(&attrs)["world"]["units"]["shelf"], before);
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("alreadyThere")), "{v}");
+
+    // a whole-unit replace raced by an edit during the read-back: changedDuringLand (the edit
+    // stays and merges next time)
+    shared.lock().unwrap().after_write.push(Box::new(|p: &mut Place| p.set("Workspace.Shelf.Sign", "Anchored", Variant::Bool(false))));
+    sign_change(&r, &repo, &copy, [7, 7, 7]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("changedDuringLand")), "{v}");
+    assert!(unit_state(&v, "shelf")["changes"].to_string().contains("Anchored true -> false"), "{v}");
 }
 
 #[test]

@@ -256,6 +256,15 @@ fn pull_units(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], pick
             None => world.load_refs(&u.id)?,
         };
         world.save_refs(&u.id, &refs)?;
+        // joints to outside the unit: serialization drops them whole, so the sidecar keeps them
+        let joints: Vec<super::files::Joint> = match r.get("joints") {
+            Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's joints for {} didn't read ({e}); run gate plugin install", u.id))?,
+            None => world.load_joints(&u.id)?,
+        };
+        world.save_joints(&u.id, &joints)?;
+        for j in &joints {
+            warnings.push(format!("{}: {} {} joins {} and {} across the unit's edge: it travels in units/{}.joints.json, not in the rbxm", u.id, j.class, j.name, j.part0, j.part1, u.id));
+        }
         if tree.nodes.len() > WARN_INSTANCES || bytes.len() > WARN_BYTES {
             warnings.push(format!("unit {} is {} instances, {} bytes: serializing it freezes a Studio for the land; split it into smaller units", u.id, tree.nodes.len(), bytes.len()));
         }
@@ -272,7 +281,7 @@ fn pull_units(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], pick
         }
         out.push(json!({
             "id": u.id, "state": if same { "unchanged" } else { "pulled" }, "file": file, "bytes": bytes.len(), "hash": tree.hash,
-            "instances": tree.nodes.len(), "idsSet": r["idsSet"], "changes": texts(&changed), "refs": refs, "derived": tree.derived_count(),
+            "instances": tree.nodes.len(), "idsSet": r["idsSet"], "changes": texts(&changed), "refs": refs, "joints": joints, "derived": tree.derived_count(),
         }));
     }
     Ok((out, warnings))
@@ -481,6 +490,7 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
         let mut warnings: Vec<String> = vec![];
         for (u, live) in &lives {
             let refs = world.load_refs(&u.id)?;
+            let joints = world.load_joints(&u.id)?;
             let Some((ours_bytes, ours)) = read_tree(&world.unit_file(&u.id))? else {
                 units.push(json!({"id": u.id, "state": "missing", "error": format!("{} has no file in the worktree ({}): gate world pull {} first", u.id, world.unit_file(&u.id).display(), u.id)}));
                 continue;
@@ -491,7 +501,7 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
                     continue;
                 }
                 units.push(json!({"id": u.id, "state": "planned", "ops": 1, "plan": [format!("insert the whole unit at {}", u.path)]}));
-                work.push(Work { spec: json!({"id": u.id, "path": u.path, "insertUnit": true, "ops": [], "refs": refs}), blob: true, ours: ours_bytes });
+                work.push(Work { spec: json!({"id": u.id, "path": u.path, "insertUnit": true, "ops": [], "refs": refs, "joints": joints}), blob: true, ours: ours_bytes });
                 continue;
             }
             let live_bytes = live.bytes.clone().unwrap_or_default();
@@ -516,7 +526,7 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
             };
             units.push(json!({"id": u.id, "state": "planned", "ops": p.ops.len().max(usize::from(p.whole.is_some())), "whole": p.whole, "plan": words}));
             work.push(Work {
-                spec: json!({"id": u.id, "path": u.path, "ops": p.ops, "whole": p.whole.is_some(), "expectFp": live.fp, "refs": refs}),
+                spec: json!({"id": u.id, "path": u.path, "ops": p.ops, "whole": p.whole.is_some(), "expectFp": live.fp, "refs": refs, "joints": if p.whole.is_some() { json!(joints) } else { json!([]) }}),
                 blob: p.needs_blob(),
                 ours: ours_bytes,
             });
@@ -537,7 +547,7 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
             })
             .map(|w| {
                 let id = w.spec["id"].as_str().unwrap_or("");
-                Work { spec: json!({"id": id, "path": w.spec["path"], "ops": [], "whole": true, "expectFp": first[id].fp, "refs": w.spec["refs"]}), blob: true, ours: w.ours.clone() }
+                Work { spec: json!({"id": id, "path": w.spec["path"], "ops": [], "whole": true, "expectFp": first[id].fp, "refs": w.spec["refs"], "joints": world.load_joints(id).unwrap_or_default()}), blob: true, ours: w.ours.clone() }
             })
             .collect();
         let second = if again.is_empty() { BTreeMap::new() } else { apply(ctx.port, &copy, &again)? };
@@ -682,7 +692,7 @@ pub(crate) fn apply_job(port: u16, target: &Value, kind: &str, work: &[Work]) ->
 }
 
 /// An op in words, for `--dry-run`.
-fn op_words(o: &Value) -> String {
+pub(crate) fn op_words(o: &Value) -> String {
     let gid = o["gid"].as_str().unwrap_or("?");
     let path = o["path"].as_str().unwrap_or(gid);
     match o["op"].as_str().unwrap_or("") {
@@ -693,6 +703,7 @@ fn op_words(o: &Value) -> String {
         "set" => format!("set {gid}.{}", o["prop"].as_str().unwrap_or("?")),
         "attr" => format!("set attribute {gid}@{}", o["name"].as_str().unwrap_or("?")),
         "tags" => format!("set tags of {gid} to {}", o["value"]),
+        "pair" => format!("give {path} (added by hand in the shared place too) main's id {gid}"),
         other => format!("{other} {path}"),
     }
 }

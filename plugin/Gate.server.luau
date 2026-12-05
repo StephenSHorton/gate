@@ -1362,6 +1362,8 @@ local REF_PROPS = { "Part0", "Part1", "PrimaryPart", "Attachment0", "Attachment1
 -- parent class -> child class whose subtree is derived (src/world/tree.rs DERIVED)
 local DERIVED = { ProceduralModel = { GeneratedFolder = true } }
 
+local repointInbound: (Instance, Instance, Instance) -> ()
+
 local function derivedRoot(i: Instance): boolean
 	local p = i.Parent
 	local kids = p and DERIVED[p.ClassName]
@@ -1703,9 +1705,136 @@ local function gidOf(i: Instance?): string?
 	return if type(g) == "string" then g else nil
 end
 
+-- References from instances outside the unit (anywhere in the place) to the instances with
+-- GateIds `gids` or anything under them: {holder, property, target = gid, targetPath}. Walks the
+-- place, yielding now and then (a read job); only asked for when a land deletes or replaces.
+local function inboundRefs(root: Instance, gids: { string }): { any }
+	local live = byGid(root)
+	local targets: { [Instance]: string } = {}
+	for _, g in gids do
+		local inst = live[g]
+		if inst then
+			targets[inst] = g
+			for _, d in inst:GetDescendants() do
+				targets[d] = targets[d] or g
+			end
+		end
+	end
+	local out = {}
+	local ok, all = pcall(function()
+		return game:GetDescendants()
+	end)
+	if not ok then
+		return out
+	end
+	for n, d in all do
+		if n % 4000 == 0 then
+			task.wait()
+		end
+		if d ~= root and not d:IsDescendantOf(root) then
+			for _, prop in REF_PROPS do
+				local okRead, v = pcall(function()
+					return (d :: any)[prop]
+				end)
+				if okRead and typeof(v) == "Instance" and targets[v] then
+					table.insert(out, { holder = pathOf(d), property = prop, target = targets[v], targetPath = pathOf(v) })
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- Points every reference from outside the unit at `old` to `new` (a replace keeps them; no yield).
+repointInbound = function(root: Instance, old: Instance, new: Instance)
+	local ok, all = pcall(function()
+		return game:GetDescendants()
+	end)
+	if not ok then
+		return
+	end
+	for _, d in all do
+		if d ~= root and not d:IsDescendantOf(root) then
+			for _, prop in REF_PROPS do
+				pcall(function()
+					if (d :: any)[prop] == old then
+						(d :: any)[prop] = new
+					end
+				end)
+			end
+		end
+	end
+end
+
+local function cfText(cf: CFrame): any
+	local v = {}
+	for _, x in { cf:GetComponents() } do
+		table.insert(v, string.format("%.17g", x))
+	end
+	return { t = "CF", v = v }
+end
+
+-- Makes again the recorded joints whose parent is in the unit and holds no joint of that name
+-- and class (an inserted instance comes without them). Returns warnings.
+local function restoreJoints(root: Instance, joints: any): { string }
+	local warnings = {}
+	if type(joints) ~= "table" then
+		return warnings
+	end
+	local live = byGid(root)
+	local function part(x: string): (Instance?, boolean)
+		if x == "" then
+			return nil, true
+		end
+		local g = string.match(x, "^gid:(.*)$")
+		if g then
+			return live[g], live[g] ~= nil
+		end
+		local t = resolveUnitPath(x)
+		return t, t ~= nil
+	end
+	for _, j in joints do
+		local parent = live[tostring(j.parent)]
+		if not parent then
+			table.insert(warnings, "joint " .. tostring(j.name) .. ": its parent " .. tostring(j.parent) .. " isn't in the unit")
+			continue
+		end
+		local have = false
+		for _, c in parent:GetChildren() do
+			if c.Name == j.name and c.ClassName == j.class then
+				have = true
+			end
+		end
+		if have then
+			continue
+		end
+		local p0, ok0 = part(tostring(j.part0))
+		local p1, ok1 = part(tostring(j.part1))
+		if not (ok0 and ok1) then
+			table.insert(warnings, pathOf(parent) .. "." .. tostring(j.name) .. ": " .. (if ok0 then tostring(j.part1) else tostring(j.part0)) .. " isn't in the place, so the joint wasn't made")
+			continue
+		end
+		local ok, err = pcall(function()
+			local w = Instance.new(j.class) :: any
+			w.Name = j.name
+			w.C0 = decodeValue(j.c0, live)
+			w.C1 = decodeValue(j.c1, live)
+			w.Part0 = p0
+			w.Part1 = p1
+			w.Enabled = j.enabled ~= false
+			w.Parent = parent
+		end)
+		if not ok then
+			table.insert(warnings, pathOf(parent) .. "." .. tostring(j.name) .. ": " .. cleanMessage(err))
+		end
+	end
+	return warnings
+end
+
 -- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes;
 -- the assembly sets together with the joints off). Returns one result per op.
-local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { any }
+local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shared: boolean?): { any }
+	local here = if shared then "the place" else here .. ""
 	local live = byGid(root)
 	local file = if ours then byGid(ours) else {}
 	local results = {}
@@ -1720,7 +1849,7 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { a
 	local function setOne(op: any): string?
 		local inst = live[op.gid]
 		if not inst then
-			return "not in the copy's unit"
+			return "not in " .. here .. "'s unit"
 		end
 		local okRead, cur = pcall(function()
 			return (inst :: any)[op.prop]
@@ -1730,22 +1859,42 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { a
 		end
 		-- `any`: the copy's file has no value for it (decodeValue doesn't know `any`)
 		if op.expect.t ~= "any" and not sameAs(cur, op.expect, decodeValue(op.expect, live)) then
-			return op.prop .. " changed in the copy meanwhile"
+			return op.prop .. " changed in " .. here .. " meanwhile"
 		end
 		return nil
 	end
 	local function one(op: any): string?
 		local kind = op.op
 		local inst = live[op.gid]
-		if kind == "insert" then
+		if kind == "pair" then
+			-- the instance a person added by hand that main has too: it takes main's id
 			if inst then
-				return "already in the copy's unit"
+				return "already in " .. here .. "'s unit"
+			end
+			local parent = live[op.parent]
+			if not parent then
+				return "its parent " .. tostring(op.parent) .. " isn't in " .. here .. "'s unit"
+			end
+			local found = {}
+			for _, c in parent:GetChildren() do
+				if c.Name == op.name and c.ClassName == op.class and c:GetAttribute(GATE_ID) == nil then
+					table.insert(found, c)
+				end
+			end
+			if #found ~= 1 then
+				return #found .. " instances without a GateId are at " .. pathOf(parent) .. "." .. tostring(op.name) .. " now (the plan read 1)"
+			end
+			found[1]:SetAttribute(GATE_ID, op.gid)
+			live[op.gid] = found[1]
+		elseif kind == "insert" then
+			if inst then
+				return "already in " .. here .. "'s unit"
 			end
 			local src, parent = file[op.gid], live[op.parent]
 			if not src then
 				return "the file has no instance " .. op.gid
 			elseif not parent then
-				return "its parent " .. tostring(op.parent) .. " isn't in the copy's unit"
+				return "its parent " .. tostring(op.parent) .. " isn't in " .. here .. "'s unit"
 			end
 			local c = src:Clone()
 			if not c then
@@ -1754,14 +1903,14 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { a
 			c.Parent = parent
 			track(c)
 		elseif not inst then
-			return "not in the copy's unit"
+			return "not in " .. here .. "'s unit"
 		elseif kind == "move" then
 			if gidOf(inst.Parent) ~= op.expect then
-				return "moved in the copy meanwhile"
+				return "moved in " .. here .. " meanwhile"
 			end
 			local parent = live[op.parent]
 			if not parent then
-				return "the new parent " .. tostring(op.parent) .. " isn't in the copy's unit"
+				return "the new parent " .. tostring(op.parent) .. " isn't in " .. here .. "'s unit"
 			end
 			inst.Parent = parent
 		elseif kind == "replace" then
@@ -1780,6 +1929,9 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { a
 			for _, c in inst:GetChildren() do
 				c.Parent = new
 			end
+			if shared then
+				repointInbound(root, inst, new)
+			end
 			inst:Destroy()
 			live[op.gid] = new
 		elseif kind == "set" then
@@ -1793,10 +1945,10 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { a
 			local cur = inst:GetAttribute(op.name)
 			if op.expect == nil then
 				if cur ~= nil then
-					return "attribute " .. op.name .. " was added in the copy meanwhile"
+					return "attribute " .. op.name .. " was added in " .. here .. " meanwhile"
 				end
 			elseif not sameAs(cur, op.expect, decodeValue(op.expect, live)) then
-				return "attribute " .. op.name .. " changed in the copy meanwhile"
+				return "attribute " .. op.name .. " changed in " .. here .. " meanwhile"
 			end
 			inst:SetAttribute(op.name, decodeValue(op.value, live))
 		elseif kind == "tags" then
@@ -1804,7 +1956,7 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { a
 			table.sort(cur)
 			local want = op.expect or {}
 			if table.concat(cur, "\0") ~= table.concat(want, "\0") then
-				return "tags changed in the copy meanwhile"
+				return "tags changed in " .. here .. " meanwhile"
 			end
 			local keep = {}
 			for _, t in op.value do
@@ -1822,7 +1974,7 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?): { a
 			end
 		elseif kind == "delete" then
 			if inst.ClassName ~= op.class or inst.Name ~= op.name or gidOf(inst.Parent) ~= op.parent then
-				return "changed in the copy meanwhile"
+				return "changed in " .. here .. " meanwhile"
 			end
 			inst:Destroy()
 			live[op.gid] = nil
@@ -1971,7 +2123,14 @@ end
 -- into `warnings`, when given).
 local function outsideRefs(root: Instance, insts: { Instance }, warnings: { string }?): { any }
 	local out = {}
+	local function outside(p: any): boolean
+		return typeof(p) == "Instance" and p ~= root and not p:IsDescendantOf(root)
+	end
 	for _, i in insts do
+		-- a joint across the unit's edge travels whole in the joints sidecar (outsideJoints)
+		if i:IsA("JointInstance") and (outside((i :: any).Part0) or outside((i :: any).Part1)) then
+			continue
+		end
 		for _, prop in REF_PROPS do
 			local ok, v = pcall(function()
 				return (i :: any)[prop]
@@ -1989,6 +2148,42 @@ local function outsideRefs(root: Instance, insts: { Instance }, warnings: { stri
 					end
 				else
 					table.insert(out, { instance = holder, property = prop, target = pathOf(v) })
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- Joints inside the unit whose other part is outside it: serialization drops them whole (design
+-- 5.4), so a pull records them (units/<id>.joints.json). One whose parent has no GateId or whose
+-- outside part no dot path names alone is left out, with a warning.
+local function outsideJoints(root: Instance, insts: { Instance }, warnings: { string }): { any }
+	local out = {}
+	for _, i in insts do
+		if i:IsA("JointInstance") then
+			local j = i :: any
+			local p0, p1 = j.Part0, j.Part1
+			local function outside(p: Instance?): boolean
+				return p ~= nil and p ~= root and not p:IsDescendantOf(root)
+			end
+			if outside(p0) or outside(p1) then
+				local function ref(p: Instance?): string?
+					if p == nil then
+						return ""
+					elseif not outside(p) then
+						local g = gidOf(p)
+						return if g then "gid:" .. g else nil
+					elseif pathProblem(p :: Instance) then
+						return nil
+					end
+					return pathOf(p :: Instance)
+				end
+				local parent, a, b = gidOf(i.Parent), ref(p0), ref(p1)
+				if parent and a and b then
+					table.insert(out, { class = i.ClassName, name = i.Name, parent = parent, part0 = a, part1 = b, c0 = cfText(j.C0), c1 = cfText(j.C1), enabled = j.Enabled })
+				else
+					table.insert(warnings, pathOf(i) .. " joins parts across the unit's edge but isn't recorded (its parent has no GateId, or a part's path names more than one instance): it won't travel")
 				end
 			end
 		end
@@ -2062,7 +2257,8 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		st.refsOnly = true
 		return r
 	end
-	local root, why = findUnit(u, kind == "pull")
+	local pulls = kind == "pull" or kind == "adopt"
+	local root, why = findUnit(u, pulls)
 	if kind == "apply" and (u.insertUnit or u.whole) then
 		local ours = download(forSession, job, u.id)
 		if u.insertUnit then
@@ -2121,7 +2317,7 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		r.found = false
 		r.why = why
 		return r
-	elseif kind == "pull" then
+	elseif pulls then
 		local nodes, insts = scan(root :: Instance)
 		local ok, code, v = request("POST", "world/ids", { session = forSession, job = job, unit = u.id, nodes = nodes })
 		if not ok or type(v) ~= "table" then
@@ -2139,6 +2335,7 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		local _, after = scan(root :: Instance)
 		local warnings = {}
 		local refs = outsideRefs(root :: Instance, after, warnings)
+		r.joints = outsideJoints(root :: Instance, after, warnings)
 		-- a recorded reference whose target this copy lacks (it stayed empty when pushed) is
 		-- kept: the pull drops one only when its holder is gone or it was cleared or re-pointed
 		local live = byGid(root :: Instance)
@@ -2167,12 +2364,21 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 			if ours then
 				ours:Destroy()
 			end
-			error("unit " .. u.id .. " changed in the copy since gate read it; run the command again", 0)
+			error("unit " .. u.id .. " changed in " .. where .. " since gate read it; run the command again", 0)
 		end
 		st.written = true
-		r.results = applyWorldOps(root :: Instance, u.ops or {}, ours)
+		r.results = applyWorldOps(root :: Instance, u.ops or {}, ours, shared)
 		if ours then
 			ours:Destroy()
+		end
+		if shared then
+			-- what gate wrote, before an edit can get in (a land stamps it; contended reads it)
+			local okNow, errNow = pcall(function()
+				upload(forSession, job, u.id .. "~written", SerializationService:SerializeInstancesAsync({ root :: Instance }))
+			end)
+			if not okNow then
+				r.writtenWarning = cleanMessage(errNow)
+			end
 		end
 	end
 	st.root = root
@@ -2184,10 +2390,18 @@ end
 local function finishUnit(forSession: string, job: number, kind: string, u: any, shared: boolean, st: any, r: { [string]: any })
 	local root = st.root :: Instance
 	if kind == "apply" then
-		r.refWarnings = pointRefs(root, u.refs, st.refsOnly)
+		-- joints first: an inserted instance comes without its joints across the unit's edge
+		local warnings = if st.refsOnly then {} else restoreJoints(root, u.joints)
+		for _, w in pointRefs(root, u.refs, st.refsOnly) do
+			table.insert(warnings, w)
+		end
+		r.refWarnings = warnings
 	end
 	if st.refsOnly then
 		return
+	end
+	if kind == "read" and shared and type(u.inbound) == "table" and #u.inbound > 0 then
+		r.inbound = inboundRefs(root, u.inbound)
 	end
 	if shared then
 		-- the outside references the place holds now: a land stamps them, and the next one
@@ -2228,8 +2442,8 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	if shared then
 		if IS_COPY or game.PlaceId == 0 then
 			refusal = "gate land's world jobs run only in the real place, never in a copy"
-		elseif w.kind ~= "read" and w.kind ~= "apply" then
-			refusal = "gate land only reads and lands whole units in the real place"
+		elseif w.kind ~= "read" and w.kind ~= "apply" and w.kind ~= "adopt" then
+			refusal = "gate land only reads, adopts and lands units in the real place"
 		end
 	elseif not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
 		refusal = "world jobs run only in an agent's copy"
@@ -2251,8 +2465,8 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 			local st = {}
 			states[k] = st
 			local ok, r
-			if shared and kind == "apply" and not (u.insertUnit or u.whole or u.refsOnly) then
-				ok, r = false, "gate land lands whole units only"
+			if shared and kind == "apply" and not (u.insertUnit or u.whole or u.refsOnly or u.merge) then
+				ok, r = false, "gate land lands whole units or merges"
 			else
 				ok, r = pcall(worldUnit, forSession, job, kind, u, shared, st)
 			end
@@ -2261,6 +2475,19 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 			else
 				st.root = nil
 				results[k] = failed(u, st, r)
+			end
+		end
+		-- a land waits the settle time before reading back what it wrote (design 5.6: a value
+		-- someone else's write replaced meanwhile is `contended`)
+		if shared and kind == "apply" then
+			local settle = 0
+			for _, u in units do
+				if type(u.settle) == "number" then
+					settle = math.max(settle, math.min(u.settle, 10))
+				end
+			end
+			if settle > 0 then
+				task.wait(settle)
 			end
 		end
 		-- ... then references (into units written above too) and serializations

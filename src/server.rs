@@ -1898,7 +1898,7 @@ impl Gate {
             Err(e) => return refuse(400, format!("bad world request: {e}")),
         };
         let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
-        if !["read", "pull", "apply"].contains(&kind) {
+        if !["read", "pull", "apply", "adopt"].contains(&kind) {
             return refuse(400, format!("unknown world job kind {kind:?}"));
         }
         let Some(units) = v.get("units").and_then(Value::as_array).cloned() else {
@@ -1911,6 +1911,9 @@ impl Gate {
             (Some(_), Some(_), _) | (Some(_), None, true) => {
                 return refuse(400, "a world request names a copy or (gate land, shared: true) the real place, never both: gate world works in copies, gate land in the shared place");
             }
+            (Some(_), None, false) if kind == "adopt" => {
+                return refuse(400, "adopt marks a unit in the shared place (gate world adopt <unit> --shared); in a copy, gate world add adopts");
+            }
             (Some(copy), None, false) => {
                 if copy.starts_with("test-") {
                     return refuse(409, format!("{copy} is a gate test place; world commands run in your own copy (gate copy new)"));
@@ -1919,7 +1922,7 @@ impl Gate {
             }
             (None, Some(place), true) => {
                 if kind == "pull" {
-                    return refuse(400, "nothing pulls from the shared place: owned units are built in copies (gate world pull there) and reach the shared place through gate land");
+                    return refuse(400, "nothing pulls from the shared place yet: units are built in copies (gate world pull there) and reach the shared place through gate land; gate world adopt --shared takes over one built there");
                 }
                 Target::Place(place)
             }
@@ -1939,7 +1942,7 @@ impl Gate {
                 409,
                 match &target {
                     Target::Copy(copy) => format!("the Gate plugin in copy {copy} is older than this gate and can't run world jobs: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
-                    _ => format!("the Gate plugin in {target}'s Studio is older than this gate and can't land owned units: run `gate plugin install` on that PC and restart its Studio, then land again (the code part can land without them: remove `owned` from main's units.json meanwhile)"),
+                    _ => format!("the Gate plugin in {target}'s Studio is older than this gate and can't land world units: run `gate plugin install` on that PC and restart its Studio, then land again (`gate land --code-only` lands just the code meanwhile)"),
                 },
             );
         }
@@ -1947,7 +1950,7 @@ impl Gate {
             return retry(format!("{target}'s Studio is still uploading its scripts"));
         }
         // GateMinGate: a gate the place keeps out writes nothing into it.
-        if shared && kind == "apply" {
+        if shared && (kind == "apply" || kind == "adopt") {
             let min = s.gate_attrs.get(crate::record::MIN_GATE_ATTR).map(String::as_str);
             let client = v.get("gate").and_then(Value::as_str).unwrap_or("0.0.0");
             for mine in [env!("CARGO_PKG_VERSION"), client] {
