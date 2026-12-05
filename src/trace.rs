@@ -21,8 +21,7 @@ pub fn took(since: Instant, what: impl FnOnce() -> String) {
     let Some(path) = file() else { return };
     let ms = since.elapsed().as_secs_f64() * 1000.0;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let line = format!("{now} {} {ms:.0} {}
-", std::process::id(), what());
+    let line = format!("{now} {} {ms:.0} {}\n", std::process::id(), what());
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(line.as_bytes());
     }

@@ -36,12 +36,10 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     git_bytes(dir, args).map(|b| String::from_utf8_lossy(&b).trim_end().to_string())
 }
 
-/// Runs git in `dir`; stdout's bytes untouched (blobs).
-pub fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let key = pure(args).then(|| memo_key("out", dir, args));
-    if let Some(hit) = key.as_ref().and_then(|k| MEMO.lock().ok()?.get(k).cloned()) {
-        return hit;
-    }
+/// One git run in `dir` (never prompts), traced and, in unit tests, counted.
+fn spawn(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    #[cfg(test)]
+    SPAWNS.with(|n| n.set(n.get() + 1));
     let t = Instant::now();
     let out = Command::new("git")
         .arg("-C")
@@ -53,6 +51,22 @@ pub fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         .output()
         .map_err(|e| format!("git: {e}"))?;
     crate::trace::took(t, || format!("git {}", args.join(" ")));
+    Ok(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// git runs this thread started (unit tests check the memo with it).
+    static SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs git in `dir`; stdout's bytes untouched (blobs).
+pub fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let key = pure(args).then(|| memo_key("out", dir, args));
+    if let Some(hit) = key.as_ref().and_then(|k| MEMO.lock().ok()?.get(k).cloned()) {
+        return hit;
+    }
+    let out = spawn(dir, args)?;
     let res = if out.status.success() {
         Ok(out.stdout)
     } else {
@@ -75,16 +89,7 @@ fn git_yes(dir: &Path, args: &[&str]) -> Result<bool, String> {
     if let Some(hit) = key.as_ref().and_then(|k| MEMO.lock().ok()?.get(k).cloned()) {
         return hit.map(|b| b == b"yes");
     }
-    let t = Instant::now();
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
-    crate::trace::took(t, || format!("git {}", args.join(" ")));
+    let out = spawn(dir, args)?;
     let res = match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -111,8 +116,14 @@ type Memo = std::collections::HashMap<MemoKey, Result<Vec<u8>, String>>;
 /// same ones many times. Never refs, never a commit's absence.
 static MEMO: std::sync::LazyLock<std::sync::Mutex<Memo>> = std::sync::LazyLock::new(Default::default);
 
-/// Keeps an answer; a long-lived serve starts over past a few thousand.
+/// Longest answer the memo keeps (project files, small queries); bigger ones are asked again.
+const MEMO_MAX_BYTES: usize = 64 * 1024;
+
+/// Keeps an answer up to `MEMO_MAX_BYTES`; a long-lived serve starts over past a few thousand.
 fn remember(k: MemoKey, v: Result<Vec<u8>, String>) {
+    if v.as_ref().is_ok_and(|b| b.len() > MEMO_MAX_BYTES) {
+        return;
+    }
     if let Ok(mut m) = MEMO.lock() {
         if m.len() >= 4096 {
             m.clear();
@@ -126,7 +137,7 @@ fn memo_key(kind: &'static str, dir: &Path, args: &[&str]) -> MemoKey {
 }
 
 /// Whether `args` asks only about objects named by full ids, so its answer never changes:
-/// `show <sha>:<path>`, `rev-parse --verify --quiet <sha>:<path>`, `cat-file blob <id>`,
+/// `show <sha>:<path>`, `rev-parse --verify --quiet <sha>:<path>`,
 /// `cat-file -e <sha>^{commit}`, `merge-base --is-ancestor <sha> <sha>`,
 /// `rev-list --first-parent --max-parents=0 <sha>`.
 fn pure(args: &[&str]) -> bool {
@@ -135,12 +146,26 @@ fn pure(args: &[&str]) -> bool {
     match args {
         ["show", x] => at_path(x),
         ["rev-parse", "--verify", "--quiet", x] => at_path(x),
-        ["cat-file", "blob", x] => full(x),
         ["cat-file", "-e", x] => x.strip_suffix("^{commit}").is_some_and(full),
         ["merge-base", "--is-ancestor", a, b] => full(a) && full(b),
         ["rev-list", "--first-parent", "--max-parents=0", x] => full(x),
         _ => false,
     }
+}
+
+/// Whether a git config file sets `bare` to anything but false (git's `true`/`yes`/`on`/`1`, or
+/// the key alone) or sets `worktree`: either way `Repo::find` asks `git worktree list`.
+/// Any section counts, which only ever costs that one git run.
+fn config_says_bare_or_worktree(config: &str) -> bool {
+    config.lines().any(|l| {
+        let l = l.trim();
+        let (k, v) = l.split_once('=').map_or((l, ""), |(k, v)| (k.trim(), v.trim()));
+        match k.to_ascii_lowercase().as_str() {
+            "bare" => !matches!(v.to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0"),
+            "worktree" => true,
+            _ => false,
+        }
+    })
 }
 
 fn clean_path(p: PathBuf) -> PathBuf {
@@ -173,8 +198,7 @@ impl Repo {
         // The usual layout (`<main>/.git`, not bare, no core.worktree) needs no third git run;
         // anything else asks.
         let config = std::fs::read_to_string(common.join("config")).unwrap_or_default();
-        let set = |k: &str| config.lines().any(|l| l.split_whitespace().collect::<String>().to_ascii_lowercase().starts_with(k));
-        let plain = common.file_name().is_some_and(|n| n == ".git") && !set("bare=true") && !set("worktree=");
+        let plain = common.file_name().is_some_and(|n| n == ".git") && !config_says_bare_or_worktree(&config);
         let main_worktree = match common.parent().filter(|_| plain) {
             Some(p) => clean_path(p.to_path_buf()),
             None => {
@@ -215,11 +239,13 @@ impl Repo {
     /// The commit last landed into `place`, if any.
     pub fn landed(&self, place: u64) -> Result<Option<String>, String> {
         let spec = format!("{}^{{commit}}", landed_ref(place));
-        // one spawn: `--verify --quiet` exits 1 with nothing on stderr when the ref is missing
-        match git(&self.here, &["rev-parse", "--verify", "--quiet", &spec]) {
-            Ok(sha) => Ok(Some(sha)),
-            Err(e) if e.ends_with(": ") || e.ends_with(':') => Ok(None),
-            Err(e) => Err(e),
+        let args = ["rev-parse", "--verify", "--quiet", &spec];
+        // one spawn: `--verify --quiet` exits 1 when the ref is missing (whatever it warns)
+        let out = spawn(&self.here, &args)?;
+        match out.status.code() {
+            Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())),
+            Some(1) => Ok(None),
+            _ => Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())),
         }
     }
 
@@ -611,7 +637,6 @@ mod tests {
         let commit = format!("{c}^{{commit}}");
         assert!(pure(&["show", &at]));
         assert!(pure(&["rev-parse", "--verify", "--quiet", &at]));
-        assert!(pure(&["cat-file", "blob", c]));
         assert!(pure(&["cat-file", "-e", &commit]));
         assert!(pure(&["merge-base", "--is-ancestor", c, c]));
         assert!(pure(&["rev-list", "--first-parent", "--max-parents=0", c]));
@@ -622,9 +647,20 @@ mod tests {
         assert!(!pure(&["merge-base", "--is-ancestor", c, "main"]));
         assert!(!pure(&["update-ref", "refs/gate/landed/3", c]));
         assert!(!pure(&["rev-parse", "--is-shallow-repository"]));
+        // blobs (world units, up to MBs) are read about once per land: not kept
+        assert!(!pure(&["cat-file", "blob", c]));
     }
 
-/// `find` without `git worktree list` for the usual layout, with it for a bare repo's
+    #[test]
+    fn a_config_that_says_bare_or_worktree_in_any_spelling_asks_git() {
+        assert!(!config_says_bare_or_worktree("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tlogallrefupdates = true\n"));
+        assert!(!config_says_bare_or_worktree("[core]\n\tbare=0\n\tbare = Off\n\tbare = no\n"));
+        for yes in ["bare = true", "bare=yes", "Bare = on", "bare = 1", "bare", "worktree = ../w", "worktree=C:/w"] {
+            assert!(config_says_bare_or_worktree(&format!("[core]\n\t{yes}\n")), "{yes}");
+        }
+    }
+
+    /// `find` without `git worktree list` for the usual layout, with it for a bare repo's
     /// worktree; a shallow clone is still refused a root repoId (told by the `shallow` file).
     #[test]
     fn find_names_the_main_worktree_and_shallow_clones_have_no_root_id() {
@@ -632,8 +668,7 @@ mod tests {
         let main = d.join("main");
         std::fs::create_dir_all(&main).unwrap();
         git(&main, &["init", "-q", "-b", "main"]).unwrap();
-        std::fs::write(main.join("a.txt"), "a
-").unwrap();
+        std::fs::write(main.join("a.txt"), "a\n").unwrap();
         git(&main, &["add", "-A"]).unwrap();
         git(&main, &["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", "a"]).unwrap();
         let tip = git(&main, &["rev-parse", "HEAD"]).unwrap();
@@ -651,6 +686,17 @@ mod tests {
         let wt = d.join("wt");
         git(&bare, &["worktree", "add", "-q", "--detach", &wt.to_string_lossy(), &tip]).unwrap();
         assert_eq!(Repo::find(&wt).unwrap().main_worktree, canon(&bare));
+        // a bare repo in a folder named `.git` (`bare = yes`): the quick path must not take
+        // its parent for the main worktree
+        let dotgit = d.join("dotgit").join(".git");
+        git(&d, &["clone", "-q", "--bare", &main.to_string_lossy(), &dotgit.to_string_lossy()]).unwrap();
+        let cfg = dotgit.join("config");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("bare = true"), "{text}");
+        std::fs::write(&cfg, text.replace("bare = true", "bare = yes")).unwrap();
+        let wt2 = d.join("wt2");
+        git(&dotgit, &["worktree", "add", "-q", "--detach", &wt2.to_string_lossy(), &tip]).unwrap();
+        assert_eq!(Repo::find(&wt2).unwrap().main_worktree, canon(&dotgit));
         // a shallow clone
         let shallow = d.join("shallow");
         let url = format!("file://{}", main.to_string_lossy().replace('\\', "/"));
@@ -660,31 +706,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A memoized answer comes back the same; a commit's absence and a moved ref are asked again.
+    /// A memoized answer comes back without a git run; a commit's absence and a ref are asked
+    /// every time (a fetch or update-ref changes them).
     #[test]
     fn memoized_answers_hold_and_absence_is_asked_again() {
-        let d = scratch("memo");
+        let spawns = || SPAWNS.with(|n| n.get());
+        let commit = |dir: &Path, file: &str| {
+            std::fs::write(dir.join(file), "a\n").unwrap();
+            git(dir, &["add", "-A"]).unwrap();
+            git(dir, &["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", file]).unwrap();
+            git(dir, &["rev-parse", "HEAD"]).unwrap()
+        };
+        let base = scratch("memo");
+        let d = base.join("a");
+        std::fs::create_dir_all(&d).unwrap();
         git(&d, &["init", "-q", "-b", "main"]).unwrap();
-        std::fs::write(d.join("a.txt"), "a
-").unwrap();
-        git(&d, &["add", "-A"]).unwrap();
-        git(&d, &["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", "a"]).unwrap();
-        let c = git(&d, &["rev-parse", "HEAD"]).unwrap();
+        let c = commit(&d, "a.txt");
         let at = format!("{c}:a.txt");
         assert_eq!(git(&d, &["show", &at]).unwrap(), "a");
-        assert_eq!(git(&d, &["show", &at]).unwrap(), "a", "from the memo");
+        let n = spawns();
+        assert_eq!(git(&d, &["show", &at]).unwrap(), "a");
+        assert_eq!(spawns(), n, "the repeat came from the memo");
         let missing = format!("{c}:b.txt");
         assert!(git(&d, &["show", &missing]).is_err());
+        let n = spawns();
         assert!(git(&d, &["show", &missing]).is_err(), "a path the commit lacks stays lacking");
-        // a commit this repo lacks: no, then (once it exists) yes
+        assert_eq!(spawns(), n, "and that is remembered too");
         let r = Repo { here: d.clone(), common: d.join(".git"), main_worktree: d.clone() };
         assert!(r.has_commit(&c));
-        assert!(!r.has_commit("ffffffffffffffffffffffffffffffffffffffff"));
+        let n = spawns();
+        assert!(r.has_commit(&c));
+        assert_eq!(spawns(), n, "a yes is kept");
+
+        // a commit made in another clone: no (asked each time), then fetched in: yes
+        let other = base.join("b");
+        git(&base, &["clone", "-q", &d.to_string_lossy(), &other.to_string_lossy()]).unwrap();
+        let x = commit(&other, "b.txt");
+        assert!(!r.has_commit(&x));
+        let n = spawns();
+        assert!(!r.has_commit(&x));
+        assert_eq!(spawns(), n + 1, "a no is asked again");
+        git(&d, &["fetch", "-q", &other.to_string_lossy(), "main"]).unwrap();
+        assert!(r.has_commit(&x), "a cached no would hide the fetched commit");
+
         // refs are read every time
         assert_eq!(r.landed(3).unwrap(), None);
         r.set_landed(3, &c, None).unwrap();
         assert_eq!(r.landed(3).unwrap().as_deref(), Some(c.as_str()));
-        let _ = std::fs::remove_dir_all(&d);
+        r.set_landed(3, &x, Some(&c)).unwrap();
+        assert_eq!(r.landed(3).unwrap().as_deref(), Some(x.as_str()));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn scratch(name: &str) -> PathBuf {

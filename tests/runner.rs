@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 /// Not `gate-studio`, so a gate serve running on this PC and the tests don't share a desktop.
 const TEST_DESKTOP: &str = "gate-runner-test";
 
-/// `cargo test` builds examples next to the test binaries: target/<profile>/examples.
 /// How much longer than on a quiet PC this test file may wait (`GATE_TIME_SCALE`, default 10
 /// here): upper bounds only, so a busy PC makes the tests slower, never failing.
 fn scale() -> f64 {
     std::env::var("GATE_TIME_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(10.0).clamp(1.0, 1000.0)
 }
 
+/// `cargo test` builds examples next to the test binaries: target/<profile>/examples.
 fn fake_studio() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let profile = exe.parent().unwrap().parent().unwrap();

@@ -83,13 +83,18 @@ In the world test, `rev-parse --verify` ran 89 times (57 s), `cat-file -e` 38 ti
 1. **Fewer spawns per land** (`src/land.rs`, `src/record.rs`, `src/main.rs`):
    - `land::git*` memoize, per process, answers that can't change because every object they
      read is named by a full id: `show <sha>:<path>`, `rev-parse --verify --quiet <sha>:<path>`,
-     `cat-file blob <id>`, a yes from `cat-file -e <sha>^{commit}`, `merge-base --is-ancestor
-     <sha> <sha>`, and `rev-list --first-parent --max-parents=0 <sha>`.
+     a yes from `cat-file -e <sha>^{commit}`, `merge-base --is-ancestor <sha> <sha>`, and
+     `rev-list --first-parent --max-parents=0 <sha>`.
    - The memo never caches refs, a commit's absence (a fetch may bring the commit), or failures
-     other than "path not in commit". It clears itself past 4096 entries in a long-lived serve.
-   - `Repo::landed` uses 1 run instead of 2.
+     other than "path not in commit". It keeps no answer over 64 KB and no `cat-file blob`
+     (world units, up to MBs, are read about once per land), and clears itself past 4096
+     entries in a long-lived serve. The unit test counts git runs per thread to prove a repeat
+     costs none and that a "no" for a commit turns "yes" once it is fetched.
+   - `Repo::landed` uses 1 run instead of 2, deciding "no ref" by exit code 1 (never by what
+     git prints on stderr).
    - `Repo::find` uses 1 run instead of 3. It reads `<common>/config` to tell the usual layout
-     from a bare repo, and only a bare repo's worktree still asks `git worktree list`.
+     from anything else: a `bare` key set to anything but false (`true`, `yes`, `on`, `1`, or
+     the key alone) or a `worktree` key still asks `git worktree list`.
    - `record::repo_id` tells a shallow clone by `<git dir>/shallow` instead of asking git.
    - `land` reads the landed-ref cache once: only a land moves the ref, and this land holds the
      repo's land lock. The ref still moves by compare-and-swap.
@@ -140,6 +145,13 @@ In the world test, `rev-parse --verify` ran 89 times (57 s), `cat-file -e` 38 ti
   `gate-testrun-test`, `gate-world-test`, `gate-clijson-test`).
 - The orphan sweep kills only fake Studios whose command line names a file under that serve's
   own `copies` folder.
+- Tests that look for fake Studio processes pick theirs by pid (`runner`, `studios`,
+  `protocol5`) or by the command line naming their own copy file (`testrun`'s
+  `wait_until_fakes_gone`). Before the review fix, `testrun` counted every fake Studio on the
+  PC and compared the count with one taken before the run: a fake from another binary (or
+  another `testrun` thread) starting or exiting meanwhile could fail it or hide a leak.
+- The orphan sweep test (`runner`) only lists candidates and then looks for its own pid; it
+  kills nothing it didn't start.
 - Process-wide knobs (`set_session_live`, `set_time_scale`) are per test binary.
 - `tests/world_fixtures.rs` uses `env!("CARGO_MANIFEST_DIR")`, which is fixed at compile time.
 
@@ -164,8 +176,9 @@ Spawns fell by 35-54%. Two kinds of change are mixed in these counts:
   world test, which has no fixture or mirror git in its trace, that is all of the drop
   (113 to 74).
 - Test-only changes: the config written instead of set (3 runs per fixture repo) and the
-  mirror-less rigs. The rig mirror's init and commits are about 20 runs per land test. In the two-PC run, the average git run took 1.3 s, against 0.96 s in its
-baseline.
+  mirror-less rigs. The rig mirror's init and commits are about 20 runs per land test.
+
+In the two-PC run, the average git run took 1.3 s, against 0.96 s in its baseline.
 
 **Not measured:** the full suite, alone or side by side. The rules for this work allowed only
 named tests and a smoke test of `scripts/test-all.sh` on two small files (`-j 2 skill runner`:

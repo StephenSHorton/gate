@@ -42,12 +42,7 @@ fn scale() -> f64 {
 fn set_test_config(repo: &Path, autocrlf: &str) {
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new().append(true).open(repo.join(".git/config")).unwrap();
-    write!(f, "[user]
-	name = test
-	email = test@localhost
-[core]
-	autocrlf = {autocrlf}
-").unwrap();
+    write!(f, "[user]\n\tname = test\n\temail = test@localhost\n[core]\n\tautocrlf = {autocrlf}\n").unwrap();
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {

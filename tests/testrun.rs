@@ -210,8 +210,13 @@ fn cli(port: u16, cwd: &Path, home: &Path, args: &[&str]) -> (i32, Value) {
     (out.status.code().unwrap(), v)
 }
 
-fn fakes_running() -> usize {
-    gate::runner::list_processes_named("gate-fake-studio.exe").unwrap().len()
+/// Fake Studios still open on test place `id` of this test's serve: their command line names
+/// the copy's file under this test's home, so fakes other tests and other test binaries run at
+/// the same time (scripts/test-all.sh) never count.
+fn fakes_for(r: &Running, id: &str) -> usize {
+    let file = Copies::new(&r.home.join(".gate")).file(id).to_string_lossy().to_ascii_lowercase();
+    let procs = gate::runner::list_processes_named("gate-fake-studio.exe").unwrap();
+    procs.iter().filter(|(_, line)| line.to_ascii_lowercase().replace('/', "\\").contains(&file)).count()
 }
 
 /// After a run: no test copy registered, no copy folder, the fake Studio gone (killed).
@@ -240,7 +245,6 @@ fn a_passing_run_builds_the_test_place_and_cleans_up() {
     let proj = project(&home, RUNTIME);
     let r = start(&home, |_| {});
     let (seen, stop, h) = plugin(&r, json!(["test"]), Answer::Result(passing()));
-    let before = fakes_running();
     let (code, v) = cli(r.port, &proj, &home, &["src/shared/ecs/spin.spec.ts", "-t", "spin"]);
     stop.store(true, Ordering::SeqCst);
     h.join().unwrap();
@@ -276,7 +280,7 @@ fn a_passing_run_builds_the_test_place_and_cleans_up() {
     assert_eq!(op["timeoutSecs"], 300);
     drop(seen);
     assert_cleaned(&r, &id);
-    wait_until_fakes(before);
+    wait_until_fakes_gone(&r, &id);
 
     // the next run gets a new id (the first one's stays readable), over every root
     let (seen, stop, h) = plugin(&r, json!(["test"]), Answer::Result(passing()));
@@ -291,9 +295,9 @@ fn a_passing_run_builds_the_test_place_and_cleans_up() {
     assert!(op["testNamePattern"].is_null());
 }
 
-fn wait_until_fakes(n: usize) {
+fn wait_until_fakes_gone(r: &Running, id: &str) {
     let t = Instant::now();
-    while fakes_running() > n {
+    while fakes_for(r, id) > 0 {
         assert!(t.elapsed() < Duration::from_secs(10).mul_f64(scale()), "the fake Studio is still running");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -340,7 +344,6 @@ fn failures_exit_2_and_errors_exit_1() {
     assert_eq!((code, v["numTotal"].as_u64()), (1, Some(0)), "{v}");
 
     // the run hangs: --timeout stops the Studio, exit 1
-    let before = fakes_running();
     let (_, stop, h) = plugin(&r, json!(["test"]), Answer::Silent);
     let t = Instant::now();
     let (code, v) = cli(r.port, &proj, &home, &["--timeout", "1"]);
@@ -350,7 +353,7 @@ fn failures_exit_2_and_errors_exit_1() {
     assert!(v["error"].as_str().unwrap().contains("didn't finish within 1 s"), "{v}");
     assert!(t.elapsed() < Duration::from_secs(20).mul_f64(scale()));
     assert_cleaned(&r, v["id"].as_str().unwrap());
-    wait_until_fakes(before.saturating_sub(1));
+    wait_until_fakes_gone(&r, v["id"].as_str().unwrap());
 
     // a plugin older than gate test (no "test" feature): exit 1, saying how to update it
     let (_, stop, h) = plugin(&r, json!([]), Answer::Silent);
