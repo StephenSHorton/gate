@@ -28,7 +28,7 @@ Today only code works this way. World edits (parts, models, terrain, lighting, U
 | **Units**: instance subtrees under a declared root | a building Model, a `Workspace.Map.Harbor` Folder, a ScreenGui in StarterGui, a template Model in ServerStorage or ReplicatedStorage, a Lighting child (`Atmosphere`, `Sky`, `ColorCorrection`), a Tool in StarterPack, MaterialVariants under MaterialService | rbxm in git; per-property three-way merge into the live instances (section 5) |
 | **Service properties** (scriptable ones) | `Lighting.ClockTime`, `Lighting.Ambient`, `Workspace.Gravity`, `SoundService.AmbientReverb`, `StarterPlayer.CharacterWalkSpeed` | `world/services.json`; compare-and-swap per property (section 7) |
 | **Terrain** | voxels, water, material colours, material slots 2-63 | region boxes, rbxm of a `TerrainRegion` per box (section 6) |
-| **Code-owned values** | attributes and properties on scripts the project delivers, and `$properties` in the project file | stays with `gate push`/`gate land` code delivery, not world |
+| **Code-owned values** | attributes and properties on scripts the project delivers, and `$properties` in the project file | stays with `gate push`/`gate land` code delivery, not world (built in protocol 8: `docs/design/models.md`) |
 
 Not world, and never delivered by gate (section 11): non-scriptable service properties (`Workspace.SignalBehavior2`, streaming flags and the like), game settings, places, packages' cloud versions, DataStore contents, anything under a copy's `PlaceId 0` cloud services.
 

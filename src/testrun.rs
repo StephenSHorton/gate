@@ -128,7 +128,7 @@ pub fn prepare(d: &mut Desired) -> Result<(), String> {
     for r in roots {
         let mut p = r.clone();
         p.push(JEST_CONFIG.into());
-        d.insts.entry(p).or_insert(DInst { class: "ModuleScript".into(), source: Some(JEST_CONFIG_SOURCE.into()), file: None });
+        d.insts.entry(p).or_insert(DInst { class: "ModuleScript".into(), source: Some(JEST_CONFIG_SOURCE.into()), file: None, ..Default::default() });
     }
     Ok(())
 }
@@ -952,7 +952,7 @@ mod tests {
         let mut d = Desired { name: "t".into(), root: root.to_path_buf(), ..Default::default() };
         for (path, class, src, file) in insts {
             let p: Vec<String> = path.split('/').map(String::from).collect();
-            d.insts.insert(p, DInst { class: (*class).into(), source: src.map(String::from), file: file.map(|f| root.join(f)) });
+            d.insts.insert(p, DInst { class: (*class).into(), source: src.map(String::from), file: file.map(|f| root.join(f)), ..Default::default() });
         }
         d.mounts = mounts.iter().map(|m| m.split('/').map(String::from).collect()).collect();
         d
@@ -990,7 +990,7 @@ mod tests {
     #[test]
     fn prepare_patches_runtime_and_adds_configs_once() {
         let mut d = sample(Path::new("C:/p"));
-        d.insts.insert(v("ServerScriptService/TS/jest.config"), DInst { class: "ModuleScript".into(), source: Some("return {mine=true}".into()), file: None });
+        d.insts.insert(v("ServerScriptService/TS/jest.config"), DInst { class: "ModuleScript".into(), source: Some("return {mine=true}".into()), file: None, ..Default::default() });
         prepare(&mut d).unwrap();
         let rt = d.insts[&v("ReplicatedStorage/rbxts_include/RuntimeLib")].source.clone().unwrap();
         assert_eq!(rt, "local x\n\t\tif false then -- roblox-ts#3011: Jest sandboxes re-register\n\t\t\terror()\n");

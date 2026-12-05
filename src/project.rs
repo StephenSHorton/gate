@@ -6,21 +6,29 @@
 //! `*.project.json` file), folders, `init.*` scripts in Rojo's order, `.meta.json` `className`
 //! for folders, and script files named the Rojo way (`.server.luau` Script, `.client.luau`
 //! LocalScript, `.luau` ModuleScript, plus Script Sync's `.local.luau` LocalScript; `.lua` too).
-//! Other files are skipped and counted. Models (`.rbxm`, `.model.json`) and `$properties` are not
-//! delivered yet.
+//! Since protocol 8 (design `docs/design/models.md`): `$properties` and `$attributes` on project
+//! nodes below the services, `properties`/`attributes` in `init.meta.json` and `<name>.meta.json`,
+//! `.txt` (StringValue), `.json` (a ModuleScript returning it) and `.model.json` (its instance
+//! tree). Other files (`.rbxm`, `.rbxmx`, `.csv`, ...) are skipped and listed in `skipped`, and
+//! so are `$properties` on services.
 
+use crate::props::{self, Props};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// One instance the project wants. `source` is set for scripts only.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One instance the project wants. `source` is set for scripts only; `props` holds the
+/// properties, attributes (`@Name`) and tags (`Tags`) it delivers, as tagged JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DInst {
     pub class: String,
     pub source: Option<String>,
     pub file: Option<PathBuf>,
+    pub props: Props,
+    /// The meta file that gave it properties or its class, for the sourcemap.
+    pub meta: Option<PathBuf>,
 }
 
 /// Everything the project wants, keyed by instance path from the service down (the service
@@ -32,7 +40,8 @@ pub struct Desired {
     pub insts: BTreeMap<Vec<String>, DInst>,
     /// Instance paths of `$path` nodes. Gate only ever deletes inside these.
     pub mounts: Vec<Vec<String>>,
-    /// Files skipped because gate doesn't deliver their kind yet.
+    /// Files skipped because gate doesn't deliver their kind yet, and services whose
+    /// `$properties` aren't delivered (`ServiceName ($properties)`).
     pub skipped: Vec<PathBuf>,
     /// Instance paths that two things in the project both want, with what they are
     /// (`"src/Foo.luau and src/Foo/"`). `insts` keeps the first; the rest is dropped.
@@ -62,6 +71,33 @@ const INIT_ORDER: [&str; 7] = [
 ];
 
 const NESTED_PROJECT: &str = "default.project.json";
+
+/// What a file in a `$path` folder makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    /// A script of that class.
+    Script(&'static str),
+    /// `.txt`: a StringValue holding the text.
+    Txt,
+    /// `.json`: a ModuleScript returning the JSON as a table.
+    Json,
+    /// `.model.json`: the instance tree in the file.
+    Model,
+}
+
+/// `"Foo.txt"` -> `("Foo", Txt)`; None for files gate doesn't deliver (and meta and project
+/// files, which aren't instances).
+pub fn file_kind(file_name: &str) -> Option<(String, FileKind)> {
+    if file_name.ends_with(".meta.json") || file_name.ends_with(".project.json") {
+        return None;
+    }
+    for (suffix, kind) in [(".model.json", FileKind::Model), (".json", FileKind::Json), (".txt", FileKind::Txt)] {
+        if let Some(stem) = file_name.strip_suffix(suffix) {
+            return (!stem.is_empty()).then(|| (stem.to_string(), kind));
+        }
+    }
+    classify(file_name).map(|(stem, class)| (stem, FileKind::Script(class)))
+}
 
 /// `"Foo.server.luau"` -> `("Foo", "Script")`.
 pub fn classify(file_name: &str) -> Option<(String, &'static str)> {
@@ -149,17 +185,112 @@ impl Walker {
 
     /// Adds `inst` at `path`. When something there already clashes with it (either is a
     /// script), records the clash, keeps the first, and returns false.
-    fn insert(&mut self, path: Vec<String>, inst: DInst, what: String) -> bool {
+    fn insert(&mut self, path: Vec<String>, mut inst: DInst, what: String) -> bool {
         if let Some(old) = self.d.insts.get(&path) {
             if old.source.is_some() || inst.source.is_some() {
                 let first = self.whats.get(&path).cloned().unwrap_or_default();
                 self.d.clashes.push((path, format!("{first} and {what}")));
                 return false;
             }
+            // two containers at one path (a project node and a folder): the later's class, both's
+            // properties, the later's winning
+            for (k, v) in &old.props {
+                inst.props.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            inst.meta = inst.meta.or(old.meta.clone());
         }
         self.whats.insert(path.clone(), what);
         self.d.insts.insert(path, inst);
         true
+    }
+
+    /// Adds `properties`/`attributes` (from a project node, a meta file or a model) to the
+    /// instance at `path`, typed by its class. `what` names the source for errors.
+    fn add_props(&mut self, path: &[String], properties: Option<&Value>, attributes: Option<&Value>, what: &str) -> Result<(), String> {
+        if properties.is_none() && attributes.is_none() {
+            return Ok(());
+        }
+        let Some(inst) = self.d.insts.get_mut(path) else { return Ok(()) };
+        props::collect(&inst.class, properties, attributes, &mut inst.props).map_err(|e| format!("{what}: {e}"))
+    }
+
+    /// A meta file's `properties` and `attributes` for the instance at `path`.
+    fn add_meta(&mut self, path: &[String], meta_file: &Path, meta: &Value) -> Result<(), String> {
+        let what = self.rel(meta_file);
+        self.add_props(path, meta.get("properties"), meta.get("attributes"), &what)?;
+        if let Some(inst) = self.d.insts.get_mut(path) {
+            inst.meta = Some(meta_file.to_path_buf());
+        }
+        Ok(())
+    }
+
+    /// File `p` (of kind `kind`) as the instance at `path`, with its meta file's properties.
+    /// Returns whether `path` is now this file's.
+    fn file(&mut self, path: Vec<String>, p: &Path, kind: FileKind) -> Result<bool, String> {
+        let what = self.rel(p);
+        let inst = match kind {
+            FileKind::Model => return self.model(path, p),
+            FileKind::Script(class) => DInst { class: class.into(), source: Some(read_source(p)?), file: Some(p.into()), ..Default::default() },
+            FileKind::Json => {
+                let v: Value = serde_json::from_str(&read_file(p)?).map_err(|e| format!("{what}: {e}"))?;
+                DInst { class: "ModuleScript".into(), source: Some(props::json_module(&v)), file: Some(p.into()), ..Default::default() }
+            }
+            FileKind::Txt => {
+                let mut i = DInst { class: "StringValue".into(), file: Some(p.into()), ..Default::default() };
+                i.props.insert("Value".into(), serde_json::json!({"t": "str", "v": read_file(p)?}));
+                i
+            }
+        };
+        if !self.insert(path.clone(), inst, what) {
+            return Ok(false);
+        }
+        if let Some((meta_file, meta)) = file_meta(p)? {
+            self.add_meta(&path, &meta_file, &meta)?;
+        }
+        Ok(true)
+    }
+
+    /// A `.model.json` file: its root at `path`, named by the file, and its children below.
+    fn model(&mut self, path: Vec<String>, p: &Path) -> Result<bool, String> {
+        let what = self.rel(p);
+        let v: Value = serde_json::from_str(&read_file(p)?).map_err(|e| format!("{what}: {e}"))?;
+        self.model_node(path, &v, &what, Some(p))
+    }
+
+    fn model_node(&mut self, path: Vec<String>, v: &Value, what: &str, file: Option<&Path>) -> Result<bool, String> {
+        let get = |a: &str, b: &str| v.get(a).or_else(|| v.get(b));
+        let class = get("className", "ClassName")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{what}: {} has no className", path.join(".")))?;
+        let mut properties = get("properties", "Properties").cloned();
+        let mut source = None;
+        if ["Script", "LocalScript", "ModuleScript"].contains(&class) {
+            let src = properties.as_mut().and_then(Value::as_object_mut).and_then(|o| o.remove("Source"));
+            source = Some(match src {
+                None => String::new(),
+                Some(Value::String(s)) => s.replace("\r\n", "\n"),
+                Some(other) => return Err(format!("{what}: {}.Source must be a string, got {other}", path.join("."))),
+            });
+        }
+        let inst = DInst { class: class.into(), source, file: file.map(Path::to_path_buf), ..Default::default() };
+        if !self.insert(path.clone(), inst, what.to_string()) {
+            return Ok(false);
+        }
+        self.add_props(&path, properties.as_ref(), get("attributes", "Attributes"), what)?;
+        let mut names = std::collections::BTreeSet::new();
+        for child in get("children", "Children").and_then(Value::as_array).into_iter().flatten() {
+            let name = match child.get("name").or_else(|| child.get("Name")).and_then(Value::as_str) {
+                Some(n) => n,
+                None => child.get("className").or_else(|| child.get("ClassName")).and_then(Value::as_str).unwrap_or(""),
+            };
+            if !names.insert(name.to_string()) {
+                return Err(format!("{what}: two children named {name} under {}; gate tells instances apart by name", path.join(".")));
+            }
+            let mut cp = path.clone();
+            cp.push(name.to_string());
+            self.model_node(cp, child, what, None)?;
+        }
+        Ok(true)
     }
 
     fn mount(&mut self, path: &[String]) {
@@ -187,10 +318,17 @@ impl Walker {
                 return Err(format!("{} points at {}, which doesn't exist", path.join("."), full.display()));
             }
         } else if !service {
-            let inst = DInst { class: class.unwrap_or("Folder").into(), source: None, file: None };
+            let inst = DInst { class: class.unwrap_or("Folder").into(), ..Default::default() };
             if !self.insert(path.clone(), inst, format!("project node {}", path.join("."))) {
                 return Ok(());
             }
+        }
+        let (props, attrs) = (node.get("$properties"), node.get("$attributes"));
+        if service && (props.is_some() || attrs.is_some()) {
+            // service properties are world (design world.md section 7, W6), not code
+            self.d.skipped.push(PathBuf::from(format!("{} ($properties)", path.join("."))));
+        } else {
+            self.add_props(&path, props, attrs, &format!("project node {}", path.join(".")))?;
         }
         if let Some(obj) = node.as_object() {
             for (name, child) in obj.iter().filter(|(k, _)| !k.starts_with('$')) {
@@ -221,12 +359,10 @@ impl Walker {
         let meta = fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
         if meta.is_file() && !name.ends_with(".project.json") {
-            let Some((_, script_class)) = classify(&name) else {
+            let Some((_, kind)) = file_kind(&name) else {
                 return Err(format!("{} maps {}, which gate can't deliver yet", path.join("."), p.display()));
             };
-            let source = read_source(p)?;
-            let what = self.rel(p);
-            return Ok(self.insert(path, DInst { class: script_class.into(), source: Some(source), file: Some(p.into()) }, what));
+            return self.file(path, p, kind);
         }
         self.enter(p)?;
         let r = if meta.is_file() {
@@ -267,16 +403,21 @@ impl Walker {
             Some((e.clone(), classify(want)?.1))
         });
         if !service {
+            let meta_file = p.join("init.meta.json");
+            let meta = if self.ignored(&meta_file) { None } else { read_meta(&meta_file)? };
             let inst = match &init {
-                Some((file, c)) => DInst { class: (*c).into(), source: Some(read_source(file)?), file: Some(file.clone()) },
+                Some((file, c)) => DInst { class: (*c).into(), source: Some(read_source(file)?), file: Some(file.clone()), ..Default::default() },
                 None => {
-                    let meta_class = read_meta_class(&p.join("init.meta.json"))?;
-                    DInst { class: meta_class.or(class.map(String::from)).unwrap_or("Folder".into()), source: None, file: None }
+                    let meta_class = meta.as_ref().and_then(|m| m.get("className")).and_then(Value::as_str).map(String::from);
+                    DInst { class: meta_class.or(class.map(String::from)).unwrap_or("Folder".into()), ..Default::default() }
                 }
             };
             let what = format!("{}/", self.rel(p));
             if !self.insert(path.clone(), inst, what) {
                 return Ok(false);
+            }
+            if let Some(m) = &meta {
+                self.add_meta(&path, &meta_file, m)?;
             }
         }
         for e in entries {
@@ -294,15 +435,13 @@ impl Walker {
                 let mut cp = path.clone();
                 cp.push(child);
                 self.fs(cp, &e, None, false)?;
-            } else if let Some((stem, c)) = classify(&name) {
-                if stem == "init" {
+            } else if let Some((stem, kind)) = file_kind(&name) {
+                if stem == "init" && matches!(kind, FileKind::Script(_)) {
                     continue;
                 }
                 let mut cp = path.clone();
                 cp.push(stem);
-                let source = read_source(&e)?;
-                let what = self.rel(&e);
-                self.insert(cp, DInst { class: c.into(), source: Some(source), file: Some(e.clone()) }, what);
+                self.file(cp, &e, kind)?;
             } else {
                 self.d.skipped.push(e);
             }
@@ -321,12 +460,37 @@ fn read_source(p: &Path) -> Result<String, String> {
     Ok(read_file(p)?.replace("\r\n", "\n"))
 }
 
-fn read_meta_class(p: &Path) -> Result<Option<String>, String> {
-    if !p.exists() {
+fn read_meta(p: &Path) -> Result<Option<Value>, String> {
+    if !p.is_file() {
         return Ok(None);
     }
     let v: Value = serde_json::from_str(&read_file(p)?).map_err(|e| format!("{}: {e}", p.display()))?;
-    Ok(v.get("className").and_then(Value::as_str).map(String::from))
+    if !v.is_object() {
+        return Err(format!("{}: a meta file must hold a JSON object", p.display()));
+    }
+    Ok(Some(v))
+}
+
+/// The meta file of a file that makes an instance (not of a `.model.json`): `Foo.meta.json`
+/// for `Foo.server.luau`, or else `Foo.server.meta.json` (unsure which Rojo 7 reads; gate
+/// takes either, the first if both exist).
+fn file_meta(p: &Path) -> Result<Option<(PathBuf, Value)>, String> {
+    let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let Some((stem, kind)) = file_kind(&name) else { return Ok(None) };
+    if kind == FileKind::Model {
+        return Ok(None);
+    }
+    let mut candidates = vec![format!("{stem}.meta.json")];
+    if let Some((before_ext, _)) = name.rsplit_once('.') {
+        candidates.push(format!("{before_ext}.meta.json"));
+    }
+    for c in candidates {
+        let m = p.with_file_name(&c);
+        if let Some(v) = read_meta(&m)? {
+            return Ok(Some((m, v)));
+        }
+    }
+    Ok(None)
 }
 
 /// A Rojo-format sourcemap (for luau-lsp).
@@ -345,18 +509,19 @@ pub fn sourcemap(d: &Desired, services: &BTreeMap<String, String>) -> Value {
         kids: &BTreeMap<Vec<String>, Vec<Vec<String>>>,
         path: &[String],
         class: &str,
-        file: Option<&Path>,
+        files: &[&Path],
     ) -> Value {
         let mut node = json!({"name": path.last().cloned().unwrap_or_default(), "className": class});
-        if let Some(f) = file {
-            node["filePaths"] = json!([rel(&d.root, f)]);
+        if !files.is_empty() {
+            node["filePaths"] = json!(files.iter().map(|f| rel(&d.root, f)).collect::<Vec<_>>());
         }
         if let Some(list) = kids.get(path) {
             let children: Vec<Value> = list
                 .iter()
                 .map(|c| {
                     let i = &d.insts[c];
-                    build(d, kids, c, &i.class, i.file.as_deref())
+                    let files: Vec<&Path> = i.file.iter().chain(i.meta.iter()).map(PathBuf::as_path).collect();
+                    build(d, kids, c, &i.class, &files)
                 })
                 .collect();
             node["children"] = Value::Array(children);
@@ -365,7 +530,7 @@ pub fn sourcemap(d: &Desired, services: &BTreeMap<String, String>) -> Value {
     }
     let children: Vec<Value> = services
         .iter()
-        .map(|(name, class)| build(d, &kids, std::slice::from_ref(name), class, None))
+        .map(|(name, class)| build(d, &kids, std::slice::from_ref(name), class, &[]))
         .collect();
     json!({"name": d.name, "className": "DataModel", "children": children})
 }
@@ -624,6 +789,84 @@ mod tests {
         assert!(e.contains("a folder loop"), "{e}");
         let _ = fs::remove_dir(&link);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn properties_meta_files_and_data_files_follow_rojo() {
+        let d = fixture(
+            "props",
+            &[
+                (
+                    "default.project.json",
+                    r#"{"name":"top","tree":{"$className":"DataModel",
+                        "Lighting":{"$properties":{"ClockTime":12}},
+                        "ReplicatedStorage":{"$className":"ReplicatedStorage",
+                            "Remote":{"$className":"RemoteEvent","$attributes":{"Rate":2}},
+                            "Shared":{"$path":"src","$properties":{"Tags":["shared"]}}}}}"#,
+                ),
+                ("src/init.meta.json", r#"{"className":"Configuration","attributes":{"On":true}}"#),
+                ("src/Boot.server.luau", "print(1)"),
+                ("src/Boot.meta.json", r#"{"properties":{"Disabled":true}}"#),
+                ("src/Note.txt", "line1\r\nline2"),
+                ("src/Data.json", r#"{"speed": 3}"#),
+                ("src/Pkg/init.luau", "return 1"),
+                ("src/Pkg/init.meta.json", r#"{"attributes":{"Kind":"pkg"}}"#),
+                (
+                    "src/Lamp.model.json",
+                    r#"{"className":"Part","properties":{"Anchored":true,"Material":"Neon"},
+                        "children":[{"name":"Glow","className":"PointLight","properties":{"Range":12}},
+                                    {"className":"Script","properties":{"Source":"print('lamp')"}}]}"#,
+                ),
+                ("src/Map.csv", "Key,en\nhi,Hello"),
+            ],
+        );
+        let p = load(&d.join("default.project.json")).unwrap();
+        let get = |k: &str| &p.insts[&key(k)];
+        let remote = get("ReplicatedStorage.Remote");
+        assert_eq!(remote.class, "RemoteEvent");
+        assert_eq!(remote.props["@Rate"]["t"], "num");
+        let shared = get("ReplicatedStorage.Shared");
+        assert_eq!(shared.class, "Configuration");
+        assert_eq!(shared.props["@On"]["v"], true);
+        assert_eq!(shared.props["Tags"]["v"], serde_json::json!(["shared"]));
+        let boot = get("ReplicatedStorage.Shared.Boot");
+        assert_eq!((boot.class.as_str(), &boot.props["Disabled"]["v"]), ("Script", &Value::Bool(true)));
+        assert!(boot.meta.as_ref().unwrap().ends_with("Boot.meta.json"));
+        let note = get("ReplicatedStorage.Shared.Note");
+        assert_eq!((note.class.as_str(), note.source.as_deref()), ("StringValue", None));
+        assert_eq!(note.props["Value"]["v"], "line1\r\nline2");
+        let data = get("ReplicatedStorage.Shared.Data");
+        assert_eq!((data.class.as_str(), data.source.as_deref()), ("ModuleScript", Some("return {\n\tspeed = 3,\n}\n")));
+        assert_eq!(get("ReplicatedStorage.Shared.Pkg").props["@Kind"]["v"], "pkg");
+        let lamp = get("ReplicatedStorage.Shared.Lamp");
+        assert_eq!((lamp.class.as_str(), &lamp.props["Anchored"]["v"]), ("Part", &Value::Bool(true)));
+        assert_eq!(get("ReplicatedStorage.Shared.Lamp.Glow").props["Range"]["t"], "num");
+        let s = get("ReplicatedStorage.Shared.Lamp.Script");
+        assert_eq!((s.class.as_str(), s.source.as_deref()), ("Script", Some("print('lamp')")));
+        // not delivered: the csv, and the service's properties
+        let skipped: Vec<String> = p.skipped.iter().map(|f| f.file_name().unwrap().to_string_lossy().to_string()).collect();
+        assert_eq!(skipped, vec!["Lighting ($properties)", "Map.csv"]);
+        assert!(!p.insts.contains_key(&key("ReplicatedStorage.Shared.Map")));
+
+        let map = sourcemap(&p, &services(&d.join("default.project.json")).unwrap());
+        let rs = map["children"].as_array().unwrap().iter().find(|c| c["name"] == "ReplicatedStorage").unwrap();
+        let shared = rs["children"].as_array().unwrap().iter().find(|c| c["name"] == "Shared").unwrap();
+        assert_eq!(shared["filePaths"], serde_json::json!(["src/init.meta.json"]));
+        let boot = shared["children"].as_array().unwrap().iter().find(|c| c["name"] == "Boot").unwrap();
+        assert_eq!(boot["filePaths"], serde_json::json!(["src/Boot.server.luau", "src/Boot.meta.json"]));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bad_properties_name_the_file() {
+        let d = fixture("badprops", &[("default.project.json", TOP), ("src/X.txt", "x"), ("src/X.meta.json", r#"{"properties":{"Nope":1}}"#)]);
+        let e = load(&d.join("default.project.json")).unwrap_err();
+        assert!(e.contains("src/X.meta.json") && e.contains("no property Nope"), "{e}");
+        let d2 = fixture("dupmodel", &[("default.project.json", TOP), ("src/M.model.json", r#"{"className":"Model","children":[{"name":"A","className":"Part"},{"name":"A","className":"Part"}]}"#)]);
+        let e = load(&d2.join("default.project.json")).unwrap_err();
+        assert!(e.contains("two children named A"), "{e}");
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&d2);
     }
 
     #[test]

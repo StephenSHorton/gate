@@ -35,6 +35,21 @@ pub struct ScriptMsg {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<String>,
     pub source: String,
+    /// Its `GateProps` stamp and what of it Studio changed (protocol 8; `$properties`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub props: Option<PropsMsg>,
+}
+
+/// What the plugin reports about an instance carrying `GateProps` (design
+/// `docs/design/models.md`): the raw stamp, the keys whose live value differs from the stamped
+/// base, and the live text of keys stamped by hash (long strings), which serve compares itself.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PropsMsg {
+    pub stamp: String,
+    #[serde(default)]
+    pub edited: Vec<String>,
+    #[serde(default)]
+    pub texts: BTreeMap<String, String>,
 }
 
 impl ScriptMsg {
@@ -63,11 +78,15 @@ pub struct FolderMsg {
     /// that is neither a script nor a gate folder. Gate never deletes such a folder.
     #[serde(default)]
     pub foreign: bool,
-    /// Carries attributes (other than `GateFolder`) or tags of its own. Such a folder is never
+    /// Carries attributes or tags other than gate's own (`GateFolder`, `GateProps` and what that
+    /// stamp lists). Such a folder is never
     /// swapped for a script (its children could move, its own attributes couldn't). Unknown
     /// counts as yes.
     #[serde(default = "yes")]
     pub extras: bool,
+    /// Its `GateProps` stamp, when it carries one (protocol 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub props: Option<PropsMsg>,
 }
 
 fn yes() -> bool {
@@ -263,7 +282,7 @@ mod tests {
     }
 
     fn script(chain: Vec<Link>, rc: Option<&str>, src: &str) -> ScriptMsg {
-        ScriptMsg { id: chain.last().unwrap().id, chain, run_context: rc.map(Into::into), stamp: None, source: src.into() }
+        ScriptMsg { id: chain.last().unwrap().id, chain, run_context: rc.map(Into::into), stamp: None, source: src.into(), props: None }
     }
 
     #[test]
@@ -372,7 +391,7 @@ mod tests {
     #[test]
     fn rejects_bad_scripts() {
         let mut p = Place::default();
-        assert!(p.upsert(ScriptMsg { id: 1, chain: vec![], run_context: None, stamp: None, source: String::new() }).is_err());
+        assert!(p.upsert(ScriptMsg { id: 1, chain: vec![], run_context: None, stamp: None, source: String::new(), props: None }).is_err());
         assert!(p.upsert(script(vec![link(1, "W", "Workspace"), link(2, "P", "Part")], None, "")).is_err());
     }
 

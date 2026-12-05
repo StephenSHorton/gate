@@ -33,9 +33,18 @@
 //! takes over an unstamped script). The plugin checks the rest (open in an editor, attributes
 //! or tags on the script). The swap is ordered like a create, so it lands before anything the
 //! push writes inside it.
+//!
+//! Properties (protocol 8, design `docs/design/models.md`): an instance the project gives
+//! properties, attributes or tags carries `GateProps`, the values gate last delivered (the base).
+//! The plugin reports which of them Studio holds differently (`edited`), and the plan works per
+//! key: unedited takes the project's value, edited where the project didn't change stays, edited
+//! where the project changed refuses the instance (`--force` sets it). A key with no base is set
+//! only if Studio holds the project's value or the class default (`new`, checked by the plugin;
+//! `--adopt` sets it anyway). One `props` op per instance, after every create and swap.
 
-use crate::layout::{FolderMsg, Place, ScriptMsg};
-use crate::project::Desired;
+use crate::layout::{FolderMsg, Place, PropsMsg, ScriptMsg};
+use crate::project::{DInst, Desired};
+use crate::props::{self, Props};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -54,8 +63,9 @@ pub enum Op {
     Put { path: Vec<String>, class: String, source: String, stamp: String, expect: Option<String> },
     /// Delete a gate-written script whose Source still equals expect.
     Del { path: Vec<String>, expect: String },
-    /// Delete a Folder gate created (`GateFolder`) that is empty and carries nothing else.
-    Rmdir { path: Vec<String> },
+    /// Delete a container gate created (`GateFolder`, of class `class`) that is empty, carries
+    /// nothing else, and whose delivered properties Studio still holds.
+    Rmdir { path: Vec<String>, class: String },
     /// Replace the instance at `path` (of class `from`) with a new one of class `class`, moving
     /// every child of the old one into the new one (they keep their identity), then destroying
     /// the old one. `from` "Folder": a marked Folder with no attributes or tags of its own
@@ -70,6 +80,25 @@ pub enum Op {
         stamp: Option<String>,
         expect: Option<String>,
     },
+    /// Set properties, attributes and tags of the instance at `path` (of class `class`): every
+    /// `expect` is checked first (a tagged value Studio must hold, `{"t":"new"}`: Studio holds
+    /// `value` or the class default, unless `adopt`; `{"t":"any"}`: `--force`), then every key is
+    /// written with no yield between, then `GateProps` is set to `stamp` (removed when `{}`).
+    /// `unset` removes attributes the project no longer has.
+    Props { path: Vec<String>, class: String, set: Vec<PropSet>, unset: Vec<PropUnset>, stamp: String, adopt: bool },
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PropSet {
+    pub key: String,
+    pub value: serde_json::Value,
+    pub expect: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PropUnset {
+    pub key: String,
+    pub expect: serde_json::Value,
 }
 
 impl Op {
@@ -78,8 +107,9 @@ impl Op {
             Op::Dir { path, .. }
             | Op::Put { path, .. }
             | Op::Del { path, .. }
-            | Op::Rmdir { path }
-            | Op::Swap { path, .. } => path,
+            | Op::Rmdir { path, .. }
+            | Op::Swap { path, .. }
+            | Op::Props { path, .. } => path,
         }
     }
 }
@@ -96,6 +126,9 @@ pub struct PlanOut {
     pub refused: Vec<Refusal>,
     pub unchanged: usize,
     pub merged: Vec<String>,
+    /// Project files gate didn't deliver (relative to the project folder, `/`), and services
+    /// whose `$properties` it didn't.
+    pub skipped: Vec<String>,
     /// Every base a script in the place may carry after this push: keep them reachable.
     #[serde(skip)]
     pub keep: BTreeSet<String>,
@@ -473,6 +506,95 @@ fn swap_refusal(l: &ScriptMsg, want: &str, desired: Option<&str>, opts: PushOpts
     }
 }
 
+/// Keys Studio holds differently from what gate last delivered: the ones the plugin reports, and
+/// long strings (stamped by hash) whose live text hashes otherwise or wasn't sent. None: no stamp.
+fn edited_keys(live: Option<&PropsMsg>) -> Option<Vec<String>> {
+    let l = live?;
+    let base = props::parse_stamp(&l.stamp).unwrap_or_default();
+    let mut out: BTreeSet<String> = l.edited.iter().cloned().collect();
+    for (k, b) in &base {
+        if b["t"] == "hash" && l.texts.get(k).map(|t| hash(t)).as_deref() != b["v"].as_str() {
+            out.insert(k.clone());
+        }
+    }
+    Some(out.into_iter().collect())
+}
+
+/// What a key's compare-and-swap expects Studio to hold: the base, or for a long string stamped
+/// by hash, the text the plugin reported.
+fn expect_of(key: &str, base: &serde_json::Value, live: &PropsMsg) -> serde_json::Value {
+    if base["t"] == "hash" {
+        serde_json::json!({"t": "str", "v": live.texts.get(key)})
+    } else {
+        base.clone()
+    }
+}
+
+/// The `props` op for the instance at `path`, None when nothing changes, Err(why) when Studio
+/// edited a key the project changed too. `live`: its reported stamp (None for an instance this
+/// push creates or swaps, or one that has none).
+fn plan_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, opts: PushOpts) -> Result<Option<Op>, String> {
+    use serde_json::json;
+    let base: Props = match live {
+        Some(l) => props::parse_stamp(&l.stamp)
+            .ok_or("its GateProps attribute isn't what gate wrote; delete the attribute in Studio, then push again")?,
+        None => Props::new(),
+    };
+    let edited: BTreeSet<String> = edited_keys(live).unwrap_or_default().into_iter().collect();
+    let none = PropsMsg::default();
+    let l = live.unwrap_or(&none);
+    let (mut stamp, mut set, mut unset, mut clash) = (Props::new(), vec![], vec![], vec![]);
+    let force = || json!({"t": "any"});
+    for (k, v) in &want.props {
+        let s = props::stamp_form(v);
+        let put = |expect| PropSet { key: k.clone(), value: v.clone(), expect };
+        match base.get(k) {
+            None => set.push(put(json!({"t": "new"}))),
+            Some(b) if props::same(b, &s) => {
+                if edited.contains(k) && opts.force {
+                    set.push(put(force()));
+                } else {
+                    // unchanged, or Studio's edit of a value the project didn't change: it stays
+                    stamp.insert(k.clone(), b.clone());
+                    continue;
+                }
+            }
+            Some(b) if !edited.contains(k) => set.push(put(expect_of(k, b, l))),
+            Some(_) if opts.force => set.push(put(force())),
+            Some(_) => {
+                clash.push(k.clone());
+                continue;
+            }
+        }
+        stamp.insert(k.clone(), s);
+    }
+    if !clash.is_empty() {
+        return Err(format!(
+            "{} edited in Studio and changed in the project (gate push --force sets the project's)",
+            clash.join(", ")
+        ));
+    }
+    // keys the project dropped: gate's attributes go when Studio still holds gate's value; the
+    // rest (properties, tags, edited attributes) only leave the stamp
+    for (k, b) in &base {
+        if !want.props.contains_key(k) && k.starts_with('@') && !edited.contains(k) {
+            unset.push(PropUnset { key: k.clone(), expect: expect_of(k, b, l) });
+        }
+    }
+    let same_stamp = stamp.len() == base.len() && stamp.iter().all(|(k, v)| base.get(k).is_some_and(|b| props::same(b, v)));
+    if set.is_empty() && unset.is_empty() && same_stamp {
+        return Ok(None);
+    }
+    Ok(Some(Op::Props {
+        path: path.to_vec(),
+        class: want.class.clone(),
+        set,
+        unset,
+        stamp: serde_json::to_string(&stamp).expect("tagged values serialize"),
+        adopt: opts.adopt || opts.force,
+    }))
+}
+
 fn names(s: &ScriptMsg) -> Vec<String> {
     s.chain.iter().map(|l| l.name.clone()).collect()
 }
@@ -688,6 +810,47 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
         }
     }
 
+    // properties, attributes and tags: after every create and swap, before the deletes
+    let refused_now: HashSet<String> = out.refused.iter().map(|r| r.path.clone()).collect();
+    let fresh: HashSet<&Vec<String>> = puts
+        .iter()
+        .chain(out.ops.iter())
+        .filter_map(|op| match op {
+            Op::Put { expect: None, path, .. } | Op::Swap { path, .. } => Some(path),
+            _ => None,
+        })
+        .collect();
+    let mut prop_ops = vec![];
+    for (path, want) in &desired.insts {
+        let dotted = path.join(".");
+        if refused_now.contains(&dotted) {
+            continue;
+        }
+        let live = if fresh.contains(path) {
+            None
+        } else {
+            // Studio's instance there, when it has the class the project wants (another class
+            // is refused above, or left alone)
+            let class = by_path
+                .get(path)
+                .map(|s| s.class())
+                .or_else(|| folders.get(path).map(|f| f.class()))
+                .or_else(|| chain_class.get(path).copied());
+            if class.is_some_and(|c| c != want.class) {
+                continue;
+            }
+            by_path.get(path).and_then(|s| s.props.as_ref()).or_else(|| folders.get(path).and_then(|f| f.props.as_ref()))
+        };
+        if want.props.is_empty() && live.is_none() {
+            continue;
+        }
+        match plan_props(path, want, live, opts) {
+            Ok(Some(op)) => prop_ops.push(op),
+            Ok(None) => {}
+            Err(why) => out.refused.push(Refusal { path: dotted, reason: why }),
+        }
+    }
+
     // deletions: only stamped scripts inside a $path mount that the project no longer has
     let mut dels = vec![];
     // ids of the scripts this push deletes
@@ -715,7 +878,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
     let mut gone: HashSet<u64> = HashSet::new();
     for f in by_depth {
         let p = f.path();
-        if !f.gate || f.class() != "Folder" || desired.insts.contains_key(&p) || !in_mount(&p) {
+        if !f.gate || desired.insts.contains_key(&p) || !in_mount(&p) {
             continue;
         }
         // a same-named sibling: the plugin resolves the path to the one reported here
@@ -738,7 +901,14 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             continue;
         }
         gone.insert(f.id);
-        dels.push(Op::Rmdir { path: p });
+        if let Some(keys) = edited_keys(f.props.as_ref()).filter(|k| !k.is_empty()) {
+            out.refused.push(Refusal {
+                path: p.join("."),
+                reason: format!("removed from the project but {} edited in Studio; left in place", keys.join(", ")),
+            });
+            continue;
+        }
+        dels.push(Op::Rmdir { path: p, class: f.class().to_string() });
     }
 
     // containers first (shallow to deep), then scripts (shallow to deep), deletions deepest first
@@ -749,8 +919,13 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
     let mut creates: Vec<Op> = out.ops.drain(..).chain(puts).collect();
     creates.sort_by(|a, b| depth(a).cmp(&depth(b)).then(key(a).cmp(&key(b))));
     dels.sort_by(|a, b| depth(b).cmp(&depth(a)).then(key(a).cmp(&key(b))));
-    out.ops = creates.into_iter().chain(dels).collect();
+    out.ops = creates.into_iter().chain(prop_ops).chain(dels).collect();
     out.refused.extend(clash_refusals(&desired.clashes));
+    out.skipped = desired
+        .skipped
+        .iter()
+        .map(|f| f.strip_prefix(&desired.root).unwrap_or(f).to_string_lossy().replace('\\', "/"))
+        .collect();
     out.refused.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
@@ -773,7 +948,7 @@ mod tests {
         for (p, class, src) in items {
             d.insts.insert(
                 p.split('.').map(String::from).collect(),
-                DInst { class: class.to_string(), source: src.map(String::from), file: None },
+                DInst { class: class.to_string(), source: src.map(String::from), ..Default::default() },
             );
         }
         d
@@ -793,7 +968,7 @@ mod tests {
                 })
                 .collect();
             place
-                .upsert(ScriptMsg { id: *id, chain, run_context: None, stamp: stamp.clone(), source: src.to_string() })
+                .upsert(ScriptMsg { id: *id, chain, run_context: None, stamp: stamp.clone(), source: src.to_string(), props: None })
                 .unwrap();
         }
         place
@@ -808,6 +983,7 @@ mod tests {
                     Op::Put { .. } => "put",
                     Op::Del { .. } => "del",
                     Op::Rmdir { .. } => "rmdir",
+                    Op::Props { .. } => "props",
                     Op::Swap { from, class, .. } => return format!("swap {from}->{class} {}", o.path().join(".")),
                 };
                 format!("{k} {}", o.path().join("."))
@@ -836,9 +1012,161 @@ mod tests {
                     class: if i == 0 { n.to_string() } else { "Folder".into() },
                 })
                 .collect();
-            place.upsert_folder(FolderMsg { id: *id, chain, gate: *gate, foreign: *foreign, extras: *extras }).unwrap();
+            place.upsert_folder(FolderMsg { id: *id, chain, gate: *gate, foreign: *foreign, extras: *extras, props: None }).unwrap();
         }
         place
+    }
+
+    fn v(x: &str) -> Vec<String> {
+        x.split('.').map(String::from).collect()
+    }
+
+    /// A desired instance with properties: (key, tagged value).
+    fn with_props(d: &mut Desired, path: &str, class: &str, props: &[(&str, serde_json::Value)]) {
+        let i = d.insts.entry(v(path)).or_insert_with(|| DInst { class: class.into(), ..Default::default() });
+        i.class = class.into();
+        for (k, tv) in props {
+            i.props.insert(k.to_string(), tv.clone());
+        }
+    }
+
+    fn stamped(place: &mut Place, id: u64, class: &str, stamp: &Props, edited: &[&str], texts: &[(&str, &str)]) {
+        let f = place.folders.get_mut(&id).unwrap();
+        f.chain.last_mut().unwrap().class = class.into();
+        f.props = Some(PropsMsg {
+            stamp: serde_json::to_string(stamp).unwrap(),
+            edited: edited.iter().map(|s| s.to_string()).collect(),
+            texts: texts.iter().map(|(k, t)| (k.to_string(), t.to_string())).collect(),
+        });
+    }
+
+    fn props_op(p: &PlanOut) -> (&Vec<PropSet>, &Vec<PropUnset>, Props) {
+        let op = p.ops.iter().find(|o| matches!(o, Op::Props { .. })).expect("a props op");
+        let Op::Props { set, unset, stamp, .. } = op else { unreachable!() };
+        (set, unset, serde_json::from_str(stamp).unwrap())
+    }
+
+    fn s(x: &str) -> serde_json::Value {
+        serde_json::json!({"t": "str", "v": x})
+    }
+
+    #[test]
+    fn new_instance_gets_its_properties_after_it_is_made() {
+        let o = objects();
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        with_props(&mut d, "ReplicatedStorage.TS.Note", "StringValue", &[("Value", s("hi")), ("@Kind", s("note"))]);
+        let p = plan(&d, &Place::default(), &o, PushOpts::default());
+        assert_eq!(kinds(&p), vec!["dir ReplicatedStorage.TS", "dir ReplicatedStorage.TS.Note", "props ReplicatedStorage.TS.Note"]);
+        let (set, unset, stamp) = props_op(&p);
+        assert!(set.iter().all(|x| x.expect == serde_json::json!({"t": "new"})), "{set:?}");
+        assert!(unset.is_empty());
+        assert_eq!(stamp["Value"], s("hi"));
+        assert!(matches!(&p.ops[2], Op::Props { class, adopt: false, .. } if class == "StringValue"));
+    }
+
+    #[test]
+    fn properties_merge_per_key_like_scripts() {
+        let o = objects();
+        let base: Props = [("Value".to_string(), s("a")), ("@N".to_string(), s("x"))].into();
+        let live = |edited: &[&str]| {
+            let mut l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.TS.Note", true, false)]);
+            stamped(&mut l, 2, "StringValue", &base, edited, &[]);
+            l
+        };
+        let want = |value: &str| {
+            let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+            with_props(&mut d, "ReplicatedStorage.TS.Note", "StringValue", &[("Value", s(value)), ("@N", s("x"))]);
+            d
+        };
+        // nothing changed anywhere
+        assert!(plan(&want("a"), &live(&[]), &o, PushOpts::default()).ops.is_empty());
+        // the project changed, Studio didn't: set, expecting the base
+        let p = plan(&want("b"), &live(&[]), &o, PushOpts::default());
+        let (set, _, stamp) = props_op(&p);
+        assert_eq!(set.len(), 1);
+        assert_eq!((set[0].key.as_str(), &set[0].value, &set[0].expect), ("Value", &s("b"), &s("a")));
+        assert_eq!(stamp, [("Value".to_string(), s("b")), ("@N".to_string(), s("x"))].into());
+        // Studio changed it, the project didn't: Studio's value stays
+        let p = plan(&want("a"), &live(&["Value"]), &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused.is_empty(), "{:?} {:?}", p.ops, p.refused);
+        // both changed: the instance is refused, before anything is written
+        let p = plan(&want("b"), &live(&["Value"]), &o, PushOpts::default());
+        assert!(p.ops.is_empty());
+        assert_eq!(p.refused[0].path, "ReplicatedStorage.TS.Note");
+        assert!(p.refused[0].reason.contains("Value edited in Studio and changed in the project"), "{:?}", p.refused);
+        // --force takes the project's, whatever Studio holds
+        let p = plan(&want("b"), &live(&["Value"]), &o, PushOpts { force: true, adopt: false });
+        let (set, _, _) = props_op(&p);
+        assert_eq!(set[0].expect, serde_json::json!({"t": "any"}));
+    }
+
+    #[test]
+    fn dropped_keys_unset_gates_attributes_and_forget_the_rest() {
+        let o = objects();
+        let base: Props = [("Value".to_string(), s("a")), ("@N".to_string(), s("x")), ("@M".to_string(), s("y"))].into();
+        let mut l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.TS.Note", true, false)]);
+        stamped(&mut l, 2, "StringValue", &base, &["@M"], &[]);
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        with_props(&mut d, "ReplicatedStorage.TS.Note", "StringValue", &[]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        let (set, unset, stamp) = props_op(&p);
+        assert!(set.is_empty());
+        // @N unedited goes; @M (a person's value now) and Value just leave the stamp
+        assert_eq!(unset.iter().map(|u| u.key.as_str()).collect::<Vec<_>>(), vec!["@N"]);
+        assert_eq!(unset[0].expect, s("x"));
+        assert!(stamp.is_empty());
+    }
+
+    #[test]
+    fn long_strings_compare_by_hash_of_the_reported_text() {
+        let o = objects();
+        let long = "x".repeat(props::LONG_STRING + 5);
+        let base: Props = [("Value".to_string(), props::stamp_form(&s(&long)))].into();
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        with_props(&mut d, "ReplicatedStorage.TS.Note", "StringValue", &[("Value", s("short now"))]);
+        let at = |text: &str| {
+            let mut l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.TS.Note", true, false)]);
+            stamped(&mut l, 2, "StringValue", &base, &[], &[("Value", text)]);
+            l
+        };
+        let p = plan(&d, &at(&long), &o, PushOpts::default());
+        let (set, _, _) = props_op(&p);
+        assert_eq!(set[0].expect, s(&long));
+        let p = plan(&d, &at("edited"), &o, PushOpts::default());
+        assert!(p.refused[0].reason.contains("edited in Studio"), "{:?}", p.refused);
+    }
+
+    #[test]
+    fn gate_made_instances_of_any_class_go_when_unedited() {
+        let o = objects();
+        let base: Props = [("@Rate".to_string(), s("2"))].into();
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let mk = |edited: &[&str]| {
+            let mut l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.TS.Remote", true, false)]);
+            stamped(&mut l, 2, "RemoteEvent", &base, edited, &[]);
+            l
+        };
+        let p = plan(&d, &mk(&[]), &o, PushOpts::default());
+        assert_eq!(p.ops, vec![Op::Rmdir { path: v("ReplicatedStorage.TS.Remote"), class: "RemoteEvent".into() }]);
+        let p = plan(&d, &mk(&["@Rate"]), &o, PushOpts::default());
+        assert!(p.ops.is_empty());
+        assert!(p.refused[0].reason.contains("@Rate edited in Studio; left in place"), "{:?}", p.refused);
+    }
+
+    #[test]
+    fn a_swapped_script_gets_its_properties_fresh() {
+        let o = objects();
+        let old = "print('x')\n";
+        let st = Some(o.put(old).unwrap());
+        let mut d = desired(&[("ReplicatedStorage.TS.foo", "LocalScript", Some(old))]);
+        with_props(&mut d, "ReplicatedStorage.TS.foo", "LocalScript", &[("Disabled", serde_json::json!({"t": "bool", "v": true}))]);
+        let mut l = live(&[(1, "ReplicatedStorage.TS.foo", "Script", old, st)]);
+        let stamp: Props = [("Disabled".to_string(), serde_json::json!({"t": "bool", "v": true}))].into();
+        l.scripts.get_mut(&1).unwrap().props = Some(PropsMsg { stamp: serde_json::to_string(&stamp).unwrap(), ..Default::default() });
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert_eq!(kinds(&p), vec!["swap Script->LocalScript ReplicatedStorage.TS.foo", "props ReplicatedStorage.TS.foo"]);
+        let (set, _, _) = props_op(&p);
+        assert_eq!(set[0].expect, serde_json::json!({"t": "new"}));
     }
 
     #[test]
@@ -1119,7 +1447,7 @@ mod tests {
             .map(|o| match o {
                 Op::Dir { path, .. } => format!("dir {}", path.join(".")),
                 Op::Put { path, expect, .. } => format!("put {} {}", path.join("."), expect.is_none()),
-                Op::Del { path, .. } | Op::Rmdir { path } | Op::Swap { path, .. } => format!("del {}", path.join(".")),
+                Op::Del { path, .. } | Op::Rmdir { path, .. } | Op::Swap { path, .. } | Op::Props { path, .. } => format!("del {}", path.join(".")),
             })
             .collect();
         assert_eq!(
