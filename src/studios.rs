@@ -28,14 +28,22 @@
 //! copy whose plugin went quiet for `stuckAfterSecs` (30)
 //! while Studio lives is `stuck` until the plugin is heard again.
 //!
+//! Handover (design "Serve without restarts"): `gate serve stop --handover` calls
+//! [`Studios::hand_over`], which leaves every copy's job handle inside its own Studio
+//! (`runner::StudioJob::hand_off`) and writes `~/.gate/handover.json`; the next serve calls
+//! [`Studios::adopt_handover`] before its registry reset and orphan sweep, takes the jobs back
+//! (`runner::adopt`) and holds those copies as if it had started them. `gate test` places are
+//! killed, never handed over (their run lives in the old serve).
+//!
 //! Settings guard (`settings_guard`): before a launch serve snapshots the person's Studio
 //! settings files; when a copy's Studio closes by itself it puts back what that copy wrote as it
 //! closed (a Studio gate kills writes nothing), and each watchdog pass keeps older changes as
 //! the person's.
 
 use crate::copies::{copy_json, CopyEntry, CopyState, Copies};
-use crate::runner::{self, Budget, LaunchOptions, Orphan, Running, Stop, StudioJob};
+use crate::runner::{self, Budget, Handoff, LaunchOptions, Orphan, Running, Stop, StudioJob};
 use crate::settings_guard::SettingsGuard;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -259,6 +267,38 @@ struct Held {
     /// When the first launch of this boot began: set on the one automatic retry after a boot
     /// timeout (there is no second), and where that retry's boot timeout reads Studio's log from.
     retry_of: Option<SystemTime>,
+    /// Started by an earlier serve and handed over to this one (`gate serve stop --handover`).
+    adopted: bool,
+}
+
+/// `~/.gate/handover.json`: what a serve stopping with `--handover` left running for the next.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Handover {
+    pub from_pid: u32,
+    pub gate: String,
+    pub at: String,
+    pub copies: Vec<HandedOver>,
+}
+
+/// One copy Studio in a [`Handover`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandedOver {
+    pub id: String,
+    #[serde(flatten)]
+    pub job: Handoff,
+    pub state: CopyState,
+    pub seq: u64,
+    pub boot_ms: Option<u64>,
+    pub first_push: Option<Value>,
+    pub up_secs: u64,
+    pub activity: Option<String>,
+}
+
+/// The handover file in a gate home.
+pub fn handover_file(home: &Path) -> PathBuf {
+    home.join("handover.json")
 }
 
 struct Inner {
@@ -348,18 +388,169 @@ impl Studios {
     }
 
     /// Serve start: every registry state a dead serve left (booting/up/stuck) goes back to down,
-    /// since nothing of an earlier serve survives it.
+    /// since nothing of an earlier serve survives it, except copies this serve adopted from a
+    /// handover ([`Studios::adopt_handover`], called first).
     pub fn reset_registry(&self) -> Result<(), String> {
         if !self.copies.registry_file().exists() {
             return Ok(());
         }
+        let held: Vec<String> = self.inner().held.keys().cloned().collect();
         self.copies.update(|reg| {
             for c in &mut reg.copies {
+                if held.contains(&c.id) {
+                    continue;
+                }
                 c.state = CopyState::Down;
                 c.pid = None;
             }
             Ok(())
         })
+    }
+
+    /// Upgrade without killing copies (`gate serve stop --handover`): leaves every copy
+    /// Studio's job handle inside the Studio itself (so the jobs outlive this serve, limits and
+    /// kill-on-close intact), writes `~/.gate/handover.json` for the next serve, and lets go of
+    /// them. `gate test` Studios are killed (their run lives here). Serve exits right after.
+    /// On a failure to write the file every Studio is taken back and serve keeps running.
+    pub fn hand_over(&self) -> Result<Value, String> {
+        let mut inner = self.inner();
+        self.reap(&mut inner);
+        let tests: Vec<String> = inner.held.iter().filter(|(_, h)| h.test).map(|(id, _)| id.clone()).collect();
+        for id in &tests {
+            self.stop(&mut inner, id, Some("serve was handed over (gate serve stop --handover): a gate test run can't move to the next serve"));
+        }
+        let mut copies = vec![];
+        let mut failed = vec![];
+        for (id, h) in &inner.held {
+            match h.job.hand_off() {
+                Ok(job) => copies.push(HandedOver {
+                    id: id.clone(),
+                    job,
+                    state: h.state,
+                    seq: h.seq,
+                    boot_ms: h.boot_ms,
+                    first_push: h.first_push.clone(),
+                    up_secs: h.started.elapsed().as_secs(),
+                    activity: h.activity.map(String::from),
+                }),
+                Err(e) => failed.push((id.clone(), e)),
+            }
+        }
+        let file = handover_file(&self.copies.home);
+        let doc = Handover { from_pid: std::process::id(), gate: env!("CARGO_PKG_VERSION").into(), at: crate::auth::iso(crate::auth::now()), copies };
+        let written = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string()).and_then(|b| crate::copies::write_atomic(&file, &b));
+        if let Err(e) = written {
+            for c in &doc.copies {
+                if let Some(h) = inner.held.get(&c.id) {
+                    let _ = h.job.take_back(&c.job);
+                }
+            }
+            return Err(format!("couldn't write {}: {e}. Nothing was handed over; serve keeps running", file.display()));
+        }
+        // Let go: closing this serve's handles no longer ends the jobs.
+        for c in &doc.copies {
+            inner.held.remove(&c.id);
+        }
+        // A copy whose handle couldn't be handed over dies with this serve, as before.
+        for (id, e) in &failed {
+            self.stop(&mut inner, id, Some(&format!("couldn't hand it over to the next serve: {e}")));
+        }
+        self.events.info(format!("handed {} copy Studio(s) over to the next serve", doc.copies.len()));
+        Ok(json!({
+            "handedOver": doc.copies.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+            "killedTests": tests,
+            "failed": failed.iter().map(|(id, e)| json!({"id": id, "error": e})).collect::<Vec<_>>(),
+            "file": crate::copies::display_path(&file),
+        }))
+    }
+
+    /// Serve start, before [`Studios::reset_registry`] and the orphan sweep: takes over the
+    /// copy Studios an earlier serve handed over (`~/.gate/handover.json`, deleted once read so
+    /// a later start never adopts stale pids). Each is checked (still registered, same process,
+    /// its command line names the copy's file, the handle is its job) and comes back `up` with
+    /// its first push carried over (`booting` ones boot on with a fresh boot timeout), under this
+    /// serve's CPU cap. What can't be adopted is left to the orphan sweep. Returns one line per copy.
+    pub fn adopt_handover(&self) -> Vec<Value> {
+        let file = handover_file(&self.copies.home);
+        let Ok(bytes) = std::fs::read(&file) else { return vec![] };
+        let _ = std::fs::remove_file(&file);
+        let doc: Handover = match serde_json::from_slice(&bytes) {
+            Ok(d) => d,
+            Err(e) => return vec![json!({"error": format!("{} isn't a handover gate can read ({e}); its Studios are left to the orphan sweep", file.display())})],
+        };
+        let lines = runner::list_processes_named(&self.exe_name()).unwrap_or_default();
+        let mut inner = self.inner();
+        let mut out = vec![];
+        for c in doc.copies {
+            let id = c.id.clone();
+            let refuse = |why: String| json!({"id": id, "pid": c.job.pid, "adopted": false, "error": why});
+            let entry = match self.copies.get(&c.id) {
+                Ok(Some(e)) => e,
+                _ => {
+                    out.push(refuse("no such copy any more (removed meanwhile)".into()));
+                    continue;
+                }
+            };
+            let names_it = lines
+                .iter()
+                .find(|(p, _)| *p == c.job.pid)
+                .and_then(|(_, l)| runner::gate_place_file(l))
+                .is_some_and(|f| f.eq_ignore_ascii_case(&entry.studio_name()));
+            if !names_it {
+                out.push(refuse(format!("process {} isn't a Studio on {} any more", c.job.pid, entry.studio_name())));
+                continue;
+            }
+            let job = match runner::adopt(&c.job) {
+                Ok(j) => j,
+                Err(e) => {
+                    out.push(refuse(e));
+                    continue;
+                }
+            };
+            let booting = c.state == CopyState::Booting;
+            if !booting {
+                if let Some(pct) = runner::cpu_cap(self.cfg.budget.cpu_cap_percent) {
+                    if let Err(e) = job.set_cpu_cap(pct) {
+                        eprintln!("gate: copy {id}: {e}");
+                    }
+                }
+            }
+            let held = inner.held.len();
+            inner.guard.before_launch(held);
+            let now = Instant::now();
+            let up_for = Duration::from_secs(c.up_secs);
+            let first_push = match c.first_push {
+                Some(v) if v["state"] == "planning" => Some(json!({"state": "failed", "error": "serve was handed over during the copy's first push: push yourself (gate push)"})),
+                other => other,
+            };
+            let state = if booting { CopyState::Booting } else { CopyState::Up };
+            let h = Held {
+                job,
+                seq: c.seq,
+                // A booting copy gets a fresh boot timeout; `upSecs` goes on from the old serve.
+                started: if booting { now } else { now.checked_sub(up_for).unwrap_or(now) },
+                started_at: SystemTime::now().checked_sub(up_for).unwrap_or_else(SystemTime::now),
+                active: now,
+                activity: Some("adopted"),
+                play_seen: None,
+                test_processes: 0,
+                state,
+                boot_ms: c.boot_ms,
+                seen: (!booting).then_some(now),
+                first_push,
+                test: false,
+                refused: None,
+                retry_of: None,
+                adopted: true,
+            };
+            inner.seq = inner.seq.max(c.seq);
+            let _ = self.copies.set_state(&id, state, Some(c.job.pid));
+            inner.last_kill.remove(&id);
+            self.events.info(format!("{}: Studio adopted from the previous serve (gate {})", noun(&id), doc.gate));
+            out.push(json!({"id": id, "pid": c.job.pid, "adopted": true, "state": state.as_str()}));
+            inner.held.insert(id, h);
+        }
+        out
     }
 
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -467,6 +658,7 @@ impl Studios {
             test: crate::testrun::is_test(entry),
             refused: None,
             retry_of,
+            adopted: false,
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
@@ -981,6 +1173,7 @@ fn live_json(c: &CopyEntry, h: Option<&Held>, last_kill: Option<&String>) -> Val
             v["secondsSinceSeen"] = json!(h.seen.map(|t| t.elapsed().as_secs()));
             v["firstPush"] = h.first_push.clone().unwrap_or(Value::Null);
             v["note"] = json!(state_note(h));
+            v["adopted"] = json!(h.adopted);
         }
         None => {
             v["state"] = json!(resting_state(c).as_str());

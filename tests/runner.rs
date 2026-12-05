@@ -273,3 +273,53 @@ fn window_check_sees_the_persons_screen_only() {
     }
     assert!(!runner::has_window_on_this_desktop(std::process::id()), "the test process has no windows");
 }
+
+#[test]
+fn a_handed_off_job_outlives_its_holder_and_is_adopted_whole() {
+    let dir = scratch("handoff");
+    let (me, gc) = (dir.join("me.txt"), dir.join("gc.txt"));
+    let mut opts = LaunchOptions::new(
+        fake_studio(),
+        ["--report", me.to_str().unwrap(), "--grandchild", gc.to_str().unwrap(), "--sleep-ms", "120000"].iter().map(OsString::from).collect(),
+    );
+    opts.desktop = TEST_DESKTOP.into();
+    opts.process_memory_cap_mb = Some(256);
+    opts.cpu_cap_percent = Some(7);
+    let job = runner::launch(&opts).expect("launch the fake Studio");
+    let gc_pid: u32 = report(&me)["grandchild"].parse().unwrap();
+    report(&gc);
+    let (main_w, gc_w) = (Watch::new(job.pid()), Watch::new(gc_pid));
+
+    // Handed off, the old holder's handles close and nothing dies.
+    let h = job.hand_off().unwrap();
+    assert_eq!((h.pid, h.desktop.as_str()), (job.pid(), TEST_DESKTOP));
+    drop(job);
+    assert!(!main_w.exited_within(Duration::from_millis(500)), "the Studio died with its old holder");
+    assert!(!gc_w.exited_within(Duration::from_millis(50)), "its child died with the old holder");
+
+    // A reused pid (another start time) is refused, and leaves the hand-off as it was.
+    let e = runner::adopt(&runner::Handoff { created: h.created + 1, ..h.clone() }).unwrap_err();
+    assert!(e.contains("pid was reused"), "{e}");
+
+    // Adopted: the same job, limits and all; the new holder sees both processes and can kill one.
+    let job = runner::adopt(&h).unwrap();
+    assert_eq!(job.pid(), h.pid);
+    assert!(job.is_alive());
+    let mut pids = job.processes().unwrap();
+    pids.sort();
+    let mut want = vec![h.pid, gc_pid];
+    want.sort();
+    assert_eq!(pids, want);
+    assert_eq!(job.cpu_cap_percent().unwrap(), Some(7), "the CPU cap went across");
+    job.set_cpu_cap(9).unwrap();
+    assert_eq!(job.cpu_cap_percent().unwrap(), Some(9));
+    assert_eq!(runner::priority_class(gc_pid).unwrap(), BELOW_NORMAL_PRIORITY);
+    // The Studio's own handle is gone: adopting twice fails.
+    assert!(runner::adopt(&h).is_err(), "the job handle was left inside the Studio");
+
+    // Kill-on-close holds again: the new holder's drop kills both.
+    drop(job);
+    assert!(main_w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the adopted Studio outlived its new holder");
+    assert!(gc_w.exited_within(Duration::from_secs(10).mul_f64(scale())), "its child outlived the new holder");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -48,11 +48,17 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Serve projects to the Studios that have the Gate plugin (and optionally mirror them to git).
-    /// One serve per computer handles every place: give one --project per place's project.
+    /// One serve per computer handles every place: give one --project per place's project, or
+    /// add them to the running serve (gate serve add). A plain `gate serve` also serves what the
+    /// last serve on that port served (~/.gate/serve-<port>.json) and adopts the copy Studios a
+    /// `gate serve stop --handover` left running.
+    #[command(args_conflicts_with_subcommands = true)]
     Serve {
+        #[command(subcommand)]
+        cmd: Option<ServeCmd>,
         /// Rojo-format project file (repeatable: one per place, e.g. a lobby and a game place).
         /// Each is bound to the places in its "servePlaceIds". Defaults to default.project.json
-        /// when it exists.
+        /// when it exists. Added to the projects the last serve saved.
         #[arg(long)]
         project: Vec<PathBuf>,
         /// Also commit everything Studio holds to this repo, branch studio/<placeId> per place.
@@ -405,6 +411,46 @@ enum SkillCmd {
 }
 
 #[derive(Subcommand)]
+enum ServeCmd {
+    /// Serve one more project from now on, without a restart (or, already served, re-read its
+    /// servePlaceIds). Saved for the next plain `gate serve`.
+    #[command(after_help = EXIT_CODES)]
+    Add {
+        /// The project file; its servePlaceIds name its places.
+        project: PathBuf,
+        /// Also bind this place to it (repeatable).
+        #[arg(long)]
+        place: Vec<u64>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Stop serving a project (its places' Studios are refused from now on).
+    #[command(after_help = EXIT_CODES)]
+    Remove {
+        project: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Stop the running serve and wait until it has exited. Without --handover its copy Studios
+    /// die with it (as on Ctrl-C).
+    #[command(after_help = EXIT_CODES)]
+    Stop {
+        /// For an upgrade: leave the copy Studios running for the next `gate serve`, which
+        /// adopts them (they reconnect by themselves and keep their state). gate test runs end.
+        #[arg(long)]
+        handover: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
+}
+
+#[derive(Subcommand)]
 enum StudioCmd {
     /// Start copy <id>'s Studio on gate's hidden desktop (never on your screen). Studio MCP
     /// lists it as gate-<id>.rbxl (the row's file, and its name once loaded).
@@ -635,7 +681,10 @@ fn main() {
         Err(e) => e.exit(),
     };
     match cli.cmd {
-        Cmd::Serve { project, mirror, place, port, quiet, git_push, share_bases } => {
+        Cmd::Serve { cmd: Some(ServeCmd::Add { project, place, json, port }), .. } => serve_add(&project, &place, json, port),
+        Cmd::Serve { cmd: Some(ServeCmd::Remove { project, json, port }), .. } => serve_remove(&project, json, port),
+        Cmd::Serve { cmd: Some(ServeCmd::Stop { handover, json, port }), .. } => serve_stop(handover, json, port),
+        Cmd::Serve { cmd: None, project, mirror, place, port, quiet, git_push, share_bases } => {
             let mut projects = project;
             if projects.is_empty() {
                 let d = PathBuf::from("default.project.json");
@@ -647,35 +696,41 @@ fn main() {
                 fail("--place applies only when one --project is given; with several, put \"servePlaceIds\": [<placeId>] in each project");
             }
             let mut served: Vec<Served> = vec![];
+            let mut pins: Vec<(PathBuf, Vec<u64>)> = vec![];
             for p in &projects {
-                if let Err(e) = gate::project::load(p) {
+                let own_pins = if projects.len() == 1 { place.clone() } else { vec![] };
+                let s = gate::server::served_project(p, &own_pins).unwrap_or_else(|e| fail(e));
+                if let Some(e) = gate::server::place_clash(&served, &s) {
                     fail(e);
                 }
-                let mut places = gate::project::serve_place_ids(p).unwrap_or_else(|e| fail(e));
-                if projects.len() == 1 {
-                    places.extend(&place);
+                if !own_pins.is_empty() {
+                    pins.push((s.project.clone(), own_pins));
                 }
-                places.sort_unstable();
-                places.dedup();
-                if places.is_empty() {
-                    fail(format!(
-                        "{} has no servePlaceIds, so a push could land in whatever place is open. Add \"servePlaceIds\": [<placeId>] to it{}",
-                        p.display(),
-                        if projects.len() == 1 { ", or pass --place <placeId>" } else { "" }
-                    ));
-                }
-                let abs = gate::server::canonical(p).unwrap_or_else(|_| p.clone());
-                for other in &served {
-                    if let Some(dup) = places.iter().find(|x| other.places.contains(x)) {
-                        fail(format!(
-                            "place {dup} is in both {} and {}; each place is served by one project",
-                            other.project.display(),
-                            abs.display()
-                        ));
-                    }
-                }
-                served.push(Served { project: abs, places });
+                served.push(s);
             }
+            // What the last serve on this port served (gate serve add/remove keep it), after the
+            // command line's: a saved project that's gone, broken or clashes is skipped.
+            let state_file = gate::auth::gate_dir().map(|h| gate::server::serve_state_file(&h, port));
+            let saved = state_file.as_deref().map(gate::server::load_serve_state).unwrap_or_default();
+            let mut restored: Vec<String> = vec![];
+            for sp in &saved.projects {
+                if served.iter().any(|s| s.project.to_string_lossy().eq_ignore_ascii_case(&sp.project.to_string_lossy())) {
+                    continue;
+                }
+                match gate::server::served_project(&sp.project, &sp.places) {
+                    Ok(s) => match gate::server::place_clash(&served, &s) {
+                        Some(e) => restored.push(format!("  saved project {} skipped: {e}", sp.project.display())),
+                        None => {
+                            if !sp.places.is_empty() {
+                                pins.push((s.project.clone(), sp.places.clone()));
+                            }
+                            served.push(s);
+                        }
+                    },
+                    Err(e) => restored.push(format!("  saved project {} skipped: {e}", sp.project.display())),
+                }
+            }
+            let mirror = mirror.or(saved.mirror.clone());
             if served.is_empty() && mirror.is_none() {
                 fail("nothing to serve: give --project <file> (or run where default.project.json is) and/or --mirror <repo>");
             }
@@ -693,6 +748,9 @@ fn main() {
             });
             println!("gate {} on 127.0.0.1:{port}", env!("CARGO_PKG_VERSION"));
             let (studios, _copies_owner) = start_studios(port);
+            for line in &restored {
+                println!("{line}");
+            }
             for s in &served {
                 println!("  project {} -> places {:?}", s.project.display(), s.places);
                 if gate::deliver::Objects::for_project(&s.project, false).repo.is_none() {
@@ -707,8 +765,16 @@ fn main() {
             }
             let mut g = Gate::new(mirror, served, if projects.is_empty() { place } else { vec![] }, Duration::from_secs(quiet), git_push);
             g.share_bases = share_bases;
+            g.pins = pins.into_iter().collect();
             match studios {
-                Ok(st) => g.studios = Some(st),
+                Ok(st) => {
+                    g.studios = Some(st);
+                    // The PC's serve (it owns the copies) saves its projects for the next one.
+                    g.state_file = state_file;
+                    if let Err(e) = g.save_state() {
+                        eprintln!("gate: couldn't save the served projects for the next serve: {e}");
+                    }
+                }
                 Err(why) => g.copies_elsewhere = Some(why),
             }
             let gate = Arc::new(Mutex::new(g));
@@ -2533,6 +2599,14 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
         }
     };
     let st = gate::studios::Studios::new(copies, cfg);
+    // First the Studios a `gate serve stop --handover` left: held, they aren't reset or swept.
+    for a in st.adopt_handover() {
+        match (a["adopted"] == true, a["id"].as_str()) {
+            (true, Some(id)) => println!("  adopted copy {id}'s Studio (pid {}) from the previous serve", a["pid"]),
+            (false, Some(id)) => println!("  couldn't adopt copy {id}'s Studio (pid {}): {}", a["pid"], a["error"].as_str().unwrap_or("?")),
+            _ => println!("  handover: {}", a["error"].as_str().unwrap_or("?")),
+        }
+    }
     if let Err(e) = st.reset_registry() {
         eprintln!("gate: copies: {e}");
     }
@@ -2611,6 +2685,110 @@ fn studio_down(id: &str, json_mode: bool, port: u16) {
 }
 
 const OLD_SERVE: &str = "the running gate serve is older than copy Studios. Stop it and start gate serve again with this gate";
+
+/// A serve too old for `gate serve add/remove/stop`.
+fn old_serve_for(what: &str) -> String {
+    format!("the running gate serve is older than {what} (gate 1.0). Restart it once with this gate (its copy Studios die with that restart; later upgrades can hand them over: gate serve stop --handover)")
+}
+
+/// A project path as serve should read it: absolute (serve's folder may be another).
+fn abs_path(p: &Path) -> PathBuf {
+    gate::server::canonical(p).unwrap_or_else(|_| std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf()))
+}
+
+fn serve_add(project: &Path, places: &[u64], json_mode: bool, port: u16) {
+    let abs = abs_path(project);
+    let body = json!({"add": abs, "places": places});
+    match http(port, "POST", "/gate/projects", Some(body)) {
+        Ok((200, mut v)) => {
+            let warnings: Vec<String> = v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect();
+            if json_mode {
+                v["exitCode"] = json!(0);
+                println!("{v}");
+                return;
+            }
+            let places = &v["added"]["places"];
+            if v["again"] == true {
+                println!("Already served: {} now goes to places {places}.", abs.display());
+            } else {
+                println!("Serving {} -> places {places}. Studios on those places connect by themselves.", abs.display());
+            }
+            for w in warnings {
+                eprintln!("warning: {w}");
+            }
+        }
+        Ok((code, v)) if old_serve(code, &v) => finish_err(json_mode, 1, old_serve_for("gate serve add")),
+        Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+        Err(e) => finish_err(json_mode, 1, no_serve(port, e)),
+    }
+}
+
+fn serve_remove(project: &Path, json_mode: bool, port: u16) {
+    let abs = abs_path(project);
+    match http(port, "POST", "/gate/projects", Some(json!({"remove": abs}))) {
+        Ok((200, mut v)) => {
+            if json_mode {
+                v["exitCode"] = json!(0);
+                println!("{v}");
+                return;
+            }
+            println!("No longer serving {} (places {}).", abs.display(), v["removed"]["places"]);
+            for w in v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                eprintln!("warning: {w}");
+            }
+        }
+        Ok((code, v)) if old_serve(code, &v) => finish_err(json_mode, 1, old_serve_for("gate serve remove")),
+        Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+        Err(e) => finish_err(json_mode, 1, no_serve(port, e)),
+    }
+}
+
+/// `gate serve stop [--handover]`: asks serve to stop, then waits until its process is gone
+/// (so its exe can be replaced) and the port is free.
+fn serve_stop(handover: bool, json_mode: bool, port: u16) {
+    let started = Instant::now();
+    let mut v = match http(port, "POST", "/gate/serve/stop", Some(json!({"handover": handover}))) {
+        Ok((200, v)) => v,
+        Ok((code, v)) if old_serve(code, &v) => finish_err(json_mode, 1, old_serve_for("gate serve stop")),
+        Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+        Err(e) => finish_err(json_mode, 1, no_serve(port, e)),
+    };
+    let limit = gate::patience(Duration::from_secs(30));
+    let pid = v["pid"].as_u64().unwrap_or(0) as u32;
+    let exited = pid == 0 || gate::runner::wait_exit(pid, limit);
+    while started.elapsed() < limit && std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_ok() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !exited {
+        finish_err(json_mode, 1, format!("gate serve (pid {pid}) said it was stopping but is still running after {} s. Look at its window; stop it there if it hangs", limit.as_secs()));
+    }
+    let ids = |k: &str| -> Vec<String> { v[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
+    let (handed, tests) = (ids("handedOver"), ids("killedTests"));
+    if json_mode {
+        v["exitCode"] = json!(0);
+        v["ms"] = json!(started.elapsed().as_millis() as u64);
+        println!("{v}");
+        return;
+    }
+    if handover {
+        println!(
+            "gate serve stopped. {} copy Studio(s) left running for the next gate serve, which adopts them{}.",
+            handed.len(),
+            if handed.is_empty() { String::new() } else { format!(" ({})", handed.join(", ")) }
+        );
+        if !tests.is_empty() {
+            println!("gate test runs ended (their test places can't move): {}", tests.join(", "));
+        }
+        for f in v["failed"].as_array().into_iter().flatten() {
+            println!("copy {} couldn't be handed over and was stopped: {}", f["id"].as_str().unwrap_or("?"), f["error"].as_str().unwrap_or("?"));
+        }
+        if let Some(n) = v["note"].as_str() {
+            println!("{n}");
+        }
+    } else {
+        println!("gate serve stopped (its copy Studios with it).");
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // gate test

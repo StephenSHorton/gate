@@ -137,10 +137,14 @@ impl Serve {
 fn start_serve(home: &Path) -> Serve {
     let project = home.join("default.project.json");
     std::fs::write(&project, r#"{"name": "g", "servePlaceIds": [1], "tree": {"$className": "DataModel"}}"#).unwrap();
-    let port = free_port();
+    start_serve_with(home, free_port(), &["--project", project.to_str().unwrap()])
+}
+
+/// `gate serve <args>` on `port` with the test's home, fake Studio and desktop.
+fn start_serve_with(home: &Path, port: u16, args: &[&str]) -> Serve {
     let child = Command::new(env!("CARGO_BIN_EXE_gate"))
-        .args(["serve", "--project"])
-        .arg(&project)
+        .arg("serve")
+        .args(args)
         .args(["--port", &port.to_string()])
         .current_dir(home)
         .env("USERPROFILE", home)
@@ -598,4 +602,179 @@ fn a_boot_timeout_retries_the_boot_once() {
     st.stop_all();
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// A raw request to serve, as a plugin makes it.
+fn call(port: u16, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let (code, bytes) = gate::http1::request(port, method, path, body.to_string().as_bytes(), Duration::from_secs(10).mul_f64(scale())).unwrap();
+    (code, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+fn begin_place(port: u16, place: u64) -> (u16, Value) {
+    call(port, "POST", "/gate/begin", json!({"protocol": gate::PROTOCOL, "placeId": place, "placeName": format!("P{place}"), "client": format!("c{place}")}))
+}
+
+#[test]
+fn a_project_added_to_a_running_serve_is_served_at_once_and_kept() {
+    let home = tmp("add");
+    let project = |name: &str, places: &str| {
+        let d = home.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("default.project.json");
+        std::fs::write(&f, format!(r#"{{"name": "{name}", "servePlaceIds": {places}, "tree": {{"$className": "DataModel"}}}}"#)).unwrap();
+        f
+    };
+    let lobby = project("lobby", "[2]");
+    let clash = project("clash", "[1, 3]");
+    let none = project("none", "[]");
+    let mut serve = start_serve(&home);
+    let port = serve.port;
+
+    // Place 2 isn't served yet; the refusal says how to fix it without a restart.
+    let (code, v) = begin_place(port, 2);
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate serve add"), "{v}");
+    // A clash with a served place and a project without places are refused, nothing changes.
+    let (code, v) = serve.gate(&["serve", "add", clash.to_str().unwrap()]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("place 1 is in both"), "{v}");
+    let (code, v) = serve.gate(&["serve", "add", none.to_str().unwrap()]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("no servePlaceIds"), "{v}");
+
+    // Added: served at once (a relative path is resolved where the CLI runs).
+    let (code, v) = serve.gate(&["serve", "add", "lobby/default.project.json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((&v["added"]["places"], &v["again"]), (&json!([2]), &json!(false)), "{v}");
+    let (code, v) = begin_place(port, 2);
+    assert_eq!(code, 200, "{v}");
+    let (_, st) = serve.gate(&["status"]);
+    assert_eq!(st["projects"].as_array().unwrap().len(), 2, "{st}");
+    // Adding it again re-reads its servePlaceIds; a --place pin is kept too.
+    let (code, v) = serve.gate(&["serve", "add", lobby.to_str().unwrap(), "--place", "4"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((&v["added"]["places"], &v["again"]), (&json!([2, 4]), &json!(true)), "{v}");
+    // Saved for the next serve on this port.
+    let saved: Value = serde_json::from_slice(&std::fs::read(home.join(".gate").join(format!("serve-{port}.json"))).unwrap()).unwrap();
+    let list = saved["projects"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{saved}");
+    assert!(list.iter().any(|p| p["project"].as_str().unwrap().to_lowercase().ends_with("lobby\\default.project.json") && p["places"] == json!([4])), "{saved}");
+
+    // A plain restart on the same port (no --project; its folder's default.project.json and the
+    // saved ones are served).
+    serve.child.kill().unwrap();
+    let _ = serve.child.wait();
+    let mut serve = start_serve_with(&home, port, &[]);
+    let (_, st) = serve.gate(&["status"]);
+    assert_eq!(st["projects"].as_array().map(Vec::len), Some(2), "the saved projects came back: {st}");
+    let (code, v) = begin_place(port, 4);
+    assert_eq!(code, 200, "the saved --place pin came back: {v}");
+
+    // Removed: its places are refused again, and the next serve won't have it.
+    let (code, v) = serve.gate(&["serve", "remove", lobby.to_str().unwrap()]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["removed"]["places"], json!([2, 4]), "{v}");
+    let (code, v) = begin_place(port, 2);
+    assert_eq!(code, 409, "{v}");
+    let (code, v) = serve.gate(&["serve", "remove", lobby.to_str().unwrap()]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("isn't served"), "{v}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(home.join(".gate").join(format!("serve-{port}.json"))).unwrap()).unwrap();
+    assert_eq!(saved["projects"].as_array().unwrap().len(), 1, "{saved}");
+
+    // An ordinary stop through the CLI: serve exits by itself.
+    let (code, v) = serve.gate(&["serve", "stop"]);
+    assert_eq!((code, &v["handover"]), (0, &json!(false)), "{v}");
+    assert!(serve.child.wait().unwrap().success());
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_handover_lets_the_next_serve_adopt_copy_studios() {
+    let home = tmp("handover");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    std::fs::create_dir_all(&dot).unwrap();
+    std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0}"#).unwrap();
+    let a = register(&c, "a", Some(&home));
+    // A fake Studio that lives long enough, and has a child (a multiplayer test's server).
+    let gc = home.join("gc.txt");
+    std::fs::write(format!("{}.fake-args", a.file.display()), format!("--sleep-ms\n600000\n--grandchild\n{}\n", gc.display())).unwrap();
+    let project = home.join("default.project.json");
+    std::fs::write(&project, r#"{"name": "g", "servePlaceIds": [1], "tree": {"$className": "DataModel"}}"#).unwrap();
+    let port = free_port();
+    let mut first = start_serve_with(&home, port, &["--project", project.to_str().unwrap()]);
+    // A gate test place (made once serve runs: serve start removes a dead serve's). Its run
+    // lives in the old serve, so it isn't handed over.
+    let t = register(&c, "test-h", None);
+    c.update(|reg| {
+        reg.copies.iter_mut().find(|e| e.id == "test-h").unwrap().extra.insert("kind".into(), json!("test"));
+        Ok(())
+    })
+    .unwrap();
+    std::fs::write(format!("{}.fake-args", t.file.display()), "--sleep-ms\n600000\n").unwrap();
+
+    let (code, v) = first.gate(&["studio", "up", "a"]);
+    assert_eq!(code, 0, "{v}");
+    let pid = v["pid"].as_u64().unwrap();
+    let a_w = Watch::new(pid as u32);
+    let (code, v) = first.gate(&["studio", "up", "test-h"]);
+    assert_eq!(code, 0, "{v}");
+    let t_w = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    let copy_begin = |port: u16, client: &str| {
+        call(port, "POST", "/gate/begin", json!({"protocol": gate::PROTOCOL, "placeId": 0, "placeName": "a", "client": client, "copy": {"id": "a", "sourcePlace": 1}}))
+    };
+    let (code, v) = copy_begin(port, "plugin-a");
+    assert_eq!(code, 200, "{v}");
+    let start = Instant::now();
+    let gc_pid: u32 = loop {
+        if let Some(p) = std::fs::read_to_string(&gc).ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("pid=").and_then(|p| p.trim().parse().ok()))) {
+            break p;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20).mul_f64(scale()), "the fake's child never reported");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let gc_w = Watch::new(gc_pid);
+    let (_, v) = first.gate(&["copy", "list"]);
+    assert_eq!((copy(&v, "a")["state"].as_str(), copy(&v, "a")["cpuCapPercent"].as_u64()), (Some("up"), Some(12)), "{v}");
+
+    // Stop for an upgrade: serve exits by itself, the copy and its child live on.
+    let (code, v) = first.gate(&["serve", "stop", "--handover"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((&v["handedOver"], &v["killedTests"]), (&json!(["a"]), &json!(["test-h"])), "{v}");
+    assert!(first.child.wait().unwrap().success(), "serve didn't exit by itself");
+    assert!(t_w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the gate test Studio outlived the handover");
+    assert!(!a_w.exited_within(Duration::from_millis(1000)), "the copy Studio died with the old serve");
+    assert!(!gc_w.exited_within(Duration::from_millis(10)), "the copy's child died with the old serve");
+    assert!(dot.join("handover.json").is_file());
+
+    // The next serve (same home and port) adopts it before its orphan sweep: same pid, up,
+    // capped, and its plugin's next begin is welcome.
+    let mut second = start_serve_with(&home, port, &["--project", project.to_str().unwrap()]);
+    assert!(!dot.join("handover.json").exists(), "the handover file was left for a later serve");
+    let (code, v) = second.gate(&["copy", "list"]);
+    assert_eq!(code, 0, "{v}");
+    let ca = copy(&v, "a");
+    assert_eq!(
+        (ca["state"].as_str(), ca["pid"].as_u64(), ca["adopted"].as_bool(), ca["cpuCapPercent"].as_u64(), ca["processes"].as_u64()),
+        (Some("up"), Some(pid), Some(true), Some(12), Some(2)),
+        "{v}"
+    );
+    assert!(!v["orphans"].as_array().into_iter().flatten().any(|o| o["pid"].as_u64() == Some(pid)), "the adopted Studio was swept: {v}");
+    assert_eq!(c.get("a").unwrap().unwrap().state, CopyState::Up, "the registry kept it up");
+    let (code, v) = copy_begin(port, "plugin-a");
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = second.gate(&["studio", "up", "a"]);
+    assert_eq!((code, v["alreadyUp"].as_bool(), v["pid"].as_u64()), (0, Some(true), Some(pid)), "{v}");
+    assert!(!a_w.exited_within(Duration::from_millis(10)));
+
+    // Kill-on-close is back: the new serve dying takes the copy and its child.
+    second.child.kill().unwrap();
+    let _ = second.child.wait();
+    assert!(a_w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the adopted copy outlived its new serve");
+    assert!(gc_w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the copy's child outlived its new serve");
+    drop(second);
+    drop(first);
+    let _ = std::fs::remove_dir_all(&home);
 }

@@ -10,11 +10,14 @@
 //! - [`admit`] and [`watchdog`]: pure budget logic (slots, free RAM before and after launch).
 //! - [`sweep_orphans`]: Studios whose command line names a `gate-*.rbxl` this process doesn't
 //!   hold a job for. Killing them is the caller's choice ([`kill_pid`]).
+//! - [`StudioJob::hand_off`] and [`adopt`]: a serve stopping for an upgrade leaves each job's
+//!   handle inside its own Studio, so the job (kill-on-close and all) outlives the serve; the
+//!   next serve takes the handle back out ([`Handoff`], design "Serve without restarts").
 //!
 //! Windows only. On other systems the same functions exist and return [`NEEDS_WINDOWS`], so
 //! the Mac build compiles and its tests pass; the pure logic works everywhere.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -211,6 +214,20 @@ fn check_desktop_name(name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A running Studio a serve handed over to the next one: its job handle lives on inside the
+/// Studio process itself (value `job_handle` there), so closing the old serve's handles doesn't
+/// close the job. [`adopt`] takes it back out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Handoff {
+    pub pid: u32,
+    /// The process's creation time (100 ns ticks since 1601), so a reused pid is never adopted.
+    pub created: u64,
+    /// The job handle's value inside the Studio process.
+    pub job_handle: u64,
+    pub desktop: String,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -447,20 +464,21 @@ pub fn sweep_orphans_named(exe_name: &str, held_pids: &[u32]) -> Result<Vec<Orph
 
 #[cfg(windows)]
 pub use win::{
-    current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named, pids_named,
-    priority_class, process_memory, StudioJob,
+    adopt, current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named,
+    pids_named, priority_class, process_memory, wait_exit, StudioJob,
 };
 
 #[cfg(windows)]
 mod win {
-    use super::{check_desktop_name, command_line, LaunchOptions, ProcessMemory, MB};
+    use super::{check_desktop_name, command_line, Handoff, LaunchOptions, ProcessMemory, MB};
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Mutex;
     use std::time::Duration;
     use windows::core::{BOOL, PCWSTR, PWSTR};
     use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_MORE_DATA, FILETIME, GENERIC_ALL, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, ERROR_MORE_DATA, FILETIME,
+        GENERIC_ALL, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -482,10 +500,10 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::System::Threading::{
-        CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass, GetProcessTimes, OpenProcess, ResumeThread,
+        CreateProcessW, GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass, GetProcessTimes, OpenProcess, ResumeThread,
         TerminateProcess, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-        PROCESS_ACCESS_RIGHTS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        PROCESS_VM_READ, STARTUPINFOW,
+        PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, STARTUPINFOW,
     };
 
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -810,6 +828,73 @@ mod win {
         }
     }
 
+    /// A process's creation time in 100 ns ticks since 1601.
+    fn created_ticks(process: HANDLE) -> Result<u64, String> {
+        let (mut created, mut exited, mut kernel, mut user) =
+            (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }
+            .map_err(|e| format!("read the process's start time: {e}"))?;
+        Ok(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+    }
+
+    impl StudioJob {
+        /// Puts a handle to this job inside the Studio process itself, so the job (every limit,
+        /// kill-on-close, the children) outlives this serve's handles: dropping the `StudioJob`
+        /// afterwards no longer kills anything. The next serve [`adopt`]s it. Until then the
+        /// Studio holds its own job open; if it exits, the job's last handle closes and
+        /// kill-on-close takes its children.
+        pub fn hand_off(&self) -> Result<Handoff, String> {
+            let created = created_ticks(self.process)?;
+            let mut remote = HANDLE::default();
+            unsafe {
+                DuplicateHandle(GetCurrentProcess(), self.job, self.process, &mut remote, 0, false, DUPLICATE_SAME_ACCESS)
+            }
+            .map_err(|e| format!("hand Studio {}'s job over: {e}", self.pid))?;
+            Ok(Handoff { pid: self.pid, created, job_handle: remote.0 as usize as u64, desktop: self.desktop.clone() })
+        }
+
+        /// Undoes [`StudioJob::hand_off`]: closes the job handle inside the Studio, so this
+        /// serve is again the only holder.
+        pub fn take_back(&self, h: &Handoff) -> Result<(), String> {
+            let remote = HANDLE(h.job_handle as usize as *mut _);
+            unsafe { DuplicateHandle(self.process, remote, HANDLE::default(), std::ptr::null_mut(), 0, false, DUPLICATE_CLOSE_SOURCE) }
+                .map_err(|e| format!("take Studio {}'s job back: {e}", self.pid))
+        }
+    }
+
+    /// Takes over a Studio an earlier serve handed off ([`StudioJob::hand_off`]): the same job,
+    /// with this process its only holder again (kill-on-close as before). Refuses a pid now
+    /// used by another process (creation time differs) and a handle that isn't that Studio's job.
+    pub fn adopt(h: &Handoff) -> Result<StudioJob, String> {
+        let process = open(h.pid, PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE)?;
+        if created_ticks(process.0)? != h.created {
+            return Err(format!("process {} isn't the Studio that was handed over (it exited and the pid was reused)", h.pid));
+        }
+        let remote = HANDLE(h.job_handle as usize as *mut _);
+        let mut local = HANDLE::default();
+        unsafe { DuplicateHandle(process.0, remote, GetCurrentProcess(), &mut local, 0, false, DUPLICATE_SAME_ACCESS) }
+            .map_err(|e| format!("take over Studio {}'s job: {e}", h.pid))?;
+        let job = Owned(local);
+        // Is it a job at all, and that Studio's? (Any other handle kind fails the call.)
+        let mut inside = BOOL(0);
+        let is_its_job = unsafe { IsProcessInJob(process.0, Some(job.0), &mut inside) }.is_ok() && inside.as_bool();
+        if !is_its_job {
+            return Err(format!("handle {:#x} in process {} isn't its job; not adopted", h.job_handle, h.pid));
+        }
+        // Close the Studio's own copy: from now on only this serve holds the job.
+        unsafe { DuplicateHandle(process.0, remote, HANDLE::default(), std::ptr::null_mut(), 0, false, DUPLICATE_CLOSE_SOURCE) }
+            .map_err(|e| format!("close the job handle inside Studio {}: {e}", h.pid))?;
+        let (process, job) = (std::mem::ManuallyDrop::new(process), std::mem::ManuallyDrop::new(job));
+        Ok(StudioJob { pid: h.pid, process: process.0, job: job.0, desktop: h.desktop.clone() })
+    }
+
+    /// Waits up to `timeout` for process `pid` to exit. True once it has (or is gone already).
+    pub fn wait_exit(pid: u32, timeout: Duration) -> bool {
+        let Ok(h) = open(pid, PROCESS_SYNCHRONIZE) else { return true };
+        let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        unsafe { WaitForSingleObject(h.0, ms) == WAIT_OBJECT_0 }
+    }
+
     impl Drop for StudioJob {
         fn drop(&mut self) {
             unsafe {
@@ -976,13 +1061,13 @@ mod win {
 
 #[cfg(not(windows))]
 pub use stub::{
-    current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named, pids_named,
-    priority_class, process_memory, StudioJob,
+    adopt, current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named,
+    pids_named, priority_class, process_memory, wait_exit, StudioJob,
 };
 
 #[cfg(not(windows))]
 mod stub {
-    use super::{LaunchOptions, ProcessMemory, NEEDS_WINDOWS};
+    use super::{Handoff, LaunchOptions, ProcessMemory, NEEDS_WINDOWS};
     use std::time::Duration;
 
     /// Never constructed off Windows.
@@ -1035,6 +1120,19 @@ mod stub {
         pub fn kill_process(&self, _pid: u32) -> Result<(), String> {
             match self.never {}
         }
+        pub fn hand_off(&self) -> Result<Handoff, String> {
+            match self.never {}
+        }
+        pub fn take_back(&self, _h: &Handoff) -> Result<(), String> {
+            match self.never {}
+        }
+    }
+
+    pub fn adopt(_h: &Handoff) -> Result<StudioJob, String> {
+        Err(NEEDS_WINDOWS.into())
+    }
+    pub fn wait_exit(_pid: u32, _timeout: Duration) -> bool {
+        true
     }
 
     pub fn process_memory(_pid: u32) -> Result<ProcessMemory, String> {

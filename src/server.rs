@@ -67,6 +67,16 @@
 //!   new instance is a Folder marked `GateFolder`, or a script with `source` and `stamp`.
 //!   Children keep their ids; their chains change, so the plugin re-sends them.
 //!
+//! Running serve (no protocol bump; CLI only, design `place-copies.md` "Serve without restarts"):
+//! - `POST /gate/projects {add: <abs project file>, places?: [pins]}` / `{remove: <file>}` ->
+//!   `{projects, places, added|removed}`: serve a project from now on, or stop serving it, without
+//!   a restart. 400 a project that doesn't load or has no places; 409 a place another served
+//!   project holds; 404 removing one that isn't served. `GET /gate/projects` lists them. Saved
+//!   to `~/.gate/serve-<port>.json` (serve that owns copies only) for the next plain `gate serve`.
+//! - `POST /gate/serve/stop {handover?: bool}` -> `{pid, handedOver, killedTests, failed, file}`:
+//!   serve stops after answering. With `handover` its copy Studios outlive it and the next serve
+//!   adopts them (`studios::Studios::hand_over`); without, copies die with serve as on Ctrl-C.
+//!
 //! Copies (CLI, see `studios`): `POST /gate/studio/up {id}`, `POST /gate/studio/down {id}`,
 //! `GET /gate/copies`. They run outside the Gate lock. Serve holds every copy Studio's job, runs
 //! the watchdog every 5 s, and stops them all when it stops.
@@ -1047,7 +1057,7 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
 /// to the places the served project is bound to.
 fn clone_elsewhere(project: &Path, places: &[u64], connected: &[u64]) -> String {
     format!(
-        "{} is another clone of a project this serve delivers, so it goes only to that project's places {places:?} (connected: {connected:?}). Open one of those in Studio, or restart gate serve with --project {} to deliver this clone's project to other places",
+        "{} is another clone of a project this serve delivers, so it goes only to that project's places {places:?} (connected: {connected:?}). Open one of those in Studio, or run gate serve add {} to deliver this clone's project to other places",
         project.display(),
         project.display()
     )
@@ -1264,6 +1274,85 @@ pub struct Gate {
     own_events: Arc<crate::events::Events>,
     /// The last refusal logged per place or copy: a plugin retrying every 5 s logs it once.
     refusals: BTreeMap<String, String>,
+    /// Places a project-less serve was given (`--place`), kept to recompute `places`.
+    extra_places: Vec<u64>,
+    /// Started with nothing naming places (mirror only): any place, even after a project add.
+    any_place: bool,
+    /// `--place` pins of a served project (only a serve's one `--project` has them), by file.
+    pub pins: BTreeMap<PathBuf, Vec<u64>>,
+    /// Where serve saves its projects and mirror for the next plain `gate serve`
+    /// (`~/.gate/serve-<port>.json`); None: not saved (tests, a serve that doesn't own copies).
+    pub state_file: Option<PathBuf>,
+}
+
+/// What `~/.gate/serve-<port>.json` holds: the projects (with their `--place` pins) and mirror
+/// of the last serve on that port, which a plain `gate serve` there starts with.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServeState {
+    #[serde(default)]
+    pub projects: Vec<SavedProject>,
+    #[serde(default)]
+    pub mirror: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedProject {
+    pub project: PathBuf,
+    /// `--place` pins only; the rest comes from the file's `servePlaceIds` at each start.
+    #[serde(default)]
+    pub places: Vec<u64>,
+}
+
+/// `~/.gate/serve-<port>.json`.
+pub fn serve_state_file(home: &Path, port: u16) -> PathBuf {
+    home.join(format!("serve-{port}.json"))
+}
+
+/// The saved serve state; empty when there is none or it can't be read (said on stderr).
+pub fn load_serve_state(file: &Path) -> ServeState {
+    match std::fs::read(file) {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+            eprintln!("gate: {} isn't valid ({e}); starting without the projects it saved", file.display());
+            ServeState::default()
+        }),
+        Err(_) => ServeState::default(),
+    }
+}
+
+/// Loads and checks one project for serving: it parses, and its `servePlaceIds` plus `pins`
+/// name at least one place. The path comes back canonical.
+pub fn served_project(p: &Path, pins: &[u64]) -> Result<Served, String> {
+    if !p.is_file() {
+        return Err(format!("project file {} doesn't exist. Give the path of a project file (default.project.json)", p.display()));
+    }
+    crate::project::load(p)?;
+    let mut places = crate::project::serve_place_ids(p)?;
+    places.extend(pins);
+    places.sort_unstable();
+    places.dedup();
+    if places.is_empty() {
+        return Err(format!(
+            "{} has no servePlaceIds, so a push could land in whatever place is open. Add \"servePlaceIds\": [<placeId>] to it, or pass --place <placeId>",
+            p.display()
+        ));
+    }
+    Ok(Served { project: canonical(p).unwrap_or_else(|_| p.to_path_buf()), places })
+}
+
+/// A place `s` would take that another of `served` already serves (the same project file is
+/// not "another": adding it again re-reads its places).
+pub fn place_clash(served: &[Served], s: &Served) -> Option<String> {
+    served.iter().filter(|o| !same_file(&o.project, &s.project)).find_map(|o| {
+        s.places.iter().find(|x| o.places.contains(x)).map(|dup| {
+            format!("place {dup} is in both {} and {}; each place is served by one project", o.project.display(), s.project.display())
+        })
+    })
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 /// The `copy` part of a protocol 5 `begin`: the copy's `ServerStorage` marker.
@@ -1380,9 +1469,11 @@ impl Gate {
     /// `projects` are the served projects with their places; `extra_places` adds places a
     /// project-less (mirror-only) serve accepts. No places at all means any place.
     pub fn new(mirror: Option<Mirror>, projects: Vec<Served>, extra_places: Vec<u64>, quiet: Duration, push: bool) -> Self {
+        let extra = extra_places.clone();
         let mut places: Vec<u64> = projects.iter().flat_map(|p| p.places.iter().copied()).chain(extra_places).collect();
         places.sort_unstable();
         places.dedup();
+        let any_place = places.is_empty();
         Self {
             mirror,
             projects,
@@ -1408,6 +1499,110 @@ impl Gate {
             test_ops: BTreeMap::new(),
             own_events: Arc::default(),
             refusals: BTreeMap::new(),
+            any_place,
+            extra_places: extra,
+            pins: BTreeMap::new(),
+            state_file: None,
+        }
+    }
+
+    /// Recomputes `places` from the projects (after an add or remove). A serve that started
+    /// with nothing naming places keeps serving any place.
+    fn recompute_places(&mut self) {
+        if self.any_place {
+            return;
+        }
+        let mut places: Vec<u64> = self.projects.iter().flat_map(|p| p.places.iter().copied()).chain(self.extra_places.iter().copied()).collect();
+        places.sort_unstable();
+        places.dedup();
+        self.places = places;
+    }
+
+    /// What `serve-<port>.json` should hold now.
+    pub fn serve_state(&self) -> ServeState {
+        ServeState {
+            projects: self
+                .projects
+                .iter()
+                .map(|s| SavedProject { project: s.project.clone(), places: self.pins.get(&s.project).cloned().unwrap_or_default() })
+                .collect(),
+            mirror: self.mirror.as_ref().map(|m| m.dir.clone()),
+        }
+    }
+
+    /// Saves [`Gate::serve_state`] to `state_file`, when there is one.
+    pub fn save_state(&self) -> Result<(), String> {
+        let Some(f) = &self.state_file else { return Ok(()) };
+        let bytes = serde_json::to_vec_pretty(&self.serve_state()).map_err(|e| e.to_string())?;
+        crate::copies::write_atomic(f, &bytes)
+    }
+
+    fn projects_json(&self) -> Value {
+        json!({"projects": self.projects, "places": self.places, "anyPlace": self.any_place,
+               "saved": self.state_file.as_ref().map(|f| crate::copies::display_path(f))})
+    }
+
+    /// Serves `s` from now on (checked by [`served_project`] outside the lock), or, when that
+    /// project file is served already, takes its places afresh. 409 on a place clash.
+    pub fn add_project(&mut self, s: Served, pins: Vec<u64>) -> (u16, Value) {
+        if let Some(e) = place_clash(&self.projects, &s) {
+            return (409, json!({"error": e}));
+        }
+        let again = self.projects.iter().position(|o| same_file(&o.project, &s.project));
+        let dropped: Vec<u64> = again.map(|i| self.projects[i].places.iter().copied().filter(|x| !s.places.contains(x)).collect()).unwrap_or_default();
+        match again {
+            Some(i) => self.projects[i] = s.clone(),
+            None => self.projects.push(s.clone()),
+        }
+        if pins.is_empty() {
+            self.pins.remove(&s.project);
+        } else {
+            self.pins.insert(s.project.clone(), pins);
+        }
+        self.recompute_places();
+        self.end_unserved_sessions(&dropped);
+        let what = if again.is_some() { "places updated" } else { "added" };
+        self.events().info(format!("project {} {what}: places {:?}", s.project.display(), s.places));
+        let mut v = self.projects_json();
+        v["added"] = json!(s);
+        v["again"] = json!(again.is_some());
+        if let Err(e) = self.save_state() {
+            v["warnings"] = json!([format!("serves it now, but couldn't save it for the next serve: {e}")]);
+        }
+        (200, v)
+    }
+
+    /// Stops serving `project`: its places' live sessions end (their Studios are refused at
+    /// their next `begin`). 404 when it isn't served.
+    pub fn remove_project(&mut self, project: &Path) -> (u16, Value) {
+        let abs = canonical(project).unwrap_or_else(|_| project.to_path_buf());
+        let Some(i) = self.projects.iter().position(|o| same_file(&o.project, &abs) || same_file(&o.project, project)) else {
+            let list: Vec<String> = self.projects.iter().map(|s| s.project.display().to_string()).collect();
+            return (404, json!({"error": format!("{} isn't served (served: {list:?}). gate status lists the projects", abs.display())}));
+        };
+        let gone = self.projects.remove(i);
+        self.pins.remove(&gone.project);
+        self.recompute_places();
+        self.end_unserved_sessions(&gone.places);
+        self.events().info(format!("project {} removed: places {:?} no longer served", gone.project.display(), gone.places));
+        let mut v = self.projects_json();
+        v["removed"] = json!(gone);
+        if let Err(e) = self.save_state() {
+            v["warnings"] = json!([format!("stopped serving it, but couldn't save that for the next serve: {e}")]);
+        }
+        (200, v)
+    }
+
+    /// Ends the sessions of `places` this serve no longer serves (a project removed, or a
+    /// project's `servePlaceIds` lost them): their plugins begin again and are refused.
+    fn end_unserved_sessions(&mut self, places: &[u64]) {
+        if self.any_place {
+            return;
+        }
+        for p in places {
+            if !self.places.contains(p) {
+                self.sessions.remove(&Target::Place(*p));
+            }
         }
     }
 
@@ -1429,6 +1624,7 @@ impl Gate {
                 json!({"gate": env!("CARGO_PKG_VERSION"), "protocol": crate::PROTOCOL, "places": self.places}),
             ),
             ("GET", "/gate/status") => (200, self.status()),
+            ("GET", "/gate/projects") => (200, self.projects_json()),
             ("GET", "/gate/events") => {
                 let since = query(url, "since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                 (200, self.events().json_since(since))
@@ -1628,7 +1824,7 @@ impl Gate {
                 if !self.places.is_empty() && !self.places.contains(&b.place_id) {
                     return (
                         409,
-                        json!({"error": format!("this gate serves places {:?}, not {}; add {} to a project's servePlaceIds and restart gate serve", self.places, b.place_id, b.place_id)}),
+                        json!({"error": format!("this gate serves places {:?}, not {}; add {} to a project's servePlaceIds and run gate serve add <project.json> (no restart needed)", self.places, b.place_id, b.place_id)}),
                     );
                 }
                 if let Some(s) = self.sessions.get(&Target::Place(b.place_id)) {
@@ -2718,6 +2914,26 @@ fn respond(req: tiny_http::Request, status: u16, value: Value) {
     let _ = req.respond(resp);
 }
 
+/// `POST /gate/projects {add, places?} | {remove}`: the project is loaded and checked without the
+/// Gate lock (it reads files), then swapped in under it.
+pub fn projects_request(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
+    let v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return (400, json!({"error": format!("bad request: {e}")})),
+    };
+    if let Some(p) = v["remove"].as_str() {
+        return gate.lock().unwrap().remove_project(Path::new(p));
+    }
+    let Some(p) = v["add"].as_str() else {
+        return (400, json!({"error": "the request names no project: {\"add\": <project file>} or {\"remove\": <project file>}"}));
+    };
+    let pins: Vec<u64> = v["places"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    match served_project(Path::new(p), &pins) {
+        Ok(s) => gate.lock().unwrap().add_project(s, pins),
+        Err(e) => (400, json!({"error": e})),
+    }
+}
+
 /// Serves requests until `stop` is set. Binds nothing itself: pass a server on 127.0.0.1.
 pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<AtomicBool>) {
     let (studios, copies_elsewhere) = {
@@ -2795,6 +3011,35 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
                 Err((status, value)) => respond(req, status, value),
             }
             continue;
+        }
+        if method == "POST" && path == "/gate/projects" {
+            let (status, value) = projects_request(&gate, &body);
+            respond(req, status, value);
+            continue;
+        }
+        if method == "POST" && path == "/gate/serve/stop" {
+            let handover = serde_json::from_slice::<Value>(&body).ok().is_some_and(|v| v["handover"] == json!(true));
+            let mut reply = json!({"pid": std::process::id(), "handover": handover, "handedOver": [], "killedTests": [], "failed": []});
+            if let (true, Some(st)) = (handover, &studios) {
+                match st.hand_over() {
+                    Ok(v) => {
+                        for (k, x) in v.as_object().into_iter().flatten() {
+                            reply[k] = x.clone();
+                        }
+                    }
+                    Err(e) => {
+                        respond(req, 500, json!({"error": e}));
+                        continue;
+                    }
+                }
+            }
+            if let (true, Some(why)) = (handover, &copies_elsewhere) {
+                reply["note"] = json!(format!("this serve runs no copies ({why}), so there was nothing to hand over"));
+            }
+            gate.lock().unwrap().events().info(if handover { "serve stopping (handover)" } else { "serve stopping" });
+            respond(req, 200, reply);
+            stop.store(true, Ordering::Relaxed);
+            break;
         }
         if path == "/gate/test" || path == "/gate/test/result" {
             let (status, value) = match (method.as_str(), path.as_str()) {
