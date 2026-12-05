@@ -1442,6 +1442,15 @@ fn land(a: &LandArgs) {
             }
             out["buildMs"] = json!(b.elapsed().as_millis() as u64);
         }
+        // a project with properties or data files while older gates may still push here
+        if let Ok(d) = gate::project::load(&in_land) {
+            if let Some(w) = gate::project::props_gate_warning(&d, a.min_gate.as_deref().or(min_gate.as_deref())) {
+                if !jm {
+                    eprintln!("gate: WARNING: {w}");
+                }
+                out["warnings"].as_array_mut().unwrap().push(json!(w));
+            }
+        }
     }
 
     // 5. Renew the lease to cover the push, and check nobody's record went in meanwhile (a

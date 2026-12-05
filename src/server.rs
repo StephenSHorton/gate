@@ -185,6 +185,11 @@
 //!   `GateProps` to `stamp` (removes it for `{}`). Keys: property name, `@attribute`, `Tags`.
 //! - `rmdir {path, class}` deletes a container of any class carrying `GateFolder` (not only a
 //!   Folder), only when none of its `GateProps` keys is edited.
+//! - `swap` and `del` refuse an instance with an edited `GateProps` key, except keys listed in
+//!   their `dropEdited` (the edits serve saw and `--force` drops; absent: none). `del` also
+//!   refuses a script with anything under it but plain Folders carrying no attribute or tag.
+//! - The first scan reports every container carrying `GateFolder` or `GateProps`, like later
+//!   additions.
 //! - `GateProps`, the attributes it lists and the tags in its `Tags` are gate's own: they don't
 //!   count as `extras` or `foreign`, and don't stop a swap or an adopt.
 //! - Push reports gain `skipped`: project files gate didn't deliver (`.rbxm`, `.csv`, ...) and

@@ -556,6 +556,21 @@ local function editedKeys(i: Instance, stamp: { [string]: any }): { string }
 	return edited
 end
 
+-- `editedKeys` but the keys `op.dropEdited` lists (edits gate serve saw and --force drops).
+local function editedBeyond(i: Instance, op: any): { string }
+	local drop = {}
+	for _, k in (if type(op.dropEdited) == "table" then op.dropEdited else {}) do
+		drop[k] = true
+	end
+	local out = {}
+	for _, k in editedKeys(i, propsOf(i) or {}) do
+		if not drop[k] then
+			table.insert(out, k)
+		end
+	end
+	return out
+end
+
 -- What a scripts post says about `i`'s stamp, and a key that changes whenever that does.
 local function propsReport(i: Instance): (any?, string)
 	local raw = i:GetAttribute(PROPS)
@@ -607,6 +622,17 @@ local function track(i: Instance)
 		tracked[i] = true
 	elseif i:GetAttribute(DIR_MARK) == true or i:GetAttribute(PROPS) ~= nil then
 		folders[i] = true
+	end
+end
+
+-- The first look at a root: what `track` picks up later (a person's instance gate delivered
+-- values to carries PROPS but no DIR_MARK, and must be reported after a restart too).
+local function scanRoot(svc: Instance)
+	for _, d in svc:GetDescendants() do
+		track(d)
+		if isScript(d) then
+			chainOf(d) -- hands out ids in Studio's child order
+		end
 	end
 end
 
@@ -1181,7 +1207,7 @@ local function swapBlocker(op: any, old: Instance, parent: Instance): string?
 	if old.ClassName ~= op.from then
 		return "is a " .. old.ClassName .. " in Studio, not a " .. tostring(op.from)
 	end
-	local edited = editedKeys(old, propsOf(old) or {})
+	local edited = editedBeyond(old, op)
 	if #edited > 0 then
 		return table.concat(edited, ", ") .. " edited in Studio since gate set it"
 	end
@@ -1354,10 +1380,19 @@ local function applyOp(op: any): (string?, boolean?)
 		if sourceOf(inst) ~= op.expect then
 			return "changed in Studio since gate looked"
 		end
-		-- Empty folders left by deeper deletes go with it; anything else under it stays.
+		local edited = editedBeyond(inst, op)
+		if #edited > 0 then
+			return table.concat(edited, ", ") .. " edited in Studio since gate set it"
+		end
+		-- Plain empty folders (gate 0.2.x left them unmarked) go with it; anything else under it
+		-- stays, so it does too: a folder gate marked is still there only because serve kept it
+		-- or its rmdir just failed, and attributes or tags are someone's.
 		for _, d in inst:GetDescendants() do
 			if d.ClassName ~= "Folder" then
 				return "has children gate didn't write"
+			end
+			if next(d:GetAttributes()) ~= nil or #d:GetTags() > 0 then
+				return d.Name .. " under it stays"
 			end
 		end
 		-- An open document can hold text .Source doesn't show yet: never delete under it.
@@ -2606,14 +2641,7 @@ local function start()
 		button:SetActive(true)
 	end
 	for _, svc in rootList do
-		for _, d in svc:GetDescendants() do
-			if isScript(d) then
-				tracked[d] = true
-				chainOf(d) -- hands out ids in Studio's child order
-			elseif d:GetAttribute(DIR_MARK) == true then
-				folders[d] = true
-			end
-		end
+		scanRoot(svc)
 		table.insert(connections, svc.DescendantAdded:Connect(track))
 		table.insert(connections, svc.DescendantAdded:Connect(noteEdit))
 		table.insert(connections, svc.DescendantRemoving:Connect(noteEdit))

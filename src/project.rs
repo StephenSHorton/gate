@@ -556,6 +556,31 @@ pub fn services(project_file: &Path) -> Result<BTreeMap<String, String>, String>
 }
 
 
+/// Whether the project delivers properties, attributes, tags or data files (`.txt`, `.json`,
+/// `.model.json`), which gates older than [`crate::PROPS_MIN_GATE`] don't know.
+pub fn uses_props(d: &Desired) -> bool {
+    d.insts.values().any(|i| {
+        !i.props.is_empty()
+            || i.file.as_ref().and_then(|f| f.file_name()).and_then(|n| n.to_str()).is_some_and(|n| {
+                let n = n.to_ascii_lowercase();
+                n.ends_with(".txt") || n.ends_with(".json")
+            })
+    })
+}
+
+/// A land's warning when the project uses properties or data files but the place lets in gates
+/// that don't know them (`min`: the place's `GateMinGate`, or the one this land sets).
+pub fn props_gate_warning(d: &Desired, min: Option<&str>) -> Option<String> {
+    let need = crate::record::parse_version(crate::PROPS_MIN_GATE)?;
+    if !uses_props(d) || min.and_then(crate::record::parse_version).is_some_and(|m| m >= need) {
+        return None;
+    }
+    Some(format!(
+        "the project delivers properties or data files (.txt, .json, .model.json), and a gate older than {v} pushing or landing here would delete what gate made for the data files and leave the properties alone. Once every PC that pushes or lands here runs {v} or newer, land once with --min-gate {v} (ask the person first)",
+        v = crate::PROPS_MIN_GATE
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,6 +604,21 @@ mod tests {
 
     const TOP: &str = r#"{"name":"top","tree":{"$className":"DataModel",
         "ReplicatedStorage":{"$className":"ReplicatedStorage","Shared":{"$path":"src"}}}}"#;
+
+    #[test]
+    fn a_land_warns_while_older_gates_can_undo_data_files() {
+        let d = fixture("propsgate", &[("default.project.json", TOP), ("src/A.luau", "return 1")]);
+        let p = load(&d.join("default.project.json")).unwrap();
+        assert_eq!(props_gate_warning(&p, None), None);
+        for (file, text) in [("src/Note.txt", "hi"), ("src/Data.json", "{}"), ("src/A.meta.json", r#"{"attributes":{"K":1}}"#)] {
+            let d = fixture("propsgate2", &[("default.project.json", TOP), ("src/A.luau", "return 1"), (file, text)]);
+            let p = load(&d.join("default.project.json")).unwrap();
+            assert!(props_gate_warning(&p, None).unwrap().contains("--min-gate 0.6.0"), "{file}");
+            assert!(props_gate_warning(&p, Some("0.5.0")).is_some(), "{file}");
+            assert_eq!(props_gate_warning(&p, Some("0.6.0")), None, "{file}");
+            assert_eq!(props_gate_warning(&p, Some("1.0.0")), None, "{file}");
+        }
+    }
 
     #[test]
     fn classifies_like_rojo() {

@@ -1,6 +1,6 @@
 [package]
 name = "gate"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Git for a live Team Create place: mirror Studio's scripts to git, and later deliver git to Studio without overwriting live edits"
 publish = false
