@@ -204,11 +204,16 @@ pub struct PlanOut {
     pub keep: BTreeSet<String>,
 }
 
-/// The top paths a project delivers, kept in the land record as `roots`: every `$path` and
-/// every project node just below a service.
+/// The paths a project delivers whole, kept in the land record as `roots`: every `$path` below
+/// a service, and every project node outside one that has no children in the project (a
+/// `$properties` value, an empty folder). Containers that only hold other nodes
+/// (StarterPlayerScripts) aren't roots, so dropping one never reaches what isn't gate's.
 pub fn roots(desired: &Desired) -> Vec<Vec<String>> {
-    let mut out: BTreeSet<Vec<String>> = desired.insts.keys().filter(|p| p.len() == 2).cloned().collect();
-    out.extend(desired.mounts.iter().filter(|m| m.len() > 1).cloned());
+    let mounts: Vec<&Vec<String>> = desired.mounts.iter().filter(|m| m.len() > 1).collect();
+    let inside = |p: &Vec<String>| desired.mounts.iter().any(|m| p.starts_with(m) && p != m);
+    let has_child = |p: &Vec<String>| desired.insts.range(p.clone()..).nth(1).is_some_and(|(q, _)| q.len() > p.len() && q.starts_with(p));
+    let mut out: BTreeSet<Vec<String>> = mounts.into_iter().cloned().collect();
+    out.extend(desired.insts.keys().filter(|p| p.len() > 1 && !inside(p) && !has_child(p)).cloned());
     out.into_iter().collect()
 }
 
@@ -2397,6 +2402,11 @@ mod tests {
         // gate's own go; one gate didn't make stays; the project's own stays
         assert_eq!(rmdirs(&p), vec!["ReplicatedStorage.GateData", "ReplicatedStorage.GateNote"]);
         assert_eq!(roots(&d), vec![v("ReplicatedStorage.TS")]);
+        // a container of project nodes isn't a root; its $path children and leaf nodes are
+        let mut d = desired(&[("StarterPlayer.StarterPlayerScripts", "StarterPlayerScripts", None), ("StarterPlayer.StarterPlayerScripts.TS", "Folder", None)]);
+        d.mounts = vec![v("StarterPlayer.StarterPlayerScripts.TS")];
+        with_props(&mut d, "ReplicatedStorage.Note", "StringValue", &[("Value", s("x"))]);
+        assert_eq!(roots(&d), vec![v("ReplicatedStorage.Note"), v("StarterPlayer.StarterPlayerScripts.TS")]);
     }
 }
 
