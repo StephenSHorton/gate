@@ -1941,6 +1941,9 @@ fn push_text(r: &Value, took: Duration) -> String {
         out += &format!("  refused {}: {}\n", x["path"].as_str().unwrap_or("?"), x["reason"].as_str().unwrap_or(""));
         out += &conflicts_text(x);
     }
+    for x in r["kept"].as_array().into_iter().flatten() {
+        out += &format!("  kept {}: {}\n", x["path"].as_str().unwrap_or("?"), x["reason"].as_str().unwrap_or(""));
+    }
     for x in r["failed"].as_array().into_iter().flatten() {
         out += &format!("  not applied {}: {}\n", x["path"].as_str().unwrap_or("?"), x["reason"].as_str().unwrap_or(""));
     }

@@ -1317,7 +1317,8 @@ fn properties_meta_and_data_files_deliver_and_keep_studio_edits() {
     place.report(&r, &s);
     wait_for(|| dry_plan(&r, &pf) == json!([]));
     let (_, v) = post(&r, "/gate/push", json!({"project": pf, "dryRun": true}));
-    assert!(v["refused"][0]["reason"].as_str().unwrap().contains("Value edited in Studio; left in place"), "{v}");
+    assert!(v["kept"][0]["reason"].as_str().unwrap().contains("Value edited in Studio; left in place"), "{v}");
+    assert_eq!(v["refused"], json!([]), "a removal left in place is kept, not refused: {v}");
     let _ = std::fs::remove_dir_all(&repo);
 }
 

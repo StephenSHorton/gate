@@ -425,6 +425,8 @@ pub struct Job {
     /// A world job (`POST /gate/world`) carries this instead of `ops`.
     pub world: Option<Box<WorldWork>>,
     pub refused: Vec<Refusal>,
+    /// What the project dropped that stays (reported, not a failure).
+    pub kept: Vec<Refusal>,
     pub unchanged: usize,
     pub merged: Vec<String>,
     /// Project files (and service `$properties`) the push didn't deliver.
@@ -590,7 +592,7 @@ impl Job {
             "dryRun": false, "job": self.id, "state": self.state, "placeId": self.target.place(),
             "target": self.target.to_string(), "copy": self.target.copy(),
             "ops": self.ops.len(), "applied": applied,
-            "failed": failed, "refused": self.refused, "unchanged": self.unchanged + existed,
+            "failed": failed, "refused": self.refused, "kept": self.kept, "unchanged": self.unchanged + existed,
             "merged": self.merged, "skipped": self.skipped, "error": self.error, "project": self.project, "late": self.late,
             "queuedAt": unix(self.queued_at), "finishedAt": self.finished_at.map(unix),
         })
@@ -1077,7 +1079,7 @@ fn dry_report(route: &Route, plan: &deliver::PlanOut) -> Value {
     json!({
         "dryRun": true, "job": null, "state": "planned", "placeId": route.target.place(),
         "target": route.target.to_string(), "copy": route.target.copy(),
-        "ops": plan.ops.len(), "plan": ops, "applied": 0, "failed": [], "refused": plan.refused,
+        "ops": plan.ops.len(), "plan": ops, "applied": 0, "failed": [], "refused": plan.refused, "kept": plan.kept,
         "unchanged": plan.unchanged, "merged": plan.merged, "skipped": plan.skipped, "error": null, "project": route.project, "late": false,
     })
 }
@@ -1990,6 +1992,7 @@ impl Gate {
             record: vec![],
             world: None,
             refused: plan.refused,
+            kept: plan.kept,
             unchanged: plan.unchanged,
             merged: plan.merged,
             skipped: plan.skipped,
@@ -2072,6 +2075,7 @@ impl Gate {
             record: ops,
             world: None,
             refused: vec![],
+            kept: vec![],
             unchanged: 0,
             merged: vec![],
             skipped: vec![],
@@ -2204,6 +2208,7 @@ impl Gate {
                 parts: BTreeMap::new(),
             })),
             refused: vec![],
+            kept: vec![],
             unchanged: 0,
             merged: vec![],
             skipped: vec![],

@@ -199,21 +199,27 @@ pub struct PlanOut {
     /// `--partial`. Deletions left in place aren't counted.
     #[serde(skip)]
     pub blocking: usize,
+    /// What the project dropped that stays in the place, each with why (edited in Studio,
+    /// holds something that isn't gate's, kept with a sibling): reported, never a failure.
+    pub kept: Vec<Refusal>,
     /// Every base a script in the place may carry after this push: keep them reachable.
     #[serde(skip)]
     pub keep: BTreeSet<String>,
 }
 
-/// The paths a project delivers whole, kept in the land record as `roots`: every `$path` below
-/// a service, and every project node outside one that has no children in the project (a
-/// `$properties` value, an empty folder). Containers that only hold other nodes
-/// (StarterPlayerScripts) aren't roots, so dropping one never reaches what isn't gate's.
+/// The paths a land may later delete under once the project drops them, kept in its record as
+/// `roots`: every `$path` below a service, and every project node outside one, except
+/// Roblox's own containers (a node named as its class: StarterPlayerScripts, Terrain).
 pub fn roots(desired: &Desired) -> Vec<Vec<String>> {
-    let mounts: Vec<&Vec<String>> = desired.mounts.iter().filter(|m| m.len() > 1).collect();
     let inside = |p: &Vec<String>| desired.mounts.iter().any(|m| p.starts_with(m) && p != m);
-    let has_child = |p: &Vec<String>| desired.insts.range(p.clone()..).nth(1).is_some_and(|(q, _)| q.len() > p.len() && q.starts_with(p));
-    let mut out: BTreeSet<Vec<String>> = mounts.into_iter().cloned().collect();
-    out.extend(desired.insts.keys().filter(|p| p.len() > 1 && !inside(p) && !has_child(p)).cloned());
+    let mut out: BTreeSet<Vec<String>> = desired.mounts.iter().filter(|m| m.len() > 1).cloned().collect();
+    out.extend(
+        desired
+            .insts
+            .iter()
+            .filter(|(p, i)| p.len() > 1 && !inside(p) && p.last() != Some(&i.class))
+            .map(|(p, _)| p.clone()),
+    );
     out.into_iter().collect()
 }
 
@@ -1016,7 +1022,8 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
     // path the previous land delivered at the top (a dropped `$path` or project node)
     let prev_roots: &[Vec<String>] = prov.map_or(&[], |p| &p.prev_roots);
     let in_mount = |path: &Vec<String>| {
-        desired.mounts.iter().any(|m| path.starts_with(m) && path != m) || prev_roots.iter().any(|r| path.len() > 1 && path.starts_with(r))
+        desired.mounts.iter().any(|m| path.starts_with(m) && path != m)
+            || prev_roots.iter().any(|r| path.len() > 1 && path.starts_with(r) && !desired.insts.contains_key(r))
     };
 
     let mut puts = vec![];
@@ -1262,7 +1269,10 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         }
     }
 
-    // everything refused so far is a write the push wanted (a land refuses whole on it)
+    // two project files wanting one path: the loser isn't written
+    out.refused.extend(clash_refusals(&desired.clashes));
+    // everything refused so far is a write the push wanted (a land refuses whole on it);
+    // deletions that can't happen go to `kept` from here on
     out.blocking = out.refused.len();
 
     // deletions: only stamped scripts inside a $path mount that the project no longer has
@@ -1281,14 +1291,14 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         }
         let edited = edited_keys(l.props.as_ref()).unwrap_or_default();
         if !edited.is_empty() && !opts.force {
-            out.refused.push(Refusal {
+            out.kept.push(Refusal {
                 path: path.join("."),
                 reason: format!("removed from the project but {} edited in Studio; left in place (gate push --force deletes it)", edited.join(", ")), ..Default::default()
             });
         } else if stamp_matches(s, &l.source) || opts.force {
             script_dels.insert(path.clone(), (l.id, Op::Del { path: path.clone(), expect: l.source.clone(), drop_edited: edited }));
         } else {
-            out.refused.push(Refusal {
+            out.kept.push(Refusal {
                 path: path.join("."),
                 reason: "removed from the project but edited in Studio; left in place".into(),
                 ..Default::default()
@@ -1300,7 +1310,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
     let going: HashSet<u64> = script_dels.values().map(|(g, _)| *g).collect();
     for l in live.scripts.values() {
         if !going.contains(&l.id) {
-            keep_scripts_above(&names(l), &mut script_dels, &mut out.refused);
+            keep_scripts_above(&names(l), &mut script_dels, &mut out.kept);
         }
     }
 
@@ -1322,7 +1332,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
                 break 'goes false;
             }
             if f.foreign {
-                out.refused.push(Refusal {
+                out.kept.push(Refusal {
                     path: p.join("."),
                     reason: "removed from the project but holds or carries things gate didn't write; left in place".into(), ..Default::default()
                 });
@@ -1338,7 +1348,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
                 break 'goes false;
             }
             if let Some(keys) = edited_keys(f.props.as_ref()).filter(|k| !k.is_empty()) {
-                out.refused.push(Refusal {
+                out.kept.push(Refusal {
                     path: p.join("."),
                     reason: format!("removed from the project but {} edited in Studio; left in place", keys.join(", ")), ..Default::default()
                 });
@@ -1350,34 +1360,38 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             gone.insert(f.id);
             dels.push(Op::Rmdir { path: p, class: f.class().to_string() });
         } else {
-            keep_scripts_above(&p, &mut script_dels, &mut out.refused);
+            keep_scripts_above(&p, &mut script_dels, &mut out.kept);
         }
     }
     dels.extend(script_dels.into_values().map(|(_, op)| op));
 
-    // A dropped thing goes whole or not at all (Stephen, 12-05): when anything under it is left
-    // in place (edited in Studio), nothing else under it is deleted either. Its "group" is the
-    // shallowest dropped ancestor of the refusal (in the deletable zone, not in the project).
+    // A dropped thing goes whole or not at all (Stephen, 12-05): while anything under it stays
+    // (left in place, edited, a person's own, not gate's), nothing else under it is deleted
+    // either. Its "group" is its shallowest dropped ancestor (deletable zone, not in the project).
     let group_of = |path: &[String]| -> Vec<String> {
         (1..=path.len())
             .map(|i| path[..i].to_vec())
             .find(|a| in_mount(a) && !desired.insts.contains_key(a))
             .unwrap_or_else(|| path.to_vec())
     };
-    let kept: Vec<(Vec<String>, String)> = out.refused[out.blocking..]
-        .iter()
-        .map(|r| {
-            let p: Vec<String> = r.path.split('.').map(String::from).collect();
-            (group_of(&p), r.path.clone())
-        })
-        .collect();
+    let going: HashSet<Vec<String>> = dels.iter().map(|op| op.path().to_vec()).collect();
+    // per group, the deepest thing that stays (the real reason; its folders stay for it)
+    let mut staying: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+    for p in live.scripts.values().map(names).chain(live.folders.values().map(|f| f.path())) {
+        if in_mount(&p) && !desired.insts.contains_key(&p) && !going.contains(&p) {
+            let e = staying.entry(group_of(&p)).or_default();
+            if p.len() > e.len() || (p.len() == e.len() && p < *e) {
+                *e = p;
+            }
+        }
+    }
     dels.retain(|op| {
         let p = op.path();
-        match kept.iter().find(|(g, why)| p.starts_with(g) && p.join(".") != *why) {
-            Some((_, why)) => {
-                out.refused.push(Refusal {
+        match staying.iter().find(|(g, _)| p.starts_with(g)) {
+            Some((_, stays)) => {
+                out.kept.push(Refusal {
                     path: p.join("."),
-                    reason: format!("removed from the project, but kept with {why}, which stays (see its refusal); a dropped folder goes whole or not at all"),
+                    reason: format!("removed from the project, but kept with {}, which stays; a dropped folder goes whole or not at all", stays.join(".")),
                     ..Default::default()
                 });
                 false
@@ -1395,7 +1409,6 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
     creates.sort_by(|a, b| depth(a).cmp(&depth(b)).then(key(a).cmp(&key(b))));
     dels.sort_by(|a, b| depth(b).cmp(&depth(a)).then(key(a).cmp(&key(b))));
     out.ops = creates.into_iter().chain(prop_ops).chain(dels).collect();
-    out.refused.extend(clash_refusals(&desired.clashes));
     // files in node_modules (READMEs, typings, licences) aren't worth listing
     out.skipped = desired
         .skipped
@@ -1404,6 +1417,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         .map(|f| f.strip_prefix(&desired.root).unwrap_or(f).to_string_lossy().replace('\\', "/"))
         .collect();
     out.refused.sort_by(|a, b| a.path.cmp(&b.path));
+    out.kept.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
 
@@ -1628,7 +1642,7 @@ mod tests {
         assert_eq!(p.ops, vec![Op::Rmdir { path: v("ReplicatedStorage.TS.Remote"), class: "RemoteEvent".into() }]);
         let p = plan(&d, &mk(&["@Rate"]), &o, PushOpts::default());
         assert!(p.ops.is_empty());
-        assert!(p.refused[0].reason.contains("@Rate edited in Studio; left in place"), "{:?}", p.refused);
+        assert!(p.kept[0].reason.contains("@Rate edited in Studio; left in place"), "{:?}", p.kept);
     }
 
     #[test]
@@ -1703,7 +1717,7 @@ mod tests {
         l.scripts.get_mut(&1).unwrap().props = edited_props("@Speed", true);
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", p.ops);
-        assert!(p.refused[0].reason.contains("@Speed edited in Studio; left in place"), "{:?}", p.refused);
+        assert!(p.kept[0].reason.contains("@Speed edited in Studio; left in place"), "{:?}", p.kept);
         let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false });
         assert!(matches!(&p.ops[..], [Op::Del { drop_edited, .. }] if *drop_edited == vec!["@Speed".to_string()]), "{:?}", p.ops);
         // unedited values don't hold it back, and the op drops nothing
@@ -1727,7 +1741,7 @@ mod tests {
         l.upsert_folder(FolderMsg { id: 2, chain, gate: true, foreign: false, extras: false, props: edited_props("@Kind", true) }).unwrap();
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", kinds(&p));
-        let refused: Vec<(&str, &str)> = p.refused.iter().map(|r| (r.path.as_str(), r.reason.as_str())).collect();
+        let refused: Vec<(&str, &str)> = p.kept.iter().map(|r| (r.path.as_str(), r.reason.as_str())).collect();
         assert_eq!(
             refused,
             vec![
@@ -1741,7 +1755,7 @@ mod tests {
         l.upsert_folder(f).unwrap();
         let p = plan(&d, &l, &o, PushOpts::default());
         assert_eq!(kinds(&p), vec!["rmdir ReplicatedStorage.TS.Outer.Pkg.Assets", "del ReplicatedStorage.TS.Outer.Pkg", "rmdir ReplicatedStorage.TS.Outer"]);
-        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        assert!(p.kept.is_empty(), "{:?}", p.kept);
     }
 
     #[test]
@@ -1754,8 +1768,8 @@ mod tests {
         l.upsert_folder(f).unwrap();
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", kinds(&p));
-        assert_eq!(p.refused.len(), 1, "{:?}", p.refused);
-        assert!(p.refused[0].reason.contains("Value edited in Studio; left in place"), "{:?}", p.refused);
+        assert_eq!(p.kept.len(), 1, "{:?}", p.kept);
+        assert!(p.kept[0].reason.contains("Value edited in Studio; left in place"), "{:?}", p.kept);
     }
 
 
@@ -1860,9 +1874,9 @@ mod tests {
         );
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", p.ops);
-        let refused: Vec<&str> = p.refused.iter().map(|r| r.path.as_str()).collect();
+        let refused: Vec<&str> = p.kept.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(refused, vec!["ReplicatedStorage.TS.edited.A", "ReplicatedStorage.TS.outer.parts"]);
-        assert!(p.refused[1].reason.contains("didn't write"), "{:?}", p.refused);
+        assert!(p.kept[1].reason.contains("didn't write"), "{:?}", p.kept);
         // --force deletes the edited script, and then its folder can go
         let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true });
         assert_eq!(kinds(&p), vec!["del ReplicatedStorage.TS.edited.A", "rmdir ReplicatedStorage.TS.edited"]);
@@ -2283,7 +2297,7 @@ mod tests {
         let l = live(&[(1, "ReplicatedStorage.TS.A", "ModuleScript", "x edited", s)]);
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty());
-        assert!(p.refused[0].reason.contains("removed from the project"));
+        assert!(p.kept[0].reason.contains("removed from the project"));
     }
 
     #[test]
@@ -2405,8 +2419,8 @@ mod tests {
         stamped(&mut l, 2, "StringValue", &base, &["Value"], &[]);
         let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
         let p = plan(&d, &l, &o, PushOpts::default());
-        assert_eq!(p.refused.len(), 1, "{:?}", p.refused);
-        assert!(p.refused[0].reason.contains("left in place"));
+        assert_eq!(p.kept.len(), 1, "{:?}", p.kept);
+        assert!(p.kept[0].reason.contains("left in place"));
         assert_eq!(p.blocking, 0);
         assert!(!p.refuses_land());
     }
@@ -2428,12 +2442,71 @@ mod tests {
         // motd edited in Studio: it stays, and so does everything else in Data
         let p = plan(&d, &place(&["Value"]), &o, PushOpts::default());
         assert!(dels(&p).is_empty(), "{:?}", p.ops);
-        assert!(p.refused.iter().any(|r| r.path == "ReplicatedStorage.TS.Data.config" && r.reason.contains("goes whole")), "{:?}", p.refused);
+        assert!(p.kept.iter().any(|r| r.path == "ReplicatedStorage.TS.Data.config" && r.reason.contains("goes whole")), "{:?}", p.kept);
         assert!(!p.refuses_land(), "a removal left in place doesn't block the land");
         // nobody edited it: all of it goes
         let p = plan(&d, &place(&[]), &o, PushOpts::default());
         assert_eq!(dels(&p), vec!["ReplicatedStorage.TS.Data.config", "ReplicatedStorage.TS.Data.motd", "ReplicatedStorage.TS.Data"]);
-        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        assert!(p.kept.is_empty(), "{:?}", p.kept);
+    }
+
+    #[test]
+    fn whole_or_nothing_follows_real_names_and_anything_that_stays() {
+        let o = objects();
+        let src = "return 1
+";
+        let base: Props = [("Value".to_string(), s("a"))].into();
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let dels = |p: &PlanOut| p.ops.iter().filter(|o| matches!(o, Op::Del { .. } | Op::Rmdir { .. })).map(|o| o.path().join(".")).collect::<Vec<_>>();
+        // a dropped folder named "Data.v2" (a dot in the name) holding an edited value
+        let l = live(&[(1, "ReplicatedStorage.TS.Data.config", "ModuleScript", src, Some(o.put(src).unwrap()))]);
+        let mut l = with_folders(l, &[(2, "ReplicatedStorage.TS.Data", true, false), (3, "ReplicatedStorage.TS.Data.motd", true, false)]);
+        stamped(&mut l, 3, "StringValue", &base, &["Value"], &[]);
+        for f in l.folders.values_mut() {
+            if f.chain.len() > 2 {
+                f.chain[2].name = "Data.v2".into();
+            }
+        }
+        l.scripts.get_mut(&1).unwrap().chain[2].name = "Data.v2".into();
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(dels(&p).is_empty(), "{:?}", p.ops);
+        // a person's own (unstamped) script in a dropped gate folder keeps its gate siblings
+        let l = live(&[(1, "ReplicatedStorage.TS.Data.config", "ModuleScript", src, Some(o.put(src).unwrap())), (4, "ReplicatedStorage.TS.Data.Helper", "ModuleScript", "return 2
+", None)]);
+        let l = with_folders(l, &[(2, "ReplicatedStorage.TS.Data", true, false)]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(dels(&p).is_empty(), "{:?}", p.ops);
+        assert!(p.kept.iter().any(|k| k.path == "ReplicatedStorage.TS.Data.config" && k.reason.contains("ReplicatedStorage.TS.Data.Helper")), "{:?}", p.kept);
+        assert!(!p.refuses_land());
+    }
+
+    #[test]
+    fn a_previous_root_the_project_still_has_deletes_nothing_under_it() {
+        let o = objects();
+        let src = "return 1
+";
+        // Templates is still a (leaf) node; a person duplicated a gate script into it
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        d.insts.insert(v("ServerStorage.Templates"), DInst { class: "Folder".into(), ..Default::default() });
+        let l = live(&[(1, "ServerStorage.Templates.Copy", "ModuleScript", src, Some(o.put(src).unwrap()))]);
+        let l = with_folders(l, &[(2, "ServerStorage.Templates", true, false)]);
+        let prov = Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![v("ServerStorage.Templates")] };
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+        assert!(!p.ops.iter().any(|o| matches!(o, Op::Del { .. } | Op::Rmdir { .. })), "{:?}", p.ops);
+    }
+
+    #[test]
+    fn a_project_clash_blocks_a_land_and_roots_skip_roblox_containers() {
+        let o = objects();
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        d.clashes.push((v("ReplicatedStorage.TS.Foo"), "two files want it: Foo/, Foo.luau".into()));
+        let p = plan(&d, &Place::default(), &o, PushOpts::default());
+        assert_eq!(p.blocking, 1);
+        assert!(p.refuses_land());
+        // an intermediate project Folder is a root; StarterPlayerScripts (named as its class) isn't
+        let mut d = desired(&[("ReplicatedStorage.Remotes", "Folder", None), ("ReplicatedStorage.Remotes.Hit", "RemoteEvent", None), ("StarterPlayer.StarterPlayerScripts", "StarterPlayerScripts", None)]);
+        d.mounts.clear();
+        assert_eq!(roots(&d), vec![v("ReplicatedStorage.Remotes"), v("ReplicatedStorage.Remotes.Hit")]);
     }
 
     #[test]

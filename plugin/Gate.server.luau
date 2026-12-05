@@ -600,7 +600,8 @@ local function propsReport(i: Instance): (any?, string)
 	for _, k in edited do
 		local okRead, cur = readKey(i, k)
 		local kind = type(cur)
-		if okRead and (kind == "string" or kind == "boolean" or (kind == "number" and cur == cur and math.abs(cur) ~= math.huge)) then
+		-- (a string that isn't UTF-8 can't go in the JSON report; it just isn't compared)
+		if okRead and ((kind == "string" and utf8.len(cur) ~= nil) or kind == "boolean" or (kind == "number" and cur == cur and math.abs(cur) ~= math.huge)) then
 			values = values or {}
 			values[k] = cur
 			table.insert(valueKeys, k .. "=" .. tostring(cur))
