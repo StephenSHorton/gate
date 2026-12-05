@@ -785,6 +785,62 @@ fn cli_push_reports_refusals_with_exit_2() {
 }
 
 #[test]
+fn cli_push_shows_each_clash_with_base_studio_and_git() {
+    let repo = project_repo();
+    let base = "local a = 1\nlocal b = 2\nlocal c = 3\nreturn a\n";
+    let pf = write_project(&repo, &[3], &[("A.luau", base)]);
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let port = port_of(&r);
+    let s = connected(&r);
+    // a plan keeps the base gate would write, to merge with later
+    let (code, _, _) = gate_cli(&["push", "--project", &pf, "--dry-run", "--json", "--port", &port]);
+    assert_eq!(code, 0);
+    // Studio edits line 1 of what gate wrote
+    let mut place = std::collections::BTreeMap::new();
+    let studio = "local a = 11\nlocal b = 2\nlocal c = 3\nreturn a\n";
+    place.insert("ReplicatedStorage.TS.A".to_string(), (studio.to_string(), Some(gate::deliver::hash(base))));
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": scripts_of(&place)}));
+
+    // the project edits another line: merged, and no conflicts anywhere
+    write_project(&repo, &[3], &[("A.luau", "local a = 1\nlocal b = 2\nlocal c = 30\nreturn a\n")]);
+    let (code, out, _) = gate_cli(&["push", "--project", &pf, "--dry-run", "--json", "--port", &port]);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["merged"][0], "ReplicatedStorage.TS.A", "{v}");
+    assert!(!out.contains("conflicts"), "{out}");
+    let (_, out, _) = gate_cli(&["push", "--project", &pf, "--dry-run", "--port", &port]);
+    assert!(out.contains("merged ReplicatedStorage.TS.A") && !out.contains("clash"), "{out}");
+
+    // the project adds a line above and edits Studio's line too: refused, with all three texts
+    write_project(&repo, &[3], &[("A.luau", "-- top\nlocal a = 99\nlocal b = 2\nlocal c = 3\nreturn a\n")]);
+    let (code, out, _) = gate_cli(&["push", "--project", &pf, "--dry-run", "--json", "--port", &port]);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(code, 2, "{v}");
+    let x = &v["refused"][0];
+    assert_eq!(x["path"], "ReplicatedStorage.TS.A", "{v}");
+    assert!(x["reason"].as_str().unwrap().contains("1 conflicting change"), "{v}");
+    assert_eq!(
+        x["conflicts"],
+        json!([{"line": 1, "base": "local a = 1\n", "studio": "local a = 11\n", "git": "-- top\nlocal a = 99\n"}]),
+        "{v}"
+    );
+    assert!(x.get("moreConflicts").is_none(), "{v}");
+    let (code, out, _) = gate_cli(&["push", "--project", &pf, "--dry-run", "--port", &port]);
+    assert_eq!(code, 2);
+    for want in [
+        "refused ReplicatedStorage.TS.A: edited in Studio and in the project: 1 conflicting change",
+        "clash at Studio line 1:",
+        "base   | local a = 1\n",
+        "studio | local a = 11\n",
+        "git    | -- top\n",
+        "       | local a = 99\n",
+    ] {
+        assert!(out.contains(want), "{want:?} in {out}");
+    }
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
 fn plugin_install_writes_the_embedded_plugin() {
     let root = temp_dir();
     let dir = root.join("Plugins");

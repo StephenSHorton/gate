@@ -1696,12 +1696,38 @@ fn push_text(r: &Value, took: Duration) -> String {
     let refused = r["refused"].as_array().cloned().unwrap_or_default();
     for x in &refused {
         out += &format!("  refused {}: {}\n", x["path"].as_str().unwrap_or("?"), x["reason"].as_str().unwrap_or(""));
+        out += &conflicts_text(x);
     }
     for x in r["failed"].as_array().into_iter().flatten() {
         out += &format!("  not applied {}: {}\n", x["path"].as_str().unwrap_or("?"), x["reason"].as_str().unwrap_or(""));
     }
     if !refused.is_empty() {
         out += "  Refused scripts keep Studio's text. Take Studio's edit into the project (see the mirror, branch studio/<placeId>), build and push again; --force overwrites Studio and needs the person's yes.\n";
+    }
+    out
+}
+
+/// A refused script's clashes (`conflicts`, from a three-way merge) as text: where each starts
+/// in Studio and what base, Studio and git hold there.
+fn conflicts_text(x: &Value) -> String {
+    let mut out = String::new();
+    for c in x["conflicts"].as_array().into_iter().flatten() {
+        out += &format!("    clash at Studio line {}:\n", c["line"]);
+        for (label, key) in [("base  ", "base"), ("studio", "studio"), ("git   ", "git")] {
+            let text = c[key].as_str().unwrap_or("");
+            if text.is_empty() {
+                out += &format!("      {label} | (nothing)\n");
+            }
+            for (i, line) in text.lines().enumerate() {
+                out += &format!("      {} | {line}\n", if i == 0 { label } else { "      " });
+            }
+        }
+        if c["trimmed"] == true {
+            out += "      (trimmed: long sides and lines are cut)\n";
+        }
+    }
+    if let Some(n) = x["moreConflicts"].as_u64().filter(|n| *n > 0) {
+        out += &format!("    and {n} more clash{}\n", if n == 1 { "" } else { "es" });
     }
     out
 }

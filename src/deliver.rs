@@ -84,11 +84,48 @@ impl Op {
     }
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct Refusal {
     pub path: String,
     pub reason: String,
+    /// A script edited in Studio and in the project on the same lines: each clash, so the person
+    /// sees both edits without reading Studio and git (at most `MAX_CONFLICTS`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<Conflict>,
+    /// Clashes past `MAX_CONFLICTS`, not listed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more_conflicts: usize,
 }
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// One clash of a three-way merge: what each side holds where Studio and the project both
+/// changed the base, from `git merge-file --diff3`. Each side is its lines, each ending in a
+/// newline (git adds one to a file's last line), cut to `MAX_SIDE_LINES` lines of at most
+/// `MAX_LINE_CHARS` characters (`trimmed` says so).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Conflict {
+    /// 1-based line in Studio's text where the clash starts (for a side Studio deleted, the line
+    /// that now follows the deletion).
+    pub line: usize,
+    pub base: String,
+    pub studio: String,
+    /// The project's text (what git holds, built).
+    pub git: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trimmed: bool,
+}
+
+/// Clashes listed per refused script; the rest are counted in `more_conflicts`.
+pub const MAX_CONFLICTS: usize = 10;
+/// Lines kept of each side of a clash.
+pub const MAX_SIDE_LINES: usize = 12;
+/// Characters kept of each line of a clash.
+pub const MAX_LINE_CHARS: usize = 200;
 
 #[derive(Debug, Default, Serialize)]
 pub struct PlanOut {
@@ -141,7 +178,7 @@ const LEGACY_STAMP_LEN: usize = 16;
 /// `PlanOut::refused` (and keeps those paths out of `desired.insts`, so nothing is sent for
 /// them).
 pub fn clash_refusals(clashes: &[(Vec<String>, String)]) -> Vec<Refusal> {
-    clashes.iter().map(|(path, why)| Refusal { path: path.join("."), reason: why.clone() }).collect()
+    clashes.iter().map(|(path, why)| Refusal { path: path.join("."), reason: why.clone(), ..Default::default() }).collect()
 }
 
 const BASES_REF: &str = "refs/gate/bases";
@@ -426,29 +463,216 @@ impl Objects {
 
 /// `git merge-file`: Ok(merged) or Err(number of conflicting hunks, or an error).
 pub fn merge3(tmp: &std::path::Path, base: &str, studio: &str, project: &str) -> Result<String, String> {
-    fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
-    let n = std::process::id();
+    merge3_clashes(tmp, base, studio, project).map_err(|c| c.why)
+}
+
+/// Why a three-way merge failed: `why` ("N conflicting changes", or an error running git), and
+/// for clashes each one (`conflicts`, the first `MAX_CONFLICTS`; `more` counts the rest).
+#[derive(Debug, Default)]
+pub struct MergeClash {
+    pub why: String,
+    pub conflicts: Vec<Conflict>,
+    pub more: usize,
+}
+
+/// Long conflict markers, so a script line like `=======` never reads as one.
+const MARKER: usize = 41;
+
+/// `git merge-file --diff3`: Ok(merged) or Err with every clash, each side's text from git's
+/// own conflict markers (and the Studio line it starts at).
+pub fn merge3_clashes(tmp: &std::path::Path, base: &str, studio: &str, project: &str) -> Result<String, MergeClash> {
+    let fail = |why: String| MergeClash { why, ..Default::default() };
+    fs::create_dir_all(tmp).map_err(|e| fail(e.to_string()))?;
+    // unique per call: plans (and tests) may merge at the same time in one process
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = format!("{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let files = [("studio", studio), ("base", base), ("project", project)].map(|(k, t)| {
         let p = tmp.join(format!("merge-{n}-{k}"));
         (p, t)
     });
     for (p, t) in &files {
-        fs::write(p, t).map_err(|e| e.to_string())?;
+        fs::write(p, t).map_err(|e| fail(e.to_string()))?;
     }
     let out = Command::new("git")
-        .args(["merge-file", "-p", "-L", "studio", "-L", "base", "-L", "project"])
+        .args(["merge-file", "-p", "--diff3", &format!("--marker-size={MARKER}")])
+        .args(["-L", "studio", "-L", "base", "-L", "project"])
         .args(files.iter().map(|(p, _)| p))
         .output()
         .map_err(|e| format!("could not run git merge-file: {e}"));
+    let result = match out {
+        Err(e) => Err(fail(e)),
+        Ok(out) => match out.status.code() {
+            Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+            Some(c) if c > 0 => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let (hunks, ours) = diff3_hunks(&text);
+                // git's exit code is capped (at 127); the markers aren't
+                let count = if hunks.is_empty() { c as usize } else { hunks.len() };
+                let lines = studio_lines(&files[0].0, &ours, &hunks);
+                let mut conflicts: Vec<Conflict> =
+                    hunks.iter().zip(lines).map(|(h, line)| h.conflict(line)).collect();
+                let more = conflicts.len().saturating_sub(MAX_CONFLICTS);
+                conflicts.truncate(MAX_CONFLICTS);
+                Err(MergeClash {
+                    why: format!("{count} conflicting change{}", if count == 1 { "" } else { "s" }),
+                    conflicts,
+                    more,
+                })
+            }
+            _ => Err(fail(format!("git merge-file failed: {}", String::from_utf8_lossy(&out.stderr).trim()))),
+        },
+    };
     for (p, _) in &files {
         let _ = fs::remove_file(p);
     }
-    let out = out?;
-    match out.status.code() {
-        Some(0) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        Some(c) if c > 0 => Err(format!("{c} conflicting change{}", if c == 1 { "" } else { "s" })),
-        _ => Err(format!("git merge-file failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+    result
+}
+
+/// One clash read from `--diff3` output: each side's lines (with their newlines), and where it
+/// starts in the output with every clash taken as Studio's side (1-based).
+#[derive(Debug)]
+struct Hunk {
+    at: usize,
+    studio: Vec<String>,
+    base: Vec<String>,
+    project: Vec<String>,
+}
+
+impl Hunk {
+    fn conflict(&self, line: usize) -> Conflict {
+        let mut trimmed = false;
+        let mut side = |lines: &[String]| {
+            let mut t = String::new();
+            for (i, l) in lines.iter().enumerate() {
+                if i == MAX_SIDE_LINES {
+                    trimmed = true;
+                    break;
+                }
+                let body = l.strip_suffix('\n').unwrap_or(l);
+                if body.chars().count() > MAX_LINE_CHARS {
+                    trimmed = true;
+                    t.extend(body.chars().take(MAX_LINE_CHARS));
+                    t.push_str(&l[body.len()..]);
+                } else {
+                    t.push_str(l);
+                }
+            }
+            t
+        };
+        let (base, studio, git) = (side(&self.base), side(&self.studio), side(&self.project));
+        Conflict { line, base, studio, git, trimmed }
     }
+}
+
+/// The clashes in `git merge-file --diff3 --marker-size=MARKER` output, in order. git puts
+/// every marker on a line of its own (it ends a side's last line with a newline if the file
+/// didn't), and a marker is exactly MARKER marker characters then, for all but `=`, a space and
+/// the label, so script text can't pose as one. Also returns the output with every clash taken
+/// as Studio's side.
+fn diff3_hunks(text: &str) -> (Vec<Hunk>, String) {
+    let markers = [
+        format!("{} studio", "<".repeat(MARKER)),
+        format!("{} base", "|".repeat(MARKER)),
+        "=".repeat(MARKER),
+        format!("{} project", ">".repeat(MARKER)),
+    ];
+    let mut hunks = vec![];
+    // 0 outside a clash, 1 Studio's side, 2 base, 3 the project's
+    let mut state = 0;
+    let mut cur = Hunk { at: 0, studio: vec![], base: vec![], project: vec![] };
+    // the output with every clash taken as Studio's side, and its lines so far
+    let mut ours_text = String::new();
+    let mut ours = 0usize;
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        if body != markers[state] {
+            match state {
+                0 => {
+                    ours += 1;
+                    ours_text.push_str(line);
+                }
+                1 => cur.studio.push(line.to_string()),
+                2 => cur.base.push(line.to_string()),
+                _ => cur.project.push(line.to_string()),
+            }
+            continue;
+        }
+        state = (state + 1) % 4;
+        match state {
+            1 => cur.at = ours + 1,
+            0 => {
+                ours += cur.studio.len();
+                ours_text.extend(cur.studio.iter().map(String::as_str));
+                let next = Hunk { at: 0, studio: vec![], base: vec![], project: vec![] };
+                hunks.push(std::mem::replace(&mut cur, next));
+            }
+            _ => {}
+        }
+    }
+    (hunks, ours_text)
+}
+
+/// Each hunk's first line in Studio's text (`studio_file`). The merge's text around the clashes
+/// also carries the project's changes that merged cleanly, which can add or drop lines, so the
+/// output's line is mapped back to Studio's through `git diff` of Studio's text against the
+/// output with every clash taken as Studio's side. Falls back to the output's line if git can't.
+fn studio_lines(studio_file: &Path, ours: &str, hunks: &[Hunk]) -> Vec<usize> {
+    let fallback = || hunks.iter().map(|h| h.at).collect();
+    if hunks.is_empty() {
+        return vec![];
+    }
+    let p = studio_file.with_extension("ours");
+    if fs::write(&p, ours).is_err() {
+        return fallback();
+    }
+    let out = Command::new("git")
+        .args(["diff", "--no-index", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--"])
+        .args([studio_file, &p])
+        .output();
+    let _ = fs::remove_file(&p);
+    let Ok(out) = out else { return fallback() };
+    // exit 1: they differ (the usual case: the project's clean changes); 0: the same
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return fallback();
+    }
+    let ranges = diff_ranges(&String::from_utf8_lossy(&out.stdout));
+    hunks.iter().map(|h| old_line(&ranges, h.at)).collect()
+}
+
+/// `@@ -a,b +c,d @@` headers of a `-U0` diff: (a, b, c, d).
+fn diff_ranges(diff: &str) -> Vec<(usize, usize, usize, usize)> {
+    let range = |r: &str| -> Option<(usize, usize)> {
+        let mut it = r.splitn(2, ',');
+        let start = it.next()?.parse().ok()?;
+        let len = it.next().map_or(Some(1), |n| n.parse().ok())?;
+        Some((start, len))
+    };
+    diff.lines()
+        .filter_map(|l| {
+            let rest = l.strip_prefix("@@ -")?;
+            let (old, rest) = rest.split_once(" +")?;
+            let new = rest.split(' ').next()?;
+            let ((a, b), (c, d)) = (range(old)?, range(new)?);
+            Some((a, b, c, d))
+        })
+        .collect()
+}
+
+/// The old file's line for line `q` of the new one, given a `-U0` diff's ranges.
+fn old_line(ranges: &[(usize, usize, usize, usize)], q: usize) -> usize {
+    let mut shift: isize = 0;
+    for &(a, b, c, d) in ranges {
+        if d > 0 && (c..c + d).contains(&q) {
+            // inside a changed run (the diff lined things up differently): its start
+            return if b == 0 { a + 1 } else { a };
+        }
+        let before = if d == 0 { c < q } else { c + d <= q };
+        if before {
+            shift += d as isize - b as isize;
+        }
+    }
+    (q as isize - shift).max(1) as usize
 }
 
 /// Why the live script `l` may not be replaced by an instance of class `want` (a Folder, or a
@@ -526,7 +750,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
         let dotted = path.join(".");
         // insts is sorted, so a blocked container comes before everything inside it
         if let Some((outer, why)) = blocked.iter().find(|(b, _)| path.starts_with(b)) {
-            out.refused.push(Refusal { path: dotted, reason: format!("is inside {}, which {why}", outer.join(".")) });
+            out.refused.push(Refusal { path: dotted, reason: format!("is inside {}, which {why}", outer.join(".")), ..Default::default() });
             continue;
         }
         let Some(source) = &want.source else {
@@ -548,7 +772,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                         expect: Some(l.source.clone()),
                     }),
                     Some(why) => {
-                        out.refused.push(Refusal { path: dotted, reason: why.clone() });
+                        out.refused.push(Refusal { path: dotted, reason: why.clone(), ..Default::default() });
                         blocked.push((path.clone(), why));
                     }
                 }
@@ -557,6 +781,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                 out.refused.push(Refusal {
                     path: dotted,
                     reason: format!("is a {} in Studio but the project wants a {}", f.class(), want.class),
+                    ..Default::default()
                 });
             } else if !folders.contains_key(path) && chain_class.get(path).is_none_or(|c| *c == want.class) {
                 // Missing, or known only as a link on a script's chain (made by hand or by gate
@@ -581,6 +806,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             out.refused.push(Refusal {
                 path: dotted,
                 reason: format!("is a container in Studio but the project wants a {} ({why})", want.class),
+                ..Default::default()
             });
             continue;
         }
@@ -590,7 +816,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                 h
             }
             Err(e) => {
-                out.refused.push(Refusal { path: dotted, reason: format!("couldn't keep a copy to merge with later: {e}") });
+                out.refused.push(Refusal { path: dotted, reason: format!("couldn't keep a copy to merge with later: {e}"), ..Default::default() });
                 continue;
             }
         };
@@ -628,7 +854,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                     stamp: Some(stamp.clone()),
                     expect: Some(l.source.clone()),
                 }),
-                Some(why) => out.refused.push(Refusal { path: dotted, reason: why }),
+                Some(why) => out.refused.push(Refusal { path: dotted, reason: why, ..Default::default() }),
             }
             continue;
         }
@@ -657,20 +883,23 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                     match base {
                         // only the line endings differ: untouched, like the first arm
                         Some(base) if base == l.source => puts.push(put(source.clone(), expect)),
-                        Some(base) => match merge3(&objects.dir.join("tmp"), &base, &l.source, source) {
+                        Some(base) => match merge3_clashes(&objects.dir.join("tmp"), &base, &l.source, source) {
                             Ok(m) => {
                                 out.merged.push(dotted);
                                 puts.push(put(m, expect));
                             }
-                            Err(why) => out.refused.push(Refusal {
+                            Err(c) => out.refused.push(Refusal {
                                 path: dotted,
-                                reason: format!("edited in Studio and in the project: {why}"),
+                                reason: format!("edited in Studio and in the project: {}", c.why),
+                                conflicts: c.conflicts,
+                                more_conflicts: c.more,
                             }),
                         },
                         None => out.refused.push(Refusal {
                             path: dotted,
                             reason: "edited in Studio, and this computer has no copy of what gate wrote to merge with"
                                 .into(),
+                            ..Default::default()
                         }),
                     }
                 }
@@ -682,6 +911,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                     out.refused.push(Refusal {
                         path: dotted,
                         reason: "already in Studio and gate didn't write it (gate push --adopt replaces it)".into(),
+                        ..Default::default()
                     });
                 }
             }
@@ -704,6 +934,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             out.refused.push(Refusal {
                 path: path.join("."),
                 reason: "removed from the project but edited in Studio; left in place".into(),
+                ..Default::default()
             });
         }
     }
@@ -726,6 +957,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             out.refused.push(Refusal {
                 path: p.join("."),
                 reason: "removed from the project but holds or carries things gate didn't write; left in place".into(),
+                ..Default::default()
             });
             continue;
         }
@@ -1172,12 +1404,94 @@ mod tests {
         let d = desired(&[("ReplicatedStorage.TS.A", "ModuleScript", Some("local a = 5\nlocal b = 2\nlocal c = 3\nreturn a + b + c\n"))]);
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty());
-        assert!(p.refused[0].reason.contains("conflicting"), "{:?}", p.refused);
+        assert!(p.refused[0].reason.contains("1 conflicting change"), "{:?}", p.refused);
+        assert_eq!(
+            p.refused[0].conflicts,
+            vec![Conflict {
+                line: 1,
+                base: "local a = 1\n".into(),
+                studio: "local a = 10\n".into(),
+                git: "local a = 5\n".into(),
+                trimmed: false
+            }]
+        );
+        assert_eq!(p.refused[0].more_conflicts, 0);
+        // in JSON, with the empty extras left out
+        let j = serde_json::to_value(&p.refused[0]).unwrap();
+        assert_eq!(j["conflicts"][0]["studio"], "local a = 10\n", "{j}");
+        assert!(j.get("moreConflicts").is_none() && j["conflicts"][0].get("trimmed").is_none(), "{j}");
         // project unchanged: Studio's edit stays
         let d = desired(&[("ReplicatedStorage.TS.A", "ModuleScript", Some(base))]);
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty() && p.refused.is_empty());
         assert_eq!(p.unchanged, 1);
+    }
+
+    fn clash(base: &str, studio: &str, project: &str) -> MergeClash {
+        let tmp = std::env::temp_dir().join(format!("gate-clash-{}", std::process::id()));
+        merge3_clashes(&tmp, base, studio, project).expect_err("a clash")
+    }
+
+    #[test]
+    fn clash_lines_are_studios_even_when_the_project_adds_lines_above() {
+        let base = "a\nb\nc\nd\ne\nf\n";
+        // the project adds two lines at the top (merges cleanly) and changes e; Studio drops b
+        // and changes e: the clash is Studio's line 4
+        let c = clash(base, "a\nc\nd\nE studio\nf\n", "new 1\nnew 2\na\nb\nc\nd\nE git\nf\n");
+        assert_eq!(c.why, "1 conflicting change");
+        assert_eq!(c.conflicts.len(), 1, "{c:?}");
+        let k = &c.conflicts[0];
+        assert_eq!((k.line, k.base.as_str(), k.studio.as_str(), k.git.as_str()), (4, "e\n", "E studio\n", "E git\n"));
+        // two clashes, the second after a clean project change that adds lines
+        let base = "1\n2\n3\n4\n5\n6\n7\n8\n";
+        let c = clash(base, "1s\n2\n3\n4\n5\n6\n7\n8s\n", "1g\n2\n3\n4 more\n4 more\n5\n6\n7\n8g\n");
+        let at: Vec<usize> = c.conflicts.iter().map(|k| k.line).collect();
+        assert_eq!(at, vec![1, 8], "{c:?}");
+        assert_eq!(c.why, "2 conflicting changes");
+    }
+
+    #[test]
+    fn clash_sides_may_be_empty_lack_a_newline_or_look_like_markers() {
+        // Studio deleted the line the project changed
+        let c = clash("a\nb\nc\n", "a\nc\n", "a\nB\nc\n");
+        let k = &c.conflicts[0];
+        assert_eq!((k.line, k.base.as_str(), k.studio.as_str(), k.git.as_str()), (2, "b\n", "", "B\n"));
+        // the last line, no newline at the end
+        let c = clash("x\nlast", "x\nlast studio", "x\nlast git");
+        let k = &c.conflicts[0];
+        assert_eq!((k.line, k.base.as_str(), k.studio.as_str(), k.git.as_str()), (2, "last\n", "last studio\n", "last git\n"), "{c:?}");
+        // script text that looks like git's usual markers is just text
+        let c = clash("a\n=======\nb\n", "a\n=======\nb studio\n", "a\n=======\nb git\n");
+        assert_eq!(c.conflicts.len(), 1, "{c:?}");
+        assert_eq!(c.conflicts[0].studio, "b studio\n");
+        let c = clash("a\nb\n", "a\n=======\n>>>>>>> project\n", "a\nc\n");
+        assert_eq!(c.conflicts[0].studio, "=======\n>>>>>>> project\n", "{c:?}");
+        // a line ending in as many `=` as gate's own markers is text too
+        let eq = "=".repeat(MARKER);
+        let c = clash("a\nb\n", &format!("a\n--{eq}\n"), "a\nc\n");
+        assert_eq!(c.conflicts[0].studio, format!("--{eq}\n"), "{c:?}");
+    }
+
+    #[test]
+    fn clashes_are_bounded() {
+        // long sides and long lines are cut
+        let long = "x".repeat(MAX_LINE_CHARS + 50);
+        let studio: String = (0..30).map(|i| format!("s{i} {long}\n")).collect();
+        let c = clash("a\nb\nc\n", &format!("a\n{studio}c\n"), "a\ngit\nc\n");
+        let k = &c.conflicts[0];
+        assert!(k.trimmed);
+        assert_eq!(k.studio.lines().count(), MAX_SIDE_LINES);
+        assert!(k.studio.lines().all(|l| l.chars().count() == MAX_LINE_CHARS), "{k:?}");
+        assert!(!k.git.is_empty() && k.base == "b\n");
+        // more clashes than listed: counted
+        let n = MAX_CONFLICTS + 3;
+        let base: String = (0..n).map(|i| format!("{i}\nkeep\nkeep\nkeep\n")).collect();
+        let studio: String = (0..n).map(|i| format!("{i}s\nkeep\nkeep\nkeep\n")).collect();
+        let git: String = (0..n).map(|i| format!("{i}g\nkeep\nkeep\nkeep\n")).collect();
+        let c = clash(&base, &studio, &git);
+        assert_eq!(c.why, format!("{n} conflicting changes"));
+        assert_eq!((c.conflicts.len(), c.more), (MAX_CONFLICTS, 3));
+        assert_eq!(c.conflicts[MAX_CONFLICTS - 1].line, (MAX_CONFLICTS - 1) * 4 + 1);
     }
 
     #[test]
@@ -1285,7 +1599,7 @@ mod tests {
     #[test]
     fn clashes_become_refusals() {
         let r = clash_refusals(&[(vec!["ReplicatedStorage".into(), "Foo".into()], "two files want it: Foo/, Foo.luau".into())]);
-        assert_eq!(r, vec![Refusal { path: "ReplicatedStorage.Foo".into(), reason: "two files want it: Foo/, Foo.luau".into() }]);
+        assert_eq!(r, vec![Refusal { path: "ReplicatedStorage.Foo".into(), reason: "two files want it: Foo/, Foo.luau".into(), ..Default::default() }]);
     }
 }
 
