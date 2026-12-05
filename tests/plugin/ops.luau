@@ -90,6 +90,21 @@ do
 	ts:Destroy()
 end
 
+-- 5. A forced Folder -> script swap drops the folder's edits serve saw.
+do
+	local ts = make("Folder", "TS", RS, nil, { GateFolder = true })
+	local lib = make("Folder", "Lib", ts, nil, { GateFolder = true, GateProps = stampOf({ ["@Kind"] = { t = "str", v = "x" } }), Kind = "y" })
+	local kid = make("ModuleScript", "Kid", lib, { Source = "return 2\n" }, { GateHash = "k" })
+	local swap = { op = "swap", path = { "ReplicatedStorage", "TS", "Lib" }, from = "Folder", class = "ModuleScript", source = "return 1\n", stamp = "h" }
+	local why = applyOp(op(swap))
+	check(why ~= nil and lib.Parent == ts, "folder swap: an edit refuses without --force (" .. tostring(why) .. ")")
+	swap.dropEdited = { "@Kind" }
+	why = applyOp(op(swap))
+	local new = ts:FindFirstChild("Lib")
+	check(why == nil and new ~= nil and new.ClassName == "ModuleScript" and kid.Parent == new, "folder swap: --force swaps, children move (" .. tostring(why) .. ")")
+	ts:Destroy()
+end
+
 if FAILS > 0 then
 	error(FAILS .. " plugin check(s) failed")
 end

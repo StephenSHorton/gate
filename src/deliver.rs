@@ -912,8 +912,9 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
     }
     // A script goes only with everything under it: a script that stays (refused, or not
     // gate's) keeps every script above it.
+    let going: HashSet<u64> = script_dels.values().map(|(g, _)| *g).collect();
     for l in live.scripts.values() {
-        if !script_dels.values().any(|(id, _)| *id == l.id) {
+        if !going.contains(&l.id) {
             keep_scripts_above(&names(l), &mut script_dels, &mut out.refused);
         }
     }
@@ -945,8 +946,8 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             let under = |q: &[String]| q.len() > p.len() && q.starts_with(&p);
             // Scripts or folders that stay keep it. Those are reported where they stand (refused
             // scripts) or are someone else's, so the folder itself isn't reported.
-            let going = |id: u64| script_dels.values().any(|(g, _)| *g == id);
-            let stays = live.scripts.values().any(|s| !going(s.id) && under(&names(s)))
+            let going: HashSet<u64> = script_dels.values().map(|(g, _)| *g).collect();
+            let stays = live.scripts.values().any(|s| !going.contains(&s.id) && under(&names(s)))
                 || live.folders.values().any(|g| !gone.contains(&g.id) && under(&g.path()));
             if stays {
                 break 'goes false;
@@ -1253,6 +1254,24 @@ mod tests {
         let stamp: Props = [(key.to_string(), serde_json::json!({"t": "str", "v": "x"}))].into();
         let edited = if edited { vec![key.to_string()] } else { vec![] };
         Some(PropsMsg { stamp: serde_json::to_string(&stamp).unwrap(), edited, ..Default::default() })
+    }
+
+    #[test]
+    fn a_forced_folder_swap_names_the_edits_it_drops() {
+        let o = objects();
+        let d = desired(&[("ReplicatedStorage.TS.Lib", "ModuleScript", Some("return 1\n"))]);
+        let mut l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS.Lib", true, false)]);
+        let mut f = l.folders[&1].clone();
+        f.props = edited_props("@Kind", true);
+        l.upsert_folder(f).unwrap();
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(!kinds(&p).iter().any(|k| k.starts_with("swap")), "{:?}", kinds(&p));
+        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false });
+        assert!(
+            p.ops.iter().any(|op| matches!(op, Op::Swap { from, drop_edited, .. } if from == "Folder" && *drop_edited == vec!["@Kind".to_string()])),
+            "{:?}",
+            p.ops
+        );
     }
 
     #[test]
