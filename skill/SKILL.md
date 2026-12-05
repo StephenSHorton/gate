@@ -1,6 +1,6 @@
 ---
 name: roblox-gate
-description: The one skill for Roblox Studio work (any card or task that uses Studio MCP or edits a Roblox place, alone or alongside other agents). Code is edited in git, pushed and playtested in your own hidden copy of the place through gate, and reaches the shared Team Create place only through `gate land`; live world edits in the shared place go under Coord claims. Use before the first gate command or Studio MCP call of any such card, and as the lead before starting several. A place without gate gets gate set up first: ask the lead.
+description: The one skill for Roblox Studio work (any card or task that uses Studio MCP or edits a Roblox place, alone or alongside other agents). Code is edited in git, pushed and playtested in your own hidden copy of the place through gate, and reaches the shared Team Create place only through `gate land`; live world edits in the shared place go under Coord claims. Use before the first gate command or Studio MCP call of any such card, and as the lead before starting several. A place without gate gets gate set up first (ask the lead).
 ---
 
 # Working on a gate place
@@ -23,7 +23,7 @@ This is the only Roblox skill. A place without gate (no project file with `serve
 
 ## Rules
 
-1. **Your copy's Studio is yours; the shared Studio is not.** Every Studio MCP call carries your copy's `studio_id`. The shared place's `studio_id` is for claimed world edits (see "World edits") and, rarely, a play under the lock (see "Playing in the shared place"). Never test, script edits or experiments there.
+1. **Your copy's Studio is yours; the shared Studio is not.** Every Studio MCP call carries your copy's `studio_id`. The shared place's `studio_id` is for claimed world edits (see "World edits") and, rarely, a play under the lock (see "Playing in the shared place"). Never run tests, edit scripts or experiment there.
 2. **Code lives in git.** Edit files in your worktree, build, `gate push`. Never `multi_edit` or `execute_luau` a script's `Source` in any Studio: in your copy it's lost at the next restart, and in the shared place it is overwritten by the next land.
 3. **One copy per card,** removed when the card is done (`gate copy rm <card>`).
 4. **Never save or publish.** Never save the shared place (one save writes everyone's half-done work into version history). Never `save_place`, publish, or publish a package from a copy: the copy marker (`ServerStorage.GateCopy`) would go with it, and gate then refuses the real place's own Studio.
@@ -233,13 +233,13 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 - **Short scripts and no undo** (rule 8) matter most here: a long call freezes the person's Studio, maybe while they're in it.
 - **Never rebuild, move or delete anything outside your claim,** even to tidy. **Never run a generator** that rebuilds shared content (on Boxes Inc, `ServerStorage.PlotTools.BuildPlots`); placing into your own claimed folder is fine.
 - **Shared parent folders** (`Workspace.Gym.Exhibits` and the like) are nobody's: find-or-create in one `execute_luau` call (`FindFirstChild`, create only if missing; one call can't be interrupted, so two agents can't both create it). Never delete, rename or rebuild one; only your own child of it is yours.
-- **While someone plays the shared place, its Edit datamodel is unreachable**, Coord included. An edit or Coord call failing with "not available in Play mode" wrote nothing: wait until `get_studio_state` shows Edit, re-read what you were changing, and redo it. If play cuts off your edit twice, call `Coord.editWindow(card, you)` as soon as it's back in Edit: no new play can start until your `Coord.editDone(card)` (at most 3 minutes).
+- **While someone plays the shared place, its Edit datamodel is unreachable**, Coord included. An edit or Coord call failing with "not available in Play mode" wrote nothing: wait until `get_studio_state` shows Edit, re-read what you were changing, and redo it. If play keeps cutting off your edit, ask the lock holder in their card thread for a gap before their next play. (`Coord.editWindow` binds only Coord's own lock, which nobody takes now.)
 
 ### Coord claims (shared place only)
 
 Coord (`ServerStorage.AgentTools.Coord`) is the only truth about who holds what in the shared place. Call it with `execute_luau` in the shared place's **Edit** datamodel.
 
-- Coord in your copy is a stale copy of the shared one: claims there protect nothing. Never claim, release or read claims in a copy. A `claim`, `want` or `editWindow` made in a playtest's Server datamodel vanishes when the test stops.
+- Coord in your copy is a stale copy of the shared one: claims there protect nothing. Never claim, release or read claims in a copy. A `claim` or `want` made in a playtest's Server datamodel vanishes when the test stops.
 - A thread message about a claim may be out of date, and an empty `Coord.summary()` is no promise: try the claim. Every claim call returns the summary too.
 - Claim before your first live edit, and claim anything new before you create it. A claim covers everything below its path: claim your own model or folder, never a parent of other people's work.
 - A claim is all or nothing; a refusal changes nothing. Claim your own area on its own first.

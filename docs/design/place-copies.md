@@ -184,7 +184,7 @@ Shipped `include_str!` and installed by `gate skill install`; `AgentCoord.luau` 
 - Testing → copy + `gate test`; Edit-mode checks still first because they're faster, not because play is scarce.
 - Finishing → a real commit and `gate land`; hand in test JSON and lint JSON.
 
-(2026-12-05: `PlayLock.<COMPUTER>`, Hearth's per-computer hold, came back for the rare play in the shared place, such as a real DataStore write; along with "Edit datamodel unreachable while someone plays" and `editWindow`, for live world edits. Copies still take every other playtest.)
+(2026-12-05: `PlayLock.<COMPUTER>`, Hearth's per-computer hold, came back for the rare play in the shared place, such as a real DataStore write; along with "Edit datamodel unreachable while someone plays", for live world edits. `editWindow` stays dropped: only Coord's own lock honours it. Copies still take every other playtest.)
 
 **Dropped:** `PlayLock.<COMPUTER>`, `lockPlaytest`, the queue, `maxHold`, `editWindow`/`editGap`, "Edit datamodel unreachable while someone plays", `SystemsWip` as playtest protection (kept only as a convention for unfinished systems), holding the lock across a multi-file switch, "there is no commit for Studio work".
 
