@@ -1406,6 +1406,42 @@ fn land_drops_a_dropped_root_gate_made_outside_a_path() {
     assert_eq!(r.world.attr("GateMinGate").as_deref(), Some(gate::MADE_MIN_GATE));
 }
 
+/// Design R3: zones in a record another project file wrote are never carried into this
+/// project's record, so its next land can't take that project's live tree for its own.
+#[test]
+fn another_projects_zones_are_never_carried_into_the_record() {
+    let repo = repo_with_old();
+    let world = World::new();
+    world.set_attr("GateMinGate", Some(gate::MADE_MIN_GATE));
+    let r = rig_on(repo.clone(), world, "PC-A", 7);
+    assert_eq!(gate_json(&r, &repo, &["land", "--init"]).0, 0);
+    assert!(r.world.folders.lock().unwrap().get("ReplicatedStorage.Old").is_some_and(|f| f.made));
+
+    // the place's record now names another project file of the repo (its `Old` is live)
+    let name = gate::record::landed_attr(&repo_id(&repo));
+    let mut rec: Value = serde_json::from_str(&r.world.attr(&name).unwrap()).unwrap();
+    rec["project"] = json!("other.project.json");
+    r.world.set_attr(&name, Some(&rec.to_string()));
+
+    // this project doesn't have Old: reported, never dropped, and not written into the record
+    drop_old(&repo);
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(dropped_ops(&r), 0, "{v}");
+    assert_eq!(kept_paths(&v), vec!["ReplicatedStorage.Old".to_string()], "{v}");
+    assert_eq!(v["record"]["project"], "default.project.json", "{v}");
+    assert_eq!(v["record"]["roots"], json!([["ReplicatedStorage", "TS"]]), "{v}");
+    assert!(v["record"]["rootMounts"].as_array().is_some_and(|m| !m.contains(&json!(["ReplicatedStorage", "Old"]))), "{v}");
+
+    // the next land of this project (record names it now) still leaves Old alone
+    commit(&repo, "out/B.luau", "return 'b'
+");
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(dropped_ops(&r), 0, "{v}");
+    assert!(r.world.folders.lock().unwrap().contains_key("ReplicatedStorage.Old"), "{v}");
+}
+
 #[test]
 fn below_made_min_gate_nothing_is_marked_and_dropped_roots_stay_kept() {
     let repo = repo_with_old();

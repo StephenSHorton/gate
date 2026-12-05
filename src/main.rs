@@ -1683,13 +1683,18 @@ fn land(a: &LandArgs) {
         }
     }
 
+    // the record's roots and pending zones are this project file's only when the record names it;
+    // another project file's (or an older gate's record without `project`) are never carried
+    // into this land's record, or its next land would take them for its own dropped zones
+    let same_project = record_project.as_deref() == Some(rel_s.as_str());
+
     // 6. Push. Always the real place, never a copy: no `copy`, whatever copies the repo has.
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
         // deletes outside a $path (0.6.1) only from the zones this same project's last land
         // recorded, and never --force (it skips Layer 3); serve adds the rest of the rule
-        let drop_outside = verdict != Verdict::Forced && record_project.as_deref() == Some(rel_s.as_str());
+        let drop_outside = verdict != Verdict::Forced && same_project;
         let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts, "dropOutside": drop_outside});
         let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
@@ -1787,10 +1792,15 @@ fn land(a: &LandArgs) {
     if !new_stamps.is_empty() {
         value["world"] = json!({"units": new_stamps});
     }
-    let (mut roots, mut root_mounts) = if roots.is_null() { (prev_roots.clone(), prev_root_mounts.clone()) } else { (roots, root_mounts) };
+    let (mut roots, mut root_mounts) = match (roots.is_null(), same_project) {
+        (false, _) => (roots, root_mounts),
+        (true, true) => (prev_roots.clone(), prev_root_mounts.clone()),
+        (true, false) => (Value::Null, Value::Null),
+    };
     // previous roots the project dropped that still have something in the place (serve's
-    // pendingRoots) stay roots, so a later land finishes deleting them
-    for r in merged["pendingRoots"].as_array().into_iter().flatten() {
+    // pendingRoots) stay roots, so a later land finishes deleting them; only this project
+    // file's own (they are still listed under kept this once)
+    for r in merged["pendingRoots"].as_array().into_iter().flatten().filter(|_| same_project) {
         match roots.as_array_mut() {
             Some(l) if !l.contains(r) => l.push(r.clone()),
             Some(_) => {}

@@ -1098,7 +1098,10 @@ fn plan_drops(v: &LiveView, zones: &[&Vec<String>], gates: &[Vec<String>], p: &P
         v.folders.get(a).map(|f| f.class()).or_else(|| v.by_path.get(a).map(|s| s.class())).or_else(|| v.chain_class.get(a).copied())
     };
     let roblox_made = |a: &Vec<String>| class_at(a).is_some_and(|c| a.last().map(String::as_str) == Some(c) && ROBLOX_MADE.contains(&c));
-    let droppable = |a: &Vec<String>| in_zone(a) && !v.desired.insts.contains_key(a) && !in_mount(a) && !roblox_made(a);
+    // a group's root is one of gate's own things (`gates`), never a person's instance gate only
+    // set values on or delivered into: such an instance is never named as the thing to delete
+    let gate_at: HashSet<&Vec<String>> = gates.iter().collect();
+    let droppable = |a: &Vec<String>| gate_at.contains(a) && in_zone(a) && !v.desired.insts.contains_key(a) && !in_mount(a) && !roblox_made(a);
     let items: Vec<(Vec<String>, Item)> =
         v.live.scripts.values().map(|s| (names(s), Item::Script(s))).chain(v.live.folders.values().map(|f| (f.path(), Item::Folder(f)))).collect();
     // how many reported instances stand at each path
@@ -3032,6 +3035,41 @@ mod tests {
         assert!(p.ops.is_empty());
         assert!(p.kept[0].reason.contains("was landed by PC-B"), "{:?}", p.kept);
         assert_eq!((p.provenance, p.refuses_land()), (0, false));
+    }
+
+    #[test]
+    fn a_persons_instance_at_a_dropped_node_is_never_the_group() {
+        let o = objects();
+        let d = desired(&[]);
+        // a person's Part gate only set values on (props-only, gate=false), holding a script a
+        // land made; and an unreported Model of a person's holding another
+        let mut l = Place::default();
+        m_folder(&mut l, 1, "Workspace.Baseplate", "Part", false, None);
+        l.folders.get_mut(&1).unwrap().gate = false;
+        m_script(&mut l, &o, 2, "Workspace.Baseplate.Spin", "return 1
+", true, Some(MINE));
+        l.scripts.get_mut(&2).unwrap().chain[1].class = "Part".into();
+        m_script(&mut l, &o, 3, "Workspace.Map.Run", "return 2
+", true, Some(MINE));
+        l.scripts.get_mut(&3).unwrap().chain[1].class = "Model".into();
+        let prov = drop_prov(&["Workspace.Baseplate", "Workspace.Map"]);
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+        // gate's own scripts go; the person's Part and Model are never named
+        assert_eq!(drops(&p), vec![("Workspace.Baseplate.Spin".to_string(), vec!["Workspace.Baseplate.Spin".to_string()]), ("Workspace.Map.Run".into(), vec!["Workspace.Map.Run".into()])]);
+        assert!(p.kept.is_empty(), "{:?}", p.kept);
+        // kept, only gate's own script is named, never the person's instance it is in
+        l.scripts.get_mut(&2).unwrap().source = "return 9
+".into();
+        l.scripts.get_mut(&3).unwrap().made = false;
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+        assert!(drops(&p).is_empty(), "{:?}", p.ops);
+        assert_eq!(p.kept.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(), vec!["Workspace.Baseplate.Spin", "Workspace.Map.Run"]);
+        for k in &p.kept {
+            assert!(!k.reason.contains("delete Workspace.Baseplate ") && !k.reason.contains("delete Workspace.Baseplate in") && !k.reason.contains("delete Workspace.Map ") && !k.reason.contains("delete Workspace.Map in"), "{:?}", k);
+            assert!(!k.reason.contains("isn't gate's"), "{:?}", k);
+        }
+        assert!(p.kept[0].reason.contains("edited in Studio"), "{:?}", p.kept);
+        assert!(p.kept[1].reason.contains("delete Workspace.Map.Run in Studio"), "{:?}", p.kept);
     }
 
     #[test]
