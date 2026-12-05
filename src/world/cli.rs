@@ -664,6 +664,9 @@ pub(crate) struct Applied {
     pub now: Option<Vec<u8>>,
     /// Shared place: the outside references the unit holds after the land.
     pub refs: Option<Vec<OutRef>>,
+    /// Shared place: references a land meant to point that a person re-pointed meanwhile, left
+    /// as they are (`{instance, property, path, ours, now}`).
+    pub ref_contended: Vec<Value>,
 }
 
 fn apply(port: u16, copy: &str, work: &[Work]) -> Result<BTreeMap<String, Applied>, String> {
@@ -724,7 +727,8 @@ pub(crate) fn apply_job(port: u16, target: &Value, kind: &str, work: &[Work]) ->
         let now = if target.get("shared") == Some(&json!(true)) && written { fetch_blob(port, job, &format!("{id}~written")).ok() } else { None };
         let refs = r.get("refs").filter(|v| v.is_array()).and_then(|v| serde_json::from_value(v.clone()).ok());
         let ref_warnings = r["refWarnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
-        out.insert(id, Applied { applied, failed, after, fp: r["fp"].as_str().map(String::from), error, written, ref_warnings, now, refs });
+        let ref_contended = r["refsContended"].as_array().cloned().unwrap_or_default();
+        out.insert(id, Applied { applied, failed, after, fp: r["fp"].as_str().map(String::from), error, written, ref_warnings, now, refs, ref_contended });
     }
     Ok(out)
 }

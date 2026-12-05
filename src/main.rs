@@ -1515,6 +1515,11 @@ fn land(a: &LandArgs) {
     };
     let stamps = gate::world::land::stamps_of(raw_record.as_deref());
     let pending = gate::world::land::pending(&units, &stamps, a.replace.as_deref(), Some(&repo));
+    if !pending.is_empty() && a.min_gate.is_none() {
+        if let Some(w) = gate::world::land::min_gate_warning(place, min_gate.as_deref()) {
+            warnings.push(w);
+        }
+    }
     out["world"] = json!({
         "declared": units.iter().map(|o| &o.decl.id).collect::<Vec<_>>(),
         "owned": units.iter().filter(|o| o.decl.owned).map(|o| &o.decl.id).collect::<Vec<_>>(),

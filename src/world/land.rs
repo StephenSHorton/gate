@@ -260,8 +260,8 @@ struct Merged {
     m: Merge,
     /// The plugin's fingerprint of the serialization the plan read.
     expect_fp: String,
-    /// References out of the unit to point (changed in ours, or held by an inserted instance).
-    refs: Vec<OutRef>,
+    /// References out of the unit to point or clear ([`merge_refs`]).
+    refs: Vec<Value>,
     /// Joints to make again (their parent is inserted).
     joints: Vec<Joint>,
 }
@@ -279,6 +279,96 @@ fn ref_changes(was: &[OutRef], now: &[OutRef]) -> Vec<String> {
             (a != b).then(|| format!("reference {}.{}: {a} -> {b}", k.0, k.1))
         })
         .collect()
+}
+
+/// The first gate whose lands merge world units (W4). An older one (W4a, 0.5.0) lands a unit
+/// whole when its fingerprint equals the stamp's, which after a merge includes the live edits
+/// the merge kept, and drops other units' stamps and the joints sidecar.
+pub const MERGE_GATE: &str = "0.6.0";
+
+/// A land's warning when world units land into a place whose `GateMinGate` still lets a gate
+/// from before [`MERGE_GATE`] land there (None when it doesn't, or the place has none: the
+/// land warns about that already).
+pub fn min_gate_warning(place: u64, min: Option<&str>) -> Option<String> {
+    let floor = crate::record::parse_version(MERGE_GATE)?;
+    let m = min?;
+    let below = crate::record::parse_version(m).is_some_and(|v| v < floor);
+    below.then(|| {
+        format!(
+            "place {place}'s GateMinGate is {m}, so a gate older than {MERGE_GATE} can still land world units there: it lands a unit whole over the live edits a merge kept, and drops the other units' stamps. Once every PC that lands into it runs gate {MERGE_GATE} or later, land once with --min-gate {MERGE_GATE}"
+        )
+    })
+}
+
+/// A reference clash: `(instance, property, base, ours, live)` (None: empty).
+type RefClash = (String, String, Option<String>, Option<String>, Option<String>);
+
+/// The three-way merge of a unit's references out of it (`instance`, `property` -> target path;
+/// base: the sidecar the last land delivered, ours: main's, live: what the shared place holds).
+/// Returns what the plugin points (`{instance, property, target}`; no `target` clears it) and
+/// the clashes.
+///
+/// - An instance this land **inserts** gets ours' references (it comes with none).
+/// - One it **replaces** comes with none either, so every reference it should hold is pointed
+///   again: live's when ours left it as base had it (a person's edit, kept), ours' when live did,
+///   else a clash (`--take-ours` takes ours').
+/// - Any other: only what ours changed is written, as a compare-and-swap: `check` with `expect`
+///   (live's target the plan read; none: it must be empty), so a person re-pointing it while the
+///   land runs is never overwritten (the plugin reports it, `refsContended`). A reference main
+///   removed is cleared the same way.
+pub(crate) fn merge_refs(base: &[OutRef], ours: &[OutRef], live: &[OutRef], inserted: &HashSet<String>, replaced: &HashSet<String>, take: &dyn Fn(&str, &str) -> bool) -> (Vec<Value>, Vec<RefClash>) {
+    let target = |list: &[OutRef], inst: &str, prop: &str| list.iter().find(|r| r.instance == inst && r.property == prop).map(|r| r.target.clone());
+    let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
+    for r in base.iter().chain(ours).chain(live) {
+        keys.insert((r.instance.clone(), r.property.clone()));
+    }
+    let mut point = vec![];
+    let mut clashes = vec![];
+    let to = |inst: &str, prop: &str, t: &Option<String>| {
+        let mut v = json!({"instance": inst, "property": prop});
+        if let Some(t) = t {
+            v["target"] = json!(t);
+        }
+        v
+    };
+    for (inst, prop) in &keys {
+        let (b, our, l) = (target(base, inst, prop), target(ours, inst, prop), target(live, inst, prop));
+        let taken = take(inst, prop) || take(inst, "*");
+        if inserted.contains(inst) {
+            if our.is_some() {
+                point.push(to(inst, prop, &our));
+            }
+            continue;
+        }
+        if replaced.contains(inst) {
+            let keep = if our == l || l == b || taken {
+                our.clone()
+            } else if our == b {
+                l.clone()
+            } else {
+                clashes.push((inst.clone(), prop.clone(), b, our, l));
+                continue;
+            };
+            if keep.is_some() {
+                point.push(to(inst, prop, &keep));
+            }
+            continue;
+        }
+        if our == l || our == b {
+            continue;
+        }
+        if l != b && !taken {
+            clashes.push((inst.clone(), prop.clone(), b, our, l));
+            continue;
+        }
+        let mut v = to(inst, prop, &our);
+        v["check"] = json!(true);
+        if let Some(l) = &l {
+            v["expect"] = json!(l);
+        }
+        point.push(v);
+    }
+    (point, clashes)
 }
 
 fn sorted(mut v: Vec<OutRef>) -> Vec<OutRef> {
@@ -408,13 +498,10 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     // the stamp's commit)
     let base_refs: Vec<OutRef> = refs_at(c.repo, &stamp.sha, &o.refs_file);
     let live_refs = live.refs.clone().unwrap_or_default();
-    let target = |list: &[OutRef], inst: &str, prop: &str| list.iter().find(|r| r.instance == inst && r.property == prop).map(|r| r.target.clone());
-    let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
-    for r in base_refs.iter().chain(&o.refs).chain(&live_refs) {
-        keys.insert((r.instance.clone(), r.property.clone()));
-    }
-    // instances this land makes fresh: their references and joints come from main
-    let mut fresh: HashSet<String> = HashSet::new();
+    // instances this land makes fresh: inserted ones (their references and joints come from
+    // main) and replaced ones (their references merge three ways and are all pointed again)
+    let mut inserted: HashSet<String> = HashSet::new();
+    let mut replaced: HashSet<String> = HashSet::new();
     let ob = ours.pruned();
     let obg = ob.by_gid();
     for op in &m.ops {
@@ -423,35 +510,18 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
                 let mut stack = vec![i];
                 while let Some(x) = stack.pop() {
                     if let Some(g) = &ob.nodes[x].gid {
-                        fresh.insert(g.clone());
+                        inserted.insert(g.clone());
                     }
                     stack.extend(ob.nodes[x].children.iter().copied());
                 }
             }
         } else if op["op"] == "replace" {
-            fresh.insert(op["gid"].as_str().unwrap_or("").to_string());
+            replaced.insert(op["gid"].as_str().unwrap_or("").to_string());
         }
     }
-    let mut point: Vec<OutRef> = vec![];
-    for (inst, prop) in &keys {
-        let (b, our, l) = (target(&base_refs, inst, prop), target(&o.refs, inst, prop), target(&live_refs, inst, prop));
-        let mine = fresh.contains(inst);
-        if mine || (our != b && l == b) {
-            if let Some(t) = &our {
-                point.push(OutRef { instance: inst.clone(), property: prop.clone(), target: t.clone() });
-            }
-            continue;
-        }
-        if our == b || our == l {
-            continue;
-        }
+    let (point, clashes) = merge_refs(&base_refs, &o.refs, &live_refs, &inserted, &replaced, &take);
+    for (inst, prop, b, our, l) in clashes {
         let w = |x: &Option<String>| x.clone().unwrap_or_else(|| "(empty)".into());
-        if take(inst, prop) || take(inst, "*") {
-            if let Some(t) = &our {
-                point.push(OutRef { instance: inst.clone(), property: prop.clone(), target: t.clone() });
-            }
-            continue;
-        }
         let path = obg.get(inst.as_str()).map(|i| ob.path(*i)).unwrap_or_else(|| inst.clone());
         m.conflicts.push(Conflict {
             gid: inst.clone(),
@@ -503,11 +573,12 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     // joints: all of a fresh instance's, and the ones main added since the last land (made only
     // where the parent lacks one of that name and class; a changed or removed one isn't touched)
     let base_joints = joints_at(c.repo, &stamp.sha, &o.joints_file);
-    let joints: Vec<Joint> = o.joints.iter().filter(|j| fresh.contains(&j.parent) || !base_joints.contains(j)).cloned().collect();
+    let fresh = |g: &str| inserted.contains(g) || replaced.contains(g);
+    let joints: Vec<Joint> = o.joints.iter().filter(|j| fresh(&j.parent) || !base_joints.contains(j)).cloned().collect();
     if m.ops.is_empty() && point.is_empty() && joints.is_empty() {
         return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: std::mem::take(&mut m.kept) });
     }
-    Ok(Decision::Merge(Box::new(Merged { m, expect_fp, refs: sorted(point), joints })))
+    Ok(Decision::Merge(Box::new(Merged { m, expect_fp, refs: point, joints })))
 }
 
 /// The plan of a land's world part: every pending unit read and decided, nothing written.
@@ -827,15 +898,19 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                     }
                     // read back after the settle wait: a value gate wrote that reads otherwise
                     // lost to someone else's write
-                    let lost = match a.after.as_deref().map(Tree::read) {
+                    let mut lost = match a.after.as_deref().map(Tree::read) {
                         Some(Ok(at)) => read_back(&ot.pruned(), &at.pruned(), &mg.m.written),
                         _ => vec![],
                     };
+                    // references a person re-pointed between the plan's read and the write (the
+                    // plugin left them as they were)
+                    let s = |x: &Value, k: &str| x[k].as_str().unwrap_or("(empty)").to_string();
+                    lost.extend(a.ref_contended.iter().map(|x| (s(x, "instance"), s(x, "property"), s(x, "path"), s(x, "ours"), s(x, "now"))));
                     if !lost.is_empty() {
                         v["state"] = json!("contended");
                         v["contended"] = json!(lost.iter().map(|(g, k, p, o, n)| json!({"gid": g, "prop": k, "path": p, "ours": o, "now": n})).collect::<Vec<_>>());
                         v["error"] = json!(format!(
-                            "{id}: gate wrote {} value(s) that read back otherwise after the settle wait (under contended): someone else's write landed on the same property at the same moment. Its old stamp stays, so the next land shows the clash with three values; ask who edited it",
+                            "{id}: {} value(s) gate wrote or was about to write read otherwise (under contended): someone else's write landed on the same property while the land ran (a reference re-pointed meanwhile is left as the person set it). Its old stamp stays, so the next land shows the clash with three values; ask who edited it",
                             lost.len()
                         ));
                         out.units.push(v);
@@ -917,6 +992,61 @@ pub fn text(units: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn r(inst: &str, prop: &str, target: &str) -> OutRef {
+        OutRef { instance: inst.into(), property: prop.into(), target: target.into() }
+    }
+
+    #[test]
+    fn a_place_older_gates_can_land_in_is_warned_about() {
+        assert!(min_gate_warning(1, Some("0.5.0")).unwrap().contains("--min-gate 0.6.0"));
+        assert!(min_gate_warning(1, Some("0.4.0")).is_some());
+        assert_eq!(min_gate_warning(1, Some("0.6.0")), None);
+        assert_eq!(min_gate_warning(1, Some("0.10.0")), None);
+        assert_eq!(min_gate_warning(1, None), None);
+        // this gate is at least the floor, or --min-gate could never set it
+        assert!(crate::record::min_gate_refusal(Some(MERGE_GATE), env!("CARGO_PKG_VERSION")).is_none());
+    }
+
+    #[test]
+    fn references_merge_three_ways_as_compare_and_swaps() {
+        let none = |_: &str, _: &str| false;
+        let empty = HashSet::new();
+        let base = [r("w", "Part1", "A")];
+        // main re-pointed, live as base: pointed, expecting live's target
+        let (p, c) = merge_refs(&base, &[r("w", "Part1", "B")], &base, &empty, &empty, &none);
+        assert!(c.is_empty());
+        assert_eq!(p, vec![json!({"instance": "w", "property": "Part1", "target": "B", "check": true, "expect": "A"})]);
+        // main cleared it: cleared, the same way
+        let (p, c) = merge_refs(&base, &[], &base, &empty, &empty, &none);
+        assert!(c.is_empty());
+        assert_eq!(p, vec![json!({"instance": "w", "property": "Part1", "check": true, "expect": "A"})]);
+        // a person re-pointed it, main didn't: kept, nothing written
+        let (p, c) = merge_refs(&base, &base, &[r("w", "Part1", "C")], &empty, &empty, &none);
+        assert!(p.is_empty() && c.is_empty());
+        // both, differently: a clash; --take-ours expects live's
+        let (p, c) = merge_refs(&base, &[r("w", "Part1", "B")], &[r("w", "Part1", "C")], &empty, &empty, &none);
+        assert!(p.is_empty());
+        assert_eq!(c, vec![("w".into(), "Part1".into(), Some("A".into()), Some("B".into()), Some("C".into()))]);
+        let (p, _) = merge_refs(&base, &[r("w", "Part1", "B")], &[r("w", "Part1", "C")], &empty, &empty, &|g, k| g == "w" && k == "Part1");
+        assert_eq!(p[0]["expect"], "C");
+        // a replaced instance comes with none: a person's re-point is pointed again, a clash
+        // refuses (it was main's, silently, before)
+        let replaced: HashSet<String> = ["w".to_string()].into();
+        let (p, c) = merge_refs(&base, &base, &[r("w", "Part1", "C")], &empty, &replaced, &none);
+        assert!(c.is_empty());
+        assert_eq!(p, vec![json!({"instance": "w", "property": "Part1", "target": "C"})]);
+        let (p, c) = merge_refs(&base, &[r("w", "Part1", "B")], &[r("w", "Part1", "C")], &empty, &replaced, &none);
+        assert!(p.is_empty() && c.len() == 1, "{p:?} {c:?}");
+        let (p, c) = merge_refs(&base, &[r("w", "Part1", "B")], &base, &empty, &replaced, &none);
+        assert!(c.is_empty());
+        assert_eq!(p[0]["target"], "B");
+        // an inserted instance gets main's
+        let inserted: HashSet<String> = ["w".to_string()].into();
+        let (p, c) = merge_refs(&[], &[r("w", "Part1", "B")], &[], &inserted, &empty, &none);
+        assert!(c.is_empty());
+        assert_eq!(p, vec![json!({"instance": "w", "property": "Part1", "target": "B"})]);
+    }
 
     #[test]
     fn paths_join_stamps_read_and_take_parses() {

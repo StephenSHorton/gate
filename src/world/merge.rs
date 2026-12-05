@@ -177,6 +177,8 @@ struct Cx<'a> {
     ob: HashMap<&'a str, usize>,
     opaque_ours: HashSet<String>,
     opaque_live: HashSet<String>,
+    /// Classes whose opaque chunk differs between ours and live.
+    opaque_ours_live: HashSet<String>,
 }
 
 impl Cx<'_> {
@@ -222,13 +224,15 @@ impl Cx<'_> {
                 }
             }
         }
-        // what a plugin can't set goes by replace
+        // what a plugin can't set goes by replace (not when live already holds it: an earlier
+        // land wrote it and kept its old stamp, contended or unstamped, so this land plans from
+        // the same base again)
         let mut why_replace: Vec<String> = vec![];
         if let Some(b) = b {
-            if n.class != base.nodes[b].class {
+            if n.class != base.nodes[b].class && n.class != ln.class {
                 why_replace.push(format!("ClassName {} -> {}", base.nodes[b].class, n.class));
             }
-            if self.opaque_ours.contains(&n.class) {
+            if self.opaque_ours.contains(&n.class) && self.opaque_ours_live.contains(&n.class) {
                 why_replace.push(format!("a property gate can't read ({} instances, compared by its bytes)", n.class));
             }
         } else if n.class != ln.class {
@@ -284,7 +288,7 @@ impl Cx<'_> {
             return;
         }
         let live_edits = match b {
-            Some(b) => node_diff(base, b, live, l, &self.opaque_live),
+            Some(b) => self.lost_edits(i, b, l),
             None => vec!["added on both sides".into()],
         };
         if !live_edits.is_empty() && !(self.take)(&g, "*") {
@@ -300,6 +304,34 @@ impl Cx<'_> {
         }
         m.removes.push(g.clone());
         replaces.push(json!({"op": "replace", "gid": g, "class": n.class, "path": path, "why": why_replace.join(", ")}));
+    }
+
+    /// What a replace of live node `l` by ours' node `i` would lose: what live changed since base
+    /// (node `b`) to something other than ours' value. A value live shares with ours (an earlier
+    /// land wrote it) isn't a person's edit.
+    fn lost_edits(&self, i: usize, b: usize, l: usize) -> Vec<String> {
+        let (base, ours, live) = (self.base, self.ours, self.live);
+        let (bn, n, ln) = (&base.nodes[b], &ours.nodes[i], &live.nodes[l]);
+        let path = live.path(l);
+        let mut out = vec![];
+        if ln.class != bn.class && ln.class != n.class {
+            out.push(format!("{path}: ClassName {} -> {}", bn.class, ln.class));
+        }
+        let bp = bn.parent.map(|p| gid(base, p).to_string());
+        let lp = self.live_parent(l);
+        let op = n.parent.map(|p| gid(ours, p).to_string());
+        if lp != bp && lp != op {
+            out.push(format!("{path}: moved from {}", bn.parent.map(|p| base.path(p)).unwrap_or_default()));
+        }
+        for k in keys(base, b, live, l, Some((ours, i))) {
+            if !same_key(base, b, live, l, &k) && !same_key(ours, i, live, l, &k) {
+                out.push(format!("{path}: {k} {} -> {}", key_words(base, b, &k), key_words(live, l, &k)));
+            }
+        }
+        if self.opaque_live.contains(&ln.class) && self.opaque_ours_live.contains(&ln.class) {
+            out.push(format!("{path}: a property gate can't read changed ({} instances, compared by its bytes)", ln.class));
+        }
+        out
     }
 
     /// The op that writes key `k` of ours' node `i` over live node `l`, expecting live's value;
@@ -380,6 +412,7 @@ pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
         ob: ours.by_gid(),
         opaque_ours: opaque_changed(base, ours),
         opaque_live: opaque_changed(base, live),
+        opaque_ours_live: opaque_changed(ours, live),
     };
     // pairing: new in ours, new (no GateId) in live, same parent, name and class, unique on both
     let mut pairs = vec![];
@@ -449,25 +482,53 @@ pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
         }
     }
     // deleted in ours (the top of each deleted subtree)
+    let moved_out: HashSet<String> = moves.iter().filter_map(|o| o["gid"].as_str().map(String::from)).collect();
     for (bi, bn) in base.nodes.iter().enumerate() {
         let g = gid(base, bi);
         if cx.ob.contains_key(g) || bn.parent.is_some_and(|p| !cx.ob.contains_key(gid(base, p))) {
             continue;
         }
         let Some(&l) = cx.lof.get(g) else { continue };
-        // the live subtree as base left it? (instances kept in ours were moved out first)
+        // the live subtree as base left it? (instances kept in ours that this land moves out
+        // first don't count; one kept in ours with no move planned, a person moved it in, would
+        // go with the delete: never taken, whatever --take-ours says)
         let mut edits = vec![];
+        let mut kept_inside = vec![];
+        let mut keep = vec![];
         let mut stack = vec![l];
         while let Some(x) = stack.pop() {
             match cx.lgid[x].as_deref() {
                 None => edits.push(format!("{}: added in the shared place", live.path(x))),
-                Some(xg) if cx.ob.contains_key(xg) && x != l => continue,
+                Some(xg) if cx.ob.contains_key(xg) && x != l => {
+                    if moved_out.contains(xg) {
+                        keep.push(xg.to_string());
+                    } else {
+                        kept_inside.push((xg.to_string(), x));
+                    }
+                    continue;
+                }
                 Some(xg) => match cx.bb.get(xg) {
                     None => edits.push(format!("{}: added in the shared place", live.path(x))),
                     Some(&xb) => edits.extend(node_diff(base, xb, live, x, &cx.opaque_live)),
                 },
             }
             stack.extend(live.nodes[x].children.iter().copied());
+        }
+        if !kept_inside.is_empty() {
+            for (xg, x) in kept_inside {
+                let (Some(&xi), xb) = (cx.ob.get(xg.as_str()), cx.bb.get(xg.as_str()).copied()) else { continue };
+                let parent_words = |t: &Tree, n: usize| t.nodes[n].parent.map(|p| t.path(p)).unwrap_or_default();
+                let bw = xb.map(|xb| parent_words(base, xb)).unwrap_or_else(|| "(none)".into());
+                let ow = parent_words(ours, xi);
+                let lw = parent_words(live, x);
+                let path = ours.path(xi);
+                let text = format!(
+                    "{path} ({xg}) Parent: base {bw} / main {ow} / live {lw}: main deletes {} ({g}) but keeps this instance, which was moved into it in the shared place since the last land; deleting would take it along. Move it out in Studio (with the person's yes) or delete it in main too, then land again",
+                    base.path(bi)
+                );
+                m.conflicts.push(Conflict { gid: xg, path, prop: Some("Parent".into()), base: bw, ours: ow, live: lw, text });
+            }
+            continue;
         }
         if !edits.is_empty() && !take(g, "*") {
             let path = base.path(bi);
@@ -477,7 +538,9 @@ pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
         }
         m.removes.push(g.to_string());
         let ln = &live.nodes[l];
-        deletes.push(json!({"op": "delete", "gid": g, "class": ln.class, "name": ln.name, "parent": cx.live_parent(l), "path": live.path(l)}));
+        // `keep`: what this land moves out first; the plugin refuses the delete while one of them
+        // is still inside (its move failed)
+        deletes.push(json!({"op": "delete", "gid": g, "class": ln.class, "name": ln.name, "parent": cx.live_parent(l), "path": live.path(l), "keep": keep}));
     }
     m.ops = pairs;
     m.ops.extend(inserts);
@@ -531,8 +594,74 @@ mod tests {
         Tree::read(&out).unwrap().pruned()
     }
 
+    /// A model `M` (gid `m`) with instances `(name, gid, class, parent index or None for M,
+    /// color)`; parents come before their children.
+    fn nested(parts: &[(&str, &str, &str, Option<usize>, u8)]) -> Tree {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let m = dom.insert(root, InstanceBuilder::new("Model").with_name("M").with_property("Attributes", Attributes::new().with(GATE_ID, "m")));
+        let mut refs = vec![];
+        for (name, g, class, parent, c) in parts {
+            let b = InstanceBuilder::new(*class)
+                .with_name(*name)
+                .with_property("Color", Color3uint8::new(*c, 0, 0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()))
+                .with_property("Attributes", Attributes::new().with(GATE_ID, *g));
+            refs.push(dom.insert(parent.map(|p| refs[p]).unwrap_or(m), b));
+        }
+        let mut out = vec![];
+        rbx_binary::to_writer(&mut out, &dom, &[m]).unwrap();
+        Tree::read(&out).unwrap().pruned()
+    }
+
     fn none(_: &str, _: &str) -> bool {
         false
+    }
+
+    #[test]
+    fn a_delete_never_takes_an_instance_main_keeps_that_a_person_moved_into_it() {
+        // base and main: M > Crate, Shed; main deletes Shed; live: a person dragged Crate into Shed
+        let base = nested(&[("Crate", "c", "Part", None, 1), ("Shed", "s", "Part", None, 2)]);
+        let ours = nested(&[("Crate", "c", "Part", None, 1)]);
+        let live = nested(&[("Shed", "s", "Part", None, 2), ("Crate", "c", "Part", Some(0), 1)]);
+        let all = |_: &str, _: &str| true;
+        for take in [&none as Take, &all as Take] {
+            let m = merge(&base, &ours, &live, take);
+            assert!(!m.ops.iter().any(|o| o["op"] == "delete"), "{:?}", m.ops);
+            assert_eq!(m.conflicts.len(), 1, "{:?}", m.conflicts);
+            let c = &m.conflicts[0];
+            assert_eq!((c.gid.as_str(), c.prop.as_deref(), c.base.as_str(), c.ours.as_str(), c.live.as_str()), ("c", Some("Parent"), "M", "M", "M.Shed"), "{}", c.text);
+        }
+        // main moved Crate out of Shed itself: a move first, then the delete, which names it in keep
+        let base = nested(&[("Shed", "s", "Part", None, 2), ("Crate", "c", "Part", Some(0), 1)]);
+        let m = merge(&base, &ours, &base, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        let kinds: Vec<&str> = m.ops.iter().filter_map(|o| o["op"].as_str()).collect();
+        assert_eq!(kinds, vec!["move", "delete"], "{:?}", m.ops);
+        assert_eq!(m.ops[1]["keep"], json!(["c"]));
+    }
+
+    #[test]
+    fn a_replace_live_already_holds_is_not_planned_again() {
+        // main changes Sign's class (a replace) and Lamp's colour; an earlier land wrote the
+        // replace but kept its old stamp (contended): live has ours' Sign, a person's Lamp edit
+        let base = nested(&[("Sign", "s", "Part", None, 1), ("Lamp", "l", "Part", None, 2), ("Box", "b", "Part", None, 3)]);
+        let ours = nested(&[("Sign", "s", "WedgePart", None, 1), ("Lamp", "l", "Part", None, 9), ("Box", "b", "Part", None, 3)]);
+        let live = nested(&[("Sign", "s", "WedgePart", None, 1), ("Lamp", "l", "Part", None, 2), ("Box", "b", "Part", None, 7)]);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert!(!m.ops.iter().any(|o| o["op"] == "replace"), "{:?}", m.ops);
+        assert_eq!((m.ops.len(), m.ops[0]["gid"].as_str()), (1, Some("l")), "{:?}", m.ops);
+        // still Part live: a replace, base left it as it was
+        let live = nested(&[("Sign", "s", "Part", None, 1), ("Lamp", "l", "Part", None, 2), ("Box", "b", "Part", None, 7)]);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert!(m.ops.iter().any(|o| o["op"] == "replace" && o["gid"] == "s"), "{:?}", m.ops);
+        // ... but not over a person's edit to it
+        let live = nested(&[("Sign", "s", "Part", None, 5), ("Lamp", "l", "Part", None, 2), ("Box", "b", "Part", None, 7)]);
+        let m = merge(&base, &ours, &live, &none);
+        assert_eq!(m.conflicts.len(), 1, "{:?}", m.conflicts);
+        assert!(m.conflicts[0].live.contains("Color"), "{:?}", m.conflicts);
     }
 
     #[test]

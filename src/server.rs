@@ -199,7 +199,12 @@
 //!   as in a copy, plus `pair {gid, parent, name, class, path}`: give a hand-added instance with
 //!   no `GateId` main's id), uploads `<id>~written` right after, waits `settle`, then restores
 //!   joints and points references. A `replace` op in the shared place re-points references from
-//!   elsewhere at the new instance.
+//!   elsewhere at the new instance. A `delete` op carries `keep: [GateId]` (instances main keeps
+//!   that an earlier `move` took out); the plugin refuses it while one is still inside.
+//! - A merge's `refs` entries may lack `target` (clear the reference) and carry `check: true`
+//!   with `expect` (the path the plan read; absent: empty): a compare-and-swap. One that no longer
+//!   matches is left and reported in the unit's `refsContended: [{instance, property, path, ours,
+//!   now}]` (the land then marks the unit `contended`).
 //! - `joints: [{class, name, parent, part0, part1, c0, c1, enabled}]` (on `insertUnit`, `whole`
 //!   and `merge`): `Weld`/`Motor6D` joints to a part outside the unit, which serialization drops
 //!   whole; the plugin makes each again when its parent lacks one of that name and class

@@ -293,12 +293,15 @@ fn outside_refs(dom: &WeakDom, root: Ref) -> Vec<Value> {
 }
 
 /// The plugin after an insert or replace: points the unit's outside references again; the ones
-/// it can't are warnings.
-fn point_refs(dom: &mut WeakDom, root: Ref, refs: &Value, only_broken: bool) -> Vec<String> {
+/// it can't are warnings. A merge's `check` ones are compare-and-swaps against `expect` (none:
+/// empty); one a person re-pointed is left and returned as contended. No `target` clears it.
+fn point_refs(dom: &mut WeakDom, root: Ref, refs: &Value, only_broken: bool) -> (Vec<String>, Vec<Value>) {
     let ids = by_gid(dom, root);
+    let inside: HashSet<Ref> = subtree(dom, root).into_iter().collect();
     let mut warnings = vec![];
+    let mut contended = vec![];
     for x in refs.as_array().into_iter().flatten() {
-        let (inst, prop, target) = (x["instance"].as_str().unwrap(), x["property"].as_str().unwrap(), x["target"].as_str().unwrap());
+        let (inst, prop, target) = (x["instance"].as_str().unwrap(), x["property"].as_str().unwrap(), x["target"].as_str());
         let holder = match inst.strip_prefix("path:") {
             Some(rel) => {
                 let above = path_of(dom, dom.get_by_ref(root).unwrap().parent());
@@ -317,13 +320,27 @@ fn point_refs(dom: &mut WeakDom, root: Ref, refs: &Value, only_broken: bool) -> 
                 _ => continue,
             }
         }
+        if x["check"] == true {
+            let now = match dom.get_by_ref(h).unwrap().properties.get(&ustr(prop)) {
+                Some(Variant::Ref(t)) if t.is_some() && !inside.contains(t) && dom.get_by_ref(*t).is_some() => Some(path_of(dom, *t)),
+                _ => None,
+            };
+            if now.as_deref() != x["expect"].as_str() {
+                contended.push(json!({"instance": inst, "property": prop, "path": path_of(dom, h), "ours": target.unwrap_or("(empty)"), "now": now.unwrap_or("(empty)".into())}));
+                continue;
+            }
+        }
+        let Some(target) = target else {
+            dom.get_by_ref_mut(h).unwrap().properties.insert(ustr(prop), Variant::Ref(Ref::none()));
+            continue;
+        };
         let Some(t) = resolve_path(dom, target) else {
             warnings.push(format!("{}.{prop}: {target} isn't in the place, so it stays empty", path_of(dom, h)));
             continue;
         };
         dom.get_by_ref_mut(h).unwrap().properties.insert(ustr(prop), Variant::Ref(t));
     }
-    warnings
+    (warnings, contended)
 }
 
 /// As the plugin: derived subtrees left out (a generator's clones never stand in for an id).
@@ -679,6 +696,11 @@ impl Place {
                         if i.class.as_str() != op["class"].as_str().unwrap_or("") || i.name != op["name"].as_str().unwrap_or("") || gid_of(&self.dom, i.parent()).as_deref() != op["parent"].as_str() {
                             return Err("changed meanwhile".into());
                         }
+                        // as the plugin: never with an instance main keeps still inside
+                        let keep: Vec<&str> = op["keep"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                        if subtree(&self.dom, inst).into_iter().any(|d| d != inst && gid_of(&self.dom, d).is_some_and(|g| keep.contains(&g.as_str()))) {
+                            return Err("an instance main keeps is still inside it".into());
+                        }
                         self.dom.destroy(inst);
                     }
                     other => return Err(format!("unknown op {other}")),
@@ -885,8 +907,12 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     let mut p = place.lock().unwrap();
     if kind == "apply" {
         let mut w = if st.refs_only { vec![] } else { restore_joints(&mut p.dom, root, &u["joints"]) };
-        w.extend(point_refs(&mut p.dom, root, &u["refs"], st.refs_only));
+        let (pw, contended) = point_refs(&mut p.dom, root, &u["refs"], st.refs_only);
+        w.extend(pw);
         r["refWarnings"] = json!(w);
+        if !contended.is_empty() {
+            r["refsContended"] = json!(contended);
+        }
     }
     if st.refs_only {
         return;
@@ -2249,4 +2275,71 @@ fn adopt_shared_takes_over_a_unit_no_land_put_there() {
     // adopting it again refuses: it is stamped
     let (code, v, _) = cli(&r, &repo, &["world", "adopt", "shelf", "--shared"]);
     assert_eq!(code, 2, "{v}");
+}
+
+/// Another module next to the shelf's generator (`ReplicatedStorage.Generators.<name>`).
+fn add_module(p: &mut Place, name: &str) -> Ref {
+    let gens = p.at("ReplicatedStorage.Generators");
+    p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name(name))
+}
+
+#[test]
+fn references_out_of_a_unit_land_as_compare_and_swaps_and_clear() {
+    let home = temp_home("land-refs");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = shared.lock().unwrap();
+        add_generator(&mut p);
+        add_module(&mut p, "Other");
+        add_module(&mut p, "Third");
+    }
+    let other = add_module(&mut copy.lock().unwrap(), "Other");
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+    // (a lock held through a whole assert would deadlock with gen's)
+    let gen = |name: &str| p_at(&shared, &format!("ReplicatedStorage.Generators.{name}"));
+    let generator = || ref_prop(&shared.lock().unwrap(), "Workspace.Shelf", "Generator");
+    assert_eq!(generator(), gen("Shelf"));
+    let stamp = record(&attrs)["world"]["units"]["shelf"].clone();
+
+    // main points Generator at Other; a person points it at Third while the land runs (after
+    // the plan's read): left as the person set it, contended, the old stamp stays
+    copy.lock().unwrap().set("Workspace.Shelf", "Generator", Variant::Ref(other));
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "shelf"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["commit", "-qam", "generator other"]);
+    shared.lock().unwrap().after_write.push(Box::new(|p: &mut Place| {
+        let third = p.at("ReplicatedStorage.Generators.Third");
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(third));
+    }));
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("contended")), "{v}");
+    let c = &unit_state(&v, "shelf")["contended"][0];
+    assert_eq!((c["prop"].as_str(), c["ours"].as_str(), c["now"].as_str()), (Some("Generator"), Some("ReplicatedStorage.Generators.Other"), Some("ReplicatedStorage.Generators.Third")), "{v}");
+    assert_eq!(generator(), gen("Third"));
+    assert_eq!(record(&attrs)["world"]["units"]["shelf"], stamp);
+    // the next land shows the clash with three values
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
+    let c = &unit_state(&v, "shelf")["conflicts"][0];
+    assert_eq!((c["base"].as_str(), c["ours"].as_str(), c["live"].as_str()), (Some("ReplicatedStorage.Generators.Shelf"), Some("ReplicatedStorage.Generators.Other"), Some("ReplicatedStorage.Generators.Third")), "{v}");
+    let root = gid_at(&shared, "Workspace.Shelf");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--take-ours", &format!("shelf/{root}.Generator")]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(generator(), gen("Other"));
+
+    // main clears it: cleared in the shared place too, and recorded so
+    copy.lock().unwrap().set("Workspace.Shelf", "Generator", Variant::Ref(Ref::none()));
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "shelf"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["commit", "-qam", "no generator"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(generator().is_none(), "the cleared reference stayed");
+    assert_eq!(record(&attrs)["world"]["units"]["shelf"]["refs"], json!([]), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v).len()), (0, 0), "{v}");
 }

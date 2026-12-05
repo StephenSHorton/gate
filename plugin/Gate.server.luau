@@ -224,7 +224,7 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 	return
 end
 
-local PROTOCOL = 8
+local PROTOCOL = 9
 local STAMP = "GateHash"
 -- `<repoId>:<sha>` of the gate land that last wrote a script (protocol 8, world design Layer 3).
 -- Only lands set it; serve refuses a land over a script another land wrote from history it lacks.
@@ -1841,7 +1841,7 @@ end
 -- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes;
 -- the assembly sets together with the joints off). Returns one result per op.
 local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shared: boolean?): { any }
-	local here = if shared then "the place" else here .. ""
+	local here = if shared then "the place" else "the copy"
 	local live = byGid(root)
 	local file = if ours then byGid(ours) else {}
 	local results = {}
@@ -1982,6 +1982,20 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		elseif kind == "delete" then
 			if inst.ClassName ~= op.class or inst.Name ~= op.name or gidOf(inst.Parent) ~= op.parent then
 				return "changed in " .. here .. " meanwhile"
+			end
+			-- `keep`: instances main keeps that this land moved out first; one still inside (its
+			-- move failed) would go with the delete
+			if type(op.keep) == "table" and #op.keep > 0 then
+				local keep = {}
+				for _, g in op.keep do
+					keep[g] = true
+				end
+				for _, d in inst:GetDescendants() do
+					local g = gidOf(d)
+					if g and keep[g] then
+						return pathOf(d) .. " (which main keeps) is still inside it, so it wasn't deleted"
+					end
+				end
 			end
 			inst:Destroy()
 			live[op.gid] = nil
@@ -2209,11 +2223,14 @@ end
 
 -- Points the unit's outside references again after an insert or replace (with `onlyBroken`, just
 -- the ones left pointing at an instance a replace destroyed: a unit that refers into a replaced
--- one). Returns warnings for the ones it can't (their target isn't in the place).
-local function pointRefs(root: Instance, refs: any, onlyBroken: boolean?): { string }
-	local warnings = {}
+-- one). A land's merge also sends ones to clear (no `target`) and compare-and-swaps (`check`:
+-- the reference must still point at `expect`, the path the plan read, or be empty without one;
+-- else it is left as a person set it and reported in `contended`). Returns warnings for the
+-- ones it can't (their target isn't in the place) and the contended ones.
+local function pointRefs(root: Instance, refs: any, onlyBroken: boolean?): ({ string }, { any })
+	local warnings, contended = {}, {}
 	if type(refs) ~= "table" then
-		return warnings
+		return warnings, contended
 	end
 	local live = byGid(root)
 	for _, x in refs do
@@ -2230,6 +2247,35 @@ local function pointRefs(root: Instance, refs: any, onlyBroken: boolean?): { str
 				continue
 			end
 		end
+		if x.check then
+			-- as outsideRefs words it: a path outside the unit, else empty
+			local okRead, cur = pcall(function()
+				return (holder :: any)[x.property]
+			end)
+			local now = nil
+			if okRead and typeof(cur) == "Instance" and cur ~= root and not cur:IsDescendantOf(root) and cur:IsDescendantOf(game) then
+				now = pathOf(cur)
+			end
+			if not okRead or now ~= x.expect then
+				table.insert(contended, {
+					instance = x.instance,
+					property = x.property,
+					path = pathOf(holder :: Instance),
+					ours = if x.target ~= nil then tostring(x.target) else "(empty)",
+					now = if okRead then (now or "(empty)") else "(can't read it)",
+				})
+				continue
+			end
+		end
+		if x.target == nil then
+			local ok, err = pcall(function()
+				(holder :: any)[x.property] = nil
+			end)
+			if not ok then
+				table.insert(warnings, pathOf(holder :: Instance) .. "." .. tostring(x.property) .. ": " .. cleanMessage(err))
+			end
+			continue
+		end
 		local target, why = resolveUnitPath(tostring(x.target))
 		if not target then
 			table.insert(warnings, pathOf(holder :: Instance) .. "." .. tostring(x.property) .. ": " .. tostring(x.target) .. (if why then " can't be found (" .. why .. ")" else " isn't in the place") .. ", so it stays empty")
@@ -2242,7 +2288,7 @@ local function pointRefs(root: Instance, refs: any, onlyBroken: boolean?): { str
 			end
 		end
 	end
-	return warnings
+	return warnings, contended
 end
 
 -- The first half of one unit of a world job: find it, write it (apply), give it ids (pull).
@@ -2399,10 +2445,14 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 	if kind == "apply" then
 		-- joints first: an inserted instance comes without its joints across the unit's edge
 		local warnings = if st.refsOnly then {} else restoreJoints(root, u.joints)
-		for _, w in pointRefs(root, u.refs, st.refsOnly) do
+		local pointWarnings, contended = pointRefs(root, u.refs, st.refsOnly)
+		for _, w in pointWarnings do
 			table.insert(warnings, w)
 		end
 		r.refWarnings = warnings
+		if #contended > 0 then
+			r.refsContended = contended
+		end
 	end
 	if st.refsOnly then
 		return

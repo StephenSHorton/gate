@@ -159,3 +159,17 @@ mod skill_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod plugin_tests {
+    use super::*;
+
+    #[test]
+    fn the_plugin_speaks_this_gates_protocol() {
+        // serve refuses a plugin whose protocol differs; every fake sends gate::PROTOCOL, so
+        // only this reads the plugin's own constant
+        let line = PLUGIN_SOURCE.lines().find(|l| l.starts_with("local PROTOCOL = ")).expect("no PROTOCOL line in the plugin");
+        let n: u64 = line.trim_start_matches("local PROTOCOL = ").trim().parse().expect(line);
+        assert_eq!(n, PROTOCOL, "plugin/Gate.server.luau says {line:?}, src/lib.rs PROTOCOL is {PROTOCOL}: bump both");
+    }
+}
