@@ -64,6 +64,9 @@ pub struct Merge {
     /// Instances `delete` or `replace` takes away: the plugin scans the place for references
     /// into them (inbound refs) before the land writes.
     pub removes: Vec<String>,
+    /// Instances whose replace live already holds (an earlier land wrote it, then kept its old
+    /// stamp): the land sends their joints again, in case that land never got to restore them.
+    pub already_replaced: Vec<String>,
 }
 
 impl Merge {
@@ -229,6 +232,11 @@ impl Cx<'_> {
         // the same base again)
         let mut why_replace: Vec<String> = vec![];
         if let Some(b) = b {
+            let class_there = n.class != base.nodes[b].class && n.class == ln.class;
+            let opaque_there = self.opaque_ours.contains(&n.class) && !self.opaque_ours_live.contains(&n.class);
+            if class_there || opaque_there {
+                m.already_replaced.push(g.clone());
+            }
             if n.class != base.nodes[b].class && n.class != ln.class {
                 why_replace.push(format!("ClassName {} -> {}", base.nodes[b].class, n.class));
             }
@@ -652,6 +660,7 @@ mod tests {
         assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
         assert!(!m.ops.iter().any(|o| o["op"] == "replace"), "{:?}", m.ops);
         assert_eq!((m.ops.len(), m.ops[0]["gid"].as_str()), (1, Some("l")), "{:?}", m.ops);
+        assert_eq!(m.already_replaced, vec!["s".to_string()]);
         // still Part live: a replace, base left it as it was
         let live = nested(&[("Sign", "s", "Part", None, 1), ("Lamp", "l", "Part", None, 2), ("Box", "b", "Part", None, 7)]);
         let m = merge(&base, &ours, &live, &none);

@@ -2331,13 +2331,16 @@ fn references_out_of_a_unit_land_as_compare_and_swaps_and_clear() {
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
     assert_eq!(generator(), gen("Other"));
 
-    // main clears it: cleared in the shared place too, and recorded so
+    // main clears it: cleared in the shared place too, and recorded so (the place's GateMinGate
+    // still lets a gate older than the merge land: warned)
+    attrs.lock().unwrap().insert("GateMinGate".into(), "0.5.0".into());
     copy.lock().unwrap().set("Workspace.Shelf", "Generator", Variant::Ref(Ref::none()));
     let (code, v, _) = cli(&r, &repo, &["world", "pull", "shelf"]);
     assert_eq!(code, 0, "{v}");
     git(&repo, &["commit", "-qam", "no generator"]);
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(v["warnings"].to_string().contains("GateMinGate is 0.5.0") && v["warnings"].to_string().contains("--min-gate 0.6.0"), "{v}");
     assert!(generator().is_none(), "the cleared reference stayed");
     assert_eq!(record(&attrs)["world"]["units"]["shelf"]["refs"], json!([]), "{v}");
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);

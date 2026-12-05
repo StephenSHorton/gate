@@ -573,7 +573,9 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     // joints: all of a fresh instance's, and the ones main added since the last land (made only
     // where the parent lacks one of that name and class; a changed or removed one isn't touched)
     let base_joints = joints_at(c.repo, &stamp.sha, &o.joints_file);
-    let fresh = |g: &str| inserted.contains(g) || replaced.contains(g);
+    // (and the joints of a replace an earlier land wrote but may not have finished: restore
+    // only makes missing ones)
+    let fresh = |g: &str| inserted.contains(g) || replaced.contains(g) || m.already_replaced.iter().any(|x| x == g);
     let joints: Vec<Joint> = o.joints.iter().filter(|j| fresh(&j.parent) || !base_joints.contains(j)).cloned().collect();
     if m.ops.is_empty() && point.is_empty() && joints.is_empty() {
         return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: std::mem::take(&mut m.kept) });
