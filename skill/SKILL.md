@@ -23,7 +23,7 @@ This is the only Roblox skill. A place without gate (no project file with `serve
 
 ## Rules
 
-1. **Your copy's Studio is yours; the shared Studio is not.** Every Studio MCP call carries your copy's `studio_id`. The shared place's `studio_id` is for claimed world edits (see "World edits") and, rarely, a play under the lock (see "Playing in the shared place"). Never run tests, edit scripts or experiment there.
+1. **Your copy's Studio is yours; the shared Studio is not.** Every Studio MCP call carries your copy's `studio_id`. The shared place's `studio_id` is for claimed world edits (see "World edits") and, rarely, a play under the lock (see "Playing in the shared place"). Never run `gate test`, edit scripts, experiment or play there, except a play under the lock.
 2. **Code lives in git.** Edit files in your worktree, build, `gate push`. Never `multi_edit` or `execute_luau` a script's `Source` in any Studio: in your copy it's lost at the next restart, and in the shared place it is overwritten by the next land.
 3. **One copy per card,** removed when the card is done (`gate copy rm <card>`).
 4. **Never save or publish.** Never save the shared place (one save writes everyone's half-done work into version history). Never `save_place`, publish, or publish a package from a copy: the copy marker (`ServerStorage.GateCopy`) would go with it, and gate then refuses the real place's own Studio.
@@ -101,10 +101,11 @@ Playtests happen here. There is no lock and no queue: the copy is yours. (Play i
 - **Play:** `start_stop_play(true)`, then `execute_luau` with `datamodel_type` `"Server"` or `"Client"`; `start_stop_play(false)` when done. Play-mode changes are thrown away.
 - **How to wait:** not inside `execute_luau` (Studio-side `task.wait` loops are refused in play and freeze Studio otherwise). Wait between tool calls with a short `Start-Sleep -Seconds 5`, then check again. That is for your copy only: never sleep or poll for the shared-place lock or for a path someone else holds.
 - **Several players, at most 2:** in the Edit datamodel, `task.spawn(function() game:GetService("StudioTestService"):ExecuteMultiplayerTestAsync(2, {}) end)` (the second argument is required). The server and each client get their own rows in `list_roblox_studios` (rows that appear after the start); drive each with `execute_luau` in its datamodel. **Stop it** with `game:GetService("StudioTestService"):EndTest("done")` in the **Server** datamodel of the server row; `start_stop_play(false)` there can say "Game Stopped" and leave every test process running. Then `list_roblox_studios` again and check only your copy's Edit row is left. Each player is a separate Studio process counted against the PC's RAM.
-- **A lighter load test:** one client, plus extra state made through the game's debug hooks, instead of more players.
+- **A lighter load test:** one client, plus extra state made through the game's debug hooks, instead of more players. A `require` of a server module from `execute_luau` is a separate copy, not the one the game runs: read live state through the game's own debug hook (Boxes Inc: `World.DebugPort:Invoke("debugSnapshot")` in the Server datamodel).
 - **Never `require` the Blink client from a test command.** A second copy of it in a Client datamodel has no listeners, and once that player has state it floods `Event queue of "..." exceeded 256`, which looks like a game bug but isn't. To send as a client, fire the Blink reliable remote yourself (a buffer: the u8 event number, then the event's fields), or click the real button.
 - **Assets load lazily.** Right after Play starts, `ContentProvider:GetAssetFetchStatus` can say Loading or Failure for assets that are fine; check again in a later call.
 - **Known console noise** (report only errors with a script name in the stack): "Asset type does not match" for ids `16888522xxx` (engine and avatar loads) and for `rbxassetid://203785492`.
+- **Someone else's error in your playtest** (from `main`): note it in your thread and post it in their card's thread; don't fix their code in your branch.
 - **Return one table from `execute_luau`:** only the first of several return values comes back (`return a, b` gives you `a`). Write `return { a = a, b = b }`.
 - **Drive like a player** in driving tests: full throttle on straights, steer along waypoints with lookahead; report route time and top speed; log every hit with its position, and fix your own steering before calling a hit a layout problem.
 - **Cloud services don't work in a copy** (`PlaceId` is 0): DataStores, MemoryStores, Teleports and MessagingService fail ("publish this place to the web"). The game's own Studio fallback (an in-memory store) is what runs. Data paths can't be proven in a copy; say so in `not_proven`. Never `SetPlaceId`/`SetUniverseId` a copy to real ids: it would write live data. Real DataStore and MemoryStore writes work only from a playtest's Server in the shared place, under its lock, never from Edit.
@@ -233,7 +234,7 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 - **Short scripts and no undo** (rule 8) matter most here: a long call freezes the person's Studio, maybe while they're in it.
 - **Never rebuild, move or delete anything outside your claim,** even to tidy. **Never run a generator** that rebuilds shared content (on Boxes Inc, `ServerStorage.PlotTools.BuildPlots`); placing into your own claimed folder is fine.
 - **Shared parent folders** (`Workspace.Gym.Exhibits` and the like) are nobody's: find-or-create in one `execute_luau` call (`FindFirstChild`, create only if missing; one call can't be interrupted, so two agents can't both create it). Never delete, rename or rebuild one; only your own child of it is yours.
-- **While someone plays the shared place, its Edit datamodel is unreachable**, Coord included. An edit or Coord call failing with "not available in Play mode" wrote nothing: wait until `get_studio_state` shows Edit, re-read what you were changing, and redo it. If play keeps cutting off your edit, ask the lock holder in their card thread for a gap before their next play. (`Coord.editWindow` binds only Coord's own lock, which nobody takes now.)
+- **While someone plays the shared place, its Edit datamodel is unreachable**, Coord included. An edit or Coord call failing with "not available in Play mode" wrote nothing: wait until `get_studio_state` shows Edit, re-read what you were changing, and redo it. If play keeps cutting off your edit, ask the lock holder in their card thread for a gap before their next play. (`Coord.editWindow` binds only Coord's own lock, which nobody takes now.) If nothing else is left to do while you wait for Edit or for a held path, end your turn with Hearth's wait (on the holder's card, or a date a few minutes ahead); never sleep or poll.
 
 ### Coord claims (shared place only)
 
@@ -241,7 +242,7 @@ Coord (`ServerStorage.AgentTools.Coord`) is the only truth about who holds what 
 
 - Coord in your copy is a stale copy of the shared one: claims there protect nothing. Never claim, release or read claims in a copy. A `claim` or `want` made in a playtest's Server datamodel vanishes when the test stops.
 - A thread message about a claim may be out of date, and an empty `Coord.summary()` is no promise: try the claim. Every claim call returns the summary too.
-- Claim before your first live edit, and claim anything new before you create it. A claim covers everything below its path: claim your own model or folder, never a parent of other people's work.
+- Claim before your first live edit, and claim anything new before you create it. A claim covers everything below its path: claim your own model or folder, never a parent of other people's work. If you need a world path your card doesn't list, claim it and say so in your thread.
 - A claim is all or nothing; a refusal changes nothing. Claim your own area on its own first.
 - Refused: don't edit there. Line up with `Coord.want(card, you, path)` and keep working elsewhere; retry between steps (a freed path is kept for the first waiter for 2 minutes). For a small change inside someone else's claim, ask in the holder's card thread (`to_agent`) with the exact paths and change.
 - **Property edits in one call:** claim, change and `releasePath` inside one `execute_luau`, returning before and after values.
@@ -283,7 +284,7 @@ local _, waitingForMe = Coord.release("boxes#7") -- finishing
 
 Playtests belong in your copy. Play the shared place only when the check needs it (a real DataStore write, say). A play there takes over the whole Studio and blocks every live edit, so it goes under a per-computer lock that Hearth keeps. `<COMPUTER>` is this machine's name as Hearth shows it (`$COMPUTERNAME` on Windows, for example `PlayLock.DESKTOP-STEPHEN`).
 
-- **Before Play:** Hearth's `take_resource` with `name: "PlayLock.<COMPUTER>"`, `wait: true` and `minutes` for the play (30 if left out). Free: you hold it. In line: end your turn at once. Don't call it again, sleep, `Monitor` or check Coord; Hearth wakes this session when the hold is yours. Never use `Coord.lockPlaytest` or the `Studio.Play` queue.
+- **Before Play:** Hearth's `take_resource` with `name: "PlayLock.<COMPUTER>"`, `wait: true` and `minutes` for the play (30 if left out). Free: you hold it. In line: end your turn at once. Don't call it again, sleep, `Monitor` or check Coord; Hearth wakes this session when the hold is yours. Hearth's Play guard refuses `start_stop_play` on the shared place without this hold. Never use `Coord.lockPlaytest` or the `Studio.Play` queue.
 - **Keep it short:** a few minutes, ten at most while others wait. A play that may outlast `minutes`: call `take_resource` again before they run out, or the hold passes to the next card under you.
 - **After Play:** stop it, then `release_resource` at once. Never hold the lock across edits or between plays; do your Edit work before taking it again.
 - **Multiplayer tests** run in their own windows, so the Edit row still shows Edit while one runs: a held lock plus Edit doesn't mean the holder is gone. Stop them with `EndTest` and check `list_roblox_studios` (step 6) before you release.
@@ -318,7 +319,7 @@ To lint or screenshot a template stored in ServerStorage, do it **in your copy**
 ## Assets and images
 
 - **Creator Store inserts:** `insert_asset` into a scratch folder first. Before anything moves out, count its `LuaSourceContainer`, `RemoteEvent` and `RemoteFunction` descendants; destroy any asset that has them, then search for same-named leftovers. Try inserts in your copy; an insert into the shared place is a world edit (claim a scratch folder, delete it before hand-in). Prefer images or self-made textures: they can't carry code.
-- **Your own images:** generate the PNGs locally, serve them with `python -I -m http.server <port> --bind 127.0.0.1` in the background, `upload_image` those URLs, then stop the server. Uploads go to the person's Roblox account; keep the generator script and list the asset ids in your hand-in.
+- **Your own images:** generate the PNGs locally, serve them with `python -I -m http.server <port> --bind 127.0.0.1` in the background, `upload_image` those URLs, then stop the server. (The localhost block applies to `HttpService` and `http_get`, not to `upload_image`.) Uploads go to the person's Roblox account; keep the generator script and list the asset ids in your hand-in.
 
 ## Switching things on last
 
