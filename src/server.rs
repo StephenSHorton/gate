@@ -750,6 +750,8 @@ struct LandPush {
     /// The paths the previous land delivered at the top (its record's `roots`): gate's own
     /// things under them that the project dropped are deleted, like inside a `$path`.
     prev_roots: Vec<Vec<String>>,
+    /// Which of them were `$path` mounts (`prevRootMounts`).
+    prev_mounts: Vec<Vec<String>>,
 }
 
 /// A copy as push routing sees it.
@@ -837,6 +839,7 @@ fn land_push(v: Option<&Value>) -> Result<Option<LandPush>, (u16, Value)> {
         check: l.get("check").and_then(Value::as_bool).unwrap_or(true),
         partial: l.get("partial").and_then(Value::as_bool).unwrap_or(false),
         prev_roots: l.get("prevRoots").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default(),
+        prev_mounts: l.get("prevRootMounts").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default(),
     }))
 }
 
@@ -1034,6 +1037,7 @@ fn land_provenance(snap: &PushSnapshot, target: &Route, l: &LandPush) -> deliver
     };
     let mut p = crate::land::provenance(dir, &l.repo_id, &l.branch, &l.sha, &values, &who);
     p.prev_roots = l.prev_roots.clone();
+    p.prev_mounts = l.prev_mounts.clone();
     p
 }
 

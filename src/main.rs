@@ -1624,8 +1624,11 @@ fn land(a: &LandArgs) {
 
 
     // What the previous land delivered at the top (its record's `roots`), and this land's.
-    let prev_roots = raw_record.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).map(|r| r["roots"].clone()).unwrap_or(Value::Null);
+    let prev_rec = raw_record.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok());
+    let prev_roots = prev_rec.as_ref().map(|r| r["roots"].clone()).unwrap_or(Value::Null);
+    let prev_root_mounts = prev_rec.as_ref().map(|r| r["rootMounts"].clone()).unwrap_or(Value::Null);
     let mut roots = Value::Null;
+    let mut root_mounts = Value::Null;
 
     // 4. Build (not when only owned units wait: main's code is in the place already).
     if !world_only {
@@ -1651,6 +1654,7 @@ fn land(a: &LandArgs) {
         // a project with properties or data files while older gates may still push here
         if let Ok(d) = gate::project::load(&in_land) {
             roots = json!(gate::deliver::roots(&d));
+            root_mounts = json!(gate::deliver::root_mounts(&d));
             if let Some(w) = gate::project::props_gate_warning(&d, a.min_gate.as_deref().or(min_gate.as_deref())) {
                 if !jm {
                     eprintln!("gate: WARNING: {w}");
@@ -1680,7 +1684,7 @@ fn land(a: &LandArgs) {
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
-        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots});
+        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts});
         let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
         let mut merged = report;
@@ -1770,9 +1774,32 @@ fn land(a: &LandArgs) {
     if !new_stamps.is_empty() {
         value["world"] = json!({"units": new_stamps});
     }
-    let roots = if roots.is_null() { prev_roots.clone() } else { roots };
+    let (mut roots, mut root_mounts) = if roots.is_null() { (prev_roots.clone(), prev_root_mounts.clone()) } else { (roots, root_mounts) };
+    // a previous root that still has something kept under it stays a root (and a mount, if it
+    // was one), so a later land finishes deleting it once nothing there stays
+    let kept: Vec<&str> = merged["kept"].as_array().into_iter().flatten().filter_map(|k| k["path"].as_str()).collect();
+    let under = |r: &Value| {
+        let d: Vec<&str> = r.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let d = d.join(".");
+        kept.iter().any(|k| *k == d || k.starts_with(&format!("{d}.")))
+    };
+    for (old, new) in [(&prev_roots, &mut roots), (&prev_root_mounts, &mut root_mounts)] {
+        for r in old.as_array().into_iter().flatten() {
+            if under(r) {
+                let list = new.as_array_mut();
+                match list {
+                    Some(l) if !l.contains(r) => l.push(r.clone()),
+                    Some(_) => {}
+                    None => *new = json!([r]),
+                }
+            }
+        }
+    }
     if !roots.is_null() {
         value["roots"] = roots;
+    }
+    if !root_mounts.is_null() {
+        value["rootMounts"] = root_mounts;
     }
     let ops = json!([
         {"op": "landRecord", "name": &landed_name, "expect": raw_record, "value": value, "lease": &lease_name, "landId": &land_id},

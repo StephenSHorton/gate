@@ -587,7 +587,8 @@ local function propsReport(i: Instance): (any?, string)
 	for k, tv in stamp do
 		if type(tv) == "table" and tv.t == "hash" then
 			local okRead, cur = readKey(i, k)
-			if okRead and type(cur) == "string" then
+			-- a text that isn't UTF-8 can't go in the JSON report; serve counts it as edited
+			if okRead and type(cur) == "string" and utf8.len(cur) ~= nil then
 				texts = texts or {}
 				texts[k] = cur
 				table.insert(textKeys, k .. "=" .. cur)

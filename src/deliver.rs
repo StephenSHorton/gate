@@ -207,20 +207,30 @@ pub struct PlanOut {
     pub keep: BTreeSet<String>,
 }
 
+/// Containers Roblox itself makes inside services: never a root, whatever the project says.
+const ROBLOX_MADE: &[&str] = &["StarterPlayerScripts", "StarterCharacterScripts", "Terrain", "Camera", "PlayerScripts", "PlayerGui", "Backpack", "StarterGear"];
+
 /// The paths a land may later delete under once the project drops them, kept in its record as
 /// `roots`: every `$path` below a service, and every project node outside one, except
-/// Roblox's own containers (a node named as its class: StarterPlayerScripts, Terrain).
+/// Roblox's own containers (a node named as its class that holds other nodes:
+/// StarterPlayerScripts). A leaf named as its class (Lighting.Sky) is gate's and is a root.
 pub fn roots(desired: &Desired) -> Vec<Vec<String>> {
     let inside = |p: &Vec<String>| desired.mounts.iter().any(|m| p.starts_with(m) && p != m);
+    let has_child = |p: &Vec<String>| desired.insts.range(p.clone()..).nth(1).is_some_and(|(q, _)| q.len() > p.len() && q.starts_with(p));
     let mut out: BTreeSet<Vec<String>> = desired.mounts.iter().filter(|m| m.len() > 1).cloned().collect();
     out.extend(
         desired
             .insts
             .iter()
-            .filter(|(p, i)| p.len() > 1 && !inside(p) && p.last() != Some(&i.class))
+            .filter(|(p, i)| p.len() > 1 && !inside(p) && !ROBLOX_MADE.contains(&i.class.as_str()) && !(p.last() == Some(&i.class) && has_child(p)))
             .map(|(p, _)| p.clone()),
     );
     out.into_iter().collect()
+}
+
+/// The `$path` mounts among `roots` (record `rootMounts`).
+pub fn root_mounts(desired: &Desired) -> Vec<Vec<String>> {
+    desired.mounts.iter().filter(|m| m.len() > 1).cloned().collect()
 }
 
 impl PlanOut {
@@ -247,6 +257,9 @@ pub struct Provenance {
     /// The top paths the previous land delivered (its record's `roots`): gate's own scripts
     /// and folders under them that the project dropped are deleted, as inside a `$path`.
     pub prev_roots: Vec<Vec<String>>,
+    /// Which of `prev_roots` were `$path` mounts (record `rootMounts`): a mount that became a
+    /// project node still deletes what it held; a node root the project still has doesn't.
+    pub prev_mounts: Vec<Vec<String>>,
 }
 
 impl Provenance {
@@ -1021,9 +1034,14 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
     // where gate may delete what the project no longer has: inside a `$path`, or at or under a
     // path the previous land delivered at the top (a dropped `$path` or project node)
     let prev_roots: &[Vec<String>] = prov.map_or(&[], |p| &p.prev_roots);
+    let prev_mounts: &[Vec<String>] = prov.map_or(&[], |p| &p.prev_mounts);
+    // a previous root still counts when the project dropped it, or when it was a $path and
+    // isn't one now (what it delivered is gone from the project); a node root the project
+    // still has (a Templates folder people fill) deletes nothing under it
+    let live_root = |r: &Vec<String>| !desired.insts.contains_key(r) || (prev_mounts.contains(r) && !desired.mounts.contains(r));
     let in_mount = |path: &Vec<String>| {
         desired.mounts.iter().any(|m| path.starts_with(m) && path != m)
-            || prev_roots.iter().any(|r| path.len() > 1 && path.starts_with(r) && !desired.insts.contains_key(r))
+            || prev_roots.iter().any(|r| path.len() > 1 && path.starts_with(r) && live_root(r))
     };
 
     let mut puts = vec![];
@@ -2116,7 +2134,7 @@ mod tests {
             l.scripts.get_mut(&id).unwrap().land = Some("r:other".into());
         }
         l.scripts.get_mut(&4).unwrap().land = Some("r:old".into());
-        let prov = Provenance { stamp: "r:tip".into(), foreign: [("r:other".to_string(), "was landed by PC-B".to_string())].into(), prev_roots: vec![] };
+        let prov = Provenance { stamp: "r:tip".into(), foreign: [("r:other".to_string(), "was landed by PC-B".to_string())].into(), prev_roots: vec![], prev_mounts: vec![] };
         let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
         // another land's script with other text is refused, also for a delete; same text is fine
         let refused: Vec<&str> = p.refused.iter().map(|r| r.path.as_str()).collect();
@@ -2150,12 +2168,12 @@ mod tests {
         for id in [1, 2] {
             l.scripts.get_mut(&id).unwrap().land = Some("x:1".into());
         }
-        let prov = Provenance { stamp: "r:tip".into(), foreign: [("x:1".to_string(), "was landed from another repo".to_string())].into(), prev_roots: vec![] };
+        let prov = Provenance { stamp: "r:tip".into(), foreign: [("x:1".to_string(), "was landed from another repo".to_string())].into(), prev_roots: vec![], prev_mounts: vec![] };
         let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert_eq!(p.provenance, 2);
         // without the land's check both swap, and the script swap carries the stamp
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![] }));
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![], prev_mounts: vec![] }));
         assert_eq!(kinds(&p), ["swap ModuleScript->Folder ReplicatedStorage.TS.A", "swap ModuleScript->Script ReplicatedStorage.TS.B"]);
         assert!(matches!(&p.ops[0], Op::Swap { land: None, .. }));
         assert!(matches!(&p.ops[1], Op::Swap { land: Some(x), .. } if x == "r:tip"));
@@ -2490,9 +2508,13 @@ mod tests {
         d.insts.insert(v("ServerStorage.Templates"), DInst { class: "Folder".into(), ..Default::default() });
         let l = live(&[(1, "ServerStorage.Templates.Copy", "ModuleScript", src, Some(o.put(src).unwrap()))]);
         let l = with_folders(l, &[(2, "ServerStorage.Templates", true, false)]);
-        let prov = Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![v("ServerStorage.Templates")] };
+        let prov = Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![v("ServerStorage.Templates")], prev_mounts: vec![] };
         let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
         assert!(!p.ops.iter().any(|o| matches!(o, Op::Del { .. } | Op::Rmdir { .. })), "{:?}", p.ops);
+        // but a $path that became a plain node: what it delivered (not in the project) goes
+        let prov = Provenance { prev_mounts: vec![v("ServerStorage.Templates")], ..prov };
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+        assert!(p.ops.iter().any(|o| matches!(o, Op::Del { .. }) && o.path() == v("ServerStorage.Templates.Copy").as_slice()), "{:?}", p.ops);
     }
 
     #[test]
@@ -2507,6 +2529,10 @@ mod tests {
         let mut d = desired(&[("ReplicatedStorage.Remotes", "Folder", None), ("ReplicatedStorage.Remotes.Hit", "RemoteEvent", None), ("StarterPlayer.StarterPlayerScripts", "StarterPlayerScripts", None)]);
         d.mounts.clear();
         assert_eq!(roots(&d), vec![v("ReplicatedStorage.Remotes"), v("ReplicatedStorage.Remotes.Hit")]);
+        // a leaf named as its class (a gate-made Sky) is a root
+        let mut d = desired(&[("Lighting.Sky", "Sky", None)]);
+        d.mounts.clear();
+        assert_eq!(roots(&d), vec![v("Lighting.Sky")]);
     }
 
     #[test]
@@ -2526,6 +2552,7 @@ mod tests {
             stamp: "r:tip".into(),
             foreign: Default::default(),
             prev_roots: vec![v("ReplicatedStorage.TS"), v("ReplicatedStorage.GateNote"), v("ReplicatedStorage.GateData"), v("ReplicatedStorage.Theirs")],
+            prev_mounts: vec![],
         };
         let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
         // gate's own go; one gate didn't make stays; the project's own stays
