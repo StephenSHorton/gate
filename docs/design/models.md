@@ -50,7 +50,11 @@ A `node_modules/**/package.json` now delivers as a ModuleScript, as in Rojo. rob
 
 **Gate's own attributes and tags.** `GateProps`, the attributes it lists (`@Name`) and the tags in its `Tags` are gate's, like `GateHash` and `GateFolder`: they don't make a folder `foreign`, don't stop a swap, an adopt or an `rmdir`. Anything else still does.
 
-**Deleting.** `rmdir` now takes any class gate created (`GateFolder`), not only `Folder` (a `RemoteEvent` from `$className`, a `.txt`'s `StringValue`), with the same rules (empty, nothing foreign) plus: no edited key. An edited one stays ("removed from the project but edited in Studio; left in place"). Instances gate didn't create are never deleted; their stamp stays.
+**Deleting.** `rmdir` now takes any class gate created (`GateFolder`), not only `Folder` (a `RemoteEvent` from `$className`, a `.txt`'s `StringValue`), with the same rules (empty, nothing foreign) plus: no edited key. An edited one stays ("removed from the project but edited in Studio; left in place"). Instances gate didn't create are never deleted; their stamp stays. Because of that, a `dir` op that finds an unmarked instance adopts (marks) it only when it is a `Folder`: a person's `StringValue` or `RemoteEvent` where the project wants one is used and reported, never marked, so never deleted. A gate-marked child of any class doesn't make its parent `foreign`.
+
+**Swaps.** A swap makes a new instance, so values a person changed on the old one would be lost: a script or Folder with an edited key is refused (plan and plugin), `--force` swaps anyway. After a swap the props op sets every key with `new` expects. The swap carries a script's `Enabled` across, so a `Disabled` key the project changes in the same push as the class can come back as `failed` ("already set"); the next push sets it.
+
+**Clashes.** Two containers of different classes at one path, either with properties (`Foo.txt` beside `Foo/`), are a clash like a script beside a folder: the first stays, the second is refused.
 
 **Services.** `$properties` on a service node are not delivered: world.md section 7 makes service properties opt-in world (`services.json`, W6). Gate warns and lists them in `skipped`.
 
@@ -73,6 +77,8 @@ Rust never writes rbxm into a place, and the bytes in git are kept verbatim. So 
 - `.rbxmx`: Studio's `DeserializeInstancesAsync` takes binary only (unsure; it has to be checked live). Until then `.rbxmx` stays skipped, since converting XML to binary in Rust would be writing rbxm.
 
 ## 5. Not built yet
+
+Changed behaviour to know about: a malformed `.json` under a mount now fails the whole push (it used to be skipped as an unknown file), and `package.json` files under a mapped folder deliver as ModuleScripts.
 
 - `.rbxm` (section 4) and `.rbxmx`.
 - `.csv`: `LocalizationTable.Contents` isn't scriptable; it needs a `SetEntries`/`GetEntries` pseudo-property with its own compare.

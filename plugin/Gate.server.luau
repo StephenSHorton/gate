@@ -619,14 +619,14 @@ local function isGateFolder(i: Instance): boolean
 	return i.ClassName == "Folder" and i:GetAttribute(DIR_MARK) == true
 end
 
--- Whether a folder holds or carries something gate didn't write. Scripts don't count: gate
--- serve sees those itself.
+-- Whether a folder holds or carries something gate didn't write. Scripts and containers gate
+-- marked don't count: gate serve sees those itself.
 local function foreignOf(f: Instance): boolean
 	if hasExtras(f) then
 		return true
 	end
 	for _, c in f:GetChildren() do
-		if not isScript(c) and not isGateFolder(c) then
+		if not isScript(c) and c:GetAttribute(DIR_MARK) ~= true then
 			return true
 		end
 	end
@@ -1181,6 +1181,10 @@ local function swapBlocker(op: any, old: Instance, parent: Instance): string?
 	if old.ClassName ~= op.from then
 		return "is a " .. old.ClassName .. " in Studio, not a " .. tostring(op.from)
 	end
+	local edited = editedKeys(old, propsOf(old) or {})
+	if #edited > 0 then
+		return table.concat(edited, ", ") .. " edited in Studio since gate set it"
+	end
 	if op.from == "Folder" then
 		if old:GetAttribute(DIR_MARK) ~= true then
 			return "gate didn't create it"
@@ -1217,9 +1221,10 @@ local function applyOp(op: any): (string?, boolean?)
 			if there.ClassName ~= op.class then
 				return "is a " .. there.ClassName .. " in Studio, not a " .. tostring(op.class)
 			end
-			-- Take over an unmarked one that holds only gate's things (made by gate 0.2.x);
-			-- anything else stays someone else's. Either way report it from now on.
-			if there:GetAttribute(DIR_MARK) ~= true and adoptable(there) then
+			-- Take over an unmarked Folder that holds only gate's things (made by gate 0.2.x);
+			-- anything else stays someone else's (since gate deletes containers of any class it
+			-- marked, a person's StringValue or RemoteEvent is never marked). Either way report it.
+			if there:GetAttribute(DIR_MARK) ~= true and there.ClassName == "Folder" and adoptable(there) then
 				there:SetAttribute(DIR_MARK, true)
 			end
 			folders[there] = true

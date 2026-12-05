@@ -489,6 +489,12 @@ pub fn merge3(tmp: &std::path::Path, base: &str, studio: &str, project: &str) ->
 /// nobody edited it since, or Studio already holds the project's text. Like a put, `--force`
 /// drops a Studio edit and `--adopt` (or `--force`) takes over a script gate didn't write.
 fn swap_refusal(l: &ScriptMsg, want: &str, desired: Option<&str>, opts: PushOpts) -> Option<String> {
+    // a swap makes a new instance: values a person changed on the old one would go with it
+    if let Some(keys) = edited_keys(l.props.as_ref()).filter(|k| !k.is_empty()) {
+        if !opts.force {
+            return Some(format!("{} edited in Studio on the {}; a swap to a {want} would drop that (gate push --force drops it)", keys.join(", "), l.class()));
+        }
+    }
     let same = desired == Some(l.source.as_str());
     match &l.stamp {
         Some(s) if stamp_matches(s, &l.source) || same || opts.force => None,
@@ -692,7 +698,9 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
         // A gate Folder where the project now has a script (an index file appeared: init.luau,
         // index.ts): swapped for the script, its children moved into it.
         let swap_folder = !by_path.contains_key(path)
-            && folders.get(path).is_some_and(|f| f.gate && f.class() == "Folder" && !f.extras);
+            && folders.get(path).is_some_and(|f| {
+                f.gate && f.class() == "Folder" && !f.extras && edited_keys(f.props.as_ref()).is_none_or(|k| k.is_empty() || opts.force)
+            });
         if !by_path.contains_key(path) && known.contains(path) && !swap_folder {
             // a container gate didn't make (or one carrying attributes or tags): a Put (expect
             // None) could only fail
@@ -1168,6 +1176,24 @@ mod tests {
         let (set, _, _) = props_op(&p);
         assert_eq!(set[0].expect, serde_json::json!({"t": "new"}));
     }
+
+    #[test]
+    fn a_swap_never_drops_a_studio_edit_of_a_delivered_value() {
+        let o = objects();
+        let old = "print('x')\n";
+        let st = Some(o.put(old).unwrap());
+        let d = desired(&[("ReplicatedStorage.TS.foo", "LocalScript", Some(old))]);
+        let mut l = live(&[(1, "ReplicatedStorage.TS.foo", "Script", old, st)]);
+        let stamp: Props = [("Disabled".to_string(), serde_json::json!({"t": "bool", "v": true}))].into();
+        l.scripts.get_mut(&1).unwrap().props =
+            Some(PropsMsg { stamp: serde_json::to_string(&stamp).unwrap(), edited: vec!["Disabled".into()], ..Default::default() });
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        assert!(p.refused[0].reason.contains("Disabled edited in Studio on the Script"), "{:?}", p.refused);
+        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false });
+        assert_eq!(kinds(&p), vec!["swap Script->LocalScript ReplicatedStorage.TS.foo"]);
+    }
+
 
     #[test]
     fn reported_folders_need_no_dir_op() {

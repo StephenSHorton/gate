@@ -187,7 +187,8 @@ impl Walker {
     /// script), records the clash, keeps the first, and returns false.
     fn insert(&mut self, path: Vec<String>, mut inst: DInst, what: String) -> bool {
         if let Some(old) = self.d.insts.get(&path) {
-            if old.source.is_some() || inst.source.is_some() {
+            // a script, or two containers of different classes (`Foo.txt` beside `Foo/`)
+            if old.source.is_some() || inst.source.is_some() || (old.class != inst.class && (!old.props.is_empty() || !inst.props.is_empty())) {
                 let first = self.whats.get(&path).cloned().unwrap_or_default();
                 self.d.clashes.push((path, format!("{first} and {what}")));
                 return false;
@@ -856,6 +857,16 @@ mod tests {
         assert_eq!(boot["filePaths"], serde_json::json!(["src/Boot.server.luau", "src/Boot.meta.json"]));
         let _ = fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn a_data_file_beside_a_folder_of_its_name_is_a_clash() {
+        let d = fixture("txtclash", &[("default.project.json", TOP), ("src/Foo.txt", "x"), ("src/Foo/A.luau", "return 1")]);
+        let p = load(&d.join("default.project.json")).unwrap();
+        assert_eq!(p.clashes, vec![(key("ReplicatedStorage.Shared.Foo"), "src/Foo/ and src/Foo.txt".to_string())]);
+        assert_eq!(p.insts[&key("ReplicatedStorage.Shared.Foo")].class, "Folder");
+        let _ = fs::remove_dir_all(&d);
+    }
+
 
     #[test]
     fn bad_properties_name_the_file() {

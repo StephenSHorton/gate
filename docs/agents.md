@@ -469,7 +469,9 @@ A push delivers what Rojo would give the instances, not only scripts (design `do
   - Gate never set it before (a new instance, a `$properties` added later, a place an earlier Rojo sync filled): set if Studio holds the project's value or the class default; otherwise `failed` with "already set in Studio and gate didn't set it" unless `--adopt`.
 - An attribute the project drops is removed when Studio still holds gate's value; a dropped property or tag set is only forgotten (its value stays).
 - `GateProps`, the attributes it lists and the tags it set are gate's own: they don't make a folder hold "things gate didn't write" and don't stop a swap.
-- A `.json` file is a script from there on (stamped and merged by lines). A gate-made container the project dropped is deleted only when nobody edited its delivered values; otherwise "removed from the project but Value edited in Studio; left in place".
+- A swap refuses an instance whose delivered values were edited in Studio ("Disabled edited in Studio on the Script; a swap to a LocalScript would drop that"); `--force` swaps anyway.
+- A `dir` that finds an unmarked instance of another class than Folder there (a person's `RemoteEvent`) uses it but never marks it, so gate never deletes it.
+- A `.json` file is a script from there on (stamped and merged by lines). A malformed `.json` under a mapped folder fails the push (exit 1, file named). A gate-made container the project dropped is deleted only when nobody edited its delivered values; otherwise "removed from the project but Value edited in Studio; left in place".
 - roblox-ts: a `package.json` under a mapped `node_modules` now delivers as a ModuleScript, as in Rojo. Check one `--dry-run` after updating gate; add `globIgnorePaths` if you don't want them.
 
 ### Swaps
