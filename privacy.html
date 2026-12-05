@@ -58,20 +58,28 @@
   <main id="main">
     <article class="doc wrap">
       <h1>gate privacy policy</h1>
+      <p>Last updated: 4 December 2026.</p>
       <p>gate is an open-source command-line tool that runs on your own computer. It has no servers and collects nothing.</p>
-      <p>Signing in with Roblox (<code>gate login</code>) and downloading place files are being built now and are not in a released version yet. This policy already covers them. Until they ship, gate talks only to Roblox Studio on your own computer.</p>
 
       <h2>What gate stores, and where</h2>
       <ul>
-        <li><strong>Your Roblox sign-in</strong> (when you run <code>gate login</code>): the access and refresh tokens Roblox gives gate, plus your Roblox user id and name, kept on your computer in your operating system's credential store (Windows Credential Manager or macOS Keychain), or in a file under <code>~/.gate/</code> if that store isn't available. <code>gate logout</code> deletes them.</li>
-        <li><strong>Place files</strong> you download with gate, and its working files (mirrors, merge bases), are written to folders on your computer that you choose.</li>
+        <li><strong>Your Roblox sign-in</strong> (when you run <code>gate login</code>): the access and refresh tokens Roblox gives gate, when they were last renewed and when the access token expires, the permissions you granted, and your Roblox user id, username and display name. They are kept on your computer in your operating system's credential store (Windows Credential Manager or macOS Keychain), or in <code>~/.gate/token.json</code> if that store isn't available.</li>
+        <li><strong>Place files</strong> you download: <code>gate place download</code> writes to the current folder or a path you give; copies made with <code>gate copy new</code> go under <code>~/.gate/bases/</code> and <code>~/.gate/copies/</code>, listed in <code>~/.gate/copies.json</code>.</li>
+        <li><strong>Working files</strong> (mirrors, merge bases) go in folders and git repositories on your computer that you choose.</li>
       </ul>
 
       <h2>What gate sends, and to whom</h2>
       <ul>
-        <li>Only to Roblox, to do what you asked: signing in, listing a place's versions, downloading a place file. These requests go to Roblox's own servers under Roblox's <a href="https://en.help.roblox.com/hc/articles/115004630823">privacy policy</a>.</li>
+        <li>To Roblox, to do what you asked: signing in, reading your user id and name, listing a place's saved versions and downloading a place file. These requests go to Roblox's own servers under Roblox's <a href="https://en.help.roblox.com/hc/articles/115004630823">privacy policy</a>.</li>
         <li>To Roblox Studio on your own computer, over 127.0.0.1.</li>
-        <li>Nothing goes to the gate project, its author or anyone else. There is no telemetry, analytics or crash reporting.</li>
+        <li>To your own git remote, only when you ask for it (<code>gate serve --git-push</code> or <code>--share-bases</code>).</li>
+        <li>Nothing goes to the gate project, its author or anyone else. There is no telemetry, analytics or crash reporting. gate never prints or logs your tokens.</li>
+      </ul>
+
+      <h2>How long it is kept</h2>
+      <ul>
+        <li>Your sign-in stays until you run <code>gate logout</code>, which revokes it at Roblox and deletes it from your computer. gate also deletes it when Roblox no longer accepts it, and Roblox ends it after 90 days unused.</li>
+        <li>Place files and copies stay on your computer until you delete them (<code>gate copy rm</code>, <code>gate copy prune</code>, or by hand).</li>
       </ul>
 
       <h2>Revoking access</h2>
