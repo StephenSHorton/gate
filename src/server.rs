@@ -387,7 +387,7 @@ impl Session {
     }
 
     fn live(&self) -> bool {
-        self.last_seen.elapsed() < LIVE
+        self.last_seen.elapsed() < session_live()
     }
 }
 
@@ -1274,6 +1274,23 @@ pub const PLAY_FROM_EDIT: &str = "play (edit plugin)";
 
 /// How long a session counts as live after its last request (the plugin sends at least every 10 s).
 const LIVE: Duration = Duration::from_secs(30);
+
+/// Seconds a session stays live, when a test set it (0: `LIVE`). Tests run many serves at once,
+/// each committing its mirror under its own lock, and a busy PC can leave a fake plugin's
+/// session idle past `LIVE` between two requests of one test.
+static LIVE_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For tests: how long a session stays live after its last request, for every serve in this process.
+pub fn set_session_live(d: Duration) {
+    LIVE_OVERRIDE.store(d.as_secs().max(1), Ordering::Relaxed);
+}
+
+fn session_live() -> Duration {
+    match LIVE_OVERRIDE.load(Ordering::Relaxed) {
+        0 => LIVE,
+        s => Duration::from_secs(s),
+    }
+}
 
 /// "A.B" covers "A.B" and "A.B.C" (segment-wise, as Coord does).
 pub fn covers(claim: &str, path: &str) -> bool {

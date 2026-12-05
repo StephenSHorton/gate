@@ -49,6 +49,7 @@ fn start_with(expect: Option<u64>, quiet_ms: u64, project: Option<PathBuf>) -> R
 }
 
 fn start_served(expect: Option<u64>, quiet_ms: u64, served: Vec<Served>) -> Running {
+    gate::server::set_session_live(Duration::from_secs(600));
     let dir = temp_dir();
     let mirror = Mirror::new(&dir);
     mirror.ensure_repo().unwrap();
