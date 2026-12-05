@@ -510,6 +510,120 @@ fn push_of_a_foreign_project_is_refused() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
+/// The same project file in another clone of the served repo goes only to the served project's
+/// places, even when the clone's own servePlaceIds list another connected place.
+#[test]
+fn push_from_another_clone_goes_only_to_the_served_places() {
+    let repo = project_repo();
+    write_project(&repo, &[3, 4], &[]);
+    let g = Mirror::new(&repo);
+    g.git(&["commit", "-q", "-am", "places 3 and 4"]).unwrap();
+    let clone = temp_dir();
+    g.git(&["clone", "-q", &repo.to_string_lossy(), &clone.to_string_lossy()]).unwrap();
+    let clone_pf = clone.join("default.project.json").to_string_lossy().to_string();
+    let pf = repo.join("default.project.json");
+    // serve binds the project to place 3 only; place 4 connects as an extra place
+    let r = start_served(Some(4), 100, vec![Served { project: gate::server::canonical(&pf).unwrap(), places: vec![3] }]);
+    let s = begin(&r, 4);
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    let (code, v) = post(&r, "/gate/push", json!({"project": clone_pf, "dryRun": true}));
+    assert_eq!(code, 409, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("another clone") && e.contains("[3]"), "{v}");
+    // the served file itself still goes by its own servePlaceIds
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf.to_string_lossy(), "dryRun": true}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["placeId"], 4, "{v}");
+    let _ = std::fs::remove_dir_all(&clone);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// A clone's own servePlaceIds narrow where it goes: a clone whose file no longer lists the
+/// served place is refused there, as any project that doesn't list a place is.
+#[test]
+fn push_from_a_clone_that_does_not_list_the_served_place_is_refused() {
+    let repo = project_repo();
+    let clone = temp_dir();
+    Mirror::new(&repo).git(&["clone", "-q", &repo.to_string_lossy(), &clone.to_string_lossy()]).unwrap();
+    let clone_pf = write_project(&clone, &[99], &[]);
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    connected(&r);
+    for body in [json!({"project": clone_pf, "dryRun": true}), json!({"project": clone_pf, "dryRun": true, "place": 3})] {
+        let (code, v) = post(&r, "/gate/push", body);
+        assert_eq!(code, 409, "{v}");
+        let e = v["error"].as_str().unwrap();
+        assert!(e.contains("servePlaceIds") && e.contains("[99]"), "{v}");
+    }
+    // listing it again lets it in
+    write_project(&clone, &[3], &[]);
+    let (code, v) = post(&r, "/gate/push", json!({"project": clone_pf, "dryRun": true}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["placeId"], 3, "{v}");
+    let _ = std::fs::remove_dir_all(&clone);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// The same root commit alone doesn't make a clone: two games started from one template share
+/// it. A clone shares a remote with the served repo, or one names the other as a remote.
+#[test]
+fn push_from_a_repo_sharing_only_the_root_commit_is_refused() {
+    let repo = project_repo();
+    let game = temp_dir();
+    Mirror::new(&repo).git(&["clone", "-q", &repo.to_string_lossy(), &game.to_string_lossy()]).unwrap();
+    let gg = Mirror::new(&game);
+    let game_pf = game.join("default.project.json").to_string_lossy().to_string();
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    connected(&r);
+    let foreign = |what: &str| {
+        let (code, v) = post(&r, "/gate/push", json!({"project": game_pf, "dryRun": true}));
+        assert_eq!(code, 400, "{what}: {v}");
+        assert!(v["error"].as_str().unwrap().contains("isn't a project this serve delivers"), "{what}: {v}");
+    };
+    // the remote re-pointed at another game's repo
+    gg.git(&["remote", "set-url", "origin", "https://github.com/someone/other-game.git"]).unwrap();
+    foreign("re-pointed remote");
+    // no remote at all
+    gg.git(&["remote", "remove", "origin"]).unwrap();
+    foreign("no remote");
+    // both clones of one hosted repo, named in different URL forms: the same repo
+    Mirror::new(&repo).git(&["remote", "add", "origin", "git@github.com:Someone/Game.git"]).unwrap();
+    gg.git(&["remote", "add", "origin", "https://github.com/someone/game/"]).unwrap();
+    let (code, v) = post(&r, "/gate/push", json!({"project": game_pf, "dryRun": true}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["placeId"], 3, "{v}");
+    assert!(get(&r, "/gate/status")["places"][0]["push"].is_null(), "nothing was queued");
+    let _ = std::fs::remove_dir_all(&game);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+/// A gate.repoId declared in a project file doesn't make another repo a clone by itself.
+#[test]
+fn push_from_a_repo_declaring_the_same_repo_id_is_refused() {
+    let make = |text: &str| {
+        let dir = temp_dir();
+        write_project(&dir, &[3], &[("A.luau", text)]);
+        let pf = dir.join("default.project.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&pf).unwrap()).unwrap();
+        v["gate"] = json!({"repoId": "shared_game"});
+        std::fs::write(&pf, v.to_string()).unwrap();
+        let g = Mirror::new(&dir);
+        g.git(&["init", "-q"]).unwrap();
+        g.git(&["config", "user.name", "test"]).unwrap();
+        g.git(&["config", "user.email", "test@localhost"]).unwrap();
+        g.git(&["add", "-A"]).unwrap();
+        g.git(&["commit", "-q", "-m", text]).unwrap();
+        dir
+    };
+    let (repo, other) = (make("return 'served'\n"), make("return 'other'\n"));
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    connected(&r);
+    let (code, v) = post(&r, "/gate/push", json!({"project": other.join("default.project.json").to_string_lossy(), "dryRun": true}));
+    assert_eq!(code, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("isn't a project this serve delivers"), "{v}");
+    let _ = std::fs::remove_dir_all(&other);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
 #[test]
 fn finished_job_still_readable_after_another_push() {
     let repo = project_repo();

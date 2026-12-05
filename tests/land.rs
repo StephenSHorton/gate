@@ -788,6 +788,85 @@ fn two_pcs_land_in_turn_through_the_place_record_and_a_stale_land_is_refused() {
     drop(b);
 }
 
+/// One PC, one serve delivering clone A's project: a second clone of the same repo lands into
+/// its place from B's own files; an unrelated repo and another project file in B are refused;
+/// and A and B landing at once take turns on the place's lease (their local locks differ).
+#[test]
+fn a_second_clone_lands_into_a_place_served_from_the_first() {
+    let repo_a = project_repo(json!({}));
+    let repo_b = clone_of(&repo_a);
+    let id = repo_id(&repo_a);
+    let r = rig(repo_a.clone());
+    let (code, v, _) = gate_json(&r, &repo_a, &["land", "--init"]);
+    assert_eq!(code, 0, "{v}");
+
+    // B moves main (A's files don't have it) and lands through the serve of A's project
+    let b_tip = commit(&repo_b, "out/A.luau", "return 'from b'
+");
+    let (code, v, err) = gate_json(&r, &repo_b, &["land"]);
+    assert_eq!(code, 0, "{v} {err}");
+    let b_dir = gate::server::canonical(&repo_b).unwrap();
+    assert!(Path::new(v["project"].as_str().unwrap()).starts_with(&b_dir), "{v}");
+    assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'from b'
+"), "B's files, not A's");
+    assert_eq!(std::fs::read_to_string(repo_a.join("out/A.luau")).unwrap(), "return 'a'
+");
+    assert_eq!(record_of(&r.world, &id).unwrap().sha, b_tip);
+
+    // an unrelated repo with the same project file and place: refused with the usual words
+    let other = project_repo(json!({"name": "other"}));
+    assert_ne!(repo_id(&other), id);
+    let (code, v, _) = gate_json(&r, &other, &["push"]);
+    assert_ne!(code, 0, "{v}");
+    let e = v["error"].as_str().unwrap_or_default();
+    assert!(e.contains("isn't a project this serve delivers") && e.contains("same git repo"), "{v}");
+    // another project file in B that serve doesn't deliver: refused too
+    std::fs::create_dir_all(repo_b.join("sub/out")).unwrap();
+    std::fs::copy(repo_b.join("default.project.json"), repo_b.join("sub/default.project.json")).unwrap();
+    std::fs::write(repo_b.join("sub/out/A.luau"), "return 'sub'
+").unwrap();
+    let (code, v, _) = gate_json(&r, &repo_b, &["push", "--project", "sub/default.project.json"]);
+    assert_ne!(code, 0, "{v}");
+    assert!(v["error"].as_str().unwrap_or_default().contains("isn't a project this serve delivers"), "{v}");
+    std::fs::remove_dir_all(repo_b.join("sub")).unwrap();
+    assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'from b'
+"), "nothing refused went in");
+
+    // A and B land at once, each with a slow build: one waits on the lease, builds never overlap
+    g(&repo_a, &["pull", "-q", "--ff-only", &repo_b.to_string_lossy(), "main"]);
+    let log = temp_dir();
+    std::fs::create_dir_all(&log).unwrap();
+    let log = log.join("builds.log");
+    let ls = log.to_string_lossy().to_string();
+    let build = if cfg!(windows) {
+        format!("echo start>>\"{ls}\" & ping -n 2 127.0.0.1 >nul & echo end>>\"{ls}\"")
+    } else {
+        format!("echo start >> '{ls}'; sleep 1; echo end >> '{ls}'")
+    };
+    let spawn = |dir: &Path| {
+        gate_cmd(dir, &["land", "--json", "--again", "--build", &build, "--port", &r.port])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let (a, b) = (spawn(&repo_a), spawn(&repo_b));
+    let mut errs = String::new();
+    for c in [a, b] {
+        let out = c.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        errs += &String::from_utf8_lossy(&out.stderr);
+    }
+    let lines: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(|l| l.trim().to_string()).collect();
+    assert_eq!(lines, ["start", "end", "start", "end"]);
+    assert!(errs.contains("holds the lease"), "{errs}");
+    assert_eq!(record_of(&r.world, &id).unwrap().sha, b_tip);
+    assert_eq!(r.world.attr(&gate::record::lease_attr(&id)), None, "the lease is given back");
+    let _ = std::fs::remove_dir_all(log.parent().unwrap());
+    let _ = std::fs::remove_dir_all(&other);
+    let _ = std::fs::remove_dir_all(&repo_b);
+}
+
 #[test]
 fn a_held_lease_waits_until_it_expires() {
     let repo = project_repo(json!({}));
