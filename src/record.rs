@@ -371,6 +371,7 @@ mod tests {
         assert!(!is_record_attr("GateLanded_a-b"));
         assert!(!is_record_attr("GateCopy"));
         assert!(!is_record_attr("GateHash"));
+        assert!(!is_record_attr("GateMade"));
         let ok = serde_json::json!([{"op": "landRead", "names": ["GateLanded_x", "GateMinGate"]}]);
         assert_eq!(parse_ops(&ok).unwrap().len(), 1);
         let bad = serde_json::json!([{"op": "landRead", "names": ["GateCopy"]}]);

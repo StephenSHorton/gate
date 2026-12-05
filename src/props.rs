@@ -461,6 +461,8 @@ mod tests {
             assert!(e.contains(want), "{class}.{prop}: {e}");
         }
         assert!(attribute("GateId", &json!("x")).unwrap_err().contains("reserved"));
+        // the creation mark is gate's alone: a project can never deliver it
+        assert!(attribute("GateMade", &json!(true)).unwrap_err().contains("reserved"));
         assert!(attribute("A", &json!([1])).unwrap_err().contains("explicit"));
     }
 

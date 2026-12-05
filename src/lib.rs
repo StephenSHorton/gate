@@ -37,6 +37,12 @@ pub const PROTOCOL: u64 = 10;
 /// `GateMinGate` can only keep it out because this gate's version is newer.
 pub const PROPS_MIN_GATE: &str = "0.6.0";
 
+/// The oldest gate that knows the creation mark `GateMade` (design `docs/design/made-mark.md`).
+/// Older gates read it as a person's attribute: they keep folders carrying it and refuse swaps of
+/// them. So gate writes the mark only into places whose `GateMinGate` keeps them out, and a land
+/// deletes outside a `$path` only there.
+pub const MADE_MIN_GATE: &str = "0.6.1";
+
 /// Default localhost port. Rojo uses 34872; this stays clear of it.
 pub const DEFAULT_PORT: u16 = 34880;
 
@@ -136,6 +142,13 @@ mod skill_tests {
     }
 
     #[test]
+    fn this_gate_passes_the_made_floor_and_older_ones_do_not() {
+        assert!(crate::record::parse_version(MADE_MIN_GATE).is_some());
+        assert_eq!(crate::record::min_gate_refusal(Some(MADE_MIN_GATE), env!("CARGO_PKG_VERSION")), None);
+        assert!(crate::record::min_gate_refusal(Some(MADE_MIN_GATE), "0.6.0").is_some());
+    }
+
+    #[test]
     fn skill_frontmatter_names_it() {
         // a checkout may have turned the file's line ends into CRLF
         let skill = SKILL_FILES[0].1.replace("\r\n", "\n");
@@ -186,5 +199,20 @@ mod plugin_tests {
         let line = PLUGIN_SOURCE.lines().find(|l| l.starts_with("local PROTOCOL = ")).expect("no PROTOCOL line in the plugin");
         let n: u64 = line.trim_start_matches("local PROTOCOL = ").trim().parse().expect(line);
         assert_eq!(n, PROTOCOL, "plugin/Gate.server.luau says {line:?}, src/lib.rs PROTOCOL is {PROTOCOL}: bump both");
+    }
+
+    /// The plugin's one-line `local <name> = { "A", "B" }` list.
+    fn plugin_list(name: &str) -> Vec<String> {
+        let start = format!("local {name} = {{");
+        let line = PLUGIN_SOURCE.lines().find(|l| l.starts_with(&start)).unwrap_or_else(|| panic!("no {name} list in the plugin"));
+        line[start.len()..].trim_end().trim_end_matches('}').split(',').map(|s| s.trim().trim_matches('"').to_string()).filter(|s| !s.is_empty()).collect()
+    }
+
+    #[test]
+    fn the_plugin_guards_the_same_classes_as_serve() {
+        // dropGroup re-checks these in Studio; serve plans with its own copies
+        let want = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(plugin_list("ROBLOX_MADE"), want(crate::deliver::ROBLOX_MADE), "plugin ROBLOX_MADE differs from deliver::ROBLOX_MADE");
+        assert_eq!(plugin_list("DROP_CLASSES"), want(crate::deliver::DROP_CLASSES), "plugin DROP_CLASSES differs from deliver::DROP_CLASSES");
     }
 }

@@ -42,6 +42,14 @@ pub struct ScriptMsg {
     /// Its `GateProps` stamp and what of it Studio changed (protocol 8; `$properties`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub props: Option<PropsMsg>,
+    /// Carries `GateMade = true`: gate created it (0.6.1, design `docs/design/made-mark.md`).
+    /// Missing (a 0.6.0 plugin) is false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub made: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// What the plugin reports about an instance carrying `GateProps` (design
@@ -87,7 +95,7 @@ pub struct FolderMsg {
     #[serde(default)]
     pub foreign: bool,
     /// Carries attributes or tags other than gate's own (`GateFolder`, `GateProps` and what that
-    /// stamp lists). Such a folder is never
+    /// stamp lists, `GateLand`, and `GateMade = true` beside `GateFolder`). Such a folder is never
     /// swapped for a script (its children could move, its own attributes couldn't). Unknown
     /// counts as yes.
     #[serde(default = "yes")]
@@ -95,6 +103,12 @@ pub struct FolderMsg {
     /// Its `GateProps` stamp, when it carries one (protocol 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub props: Option<PropsMsg>,
+    /// Carries `GateMade = true`: gate created it (0.6.1). Missing (a 0.6.0 plugin) is false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub made: bool,
+    /// Its `GateLand` attribute: the land that created it (0.6.1, only while marking).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land: Option<String>,
 }
 
 fn yes() -> bool {
@@ -290,7 +304,7 @@ mod tests {
     }
 
     fn script(chain: Vec<Link>, rc: Option<&str>, src: &str) -> ScriptMsg {
-        ScriptMsg { id: chain.last().unwrap().id, chain, run_context: rc.map(Into::into), stamp: None, land: None, source: src.into(), props: None }
+        ScriptMsg { id: chain.last().unwrap().id, chain, run_context: rc.map(Into::into), stamp: None, land: None, source: src.into(), props: None, made: false }
     }
 
     #[test]
@@ -399,8 +413,22 @@ mod tests {
     #[test]
     fn rejects_bad_scripts() {
         let mut p = Place::default();
-        assert!(p.upsert(ScriptMsg { id: 1, chain: vec![], run_context: None, stamp: None, land: None, source: String::new(), props: None }).is_err());
+        assert!(p.upsert(ScriptMsg { id: 1, chain: vec![], run_context: None, stamp: None, land: None, source: String::new(), props: None, made: false }).is_err());
         assert!(p.upsert(script(vec![link(1, "W", "Workspace"), link(2, "P", "Part")], None, "")).is_err());
+    }
+
+    #[test]
+    fn made_defaults_to_false_and_is_left_out_when_false() {
+        // a 0.6.0 plugin sends no `made`
+        let s: ScriptMsg = serde_json::from_str(r#"{"id": 2, "chain": [{"id": 1, "name": "W", "class": "Workspace"}, {"id": 2, "name": "S", "class": "Script"}], "source": ""}"#).unwrap();
+        assert!(!s.made);
+        assert!(!serde_json::to_string(&s).unwrap().contains("made"));
+        let f: FolderMsg = serde_json::from_str(r#"{"id": 2, "chain": [{"id": 1, "name": "W", "class": "Workspace"}, {"id": 2, "name": "F", "class": "Folder"}], "gate": true}"#).unwrap();
+        assert!(!f.made && f.land.is_none());
+        let out = serde_json::to_string(&f).unwrap();
+        assert!(!out.contains("made") && !out.contains("land"), "{out}");
+        let f: FolderMsg = serde_json::from_str(r#"{"id": 2, "chain": [{"id": 1, "name": "W", "class": "Workspace"}, {"id": 2, "name": "F", "class": "Folder"}], "gate": true, "made": true, "land": "r:s"}"#).unwrap();
+        assert!(f.made && f.land.as_deref() == Some("r:s"));
     }
 
     #[test]

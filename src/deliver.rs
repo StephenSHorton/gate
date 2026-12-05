@@ -34,6 +34,14 @@
 //! or tags on the script). The swap is ordered like a create, so it lands before anything the
 //! push writes inside it.
 //!
+//! The creation mark (0.6.1, design `docs/design/made-mark.md`): in a place whose `GateMinGate` is
+//! 0.6.1 or newer (`PushOpts::mark`), every container and script a push creates carries
+//! `GateMade = true` (a swap's new instance inherits the old one's; adopted ones never get it),
+//! and those a land creates carry `GateLand` too. That is what lets a land delete outside a
+//! `$path`: a dropped group a previous land of the same project delivered there goes whole
+//! (`dropGroup`) only when every member is gate-made, landed by this repo, of a class with no
+//! state gate can't see, and untouched; anything else is reported under `kept`.
+//!
 //! Properties (protocol 8, design `docs/design/models.md`): an instance the project gives
 //! properties, attributes or tags carries `GateProps`, the values gate last delivered (the base).
 //! The plugin reports which of them Studio holds differently (`edited`), and the plan works per
@@ -56,9 +64,18 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Op {
-    /// Make sure a container exists: created as `class` (marked `GateFolder`) if missing; if
-    /// present, adopted (marked) when it holds only gate's things, else left alone.
-    Dir { path: Vec<String>, class: String },
+    /// Make sure a container exists: created as `class` (marked `GateFolder`, plus `GateMade`
+    /// when `made`, and `GateLand` = `land`) if missing; if present, adopted (marked
+    /// `GateFolder`, never `GateMade`) when it holds only gate's things, else left alone.
+    Dir {
+        path: Vec<String>,
+        class: String,
+        #[serde(skip_serializing_if = "is_false")]
+        made: bool,
+        /// Only from a land into a marking place.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        land: Option<String>,
+    },
     /// Create (expect None: must not exist) or replace (Source must equal expect) a script.
     /// `land` (only from `gate land`): the `GateLand` provenance stamp `<repoId>:<sha>` the
     /// plugin sets beside `GateHash` (world design section 8, Layer 3).
@@ -70,6 +87,9 @@ pub enum Op {
         expect: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         land: Option<String>,
+        /// A create (`expect` None) in a marking place: the new script gets `GateMade = true`.
+        #[serde(skip_serializing_if = "is_false")]
+        made: bool,
     },
     /// Delete a gate-written script whose Source still equals expect, whose delivered values
     /// Studio still holds (but the keys in `drop_edited`, edits `--force` drops), and with
@@ -81,14 +101,16 @@ pub enum Op {
         drop_edited: Vec<String>,
     },
     /// Delete a container gate created (`GateFolder`, of class `class`) that is empty, carries
-    /// nothing else, and whose delivered properties Studio still holds.
+    /// nothing else (gate's own `GateMade` and `GateLand` aside), and whose delivered properties
+    /// Studio still holds.
     Rmdir { path: Vec<String>, class: String },
     /// Replace the instance at `path` (of class `from`) with a new one of class `class`, moving
     /// every child of the old one into the new one (they keep their identity), then destroying
     /// the old one. `from` "Folder": a marked Folder with no attributes or tags of its own
     /// becomes a script (`source`, `stamp`). `class` "Folder": a script whose Source equals
-    /// `expect`, not open in an editor and carrying nothing but `GateHash`, becomes a marked
-    /// Folder. Otherwise a script changes class (`source`, `stamp`, `expect`). Either way the
+    /// `expect`, not open in an editor and carrying nothing but `GateHash` (and gate's own
+    /// `GateLand`, `GateMade`), becomes a marked Folder. The new instance inherits the old one's
+    /// `GateMade`, never one from the op. Otherwise a script changes class (`source`, `stamp`, `expect`). Either way the
     /// old one's delivered values must be what Studio holds, but the keys in `drop_edited`
     /// (edits serve saw and `--force` drops; one made since still refuses).
     Swap {
@@ -100,7 +122,8 @@ pub enum Op {
         expect: Option<String>,
         #[serde(rename = "dropEdited", skip_serializing_if = "Vec::is_empty")]
         drop_edited: Vec<String>,
-        /// As on `Put`: set on the new script (never on a Folder).
+        /// As on `Put`: set on the new script; on a new Folder only from a land into a marking
+        /// place (as `Dir`).
         #[serde(skip_serializing_if = "Option::is_none")]
         land: Option<String>,
     },
@@ -110,6 +133,40 @@ pub enum Op {
     /// written with no yield between, then `GateProps` is set to `stamp` (removed when `{}`).
     /// `unset` removes attributes the project no longer has.
     Props { path: Vec<String>, class: String, set: Vec<PropSet>, unset: Vec<PropUnset>, stamp: String, adopt: bool },
+    /// Delete a dropped group outside every `$path` (only from `gate land`, only to a plugin
+    /// with `madeMark`): `path` is the group's root, `members` everything gate saw in it (root
+    /// included, shallow to deep), each with what the plugin must find. The plugin deletes the
+    /// root (and so all of it) only if every descendant is a listed member and every member
+    /// passes; otherwise nothing, answering `kept`. A 0.6.0 plugin answers "unknown op".
+    DropGroup { path: Vec<String>, members: Vec<Member> },
+}
+
+/// One instance of a `DropGroup`, as serve saw it.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Member {
+    /// A gate script: of class `class`, Source equal to `expect`, `GateLand` equal to `land`.
+    Script {
+        path: Vec<String>,
+        class: String,
+        expect: String,
+        land: String,
+        /// The live text of each `GateProps` key stamped by hash, as serve saw it.
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        texts: BTreeMap<String, String>,
+    },
+    /// A gate container (`GateFolder`) of class `class`, `GateLand` equal to `land`.
+    Folder {
+        path: Vec<String>,
+        class: String,
+        land: String,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        texts: BTreeMap<String, String>,
+    },
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -133,7 +190,8 @@ impl Op {
             | Op::Del { path, .. }
             | Op::Rmdir { path, .. }
             | Op::Swap { path, .. }
-            | Op::Props { path, .. } => path,
+            | Op::Props { path, .. }
+            | Op::DropGroup { path, .. } => path,
         }
     }
 }
@@ -212,8 +270,29 @@ pub struct PlanOut {
 }
 
 /// Containers Roblox itself makes (by name and class): a land never deletes one, even one gate
-/// marked when it adopted it empty.
-const ROBLOX_MADE: &[&str] = &["StarterPlayerScripts", "StarterCharacterScripts", "Terrain", "Camera", "PlayerScripts", "PlayerGui", "Backpack", "StarterGear"];
+/// marked when it adopted it empty. The plugin keeps the same list (a `lib.rs` test checks).
+pub(crate) const ROBLOX_MADE: &[&str] = &["StarterPlayerScripts", "StarterCharacterScripts", "Terrain", "Camera", "PlayerScripts", "PlayerGui", "Backpack", "StarterGear"];
+
+/// The classes a `DropGroup` may delete outside a `$path`: ones with no state gate can't see
+/// (every edit check compares only what `GateProps` lists, so a moved Part would pass). A
+/// `DROP_VALUE_CLASSES` instance counts only when its `GateProps` lists `Value`. The plugin keeps
+/// the same lists (a `lib.rs` test checks).
+pub(crate) const DROP_CLASSES: &[&str] = &[
+    "Folder", "Script", "LocalScript", "ModuleScript", "RemoteEvent", "UnreliableRemoteEvent", "RemoteFunction", "BindableEvent", "BindableFunction", "Configuration",
+];
+pub(crate) const DROP_VALUE_CLASSES: &[&str] = &["StringValue", "IntValue", "NumberValue", "BoolValue", "Vector3Value", "CFrameValue", "Color3Value", "BrickColorValue", "RayValue"];
+
+/// Why an instance of `class` (with `props`) may not be deleted outside a `$path`, if it may not.
+fn drop_class_refusal(class: &str, props: Option<&PropsMsg>) -> Option<String> {
+    if DROP_CLASSES.contains(&class) {
+        return None;
+    }
+    let value = props.and_then(|p| props::parse_stamp(&p.stamp)).is_some_and(|s| s.contains_key("Value"));
+    if DROP_VALUE_CLASSES.contains(&class) && value {
+        return None;
+    }
+    Some(format!("is a {class}, which may hold Studio edits gate can't see"))
+}
 
 /// The paths a land may later delete under once the project drops them, kept in its record as
 /// `roots`: every `$path` below a service and every project node outside one.
@@ -250,12 +329,20 @@ pub struct Provenance {
     /// `GateLand` value -> who landed it and why this land may not replace it. A value not
     /// listed is this branch's own history (its sha is an ancestor of the tip).
     pub foreign: HashMap<String, String>,
-    /// The paths the previous land delivered (its record's `roots`): those the project dropped
-    /// that still stand in the place are reported under `kept` (never deleted).
+    /// The paths the previous land delivered (its record's `roots`): what the project dropped
+    /// that still stands in the place is deleted when `drop_outside` allows it (`DropGroup`),
+    /// else reported under `kept`.
     pub prev_roots: Vec<Vec<String>>,
     /// Which of them were `$path` mounts (record `rootMounts`): one that is a plain node now is
-    /// reported the same way.
+    /// treated the same way.
     pub prev_mounts: Vec<Vec<String>>,
+    /// Delete dropped groups outside a `$path` (0.6.1): a land without `--force` of the project
+    /// the record was written for, into a place that marks (`PushOpts::mark`), with a plugin
+    /// that knows `dropGroup`. Serve decides; false keeps 0.6.0's reporting.
+    pub drop_outside: bool,
+    /// Every other repo's record roots in the place, `(repoId, root)`: a dropped group that
+    /// overlaps one is never deleted.
+    pub other_roots: Vec<(String, Vec<String>)>,
 }
 
 impl Provenance {
@@ -284,6 +371,9 @@ pub struct PushOpts {
     pub adopt: bool,
     /// Replace Studio edits instead of merging or refusing.
     pub force: bool,
+    /// Mark what this push creates (`GateMade`): the place's `GateMinGate` is
+    /// [`crate::MADE_MIN_GATE`] or newer and the plugin knows the mark. Serve decides.
+    pub mark: bool,
 }
 
 /// The stamp: the git blob id of the text (what `git hash-object` prints).
@@ -976,6 +1066,138 @@ fn plan_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, opts: Push
     }))
 }
 
+/// The paths in `paths` with none of the others above them.
+fn shallowest(paths: &[Vec<String>]) -> BTreeSet<Vec<String>> {
+    paths.iter().filter(|g| !paths.iter().any(|a| a.len() < g.len() && g.starts_with(a))).cloned().collect()
+}
+
+/// What planning knows about the place, for `plan_drops`.
+struct LiveView<'a> {
+    desired: &'a Desired,
+    live: &'a Place,
+    by_path: &'a HashMap<Vec<String>, &'a ScriptMsg>,
+    folders: &'a HashMap<Vec<String>, &'a FolderMsg>,
+    chain_class: &'a HashMap<Vec<String>, &'a str>,
+}
+
+/// One reported instance in a dropped group.
+enum Item<'a> {
+    Script(&'a ScriptMsg),
+    Folder(&'a FolderMsg),
+}
+
+/// The deletes outside a `$path` (design `docs/design/made-mark.md` section 5): groups in
+/// `zones` the project dropped, each deleted whole (`DropGroup`, into `dels`) when every member
+/// is gate-made, landed by this repo, of a class gate sees all of, untouched and nobody else's;
+/// otherwise reported under `kept` at the shallowest of gate's own things in it (`gates`), with
+/// the first member that keeps it.
+fn plan_drops(v: &LiveView, zones: &[&Vec<String>], gates: &[Vec<String>], p: &Provenance, kept: &mut Vec<Refusal>, dels: &mut Vec<Op>) {
+    let in_mount = |path: &Vec<String>| v.desired.mounts.iter().any(|m| path.starts_with(m) && path != m);
+    let in_zone = |a: &Vec<String>| zones.iter().any(|z| a.starts_with(z));
+    let class_at = |a: &Vec<String>| -> Option<&str> {
+        v.folders.get(a).map(|f| f.class()).or_else(|| v.by_path.get(a).map(|s| s.class())).or_else(|| v.chain_class.get(a).copied())
+    };
+    let roblox_made = |a: &Vec<String>| class_at(a).is_some_and(|c| a.last().map(String::as_str) == Some(c) && ROBLOX_MADE.contains(&c));
+    let droppable = |a: &Vec<String>| in_zone(a) && !v.desired.insts.contains_key(a) && !in_mount(a) && !roblox_made(a);
+    let items: Vec<(Vec<String>, Item)> =
+        v.live.scripts.values().map(|s| (names(s), Item::Script(s))).chain(v.live.folders.values().map(|f| (f.path(), Item::Folder(f)))).collect();
+    // how many reported instances stand at each path
+    let mut at: HashMap<&Vec<String>, usize> = HashMap::new();
+    for (q, _) in &items {
+        *at.entry(q).or_default() += 1;
+    }
+    let mut groups: BTreeMap<Vec<String>, Vec<(&Vec<String>, &Item)>> = BTreeMap::new();
+    for (q, it) in &items {
+        if !in_zone(q) || v.desired.insts.contains_key(q) || in_mount(q) {
+            continue;
+        }
+        if let Some(g) = (1..=q.len()).map(|i| q[..i].to_vec()).find(|a| droppable(a)) {
+            groups.entry(g).or_default().push((q, it));
+        }
+    }
+    let repo = parse_land_stamp(&p.stamp).map(|(id, _)| id);
+    for (g, mut members) in groups {
+        members.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then(a.0.cmp(b.0)));
+        let gdot = g.join(".");
+        let mut list: Vec<Member> = vec![];
+        let why: Option<String> = 'why: {
+            if !members.iter().any(|(q, _)| **q == g) {
+                break 'why Some(format!("removed from the project, but {gdot} isn't gate's; delete it in Studio (ask the person first)"));
+            }
+            if let Some((id, r)) = p.other_roots.iter().find(|(_, r)| r.starts_with(&g) || g.starts_with(r)) {
+                break 'why Some(format!("removed from the project, but another repo's land ({id}) delivers {}; left in place", r.join(".")));
+            }
+            let paths: HashSet<&Vec<String>> = members.iter().map(|(q, _)| *q).collect();
+            for (q, it) in &members {
+                let who = if **q == g { "it".to_string() } else { q.join(".") };
+                if at[q] > 1 {
+                    break 'why Some(format!("removed from the project, but two instances are at {} (duplicated?); delete one in Studio", q.join(".")));
+                }
+                if let Some(link) = (g.len() + 1..q.len()).map(|i| q[..i].to_vec()).find(|l| !paths.contains(l)) {
+                    break 'why Some(format!("removed from the project, but {} isn't gate's; delete {gdot} in Studio (ask the person first)", link.join(".")));
+                }
+                let (made, gate, class, land, props) = match it {
+                    Item::Script(s) => (s.made, s.stamp.is_some(), s.class(), s.land.as_deref(), s.props.as_ref()),
+                    Item::Folder(f) => (f.made, f.gate, f.class(), f.land.as_deref(), f.props.as_ref()),
+                };
+                if !gate {
+                    break 'why Some(format!("removed from the project, but {} isn't gate's; delete {gdot} in Studio (ask the person first)", q.join(".")));
+                }
+                if !made {
+                    break 'why Some(format!(
+                        "removed from the project; {who} was made before this place's GateMinGate reached {} (or adopted), so gate can't tell it is its own: delete {gdot} in Studio (ask the person first)",
+                        crate::MADE_MIN_GATE
+                    ));
+                }
+                if let Some(why) = drop_class_refusal(class, props) {
+                    break 'why Some(format!("removed from the project, but {} {why}; delete {gdot} in Studio (ask the person first)", q.join(".")));
+                }
+                let Some(land) = land.filter(|l| repo.is_some() && parse_land_stamp(l).map(|(id, _)| id) == repo) else {
+                    break 'why Some(format!(
+                        "removed from the project, but {} wasn't delivered by a land of this repo (a plain push, or another repo); delete {gdot} in Studio (ask the person first)",
+                        q.join(".")
+                    ));
+                };
+                if let Some(why) = p.foreign.get(land) {
+                    break 'why Some(format!("removed from the project, but {}: {why}; left in place", q.join(".")));
+                }
+                if let Item::Folder(f) = it {
+                    if f.foreign {
+                        break 'why Some(format!("removed from the project, but {} holds or carries things gate didn't write; left in place", q.join(".")));
+                    }
+                }
+                let edited = edited_keys(props).unwrap_or_default();
+                let script_edited = matches!(it, Item::Script(s) if !s.stamp.as_deref().is_some_and(|st| stamp_matches(st, &s.source)));
+                if !edited.is_empty() || script_edited {
+                    let what = if edited.is_empty() { "its text".to_string() } else { edited.join(", ") };
+                    break 'why Some(format!("removed from the project, but {}: {what} edited in Studio; left in place", q.join(".")));
+                }
+                // the live text of every key stamped by hash, for the plugin to compare again
+                let texts: BTreeMap<String, String> = props
+                    .map(|pm| {
+                        let base = props::parse_stamp(&pm.stamp).unwrap_or_default();
+                        base.iter().filter(|(_, b)| b["t"] == "hash").filter_map(|(k, _)| pm.texts.get(k).map(|t| (k.clone(), t.clone()))).collect()
+                    })
+                    .unwrap_or_default();
+                list.push(match it {
+                    Item::Script(s) => Member::Script { path: q.to_vec(), class: class.into(), expect: s.source.clone(), land: land.into(), texts },
+                    Item::Folder(_) => Member::Folder { path: q.to_vec(), class: class.into(), land: land.into(), texts },
+                });
+            }
+            None
+        };
+        match why {
+            None => dels.push(Op::DropGroup { path: g, members: list }),
+            Some(why) => {
+                let mine: Vec<Vec<String>> = gates.iter().filter(|q| q.starts_with(&g)).cloned().collect();
+                for q in shallowest(&mine) {
+                    kept.push(Refusal { path: q.join("."), reason: why.clone(), ..Default::default() });
+                }
+            }
+        }
+    }
+}
+
 fn names(s: &ScriptMsg) -> Vec<String> {
     s.chain.iter().map(|l| l.name.clone()).collect()
 }
@@ -990,6 +1212,9 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
 pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts, prov: Option<&Provenance>) -> PlanOut {
     let mut out = PlanOut::default();
     let land = prov.map(|p| p.stamp.clone());
+    // GateLand on containers only while marking (a place below 0.6.1 may hold gates that don't
+    // know it on a folder)
+    let mark_land = land.clone().filter(|_| opts.mark);
     let foreign = |l: &ScriptMsg| prov.and_then(|p| p.blocks(l)).map(|why| format!("{why}; landing would revert it"));
     // live scripts by path; prefer the stamped one when names repeat
     let mut by_path: HashMap<Vec<String>, &ScriptMsg> = HashMap::new();
@@ -1066,7 +1291,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
                         stamp: None,
                         expect: Some(l.source.clone()),
                         drop_edited,
-                        land: None,
+                        land: mark_land.clone(),
                     }),
                     Err(why) => {
                         out.refused.push(Refusal { path: dotted, reason: why.clone(), ..Default::default() });
@@ -1085,7 +1310,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
                 // 0.2.x, unmarked): the op creates it, or finds it and adopts it when it holds
                 // nothing but gate's. Either way the plugin reports it from then on. (A container
                 // of another class is left alone, as before: the op could only fail.)
-                out.ops.push(Op::Dir { path: path.clone(), class: want.class.clone() });
+                out.ops.push(Op::Dir { path: path.clone(), class: want.class.clone(), made: opts.mark, land: mark_land.clone() });
             }
             continue;
         };
@@ -1124,6 +1349,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             class: want.class.clone(),
             source: text,
             stamp: stamp.clone(),
+            made: opts.mark && expect.is_none(),
             expect,
             land: land.clone(),
         };
@@ -1432,19 +1658,21 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         .filter(|p| !desired.insts.contains_key(p) && !in_mount(p) && zones.iter().any(|z| p.starts_with(z)))
         .collect();
     out.pending_roots = zones.iter().filter(|z| gates.iter().any(|g| g.starts_with(z))).map(|z| (*z).clone()).collect();
-    let mut named: BTreeSet<Vec<String>> = BTreeSet::new();
-    for g in &gates {
-        // the shallowest of gate's own only
-        if !gates.iter().any(|a| a.len() < g.len() && g.starts_with(a)) {
-            named.insert(g.clone());
+    match prov.filter(|p| p.drop_outside) {
+        // 0.6.1: gate-made groups go whole; the rest is reported with what keeps it
+        Some(p) => {
+            let view = LiveView { desired, live, by_path: &by_path, folders: &folders, chain_class: &chain_class };
+            plan_drops(&view, &zones, &gates, p, &mut out.kept, &mut dels);
         }
-    }
-    for g in named {
-        out.kept.push(Refusal {
-            path: g.join("."),
-            reason: "removed from the project; gate deletes only inside a $path, so delete it in Studio (ask the person first)".into(),
-            ..Default::default()
-        });
+        None => {
+            for g in shallowest(&gates) {
+                out.kept.push(Refusal {
+                    path: g.join("."),
+                    reason: "removed from the project; gate deletes only inside a $path, so delete it in Studio (ask the person first)".into(),
+                    ..Default::default()
+                });
+            }
+        }
     }
 
     // containers first (shallow to deep), then scripts (shallow to deep), deletions deepest first
@@ -1506,7 +1734,7 @@ mod tests {
                 })
                 .collect();
             place
-                .upsert(ScriptMsg { id: *id, chain, run_context: None, stamp: stamp.clone(), land: None, source: src.to_string(), props: None })
+                .upsert(ScriptMsg { id: *id, chain, run_context: None, stamp: stamp.clone(), land: None, source: src.to_string(), props: None, made: false })
                 .unwrap();
         }
         place
@@ -1523,6 +1751,7 @@ mod tests {
                     Op::Rmdir { .. } => "rmdir",
                     Op::Props { .. } => "props",
                     Op::Swap { from, class, .. } => return format!("swap {from}->{class} {}", o.path().join(".")),
+                    Op::DropGroup { .. } => "dropGroup",
                 };
                 format!("{k} {}", o.path().join("."))
             })
@@ -1550,7 +1779,7 @@ mod tests {
                     class: if i == 0 { n.to_string() } else { "Folder".into() },
                 })
                 .collect();
-            place.upsert_folder(FolderMsg { id: *id, chain, gate: *gate, foreign: *foreign, extras: *extras, props: None }).unwrap();
+            place.upsert_folder(FolderMsg { id: *id, chain, gate: *gate, foreign: *foreign, extras: *extras, props: None, made: false, land: None }).unwrap();
         }
         place
     }
@@ -1634,7 +1863,7 @@ mod tests {
         assert_eq!(p.refused[0].path, "ReplicatedStorage.TS.Note");
         assert!(p.refused[0].reason.contains("Value edited in Studio and changed in the project"), "{:?}", p.refused);
         // --force takes the project's, whatever Studio holds
-        let p = plan(&want("b"), &live(&["Value"]), &o, PushOpts { force: true, adopt: false });
+        let p = plan(&want("b"), &live(&["Value"]), &o, PushOpts { force: true, adopt: false, mark: false });
         let (set, _, _) = props_op(&p);
         assert_eq!(set[0].expect, serde_json::json!({"t": "any"}));
     }
@@ -1721,7 +1950,7 @@ mod tests {
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert!(p.refused[0].reason.contains("Disabled edited in Studio on the Script"), "{:?}", p.refused);
-        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false });
+        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false, mark: false });
         assert_eq!(kinds(&p), vec!["swap Script->LocalScript ReplicatedStorage.TS.foo"]);
         // the plugin checks the edit again: the forced op names what it may drop
         assert!(matches!(&p.ops[0], Op::Swap { drop_edited, .. } if *drop_edited == vec!["Disabled".to_string()]), "{:?}", p.ops);
@@ -1746,7 +1975,7 @@ mod tests {
         l.upsert_folder(f).unwrap();
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(!kinds(&p).iter().any(|k| k.starts_with("swap")), "{:?}", kinds(&p));
-        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false });
+        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false, mark: false });
         assert!(
             p.ops.iter().any(|op| matches!(op, Op::Swap { from, drop_edited, .. } if from == "Folder" && *drop_edited == vec!["@Kind".to_string()])),
             "{:?}",
@@ -1765,7 +1994,7 @@ mod tests {
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert!(p.kept[0].reason.contains("@Speed edited in Studio; left in place"), "{:?}", p.kept);
-        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false });
+        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false, mark: false });
         assert!(matches!(&p.ops[..], [Op::Del { drop_edited, .. }] if *drop_edited == vec!["@Speed".to_string()]), "{:?}", p.ops);
         // unedited values don't hold it back, and the op drops nothing
         l.scripts.get_mut(&1).unwrap().props = edited_props("@Speed", false);
@@ -1785,7 +2014,7 @@ mod tests {
         l = with_folders(l, &[(3, "ReplicatedStorage.TS.Outer", true, false)]);
         let mut chain = l.scripts[&1].chain.clone();
         chain.push(Link { id: 2, name: "Assets".into(), class: "Folder".into() });
-        l.upsert_folder(FolderMsg { id: 2, chain, gate: true, foreign: false, extras: false, props: edited_props("@Kind", true) }).unwrap();
+        l.upsert_folder(FolderMsg { id: 2, chain, gate: true, foreign: false, extras: false, props: edited_props("@Kind", true), made: false, land: None }).unwrap();
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", kinds(&p));
         let refused: Vec<(&str, &str)> = p.kept.iter().map(|r| (r.path.as_str(), r.reason.as_str())).collect();
@@ -1925,7 +2154,7 @@ mod tests {
         assert_eq!(refused, vec!["ReplicatedStorage.TS.edited.A", "ReplicatedStorage.TS.outer.parts"]);
         assert!(p.kept[1].reason.contains("didn't write"), "{:?}", p.kept);
         // --force deletes the edited script, and then its folder can go
-        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true });
+        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true, mark: false });
         assert_eq!(kinds(&p), vec!["del ReplicatedStorage.TS.edited.A", "rmdir ReplicatedStorage.TS.edited"]);
     }
 
@@ -2019,7 +2248,7 @@ mod tests {
             ],
         );
         l.folders.get_mut(&3).unwrap().chain[2].class = "Model".into();
-        let p = plan(&d, &l, &o, PushOpts { adopt: true, force: true });
+        let p = plan(&d, &l, &o, PushOpts { adopt: true, force: true, mark: false });
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         let refused: Vec<(&str, &str)> = p.refused.iter().map(|r| (r.path.as_str(), r.reason.as_str())).collect();
         assert_eq!(refused.len(), 4, "{refused:?}");
@@ -2049,7 +2278,7 @@ mod tests {
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert_eq!(p.refused.len(), 2);
         assert!(p.refused[0].reason.contains("edited in Studio") && p.refused[0].reason.contains("--force"), "{:?}", p.refused);
-        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true });
+        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true, mark: false });
         assert_eq!(kinds(&p), vec!["swap ModuleScript->Folder ReplicatedStorage.TS.Lib", "put ReplicatedStorage.TS.Lib.Util"]);
         assert!(matches!(&p.ops[0], Op::Swap { expect: Some(e), .. } if e == "return { edited = true }\n"));
     }
@@ -2076,7 +2305,7 @@ mod tests {
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert!(p.refused[0].reason.contains("is a Script in Studio but the project wants a ModuleScript, and it was edited"), "{:?}", p.refused);
-        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true });
+        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true, mark: false });
         assert_eq!(kinds(&p), vec!["swap Script->ModuleScript ReplicatedStorage.TS.foo"]);
         // edited in Studio to exactly the project's text: swapped
         let l = live(&[(1, "ReplicatedStorage.TS.foo", "Script", "return 1\n", s)]);
@@ -2098,7 +2327,7 @@ mod tests {
             .map(|o| match o {
                 Op::Dir { path, .. } => format!("dir {}", path.join(".")),
                 Op::Put { path, expect, .. } => format!("put {} {}", path.join("."), expect.is_none()),
-                Op::Del { path, .. } | Op::Rmdir { path, .. } | Op::Swap { path, .. } | Op::Props { path, .. } => format!("del {}", path.join(".")),
+                Op::Del { path, .. } | Op::Rmdir { path, .. } | Op::Swap { path, .. } | Op::Props { path, .. } | Op::DropGroup { path, .. } => format!("del {}", path.join(".")),
             })
             .collect();
         assert_eq!(
@@ -2163,7 +2392,7 @@ mod tests {
             l.scripts.get_mut(&id).unwrap().land = Some("r:other".into());
         }
         l.scripts.get_mut(&4).unwrap().land = Some("r:old".into());
-        let prov = Provenance { stamp: "r:tip".into(), foreign: [("r:other".to_string(), "was landed by PC-B".to_string())].into(), prev_roots: vec![], prev_mounts: vec![] };
+        let prov = Provenance { stamp: "r:tip".into(), foreign: [("r:other".to_string(), "was landed by PC-B".to_string())].into(), prev_roots: vec![], prev_mounts: vec![], ..Default::default() };
         let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
         // another land's script with other text is refused, also for a delete; same text is fine
         let refused: Vec<&str> = p.refused.iter().map(|r| r.path.as_str()).collect();
@@ -2197,12 +2426,12 @@ mod tests {
         for id in [1, 2] {
             l.scripts.get_mut(&id).unwrap().land = Some("x:1".into());
         }
-        let prov = Provenance { stamp: "r:tip".into(), foreign: [("x:1".to_string(), "was landed from another repo".to_string())].into(), prev_roots: vec![], prev_mounts: vec![] };
+        let prov = Provenance { stamp: "r:tip".into(), foreign: [("x:1".to_string(), "was landed from another repo".to_string())].into(), prev_roots: vec![], prev_mounts: vec![], ..Default::default() };
         let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert_eq!(p.provenance, 2);
         // without the land's check both swap, and the script swap carries the stamp
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![], prev_mounts: vec![] }));
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![], prev_mounts: vec![], ..Default::default() }));
         assert_eq!(kinds(&p), ["swap ModuleScript->Folder ReplicatedStorage.TS.A", "swap ModuleScript->Script ReplicatedStorage.TS.B"]);
         assert!(matches!(&p.ops[0], Op::Swap { land: None, .. }));
         assert!(matches!(&p.ops[1], Op::Swap { land: Some(x), .. } if x == "r:tip"));
@@ -2331,7 +2560,7 @@ mod tests {
         assert_eq!(p.refused.len(), 2);
         assert!(p.refused[1].reason.contains("wants a Script, and gate didn't write it (gate push --adopt"), "{:?}", p.refused);
         // --adopt takes over both, the wrong class through a swap
-        let p = plan(&d, &l, &o, PushOpts { adopt: true, force: false });
+        let p = plan(&d, &l, &o, PushOpts { adopt: true, force: false, mark: false });
         assert!(p.refused.is_empty(), "{:?}", p.refused);
         assert_eq!(kinds(&p), vec!["put ReplicatedStorage.TS.A", "swap ModuleScript->Script ReplicatedStorage.TS.B"]);
     }
@@ -2537,7 +2766,7 @@ mod tests {
         d.insts.insert(v("ServerStorage.Templates"), DInst { class: "Folder".into(), ..Default::default() });
         let l = live(&[(1, "ServerStorage.Templates.Copy", "ModuleScript", src, Some(o.put(src).unwrap()))]);
         let l = with_folders(l, &[(2, "ServerStorage.Templates", true, false)]);
-        let prov = Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![v("ServerStorage.Templates")], prev_mounts: vec![] };
+        let prov = Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![v("ServerStorage.Templates")], prev_mounts: vec![], ..Default::default() };
         let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
         assert!(!p.ops.iter().any(|o| matches!(o, Op::Del { .. } | Op::Rmdir { .. })), "{:?}", p.ops);
         assert!(p.kept.is_empty() && p.pending_roots.is_empty(), "{:?}", p.kept);
@@ -2565,7 +2794,7 @@ mod tests {
     fn dropped_roots_are_reported_never_deleted_and_stay_pending_while_they_stand() {
         let o = objects();
         let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
-        let prov = |roots: &[&str]| Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: roots.iter().map(|r| v(r)).collect(), prev_mounts: vec![] };
+        let prov = |roots: &[&str]| Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: roots.iter().map(|r| v(r)).collect(), prev_mounts: vec![], ..Default::default() };
         let dels = |p: &PlanOut| p.ops.iter().filter(|o| matches!(o, Op::Del { .. } | Op::Rmdir { .. })).count();
         // a dropped gate folder (and a gate-marked Sky 0.5.0 may have adopted): reported, kept
         let src = "return 1
@@ -2596,6 +2825,297 @@ mod tests {
         assert_eq!(dels(&p), 0);
         assert_eq!(p.kept.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(), vec!["ReplicatedStorage.TS.Client.Foo"]);
         assert_eq!(p.pending_roots, vec![v("ReplicatedStorage.TS")]);
+    }
+
+    // ---- 0.6.1: deletes outside a $path (design docs/design/made-mark.md) ----
+
+    /// This repo's land stamp, and another repo's.
+    const MINE: &str = "abc123:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const THEIRS: &str = "zzz999:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn chain_to(p: &str, id: u64, class: &str) -> Vec<Link> {
+        let parts: Vec<&str> = p.split('.').collect();
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Link {
+                id: if i + 1 == parts.len() { id } else { 1000 + i as u64 },
+                name: n.to_string(),
+                class: if i + 1 == parts.len() { class.to_string() } else if i == 0 { n.to_string() } else { "Folder".into() },
+            })
+            .collect()
+    }
+
+    /// A stamped, clean script gate made (`made`) and a land wrote (`land`).
+    fn m_script(place: &mut Place, o: &Objects, id: u64, p: &str, src: &str, made: bool, land: Option<&str>) {
+        let s = ScriptMsg {
+            id,
+            chain: chain_to(p, id, "ModuleScript"),
+            run_context: None,
+            stamp: Some(o.put(src).unwrap()),
+            land: land.map(String::from),
+            source: src.into(),
+            props: None,
+            made,
+        };
+        place.upsert(s).unwrap();
+    }
+
+    /// A reported gate container of `class`.
+    fn m_folder(place: &mut Place, id: u64, p: &str, class: &str, made: bool, land: Option<&str>) {
+        let f = FolderMsg { id, chain: chain_to(p, id, class), gate: true, foreign: false, extras: false, props: None, made, land: land.map(String::from) };
+        place.upsert_folder(f).unwrap();
+    }
+
+    fn drop_prov(roots: &[&str]) -> Provenance {
+        Provenance { stamp: MINE.into(), prev_roots: roots.iter().map(|r| v(r)).collect(), drop_outside: true, ..Default::default() }
+    }
+
+    /// (root, member paths) of every DropGroup.
+    fn drops(p: &PlanOut) -> Vec<(String, Vec<String>)> {
+        p.ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::DropGroup { path, members } => Some((
+                    path.join("."),
+                    members
+                        .iter()
+                        .map(|m| match m {
+                            Member::Script { path, .. } | Member::Folder { path, .. } => path.join("."),
+                        })
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `ReplicatedStorage.Old` (a Folder) holding a RemoteEvent `Net` and a script `Client`,
+    /// all gate-made and landed by this repo.
+    fn old_group(o: &Objects) -> Place {
+        let mut l = Place::default();
+        m_folder(&mut l, 1, "ReplicatedStorage.Old", "Folder", true, Some(MINE));
+        m_folder(&mut l, 2, "ReplicatedStorage.Old.Net", "RemoteEvent", true, Some(MINE));
+        m_script(&mut l, o, 3, "ReplicatedStorage.Old.Client", "return {}\n", true, Some(MINE));
+        l
+    }
+
+    #[test]
+    fn made_groups_outside_a_path_drop_whole() {
+        let o = objects();
+        let d = desired(&[]);
+        let p = plan_with(&d, &old_group(&o), &o, PushOpts::default(), Some(&drop_prov(&["ReplicatedStorage.Old"])));
+        assert_eq!(drops(&p), vec![("ReplicatedStorage.Old".to_string(), vec!["ReplicatedStorage.Old".to_string(), "ReplicatedStorage.Old.Client".into(), "ReplicatedStorage.Old.Net".into()])]);
+        assert_eq!(p.ops.len(), 1, "{:?}", p.ops);
+        let Op::DropGroup { members, .. } = &p.ops[0] else { unreachable!() };
+        assert!(matches!(&members[1], Member::Script { expect, land, class, .. } if expect == "return {}\n" && land == MINE && class == "ModuleScript"));
+        assert!(matches!(&members[2], Member::Folder { class, .. } if class == "RemoteEvent"));
+        assert!(p.kept.is_empty(), "{:?}", p.kept);
+        // pending until a land sees the zone empty
+        assert_eq!(p.pending_roots, vec![v("ReplicatedStorage.Old")]);
+        assert!(!p.refuses_land());
+        let p = plan_with(&d, &Place::default(), &o, PushOpts::default(), Some(&drop_prov(&["ReplicatedStorage.Old"])));
+        assert!(p.ops.is_empty() && p.pending_roots.is_empty() && p.kept.is_empty());
+        // the op's wire shape
+        let j = serde_json::to_value(&plan_with(&d, &old_group(&o), &o, PushOpts::default(), Some(&drop_prov(&["ReplicatedStorage.Old"]))).ops[0]).unwrap();
+        assert_eq!(j["op"], "dropGroup");
+        assert_eq!(j["members"][0], serde_json::json!({"kind": "folder", "path": ["ReplicatedStorage", "Old"], "class": "Folder", "land": MINE}));
+        assert_eq!(j["members"][1]["kind"], "script");
+    }
+
+    #[test]
+    fn one_unmarked_member_keeps_the_group() {
+        let o = objects();
+        let d = desired(&[]);
+        let mut l = old_group(&o);
+        l.scripts.get_mut(&3).unwrap().made = false;
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&drop_prov(&["ReplicatedStorage.Old"])));
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        assert_eq!(p.kept.len(), 1);
+        assert_eq!(p.kept[0].path, "ReplicatedStorage.Old");
+        assert!(p.kept[0].reason.contains("ReplicatedStorage.Old.Client was made before this place's GateMinGate reached 0.6.1"), "{}", p.kept[0].reason);
+        assert_eq!(p.pending_roots, vec![v("ReplicatedStorage.Old")]);
+        assert!(!p.refuses_land());
+    }
+
+    #[test]
+    fn an_adopted_sky_is_never_dropped() {
+        let o = objects();
+        let d = desired(&[]);
+        let mut l = Place::default();
+        m_folder(&mut l, 5, "Lighting.Sky", "Sky", false, None);
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&drop_prov(&["Lighting.Sky"])));
+        assert!(p.ops.is_empty());
+        assert_eq!(p.kept.len(), 1);
+        assert!(p.kept[0].path == "Lighting.Sky" && p.kept[0].reason.contains("it was made before"), "{:?}", p.kept);
+        // marked or not, a Sky is a class gate can't see all of
+        l.folders.get_mut(&5).unwrap().made = true;
+        l.folders.get_mut(&5).unwrap().land = Some(MINE.into());
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&drop_prov(&["Lighting.Sky"])));
+        assert!(p.ops.is_empty() && p.kept[0].reason.contains("is a Sky, which may hold Studio edits gate can't see"), "{:?}", p.kept);
+    }
+
+    #[test]
+    fn outside_groups_keep_for_every_reason() {
+        let o = objects();
+        let d = desired(&[]);
+        type Case = (&'static str, &'static str, fn(&mut Place, &Objects, &mut Provenance));
+        let cases: Vec<Case> = vec![
+            ("edited script", "Client: its text edited in Studio", |l, _, _| l.scripts.get_mut(&3).unwrap().source = "return 1\n".into()),
+            ("edited folder value", "Net: @Kind edited in Studio", |l, _, _| {
+                l.folders.get_mut(&2).unwrap().props = Some(PropsMsg { stamp: r#"{"@Kind":{"t":"str","v":"x"}}"#.into(), edited: vec!["@Kind".into()], ..Default::default() });
+            }),
+            ("long text not reported", "Note: Value edited in Studio", |l, _, _| {
+                m_folder(l, 4, "ReplicatedStorage.Old.Note", "StringValue", true, Some(MINE));
+                l.folders.get_mut(&4).unwrap().props = Some(PropsMsg { stamp: format!(r#"{{"Value":{{"t":"hash","v":"{}"}}}}"#, hash("long")), ..Default::default() });
+            }),
+            ("foreign folder", "Net holds or carries things gate didn't write", |l, _, _| l.folders.get_mut(&2).unwrap().foreign = true),
+            ("props-only instance", "Old.Lamp isn't gate's", |l, _, _| {
+                m_folder(l, 4, "ReplicatedStorage.Old.Lamp", "Configuration", false, None);
+                l.folders.get_mut(&4).unwrap().gate = false;
+            }),
+            ("duplicate", "two instances are at ReplicatedStorage.Old.Client", |l, o, _| m_script(l, o, 4, "ReplicatedStorage.Old.Client", "return {}\n", true, Some(MINE))),
+            ("unreported link", "ReplicatedStorage.Old.Mid isn't gate's", |l, o, _| m_script(l, o, 4, "ReplicatedStorage.Old.Mid.Deep", "return {}\n", true, Some(MINE))),
+            ("a Part", "Pad is a Part, which may hold Studio edits", |l, _, _| m_folder(l, 4, "ReplicatedStorage.Old.Pad", "Part", true, Some(MINE))),
+            ("a value without Value", "Note is a StringValue", |l, _, _| m_folder(l, 4, "ReplicatedStorage.Old.Note", "StringValue", true, Some(MINE))),
+            ("plain push", "Client wasn't delivered by a land of this repo", |l, _, _| l.scripts.get_mut(&3).unwrap().land = None),
+            ("another repo's", "Net wasn't delivered by a land of this repo", |l, _, _| l.folders.get_mut(&2).unwrap().land = Some(THEIRS.into())),
+            ("another repo's root", "another repo's land (zzz999) delivers ReplicatedStorage.Old.Net", |_, _, p| p.other_roots = vec![("zzz999".into(), v("ReplicatedStorage.Old.Net"))]),
+        ];
+        for (name, want, setup) in cases {
+            let mut l = old_group(&o);
+            let mut prov = drop_prov(&["ReplicatedStorage.Old"]);
+            setup(&mut l, &o, &mut prov);
+            let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+            assert!(drops(&p).is_empty(), "{name}: {:?}", p.ops);
+            assert!(p.kept.iter().any(|k| k.reason.contains(want)), "{name}: wanted {want:?} in {:?}", p.kept);
+            assert!(!p.refuses_land(), "{name}");
+            assert_eq!(p.pending_roots, vec![v("ReplicatedStorage.Old")], "{name}");
+        }
+        // a value whose Value gate delivered goes with the group
+        let mut l = old_group(&o);
+        m_folder(&mut l, 4, "ReplicatedStorage.Old.Note", "StringValue", true, Some(MINE));
+        l.folders.get_mut(&4).unwrap().props = Some(PropsMsg { stamp: r#"{"Value":{"t":"str","v":"x"}}"#.into(), ..Default::default() });
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&drop_prov(&["ReplicatedStorage.Old"])));
+        assert_eq!(drops(&p).len(), 1, "{:?}", p.kept);
+        // a long one, with the text serve saw for the plugin to compare again
+        l.folders.get_mut(&4).unwrap().props = Some(PropsMsg {
+            stamp: format!(r#"{{"Value":{{"t":"hash","v":"{}"}}}}"#, hash("long")),
+            texts: [("Value".to_string(), "long".to_string())].into(),
+            ..Default::default()
+        });
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&drop_prov(&["ReplicatedStorage.Old"])));
+        let Some(Op::DropGroup { members, .. }) = p.ops.first() else { panic!("{:?}", p.kept) };
+        assert!(members.iter().any(|m| matches!(m, Member::Folder { texts, .. } if texts.get("Value").map(String::as_str) == Some("long"))));
+    }
+
+    #[test]
+    fn outside_force_changes_nothing() {
+        let o = objects();
+        let d = desired(&[]);
+        let mut l = old_group(&o);
+        l.scripts.get_mut(&3).unwrap().source = "return 1\n".into();
+        let p = plan_with(&d, &l, &o, PushOpts { force: true, adopt: true, mark: true }, Some(&drop_prov(&["ReplicatedStorage.Old"])));
+        assert!(drops(&p).is_empty() && p.kept[0].reason.contains("edited in Studio"), "{:?}", p.kept);
+    }
+
+    #[test]
+    fn another_lands_script_in_a_dropped_group_keeps_it() {
+        let o = objects();
+        let d = desired(&[]);
+        let stale = "abc123:cccccccccccccccccccccccccccccccccccccccc";
+        let mut l = old_group(&o);
+        l.scripts.get_mut(&3).unwrap().land = Some(stale.into());
+        let mut prov = drop_prov(&["ReplicatedStorage.Old"]);
+        prov.foreign.insert(stale.into(), "was landed by PC-B from a commit main doesn't contain".into());
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+        assert!(p.ops.is_empty());
+        assert!(p.kept[0].reason.contains("was landed by PC-B"), "{:?}", p.kept);
+        assert_eq!((p.provenance, p.refuses_land()), (0, false));
+    }
+
+    #[test]
+    fn roblox_containers_are_never_a_group() {
+        let o = objects();
+        let d = desired(&[]);
+        let mut l = Place::default();
+        m_folder(&mut l, 1, "StarterPlayer.StarterPlayerScripts", "StarterPlayerScripts", false, None);
+        m_script(&mut l, &o, 2, "StarterPlayer.StarterPlayerScripts.A", "return 1\n", true, Some(MINE));
+        m_script(&mut l, &o, 3, "StarterPlayer.StarterPlayerScripts.B", "return 2\n", true, Some(MINE));
+        l.scripts.get_mut(&2).unwrap().chain[1].class = "StarterPlayerScripts".into();
+        l.scripts.get_mut(&3).unwrap().chain[1].class = "StarterPlayerScripts".into();
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&drop_prov(&["StarterPlayer.StarterPlayerScripts"])));
+        let roots: Vec<String> = drops(&p).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(roots, vec!["StarterPlayer.StarterPlayerScripts.A", "StarterPlayer.StarterPlayerScripts.B"]);
+        assert!(p.kept.is_empty(), "{:?}", p.kept);
+    }
+
+    #[test]
+    fn former_mount_now_a_node_drops_its_children() {
+        let o = objects();
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        d.mounts = vec![v("ReplicatedStorage.TS.Shared")];
+        let mut l = Place::default();
+        m_folder(&mut l, 1, "ReplicatedStorage.TS", "Folder", true, Some(MINE));
+        m_folder(&mut l, 2, "ReplicatedStorage.TS.Client", "Folder", true, Some(MINE));
+        m_script(&mut l, &o, 3, "ReplicatedStorage.TS.Client.Foo", "return 1\n", true, Some(MINE));
+        let prov = Provenance { prev_mounts: vec![v("ReplicatedStorage.TS")], ..drop_prov(&["ReplicatedStorage.TS"]) };
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+        assert_eq!(drops(&p), vec![("ReplicatedStorage.TS.Client".to_string(), vec!["ReplicatedStorage.TS.Client".to_string(), "ReplicatedStorage.TS.Client.Foo".into()])]);
+        assert!(!p.ops.iter().any(|o| o.path() == v("ReplicatedStorage.TS").as_slice()), "{:?}", p.ops);
+    }
+
+    #[test]
+    fn no_drop_without_drop_outside() {
+        let o = objects();
+        let d = desired(&[]);
+        let l = old_group(&o);
+        let off = Provenance { drop_outside: false, ..drop_prov(&["ReplicatedStorage.Old"]) };
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&off));
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        assert_eq!(p.kept.len(), 1);
+        assert_eq!(p.kept[0].reason, "removed from the project; gate deletes only inside a $path, so delete it in Studio (ask the person first)");
+        // a plain push has no zones at all
+        let p = plan(&d, &l, &o, PushOpts { mark: true, ..Default::default() });
+        assert!(p.ops.is_empty() && p.kept.is_empty() && p.pending_roots.is_empty(), "{:?}", p.ops);
+    }
+
+    #[test]
+    fn creates_carry_made_only_when_marking() {
+        let o = objects();
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None), ("ReplicatedStorage.TS.A", "ModuleScript", Some("new a")), ("ReplicatedStorage.TS.B", "ModuleScript", Some("new b"))]);
+        let l = live(&[(1, "ReplicatedStorage.TS.B", "ModuleScript", "old b", Some(o.put("old b").unwrap()))]);
+        let land = Provenance { stamp: MINE.into(), ..Default::default() };
+        let summary = |p: &PlanOut| -> Vec<String> {
+            p.ops
+                .iter()
+                .map(|op| match op {
+                    Op::Dir { path, made, land, .. } => format!("dir {} {made} {:?}", path.join("."), land.is_some()),
+                    Op::Put { path, made, expect, .. } => format!("put {} {made} {}", path.join("."), expect.is_none()),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
+        // ReplicatedStorage.TS is known only through B's chain: a dir finds and reports it
+        let p = plan_with(&d, &l, &o, PushOpts { mark: true, ..Default::default() }, Some(&land));
+        assert_eq!(summary(&p), vec!["dir ReplicatedStorage.TS true true", "put ReplicatedStorage.TS.A true true", "put ReplicatedStorage.TS.B false false"]);
+        let p = plan(&d, &l, &o, PushOpts { mark: true, ..Default::default() });
+        assert_eq!(summary(&p), vec!["dir ReplicatedStorage.TS true false", "put ReplicatedStorage.TS.A true true", "put ReplicatedStorage.TS.B false false"]);
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&land));
+        assert_eq!(summary(&p), vec!["dir ReplicatedStorage.TS false false", "put ReplicatedStorage.TS.A false true", "put ReplicatedStorage.TS.B false false"]);
+        // on the wire: absent when false
+        let j = serde_json::to_string(&p.ops).unwrap();
+        assert!(!j.contains("made"), "{j}");
+    }
+
+    #[test]
+    fn a_made_folder_inside_a_mount_is_rmdired_as_before() {
+        let o = objects();
+        let d = desired(&[]);
+        let mut l = Place::default();
+        m_folder(&mut l, 1, "ReplicatedStorage.TS.Old", "Folder", true, Some(MINE));
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&drop_prov(&[])));
+        assert_eq!(kinds(&p), vec!["rmdir ReplicatedStorage.TS.Old"]);
     }
 
     #[test]

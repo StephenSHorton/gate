@@ -552,6 +552,7 @@ fn op_kind(op: &Op) -> &'static str {
         Op::Rmdir { .. } => "rmdir",
         Op::Swap { .. } => "swap",
         Op::Props { .. } => "props",
+        Op::DropGroup { .. } => "dropGroup",
     }
 }
 
@@ -815,6 +816,8 @@ fn push_request(body: &[u8]) -> Result<PushRequest, (u16, Value)> {
     let opts = PushOpts {
         adopt: v.get("adopt").and_then(Value::as_bool).unwrap_or(false),
         force: v.get("force").and_then(Value::as_bool).unwrap_or(false),
+        // decided per push from the place and the plugin (`push_planned`), never by the caller
+        mark: false,
     };
     Ok(PushRequest {
         project: PathBuf::from(project),

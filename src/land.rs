@@ -382,7 +382,7 @@ pub fn provenance(
     use crate::deliver::{land_stamp, parse_land_stamp, Provenance};
     let short = |c: &str| c.chars().take(7).collect::<String>();
     let has = |sha: &str| git_yes(dir, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).unwrap_or(false);
-    let mut out = Provenance { stamp: land_stamp(repo_id, tip), foreign: Default::default(), prev_roots: vec![], prev_mounts: vec![] };
+    let mut out = Provenance { stamp: land_stamp(repo_id, tip), foreign: Default::default(), prev_roots: vec![], prev_mounts: vec![], ..Default::default() };
     let mut fetched: Option<Result<bool, String>> = None;
     for v in values {
         let Some((id, sha)) = parse_land_stamp(v) else {
