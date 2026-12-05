@@ -296,8 +296,24 @@ impl Repo {
     }
 }
 
-/// Decides whether `main` may land on top of `landed`.
-pub fn guard(repo: &Repo, place: u64, branch: &str, main: &str, landed: Option<&Previous>, init: bool, force: bool) -> Result<Verdict, String> {
+/// Longest `fetch_remotes` may take before gate stops it.
+pub const FETCH_LIMIT: Duration = Duration::from_secs(30);
+
+/// `git fetch` of every configured remote, into its remote-tracking refs only (no tags, nothing
+/// pruned, no branch moved), so a landed commit made in another clone can be found before a land
+/// decides against it. Ok(false) when the repo has no remote (nothing to fetch).
+pub fn fetch_remotes(dir: &Path) -> Result<bool, String> {
+    if git(dir, &["remote"])?.trim().is_empty() {
+        return Ok(false);
+    }
+    crate::deliver::git_net(dir, &["fetch", "--quiet", "--all", "--no-tags"], FETCH_LIMIT)?;
+    Ok(true)
+}
+
+/// Decides whether `main` may land on top of `landed`. `fetched`: the remotes were fetched
+/// for a missing landed commit already (the refusal then says so).
+#[allow(clippy::too_many_arguments)]
+pub fn guard(repo: &Repo, place: u64, branch: &str, main: &str, landed: Option<&Previous>, init: bool, force: bool, fetched: bool) -> Result<Verdict, String> {
     let short = |c: &str| c.chars().take(7).collect::<String>();
     let whose = |p: &Previous| match (&p.from, &p.who) {
         (PreviousFrom::Place, Some(w)) => format!("the place's landed record (landed by {w})"),
@@ -321,8 +337,13 @@ pub fn guard(repo: &Repo, place: u64, branch: &str, main: &str, landed: Option<&
             if force {
                 return Ok(Verdict::Forced);
             }
+            let fetch = if fetched {
+                "gate fetched this clone's remotes and still didn't find it: get it from where they push (git fetch <their remote>, or ask them to push their branch)"
+            } else {
+                "Run `git fetch` (or pull from where they push)"
+            };
             Ok(Verdict::Refused(format!(
-                "{} says {} was landed into place {place}, and this clone doesn't have that commit: someone landed from another clone. Run `git fetch` (or pull {branch} from where they push), merge their {branch} into yours, re-test, fast-forward {branch}, land again",
+                "{} says {} was landed into place {place}, and this clone doesn't have that commit: someone landed from another clone. {fetch}, merge their {branch} into yours, re-test, fast-forward {branch}, land again",
                 whose(prev),
                 short(&prev.sha)
             )))
@@ -342,6 +363,71 @@ pub fn guard(repo: &Repo, place: u64, branch: &str, main: &str, landed: Option<&
             }
         }
     }
+}
+
+/// Layer 3 for a land of `tip` (on `branch`) from repo `repo_id`, decided in `dir` (any
+/// worktree of the repo): of the `GateLand` values found on live scripts (`values`), the ones
+/// that aren't this branch's own history, each with words for its refusal. `who(repoId, sha)`
+/// names the land from the place's records when one of them is that land. When a value names a
+/// commit of this repo the clone lacks, the remotes are fetched once (`fetch_remotes`) before
+/// deciding. A value this gate didn't write (edited by hand) refuses too: it can't be trusted.
+pub fn provenance(
+    dir: &Path,
+    repo_id: &str,
+    branch: &str,
+    tip: &str,
+    values: &std::collections::BTreeSet<String>,
+    who: &dyn Fn(&str, &str) -> Option<String>,
+) -> crate::deliver::Provenance {
+    use crate::deliver::{land_stamp, parse_land_stamp, Provenance};
+    let short = |c: &str| c.chars().take(7).collect::<String>();
+    let has = |sha: &str| git_yes(dir, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).unwrap_or(false);
+    let mut out = Provenance { stamp: land_stamp(repo_id, tip), foreign: Default::default() };
+    let mut fetched: Option<Result<bool, String>> = None;
+    for v in values {
+        let Some((id, sha)) = parse_land_stamp(v) else {
+            out.foreign.insert(
+                v.clone(),
+                format!("carries GateLand {v:?}, which isn't a stamp gate land writes (<repoId>:<commit>), so gate can't tell whose land it is. Ask who edited it; remove that attribute in Studio once it's clear the script may be replaced, then land again"),
+            );
+            continue;
+        };
+        let sha = sha.to_lowercase();
+        if sha == tip {
+            continue;
+        }
+        let by = who(id, &sha).map(|w| format!(" by {w}")).unwrap_or_default();
+        if id != repo_id {
+            out.foreign.insert(
+                v.clone(),
+                format!("was landed{by} from another repo (GateLand {id}:{}; this repo is {repo_id}), which shares no history with this one, so gate can't merge it. Two repos land the same script: take it out of one project, or (with the person's yes) remove its GateLand attribute in Studio and land again", short(&sha)),
+            );
+            continue;
+        }
+        // at most one fetch per land, and only for a commit of this repo the clone lacks
+        if fetched.is_none() && !has(&sha) {
+            fetched = Some(fetch_remotes(dir));
+        }
+        if !has(&sha) {
+            let fetch = match &fetched {
+                Some(Ok(true)) => "even after fetching its remotes".to_string(),
+                Some(Err(e)) => format!("(fetching its remotes failed: {e})"),
+                _ => "(it has no remote to fetch from)".to_string(),
+            };
+            out.foreign.insert(
+                v.clone(),
+                format!("was landed{by} from {}, a commit this clone doesn't have {fetch}: someone landed from another clone. Get that commit from where they push, merge it into {branch}, re-test, land again", short(&sha)),
+            );
+            continue;
+        }
+        if !git_yes(dir, &["merge-base", "--is-ancestor", &sha, tip]).unwrap_or(false) {
+            out.foreign.insert(
+                v.clone(),
+                format!("was landed{by} from {}, which {branch} {} doesn't contain (a land this one didn't know about: it went in while this one held a stale view of the place, or was forced). Merge it into {branch}, re-test, land again", short(&sha), short(tip)),
+            );
+        }
+    }
+    out
 }
 
 /// The build command for a land, and where it came from.

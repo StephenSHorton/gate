@@ -28,7 +28,7 @@ Throughout this skill:
 5. **Never start or open a Studio yourself.** Only `gate studio up` starts one (hidden). Never open the shared place in a second Studio (one Roblox account gets one session per place; a second one kicks the first with RCC-276).
 6. **No input tests while the person is at the PC.** No `user_keyboard_input`, `user_mouse_input` or focus-grabbing harnesses unless they said they're away. Never use the Studio MCP `subagent` tool (Roblox's own playtest agent): it spends the person's capped Roblox AI usage and can't be steered.
 7. **Never `Player:Kick()` in a test.** It pops a "Disconnected" modal. To end a test, stop play (below).
-8. **Nothing that overrides gate's guards on the shared place without the person's yes:** no `gate land --force`, no `--force` or `--adopt` push into the shared place, no first `gate land --init` on a place someone else runs. Each can throw away someone's work. (In your own copy, `--force` is fine.)
+8. **Nothing that overrides gate's guards on the shared place without the person's yes:** no `gate land --force` or `--partial`, no `--force` or `--adopt` push into the shared place, no first `gate land --init` on a place someone else runs. Each can throw away someone's work. (In your own copy, `--force` is fine.)
 
 ## The workflow
 
@@ -152,13 +152,14 @@ The shared place has to be open in the person's Studio with the Gate plugin conn
 | Message | Why | What to do |
 |---|---|---|
 | `main moved since the last land: main <sha> doesn't contain <sha>, the commit last landed ...` (exit 2) | Someone landed a `main` yours doesn't contain; landing would revert their change. | Step 1 again (fetch first if `main` comes from elsewhere), fast-forward, land. Never `--force` without the person's yes. |
-| `... was landed into place <id>, and this clone doesn't have that commit` (exit 2) | Someone landed from another clone or PC. | `git fetch` (or pull `main` from where they push), merge their `main` into your branch, re-test, fast-forward `main`, land again. |
+| `... was landed into place <id>, and this clone doesn't have that commit` (exit 2) | Someone landed from another clone or PC (gate already fetched your remotes once). | Get it from where they push (`git fetch <their remote>`, or pull `main` from there), merge their `main` into your branch, re-test, fast-forward `main`, land again. |
 | `another land into place <id> holds the lease ...` (exit 2) | Another PC is landing right now. | Land again in a few minutes, or with a longer `--wait`. A lease from a land that died runs out by itself. |
 | `... took the lease at the same moment` / `the land lease ran out during the build` (exit 1 or 2; nothing was pushed) | Two lands raced. | `gate land` again. |
 | `this place needs gate <v> or newer` / `update gate` (exit 1) | The place's `GateMinGate` is newer than this gate. | Tell the person: gate needs updating on this PC (new gate, `gate plugin install`, restart Studio and `gate serve`). Hand in without landing. |
 | `this clone is shallow` (exit 1) | gate names the record by the repo's root commit. | `git fetch --unshallow`, land again. |
 | `place <id> has never been landed` (exit 2) | The place has no landed record yet (and no local ref). | Ask the person (or the lead) before the first `gate land --init`. |
 | `place <id> is already landed` (exit 2) | `--init` on a landed place. | `gate land` without `--init`. |
+| `not landed, and nothing written: ... were landed from history main ... lacks` (exit 2) | Another land wrote those scripts (each `refused[].reason` says whose): from a commit `main` doesn't contain, one this clone doesn't have, or another repo. | Same repo: fetch, merge that commit into your branch, re-test, fast-forward `main`, land again. Another repo: tell the lead or the person. `--partial` only with the person's yes. |
 | `not landed: Studio kept some scripts` (exit 2) | Someone edited those scripts in the shared Studio on the same lines; the record didn't move. | Read the `refused` paths. See what Studio has (the mirror branch `studio/<placeId>`, or `script_read` on the shared `studio_id`, read-only). Bring their edit into the source in your branch, re-test, fast-forward `main`, land again. Never `--force`/`--adopt` without the person's yes. |
 | `failed` entries (ops not applied) | Someone was typing in the script, or it was open in an editor. | `gate land` again. |
 | `the build ... failed` (exit 1) | `main` doesn't build in a clean checkout (a file you didn't commit, say). | Fix it on your branch, fast-forward `main`, land again. |

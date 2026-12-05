@@ -20,8 +20,8 @@ fn temp_dir() -> PathBuf {
     d
 }
 
-/// path -> (source, stamp)
-type Place = BTreeMap<String, (String, Option<String>)>;
+/// path -> (source, stamp, GateLand)
+type Place = BTreeMap<String, (String, Option<String>, Option<String>)>;
 
 /// One shared place as Team Create shows it to every PC: its scripts, its `ServerStorage`
 /// attributes, a server clock the test moves, and a version that changes with any of them.
@@ -103,7 +103,7 @@ fn scripts_of(place: &Place, ids: &mut BTreeMap<String, u64>, next: &mut u64) ->
     let removed = gone.iter().filter_map(|p| ids.remove(p)).collect();
     let list: Vec<Value> = place
         .iter()
-        .map(|(path, (src, stamp))| {
+        .map(|(path, (src, stamp, land))| {
             let id = *ids.entry(path.clone()).or_insert_with(|| {
                 *next += 1;
                 *next
@@ -117,7 +117,7 @@ fn scripts_of(place: &Place, ids: &mut BTreeMap<String, u64>, next: &mut u64) ->
                     json!({"id": if last { id } else { 10 + i as u64 }, "name": n, "class": if last { "ModuleScript" } else { "Folder" }})
                 })
                 .collect();
-            json!({"id": id, "chain": chain, "source": src, "stamp": stamp})
+            json!({"id": id, "chain": chain, "source": src, "stamp": stamp, "land": land})
         })
         .collect();
     (Value::Array(list), removed)
@@ -270,11 +270,13 @@ fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>
                 let res = match op["op"].as_str().unwrap() {
                     "dir" | "rmdir" => json!({"ok": true}),
                     "put" => {
-                        let cur = place.get(&path).map(|(src, _)| src.clone());
+                        let cur = place.get(&path).map(|(src, _, _)| src.clone());
+                        // GateLand: set by a land's op, else what the script already carried
+                        let land = op["land"].as_str().map(String::from).or_else(|| place.get(&path).and_then(|(_, _, l)| l.clone()));
                         if cur != op["expect"].as_str().map(String::from) {
                             json!({"ok": false, "reason": "changed in Studio since gate looked"})
                         } else {
-                            place.insert(path, (op["source"].as_str().unwrap().into(), op["stamp"].as_str().map(String::from)));
+                            place.insert(path, (op["source"].as_str().unwrap().into(), op["stamp"].as_str().map(String::from), land));
                             json!({"ok": true})
                         }
                     }
@@ -403,7 +405,7 @@ fn landed(repo: &Path) -> Option<String> {
 }
 
 fn src(r: &Rig, path: &str) -> Option<String> {
-    r.world.place.lock().unwrap().get(path).map(|(s, _)| s.clone())
+    r.world.place.lock().unwrap().get(path).map(|(s, _, _)| s.clone())
 }
 
 #[test]
@@ -984,4 +986,181 @@ fn land_json_keeps_a_bun_builds_output_off_stdout() {
     for mark in ["BUN-SAYS-HI", "NODE-SAYS-HI", "NODE-ERR"] {
         assert!(err.contains(mark), "{mark} should be on stderr: {err}");
     }
+}
+
+/// The `GateLand` stamp on the script at `path` (Layer 3).
+fn land_of(r: &Rig, path: &str) -> Option<String> {
+    r.world.place.lock().unwrap().get(path).and_then(|(_, _, l)| l.clone())
+}
+
+/// Puts a script into the shared place as another land would have written it: text, `GateHash`
+/// and `GateLand`, then lets every serve hear it.
+fn landed_script(world: &World, path: &str, text: &str, land: &str) {
+    world.place.lock().unwrap().insert(path.into(), (text.into(), Some(gate::deliver::hash(text)), Some(land.into())));
+    world.version.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Waits until a dry-run push from `r`'s repo plans an op on `path`: its serve has heard the
+/// script (Team Create brought it).
+fn wait_planned(r: &Rig, path: &str) {
+    let base = format!("http://127.0.0.1:{}", r.port);
+    let pf = gate::server::canonical(&r.repo.join("default.project.json")).unwrap();
+    for _ in 0..200 {
+        let (_, v) = post(&base, "/gate/push", json!({"project": pf.to_string_lossy(), "dryRun": true, "place": 3}));
+        if v["plan"].as_array().into_iter().flatten().any(|o| o["path"].as_str() == Some(path)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("the serve never planned an op on {path}");
+}
+
+#[test]
+fn a_same_repo_descendant_lands_over_earlier_lands_and_stamps_what_it_writes() {
+    let world = World::new();
+    let repo_a = project_repo(json!({}));
+    let id = repo_id(&repo_a);
+    let a = rig_on(repo_a.clone(), world.clone(), "PC-A", 7);
+    let first = g(&repo_a, &["rev-parse", "main"]);
+    let (code, v, _) = gate_json(&a, &repo_a, &["land", "--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(land_of(&a, "ReplicatedStorage.TS.A"), Some(format!("{id}:{first}")), "a land stamps what it writes");
+
+    // PC B, a clone, builds on that land and changes A: its land replaces A and restamps it
+    let repo_b = clone_of(&repo_a);
+    let b = rig_on(repo_b.clone(), world.clone(), "PC-B", 8);
+    let b_tip = commit(&repo_b, "out/A.luau", "return 'a from b'\n");
+    let (code, v, _) = gate_json(&b, &repo_b, &["land"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(src(&b, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a from b'\n"));
+    assert_eq!(land_of(&b, "ReplicatedStorage.TS.A"), Some(format!("{id}:{b_tip}")));
+
+    // a plain push never stamps (and leaves the land's stamp as it was)
+    commit(&repo_b, "out/A.luau", "return 'pushed'\n");
+    let (code, v, _) = gate_json(&b, &repo_b, &["push"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(src(&b, "ReplicatedStorage.TS.A").as_deref(), Some("return 'pushed'\n"));
+    assert_eq!(land_of(&b, "ReplicatedStorage.TS.A"), Some(format!("{id}:{b_tip}")));
+    drop(a);
+}
+
+#[test]
+fn a_land_that_lost_the_lease_race_refuses_per_script_and_writes_nothing() {
+    let world = World::new();
+    let repo_a = project_repo(json!({}));
+    let id = repo_id(&repo_a);
+    let a = rig_on(repo_a.clone(), world.clone(), "PC-A", 7);
+    let first = g(&repo_a, &["rev-parse", "main"]);
+    assert_eq!(gate_json(&a, &repo_a, &["land", "--init"]).0, 0);
+    // PC B clones what was landed
+    let repo_b = clone_of(&repo_a);
+    let b = rig_on(repo_b.clone(), world.clone(), "PC-B", 8);
+
+    // PC A's land of a1 (on branch race in its repo) pushed its scripts, but its record write
+    // lost the race: the place holds a1's scripts stamped a1, the record still names `first`
+    g(&repo_a, &["checkout", "-q", "-b", "race"]);
+    commit(&repo_a, "out/A.luau", "return 'a1'\n");
+    let a1 = commit(&repo_a, "out/X.luau", "return 'x'\n");
+    g(&repo_a, &["checkout", "-q", "main"]);
+    let stamp = format!("{id}:{a1}");
+    landed_script(&world, "ReplicatedStorage.TS.A", "return 'a1'\n", &stamp);
+    landed_script(&world, "ReplicatedStorage.TS.X", "return 'x'\n", &stamp);
+    wait_planned(&b, "ReplicatedStorage.TS.X");
+    assert_eq!(record_of(&world, &id).unwrap().sha, first);
+
+    // PC B lands its own change on `first`: the guard passes (the record names `first`), but
+    // A and X are a1's, which B's main lacks. B's clone hadn't a1: the land fetches it from
+    // origin before deciding, so the words say "doesn't contain", not "doesn't have"
+    commit(&repo_b, "out/A.luau", "return 'b'\n");
+    commit(&repo_b, "out/B.luau", "return 'b'\n");
+    let jobs = b.jobs.load(Ordering::SeqCst);
+    let (code, v, _) = gate_json(&b, &repo_b, &["land"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["ancestry"], "fastForward");
+    assert_eq!(v["wholeRefused"], true, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("nothing written") && e.contains("--partial"), "{e}");
+    let refused: Vec<&str> = v["refused"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
+    assert_eq!(refused, ["ReplicatedStorage.TS.A", "ReplicatedStorage.TS.X"], "{v}");
+    let why = v["refused"][0]["reason"].as_str().unwrap();
+    assert!(why.contains(&a1[..7]) && why.contains("doesn't contain") && why.contains("revert"), "{why}");
+    assert!(v["refused"][1]["reason"].as_str().unwrap().starts_with("removed from the project, but was landed"), "{v}");
+    assert_eq!(b.jobs.load(Ordering::SeqCst), jobs, "nothing queued");
+    assert_eq!(src(&b, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a1'\n"), "a1 not reverted");
+    assert_eq!(src(&b, "ReplicatedStorage.TS.X").as_deref(), Some("return 'x'\n"), "a1 not deleted");
+    assert!(src(&b, "ReplicatedStorage.TS.B").is_none(), "nothing of B's written");
+    assert_eq!(record_of(&world, &id).unwrap().sha, first, "the record didn't move");
+    assert_eq!(world.attr(&gate::record::lease_attr(&id)), None, "the lease is given back");
+
+    // --partial lands the rest; a1's scripts stay, and the record still doesn't move
+    let (code, v, _) = gate_json(&b, &repo_b, &["land", "--partial"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(src(&b, "ReplicatedStorage.TS.B").as_deref(), Some("return 'b'\n"));
+    assert_eq!(src(&b, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a1'\n"));
+    assert_eq!(record_of(&world, &id).unwrap().sha, first);
+
+    // merging a1 into B's main makes it B's history: the land goes in
+    g(&repo_b, &["fetch", "-q", "origin", "race:refs/remotes/origin/race"]);
+    let merge = std::process::Command::new("git").current_dir(&repo_b).args(["merge", "-q", "--no-edit", "origin/race"]).output().unwrap();
+    if !merge.status.success() {
+        std::fs::write(repo_b.join("out/A.luau"), "return 'a1 and b'\n").unwrap();
+        g(&repo_b, &["add", "-A"]);
+        g(&repo_b, &["commit", "-q", "--no-edit"]);
+    }
+    let (code, v, _) = gate_json(&b, &repo_b, &["land"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(src(&b, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a1 and b'\n"));
+    assert_eq!(src(&b, "ReplicatedStorage.TS.X").as_deref(), Some("return 'x'\n"));
+    drop(a);
+}
+
+#[test]
+fn a_land_from_an_unrelated_repo_refuses_with_words() {
+    let world = World::new();
+    let repo_x = project_repo(json!({}));
+    let repo_y = project_repo(json!({"name": "unrelated"}));
+    let (x_id, y_id) = (repo_id(&repo_x), repo_id(&repo_y));
+    assert_ne!(x_id, y_id, "unrelated histories name different records");
+    let x = rig_on(repo_x.clone(), world.clone(), "PC-X", 7);
+    assert_eq!(gate_json(&x, &repo_x, &["land", "--init"]).0, 0);
+    let x_sha = g(&repo_x, &["rev-parse", "main"]);
+    assert_eq!(land_of(&x, "ReplicatedStorage.TS.A"), Some(format!("{x_id}:{x_sha}")));
+
+    // repo Y maps the same script and lands into the same place: without Layer 3 its --init
+    // land would overwrite X's landed A (stamped and untouched in Studio)
+    let y = rig_on(repo_y.clone(), world.clone(), "PC-Y", 8);
+    commit(&repo_y, "out/A.luau", "return 'y'\n");
+    let (code, v, _) = gate_json(&y, &repo_y, &["land", "--init"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["wholeRefused"], true, "{v}");
+    let why = v["refused"][0]["reason"].as_str().unwrap();
+    assert!(why.contains("another repo") && why.contains(&x_id) && why.contains("shares no history") && why.contains("Roblox user 7 on PC-X"), "{why}");
+    assert_eq!(src(&x, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "X's land stays");
+    assert_eq!(land_of(&x, "ReplicatedStorage.TS.A"), Some(format!("{x_id}:{x_sha}")));
+    assert!(record_of(&world, &y_id).is_none(), "Y recorded nothing");
+}
+
+#[test]
+fn a_landed_commit_the_clone_lacks_is_fetched_before_the_guard_decides() {
+    let world = World::new();
+    let repo_a = project_repo(json!({}));
+    let a = rig_on(repo_a.clone(), world.clone(), "PC-A", 7);
+    assert_eq!(gate_json(&a, &repo_a, &["land", "--init"]).0, 0);
+    // PC C clones A now; PC B lands a commit later, which reaches A's repo (C's origin) only
+    let repo_c = clone_of(&repo_a);
+    let repo_b = clone_of(&repo_a);
+    let b = rig_on(repo_b.clone(), world.clone(), "PC-B", 8);
+    let b_tip = commit(&repo_b, "out/B.luau", "return 'b'\n");
+    assert_eq!(gate_json(&b, &repo_b, &["land"]).0, 0);
+    g(&repo_a, &["fetch", "-q", &repo_b.to_string_lossy(), "main:refs/heads/b-main"]);
+    let c = rig_on(repo_c.clone(), world.clone(), "PC-C", 9);
+    commit(&repo_c, "out/C.luau", "return 'c'\n");
+    let (code, v, _) = gate_json(&c, &repo_c, &["land"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["fetched"], true, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("main moved since the last land") && e.contains(&b_tip[..7]), "found by the fetch, then refused as not contained: {e}");
+    assert!(g(&repo_c, &["branch", "-r"]).contains("origin/b-main"), "the fetch filled remote-tracking refs only");
+    assert_eq!(src(&c, "ReplicatedStorage.TS.B").as_deref(), Some("return 'b'\n"));
+    drop((a, b));
 }

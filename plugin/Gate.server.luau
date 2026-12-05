@@ -224,8 +224,11 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 	return
 end
 
-local PROTOCOL = 7
+local PROTOCOL = 8
 local STAMP = "GateHash"
+-- `<repoId>:<sha>` of the gate land that last wrote a script (protocol 8, world design Layer 3).
+-- Only lands set it; serve refuses a land over a script another land wrote from history it lacks.
+local LAND_STAMP = "GateLand"
 -- Set on every container gate creates (or adopts): gate may delete it again once it is empty.
 local DIR_MARK = "GateFolder"
 -- Studio refuses .Source assignments of this many characters or more; UpdateSourceAsync takes them.
@@ -334,6 +337,7 @@ local function chainOf(s: Instance): ({ any }?, string?)
 	end
 	table.insert(keyParts, "rc:" .. (runContextOf(s) or ""))
 	table.insert(keyParts, "st:" .. tostring(s:GetAttribute(STAMP) or ""))
+	table.insert(keyParts, "gl:" .. tostring(s:GetAttribute(LAND_STAMP) or ""))
 	return chain, table.concat(keyParts, "\0")
 end
 
@@ -729,6 +733,7 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 			end)
 			local stamp = s:GetAttribute(STAMP)
 			stamp = if type(stamp) == "string" then stamp else nil
+			local landStamp = s:GetAttribute(LAND_STAMP)
 			-- a push that finds Studio already holding its text changes only the stamp: send that too
 			if okSrc and (src ~= sentSource[s] or key ~= sentKey[s] or (stamp or false) ~= sentStamp[s]) then
 				table.insert(batch, {
@@ -736,6 +741,7 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 					chain = chain,
 					runContext = runContextOf(s),
 					stamp = stamp,
+					land = if landStamp == nil then nil else tostring(landStamp),
 					source = src,
 				})
 				table.insert(insts, s)
@@ -827,6 +833,14 @@ local function sourceOf(s: Instance): string?
 		return (s :: any).Source
 	end)
 	return if ok then src else nil
+end
+
+-- Stamps a script gate just wrote: GateHash, and GateLand when the op comes from a land.
+local function stampScript(inst: Instance, op: any)
+	inst:SetAttribute(STAMP, op.stamp)
+	if type(op.land) == "string" then
+		inst:SetAttribute(LAND_STAMP, op.land)
+	end
 end
 
 -- Whether gate wrote `c`: stamped (mark STAMP), marked (mark DIR_MARK), or either (no mark).
@@ -927,7 +941,7 @@ local function swapBlocker(op: any, old: Instance, parent: Instance): string?
 		return "changed in Studio since gate looked"
 	end
 	for name in old:GetAttributes() do
-		if name ~= STAMP then
+		if name ~= STAMP and name ~= LAND_STAMP then
 			return "has attributes gate didn't set"
 		end
 	end
@@ -989,7 +1003,7 @@ local function applyOp(op: any): (string?, boolean?)
 			inst.Name = path[#path]
 			if #op.source < SOURCE_LIMIT then
 				(inst :: any).Source = op.source
-				inst:SetAttribute(STAMP, op.stamp)
+				stampScript(inst, op)
 				inst.Parent = parent
 				-- Track it now: DescendantAdded is deferred, and the sweep right after this push
 				-- must already report it, or the next plan creates it again.
@@ -1004,7 +1018,7 @@ local function applyOp(op: any): (string?, boolean?)
 				end)
 			end)
 			if okBig and sourceOf(inst) == op.source then
-				inst:SetAttribute(STAMP, op.stamp)
+				stampScript(inst, op)
 				tracked[inst] = true
 				return nil
 			end
@@ -1022,7 +1036,7 @@ local function applyOp(op: any): (string?, boolean?)
 			return "changed in Studio since gate looked"
 		end
 		if current == op.source then
-			existing:SetAttribute(STAMP, op.stamp) -- same text, new stamp
+			stampScript(existing, op) -- same text, new stamp
 			return nil
 		end
 		local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, existing)
@@ -1035,7 +1049,7 @@ local function applyOp(op: any): (string?, boolean?)
 			if not okSet then
 				return "couldn't write: " .. tostring(setErr)
 			end
-			existing:SetAttribute(STAMP, op.stamp)
+			stampScript(existing, op)
 			return nil
 		end
 		-- Open in an editor, or too big for .Source: compare-and-swap against the document. The callback runs with
@@ -1058,14 +1072,14 @@ local function applyOp(op: any): (string?, boolean?)
 			-- The document took op.source. Studio may normalize the text, and a teammate may type
 			-- during the yield, so don't compare: the new base is what gate wrote, and anything
 			-- typed since counts as an edit on top of it.
-			existing:SetAttribute(STAMP, op.stamp)
+			stampScript(existing, op)
 			return nil
 		end
 		if wrote then
 			-- The callback returned the new text but the call then failed: stamp only if the text
 			-- is visibly there, otherwise report it (nothing was overwritten by gate's fallback).
 			if sourceOf(existing) == op.source then
-				existing:SetAttribute(STAMP, op.stamp)
+				stampScript(existing, op)
 				return nil
 			end
 			return "open in an editor; couldn't confirm the write: " .. tostring(err)
@@ -1143,7 +1157,7 @@ local function applyOp(op: any): (string?, boolean?)
 			folders[new] = true
 		elseif type(op.source) == "string" and #op.source < SOURCE_LIMIT then
 			(new :: any).Source = op.source
-			new:SetAttribute(STAMP, op.stamp)
+			stampScript(new, op)
 			tracked[new] = true
 		elseif type(op.source) == "string" then
 			-- Too big for .Source: UpdateSourceAsync wants it in the place, and yields. Write it
@@ -1165,7 +1179,7 @@ local function applyOp(op: any): (string?, boolean?)
 				new:Destroy()
 				return blocked
 			end
-			new:SetAttribute(STAMP, op.stamp)
+			stampScript(new, op)
 			tracked[new] = true
 		else
 			new:Destroy()

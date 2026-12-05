@@ -139,6 +139,11 @@ enum Cmd {
         /// delivered and main lacks: only with the person's yes.
         #[arg(long)]
         force: bool,
+        /// Land what isn't refused when some scripts were landed from history main lacks
+        /// (another repo, or a land main doesn't contain). Without it such a land writes nothing.
+        /// Only with the person's yes.
+        #[arg(long)]
+        partial: bool,
         /// First land of a place: treat what it holds now as landed, then land main.
         #[arg(long)]
         init: bool,
@@ -684,9 +689,9 @@ fn main() {
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
-        Cmd::Land { project, place, branch, build, dry_run, force, init, wait, again, min_gate, replace, json, port } => {
+        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, json, port } => {
             let project = project_or_default(project, json);
-            land(&LandArgs { project, place, branch, build, dry_run, force, init, wait: Duration::from_secs(wait), again, min_gate, replace, json, port })
+            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, json, port })
         }
         Cmd::Test { paths, test_name_pattern, project, timeout, wait, json, port } => {
             run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, json, port)
@@ -981,7 +986,7 @@ fn push(port: u16, project: &Path, to: &PushTo, dry_run: bool, json_mode: bool, 
     let started = Instant::now();
     let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
     let (copy, shared_warning) = push_target(to, &cwd).unwrap_or_else(|e| finish_err(json_mode, 1, e));
-    let mut report = push_report(port, project, to.place, copy.as_deref(), dry_run, json_mode, adopt, force);
+    let mut report = push_report(port, project, to.place, copy.as_deref(), dry_run, json_mode, adopt, force, None);
     // Warnings only ever concern the real place: a push into a copy never warns.
     let mut warnings: Vec<String> = vec![];
     if copy.is_none() {
@@ -1016,7 +1021,7 @@ fn push(port: u16, project: &Path, to: &PushTo, dry_run: bool, json_mode: bool, 
 /// is the real place (`place`, else the one the project routes to). Errors end the process
 /// (exit 1).
 #[allow(clippy::too_many_arguments)]
-fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>, dry_run: bool, json_mode: bool, adopt: bool, force: bool) -> Value {
+fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>, dry_run: bool, json_mode: bool, adopt: bool, force: bool, land: Option<Value>) -> Value {
     let started = Instant::now();
     let project = gate::server::canonical(project).unwrap_or_else(|e| {
         finish_err(json_mode, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", project.display()))
@@ -1025,6 +1030,10 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
     let mut body = json!({"project": project.to_string_lossy(), "adopt": adopt, "force": force, "dryRun": dry_run, "gate": env!("CARGO_PKG_VERSION")});
     if let Some(p) = place {
         body["place"] = json!(p);
+    }
+    if let Some(l) = land {
+        // `gate land` only: Layer 3 provenance (protocol 8)
+        body["land"] = l;
     }
     if let Some(c) = copy {
         // A serve before protocol 5 ignores `copy` and would push into the shared place.
@@ -1114,6 +1123,7 @@ struct LandArgs {
     build: Option<String>,
     dry_run: bool,
     force: bool,
+    partial: bool,
     init: bool,
     wait: Duration,
     again: bool,
@@ -1348,7 +1358,16 @@ fn land(a: &LandArgs) {
     };
     out["previous"] = json!(previous.as_ref().map(|p| &p.sha));
     out["previousFrom"] = json!(previous.as_ref().map(|p| p.from.word()));
-    let verdict = gate::land::guard(&repo, place, &a.branch, &main, previous.as_ref(), a.init, a.force).unwrap_or_else(|e| finish_err(jm, 1, e));
+    // A landed commit this clone lacks: fetch the remotes once before deciding (Layer 1).
+    let mut fetched = false;
+    if let Some(p) = previous.as_ref().filter(|p| !repo.has_commit(&p.sha)) {
+        match gate::land::fetch_remotes(&repo.here) {
+            Ok(f) => fetched = f,
+            Err(e) => warnings.push(format!("the place's record names {}, which this clone lacks, and fetching the remotes failed: {e}", short(&p.sha))),
+        }
+        out["fetched"] = json!(fetched);
+    }
+    let verdict = gate::land::guard(&repo, place, &a.branch, &main, previous.as_ref(), a.init, a.force, fetched).unwrap_or_else(|e| finish_err(jm, 1, e));
     out["ancestry"] = json!(verdict.word());
     if let Verdict::Refused(why) = &verdict {
         out["warnings"] = json!(warnings);
@@ -1464,7 +1483,8 @@ fn land(a: &LandArgs) {
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
-        let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false);
+        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial});
+        let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
         let mut merged = report;
         for (k, v) in out.as_object().unwrap() {
@@ -1509,7 +1529,15 @@ fn land(a: &LandArgs) {
         land_end(jm, merged, 2, Some("dry run: a land would refuse the owned units marked refused (listed above, under world.units)"), started);
     }
     if a.dry_run || code != 0 {
-        let why = (code == 2 && !a.dry_run).then(|| {
+        let whole = merged["wholeRefused"] == true;
+        let why = (code == 2 && !a.dry_run).then(|| if whole {
+            format!(
+                "not landed, and nothing written: {n} script(s) listed under refused were landed from history {branch} {} lacks (another repo, a commit this clone doesn't have, or a land {branch} doesn't contain); landing would revert them. Merge that land into {branch} and land again; --partial lands the rest without them (with the person's yes)",
+                short(&main),
+                n = merged["refused"].as_array().map_or(0, Vec::len),
+                branch = a.branch
+            )
+        } else {
             format!(
                 "not landed: Studio kept some scripts (refused or not applied, listed above), so the place's record stays at {}. See agents.md \"What to do about a refusal\", then land again",
                 previous.as_ref().map(|p| short(&p.sha)).unwrap_or_else(|| "nothing".into())

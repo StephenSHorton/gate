@@ -34,6 +34,10 @@ pub struct ScriptMsg {
     /// The script's `GateHash` attribute: the hash of the project text gate last delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<String>,
+    /// The script's `GateLand` attribute: `<repoId>:<sha>` of the land that last wrote it
+    /// (world design section 8, Layer 3). Only `gate land` sets it; protocol 8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land: Option<String>,
     pub source: String,
 }
 
@@ -263,7 +267,7 @@ mod tests {
     }
 
     fn script(chain: Vec<Link>, rc: Option<&str>, src: &str) -> ScriptMsg {
-        ScriptMsg { id: chain.last().unwrap().id, chain, run_context: rc.map(Into::into), stamp: None, source: src.into() }
+        ScriptMsg { id: chain.last().unwrap().id, chain, run_context: rc.map(Into::into), stamp: None, land: None, source: src.into() }
     }
 
     #[test]
@@ -372,7 +376,7 @@ mod tests {
     #[test]
     fn rejects_bad_scripts() {
         let mut p = Place::default();
-        assert!(p.upsert(ScriptMsg { id: 1, chain: vec![], run_context: None, stamp: None, source: String::new() }).is_err());
+        assert!(p.upsert(ScriptMsg { id: 1, chain: vec![], run_context: None, stamp: None, land: None, source: String::new() }).is_err());
         assert!(p.upsert(script(vec![link(1, "W", "Workspace"), link(2, "P", "Part")], None, "")).is_err());
     }
 
