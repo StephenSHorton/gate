@@ -256,9 +256,11 @@
 //!   `ProceduralModel` whose `GeneratedFolder` children hold two `BasePart`s with the same
 //!   name, CFrame and size, sets its `Generator` to nil and, after a yield, back to the same
 //!   instance (one model at a time, a yield between; models with no `Generator` are left and
-//!   listed as `skipped`), all in one ChangeHistory recording, waits up to `settle` and looks
-//!   again. It reports one result `{doubled, repaired: [path], stillDoubled: [path], skipped:
-//!   [path], error?}` (paths are `GetFullName()`). `GET /gate/push?id=N` reads it (`kind:
+//!   listed as `skipped`), all in one ChangeHistory recording, waits `settle` and looks
+//!   again (after the whole `settle`: a late regeneration from another Studio is what doubles
+//!   them). It reports one result `{doubled, repaired: [path], stillDoubled: [path], skipped:
+//!   [path], empty: [path], error?}` (paths are `GetFullName()`; `empty`: re-pointed, then no
+//!   generated part at all). `GET /gate/push?id=N` reads it (`kind:
 //!   "regen"`). Regen jobs never show as a push. Generated content is derived (`tree::DERIVED`),
 //!   so this never shows in world diffs.
 
@@ -501,7 +503,7 @@ fn done_line(j: &Job) -> Option<(bool, String)> {
     if j.regen.is_some() {
         let r = j.results.first().cloned().unwrap_or(Value::Null);
         let n = |k: &str| r[k].as_array().map_or(0, Vec::len);
-        let still = n("stillDoubled") + n("skipped");
+        let still = n("stillDoubled") + n("skipped") + n("empty");
         if r["doubled"].as_u64().unwrap_or(0) == 0 && !r["error"].is_string() {
             return None; // most lands: nothing doubled, nothing to say
         }

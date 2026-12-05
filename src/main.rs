@@ -1273,6 +1273,9 @@ static HELD_LEASE: Mutex<Option<(u16, u64, String, String)>> = Mutex::new(None);
 /// Set while `gate land` runs, so `finish_err` gives its JSON a `state` too.
 static IN_LAND: AtomicBool = AtomicBool::new(false);
 
+/// The serve port of the running `gate land`, for `land_end`'s regen step (0: none).
+static LAND_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
 /// A land's `state` when no push report set one: `out` is the land's JSON so far (None from
 /// `finish_err`). `done` once the land went through (a units-only land, `codeAlreadyLanded`),
 /// `planned` for a dry run, `refused` (exit 2: guard, lease or record race) or `failed`.
@@ -1373,7 +1376,7 @@ fn regen_after_land(port: u16, place: u64, jm: bool, merged: &mut Value) {
     match regen_job(port, place, wait as f64 / 1000.0) {
         Ok(r) => {
             let list = |k: &str| r[k].as_array().cloned().unwrap_or_default();
-            let (repaired, still, skipped) = (list("repaired"), list("stillDoubled"), list("skipped"));
+            let (repaired, still, skipped, empty) = (list("repaired"), list("stillDoubled"), list("skipped"), list("empty"));
             let words = |l: &[Value]| l.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
             if !still.is_empty() {
                 warnings.push(format!(
@@ -1385,13 +1388,20 @@ fn regen_after_land(port: u16, place: u64, jm: bool, merged: &mut Value) {
             if !skipped.is_empty() {
                 warnings.push(format!("{} ProceduralModel(s) hold every generated part twice but have no Generator, so gate left them: {}", skipped.len(), words(&skipped)));
             }
+            if !empty.is_empty() {
+                warnings.push(format!(
+                    "{} ProceduralModel(s) gate re-pointed because they were doubled hold no generated parts after the wait: {}. Check them in Studio (their generator may have failed)",
+                    empty.len(),
+                    words(&empty)
+                ));
+            }
             if let Some(e) = r["error"].as_str() {
                 warnings.push(format!("gate couldn't finish repairing doubled ProceduralModels: {e}"));
             }
             if !jm && !repaired.is_empty() {
                 eprintln!("regenerated {} ProceduralModel(s) Team Create had generated twice", repaired.len());
             }
-            merged["regenerated"] = json!({"doubled": r["doubled"].as_u64().unwrap_or(0), "repaired": repaired, "stillDoubled": still, "skipped": skipped});
+            merged["regenerated"] = json!({"doubled": r["doubled"].as_u64().unwrap_or(0), "repaired": repaired, "stillDoubled": still, "skipped": skipped, "empty": empty});
         }
         Err(e) => warnings.push(format!("gate couldn't check the place for doubled ProceduralModels (Team Create Studios that both regenerated what the land changed): {e}")),
     }
@@ -1408,7 +1418,7 @@ fn regen_after_land(port: u16, place: u64, jm: bool, merged: &mut Value) {
 }
 
 /// Runs a regen job (`POST /gate/regen`) in `place`'s Studio and waits for its one result
-/// (`{doubled, repaired, stillDoubled, skipped, error?}`).
+/// (`{doubled, repaired, stillDoubled, skipped, empty, error?}`).
 fn regen_job(port: u16, place: u64, settle: f64) -> Result<Value, String> {
     let started = Instant::now();
     let body = json!({"place": place, "settle": settle, "gate": env!("CARGO_PKG_VERSION")});
@@ -1462,6 +1472,7 @@ fn land(a: &LandArgs) {
     let started = Instant::now();
     let jm = a.json;
     IN_LAND.store(true, std::sync::atomic::Ordering::Relaxed);
+    LAND_PORT.store(a.port, std::sync::atomic::Ordering::Relaxed);
     let project = gate::server::canonical(&a.project).unwrap_or_else(|e| {
         finish_err(jm, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", a.project.display()))
     });
@@ -1835,11 +1846,6 @@ fn land(a: &LandArgs) {
         land_end(jm, merged, 2, Some(why), started);
     }
     if a.dry_run || code != 0 {
-        // some of the code went in all the same: repair what Team Create doubled (lease back first)
-        if !a.dry_run && land_wrote(&merged) {
-            release_held_lease();
-            regen_after_land(a.port, place, jm, &mut merged);
-        }
         let whole = merged["wholeRefused"] == true;
         let provenance = merged["provenanceRefused"].as_u64().unwrap_or(0);
         let why = (code == 2 && !a.dry_run).then(|| if whole && provenance == 0 {
@@ -1940,11 +1946,7 @@ fn land(a: &LandArgs) {
             Err(e) => land_end(jm, merged, 1, Some(&format!("landed, but couldn't set GateMinGate: {e}")), started),
         }
     }
-    // 9. Team Create: every Studio may regenerate the ProceduralModels whose Generator module
-    // the land changed, doubling their parts. Repair them (never fails the land).
-    if land_wrote(&merged) {
-        regen_after_land(a.port, place, jm, &mut merged);
-    }
+    // 9. land_end repairs the ProceduralModels Team Create doubled (`regen_after_land`).
     if let Some(e) = world_err {
         let why = format!("landed and recorded the code, but not the world units: {e}. Land again: it reads and merges them again");
         land_end(jm, merged, 1, Some(&why), started);
@@ -1978,6 +1980,13 @@ fn already_landed(prev: &gate::land::Previous, main: &str, verdict: &gate::land:
 /// Ends `gate land`: one JSON object, or the push text plus a line.
 fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Instant) -> ! {
     release_held_lease();
+    // Team Create: every Studio may regenerate the ProceduralModels whose Generator module the
+    // land changed, doubling their parts. Whatever the land's outcome, once it wrote, repair them
+    // (lease given back first; never changes the exit code).
+    let port = LAND_PORT.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(place) = out["placeId"].as_u64().filter(|_| port != 0 && out["dryRun"] != true && land_wrote(&out)) {
+        regen_after_land(port, place, jm, &mut out);
+    }
     // a push report brings its own `state`; a land that pushed no code gets one here
     let pushed = out.get("job").is_some();
     if out.get("state").is_none() {

@@ -1069,6 +1069,13 @@ impl Plugin {
                     post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results, "gateAttrs": ga}));
                     continue;
                 }
+                if out["regen"].is_object() {
+                    // nothing generated twice here: the plugin finds none
+                    assert!(attrs.is_some(), "a regen job in a copy: {out}");
+                    let r = json!({"doubled": 0, "repaired": [], "stillDoubled": [], "skipped": [], "empty": []});
+                    post(&base, "/gate/applied", json!({"session": session, "job": job, "results": [r]}));
+                    continue;
+                }
                 if let Some(w) = out.get("world") {
                     // as the plugin: shared jobs only in the real place, copy jobs only in copies
                     assert_eq!(w["shared"] == true, attrs.is_some(), "a world job in the wrong kind of place: {out}");
@@ -1481,7 +1488,7 @@ fn build_shelf(p: &mut Place, generator: Ref) {
 
 /// The shared place's Studio on `r`'s serve (place 1, a Roblox user, a plugin that lands).
 fn connect_place(r: &Running, attrs: &Attrs, machine: &str) -> String {
-    connect_place_with(r, attrs, machine, &["test", "world", "worldLand"])
+    connect_place_with(r, attrs, machine, &["test", "world", "worldLand", "regen"])
 }
 
 fn connect_place_with(r: &Running, attrs: &Attrs, machine: &str, features: &[&str]) -> String {
@@ -1667,6 +1674,7 @@ fn owned_units_land_whole_into_the_shared_place_and_a_persons_edit_is_refused() 
     assert!(v["error"].as_str().unwrap().contains("units: shelf"), "{v}");
     let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
     assert_eq!((code, v["codeAlreadyLanded"].as_bool(), v["state"].as_str()), (0, Some(true), Some("done")), "{v}");
+    assert_eq!(v["regenerated"]["doubled"], 0, "a units-only land that wrote looks for doubled models too: {v}");
     assert_eq!((world_units(&v)[0]["state"].as_str(), world_units(&v)[0]["overEdits"].as_bool()), (Some("replaced"), Some(true)), "{v}");
     assert_eq!(shared.lock().unwrap().unit_bytes("shelf"), git_bytes(&repo, &["cat-file", "-p", "HEAD:world/units/shelf.rbxm"]));
     {

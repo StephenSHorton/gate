@@ -264,7 +264,7 @@ fn regen_job(world: &World) -> Value {
         }
     }
     world.regens.fetch_add(1, Ordering::SeqCst);
-    json!({"doubled": doubled, "repaired": repaired, "stillDoubled": still, "skipped": skipped})
+    json!({"doubled": doubled, "repaired": repaired, "stillDoubled": still, "skipped": skipped, "empty": []})
 }
 
 /// Plays the plugin: applies queued jobs like the Luau plugin does (expect checks and record
@@ -1331,7 +1331,7 @@ fn a_land_that_changes_a_generator_repairs_the_doubled_procedural_models() {
     // the first land writes A only: nothing doubled, a regen that finds nothing, no warning
     let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!(v["regenerated"], json!({"doubled": 0, "repaired": [], "stillDoubled": [], "skipped": []}), "{v}");
+    assert_eq!(v["regenerated"], json!({"doubled": 0, "repaired": [], "stillDoubled": [], "skipped": [], "empty": []}), "{v}");
     assert!(!warned(&v, "ProceduralModel"), "{v}");
     assert_eq!(r.world.regens.load(Ordering::SeqCst), 1);
 
@@ -1343,7 +1343,7 @@ fn a_land_that_changes_a_generator_repairs_the_doubled_procedural_models() {
     assert_eq!(v["state"], "done", "{v}");
     assert_eq!(
         v["regenerated"],
-        json!({"doubled": 3, "repaired": ["Workspace.Boxes.Box1"], "stillDoubled": ["Workspace.Boxes.Box2"], "skipped": ["Workspace.Loose"]}),
+        json!({"doubled": 3, "repaired": ["Workspace.Boxes.Box1"], "stillDoubled": ["Workspace.Boxes.Box2"], "skipped": ["Workspace.Loose"], "empty": []}),
         "{v}"
     );
     assert!(warned(&v, "still hold every generated part twice") && warned(&v, "Workspace.Boxes.Box2"), "{v}");

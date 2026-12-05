@@ -8,6 +8,7 @@ local gen = make("ModuleScript", "BoxGenerator", RS, { Source = "return {}\n" })
 
 local SETS = {}
 local stubborn = {}
+local broken = {}
 local function generate(m)
 	local f = make("GeneratedFolder", "GeneratedFolder", m)
 	make("Part", "Side", f, { CFrame = "1, 0, 0", Size = "4, 1, 2" })
@@ -25,7 +26,9 @@ ON_SET = function(i, k, v)
 				c:Destroy()
 			end
 		end
-		generate(i)
+		if not broken[i] then
+			generate(i)
+		end
 	end
 end
 local function setsOf(m)
@@ -93,10 +96,13 @@ do
 	stuck.Generator = gen
 	generate(stuck)
 	generate(stuck)
+	local failing = doubled("Failing", boxes, gen)
+	broken[failing] = true
 	table.clear(SETS)
 
 	local r = Regen.run({ settle = 0 })
-	check(r.doubled == 4, "run: 4 doubled (" .. tostring(r.doubled) .. ")")
+	check(r.doubled == 5, "run: 5 doubled (" .. tostring(r.doubled) .. ")")
+	check(json(r.empty) == json({ "Workspace.Boxes.Failing" }), "run: empty " .. json(r.empty))
 	table.sort(r.repaired)
 	check(json(r.repaired) == json({ "ReplicatedStorage.Shelf.Rack", "Workspace.Boxes.Box1" }), "run: repaired " .. json(r.repaired))
 	check(json(r.stillDoubled) == json({ "Workspace.Boxes.Stuck" }), "run: still doubled " .. json(r.stillDoubled))

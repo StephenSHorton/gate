@@ -2886,34 +2886,35 @@ function Regen.scan(model: Instance): (boolean, number)
 	return doubled, n
 end
 
--- Every ProceduralModel in the place whose generated parts are doubled.
+-- Every ProceduralModel in the place whose generated parts are doubled, a service per step
+-- (one a plugin can't read is passed over).
 function Regen.find(): { Instance }
 	local out = {}
 	for _, svc in game:GetChildren() do
-		local ok, all = pcall(svc.GetDescendants, svc)
-		if not ok then
-			continue
-		end
-		for _, i in all do
-			if i:IsA("ProceduralModel") then
-				local okScan, doubled = pcall(Regen.scan, i)
-				if okScan and doubled then
-					table.insert(out, i)
+		pcall(function()
+			for _, i in svc:GetDescendants() do
+				if i:IsA("ProceduralModel") then
+					local okScan, doubled = pcall(Regen.scan, i)
+					if okScan and doubled then
+						table.insert(out, i)
+					end
 				end
 			end
-		end
+		end)
+		task.wait()
 	end
 	return out
 end
 
 -- The regen job: re-points each doubled model's Generator (one model per step, in one
--- ChangeHistory recording), then waits up to spec.settle seconds for Studio to regenerate
--- them and looks again. `keepGoing` false stops before the next model (never between the nil
+-- ChangeHistory recording), then waits spec.settle seconds, the whole of it (another Studio's
+-- regeneration arriving late is what doubles them), and looks again: still doubled, or empty
+-- (nothing generated). `keepGoing` false stops before the next model (never between the nil
 -- and the restore).
 function Regen.run(spec: any, keepGoing: (() -> boolean)?): { [string]: any }
 	local settle = math.clamp(tonumber(type(spec) == "table" and spec.settle) or 5, 0, 30)
 	local found = Regen.find()
-	local result: { [string]: any } = { doubled = #found, repaired = {}, stillDoubled = {}, skipped = {} }
+	local result: { [string]: any } = { doubled = #found, repaired = {}, stillDoubled = {}, skipped = {}, empty = {} }
 	if #found == 0 then
 		return result
 	end
@@ -2949,25 +2950,17 @@ function Regen.run(spec: any, keepGoing: (() -> boolean)?): { [string]: any }
 			task.wait()
 		end
 	end)
-	-- Wait while one is still doubled or not regenerated yet (empty), up to settle.
+	if #touched == 0 then
+		return result
+	end
 	local t0 = os.clock()
-	local doubled: { [Instance]: boolean } = {}
-	while true do
-		local waiting = false
-		for _, m in touched do
-			local ok, d, n = pcall(Regen.scan, m)
-			doubled[m] = ok and d == true
-			if ok and (d or n == 0) then
-				waiting = true
-			end
-		end
-		if not waiting or os.clock() - t0 >= settle then
-			break
-		end
-		task.wait(0.5)
+	while os.clock() - t0 < settle do
+		task.wait(math.min(0.5, settle - (os.clock() - t0)))
 	end
 	for _, m in touched do
-		table.insert(if doubled[m] then result.stillDoubled else result.repaired, m:GetFullName())
+		local ok, d, n = pcall(Regen.scan, m)
+		local list = if not ok or d then result.stillDoubled elseif n == 0 then result.empty else result.repaired
+		table.insert(list, m:GetFullName())
 	end
 	return result
 end
@@ -3014,12 +3007,12 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 	if type(v) == "table" and type(v.job) == "number" and type(v.regen) == "table" then
 		local result: { [string]: any }
 		if IS_COPY then
-			result = { doubled = 0, repaired = {}, stillDoubled = {}, skipped = {}, error = "a copy gets no regen job" }
+			result = { doubled = 0, repaired = {}, stillDoubled = {}, skipped = {}, empty = {}, error = "a copy gets no regen job" }
 		else
 			local okRun, r = pcall(Regen.run, v.regen, function()
 				return running and generation == myGeneration and session == forSession
 			end)
-			result = if okRun then r else { doubled = 0, repaired = {}, stillDoubled = {}, skipped = {}, error = "error: " .. tostring(r) }
+			result = if okRun then r else { doubled = 0, repaired = {}, stillDoubled = {}, skipped = {}, empty = {}, error = "error: " .. tostring(r) }
 		end
 		if result.doubled > 0 or result.error then
 			say(string.format("regen %d: %d doubled ProceduralModel(s), %d regenerated", v.job, result.doubled, #result.repaired), true)
