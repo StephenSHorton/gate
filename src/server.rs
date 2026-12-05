@@ -250,16 +250,17 @@
 //!   units) queues a regen job in the real place's push slot. Refused: no `place` or a copy
 //!   (400), a plugin without `regen` (409, no `retry`: `gate plugin install` and restart
 //!   Studio), the place's `GateMinGate` (409); 409 `retry` behind another job or while Studio
-//!   uploads. `settle` (seconds, at most 30, default 5) is how long the plugin waits for Studio
+//!   uploads. `settle` (seconds, at most 15, default 5: the plugin's poll loop is its heartbeat) is how long the plugin waits for Studio
 //!   to regenerate before it looks again.
 //! - The outbox sends `{job, regen: {settle}}`. The plugin (never in a copy) finds every
 //!   `ProceduralModel` whose `GeneratedFolder` children hold two `BasePart`s with the same
-//!   name, CFrame and size, sets its `Generator` to nil and, after a yield, back to the same
-//!   instance (one model at a time, a yield between; models with no `Generator` are left and
-//!   listed as `skipped`), all in one ChangeHistory recording, waits `settle` and looks
+//!   class, name, CFrame and size, sets its `Generator` to nil and, after a yield, back to the
+//!   same instance if it is still nil and the module still there (a compare-and-swap; one
+//!   model at a time, each in its own ChangeHistory recording; models not re-pointed are
+//!   listed under `skipped` as `path (why)`; nothing while Studio plays: `error`), waits `settle` and looks
 //!   again (after the whole `settle`: a late regeneration from another Studio is what doubles
 //!   them). It reports one result `{doubled, repaired: [path], stillDoubled: [path], skipped:
-//!   [path], empty: [path], error?}` (paths are `GetFullName()`; `empty`: re-pointed, then no
+//!   ["path (why)"], empty: [path], error?}` (paths are `GetFullName()`; `empty`: re-pointed, then no
 //!   generated part at all). `GET /gate/push?id=N` reads it (`kind:
 //!   "regen"`). Regen jobs never show as a push. Generated content is derived (`tree::DERIVED`),
 //!   so this never shows in world diffs.
@@ -2331,7 +2332,7 @@ impl Gate {
             return retry(format!("job {} to {target} is still being applied", j.id));
         }
         // the plugin's wait for Studio to regenerate before it checks again, at most 30 s
-        let settle = v.get("settle").and_then(Value::as_f64).unwrap_or(5.0).clamp(0.0, 30.0);
+        let settle = v.get("settle").and_then(Value::as_f64).unwrap_or(5.0).clamp(0.0, 15.0);
         self.next_job += 1;
         let job = Job {
             id: self.next_job,

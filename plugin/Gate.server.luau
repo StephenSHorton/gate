@@ -2874,7 +2874,7 @@ function Regen.scan(model: Instance): (boolean, number)
 		for _, d in folder:GetDescendants() do
 			if d:IsA("BasePart") then
 				local p: any = d
-				local key = p.Name .. "|" .. tostring(p.CFrame) .. "|" .. tostring(p.Size)
+				local key = p.ClassName .. "|" .. p.Name .. "|" .. tostring(p.CFrame) .. "|" .. tostring(p.Size)
 				n += 1
 				if seen[key] then
 					doubled = true
@@ -2906,50 +2906,70 @@ function Regen.find(): { Instance }
 	return out
 end
 
--- The regen job: re-points each doubled model's Generator (one model per step, in one
--- ChangeHistory recording), then waits spec.settle seconds, the whole of it (another Studio's
--- regeneration arriving late is what doubles them), and looks again: still doubled, or empty
--- (nothing generated). `keepGoing` false stops before the next model (never between the nil
--- and the restore).
+-- The regen job: re-points each doubled model's Generator (one model per step, each in its own
+-- short ChangeHistory recording), then waits spec.settle seconds, the whole of it (another
+-- Studio's regeneration arriving late is what doubles them), and looks again: still doubled, or
+-- empty (nothing generated). The restore is a compare-and-swap: if someone set Generator during
+-- the yield, or the module went away, gate leaves the model (skipped, with why). Never while
+-- Studio plays (Stop would throw the change away). `keepGoing` false stops before the next
+-- model (never between the nil and the restore).
 function Regen.run(spec: any, keepGoing: (() -> boolean)?): { [string]: any }
-	local settle = math.clamp(tonumber(type(spec) == "table" and spec.settle) or 5, 0, 30)
+	local settle = math.clamp(tonumber(type(spec) == "table" and spec.settle) or 5, 0, 15)
+	local result: { [string]: any } = { doubled = 0, repaired = {}, stillDoubled = {}, skipped = {}, empty = {} }
+	if RunService:IsRunning() then
+		result.error = "Studio is playing a test; stop it, then land again (or re-point the doubled models by hand)"
+		return result
+	end
 	local found = Regen.find()
-	local result: { [string]: any } = { doubled = #found, repaired = {}, stillDoubled = {}, skipped = {}, empty = {} }
+	result.doubled = #found
 	if #found == 0 then
 		return result
 	end
 	local touched = {}
-	recorded("Gate regen", function()
-		for _, m in found do
-			if keepGoing and not keepGoing() then
-				result.error = "Gate was turned off"
-				table.insert(result.stillDoubled, m:GetFullName())
-				continue
-			end
-			local pm: any = m
-			local gen = pm.Generator
-			if not gen then
-				table.insert(result.skipped, m:GetFullName())
-				continue
-			end
-			local okNil, why = pcall(function()
+	for _, m in found do
+		local path = m:GetFullName()
+		if keepGoing and not keepGoing() then
+			table.insert(result.skipped, path .. " (Gate was turned off)")
+			continue
+		end
+		if RunService:IsRunning() then
+			table.insert(result.skipped, path .. " (Studio started playing)")
+			continue
+		end
+		local pm: any = m
+		local gen = pm.Generator
+		if not gen then
+			table.insert(result.skipped, path .. " (no Generator)")
+			continue
+		end
+		local why: string? = nil
+		recorded("Gate regen", function()
+			local okNil, e = pcall(function()
 				pm.Generator = nil
 			end)
-			if okNil then
-				task.wait()
+			if not okNil then
+				why = tostring(e)
+				return
 			end
-			local okBack, whyBack = pcall(function()
+			task.wait()
+			if pm.Generator ~= nil or gen.Parent == nil or m.Parent == nil then
+				why = "its Generator changed meanwhile, left as it is"
+				return
+			end
+			local okBack, e2 = pcall(function()
 				pm.Generator = gen
 			end)
-			if not (okNil and okBack) then
-				result.error = m:GetFullName() .. ": " .. tostring(if okNil then whyBack else why)
-				table.insert(result.stillDoubled, m:GetFullName())
-				continue
+			if not okBack then
+				why = "couldn't set its Generator back: " .. tostring(e2)
 			end
+		end)
+		if why then
+			table.insert(result.skipped, path .. " (" .. why .. ")")
+		else
 			table.insert(touched, m)
-			task.wait()
 		end
-	end)
+		task.wait()
+	end
 	if #touched == 0 then
 		return result
 	end
@@ -2958,6 +2978,9 @@ function Regen.run(spec: any, keepGoing: (() -> boolean)?): { [string]: any }
 		task.wait(math.min(0.5, settle - (os.clock() - t0)))
 	end
 	for _, m in touched do
+		if m.Parent == nil then
+			continue
+		end
 		local ok, d, n = pcall(Regen.scan, m)
 		local list = if not ok or d then result.stillDoubled elseif n == 0 then result.empty else result.repaired
 		table.insert(list, m:GetFullName())

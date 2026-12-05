@@ -25,6 +25,7 @@ local CLASS_PROPS = {
 	-- Generator's default is nil in Studio; false stands in (a nil default can't be listed)
 	ProceduralModel = { Generator = false },
 	GeneratedFolder = {},
+	MeshPart = { Anchored = false, Transparency = 0, CFrame = "0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1", Size = "4, 1, 2" },
 	Script = { Source = "", Enabled = true, Disabled = false },
 	LocalScript = { Source = "", Enabled = true, Disabled = false },
 	ModuleScript = { Source = "" },
@@ -35,6 +36,7 @@ local IS_A = {
 	ModuleScript = { LuaSourceContainer = true },
 	Part = { BasePart = true },
 	ProceduralModel = { Model = true },
+	MeshPart = { BasePart = true },
 }
 
 local Inst = {}
@@ -374,7 +376,7 @@ http._extra.RequestAsync = function()
 end
 local run = service("RunService")
 run._extra.IsRunning = function()
-	return false
+	return PLAYING == true
 end
 run._extra.IsEdit = function()
 	return true

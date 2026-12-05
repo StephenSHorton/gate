@@ -60,6 +60,15 @@ local function doubled(name, parent, generator)
 	return m
 end
 
+local function listed(list, prefix)
+	for _, s in list do
+		if string.sub(s, 1, #prefix) == prefix then
+			return s
+		end
+	end
+	return nil
+end
+
 -- 1. Detection: same Name, CFrame and Size under the GeneratedFolders, in one folder or two.
 do
 	local m = make("ProceduralModel", "One", WS)
@@ -69,6 +78,11 @@ do
 	check(Regen.scan(m) == false, "scan: same name at another CFrame isn't doubled")
 	make("Part", "Side", f, { CFrame = "1, 0, 0", Size = "4, 1, 2" })
 	check(Regen.scan(m) == true, "scan: a repeat inside one folder is doubled")
+	local w = make("ProceduralModel", "Kinds", WS)
+	local wf = generate(w)
+	make("MeshPart", "Side", wf, { CFrame = "1, 0, 0", Size = "4, 1, 2" })
+	check(Regen.scan(w) == false, "scan: another class at the same place isn't doubled")
+	w:Destroy()
 	m:Destroy()
 	local n = make("ProceduralModel", "Two", WS)
 	generate(n)
@@ -106,7 +120,7 @@ do
 	table.sort(r.repaired)
 	check(json(r.repaired) == json({ "ReplicatedStorage.Shelf.Rack", "Workspace.Boxes.Box1" }), "run: repaired " .. json(r.repaired))
 	check(json(r.stillDoubled) == json({ "Workspace.Boxes.Stuck" }), "run: still doubled " .. json(r.stillDoubled))
-	check(json(r.skipped) == json({ "Workspace.Boxes.Loose" }), "run: skipped " .. json(r.skipped))
+	check(json(r.skipped) == json({ "Workspace.Boxes.Loose (no Generator)" }), "run: skipped " .. json(r.skipped))
 	check(r.error == nil, "run: no error " .. tostring(r.error))
 	check(box1.Generator == gen and nested.Generator == gen and stuck.Generator == gen, "run: Generator is the same module again")
 	check(folders(box1) == 1 and Regen.scan(box1) == false, "run: Box1 has one GeneratedFolder, nothing doubled")
@@ -121,7 +135,34 @@ do
 	r = Regen.run({ settle = 0 }, function()
 		return false
 	end)
-	check(r.error == "Gate was turned off" and #setsOf(again) == 0 and #r.repaired == 0, "run: Gate off re-points nothing")
+	check(#setsOf(again) == 0 and #r.repaired == 0 and (listed(r.skipped, "Workspace.Boxes.Again (Gate was turned off") ~= nil), "run: Gate off re-points nothing " .. json(r.skipped))
+	again:Destroy()
+
+	-- someone points Generator elsewhere during the yield: gate leaves it (compare-and-swap)
+	local other = make("ModuleScript", "OtherGenerator", RS, { Source = "return {}\n" })
+	local raced = doubled("Raced", boxes, gen)
+	table.clear(SETS)
+	local realWait = task.wait
+	local raceOnce = true
+	task.wait = function(...)
+		if raceOnce and raced.Generator == nil then
+			raceOnce = false
+			raced.Generator = other
+		end
+		return realWait(...)
+	end
+	r = Regen.run({ settle = 0 })
+	task.wait = realWait
+	check(raced.Generator == other and #r.repaired == 0 and (listed(r.skipped, "Workspace.Boxes.Raced (its Generator changed meanwhile") ~= nil), "run: a Generator changed during the yield is left " .. json(r.skipped))
+	raced:Destroy()
+
+	-- Studio playing: nothing touched, an error to warn with
+	local played = doubled("Played", boxes, gen)
+	table.clear(SETS)
+	PLAYING = true
+	r = Regen.run({ settle = 0 })
+	PLAYING = false
+	check(#SETS == 0 and r.error ~= nil and folders(played) == 2, "run: nothing while Studio plays")
 	boxes:Destroy()
 end
 

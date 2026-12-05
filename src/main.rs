@@ -1386,7 +1386,7 @@ fn regen_after_land(port: u16, place: u64, jm: bool, merged: &mut Value) {
                 ));
             }
             if !skipped.is_empty() {
-                warnings.push(format!("{} ProceduralModel(s) hold every generated part twice but have no Generator, so gate left them: {}", skipped.len(), words(&skipped)));
+                warnings.push(format!("{} doubled ProceduralModel(s) gate didn't re-point: {}. Check them in Studio; the next land that writes looks again", skipped.len(), words(&skipped)));
             }
             if !empty.is_empty() {
                 warnings.push(format!(
@@ -1811,7 +1811,10 @@ fn land(a: &LandArgs) {
     if let Some(plan) = plan.filter(|_| code == 0 && !a.dry_run) {
         if !world_only {
             // the push may have waited long: the lease must still be ours
-            let res = record_job(a.port, place, &json!([lease_op(PUSH_LEASE_SECS)])).unwrap_or_else(|e| finish_err(jm, 1, format!("pushed the code, but couldn't renew the land lease: {e}. Land again")));
+            let res = match record_job(a.port, place, &json!([lease_op(PUSH_LEASE_SECS)])) {
+                Ok(r) => r,
+                Err(e) => land_end(jm, merged, 1, Some(&format!("pushed the code, but couldn't renew the land lease: {e}. Land again")), started),
+            };
             if res[0]["ok"] != true {
                 HELD_LEASE.lock().unwrap().take();
                 let why = format!("pushed the code, but the land lease ran out meanwhile and another land took it ({}); no world unit landed and the record didn't move. Land again", lease_words(res[0]["value"].as_str()));
@@ -1912,7 +1915,10 @@ fn land(a: &LandArgs) {
         {"op": "landRecord", "name": &landed_name, "expect": raw_record, "value": value, "lease": &lease_name, "landId": &land_id},
         {"op": "landRelease", "name": &lease_name, "landId": &land_id},
     ]);
-    let res = record_job(a.port, place, &ops).unwrap_or_else(|e| finish_err(jm, 1, format!("pushed, but couldn't record the land in the place: {e}. Run gate land again")));
+    let res = match record_job(a.port, place, &ops) {
+        Ok(r) => r,
+        Err(e) => land_end(jm, merged, 1, Some(&format!("pushed, but couldn't record the land in the place: {e}. Run gate land again")), started),
+    };
     if res[0]["ok"] != true {
         let why = format!(
             "pushed, but couldn't record the land in the place ({}: now {}); another land got in. Run gate land again: it re-checks against that land",

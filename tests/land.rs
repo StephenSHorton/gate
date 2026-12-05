@@ -255,7 +255,7 @@ fn regen_job(world: &World) -> Value {
     for (path, m) in models.iter_mut().filter(|(_, m)| m.copies > 1) {
         doubled += 1;
         if m.generator.is_none() {
-            skipped.push(path.clone());
+            skipped.push(format!("{path} (no Generator)"));
         } else if m.stubborn {
             still.push(path.clone());
         } else {
@@ -1343,11 +1343,11 @@ fn a_land_that_changes_a_generator_repairs_the_doubled_procedural_models() {
     assert_eq!(v["state"], "done", "{v}");
     assert_eq!(
         v["regenerated"],
-        json!({"doubled": 3, "repaired": ["Workspace.Boxes.Box1"], "stillDoubled": ["Workspace.Boxes.Box2"], "skipped": ["Workspace.Loose"], "empty": []}),
+        json!({"doubled": 3, "repaired": ["Workspace.Boxes.Box1"], "stillDoubled": ["Workspace.Boxes.Box2"], "skipped": ["Workspace.Loose (no Generator)"], "empty": []}),
         "{v}"
     );
     assert!(warned(&v, "still hold every generated part twice") && warned(&v, "Workspace.Boxes.Box2"), "{v}");
-    assert!(warned(&v, "have no Generator") && warned(&v, "Workspace.Loose"), "{v}");
+    assert!(warned(&v, "didn't re-point") && warned(&v, "Workspace.Loose"), "{v}");
     assert!(!err.contains("WARNING"), "with --json warnings are only in the JSON: {err}");
     assert_eq!((copies(&r.world, "Workspace.Boxes.Box1"), copies(&r.world, "Workspace.Boxes.Box2"), copies(&r.world, "Workspace.Rack")), (1, 2, 1));
     assert_eq!(landed(&repo), Some(g(&repo, &["rev-parse", "main"])), "the land went in and recorded");
