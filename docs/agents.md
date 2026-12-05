@@ -120,8 +120,8 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 
 ```json
 {"placeId": 1234567, "branch": "main", "main": "9eae6d8...", "previous": "4c1f0a2...", "previousFrom": "place", "landed": "9eae6d8...",
- "repoId": "a448953e75ff", "repoIdFrom": "root", "minGate": "0.5.0",
- "record": {"sha": "9eae6d8...", "prev": "4c1f0a2...", "branch": "main", "by": {"userId": 7, "machine": "PC-A"}, "at": 1764806400.5, "gate": "0.5.0", "landId": "0e88..."},
+ "repoId": "a448953e75ff", "repoIdFrom": "root", "minGate": "0.6.0",
+ "record": {"sha": "9eae6d8...", "prev": "4c1f0a2...", "branch": "main", "by": {"userId": 7, "machine": "PC-A"}, "at": 1764806400.5, "gate": "0.6.0", "landId": "0e88..."},
  "ancestry": "fastForward", "worktree": "C:/work/game/.gate/land", "project": "C:/work/game/.gate/land/default.project.json",
  "build": "bun install && bun run build", "buildFrom": "package.json", "buildMs": 5210, "warnings": [],
  "dryRun": false, "state": "done", "applied": 3, "refused": [], "failed": [], "...": "as gate push", "exitCode": 0, "ms": 7400}
@@ -142,7 +142,7 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 
 ```json
 {
-  "gate": "0.5.0",
+  "gate": "0.6.0",
   "protocol": 9,
   "connected": true,
   "projects": [{"project": "C:/work/game/lobby.project.json", "places": [111]},
@@ -155,7 +155,7 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
   "places": [
     {"placeId": 111, "project": "C:/work/game/lobby.project.json", "connected": true, "placeName": "Lobby",
      "userId": 1, "secondsSinceSeen": 0, "scripts": 80, "folders": 12, "initialDone": true, "pending": 0, "claims": 0,
-     "gateAttrs": {"GateLanded_a448953e75ff": "{\"sha\":\"9eae6d8...\",...}", "GateMinGate": "0.5.0"},
+     "gateAttrs": {"GateLanded_a448953e75ff": "{\"sha\":\"9eae6d8...\",...}", "GateMinGate": "0.6.0"},
      "commits": 6, "lastCommit": "a1b2c3d", "lastError": null, "push": {"job": 7, "state": "done", "...": "..."}},
     {"placeId": 222, "project": "C:/work/game/game.project.json", "connected": false,
      "commits": 0, "lastCommit": null, "lastError": null, "push": null}
