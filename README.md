@@ -57,7 +57,7 @@ gate sourcemap --project game.project.json -o sourcemap.json
 | `gate whoami` | `--json` |
 | `gate place download <placeId>` | `--version <n>`, `-o <file>` (default `<placeId>.rbxl`), `--json` |
 
-A pushed project must be a served project or live in the same git repo as one (another worktree is fine), and its `servePlaceIds` must list a connected place. When several connected places qualify, the one bound to that same served project file wins; otherwise gate asks for `--place`.
+A pushed project must be a served project or live in the same git repo as one (another worktree is fine), or be the same project file in another clone of a served project's repo (same root commit or `gate.repoId`; it goes only to that served project's places), and its `servePlaceIds` must list a connected place. When several connected places qualify, the one bound to that same served project file wins; otherwise gate asks for `--place`.
 
 Exit codes: **0** ok; **1** error (no serve, no Studio connected, bad project, Studio never applied the push, not signed in and no API key); **2** some scripts were refused or not applied, Roblox refused a place download to this sign-in or key, or `gate land` was refused (see "Landing main"). `--json` prints exactly one JSON object on stdout, errors included (`{"error", "exitCode"}`). Every error says what to do next.
 

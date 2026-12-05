@@ -472,7 +472,7 @@ When a project folder gains an index file (`init.luau`, or roblox-ts `index.ts`)
 ## Several places
 
 - One serve: `gate serve --project lobby.project.json --project game.project.json --mirror ../game-studio`. Each project lists its own `"servePlaceIds"`; a place may be bound to only one served project.
-- `gate push --project game.project.json` goes to the connected place listed in that project's `servePlaceIds`. A project in the same git repo as a served one works too (another worktree, say).
+- `gate push --project game.project.json` goes to the connected place listed in that project's `servePlaceIds`. A project in the same git repo as a served one works too (another worktree, say). So does the same project file in another clone of a served project's repo (same `repoId` as the land record: root commit or `gate.repoId`, and the same path in the repo), but only into the places that served project is bound to; serve plans from the pushing clone's files. That is how a second clone on one PC can `gate land` into a place a running serve delivers.
 - If the project could go to several connected places, the place bound to that same served project file wins; otherwise gate refuses and asks for `--place <id>`.
 - Pushes to different places can be in flight at once; pushes to one place wait for each other (the CLI waits up to two minutes by itself).
 - The mirror is one repo with one branch per place. Commits take turns on its working tree, each switching to its place's branch, so don't edit or stage files in the mirror repo while the serve runs: staged files there stop gate's commits until they're unstaged.

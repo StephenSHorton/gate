@@ -27,8 +27,11 @@
 //!   (`project`, an absolute path, required) against the mirror's view of a place (see
 //!   `deliver`). The file must be a served project or one in the same git repo as one (any
 //!   worktree of it), and its `servePlaceIds` must list a connected place (a serve's `--place`
-//!   pins count only for that served project file). When several connected places qualify, the
-//!   one bound to the same served project file wins; otherwise the caller must name `place`.
+//!   pins count only for that served project file). The same project file in another clone of a
+//!   served project's repo (same `repoId` as the land record, same path in the repo) goes too,
+//!   but only to that served project's places; serve plans from the pushing clone's files.
+//!   When several connected places qualify, the one bound to the same served project file (or
+//!   its clone) wins; otherwise the caller must name `place`.
 //!   `dryRun: true` returns the plan (`plan: [{op, path}]`) without queueing anything. 400 for a
 //!   missing, unreadable or foreign project; 409 when no Studio is connected, no connected place
 //!   is listed, the place is ambiguous, or another push to that place is in flight or landed
@@ -572,6 +575,27 @@ fn common_dir(file: &Path) -> Option<PathBuf> {
     canonical(&dir).ok()
 }
 
+/// Who a project file is across clones: its repo's id (the land record's `repoId`, see
+/// `record`) and its path in the repo, `/`-separated. None outside git or when the id can't be
+/// told (a shallow clone without `gate.repoId`). Local git only.
+fn repo_key(file: &Path) -> Option<(String, String)> {
+    let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(["rev-parse", "--show-prefix"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let rel = format!("{}{}", String::from_utf8_lossy(&out.stdout).trim(), file.file_name()?.to_string_lossy());
+    Some((crate::record::repo_id_for_project(file)?, rel))
+}
+
 /// The push request body: `{project, adopt, force, dryRun?, place?, copy?}`.
 struct PushRequest {
     project: PathBuf,
@@ -713,6 +737,20 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
             }
         }
     }
+    // Another clone of a served project's repo (another PC's layout on this one, or its
+    // `.gate/land` worktree): the same repo id and the same project file in it. It goes only to
+    // the places that served project is bound to.
+    let mut clone_places: Vec<u64> = vec![];
+    if !eligible {
+        if let Some(key) = repo_key(&project) {
+            for s in &view.served {
+                if canonical(&s.project).ok().and_then(|sc| repo_key(&sc)).as_ref() == Some(&key) {
+                    eligible = true;
+                    clone_places.extend(s.places.iter().copied());
+                }
+            }
+        }
+    }
     if !eligible {
         let list: Vec<String> = view.served.iter().map(|s| s.project.display().to_string()).collect();
         return Err(refuse(
@@ -726,7 +764,9 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
         ));
     }
     let ids = crate::project::serve_place_ids(&project).map_err(|e| refuse(400, e))?;
-    let allowed = |p: &u64| ids.contains(p) || same.is_some_and(|s| s.places.contains(p));
+    let clone = !clone_places.is_empty();
+    let bound = |p: &u64| same.is_some_and(|s| s.places.contains(p)) || clone_places.contains(p);
+    let allowed = |p: &u64| (!clone && ids.contains(p)) || bound(p);
     let candidates: Vec<u64> = view.connected.iter().copied().filter(allowed).collect();
     if let Some(p) = place {
         if candidates.contains(&p) {
@@ -758,7 +798,7 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
         )),
         1 => Ok(Route { target: Target::Place(candidates[0]), project, test: false }),
         _ => {
-            let bound: Vec<u64> = candidates.iter().copied().filter(|p| same.is_some_and(|s| s.places.contains(p))).collect();
+            let bound: Vec<u64> = candidates.iter().copied().filter(bound).collect();
             if bound.len() == 1 {
                 return Ok(Route { target: Target::Place(bound[0]), project, test: false });
             }
