@@ -30,6 +30,26 @@ fn temp_home(name: &str) -> PathBuf {
     gate::server::canonical(&d).unwrap()
 }
 
+/// How much longer than on a quiet PC this test file may wait (`GATE_TIME_SCALE`, default 10
+/// here): upper bounds only, so a busy PC makes the tests slower, never failing. Every gate CLI
+/// run and the in-process serves get it too (`gate::time_scale`).
+fn scale() -> f64 {
+    std::env::var("GATE_TIME_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(10.0).clamp(1.0, 1000.0)
+}
+
+/// Appends the test identity and `core.autocrlf` to a fresh repo's `.git/config` (three fewer
+/// git runs, each up to 0.5 s on a busy PC).
+fn set_test_config(repo: &Path, autocrlf: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(repo.join(".git/config")).unwrap();
+    write!(f, "[user]
+	name = test
+	email = test@localhost
+[core]
+	autocrlf = {autocrlf}
+").unwrap();
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -47,9 +67,7 @@ fn worktree(home: &Path, name: &str) -> (PathBuf, PathBuf) {
     let wt = home.join(name);
     std::fs::create_dir_all(wt.join("out")).unwrap();
     git(&wt, &["init", "-q"]);
-    git(&wt, &["config", "user.name", "test"]);
-    git(&wt, &["config", "user.email", "test@localhost"]);
-    git(&wt, &["config", "core.autocrlf", "true"]);
+    set_test_config(&wt, "true");
     let project = wt.join("default.project.json");
     std::fs::write(
         &project,
@@ -98,6 +116,7 @@ impl Drop for Running {
 }
 
 fn start(home: &Path, project: &Path) -> Running {
+    gate::set_time_scale(scale());
     let served = vec![Served { project: project.to_path_buf(), places: vec![1] }];
     let mut g = Gate::new(None, served, vec![1], Duration::from_millis(100), false);
     // the copy supervisor (it starts no Studio here: the fake plugins connect by themselves)
@@ -121,7 +140,7 @@ fn start(home: &Path, project: &Path) -> Running {
 static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| ureq::AgentBuilder::new().max_idle_connections(256).max_idle_connections_per_host(16).build());
 
 fn post(base: &str, path: &str, body: Value) -> (u16, Value) {
-    match AGENT.post(&format!("{base}{path}")).timeout(Duration::from_secs(60)).send_json(body) {
+    match AGENT.post(&format!("{base}{path}")).timeout(Duration::from_secs(60).mul_f64(scale())).send_json(body) {
         Ok(resp) => (resp.status(), resp.into_json().unwrap()),
         Err(ureq::Error::Status(code, resp)) => (code, resp.into_json().unwrap()),
         Err(e) => panic!("{e}"),
@@ -158,6 +177,7 @@ fn cli_env(r: &Running, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32
         .current_dir(cwd)
         .env("USERPROFILE", &r.home)
         .env("HOME", &r.home)
+        .env("GATE_TIME_SCALE", scale().to_string())
         .envs(env.iter().copied())
         .output()
         .unwrap();
@@ -1444,9 +1464,7 @@ fn land_repo(home: &Path, name: &str) -> (PathBuf, PathBuf) {
     let wt = home.join(name);
     std::fs::create_dir_all(wt.join("out")).unwrap();
     git(&wt, &["init", "-q", "-b", "main"]);
-    git(&wt, &["config", "user.name", "test"]);
-    git(&wt, &["config", "user.email", "test@localhost"]);
-    git(&wt, &["config", "core.autocrlf", "false"]);
+    set_test_config(&wt, "false");
     std::fs::write(
         wt.join("default.project.json"),
         r#"{"name":"t","servePlaceIds":[1],"gate":{"world":"world"},"tree":{"$className":"DataModel","ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}}}}"#,
@@ -2048,9 +2066,7 @@ fn owned_units_land_from_a_project_in_a_subfolder() {
     let wt = home.join("repo");
     std::fs::create_dir_all(wt.join("game/out")).unwrap();
     git(&wt, &["init", "-q", "-b", "main"]);
-    git(&wt, &["config", "user.name", "test"]);
-    git(&wt, &["config", "user.email", "test@localhost"]);
-    git(&wt, &["config", "core.autocrlf", "false"]);
+    set_test_config(&wt, "false");
     std::fs::write(
         wt.join("game/default.project.json"),
         r#"{"name":"t","servePlaceIds":[1],"gate":{"world":"world"},"tree":{"$className":"DataModel","ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}}}}"#,

@@ -1357,7 +1357,7 @@ pub fn set_session_live(d: Duration) {
 
 fn session_live() -> Duration {
     match LIVE_OVERRIDE.load(Ordering::Relaxed) {
-        0 => LIVE,
+        0 => crate::patience(LIVE),
         s => Duration::from_secs(s),
     }
 }
@@ -1847,7 +1847,7 @@ impl Gate {
         for (target, j) in &self.jobs {
             let gone = !self.sessions.get(target).is_some_and(Session::live);
             let why = match j.state {
-                JobState::Sent if j.sent_at.is_some_and(|t| t.elapsed() > JOB_TIMEOUT) => {
+                JobState::Sent if j.sent_at.is_some_and(|t| t.elapsed() > crate::patience(JOB_TIMEOUT)) => {
                     Some("Studio didn't report back on the push. Check `gate status` (is the place still connected?), then push again")
                 }
                 // Never sent, so nothing landed: safe to call off.
@@ -2698,7 +2698,7 @@ fn first_push(gate: &Mutex<Gate>, studios: &crate::studios::Studios, id: &str, p
     let mut wait = Duration::from_millis(250);
     let outcome = loop {
         let (code, v) = push(gate, body.as_bytes());
-        if code == 409 && v["retry"] == true && started.elapsed() < FIRST_PUSH_PATIENCE {
+        if code == 409 && v["retry"] == true && started.elapsed() < crate::patience(FIRST_PUSH_PATIENCE) {
             std::thread::sleep(wait);
             wait = (wait * 2).min(Duration::from_secs(4));
             continue;

@@ -882,7 +882,7 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
     let job = report["job"].as_u64();
     let mut report = report;
     if let Some(job) = job {
-        let done = wait_for(PUSH_WAIT, || {
+        let done = wait_for(crate::patience(PUSH_WAIT), || {
             if st.hold(id) == crate::studios::Hold::NotHeld {
                 return Some(Err(gone(st, id)));
             }
@@ -897,7 +897,7 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
         });
         match done {
             Some(r) => r?,
-            None => return Err(format!("the test Studio didn't apply the push within {} s", PUSH_WAIT.as_secs())),
+            None => return Err(format!("the test Studio didn't apply the push within {} s", crate::patience(PUSH_WAIT).as_secs())),
         }
     }
     let failed = report["failed"].as_array().map_or(0, Vec::len) + report["refused"].as_array().map_or(0, Vec::len);

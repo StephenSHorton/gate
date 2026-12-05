@@ -603,6 +603,8 @@ fn json_requested() -> bool {
 }
 
 fn main() {
+    // the subcommand only: never flag values (a key or a secret)
+    gate::trace::mark(|| format!("cli start {}", std::env::args().skip(1).take_while(|a| !a.starts_with('-')).take(3).collect::<Vec<_>>().join(" ")));
     let json_mode = json_requested();
     if json_mode {
         // A crash still prints one JSON object on stdout (stderr gets Rust's message too).
@@ -827,7 +829,7 @@ fn world_adopt_shared(ctx: &gate::world::cli::Ctx, id: &str, place: Option<u64>,
     let project = gate::server::canonical(&ctx.project).unwrap_or_else(|e| finish_err(jm, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", ctx.project.display())));
     let repo = gate::land::Repo::find(project.parent().unwrap_or(Path::new("."))).unwrap_or_else(|e| finish_err(jm, 1, e));
     let rel = gate::land::project_rel(&repo.here, &project).unwrap_or_else(|e| finish_err(jm, 1, e));
-    let _lock = repo.lock(LAND_WAIT, &|| eprintln!("waiting: a gate land in this repo is running")).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let _lock = repo.lock(gate::patience(LAND_WAIT), &|| eprintln!("waiting: a gate land in this repo is running")).unwrap_or_else(|e| finish_err(jm, 1, e));
     let tip = gate::land::git(&repo.here, &["rev-parse", "HEAD"]).map(|t| t.trim().to_string()).unwrap_or_else(|e| finish_err(jm, 1, e));
     let place = match place {
         Some(p) => p,
@@ -1035,7 +1037,7 @@ const BUSY_WAIT: Duration = Duration::from_secs(120);
 
 /// `BUSY_WAIT`, or `GATE_BUSY_WAIT_SECS` (tests).
 fn busy_wait() -> Duration {
-    std::env::var("GATE_BUSY_WAIT_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(BUSY_WAIT)
+    std::env::var("GATE_BUSY_WAIT_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or_else(|| gate::patience(BUSY_WAIT))
 }
 /// Safety cap on waiting for Studio; the serve fails a job itself after 120 s without a report.
 const APPLY_WAIT: Duration = Duration::from_secs(600);
@@ -1209,7 +1211,7 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
         let waiting = Instant::now();
         while report["state"] == "queued" || report["state"] == "sent" {
             std::thread::sleep(Duration::from_millis(150));
-            if waiting.elapsed() > APPLY_WAIT {
+            if waiting.elapsed() > gate::patience(APPLY_WAIT) {
                 finish_err(json_mode, 1, "Studio hasn't applied the push. Check `gate status`: is the place connected and Gate on (the switch in the Gate panel)?");
             }
             report = match http(port, "GET", &format!("/gate/push?id={id}"), None) {
@@ -1332,7 +1334,7 @@ fn record_job(port: u16, place: u64, ops: &Value) -> Result<Vec<Value>, String> 
     let id = report["job"].as_u64().unwrap_or(0);
     while report["state"] == "queued" || report["state"] == "sent" {
         std::thread::sleep(Duration::from_millis(80));
-        if started.elapsed() > APPLY_WAIT {
+        if started.elapsed() > gate::patience(APPLY_WAIT) {
             return Err("Studio hasn't answered gate's read of the landed record. Check `gate status`: is the place connected and Gate on (the switch in the Gate panel)?".into());
         }
         report = match http(port, "GET", &format!("/gate/push?id={id}"), None) {
@@ -1442,7 +1444,7 @@ fn regen_job(port: u16, place: u64, settle: f64) -> Result<Value, String> {
     let id = report["job"].as_u64().unwrap_or(0);
     while report["state"] == "queued" || report["state"] == "sent" {
         std::thread::sleep(Duration::from_millis(80));
-        if started.elapsed() > APPLY_WAIT {
+        if started.elapsed() > gate::patience(APPLY_WAIT) {
             return Err("Studio hasn't answered. Check `gate status`: is the place connected and Gate on?".into());
         }
         report = match http(port, "GET", &format!("/gate/push?id={id}"), None) {
@@ -1490,7 +1492,7 @@ fn land(a: &LandArgs) {
         }
     }
     let _lock = repo
-        .lock(LAND_WAIT, &|| eprintln!("waiting: another gate land in this repo is running"))
+        .lock(gate::patience(LAND_WAIT), &|| eprintln!("waiting: another gate land in this repo is running"))
         .unwrap_or_else(|e| finish_err(jm, 1, e));
     let main = repo.tip(&a.branch).unwrap_or_else(|e| finish_err(jm, 1, e));
     let place = match a.place {
@@ -1564,6 +1566,7 @@ fn land(a: &LandArgs) {
         ));
     }
 
+    gate::trace::took(started, || "land: record read + lease".into());
     // 2. Layer 2's settle wait: Team Create may carry another PC's lease over ours a moment late.
     if !a.dry_run {
         let settle = std::env::var("GATE_LAND_SETTLE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000u64);
@@ -1577,6 +1580,7 @@ fn land(a: &LandArgs) {
         }
     }
 
+    gate::trace::took(started, || "land: settle checked".into());
     // 2b. Another repo's code is landed here and this repo has no record: a land (even --init)
     // would put this repo's code over it. Refused by name (plugins before 0.6.0 don't list).
     let others: Vec<String> = landed_names
@@ -1661,7 +1665,8 @@ fn land(a: &LandArgs) {
     out["codeAlreadyLanded"] = json!(world_only);
     if let Some(p) = previous.as_ref().filter(|_| code_landed && pending.is_empty()) {
         // the local ref caches the record: bring it along when another clone landed this main
-        let cache = repo.landed(place).ok().flatten();
+        // read at step 3; only a land moves it, and this one holds the repo's land lock
+        let cache = local.clone();
         if !a.dry_run && cache.as_deref() != Some(main.as_str()) {
             if let Err(e) = repo.set_landed(place, &main, cache.as_deref()) {
                 warnings.push(format!("already landed, but couldn't update the local cache {} ({e}); the place's record is what counts", gate::land::landed_ref(place)));
@@ -1740,6 +1745,7 @@ fn land(a: &LandArgs) {
     let mut roots = Value::Null;
     let mut root_mounts = Value::Null;
 
+    gate::trace::took(started, || "land: guard + plan".into());
     // 4. Build (not when only owned units wait: main's code is in the place already).
     if !world_only {
         if let Err(e) = repo.prepare_worktree(&main) {
@@ -1774,6 +1780,7 @@ fn land(a: &LandArgs) {
         }
     }
 
+    gate::trace::took(started, || "land: worktree + build".into());
     // 5. Renew the lease to cover the push, and check nobody's record went in meanwhile (a
     // long build can outlive the lease).
     if !a.dry_run {
@@ -1933,7 +1940,7 @@ fn land(a: &LandArgs) {
     merged["record"] = res[0]["value"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()).unwrap_or(Value::Null);
     merged["landed"] = json!(main);
     // The local ref is a cache of the record: move it from whatever it holds.
-    let cache = repo.landed(place).ok().flatten();
+    let cache = local.clone();
     if let Err(e) = repo.set_landed(place, &main, cache.as_deref()) {
         let w = format!("landed, but couldn't update the local cache {} ({e}); the place's record is what counts", gate::land::landed_ref(place));
         if !jm {
@@ -2000,6 +2007,7 @@ fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Ins
     }
     out["exitCode"] = json!(code);
     out["ms"] = json!(started.elapsed().as_millis() as u64);
+    gate::trace::took(started, || format!("land end {code}"));
     if let Some(e) = err {
         out["error"] = json!(e);
     }
@@ -2134,7 +2142,7 @@ fn conflicts_text(x: &Value) -> String {
 fn http(port: u16, method: &str, path: &str, body: Option<Value>) -> std::io::Result<(u16, Value)> {
     // a studio down can wait 15 s for Studio to close, then up to 10 s for the kill
     let body = body.map(|b| b.to_string()).unwrap_or_default();
-    let (code, rest) = gate::http1::request(port, method, path, body.as_bytes(), Duration::from_secs(60))?;
+    let (code, rest) = gate::http1::request(port, method, path, body.as_bytes(), gate::patience(Duration::from_secs(60)))?;
     Ok((code, serde_json::from_slice(&rest).unwrap_or(Value::Null)))
 }
 

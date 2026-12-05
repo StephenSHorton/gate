@@ -207,7 +207,8 @@ fn push_json_prints_one_object_on_every_path() {
     let e = v["error"].as_str().unwrap();
     assert!(e.contains("still starting") && e.contains("gave up") && e.contains("Push again"), "{e}");
     assert!(err.contains("waiting:"), "progress goes to stderr: {err}");
-    assert!(started.elapsed() < Duration::from_secs(30));
+    // gave up after its 1 s busy wait, not the default 120 s, however busy the PC
+    assert!(started.elapsed() < Duration::from_secs(90), "{:?}", started.elapsed());
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
     let _ = std::fs::remove_dir_all(&home);

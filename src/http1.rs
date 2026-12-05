@@ -9,7 +9,14 @@ use std::time::Duration;
 
 /// Sends one request with `Connection: close` and returns the status code and the body.
 pub fn request(port: u16, method: &str, path: &str, body: &[u8], timeout: Duration) -> std::io::Result<(u16, Vec<u8>)> {
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
+    let t = std::time::Instant::now();
+    let r = request_inner(port, method, path, body, timeout);
+    crate::trace::took(t, || format!("http {method} {path}"));
+    r
+}
+
+fn request_inner(port: u16, method: &str, path: &str, body: &[u8], timeout: Duration) -> std::io::Result<(u16, Vec<u8>)> {
+    let mut s = connect(port)?;
     s.set_read_timeout(Some(timeout))?;
     let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
     s.write_all(head.as_bytes())?;
@@ -17,6 +24,24 @@ pub fn request(port: u16, method: &str, path: &str, body: &[u8], timeout: Durati
     let mut out = vec![];
     s.read_to_end(&mut out)?;
     parse_reply(&out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Connects to 127.0.0.1:`port`. A refusal (no serve there) fails at once; the errors a busy
+/// PC gives a live serve (no free local port, a timed-out handshake) are retried for up to
+/// `patience(10 s)`.
+fn connect(port: u16) -> std::io::Result<std::net::TcpStream> {
+    use std::io::ErrorKind::*;
+    let started = std::time::Instant::now();
+    let mut wait = Duration::from_millis(50);
+    loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Err(e) if matches!(e.kind(), AddrInUse | AddrNotAvailable | TimedOut | WouldBlock | Interrupted) && started.elapsed() < crate::patience(Duration::from_secs(10)) => {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_secs(1));
+            }
+            r => return r,
+        }
+    }
 }
 
 /// Splits a whole HTTP/1.1 reply into its status code and body, decoding a chunked body.

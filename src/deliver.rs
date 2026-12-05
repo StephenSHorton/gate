@@ -347,6 +347,7 @@ pub struct Objects {
 
 fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use std::io::Write;
+    let t = Instant::now();
     let mut child = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -363,6 +364,7 @@ fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Stri
         stdin.write_all(bytes).map_err(|e| format!("git: {e}"))?;
     }
     let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+    crate::trace::took(t, || format!("git {}", args.join(" ")));
     if out.status.success() {
         Ok(out.stdout)
     } else {

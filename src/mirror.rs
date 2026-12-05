@@ -19,6 +19,7 @@ impl Mirror {
     }
 
     fn run(&self, args: &[&str]) -> Result<(bool, String), String> {
+        let t = std::time::Instant::now();
         let out = Command::new("git")
             .arg("-C")
             .arg(&self.dir)
@@ -26,6 +27,7 @@ impl Mirror {
             .args(args)
             .output()
             .map_err(|e| format!("could not run git: {e}"))?;
+        crate::trace::took(t, || format!("git(mirror) {}", args.join(" ")));
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Ok((out.status.success(), if out.status.success() { text } else { err }))

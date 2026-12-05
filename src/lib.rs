@@ -27,7 +27,35 @@ pub mod server;
 pub mod settings_guard;
 pub mod studios;
 pub mod testrun;
+pub mod trace;
 pub mod world;
+
+/// How much longer than its defaults gate waits on a slow machine: `GATE_TIME_SCALE` (at least
+/// 1, default 1), or `set_time_scale` (tests, for the serve they run in-process). Scales
+/// the safety limits only (HTTP reads, busy and apply waits, the serve's job and session
+/// timeouts), never what a wait means (leases, settle waits, Studio boot budgets), so a busy PC
+/// makes gate (and its tests) slower, never fail. See `docs/design/test-speed.md`.
+pub fn time_scale() -> f64 {
+    use std::sync::atomic::Ordering;
+    let set = f64::from_bits(TIME_SCALE.load(Ordering::Relaxed));
+    if set >= 1.0 {
+        return set;
+    }
+    static ENV: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("GATE_TIME_SCALE").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(1.0, 1000.0))
+}
+
+static TIME_SCALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For tests: `time_scale` for this whole process (over `GATE_TIME_SCALE`).
+pub fn set_time_scale(scale: f64) {
+    TIME_SCALE.store(scale.clamp(1.0, 1000.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `d` scaled by `time_scale`.
+pub fn patience(d: std::time::Duration) -> std::time::Duration {
+    d.mul_f64(time_scale())
+}
 
 /// Wire protocol version shared with `plugin/Gate.server.luau`.
 pub const PROTOCOL: u64 = 10;

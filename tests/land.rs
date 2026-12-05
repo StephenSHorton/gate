@@ -20,6 +20,45 @@ fn temp_dir() -> PathBuf {
     d
 }
 
+/// How much longer than on a quiet PC this test file may wait (`GATE_TIME_SCALE`, default 10
+/// here): upper bounds only, so a busy PC makes the tests slower, never failing. Every gate CLI
+/// run and the in-process serves get it too (`gate::time_scale`).
+fn scale() -> f64 {
+    std::env::var("GATE_TIME_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(10.0).clamp(1.0, 1000.0)
+}
+
+fn patience(d: Duration) -> Duration {
+    d.mul_f64(scale())
+}
+
+/// Starts `cmd` with its stderr read on a thread; the returned text grows as the child writes.
+fn spawn_watched(mut cmd: std::process::Command) -> (std::process::Child, Arc<Mutex<String>>, std::thread::JoinHandle<()>) {
+    use std::io::Read;
+    let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let err = Arc::new(Mutex::new(String::new()));
+    let mut pipe = child.stderr.take().unwrap();
+    let e2 = err.clone();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            e2.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    (child, err, reader)
+}
+
+/// Waits until `text` holds `what` (a child got that far), at most `patience(60 s)`.
+fn wait_text(text: &Mutex<String>, what: &str) {
+    let t = std::time::Instant::now();
+    while !text.lock().unwrap().contains(what) {
+        assert!(t.elapsed() < patience(Duration::from_secs(60)), "never saw {what:?} in {:?}", text.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// path -> (source, stamp, GateLand)
 type Place = BTreeMap<String, (String, Option<String>, Option<String>)>;
 
@@ -360,12 +399,18 @@ fn project_repo(extra: Value) -> PathBuf {
     std::fs::write(repo.join("default.project.json"), project.to_string()).unwrap();
     std::fs::write(repo.join("out/A.luau"), "return 'a'\n").unwrap();
     g(&repo, &["init", "-q", "-b", "main"]);
-    g(&repo, &["config", "user.name", "test"]);
-    g(&repo, &["config", "user.email", "test@localhost"]);
-    g(&repo, &["config", "core.autocrlf", "false"]);
+    // config written, not set through three more git runs (each can cost 0.5 s on a busy PC)
+    set_test_config(&repo, "false");
     g(&repo, &["add", "-A"]);
     g(&repo, &["commit", "-q", "-m", "project"]);
     repo
+}
+
+/// Appends the test identity and `core.autocrlf` to a fresh repo's `.git/config`.
+fn set_test_config(repo: &Path, autocrlf: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(repo.join(".git/config")).unwrap();
+    write!(f, "[user]\n\tname = test\n\temail = test@localhost\n[core]\n\tautocrlf = {autocrlf}\n").unwrap();
 }
 
 fn commit(repo: &Path, file: &str, text: &str) -> String {
@@ -388,17 +433,30 @@ fn rig_on(repo: PathBuf, world: Arc<World>, machine: &str, user: u64) -> Rig {
 
 /// `rig_on` with the plugin's `features` (an older plugin lacks `regen`).
 fn rig_with(repo: PathBuf, world: Arc<World>, machine: &str, user: u64, features: &[&str]) -> Rig {
+    rig_full(repo, world, machine, user, features, false)
+}
+
+/// A rig whose serve also mirrors the place (`--mirror`): its commits run under the Gate lock
+/// while lands wait. Most tests leave it off; each mirror commit is several git runs.
+fn rig_mirrored(repo: PathBuf) -> Rig {
+    rig_full(repo, World::new(), "PC-A", 7, &["regen"], true)
+}
+
+fn rig_full(repo: PathBuf, world: Arc<World>, machine: &str, user: u64, features: &[&str], mirrored: bool) -> Rig {
+    gate::set_time_scale(scale());
     let mirror_dir = temp_dir();
-    let mirror = Mirror::new(&mirror_dir);
-    mirror.ensure_repo().unwrap();
-    mirror.git(&["config", "user.name", "test"]).unwrap();
-    mirror.git(&["config", "user.email", "test@localhost"]).unwrap();
+    let mirror = mirrored.then(|| {
+        let mirror = Mirror::new(&mirror_dir);
+        mirror.ensure_repo().unwrap();
+        set_test_config(&mirror_dir, "false");
+        mirror
+    });
     let pf = gate::server::canonical(&repo.join("default.project.json")).unwrap();
     let served = vec![Served { project: pf, places: vec![3] }];
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_ip().unwrap();
     let base = format!("http://{addr}");
-    let gate = Arc::new(Mutex::new(Gate::new(Some(mirror), served, vec![], Duration::from_millis(100), false)));
+    let gate = Arc::new(Mutex::new(Gate::new(mirror, served, vec![], Duration::from_millis(100), false)));
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
     let mut handles = vec![std::thread::spawn(move || serve(server, gate, s2))];
@@ -436,6 +494,7 @@ fn gate_cmd(dir: &Path, args: &[&str]) -> std::process::Command {
     c.current_dir(dir).args(args).env("USERPROFILE", &home).env("HOME", &home).env_remove("ROBLOX_API_KEY");
     // the fake plugins share one attribute store: no replication delay to settle
     c.env("GATE_LAND_SETTLE_MS", "0").env("GATE_LAND_REGEN_WAIT_MS", "0").env("GATE_MACHINE", "PC-A");
+    c.env("GATE_TIME_SCALE", scale().to_string());
     c
 }
 
@@ -460,7 +519,7 @@ fn src(r: &Rig, path: &str) -> Option<String> {
 #[test]
 fn first_land_needs_init_then_lands_and_records_main() {
     let repo = project_repo(json!({}));
-    let r = rig(repo.clone());
+    let r = rig_mirrored(repo.clone());
     let main = g(&repo, &["rev-parse", "main"]);
 
     let (code, v, _) = gate_json(&r, &repo, &["land"]);
@@ -626,24 +685,21 @@ fn dry_run_plans_and_leaves_the_ref() {
 #[test]
 fn lands_wait_for_each_other() {
     let repo = project_repo(json!({}));
-    let r = rig(repo.clone());
+    let r = rig_mirrored(repo.clone());
     assert_eq!(gate_json(&r, &repo, &["land", "--init"]).0, 0);
     let second = commit(&repo, "out/B.luau", "return 'b'\n");
 
     // another land holds the lock: this one waits, moves nothing, then goes
     let held = Repo::find(&repo).unwrap().lock(Duration::from_secs(5), &|| {}).unwrap();
-    let child = gate_cmd(&repo, &["land", "--json", "--port", &r.port])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
+    // it is waiting (it said so), not merely slow to start
+    let (child, err, reader) = spawn_watched(gate_cmd(&repo, &["land", "--json", "--port", &r.port]));
+    wait_text(&err, "waiting: another gate land");
     assert_ne!(landed(&repo).as_deref(), Some(second.as_str()), "landed while another land held the lock");
     assert!(src(&r, "ReplicatedStorage.TS.B").is_none());
     drop(held);
     let out = child.wait_with_output().unwrap();
+    reader.join().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("waiting: another gate land"));
     assert_eq!(landed(&repo).as_deref(), Some(second.as_str()));
 
     // two lands at once, each with a slow build: the builds never overlap
@@ -752,7 +808,8 @@ fn record_of(world: &World, id: &str) -> Option<gate::record::Record> {
 /// Waits until `r`'s serve has heard the place's `name` attribute be `value`.
 fn wait_attr(r: &Rig, name: &str, value: Option<&str>) {
     let base = format!("http://127.0.0.1:{}", r.port);
-    for _ in 0..200 {
+    let t = std::time::Instant::now();
+    while t.elapsed() < patience(Duration::from_secs(5)) {
         let s = get(&base, "/gate/status");
         if s["places"][0]["gateAttrs"][name].as_str() == value {
             return;
@@ -937,18 +994,20 @@ fn a_held_lease_waits_until_it_expires() {
     assert_eq!(r.world.attr(&lease).as_deref(), Some(theirs.as_str()), "their lease is left alone");
 
     // the land waits; once server time passes the lease's end, it takes it and lands
-    let child = gate_cmd_on(&r, &repo, &["land", "--json", "--port", &r.port])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
+    let (child, err, reader) = spawn_watched(gate_cmd_on(&r, &repo, &["land", "--json", "--port", &r.port]));
+    wait_text(&err, "waiting: another land into place 3 holds the lease: PC-Z");
     assert!(src(&r, "ReplicatedStorage.TS.B").is_none(), "landed under someone else's lease");
     r.world.advance(61.0);
     let out = child.wait_with_output().unwrap();
+    reader.join().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(record_of(&r.world, &id).unwrap().sha, tip);
     assert_eq!(r.world.attr(&lease), None);
+}
+
+/// A settle wait that must outlast a racing thread's reaction: `ms`, up to 3x on a slow PC.
+fn settle_ms(ms: u64) -> String {
+    ((ms as f64) * scale().min(3.0)).round().to_string()
 }
 
 #[test]
@@ -963,7 +1022,8 @@ fn a_lease_taken_during_the_settle_wait_aborts_the_land() {
     let w = r.world.clone();
     let l2 = lease.clone();
     let racer = std::thread::spawn(move || {
-        for _ in 0..12000 {
+        let t = std::time::Instant::now();
+        while t.elapsed() < patience(Duration::from_secs(60)) {
             if w.attr(&l2).is_some() {
                 let theirs = json!({"holder": "PC-B", "landId": "b", "until": w.now() + 60.0}).to_string();
                 w.set_attr(&l2, Some(&theirs));
@@ -973,7 +1033,7 @@ fn a_lease_taken_during_the_settle_wait_aborts_the_land() {
         }
     });
     let jobs = r.jobs.load(Ordering::SeqCst);
-    let out = gate_cmd_on(&r, &repo, &["land", "--json", "--port", &r.port]).env("GATE_LAND_SETTLE_MS", "1000").output().unwrap();
+    let out = gate_cmd_on(&r, &repo, &["land", "--json", "--port", &r.port]).env("GATE_LAND_SETTLE_MS", settle_ms(1000)).output().unwrap();
     racer.join().unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(2), "{v}");
@@ -1064,7 +1124,8 @@ fn land_without_a_connected_studio_fails_fast() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert!(v["error"].as_str().unwrap().contains("isn't connected") && v["error"].as_str().unwrap().contains("Open the place in Studio"), "{v}");
-    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+    // well under the busy wait it would take if it retried (both scale alike)
+    assert!(started.elapsed() < patience(Duration::from_secs(30)), "{:?}", started.elapsed());
     stop.store(true, Ordering::SeqCst);
     h.join().unwrap();
     let _ = std::fs::remove_dir_all(&mirror_dir);
@@ -1133,7 +1194,8 @@ fn landed_script(world: &World, path: &str, text: &str, land: &str) {
 fn wait_planned(r: &Rig, path: &str) {
     let base = format!("http://127.0.0.1:{}", r.port);
     let pf = gate::server::canonical(&r.repo.join("default.project.json")).unwrap();
-    for _ in 0..200 {
+    let t = std::time::Instant::now();
+    while t.elapsed() < patience(Duration::from_secs(5)) {
         let (_, v) = post(&base, "/gate/push", json!({"project": pf.to_string_lossy(), "dryRun": true, "place": 3}));
         if v["plan"].as_array().into_iter().flatten().any(|o| o["path"].as_str() == Some(path)) {
             return;

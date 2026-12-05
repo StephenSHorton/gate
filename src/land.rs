@@ -33,24 +33,16 @@ pub const DIRECT_PUSH_WARNING: &str = "this place is landed from main through ga
 
 /// Runs git in `dir`; stdout on success, else an error naming the command.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
-    } else {
-        Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
-    }
+    git_bytes(dir, args).map(|b| String::from_utf8_lossy(&b).trim_end().to_string())
 }
 
 /// Runs git in `dir`; stdout's bytes untouched (blobs).
 pub fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let key = pure(args).then(|| memo_key(dir, args));
+    if let Some(hit) = key.as_ref().and_then(|k| MEMO.lock().ok()?.get(k).cloned()) {
+        return hit;
+    }
+    let t = Instant::now();
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -60,15 +52,30 @@ pub fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("git: {e}"))?;
-    if out.status.success() {
+    crate::trace::took(t, || format!("git {}", args.join(" ")));
+    let res = if out.status.success() {
         Ok(out.stdout)
     } else {
         Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
+    };
+    // a path the commit lacks stays lacking; any other failure (a missing commit) may not
+    let keep = match &res {
+        Ok(_) => true,
+        Err(e) => args[0] == "show" && (e.contains("does not exist in") || e.contains("exists on disk, but not in")),
+    };
+    if let Some(k) = key.filter(|_| keep) {
+        remember(k, res.clone());
     }
+    res
 }
 
 /// `git <args>` that answers yes (exit 0) or no (exit 1); anything else is an error.
 fn git_yes(dir: &Path, args: &[&str]) -> Result<bool, String> {
+    let key = pure(args).then(|| memo_key(dir, args));
+    if let Some(hit) = key.as_ref().and_then(|k| MEMO.lock().ok()?.get(k).cloned()) {
+        return hit.map(|b| b == b"yes");
+    }
+    let t = Instant::now();
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -77,10 +84,61 @@ fn git_yes(dir: &Path, args: &[&str]) -> Result<bool, String> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("git: {e}"))?;
-    match out.status.code() {
+    crate::trace::took(t, || format!("git {}", args.join(" ")));
+    let res = match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
         _ => Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())),
+    };
+    // `cat-file -e` may turn yes after a fetch: only its yes is kept
+    let keep = match res {
+        Ok(yes) => yes || args[0] != "cat-file",
+        Err(_) => false,
+    };
+    if let Some(k) = key.filter(|_| keep) {
+        remember(k, Ok(if res == Ok(true) { b"yes".to_vec() } else { b"no".to_vec() }));
+    }
+    res
+}
+
+type MemoKey = (PathBuf, Vec<String>);
+
+type Memo = std::collections::HashMap<MemoKey, Result<Vec<u8>, String>>;
+
+/// Answers of git queries that can't change, kept for the life of the process: each spawn can
+/// cost half a second on a busy Windows PC (`docs/design/test-speed.md`), and one land asks the
+/// same ones many times. Never refs, never a commit's absence.
+static MEMO: std::sync::LazyLock<std::sync::Mutex<Memo>> = std::sync::LazyLock::new(Default::default);
+
+/// Keeps an answer; a long-lived serve starts over past a few thousand.
+fn remember(k: MemoKey, v: Result<Vec<u8>, String>) {
+    if let Ok(mut m) = MEMO.lock() {
+        if m.len() >= 4096 {
+            m.clear();
+        }
+        m.insert(k, v);
+    }
+}
+
+fn memo_key(dir: &Path, args: &[&str]) -> MemoKey {
+    (dir.to_path_buf(), args.iter().map(|a| a.to_string()).collect())
+}
+
+/// Whether `args` asks only about objects named by full ids, so its answer never changes:
+/// `show <sha>:<path>`, `rev-parse --verify --quiet <sha>:<path>`, `cat-file blob <id>`,
+/// `cat-file -e <sha>^{commit}`, `merge-base --is-ancestor <sha> <sha>`,
+/// `rev-list --first-parent --max-parents=0 <sha>`.
+fn pure(args: &[&str]) -> bool {
+    let full = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let at_path = |s: &str| s.split_once(':').is_some_and(|(c, p)| full(c) && !p.is_empty());
+    match args {
+        ["show", x] => at_path(x),
+        ["rev-parse", "--verify", "--quiet", x] => at_path(x),
+        ["cat-file", "blob", x] => full(x),
+        ["cat-file", "-e", x] => x.strip_suffix("^{commit}").is_some_and(full),
+        ["merge-base", "--is-ancestor", a, b] => full(a) && full(b),
+        ["rev-list", "--first-parent", "--max-parents=0", x] => full(x),
+        _ => false,
     }
 }
 
@@ -103,14 +161,28 @@ impl Repo {
     /// The repo holding `dir`, or an error saying land needs one.
     pub fn find(dir: &Path) -> Result<Repo, String> {
         let not_git = |e: String| format!("{} isn't in a git repo ({e}). gate land builds main from git: run it in the project's repo", dir.display());
-        let here = clean_path(PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"]).map_err(not_git)?));
-        let common = clean_path(PathBuf::from(git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(not_git)?));
-        let list = git(dir, &["worktree", "list", "--porcelain"])?;
-        let first = list.lines().find_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from);
-        let bare = list.lines().take_while(|l| !l.is_empty()).any(|l| l == "bare");
-        let main_worktree = match first {
-            Some(p) if !bare => clean_path(p),
-            _ => common.clone(),
+        // one spawn for both (each can cost half a second on a busy PC)
+        let both = git(dir, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]).map_err(not_git)?;
+        let mut lines = both.lines();
+        let (Some(top), Some(common)) = (lines.next(), lines.next()) else {
+            return Err(not_git(format!("git rev-parse said {both:?}")));
+        };
+        let here = clean_path(PathBuf::from(top));
+        let common = clean_path(PathBuf::from(common));
+        // The usual layout (`<main>/.git`, not bare) needs no third git run; anything else asks.
+        let config = std::fs::read_to_string(common.join("config")).unwrap_or_default();
+        let plain = common.file_name().is_some_and(|n| n == ".git") && !config.lines().any(|l| l.split_whitespace().collect::<String>() == "bare=true");
+        let main_worktree = match common.parent().filter(|_| plain) {
+            Some(p) => clean_path(p.to_path_buf()),
+            None => {
+                let list = git(dir, &["worktree", "list", "--porcelain"])?;
+                let first = list.lines().find_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from);
+                let bare = list.lines().take_while(|l| !l.is_empty()).any(|l| l == "bare");
+                match first {
+                    Some(p) if !bare => clean_path(p),
+                    _ => common.clone(),
+                }
+            }
         };
         Ok(Repo { common, here, main_worktree })
     }
@@ -140,9 +212,11 @@ impl Repo {
     /// The commit last landed into `place`, if any.
     pub fn landed(&self, place: u64) -> Result<Option<String>, String> {
         let spec = format!("{}^{{commit}}", landed_ref(place));
-        match git_yes(&self.here, &["rev-parse", "--verify", "--quiet", &spec])? {
-            false => Ok(None),
-            true => Ok(Some(git(&self.here, &["rev-parse", "--verify", "--quiet", &spec])?)),
+        // one spawn: `--verify --quiet` exits 1 with nothing on stderr when the ref is missing
+        match git(&self.here, &["rev-parse", "--verify", "--quiet", &spec]) {
+            Ok(sha) => Ok(Some(sha)),
+            Err(e) if e.ends_with(": ") || e.ends_with(':') => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -526,6 +600,89 @@ pub fn project_rel(here: &Path, project: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_queries_named_by_full_ids_are_memoized() {
+        let c = "0123456789abcdef0123456789abcdef01234567";
+        let at = format!("{c}:default.project.json");
+        let commit = format!("{c}^{{commit}}");
+        assert!(pure(&["show", &at]));
+        assert!(pure(&["rev-parse", "--verify", "--quiet", &at]));
+        assert!(pure(&["cat-file", "blob", c]));
+        assert!(pure(&["cat-file", "-e", &commit]));
+        assert!(pure(&["merge-base", "--is-ancestor", c, c]));
+        assert!(pure(&["rev-list", "--first-parent", "--max-parents=0", c]));
+        // refs, short ids and anything that writes are asked every time
+        assert!(!pure(&["show", "main:default.project.json"]));
+        assert!(!pure(&["show", "0123456:default.project.json"]));
+        assert!(!pure(&["rev-parse", "--verify", "--quiet", "refs/gate/landed/3^{commit}"]));
+        assert!(!pure(&["merge-base", "--is-ancestor", c, "main"]));
+        assert!(!pure(&["update-ref", "refs/gate/landed/3", c]));
+        assert!(!pure(&["rev-parse", "--is-shallow-repository"]));
+    }
+
+/// `find` without `git worktree list` for the usual layout, with it for a bare repo's
+    /// worktree; a shallow clone is still refused a root repoId (told by the `shallow` file).
+    #[test]
+    fn find_names_the_main_worktree_and_shallow_clones_have_no_root_id() {
+        let d = scratch("find");
+        let main = d.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(main.join("a.txt"), "a
+").unwrap();
+        git(&main, &["add", "-A"]).unwrap();
+        git(&main, &["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", "a"]).unwrap();
+        let tip = git(&main, &["rev-parse", "HEAD"]).unwrap();
+        let canon = |p: &Path| clean_path(p.to_path_buf());
+        let r = Repo::find(&main).unwrap();
+        assert_eq!((r.here.clone(), r.main_worktree.clone()), (canon(&main), canon(&main)));
+        let linked = d.join("linked");
+        git(&main, &["worktree", "add", "-q", "--detach", &linked.to_string_lossy()]).unwrap();
+        let r = Repo::find(&linked).unwrap();
+        assert_eq!((r.here.clone(), r.main_worktree.clone()), (canon(&linked), canon(&main)));
+        assert_eq!(crate::record::repo_id(&r, &tip, Path::new("x.json")).unwrap(), (tip[..12].to_string(), "root"));
+        // a bare repo's worktree: the bare repo stands in for the main worktree
+        let bare = d.join("bare.git");
+        git(&d, &["clone", "-q", "--bare", &main.to_string_lossy(), &bare.to_string_lossy()]).unwrap();
+        let wt = d.join("wt");
+        git(&bare, &["worktree", "add", "-q", "--detach", &wt.to_string_lossy(), &tip]).unwrap();
+        assert_eq!(Repo::find(&wt).unwrap().main_worktree, canon(&bare));
+        // a shallow clone
+        let shallow = d.join("shallow");
+        let url = format!("file://{}", main.to_string_lossy().replace('\\', "/"));
+        git(&d, &["clone", "-q", "--depth", "1", &url, &shallow.to_string_lossy()]).unwrap();
+        let r = Repo::find(&shallow).unwrap();
+        assert!(crate::record::repo_id(&r, &tip, Path::new("x.json")).unwrap_err().contains("shallow"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A memoized answer comes back the same; a commit's absence and a moved ref are asked again.
+    #[test]
+    fn memoized_answers_hold_and_absence_is_asked_again() {
+        let d = scratch("memo");
+        git(&d, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(d.join("a.txt"), "a
+").unwrap();
+        git(&d, &["add", "-A"]).unwrap();
+        git(&d, &["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", "a"]).unwrap();
+        let c = git(&d, &["rev-parse", "HEAD"]).unwrap();
+        let at = format!("{c}:a.txt");
+        assert_eq!(git(&d, &["show", &at]).unwrap(), "a");
+        assert_eq!(git(&d, &["show", &at]).unwrap(), "a", "from the memo");
+        let missing = format!("{c}:b.txt");
+        assert!(git(&d, &["show", &missing]).is_err());
+        assert!(git(&d, &["show", &missing]).is_err(), "a path the commit lacks stays lacking");
+        // a commit this repo lacks: no, then (once it exists) yes
+        let r = Repo { here: d.clone(), common: d.join(".git"), main_worktree: d.clone() };
+        assert!(r.has_commit(&c));
+        assert!(!r.has_commit("ffffffffffffffffffffffffffffffffffffffff"));
+        // refs are read every time
+        assert_eq!(r.landed(3).unwrap(), None);
+        r.set_landed(3, &c, None).unwrap();
+        assert_eq!(r.landed(3).unwrap().as_deref(), Some(c.as_str()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("gate-land-unit-{}-{name}", std::process::id()));

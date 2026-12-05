@@ -50,7 +50,7 @@ const WARN_BYTES: usize = 4 * 1024 * 1024;
 // talking to serve
 
 pub(crate) fn http(port: u16, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
-    crate::http1::request(port, method, path, body, Duration::from_secs(60))
+    crate::http1::request(port, method, path, body, crate::patience(Duration::from_secs(60)))
         .map_err(|e| format!("can't reach gate serve on 127.0.0.1:{port} ({e}). Start it (gate serve) in the project's repo, or pass --port"))
 }
 
@@ -76,7 +76,7 @@ pub(crate) fn run_job(port: u16, body: &Value) -> Result<Value, String> {
         if code == 400 && msg.contains("works in copies only") && body.get("place").is_some() {
             return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't land world units: stop it and start gate serve again with this gate"));
         }
-        if code == 409 && v["retry"] == true && started.elapsed() < BUSY_WAIT {
+        if code == 409 && v["retry"] == true && started.elapsed() < crate::patience(BUSY_WAIT) {
             if backoff == Duration::from_millis(250) {
                 eprintln!("waiting: {msg}");
             }
@@ -90,7 +90,7 @@ pub(crate) fn run_job(port: u16, body: &Value) -> Result<Value, String> {
     let mut report = v;
     let waiting = Instant::now();
     while report["state"] == "queued" || report["state"] == "sent" {
-        if waiting.elapsed() > JOB_WAIT {
+        if waiting.elapsed() > crate::patience(JOB_WAIT) {
             return Err(if body.get("place").is_some() {
                 "the shared Studio hasn't finished the world job. Check `gate status` (is the place connected and Gate on?)".to_string()
             } else {

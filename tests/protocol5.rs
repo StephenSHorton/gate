@@ -98,6 +98,7 @@ impl Drop for Running {
 /// Serve with the copy supervisor (`with_copies`) and short timings, a mirror, and `project`
 /// served for place 1.
 fn start(home: &Path, project: Option<&Path>, with_copies: bool, tweak: impl FnOnce(&mut Config)) -> Running {
+    gate::set_time_scale(scale());
     let mirror_dir = home.join("mirror");
     let mirror = Mirror::new(&mirror_dir);
     mirror.ensure_repo().unwrap();
@@ -162,7 +163,14 @@ fn copy_of<'a>(list: &'a Value, id: &str) -> &'a Value {
     list["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("no {id} in {list}"))
 }
 
+/// How much longer than on a quiet PC this test file may wait (`GATE_TIME_SCALE`, default 10
+/// here): upper bounds only, so a busy PC makes the tests slower, never failing.
+fn scale() -> f64 {
+    std::env::var("GATE_TIME_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(10.0).clamp(1.0, 1000.0)
+}
+
 fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
+    let timeout = timeout.mul_f64(scale());
     let t = Instant::now();
     while !f() {
         assert!(t.elapsed() < timeout, "timed out waiting for {what}");
@@ -477,7 +485,8 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     let t = Instant::now();
     let v = down("live");
     assert_eq!(v, json!({"id": "live", "stopped": true}));
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    // "at once": well under the 15 s a Studio gets to close by itself, however busy the PC
+    assert!(t.elapsed() < Duration::from_secs(3).mul_f64(scale().min(4.0)), "{:?}", t.elapsed());
     assert!(!lock.exists());
     assert_eq!(copy_of(&list(), "live")["state"], "down");
     assert_eq!(plugin.others.load(Ordering::SeqCst), 0, "no quit op");

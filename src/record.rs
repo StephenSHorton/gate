@@ -73,14 +73,25 @@ pub fn repo_id(repo: &Repo, tip: &str, rel: &Path) -> Result<(String, &'static s
             }
         }
     }
-    root_id(&repo.here, tip).map(|id| (id, "root"))
+    // git marks a shallow clone with `<git dir>/shallow`: no git run to ask
+    if repo.common.join("shallow").exists() {
+        return Err(SHALLOW.into());
+    }
+    roots_of(&repo.here, tip).map(|id| (id, "root"))
 }
+
+const SHALLOW: &str = "this clone is shallow, so gate can't find the root commit that names the repo's landed record. Run `git fetch --unshallow` (or set gate.repoId in the project file) and land again";
 
 /// First 12 hex of the root commit reached from `tip` by first parents.
 fn root_id(dir: &Path, tip: &str) -> Result<String, String> {
     if git(dir, &["rev-parse", "--is-shallow-repository"]).as_deref() == Ok("true") {
-        return Err("this clone is shallow, so gate can't find the root commit that names the repo's landed record. Run `git fetch --unshallow` (or set gate.repoId in the project file) and land again".into());
+        return Err(SHALLOW.into());
     }
+    roots_of(dir, tip)
+}
+
+/// `root_id` once the clone is known not to be shallow.
+fn roots_of(dir: &Path, tip: &str) -> Result<String, String> {
     let roots = git(dir, &["rev-list", "--first-parent", "--max-parents=0", tip])?;
     let root = roots.lines().next().filter(|l| l.len() >= 12).ok_or_else(|| format!("found no root commit under {tip}"))?;
     Ok(root[..12].to_string())
