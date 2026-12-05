@@ -406,3 +406,42 @@ Turned down:
 - **Make the mark identify its owner (`GateMade = "<repoId>:<project>"`).** The lead specified `GateMade = true`. Ownership is what `GateLand` already carries; requiring this repo's `GateLand` on every member, plus the same-project and other-roots checks, covers the same cases without a second identity scheme.
 - **Refuse every push from a plugin without `madeMark`, copies included.** It would refuse every push from fakes and plugins that predate 0.6.1, in copies of places that hold no marks at all, and what it prevents is non-destructive (keeps and refusals). Pushes into a real place at 0.6.1+ are refused; copies are documented.
 - **Re-check long texts in in-`$path` `del`/`rmdir`.** Older than this change, and outside it (R2).
+
+## Review round 2 (12-05): stopped, not merged
+
+A second adversarial review (3 lenses, each finding checked by 3 skeptics) confirmed seven
+problems on top of round 1's three, five of them wrong deletes:
+
+1. Two project files of one repo share a node outside a `$path`: a land of Q deletes what P still
+   delivers. The record is one per repo and holds only the last project's roots; `other_roots`
+   skips this repo's own record, and every member carries this repo's `GateLand`.
+2. Another repo delivering the same tree through a service-level `$path` mount is invisible:
+   `roots()` leaves out service mounts and what is inside them, so `other_roots` finds no overlap.
+3. The other-repo overlap check runs at plan time against serve's cached `ServerStorage`
+   attributes; leases are per repo, so another repo can land between the plan and the apply, and
+   the plugin's `dropGroup` never re-reads the `GateLanded_*` records.
+4. A plain push updating a landed script or value keeps the old `GateLand` beside a fresh stamp,
+   so a hotfix in a zone passes every check (contradicts R5).
+5. An optional `$path` whose folder is missing in the land worktree makes a still-declared former
+   mount a zone; 0.6.0 only listed it under `kept`.
+6. `dropGroup` resolves the parent through `childNamed`, which picks a same-named sibling
+   silently; the wrong parent means "already gone", reported as applied with nothing kept.
+7. `extrasBeyond` skips `GateMade` whenever it is present, so an adopt of a Folder carrying a stray
+   `GateMade` (copied, or set by hand) promotes it to a full creation mark (contradicts R6).
+
+**Root cause.** Inside a `$path` the mount says whose tree it is. Outside one, the plan infers
+"this project dropped it" and "nobody else delivers it" from one per-repo record read at plan
+time. All five wrong deletes are that inference failing, so per-finding fixes keep surfacing new
+cases (as 0.6.0's five rounds did).
+
+**Decision owed (Stephen).** Outside a `$path` stays report-only (`kept`, as 0.6.0) until
+ownership is recorded per project (which project file delivered each instance, kept current by
+plain pushes too) and checked at apply time in the plugin, not inferred at plan time.
+
+**Version.** This branch claims 0.6.1 and `MADE_MIN_GATE = "0.6.1"`, but 0.6.1 was released from
+main without it (chunked replies, pull fixes). Renumber before any merge: a gate without mark
+handling must never satisfy the mark floor.
+
+**Open.** The land suite on this branch failed `a_second_clone_lands_into_a_place_served_from_the_first`
+(a 60 s read timeout) in two of three runs, and one run hung; d7b54ea raised the CLI wait to 180 s
+but the cause was not measured. Compare against main's full-suite baseline before trusting it.
