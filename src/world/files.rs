@@ -254,6 +254,17 @@ impl World {
 
     /// Writes `units.json`, sorted by id, one unit per line.
     pub fn save_units(&self, units: &[UnitDecl]) -> Result<(), String> {
+        // the same units in another order (a person's, say): the file stays as it is
+        if let Ok(now) = self.load_units() {
+            let key = |l: &[UnitDecl]| {
+                let mut v: Vec<String> = l.iter().map(|u| serde_json::to_string(u).unwrap()).collect();
+                v.sort();
+                v
+            };
+            if self.units_file().exists() && key(&now) == key(units) {
+                return Ok(());
+            }
+        }
         let mut list = units.to_vec();
         list.sort_by(|a, b| a.id.cmp(&b.id));
         let mut text = String::from("[\n");

@@ -184,6 +184,8 @@ struct Place {
     after_write: Vec<Hook>,
     /// The next finish (after a write) fails, as an upload that errors.
     fail_finish: bool,
+    /// Units whose uploads arrive as bytes that aren't an rbxm (a reply gate can't read).
+    garble: HashSet<String>,
 }
 
 fn attrs_of(dom: &WeakDom, r: Ref) -> Attributes {
@@ -540,7 +542,7 @@ impl Place {
         let root = dom.root_ref();
         dom.insert(root, InstanceBuilder::new("Folder").with_name("Workspace"));
         dom.insert(root, InstanceBuilder::new("Folder").with_name("ServerStorage"));
-        Place { dom, stamps: BTreeMap::new(), gone: HashMap::new(), before_apply: vec![], after_write: vec![], fail_finish: false }
+        Place { dom, stamps: BTreeMap::new(), gone: HashMap::new(), before_apply: vec![], after_write: vec![], fail_finish: false, garble: HashSet::new() }
     }
 
     fn unit_root(&self, id: &str) -> Vec<Ref> {
@@ -943,6 +945,9 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     } else if clean {
         p.stamps.insert(id.to_string(), fp);
     }
+    let bytes = if p.garble.contains(id) { b"1a
+
+not a model".to_vec() } else { bytes };
     drop(p);
     upload(base, session, job, id, &bytes);
 }
@@ -1327,6 +1332,63 @@ fn a_refused_pull_leaves_the_stamp_so_the_next_push_still_refuses() {
     let (code, v, _) = cli(&r, &wt, &["world", "push"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
     assert!(!place.lock().unwrap().unit_root("plinth").is_empty());
+}
+
+#[test]
+fn a_pull_with_a_failed_unit_writes_nothing_and_a_quiet_pull_keeps_units_json() {
+    let home = temp_home("pullfail");
+    let (wt, _project) = worktree(&home, "wt");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt));
+    let r = start(&home, &wt.join("default.project.json"));
+    let place = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = place.lock().unwrap();
+        build_plinth(&mut p);
+        let ws = p.at("Workspace");
+        let model = p.dom.insert(ws, InstanceBuilder::new("Model").with_name("Crate"));
+        p.dom.insert(model, part("Lid", [9.0, 1.0, 0.0], [150, 100, 50]));
+    }
+    let _p = Plugin::run(&r.base, &connect(&r, "a", &["world"]), place.clone());
+    for path in ["Workspace.Plinth", "Workspace.Crate"] {
+        let (code, v, _) = cli(&r, &wt, &["world", "add", path]);
+        assert_eq!(code, 0, "{v}");
+    }
+    // units.json in a person's order (not gate's sorted one)
+    let units_file = wt.join("world").join("units.json");
+    let mut list: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&units_file).unwrap()).unwrap();
+    assert_eq!(list.len(), 2);
+    list.reverse();
+    let reordered = format!("[
+{}
+]
+", list.iter().map(|u| format!("  {u}")).collect::<Vec<_>>().join(",
+"));
+    std::fs::write(&units_file, &reordered).unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "units"]);
+    // a pull with nothing changed in the copy touches nothing, units.json's order included
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "", "{v}");
+    // an edit to the plinth, and the crate's serialization arrives unreadable: nothing is written
+    place.lock().unwrap().set("Workspace.Plinth.Base", "Anchored", Variant::Bool(false));
+    place.lock().unwrap().garble.insert("crate".into());
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!(code, 1, "{v}");
+    let state = |id: &str| units(&v).iter().find(|u| u["id"] == id).unwrap()["state"].as_str().unwrap().to_string();
+    assert_eq!((state("plinth"), state("crate")), ("notWritten".into(), "failed".into()), "{v}");
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "", "{v}");
+    // once it reads, the edit arrives
+    place.lock().unwrap().garble.clear();
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(state_of(&v, "plinth"), "pulled");
+    assert_eq!(git(&wt, &["status", "--porcelain", "--", "world/units.json"]), "", "units.json keeps its order");
+}
+
+fn state_of(v: &Value, id: &str) -> String {
+    units(v).iter().find(|u| u["id"] == id).unwrap()["state"].as_str().unwrap().to_string()
 }
 
 #[test]

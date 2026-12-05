@@ -183,6 +183,11 @@ impl Tree {
             return Some(String::new());
         }
         let i = self.node_of_ref(r)?;
+        // a target inside a derived subtree is Studio's to remake (a ProceduralModel's
+        // PrimaryPart in its GeneratedFolder): it compares as nil, never as an edit
+        if self.nodes[i].derived {
+            return Some(String::new());
+        }
         Some(self.nodes[i].gid.clone().unwrap_or_else(|| format!("path:{}", self.path(i))))
     }
 
@@ -236,6 +241,14 @@ impl Tree {
             }
             map.insert(i, nodes.len());
             let mut c = n.clone();
+            // references into derived subtrees go with them (see `ref_key`)
+            for v in c.props.values_mut() {
+                if let Variant::Ref(r) = v {
+                    if self.node_of_ref(r).is_some_and(|t| self.nodes[t].derived) {
+                        *v = Variant::Ref(Ref::none());
+                    }
+                }
+            }
             c.parent = n.parent.and_then(|p| map.get(&p).copied());
             c.children = vec![];
             if let Some(p) = c.parent {
@@ -328,6 +341,11 @@ mod tests {
     /// A ProceduralModel unit: a generator ref to a module outside it, a GeneratedFolder holding
     /// `generated` parts at height `y`, and a hand-placed part.
     fn unit(generated: usize, y: f32, size: f32) -> Vec<u8> {
+        unit_with(generated, y, size, false)
+    }
+
+    /// [`unit`], with the model's PrimaryPart on its first generated part when `primary`.
+    fn unit_with(generated: usize, y: f32, size: f32, primary: bool) -> Vec<u8> {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.root_ref();
         let module = dom.insert(root, InstanceBuilder::new("ModuleScript").with_name("Gen"));
@@ -343,6 +361,13 @@ mod tests {
         for k in 0..generated {
             dom.insert(gf, InstanceBuilder::new("Part").with_name(format!("Board{k}")).with_property("CFrame", CFrame::new(Vector3::new(0.0, y + k as f32, 0.0), Matrix3::identity())));
         }
+        if primary && generated > 0 {
+            let first = dom.get_by_ref(gf).unwrap().children()[0];
+            dom.get_by_ref_mut(pm).unwrap().properties.insert("PrimaryPart".into(), Variant::Ref(first));
+        } else if primary {
+            // Studio writes it nil when the model has none
+            dom.get_by_ref_mut(pm).unwrap().properties.insert("PrimaryPart".into(), Variant::Ref(Ref::none()));
+        }
         dom.insert(
             pm,
             InstanceBuilder::new("Part").with_name("Sign").with_property("Attributes", Attributes::new().with(GATE_ID, "sign")).with_property("CFrame", CFrame::new(Vector3::new(1.0, 0.0, 0.0), Matrix3::identity())),
@@ -350,6 +375,23 @@ mod tests {
         let mut out = vec![];
         rbx_binary::to_writer(&mut out, &dom, &[pm]).unwrap();
         out
+    }
+
+    #[test]
+    fn references_into_derived_subtrees_compare_as_nil() {
+        // a ProceduralModel's PrimaryPart on a generated part: Studio remakes the part, so the
+        // reference comes and goes (nil in one copy, another part in the next) without an edit
+        let a = Tree::read(&unit_with(3, 0.0, 6.0, true)).unwrap();
+        assert!(matches!(a.nodes[0].props.get("PrimaryPart"), Some(Variant::Ref(r)) if !r.is_none()));
+        let b = Tree::read(&unit_with(0, 0.0, 6.0, true)).unwrap();
+        let c = Tree::read(&unit_with(5, 2.0, 6.0, true)).unwrap();
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_eq!(a.fingerprint(), c.fingerprint());
+        assert!(changes(&a.pruned(), &b.pruned()).is_empty(), "{:?}", changes(&a.pruned(), &b.pruned()));
+        assert!(changes(&b.pruned(), &c.pruned()).is_empty());
+        // a real edit still shows
+        let d = Tree::read(&unit_with(3, 0.0, 8.0, true)).unwrap();
+        assert_ne!(a.fingerprint(), d.fingerprint());
     }
 
     #[test]

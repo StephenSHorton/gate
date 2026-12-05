@@ -213,6 +213,8 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
     let rs = results(&report);
     let mut out = vec![];
     let mut warnings = vec![];
+    // nothing is written until every unit has read: a failed pull leaves the worktree as it was
+    let mut writes: Vec<PullWrite> = vec![];
     for u in picked {
         let file = world.unit_file(&u.id);
         let Some(r) = result_for(&rs, &u.id) else {
@@ -232,8 +234,14 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             out.push(json!({"id": u.id, "state": "refused", "refused": list, "error": format!("{} instance(s) hold an id another instance holds too; nothing was written", list.len())}));
             continue;
         }
-        let bytes = fetch_blob(port, job, &u.id)?;
-        let tree = Tree::read(&bytes).map_err(|e| format!("{label}'s serialization of {} didn't read: {e}", u.id))?;
+        let bytes = match fetch_blob(port, job, &u.id).and_then(|b| Tree::read(&b).map(|t| (b, t)).map_err(|e| format!("{label}'s serialization of {} didn't read: {e}", u.id))) {
+            Ok(x) => x,
+            Err(e) => {
+                out.push(json!({"id": u.id, "state": "failed", "error": e}));
+                continue;
+            }
+        };
+        let (bytes, tree) = bytes;
         if !tree.without_gid().is_empty() || !tree.duplicate_gids().is_empty() {
             out.push(json!({"id": u.id, "state": "failed", "error": format!(
                 "the serialization of {} has {} instance(s) without a GateId and {} duplicate id(s) after the pull (an instance changed during it?); pull again",
@@ -245,22 +253,28 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             Some((_, t)) => changes(&t.pruned(), &tree.pruned()),
             None => vec![json!({"kind": "added", "text": format!("{} [{}]: new unit, {} instances", tree.path(0), tree.nodes[0].class, tree.nodes.len())})],
         };
-        let same = old.as_ref().is_some_and(|(b, _)| *b == bytes);
-        if !same {
-            world.write_unit(&u.id, &bytes)?;
-        }
+        // the same bytes, or the same unit outside what Studio regenerates (derived subtrees,
+        // references into them): the file stays as it is, so a pull of an untouched unit is quiet
+        let same = old.as_ref().is_some_and(|(b, t)| *b == bytes || t.fingerprint() == tree.fingerprint());
         // references to outside the unit came out nil in the bytes: the plugin listed them
         let refs: Vec<OutRef> = match r.get("refs") {
             Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's references for {} didn't read ({e}); run gate plugin install", u.id))?,
             None => world.load_refs(&u.id)?,
         };
-        world.save_refs(&u.id, &refs)?;
+        let was = world.load_refs(&u.id)?;
+        let dropped: Vec<&OutRef> = was.iter().filter(|w| !refs.iter().any(|n| n.instance == w.instance && n.property == w.property)).collect();
+        for d in &dropped {
+            warnings.push(format!(
+                "{}: the copy's {} {} is empty, so the pull drops its recorded reference to {} (units/{}.refs.json). If the copy shouldn't have cleared it, set it again in the copy and pull, or keep main's refs file",
+                u.id, d.instance, d.property, d.target, u.id
+            ));
+        }
         // joints to outside the unit: serialization drops them whole, so the sidecar keeps them
         let joints: Vec<super::files::Joint> = match r.get("joints") {
             Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's joints for {} didn't read ({e}); run gate plugin install", u.id))?,
             None => world.load_joints(&u.id)?,
         };
-        world.save_joints(&u.id, &joints)?;
+        writes.push(PullWrite { id: u.id.clone(), bytes: (!same).then(|| bytes.clone()), refs: refs.clone(), joints: joints.clone() });
         for j in &joints {
             warnings.push(format!("{}: {} {} joins {} and {} across the unit's edge: it travels in units/{}.joints.json, not in the rbxm", u.id, j.class, j.name, j.part0, j.part1, u.id));
         }
@@ -283,7 +297,30 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             "instances": tree.nodes.len(), "idsSet": r["idsSet"], "changes": texts(&changed), "refs": refs, "joints": joints, "derived": tree.derived_count(),
         }));
     }
+    if out.iter().any(|u| u["state"] == "failed") {
+        for u in out.iter_mut().filter(|u| matches!(u["state"].as_str(), Some("pulled" | "unchanged"))) {
+            u["state"] = json!("notWritten");
+            u["error"] = json!("read fine, but another unit failed, so the pull wrote nothing; fix that and pull again");
+        }
+        return Ok((out, warnings));
+    }
+    for w in &writes {
+        if let Some(b) = &w.bytes {
+            world.write_unit(&w.id, b)?;
+        }
+        world.save_refs(&w.id, &w.refs)?;
+        world.save_joints(&w.id, &w.joints)?;
+    }
     Ok((out, warnings))
+}
+
+/// What a pull writes for one unit once every unit has read.
+struct PullWrite {
+    id: String,
+    /// `None`: the file stays (same bytes, or the same unit outside what Studio regenerates).
+    bytes: Option<Vec<u8>>,
+    refs: Vec<OutRef>,
+    joints: Vec<super::files::Joint>,
 }
 
 fn exit_of(units: &[Value]) -> i32 {
@@ -357,7 +394,9 @@ pub fn pull(ctx: &Ctx, ids: &[String], from_shared: bool) -> Out {
         let picked = pick(&decls, ids)?;
         let copy = copy_for(ctx)?;
         let (units, mut warnings) = pull_units(ctx.port, &copy, &world, &mut decls, &picked, false)?;
-        world.save_units(&decls)?;
+        if !units.iter().any(|u| u["state"] == "failed") {
+            world.save_units(&decls)?;
+        }
         warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
         let code = exit_of(&units);
         let text = units_text("pull", &units, &warnings);
