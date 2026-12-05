@@ -5,9 +5,12 @@
 -- Delivery: polls gate serve for pushes and applies them script by script. Every write is a
 -- compare-and-swap: it lands only if the script's text is still exactly what gate saw, so a
 -- teammate's edit is never overwritten (gate merged it in already, or refused that script).
--- Gate only ever deletes scripts it stamped and whose text it saw, and empty folders it created
+-- Gate only ever deletes scripts it stamped and whose text it saw, and empty containers it created
 -- (marked GateFolder) that carry nothing else. A swap (an index file appeared or went, or a
 -- script changed class) replaces one of gate's own instances and moves its children across.
+-- Properties (protocol 8): a props op sets properties, attributes and tags, each a compare-and-
+-- swap against what gate last delivered, kept in the GateProps attribute; the plugin reports
+-- which of those Studio now holds differently, so gate serve keeps or refuses a person's edit.
 --
 -- On by default: it connects whenever a gate serve is running, and stays quiet when none is.
 -- In the real place the Gate toolbar button (Plugins tab) opens the Gate panel, whose switch
@@ -224,10 +227,12 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 	return
 end
 
-local PROTOCOL = 7
+local PROTOCOL = 8
 local STAMP = "GateHash"
 -- Set on every container gate creates (or adopts): gate may delete it again once it is empty.
 local DIR_MARK = "GateFolder"
+-- Set on every instance gate delivered properties, attributes or tags to: what it delivered.
+local PROPS = "GateProps"
 -- Studio refuses .Source assignments of this many characters or more; UpdateSourceAsync takes them.
 local SOURCE_LIMIT = 200000
 local POLL_SECONDS = 0.5
@@ -337,36 +342,317 @@ local function chainOf(s: Instance): ({ any }?, string?)
 	return chain, table.concat(keyParts, "\0")
 end
 
+local function num(x: any): number
+	if type(x) == "number" then
+		return x
+	elseif x == "inf" then
+		return math.huge
+	elseif x == "-inf" then
+		return -math.huge
+	elseif x == "nan" then
+		return 0 / 0
+	end
+	return assert(tonumber(x), "not a number: " .. tostring(x))
+end
+
+-- A tagged value (see src/world/value.rs) as a Luau value; refs through `live` (GateId -> the
+-- copy's instance).
+local function decodeValue(tv: any, live: { [string]: Instance }): any
+	if tv == nil then
+		return nil
+	end
+	local t, v = tv.t, tv.v
+	if t == "bool" or t == "str" or t == "int" then
+		return v
+	elseif t == "num" then
+		return num(v)
+	elseif t == "content" then
+		return if v == nil then Content.none else Content.fromUri(v)
+	elseif t == "V2" then
+		return Vector2.new(num(v[1]), num(v[2]))
+	elseif t == "V3" then
+		return Vector3.new(num(v[1]), num(v[2]), num(v[3]))
+	elseif t == "V2i16" then
+		return Vector2int16.new(v[1], v[2])
+	elseif t == "V3i16" then
+		return Vector3int16.new(v[1], v[2], v[3])
+	elseif t == "CF" then
+		local c = {}
+		for i = 1, 12 do
+			c[i] = num(v[i])
+		end
+		return CFrame.new(table.unpack(c))
+	elseif t == "C3" then
+		return Color3.new(num(v[1]), num(v[2]), num(v[3]))
+	elseif t == "C3u8" then
+		return Color3.fromRGB(v[1], v[2], v[3])
+	elseif t == "BC" then
+		return BrickColor.new(v)
+	elseif t == "enum" then
+		return (Enum :: any)[tv.e]:FromValue(v)
+	elseif t == "UD" then
+		return UDim.new(num(v[1]), v[2])
+	elseif t == "UD2" then
+		return UDim2.new(num(v[1]), v[2], num(v[3]), v[4])
+	elseif t == "Rect" then
+		return Rect.new(num(v[1]), num(v[2]), num(v[3]), num(v[4]))
+	elseif t == "NR" then
+		return NumberRange.new(num(v[1]), num(v[2]))
+	elseif t == "NS" then
+		local k = {}
+		for _, p in v do
+			table.insert(k, NumberSequenceKeypoint.new(num(p[1]), num(p[2]), num(p[3])))
+		end
+		return NumberSequence.new(k)
+	elseif t == "CS" then
+		local k = {}
+		for _, p in v do
+			table.insert(k, ColorSequenceKeypoint.new(num(p[1]), Color3.new(num(p[2]), num(p[3]), num(p[4]))))
+		end
+		return ColorSequence.new(k)
+	elseif t == "Font" then
+		return Font.new(v[1], Enum.FontWeight:FromValue(v[2]), Enum.FontStyle:FromValue(v[3]))
+	elseif t == "PP" then
+		if v == nil then
+			return nil
+		end
+		local ok, pp = pcall(PhysicalProperties.new, num(v[1]), num(v[2]), num(v[3]), num(v[4]), num(v[5]), num(v[6]))
+		return if ok then pp else PhysicalProperties.new(num(v[1]), num(v[2]), num(v[3]), num(v[4]), num(v[5]))
+	elseif t == "ref" then
+		if v == nil then
+			return nil
+		end
+		return assert(live[v], "the reference target " .. tostring(v) .. " isn't in the copy's unit")
+	elseif t == "tags" then
+		return v or {}
+	end
+	error("unknown value type " .. tostring(t), 0)
+end
+
+local function keypointsSame(a: any, b: any, fields: { string }): boolean
+	if #a.Keypoints ~= #b.Keypoints then
+		return false
+	end
+	for i, k in a.Keypoints do
+		for _, f in fields do
+			if k[f] ~= b.Keypoints[i][f] then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+-- Whether `cur` (read from Studio) is exactly what the tagged `tv` describes (`want` decoded).
+local function sameAs(cur: any, tv: any, want: any): boolean
+	local t = tv.t
+	if t == "any" then
+		return true
+	elseif t == "C3u8" then
+		return typeof(cur) == "Color3" and math.round(cur.R * 255) == tv.v[1] and math.round(cur.G * 255) == tv.v[2] and math.round(cur.B * 255) == tv.v[3]
+	elseif t == "enum" then
+		return typeof(cur) == "EnumItem" and cur.Value == tv.v
+	elseif t == "num" then
+		return cur == want or (cur ~= cur and want ~= want)
+	elseif t == "content" then
+		return typeof(cur) == "Content" and cur.Uri == want.Uri
+	elseif t == "NS" then
+		return typeof(cur) == "NumberSequence" and keypointsSame(cur, want, { "Time", "Value", "Envelope" })
+	elseif t == "CS" then
+		return typeof(cur) == "ColorSequence" and keypointsSame(cur, want, { "Time", "Value" })
+	elseif t == "PP" then
+		if cur == nil or want == nil then
+			return cur == want
+		end
+		return cur.Density == want.Density and cur.Friction == want.Friction and cur.Elasticity == want.Elasticity
+			and cur.FrictionWeight == want.FrictionWeight and cur.ElasticityWeight == want.ElasticityWeight
+	elseif t == "Font" then
+		return typeof(cur) == "Font" and cur.Family == want.Family and cur.Weight == want.Weight and cur.Style == want.Style
+	elseif t == "tags" then
+		return type(cur) == "table" and table.concat(cur, "\0") == table.concat(want, "\0")
+	end
+	return cur == want
+end
+
+
+-- Delivered properties (protocol 8, docs/design/models.md). PROPS holds JSON {key: tagged base}:
+-- a property by name, an attribute as "@Name", the tag set as "Tags"; a long string's base is
+-- {t = "hash"} (gate serve compares those itself, from the text this plugin reports).
+local function propsOf(i: Instance): { [string]: any }?
+	local raw = i:GetAttribute(PROPS)
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local ok, t = pcall(HttpService.JSONDecode, HttpService, raw)
+	return if ok and type(t) == "table" then t else nil
+end
+
+-- A key's live value (tags sorted).
+local function readKey(i: Instance, key: string): (boolean, any)
+	if key == "Tags" then
+		local t = i:GetTags()
+		table.sort(t)
+		return true, t
+	elseif string.sub(key, 1, 1) == "@" then
+		return true, i:GetAttribute(string.sub(key, 2))
+	end
+	return pcall(function()
+		return (i :: any)[key]
+	end)
+end
+
+-- Sets a key (tags: exactly the list given).
+local function writeKey(i: Instance, key: string, value: any)
+	if key == "Tags" then
+		local keep = {}
+		for _, t in value do
+			keep[t] = true
+		end
+		for _, t in i:GetTags() do
+			if not keep[t] then
+				i:RemoveTag(t)
+			end
+		end
+		for _, t in value do
+			if not i:HasTag(t) then
+				i:AddTag(t)
+			end
+		end
+	elseif string.sub(key, 1, 1) == "@" then
+		i:SetAttribute(string.sub(key, 2), value)
+	else
+		(i :: any)[key] = value
+	end
+end
+
+-- Whether `cur` is what the tagged `tv` describes; anything that can't be compared isn't.
+local function sameTagged(cur: any, tv: any): boolean
+	local ok, same = pcall(function()
+		return sameAs(cur, tv, decodeValue(tv, {}))
+	end)
+	return ok and same == true
+end
+
+-- Two Luau values read from instances (a fresh one's default and a live one).
+local function sameLuau(a: any, b: any): boolean
+	if type(a) == "table" and type(b) == "table" then
+		return table.concat(a, "\0") == table.concat(b, "\0")
+	end
+	return a == b or (a ~= a and b ~= b)
+end
+
+-- The keys of `i`'s stamp Studio holds differently now (hash keys are serve's to compare).
+local function editedKeys(i: Instance, stamp: { [string]: any }): { string }
+	local edited = {}
+	for k, tv in stamp do
+		if type(tv) ~= "table" or tv.t ~= "hash" then
+			local okRead, cur = readKey(i, k)
+			if not okRead or not sameTagged(cur, tv) then
+				table.insert(edited, k)
+			end
+		end
+	end
+	table.sort(edited)
+	return edited
+end
+
+-- `editedKeys` but the keys `op.dropEdited` lists (edits gate serve saw and --force drops).
+local function editedBeyond(i: Instance, op: any): { string }
+	local drop = {}
+	for _, k in (if type(op.dropEdited) == "table" then op.dropEdited else {}) do
+		drop[k] = true
+	end
+	local out = {}
+	for _, k in editedKeys(i, propsOf(i) or {}) do
+		if not drop[k] then
+			table.insert(out, k)
+		end
+	end
+	return out
+end
+
+-- What a scripts post says about `i`'s stamp, and a key that changes whenever that does.
+local function propsReport(i: Instance): (any?, string)
+	local raw = i:GetAttribute(PROPS)
+	if type(raw) ~= "string" then
+		return nil, ""
+	end
+	local stamp = propsOf(i) or {}
+	local edited = editedKeys(i, stamp)
+	local texts, textKeys = nil, {}
+	for k, tv in stamp do
+		if type(tv) == "table" and tv.t == "hash" then
+			local okRead, cur = readKey(i, k)
+			if okRead and type(cur) == "string" then
+				texts = texts or {}
+				texts[k] = cur
+				table.insert(textKeys, k .. "=" .. cur)
+			end
+		end
+	end
+	table.sort(textKeys)
+	return { stamp = raw, edited = edited, texts = texts }, raw .. "\0" .. table.concat(edited, ",") .. "\0" .. table.concat(textKeys, "\0")
+end
+
+-- Attributes or tags on `i` other than `mark`, PROPS and what PROPS lists: things gate never set.
+local function extrasBeyond(i: Instance, mark: string): boolean
+	local stamp = propsOf(i) or {}
+	for name in i:GetAttributes() do
+		if name ~= mark and name ~= PROPS and stamp["@" .. name] == nil then
+			return true
+		end
+	end
+	local mine = {}
+	local tags = stamp.Tags
+	if type(tags) == "table" and type(tags.v) == "table" then
+		for _, t in tags.v do
+			mine[t] = true
+		end
+	end
+	for _, t in i:GetTags() do
+		if not mine[t] then
+			return true
+		end
+	end
+	return false
+end
+
 local function track(i: Instance)
 	if isScript(i) then
 		tracked[i] = true
-	elseif i:GetAttribute(DIR_MARK) == true then
+	elseif i:GetAttribute(DIR_MARK) == true or i:GetAttribute(PROPS) ~= nil then
 		folders[i] = true
 	end
 end
 
--- Attributes (other than DIR_MARK) or tags: things gate never sets on a container.
-local function hasExtras(i: Instance): boolean
-	for name in i:GetAttributes() do
-		if name ~= DIR_MARK then
-			return true
+-- The first look at a root: what `track` picks up later (a person's instance gate delivered
+-- values to carries PROPS but no DIR_MARK, and must be reported after a restart too).
+local function scanRoot(svc: Instance)
+	for _, d in svc:GetDescendants() do
+		track(d)
+		if isScript(d) then
+			chainOf(d) -- hands out ids in Studio's child order
 		end
 	end
-	return #i:GetTags() > 0
+end
+
+-- Attributes or tags gate didn't set on a container (it sets DIR_MARK, PROPS and what PROPS lists).
+local function hasExtras(i: Instance): boolean
+	return extrasBeyond(i, DIR_MARK)
 end
 
 local function isGateFolder(i: Instance): boolean
 	return i.ClassName == "Folder" and i:GetAttribute(DIR_MARK) == true
 end
 
--- Whether a folder holds or carries something gate didn't write. Scripts don't count: gate
--- serve sees those itself.
+-- Whether a folder holds or carries something gate didn't write. Scripts and containers gate
+-- marked don't count: gate serve sees those itself.
 local function foreignOf(f: Instance): boolean
 	if hasExtras(f) then
 		return true
 	end
 	for _, c in f:GetChildren() do
-		if not isScript(c) and not isGateFolder(c) then
+		if not isScript(c) and c:GetAttribute(DIR_MARK) ~= true then
 			return true
 		end
 	end
@@ -729,6 +1015,8 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 			end)
 			local stamp = s:GetAttribute(STAMP)
 			stamp = if type(stamp) == "string" then stamp else nil
+			local props, propsKey = propsReport(s)
+			key = (key :: string) .. "\0p:" .. propsKey
 			-- a push that finds Studio already holding its text changes only the stamp: send that too
 			if okSrc and (src ~= sentSource[s] or key ~= sentKey[s] or (stamp or false) ~= sentStamp[s]) then
 				table.insert(batch, {
@@ -737,6 +1025,7 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 					runContext = runContextOf(s),
 					stamp = stamp,
 					source = src,
+					props = props,
 				})
 				table.insert(insts, s)
 				table.insert(keys, key :: string)
@@ -775,6 +1064,7 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 			local gate = f:GetAttribute(DIR_MARK) == true
 			local foreign = foreignOf(f)
 			local extras = hasExtras(f)
+			local props, propsKey = propsReport(f)
 			local fkey = (key :: string)
 				.. "\0g:"
 				.. tostring(gate)
@@ -782,10 +1072,12 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 				.. tostring(foreign)
 				.. "\0x:"
 				.. tostring(extras)
+				.. "\0p:"
+				.. propsKey
 			if fkey ~= sentFolderKey[f] then
 				table.insert(
 					folderBatch,
-					{ id = idOf(f), chain = chain, gate = gate, foreign = foreign, extras = extras }
+					{ id = idOf(f), chain = chain, gate = gate, foreign = foreign, extras = extras, props = props }
 				)
 				table.insert(folderInsts, f)
 				table.insert(folderKeys, fkey)
@@ -829,14 +1121,15 @@ local function sourceOf(s: Instance): string?
 	return if ok then src else nil
 end
 
--- Whether gate wrote `c`: stamped (mark STAMP), marked (mark DIR_MARK), or either (no mark).
+-- Whether gate wrote `c`: stamped (mark STAMP), marked (mark DIR_MARK), or any of those or
+-- PROPS (no mark).
 local function gateOwned(c: Instance, mark: string?): boolean
 	if mark == STAMP then
 		return c:GetAttribute(STAMP) ~= nil
 	elseif mark == DIR_MARK then
 		return c:GetAttribute(DIR_MARK) == true
 	end
-	return c:GetAttribute(STAMP) ~= nil or c:GetAttribute(DIR_MARK) == true
+	return c:GetAttribute(STAMP) ~= nil or c:GetAttribute(DIR_MARK) == true or c:GetAttribute(PROPS) ~= nil
 end
 
 -- The child named `name`; when several share it, the one carrying `mark` (a script op looks
@@ -914,6 +1207,10 @@ local function swapBlocker(op: any, old: Instance, parent: Instance): string?
 	if old.ClassName ~= op.from then
 		return "is a " .. old.ClassName .. " in Studio, not a " .. tostring(op.from)
 	end
+	local edited = editedBeyond(old, op)
+	if #edited > 0 then
+		return table.concat(edited, ", ") .. " edited in Studio since gate set it"
+	end
 	if op.from == "Folder" then
 		if old:GetAttribute(DIR_MARK) ~= true then
 			return "gate didn't create it"
@@ -926,13 +1223,8 @@ local function swapBlocker(op: any, old: Instance, parent: Instance): string?
 	if sourceOf(old) ~= op.expect then
 		return "changed in Studio since gate looked"
 	end
-	for name in old:GetAttributes() do
-		if name ~= STAMP then
-			return "has attributes gate didn't set"
-		end
-	end
-	if #old:GetTags() > 0 then
-		return "has tags gate didn't set"
+	if extrasBeyond(old, STAMP) then
+		return "has attributes or tags gate didn't set"
 	end
 	-- An open document can hold text .Source doesn't show yet: never replace it.
 	local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, old)
@@ -955,9 +1247,10 @@ local function applyOp(op: any): (string?, boolean?)
 			if there.ClassName ~= op.class then
 				return "is a " .. there.ClassName .. " in Studio, not a " .. tostring(op.class)
 			end
-			-- Take over an unmarked one that holds only gate's things (made by gate 0.2.x);
-			-- anything else stays someone else's. Either way report it from now on.
-			if there:GetAttribute(DIR_MARK) ~= true and adoptable(there) then
+			-- Take over an unmarked Folder that holds only gate's things (made by gate 0.2.x);
+			-- anything else stays someone else's (since gate deletes containers of any class it
+			-- marked, a person's StringValue or RemoteEvent is never marked). Either way report it.
+			if there:GetAttribute(DIR_MARK) ~= true and there.ClassName == "Folder" and adoptable(there) then
 				there:SetAttribute(DIR_MARK, true)
 			end
 			folders[there] = true
@@ -1087,10 +1380,19 @@ local function applyOp(op: any): (string?, boolean?)
 		if sourceOf(inst) ~= op.expect then
 			return "changed in Studio since gate looked"
 		end
-		-- Empty folders left by deeper deletes go with it; anything else under it stays.
+		local edited = editedBeyond(inst, op)
+		if #edited > 0 then
+			return table.concat(edited, ", ") .. " edited in Studio since gate set it"
+		end
+		-- Plain empty folders (gate 0.2.x left them unmarked) go with it; anything else under it
+		-- stays, so it does too: a folder gate marked is still there only because serve kept it
+		-- or its rmdir just failed, and attributes or tags are someone's.
 		for _, d in inst:GetDescendants() do
 			if d.ClassName ~= "Folder" then
 				return "has children gate didn't write"
+			end
+			if next(d:GetAttributes()) ~= nil or #d:GetTags() > 0 then
+				return d.Name .. " under it stays"
 			end
 		end
 		-- An open document can hold text .Source doesn't show yet: never delete under it.
@@ -1108,8 +1410,13 @@ local function applyOp(op: any): (string?, boolean?)
 		if inst:GetAttribute(DIR_MARK) ~= true then
 			return "gate didn't create it"
 		end
-		if inst.ClassName ~= "Folder" then
-			return "is a " .. inst.ClassName .. ", not a Folder"
+		local want = if type(op.class) == "string" then op.class else "Folder"
+		if inst.ClassName ~= want then
+			return "is a " .. inst.ClassName .. ", not a " .. want
+		end
+		local edited = editedKeys(inst, propsOf(inst) or {})
+		if #edited > 0 then
+			return table.concat(edited, ", ") .. " edited in Studio since gate looked"
 		end
 		-- Checked and destroyed with no yield in between, so nothing can land in it meanwhile.
 		if #inst:GetChildren() > 0 then
@@ -1176,6 +1483,89 @@ local function applyOp(op: any): (string?, boolean?)
 			(new :: any).Enabled = (old :: any).Enabled
 		end
 		return replaceWith(old, new, name)
+	elseif op.op == "props" then
+		local inst, why = resolve(path, #path, nil)
+		if not inst then
+			return why
+		end
+		if inst.ClassName ~= op.class then
+			return "is a " .. inst.ClassName .. " in Studio, not a " .. tostring(op.class)
+		end
+		-- a fresh instance of the class gives a property's default, for keys gate has no base for
+		local fresh: Instance? = nil
+		local function default(key: string): (boolean, any)
+			if key == "Tags" then
+				return true, {}
+			elseif string.sub(key, 1, 1) == "@" then
+				return true, nil
+			end
+			if not fresh then
+				local okNew, f = pcall(Instance.new, op.class)
+				if not okNew then
+					return false, nil
+				end
+				fresh = f
+			end
+			return readKey(fresh :: Instance, key)
+		end
+		-- check every key first; nothing is written unless all pass
+		local writes = {}
+		local blocked: string? = nil
+		for _, s in op.set do
+			local okRead, cur = readKey(inst, s.key)
+			if not okRead then
+				blocked = "can't read " .. tostring(s.key)
+				break
+			end
+			local want = decodeValue(s.value, {})
+			local e = s.expect
+			if e.t == "new" then
+				if not op.adopt and not sameAs(cur, s.value, want) then
+					local okDef, def = default(s.key)
+					if not okDef or not sameLuau(cur, def) then
+						blocked = s.key .. " is already set in Studio and gate didn't set it (gate push --adopt sets it)"
+						break
+					end
+				end
+			elseif e.t ~= "any" and not sameTagged(cur, e) then
+				blocked = s.key .. " changed in Studio since gate looked"
+				break
+			end
+			table.insert(writes, { key = s.key, value = want, old = cur })
+		end
+		if not blocked then
+			for _, u in op.unset do
+				local okRead, cur = readKey(inst, u.key)
+				if not okRead or not sameTagged(cur, u.expect) then
+					blocked = u.key .. " changed in Studio since gate looked"
+					break
+				end
+				table.insert(writes, { key = u.key, value = nil, old = cur })
+			end
+		end
+		if fresh then
+			fresh:Destroy()
+		end
+		if blocked then
+			return blocked
+		end
+		-- write every key with no yield in between; a failure puts back what was written
+		local done = {}
+		for _, w in writes do
+			local okSet, setErr = pcall(writeKey, inst, w.key, w.value)
+			if not okSet then
+				for j = #done, 1, -1 do
+					pcall(writeKey, inst, done[j].key, done[j].old)
+				end
+				return "couldn't set " .. w.key .. ": " .. cleanMessage(setErr)
+			end
+			table.insert(done, w)
+		end
+		inst:SetAttribute(PROPS, if op.stamp == "{}" then nil else op.stamp)
+		if not isScript(inst) then
+			folders[inst] = true
+		end
+		return nil
 	end
 	return "unknown op " .. tostring(op.op)
 end
@@ -1551,134 +1941,6 @@ local function byGid(root: Instance): { [string]: Instance }
 		end
 	end)
 	return m
-end
-
-local function num(x: any): number
-	if type(x) == "number" then
-		return x
-	elseif x == "inf" then
-		return math.huge
-	elseif x == "-inf" then
-		return -math.huge
-	elseif x == "nan" then
-		return 0 / 0
-	end
-	return assert(tonumber(x), "not a number: " .. tostring(x))
-end
-
--- A tagged value (see src/world/value.rs) as a Luau value; refs through `live` (GateId -> the
--- copy's instance).
-local function decodeValue(tv: any, live: { [string]: Instance }): any
-	if tv == nil then
-		return nil
-	end
-	local t, v = tv.t, tv.v
-	if t == "bool" or t == "str" or t == "int" then
-		return v
-	elseif t == "num" then
-		return num(v)
-	elseif t == "content" then
-		return if v == nil then Content.none else Content.fromUri(v)
-	elseif t == "V2" then
-		return Vector2.new(num(v[1]), num(v[2]))
-	elseif t == "V3" then
-		return Vector3.new(num(v[1]), num(v[2]), num(v[3]))
-	elseif t == "V2i16" then
-		return Vector2int16.new(v[1], v[2])
-	elseif t == "V3i16" then
-		return Vector3int16.new(v[1], v[2], v[3])
-	elseif t == "CF" then
-		local c = {}
-		for i = 1, 12 do
-			c[i] = num(v[i])
-		end
-		return CFrame.new(table.unpack(c))
-	elseif t == "C3" then
-		return Color3.new(num(v[1]), num(v[2]), num(v[3]))
-	elseif t == "C3u8" then
-		return Color3.fromRGB(v[1], v[2], v[3])
-	elseif t == "BC" then
-		return BrickColor.new(v)
-	elseif t == "enum" then
-		return (Enum :: any)[tv.e]:FromValue(v)
-	elseif t == "UD" then
-		return UDim.new(num(v[1]), v[2])
-	elseif t == "UD2" then
-		return UDim2.new(num(v[1]), v[2], num(v[3]), v[4])
-	elseif t == "Rect" then
-		return Rect.new(num(v[1]), num(v[2]), num(v[3]), num(v[4]))
-	elseif t == "NR" then
-		return NumberRange.new(num(v[1]), num(v[2]))
-	elseif t == "NS" then
-		local k = {}
-		for _, p in v do
-			table.insert(k, NumberSequenceKeypoint.new(num(p[1]), num(p[2]), num(p[3])))
-		end
-		return NumberSequence.new(k)
-	elseif t == "CS" then
-		local k = {}
-		for _, p in v do
-			table.insert(k, ColorSequenceKeypoint.new(num(p[1]), Color3.new(num(p[2]), num(p[3]), num(p[4]))))
-		end
-		return ColorSequence.new(k)
-	elseif t == "Font" then
-		return Font.new(v[1], Enum.FontWeight:FromValue(v[2]), Enum.FontStyle:FromValue(v[3]))
-	elseif t == "PP" then
-		if v == nil then
-			return nil
-		end
-		local ok, pp = pcall(PhysicalProperties.new, num(v[1]), num(v[2]), num(v[3]), num(v[4]), num(v[5]), num(v[6]))
-		return if ok then pp else PhysicalProperties.new(num(v[1]), num(v[2]), num(v[3]), num(v[4]), num(v[5]))
-	elseif t == "ref" then
-		if v == nil then
-			return nil
-		end
-		return assert(live[v], "the reference target " .. tostring(v) .. " isn't in the copy's unit")
-	end
-	error("unknown value type " .. tostring(t), 0)
-end
-
-local function keypointsSame(a: any, b: any, fields: { string }): boolean
-	if #a.Keypoints ~= #b.Keypoints then
-		return false
-	end
-	for i, k in a.Keypoints do
-		for _, f in fields do
-			if k[f] ~= b.Keypoints[i][f] then
-				return false
-			end
-		end
-	end
-	return true
-end
-
--- Whether `cur` (read from Studio) is exactly what the tagged `tv` describes (`want` decoded).
-local function sameAs(cur: any, tv: any, want: any): boolean
-	local t = tv.t
-	if t == "any" then
-		return true
-	elseif t == "C3u8" then
-		return typeof(cur) == "Color3" and math.round(cur.R * 255) == tv.v[1] and math.round(cur.G * 255) == tv.v[2] and math.round(cur.B * 255) == tv.v[3]
-	elseif t == "enum" then
-		return typeof(cur) == "EnumItem" and cur.Value == tv.v
-	elseif t == "num" then
-		return cur == want or (cur ~= cur and want ~= want)
-	elseif t == "content" then
-		return typeof(cur) == "Content" and cur.Uri == want.Uri
-	elseif t == "NS" then
-		return typeof(cur) == "NumberSequence" and keypointsSame(cur, want, { "Time", "Value", "Envelope" })
-	elseif t == "CS" then
-		return typeof(cur) == "ColorSequence" and keypointsSame(cur, want, { "Time", "Value" })
-	elseif t == "PP" then
-		if cur == nil or want == nil then
-			return cur == want
-		end
-		return cur.Density == want.Density and cur.Friction == want.Friction and cur.Elasticity == want.Elasticity
-			and cur.FrictionWeight == want.FrictionWeight and cur.ElasticityWeight == want.ElasticityWeight
-	elseif t == "Font" then
-		return typeof(cur) == "Font" and cur.Family == want.Family and cur.Weight == want.Weight and cur.Style == want.Style
-	end
-	return cur == want
 end
 
 local function gidOf(i: Instance?): string?
@@ -2379,14 +2641,7 @@ local function start()
 		button:SetActive(true)
 	end
 	for _, svc in rootList do
-		for _, d in svc:GetDescendants() do
-			if isScript(d) then
-				tracked[d] = true
-				chainOf(d) -- hands out ids in Studio's child order
-			elseif d:GetAttribute(DIR_MARK) == true then
-				folders[d] = true
-			end
-		end
+		scanRoot(svc)
 		table.insert(connections, svc.DescendantAdded:Connect(track))
 		table.insert(connections, svc.DescendantAdded:Connect(noteEdit))
 		table.insert(connections, svc.DescendantRemoving:Connect(noteEdit))

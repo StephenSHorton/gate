@@ -173,6 +173,27 @@
 //!   events.
 //! - Job reports (`gate push --json`, `gate status`) gain `queuedAt` and `finishedAt` (unix
 //!   seconds; `finishedAt` null while in flight). Additive.
+//!
+//! Protocol 8 adds properties (design `docs/design/models.md`):
+//! - `ScriptMsg` and `FolderMsg` gain `props: {stamp, edited, texts?}` for an instance carrying
+//!   `GateProps`: the raw attribute, the keys whose live value isn't the stamped base, and the
+//!   live text of keys stamped by hash. The plugin reports every instance carrying `GateProps` as
+//!   a folder (unless it is a script).
+//! - Op `props {path, class, set: [{key, value, expect}], unset: [{key, expect}], stamp, adopt}`:
+//!   checks every expect (a tagged value; `{"t": "new"}`: Studio holds `value` or the class
+//!   default, or `adopt`; `{"t": "any"}`), then writes every key with no yield between, then sets
+//!   `GateProps` to `stamp` (removes it for `{}`). Keys: property name, `@attribute`, `Tags`.
+//! - `rmdir {path, class}` deletes a container of any class carrying `GateFolder` (not only a
+//!   Folder), only when none of its `GateProps` keys is edited.
+//! - `swap` and `del` refuse an instance with an edited `GateProps` key, except keys listed in
+//!   their `dropEdited` (the edits serve saw and `--force` drops; absent: none). `del` also
+//!   refuses a script with anything under it but plain Folders carrying no attribute or tag.
+//! - The first scan reports every container carrying `GateFolder` or `GateProps`, like later
+//!   additions.
+//! - `GateProps`, the attributes it lists and the tags in its `Tags` are gate's own: they don't
+//!   count as `extras` or `foreign`, and don't stop a swap or an adopt.
+//! - Push reports gain `skipped`: project files gate didn't deliver (`.rbxm`, `.csv`, ...) and
+//!   services whose `$properties` it didn't (`Lighting ($properties)`).
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -361,6 +382,8 @@ pub struct Job {
     pub refused: Vec<Refusal>,
     pub unchanged: usize,
     pub merged: Vec<String>,
+    /// Project files (and service `$properties`) the push didn't deliver.
+    pub skipped: Vec<String>,
     pub state: JobState,
     pub sent_at: Option<Instant>,
     /// The plugin session the ops went to; its report is accepted even after gate gave up.
@@ -469,7 +492,8 @@ fn op_path(op: &Op) -> String {
     op.path().join(".")
 }
 
-/// What an op will do, in words an agent can match on: dir, create, update, delete, rmdir or swap.
+/// What an op will do, in words an agent can match on: dir, create, update, delete, rmdir, swap or
+/// props.
 fn op_kind(op: &Op) -> &'static str {
     match op {
         Op::Dir { .. } => "dir",
@@ -478,6 +502,7 @@ fn op_kind(op: &Op) -> &'static str {
         Op::Del { .. } => "delete",
         Op::Rmdir { .. } => "rmdir",
         Op::Swap { .. } => "swap",
+        Op::Props { .. } => "props",
     }
 }
 
@@ -521,7 +546,7 @@ impl Job {
             "target": self.target.to_string(), "copy": self.target.copy(),
             "ops": self.ops.len(), "applied": applied,
             "failed": failed, "refused": self.refused, "unchanged": self.unchanged + existed,
-            "merged": self.merged, "error": self.error, "project": self.project, "late": self.late,
+            "merged": self.merged, "skipped": self.skipped, "error": self.error, "project": self.project, "late": self.late,
             "queuedAt": unix(self.queued_at), "finishedAt": self.finished_at.map(unix),
         })
     }
@@ -805,6 +830,10 @@ fn dry_report(route: &Route, plan: &deliver::PlanOut) -> Value {
         .iter()
         .map(|o| match o {
             Op::Swap { from, class, .. } => json!({"op": "swap", "path": op_path(o), "from": from, "to": class}),
+            Op::Props { set, unset, .. } => {
+                let keys: Vec<&String> = set.iter().map(|p| &p.key).chain(unset.iter().map(|p| &p.key)).collect();
+                json!({"op": "props", "path": op_path(o), "keys": keys})
+            }
             _ => json!({"op": op_kind(o), "path": op_path(o)}),
         })
         .collect();
@@ -812,7 +841,7 @@ fn dry_report(route: &Route, plan: &deliver::PlanOut) -> Value {
         "dryRun": true, "job": null, "state": "planned", "placeId": route.target.place(),
         "target": route.target.to_string(), "copy": route.target.copy(),
         "ops": plan.ops.len(), "plan": ops, "applied": 0, "failed": [], "refused": plan.refused,
-        "unchanged": plan.unchanged, "merged": plan.merged, "error": null, "project": route.project, "late": false,
+        "unchanged": plan.unchanged, "merged": plan.merged, "skipped": plan.skipped, "error": null, "project": route.project, "late": false,
     })
 }
 
@@ -1702,6 +1731,7 @@ impl Gate {
             refused: plan.refused,
             unchanged: plan.unchanged,
             merged: plan.merged,
+            skipped: plan.skipped,
             state,
             sent_at: None,
             sent_session: None,
@@ -1783,6 +1813,7 @@ impl Gate {
             refused: vec![],
             unchanged: 0,
             merged: vec![],
+            skipped: vec![],
             state: JobState::Queued,
             sent_at: None,
             sent_session: None,
@@ -1911,6 +1942,7 @@ impl Gate {
             refused: vec![],
             unchanged: 0,
             merged: vec![],
+            skipped: vec![],
             state: JobState::Queued,
             sent_at: None,
             sent_session: None,

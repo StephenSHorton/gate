@@ -1,0 +1,44 @@
+//! Runs the real plugin (`plugin/Gate.server.luau`) under `luau.exe` against stand-in instances
+//! (`tests/plugin/prelude.luau`), then a test body that calls its locals (`start`, `applyOp`,
+//! ...). Not Studio: what Studio does beyond the prelude's fakes is still untested here.
+//!
+//! luau.exe: `GATE_LUAU`, else `~/tools/luau/luau.exe` (where the checks in CLAUDE.md expect
+//! luau-compile). On Windows a missing luau fails the test; elsewhere it is skipped.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn luau() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("GATE_LUAU") {
+        return Some(PathBuf::from(p));
+    }
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    let exe = if cfg!(windows) { "luau.exe" } else { "luau" };
+    let p = PathBuf::from(home).join("tools").join("luau").join(exe);
+    p.exists().then_some(p)
+}
+
+fn run(body: &str, name: &str) {
+    let Some(luau) = luau() else {
+        if cfg!(windows) {
+            panic!("luau.exe not found: put it in ~/tools/luau or set GATE_LUAU");
+        }
+        eprintln!("skipped: no luau (set GATE_LUAU)");
+        return;
+    };
+    let root = env!("CARGO_MANIFEST_DIR");
+    let prelude = std::fs::read_to_string(format!("{root}/tests/plugin/prelude.luau")).unwrap();
+    let chunk = format!("{prelude}\n{}\n{body}\n", gate::PLUGIN_SOURCE);
+    let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("plugin-{name}-{}.luau", std::process::id()));
+    std::fs::write(&file, chunk).unwrap();
+    let out = Command::new(&luau).arg(&file).output().unwrap_or_else(|e| panic!("run {}: {e}", luau.display()));
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_file(&file);
+    assert!(out.status.success() && !text.contains("FAIL") && text.contains("all plugin checks passed"), "{text}");
+}
+
+#[test]
+fn plugin_scan_swap_and_del_keep_studio_edits() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/ops.luau")).unwrap();
+    run(&body, "ops");
+}

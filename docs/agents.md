@@ -73,6 +73,7 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
   "applied": 10,
   "unchanged": 240,
   "merged": ["ReplicatedStorage.TS.Shop"],
+  "skipped": ["src/Map.rbxm"],
   "refused": [{"path": "ServerScriptService.TS.Main", "reason": "..."}],
   "failed": [{"path": "ReplicatedStorage.TS.Util", "reason": "changed in Studio since gate looked"}],
   "error": null,
@@ -88,11 +89,12 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
 ```
 
 - `target`: where it went: `"place:<placeId>"` (the shared place) or `"copy:<id>"`. For a copy, `copy` is the id and `placeId` is null.
-- `warnings`: always there, usually `[]`. Only pushes into the shared place ever warn; a push into a copy never does. The push still happened either way. Three warnings exist: a push into a place that has been landed (the place holds a landed record for the project's repo, or `refs/gate/landed/<placeId>` exists in it) gets `"this place is landed from main through gate land; scripts this push changes that main lacks will be overwritten by the next land of a new main (or gate land --again) ..."`, and `--shared`/`--place` from a worktree that has a copy gets one naming the copy; `gate land` into a place without `GateMinGate` gets the third (see "Landing"). Text mode prints each on stderr as `gate: WARNING: ...`; with `--json` they are only in `warnings`, never on stderr too.
+- `warnings`: always there, usually `[]`. Only pushes into the shared place ever warn; a push into a copy never does. The push still happened either way. Four warnings exist: a push into a place that has been landed (the place holds a landed record for the project's repo, or `refs/gate/landed/<placeId>` exists in it) gets `"this place is landed from main through gate land; scripts this push changes that main lacks will be overwritten by the next land of a new main (or gate land --again) ..."`, and `--shared`/`--place` from a worktree that has a copy gets one naming the copy; `gate land` into a place without `GateMinGate` gets the third, and `gate land` of a project with properties or data files into a place whose `GateMinGate` is below 0.6.0 the fourth (see "Landing"). Text mode prints each on stderr as `gate: WARNING: ...`; with `--json` they are only in `warnings`, never on stderr too.
 - `state`: `done` or `failed` (`failed` comes with `error`, exit 1). A dry run says `planned`.
 - `ops`: how many writes were sent. `applied` of them landed; `failed` lists the ones Studio didn't take.
 - `merged`: scripts where a Studio edit and the project's change were merged line by line.
-- `refused`: scripts gate would not write (Studio keeps its text), and folders it would not delete.
+- `refused`: scripts gate would not write (Studio keeps its text), instances whose properties it would not set (Studio keeps its values), and folders it would not delete.
+- `skipped`: project files gate doesn't deliver yet (`.rbxm`, `.rbxmx`, `.csv`, `.toml`, ...), relative to the project folder, and services whose `$properties` it doesn't (`"Lighting ($properties)"`: service properties are world, not code). Nothing in Studio changes for them.
 - `late`: Studio reported after gate had given up on it; the results are real.
 - `queuedAt`, `finishedAt`: when gate made the job and when it finished, unix seconds (`finishedAt` null while in flight).
 
@@ -102,11 +104,13 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
 "plan": [{"op": "dir", "path": "ReplicatedStorage.TS"}, {"op": "create", "path": "ReplicatedStorage.TS.A"},
          {"op": "update", "path": "ReplicatedStorage.TS.B"}, {"op": "delete", "path": "ReplicatedStorage.TS.Old"},
          {"op": "rmdir", "path": "ReplicatedStorage.TS.OldPackage"},
-         {"op": "swap", "path": "ReplicatedStorage.TS.Lib", "from": "Folder", "to": "ModuleScript"}]
+         {"op": "swap", "path": "ReplicatedStorage.TS.Lib", "from": "Folder", "to": "ModuleScript"},
+         {"op": "props", "path": "ReplicatedStorage.TS.Lamp", "keys": ["@Lit", "Anchored"]}]
 ```
 
 - `dir`: a container the project wants that Studio hasn't reported. It is created, or, when it's already there, counted in `unchanged` (and adopted, see "Folders" below).
-- `delete`: a script gate wrote that the project no longer has. `rmdir`: a folder gate created that the project no longer has, once everything in it goes too.
+- `delete`: a script gate wrote that the project no longer has. `rmdir`: a container gate created (a Folder, or any class: a `RemoteEvent` from `$className`, a `.txt`'s `StringValue`) that the project no longer has, once everything in it goes too.
+- `props` (with `keys`): properties, attributes (`@Name`) and tags (`Tags`) set on the instance at `path` (see "Properties" below).
 - `swap` (with `from` and `to` classes): the instance at `path` is replaced by one of another class, and everything in it moves into the new one (see "Swaps" below). The text output says `swap Folder -> ModuleScript ReplicatedStorage.TS.Lib`.
 
 A dry run queues nothing and changes nothing in Studio. Its exit code is 2 when the plan has refusals.
@@ -365,6 +369,7 @@ A unit declared `"owned": true` (`gate world add <path> --owned`, or by hand in 
 - **A person's edit refuses that unit** (exit 2, `refused`, `changes` in words); the code and the other units still land. Don't overwrite it on your own: ask who changed it, then either build the change into the unit in your copy (`gate world pull`, commit, merge to `main`, land) or, with the person's yes, `gate land --replace <unit>`. A unit deleted in the shared place since it landed is refused the same way (`--replace` puts it back; or remove it from `units.json`). Something gate doesn't manage at the path refuses too: it is never replaced.
 - One unit per exhibit or building; never a unit for a shared parent folder (`Workspace.Gym.Exhibits`): units don't nest, and the parent belongs to everyone.
 - `gate world status`/`diff` show `owned` per unit.
+- **Raise `GateMinGate` to 0.6.0 in a place whose project has properties or data files** (`$properties`, `$attributes`, meta `properties`/`attributes`, `.txt`, `.json`, `.model.json`; `gate land --min-gate 0.6.0`, once every PC that pushes or lands there runs 0.6.0 or newer; the person's call). A gate before 0.6.0 doesn't know those files: it deletes the scripts gate made for `.json` files and leaves properties alone, and the next newer land puts them back. Until then `gate land` warns ("the project delivers properties or data files ...").
 - **Raise `GateMinGate` to 0.5.0 in a place that uses owned units** (`gate land --min-gate 0.5.0`, once every PC that pushes or lands there runs 0.5.0 or newer; the person's call, as below). The stamps live in the record's `world` field, which gate 0.4.0 doesn't know: a land with 0.4.0 rewrites the record without them, and the next land of a newer gate then refuses every owned unit as not gate's. `GateMinGate` 0.5.0 keeps 0.4.0 out.
 
 ## Landing
@@ -453,6 +458,23 @@ Every write is a compare-and-swap per script: it lands only if the script's text
 - When the project drops a folder (a removed package, say), gate deletes it (`rmdir`) once nothing is left in it: its scripts go in the same push, deepest first. Deletes happen only inside `$path` mounts, as for scripts.
 - A gate folder the project dropped that holds something gate didn't write (a Part, a hand-made folder) or carries attributes or tags is refused: "removed from the project but holds or carries things gate didn't write; left in place". Move or delete that content in Studio (ask the person), then push again. A folder kept only because a script in it stays (refused, or not gate's) isn't listed again.
 - Places pushed by gate 0.2.x have folders without the attribute. The first push after updating plans a `dir` for each folder the project has: the plugin adopts it (sets `GateFolder`) when it carries no attributes or tags and holds only scripts gate wrote and plain folders; otherwise it stays someone else's, and its `dir` comes back once per Studio session. Folders 0.2.x left behind that the project no longer has are not gate's as far as it can tell: delete them in Studio by hand.
+
+### Properties
+
+A push delivers what Rojo would give the instances, not only scripts (design `docs/design/models.md`): `$properties` and `$attributes` on project nodes below the services, `properties`/`attributes` in `init.meta.json` and `<name>.meta.json`, `.txt` files (a `StringValue`), `.json` files (a ModuleScript returning the table) and `.model.json` files (their instance tree). Values are typed by Roblox's API like Rojo's (`"Size": [4, 1, 2]`, `"Material": "Neon"`, or explicit `{"Vector3": [4, 1, 2]}`); a value gate can't deliver (a property that doesn't exist or plugins can't set, a reference) fails the push with the file and property named. `.rbxm`, `.rbxmx` and `.csv` files and `$properties` on services aren't delivered yet: see `skipped`.
+
+- Each instance gate set anything on carries a `GateProps` attribute: what gate last delivered. The plugin reports which of those values Studio now holds differently, and each push works per property, like a script's lines:
+  - Studio didn't change it: the project's value is set (each one a compare-and-swap).
+  - Studio changed it and the project didn't: Studio's value stays.
+  - Both changed it: that instance is **refused** before anything is written ("Value edited in Studio and changed in the project"); everything else in the push still goes. `--force` sets the project's value (ask the person first).
+  - Gate never set it before (a new instance, a `$properties` added later, a place an earlier Rojo sync filled): set if Studio holds the project's value or the class default; otherwise `failed` with "already set in Studio and gate didn't set it" unless `--adopt`.
+- An attribute the project drops is removed when Studio still holds gate's value; a dropped property or tag set is only forgotten (its value stays).
+- `GateProps`, the attributes it lists and the tags it set are gate's own: they don't make a folder hold "things gate didn't write" and don't stop a swap.
+- A swap refuses an instance whose delivered values were edited in Studio ("Disabled edited in Studio on the Script; a swap to a LocalScript would drop that"); `--force` swaps anyway. So does a script the project dropped ("removed from the project but @Kind edited in Studio; left in place (gate push --force deletes it)"). `--force` only drops the edits serve saw when it planned: one made since still comes back as `failed`.
+- A script the project dropped stays while anything under it stays: an edited or foreign gate container, or a script that is refused ("removed from the project but <path> under it stays; left in place"); deal with that one first.
+- A `dir` that finds an unmarked instance of another class than Folder there (a person's `RemoteEvent`) uses it but never marks it, so gate never deletes it.
+- A `.json` file is a script from there on (stamped and merged by lines). A malformed `.json` under a mapped folder fails the push (exit 1, file named). A gate-made container the project dropped is deleted only when nobody edited its delivered values; otherwise "removed from the project but Value edited in Studio; left in place".
+- roblox-ts: a `package.json` under a mapped `node_modules` now delivers as a ModuleScript, as in Rojo. Check one `--dry-run` after updating gate; add `globIgnorePaths` if you don't want them.
 
 ### Swaps
 

@@ -18,6 +18,7 @@ pub mod layout;
 pub mod mirror;
 pub mod place;
 pub mod project;
+pub mod props;
 pub mod rbxl;
 pub mod record;
 pub mod runner;
@@ -28,7 +29,12 @@ pub mod testrun;
 pub mod world;
 
 /// Wire protocol version shared with `plugin/Gate.server.luau`.
-pub const PROTOCOL: u64 = 7;
+pub const PROTOCOL: u64 = 8;
+
+/// The oldest gate that knows properties and data files (protocol 8). An older one doesn't see
+/// `.txt`, `.json` or `.model.json` files, so it deletes the scripts gate made for them, and
+/// `GateMinGate` can only keep it out because this gate's version is newer.
+pub const PROPS_MIN_GATE: &str = "0.6.0";
 
 /// Default localhost port. Rojo uses 34872; this stays clear of it.
 pub const DEFAULT_PORT: u16 = 34880;
@@ -119,6 +125,14 @@ pub fn install_skill(dir: &std::path::Path) -> Result<Vec<(std::path::PathBuf, I
 #[cfg(test)]
 mod skill_tests {
     use super::*;
+
+    #[test]
+    fn this_gate_passes_the_props_floor_and_older_ones_do_not() {
+        // a place that sets GateMinGate to PROPS_MIN_GATE must keep out pre-props gates and
+        // still let this one in
+        assert_eq!(crate::record::min_gate_refusal(Some(PROPS_MIN_GATE), env!("CARGO_PKG_VERSION")), None);
+        assert!(crate::record::min_gate_refusal(Some(PROPS_MIN_GATE), "0.5.0").is_some());
+    }
 
     #[test]
     fn skill_frontmatter_names_it() {

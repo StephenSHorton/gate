@@ -942,6 +942,210 @@ impl FolderPlace {
     }
 }
 
+/// Plays the plugin's side of properties (protocol 8) on top of `FolderPlace`: per path, the
+/// `GateProps` stamp and the live values (tagged JSON; a missing key is the class default).
+#[derive(Default)]
+struct PropPlace {
+    place: FolderPlace,
+    /// Container classes other than Folder.
+    classes: std::collections::BTreeMap<String, String>,
+    stamps: std::collections::BTreeMap<String, String>,
+    live: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>,
+}
+
+impl PropPlace {
+    fn edited(&self, path: &str) -> Vec<String> {
+        let stamp: std::collections::BTreeMap<String, Value> = serde_json::from_str(&self.stamps[path]).unwrap();
+        let live = self.live.get(path).cloned().unwrap_or_default();
+        stamp.iter().filter(|(k, v)| live.get(*k) != Some(*v)).map(|(k, _)| k.clone()).collect()
+    }
+
+    fn props_msg(&self, path: &str) -> Value {
+        match self.stamps.get(path) {
+            Some(raw) => json!({"stamp": raw, "edited": self.edited(path)}),
+            None => Value::Null,
+        }
+    }
+
+    /// The props op as the plugin runs it: every expect checked, then every key written.
+    fn props(&mut self, path: &str, op: &Value) -> Value {
+        let live = self.live.entry(path.to_string()).or_default();
+        for s in op["set"].as_array().unwrap() {
+            let (key, value, expect) = (s["key"].as_str().unwrap(), &s["value"], &s["expect"]);
+            let cur = live.get(key);
+            let ok = match expect["t"].as_str() {
+                Some("any") => true,
+                Some("new") => cur.is_none() || cur == Some(value) || op["adopt"] == true,
+                _ => cur == Some(expect),
+            };
+            if !ok {
+                return json!({"ok": false, "reason": format!("{key} changed in Studio since gate looked")});
+            }
+        }
+        for s in op["set"].as_array().unwrap() {
+            live.insert(s["key"].as_str().unwrap().to_string(), s["value"].clone());
+        }
+        for u in op["unset"].as_array().unwrap() {
+            live.remove(u["key"].as_str().unwrap());
+        }
+        self.stamps.insert(path.to_string(), op["stamp"].as_str().unwrap().to_string());
+        json!({"ok": true})
+    }
+
+    fn apply(&mut self, r: &Running, s: &str) -> usize {
+        let out = get(r, &format!("/gate/outbox?session={s}"));
+        let Some(job) = out["job"].as_u64() else { return 0 };
+        let mut results = vec![];
+        for op in out["ops"].as_array().unwrap() {
+            let path = op["path"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect::<Vec<_>>().join(".");
+            let res = match op["op"].as_str().unwrap() {
+                "dir" => {
+                    let existed = !self.place.folders.insert(path.clone());
+                    if op["class"] != "Folder" {
+                        self.classes.insert(path, op["class"].as_str().unwrap().into());
+                    }
+                    json!({"ok": true, "existed": existed})
+                }
+                "put" => {
+                    let class = op["class"].as_str().unwrap();
+                    if class != "ModuleScript" {
+                        self.place.classes.insert(path.clone(), class.into());
+                    }
+                    self.place.scripts.insert(path, (op["source"].as_str().unwrap().into(), op["stamp"].as_str().map(String::from)));
+                    json!({"ok": true})
+                }
+                "props" => self.props(&path, op),
+                "rmdir" => {
+                    assert_eq!(op["class"].as_str(), Some(self.classes.get(&path).map(String::as_str).unwrap_or("Folder")));
+                    assert!(self.stamps.get(&path).is_none_or(|_| self.edited(&path).is_empty()), "rmdir of an edited {path}");
+                    self.place.folders.remove(&path);
+                    self.classes.remove(&path);
+                    self.stamps.remove(&path);
+                    self.live.remove(&path);
+                    let id = self.place.id(&path);
+                    self.place.removed.push(id);
+                    json!({"ok": true})
+                }
+                other => panic!("{other}"),
+            };
+            results.push(res);
+        }
+        self.report(r, s);
+        let n = results.len();
+        let (code, v) = post(r, "/gate/applied", json!({"session": s, "job": job, "results": results}));
+        assert_eq!(code, 200, "{v}");
+        n
+    }
+
+    fn report(&mut self, r: &Running, s: &str) {
+        let msgs: std::collections::BTreeMap<String, Value> = self.stamps.keys().map(|k| (k.clone(), self.props_msg(k))).collect();
+        let p = &mut self.place;
+        let scripts: Vec<(String, (String, Option<String>))> = p.scripts.clone().into_iter().collect();
+        let mut out_scripts = vec![];
+        for (path, (src, stamp)) in scripts {
+            let mut m = json!({"id": p.id(&path), "chain": p.chain(&path), "source": src, "stamp": stamp});
+            if let Some(pm) = msgs.get(&path) {
+                m["props"] = pm.clone();
+            }
+            out_scripts.push(m);
+        }
+        let folders: Vec<String> = p.folders.iter().cloned().collect();
+        let mut out_folders = vec![];
+        for path in folders {
+            let mut chain = p.chain(&path);
+            if let Some(c) = self.classes.get(&path) {
+                chain.last_mut().unwrap()["class"] = json!(c);
+            }
+            let mut m = json!({"id": p.id(&path), "chain": chain, "gate": true, "foreign": false, "extras": false});
+            if let Some(pm) = msgs.get(&path) {
+                m["props"] = pm.clone();
+            }
+            out_folders.push(m);
+        }
+        let removed = std::mem::take(&mut p.removed);
+        let (code, v) = post(r, "/gate/scripts", json!({"session": s, "scripts": out_scripts, "folders": out_folders, "removed": removed}));
+        assert_eq!(code, 200, "{v}");
+    }
+}
+
+#[test]
+fn properties_meta_and_data_files_deliver_and_keep_studio_edits() {
+    let repo = temp_dir();
+    let pf = write_project(
+        &repo,
+        &[3],
+        &[
+            ("Note.txt", "hello"),
+            ("Boot.server.luau", "print(1)\n"),
+            ("Boot.meta.json", r#"{"properties":{"Disabled":true}}"#),
+            ("Data.json", r#"{"speed": 3}"#),
+            ("Lamp.model.json", r#"{"className":"Part","properties":{"Anchored":true},"attributes":{"Lit":true}}"#),
+            ("Old.rbxm", "not delivered yet"),
+        ],
+    );
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let s = connected(&r);
+    let mut place = PropPlace::default();
+    let plan = dry_plan(&r, &pf);
+    let kinds: Vec<String> = plan.as_array().unwrap().iter().map(|o| format!("{} {}", o["op"].as_str().unwrap(), o["path"].as_str().unwrap())).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "dir ReplicatedStorage.TS",
+            "create ReplicatedStorage.TS.Boot",
+            "create ReplicatedStorage.TS.Data",
+            "dir ReplicatedStorage.TS.Lamp",
+            "dir ReplicatedStorage.TS.Note",
+            "props ReplicatedStorage.TS.Boot",
+            "props ReplicatedStorage.TS.Lamp",
+            "props ReplicatedStorage.TS.Note",
+        ]
+    );
+    let lamp = plan.as_array().unwrap().iter().find(|o| o["path"] == "ReplicatedStorage.TS.Lamp" && o["op"] == "props").unwrap();
+    assert_eq!(lamp["keys"], json!(["@Lit", "Anchored"]));
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["skipped"], json!(["out/Old.rbxm"]), "{v}");
+    assert_eq!(place.apply(&r, &s), 8);
+    assert_eq!(place.live["ReplicatedStorage.TS.Note"]["Value"], json!({"t": "str", "v": "hello"}));
+    assert_eq!(place.place.classes["ReplicatedStorage.TS.Boot"], "Script");
+    assert!(place.place.scripts["ReplicatedStorage.TS.Data"].0.contains("speed = 3"));
+    // everything stamped: nothing to do
+    assert_eq!(dry_plan(&r, &pf), json!([]));
+
+    // a person edits the note in Studio: the project didn't change, so their value stays
+    place.live.get_mut("ReplicatedStorage.TS.Note").unwrap().insert("Value".into(), json!({"t": "str", "v": "theirs"}));
+    place.report(&r, &s);
+    wait_for(|| dry_plan(&r, &pf) == json!([]));
+    // the project changes it too: refused before anything is written, the rest still delivers
+    std::fs::write(repo.join("out/Note.txt"), "ours").unwrap();
+    std::fs::write(repo.join("out/Lamp.model.json"), r#"{"className":"Part","properties":{"Anchored":false},"attributes":{"Lit":true}}"#).unwrap();
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
+    assert_eq!(v["refused"][0]["path"], "ReplicatedStorage.TS.Note", "{v}");
+    assert!(v["refused"][0]["reason"].as_str().unwrap().contains("Value edited in Studio and changed in the project"), "{v}");
+    assert_eq!(place.apply(&r, &s), 1);
+    assert_eq!(place.live["ReplicatedStorage.TS.Lamp"]["Anchored"], json!({"t": "bool", "v": false}));
+    assert_eq!(place.live["ReplicatedStorage.TS.Note"]["Value"]["v"], "theirs");
+    // --force takes the project's
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf, "force": true}));
+    assert_eq!(v["refused"], json!([]), "{v}");
+    assert_eq!(place.apply(&r, &s), 1);
+    assert_eq!(place.live["ReplicatedStorage.TS.Note"]["Value"]["v"], "ours");
+    assert_eq!(dry_plan(&r, &pf), json!([]));
+
+    // the note leaves the project: gate made the StringValue and nobody edited it, so it goes
+    std::fs::remove_file(repo.join("out/Note.txt")).unwrap();
+    assert_eq!(dry_plan(&r, &pf), json!([{"op": "rmdir", "path": "ReplicatedStorage.TS.Note"}]));
+    // but not once a person edited it
+    place.live.get_mut("ReplicatedStorage.TS.Note").unwrap().insert("Value".into(), json!({"t": "str", "v": "mine"}));
+    place.report(&r, &s);
+    wait_for(|| dry_plan(&r, &pf) == json!([]));
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf, "dryRun": true}));
+    assert!(v["refused"][0]["reason"].as_str().unwrap().contains("Value edited in Studio; left in place"), "{v}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+
 fn dry_plan(r: &Running, pf: &str) -> Value {
     let (code, v) = post(r, "/gate/push", json!({"project": pf, "dryRun": true}));
     assert_eq!(code, 200, "{v}");

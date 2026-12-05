@@ -81,7 +81,7 @@ Edit in git, build, then:
 gate push --json
 ```
 
-From a worktree with one copy, `gate push` goes into the copy (`target: "copy:<card>"`). It is the same compare-and-swap as a push into the shared place, so a push after an unchanged build plans nothing. In your copy nobody else edits, so a refusal there means you changed a script in the copy's Studio by hand: don't; push again with `--force` in **your copy only** (`gate push --copy <card> --force`), which is fine because the copy is yours.
+A push delivers scripts, `$properties`/`$attributes`, meta files, `.txt`, `.json` and `.model.json` like Rojo; files it lists in `skipped` (`.rbxm`, `.csv`) don't reach Studio yet, so don't rely on them. From a worktree with one copy, `gate push` goes into the copy (`target: "copy:<card>"`). It is the same compare-and-swap as a push into the shared place, so a push after an unchanged build plans nothing. In your copy nobody else edits, so a refusal there means you changed a script in the copy's Studio by hand: don't; push again with `--force` in **your copy only** (`gate push --copy <card> --force`), which is fine because the copy is yours.
 
 - Push exit 1 "copy <card> has no Studio connected": `gate studio up <card>`, then push again. A copy still booting makes the push wait by itself (up to two minutes).
 - Never `gate push --shared` (or `--place`) from a card. It works but warns, and the next land of a new `main` overwrites whatever it put there that `main` lacks (an unchanged `main` is `alreadyLanded` and leaves it there).
@@ -164,7 +164,7 @@ The shared place has to be open in the person's Studio with the Gate plugin conn
 | `the build ... failed` (exit 1) | `main` doesn't build in a clean checkout (a file you didn't commit, say). | Fix it on your branch, fast-forward `main`, land again. |
 | `pushed, but couldn't record the land` (exit 1) | The record or the lease changed during the push (another PC's land got in). | `gate land` again; it re-checks against that land. |
 
-The record lives in the place, so a land from another PC (a collaborator's own gate) is guarded the same way as one from yours, as long as their gate is 0.4.0 or newer. Owned world units need 0.5.0 or newer on every PC: a land with 0.4.0 drops the units' stamps from the record, and the next land then refuses them. So when a place starts using owned units, tell the person it should get `GateMinGate` 0.5.0 (`gate land --min-gate 0.5.0`, once every PC that lands or pushes there has updated). Never set `--min-gate` yourself: raising `GateMinGate` locks out the other PCs until they update, so it's the person's call.
+The record lives in the place, so a land from another PC (a collaborator's own gate) is guarded the same way as one from yours, as long as their gate is 0.4.0 or newer. Owned world units need 0.5.0 or newer on every PC: a land with 0.4.0 drops the units' stamps from the record, and the next land then refuses them. So when a place starts using owned units, tell the person it should get `GateMinGate` 0.5.0 (`gate land --min-gate 0.5.0`, once every PC that lands or pushes there has updated). Properties and data files (`$properties`, meta `properties`/`attributes`, `.txt`, `.json`, `.model.json`) need 0.6.0 the same way: an older gate deletes the scripts made for `.json` files; `gate land` warns about it until the place's `GateMinGate` is 0.6.0. Never set `--min-gate` yourself: raising `GateMinGate` locks out the other PCs until they update, so it's the person's call.
 
 ### 9. Finish
 

@@ -1442,6 +1442,15 @@ fn land(a: &LandArgs) {
             }
             out["buildMs"] = json!(b.elapsed().as_millis() as u64);
         }
+        // a project with properties or data files while older gates may still push here
+        if let Ok(d) = gate::project::load(&in_land) {
+            if let Some(w) = gate::project::props_gate_warning(&d, a.min_gate.as_deref().or(min_gate.as_deref())) {
+                if !jm {
+                    eprintln!("gate: WARNING: {w}");
+                }
+                out["warnings"].as_array_mut().unwrap().push(json!(w));
+            }
+        }
     }
 
     // 5. Renew the lease to cover the push, and check nobody's record went in meanwhile (a
@@ -1676,7 +1685,9 @@ fn push_text(r: &Value, took: Duration) -> String {
                 "swap" => format!("swap {} -> {}", op["from"].as_str().unwrap_or("?"), op["to"].as_str().unwrap_or("?")),
                 k => k.to_string(),
             };
-            out += &format!("  {kind} {}\n", op["path"].as_str().unwrap_or("?"));
+            let keys: Vec<&str> = op["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let keys = if keys.is_empty() { String::new() } else { format!(" ({})", keys.join(", ")) };
+            out += &format!("  {kind} {}{keys}\n", op["path"].as_str().unwrap_or("?"));
         }
     } else {
         out += &format!(
@@ -1700,8 +1711,12 @@ fn push_text(r: &Value, took: Duration) -> String {
     for x in r["failed"].as_array().into_iter().flatten() {
         out += &format!("  not applied {}: {}\n", x["path"].as_str().unwrap_or("?"), x["reason"].as_str().unwrap_or(""));
     }
+    let skipped: Vec<&str> = r["skipped"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !skipped.is_empty() {
+        out += &format!("  not delivered (gate doesn't deliver these yet): {}\n", skipped.join(", "));
+    }
     if !refused.is_empty() {
-        out += "  Refused scripts keep Studio's text. Take Studio's edit into the project (see the mirror, branch studio/<placeId>), build and push again; --force overwrites Studio and needs the person's yes.\n";
+        out += "  Refused scripts keep Studio's text, refused instances Studio's values. Take Studio's edit into the project (see the mirror, branch studio/<placeId>), build and push again; --force overwrites Studio and needs the person's yes.\n";
     }
     out
 }
