@@ -1525,6 +1525,9 @@ fn land(a: &LandArgs) {
         }
     }
     new_stamps.retain(|id, _| owned.iter().any(|o| &o.decl.id == id));
+    if a.dry_run && merged["wholeRefused"] == true {
+        land_end(jm, merged, 2, Some("dry run: a land would refuse whole and write nothing: the scripts listed under refused were landed from history main lacks (see agents.md \"Provenance\"); --partial would land the rest"), started);
+    }
     if a.dry_run && code == 0 && world_code != 0 {
         land_end(jm, merged, 2, Some("dry run: a land would refuse the owned units marked refused (listed above, under world.units)"), started);
     }

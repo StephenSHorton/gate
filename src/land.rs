@@ -297,7 +297,7 @@ impl Repo {
 }
 
 /// Longest `fetch_remotes` may take before gate stops it.
-pub const FETCH_LIMIT: Duration = Duration::from_secs(30);
+pub const FETCH_LIMIT: Duration = Duration::from_secs(20);
 
 /// `git fetch` of every configured remote, into its remote-tracking refs only (no tags, nothing
 /// pruned, no branch moved), so a landed commit made in another clone can be found before a land
@@ -393,15 +393,15 @@ pub fn provenance(
             continue;
         };
         let sha = sha.to_lowercase();
-        if sha == tip {
-            continue;
-        }
         let by = who(id, &sha).map(|w| format!(" by {w}")).unwrap_or_default();
         if id != repo_id {
             out.foreign.insert(
                 v.clone(),
                 format!("was landed{by} from another repo (GateLand {id}:{}; this repo is {repo_id}), which shares no history with this one, so gate can't merge it. Two repos land the same script: take it out of one project, or (with the person's yes) remove its GateLand attribute in Studio and land again", short(&sha)),
             );
+            continue;
+        }
+        if sha == tip {
             continue;
         }
         // at most one fetch per land, and only for a commit of this repo the clone lacks

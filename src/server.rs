@@ -857,6 +857,15 @@ fn land_provenance(snap: &PushSnapshot, target: &Route, l: &LandPush) -> deliver
     crate::land::provenance(dir, &l.repo_id, &l.branch, &l.sha, &values, &who)
 }
 
+/// A dry run's report; a land's says `wholeRefused` when the real land would refuse whole.
+fn land_dry_report(route: &Route, plan: &deliver::PlanOut, land: Option<&LandPush>) -> Value {
+    let mut v = dry_report(route, plan);
+    if plan.provenance > 0 && land.is_some_and(|l| !l.partial) {
+        v["wholeRefused"] = json!(true);
+    }
+    v
+}
+
 /// A land's push that Layer 3 refuses whole: nothing queued, the refusals listed.
 fn whole_refusal(route: &Route, plan: &deliver::PlanOut) -> Value {
     let mut v = dry_report(route, plan);
@@ -922,7 +931,7 @@ fn push_planned(gate: &Mutex<Gate>, body: &[u8]) -> (u16, Value) {
         Err(e) => return e,
     };
     match plan_push(&snap, &target, req.opts, req.dry_run, req.land.as_ref()) {
-        Ok(plan) if req.dry_run => (200, dry_report(&target, &plan)),
+        Ok(plan) if req.dry_run => (200, land_dry_report(&target, &plan, req.land.as_ref())),
         Ok(plan) if plan.provenance > 0 && req.land.as_ref().is_some_and(|l| !l.partial) => {
             let n = plan.provenance;
             gate.lock().unwrap().events().warn(format!("land into {} refused whole: {n} script(s) were landed from history it lacks", target.target));
@@ -1185,7 +1194,7 @@ impl Gate {
                     Err(e) => return e,
                 };
                 match plan_push(&snap, &target, req.opts, req.dry_run, req.land.as_ref()) {
-                    Ok(plan) if req.dry_run => (200, dry_report(&target, &plan)),
+                    Ok(plan) if req.dry_run => (200, land_dry_report(&target, &plan, req.land.as_ref())),
                     Ok(plan) if plan.provenance > 0 && req.land.as_ref().is_some_and(|l| !l.partial) => (200, whole_refusal(&target, &plan)),
                     Ok(plan) => self.install(&snap, target, plan),
                     Err(e) => e,

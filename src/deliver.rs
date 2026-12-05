@@ -682,12 +682,17 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             puts.push(put(source.clone(), None));
             continue;
         };
-        // Layer 3: another land wrote it from history this land lacks, and Studio doesn't hold
-        // this land's text: refused, whatever its stamp says.
-        if l.source != *source {
-            if let Some(why) = foreign(l) {
+        // Layer 3: another land wrote it from history this land lacks. Studio holding another
+        // text: refused, whatever its stamp says. The same text: restamped as this land's (same
+        // text, new stamps), so a later change to it isn't refused for that land.
+        if let Some(why) = foreign(l) {
+            if l.source != *source {
                 out.provenance += 1;
                 out.refused.push(Refusal { path: dotted, reason: why });
+                continue;
+            }
+            if l.class() == want.class {
+                puts.push(put(source.clone(), Some(l.source.clone())));
                 continue;
             }
         }
@@ -1273,9 +1278,11 @@ mod tests {
         assert!(p.refused[0].reason.contains("was landed by PC-B; landing would revert it"), "{:?}", p.refused);
         assert!(p.refused[1].reason.starts_with("removed from the project, but was landed by PC-B"), "{:?}", p.refused);
         assert_eq!(p.provenance, 2);
-        assert_eq!(p.unchanged, 1);
-        // this branch's own history (not in foreign) is written as before, every write stamped
-        assert_eq!(kinds(&p), ["put ReplicatedStorage.TS.Mine", "put ReplicatedStorage.TS.Ours"]);
+        assert_eq!(p.unchanged, 0);
+        // this branch's own history (not in foreign) is written as before, every write stamped;
+        // another land's script holding this land's text is restamped as this land's
+        assert_eq!(kinds(&p), ["put ReplicatedStorage.TS.Mine", "put ReplicatedStorage.TS.Ours", "put ReplicatedStorage.TS.Same"]);
+        assert!(matches!(&p.ops[2], Op::Put { source, expect: Some(e), .. } if source == theirs && e == theirs));
         assert!(p.ops.iter().all(|op| matches!(op, Op::Put { land: Some(x), .. } if x == "r:tip")));
         // --force (no foreign list) and plain pushes don't refuse; plain pushes don't stamp
         let p = plan(&d, &l, &o, PushOpts::default());

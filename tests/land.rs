@@ -1092,6 +1092,16 @@ fn a_land_that_lost_the_lease_race_refuses_per_script_and_writes_nothing() {
     assert_eq!(record_of(&world, &id).unwrap().sha, first, "the record didn't move");
     assert_eq!(world.attr(&gate::record::lease_attr(&id)), None, "the lease is given back");
 
+    // a dry run predicts it; text mode names each script and why on the terminal
+    let (code, v, _) = gate_json(&b, &repo_b, &["land", "--dry-run"]);
+    assert_eq!((code, &v["wholeRefused"]), (2, &json!(true)), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("dry run: a land would refuse whole"), "{v}");
+    let out = gate_cmd_on(&b, &repo_b, &["land", "--port", &b.port]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("ReplicatedStorage.TS.A") && text.contains("doesn't contain") && text.contains("nothing written"), "{text}");
+    assert!(src(&b, "ReplicatedStorage.TS.B").is_none());
+
     // --partial lands the rest; a1's scripts stay, and the record still doesn't move
     let (code, v, _) = gate_json(&b, &repo_b, &["land", "--partial"]);
     assert_eq!(code, 2, "{v}");
