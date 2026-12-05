@@ -54,7 +54,8 @@
 //! - Ops: `dir` creates its container with `GateFolder` set, or, finding one there, adopts it
 //!   (sets `GateFolder`) when it carries no attributes or tags and holds only stamped scripts and
 //!   plain Folders; either way it answers `existed: true` when it was there. `rmdir {path}` deletes
-//!   a Folder carrying `GateFolder` only if it is empty and carries no other attribute or tag.
+//!   a Folder carrying `GateFolder` only if it is empty and carries no other attribute or tag
+//!   (from 0.6.1, `GateMade = true` and `GateLand` beside `GateFolder` are gate's own too).
 //!
 //! Protocol 4 adds swaps (an index file appeared or went, or a script changed class):
 //! - `FolderMsg` gains `extras`: the folder carries attributes (besides `GateFolder`) or tags of
@@ -62,8 +63,8 @@
 //! - Op `swap {path, from, class, source?, stamp?, expect?}`: replaces the instance at `path` (of
 //!   class `from`) with a new `class` one and moves every child of the old one into it, then
 //!   destroys the old one. From a Folder: only one carrying `GateFolder` and no other attribute
-//!   or tag; the new script gets `source` and `stamp`. From a script: only if its Source equals
-//!   `expect`, it isn't open in an editor and it carries no attribute or tag but `GateHash`; the
+//!   or tag (0.6.1: but `GateMade`/`GateLand`); the new script gets `source` and `stamp`. From a script: only if its Source equals
+//!   `expect`, it isn't open in an editor and it carries no attribute or tag but `GateHash` (0.6.1: and `GateMade`/`GateLand`); the
 //!   new instance is a Folder marked `GateFolder`, or a script with `source` and `stamp`.
 //!   Children keep their ids; their chains change, so the plugin re-sends them.
 //!

@@ -1464,9 +1464,10 @@ fn a_plugin_without_made_mark_gets_no_drop_and_is_refused_at_made_min_gate() {
     let jobs = r.jobs.load(Ordering::SeqCst);
     drop_old(&repo);
     let (code, v, _) = gate_json(&r, &repo, &["land"]);
-    assert_ne!(code, 0, "{v}");
+    assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
     assert_eq!(r.jobs.load(Ordering::SeqCst), jobs, "nothing pushed");
+    assert_eq!(r.world.attr(&gate::record::lease_attr(&repo_id(&repo))), None, "the refused land gave the lease back");
     assert_eq!(dropped_ops(&r), 0);
     assert!(r.world.folders.lock().unwrap().contains_key("ReplicatedStorage.Old"));
 }
