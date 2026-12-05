@@ -741,11 +741,13 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
     // `.gate/land` worktree): the same repo id and the same project file in it. It goes only to
     // the places that served project is bound to.
     let mut clone_places: Vec<u64> = vec![];
+    let mut clone = false;
     if !eligible {
         if let Some(key) = repo_key(&project) {
             for s in &view.served {
                 if canonical(&s.project).ok().and_then(|sc| repo_key(&sc)).as_ref() == Some(&key) {
                     eligible = true;
+                    clone = true;
                     clone_places.extend(s.places.iter().copied());
                 }
             }
@@ -764,7 +766,6 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
         ));
     }
     let ids = crate::project::serve_place_ids(&project).map_err(|e| refuse(400, e))?;
-    let clone = !clone_places.is_empty();
     let bound = |p: &u64| same.is_some_and(|s| s.places.contains(p)) || clone_places.contains(p);
     let allowed = |p: &u64| (!clone && ids.contains(p)) || bound(p);
     let candidates: Vec<u64> = view.connected.iter().copied().filter(allowed).collect();
@@ -781,6 +782,9 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
                 ),
             ));
         }
+        if clone {
+            return Err(refuse(409, clone_elsewhere(&project, &clone_places, &view.connected)));
+        }
         return Err(refuse(
             409,
             format!("{} doesn't list place {p} in servePlaceIds (it lists {ids:?}); add it so a push can't land in the wrong place", project.display()),
@@ -788,6 +792,7 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
     }
     match candidates.len() {
         0 if view.connected.is_empty() => Err(refuse(409, NO_STUDIO)),
+        0 if clone => Err(refuse(409, clone_elsewhere(&project, &clone_places, &view.connected))),
         0 => Err(refuse(
             409,
             format!(
@@ -808,6 +813,16 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
             ))
         }
     }
+}
+
+/// Why a project from another clone of a served repo can't go where it was asked: it goes only
+/// to the places the served project is bound to.
+fn clone_elsewhere(project: &Path, places: &[u64], connected: &[u64]) -> String {
+    format!(
+        "{} is another clone of a project this serve delivers, so it goes only to that project's places {places:?} (connected: {connected:?}). Open one of those in Studio, or restart gate serve with --project {} to deliver this clone's project to other places",
+        project.display(),
+        project.display()
+    )
 }
 
 /// Loads the project and plans the push. Runs git (possibly a network fetch for a missing

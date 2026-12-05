@@ -505,6 +505,34 @@ fn push_of_a_foreign_project_is_refused() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
+/// The same project file in another clone of the served repo goes only to the served project's
+/// places, even when the clone's own servePlaceIds list another connected place.
+#[test]
+fn push_from_another_clone_goes_only_to_the_served_places() {
+    let repo = project_repo();
+    write_project(&repo, &[3, 4], &[]);
+    let g = Mirror::new(&repo);
+    g.git(&["commit", "-q", "-am", "places 3 and 4"]).unwrap();
+    let clone = temp_dir();
+    g.git(&["clone", "-q", &repo.to_string_lossy(), &clone.to_string_lossy()]).unwrap();
+    let clone_pf = clone.join("default.project.json").to_string_lossy().to_string();
+    let pf = repo.join("default.project.json");
+    // serve binds the project to place 3 only; place 4 connects as an extra place
+    let r = start_served(Some(4), 100, vec![Served { project: gate::server::canonical(&pf).unwrap(), places: vec![3] }]);
+    let s = begin(&r, 4);
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    let (code, v) = post(&r, "/gate/push", json!({"project": clone_pf, "dryRun": true}));
+    assert_eq!(code, 409, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("another clone") && e.contains("[3]"), "{v}");
+    // the served file itself still goes by its own servePlaceIds
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf.to_string_lossy(), "dryRun": true}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["placeId"], 4, "{v}");
+    let _ = std::fs::remove_dir_all(&clone);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
 #[test]
 fn finished_job_still_readable_after_another_push() {
     let repo = project_repo();
