@@ -250,12 +250,9 @@ pub struct Provenance {
     /// `GateLand` value -> who landed it and why this land may not replace it. A value not
     /// listed is this branch's own history (its sha is an ancestor of the tip).
     pub foreign: HashMap<String, String>,
-    /// The top paths the previous land delivered (its record's `roots`): gate's own scripts
-    /// and folders under them that the project dropped are deleted, as inside a `$path`.
+    /// The paths the previous land delivered (its record's `roots`): those the project dropped
+    /// that still stand in the place are reported under `kept` (never deleted).
     pub prev_roots: Vec<Vec<String>>,
-    /// Which of `prev_roots` were `$path` mounts (record `rootMounts`): a mount that became a
-    /// project node still deletes what it held; a node root the project still has doesn't.
-    pub prev_mounts: Vec<Vec<String>>,
 }
 
 impl Provenance {
@@ -1027,18 +1024,12 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             folders.insert(p, f);
         }
     }
-    // where gate may delete what the project no longer has: inside a `$path`, or at or under a
-    // path the previous land delivered at the top (a dropped `$path` or project node)
+    // where gate may delete what the project no longer has: only inside a `$path` (as in 0.5.0).
+    // What a previous land delivered outside one and the project dropped is reported (kept),
+    // never deleted: telling gate's own instances from ones gate 0.5.0 adopted needs a creation
+    // mark first (0.6.1).
     let prev_roots: &[Vec<String>] = prov.map_or(&[], |p| &p.prev_roots);
-    let prev_mounts: &[Vec<String>] = prov.map_or(&[], |p| &p.prev_mounts);
-    // a previous root still counts when the project dropped it, or when it was a $path and
-    // isn't one now (what it delivered is gone from the project); a node root the project
-    // still has (a Templates folder people fill) deletes nothing under it
-    let live_root = |r: &Vec<String>| !desired.insts.contains_key(r) || (prev_mounts.contains(r) && !desired.mounts.contains(r));
-    let in_mount = |path: &Vec<String>| {
-        desired.mounts.iter().any(|m| path.starts_with(m) && path != m)
-            || prev_roots.iter().any(|r| path.len() > 1 && path.starts_with(r) && live_root(r))
-    };
+    let in_mount = |path: &Vec<String>| desired.mounts.iter().any(|m| path.starts_with(m) && path != m);
 
     let mut puts = vec![];
     // Containers the project wants where Studio has a script: (path, why). Nothing is sent
@@ -1414,14 +1405,22 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         }
     });
 
-    // dropped previous roots something still stands in after this push
-    let gone_now: HashSet<Vec<String>> = dels.iter().map(|op| op.path().to_vec()).collect();
+    // dropped previous roots (outside every $path now) that still stand in the place: reported
+    // under kept for a person to delete, and kept pending in the land record
     let live_paths: Vec<Vec<String>> = live.scripts.values().map(names).chain(live.folders.values().map(|f| f.path())).collect();
-    out.pending_roots = prev_roots
-        .iter()
-        .filter(|r| !desired.insts.contains_key(*r) && live_paths.iter().any(|q| q.starts_with(r) && !gone_now.contains(q)))
-        .cloned()
-        .collect();
+    let dropped = |r: &Vec<String>| !desired.insts.contains_key(r) && !in_mount(r) && live_paths.iter().any(|q| q.starts_with(r));
+    out.pending_roots = prev_roots.iter().filter(|r| dropped(r)).cloned().collect();
+    for r in &out.pending_roots {
+        // the shallowest one only
+        if out.pending_roots.iter().any(|a| a.len() < r.len() && r.starts_with(a)) {
+            continue;
+        }
+        out.kept.push(Refusal {
+            path: r.join("."),
+            reason: "removed from the project; gate deletes only inside a $path, so delete it in Studio (ask the person first)".into(),
+            ..Default::default()
+        });
+    }
 
     // containers first (shallow to deep), then scripts (shallow to deep), deletions deepest first
     let depth = |op: &Op| op.path().len();
@@ -2139,7 +2138,7 @@ mod tests {
             l.scripts.get_mut(&id).unwrap().land = Some("r:other".into());
         }
         l.scripts.get_mut(&4).unwrap().land = Some("r:old".into());
-        let prov = Provenance { stamp: "r:tip".into(), foreign: [("r:other".to_string(), "was landed by PC-B".to_string())].into(), prev_roots: vec![], prev_mounts: vec![] };
+        let prov = Provenance { stamp: "r:tip".into(), foreign: [("r:other".to_string(), "was landed by PC-B".to_string())].into(), prev_roots: vec![] };
         let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
         // another land's script with other text is refused, also for a delete; same text is fine
         let refused: Vec<&str> = p.refused.iter().map(|r| r.path.as_str()).collect();
@@ -2173,12 +2172,12 @@ mod tests {
         for id in [1, 2] {
             l.scripts.get_mut(&id).unwrap().land = Some("x:1".into());
         }
-        let prov = Provenance { stamp: "r:tip".into(), foreign: [("x:1".to_string(), "was landed from another repo".to_string())].into(), prev_roots: vec![], prev_mounts: vec![] };
+        let prov = Provenance { stamp: "r:tip".into(), foreign: [("x:1".to_string(), "was landed from another repo".to_string())].into(), prev_roots: vec![] };
         let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert_eq!(p.provenance, 2);
         // without the land's check both swap, and the script swap carries the stamp
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![], prev_mounts: vec![] }));
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![] }));
         assert_eq!(kinds(&p), ["swap ModuleScript->Folder ReplicatedStorage.TS.A", "swap ModuleScript->Script ReplicatedStorage.TS.B"]);
         assert!(matches!(&p.ops[0], Op::Swap { land: None, .. }));
         assert!(matches!(&p.ops[1], Op::Swap { land: Some(x), .. } if x == "r:tip"));
@@ -2513,13 +2512,10 @@ mod tests {
         d.insts.insert(v("ServerStorage.Templates"), DInst { class: "Folder".into(), ..Default::default() });
         let l = live(&[(1, "ServerStorage.Templates.Copy", "ModuleScript", src, Some(o.put(src).unwrap()))]);
         let l = with_folders(l, &[(2, "ServerStorage.Templates", true, false)]);
-        let prov = Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![v("ServerStorage.Templates")], prev_mounts: vec![] };
+        let prov = Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![v("ServerStorage.Templates")] };
         let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
         assert!(!p.ops.iter().any(|o| matches!(o, Op::Del { .. } | Op::Rmdir { .. })), "{:?}", p.ops);
-        // but a $path that became a plain node: what it delivered (not in the project) goes
-        let prov = Provenance { prev_mounts: vec![v("ServerStorage.Templates")], ..prov };
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
-        assert!(p.ops.iter().any(|o| matches!(o, Op::Del { .. }) && o.path() == v("ServerStorage.Templates.Copy").as_slice()), "{:?}", p.ops);
+        assert!(p.kept.is_empty() && p.pending_roots.is_empty(), "{:?}", p.kept);
     }
 
     #[test]
@@ -2541,67 +2537,37 @@ mod tests {
     }
 
     #[test]
-    fn dropped_roots_spare_roblox_containers_and_stay_pending_while_anything_stands() {
+    fn dropped_roots_are_reported_never_deleted_and_stay_pending_while_they_stand() {
         let o = objects();
         let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
-        let prov = |roots: &[&str]| Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: roots.iter().map(|r| v(r)).collect(), prev_mounts: vec![] };
-        let rmdirs = |p: &PlanOut| p.ops.iter().filter(|o| matches!(o, Op::Rmdir { .. })).map(|o| o.path().join(".")).collect::<Vec<_>>();
-        // StarterPlayerScripts, adopted empty (gate-marked), dropped: never deleted; a gate-made
-        // Camera under another name is gate's and goes
-        let mut l = with_folders(Place::default(), &[(1, "StarterPlayer.StarterPlayerScripts", true, false), (2, "Workspace.CutsceneCam", true, false)]);
-        l.folders.get_mut(&1).unwrap().chain[1].class = "StarterPlayerScripts".into();
-        l.folders.get_mut(&2).unwrap().chain[1].class = "Camera".into();
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov(&["StarterPlayer.StarterPlayerScripts", "Workspace.CutsceneCam"])));
-        assert_eq!(rmdirs(&p), vec!["Workspace.CutsceneCam"]);
-        assert_eq!(p.pending_roots, vec![v("StarterPlayer.StarterPlayerScripts")]);
-        // a dropped gate folder holding only a person's own script stays, and stays pending
-        let l = live(&[(3, "ReplicatedStorage.Remotes.Mine", "Script", "print(1)
-", None)]);
-        let l = with_folders(l, &[(4, "ReplicatedStorage.Remotes", true, false)]);
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov(&["ReplicatedStorage.Remotes"])));
-        assert!(rmdirs(&p).is_empty());
-        assert_eq!(p.pending_roots, vec![v("ReplicatedStorage.Remotes")]);
-        // once it's empty it goes, and nothing is pending
-        let l = with_folders(Place::default(), &[(4, "ReplicatedStorage.Remotes", true, false)]);
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov(&["ReplicatedStorage.Remotes"])));
-        assert_eq!(rmdirs(&p), vec!["ReplicatedStorage.Remotes"]);
-        assert!(p.pending_roots.is_empty());
+        let prov = |roots: &[&str]| Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: roots.iter().map(|r| v(r)).collect() };
+        let dels = |p: &PlanOut| p.ops.iter().filter(|o| matches!(o, Op::Del { .. } | Op::Rmdir { .. })).count();
+        // a dropped gate folder (and a gate-marked Sky 0.5.0 may have adopted): reported, kept
+        let src = "return 1
+";
+        let l = live(&[(3, "ReplicatedStorage.Remotes.Mod", "ModuleScript", src, Some(o.put(src).unwrap()))]);
+        let mut l = with_folders(l, &[(4, "ReplicatedStorage.Remotes", true, false), (5, "Lighting.Sky", true, false)]);
+        l.folders.get_mut(&5).unwrap().chain[1].class = "Sky".into();
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov(&["ReplicatedStorage.Remotes", "ReplicatedStorage.Remotes.Mod", "Lighting.Sky"])));
+        assert_eq!(dels(&p), 0, "{:?}", p.ops);
+        assert_eq!(p.pending_roots, vec![v("ReplicatedStorage.Remotes"), v("ReplicatedStorage.Remotes.Mod"), v("Lighting.Sky")]);
+        assert_eq!(p.kept.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(), vec!["Lighting.Sky", "ReplicatedStorage.Remotes"]);
+        assert!(p.kept[0].reason.contains("delete it in Studio"));
+        assert!(!p.refuses_land());
+        // once a person deleted them, nothing is pending
+        let p = plan_with(&d, &Place::default(), &o, PushOpts::default(), Some(&prov(&["ReplicatedStorage.Remotes", "Lighting.Sky"])));
+        assert!(p.pending_roots.is_empty() && p.kept.is_empty());
     }
 
     #[test]
-    fn a_land_deletes_what_the_previous_land_delivered_at_the_top_and_the_project_dropped() {
-        let o = objects();
-        let base: Props = [("Value".to_string(), s("a"))].into();
-        let mut l = with_folders(
-            Place::default(),
-            &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.GateNote", true, false), (3, "ReplicatedStorage.GateData", true, false), (4, "ReplicatedStorage.Theirs", false, false)],
-        );
-        stamped(&mut l, 2, "StringValue", &base, &[], &[]);
+    fn roots_are_every_path_and_node_outside_one() {
         let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
-        let rmdirs = |p: &PlanOut| p.ops.iter().filter(|o| matches!(o, Op::Rmdir { .. })).map(|o| o.path().join(".")).collect::<Vec<_>>();
-        // a push (or a land with no roots recorded) never deletes outside a $path
-        assert!(rmdirs(&plan(&d, &l, &o, PushOpts::default())).is_empty());
-        let prov = Provenance {
-            stamp: "r:tip".into(),
-            foreign: Default::default(),
-            prev_roots: vec![v("ReplicatedStorage.TS"), v("ReplicatedStorage.GateNote"), v("ReplicatedStorage.GateData"), v("ReplicatedStorage.Theirs")],
-            prev_mounts: vec![],
-        };
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
-        // gate's own go; one gate didn't make stays; the project's own stays
-        assert_eq!(rmdirs(&p), vec!["ReplicatedStorage.GateData", "ReplicatedStorage.GateNote"]);
         assert_eq!(roots(&d), vec![v("ReplicatedStorage.TS")]);
-        // a container of project nodes isn't a root; its $path children and leaf nodes are
         let mut d = desired(&[("StarterPlayer.StarterPlayerScripts", "StarterPlayerScripts", None), ("StarterPlayer.StarterPlayerScripts.TS", "Folder", None)]);
         d.mounts = vec![v("StarterPlayer.StarterPlayerScripts.TS")];
         with_props(&mut d, "ReplicatedStorage.Note", "StringValue", &[("Value", s("x"))]);
         assert_eq!(roots(&d), vec![v("ReplicatedStorage.Note"), v("StarterPlayer.StarterPlayerScripts"), v("StarterPlayer.StarterPlayerScripts.TS")]);
     }
-}
-
-#[cfg(test)]
-mod store_tests {
-    use super::*;
 
     #[test]
     fn stamp_is_the_git_blob_id() {
@@ -2778,8 +2744,9 @@ mod store_tests {
         let root = scratch("timeout");
         run(&root, &["init", "-q"]);
         let started = Instant::now();
-        let r = git_net(&root, &["-c", "alias.z=!sleep 5", "z"], Duration::from_millis(300));
+        // a 30 s command stopped at 300 ms: well under 30 s even on a loaded PC
+        let r = git_net(&root, &["-c", "alias.z=!sleep 30", "z"], Duration::from_millis(300));
         assert!(r.as_ref().is_err_and(|e| e.contains("stopped")), "{r:?}");
-        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
     }
 }
