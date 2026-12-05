@@ -1684,7 +1684,7 @@ fn land(a: &LandArgs) {
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
-        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots});
+        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts});
         let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
         let mut merged = report;
@@ -1774,7 +1774,7 @@ fn land(a: &LandArgs) {
     if !new_stamps.is_empty() {
         value["world"] = json!({"units": new_stamps});
     }
-    let (mut roots, root_mounts) = if roots.is_null() { (prev_roots.clone(), prev_root_mounts.clone()) } else { (roots, root_mounts) };
+    let (mut roots, mut root_mounts) = if roots.is_null() { (prev_roots.clone(), prev_root_mounts.clone()) } else { (roots, root_mounts) };
     // previous roots the project dropped that still have something in the place (serve's
     // pendingRoots) stay roots, so a later land finishes deleting them
     for r in merged["pendingRoots"].as_array().into_iter().flatten() {
@@ -1782,6 +1782,14 @@ fn land(a: &LandArgs) {
             Some(l) if !l.contains(r) => l.push(r.clone()),
             Some(_) => {}
             None => roots = json!([r]),
+        }
+        // a pending former $path stays one, so it is still reported next time
+        if prev_root_mounts.as_array().is_some_and(|m| m.contains(r)) {
+            match root_mounts.as_array_mut() {
+                Some(l) if !l.contains(r) => l.push(r.clone()),
+                Some(_) => {}
+                None => root_mounts = json!([r]),
+            }
         }
     }
     if !roots.is_null() {
