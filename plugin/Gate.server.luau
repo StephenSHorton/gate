@@ -594,8 +594,22 @@ local function propsReport(i: Instance): (any?, string)
 			end
 		end
 	end
+	-- an edited key's live value when it is a string, number or bool, so serve can see Studio
+	-- already holds what the project now wants (then nothing clashes)
+	local values, valueKeys = nil, {}
+	for _, k in edited do
+		local okRead, cur = readKey(i, k)
+		local kind = type(cur)
+		if okRead and (kind == "string" or kind == "boolean" or (kind == "number" and cur == cur and math.abs(cur) ~= math.huge)) then
+			values = values or {}
+			values[k] = cur
+			table.insert(valueKeys, k .. "=" .. tostring(cur))
+		end
+	end
 	table.sort(textKeys)
-	return { stamp = raw, edited = edited, texts = texts }, raw .. "\0" .. table.concat(edited, ",") .. "\0" .. table.concat(textKeys, "\0")
+	table.sort(valueKeys)
+	return { stamp = raw, edited = edited, texts = texts, values = values },
+		raw .. "\0" .. table.concat(edited, ",") .. "\0" .. table.concat(textKeys, "\0") .. "\0" .. table.concat(valueKeys, "\0")
 end
 
 -- Attributes or tags on `i` other than `mark`, PROPS and what PROPS lists: things gate never set.
@@ -1616,7 +1630,15 @@ local function applyRecordOp(op: any, now: number): (boolean, { [string]: any })
 				values[name] = attrText(name)
 			end
 		end
-		return true, { values = values }
+		-- every repo's landed record name, so a land from another repo is refused by name
+		local landed = {}
+		for name in ServerStorage:GetAttributes() do
+			if string.sub(name, 1, 11) == "GateLanded_" then
+				table.insert(landed, name)
+			end
+		end
+		table.sort(landed)
+		return true, { values = values, landed = landed }
 	elseif op.op == "landLease" then
 		if not (check(op.name) and string.sub(op.name, 1, 14) == "GateLandLease_") then
 			return false, { reason = "not a lease attribute" }

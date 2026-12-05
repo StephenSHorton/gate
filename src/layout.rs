@@ -54,6 +54,10 @@ pub struct PropsMsg {
     pub edited: Vec<String>,
     #[serde(default)]
     pub texts: BTreeMap<String, String>,
+    /// Live values of edited keys holding a string, number or bool (protocol 10 plugins), so a
+    /// push sees when Studio already holds what the project wants.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, serde_json::Value>,
 }
 
 impl ScriptMsg {

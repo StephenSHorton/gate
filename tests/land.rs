@@ -146,7 +146,8 @@ fn record_op(attrs: &mut BTreeMap<String, String>, op: &Value, now: f64) -> (boo
                     values.insert(n.into(), json!(v));
                 }
             }
-            (true, json!({"values": values}))
+            let landed: Vec<&String> = attrs.keys().filter(|n| n.starts_with("GateLanded_")).collect();
+            (true, json!({"values": values, "landed": landed}))
         }
         "landLease" => {
             if !lease_ok(name) {
@@ -1219,11 +1220,14 @@ fn a_land_from_an_unrelated_repo_refuses_with_words() {
     // land would overwrite X's landed A (stamped and untouched in Studio)
     let y = rig_on(repo_y.clone(), world.clone(), "PC-Y", 8);
     commit(&repo_y, "out/A.luau", "return 'y'\n");
-    let (code, v, _) = gate_json(&y, &repo_y, &["land", "--init"]);
-    assert_eq!(code, 2, "{v}");
-    assert_eq!(v["wholeRefused"], true, "{v}");
-    let why = v["refused"][0]["reason"].as_str().unwrap();
-    assert!(why.contains("another repo") && why.contains(&x_id) && why.contains("shares no history") && why.contains("Roblox user 7 on PC-X"), "{why}");
+    // refused by name before anything is pushed (the place is landed from X, not Y), --init too
+    for args in [&["land"][..], &["land", "--init"]] {
+        let (code, v, _) = gate_json(&y, &repo_y, args);
+        assert_eq!(code, 2, "{v}");
+        let why = v["error"].as_str().unwrap();
+        assert!(why.contains("landed from another repo") && why.contains(&x_id) && why.contains(&y_id) && !why.contains("--init"), "{why}");
+        assert!(v["job"].is_null() && v["applied"].is_null(), "nothing pushed: {v}");
+    }
     assert_eq!(src(&x, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "X's land stays");
     assert_eq!(land_of(&x, "ReplicatedStorage.TS.A"), Some(format!("{x_id}:{x_sha}")));
     assert!(record_of(&world, &y_id).is_none(), "Y recorded nothing");

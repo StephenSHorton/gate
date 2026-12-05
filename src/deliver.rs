@@ -194,9 +194,30 @@ pub struct PlanOut {
     /// land lacks (`Provenance::foreign`).
     #[serde(skip)]
     pub provenance: usize,
+    /// How many of `refused` are things the push wanted to write and couldn't (a clash, an
+    /// edit, something gate didn't write): a land refuses whole on any of them unless
+    /// `--partial`. Deletions left in place aren't counted.
+    #[serde(skip)]
+    pub blocking: usize,
     /// Every base a script in the place may carry after this push: keep them reachable.
     #[serde(skip)]
     pub keep: BTreeSet<String>,
+}
+
+/// The top paths a project delivers, kept in the land record as `roots`: every `$path` and
+/// every project node just below a service.
+pub fn roots(desired: &Desired) -> Vec<Vec<String>> {
+    let mut out: BTreeSet<Vec<String>> = desired.insts.keys().filter(|p| p.len() == 2).cloned().collect();
+    out.extend(desired.mounts.iter().filter(|m| m.len() > 1).cloned());
+    out.into_iter().collect()
+}
+
+impl PlanOut {
+    /// Whether a land (not `--partial`) refuses this plan whole: something it wanted to write was
+    /// refused, or a script another land wrote from history it lacks stands in the way.
+    pub fn refuses_land(&self) -> bool {
+        self.provenance > 0 || self.blocking > 0
+    }
 }
 
 /// Layer 3 of the landed record for one `gate land` (world design section 8): the provenance
@@ -212,6 +233,9 @@ pub struct Provenance {
     /// `GateLand` value -> who landed it and why this land may not replace it. A value not
     /// listed is this branch's own history (its sha is an ancestor of the tip).
     pub foreign: HashMap<String, String>,
+    /// The top paths the previous land delivered (its record's `roots`): gate's own scripts
+    /// and folders under them that the project dropped are deleted, as inside a `$path`.
+    pub prev_roots: Vec<Vec<String>>,
 }
 
 impl Provenance {
@@ -843,6 +867,27 @@ fn expect_of(key: &str, base: &serde_json::Value, live: &PropsMsg) -> serde_json
     }
 }
 
+/// Whether Studio already holds the tagged `want` for `key`: a long string by its reported
+/// text, a string, bool or number by its reported value.
+fn studio_holds(key: &str, want: &serde_json::Value, live: &PropsMsg) -> bool {
+    let v = &want["v"];
+    if want["t"] == "str" {
+        if let (Some(w), Some(t)) = (v.as_str(), live.texts.get(key)) {
+            return w == t;
+        }
+    }
+    let Some(cur) = live.values.get(key) else { return false };
+    match want["t"].as_str() {
+        Some("str") => v.as_str().is_some_and(|w| cur.as_str() == Some(w)),
+        Some("bool") => v.as_bool().is_some_and(|w| cur.as_bool() == Some(w)),
+        Some("int") | Some("num") => {
+            let w = v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()));
+            w.is_some_and(|w| cur.as_f64() == Some(w))
+        }
+        _ => false,
+    }
+}
+
 /// The `props` op for the instance at `path`, None when nothing changes, Err(why) when Studio
 /// edited a key the project changed too. `live`: its reported stamp (None for an instance this
 /// push creates or swaps, or one that has none).
@@ -874,6 +919,9 @@ fn plan_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, opts: Push
             }
             Some(b) if !edited.contains(k) => set.push(put(expect_of(k, b, l))),
             Some(_) if opts.force => set.push(put(force())),
+            // edited in Studio to exactly what the project now wants: nothing clashes, nothing
+            // to write; the new value becomes the base
+            Some(_) if studio_holds(k, v, l) => {}
             Some(_) => {
                 clash.push(k.clone());
                 continue;
@@ -959,7 +1007,12 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             folders.insert(p, f);
         }
     }
-    let in_mount = |path: &Vec<String>| desired.mounts.iter().any(|m| path.starts_with(m) && path != m);
+    // where gate may delete what the project no longer has: inside a `$path`, or at or under a
+    // path the previous land delivered at the top (a dropped `$path` or project node)
+    let prev_roots: &[Vec<String>] = prov.map_or(&[], |p| &p.prev_roots);
+    let in_mount = |path: &Vec<String>| {
+        desired.mounts.iter().any(|m| path.starts_with(m) && path != m) || prev_roots.iter().any(|r| path.len() > 1 && path.starts_with(r))
+    };
 
     let mut puts = vec![];
     // Containers the project wants where Studio has a script: (path, why). Nothing is sent
@@ -1204,6 +1257,9 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         }
     }
 
+    // everything refused so far is a write the push wanted (a land refuses whole on it)
+    out.blocking = out.refused.len();
+
     // deletions: only stamped scripts inside a $path mount that the project no longer has
     let mut dels = vec![];
     // the scripts this push deletes: path -> (id, Del op)
@@ -1304,9 +1360,11 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
     dels.sort_by(|a, b| depth(b).cmp(&depth(a)).then(key(a).cmp(&key(b))));
     out.ops = creates.into_iter().chain(prop_ops).chain(dels).collect();
     out.refused.extend(clash_refusals(&desired.clashes));
+    // files in node_modules (READMEs, typings, licences) aren't worth listing
     out.skipped = desired
         .skipped
         .iter()
+        .filter(|f| !f.components().any(|c| c.as_os_str() == "node_modules"))
         .map(|f| f.strip_prefix(&desired.root).unwrap_or(f).to_string_lossy().replace('\\', "/"))
         .collect();
     out.refused.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1420,6 +1478,7 @@ mod tests {
             stamp: serde_json::to_string(stamp).unwrap(),
             edited: edited.iter().map(|s| s.to_string()).collect(),
             texts: texts.iter().map(|(k, t)| (k.to_string(), t.to_string())).collect(),
+            ..Default::default()
         });
     }
 
@@ -2007,7 +2066,7 @@ mod tests {
             l.scripts.get_mut(&id).unwrap().land = Some("r:other".into());
         }
         l.scripts.get_mut(&4).unwrap().land = Some("r:old".into());
-        let prov = Provenance { stamp: "r:tip".into(), foreign: [("r:other".to_string(), "was landed by PC-B".to_string())].into() };
+        let prov = Provenance { stamp: "r:tip".into(), foreign: [("r:other".to_string(), "was landed by PC-B".to_string())].into(), prev_roots: vec![] };
         let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
         // another land's script with other text is refused, also for a delete; same text is fine
         let refused: Vec<&str> = p.refused.iter().map(|r| r.path.as_str()).collect();
@@ -2041,12 +2100,12 @@ mod tests {
         for id in [1, 2] {
             l.scripts.get_mut(&id).unwrap().land = Some("x:1".into());
         }
-        let prov = Provenance { stamp: "r:tip".into(), foreign: [("x:1".to_string(), "was landed from another repo".to_string())].into() };
+        let prov = Provenance { stamp: "r:tip".into(), foreign: [("x:1".to_string(), "was landed from another repo".to_string())].into(), prev_roots: vec![] };
         let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert_eq!(p.provenance, 2);
         // without the land's check both swap, and the script swap carries the stamp
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&Provenance { stamp: "r:tip".into(), foreign: Default::default() }));
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![] }));
         assert_eq!(kinds(&p), ["swap ModuleScript->Folder ReplicatedStorage.TS.A", "swap ModuleScript->Script ReplicatedStorage.TS.B"]);
         assert!(matches!(&p.ops[0], Op::Swap { land: None, .. }));
         assert!(matches!(&p.ops[1], Op::Swap { land: Some(x), .. } if x == "r:tip"));
@@ -2271,6 +2330,73 @@ mod tests {
     fn clashes_become_refusals() {
         let r = clash_refusals(&[(vec!["ReplicatedStorage".into(), "Foo".into()], "two files want it: Foo/, Foo.luau".into())]);
         assert_eq!(r, vec![Refusal { path: "ReplicatedStorage.Foo".into(), reason: "two files want it: Foo/, Foo.luau".into(), ..Default::default() }]);
+    }
+    #[test]
+    fn studio_already_holding_the_projects_new_value_is_no_clash() {
+        let o = objects();
+        let base: Props = [("Value".to_string(), s("a"))].into();
+        let mut l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.TS.Note", true, false)]);
+        stamped(&mut l, 2, "StringValue", &base, &["Value"], &[]);
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        with_props(&mut d, "ReplicatedStorage.TS.Note", "StringValue", &[("Value", s("person"))]);
+        // the plugin reports Studio's value: the project now holds the same
+        l.folders.get_mut(&2).unwrap().props.as_mut().unwrap().values.insert("Value".into(), serde_json::json!("person"));
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        let (set, _, stamp) = props_op(&p);
+        assert!(set.is_empty(), "{set:?}");
+        assert_eq!(stamp["Value"], s("person"));
+        // another value in Studio still clashes, and blocks a land
+        l.folders.get_mut(&2).unwrap().props.as_mut().unwrap().values.insert("Value".into(), serde_json::json!("other"));
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert_eq!(p.refused.len(), 1);
+        assert_eq!(p.blocking, 1);
+        assert!(p.refuses_land());
+        // numbers compare as numbers
+        let base: Props = [("Value".to_string(), serde_json::json!({"t": "int", "v": 1}))].into();
+        stamped(&mut l, 2, "IntValue", &base, &["Value"], &[]);
+        l.folders.get_mut(&2).unwrap().props.as_mut().unwrap().values.insert("Value".into(), serde_json::json!(5.0));
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        with_props(&mut d, "ReplicatedStorage.TS.Note", "IntValue", &[("Value", serde_json::json!({"t": "int", "v": 5}))]);
+        assert!(plan(&d, &l, &o, PushOpts::default()).refused.is_empty());
+    }
+
+    #[test]
+    fn a_deletion_left_in_place_does_not_block_a_land() {
+        let o = objects();
+        let base: Props = [("Value".to_string(), s("a"))].into();
+        let mut l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.TS.Old", true, false)]);
+        stamped(&mut l, 2, "StringValue", &base, &["Value"], &[]);
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert_eq!(p.refused.len(), 1, "{:?}", p.refused);
+        assert!(p.refused[0].reason.contains("left in place"));
+        assert_eq!(p.blocking, 0);
+        assert!(!p.refuses_land());
+    }
+
+    #[test]
+    fn a_land_deletes_what_the_previous_land_delivered_at_the_top_and_the_project_dropped() {
+        let o = objects();
+        let base: Props = [("Value".to_string(), s("a"))].into();
+        let mut l = with_folders(
+            Place::default(),
+            &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.GateNote", true, false), (3, "ReplicatedStorage.GateData", true, false), (4, "ReplicatedStorage.Theirs", false, false)],
+        );
+        stamped(&mut l, 2, "StringValue", &base, &[], &[]);
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let rmdirs = |p: &PlanOut| p.ops.iter().filter(|o| matches!(o, Op::Rmdir { .. })).map(|o| o.path().join(".")).collect::<Vec<_>>();
+        // a push (or a land with no roots recorded) never deletes outside a $path
+        assert!(rmdirs(&plan(&d, &l, &o, PushOpts::default())).is_empty());
+        let prov = Provenance {
+            stamp: "r:tip".into(),
+            foreign: Default::default(),
+            prev_roots: vec![v("ReplicatedStorage.TS"), v("ReplicatedStorage.GateNote"), v("ReplicatedStorage.GateData"), v("ReplicatedStorage.Theirs")],
+        };
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+        // gate's own go; one gate didn't make stays; the project's own stays
+        assert_eq!(rmdirs(&p), vec!["ReplicatedStorage.GateData", "ReplicatedStorage.GateNote"]);
+        assert_eq!(roots(&d), vec![v("ReplicatedStorage.TS")]);
     }
 }
 

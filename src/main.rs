@@ -1411,9 +1411,11 @@ fn land(a: &LandArgs) {
     let lease_op = |ttl: f64| json!({"op": "landLease", "name": &lease_name, "holder": &machine, "landId": &land_id, "ttl": ttl});
     let ops = if a.dry_run { json!([read]) } else { json!([read, lease_op(record::LEASE_SECS)]) };
     let mut said = false;
+    let mut landed_names: Value;
     let values = loop {
         let res = record_job(a.port, place, &ops).unwrap_or_else(|e| finish_err(jm, 1, e));
         let values = res[0]["values"].clone();
+        landed_names = res[0]["landed"].clone();
         if a.dry_run || res[1]["ok"] == true {
             if !a.dry_run {
                 *HELD_LEASE.lock().unwrap() = Some((a.port, place, lease_name.clone(), land_id.clone()));
@@ -1463,6 +1465,22 @@ fn land(a: &LandArgs) {
             let why = format!("another land into place {place} took the lease at the same moment ({}); nothing was pushed. Land again", lease_words(now.as_deref()));
             land_end(jm, out, 2, Some(&why), started);
         }
+    }
+
+    // 2b. Another repo's code is landed here and this repo has no record: a land (even --init)
+    // would put this repo's code over it. Refused by name (plugins before 0.6.0 don't list).
+    let others: Vec<String> = landed_names
+        .as_array()
+        .map(|l| l.iter().filter_map(Value::as_str).filter(|n| *n != landed_name).map(String::from).collect())
+        .unwrap_or_default();
+    if raw_record.is_none() && !others.is_empty() {
+        let ids: Vec<&str> = others.iter().map(|n| n.trim_start_matches("GateLanded_")).collect();
+        let why = format!(
+            "place {place} is landed from another repo ({}), not from this one ({repo_id}); landing would put this repo's code over it. Land from a clone of that repo instead. If this repo really replaces it, the person removes ServerStorage.{} in Studio first",
+            ids.join(", "),
+            others.join(", ServerStorage.")
+        );
+        land_end(jm, out, 2, Some(&why), started);
     }
 
     // 3. What the land goes on top of: the place's record, else (no record yet) the local ref.
@@ -1605,6 +1623,10 @@ fn land(a: &LandArgs) {
     }
 
 
+    // What the previous land delivered at the top (its record's `roots`), and this land's.
+    let prev_roots = raw_record.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).map(|r| r["roots"].clone()).unwrap_or(Value::Null);
+    let mut roots = Value::Null;
+
     // 4. Build (not when only owned units wait: main's code is in the place already).
     if !world_only {
         if let Err(e) = repo.prepare_worktree(&main) {
@@ -1628,6 +1650,7 @@ fn land(a: &LandArgs) {
         }
         // a project with properties or data files while older gates may still push here
         if let Ok(d) = gate::project::load(&in_land) {
+            roots = json!(gate::deliver::roots(&d));
             if let Some(w) = gate::project::props_gate_warning(&d, a.min_gate.as_deref().or(min_gate.as_deref())) {
                 if !jm {
                     eprintln!("gate: WARNING: {w}");
@@ -1657,7 +1680,7 @@ fn land(a: &LandArgs) {
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
-        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial});
+        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots});
         let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
         let mut merged = report;
@@ -1698,7 +1721,7 @@ fn land(a: &LandArgs) {
     }
     new_stamps.retain(|id, _| a.code_only || units.iter().any(|o| &o.decl.id == id));
     if a.dry_run && merged["wholeRefused"] == true {
-        land_end(jm, merged, 2, Some("dry run: a land would refuse whole and write nothing: the scripts listed under refused were landed from history main lacks (see agents.md \"Provenance\"); --partial would land the rest"), started);
+        land_end(jm, merged, 2, Some("dry run: a land would refuse whole and write nothing because of what is listed under refused (see agents.md \"What to do about a refusal\" and \"Provenance\"); --partial would land the rest"), started);
     }
     if a.dry_run && code == 0 && world_refused > 0 {
         let why = if a.partial {
@@ -1710,7 +1733,13 @@ fn land(a: &LandArgs) {
     }
     if a.dry_run || code != 0 {
         let whole = merged["wholeRefused"] == true;
-        let why = (code == 2 && !a.dry_run).then(|| if whole {
+        let provenance = merged["provenanceRefused"].as_u64().unwrap_or(0);
+        let why = (code == 2 && !a.dry_run).then(|| if whole && provenance == 0 {
+            format!(
+                "not landed, and nothing written (code included): {n} item(s) listed under refused clash with Studio or can't be written. See agents.md \"What to do about a refusal\", resolve them and land again; --partial lands the rest without them (with the person's yes)",
+                n = merged["refused"].as_array().map_or(0, Vec::len),
+            )
+        } else if whole {
             format!(
                 "not landed, and nothing written: {n} script(s) listed under refused were landed from history {branch} {} lacks (another repo, a commit this clone doesn't have, or a land {branch} doesn't contain); landing would revert them. Merge that land into {branch} and land again; --partial lands the rest without them (with the person's yes)",
                 short(&main),
@@ -1740,6 +1769,10 @@ fn land(a: &LandArgs) {
     });
     if !new_stamps.is_empty() {
         value["world"] = json!({"units": new_stamps});
+    }
+    let roots = if roots.is_null() { prev_roots.clone() } else { roots };
+    if !roots.is_null() {
+        value["roots"] = roots;
     }
     let ops = json!([
         {"op": "landRecord", "name": &landed_name, "expect": raw_record, "value": value, "lease": &lease_name, "landId": &land_id},
