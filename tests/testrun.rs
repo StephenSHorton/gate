@@ -19,6 +19,12 @@ const TEST_DESKTOP: &str = "gate-testrun-test";
 static N: AtomicU32 = AtomicU32::new(0);
 const RUNTIME: &str = "local TS = {}\nfunction TS.import(module)\n\t\tif _G[module] then\n\t\t\terror('multiple TS runtimes')\n\t\tend\nend\nreturn TS\n";
 
+/// How much longer than on a quiet PC this test file may wait (`GATE_TIME_SCALE`, default 10
+/// here): upper bounds only, so a busy PC makes the tests slower, never failing.
+fn scale() -> f64 {
+    std::env::var("GATE_TIME_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(10.0).clamp(1.0, 1000.0)
+}
+
 fn fake_studio() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let fake = exe.parent().unwrap().parent().unwrap().join("examples").join("gate-fake-studio.exe");
@@ -78,6 +84,7 @@ impl Drop for Running {
 /// Serve with the copy supervisor (fake Studio, short timings), no mirror and no project: gate
 /// test needs neither.
 fn start(home: &Path, tweak: impl FnOnce(&mut Config)) -> Running {
+    gate::set_time_scale(scale());
     let mut g = Gate::new(None, vec![], vec![], Duration::from_millis(100), false);
     let budget = Budget { min_free_after_launch_mb: 0, launch_estimate_mb: 0, ..Budget::default() };
     let mut cfg = Config::new(budget, Arc::new(|| Ok(64 * 1024)));
@@ -189,6 +196,7 @@ fn plugin(r: &Running, features: Value, answer: Answer) -> (Arc<Mutex<Seen>>, Ar
 /// Runs `gate test --json` in `cwd` against serve `port`.
 fn cli(port: u16, cwd: &Path, home: &Path, args: &[&str]) -> (i32, Value) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .env("GATE_TIME_SCALE", scale().to_string())
         .arg("test")
         .args(args)
         .args(["--json", "--port", &port.to_string()])
@@ -286,7 +294,7 @@ fn a_passing_run_builds_the_test_place_and_cleans_up() {
 fn wait_until_fakes(n: usize) {
     let t = Instant::now();
     while fakes_running() > n {
-        assert!(t.elapsed() < Duration::from_secs(10), "the fake Studio is still running");
+        assert!(t.elapsed() < Duration::from_secs(10).mul_f64(scale()), "the fake Studio is still running");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -340,7 +348,7 @@ fn failures_exit_2_and_errors_exit_1() {
     h.join().unwrap();
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("didn't finish within 1 s"), "{v}");
-    assert!(t.elapsed() < Duration::from_secs(20));
+    assert!(t.elapsed() < Duration::from_secs(20).mul_f64(scale()));
     assert_cleaned(&r, v["id"].as_str().unwrap());
     wait_until_fakes(before.saturating_sub(1));
 
@@ -401,7 +409,7 @@ fn test_studios_take_no_copy_slot() {
     let watcher = std::thread::spawn(move || {
         // the budget while the test Studio runs: no copy Studio, one test Studio
         let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(30) {
+        while t.elapsed() < Duration::from_secs(30).mul_f64(scale()) {
             let list = get(&base, "/gate/copies");
             let b = list["budget"].clone();
             if b["testStudios"] == 1 {

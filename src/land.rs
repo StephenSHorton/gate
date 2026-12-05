@@ -38,7 +38,7 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Runs git in `dir`; stdout's bytes untouched (blobs).
 pub fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let key = pure(args).then(|| memo_key(dir, args));
+    let key = pure(args).then(|| memo_key("out", dir, args));
     if let Some(hit) = key.as_ref().and_then(|k| MEMO.lock().ok()?.get(k).cloned()) {
         return hit;
     }
@@ -71,7 +71,7 @@ pub fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 
 /// `git <args>` that answers yes (exit 0) or no (exit 1); anything else is an error.
 fn git_yes(dir: &Path, args: &[&str]) -> Result<bool, String> {
-    let key = pure(args).then(|| memo_key(dir, args));
+    let key = pure(args).then(|| memo_key("yes", dir, args));
     if let Some(hit) = key.as_ref().and_then(|k| MEMO.lock().ok()?.get(k).cloned()) {
         return hit.map(|b| b == b"yes");
     }
@@ -101,7 +101,8 @@ fn git_yes(dir: &Path, args: &[&str]) -> Result<bool, String> {
     res
 }
 
-type MemoKey = (PathBuf, Vec<String>);
+/// (which function asked: stdout or yes/no, the folder, the arguments)
+type MemoKey = (&'static str, PathBuf, Vec<String>);
 
 type Memo = std::collections::HashMap<MemoKey, Result<Vec<u8>, String>>;
 
@@ -120,8 +121,8 @@ fn remember(k: MemoKey, v: Result<Vec<u8>, String>) {
     }
 }
 
-fn memo_key(dir: &Path, args: &[&str]) -> MemoKey {
-    (dir.to_path_buf(), args.iter().map(|a| a.to_string()).collect())
+fn memo_key(kind: &'static str, dir: &Path, args: &[&str]) -> MemoKey {
+    (kind, dir.to_path_buf(), args.iter().map(|a| a.to_string()).collect())
 }
 
 /// Whether `args` asks only about objects named by full ids, so its answer never changes:
@@ -169,9 +170,11 @@ impl Repo {
         };
         let here = clean_path(PathBuf::from(top));
         let common = clean_path(PathBuf::from(common));
-        // The usual layout (`<main>/.git`, not bare) needs no third git run; anything else asks.
+        // The usual layout (`<main>/.git`, not bare, no core.worktree) needs no third git run;
+        // anything else asks.
         let config = std::fs::read_to_string(common.join("config")).unwrap_or_default();
-        let plain = common.file_name().is_some_and(|n| n == ".git") && !config.lines().any(|l| l.split_whitespace().collect::<String>() == "bare=true");
+        let set = |k: &str| config.lines().any(|l| l.split_whitespace().collect::<String>().to_ascii_lowercase().starts_with(k));
+        let plain = common.file_name().is_some_and(|n| n == ".git") && !set("bare=true") && !set("worktree=");
         let main_worktree = match common.parent().filter(|_| plain) {
             Some(p) => clean_path(p.to_path_buf()),
             None => {

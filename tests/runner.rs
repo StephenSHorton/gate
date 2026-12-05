@@ -12,6 +12,12 @@ use std::time::{Duration, Instant};
 const TEST_DESKTOP: &str = "gate-runner-test";
 
 /// `cargo test` builds examples next to the test binaries: target/<profile>/examples.
+/// How much longer than on a quiet PC this test file may wait (`GATE_TIME_SCALE`, default 10
+/// here): upper bounds only, so a busy PC makes the tests slower, never failing.
+fn scale() -> f64 {
+    std::env::var("GATE_TIME_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(10.0).clamp(1.0, 1000.0)
+}
+
 fn fake_studio() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let profile = exe.parent().unwrap().parent().unwrap();
@@ -48,7 +54,7 @@ fn report(file: &Path) -> std::collections::HashMap<String, String> {
                 .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
                 .collect();
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "no report at {}", file.display());
+        assert!(start.elapsed() < Duration::from_secs(20).mul_f64(scale()), "no report at {}", file.display());
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -123,8 +129,8 @@ fn runs_hidden_below_normal_and_the_job_holds_the_grandchild_until_dropped() {
     let (main, grand) = (Watch::new(job.pid()), Watch::new(gc_pid));
     assert!(!grand.exited_within(Duration::from_millis(100)));
     drop(job);
-    assert!(main.exited_within(Duration::from_secs(10)), "fake Studio outlived its job");
-    assert!(grand.exited_within(Duration::from_secs(10)), "grandchild {gc_pid} outlived the job");
+    assert!(main.exited_within(Duration::from_secs(10).mul_f64(scale())), "fake Studio outlived its job");
+    assert!(grand.exited_within(Duration::from_secs(10).mul_f64(scale())), "grandchild {gc_pid} outlived the job");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -133,7 +139,7 @@ fn the_per_process_memory_cap_refuses_a_big_commit() {
     let dir = scratch("cap");
     let file = dir.join("r.txt");
     let job = launch_fake(&["--report", file.to_str().unwrap(), "--alloc-mb", "256"], Some(64));
-    assert_eq!(job.wait(Duration::from_secs(20)), Some(3), "the fake should have been refused its 256 MB");
+    assert_eq!(job.wait(Duration::from_secs(20).mul_f64(scale())), Some(3), "the fake should have been refused its 256 MB");
     assert_eq!(report(&file)["alloc"], "refused");
     assert!(!job.is_alive());
     let _ = std::fs::remove_dir_all(&dir);
@@ -149,18 +155,18 @@ fn under_the_cap_memory_is_committed_and_reported() {
     assert!(m.private_bytes >= 96 * 1024 * 1024, "{m:?}");
     assert!(m.working_set_bytes >= 96 * 1024 * 1024, "{m:?}");
     job.kill().unwrap();
-    assert_eq!(job.wait(Duration::from_secs(10)), Some(1));
+    assert_eq!(job.wait(Duration::from_secs(10).mul_f64(scale())), Some(1));
 }
 
 #[test]
 fn wait_and_exit_code() {
     let job = launch_fake(&["--sleep-ms", "100"], Some(256));
-    assert_eq!(job.wait(Duration::from_secs(20)), Some(0));
+    assert_eq!(job.wait(Duration::from_secs(20).mul_f64(scale())), Some(0));
     assert_eq!(job.exit_code(), Some(0));
     // The job drops an exited process from its list a moment after the exit is signalled.
     let start = Instant::now();
     while !job.processes().unwrap().is_empty() {
-        assert!(start.elapsed() < Duration::from_secs(10), "{:?} still listed", job.processes());
+        assert!(start.elapsed() < Duration::from_secs(10).mul_f64(scale()), "{:?} still listed", job.processes());
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -192,7 +198,7 @@ fn the_cpu_cap_holds_a_busy_job_to_its_share() {
     opts.cpu_cap_percent = None;
     let job = runner::launch(&opts).unwrap();
     assert_eq!(job.cpu_cap_percent().unwrap(), None);
-    assert_eq!(job.wait(Duration::from_secs(20)), Some(0));
+    assert_eq!(job.wait(Duration::from_secs(20).mul_f64(scale())), Some(0));
 }
 
 #[test]
@@ -210,11 +216,11 @@ fn kill_process_only_touches_its_own_job() {
     // The watchdog's move: kill the child, the main process lives on.
     let grand = Watch::new(gc_pid);
     job.kill_process(gc_pid).unwrap();
-    assert!(grand.exited_within(Duration::from_secs(10)));
+    assert!(grand.exited_within(Duration::from_secs(10).mul_f64(scale())));
     assert!(job.is_alive());
     let start = Instant::now();
     while job.processes().unwrap() != vec![job.pid()] {
-        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", job.processes());
+        assert!(start.elapsed() < Duration::from_secs(10).mul_f64(scale()), "{:?}", job.processes());
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = std::fs::remove_dir_all(&dir);

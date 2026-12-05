@@ -17,6 +17,12 @@ use std::time::{Duration, Instant};
 /// Not `gate-studio`, so a gate serve running on this PC and the tests don't share a desktop.
 const TEST_DESKTOP: &str = "gate-studios-test";
 
+/// How much longer than on a quiet PC this test file may wait (`GATE_TIME_SCALE`, default 10
+/// here): upper bounds only, so a busy PC makes the tests slower, never failing.
+fn scale() -> f64 {
+    std::env::var("GATE_TIME_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(10.0).clamp(1.0, 1000.0)
+}
+
 fn fake_studio() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let profile = exe.parent().unwrap().parent().unwrap();
@@ -118,6 +124,7 @@ impl Serve {
             .current_dir(&self.home)
             .env("USERPROFILE", &self.home)
             .env("HOME", &self.home)
+            .env("GATE_TIME_SCALE", scale().to_string())
             .env_remove("ROBLOX_API_KEY")
             .output()
             .unwrap();
@@ -140,6 +147,7 @@ fn start_serve(home: &Path) -> Serve {
         .env("HOME", home)
         .env("GATE_STUDIO_EXE", fake_studio())
         .env("GATE_STUDIO_DESKTOP", TEST_DESKTOP)
+        .env("GATE_TIME_SCALE", scale().to_string())
         // never the person's real Studio settings
         .env("GATE_ROBLOX_DIR", home.join("roblox"))
         .env_remove("ROBLOX_API_KEY")
@@ -151,7 +159,7 @@ fn start_serve(home: &Path) -> Serve {
     let s = Serve { child, port, home: home.to_path_buf() };
     let start = Instant::now();
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(20), "gate serve didn't start");
+        assert!(start.elapsed() < Duration::from_secs(20).mul_f64(scale()), "gate serve didn't start");
         std::thread::sleep(Duration::from_millis(50));
     }
     s
@@ -184,7 +192,7 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     std::thread::sleep(Duration::from_millis(500));
 
     let mut serve = start_serve(&home);
-    assert!(old_w.exited_within(Duration::from_secs(10)), "the orphan copy Studio was swept");
+    assert!(old_w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the orphan copy Studio was swept");
     assert!(!elsewhere_w.exited_within(Duration::from_millis(300)), "a gate-*.rbxl outside ~/.gate/copies is left alone");
     let _ = elsewhere.kill();
     let _ = elsewhere.wait();
@@ -244,7 +252,7 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     // down stops it and frees the slot; again is a no-op
     let (code, v) = serve.gate(&["studio", "down", "b"]);
     assert_eq!((code, &v["stopped"]), (0, &Value::Bool(true)), "{v}");
-    assert!(b_w.exited_within(Duration::from_secs(10)));
+    assert!(b_w.exited_within(Duration::from_secs(10).mul_f64(scale())));
     let (code, v) = serve.gate(&["studio", "down", "b"]);
     assert_eq!((code, &v["stopped"]), (0, &Value::Bool(false)), "{v}");
     assert_eq!(c.get("b").unwrap().unwrap().state, CopyState::Down);
@@ -259,7 +267,7 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     // copy rm stops the Studio through serve, then deletes
     let (code, v) = serve.gate(&["copy", "rm", "a"]);
     assert_eq!((code, &v["removed"], &v["stoppedStudio"]), (0, &Value::Bool(true), &Value::Bool(true)), "{v}");
-    assert!(a_w.exited_within(Duration::from_secs(10)));
+    assert!(a_w.exited_within(Duration::from_secs(10).mul_f64(scale())));
     assert!(!c.dir("a").exists());
 
     // copies die with serve
@@ -278,7 +286,7 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     assert!(!c_w.exited_within(Duration::from_millis(300)), "stopping the second serve stopped the first one's copy");
     serve.child.kill().unwrap();
     let _ = serve.child.wait();
-    assert!(c_w.exited_within(Duration::from_secs(10)), "a copy Studio outlived serve");
+    assert!(c_w.exited_within(Duration::from_secs(10).mul_f64(scale())), "a copy Studio outlived serve");
     // without a serve every copy reads down, and studio up says to start one
     let (code, v) = serve.gate(&["copy", "list"]);
     assert_eq!((code, &v["serve"]), (0, &Value::Bool(false)), "{v}");
@@ -323,7 +331,7 @@ fn watchdog_stops_idle_copies_when_ram_runs_low_and_admission_counts_ram() {
     // below the floor: the idle copy is stopped, with the reason kept
     free.store(1024, Ordering::Relaxed);
     st.tick();
-    assert!(w.exited_within(Duration::from_secs(10)), "the watchdog stopped it");
+    assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the watchdog stopped it");
     let (_, list) = st.list();
     assert_eq!(list["copies"][0]["state"], "down");
     assert!(list["copies"][0]["lastKill"].as_str().unwrap().contains("low RAM"), "{list}");
@@ -340,7 +348,7 @@ fn watchdog_stops_idle_copies_when_ram_runs_low_and_admission_counts_ram() {
     let w2 = Watch::new(v["pid"].as_u64().unwrap() as u32);
     // a Studio that exits by itself (here: killed from outside) is noticed
     gate::runner::kill_pid(v["pid"].as_u64().unwrap() as u32).unwrap();
-    assert!(w2.exited_within(Duration::from_secs(10)));
+    assert!(w2.exited_within(Duration::from_secs(10).mul_f64(scale())));
     let (_, list) = st.list();
     assert_eq!(list["copies"][0]["state"], "down", "{list}");
     assert!(list["copies"][0]["lastKill"].as_str().unwrap().contains("exited by itself"), "{list}");
@@ -375,7 +383,7 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     }
     let start = Instant::now();
     while !gc_report.exists() {
-        assert!(start.elapsed() < Duration::from_secs(20), "the test copy's child never started");
+        assert!(start.elapsed() < Duration::from_secs(20).mul_f64(scale()), "the test copy's child never started");
         std::thread::sleep(Duration::from_millis(50));
     }
     let gc_pid: u32 = std::fs::read_to_string(&gc_report).unwrap().lines().find_map(|l| l.strip_prefix("pid=")).unwrap().parse().unwrap();
@@ -386,8 +394,8 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     assert!(!st.playing("unknown", gate::studios::PLAY_FROM_TEST_SERVER));
     free.store(1024, Ordering::Relaxed);
     st.tick();
-    assert!(watch["idle"].exited_within(Duration::from_secs(10)), "the idle copy is stopped");
-    assert!(gc.exited_within(Duration::from_secs(10)), "the test's extra process is killed instead of its Studio");
+    assert!(watch["idle"].exited_within(Duration::from_secs(10).mul_f64(scale())), "the idle copy is stopped");
+    assert!(gc.exited_within(Duration::from_secs(10).mul_f64(scale())), "the test's extra process is killed instead of its Studio");
     assert!(!watch["play"].exited_within(Duration::from_millis(200)), "the playing copy lives");
     assert!(!watch["test"].exited_within(Duration::from_millis(1)), "the testing copy's Studio lives");
     let (_, list) = st.list();
@@ -416,7 +424,7 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     st.touch("idle", "edit");
     free.store(1024, Ordering::Relaxed);
     st.tick();
-    assert!(watch["play"].exited_within(Duration::from_secs(10)), "the copy that stopped playing is idle now");
+    assert!(watch["play"].exited_within(Duration::from_secs(10).mul_f64(scale())), "the copy that stopped playing is idle now");
     assert!(!edited.exited_within(Duration::from_millis(200)), "the edited copy lives");
     let (_, list) = st.list();
     let e = list["copies"].as_array().unwrap().iter().find(|c| c["id"] == "idle").unwrap().clone();
@@ -462,7 +470,7 @@ fn copies_closing_never_change_the_persons_studio_settings() {
     let (code, v) = st.up("s");
     assert_eq!(code, 200, "{v}");
     let w = Watch::new(v["pid"].as_u64().unwrap() as u32);
-    assert!(w.exited_within(Duration::from_secs(10)));
+    assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())));
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), "<CameraNavigationModel>0</CameraNavigationModel>", "the fake wrote");
     st.tick(); // notices the exit
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), "<CameraNavigationModel>1</CameraNavigationModel>");
@@ -548,7 +556,7 @@ fn a_boot_timeout_retries_the_boot_once() {
     std::fs::write(logs.join("studio_slow.log"), "loading plugins\n").unwrap();
     std::thread::sleep(Duration::from_millis(700));
     st.tick();
-    assert!(first.exited_within(Duration::from_secs(10)), "the first Studio wasn't killed");
+    assert!(first.exited_within(Duration::from_secs(10).mul_f64(scale())), "the first Studio wasn't killed");
     let s = state("slow");
     assert_eq!(s["state"], "booting", "{s}");
     assert_ne!(s["pid"].as_u64(), Some(first_pid), "{s}");
@@ -573,7 +581,7 @@ fn a_boot_timeout_retries_the_boot_once() {
     let retry_w = Watch::new(retry["pid"].as_u64().unwrap() as u32);
     std::thread::sleep(Duration::from_millis(700));
     st.tick();
-    assert!(retry_w.exited_within(Duration::from_secs(10)), "the retry wasn't killed");
+    assert!(retry_w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the retry wasn't killed");
     st.tick();
     let d = state("dead");
     assert_eq!(d["state"], "down", "{d}");

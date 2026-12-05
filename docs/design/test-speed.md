@@ -67,7 +67,7 @@ the mirror repo's init and first commit (about 14 runs).
 In the world test, `rev-parse --verify` ran 89 times (57 s), `cat-file -e` 38 times (23 s) and
 `merge-base` 19 times (11 s).
 
-**Why tests failed under load.** They failed on fixed limits, not on slowness as such:
+**Why tests failed under load** (inferred from the failure kinds reported for the 39 min run and from reading the code; no test was run to failure under contention here). They hit fixed limits, not slowness as such:
 
 - The CLI's 60 s HTTP read timed out while serve sat behind slow git runs under its lock.
 - Serve's 120 s job timeout and the CLI's busy and apply waits.
@@ -105,9 +105,12 @@ In the world test, `rev-parse --verify` ran 89 times (57 s), `cat-file -e` 38 ti
      first-push patience and `gate test`'s push wait.
    - It never changes what a wait means: leases, settle and regen waits, and Studio boot or stuck
      budgets keep their values.
-   - The heavy test files (`land`, `world`, `protocol5`) default to 10. They pass the value to
-     every CLI child and call `gate::set_time_scale` for their in-process serves. Their wait
-     loops are deadlines times the scale.
+   - The test files `land`, `world`, `protocol5`, `mirror`, `studios`, `testrun` and `runner`
+     default to 10. They pass the value to their CLI and serve children and call
+     `gate::set_time_scale` for their in-process serves. Their wait loops are deadlines times
+     the scale, as are their "exits within", "job.wait" and "elapsed() <" bounds. Lower bounds
+     (`>= 2 s`) and the Studio boot and stuck configs are unchanged. `copies` and `oauth` have no
+     such waits. `cli_json` has one bound, fixed by hand (below).
    - `http1::request` retries the connect errors a busy PC gives a live serve (no free local
      port, a timed-out handshake) for up to `patience(10 s)`. A refused connection (no serve
      there) still fails at once.
@@ -154,7 +157,14 @@ spawn count doesn't vary: it is the number to compare.
 | land `an_unchanged_main_is_already_landed`                                  | 138 s / 175 (also 113 s, 91 s) | 90 s / 86   |
 | world `a_second_pc_lands_on_top_of_the_first_ones_stamp`                    | 115 s / 113           | 65 s / 74            |
 
-Spawns fell by 35-54%. In the two-PC run, the average git run took 1.3 s, against 0.96 s in its
+Spawns fell by 35-54%. Two kinds of change are mixed in these counts:
+
+- Product changes, which also help a real `gate land`: the memo, one-run `landed` and `find`, the
+  shallow marker, and the ref read once. These save about 6-10 git runs per land CLI run. In the
+  world test, which has no fixture or mirror git in its trace, that is all of the drop
+  (113 to 74).
+- Test-only changes: the config written instead of set (3 runs per fixture repo) and the
+  mirror-less rigs. The rig mirror's init and commits are about 20 runs per land test. In the two-PC run, the average git run took 1.3 s, against 0.96 s in its
 baseline.
 
 **Not measured:** the full suite, alone or side by side. The rules for this work allowed only
@@ -163,6 +173,10 @@ both ok, 9 s and 10 s). How much running the files side by side saves (land, wor
 were about 4, 4 and 2 min one after another) is for the next release's full run to show.
 
 ## Still open
+
+- **Mirror coverage in land tests.** 20 of 22 land tests now run serve without a mirror. Two keep
+  it (`rig_mirrored`). Is that enough coverage of mirror commits running under the Gate lock
+  while lands wait? Turning it back on everywhere costs about 20 git runs per test.
 
 - **The 0.5 s spawn steps.** Whether they come from Defender's process scanning or from CPU
   contention wasn't isolated, and no system setting was touched. Measure with the other load

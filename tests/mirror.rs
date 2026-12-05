@@ -49,6 +49,7 @@ fn start_with(expect: Option<u64>, quiet_ms: u64, project: Option<PathBuf>) -> R
 }
 
 fn start_served(expect: Option<u64>, quiet_ms: u64, served: Vec<Served>) -> Running {
+    gate::set_time_scale(scale());
     gate::server::set_session_live(Duration::from_secs(600));
     let dir = temp_dir();
     let mirror = Mirror::new(&dir);
@@ -93,8 +94,15 @@ fn begin(r: &Running, place: u64) -> String {
     v["session"].as_str().unwrap().to_string()
 }
 
+/// How much longer than on a quiet PC this test file may wait (`GATE_TIME_SCALE`, default 10
+/// here): upper bounds only, so a busy PC makes the tests slower, never failing.
+fn scale() -> f64 {
+    std::env::var("GATE_TIME_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(10.0).clamp(1.0, 1000.0)
+}
+
 fn wait_for(mut f: impl FnMut() -> bool) {
-    for _ in 0..80 {
+    let t = std::time::Instant::now();
+    while t.elapsed() < Duration::from_secs(4).mul_f64(scale()) {
         if f() {
             return;
         }
@@ -829,6 +837,7 @@ fn gate_cli(args: &[&str]) -> (i32, String, String) {
         .args(args)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
+        .env("GATE_TIME_SCALE", scale().to_string())
         .env_remove("ROBLOX_API_KEY")
         .output()
         .unwrap();

@@ -71,7 +71,7 @@ run_one() {
     local label="$1" exe="$2"
     local start end rc
     start=$(date +%s)
-    "$exe" --test-threads "$threads" "${pass[@]}" >"$logs/$label.log" 2>&1
+    "$exe" --test-threads "$threads" ${pass[@]+"${pass[@]}"} >"$logs/$label.log" 2>&1
     rc=$?
     end=$(date +%s)
     echo "$rc $((end - start))" >"$logs/$label.done"
