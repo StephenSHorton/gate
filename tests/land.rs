@@ -191,7 +191,7 @@ fn record_op(attrs: &mut BTreeMap<String, String>, op: &Value, now: f64) -> (boo
         }
         "landRecord" => {
             let lease_name = op["lease"].as_str().unwrap_or("");
-            if !(is_record_attr(name) && is_record_attr(lease_name)) || !op["value"].is_object() {
+            if !(is_record_attr(name) && is_record_attr(lease_name) && op["value"].is_object()) {
                 return (false, json!({"reason": "bad landRecord"}));
             }
             let lease = attrs.get(lease_name).cloned();

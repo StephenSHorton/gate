@@ -2033,7 +2033,7 @@ impl Gate {
     /// target was installed while it was being made.
     fn install(&mut self, snap: &PushSnapshot, route: Route, plan: deliver::PlanOut) -> (u16, Value) {
         let target = snap.target.clone();
-        if !self.sessions.get(&target).is_some_and(|s| s.id == snap.session) {
+        if self.sessions.get(&target).is_none_or(|s| s.id != snap.session) {
             return retry("Studio reconnected while gate planned the push; push again");
         }
         if let Some(j) = self.jobs.get(&target) {
