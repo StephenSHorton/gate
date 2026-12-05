@@ -184,6 +184,8 @@ Shipped `include_str!` and installed by `gate skill install`; `AgentCoord.luau` 
 - Testing → copy + `gate test`; Edit-mode checks still first because they're faster, not because play is scarce.
 - Finishing → a real commit and `gate land`; hand in test JSON and lint JSON.
 
+(2026-12-05: `PlayLock.<COMPUTER>`, Hearth's per-computer hold, came back for the rare play in the shared place, such as a real DataStore write; along with "Edit datamodel unreachable while someone plays" and `editWindow`, for live world edits. Copies still take every other playtest.)
+
 **Dropped:** `PlayLock.<COMPUTER>`, `lockPlaytest`, the queue, `maxHold`, `editWindow`/`editGap`, "Edit datamodel unreachable while someone plays", `SystemsWip` as playtest protection (kept only as a convention for unfinished systems), holding the lock across a multi-file switch, "there is no commit for Studio work".
 
 ## 9. Build steps, in order
@@ -415,7 +417,7 @@ Checked without Studio (dead `--port`): `gate test` on test-gate's real `test.pr
 
 ## Step 6 notes (the skill)
 
-- `skill/SKILL.md` (name `roblox-gate`) with `skill/scripts/AgentCoord.luau` and `LintGeometry.luau` (byte copies of the `roblox-shared-studio` ones), built in (`gate::SKILL_FILES`) and written by `gate skill install [--path <dir>] [--json]` to `~/.claude/skills/roblox-gate/` (new / updated / current per file; other files in the folder kept). `roblox-shared-studio` stays installed until the trial is over; the skill's description says it applies to places with a gate project, the old one to the rest.
+- `skill/SKILL.md` (name `roblox-gate`) with `skill/scripts/AgentCoord.luau` and `LintGeometry.luau` (byte copies of the `roblox-shared-studio` ones), built in (`gate::SKILL_FILES`) and written by `gate skill install [--path <dir>] [--json]` to `~/.claude/skills/roblox-gate/` (new / updated / current per file; other files in the folder kept). 2026-12-05: the trial is over. `roblox-shared-studio` was folded into `roblox-gate` and deleted; `roblox-gate` is the one Roblox skill, and a place without gate gets gate set up first.
 - Workflow as built, not as section 5 first sketched it: `gate copy new --id <card>` then `gate studio up <card> --wait` (there is no `copy new --up`), the Studio MCP row `gate-<card>.rbxl` (S3), `gate test` per section 6 with its built flags (`[paths...] [-t] [--project] [--timeout] [--wait] [--json]`), no `copy refresh`: a new copy after the autosave carries world edits.
 - World edits stay live in the shared place under Coord claims (world.md is design only); Coord's playtest lock, queue and edit windows are dropped from the skill, the module itself is unchanged.
 - A unit test (`skill_tests` in `src/lib.rs`) fails when SKILL.md names design-only commands (`copy refresh`, `gate doctor`, `gate auth`, `test --copy`, `gate world`, `copy new --up`) or the old playtest lock, and when the built commands go missing.

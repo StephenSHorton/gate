@@ -132,7 +132,7 @@ gate skill install            # ~/.claude/skills/roblox-gate/SKILL.md and script
 gate skill install --path <dir> --json
 ```
 
-It replaces the `roblox-shared-studio` skill for places that use gate.
+It is the one Roblox skill: a place without gate gets gate set up first. (It replaced the old `roblox-shared-studio` skill, deleted 2026-12-05.)
 
 ## The mirror
 
