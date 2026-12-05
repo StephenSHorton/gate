@@ -29,7 +29,7 @@ pub mod testrun;
 pub mod world;
 
 /// Wire protocol version shared with `plugin/Gate.server.luau`.
-pub const PROTOCOL: u64 = 8;
+pub const PROTOCOL: u64 = 10;
 
 /// The oldest gate that knows properties and data files (protocol 8). An older one doesn't see
 /// `.txt`, `.json` or `.model.json` files, so it deletes the scripts gate made for them, and
@@ -146,10 +146,10 @@ mod skill_tests {
     fn skill_uses_only_commands_gate_has() {
         let skill = SKILL_FILES[0].1;
         // design-only commands and flags, and the shared-studio playtest lock this skill replaces
-        for gone in ["copy new --up", "copy refresh", "gate doctor", "gate auth", "test --copy", "world adopt", "world merge", "pull --from shared", "--set-min-gate", "lockPlaytest(", "PlayLock.<"] {
+        for gone in ["copy new --up", "copy refresh", "gate doctor", "gate auth", "test --copy", "world merge", "pull --from shared", "--set-min-gate", "lockPlaytest(", "PlayLock.<"] {
             assert!(!skill.contains(gone), "SKILL.md mentions {gone:?}");
         }
-        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status"] {
+        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "--take-ours"] {
             assert!(skill.contains(cmd), "SKILL.md lacks {cmd:?}");
         }
     }
@@ -171,5 +171,19 @@ mod skill_tests {
         assert!(r[1..].iter().all(|(_, w)| *w == Installed::AlreadyCurrent));
         assert_eq!(std::fs::read_to_string(dir.join("notes.md")).unwrap(), "mine");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod plugin_tests {
+    use super::*;
+
+    #[test]
+    fn the_plugin_speaks_this_gates_protocol() {
+        // serve refuses a plugin whose protocol differs; every fake sends gate::PROTOCOL, so
+        // only this reads the plugin's own constant
+        let line = PLUGIN_SOURCE.lines().find(|l| l.starts_with("local PROTOCOL = ")).expect("no PROTOCOL line in the plugin");
+        let n: u64 = line.trim_start_matches("local PROTOCOL = ").trim().parse().expect(line);
+        assert_eq!(n, PROTOCOL, "plugin/Gate.server.luau says {line:?}, src/lib.rs PROTOCOL is {PROTOCOL}: bump both");
     }
 }

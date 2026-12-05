@@ -139,6 +139,12 @@ enum Cmd {
         /// delivered and main lacks: only with the person's yes.
         #[arg(long)]
         force: bool,
+        /// Land what isn't refused when some scripts were landed from history main lacks
+        /// (another repo, or a land main doesn't contain), or some world units clash with live
+        /// edits in the shared place. Without it such a land writes nothing. Only with the
+        /// person's yes.
+        #[arg(long)]
+        partial: bool,
         /// First land of a place: treat what it holds now as landed, then land main.
         #[arg(long)]
         init: bool,
@@ -153,11 +159,21 @@ enum Cmd {
         /// than it refuse to push there. Only once everyone who pushes to the place has updated.
         #[arg(long, value_name = "VERSION")]
         min_gate: Option<String>,
-        /// Owned world units (comma-separated ids; no value: every owned unit) to land whole even
-        /// though someone changed or deleted them in Studio since the last land, or even though
-        /// their file didn't change. Throws those Studio edits away: only with the person's yes.
+        /// World units (comma-separated ids; no value: every unit) to land whole, main's file over
+        /// the live unit, instead of merging per property: even though someone changed or deleted
+        /// them in Studio since the last land, or even though their file didn't change. Throws
+        /// those Studio edits away: only with the person's yes.
         #[arg(long, value_delimiter = ',', num_args = 0.., value_name = "UNITS")]
         replace: Option<Vec<String>>,
+        /// Settle one world clash main's way: <unit>/<GateId>.<property> (`.@<attr>` for an
+        /// attribute, `.Tags`, `.Name`, `.Parent`), or <unit>/<GateId> for every clash of that
+        /// instance, as the refusal names them. Overwrites a person's live edit: only with their
+        /// yes. Repeat it or separate with commas.
+        #[arg(long, value_delimiter = ',', value_name = "UNIT/GID.PROP")]
+        take_ours: Vec<String>,
+        /// Land only the code: leave every world unit as it is (and its stamp).
+        #[arg(long)]
+        code_only: bool,
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -320,7 +336,7 @@ enum WorldCmd {
     #[command(after_help = WORLD_EXIT_CODES)]
     Pull {
         units: Vec<String>,
-        /// Pull from the shared place (comes with world lands, W4).
+        /// Pull from the shared place (not built yet: refuses, saying what to do instead).
         #[arg(long)]
         from: Option<String>,
         #[command(flatten)]
@@ -337,6 +353,23 @@ enum WorldCmd {
         /// Replace units edited in the copy since their last pull or push.
         #[arg(long)]
         force: bool,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Take over a unit that is already in the shared place but no land of this repo put there:
+    /// marks it there (at the path world/units.json declares), gives its instances ids, writes
+    /// what the place holds into world/units/<id>.rbxm, commits that on the current branch and
+    /// stamps it in the place's landed record, so the next gate land merges from it. Needs a
+    /// landed record (land the code first) and the land lease.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Adopt {
+        unit: String,
+        /// In the shared place (the only kind there is: in a copy, gate world add adopts).
+        #[arg(long)]
+        shared: bool,
+        /// The place to adopt from (default: the project's one servePlaceId).
+        #[arg(long)]
+        place: Option<u64>,
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -684,9 +717,9 @@ fn main() {
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
-        Cmd::Land { project, place, branch, build, dry_run, force, init, wait, again, min_gate, replace, json, port } => {
+        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, json, port } => {
             let project = project_or_default(project, json);
-            land(&LandArgs { project, place, branch, build, dry_run, force, init, wait: Duration::from_secs(wait), again, min_gate, replace, json, port })
+            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, json, port })
         }
         Cmd::Test { paths, test_name_pattern, project, timeout, wait, json, port } => {
             run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, json, port)
@@ -764,6 +797,12 @@ fn world(cmd: WorldCmd) {
             (cli::pull(&ctx(common), units, from.is_some()), common.json)
         }
         WorldCmd::Push { units, dry_run, force, common } => (cli::push(&ctx(common), units, *dry_run, *force), common.json),
+        WorldCmd::Adopt { unit, shared, place, common } => {
+            if !*shared {
+                finish_err(common.json, 1, "gate world adopt takes --shared (it adopts a unit in the shared place); in your copy, gate world add <path> adopts what is there");
+            }
+            world_adopt_shared(&ctx(common), unit, *place, common.json)
+        }
         WorldCmd::Status { units, common } => (cli::status(&ctx(common), units), common.json),
         WorldCmd::Diff { args, common } => (cli::diff(&ctx(common), args), common.json),
     };
@@ -778,6 +817,93 @@ fn world(cmd: WorldCmd) {
         }
     }
     std::process::exit(out.code);
+}
+
+/// `gate world adopt <unit> --shared`: under the land lease, pull the unit from the shared
+/// place, commit it on the current branch and stamp it in the landed record.
+fn world_adopt_shared(ctx: &gate::world::cli::Ctx, id: &str, place: Option<u64>, jm: bool) -> (gate::world::cli::Out, bool) {
+    use gate::record;
+    use gate::world::cli::Out;
+    let project = gate::server::canonical(&ctx.project).unwrap_or_else(|e| finish_err(jm, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", ctx.project.display())));
+    let repo = gate::land::Repo::find(project.parent().unwrap_or(Path::new("."))).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let rel = gate::land::project_rel(&repo.here, &project).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let _lock = repo.lock(LAND_WAIT, &|| eprintln!("waiting: a gate land in this repo is running")).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let tip = gate::land::git(&repo.here, &["rev-parse", "HEAD"]).map(|t| t.trim().to_string()).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let place = match place {
+        Some(p) => p,
+        None => match repo.serve_place_ids_at(&tip, &rel).unwrap_or_else(|e| finish_err(jm, 1, e)).as_slice() {
+            [one] => *one,
+            [] => finish_err(jm, 1, "the project lists no servePlaceIds; pass --place <id>"),
+            ids => finish_err(jm, 1, format!("the project lists several places {ids:?}; pass --place <id>")),
+        },
+    };
+    let (repo_id, _) = record::repo_id(&repo, &tip, &rel).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let landed_name = record::landed_attr(&repo_id);
+    let lease_name = record::lease_attr(&repo_id);
+    let land_id = record::new_land_id();
+    let ops = json!([
+        {"op": "landRead", "names": [&landed_name, record::MIN_GATE_ATTR]},
+        {"op": "landLease", "name": &lease_name, "holder": record::machine(), "landId": &land_id, "ttl": record::LEASE_SECS},
+    ]);
+    let res = record_job(ctx.port, place, &ops).unwrap_or_else(|e| finish_err(jm, 1, e));
+    if res[1]["ok"] != true {
+        let why = match res[1]["reason"].as_str() {
+            Some("held") => format!("a land into place {place} holds the lease {lease_name}: {}. Adopt once it is done", lease_words(res[1]["value"].as_str())),
+            r => format!("Studio wouldn't take the land lease {lease_name}: {}", r.unwrap_or("?")),
+        };
+        finish_err(jm, 2, why);
+    }
+    *HELD_LEASE.lock().unwrap() = Some((ctx.port, place, lease_name.clone(), land_id.clone()));
+    let raw = res[0]["values"][&landed_name].as_str().map(String::from);
+    if let Some(why) = record::min_gate_refusal(res[0]["values"][record::MIN_GATE_ATTR].as_str(), env!("CARGO_PKG_VERSION")) {
+        finish_err(jm, 1, why);
+    }
+    let Some(mut rec) = raw.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).filter(Value::is_object) else {
+        finish_err(jm, 2, format!("place {place} has no landed record of this repo ({landed_name}) to stamp the unit in: land the code first (gate land --init --code-only), then adopt"));
+    };
+    if !rec["world"]["units"][id].is_null() {
+        finish_err(jm, 2, format!("{id} is already stamped in place {place}'s landed record: a land of this repo put it there, so gate land merges it; nothing to adopt"));
+    }
+    let (u, mut warnings) = gate::world::cli::adopt_shared(ctx, place, id).unwrap_or_else(|e| finish_err(jm, 1, e));
+    if u["state"] != "pulled" && u["state"] != "unchanged" {
+        finish_err(jm, 2, format!("{id} wasn't adopted ({}): {}", u["state"].as_str().unwrap_or("?"), u["error"].as_str().unwrap_or("")));
+    }
+    // commit what the place holds, the world folder only
+    let dir = u["dir"].as_str().unwrap_or(".").to_string();
+    let git = |args: &[&str]| gate::land::git(&repo.here, args).unwrap_or_else(|e| finish_err(jm, 1, format!("adopted {id} into {dir}, but git failed: {e}. Commit the world folder yourself; the unit isn't stamped, so adopt again after")));
+    git(&["add", "-A", "--", &dir]);
+    let msg = format!("world: adopt {id} from place {place}");
+    if !git(&["status", "--porcelain", "--", &dir]).trim().is_empty() {
+        git(&["commit", "-q", "-m", &msg, "--", &dir]);
+    }
+    let sha = git(&["rev-parse", "HEAD"]).trim().to_string();
+    let file = std::path::PathBuf::from(&dir).join("units").join(format!("{id}.rbxm"));
+    let blob = git(&["hash-object", "--", &file.to_string_lossy()]).trim().to_string();
+    let decl_path = u["unitPath"].as_str().map(String::from).unwrap_or_default();
+    let mut refs: Vec<gate::world::files::OutRef> = serde_json::from_value(u["refs"].clone()).unwrap_or_default();
+    refs.sort_by(|a, b| (&a.instance, &a.property).cmp(&(&b.instance, &b.property)));
+    let stamp = json!({"path": decl_path, "blob": blob, "fp": u["fp"], "sha": sha, "refs": refs});
+    if !rec["world"].is_object() {
+        rec["world"] = json!({"units": {}});
+    }
+    if !rec["world"]["units"].is_object() {
+        rec["world"]["units"] = json!({});
+    }
+    rec["world"]["units"][id] = stamp.clone();
+    let ops = json!([
+        {"op": "landRecord", "name": &landed_name, "expect": raw, "value": rec, "lease": &lease_name, "landId": &land_id},
+        {"op": "landRelease", "name": &lease_name, "landId": &land_id},
+    ]);
+    let res = record_job(ctx.port, place, &ops).unwrap_or_else(|e| finish_err(jm, 1, format!("adopted {id} and committed it ({}), but couldn't stamp it in the place's record: {e}. Adopt again", short(&sha))));
+    if res[0]["ok"] != true {
+        finish_err(jm, 1, format!("adopted {id} and committed it ({}), but the place's record changed meanwhile ({}); adopt again", short(&sha), res[0]["reason"].as_str().unwrap_or("?")));
+    }
+    if res[1]["ok"] == true {
+        HELD_LEASE.lock().unwrap().take();
+    }
+    warnings.push(format!("{id}'s file is now what the shared place holds; push it into your copy (gate world push {id} --force) before building on it there"));
+    let text = format!("adopted {id} from place {place} ({} instances), committed {} and stamped it: the next gate land merges from it\n{}", u["instances"], short(&sha), warnings.iter().map(|w| format!("WARNING: {w}\n")).collect::<String>());
+    (Out { code: 0, v: json!({"placeId": place, "unit": u, "stamp": stamp, "commit": sha, "warnings": warnings, "exitCode": 0}), text }, jm)
 }
 
 fn skill_install(path: Option<PathBuf>, json_mode: bool) {
@@ -981,7 +1107,7 @@ fn push(port: u16, project: &Path, to: &PushTo, dry_run: bool, json_mode: bool, 
     let started = Instant::now();
     let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
     let (copy, shared_warning) = push_target(to, &cwd).unwrap_or_else(|e| finish_err(json_mode, 1, e));
-    let mut report = push_report(port, project, to.place, copy.as_deref(), dry_run, json_mode, adopt, force);
+    let mut report = push_report(port, project, to.place, copy.as_deref(), dry_run, json_mode, adopt, force, None);
     // Warnings only ever concern the real place: a push into a copy never warns.
     let mut warnings: Vec<String> = vec![];
     if copy.is_none() {
@@ -1016,7 +1142,7 @@ fn push(port: u16, project: &Path, to: &PushTo, dry_run: bool, json_mode: bool, 
 /// is the real place (`place`, else the one the project routes to). Errors end the process
 /// (exit 1).
 #[allow(clippy::too_many_arguments)]
-fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>, dry_run: bool, json_mode: bool, adopt: bool, force: bool) -> Value {
+fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>, dry_run: bool, json_mode: bool, adopt: bool, force: bool, land: Option<Value>) -> Value {
     let started = Instant::now();
     let project = gate::server::canonical(project).unwrap_or_else(|e| {
         finish_err(json_mode, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", project.display()))
@@ -1025,6 +1151,10 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
     let mut body = json!({"project": project.to_string_lossy(), "adopt": adopt, "force": force, "dryRun": dry_run, "gate": env!("CARGO_PKG_VERSION")});
     if let Some(p) = place {
         body["place"] = json!(p);
+    }
+    if let Some(l) = land {
+        // `gate land` only: Layer 3 provenance (protocol 9)
+        body["land"] = l;
     }
     if let Some(c) = copy {
         // A serve before protocol 5 ignores `copy` and would push into the shared place.
@@ -1114,12 +1244,15 @@ struct LandArgs {
     build: Option<String>,
     dry_run: bool,
     force: bool,
+    partial: bool,
     init: bool,
     wait: Duration,
     again: bool,
     min_gate: Option<String>,
-    /// `--replace`: None not given, Some(empty) every owned unit, else these unit ids.
+    /// `--replace`: None not given, Some(empty) every unit, else these unit ids.
     replace: Option<Vec<String>>,
+    take_ours: Vec<String>,
+    code_only: bool,
     json: bool,
     port: u16,
 }
@@ -1348,7 +1481,16 @@ fn land(a: &LandArgs) {
     };
     out["previous"] = json!(previous.as_ref().map(|p| &p.sha));
     out["previousFrom"] = json!(previous.as_ref().map(|p| p.from.word()));
-    let verdict = gate::land::guard(&repo, place, &a.branch, &main, previous.as_ref(), a.init, a.force).unwrap_or_else(|e| finish_err(jm, 1, e));
+    // A landed commit this clone lacks: fetch the remotes once before deciding (Layer 1).
+    let mut fetched = false;
+    if let Some(p) = previous.as_ref().filter(|p| !repo.has_commit(&p.sha)) {
+        match gate::land::fetch_remotes(&repo.here) {
+            Ok(f) => fetched = f,
+            Err(e) => warnings.push(format!("the place's record names {}, which this clone lacks, and fetching the remotes failed: {e}", short(&p.sha))),
+        }
+        out["fetched"] = json!(fetched);
+    }
+    let verdict = gate::land::guard(&repo, place, &a.branch, &main, previous.as_ref(), a.init, a.force, fetched).unwrap_or_else(|e| finish_err(jm, 1, e));
     out["ancestry"] = json!(verdict.word());
     if let Verdict::Refused(why) = &verdict {
         out["warnings"] = json!(warnings);
@@ -1358,14 +1500,33 @@ fn land(a: &LandArgs) {
     // changed it since by hand, which a re-land wouldn't merge either). Nothing to build or push.
     let rel_s = rel.to_string_lossy().replace('\\', "/");
     let record_project = record::parse_record(raw_record.as_deref()).ok().flatten().and_then(|r| r.project);
-    // Owned world units (W4a): what main declares, what the record stamps, which need a land.
-    let owned = gate::world::land::owned_at(&repo, &main, &rel_s).unwrap_or_else(|e| finish_err(jm, 1, format!("{} {}: {e}", a.branch, short(&main))));
-    if let Err(e) = gate::world::land::check_replace(&owned, a.replace.as_deref()) {
+    // World units (W4): what main declares, what the record stamps, which need a land.
+    let units = if a.code_only {
+        vec![]
+    } else {
+        gate::world::land::units_at(&repo, &main, &rel_s).unwrap_or_else(|e| finish_err(jm, 1, format!("{} {}: {e}", a.branch, short(&main))))
+    };
+    if let Err(e) = gate::world::land::check_replace(&units, a.replace.as_deref()) {
         land_end(jm, out, 1, Some(&e), started);
     }
+    let take = match gate::world::land::parse_take(&a.take_ours, &units) {
+        Ok(t) => t,
+        Err(e) => land_end(jm, out, 1, Some(&e), started),
+    };
     let stamps = gate::world::land::stamps_of(raw_record.as_deref());
-    let pending = gate::world::land::pending(&owned, &stamps, a.replace.as_deref());
-    out["world"] = json!({"owned": owned.iter().map(|o| &o.decl.id).collect::<Vec<_>>(), "pending": pending.iter().map(|o| &o.decl.id).collect::<Vec<_>>(), "units": []});
+    let pending = gate::world::land::pending(&units, &stamps, a.replace.as_deref(), Some(&repo));
+    if !pending.is_empty() && a.min_gate.is_none() {
+        if let Some(w) = gate::world::land::min_gate_warning(place, min_gate.as_deref()) {
+            warnings.push(w);
+        }
+    }
+    out["world"] = json!({
+        "declared": units.iter().map(|o| &o.decl.id).collect::<Vec<_>>(),
+        "owned": units.iter().filter(|o| o.decl.owned).map(|o| &o.decl.id).collect::<Vec<_>>(),
+        "pending": pending.iter().map(|o| &o.decl.id).collect::<Vec<_>>(),
+        "codeOnly": a.code_only,
+        "units": [],
+    });
     let code_landed = previous.as_ref().is_some_and(|p| already_landed(p, &main, &verdict, record_project.as_deref(), &rel_s, a));
     // main's code is in the place already, but owned units wait: land just those.
     let world_only = code_landed && !pending.is_empty();
@@ -1418,6 +1579,29 @@ fn land(a: &LandArgs) {
             _ => String::new(),
         };
         eprintln!("landing {} {} into place {place} ({what})", a.branch, short(&main));
+    }
+
+    // 3b. World units: read and plan every one before anything is written (Stephen's 12-04
+    // decision): a planned clash refuses the whole land, code included, unless --partial.
+    let settle_ms = std::env::var("GATE_LAND_SETTLE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000u64);
+    let wctx = gate::world::land::LandCtx { port: a.port, place, repo: &repo, tip: &main, dry_run: a.dry_run, replace: a.replace.as_deref(), take: &take, settle: settle_ms as f64 / 1000.0 };
+    let plan = if pending.is_empty() {
+        None
+    } else {
+        match gate::world::land::plan_world(&wctx, &pending, &stamps) {
+            Ok(p) => Some(p),
+            Err(e) => land_end(jm, out, 1, Some(&format!("reading the world units in the shared place: {e}. Nothing was written (code included); land again once that is fixed, or --code-only to land just the code")), started),
+        }
+    };
+    let world_refused = plan.as_ref().map_or(0, |p| p.refused());
+    if let Some(p) = &plan {
+        out["world"]["units"] = json!(p.units_json());
+    }
+    if world_refused > 0 && !a.partial && !a.dry_run {
+        let why = format!(
+            "not landed, and nothing written (code included): {world_refused} world unit(s) refused (under world.units, each with what clashes and what to do). Resolve them and land again; --partial lands the rest without them (with the person's yes)"
+        );
+        land_end(jm, out, 2, Some(&why), started);
     }
 
 
@@ -1473,7 +1657,8 @@ fn land(a: &LandArgs) {
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
-        let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false);
+        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial});
+        let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
         let mut merged = report;
         for (k, v) in out.as_object().unwrap() {
@@ -1482,22 +1667,21 @@ fn land(a: &LandArgs) {
         (merged, code)
     };
 
-    // 7. Owned world units, after the code and under the same lease (gate::world::land).
+    // 7. World units, after the code and under the same lease (gate::world::land).
     let mut new_stamps = stamps.clone();
     let mut world_code = 0;
     let mut world_err: Option<String> = None;
-    if !pending.is_empty() && code == 0 {
-        if !a.dry_run && !world_only {
+    if let Some(plan) = plan.filter(|_| code == 0 && !a.dry_run) {
+        if !world_only {
             // the push may have waited long: the lease must still be ours
             let res = record_job(a.port, place, &json!([lease_op(PUSH_LEASE_SECS)])).unwrap_or_else(|e| finish_err(jm, 1, format!("pushed the code, but couldn't renew the land lease: {e}. Land again")));
             if res[0]["ok"] != true {
                 HELD_LEASE.lock().unwrap().take();
-                let why = format!("pushed the code, but the land lease ran out meanwhile and another land took it ({}); no owned unit landed and the record didn't move. Land again", lease_words(res[0]["value"].as_str()));
+                let why = format!("pushed the code, but the land lease ran out meanwhile and another land took it ({}); no world unit landed and the record didn't move. Land again", lease_words(res[0]["value"].as_str()));
                 land_end(jm, merged, 2, Some(&why), started);
             }
         }
-        let ctx = gate::world::land::LandCtx { port: a.port, place, repo: &repo, tip: &main, dry_run: a.dry_run, replace: a.replace.as_deref() };
-        match gate::world::land::land_world(&ctx, &owned, &pending, &stamps) {
+        match gate::world::land::write_world(&wctx, plan, &units, &stamps) {
             Ok(o) => {
                 merged["world"]["units"] = json!(o.units);
                 for w in o.warnings {
@@ -1509,16 +1693,31 @@ fn land(a: &LandArgs) {
                 new_stamps = o.stamps;
                 world_code = o.code;
             }
-            Err(e) if a.dry_run => land_end(jm, merged, 1, Some(&format!("reading owned units in the shared place: {e}")), started),
             Err(e) => world_err = Some(e),
         }
     }
-    new_stamps.retain(|id, _| owned.iter().any(|o| &o.decl.id == id));
-    if a.dry_run && code == 0 && world_code != 0 {
-        land_end(jm, merged, 2, Some("dry run: a land would refuse the owned units marked refused (listed above, under world.units)"), started);
+    new_stamps.retain(|id, _| a.code_only || units.iter().any(|o| &o.decl.id == id));
+    if a.dry_run && merged["wholeRefused"] == true {
+        land_end(jm, merged, 2, Some("dry run: a land would refuse whole and write nothing: the scripts listed under refused were landed from history main lacks (see agents.md \"Provenance\"); --partial would land the rest"), started);
+    }
+    if a.dry_run && code == 0 && world_refused > 0 {
+        let why = if a.partial {
+            "dry run: the world units marked refused (under world.units) wouldn't land; with --partial the rest would"
+        } else {
+            "dry run: a land would refuse whole and write nothing: the world units marked refused (under world.units) clash with the shared place; --partial would land the rest"
+        };
+        land_end(jm, merged, 2, Some(why), started);
     }
     if a.dry_run || code != 0 {
-        let why = (code == 2 && !a.dry_run).then(|| {
+        let whole = merged["wholeRefused"] == true;
+        let why = (code == 2 && !a.dry_run).then(|| if whole {
+            format!(
+                "not landed, and nothing written: {n} script(s) listed under refused were landed from history {branch} {} lacks (another repo, a commit this clone doesn't have, or a land {branch} doesn't contain); landing would revert them. Merge that land into {branch} and land again; --partial lands the rest without them (with the person's yes)",
+                short(&main),
+                n = merged["refused"].as_array().map_or(0, Vec::len),
+                branch = a.branch
+            )
+        } else {
             format!(
                 "not landed: Studio kept some scripts (refused or not applied, listed above), so the place's record stays at {}. See agents.md \"What to do about a refusal\", then land again",
                 previous.as_ref().map(|p| short(&p.sha)).unwrap_or_else(|| "nothing".into())
@@ -1581,13 +1780,13 @@ fn land(a: &LandArgs) {
         }
     }
     if let Some(e) = world_err {
-        let why = format!("landed and recorded the code, but not the owned units: {e}. Land again: it retries just those");
+        let why = format!("landed and recorded the code, but not the world units: {e}. Land again: it reads and merges them again");
         land_end(jm, merged, 1, Some(&why), started);
     }
     if world_code != 0 {
-        let n = merged["world"]["units"].as_array().into_iter().flatten().filter(|u| matches!(u["state"].as_str(), Some("refused" | "notApplied" | "unstamped" | "changedDuringLand"))).count();
+        let n = merged["world"]["units"].as_array().into_iter().flatten().filter(|u| matches!(u["state"].as_str(), Some("refused" | "notApplied" | "unstamped" | "changedDuringLand" | "contended"))).count();
         let why = format!(
-            "landed {} {}, but {n} owned unit(s) didn't land cleanly (listed above, under world.units, each with what to do); the next land retries the ones not stamped. Never hand-place or hand-edit owned units in the shared place",
+            "landed {} {}, but {n} world unit(s) didn't land cleanly (listed above, under world.units, each with what to do); the next land merges the ones not stamped again",
             a.branch,
             short(&main)
         );
@@ -1638,7 +1837,7 @@ fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Ins
             print!("{}", push_text(&out, started.elapsed()));
         }
         if let Some(units) = out["world"]["units"].as_array().filter(|u| !u.is_empty()) {
-            println!("Owned units:");
+            println!("World units:");
             print!("{}", gate::world::land::text(units));
         }
         let branch = out["branch"].as_str().unwrap_or("main").to_string();

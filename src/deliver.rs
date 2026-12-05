@@ -60,7 +60,17 @@ pub enum Op {
     /// present, adopted (marked) when it holds only gate's things, else left alone.
     Dir { path: Vec<String>, class: String },
     /// Create (expect None: must not exist) or replace (Source must equal expect) a script.
-    Put { path: Vec<String>, class: String, source: String, stamp: String, expect: Option<String> },
+    /// `land` (only from `gate land`): the `GateLand` provenance stamp `<repoId>:<sha>` the
+    /// plugin sets beside `GateHash` (world design section 8, Layer 3).
+    Put {
+        path: Vec<String>,
+        class: String,
+        source: String,
+        stamp: String,
+        expect: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        land: Option<String>,
+    },
     /// Delete a gate-written script whose Source still equals expect, whose delivered values
     /// Studio still holds (but the keys in `drop_edited`, edits `--force` drops), and with
     /// nothing under it but plain Folders (no attributes or tags).
@@ -90,6 +100,9 @@ pub enum Op {
         expect: Option<String>,
         #[serde(rename = "dropEdited", skip_serializing_if = "Vec::is_empty")]
         drop_edited: Vec<String>,
+        /// As on `Put`: set on the new script (never on a Folder).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        land: Option<String>,
     },
     /// Set properties, attributes and tags of the instance at `path` (of class `class`): every
     /// `expect` is checked first (a tagged value Studio must hold, `{"t":"new"}`: Studio holds
@@ -140,9 +153,48 @@ pub struct PlanOut {
     /// Project files gate didn't deliver (relative to the project folder, `/`), and services
     /// whose `$properties` it didn't.
     pub skipped: Vec<String>,
+    /// How many of `refused` are Layer 3 refusals: scripts another land wrote from history this
+    /// land lacks (`Provenance::foreign`).
+    #[serde(skip)]
+    pub provenance: usize,
     /// Every base a script in the place may carry after this push: keep them reachable.
     #[serde(skip)]
     pub keep: BTreeSet<String>,
+}
+
+/// Layer 3 of the landed record for one `gate land` (world design section 8): the provenance
+/// stamp the land writes on every script it writes, and which `GateLand` values already on live
+/// scripts name work the landing branch lacks. A script carrying one of those is treated like a
+/// Studio edit with no base to merge against: refused unless Studio already holds the land's
+/// text, never overwritten, swapped or deleted. (Its `GateHash` base is the other land's text,
+/// so a three-way merge against it would hand back this land's text: a silent revert.)
+#[derive(Clone, Debug, Default)]
+pub struct Provenance {
+    /// `<repoId>:<sha>`, set as `GateLand` on what the land writes.
+    pub stamp: String,
+    /// `GateLand` value -> who landed it and why this land may not replace it. A value not
+    /// listed is this branch's own history (its sha is an ancestor of the tip).
+    pub foreign: HashMap<String, String>,
+}
+
+impl Provenance {
+    /// Why `l` may not be replaced or deleted by this land, if it may not.
+    fn blocks(&self, l: &ScriptMsg) -> Option<&str> {
+        l.land.as_ref().and_then(|v| self.foreign.get(v)).map(String::as_str)
+    }
+}
+
+/// The `GateLand` stamp a land writes: `<repoId>:<sha>`.
+pub fn land_stamp(repo_id: &str, sha: &str) -> String {
+    format!("{repo_id}:{sha}")
+}
+
+/// Splits a `GateLand` value into `(repoId, sha)` when it is one gate writes: a valid repoId
+/// and a full lowercase-or-uppercase hex commit id. Anyone can edit the attribute, so nothing
+/// else ever reaches git.
+pub fn parse_land_stamp(v: &str) -> Option<(&str, &str)> {
+    let (id, sha) = v.rsplit_once(':')?;
+    (crate::record::valid_repo_id(id) && crate::land::is_sha(sha)).then_some((id, sha))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -238,7 +290,7 @@ fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Stri
 }
 
 /// A git command that talks to a remote (fetch, push): no prompts, and stopped after `limit`.
-fn git_net(repo: &Path, args: &[&str], limit: Duration) -> Result<(), String> {
+pub(crate) fn git_net(repo: &Path, args: &[&str], limit: Duration) -> Result<(), String> {
     use std::io::Read;
     let mut child = Command::new("git")
         .arg("-C")
@@ -631,7 +683,15 @@ fn names(s: &ScriptMsg) -> Vec<String> {
 
 /// The plan for one push. `live` is the mirror's view of the place.
 pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) -> PlanOut {
+    plan_with(desired, live, objects, opts, None)
+}
+
+/// The plan for one push; `prov` (a `gate land` only) stamps what it writes and keeps it off
+/// scripts other lands wrote from history it lacks.
+pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts, prov: Option<&Provenance>) -> PlanOut {
     let mut out = PlanOut::default();
+    let land = prov.map(|p| p.stamp.clone());
+    let foreign = |l: &ScriptMsg| prov.and_then(|p| p.blocks(l)).map(|why| format!("{why}; landing would revert it"));
     // live scripts by path; prefer the stamped one when names repeat
     let mut by_path: HashMap<Vec<String>, &ScriptMsg> = HashMap::new();
     for s in live.scripts.values() {
@@ -687,6 +747,9 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                 // children moved into it, when gate wrote it and nobody edited it since.
                 let refusal = if want.class != "Folder" {
                     Err(format!("is a {} script in Studio but the project wants a {}", l.class(), want.class))
+                } else if let Some(why) = foreign(l) {
+                    out.provenance += 1;
+                    Err(why)
                 } else {
                     swap_refusal(l, &want.class, None, opts)
                 };
@@ -699,6 +762,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                         stamp: None,
                         expect: Some(l.source.clone()),
                         drop_edited,
+                        land: None,
                     }),
                     Err(why) => {
                         out.refused.push(Refusal { path: dotted, reason: why.clone() });
@@ -755,6 +819,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             source: text,
             stamp: stamp.clone(),
             expect,
+            land: land.clone(),
         };
         if swap_folder {
             puts.push(Op::Swap {
@@ -765,6 +830,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                 stamp: Some(stamp.clone()),
                 expect: None,
                 drop_edited: folders.get(path).and_then(|f| edited_keys(f.props.as_ref())).unwrap_or_default(),
+                land: land.clone(),
             });
             continue;
         }
@@ -772,6 +838,20 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             puts.push(put(source.clone(), None));
             continue;
         };
+        // Layer 3: another land wrote it from history this land lacks. Studio holding another
+        // text: refused, whatever its stamp says. The same text: restamped as this land's (same
+        // text, new stamps), so a later change to it isn't refused for that land.
+        if let Some(why) = foreign(l) {
+            if l.source != *source {
+                out.provenance += 1;
+                out.refused.push(Refusal { path: dotted, reason: why });
+                continue;
+            }
+            if l.class() == want.class {
+                puts.push(put(source.clone(), Some(l.source.clone())));
+                continue;
+            }
+        }
         if l.class() != want.class {
             // Script <-> LocalScript <-> ModuleScript (foo.server.ts became foo.client.ts, say):
             // a new script of the new class takes the old one's place and children.
@@ -784,6 +864,7 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
                     stamp: Some(stamp.clone()),
                     expect: Some(l.source.clone()),
                     drop_edited,
+                    land: land.clone(),
                 }),
                 Err(why) => out.refused.push(Refusal { path: dotted, reason: why }),
             }
@@ -895,6 +976,11 @@ pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) 
             continue;
         }
         let Some(s) = &l.stamp else { continue };
+        if let Some(why) = foreign(l) {
+            out.provenance += 1;
+            out.refused.push(Refusal { path: path.join("."), reason: format!("removed from the project, but {why}; left in place") });
+            continue;
+        }
         let edited = edited_keys(l.props.as_ref()).unwrap_or_default();
         if !edited.is_empty() && !opts.force {
             out.refused.push(Refusal {
@@ -1027,7 +1113,7 @@ mod tests {
                 })
                 .collect();
             place
-                .upsert(ScriptMsg { id: *id, chain, run_context: None, stamp: stamp.clone(), source: src.to_string(), props: None })
+                .upsert(ScriptMsg { id: *id, chain, run_context: None, stamp: stamp.clone(), land: None, source: src.to_string(), props: None })
                 .unwrap();
         }
         place
@@ -1646,6 +1732,86 @@ mod tests {
         assert_eq!(p.ops.len(), 2, "{:?}", p.ops);
         assert!(matches!(&p.ops[0], Op::Put { path, expect: Some(e), source, .. } if path[2] == "A" && e == old && source == "return 2\n"));
         assert!(matches!(&p.ops[1], Op::Del { path, .. } if path[2] == "Gone"));
+    }
+
+    #[test]
+    fn land_stamps_parse_strictly() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(parse_land_stamp(&land_stamp("abc123", sha)), Some(("abc123", sha)));
+        assert_eq!(parse_land_stamp("abc123:0123"), None, "short sha");
+        assert_eq!(parse_land_stamp(&format!("a-b:{sha}")), None, "not a repoId");
+        assert_eq!(parse_land_stamp(&format!("abc:--upload-pack={sha}")), None);
+        assert_eq!(parse_land_stamp(sha), None);
+    }
+
+    #[test]
+    fn a_land_stamps_what_it_writes_and_keeps_off_other_lands_scripts() {
+        let o = objects();
+        let theirs = "return 'theirs'
+";
+        let s = Some(o.put(theirs).unwrap());
+        let d = desired(&[
+            ("ReplicatedStorage.TS.Changed", "ModuleScript", Some("return 'ours'
+")),
+            ("ReplicatedStorage.TS.Same", "ModuleScript", Some(theirs)),
+            ("ReplicatedStorage.TS.Ours", "ModuleScript", Some("return 'new'
+")),
+            ("ReplicatedStorage.TS.Mine", "ModuleScript", Some("return 'mine 2'
+")),
+        ]);
+        let mut l = live(&[
+            (1, "ReplicatedStorage.TS.Changed", "ModuleScript", theirs, s.clone()),
+            (2, "ReplicatedStorage.TS.Same", "ModuleScript", theirs, s.clone()),
+            (3, "ReplicatedStorage.TS.Gone", "ModuleScript", theirs, s.clone()),
+            (4, "ReplicatedStorage.TS.Mine", "ModuleScript", theirs, s.clone()),
+        ]);
+        for id in [1, 2, 3] {
+            l.scripts.get_mut(&id).unwrap().land = Some("r:other".into());
+        }
+        l.scripts.get_mut(&4).unwrap().land = Some("r:old".into());
+        let prov = Provenance { stamp: "r:tip".into(), foreign: [("r:other".to_string(), "was landed by PC-B".to_string())].into() };
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+        // another land's script with other text is refused, also for a delete; same text is fine
+        let refused: Vec<&str> = p.refused.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(refused, ["ReplicatedStorage.TS.Changed", "ReplicatedStorage.TS.Gone"], "{:?}", p.refused);
+        assert!(p.refused[0].reason.contains("was landed by PC-B; landing would revert it"), "{:?}", p.refused);
+        assert!(p.refused[1].reason.starts_with("removed from the project, but was landed by PC-B"), "{:?}", p.refused);
+        assert_eq!(p.provenance, 2);
+        assert_eq!(p.unchanged, 0);
+        // this branch's own history (not in foreign) is written as before, every write stamped;
+        // another land's script holding this land's text is restamped as this land's
+        assert_eq!(kinds(&p), ["put ReplicatedStorage.TS.Mine", "put ReplicatedStorage.TS.Ours", "put ReplicatedStorage.TS.Same"]);
+        assert!(matches!(&p.ops[2], Op::Put { source, expect: Some(e), .. } if source == theirs && e == theirs));
+        assert!(p.ops.iter().all(|op| matches!(op, Op::Put { land: Some(x), .. } if x == "r:tip")));
+        // --force (no foreign list) and plain pushes don't refuse; plain pushes don't stamp
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.refused.is_empty() && p.provenance == 0);
+        assert!(p.ops.iter().all(|op| matches!(op, Op::Put { land: None, .. } | Op::Del { .. })));
+        let wire = serde_json::to_value(&p.ops[0]).unwrap();
+        assert!(wire.get("land").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn a_land_never_swaps_another_lands_script() {
+        let o = objects();
+        let theirs = "return {}
+";
+        let s = Some(o.put(theirs).unwrap());
+        let d = desired(&[("ReplicatedStorage.TS.A", "Folder", None), ("ReplicatedStorage.TS.B", "Script", Some("print(1)
+"))]);
+        let mut l = live(&[(1, "ReplicatedStorage.TS.A", "ModuleScript", theirs, s.clone()), (2, "ReplicatedStorage.TS.B", "ModuleScript", theirs, s.clone())]);
+        for id in [1, 2] {
+            l.scripts.get_mut(&id).unwrap().land = Some("x:1".into());
+        }
+        let prov = Provenance { stamp: "r:tip".into(), foreign: [("x:1".to_string(), "was landed from another repo".to_string())].into() };
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        assert_eq!(p.provenance, 2);
+        // without the land's check both swap, and the script swap carries the stamp
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&Provenance { stamp: "r:tip".into(), foreign: Default::default() }));
+        assert_eq!(kinds(&p), ["swap ModuleScript->Folder ReplicatedStorage.TS.A", "swap ModuleScript->Script ReplicatedStorage.TS.B"]);
+        assert!(matches!(&p.ops[0], Op::Swap { land: None, .. }));
+        assert!(matches!(&p.ops[1], Op::Swap { land: Some(x), .. } if x == "r:tip"));
     }
 
     #[test]

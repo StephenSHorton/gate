@@ -194,6 +194,46 @@
 //!   count as `extras` or `foreign`, and don't stop a swap or an adopt.
 //! - Push reports gain `skipped`: project files gate didn't deliver (`.rbxm`, `.csv`, ...) and
 //!   services whose `$properties` it didn't (`Lighting ($properties)`).
+//!
+//! Protocol 9 adds Layer 3 of the landed record (design `world.md` section 8, provenance):
+//! - `scripts` entries gain `land`: the script's `GateLand` attribute (`<repoId>:<sha>` of the
+//!   land that last wrote it), when it has one.
+//! - `put` and `swap` ops (to a script) gain `land`: the plugin sets `GateLand` to it beside
+//!   `GateHash`. Only pushes made by `gate land` carry it. `swap`'s check allows `GateLand` on the
+//!   old script beside `GateHash` (any other attribute still blocks).
+//! - `POST /gate/push` takes `land: {repoId, sha, branch, check, partial}` (only `gate land`, only
+//!   into a real place). Serve stamps every put and swap with `<repoId>:<sha>`, and unless
+//!   `check` is false (`--force`) refuses each script whose `GateLand` isn't this branch's
+//!   history (another repo, a commit the clone lacks after one fetch of its remotes, or one `sha`
+//!   doesn't contain) unless Studio already holds the land's text. Any such refusal refuses the
+//!   whole push before anything is queued (`state: "refused"`, `job: null`, `wholeRefused:
+//!   true`) unless `partial`.
+//!
+//! Protocol 10 makes `gate land` merge world units into the shared place (design `world.md` W4,
+//! sections 3.2, 3.3, 5.x, 8; `world::merge`, `world::land`):
+//! - Every declared unit lands, not only owned ones. A `read` unit may carry `inbound: [GateId]`:
+//!   the plugin then answers `inbound: [{holder, property, target, targetPath}]`, the references
+//!   from anywhere else in the place into those instances (and below them).
+//! - An `apply` unit may carry `merge: true` with `expectFp`, `ops`, `refs`, `joints` and `settle`
+//!   (seconds, at most 10): the plugin checks the whole unit's fingerprint against `expectFp`
+//!   (else `changed since gate read it`, nothing written), runs the ops (each a compare-and-swap,
+//!   as in a copy, plus `pair {gid, parent, name, class, path}`: give a hand-added instance with
+//!   no `GateId` main's id), uploads `<id>~written` right after, waits `settle`, then restores
+//!   joints and points references. A `replace` op in the shared place re-points references from
+//!   elsewhere at the new instance. A `delete` op carries `keep: [GateId]` (instances main keeps
+//!   that an earlier `move` took out); the plugin refuses it while one is still inside.
+//! - A merge's `refs` entries may lack `target` (clear the reference) and carry `check: true`
+//!   with `expect` (the path the plan read; absent: empty): a compare-and-swap. One that no longer
+//!   matches is left and reported in the unit's `refsContended: [{instance, property, path, ours,
+//!   now}]` (the land then marks the unit `contended`).
+//! - `joints: [{class, name, parent, part0, part1, c0, c1, enabled}]` (on `insertUnit`, `whole`
+//!   and `merge`): `Weld`/`Motor6D` joints to a part outside the unit, which serialization drops
+//!   whole; the plugin makes each again when its parent lacks one of that name and class
+//!   (`part0`/`part1`: `gid:<GateId>` inside the unit, a path outside, empty for none). A pull's
+//!   (and adopt's) result gains `joints`, the ones it found.
+//! - Kind `adopt` (`{place, shared: true}` only; a copy gets 400): `gate world adopt <unit>
+//!   --shared` marks the unit at its path in the real place and gives it ids, as a pull does in
+//!   a copy. Like `apply`, it is refused by the place's `GateMinGate`.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -606,6 +646,19 @@ struct PushRequest {
     copy: Option<String>,
     /// The pushing CLI's version (`gate`), checked against the place's `GateMinGate` too.
     gate: Option<String>,
+    /// Set by `gate land` only: Layer 3 provenance (protocol 9).
+    land: Option<LandPush>,
+}
+
+/// `land` of a push request: who lands what, and how the provenance check runs.
+struct LandPush {
+    repo_id: String,
+    sha: String,
+    branch: String,
+    /// False with `gate land --force`: stamp, but don't refuse other lands' scripts.
+    check: bool,
+    /// `gate land --partial`: queue what isn't refused instead of refusing the whole push.
+    partial: bool,
 }
 
 /// A copy as push routing sees it.
@@ -645,6 +698,8 @@ struct PushSnapshot {
     place: Place,
     /// Pushes installed for this place so far; a change means the plan is stale.
     landed: u64,
+    /// The place's record attributes (for naming who landed what).
+    attrs: BTreeMap<String, String>,
 }
 
 fn refuse(code: u16, msg: impl Into<String>) -> (u16, Value) {
@@ -673,7 +728,24 @@ fn push_request(body: &[u8]) -> Result<PushRequest, (u16, Value)> {
         place: v.get("place").and_then(Value::as_u64),
         copy: v.get("copy").and_then(Value::as_str).filter(|c| !c.is_empty()).map(String::from),
         gate: v.get("gate").and_then(Value::as_str).map(String::from),
+        land: land_push(v.get("land"))?,
     })
+}
+
+fn land_push(v: Option<&Value>) -> Result<Option<LandPush>, (u16, Value)> {
+    let Some(l) = v.filter(|l| !l.is_null()) else { return Ok(None) };
+    let s = |k: &str| l.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let (repo_id, sha) = (s("repoId"), s("sha").to_lowercase());
+    if !crate::record::valid_repo_id(&repo_id) || !crate::land::is_sha(&sha) {
+        return Err(refuse(400, "bad push: land needs a repoId and a full commit sha"));
+    }
+    Ok(Some(LandPush {
+        repo_id,
+        sha,
+        branch: Some(s("branch")).filter(|b| !b.is_empty()).unwrap_or_else(|| "main".into()),
+        check: l.get("check").and_then(Value::as_bool).unwrap_or(true),
+        partial: l.get("partial").and_then(Value::as_bool).unwrap_or(false),
+    }))
 }
 
 /// Checks a push into copy `id`: its Studio is connected, and the project is one for the
@@ -797,7 +869,10 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
 
 /// Loads the project and plans the push. Runs git (possibly a network fetch for a missing
 /// base), so never call it with the Gate lock held.
-fn plan_push(snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool) -> Result<deliver::PlanOut, (u16, Value)> {
+fn plan_push(snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool, land: Option<&LandPush>) -> Result<deliver::PlanOut, (u16, Value)> {
+    if land.is_some() && target.target.place().is_none() {
+        return Err(refuse(400, "a land goes into the real place, never a copy"));
+    }
     let mut desired = crate::project::load(&target.project).map_err(|e| refuse(400, e))?;
     if target.test {
         crate::testrun::prepare(&mut desired).map_err(|e| refuse(400, e))?;
@@ -808,7 +883,8 @@ fn plan_push(snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool)
         (Target::Copy(id), true) => Objects::new(test_objects(id), None, false),
         _ => Objects::for_project(&target.project, snap.share),
     };
-    let plan = deliver::plan(&desired, &snap.place, &objects, opts);
+    let prov = land.map(|l| land_provenance(snap, target, l));
+    let plan = deliver::plan_with(&desired, &snap.place, &objects, opts, prov.as_ref());
     // A one-shot test place leaves no merge bases in the project's repo.
     if !dry_run && !target.test {
         if let Err(e) = objects.keep(&plan.keep) {
@@ -816,6 +892,38 @@ fn plan_push(snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool)
         }
     }
     Ok(plan)
+}
+
+/// Layer 3 for a land's push: the stamp it writes, and (unless `--force`) the `GateLand` values
+/// on the place's scripts that aren't the landing branch's history. Runs git (one fetch at most),
+/// so never with the Gate lock held.
+fn land_provenance(snap: &PushSnapshot, target: &Route, l: &LandPush) -> deliver::Provenance {
+    let values: BTreeSet<String> = if l.check { snap.place.scripts.values().filter_map(|s| s.land.clone()).collect() } else { BTreeSet::new() };
+    let dir = target.project.parent().unwrap_or(Path::new("."));
+    let who = |id: &str, sha: &str| {
+        let raw = snap.attrs.get(&crate::record::landed_attr(id))?;
+        let rec = crate::record::parse_record(Some(raw)).ok()??;
+        (rec.sha.eq_ignore_ascii_case(sha)).then(|| rec.who())
+    };
+    crate::land::provenance(dir, &l.repo_id, &l.branch, &l.sha, &values, &who)
+}
+
+/// A dry run's report; a land's says `wholeRefused` when the real land would refuse whole.
+fn land_dry_report(route: &Route, plan: &deliver::PlanOut, land: Option<&LandPush>) -> Value {
+    let mut v = dry_report(route, plan);
+    if plan.provenance > 0 && land.is_some_and(|l| !l.partial) {
+        v["wholeRefused"] = json!(true);
+    }
+    v
+}
+
+/// A land's push that Layer 3 refuses whole: nothing queued, the refusals listed.
+fn whole_refusal(route: &Route, plan: &deliver::PlanOut) -> Value {
+    let mut v = dry_report(route, plan);
+    v["dryRun"] = json!(false);
+    v["state"] = json!("refused");
+    v["wholeRefused"] = json!(true);
+    v
 }
 
 /// Where a test place's pushes keep base texts: a temporary folder `forget_copy` deletes.
@@ -877,8 +985,13 @@ fn push_planned(gate: &Mutex<Gate>, body: &[u8]) -> (u16, Value) {
         Ok(s) => s,
         Err(e) => return e,
     };
-    match plan_push(&snap, &target, req.opts, req.dry_run) {
-        Ok(plan) if req.dry_run => (200, dry_report(&target, &plan)),
+    match plan_push(&snap, &target, req.opts, req.dry_run, req.land.as_ref()) {
+        Ok(plan) if req.dry_run => (200, land_dry_report(&target, &plan, req.land.as_ref())),
+        Ok(plan) if plan.provenance > 0 && req.land.as_ref().is_some_and(|l| !l.partial) => {
+            let n = plan.provenance;
+            gate.lock().unwrap().events().warn(format!("land into {} refused whole: {n} script(s) were landed from history it lacks", target.target));
+            (200, whole_refusal(&target, &plan))
+        }
         Ok(plan) => gate.lock().unwrap().install(&snap, target, plan),
         Err(e) => e,
     }
@@ -1135,8 +1248,9 @@ impl Gate {
                     Ok(s) => s,
                     Err(e) => return e,
                 };
-                match plan_push(&snap, &target, req.opts, req.dry_run) {
-                    Ok(plan) if req.dry_run => (200, dry_report(&target, &plan)),
+                match plan_push(&snap, &target, req.opts, req.dry_run, req.land.as_ref()) {
+                    Ok(plan) if req.dry_run => (200, land_dry_report(&target, &plan, req.land.as_ref())),
+                    Ok(plan) if plan.provenance > 0 && req.land.as_ref().is_some_and(|l| !l.partial) => (200, whole_refusal(&target, &plan)),
                     Ok(plan) => self.install(&snap, target, plan),
                     Err(e) => e,
                 }
@@ -1702,6 +1816,7 @@ impl Gate {
             target: target.clone(),
             place: s.place.clone(),
             landed: self.landed.get(target).copied().unwrap_or(0),
+            attrs: s.gate_attrs.clone(),
         })
     }
 
@@ -1840,7 +1955,7 @@ impl Gate {
             Err(e) => return refuse(400, format!("bad world request: {e}")),
         };
         let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
-        if !["read", "pull", "apply"].contains(&kind) {
+        if !["read", "pull", "apply", "adopt"].contains(&kind) {
             return refuse(400, format!("unknown world job kind {kind:?}"));
         }
         let Some(units) = v.get("units").and_then(Value::as_array).cloned() else {
@@ -1853,6 +1968,9 @@ impl Gate {
             (Some(_), Some(_), _) | (Some(_), None, true) => {
                 return refuse(400, "a world request names a copy or (gate land, shared: true) the real place, never both: gate world works in copies, gate land in the shared place");
             }
+            (Some(_), None, false) if kind == "adopt" => {
+                return refuse(400, "adopt marks a unit in the shared place (gate world adopt <unit> --shared); in a copy, gate world add adopts");
+            }
             (Some(copy), None, false) => {
                 if copy.starts_with("test-") {
                     return refuse(409, format!("{copy} is a gate test place; world commands run in your own copy (gate copy new)"));
@@ -1861,7 +1979,7 @@ impl Gate {
             }
             (None, Some(place), true) => {
                 if kind == "pull" {
-                    return refuse(400, "nothing pulls from the shared place: owned units are built in copies (gate world pull there) and reach the shared place through gate land");
+                    return refuse(400, "nothing pulls from the shared place yet: units are built in copies (gate world pull there) and reach the shared place through gate land; gate world adopt --shared takes over one built there");
                 }
                 Target::Place(place)
             }
@@ -1881,7 +1999,7 @@ impl Gate {
                 409,
                 match &target {
                     Target::Copy(copy) => format!("the Gate plugin in copy {copy} is older than this gate and can't run world jobs: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
-                    _ => format!("the Gate plugin in {target}'s Studio is older than this gate and can't land owned units: run `gate plugin install` on that PC and restart its Studio, then land again (the code part can land without them: remove `owned` from main's units.json meanwhile)"),
+                    _ => format!("the Gate plugin in {target}'s Studio is older than this gate and can't land world units: run `gate plugin install` on that PC and restart its Studio, then land again (`gate land --code-only` lands just the code meanwhile)"),
                 },
             );
         }
@@ -1889,7 +2007,7 @@ impl Gate {
             return retry(format!("{target}'s Studio is still uploading its scripts"));
         }
         // GateMinGate: a gate the place keeps out writes nothing into it.
-        if shared && kind == "apply" {
+        if shared && (kind == "apply" || kind == "adopt") {
             let min = s.gate_attrs.get(crate::record::MIN_GATE_ATTR).map(String::as_str);
             let client = v.get("gate").and_then(Value::as_str).unwrap_or("0.0.0");
             for mine in [env!("CARGO_PKG_VERSION"), client] {

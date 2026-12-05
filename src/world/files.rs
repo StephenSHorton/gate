@@ -6,10 +6,15 @@
 //!   units/<id>.rbxm       the unit as Studio serialized it (bytes kept exactly)
 //!   units/<id>.refs.json  [{instance, property, target}]: references from inside the unit to
 //!                         instances outside it (they serialize as nil), recorded at pull
+//!   units/<id>.joints.json  [{class, name, parent, part0, part1, c0, c1, enabled}]: Weld and
+//!                         Motor6D joints to a part outside the unit, which serialization drops
+//!                         whole (design 5.4); recorded at pull, made again after a land writes
 //! ```
 //!
-//! An **owned** unit (`"owned": true`) belongs to the code: `gate land` lands it into the shared
-//! place whole, and people don't hand-edit inside it there (a land refuses a unit changed live).
+//! `gate land` lands every declared unit into the shared place, merged per property with what
+//! people changed there since the last land (W4, `world::merge`). An **owned** unit
+//! (`"owned": true`) is one the code builds (W4a); people's edits inside it are merged the same
+//! way, and reach git only when someone builds them into the unit in a copy.
 //!
 //! A project has a world when its project file says where: `"gate": {"world": "world"}` (a
 //! folder relative to the project file). `.gitattributes` keeps unit bytes exact and diffs them
@@ -50,6 +55,36 @@ pub struct OutRef {
     /// (`ReplicatedStorage.Generators.Shelf`). Resolved by path, so a target in another unit
     /// works too.
     pub target: String,
+}
+
+/// A joint inside a unit whose other part is outside it (`Weld`, `Motor6D`, any
+/// `JointInstance`): serialization drops the joint itself, not just the reference (design 5.4),
+/// so the pull records it whole in `units/<id>.joints.json`, and a land or push that inserts its
+/// parent makes it again. A joint a person deleted in place stays deleted: only a fresh parent
+/// gets its joints back.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Joint {
+    pub class: String,
+    pub name: String,
+    /// The `GateId` of the instance it sits under.
+    pub parent: String,
+    /// `gid:<GateId>` for a part inside the unit, else a dot path from the DataModel; "" for nil.
+    pub part0: String,
+    pub part1: String,
+    /// Tagged `CF` values (`world::value`), as the plugin read them.
+    pub c0: Value,
+    pub c1: Value,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Parses a `units/<id>.joints.json` text.
+pub fn parse_joints(text: &str, label: &str) -> Result<Vec<Joint>, String> {
+    serde_json::from_str(text).map_err(|e| format!("{label} isn't a list of joints ({e}); pull the unit again (gate world pull) or take the file from main"))
 }
 
 /// Parses a `units.json` text (`label` names it in errors), checking ids and paths: a merged or
@@ -185,6 +220,34 @@ impl World {
         list.sort();
         list.dedup();
         let lines: Vec<String> = list.iter().map(|r| format!("  {}", serde_json::to_string(r).unwrap())).collect();
+        std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| format!("create {}: {e}", f.parent().unwrap().display()))?;
+        std::fs::write(&f, format!("[\n{}\n]\n", lines.join(",\n"))).map_err(|e| format!("write {}: {e}", f.display()))
+    }
+
+    pub fn joints_file(&self, id: &str) -> PathBuf {
+        self.dir.join("units").join(format!("{id}.joints.json"))
+    }
+
+    /// The unit's joints to outside it (none when there is no sidecar).
+    pub fn load_joints(&self, id: &str) -> Result<Vec<Joint>, String> {
+        let f = self.joints_file(id);
+        match std::fs::read_to_string(&f) {
+            Ok(t) => parse_joints(&t, &f.display().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(format!("read {}: {e}", f.display())),
+        }
+    }
+
+    /// Writes the joints sidecar, one joint per line; with none, removes it.
+    pub fn save_joints(&self, id: &str, joints: &[Joint]) -> Result<(), String> {
+        let f = self.joints_file(id);
+        if joints.is_empty() {
+            return match std::fs::remove_file(&f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("remove {}: {e}", f.display())),
+                _ => Ok(()),
+            };
+        }
+        let lines: Vec<String> = joints.iter().map(|j| format!("  {}", serde_json::to_string(j).unwrap())).collect();
         std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| format!("create {}: {e}", f.parent().unwrap().display()))?;
         std::fs::write(&f, format!("[\n{}\n]\n", lines.join(",\n"))).map_err(|e| format!("write {}: {e}", f.display()))
     }
