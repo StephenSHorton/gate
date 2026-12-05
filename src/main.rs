@@ -540,7 +540,13 @@ fn finish_err(json_mode: bool, code: i32, msg: impl std::fmt::Display) -> ! {
     std::process::exit(code)
 }
 
-fn no_serve(port: u16, e: impl std::fmt::Display) -> String {
+fn no_serve(port: u16, e: std::io::Error) -> String {
+    if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+        return format!(
+            "gate serve on 127.0.0.1:{port} didn't answer within {} s ({e}); it is busy or stuck. Check `gate status`, then run the command again",
+            SERVE_WAIT.as_secs()
+        );
+    }
     format!(
         "no gate serve on 127.0.0.1:{port} ({e}). Start one in the project folder: gate serve --project default.project.json (one serve per computer; give --project once per place)"
     )
@@ -2065,11 +2071,15 @@ fn conflicts_text(x: &Value) -> String {
     out
 }
 
+/// How long the CLI waits for one answer from serve. A studio down can wait 15 s for Studio to
+/// close, then up to 10 s for the kill; a push or land plans under the Gate lock, which a mirror
+/// commit or another land can hold for a while on a busy PC.
+const SERVE_WAIT: Duration = Duration::from_secs(180);
+
 /// A tiny HTTP/1.1 client for 127.0.0.1, so the CLI needs no client crate.
 fn http(port: u16, method: &str, path: &str, body: Option<Value>) -> std::io::Result<(u16, Value)> {
-    // a studio down can wait 15 s for Studio to close, then up to 10 s for the kill
     let body = body.map(|b| b.to_string()).unwrap_or_default();
-    let (code, rest) = gate::http1::request(port, method, path, body.as_bytes(), Duration::from_secs(60))?;
+    let (code, rest) = gate::http1::request(port, method, path, body.as_bytes(), SERVE_WAIT)?;
     Ok((code, serde_json::from_slice(&rest).unwrap_or(Value::Null)))
 }
 
