@@ -28,8 +28,10 @@
 //!   `deliver`). The file must be a served project or one in the same git repo as one (any
 //!   worktree of it), and its `servePlaceIds` must list a connected place (a serve's `--place`
 //!   pins count only for that served project file). The same project file in another clone of a
-//!   served project's repo (same `repoId` as the land record, same path in the repo) goes too,
-//!   but only to that served project's places; serve plans from the pushing clone's files.
+//!   served project's repo (same `repoId` as the land record, same path in the repo, and the
+//!   two repos share a remote or one's remote is the other's folder) goes too, but only to the
+//!   places that served project is bound to and its own `servePlaceIds` list; serve plans from
+//!   the pushing clone's files.
 //!   When several connected places qualify, the one bound to the same served project file (or
 //!   its clone) wins; otherwise the caller must name `place`.
 //!   `dryRun: true` returns the plan (`plan: [{op, path}]`) without queueing anything. 400 for a
@@ -596,6 +598,66 @@ fn repo_key(file: &Path) -> Option<(String, String)> {
     Some((crate::record::repo_id_for_project(file)?, rel))
 }
 
+/// Whether the repos holding project files `a` and `b` are clones of one another: they share a
+/// remote, or one's remote is the other's folder. A shared root commit or `gate.repoId` alone
+/// isn't enough (games started from one template share both). Local git only.
+fn linked_clones(a: &Path, b: &Path) -> bool {
+    let (Some(ca), Some(cb)) = (common_dir(a), common_dir(b)) else { return false };
+    let (ra, rb) = (remote_urls(&ca), remote_urls(&cb));
+    let names = |c: &Path| -> Vec<String> {
+        [Some(c.to_path_buf()), c.parent().map(Path::to_path_buf)].into_iter().flatten().map(|p| norm_remote(&p.to_string_lossy())).collect()
+    };
+    let (na, nb) = (names(&ca), names(&cb));
+    ra.iter().any(|u| rb.contains(u) || nb.contains(u)) || rb.iter().any(|u| na.contains(u))
+}
+
+/// The remote URLs of the repo whose git dir is `common`, normalized (`norm_remote`).
+fn remote_urls(common: &Path) -> Vec<String> {
+    let out = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(common)
+        .args(["config", "--get-regexp", r"^remote\..*\.url$"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    // exit 1 is "no remotes": an empty list
+    let Ok(out) = out else { return vec![] };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once(' ').map(|(_, url)| url.trim()))
+        .filter(|u| !u.is_empty())
+        .map(|u| match canonical(Path::new(u.strip_prefix("file://").unwrap_or(u))) {
+            Ok(p) => norm_remote(&p.to_string_lossy()),
+            Err(_) => norm_remote(u),
+        })
+        .collect()
+}
+
+/// A remote URL or folder in one form for comparing: no scheme, user, `.git` or trailing
+/// slash, `host:path` as `host/path`, `\` as `/`, lowercase.
+fn norm_remote(url: &str) -> String {
+    let mut s = url.trim().replace('\\', "/").to_lowercase();
+    let mut scheme = false;
+    if let Some(i) = s.find("://") {
+        s = s[i + 3..].to_string();
+        scheme = true;
+    }
+    let s = s.trim_end_matches('/');
+    let s = s.strip_suffix(".git").unwrap_or(s).trim_end_matches('/');
+    // `user@host:path` (scp form) or `user@host/path`
+    match s.split_once('@') {
+        Some((user, rest)) if !user.contains('/') => {
+            if scheme {
+                rest.to_string()
+            } else {
+                rest.replacen(':', "/", 1)
+            }
+        }
+        _ => s.to_string(),
+    }
+}
+
 /// The push request body: `{project, adopt, force, dryRun?, place?, copy?}`.
 struct PushRequest {
     project: PathBuf,
@@ -738,14 +800,16 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
         }
     }
     // Another clone of a served project's repo (another PC's layout on this one, or its
-    // `.gate/land` worktree): the same repo id and the same project file in it. It goes only to
-    // the places that served project is bound to.
+    // `.gate/land` worktree): the same repo id and the same project file in it, and the repos
+    // linked by a remote. It goes only to the places that served project is bound to and its
+    // own servePlaceIds list.
     let mut clone_places: Vec<u64> = vec![];
     let mut clone = false;
     if !eligible {
         if let Some(key) = repo_key(&project) {
             for s in &view.served {
-                if canonical(&s.project).ok().and_then(|sc| repo_key(&sc)).as_ref() == Some(&key) {
+                let Ok(sc) = canonical(&s.project) else { continue };
+                if repo_key(&sc).as_ref() == Some(&key) && linked_clones(&sc, &project) {
                     eligible = true;
                     clone = true;
                     clone_places.extend(s.places.iter().copied());
@@ -767,8 +831,10 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
     }
     let ids = crate::project::serve_place_ids(&project).map_err(|e| refuse(400, e))?;
     let bound = |p: &u64| same.is_some_and(|s| s.places.contains(p)) || clone_places.contains(p);
-    let allowed = |p: &u64| (!clone && ids.contains(p)) || bound(p);
+    let allowed = |p: &u64| if clone { ids.contains(p) && bound(p) } else { ids.contains(p) || bound(p) };
     let candidates: Vec<u64> = view.connected.iter().copied().filter(allowed).collect();
+    // a clone that can't go anywhere because its own file doesn't list a served place it could
+    let clone_unlisted = clone && view.connected.iter().any(|p| clone_places.contains(p));
     if let Some(p) = place {
         if candidates.contains(&p) {
             return Ok(Route { target: Target::Place(p), project, test: false });
@@ -782,7 +848,7 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
                 ),
             ));
         }
-        if clone {
+        if clone && !clone_places.contains(&p) {
             return Err(refuse(409, clone_elsewhere(&project, &clone_places, &view.connected)));
         }
         return Err(refuse(
@@ -792,7 +858,7 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
     }
     match candidates.len() {
         0 if view.connected.is_empty() => Err(refuse(409, NO_STUDIO)),
-        0 if clone => Err(refuse(409, clone_elsewhere(&project, &clone_places, &view.connected))),
+        0 if clone && !clone_unlisted => Err(refuse(409, clone_elsewhere(&project, &clone_places, &view.connected))),
         0 => Err(refuse(
             409,
             format!(
@@ -2480,5 +2546,25 @@ mod query_tests {
         assert_eq!(query("/gate/push?id=4&x=1", "id").as_deref(), Some("4"));
         assert_eq!(query("/gate/outbox?session=bad%2", "session").as_deref(), Some("bad%2"));
         assert_eq!(query("/gate/outbox", "session"), None);
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::norm_remote;
+    #[test]
+    fn one_hosted_repo_in_every_url_form_is_one_remote() {
+        let want = "github.com/someone/game";
+        for url in [
+            "https://github.com/Someone/Game.git",
+            "https://github.com/someone/game/",
+            "git@github.com:someone/game.git",
+            "ssh://git@github.com/someone/game",
+            "https://user@github.com/someone/game",
+        ] {
+            assert_eq!(norm_remote(url), want, "{url}");
+        }
+        assert_ne!(norm_remote("https://github.com/someone/other-game"), want);
+        assert_eq!(norm_remote(r"C:\Users\x\Game\"), "c:/users/x/game");
     }
 }
