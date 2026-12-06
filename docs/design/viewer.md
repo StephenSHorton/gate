@@ -1,6 +1,6 @@
 # Viewer: double-click a model file, see it in gate
 
-Status: design only, nothing built. Spikes in section 7 come first; where this note says **unsure**, a spike decides it.
+Status: design only, nothing built. Spikes in section 7 come first; where this note says **unsure**, a spike decides it. S1 and S2 ran 12-06 (results under the section 7 table; sections 1 and 3 updated from them).
 
 The ask: double-click a `.rbxm`/`.rbxmx` (and, opt-in, `.rbxl`/`.rbxlx`) and it opens in a renderer that ships with gate. The same renderer runs headless so agents can get a screenshot of what they built, with JSON saying what it drew and what it only approximated.
 
@@ -19,7 +19,7 @@ Read from the registry (no change made):
 
 `HKCU\Software\Classes\Roblox.Place\shell\Open\command` = `"...\Roblox\Versions\version-7f4fdf0456f844a4\RobloxStudioBeta.exe" "%1"`: a version-pinned path that Studio rewrites when it updates. So **Studio holds places, not models**. Double-clicking a `.rbxm` today does nothing useful, which is why taking models by default is safe and taking places is not.
 
-Also from the repo: `gate login` already asks for `openid profile legacy-asset:manage asset:read` (`src/auth.rs`), the scope community reports name for Asset Delivery downloads (unverified for OAuth tokens, spike S4). The repo has `rbx_binary` 3 / `rbx_dom_weak` 4 / `rbx_reflection` 7 / `rbx_reflection_database` 3 but no `rbx_xml` (3.x matches these; see section 3).
+Also from the repo: `gate login` already asks for `openid profile legacy-asset:manage asset:read` (`src/auth.rs`), the scope community reports name for Asset Delivery downloads (unverified for OAuth tokens, spike S4). The repo has `rbx_binary` 3.0.1 / `rbx_dom_weak` 4.2 / `rbx_reflection` 7 / `rbx_reflection_database` 3 and, since models part 2, `rbx_xml` 3.0.1 (`src/models.rs`); `gate-view` takes the same versions (section 3).
 
 ## 1. Command surface
 
@@ -153,8 +153,8 @@ Gate Viewer.app/Contents/
 
 | | wgpu + winit (+ egui) | bevy | three-d | kiss3d |
 |---|---|---|---|---|
-| Headless offscreen | Yes, first-class: adapter with `compatible_surface: None`, render to a texture, copy to a buffer, PNG. No window ever exists. | Possible but bevy wants an app/window loop; headless render-to-image is a known pain point | OpenGL (glow) to my knowledge; headless GL on Windows needs a hidden window for a WGL context (**unsure**, check) | OpenGL historically, a wgpu port has been talked about (**unsure**, check) |
-| Windows without a usable GPU | DX12 WARP via `force_fallback_adapter` (spike S2), also what wgpu's own CI uses | via wgpu, same, plus bevy's weight | GL on the Basic Render Driver: old GL only | same as three-d |
+| Headless offscreen | Yes, first-class: adapter with `compatible_surface: None`, render to a texture, copy to a buffer, PNG. With the DX12 backend only, no window ever exists (S2: with all backends enabled, wgpu's GL backend left 8 hidden windows in the process, Vulkan sometimes 2; none visible, focus never moved). | Possible but bevy wants an app/window loop; headless render-to-image is a known pain point | OpenGL (glow) to my knowledge; headless GL on Windows needs a hidden window for a WGL context (**unsure**, check) | OpenGL historically, a wgpu port has been talked about (**unsure**, check) |
+| Windows without a usable GPU | DX12 WARP via `force_fallback_adapter` (S2 confirmed: "Microsoft Basic Render Driver", `DeviceType::Cpu`, backend Dx12), also what wgpu's own CI uses | via wgpu, same, plus bevy's weight | GL on the Basic Render Driver: old GL only | same as three-d |
 | Mac | Metal | Metal (wgpu) | OpenGL, deprecated on macOS | same |
 | Binary size / startup | small: we compile only what we use; startup = adapter + pipeline creation | large, slow compile, many systems we don't need | small | small |
 | Fit for "draw 10k boxes, wedges, cylinders with per-instance color" | exactly what instanced draws are for | yes, but through an ECS and asset system that buys nothing here | yes | yes |
@@ -163,11 +163,27 @@ Why not bevy: the scene is static (a file), there's no gameplay, physics or audi
 
 egui: for the explorer tree and property inspector, it draws into the same wgpu pass, no second UI toolkit. Not used in `--shot` (the image is the viewport only).
 
-Other crates: `rbx_xml` 3.x (new; `.rbxmx`/`.rbxlx`; 3.0.1 is current and depends on `rbx_dom_weak` 4.2 / `rbx_reflection` 7 / `rbx_reflection_database` 3.0.1 like gate; 2.0.x pins `rbx_reflection` 6 / database 2 and would clash), `rbx_binary`, `rbx_dom_weak`, `rbx_reflection_database` (defaults for properties a file omits), `glam` (math), `png` (encode shots; decode textures; avoids the whole `image` crate), `rbx_mesh` 0.8.x (phase 4, MIT/Apache-2.0; mesh files v1-v5 and union data, see 4.7), a Draco decoder for mesh v7 (phase 4, see 4.7), `objc2-app-kit` (Mac only), `embed-resource` or `winresource` (Windows build script: icon and version resource).
+**Pinned versions (S2, 12-06; resolved and compile-checked together on Windows, Mac side resolved only):**
+
+| Crate | Version | Features / note |
+|---|---|---|
+| `wgpu` | 30.0.2 | `default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal"]`: no `gles`, no `vulkan` (no hidden windows, smaller build; checked: no `glow`/`ash` in the lock). 31.0.1 came out 12-05, but egui-wgpu 0.38 requires `^30.0`; move when egui does. |
+| `winit` | 0.30.13 | `default-features = false, features = ["rwh_06"]`. 0.31 is still beta (0.31.0-beta.4) and egui-winit pins `^0.30.13`. |
+| `egui` | 0.38.0 | |
+| `egui-wgpu` | 0.38.0 | `default-features = false, features = ["winit"]` (its defaults turn on all of wgpu's default backends plus webgl) |
+| `egui-winit` | 0.38.0 | `default-features = false` (add `clipboard`/`links` if wanted) |
+| `glam` | 0.34.3 | 0.34 removed `Mat4::look_at_rh`/`perspective_rh`: use `glam::camera::rh::view::look_at_mat4` and `glam::camera::rh::proj::directx::perspective` (wgpu's 0..1 depth) |
+| `png` | 0.18.1 | |
+| `rbx_binary` / `rbx_xml` / `rbx_dom_weak` | 3.0.1 / 3.0.1 / 4.2.0 | as gate |
+| `pollster` | 1.0.3 | blocks on adapter/device futures in `--shot` |
+
+Backends at runtime: `Backends::DX12` on Windows, `Backends::METAL` on Mac (S2: DX12 only is the one that made no window at all). Device: `MemoryHints::MemoryUsage` for `--shot` (S2: the default `Performance` hint reserved 256 MB of GPU memory per process for a 10 MB scene, `MemoryUsage` 16 MB).
+
+Other crates: `rbx_xml` 3.x (`.rbxmx`/`.rbxlx`; 3.0.1 is current and depends on `rbx_dom_weak` 4.2 / `rbx_reflection` 7 / `rbx_reflection_database` 3.0.1 like gate; 2.0.x pins `rbx_reflection` 6 / database 2 and would clash), `rbx_binary`, `rbx_dom_weak`, `rbx_reflection_database` (defaults for properties a file omits), `glam` (math), `png` (encode shots; decode textures; avoids the whole `image` crate), `rbx_mesh` 0.8.x (phase 4, MIT/Apache-2.0; mesh files v1-v5 and union data, see 4.7), a Draco decoder for mesh v7 (phase 4, see 4.7), `objc2-app-kit` (Mac only), `embed-resource` or `winresource` (Windows build script: icon and version resource).
 
 **Shot determinism:** a shot on a hardware GPU and one on WARP differ in the last bits of rasterization and filtering. Golden tests (section 6) render on the software adapter only (`GATE_VIEW_ADAPTER=software`), at low res, compared with a tolerance; agents' shots use the hardware adapter by default and say which adapter in `adapter`.
 
-**Agents shooting at once:** each `--shot` is a short process. A 1024x768 target plus depth and a few thousand instances is tens of MB of VRAM, released on exit. `gate view` takes no lock by default; `--adapter software` is there for when VRAM is short (CLAUDE.md "Heavy runs" / the MLG agent gate: VRAM is the real limit on this PC). Spike S2 measures one shot's VRAM and time on hardware and on WARP.
+**Agents shooting at once:** each `--shot` is a short process. A 1024x768 target plus depth and a few thousand instances is tens of MB of VRAM, released on exit (S2: one cube at 1024x768 = 10 MB allocated, 16 MB reserved with `MemoryHints::MemoryUsage`). `gate view` takes no lock by default; `--adapter software` is there for when VRAM is short (CLAUDE.md "Heavy runs" / the MLG agent gate: VRAM is the real limit on this PC). Time to a shot is about 0.4 s inside the process on DX12, hardware or WARP alike, most of it adapter selection; on this PC the process start itself costs more (0.6-2 s for an empty run of the same exe, the known slow-spawn issue), so `--shots` (one process, several views) is what agents should use for more than one picture.
 
 ## 4. What renders, in order
 
@@ -237,6 +253,49 @@ Golden updates: `GATE_VIEW_BLESS=1` rewrites them; a changed golden is reviewed 
 | S8 | Exact shape geometry (Wedge, CornerWedge orientation, Ball and Cylinder in non-uniform sizes) and `MeshPart` scaling (`Size` vs `InitialSize`) | wrong here = every shot subtly wrong | one Studio screenshot per shape at known sizes from an agent's hidden copy (Studio MCP `screen_capture`), compared to our first goldens |
 | S9 | `Terrain.SmoothGrid` format | phase 5 size | look for a public decoder description; decode one fixture |
 | S10 | `lune-roblox` as a dependency: version, licence (recalled as MPL-2.0), mlua pin, build on Windows (Luau compiles from C++) | phase 6 route | add it to a scratch crate and run `Instance.new("Part")` against a loaded rbxm |
+
+### S1 result (12-06)
+
+Throwaway crate (scratchpad, not committed), release build, `rbx_binary` 3.0.1 / `rbx_xml` 3.0.1 / `rbx_dom_weak` 4.2.0, files read only. Time = median of 7 loads of bytes already in memory; heap = a counting global allocator (alloc, realloc, dealloc), retained after the load and peak during it; OS = the process's peak working set (`GetProcessMemoryInfo`) for one load in a fresh process.
+
+| File | Size | Instances (parts) | Load | DOM heap | Peak heap |
+|---|---|---|---|---|---|
+| copy `gate-stuff-1592.rbxl` (biggest copy) | 0.41 MB | 4,308 (1,260) | 21.6 ms | 27.6 MB | 28.6 MB |
+| copy `gate-stuff-1559.rbxl` | 0.35 MB | 3,272 (824) | 15.5 ms | 19.8 MB | 20.4 MB |
+| copy `gate-stuff-1596.rbxl` | 0.33 MB | 2,774 (763) | 12.7 ms | 16.6 MB | 17.2 MB |
+| boxes-inc unit `corner.rbxm` (biggest unit) | 0.05 MB | 1,504 (525) | 4.9 ms | 6.2 MB | 6.5 MB |
+| boxes-inc unit `racking.rbxm` | 0.04 MB | 954 (340) | 3.8 ms | 4.0 MB | 4.3 MB |
+| build-to-survive unit `hideout-pocket.rbxm` (biggest there) | 0.03 MB | 298 (193) | 0.7 ms | 1.5 MB | 1.6 MB |
+| XML: rojo test project `large-1.rbxmx` (only real XML at hand) | 1.35 MB | 566 (528) | 58.7 ms | 2.8 MB | 2.9 MB |
+| XML: `gate-stuff-1592` re-encoded with `rbx_xml` in memory | 15.6 MB | 4,308 | 483 ms | 28.1 MB | 28.7 MB |
+| 23 copies of `gate-stuff-1592`'s roots in one binary file (scratch) | 10.9 MB | 99,063 (28,980) | 507 ms | 627 MB | 646 MB (OS peak 803 MB) |
+| 67 copies of `corner.rbxm` in one binary file (scratch) | 0.13 MB | 100,703 (35,175) | 422 ms | 416 MB | 435 MB (OS 530 MB) |
+| synthetic: 100k Parts with only 7 properties set | 0.42 MB | 100,002 | 232 ms | 84 MB | 478 MB (OS 509 MB) |
+
+- The biggest real binary file on this PC is 0.43 MB (no large real place was at hand); the 100k rows are real files cloned in memory and re-encoded to scratch, so they are real Studio property sets at a scale nothing here has yet.
+- **Time is fine; no chunk-level decoding needed for speed.** Real Studio files load at about 4-5 µs per instance in binary (a 100k-instance place in about 0.5 s). XML is about 20x slower than binary for the same tree (483 vs 22 ms), still under a second for anything at hand.
+- **Memory is the cost:** a real Studio file's `WeakDom` takes about 4-6.4 KB per instance (every property written, as Studio does), so a 100k-instance place holds about 0.4-0.65 GB, peaking about 0.8 GB. That is the one reason left to decode only part chunks, and it is not needed for anything at hand (copies hold 3-4k instances, about 30 MB). Builders: `--shot`/`--shots`/`--info` build the `Scene` and drop the `WeakDom` before the GPU work; the window keeps it (the inspector reads it).
+- A file with few properties per instance (written by tools, not Studio) peaks at about 5x its final DOM while decoding (the synthetic row; confirmed by the OS peak). Not a problem at the sizes here, worth knowing for generated test fixtures.
+- The first load in a process costs about 10 MB more and a few ms (the reflection database is built lazily); the numbers above are warm.
+
+### S2 result (12-06)
+
+A ~150 line example (scratchpad, not committed; no winit in its dependency tree at all), `wgpu` 30.0.2 (31.0.1 is the newest release but egui-wgpu 0.38 needs 30; section 3), `glam` 0.34.3, `png` 0.18.1, `pollster` 1.0.3: one lit cube (vertex + uniform buffer, depth, back-face culling, one directional light), 1024x768 `Rgba8UnormSrgb` offscreen, copy to a buffer with 256-byte-aligned rows, map, PNG. Ran with Stephen at the PC; nothing showed or took focus.
+
+| Run | Adapter (backend, type) | Instance | + adapter | + device | + pipeline, resources | + render, readback | + PNG = in-process total | Process wall |
+|---|---|---|---|---|---|---|---|---|
+| hardware, all backends | RTX 5080 (Vulkan, DiscreteGpu) | 160-190 ms | 440-475 | 475-510 | 490-525 | 495-530 | 500-535 ms | 0.8-3.0 s |
+| hardware, DX12 only | RTX 5080 (Dx12, DiscreteGpu) | 11-15 ms | 300-370 | 350-425 | 360-430 | 365-435 | 370-440 ms | 0.7-2.7 s |
+| hardware, Vulkan only | RTX 5080 (Vulkan, DiscreteGpu) | 115-135 ms | 120-145 | 170-190 | 180-200 | 185-200 | 180-205 ms | 0.7-4.4 s |
+| `force_fallback_adapter`, DX12 only | Microsoft Basic Render Driver (Dx12, Cpu) | 12-21 ms | 330-405 | 350-420 | 350-425 | 355-430 | 360-430 ms | 0.6-3.6 s |
+| `force_fallback_adapter`, all backends | Microsoft Basic Render Driver (Dx12, Cpu) | 155-200 ms | 440-470 | 455-490 | 460-490 | 460-495 | 465-500 ms | 2.1-3.0 s |
+
+- **WARP: yes.** `force_fallback_adapter: true` on DX12 gives "Microsoft Basic Render Driver", `DeviceType::Cpu`, backend Dx12, driver 10.0.26100.9818. The JSON's `adapter` example (section 1) matches it. Its rendering cost for one cube is no different from the GPU's; a real scene on WARP is CPU-bound, not measured yet (1b's goldens are 128-256 px, small).
+- **Process wall** is the time an agent waits; an empty run of the same exe (exits at once) took 0.6-2.0 s on this PC, so most of that is Windows process start here (CLAUDE.md "Test speed"), not wgpu.
+- **Windows and focus:** counted with `EnumWindows` for the process before and after, and `GetForegroundWindow`. DX12 only: 0 windows, every run. All backends: 8 hidden windows (wgpu's GL backend makes WGL contexts on hidden windows). Vulkan only: 0 or 2 hidden (the driver's). None ever visible, the foreground window never changed. So: DX12 only on Windows (section 3), and `gles`/`vulkan` not compiled in. That costs about 0.2 s per shot against Vulkan (DXGI adapter selection is the slow step); accepted for no windows at all and one backend for hardware and WARP.
+- **GPU memory:** wgpu's allocator reports 10 MB allocated for the cube scene on both adapters; reserved 256 MB with the default `MemoryHints::Performance`, 16 MB with `MemoryHints::MemoryUsage`. `--shot` uses `MemoryUsage`. On WARP that memory is system RAM; process RAM wasn't measured for this one.
+- Hardware DX12, WARP and Vulkan gave pixel-identical PNGs for this cube (max channel difference 0). One flat-lit cube without AA or textures says nothing about real scenes: the goldens stay software-only with the tolerance in section 6.
+- **wgpu 30 API points the builders will hit** (from writing it): `InstanceDescriptor::new_without_display_handle()` then set `backends`; `RequestAdapterOptions` has a new field `apply_limit_buckets` (false); `VertexState.buffers` and `PipelineLayoutDescriptor.bind_group_layouts` take `Option`s, the latter also `immediate_size`; `DepthStencilState.depth_write_enabled`/`depth_compare` are `Option`s; `RenderPassColorAttachment.depth_slice`, `RenderPassDescriptor.multiview_mask`; `BufferSlice::get_mapped_range()` returns a `Result`; `device.poll(PollType::wait_indefinitely())`; `device.generate_allocator_report()` gives the memory numbers for the JSON if wanted.
 
 Other risks, no spike needed:
 - **Expectations:** materials and lighting are approximations. The JSON says so; the window's top bar shows the approximation count. Don't market it as Studio-accurate.
