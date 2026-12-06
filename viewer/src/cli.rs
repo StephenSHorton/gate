@@ -314,14 +314,21 @@ where
     };
     match dispatch(&args) {
         Ok(v) => {
+            // A mode may answer with a report and a non-zero `exitCode` (`--register` refused
+            // over a held extension: exit 2 with the whole report as the JSON).
+            let code = v.get("exitCode").and_then(|c| c.as_i64()).map(|c| c as i32).unwrap_or(EXIT_OK);
             if args.json {
                 let mut v = v;
                 if let Some(o) = v.as_object_mut() {
                     o.entry("exitCode").or_insert(json!(EXIT_OK));
                 }
                 println!("{v}");
+            } else if code != EXIT_OK {
+                if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+                    eprintln!("gate-view: {e}");
+                }
             }
-            EXIT_OK
+            code
         }
         Err(f) => {
             report_error(args.json, &f.message, f.code);
@@ -398,7 +405,8 @@ mod tests {
 
     #[test]
     fn cli_stub_modes_fail_with_exit_1() {
-        for args in [&["m.rbxm", "--info"][..], &["m.rbxm", "--shot", "a.png"][..], &["--status"][..]] {
+        // Never a register mode here: those read and write the real registry (assoc.rs).
+        for args in [&["m.rbxm", "--info"][..], &["m.rbxm", "--shot", "a.png"][..]] {
             let a = p(args).unwrap();
             let f = dispatch(&a).unwrap_err();
             assert_eq!(f.code, EXIT_ERROR);

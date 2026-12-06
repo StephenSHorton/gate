@@ -276,6 +276,15 @@ enum Cmd {
         #[command(subcommand)]
         cmd: StudioCmd,
     },
+    /// View a model or place file (.rbxm, .rbxmx, .rbxl, .rbxlx) in gate-view, read-only: a
+    /// window (returns at once unless --wait), or headless for agents (--shot, --shots, --info).
+    /// --register makes double-click open models in it. Every flag goes to gate-view unchanged:
+    /// `gate view --help` lists them.
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    View {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// The roblox-gate skill for Claude Code: how agents work on a gate place.
     Skill {
         #[command(subcommand)]
@@ -870,6 +879,7 @@ fn main() {
         Cmd::Copy { cmd: CopyCmd::Prune { json, port } } => copy_prune(json, port),
         Cmd::Studio { cmd: StudioCmd::Up { id, wait, wait_secs, json, port } } => studio_up(&id, wait, Duration::from_secs(wait_secs), json, port),
         Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
+        Cmd::View { args } => std::process::exit(gate::view::run(args)),
         Cmd::Skill { cmd: SkillCmd::Install { path, json } } => skill_install(path, json),
         Cmd::World { cmd } => world(cmd),
         Cmd::Plugin { cmd: PluginCmd::Install { path } } => {

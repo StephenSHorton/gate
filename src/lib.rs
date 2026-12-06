@@ -29,6 +29,7 @@ pub mod settings_guard;
 pub mod studios;
 pub mod testrun;
 pub mod trace;
+pub mod view;
 pub mod world;
 
 /// How much longer than its defaults gate waits on a slow machine: `GATE_TIME_SCALE` (at least

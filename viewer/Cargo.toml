@@ -40,3 +40,8 @@ egui = "0.38.0"
 # Its defaults turn every wgpu backend back on (plus webgl).
 egui-wgpu = { version = "0.38.0", default-features = false, features = ["winit"] }
 egui-winit = { version = "0.38.0", default-features = false }
+
+# File association (assoc.rs: registry, SHChangeNotify) and the window's last-resort error box.
+# 0.61 is already in the lock through other crates.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
