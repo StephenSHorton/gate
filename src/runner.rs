@@ -7,7 +7,8 @@
 //!   dropped and caps each process's committed memory. Children Studio starts (the server and
 //!   clients of a multiplayer test) inherit the job, the desktop and the priority.
 //! - [`interactive_args`], [`edit_file_args`], [`run_script_args`]: Studio command lines.
-//! - [`admit`] and [`watchdog`]: pure budget logic (slots, free RAM before and after launch).
+//! - [`room`], [`admit`] and [`watchdog`]: pure budget logic (slots, measured Studio sizes, free
+//!   RAM, headroom, soft and hard floors).
 //! - [`sweep_orphans`]: Studios whose command line names a `gate-*.rbxl` this process doesn't
 //!   hold a job for. Killing them is the caller's choice ([`kill_pid`]).
 //! - [`StudioJob::hand_off`] and [`adopt`]: a serve stopping for an upgrade leaves each job's
@@ -234,23 +235,32 @@ pub struct Handoff {
 // Budget and admission (pure)
 
 /// The RAM and slot budget for hidden Studios (copies and tests; the shared Studio isn't
-/// counted). Defaults from spike S3 (Studio 0.749, Test Gate copy): about 3.8 GB private bytes
-/// in edit mode and 4.5 GB in Play; a 4 GB per-process cap crashed Play (design
-/// `docs/design/place-copies.md`, "S3 result").
+/// counted). Free memory decides how many Studios start ([`room`], [`admit`]); `max_studios` is
+/// only a ceiling on copy Studios. Per-Studio sizes are measured from the Studios running now,
+/// with `launch_estimate_mb` as the floor. Defaults from spike S3 (Studio 0.749, Test Gate copy:
+/// about 3.8 GB private bytes in edit mode and 4.5 GB in Play; a 4 GB per-process cap crashed
+/// Play) and the 12-05 incident (design `docs/design/place-copies.md`, "S3 result" and "Budget").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Budget {
-    /// Hidden Studios (launches) at once.
+    /// Ceiling on copy Studios at once (`gate test` Studios take none); memory decides how many
+    /// of these really fit.
     pub max_studios: usize,
-    /// Free RAM that must remain after a launch has grown to `launch_estimate_mb`.
+    /// Headroom: free RAM that must remain after a launch, once every held Studio has grown to
+    /// the per-Studio size. 0 together with `launch_estimate_mb` 0 turns RAM admission off.
     pub min_free_after_launch_mb: u64,
-    /// What one Studio is expected to take: a copy in Play measured about 4.5 GB.
+    /// The smallest per-Studio size admission assumes: the size used is the larger of this and
+    /// the biggest working set measured among running Studios. A copy in Play measured 4.5 GB.
     pub launch_estimate_mb: u64,
     /// Per-process committed-memory cap in each job. Well above a copy's 4.5 GB in Play: at
     /// 4 GB Play died with `OutOfMemoryGraphics`. It only stops a runaway Studio.
     pub process_memory_cap_mb: u64,
-    /// The watchdog acts when free RAM drops below this.
+    /// Soft floor: below this much free RAM the watchdog stops idle copies, then the
+    /// multiplayer-test children of the newest launches.
     pub watchdog_floor_mb: u64,
+    /// Hard floor (at most `watchdog_floor_mb`): below it the watchdog also stops `gate test`
+    /// Studios, newest first, and warns loudly when even that isn't enough.
+    pub hard_floor_mb: u64,
     /// A copy with no push, test, play or edit for this long is "idle" to the watchdog.
     pub idle_after_secs: u64,
     /// Hard CPU cap per copy (its job: the Studio and any multiplayer-test children
@@ -277,40 +287,139 @@ impl Default for Budget {
             min_free_after_launch_mb: 8 * 1024,
             launch_estimate_mb: 4608,
             process_memory_cap_mb: 12 * 1024,
-            watchdog_floor_mb: 4 * 1024,
+            watchdog_floor_mb: 6 * 1024,
+            hard_floor_mb: 4 * 1024,
             idle_after_secs: 120,
             cpu_cap_percent: 12,
         }
     }
 }
 
-/// May one more copy Studio start? `running` is how many copy Studios (not `gate test` ones) are
-/// up now; `free_mb` is free physical RAM now ([`free_ram_mb`]), less what Studios still booting
-/// will take. The error has the numbers and what to do next.
-pub fn admit(budget: &Budget, running: usize, free_mb: u64) -> Result<(), String> {
-    if running >= budget.max_studios {
-        return Err(format!(
-            "no slot for another copy Studio: {running} of {} in use. Stop a copy you're done with \
-             (gate studio down <id>), or wait for a slot (--wait).",
-            budget.max_studios
-        ));
+/// One held Studio's memory now, for admission ([`room`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Measured {
+    /// Still booting: it hasn't grown yet, so it is no sample for the per-Studio size.
+    pub booting: bool,
+    /// Working set of the Studio gate launched, in MB.
+    pub main_mb: u64,
+    /// Working set of every process in its job (main plus multiplayer-test children), in MB.
+    pub job_mb: u64,
+}
+
+impl Measured {
+    /// From a job's process list ([`StudioJob::memory`]); `main_pid` is the Studio gate launched.
+    pub fn of(main_pid: u32, processes: &[ProcessMemory], booting: bool) -> Measured {
+        let mb = |bytes: u64| bytes.div_ceil(MB);
+        Measured {
+            booting,
+            main_mb: processes.iter().filter(|p| p.pid == main_pid).map(|p| mb(p.working_set_bytes)).sum(),
+            job_mb: processes.iter().map(|p| mb(p.working_set_bytes)).sum(),
+        }
     }
-    admit_ram(budget, free_mb)
+}
+
+/// How much room free RAM leaves for more hidden Studios now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Room {
+    pub free_mb: u64,
+    /// What one more Studio is expected to take: the larger of `launch_estimate_mb` and
+    /// `measured_mb`.
+    pub per_studio_mb: u64,
+    /// The biggest working set among Studios that are up (not booting); None when none is.
+    pub measured_mb: Option<u64>,
+    /// RAM the held Studios will still grow into (each up to `per_studio_mb`).
+    pub reserve_mb: u64,
+    /// Held Studios still booting.
+    pub booting: usize,
+    /// The headroom kept free (`min_free_after_launch_mb`).
+    pub keep_free_mb: u64,
+    /// How many more Studios RAM has room for now, slots aside.
+    pub fit_ram: usize,
+}
+
+/// The room free RAM leaves: `free_mb` now, less what each held Studio will still grow into,
+/// less the headroom, in Studios of the measured size. Pure.
+pub fn room(budget: &Budget, free_mb: u64, studios: &[Measured]) -> Room {
+    let measured_mb = studios.iter().filter(|s| !s.booting).map(|s| s.main_mb).max();
+    let per_studio_mb = budget.launch_estimate_mb.max(measured_mb.unwrap_or(0));
+    let reserve_mb = studios.iter().map(|s| per_studio_mb.saturating_sub(s.job_mb)).sum::<u64>();
+    let spare = free_mb.saturating_sub(reserve_mb).saturating_sub(budget.min_free_after_launch_mb);
+    let fit_ram = (spare / per_studio_mb.max(1)).min(usize::MAX as u64) as usize;
+    Room {
+        free_mb,
+        per_studio_mb,
+        measured_mb,
+        reserve_mb,
+        booting: studios.iter().filter(|s| s.booting).count(),
+        keep_free_mb: budget.min_free_after_launch_mb,
+        fit_ram,
+    }
+}
+
+impl Room {
+    /// More copy Studios that may start now: the slots left under `maxStudios`, and RAM.
+    pub fn fit_copies(&self, budget: &Budget, copy_studios: usize) -> usize {
+        budget.max_studios.saturating_sub(copy_studios).min(self.fit_ram)
+    }
+}
+
+/// Why a hidden Studio may not start now. Both are worth waiting for (`--wait`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// `slot` (every copy slot under `maxStudios` taken) or `memory`.
+    pub waiting_for: &'static str,
+    /// The numbers and what to do next.
+    pub error: String,
+}
+
+/// May one more copy Studio start? `copy_studios` is how many copy Studios (not `gate test`
+/// ones) are held now; `room` is RAM ([`room`]). The refusal has the numbers and what to do.
+pub fn admit(budget: &Budget, copy_studios: usize, room: &Room) -> Result<(), Refusal> {
+    if copy_studios >= budget.max_studios {
+        return Err(Refusal {
+            waiting_for: "slot",
+            error: format!(
+                "no slot for another copy Studio: {copy_studios} of {} in use (maxStudios is the ceiling; memory may allow fewer). \
+                 Stop a copy you're done with (gate studio down <id>), or wait for a slot (--wait).",
+                budget.max_studios
+            ),
+        });
+    }
+    admit_ram(room)
 }
 
 /// May one more hidden Studio start as far as RAM goes? A `gate test` Studio takes no copy slot
-/// (`maxStudios`) but still needs this.
-pub fn admit_ram(budget: &Budget, free_mb: u64) -> Result<(), String> {
-    let after = free_mb.saturating_sub(budget.launch_estimate_mb);
-    if after < budget.min_free_after_launch_mb {
-        return Err(format!(
-            "not enough free RAM for another hidden Studio: {free_mb} MB free, a Studio takes about {} MB, \
-             and gate keeps {} MB free after a launch (would leave {after} MB). Stop a copy or close \
-             something, or wait (--wait).",
-            budget.launch_estimate_mb, budget.min_free_after_launch_mb
-        ));
+/// (`maxStudios`) but still needs this: free RAM, less what held Studios will still grow into,
+/// must cover one more Studio of the measured size plus the headroom.
+pub fn admit_ram(room: &Room) -> Result<(), Refusal> {
+    let avail = room.free_mb.saturating_sub(room.reserve_mb);
+    let need = room.per_studio_mb + room.keep_free_mb;
+    if avail >= need {
+        return Ok(());
     }
-    Ok(())
+    let size = match room.measured_mb {
+        Some(m) if m >= room.per_studio_mb => format!("about {} MB (the biggest running Studio measures that)", room.per_studio_mb),
+        _ => format!("about {} MB", room.per_studio_mb),
+    };
+    let reserve = if room.reserve_mb == 0 {
+        String::new()
+    } else if room.booting > 0 {
+        format!(", {} MB of it held for running Studios that will still grow ({} still booting)", room.reserve_mb, room.booting)
+    } else {
+        format!(", {} MB of it held for running Studios that will still grow", room.reserve_mb)
+    };
+    Err(Refusal {
+        waiting_for: "memory",
+        error: format!(
+            "not enough free RAM for another hidden Studio: {} MB free{reserve}; a Studio takes {size} and gate keeps {} MB free, \
+             so it needs {need} MB ({} MB short). Stop a copy you're done with (gate studio down <id>) or close something, \
+             or wait for memory (--wait).",
+            room.free_mb,
+            room.keep_free_mb,
+            need - avail
+        ),
+    })
 }
 
 /// What the watchdog knows about one running launch.
@@ -319,7 +428,8 @@ pub struct Running {
     pub id: String,
     /// Launch order (bigger = started later); the watchdog picks the newest first.
     pub started_seq: u64,
-    /// An interactive copy (`true`) can be stopped when idle; a one-shot test can't.
+    /// An interactive copy (`true`) can be stopped when idle; a one-shot `gate test` Studio
+    /// only below the hard floor.
     pub interactive: bool,
     /// Seconds since the last push, test, play or plugin-reported edit.
     pub idle_secs: u64,
@@ -348,23 +458,33 @@ pub struct WatchdogPlan {
     pub stops: Vec<Stop>,
     pub freed_mb: u64,
     pub still_short_mb: u64,
+    /// Still below the hard floor after every stop: serve warns loudly.
+    pub critical: bool,
 }
 
-/// Low-RAM watchdog, sampled every few seconds by serve. Below `budget.watchdog_floor_mb`
-/// free it stops idle interactive copies first (longest idle first), then kills the
-/// multiplayer-test children of the newest launches. It never stops an active copy's own
-/// Studio or a one-shot test: those are within the admission budget; children aren't
-/// admitted by gate, so they are what overruns it. Pure: the caller does the stopping.
+/// Low-RAM watchdog, sampled every few seconds by serve. In this order:
+/// 1. below `watchdog_floor_mb` free: idle interactive copies (longest idle first);
+/// 2. then the multiplayer-test children of the newest launches (gate never admitted those);
+/// 3. below `hard_floor_mb` (capped at the soft floor) and still short of it: `gate test`
+///    Studios, newest first (a run fails with the reason; the agent runs it again later);
+/// 4. anything still short is `still_short_mb` (and `critical` below the hard floor): serve
+///    warns loudly. It never stops a copy in use (pushed, edited, played or tested within
+///    `idle_after_secs`): an agent's work lives there.
+///
+/// Pure: the caller does the stopping.
 pub fn watchdog(budget: &Budget, free_mb: u64, running: &[Running]) -> WatchdogPlan {
-    let mut plan = WatchdogPlan { stops: vec![], freed_mb: 0, still_short_mb: 0 };
+    let mut plan = WatchdogPlan { stops: vec![], freed_mb: 0, still_short_mb: 0, critical: false };
     if free_mb >= budget.watchdog_floor_mb {
         return plan;
     }
     let need = budget.watchdog_floor_mb - free_mb;
+    let hard_floor = budget.hard_floor_mb.min(budget.watchdog_floor_mb);
+    let hard_need = hard_floor.saturating_sub(free_mb);
     let reason = format!("low RAM: {free_mb} MB free, below the {} MB floor", budget.watchdog_floor_mb);
     let mb = |bytes: u64| bytes.div_ceil(MB);
     let mut freed = 0u64;
     let mut stopped: Vec<&str> = vec![];
+    let mut killed: Vec<u32> = vec![];
 
     let mut idle: Vec<&Running> =
         running.iter().filter(|r| r.interactive && r.idle_secs >= budget.idle_after_secs).collect();
@@ -380,7 +500,7 @@ pub fn watchdog(budget: &Budget, free_mb: u64, running: &[Running]) -> WatchdogP
 
     let mut newest: Vec<&Running> = running.iter().filter(|r| !stopped.contains(&r.id.as_str())).collect();
     newest.sort_by_key(|r| std::cmp::Reverse(r.started_seq));
-    for r in newest {
+    for r in &newest {
         if freed >= need {
             break;
         }
@@ -389,6 +509,7 @@ pub fn watchdog(budget: &Budget, free_mb: u64, running: &[Running]) -> WatchdogP
             continue;
         }
         freed += children.iter().map(|p| mb(p.private_bytes)).sum::<u64>();
+        killed.extend(children.iter().map(|p| p.pid));
         plan.stops.push(Stop::Children {
             id: r.id.clone(),
             pids: children.iter().map(|p| p.pid).collect(),
@@ -396,8 +517,20 @@ pub fn watchdog(budget: &Budget, free_mb: u64, running: &[Running]) -> WatchdogP
         });
     }
 
+    if freed < hard_need {
+        let critical = format!("RAM critically low: {free_mb} MB free, below the {hard_floor} MB hard floor (newest gate test Studio first)");
+        for r in newest.iter().filter(|r| !r.interactive) {
+            if freed >= hard_need {
+                break;
+            }
+            freed += r.processes.iter().filter(|p| !killed.contains(&p.pid)).map(|p| mb(p.private_bytes)).sum::<u64>();
+            plan.stops.push(Stop::Studio { id: r.id.clone(), reason: critical.clone() });
+        }
+    }
+
     plan.freed_mb = freed;
     plan.still_short_mb = need.saturating_sub(freed);
+    plan.critical = freed < hard_need;
     plan
 }
 
@@ -1264,32 +1397,79 @@ mod tests {
         assert_eq!(LaunchOptions::new("x", vec![]).cpu_cap_percent, Some(12), "the default budget's cap");
     }
 
+    /// The old floors (soft 4 GB), so the plans below read in round numbers.
+    fn floors_4g() -> Budget {
+        Budget { watchdog_floor_mb: 4096, hard_floor_mb: 2048, ..Budget::default() }
+    }
+
+    fn up(main_mb: u64, job_mb: u64) -> Measured {
+        Measured { booting: false, main_mb, job_mb }
+    }
+
     #[test]
-    fn admission_counts_slots_and_ram_after_launch() {
+    fn room_measures_running_studios_and_reserves_their_growth() {
         let b = Budget::default();
-        assert_eq!(admit(&b, 0, 32 * 1024), Ok(()));
-        let e = admit(&b, 3, 32 * 1024).unwrap_err();
-        assert!(e.contains("3 of 3") && e.contains("gate studio down"), "{e}");
+        // nothing running: the estimate, no reserve; 32 GB free - 8 GB kept = 24 GB = 5 Studios
+        let r = room(&b, 32 * 1024, &[]);
+        assert_eq!((r.per_studio_mb, r.measured_mb, r.reserve_mb, r.fit_ram), (4608, None, 0, 5));
+        assert_eq!(r.fit_copies(&b, 0), 3, "maxStudios is the ceiling");
+        assert_eq!(r.fit_copies(&b, 2), 1);
+        // a Studio measured at 5 GB (the 12-05 test Studio) raises the size for everyone; a
+        // smaller one below the estimate reserves what it will still grow into, and so does one
+        // still booting (its few MB aren't a sample)
+        let s = [up(5120, 5300), up(3800, 3800), Measured { booting: true, main_mb: 300, job_mb: 300 }];
+        let r = room(&b, 32 * 1024, &s);
+        assert_eq!((r.per_studio_mb, r.measured_mb, r.booting), (5120, Some(5120), 1));
+        assert_eq!(r.reserve_mb, (5120 - 3800) + (5120 - 300));
+        // 32768 - 6140 reserve - 8192 kept = 18436 = 3 Studios of 5120
+        assert_eq!(r.fit_ram, 3);
+        // the measured size only raises the estimate, never lowers it
+        let r = room(&b, 32 * 1024, &[up(1000, 1000)]);
+        assert_eq!((r.per_studio_mb, r.measured_mb, r.reserve_mb), (4608, Some(1000), 3608));
+        // a multiplayer test's children count in the job but not as a Studio's size
+        let r = room(&b, 32 * 1024, &[up(4000, 12_000)]);
+        assert_eq!((r.per_studio_mb, r.reserve_mb), (4608, 0));
+        // estimate and headroom 0 (tests): RAM never refuses
+        let off = Budget { launch_estimate_mb: 0, min_free_after_launch_mb: 0, ..b };
+        assert_eq!(admit_ram(&room(&off, 0, &[])), Ok(()));
+    }
+
+    #[test]
+    fn admission_counts_slots_then_measured_memory() {
+        let b = Budget::default();
+        assert_eq!(admit(&b, 0, &room(&b, 32 * 1024, &[])), Ok(()));
+        let e = admit(&b, 3, &room(&b, 32 * 1024, &[])).unwrap_err();
+        assert_eq!(e.waiting_for, "slot");
+        assert!(e.error.contains("3 of 3") && e.error.contains("gate studio down") && e.error.contains("ceiling"), "{}", e.error);
         // 8 GB must remain after a 4.5 GB launch: 12.5 GB free is just enough.
-        assert_eq!(admit(&b, 1, 8 * 1024 + 4608), Ok(()));
-        let e = admit(&b, 1, 8 * 1024 + 4607).unwrap_err();
-        assert!(e.contains("12799 MB free") && e.contains("would leave 8191 MB"), "{e}");
-        assert!(admit(&b, 0, 1000).unwrap_err().contains("would leave 0 MB"));
+        assert_eq!(admit(&b, 1, &room(&b, 8 * 1024 + 4608, &[])), Ok(()));
+        let e = admit(&b, 1, &room(&b, 8 * 1024 + 4607, &[])).unwrap_err();
+        assert_eq!(e.waiting_for, "memory");
+        assert!(e.error.contains("not enough free RAM") && e.error.contains("12799 MB free") && e.error.contains("1 MB short"), "{}", e.error);
+        assert!(e.error.contains("--wait"), "{}", e.error);
+        // the same free RAM with a 5 GB Studio up (grown already) asks for 5 GB, not 4.5
+        let e = admit(&b, 1, &room(&b, 8 * 1024 + 4608, &[up(5120, 5120)])).unwrap_err();
+        assert!(e.error.contains("about 5120 MB") && e.error.contains("512 MB short"), "{}", e.error);
+        // Studios that will still grow hold their growth; one still booting says so
+        let s = [Measured { booting: true, main_mb: 108, job_mb: 108 }];
+        let e = admit_ram(&room(&b, 8 * 1024 + 4608, &s)).unwrap_err();
+        assert!(e.error.contains("4500 MB of it held") && e.error.contains("1 still booting"), "{}", e.error);
+        assert_eq!(admit_ram(&room(&b, 8 * 1024 + 4608 + 4500, &s)), Ok(()));
         // a gate test Studio: RAM only, no slot
-        assert_eq!(admit_ram(&b, 32 * 1024), Ok(()));
-        assert!(admit_ram(&b, 1000).unwrap_err().contains("not enough free RAM"));
+        assert_eq!(admit_ram(&room(&b, 32 * 1024, &[])), Ok(()));
+        assert!(admit_ram(&room(&b, 1000, &[])).unwrap_err().error.contains("not enough free RAM"));
     }
 
     #[test]
     fn watchdog_does_nothing_above_the_floor() {
         let b = Budget::default();
         let r = [copy("a", 1, true, 9999, &[(10, 3000), (11, 2000)])];
-        assert_eq!(watchdog(&b, 4096, &r), WatchdogPlan { stops: vec![], freed_mb: 0, still_short_mb: 0 });
+        assert_eq!(watchdog(&b, 6144, &r), WatchdogPlan { stops: vec![], freed_mb: 0, still_short_mb: 0, critical: false });
     }
 
     #[test]
     fn watchdog_stops_idle_copies_first_longest_idle_first() {
-        let b = Budget::default();
+        let b = floors_4g();
         let r = [
             copy("busy", 1, true, 5, &[(10, 3000), (11, 2000)]),
             copy("idle-short", 2, true, 200, &[(20, 1500)]),
@@ -1300,25 +1480,28 @@ mod tests {
         let p = watchdog(&b, 3000, &r);
         assert_eq!(p.stops.len(), 1);
         assert!(matches!(&p.stops[0], Stop::Studio { id, reason } if id == "idle-long" && reason.contains("low RAM")));
-        assert_eq!((p.freed_mb, p.still_short_mb), (1500, 0));
+        assert_eq!((p.freed_mb, p.still_short_mb, p.critical), (1500, 0, false));
         // 1000 MB free: 3096 short. Both idle copies (3000), then the newest launch with
-        // children: "test" has none, "busy" gives its child 11. Its Edit Studio (10) lives.
+        // children: "test" has none, "busy" gives its child 11. Its Edit Studio (10) lives, and
+        // the test Studio too: the hard floor's 1048 MB were covered before.
         let p = watchdog(&b, 1000, &r);
-        let ids: Vec<_> = p
-            .stops
+        assert_eq!(ids(&p), ["studio:idle-long", "studio:idle-short", "children:busy:[11]"]);
+        assert_eq!((p.freed_mb, p.still_short_mb), (5000, 0));
+    }
+
+    fn ids(p: &WatchdogPlan) -> Vec<String> {
+        p.stops
             .iter()
             .map(|s| match s {
                 Stop::Studio { id, .. } => format!("studio:{id}"),
                 Stop::Children { id, pids, .. } => format!("children:{id}:{pids:?}"),
             })
-            .collect();
-        assert_eq!(ids, ["studio:idle-long", "studio:idle-short", "children:busy:[11]"]);
-        assert_eq!((p.freed_mb, p.still_short_mb), (5000, 0));
+            .collect()
     }
 
     #[test]
     fn watchdog_kills_children_of_the_newest_launch_first_and_never_an_active_edit_studio() {
-        let b = Budget::default();
+        let b = floors_4g();
         let r = [
             copy("old", 1, true, 0, &[(10, 3000), (11, 2000), (12, 2000)]),
             copy("new", 2, true, 0, &[(20, 3000), (21, 1000), (22, 1000)]),
@@ -1334,7 +1517,47 @@ mod tests {
         assert!(p.stops.iter().all(|s| matches!(s, Stop::Children { .. })));
         assert_eq!((p.freed_mb, p.still_short_mb), (6000, 0));
         let p = watchdog(&Budget { watchdog_floor_mb: 10_000, ..b }, 0, &r);
-        assert_eq!((p.freed_mb, p.still_short_mb), (6000, 4000));
+        assert_eq!((p.freed_mb, p.still_short_mb, p.critical), (6000, 4000, false));
+    }
+
+    /// The 12-05 incident: every copy in use and a gate test Studio up, free RAM falling. Below
+    /// the soft floor nothing may go; below the hard floor the newest test Studio goes first;
+    /// still short with only copies in use left: critical, and nothing more stopped.
+    #[test]
+    fn below_the_hard_floor_the_newest_test_studio_goes_and_copies_in_use_never_do() {
+        let b = Budget::default(); // soft 6 GB, hard 4 GB
+        let r = [
+            copy("a", 1, true, 0, &[(10, 4000)]),
+            copy("test-old", 2, false, 0, &[(20, 5000)]),
+            copy("b", 3, true, 0, &[(30, 4000)]),
+            copy("test-new", 4, false, 0, &[(40, 5000)]),
+        ];
+        // below the soft floor only: every copy is in use and tests aren't fair game yet
+        let p = watchdog(&b, 5000, &r);
+        assert!(p.stops.is_empty());
+        assert_eq!((p.still_short_mb, p.critical), (1144, false));
+        // below the hard floor: the newest test Studio, and that covers the hard floor
+        let p = watchdog(&b, 3000, &r);
+        assert_eq!(ids(&p), ["studio:test-new"]);
+        assert!(p.stops[0].reason().contains("hard floor"), "{:?}", p.stops);
+        assert_eq!((p.freed_mb, p.still_short_mb, p.critical), (5000, 0, false));
+        // far below: both test Studios, newest first; copies in use stay; still critical
+        let r2 = [
+            copy("a", 1, true, 0, &[(10, 4000)]),
+            copy("test-old", 2, false, 0, &[(20, 1000)]),
+            copy("test-new", 4, false, 0, &[(40, 1000)]),
+        ];
+        let p = watchdog(&b, 500, &r2);
+        assert_eq!(ids(&p), ["studio:test-new", "studio:test-old"]);
+        assert_eq!((p.freed_mb, p.still_short_mb, p.critical), (2000, 3644, true));
+        // a hard floor above the soft one is capped at it
+        let p = watchdog(&Budget { hard_floor_mb: 50_000, ..b }, 6000, &r2);
+        assert_eq!(ids(&p), ["studio:test-new"]);
+        // a test Studio whose children were killed already counts only its own process
+        let r3 = [copy("test-mp", 1, false, 0, &[(50, 1000), (51, 1000)])];
+        let p = watchdog(&b, 1000, &r3);
+        assert_eq!(ids(&p), ["children:test-mp:[51]", "studio:test-mp"]);
+        assert_eq!(p.freed_mb, 2000);
     }
 
     impl Stop {

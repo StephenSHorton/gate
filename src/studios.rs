@@ -5,12 +5,15 @@
 //!
 //! Endpoints (CLI):
 //! - `POST /gate/studio/up {id}` -> `{id, pid, studioName, state, file, alreadyUp, bootMs, note}`;
-//!   404 no such copy, 409 another Studio holds the file, 409 `retry: true` no slot or RAM
-//!   (`gate studio up --wait` retries), 500 the launch failed.
+//!   404 no such copy, 409 another Studio holds the file, 409 `retry: true` no slot or RAM,
+//!   with `waitingFor` (`slot`, `memory` or `serve`) and `room` (`runner::Room`: free RAM, the
+//!   measured per-Studio size, what held Studios will still grow into) (`gate studio up --wait`
+//!   retries), 500 the launch failed.
 //! - `POST /gate/studio/down {id}` -> `{id, stopped}` (stopped false: it wasn't running). Serve
 //!   kills the job at once: a plugin can't close Studio (`game:Shutdown()` lacks the
 //!   capability, S3), so there is nothing to wait for. The copy's file stays.
-//! - `GET  /gate/copies` -> `{copies:[...], budget:{studios, testStudios, maxStudios, freeRamMb, ...}}`;
+//! - `GET  /gate/copies` -> `{copies:[...], budget:{studios, testStudios, maxStudios, freeRamMb,
+//!   perStudioMb, measuredMb, reserveMb, fits, fitsTests, ...}}`;
 //!   each copy has `stale` (`gate copy prune` removes those).
 //! - `POST /gate/activity {id}` (the Gate plugin in Play's server DataModel of copy `id`, every
 //!   5 s while Play runs) -> `{id, held}`: the copy is playing, so it isn't idle.
@@ -41,7 +44,7 @@
 //! the person's.
 
 use crate::copies::{copy_json, CopyEntry, CopyState, Copies};
-use crate::runner::{self, Budget, Handoff, LaunchOptions, Orphan, Running, Stop, StudioJob};
+use crate::runner::{self, Budget, Handoff, LaunchOptions, Measured, Orphan, Room, Running, Stop, StudioJob};
 use crate::settings_guard::SettingsGuard;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -194,6 +197,7 @@ pub fn apply_budget(b: &mut Budget, v: &Value) -> Result<(), String> {
             "launchEstimateMb" => b.launch_estimate_mb = n,
             "processMemoryCapMb" => b.process_memory_cap_mb = n,
             "watchdogFloorMb" => b.watchdog_floor_mb = n,
+            "hardFloorMb" => b.hard_floor_mb = n,
             "idleAfterSecs" => b.idle_after_secs = n,
             "cpuCapPercent" if n > 100 => {
                 return Err(format!("cpuCapPercent is a share of the whole machine: 1-100, or 0 for no cap (got {n})"))
@@ -310,6 +314,10 @@ struct Inner {
     orphans: Vec<Value>,
     /// The last watchdog plan that stopped anything.
     last_watchdog: Option<Value>,
+    /// When serve last warned that RAM stays below the floor with nothing more it may stop
+    /// (the warning repeats every `RAM_ALARM_EVERY` while it lasts, and at once when it turns
+    /// critical), and whether that was critical.
+    ram_alarm: Option<(Instant, bool)>,
     /// The person's Studio settings, kept from copies.
     guard: SettingsGuard,
     /// `gate test` runs in progress (their place may be waiting for RAM, not held yet): never
@@ -355,17 +363,17 @@ fn copy_studios(held: &BTreeMap<String, Held>) -> usize {
     held.values().filter(|h| !h.test).count()
 }
 
-/// RAM that Studios still booting will take on top of what they hold now (each is expected to
-/// grow to `launchEstimateMb`).
-fn booting_reserve_mb(budget: &Budget, held: &BTreeMap<String, Held>) -> u64 {
+/// Every held Studio's working set now, for admission (`runner::room`): what it holds, and
+/// whether it is still booting (not grown yet).
+fn measure(held: &BTreeMap<String, Held>) -> Vec<Measured> {
     held.values()
-        .filter(|h| h.state == CopyState::Booting)
-        .map(|h| {
-            let now = mb(h.job.memory().unwrap_or_default().iter().map(|p| p.private_bytes).sum());
-            budget.launch_estimate_mb.saturating_sub(now)
-        })
-        .sum()
+        .map(|h| Measured::of(h.job.pid(), &h.job.memory().unwrap_or_default(), h.state == CopyState::Booting))
+        .collect()
 }
+
+/// How often serve repeats its warning while RAM stays below the floor with nothing gate may
+/// stop.
+const RAM_ALARM_EVERY: Duration = Duration::from_secs(60);
 
 /// Whether serve holds a Studio for a copy, as push routing needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,6 +392,7 @@ impl Studios {
             last_kill: BTreeMap::new(),
             orphans: vec![],
             last_watchdog: None,
+            ram_alarm: None,
             live_tests: Default::default(),
             stopping: false,
             guard: SettingsGuard::new(cfg.roblox_dir.clone()),
@@ -604,21 +613,18 @@ impl Studios {
             Ok(f) => f,
             Err(e) => return err(500, e),
         };
-        // Studios still booting haven't grown to their size yet: count what they will take, so
-        // several starts in one moment don't all see the same free RAM.
-        let reserve = booting_reserve_mb(&self.cfg.budget, &inner.held);
-        let free = free.saturating_sub(reserve);
+        // Sizes are measured from the Studios running now, and every held Studio (booting or
+        // not yet grown into Play) keeps what it will still grow into, so several starts in one
+        // moment don't all see the same free RAM.
+        let room = runner::room(&self.cfg.budget, free, &measure(&inner.held));
         // `gate test` Studios take no copy slot (maxStudios), only RAM; copy slots count copies.
         let admitted = if crate::testrun::is_test(&entry) {
-            runner::admit_ram(&self.cfg.budget, free)
+            runner::admit_ram(&room)
         } else {
-            runner::admit(&self.cfg.budget, copy_studios(&inner.held), free)
+            runner::admit(&self.cfg.budget, copy_studios(&inner.held), &room)
         };
-        if let Err(mut e) = admitted {
-            if reserve > 0 && e.contains("RAM") {
-                e += &format!(" (The free RAM counted leaves out {reserve} MB that Studios still booting will take.)");
-            }
-            return (409, json!({"error": e, "retry": true}));
+        if let Err(r) = admitted {
+            return (409, json!({"error": r.error, "retry": true, "waitingFor": r.waiting_for, "room": room}));
         }
         self.launch(&mut inner, &entry, None)
     }
@@ -631,7 +637,7 @@ impl Studios {
         if inner.stopping {
             return (
                 409,
-                json!({"error": format!("gate serve is stopping for an upgrade (gate serve stop --handover), so it starts no Studio for {id}. Run this again once the new gate serve is up"), "retry": true}),
+                json!({"error": format!("gate serve is stopping for an upgrade (gate serve stop --handover), so it starts no Studio for {id}. Run this again once the new gate serve is up"), "retry": true, "waitingFor": "serve"}),
             );
         }
         let exe = match self.studio_exe() {
@@ -929,6 +935,7 @@ impl Studios {
                 }
             }
             if inner.held.is_empty() {
+                inner.ram_alarm = None;
                 return;
             }
             self.note_test_processes(&mut inner);
@@ -947,6 +954,9 @@ impl Studios {
                 .collect();
             let plan = runner::watchdog(&self.cfg.budget, free, &running);
             if plan.stops.is_empty() && plan.still_short_mb == 0 {
+                if free >= self.cfg.budget.watchdog_floor_mb && inner.ram_alarm.take().is_some() {
+                    self.events.info(format!("RAM back above the {} MB floor: {free} MB free", self.cfg.budget.watchdog_floor_mb));
+                }
                 return;
             }
             for s in &plan.stops {
@@ -968,6 +978,29 @@ impl Studios {
                 }
             }
             inner.last_watchdog = Some(json!({"at": crate::auth::iso(crate::auth::now()), "freeRamMb": free, "plan": plan}));
+            // Nothing more gate may stop and RAM still below the floor: say so loudly (every
+            // copy left is in use; the rest of the RAM is other programs'), rather than let the
+            // machine run out quietly.
+            let again = |(t, critical): (Instant, bool)| t.elapsed() >= RAM_ALARM_EVERY || (plan.critical && !critical);
+            if plan.still_short_mb > 0 && inner.ram_alarm.is_none_or(again) {
+                inner.ram_alarm = Some((Instant::now(), plan.critical));
+                let b = &self.cfg.budget;
+                let level = if plan.critical {
+                    format!("RAM CRITICALLY LOW: {free} MB free, below the {} MB hard floor", b.hard_floor_mb.min(b.watchdog_floor_mb))
+                } else {
+                    format!("RAM LOW: {free} MB free, below the {} MB floor", b.watchdog_floor_mb)
+                };
+                let held_mb: u64 = measure(&inner.held).iter().map(|m| m.job_mb).sum();
+                let stopped = if plan.stops.is_empty() { String::new() } else { format!(" after stopping {} things", plan.stops.len()) };
+                let msg = format!(
+                    "{level}{stopped}; gate's {} Studios left hold {held_mb} MB and are all in use (or running a gate test above the hard floor), so gate stops nothing more. \
+                     Close other programs (a test suite, a game) or stop a copy you're done with (gate studio down <id>); \
+                     new copies wait for memory",
+                    inner.held.len()
+                );
+                eprintln!("gate: {msg}");
+                self.events.warn(msg);
+            }
         }
     }
 
@@ -1122,17 +1155,23 @@ fn names_file_under(o: &Orphan, root: &Path) -> bool {
 /// running now (RAM only, no slot).
 fn budget_with_tests(b: &Budget, held: &BTreeMap<String, Held>, free: Option<u64>) -> Value {
     let studios = copy_studios(held);
-    let mut v = budget_json(b, studios, free);
-    v["testStudios"] = json!(held.len() - studios);
-    v
+    budget_json(b, studios, held.len() - studios, free.map(|f| runner::room(b, f, &measure(held))))
 }
 
-pub fn budget_json(b: &Budget, studios: usize, free: Option<u64>) -> Value {
+/// The budget as `gate copy list` / `gate status` show it: the limits, and with free RAM known
+/// (`room`) what memory allows now: `perStudioMb` (the size one more Studio is expected to take,
+/// `measuredMb` the biggest running one), `reserveMb` (what held Studios will still grow into),
+/// `fits` (more copy Studios that may start now: slots and RAM) and `fitsTests` (RAM only).
+pub fn budget_json(b: &Budget, studios: usize, test_studios: usize, room: Option<Room>) -> Value {
     json!({
-        "studios": studios, "testStudios": 0, "maxStudios": b.max_studios, "freeRamMb": free,
+        "studios": studios, "testStudios": test_studios, "maxStudios": b.max_studios,
+        "freeRamMb": room.map(|r| r.free_mb),
+        "perStudioMb": room.map(|r| r.per_studio_mb), "measuredMb": room.and_then(|r| r.measured_mb),
+        "reserveMb": room.map(|r| r.reserve_mb),
+        "fits": room.map(|r| r.fit_copies(b, studios)), "fitsTests": room.map(|r| r.fit_ram),
         "minFreeAfterLaunchMb": b.min_free_after_launch_mb, "launchEstimateMb": b.launch_estimate_mb,
         "processMemoryCapMb": b.process_memory_cap_mb, "watchdogFloorMb": b.watchdog_floor_mb,
-        "idleAfterSecs": b.idle_after_secs, "cpuCapPercent": b.cpu_cap_percent,
+        "hardFloorMb": b.hard_floor_mb, "idleAfterSecs": b.idle_after_secs, "cpuCapPercent": b.cpu_cap_percent,
     })
 }
 
@@ -1220,8 +1259,8 @@ mod tests {
     #[test]
     fn budget_overrides() {
         let mut b = Budget::default();
-        apply_budget(&mut b, &json!({"maxStudios": 1, "watchdogFloorMb": 10})).unwrap();
-        assert_eq!((b.max_studios, b.watchdog_floor_mb), (1, 10));
+        apply_budget(&mut b, &json!({"maxStudios": 1, "watchdogFloorMb": 10, "hardFloorMb": 5})).unwrap();
+        assert_eq!((b.max_studios, b.watchdog_floor_mb, b.hard_floor_mb), (1, 10, 5));
         assert!(apply_budget(&mut b, &json!({"nope": 1})).unwrap_err().contains("unknown"));
         assert!(apply_budget(&mut b, &json!({"maxStudios": "x"})).unwrap_err().contains("whole number"));
         assert!(apply_budget(&mut b, &json!([1])).is_err());
@@ -1231,7 +1270,7 @@ mod tests {
     fn cpu_cap_budget_is_a_share_of_the_machine() {
         let mut b = Budget::default();
         assert_eq!(b.cpu_cap_percent, 12);
-        assert_eq!(budget_json(&b, 0, None)["cpuCapPercent"], 12);
+        assert_eq!(budget_json(&b, 0, 0, None)["cpuCapPercent"], 12);
         apply_budget(&mut b, &json!({"cpuCapPercent": 25})).unwrap();
         assert_eq!(b.cpu_cap_percent, 25);
         apply_budget(&mut b, &json!({"cpuCapPercent": 0})).unwrap();

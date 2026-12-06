@@ -500,6 +500,8 @@ pub struct Run {
     pub error: Option<String>,
     pub project: PathBuf,
     pub push: Option<Value>,
+    /// While `state` is `waiting`: what for (`memory`, ...) and serve's numbers.
+    pub waiting: Option<String>,
 }
 
 impl Run {
@@ -510,6 +512,9 @@ impl Run {
             "bootMs": self.boot_ms, "pushMs": self.push_ms, "runMs": self.run_ms,
             "ms": self.started.elapsed().as_millis() as u64, "error": self.error,
         });
+        if let Some(w) = &self.waiting {
+            v["waiting"] = json!(w);
+        }
         if let Some(p) = &self.push {
             v["push"] = p.clone();
         }
@@ -734,6 +739,7 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
         error: None,
         project: req.project.clone(),
         push: None,
+        waiting: None,
     };
     let reply = run.json();
     let project_name = {
@@ -831,13 +837,20 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
         }
         let msg = v["error"].as_str().unwrap_or("couldn't start the test Studio").to_string();
         if req.wait && v["retry"] == true && slot_wait.elapsed() < Duration::from_secs(600) {
-            runs.update(id, |r| r.state = "waiting");
+            let what = format!("waiting for {}: {msg}", v["waitingFor"].as_str().unwrap_or("memory"));
+            runs.update(id, |r| {
+                r.state = "waiting";
+                r.waiting = Some(what);
+            });
             std::thread::sleep(Duration::from_secs(2));
             continue;
         }
         return Err(msg);
     }
-    runs.update(id, |r| r.state = "booting");
+    runs.update(id, |r| {
+        r.state = "booting";
+        r.waiting = None;
+    });
     let booted = Instant::now();
     let target = crate::server::Target::Copy(id.to_string());
     // 2. the plugin begins and finishes its first upload (the watchdog's boot timeout kills a

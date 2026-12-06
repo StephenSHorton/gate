@@ -64,7 +64,7 @@ Run it from the worktree. The place is the one in the project's `servePlaceIds` 
 gate studio up <card> --wait --json
 ```
 
-Serve starts Studio on the copy on its hidden desktop. `--wait` waits for a free copy slot or RAM instead of failing at once; it does **not** wait for the boot. The copy boots in about 5-11 s, and its row isn't in `list_roblox_studios` until then. So after `gate studio up <card> --wait`, check `gate copy list --json` every few seconds (`Start-Sleep -Seconds 3` between checks) until your copy shows `state: "up"` (the Gate plugin in it connected); `firstPush` then shows the first push of your project (`pushed` with its `ops` and `refused`). Only then go to step 4.
+Serve starts Studio on the copy on its hidden desktop. `--wait` waits for a free copy slot or enough free memory instead of failing at once (it says which on stderr; memory decides how many copies run, `gate copy list` shows how many more fit); it does **not** wait for the boot. The copy boots in about 5-11 s, and its row isn't in `list_roblox_studios` until then. So after `gate studio up <card> --wait`, check `gate copy list --json` every few seconds (`Start-Sleep -Seconds 3` between checks) until your copy shows `state: "up"` (the Gate plugin in it connected); `firstPush` then shows the first push of your project (`pushed` with its `ops` and `refused`). Only then go to step 4.
 
 Exit 1 with "no gate serve": the serve isn't running. Ask the person, or in your card's thread; don't start one yourself unless the card says to.
 

@@ -545,7 +545,9 @@ fn copies_closing_never_change_the_persons_studio_settings() {
 }
 
 /// Studios still booting count as the RAM they will take: with free RAM for exactly one launch,
-/// a second start waits (retry) while the first boots, and goes once it is up.
+/// a second start waits (retry) while the first boots, and also once it is up but hasn't grown
+/// to a Studio's size yet (12-05: admission only at start let Studios grow past the budget);
+/// it goes once free RAM covers that growth too.
 #[test]
 fn a_booting_studio_holds_its_ram_for_admission() {
     let home = tmp("reserve").join(".gate");
@@ -554,17 +556,172 @@ fn a_booting_studio_holds_its_ram_for_admission() {
     register(&c, "b", None);
     let budget = Budget::default();
     let free = Arc::new(AtomicU64::new(budget.min_free_after_launch_mb + budget.launch_estimate_mb));
-    let st = in_process(&home, budget, free);
+    let st = in_process(&home, budget, free.clone());
     let (code, v) = st.up("a");
     assert_eq!(code, 200, "{v}");
     let (code, v) = st.up("b");
-    assert_eq!((code, v["retry"].as_bool()), (409, Some(true)), "{v}");
+    assert_eq!((code, v["retry"].as_bool(), v["waitingFor"].as_str()), (409, Some(true), Some("memory")), "{v}");
     assert!(v["error"].as_str().unwrap().contains("still booting"), "{v}");
     assert!(st.copy_began("a"));
+    let (code, v) = st.up("b");
+    assert_eq!((code, v["waitingFor"].as_str()), (409, Some("memory")), "up but not grown yet: {v}");
+    assert!(v["error"].as_str().unwrap().contains("will still grow"), "{v}");
+    free.fetch_add(budget.launch_estimate_mb, Ordering::Relaxed);
     let (code, v) = st.up("b");
     assert_eq!(code, 200, "{v}");
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// Admission sizes a Studio from the ones running (their working sets), not a fixed estimate:
+/// a copy whose Studio holds 200 MB makes the next start need 200 MB plus the headroom, the
+/// refusal says it waits for memory with the numbers, and `budget` shows the measurement and how
+/// many more fit; the start goes once free RAM covers it.
+#[test]
+fn studio_up_waits_for_memory_measured_from_running_studios() {
+    let home = tmp("measured").join(".gate");
+    let c = Copies::new(&home);
+    let a = register(&c, "a", None);
+    register(&c, "b", None);
+    let report = home.join("a-report.txt");
+    std::fs::write(format!("{}.fake-args", a.file.display()), format!("--alloc-mb\n200\n--report\n{}\n", report.display())).unwrap();
+    let budget = Budget { launch_estimate_mb: 1, min_free_after_launch_mb: 1000, max_studios: 5, ..Budget::default() };
+    let free = Arc::new(AtomicU64::new(64 * 1024));
+    let st = in_process(&home, budget, free.clone());
+    let (code, v) = st.up("a");
+    assert_eq!(code, 200, "{v}");
+    let t = Instant::now();
+    while !std::fs::read_to_string(&report).is_ok_and(|r| r.contains("alloc=")) {
+        assert!(t.elapsed() < Duration::from_secs(20).mul_f64(scale()), "the fake never allocated");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(std::fs::read_to_string(&report).unwrap().contains("alloc=ok"), "the allocation was refused");
+    assert!(st.copy_began("a"));
+    let b = st.budget();
+    let per = b["perStudioMb"].as_u64().unwrap();
+    assert!(per >= 200 && b["measuredMb"].as_u64() == Some(per), "measured from the running Studio: {b}");
+    // free RAM for the headroom and half a Studio: wait for memory, with the numbers
+    free.store(1000 + per / 2, Ordering::Relaxed);
+    let b = st.budget();
+    assert_eq!((b["fits"].as_u64(), b["fitsTests"].as_u64()), (Some(0), Some(0)), "{b}");
+    let (code, v) = st.up("b");
+    assert_eq!((code, v["retry"].as_bool(), v["waitingFor"].as_str()), (409, Some(true), Some("memory")), "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("not enough free RAM") && e.contains("biggest running Studio") && e.contains("--wait"), "{e}");
+    assert_eq!(v["room"]["perStudioMb"].as_u64(), Some(per), "{v}");
+    // room for one: it goes (`maxStudios` 5 is only the ceiling)
+    free.store(1000 + per + per / 2, Ordering::Relaxed);
+    assert_eq!(st.budget()["fits"].as_u64(), Some(1));
+    let (code, v) = st.up("b");
+    assert_eq!(code, 200, "{v}");
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// The 12-05 incident in small: every copy in use and two `gate test` Studios up while free RAM
+/// falls. Below the soft floor nothing may go (and serve says so loudly, once a minute, not
+/// every pass); below the hard floor the test Studios go, newest first, the copy in use never;
+/// RAM back above the floor is said too.
+#[test]
+fn below_the_hard_floor_the_newest_test_studio_goes_and_serve_warns() {
+    let home = tmp("hardfloor").join(".gate");
+    let c = Copies::new(&home);
+    register(&c, "busy", None);
+    for id in ["test-1", "test-2"] {
+        let e = register(&c, id, None);
+        c.update(move |reg| {
+            reg.copies.iter_mut().find(|x| x.id == e.id).unwrap().extra.insert("kind".into(), json!("test"));
+            Ok(())
+        })
+        .unwrap();
+    }
+    let free = Arc::new(AtomicU64::new(64 * 1024));
+    let budget = Budget { idle_after_secs: 3600, ..Budget::default() };
+    let st = in_process(&home, budget, free.clone());
+    let mut watch = std::collections::HashMap::new();
+    for id in ["busy", "test-1", "test-2"] {
+        let (code, v) = st.up(id);
+        assert_eq!(code, 200, "{v}");
+        assert!(st.copy_began(id));
+        watch.insert(id, Watch::new(v["pid"].as_u64().unwrap() as u32));
+    }
+    assert_eq!((st.budget()["studios"].as_u64(), st.budget()["testStudios"].as_u64()), (Some(1), Some(2)));
+    let warnings = |st: &Studios| st.events.since(0).0.into_iter().filter(|e| e.level == "warn" && e.text.contains("RAM")).map(|e| e.text).collect::<Vec<_>>();
+
+    // below the soft floor (6 GB), above the hard one (4 GB): all in use, nothing stopped, a warning
+    free.store(5000, Ordering::Relaxed);
+    st.tick();
+    st.tick();
+    let w = warnings(&st);
+    assert_eq!(w.len(), 1, "warned once, not every pass: {w:?}");
+    assert!(w[0].contains("RAM LOW") && w[0].contains("gate studio down"), "{w:?}");
+    for id in ["busy", "test-1", "test-2"] {
+        assert!(!watch[id].exited_within(Duration::from_millis(1)), "{id} was stopped above the hard floor");
+    }
+
+    // below the hard floor: the test Studios go, newest first; the copy in use stays
+    free.store(1024, Ordering::Relaxed);
+    st.tick();
+    assert!(watch["test-2"].exited_within(Duration::from_secs(10).mul_f64(scale())), "the newest test Studio lives");
+    assert!(watch["test-1"].exited_within(Duration::from_secs(10).mul_f64(scale())), "the older test Studio lives");
+    assert!(!watch["busy"].exited_within(Duration::from_millis(200)), "a copy in use was stopped");
+    let (_, list) = st.list();
+    let stops: Vec<&str> = list["lastWatchdog"]["plan"]["stops"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!(stops, ["test-2", "test-1"], "{list}");
+    assert_eq!(list["lastWatchdog"]["plan"]["critical"], true, "{list}");
+    let t2 = list["copies"].as_array().unwrap().iter().find(|c| c["id"] == "test-2").unwrap().clone();
+    assert!(t2["lastKill"].as_str().unwrap().contains("hard floor"), "{t2}");
+    // nothing left to stop: still critical, so serve said so loudly (a new level, not the 60 s repeat)
+    let w = warnings(&st);
+    assert!(w.iter().any(|t| t.contains("RAM CRITICALLY LOW")), "{w:?}");
+
+    // RAM back: said once
+    free.store(64 * 1024, Ordering::Relaxed);
+    st.tick();
+    let back = st.events.since(0).0.into_iter().filter(|e| e.text.contains("RAM back above")).count();
+    assert_eq!(back, 1);
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// `gate studio up --wait` queues on memory, not just slots, and says so: with a headroom no PC
+/// has, it prints what it waits for (memory, with the numbers) and gives up after --wait-secs
+/// with the same reason; `gate copy list` shows the memory line (room for 0 more).
+#[test]
+fn studio_up_wait_says_it_waits_for_memory() {
+    let home = tmp("waitmem");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    register(&c, "m", None);
+    std::fs::write(dot.join("budget.json"), r#"{"minFreeAfterLaunchMb": 1000000000}"#).unwrap();
+    let serve = start_serve(&home);
+    let gate = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gate"))
+            .args(args)
+            .args(["--port", &serve.port.to_string()])
+            .current_dir(&home)
+            .env("USERPROFILE", &home)
+            .env("HOME", &home)
+            .env("GATE_TIME_SCALE", scale().to_string())
+            .env_remove("ROBLOX_API_KEY")
+            .output()
+            .unwrap()
+    };
+    let t = Instant::now();
+    let out = gate(&["studio", "up", "m", "--wait", "--wait-secs", "3"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(t.elapsed() >= Duration::from_secs(3), "gave up before --wait-secs");
+    assert_eq!(err.matches("waiting for memory: not enough free RAM").count(), 1, "said once: {err}");
+    assert!(err.contains("1000000000 MB free"), "{err}");
+    let out = gate(&["copy", "list"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("of 3 copy Studios running (the ceiling)") && text.contains("room for 0 more copy Studios now"), "{text}");
+    let (code, v) = serve.gate(&["copy", "list"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((v["budget"]["fits"].as_u64(), v["budget"]["hardFloorMb"].as_u64()), (Some(0), Some(4096)), "{v}");
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// A boot timeout kills the Studio and starts it once more in the same step (the first start of

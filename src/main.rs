@@ -457,7 +457,8 @@ enum StudioCmd {
     #[command(after_help = EXIT_CODES)]
     Up {
         id: String,
-        /// When there's no free slot or RAM, wait for one (up to --wait-secs) instead of failing.
+        /// When there's no free slot or not enough free memory, wait (up to --wait-secs) instead
+        /// of failing, saying what it waits for (slot or memory) and the numbers.
         #[arg(long)]
         wait: bool,
         #[arg(long, default_value_t = 600)]
@@ -1119,7 +1120,14 @@ fn copies_text(s: &Value) -> String {
     let b = &s["budget"];
     let free = b["freeRamMb"].as_u64().map(|f| format!(", {f} MB RAM free")).unwrap_or_default();
     let tests = b["testStudios"].as_u64().filter(|n| *n > 0).map(|n| format!(", {n} gate test Studios (no slot)")).unwrap_or_default();
-    let mut out = format!("copies: {} of {} copy Studios running{tests}{free}\n", b["studios"], b["maxStudios"]);
+    let mut out = format!("copies: {} of {} copy Studios running (the ceiling){tests}{free}\n", b["studios"], b["maxStudios"]);
+    // an older serve has no memory fields: the line is left out
+    if let (Some(per), Some(fits)) = (b["perStudioMb"].as_u64(), b["fits"].as_u64()) {
+        let measured = b["measuredMb"].as_u64().map(|m| format!(", biggest running {m} MB")).unwrap_or_default();
+        let reserve = b["reserveMb"].as_u64().filter(|r| *r > 0).map(|r| format!(", {r} MB held for Studios still growing")).unwrap_or_default();
+        let keep = b["minFreeAfterLaunchMb"].as_u64().unwrap_or(0);
+        out += &format!("  memory: about {per} MB per Studio{measured}{reserve}, {keep} MB kept free: room for {fits} more copy Studios now\n");
+    }
     for c in s["copies"].as_array().into_iter().flatten() {
         let state = c["state"].as_str().unwrap_or("?");
         let live = match c["pid"].as_u64() {
@@ -2545,7 +2553,8 @@ fn copies_now(json_mode: bool, port: u16) -> Value {
                     v
                 })
                 .collect();
-            json!({"copies": list, "budget": gate::studios::budget_json(&budget, 0, gate::runner::free_ram_mb().ok()), "serve": false})
+            let room = gate::runner::free_ram_mb().ok().map(|f| gate::runner::room(&budget, f, &[]));
+            json!({"copies": list, "budget": gate::studios::budget_json(&budget, 0, 0, room), "serve": false})
         }
     }
 }
@@ -2685,14 +2694,19 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
 
 fn studio_up(id: &str, wait: bool, wait_for: Duration, json_mode: bool, port: u16) {
     let started = Instant::now();
-    let mut said = false;
+    // what it last said it waits for, and when
+    let mut said: Option<(String, Instant)> = None;
     let mut v = loop {
         match http(port, "POST", "/gate/studio/up", Some(json!({"id": id}))) {
             Ok((200, v)) => break v,
             Ok((409, v)) if wait && v["retry"] == true && started.elapsed() < wait_for => {
-                if !said {
-                    eprintln!("waiting: {}", v["error"].as_str().unwrap_or("no slot"));
-                    said = true;
+                // Say what it waits for (a slot, memory, a serve restarting) whenever that
+                // changes, and the numbers again every 30 s while it waits for memory.
+                let what = v["waitingFor"].as_str().unwrap_or("a slot or memory").to_string();
+                let again = |(w, t): &(String, Instant)| *w != what || (what == "memory" && t.elapsed() >= Duration::from_secs(30));
+                if said.as_ref().is_none_or(again) {
+                    eprintln!("waiting for {what}: {}", v["error"].as_str().unwrap_or("no slot"));
+                    said = Some((what, Instant::now()));
                 }
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -2904,9 +2918,13 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         if state == "done" {
             break v;
         }
-        if !json_mode && state != said {
-            eprintln!("gate: {state}");
-            said = state;
+        // `waiting` carries what for ("waiting for memory: <numbers>"): said once per state
+        // and per thing waited for, not each time the numbers move
+        let line = v["waiting"].as_str().filter(|_| state == "waiting").map(String::from).unwrap_or(state);
+        let key = line.split(':').next().unwrap_or_default().to_string();
+        if !json_mode && key != said {
+            eprintln!("gate: {line}");
+            said = key;
         }
         if started.elapsed() > limit {
             finish_err(json_mode, 1, "gate serve hasn't finished the test run; check gate copy list");
