@@ -1,0 +1,105 @@
+//! How a Studio is started. Everything that differs between the two routes is decided by a
+//! [`Route`]; the two starts themselves are `launch::start`.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Why gate starts no real Studio on a Mac yet (design section 5).
+pub const MAC_UNPROVEN: &str = "hidden Studios on macOS aren't proven yet: gate starts none on this Mac, so no \
+window can show. Run this on the Windows PC.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum Route {
+    /// Route A: the holder runs the program itself, suspended, in its own process group.
+    Exec,
+    /// Route B: macOS opens the app (LaunchServices), so launchd is the parent. It never took
+    /// focus in the first spike, so it is the default.
+    #[default]
+    Open,
+}
+
+impl Route {
+    /// The route to use: what was asked for, else B for an app and A for a plain program (the
+    /// tests' fake Studio, which LaunchServices can't open).
+    pub fn pick(asked: Option<Route>, exe: &Path) -> Route {
+        asked.unwrap_or(if app_of(exe).is_some() { Route::default() } else { Route::Exec })
+    }
+
+    /// Whether the holder is the Studio's parent. Then the pid can't be reused until the holder
+    /// reaps it, so it and its process group are killed without further proof, and the exit code
+    /// is known. If not, the start time in the record is the only proof.
+    pub fn is_parent(self) -> bool {
+        self == Route::Exec
+    }
+
+    /// Whether it starts stopped, to run only once the record names it.
+    pub fn starts_suspended(self) -> bool {
+        self == Route::Exec
+    }
+}
+
+/// The `.app` folder a program is in, if any.
+pub fn app_of(exe: &Path) -> Option<PathBuf> {
+    exe.ancestors().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))).map(Path::to_path_buf)
+}
+
+/// Refuses a real Studio. Callers pass the path with links resolved.
+pub fn check(exe: &Path) -> Result<(), String> {
+    let studio = exe.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("robloxstudio"));
+    if studio || app_of(exe).is_some() {
+        return Err(MAC_UNPROVEN.into());
+    }
+    Ok(())
+}
+
+/// The arguments to start with: a Studio run directly also gets its flag not to take focus.
+pub fn args(route: Route, exe: &Path, args: &[String]) -> Vec<String> {
+    let mut out = args.to_vec();
+    if route == Route::Exec && app_of(exe).is_some() {
+        out.push("--background".into());
+    }
+    out
+}
+
+/// Whether a process that route B was given is one this launch started. macOS may open the app
+/// that is already running instead: that one is the person's, and is never tracked.
+pub fn is_new(created: u64, asked_at: u64) -> bool {
+    created >= asked_at
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REAL: &str = "/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio";
+
+    #[test]
+    fn a_real_studio_is_refused() {
+        for p in [REAL, "/Users/x/Applications/Roblox Studio.APP/Contents/MacOS/thing", "/tmp/RobloxStudio"] {
+            assert_eq!(check(Path::new(p)), Err(MAC_UNPROVEN.to_string()), "{p}");
+        }
+        assert_eq!(check(Path::new("/tmp/target/debug/examples/gate-fake-studio")), Ok(()));
+    }
+
+    #[test]
+    fn launch_services_is_the_default_and_its_rules_follow() {
+        let (real, fake) = (Path::new(REAL), Path::new("/tmp/gate-fake-studio"));
+        assert_eq!(Route::pick(None, real), Route::Open);
+        assert_eq!(Route::pick(None, fake), Route::Exec);
+        assert_eq!(Route::pick(Some(Route::Exec), real), Route::Exec);
+        assert_eq!(Route::pick(Some(Route::Open), fake), Route::Open);
+        assert!(!Route::Open.is_parent() && !Route::Open.starts_suspended());
+        assert!(Route::Exec.is_parent() && Route::Exec.starts_suspended());
+        let a = vec!["/x/gate-a.rbxl".to_string()];
+        assert_eq!(args(Route::Open, real, &a), a);
+        assert_eq!(args(Route::Exec, real, &a), ["/x/gate-a.rbxl", "--background"]);
+        assert_eq!(args(Route::Exec, fake, &a), a);
+    }
+
+    #[test]
+    fn a_studio_that_was_already_running_is_not_ours() {
+        assert!(!is_new(999, 1000));
+        assert!(is_new(1000, 1000) && is_new(1001, 1000));
+    }
+}

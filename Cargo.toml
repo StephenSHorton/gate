@@ -9,7 +9,7 @@ publish = false
 # with no dependency on gate. The root package stays the default member, so `cargo build`,
 # `cargo test` and scripts/test-all.sh at the root still build only gate.
 [workspace]
-members = ["viewer"]
+members = ["viewer", "mac"]
 
 [lib]
 name = "gate"

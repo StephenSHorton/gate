@@ -294,7 +294,7 @@ Timings to watch: the 45 s boot and 30 s stuck limits depend on the plugin's `ta
 
 ## 11. Tests and checks
 
-**What the PC can check.** `cargo check --target aarch64-apple-darwin` on gate itself probably fails on Windows: `ring` and `zstd-sys` (in Cargo.lock [R]) compile C for the target [I]. That is why the Mac layer is its own crate: `gate-mac` has no such dependency, and the PC's stable toolchain already has the Mac target's std [R]. So `cargo check -p gate-mac --target aarch64-apple-darwin` should type-check everything but the glue. **Unproven; phase 1 tries it first.** If it fails, the pure modules still build and test on the PC and the rest is checked on the Mac.
+**What the PC can check.** `cargo check --target aarch64-apple-darwin` on gate itself probably fails on Windows: `ring` and `zstd-sys` (in Cargo.lock [R]) compile C for the target [I]. That is why the Mac layer is its own crate: `gate-mac` has no such dependency, and the PC's stable toolchain already has the Mac target's std [R]. So `cargo check -p gate-mac --target aarch64-apple-darwin` should type-check everything but the glue. **Tried first in phase 1 (12-06), and it works**: rustc 1.97.1 on the PC, with the crate's real dependencies (`libc`, `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit`, `objc2-core-foundation`, `objc2-core-graphics`, all already in Cargo.lock). `cargo clippy -p gate-mac --all-targets --target aarch64-apple-darwin` works the same way; both must keep passing. They check types only: nothing is linked or run, so a symbol macOS doesn't have shows only on the Mac.
 
 **PC, pure (`cargo test -p gate-mac`; the last one `cargo test --lib`)**
 
