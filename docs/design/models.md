@@ -1,6 +1,6 @@
 # Models and `$properties` in code pushes
 
-Status: part 1 (properties, meta files, `.json`, `.txt`, `.model.json`) built and tested with fakes only (protocol 8). Part 2 (`.rbxm`, `.rbxmx`, `.csv`; protocol 11, gate 1.1.0) is a written contract (section 4, 12-06), split into a Rust and a plugin build; the Rust side is built and tested with fakes only (branch models-rust); the plugin side is separate.
+Status: part 1 (properties, meta files, `.json`, `.txt`, `.model.json`) built and tested with fakes only (protocol 8). Part 2 (`.rbxm`, `.rbxmx`, `.csv`; protocol 11, gate 1.1.0) is built to the contract in section 4 (12-06), Rust and plugin, and tested with fakes only (Rust fakes in `tests/world.rs`, the real plugin under luau in `tests/plugin/models.luau`); not yet run in real Studio.
 
 `gate push`, copy pushes and `gate land` deliver a Rojo-format project. Until protocol 8 they delivered scripts and containers only: `$properties`, meta-file properties and attributes, `.txt`, `.json`, `.csv`, `.model.json` and `.rbxm`/`.rbxmx` were skipped (`src/project.rs`). This note says what Rojo 7 gives a project for each of those, and how gate delivers the same without breaking its delivery rules (CLAUDE.md "Writes to the place"): every write is a compare-and-swap against what gate last delivered, a person's Studio edit is kept or refused (never silently overwritten), and gate only deletes what it made.
 
@@ -70,7 +70,7 @@ A `node_modules/**/package.json` now delivers as a ModuleScript, as in Rojo. rob
 - **Meta files** add `properties`/`attributes` to the instance their file makes; `init.meta.json` to the folder or the `init` script.
 - **Sourcemap:** an instance's `filePaths` list its file and its meta file. **Unsure** whether Rojo lists meta files there; luau-lsp only needs the first.
 
-## 4. Part 2: `.rbxm`, `.rbxmx` and `.csv` (protocol 11, gate 1.1.0; contract, not built)
+## 4. Part 2: `.rbxm`, `.rbxmx` and `.csv` (protocol 11, gate 1.1.0; built, fakes only)
 
 A model file under a `$path` becomes its single root instance, delivered **whole**; a `.csv` becomes a `LocalizationTable` whose entries are delivered whole. Neither is merged per property: a model has no stable instance ids to merge by (world units have `GateId`s, a model file doesn't), and a table's `Contents` isn't scriptable. Both follow one plan table (4.5): unchanged file -> nothing; changed file and Studio unedited -> replace; changed and edited -> refuse (`--force` replaces); dropped and unedited -> delete; dropped and edited -> left. The rules of section 2 still hold: a write is a compare-and-swap, an edit is kept or refused, gate deletes only what it made.
 
@@ -340,9 +340,10 @@ Two builders, in parallel, against this contract; neither touches the other's fi
 
 ## 5. Not built yet
 
-Changed behaviour to know about: a malformed `.json` under a mount now fails the whole push (it used to be skipped as an unknown file), and `package.json` files under a mapped folder deliver as ModuleScripts. Once part 2 is built, `.rbxm`, `.rbxmx` and `.csv` files under a mount deliver too, and a malformed one fails the whole push the same way.
+Changed behaviour to know about: a malformed `.json` under a mount now fails the whole push (it used to be skipped as an unknown file), and `package.json` files under a mapped folder deliver as ModuleScripts. Since part 2, `.rbxm`, `.rbxmx` and `.csv` files under a mount deliver too, and a malformed one fails the whole push the same way.
 
-- Part 2 (section 4): `.rbxm`, `.rbxmx`, `.csv` (`init.csv` included). Contract written, not built.
+- Part 2 live proof: built and tested with fakes only; never run in real Studio.
+- Part 2, 4.6: `model` replace and `modelDel` don't refuse when a script inside the old model is open in an editor (`put`, `del` and `swap` do, since `.Source` may lag the open document). Undecided.
 - `$properties` on services (world W6).
 - Reference-typed properties (`PrimaryPart`, `ObjectValue.Value`) in `$properties`/`.model.json`: Rojo 7.4's `$id`/`Ref` paths. (References inside a `.rbxm` are the file's own and survive whole: 4.11.)
 - A model merged per property (like a world unit): a code model has no `GateId`s. Whole replacement is the design; a model people edit live belongs in world units.

@@ -78,6 +78,8 @@ gate reads Rojo-format project files. Add `servePlaceIds`, the places this proje
 }
 ```
 
+Files under a `$path` deliver as Rojo would: scripts, `.txt`, `.json`, `.model.json` and meta files, `.rbxm`/`.rbxmx` models (one root each, delivered whole) and `.csv` files (LocalizationTables). Anything else is listed under `skipped` and doesn't reach Studio.
+
 Commands look for `./default.project.json` unless you pass `--project <file>`. `gate sourcemap` writes a Rojo-format `sourcemap.json` for luau-lsp.
 
 ## 5. Run gate serve
