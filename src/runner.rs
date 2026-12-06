@@ -25,6 +25,9 @@ use std::path::{Path, PathBuf};
 /// Studio's executable name inside each `Versions\version-*` folder.
 pub const STUDIO_EXE: &str = "RobloxStudioBeta.exe";
 
+/// What a running Studio's process is called: `RobloxStudioBeta.exe`, `RobloxStudio` on a Mac.
+pub const STUDIO_PROCESS: &str = if cfg!(windows) { STUDIO_EXE } else { "RobloxStudio" };
+
 /// The hidden desktop every gate Studio runs on (`WinSta0\gate-studio`).
 pub const DESKTOP_NAME: &str = "gate-studio";
 
@@ -83,6 +86,34 @@ pub fn find_studio(versions_root: &Path) -> Result<PathBuf, String> {
             versions_root.display()
         )
     })
+}
+
+/// The Studio to start: the newest installed one. Call it for every launch (see [`find_studio`]).
+pub fn studio_exe() -> Result<PathBuf, String> {
+    if cfg!(target_os = "macos") {
+        let mut folders = vec![PathBuf::from("/Applications")];
+        folders.extend(std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Applications")));
+        return find_mac_studio(&folders);
+    }
+    find_studio(&default_versions_root()?)
+}
+
+/// The newest `RobloxStudio.app` in `folders`, by its executable's modified time; the path is
+/// the executable inside the bundle.
+fn find_mac_studio(folders: &[PathBuf]) -> Result<PathBuf, String> {
+    folders
+        .iter()
+        .map(|d| d.join("RobloxStudio.app").join("Contents").join("MacOS").join("RobloxStudio"))
+        .filter_map(|exe| {
+            let meta = std::fs::metadata(&exe).ok().filter(|m| m.is_file())?;
+            Some((meta.modified().unwrap_or(std::time::UNIX_EPOCH), exe))
+        })
+        .max()
+        .map(|(_, exe)| exe)
+        .ok_or_else(|| {
+            let looked: Vec<String> = folders.iter().map(|d| d.display().to_string()).collect();
+            format!("no Roblox Studio found: no RobloxStudio.app in {}. Install Studio on this Mac and open it once.", looked.join(" or "))
+        })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -181,6 +212,11 @@ pub struct LaunchOptions {
     /// Hard CPU cap for the whole job, in percent of the whole machine (every logical
     /// processor together), 1-100 (`JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP`). `None` = no cap.
     pub cpu_cap_percent: Option<u32>,
+    /// macOS: the folder of the Studio's record ([`record_dir`]); a launch without one is to be
+    /// refused there, so nothing falls back to the real `~/.gate`. Windows ignores it.
+    pub record_dir: Option<PathBuf>,
+    /// macOS: the copy id the record names. Windows ignores it.
+    pub copy: Option<String>,
 }
 
 impl LaunchOptions {
@@ -193,6 +229,8 @@ impl LaunchOptions {
             desktop: DESKTOP_NAME.into(),
             process_memory_cap_mb: Some(Budget::default().process_memory_cap_mb),
             cpu_cap_percent: cpu_cap(Budget::default().cpu_cap_percent),
+            record_dir: None,
+            copy: None,
         }
     }
 }
@@ -229,6 +267,41 @@ pub struct Handoff {
     /// The job handle's value inside the Studio process.
     pub job_handle: u64,
     pub desktop: String,
+}
+
+/// Where a gate home (`~/.gate`) keeps the records of its Mac Studios.
+pub fn record_dir(home: &Path) -> PathBuf {
+    home.join("studios")
+}
+
+/// [`adopt`] for a Studio whose record (macOS) is in `record_dir`. Windows has no records: the
+/// job handle in `h` is all it needs.
+pub fn adopt_in(h: &Handoff, _record_dir: &Path) -> Result<StudioJob, String> {
+    adopt(h)
+}
+
+/// Why gate's own supervision ended a Studio that is now dead (macOS: its memory cap, a window
+/// that wouldn't stay hidden), so it doesn't read as "exited by itself". Always `None` on
+/// Windows, where the job does the supervising.
+pub fn ended_why(_job: &StudioJob) -> Option<String> {
+    None
+}
+
+/// Whether the system itself says memory is short now, whatever [`free_ram_mb`] says. Only
+/// macOS has such a signal (not read yet); elsewhere never.
+pub fn memory_pressure() -> bool {
+    false
+}
+
+/// The budget before `~/.gate/budget.json`: [`Budget::default`], or on a Mac [`Budget::for_mac`]
+/// of its RAM.
+pub fn default_budget() -> Budget {
+    total_ram_mb().map(Budget::for_mac).unwrap_or_default()
+}
+
+/// A Mac's RAM in MB, for [`default_budget`]. `None` elsewhere (and on a Mac not read yet).
+fn total_ram_mb() -> Option<u64> {
+    None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -291,6 +364,20 @@ impl Default for Budget {
             hard_floor_mb: 4 * 1024,
             idle_after_secs: 120,
             cpu_cap_percent: 12,
+        }
+    }
+}
+
+impl Budget {
+    /// The defaults on a Mac with `ram_mb` of RAM: the headroom is an eighth of it, between 2
+    /// and 8 GB, the soft floor 3/4 and the hard floor half of that; the rest as elsewhere.
+    pub fn for_mac(ram_mb: u64) -> Budget {
+        let headroom = (ram_mb / 8).clamp(2 * 1024, 8 * 1024);
+        Budget {
+            min_free_after_launch_mb: headroom,
+            watchdog_floor_mb: headroom * 3 / 4,
+            hard_floor_mb: headroom / 2,
+            ..Budget::default()
         }
     }
 }
@@ -585,9 +672,9 @@ pub fn orphan_candidates(processes: &[(u32, String)], held_pids: &[u32]) -> Vec<
         .collect()
 }
 
-/// Running `RobloxStudioBeta.exe` processes that name a `gate-*.rbxl` and aren't held.
+/// Running Studios ([`STUDIO_PROCESS`]) that name a `gate-*.rbxl` and aren't held.
 pub fn sweep_orphans(held_pids: &[u32]) -> Result<Vec<Orphan>, String> {
-    sweep_orphans_named(STUDIO_EXE, held_pids)
+    sweep_orphans_named(STUDIO_PROCESS, held_pids)
 }
 
 /// [`sweep_orphans`] for another executable name (tests use the fake Studio).
@@ -1612,6 +1699,29 @@ mod tests {
         for bad in ["", "Default", "default", "Winlogon", r"WinSta0\gate"] {
             assert!(check_desktop_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn mac_budget_follows_ram_and_keeps_the_floor_order() {
+        let floors = |gb: u64| {
+            let b = Budget::for_mac(gb * 1024);
+            (b.min_free_after_launch_mb, b.watchdog_floor_mb, b.hard_floor_mb)
+        };
+        assert_eq!(floors(8), (2048, 1536, 1024), "never under 2 GB");
+        assert_eq!(floors(16), (2048, 1536, 1024));
+        assert_eq!(floors(32), (4096, 3072, 2048));
+        assert_eq!(floors(64), (8192, 6144, 4096));
+        assert_eq!(floors(128), floors(64), "never over 8 GB");
+        assert_eq!(Budget::for_mac(64 * 1024), Budget::default(), "a big Mac gets the Windows defaults");
+        for gb in [8, 16, 32, 64] {
+            let b = Budget::for_mac(gb * 1024);
+            // budget.json is checked against these floors: they must pass that check themselves
+            crate::studios::apply_budget(&mut b.clone(), &serde_json::json!({})).unwrap();
+        }
+        // 16 GB: a first Studio starts with 6.5 GB free, not one MB less
+        let b = Budget::for_mac(16 * 1024);
+        assert!(admit_ram(&room(&b, 6656, &[])).is_ok());
+        assert!(admit_ram(&room(&b, 6655, &[])).is_err());
     }
 
     #[cfg(not(windows))]

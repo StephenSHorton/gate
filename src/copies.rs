@@ -385,7 +385,7 @@ impl Copies {
             let Some(entry) = reg.get(id).cloned() else {
                 return Ok(Err(RemoveError::NotFound(format!("no copy {id}. gate copy list shows the copies there are"))));
             };
-            if entry.lock_file().exists() && studio_has_file(&entry.file) {
+            if entry.lock_file().exists() && studio_has_file(&self.home, &entry.file) {
                 return Ok(Err(RemoveError::InUse(format!(
                     "a Studio still has {} open ({} exists). Close that Studio (one gate didn't start; gate copy rm stops gate's own through serve), then run gate copy rm {id} again",
                     entry.file.display(),
@@ -563,20 +563,21 @@ pub fn worktree_of(dir: &Path) -> (Option<PathBuf>, Option<String>) {
     (top, head)
 }
 
-/// Whether a running Studio names `file` (its `gate-<id>.rbxl` name) on its command line. Studio
+/// Whether a running Studio has `file`, a copy of the gate home `_home` (for the Mac's records of
+/// the Studios gate started, not read yet), open: it names `file` (its `gate-<id>.rbxl` name) on its command line. Studio
 /// keeps `<file>.lock` while the file is open but leaves it behind when killed, so the lock alone
 /// doesn't say the file is in use. The Studio executable is `GATE_STUDIO_EXE`'s file name when
-/// set (tests), else `RobloxStudioBeta.exe` (`RobloxStudio` off Windows, where Studio opened from
-/// Finder names no file: any real Studio running counts there). When processes can't be listed,
+/// set (tests), else `runner::STUDIO_PROCESS` (off Windows a Studio opened from Finder names no
+/// file: any real Studio running counts there). When processes can't be listed,
 /// the file counts as in use.
-pub fn studio_has_file(file: &Path) -> bool {
+pub fn studio_has_file(_home: &Path, file: &Path) -> bool {
     let fake = std::env::var_os(crate::studios::STUDIO_EXE_ENV)
         .filter(|v| !v.is_empty())
         .and_then(|v| PathBuf::from(v).file_name().map(|n| n.to_string_lossy().into_owned()));
     let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return true };
     #[cfg(windows)]
     {
-        let exe = fake.unwrap_or_else(|| crate::runner::STUDIO_EXE.to_string());
+        let exe = fake.unwrap_or_else(|| crate::runner::STUDIO_PROCESS.to_string());
         match crate::runner::list_processes_named(&exe) {
             Ok(procs) => procs.iter().any(|(_, line)| line.to_ascii_lowercase().contains(&name)),
             Err(_) => true,
@@ -585,7 +586,7 @@ pub fn studio_has_file(file: &Path) -> bool {
     #[cfg(not(windows))]
     {
         let real = fake.is_none();
-        let exe = fake.unwrap_or_else(|| "RobloxStudio".to_string());
+        let exe = fake.unwrap_or_else(|| crate::runner::STUDIO_PROCESS.to_string());
         match unix_processes() {
             Ok(procs) => procs
                 .iter()

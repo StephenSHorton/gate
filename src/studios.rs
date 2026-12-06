@@ -75,15 +75,20 @@ const BOOTING_NOTE: &str = "booting: waiting for the Gate plugin in the copy to 
 /// Free physical RAM in MB, injectable for tests.
 pub type FreeRam = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
 
+/// Whether the system says memory is short (`runner::memory_pressure`), injectable for tests.
+pub type Pressure = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// How the supervisor starts and watches Studios.
 #[derive(Clone)]
 pub struct Config {
-    /// Studio to start; None = the newest `%LOCALAPPDATA%\Roblox\Versions\*\RobloxStudioBeta.exe`
-    /// at each launch.
+    /// Studio to start; None = the newest installed one (`runner::studio_exe`) at each launch.
     pub exe: Option<PathBuf>,
     pub desktop: String,
     pub budget: Budget,
     pub free_ram: FreeRam,
+    /// Checked besides `free_ram` when a Studio is to start; stops nothing that runs.
+    /// `Config::new` never says short, `Config::load` asks the system.
+    pub pressure: Pressure,
     /// A copy whose plugin hasn't begun this long after launch is killed.
     pub boot_timeout: Duration,
     /// An `up` copy whose plugin hasn't been heard from this long is `stuck`.
@@ -111,6 +116,7 @@ impl Config {
             desktop: runner::DESKTOP_NAME.into(),
             budget,
             free_ram,
+            pressure: Arc::new(|| false),
             boot_timeout: Duration::from_secs(45),
             stuck_after: Duration::from_secs(30),
             watchdog_every: WATCHDOG_EVERY,
@@ -119,11 +125,12 @@ impl Config {
         }
     }
 
-    /// Defaults, then `~/.gate/budget.json` (any of the `Budget` fields, camelCase, plus
+    /// Defaults (`runner::default_budget`), then `~/.gate/budget.json` (any of the `Budget` fields, camelCase, plus
     /// `bootTimeoutSecs`, `stuckAfterSecs`), then the `GATE_STUDIO_*` env vars and
     /// `GATE_ROBLOX_DIR` (else `%LOCALAPPDATA%\Roblox`) for the settings guard.
     pub fn load(home: &Path) -> Result<Config, String> {
-        let mut cfg = Config::new(Budget::default(), Arc::new(runner::free_ram_mb));
+        let mut cfg = Config::new(runner::default_budget(), Arc::new(runner::free_ram_mb));
+        cfg.pressure = Arc::new(runner::memory_pressure);
         let f = home.join("budget.json");
         if let Ok(text) = std::fs::read(&f) {
             let mut v: Value = serde_json::from_slice(&text).map_err(|e| format!("{} isn't valid JSON ({e}). Fix or delete it", f.display()))?;
@@ -376,6 +383,12 @@ fn mb(bytes: u64) -> u64 {
     bytes.div_ceil(1024 * 1024)
 }
 
+/// Dead, and not by gate's own supervision: only such a Studio may have written settings as it
+/// closed.
+fn exited_itself(job: &StudioJob) -> bool {
+    !job.is_alive() && runner::ended_why(job).is_none()
+}
+
 /// Held copy Studios: what `maxStudios` counts. `gate test` Studios don't take a slot.
 fn copy_studios(held: &BTreeMap<String, Held>) -> usize {
     held.values().filter(|h| !h.test).count()
@@ -558,7 +571,7 @@ impl Studios {
                 out.push(refuse(format!("process {} isn't a Studio on {} any more", c.job.pid, entry.studio_name())));
                 continue;
             }
-            let job = match runner::adopt(&c.job) {
+            let job = match runner::adopt_in(&c.job, &runner::record_dir(&self.copies.home)) {
                 Ok(j) => j,
                 Err(e) => {
                     out.push(refuse(e));
@@ -618,13 +631,13 @@ impl Studios {
     fn studio_exe(&self) -> Result<PathBuf, String> {
         match &self.cfg.exe {
             Some(p) => Ok(p.clone()),
-            None => runner::find_studio(&runner::default_versions_root()?),
+            None => runner::studio_exe(),
         }
     }
 
     /// The executable name the orphan sweep looks for.
     fn exe_name(&self) -> String {
-        self.cfg.exe.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| runner::STUDIO_EXE.into())
+        self.cfg.exe.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| runner::STUDIO_PROCESS.into())
     }
 
     /// Starts copy `id`'s hidden Studio, or reports the one already running.
@@ -669,6 +682,15 @@ impl Studios {
         if let Err(r) = admitted {
             return (409, json!({"error": r.error, "retry": true, "waitingFor": r.waiting_for, "room": room}));
         }
+        // Off with the RAM check (both 0).
+        let ram_check = self.cfg.budget.min_free_after_launch_mb > 0 || self.cfg.budget.launch_estimate_mb > 0;
+        if ram_check && (self.cfg.pressure)() {
+            let e = format!(
+                "the system reports memory pressure, so gate starts no hidden Studio now ({free} MB read as free). \
+                 Stop a copy you're done with (gate studio down <id>) or close something, or wait for memory (--wait)."
+            );
+            return (409, json!({"error": e, "retry": true, "waitingFor": "memory", "room": room}));
+        }
         self.launch(&mut inner, &entry, None)
     }
 
@@ -694,6 +716,8 @@ impl Studios {
         // so a slow capped boot can never run into the boot timeout.
         opts.cpu_cap_percent = None;
         opts.cwd = entry.file.parent().map(Path::to_path_buf);
+        opts.record_dir = Some(runner::record_dir(&self.copies.home));
+        opts.copy = Some(entry.id.clone());
         let held = inner.held.len();
         inner.guard.before_launch(held);
         let started_at = SystemTime::now();
@@ -767,11 +791,11 @@ impl Studios {
         // other held one found dead too (reaped next), so the guard judges a write against all
         // of them. A Studio gate kills writes nothing (S3), so a kill adds none.
         let mut exits: Vec<SystemTime> =
-            inner.held.values().filter(|o| !o.job.is_alive()).filter_map(|o| o.job.exit_time()).collect();
-        let exited_itself = !h.job.is_alive();
+            inner.held.values().filter(|o| exited_itself(&o.job)).filter_map(|o| o.job.exit_time()).collect();
+        let by_itself = exited_itself(&h.job);
         let _ = h.job.kill();
         let _ = h.job.wait(Duration::from_secs(10));
-        if exited_itself {
+        if by_itself {
             exits.push(h.job.exit_time().unwrap_or_else(SystemTime::now));
         }
         // Closes the job handle (the stub off Windows has nothing to close).
@@ -795,13 +819,18 @@ impl Studios {
         true
     }
 
-    /// Forgets Studios that exited by themselves (closed, crashed, killed from outside).
+    /// Forgets Studios that died: closed, crashed or killed from outside, or ended by gate's own
+    /// supervision (`runner::ended_why`).
     fn reap(&self, inner: &mut Inner) {
-        let gone: Vec<(String, Option<u32>)> =
-            inner.held.iter().filter(|(_, h)| !h.job.is_alive()).map(|(id, h)| (id.clone(), h.job.exit_code())).collect();
-        for (id, code) in gone {
-            let code = code.map(|c| format!("{c:#x}")).unwrap_or_else(|| "?".into());
-            let why = format!("Studio exited by itself (exit code {code})");
+        let why = |job: &StudioJob| {
+            runner::ended_why(job).unwrap_or_else(|| {
+                let code = job.exit_code().map(|c| format!("{c:#x}")).unwrap_or_else(|| "?".into());
+                format!("Studio exited by itself (exit code {code})")
+            })
+        };
+        let gone: Vec<(String, String)> =
+            inner.held.iter().filter(|(_, h)| !h.job.is_alive()).map(|(id, h)| (id.clone(), why(&h.job))).collect();
+        for (id, why) in gone {
             self.stop(inner, &id, Some(&why));
         }
     }
@@ -887,7 +916,7 @@ impl Studios {
     }
 
     /// Counts the other Studio processes in each held job (a multiplayer test's server and
-    /// clients run as more `RobloxStudioBeta.exe` in the copy's job) and treats a copy with
+    /// clients run as more Studio processes in the copy's job) and treats a copy with
     /// any as in use. Only processes with Studio's own image count, so a helper of another
     /// kind (a crash handler) never keeps a copy busy. Skipped when the process list can't be
     /// read.
