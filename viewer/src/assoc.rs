@@ -506,6 +506,10 @@ pub fn current_exe() -> Result<String, String> {
 /// The `associationStale` warning for the running gate-view, if the association points
 /// elsewhere (design section 2, "Moved or updated exe"). Reads the registry only.
 pub fn stale_warning() -> Option<String> {
+    // Tests that run the binary set this so they never read the user's registry.
+    if std::env::var_os("GATE_VIEW_NO_ASSOC_CHECK").is_some() {
+        return None;
+    }
     #[cfg(windows)]
     {
         let store = RegStore::user();

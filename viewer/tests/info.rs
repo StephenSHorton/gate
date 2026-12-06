@@ -94,7 +94,7 @@ fn info_json_on_w0_studio_blobs() {
 }
 
 fn exe(args: &[&str]) -> (i32, Value) {
-    let out = Command::new(env!("CARGO_BIN_EXE_gate-view")).args(args).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_gate-view")).args(args).env("GATE_VIEW_NO_ASSOC_CHECK", "1").output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     let v: Value = serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{args:?}: stdout isn't one JSON object ({e}): {text:?}"));
     (out.status.code().unwrap(), v)

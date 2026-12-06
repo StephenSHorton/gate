@@ -272,7 +272,7 @@ impl Failure {
 pub fn dispatch(args: &Args) -> Result<serde_json::Value, Failure> {
     match &args.mode {
         Mode::Window { .. } => crate::window::run(args),
-        Mode::Shot { .. } | Mode::Shots { .. } | Mode::Info { .. } => crate::shots::run(args),
+        Mode::Shot { .. } | Mode::Shots { .. } | Mode::Info { .. } => crate::shots::run_for_cli(args),
         Mode::Register { .. } | Mode::Unregister | Mode::Status => crate::assoc::run(args),
     }
 }

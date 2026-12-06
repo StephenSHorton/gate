@@ -41,8 +41,19 @@ pub struct Written {
     pub image: Image,
 }
 
+/// `--shot`, `--shots` or `--info` as the binary runs them: [`run`] plus the
+/// `associationStale` warning, which reads the user's registry (never call this in a test).
+pub fn run_for_cli(args: &Args) -> Result<Value, Failure> {
+    run_with(args, crate::assoc::stale_warning())
+}
+
 /// `--shot`, `--shots` or `--info`. Without `--json` prints a short text summary to stdout.
+/// Reads no registry (tests call this).
 pub fn run(args: &Args) -> Result<Value, Failure> {
+    run_with(args, None)
+}
+
+fn run_with(args: &Args, stale: Option<String>) -> Result<Value, Failure> {
     let (file, specs, out): (&Path, Vec<CameraSpec>, Out) = match &args.mode {
         Mode::Shot { file, out, camera } => (file, vec![*camera], Out::File(out.clone())),
         Mode::Shots { file, dir, views } => (file, views.iter().map(|v| CameraSpec::View(*v)).collect(), Out::Dir(dir.clone())),
@@ -63,9 +74,8 @@ pub fn run(args: &Args) -> Result<Value, Failure> {
         (written, Some(off.adapter().clone()))
     };
     let mut v = report(&scene, &file_s, args.focus.as_deref().map(|p| (p, bounds.as_ref())), &written, adapter.as_ref());
-    // `associationStale` (design section 2): reads the registry only, nothing when gate-view
-    // isn't registered.
-    if let (Some(w), Some(ws)) = (crate::assoc::stale_warning(), v["warnings"].as_array_mut()) {
+    // `associationStale` (design section 2): nothing when gate-view isn't registered.
+    if let (Some(w), Some(ws)) = (stale, v["warnings"].as_array_mut()) {
         ws.push(Value::String(w));
     }
     if !args.json {
