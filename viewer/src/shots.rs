@@ -62,7 +62,12 @@ pub fn run(args: &Args) -> Result<Value, Failure> {
         let written = write_images(&out, images)?;
         (written, Some(off.adapter().clone()))
     };
-    let v = report(&scene, &file_s, args.focus.as_deref().map(|p| (p, bounds.as_ref())), &written, adapter.as_ref());
+    let mut v = report(&scene, &file_s, args.focus.as_deref().map(|p| (p, bounds.as_ref())), &written, adapter.as_ref());
+    // `associationStale` (design section 2): reads the registry only, nothing when gate-view
+    // isn't registered.
+    if let (Some(w), Some(ws)) = (crate::assoc::stale_warning(), v["warnings"].as_array_mut()) {
+        ws.push(Value::String(w));
+    }
     if !args.json {
         print!("{}", text(&v));
     }

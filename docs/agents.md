@@ -33,6 +33,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate world adopt <unit> --shared [--place <id>] [--project <file>] [--json] [--port]` | Take over a declared unit that is already in the shared place but no land of this repo put there (a land refuses it, naming this command): under the land lease, mark it there and give it ids, write what the place holds into `world/units/<id>.rbxm` and its sidecars, commit that (the world folder only) on the current branch and stamp it in the place's landed record, so the next land merges from it. Needs a landed record (`gate land --init --code-only` first) and a world folder with nothing uncommitted, and refuses a unit already stamped. Merge the adopt commit into `main` before the next land: until then that land refuses the unit. Writes ids into the shared place: with the person's yes. JSON: `{placeId, unit, stamp, commit, warnings, exitCode}`. |
 | `gate world textconv <file>` | A unit file as text: git's diff driver for `world/**/*.rbxm` (set up by `add`/`pull`). |
 | `gate skill install [--path <dir>] [--json]` | Write the `roblox-gate` agent skill (`SKILL.md` and `scripts/`) into `~/.claude/skills/roblox-gate` (or `--path`). Files already current are left alone; other files in the folder are kept. |
+| `gate view <file> --shots <dir> \| --shot <out.png> \| --info [--json]` | Render a model or place file to PNGs without a window, or just count it; read-only, no serve. See "Seeing what you built". (`gate view <file>` opens a window for a person; `--register`/`--unregister`/`--status` are the person's file association, never an agent's.) |
 
 Rules of thumb:
 
@@ -424,6 +425,7 @@ Then read `out/iso.png`, `out/front.png` and `out/top.png`. `gate place download
 - `<file>`: `.rbxm`, `.rbxmx`, `.rbxl`, `.rbxlx`; the format is read from the file, not the name. A model draws every part in it; a place draws its `Workspace`.
 - **Views:** `iso` (front-right-above), `front`, `back`, `left`, `right`, `top`, `bottom`, each framed to what is drawn. Roblox axes: Y up, a part's front is -Z, so `front` looks from the -Z side toward +Z and shows world +X on the picture's left; `top` has +Z (the back) at the top of the picture.
 - `--camera` (`--shot` only): a view name, `fit` (= `iso`), or `pos=x,y,z;look=x,y,z[;fov=70]` in studs, world space. The JSON gives back every camera it used in that form's numbers, so nudge one and pass it back.
+- **Places:** a place frames its whole `Workspace`, baseplate included, so shoot it with `--focus` on what you built (`--focus Workspace.Map.Harbor`), or everything else is specks on a huge floor.
 - `--focus Harbor.Crane`: frame only what is drawn at or under that dot path (from the file's root; in a place `Workspace.Map.Harbor`). Nothing drawn there is exit 1. `--hide <path>` (repeatable) leaves a subtree out of the picture and the bounds; a path that matches nothing is a warning.
 - `--adapter`: `auto` (default; the GPU, else the software adapter), `hardware`, `software` (Windows' WARP: slower on big scenes, uses no VRAM; use it when VRAM is short). Also `GATE_VIEW_ADAPTER`; the flag wins.
 
@@ -456,7 +458,7 @@ Then read `out/iso.png`, `out/front.png` and `out/top.png`. `gate place download
 - `approximated`: at most 50 entries; `approximatedTotals` counts all of them by `why`: `meshAsBox`, `unionAsBox`, `materialApprox` (a truss as a box), `unsupportedShape` (a part class or shape drawn as a block); later phases add `textureMissing`, `decalMissing`, `specialMeshApprox`, `terrainSkipped`.
 - `notDrawnTotals`: instances not drawn, by class.
 - `focus` (with `--focus`): `{path, bounds}` of what was framed.
-- `warnings`: properties the file holds that the decoder couldn't read (skipped, the file still loads), `--hide` paths that matched nothing.
+- `warnings`: properties the file holds that the decoder couldn't read (skipped, the file still loads), `--hide` paths that matched nothing, and `associationStale: ...` when the double-click association points at a gate-view that is gone or another copy (re-run `gate view --register`; the person's call).
 
 Exit codes: **0** ok (approximations are not failures), **1** error (the file can't be read or isn't a Roblox file, no GPU adapter at all: try `--adapter software`, a `--focus` with nothing drawn, the PNG can't be written, `gate-view` missing), **2** usage error (unknown flag, flags that don't go together such as `--camera` with `--shots`). With `--json` every path, errors included, prints one object: `{"error": "...", "exitCode": 1}`. Without `--json` it prints a short summary (what it wrote, the counts, the approximation totals) to stdout.
 

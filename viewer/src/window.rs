@@ -27,7 +27,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::camera::{frame, Orbit, View, DEFAULT_FOV};
+use crate::camera::{frame_centred, Orbit, View, DEFAULT_FOV};
 use crate::cli::{Args, Failure, Mode, EXIT_ERROR, EXIT_OK};
 use crate::render::{background, pick_sample_count, request_gpu, AdapterPref, GpuScene, Renderer, DEPTH_FORMAT};
 use crate::scene::{Bounds, Scene, SceneOptions, Why};
@@ -141,7 +141,7 @@ pub fn wheel_factor(lines: f32) -> f32 {
 /// The orbit the window opens with: everything (or the selection) from `iso`.
 pub fn initial_orbit(content: &Content, aspect: f32) -> Orbit {
     let bounds = content.select.or(content.scene.as_ref().and_then(|s| s.bounds));
-    Orbit::from_camera(&frame(View::Iso, bounds.as_ref(), aspect, DEFAULT_FOV))
+    Orbit::from_camera(&frame_centred(View::Iso, bounds.as_ref(), aspect, DEFAULT_FOV))
 }
 
 /// The egui part of a frame: the top bar and, for a file that didn't open, the error.

@@ -201,16 +201,35 @@ fn fallback_bounds() -> Bounds {
     Bounds { min: [-2.0; 3], max: [2.0; 3], size: [4.0; 3] }
 }
 
-/// Frames `bounds` from a named view: every corner of the box inside the picture with
-/// [`MARGIN`], at vertical fov `fov` (degrees) and `aspect` = width / height.
+/// Frames `bounds` from a named view (shots): every corner of the box inside the picture
+/// with [`MARGIN`], at vertical fov `fov` (degrees) and `aspect` = width / height, as tight
+/// as perspective allows: the camera also slides sideways and up/down so the box's
+/// projection is centred in the picture (the box's centre is not, under perspective).
 pub fn frame(view: View, bounds: Option<&Bounds>, aspect: f32, fov: f32) -> Camera {
     let fb = fallback_bounds();
     let b = bounds.unwrap_or(&fb);
-    frame_dir(view.direction(), view.up(), b, aspect, fov)
+    frame_dir(view.direction(), view.up(), b, aspect, fov, Fit::Tight)
+}
+
+/// As [`frame`], but looking at the box's centre (the window: it orbits around `look`).
+pub fn frame_centred(view: View, bounds: Option<&Bounds>, aspect: f32, fov: f32) -> Camera {
+    let fb = fallback_bounds();
+    let b = bounds.unwrap_or(&fb);
+    frame_dir(view.direction(), view.up(), b, aspect, fov, Fit::Centred)
+}
+
+/// How [`frame_dir`] places the camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// `look` is the box's centre; the distance fits the farthest-out corner.
+    Centred,
+    /// The camera slides in its own plane so the corners' projection is centred, then the
+    /// distance fits it exactly on the tighter axis.
+    Tight,
 }
 
 /// As [`frame`] for any direction (target -> camera).
-pub fn frame_dir(dir: Vec3, up: Vec3, b: &Bounds, aspect: f32, fov: f32) -> Camera {
+pub fn frame_dir(dir: Vec3, up: Vec3, b: &Bounds, aspect: f32, fov: f32, fit: Fit) -> Camera {
     let dir = dir.normalize();
     let center = b.center();
     let fwd = -dir;
@@ -218,15 +237,59 @@ pub fn frame_dir(dir: Vec3, up: Vec3, b: &Bounds, aspect: f32, fov: f32) -> Came
     let cam_up = right.cross(fwd);
     let tan_v = (fov.to_radians() * 0.5).tan() / MARGIN;
     let tan_h = tan_v * aspect.max(1e-3);
-    let mut dist: f32 = 0.0;
-    for c in b.corners() {
+    let corners = b.corners().map(|c| {
         let p = c - center;
-        let (x, y, z) = (p.dot(right), p.dot(cam_up), p.dot(dir));
-        dist = dist.max(z + x.abs() / tan_h).max(z + y.abs() / tan_v);
+        (p.dot(right), p.dot(cam_up), p.dot(dir))
+    });
+    let (mut a, mut v, mut dist) = (0.0f32, 0.0f32, 0.0f32);
+    match fit {
+        Fit::Centred => {
+            for (x, y, z) in corners {
+                dist = dist.max(z + x.abs() / tan_h).max(z + y.abs() / tan_v);
+            }
+        }
+        Fit::Tight => {
+            // A corner (x, y, z) is inside when |x - a| <= tan_h * (dist - z) (and so for y):
+            // x + tan_h z <= a + tan_h dist and x - tan_h z >= a - tan_h dist. The tightest
+            // camera puts a midway between the extremes and dist at their half-spread.
+            let spread = |t: f32, k: fn(&(f32, f32, f32)) -> f32| {
+                let hi = corners.iter().map(|c| k(c) + t * c.2).fold(f32::MIN, f32::max);
+                let lo = corners.iter().map(|c| k(c) - t * c.2).fold(f32::MAX, f32::min);
+                ((hi + lo) * 0.5, (hi - lo) * 0.5 / t)
+            };
+            let (ah, dh) = spread(tan_h, |c| c.0);
+            let (av, dv) = spread(tan_v, |c| c.1);
+            dist = dh.max(dv);
+            // On the looser axis dist is more than its own fit, so its midpoint above no
+            // longer centres it: find the offset whose projection is symmetric (the sum of
+            // the extreme projections falls as the offset grows, so bisect).
+            let centre = |k: fn(&(f32, f32, f32)) -> f32, guess: f32| {
+                let lo_hi = corners.iter().map(k).fold((f32::MAX, f32::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+                let sum = |o: f32| {
+                    let ps = corners.iter().map(|c| (k(c) - o) / (dist - c.2));
+                    let (lo, hi) = ps.fold((f32::MAX, f32::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+                    lo + hi
+                };
+                let (mut lo, mut hi) = lo_hi;
+                if !(sum(lo) >= 0.0 && sum(hi) <= 0.0) {
+                    return guess;
+                }
+                for _ in 0..60 {
+                    let mid = (lo + hi) * 0.5;
+                    if sum(mid) > 0.0 { lo = mid } else { hi = mid }
+                }
+                (lo + hi) * 0.5
+            };
+            a = if dh >= dv { ah } else { centre(|c| c.0, ah) };
+            v = if dv >= dh { av } else { centre(|c| c.1, av) };
+        }
     }
     let radius = Vec3::from(b.size).length() * 0.5;
-    let dist = dist.max(radius * 0.05).max(0.5);
-    Camera { pos: center + dir * dist, look: center, up, fov }
+    let nearest = corners.iter().map(|c| c.2).fold(f32::MIN, f32::max);
+    // In front of every corner (the near plane is 0.9 of the nearest depth).
+    let dist = dist.max(nearest + radius * 0.01).max(radius * 0.05).max(0.5);
+    let look = center + right * a + cam_up * v;
+    Camera { pos: look + dir * dist, look, up, fov }
 }
 
 /// Unit vector from target to camera for a yaw (radians, 0 = front, toward +X positive) and
@@ -288,7 +351,7 @@ impl Orbit {
 
     /// Frame-all / `F`: look at `bounds` from the current direction.
     pub fn frame(&mut self, bounds: &Bounds, aspect: f32) {
-        let cam = frame_dir(orbit_direction(self.yaw, self.pitch), Vec3::Y, bounds, aspect, self.fov);
+        let cam = frame_dir(orbit_direction(self.yaw, self.pitch), Vec3::Y, bounds, aspect, self.fov, Fit::Centred);
         self.target = cam.look;
         self.distance = (cam.pos - cam.look).length();
     }
@@ -347,8 +410,18 @@ mod tests {
                     assert!(p.x.abs() <= 1.0 && p.y.abs() <= 1.0 && (0.0..=1.0).contains(&p.z), "{view:?} {aspect} corner {c} -> {p}");
                     worst = worst.max(p.x.abs()).max(p.y.abs());
                 }
-                assert!(worst > 0.75 / MARGIN, "{view:?} {aspect}: framed loosely ({worst})");
-                assert!(cam.look.distance(b.center()) < 1e-4);
+                // Tight: the picture's margin is reached on one axis, and the projection is
+                // centred on both.
+                assert!(worst > 0.99 / MARGIN, "{view:?} {aspect}: framed loosely ({worst})");
+                let ps: Vec<Vec3> = b.corners().iter().map(|c| ndc(&cam, aspect, &b, *c)).collect();
+                for k in [0usize, 1] {
+                    let hi = ps.iter().map(|p| p[k]).fold(f32::MIN, f32::max);
+                    let lo = ps.iter().map(|p| p[k]).fold(f32::MAX, f32::min);
+                    assert!((hi + lo).abs() < 1e-3, "{view:?} {aspect}: axis {k} not centred ({lo}..{hi})");
+                }
+                let centred = frame_centred(view, Some(&b), aspect, 70.0);
+                assert!(centred.look.distance(b.center()) < 1e-4);
+                assert!(centred.pos.distance(centred.look) >= cam.pos.distance(cam.look) - 1e-3, "{view:?} {aspect}: tight is never farther");
             }
         }
         // Nothing drawn: still a finite camera.
