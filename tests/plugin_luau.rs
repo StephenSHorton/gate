@@ -48,3 +48,9 @@ fn plugin_regen_repairs_only_doubled_procedural_models() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/regen.luau")).unwrap();
     run(&body, "regen");
 }
+
+#[test]
+fn plugin_models_and_tables_apply_whole_and_stay_opaque() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/models.luau")).unwrap();
+    run(&body, "models");
+}

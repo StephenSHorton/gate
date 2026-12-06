@@ -209,8 +209,9 @@
 //!   additions.
 //! - `GateProps`, the attributes it lists and the tags in its `Tags` are gate's own: they don't
 //!   count as `extras` or `foreign`, and don't stop a swap or an adopt.
-//! - Push reports gain `skipped`: project files gate didn't deliver (`.rbxm`, `.csv`, ...) and
-//!   services whose `$properties` it didn't (`Lighting ($properties)`).
+//! - Push reports gain `skipped`: project files gate didn't deliver and services whose
+//!   `$properties` it didn't (`Lighting ($properties)`). Since protocol 11 model files and
+//!   `.csv` are delivered.
 //!
 //! Protocol 9 adds Layer 3 of the landed record (design `world.md` section 8, provenance):
 //! - `scripts` entries gain `land`: the script's `GateLand` attribute (`<repoId>:<sha>` of the
@@ -251,6 +252,27 @@
 //! - Kind `adopt` (`{place, shared: true}` only; a copy gets 400): `gate world adopt <unit>
 //!   --shared` marks the unit at its path in the real place and gives it ids, as a pull does in
 //!   a copy. Like `apply`, it is refused by the place's `GateMinGate`.
+//!
+//! Protocol 11 delivers model files and localization tables (design `models.md` section 4):
+//! - `FolderMsg` gains `model` (the raw `GateModel` attribute of a delivered model root) and
+//!   `table: {stamp, edited}` (the raw `GateTable` of a LocalizationTable, and whether its
+//!   canonical entries' FNV differs from the stamp's `fp`). A stamp that doesn't parse counts as
+//!   edited.
+//! - A world `read` job may carry `models: true` with units `{id, modelPath}`: the plugin answers
+//!   per unit `{unit, found, path, class, stamp, fp, blob}` (`fp`: its FNV of the serialized
+//!   root, which becomes the model op's `expect`) or `error`, and uploads the root's bytes under
+//!   the unit id. Serve fingerprints the upload (`models::fingerprint`) against the stamp. Push
+//!   plans wait on it outside the lock; a dry run reads too.
+//! - Op `model {path, class, key, blob, expect, adopt}`: the plugin downloads the file's bytes
+//!   under `key` (a push job's files), checks Studio's root against `expect` (`null`: nothing
+//!   there, or `adopt`), decodes, replaces the root whole and stamps `GateModel`, then uploads the
+//!   new root as `<key>~written`; serve answers `{ok, fp}` (or `fpError`) and the plugin finishes
+//!   the stamp with that `fp`. A result may carry `warning`, collected in the report.
+//! - Op `modelDel {path, blob, expect: {fp}}` deletes a delivered root that still matches.
+//! - Op `table {path, entries, blob, expect, adopt}` (`expect`: `{fp}`, `{t: "new"}` or
+//!   `{t: "any"}`): SetEntries and `GateTable`. `rmdir` refuses a table whose entries are edited.
+//! - Push and dry reports gain `warnings` (`"<path>: <warning>"`) and `modelReads` (how many
+//!   models the plan read).
 //!
 //! Doubled `ProceduralModel`s (no protocol bump: additive, a feature flag):
 //! - When a land's code changes the ModuleScript a `ProceduralModel`'s `Generator` points at,
@@ -488,6 +510,11 @@ pub struct Job {
     /// in reports, unix seconds.
     pub queued_at: SystemTime,
     pub finished_at: Option<SystemTime>,
+    /// A push's model files (protocol 11): `outgoing` by `model` op key, and the plugin's
+    /// `<key>~written` uploads in `incoming`.
+    pub files: Option<Box<WorldWork>>,
+    /// How many models serve read in Studio to plan this push (`modelReads`).
+    pub model_reads: usize,
 }
 
 /// "push" or what else a job is, for the event log.
@@ -508,10 +535,13 @@ fn job_noun(j: &Job) -> &'static str {
 fn done_line(j: &Job) -> Option<(bool, String)> {
     let ok = |r: &Value| r.get("ok").and_then(Value::as_bool) == Some(true);
     let target = &j.target;
-    if let Some(w) = &j.world {
+    if let Some(w) = j.world.as_ref().filter(|w| !w.models) {
         let failed = j.results.iter().filter(|r| r.get("error").is_some_and(|e| !e.is_null())).count();
         let more = if failed > 0 { format!(", {failed} failed") } else { String::new() };
         return Some((failed > 0, format!("world {} {} in {target}: {} unit(s){more}", w.kind, j.id, j.results.len())));
+    }
+    if j.world.is_some() {
+        return None; // a push's read of its models: the push says what happened
     }
     if j.regen.is_some() {
         let r = j.results.first().cloned().unwrap_or(Value::Null);
@@ -578,8 +608,10 @@ fn unix(t: SystemTime) -> f64 {
 /// A world job's payload (`gate world`, design `world.md` W2/W3): what the plugin is sent,
 /// base ids for a pull, unit files going to the plugin and serializations coming back.
 pub struct WorldWork {
-    /// `read`, `pull` or `apply`.
+    /// `read`, `pull` or `apply` (`push` for a push job's model files).
     pub kind: String,
+    /// A push's read of live models before it plans (protocol 11, `models: true`).
+    pub models: bool,
     /// `{kind, units}`, sent as the outbox's `world`.
     pub spec: Value,
     /// Per unit, base's ids (the worktree's file) for a pull's id assignment.
@@ -606,6 +638,9 @@ fn op_kind(op: &Op) -> &'static str {
         Op::Rmdir { .. } => "rmdir",
         Op::Swap { .. } => "swap",
         Op::Props { .. } => "props",
+        Op::Model { .. } => "model",
+        Op::ModelDel { .. } => "modelDel",
+        Op::Table { .. } => "table",
     }
 }
 
@@ -659,11 +694,23 @@ impl Job {
         json!({
             "dryRun": false, "job": self.id, "state": self.state, "placeId": self.target.place(),
             "target": self.target.to_string(), "copy": self.target.copy(),
-            "ops": self.ops.len(), "applied": applied,
+            "ops": self.ops.len(), "applied": applied, "warnings": self.warnings(), "modelReads": self.model_reads,
             "failed": failed, "refused": self.refused, "kept": self.kept, "pendingRoots": self.pending_roots, "unchanged": self.unchanged + existed,
             "merged": self.merged, "skipped": self.skipped, "error": self.error, "project": self.project, "late": self.late,
             "queuedAt": unix(self.queued_at), "finishedAt": self.finished_at.map(unix),
         })
+    }
+
+    /// Op results' warnings (a model written but not fingerprinted): `"<path>: <warning>"`.
+    fn warnings(&self) -> Vec<String> {
+        self.results
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let w = r.get("warning").and_then(Value::as_str)?;
+                Some(format!("{}: {w}", self.ops.get(i).map(op_path).unwrap_or_else(|| format!("op {i}"))))
+            })
+            .collect()
     }
 
     fn give_up(&mut self, why: &str) {
@@ -1093,9 +1140,16 @@ fn clone_elsewhere(project: &Path, places: &[u64], connected: &[u64]) -> String 
     )
 }
 
-/// Loads the project and plans the push. Runs git (possibly a network fetch for a missing
-/// base), so never call it with the Gate lock held.
-fn plan_push(snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool, land: Option<&LandPush>) -> Result<deliver::PlanOut, (u16, Value)> {
+/// A push's project, read and ready to plan.
+struct Loaded {
+    desired: crate::project::Desired,
+    objects: Objects,
+    prov: Option<deliver::Provenance>,
+}
+
+/// Loads the project for a push. Runs git (a land's provenance), so never call it with the
+/// Gate lock held.
+fn load_push(snap: &PushSnapshot, target: &Route, land: Option<&LandPush>) -> Result<Loaded, (u16, Value)> {
     if land.is_some() && target.target.place().is_none() {
         return Err(refuse(400, "a land goes into the real place, never a copy"));
     }
@@ -1110,14 +1164,79 @@ fn plan_push(snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool,
         _ => Objects::for_project(&target.project, snap.share),
     };
     let prov = land.map(|l| land_provenance(snap, target, l));
-    let plan = deliver::plan_with(&desired, &snap.place, &objects, opts, prov.as_ref());
+    Ok(Loaded { desired, objects, prov })
+}
+
+/// Plans a loaded push with the models serve read for it. Runs git (possibly a network fetch
+/// for a missing base), so never call it with the Gate lock held.
+fn plan_loaded(l: &Loaded, snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool, reads: &deliver::ModelReads) -> deliver::PlanOut {
+    let plan = deliver::plan_with(&l.desired, &snap.place, &l.objects, opts, l.prov.as_ref(), reads);
     // A one-shot test place leaves no merge bases in the project's repo.
     if !dry_run && !target.test {
-        if let Err(e) = objects.keep(&plan.keep) {
+        if let Err(e) = l.objects.keep(&plan.keep) {
             eprintln!("gate: couldn't keep merge bases in git: {e}");
         }
     }
-    Ok(plan)
+    plan
+}
+
+/// Loads the project and plans the push without reading models in Studio (the inline route,
+/// which can't wait for the plugin: a model that needs a read is refused, "push again").
+fn plan_push(snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool, land: Option<&LandPush>) -> Result<deliver::PlanOut, (u16, Value)> {
+    let l = load_push(snap, target, land)?;
+    Ok(plan_loaded(&l, snap, target, opts, dry_run, &deliver::ModelReads::new()))
+}
+
+/// How long a push waits for Studio's read of its models (stretched by `gate::patience`): under
+/// the CLI's 60 s limit for `/gate/push`, so serve never installs a push the CLI gave up on.
+const MODEL_READ_WAIT: Duration = Duration::from_secs(40);
+
+/// Reads the live models a push needs before it plans (design 4.4): queues a read job in the
+/// target's slot and waits for it outside the lock. 409 `retry` when the slot is busy, Studio
+/// reconnected, or it didn't answer in time.
+fn read_models(gate: &Mutex<Gate>, snap: &PushSnapshot, paths: &[Vec<String>]) -> Result<deliver::ModelReads, (u16, Value)> {
+    let job = gate.lock().unwrap().queue_model_read(snap, paths)?;
+    let deadline = Instant::now() + crate::patience(MODEL_READ_WAIT);
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let g = gate.lock().unwrap();
+        match g.find_job(job) {
+            Some(j) if j.state == JobState::Done => {
+                let w = j.world.as_deref();
+                let mut reads = deliver::ModelReads::new();
+                for r in &j.results {
+                    let unit = r["unit"].as_str().unwrap_or("");
+                    let Some(path) = unit.strip_prefix('m').and_then(|k| k.parse::<usize>().ok()).and_then(|k| paths.get(k)) else { continue };
+                    let s = |k: &str| r[k].as_str().map(String::from);
+                    let fp = match w.and_then(|w| w.incoming.get(unit)) {
+                        Some(b) => crate::models::fingerprint(b),
+                        None => Err("Studio sent no serialization of it".into()),
+                    };
+                    reads.insert(
+                        path.clone(),
+                        deliver::ModelRead {
+                            found: r["found"] == true,
+                            stamp: s("stamp"),
+                            class: s("class").unwrap_or_default(),
+                            fnv: s("fp").unwrap_or_default(),
+                            fp,
+                            error: s("error").or_else(|| (r["found"].is_null() && r["error"].is_null()).then(|| "the plugin's answer says nothing".into())),
+                        },
+                    );
+                }
+                return Ok(reads);
+            }
+            Some(j) if j.state == JobState::Failed => {
+                let why = j.error.clone().unwrap_or_default();
+                return Err(retry(format!("gate's read of {} model(s) in Studio failed ({why}); push again", paths.len())));
+            }
+            _ => {}
+        }
+        drop(g);
+        if Instant::now() > deadline {
+            return Err(retry(format!("Studio didn't answer gate's read of {} model(s) in time; push again (the read goes on in Studio, and the next push waits on it)", paths.len())));
+        }
+    }
 }
 
 /// Layer 3 for a land's push: the stamp it writes, and (unless `--force`) the `GateLand` values
@@ -1173,13 +1292,17 @@ fn dry_report(route: &Route, plan: &deliver::PlanOut) -> Value {
                 let keys: Vec<&String> = set.iter().map(|p| &p.key).chain(unset.iter().map(|p| &p.key)).collect();
                 json!({"op": "props", "path": op_path(o), "keys": keys})
             }
+            Op::Model { path, expect, .. } => json!({"op": "model", "path": op_path(o), "file": plan.op_files.get(path), "replace": expect.is_some()}),
+            Op::Table { path, entries, .. } => {
+                json!({"op": "table", "path": op_path(o), "file": plan.op_files.get(path), "entries": entries.as_array().map_or(0, Vec::len)})
+            }
             _ => json!({"op": op_kind(o), "path": op_path(o)}),
         })
         .collect();
     json!({
         "dryRun": true, "job": null, "state": "planned", "placeId": route.target.place(),
         "target": route.target.to_string(), "copy": route.target.copy(),
-        "ops": plan.ops.len(), "plan": ops, "applied": 0, "failed": [], "refused": plan.refused, "kept": plan.kept, "pendingRoots": plan.pending_roots,
+        "ops": plan.ops.len(), "plan": ops, "applied": 0, "failed": [], "warnings": [], "modelReads": plan.model_reads, "refused": plan.refused, "kept": plan.kept, "pendingRoots": plan.pending_roots,
         "unchanged": plan.unchanged, "merged": plan.merged, "skipped": plan.skipped, "error": null, "project": route.project, "late": false,
     })
 }
@@ -1216,16 +1339,30 @@ fn push_planned(gate: &Mutex<Gate>, body: &[u8]) -> (u16, Value) {
         Ok(s) => s,
         Err(e) => return e,
     };
-    match plan_push(&snap, &target, req.opts, req.dry_run, req.land.as_ref()) {
-        Ok(plan) if req.dry_run => (200, land_dry_report(&target, &plan, req.land.as_ref())),
-        Ok(plan) if plan.refuses_land() && req.land.as_ref().is_some_and(|l| !l.partial) => {
-            let n = plan.refused.len();
-            gate.lock().unwrap().events().warn(format!("land into {} refused whole: {n} refusal(s), nothing written", target.target));
-            (200, whole_refusal(&target, &plan))
+    let loaded = match load_push(&snap, &target, req.land.as_ref()) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    // models that may change are read in Studio first, so a refusal is planned (design 4.4)
+    let wanted = deliver::model_reads(&loaded.desired, &snap.place, req.opts);
+    let reads = if wanted.is_empty() {
+        deliver::ModelReads::new()
+    } else {
+        match read_models(gate, &snap, &wanted) {
+            Ok(r) => r,
+            Err(e) => return e,
         }
-        Ok(plan) => gate.lock().unwrap().install(&snap, target, plan),
-        Err(e) => e,
+    };
+    let plan = plan_loaded(&loaded, &snap, &target, req.opts, req.dry_run, &reads);
+    if req.dry_run {
+        return (200, land_dry_report(&target, &plan, req.land.as_ref()));
     }
+    if plan.refuses_land() && req.land.as_ref().is_some_and(|l| !l.partial) {
+        let n = plan.refused.len();
+        gate.lock().unwrap().events().warn(format!("land into {} refused whole: {n} refusal(s), nothing written", target.target));
+        return (200, whole_refusal(&target, &plan));
+    }
+    gate.lock().unwrap().install(&snap, target, plan)
 }
 
 fn pick_route(view: &PushView, req: &PushRequest) -> Result<Route, (u16, Value)> {
@@ -2227,7 +2364,7 @@ impl Gate {
 
     fn archive(&mut self, mut job: Job) {
         job.finished_at.get_or_insert_with(SystemTime::now);
-        if let Some(w) = job.world.as_deref_mut() {
+        for w in [job.world.as_deref_mut(), job.files.as_deref_mut()].into_iter().flatten() {
             w.outgoing.clear();
             w.parts.clear();
         }
@@ -2271,7 +2408,9 @@ impl Gate {
 
     fn push_snapshot(&self, target: &Target, dry_run: bool, client_gate: Option<&str>) -> Result<PushSnapshot, (u16, Value)> {
         if !dry_run {
-            if let Some(j) = self.jobs.get(target) {
+            // a models read in the slot lets the push plan: `queue_model_read` waits on the same
+            // read or refuses, and `install` refuses while the slot is held
+            if let Some(j) = self.jobs.get(target).filter(|j| j.world.as_ref().is_none_or(|w| !w.models)) {
                 return Err(retry(format!("push {} to {target} is still being applied", j.id)));
             }
         }
@@ -2316,6 +2455,18 @@ impl Gate {
         self.touched(&target, "push");
         self.next_job += 1;
         let state = if plan.ops.is_empty() { JobState::Done } else { JobState::Queued };
+        let files = (!plan.files.is_empty()).then(|| {
+            Box::new(WorldWork {
+                kind: "push".into(),
+                models: false,
+                spec: Value::Null,
+                bases: BTreeMap::new(),
+                outgoing: plan.files,
+                incoming: BTreeMap::new(),
+                parts: BTreeMap::new(),
+            })
+        });
+        let model_reads = plan.model_reads;
         let job = Job {
             id: self.next_job,
             target: target.clone(),
@@ -2337,6 +2488,8 @@ impl Gate {
             project: route.project,
             late_ok: false,
             late: false,
+            files,
+            model_reads,
             queued_at: SystemTime::now(),
             finished_at: None,
         };
@@ -2422,6 +2575,8 @@ impl Gate {
             project: PathBuf::new(),
             late_ok: false,
             late: false,
+            files: None,
+            model_reads: 0,
             queued_at: SystemTime::now(),
             finished_at: None,
         };
@@ -2536,6 +2691,7 @@ impl Gate {
             record: vec![],
             world: Some(Box::new(WorldWork {
                 kind: kind.into(),
+                models: false,
                 spec: if shared { json!({"kind": kind, "units": units, "shared": true}) } else { json!({"kind": kind, "units": units}) },
                 bases,
                 outgoing,
@@ -2557,6 +2713,8 @@ impl Gate {
             project: PathBuf::new(),
             late_ok: false,
             late: false,
+            files: None,
+            model_reads: 0,
             queued_at: SystemTime::now(),
             finished_at: None,
         };
@@ -2625,6 +2783,8 @@ impl Gate {
             project: PathBuf::new(),
             late_ok: false,
             late: false,
+            files: None,
+            model_reads: 0,
             queued_at: SystemTime::now(),
             finished_at: None,
         };
@@ -2633,12 +2793,75 @@ impl Gate {
         (200, report)
     }
 
-    /// The world job `job` that `session`'s plugin is working on.
+    /// The world job `job` that `session`'s plugin is working on (or a push's model files).
     fn world_work(&mut self, session: &str, job: u64) -> Option<&mut WorldWork> {
         self.jobs
             .values_mut()
             .find(|j| j.id == job && j.state == JobState::Sent && j.sent_session.as_deref() == Some(session))
-            .and_then(|j| j.world.as_deref_mut())
+            .and_then(|j| match j.world.as_deref_mut() {
+                Some(w) => Some(w),
+                None => j.files.as_deref_mut(),
+            })
+    }
+
+    /// Queues a push's read of the live models at `paths` (design 4.4): a world job (`read`,
+    /// `models: true`) in the target's push slot. It moves no push counter and logs no event.
+    fn queue_model_read(&mut self, snap: &PushSnapshot, paths: &[Vec<String>]) -> Result<u64, (u16, Value)> {
+        let target = snap.target.clone();
+        if self.sessions.get(&target).is_none_or(|s| s.id != snap.session || !s.live()) {
+            return Err(retry("Studio reconnected while gate planned the push; push again"));
+        }
+        let units: Vec<Value> = paths.iter().enumerate().map(|(k, p)| json!({"id": format!("m{k}"), "modelPath": p})).collect();
+        if let Some(j) = self.jobs.get(&target) {
+            // The same read, still running for this session (an earlier push gave up waiting on
+            // it and the CLI pushed again): wait on it rather than start over, so a read longer
+            // than one push's wait still finishes.
+            let same = j.state != JobState::Failed
+                && j.sent_session.as_deref().is_none_or(|s| s == snap.session)
+                && j.world.as_ref().is_some_and(|w| w.models && w.spec["units"].as_array() == Some(&units));
+            if same {
+                return Ok(j.id);
+            }
+            return Err(retry(format!("job {} to {target} is still being applied", j.id)));
+        }
+        self.next_job += 1;
+        let job = Job {
+            id: self.next_job,
+            target: target.clone(),
+            ops: vec![],
+            record: vec![],
+            world: Some(Box::new(WorldWork {
+                kind: "read".into(),
+                models: true,
+                spec: json!({"kind": "read", "models": true, "units": units}),
+                bases: BTreeMap::new(),
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                parts: BTreeMap::new(),
+            })),
+            regen: None,
+            refused: vec![],
+            kept: vec![],
+            pending_roots: vec![],
+            unchanged: 0,
+            merged: vec![],
+            skipped: vec![],
+            state: JobState::Queued,
+            sent_at: None,
+            sent_session: None,
+            results: vec![],
+            error: None,
+            project: PathBuf::new(),
+            late_ok: false,
+            late: false,
+            files: None,
+            model_reads: 0,
+            queued_at: SystemTime::now(),
+            finished_at: None,
+        };
+        let id = job.id;
+        self.jobs.insert(target, job);
+        Ok(id)
     }
 
     /// `POST /gate/world/ids {session, job, unit, nodes}` (plugin, during a pull): which
@@ -2674,12 +2897,23 @@ impl Gate {
         let Some(w) = self.world_work(&session, job) else {
             return refuse(404, "no such world job in flight for this session");
         };
+        let push = w.kind == "push";
         let got = w.parts.entry(unit.clone()).or_default();
         got.insert(part, body.to_vec());
         if got.len() as u64 >= parts && (0..parts).all(|k| got.contains_key(&k)) {
             let whole: Vec<u8> = got.values().flat_map(|b| b.iter().copied()).collect();
             w.parts.remove(&unit);
+            // a push's model just written: its fingerprint is the stamp the plugin sets now
+            let answer = if push && unit.ends_with("~written") {
+                match crate::models::fingerprint(&whole) {
+                    Ok(fp) => json!({"ok": true, "fp": fp}),
+                    Err(e) => json!({"ok": true, "fpError": e}),
+                }
+            } else {
+                json!({"ok": true})
+            };
             w.incoming.insert(unit, whole);
+            return (200, answer);
         }
         (200, json!({"ok": true}))
     }
@@ -2694,11 +2928,11 @@ impl Gate {
         match query(url, "session") {
             Some(session) => {
                 let j = self.jobs.values().find(|j| j.id == job && j.sent_session.as_deref() == Some(session.as_str())).ok_or_else(missing)?;
-                j.world.as_ref().and_then(|w| w.outgoing.get(&unit)).cloned().ok_or_else(missing)
+                j.world.as_ref().or(j.files.as_ref()).and_then(|w| w.outgoing.get(&unit)).cloned().ok_or_else(missing)
             }
             None => {
                 let j = self.find_job(job).ok_or_else(missing)?;
-                j.world.as_ref().and_then(|w| w.incoming.get(&unit)).cloned().ok_or_else(missing)
+                j.world.as_ref().or(j.files.as_ref()).and_then(|w| w.incoming.get(&unit)).cloned().ok_or_else(missing)
             }
         }
     }
@@ -3181,6 +3415,69 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
     // Copies die with serve.
     if let Some(st) = &studios {
         st.stop_all();
+    }
+}
+
+#[cfg(test)]
+mod model_read_tests {
+    use super::*;
+
+    fn session(target: &Target, id: &str) -> Session {
+        Session {
+            id: id.into(),
+            client: String::new(),
+            target: target.clone(),
+            place_id: 7,
+            source_place: None,
+            place_name: String::new(),
+            user_id: None,
+            place: Place::default(),
+            initial_done: true,
+            snapshot_pending: false,
+            dirty: false,
+            last_change: Instant::now(),
+            first_dirty: None,
+            pending: BTreeMap::new(),
+            credits: BTreeSet::new(),
+            claims: vec![],
+            last_seen: Instant::now(),
+            gate_attrs: BTreeMap::new(),
+            features: vec![],
+            test: false,
+            gone_noted: false,
+        }
+    }
+
+    #[test]
+    fn a_retried_push_waits_on_the_same_models_read_still_running() {
+        let mut g = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
+        let t = Target::Place(7);
+        g.sessions.insert(t.clone(), session(&t, "s1"));
+        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new() };
+        let p = |n: &str| vec!["ReplicatedStorage".to_string(), n.to_string()];
+        let paths = vec![p("A"), p("B")];
+        let first = g.queue_model_read(&snap, &paths).unwrap();
+        // the push that gave up on it pushes again: its snapshot isn't refused, it gets the same
+        // job, sent or not
+        let again = g.push_snapshot(&t, false, None).unwrap();
+        assert_eq!(g.queue_model_read(&again, &paths).unwrap(), first);
+        g.jobs.get_mut(&t).unwrap().sent_session = Some("s1".into());
+        assert_eq!(g.queue_model_read(&snap, &paths).unwrap(), first);
+        // another read, or one sent to another Studio session: the slot is busy
+        let busy = |r: Result<u64, (u16, Value)>| r.unwrap_err().1["error"].as_str().unwrap_or("").to_string();
+        assert_eq!(busy(g.queue_model_read(&snap, &[p("A")])), format!("job {first} to {t} is still being applied"));
+        assert_eq!(busy(g.queue_model_read(&snap, &[p("B"), p("A")])), format!("job {first} to {t} is still being applied"));
+        g.jobs.get_mut(&t).unwrap().sent_session = Some("s0".into());
+        assert!(busy(g.queue_model_read(&snap, &paths)).contains("still being applied"));
+        // a push that needs no read plans, but isn't installed while the read holds the slot
+        let plan = deliver::PlanOut::default();
+        let route = Route { target: t.clone(), project: PathBuf::new(), test: false };
+        let (code, v) = g.install(&again, route, plan);
+        assert_eq!((code, v["error"].as_str().unwrap_or("")), (409, format!("push {first} to {t} is still being applied").as_str()));
+        // a failed one is never waited on
+        g.jobs.get_mut(&t).unwrap().sent_session = None;
+        g.jobs.get_mut(&t).unwrap().state = JobState::Failed;
+        assert!(g.queue_model_read(&snap, &paths).is_err());
     }
 }
 

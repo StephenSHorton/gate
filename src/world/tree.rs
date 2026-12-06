@@ -41,7 +41,7 @@ pub struct Node {
     pub children: Vec<usize>,
     /// Every decoded property but `Name`, `Attributes` and `Tags`, by canonical name.
     pub props: BTreeMap<String, Variant>,
-    /// Attributes, without `GateId`.
+    /// Attributes, without `GateId` and `GateModel` (a delivered model's stamp, `crate::models`).
     pub attrs: BTreeMap<String, Variant>,
     /// Tags, sorted.
     pub tags: Vec<String>,
@@ -135,7 +135,8 @@ impl Tree {
                                     Variant::BinaryString(s) => Some(String::from_utf8_lossy(s.as_ref()).into_owned()),
                                     _ => None,
                                 };
-                            } else {
+                            } else if name != crate::models::GATE_MODEL {
+                                // GateModel: a delivered model's stamp, never part of what it fingerprints
                                 node.attrs.insert(name.clone(), value.clone());
                             }
                         }
