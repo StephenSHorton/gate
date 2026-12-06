@@ -83,7 +83,7 @@ fn dead_port() -> String {
 
 fn fake_studio() -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let fake = exe.parent().unwrap().parent().unwrap().join("examples").join("gate-fake-studio.exe");
+    let fake = exe.parent().unwrap().parent().unwrap().join("examples").join(format!("gate-fake-studio{}", std::env::consts::EXE_SUFFIX));
     assert!(fake.is_file(), "{} is missing: run plain `cargo test`", fake.display());
     fake
 }

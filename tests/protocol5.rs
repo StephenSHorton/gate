@@ -2,7 +2,9 @@
 //! clients over HTTP, and `examples/gate-fake-studio.rs` standing in for Studio (never real
 //! Studio, never a window: the fake is windowless and starts on a private desktop). Uses a
 //! temporary home, never ~/.gate.
-#![cfg(windows)]
+//! Tests that start a hidden Studio run only on Windows (gate starts them only there); the
+//! rest run everywhere, so their Windows-only helpers go unused elsewhere.
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 use gate::copies::{CopyEntry, Copies};
 use gate::mirror::Mirror;
@@ -20,7 +22,7 @@ static N: AtomicU32 = AtomicU32::new(0);
 
 fn fake_studio() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let fake = exe.parent().unwrap().parent().unwrap().join("examples").join("gate-fake-studio.exe");
+    let fake = exe.parent().unwrap().parent().unwrap().join("examples").join(format!("gate-fake-studio{}", std::env::consts::EXE_SUFFIX));
     assert!(fake.is_file(), "{} is missing: run plain `cargo test` (it builds examples)", fake.display());
     fake
 }
@@ -406,6 +408,7 @@ fn pushes_go_to_the_worktrees_copy_and_shared_only_when_asked() {
 }
 
 #[test]
+#[cfg(windows)] // starts hidden Studios, which gate does only on Windows
 fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     let home = temp_home("life");
     let (wt, project) = worktree(&home);
@@ -543,6 +546,7 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
 /// plugin in Play's server DataModel posts `/gate/activity`; each resets the copy's idle time,
 /// so under low RAM the watchdog stops only the copy that reported nothing.
 #[test]
+#[cfg(windows)] // starts hidden Studios, which gate does only on Windows
 fn reported_play_and_edits_keep_copies_from_idling() {
     let home = temp_home("activity");
     let c = Copies::new(&home.join(".gate"));

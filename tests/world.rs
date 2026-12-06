@@ -4,7 +4,6 @@
 //! `SerializeInstancesAsync`, which also writes references out of the unit as nil). The same
 //! fake plays the shared place for `gate land` (record jobs on a `ServerStorage` attribute map).
 //! Uses a temporary home and repos, never ~/.gate, never Studio.
-#![cfg(windows)]
 
 use gate::copies::{CopyEntry, Copies};
 use gate::runner::Budget;

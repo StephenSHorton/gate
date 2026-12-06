@@ -2,7 +2,6 @@
 //! nothing or a near-empty object, and commands that default to `default.project.json` find the
 //! project a worktree's copy was made with. A real `serve` on 127.0.0.1:0, fake servers on
 //! 127.0.0.1, temporary homes; never ~/.gate, never Studio.
-#![cfg(windows)]
 
 use gate::copies::{CopyEntry, Copies};
 use gate::runner::Budget;

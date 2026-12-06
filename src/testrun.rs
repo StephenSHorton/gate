@@ -384,7 +384,9 @@ pub fn filter(d: &Desired, cwd: &Path, paths: &[String]) -> Result<Filter, Strin
         let mut hit = false;
         for (path, inst) in specs(d) {
             let Some(f) = inst.file.as_deref() else { continue };
-            let f = norm(f);
+            // made absolute like the root and the given paths: a root such as `C:/p` is
+            // relative on Unix, and the comparison must see both sides the same way
+            let f = norm(&std::path::absolute(f).unwrap_or(f.to_path_buf()));
             let f = strip_ext(&f);
             if !wants.iter().any(|w| f == w || f.starts_with(&format!("{w}/"))) {
                 continue;
