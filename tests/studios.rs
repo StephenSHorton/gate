@@ -1038,8 +1038,10 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     std::fs::write(&project, r#"{"name": "g", "servePlaceIds": [1], "tree": {"$className": "DataModel"}}"#).unwrap();
     let port = free_port();
     let mut first = start_serve_with(&home, port, &["--project", project.to_str().unwrap()]);
-    // A gate test place (made once serve runs: serve start removes a dead serve's). Its run
-    // lives in the old serve, so it isn't handed over.
+    // A gate test place. Its run lives in the old serve, so it isn't handed over. Made once serve
+    // answers: it listens a moment before its start removes the test places of a dead serve.
+    let (code, v) = first.gate(&["copy", "list"]);
+    assert_eq!(code, 0, "{v}");
     let t = register(&c, "test-h", None);
     c.update(|reg| {
         reg.copies.iter_mut().find(|e| e.id == "test-h").unwrap().extra.insert("kind".into(), json!("test"));

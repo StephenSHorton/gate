@@ -533,7 +533,7 @@ impl Guard {
 
     fn kill_process(&mut self, pid: u32) -> Result<(), String> {
         self.walk();
-        let id = self.tree.as_ref().and_then(|t| t.holds(pid)).ok_or_else(|| format!("process {pid} isn't this Studio's"))?;
+        let id = self.tree.as_ref().and_then(|t| t.holds(pid)).ok_or_else(|| format!("process {pid} isn't one of this Studio's; not killed"))?;
         match sys::kill_proven(id) {
             Verdict::Unknown => Err(format!("gate can't prove process {pid} is this Studio's")),
             _ => Ok(()),

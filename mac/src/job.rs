@@ -134,7 +134,9 @@ pub fn launch(l: &Launch) -> Result<Job, String> {
 /// Takes over a Studio the last serve handed over, found by its record.
 pub fn adopt(dir: &Path, studio: Id) -> Result<Job, String> {
     let rec = record::all(dir)?.into_iter().find(|r| r.main() == Some(studio));
-    let rec = rec.ok_or_else(|| format!("no record of Studio {}", studio.pid))?;
+    let rec = rec.ok_or_else(|| {
+        format!("process {} isn't a Studio that was handed over: gate has no record of it (it exited, or the pid was reused)", studio.pid)
+    })?;
     let door = rec.handover.ok_or_else(|| format!("Studio {} wasn't handed over", studio.pid))?;
     let serve = sys::me().ok_or("gate can't read its own start time")?;
     let sock = UnixStream::connect(&door.socket).map_err(|e| format!("can't reach the holder of Studio {}: {e}", studio.pid))?;
