@@ -109,7 +109,9 @@ gate plugin install       # then restart your own Studio
 gate serve
 ```
 
-Without `--handover`, `gate serve stop` (or Ctrl-C) stops the copy Studios too.
+Adopted copy Studios keep the old plugin until they restart. If the new gate changed the plugin protocol they show `stuck`: `gate studio down <id>` and `gate studio up <id>` restart them. Without `--handover`, `gate serve stop` (or Ctrl-C) stops the copy Studios too.
+
+serve listens on port 34880. For another port, pass `--port` to `gate serve` and to every command that talks to it, and set the plugin setting `GatePort` to match (`gate login --port` is a different port, for the sign-in redirect).
 
 ## 6. Work in a copy
 
@@ -147,6 +149,7 @@ gate land                            # every land after that
 - **It refuses rather than overwrite.** A land is refused whole, before anything is written, when `main` doesn't contain the last land, or when it would overwrite a live edit. Exit code 2, and the message says what to do. `--dry-run` shows the plan and writes nothing.
 - **One land at a time.** Lands take a lease in the place, so two PCs never land at once.
 - **Already landed:** a `main` the place already has pushes nothing (`alreadyLanded`, exit 0). `--again` lands it anyway.
+- **A place Rojo (or a person) already filled:** the first land refuses scripts gate didn't write where the project puts its own. With the place owner's yes, take them over once with `gate push --shared --adopt` from a build of `main`, then land. See "What to do about a refusal" in [docs/agents.md](docs/agents.md).
 - **Direct pushes still work** into a landed place, with a warning: whatever they change that `main` lacks, the next land overwrites.
 
 The refusals, their messages and flags such as `--partial`, `--force`, `--take-ours` and `--min-gate` are in [docs/agents.md](docs/agents.md) ("Landing" and "What to do when land refuses").
