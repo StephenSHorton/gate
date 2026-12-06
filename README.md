@@ -13,7 +13,7 @@ Your Roblox code in git, delivered into live Team Create places without overwrit
 
 ## What it does
 
-- **Push (replaces Rojo):** `gate push` delivers a project into Studio. Each write is a compare-and-swap. If someone edited a script in Studio since gate wrote it, gate merges both edits line by line, or refuses that script and leaves Studio's text alone. It never deletes what it didn't write. `$properties`, `$attributes`, meta files, `.txt`, `.json` and `.model.json` are delivered as Rojo would, each property a compare-and-swap too. `.rbxm`, `.rbxmx` and `.csv` are not delivered yet (`skipped` in the report).
+- **Push (replaces Rojo):** `gate push` delivers a project into Studio. Each write is a compare-and-swap. If someone edited a script in Studio since gate wrote it, gate merges both edits line by line, or refuses that script and leaves Studio's text alone. It never deletes what it didn't write. `$properties`, `$attributes`, meta files, `.txt`, `.json` and `.model.json` are delivered as Rojo would, each property a compare-and-swap too. `.rbxm` and `.rbxmx` model files are delivered whole (Studio decodes the file's bytes; an unchanged file writes nothing, a changed one replaces the model unless someone edited it in Studio), and `.csv` files become LocalizationTables. Models and `.csv` need gate 1.1.0.
 - **Copies:** each agent gets a local copy of the place, opened in a hidden Studio that gate runs. It pushes and playtests there without touching the shared place.
 - **Land:** `gate land` builds `main` and delivers it into the shared place, merged with what people changed live, and records what it landed in the place itself.
 - **World:** parts and models can live in git too, as world units, and land with the code.

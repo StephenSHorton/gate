@@ -209,8 +209,9 @@
 //!   additions.
 //! - `GateProps`, the attributes it lists and the tags in its `Tags` are gate's own: they don't
 //!   count as `extras` or `foreign`, and don't stop a swap or an adopt.
-//! - Push reports gain `skipped`: project files gate didn't deliver (`.rbxm`, `.csv`, ...) and
-//!   services whose `$properties` it didn't (`Lighting ($properties)`).
+//! - Push reports gain `skipped`: project files gate didn't deliver and services whose
+//!   `$properties` it didn't (`Lighting ($properties)`). Since protocol 11 model files and
+//!   `.csv` are delivered.
 //!
 //! Protocol 9 adds Layer 3 of the landed record (design `world.md` section 8, provenance):
 //! - `scripts` entries gain `land`: the script's `GateLand` attribute (`<repoId>:<sha>` of the
@@ -251,6 +252,27 @@
 //! - Kind `adopt` (`{place, shared: true}` only; a copy gets 400): `gate world adopt <unit>
 //!   --shared` marks the unit at its path in the real place and gives it ids, as a pull does in
 //!   a copy. Like `apply`, it is refused by the place's `GateMinGate`.
+//!
+//! Protocol 11 delivers model files and localization tables (design `models.md` section 4):
+//! - `FolderMsg` gains `model` (the raw `GateModel` attribute of a delivered model root) and
+//!   `table: {stamp, edited}` (the raw `GateTable` of a LocalizationTable, and whether its
+//!   canonical entries' FNV differs from the stamp's `fp`). A stamp that doesn't parse counts as
+//!   edited.
+//! - A world `read` job may carry `models: true` with units `{id, modelPath}`: the plugin answers
+//!   per unit `{unit, found, path, class, stamp, fp, blob}` (`fp`: its FNV of the serialized
+//!   root, which becomes the model op's `expect`) or `error`, and uploads the root's bytes under
+//!   the unit id. Serve fingerprints the upload (`models::fingerprint`) against the stamp. Push
+//!   plans wait on it outside the lock; a dry run reads too.
+//! - Op `model {path, class, key, blob, expect, adopt}`: the plugin downloads the file's bytes
+//!   under `key` (a push job's files), checks Studio's root against `expect` (`null`: nothing
+//!   there, or `adopt`), decodes, replaces the root whole and stamps `GateModel`, then uploads the
+//!   new root as `<key>~written`; serve answers `{ok, fp}` (or `fpError`) and the plugin finishes
+//!   the stamp with that `fp`. A result may carry `warning`, collected in the report.
+//! - Op `modelDel {path, blob, expect: {fp}}` deletes a delivered root that still matches.
+//! - Op `table {path, entries, blob, expect, adopt}` (`expect`: `{fp}`, `{t: "new"}` or
+//!   `{t: "any"}`): SetEntries and `GateTable`. `rmdir` refuses a table whose entries are edited.
+//! - Push and dry reports gain `warnings` (`"<path>: <warning>"`) and `modelReads` (how many
+//!   models the plan read).
 //!
 //! Doubled `ProceduralModel`s (no protocol bump: additive, a feature flag):
 //! - When a land's code changes the ModuleScript a `ProceduralModel`'s `Generator` points at,

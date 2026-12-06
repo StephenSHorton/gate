@@ -77,7 +77,7 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
   "applied": 10,
   "unchanged": 240,
   "merged": ["ReplicatedStorage.TS.Shop"],
-  "skipped": ["src/Map.rbxm"],
+  "skipped": ["src/Notes.toml"],
   "refused": [
     {"path": "ServerScriptService.TS.Main", "reason": "edited in Studio and in the project: 1 conflicting change",
      "conflicts": [{"line": 12, "base": "local speed = 16\n", "studio": "local speed = 20\n", "git": "local speed = 24\n"}]},
@@ -91,20 +91,22 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
   "target": "place:1234567",
   "copy": null,
   "warnings": [],
+  "modelReads": 0,
   "exitCode": 2,
   "ms": 840
 }
 ```
 
 - `target`: where it went: `"place:<placeId>"` (the shared place) or `"copy:<id>"`. For a copy, `copy` is the id and `placeId` is null.
-- `warnings`: always there, usually `[]`. Only pushes into the shared place ever warn; a push into a copy never does. The push still happened either way. Five warnings exist: a push into a place that has been landed (the place holds a landed record for the project's repo, or `refs/gate/landed/<placeId>` exists in it) gets `"this place is landed from main through gate land; scripts this push changes that main lacks will be overwritten by the next land of a new main (or gate land --again) ..."`, and `--shared`/`--place` from a worktree that has a copy gets one naming the copy; `gate land` into a place without `GateMinGate` gets the third, and `gate land` of a project with properties or data files into a place whose `GateMinGate` is below 0.6.0 the fourth (see "Landing"), and a land with world units into a place whose `GateMinGate` is below 0.6.0 the fifth (see "World lands"). Text mode prints each on stderr as `gate: WARNING: ...`; with `--json` they are only in `warnings`, never on stderr too.
+- `warnings`: always there, usually `[]`. Only pushes into the shared place ever warn; a push into a copy never does. The push still happened either way. Six warnings exist: a push into a place that has been landed (the place holds a landed record for the project's repo, or `refs/gate/landed/<placeId>` exists in it) gets `"this place is landed from main through gate land; scripts this push changes that main lacks will be overwritten by the next land of a new main (or gate land --again) ..."`, and `--shared`/`--place` from a worktree that has a copy gets one naming the copy; `gate land` into a place without `GateMinGate` gets the third, and `gate land` of a project with properties or data files into a place whose `GateMinGate` is below 0.6.0 the fourth (see "Landing"), a land with world units into a place whose `GateMinGate` is below 0.6.0 the fifth (see "World lands"), and a land of a project with model files or `.csv` into a place whose `GateMinGate` is below 1.1.0 the sixth (see "Model files"). Text mode prints each on stderr as `gate: WARNING: ...`; with `--json` they are only in `warnings`, never on stderr too.
 - `state`: `done` or `failed` (`failed` comes with `error`, exit 1). A dry run says `planned`.
 - `ops`: how many writes were sent. `applied` of them landed; `failed` lists the ones Studio didn't take.
 - `merged`: scripts where a Studio edit and the project's change were merged line by line.
 - `refused`: scripts gate would not write (Studio keeps its text) and instances whose properties it would not set (Studio keeps its values). Exit 2.
 - `kept`: what the project dropped that gate left in place (edited in Studio, holding something that isn't gate's, kept with a sibling), each with `path` and `reason`. Reported, not a failure: it doesn't change the exit code, and a land still records. Deal with it when convenient (bring the edit into the project, or ask the person to delete it).
 - `conflicts` (only on a script refused because Studio and the project changed the same lines; absent otherwise): each clash of the three-way merge, from `git merge-file --diff3`. `line`: the 1-based line in Studio's current text where it starts (for lines Studio deleted, the line now after them). `base`: what gate last wrote there; `studio`: what Studio has; `git`: what the project's build has. Each is the clash's lines, each ending in a newline (`""`: that side has none). At most 12 lines per side and 200 characters per line are kept; `trimmed: true` (else absent) says something was cut. At most 10 clashes per script are listed; `moreConflicts` (else absent) counts the rest. The text output prints the same under the `refused` line (`clash at Studio line N:` then `base   |`, `studio |`, `git    |` lines). `gate land` reports them the same way.
-- `skipped`: project files gate doesn't deliver yet (`.rbxm`, `.rbxmx`, `.csv`, `.toml`, ...), relative to the project folder, and services whose `$properties` it doesn't (`"Lighting ($properties)"`: service properties are world, not code). Nothing in Studio changes for them.
+- `skipped`: project files gate doesn't deliver (`.toml`, ...), relative to the project folder, and services whose `$properties` it doesn't (`"Lighting ($properties)"`: service properties are world, not code). Nothing in Studio changes for them.
+- `modelReads`: how many delivered models the plan read from Studio first (see "Model files"). Results may also add `"<path>: <warning>"` lines to `warnings` (a model the plugin delivered but couldn't fingerprint, for example); the push still happened.
 - `late`: Studio reported after gate had given up on it; the results are real.
 - `queuedAt`, `finishedAt`: when gate made the job and when it finished, unix seconds (`finishedAt` null while in flight).
 - `pendingRoots` (always there, usually `[]`): instance paths (each a list of names) a land delivered earlier that the project dropped and that still hold something after this push; a land keeps them in its record so a later land finishes them.
@@ -495,7 +497,7 @@ Every write is a compare-and-swap per script: it lands only if the script's text
 
 ### Properties
 
-A push delivers what Rojo would give the instances, not only scripts (design `docs/design/models.md`): `$properties` and `$attributes` on project nodes below the services, `properties`/`attributes` in `init.meta.json` and `<name>.meta.json`, `.txt` files (a `StringValue`), `.json` files (a ModuleScript returning the table) and `.model.json` files (their instance tree). Values are typed by Roblox's API like Rojo's (`"Size": [4, 1, 2]`, `"Material": "Neon"`, or explicit `{"Vector3": [4, 1, 2]}`); a value gate can't deliver (a property that doesn't exist or plugins can't set, a reference) fails the push with the file and property named. `.rbxm`, `.rbxmx` and `.csv` files and `$properties` on services aren't delivered yet: see `skipped`.
+A push delivers what Rojo would give the instances, not only scripts (design `docs/design/models.md`): `$properties` and `$attributes` on project nodes below the services, `properties`/`attributes` in `init.meta.json` and `<name>.meta.json`, `.txt` files (a `StringValue`), `.json` files (a ModuleScript returning the table) and `.model.json` files (their instance tree). Values are typed by Roblox's API like Rojo's (`"Size": [4, 1, 2]`, `"Material": "Neon"`, or explicit `{"Vector3": [4, 1, 2]}`); a value gate can't deliver (a property that doesn't exist or plugins can't set, a reference) fails the push with the file and property named. `$properties` on services aren't delivered: see `skipped`. Model files and `.csv` are below ("Model files").
 
 - Each instance gate set anything on carries a `GateProps` attribute: what gate last delivered. The plugin reports which of those values Studio now holds differently, and each push works per property, like a script's lines:
   - Studio didn't change it: the project's value is set (each one a compare-and-swap).
@@ -511,6 +513,20 @@ A push delivers what Rojo would give the instances, not only scripts (design `do
 - A `.json` file is a script from there on (stamped and merged by lines). A malformed `.json` under a mapped folder fails the push (exit 1, file named). A gate-made container the project dropped is deleted only when nobody edited its delivered values; otherwise "removed from the project but Value edited in Studio; left in place".
 - What gets deleted: only inside a `$path`, by a push or a land. A dropped folder there goes whole or not at all: while anything in it stays (edited in Studio, a person's own script, anything not gate's), nothing else in it is deleted either ("kept with <path>, which stays"); the rest still goes. What a land delivered outside a `$path` (a `$properties` node, a whole `$path` folder the project dropped) is never deleted: each land records its `roots` (every `$path` and every project node outside one), and the next lands list a dropped one that still stands under `kept` ("removed from the project; gate deletes only inside a $path, so delete it in Studio") until a person deletes it. Only what gate made is listed (stamped scripts, gate-made folders and values), never a Roblox container or a person's instance gate only set values on; a `$path` that became a plain node is reported the same way. Gate can't yet tell an instance it created from one gate 0.5.0 adopted, so it doesn't guess.
 - roblox-ts: a `package.json` under a mapped `node_modules` now delivers as a ModuleScript, as in Rojo. Check one `--dry-run` after updating gate; add `globIgnorePaths` if you don't want them.
+
+
+### Model files
+
+`.rbxm` and `.rbxmx` files in a project are delivered **whole** (design `docs/design/models.md` section 4): Studio decodes the file's exact bytes and the result replaces the model, named after the file. `.csv` files become a `LocalizationTable` (`init.csv` makes its folder one). Needs gate 1.1.0 (`gate land` warns until the place's `GateMinGate` is 1.1.0; land once with `--min-gate 1.1.0` when every PC that lands there has it, asking the person first).
+
+- A model file holds exactly one root and no `Gate*` attribute; it takes no meta file, and nothing in the project can go inside it (no `$properties`, no children). The push fails naming the file otherwise.
+- Each delivered root carries `GateModel` (`{blob, fp}`: the file's git blob and a fingerprint of what Studio made of it); a table carries `GateTable`. Before planning, gate reads the models that may change from Studio (`modelReads`; a dry run reads too, writing nothing).
+- An unchanged file writes nothing. A changed one replaces the model whole (plan op `model`, dry run `file` and `replace`), unless someone edited it in Studio: then it is **refused** ("edited in Studio and changed in the project (gate push --force replaces it with <file>, losing the edit)"); in a land that refuses the whole land. Bring the edit into the file (build it in your copy, save the model to the file) or, with the person's yes, `--force`.
+- A model gate didn't put there is refused ("already in Studio and gate didn't put it there (gate push --adopt replaces it whole)").
+- "gate couldn't read it in Studio (...); push again": the read failed; push again.
+- "is at P / is inside P, where Studio has the model gate delivered from a file ...": the project wants something at or inside a delivered model. Nothing is written into a model: change the model file instead, or push once without anything at P.
+- A dropped file deletes its model (`modelDel`) unless edited in Studio (then `kept`). A `.csv` works the same per table (`table` op; "entries edited in Studio and changed in the project (gate push --force sets the csv's)").
+- Scripts inside a model are part of the model, not mirrored as files. To change a model, edit it in your copy and save it back to the file, or have an agent write the file.
 
 ### Swaps
 
