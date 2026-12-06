@@ -2,8 +2,15 @@
 //! in for Studio (`GATE_STUDIO_EXE`). Never starts Studio, never shows a window (the fake is a
 //! windowless GUI-subsystem program, started on a private desktop), listens on 127.0.0.1 only,
 //! and uses a temporary home, never ~/.gate.
-#![cfg(windows)]
+//!
+//! Every test is Windows-only so far; on a Mac the file compiles, so its tests can be opened one
+//! by one (design `docs/design/mac-studios.md`, section 11).
+#![cfg(any(windows, target_os = "macos"))]
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
+mod common;
+
+use common::{fake_name, fake_studio, temp_folder, Watch};
 use gate::copies::{CopyEntry, CopyState, Copies};
 use gate::runner::Budget;
 use gate::studios::{Config, Studios};
@@ -23,23 +30,8 @@ fn scale() -> f64 {
     std::env::var("GATE_TIME_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(10.0).clamp(1.0, 1000.0)
 }
 
-fn fake_studio() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let profile = exe.parent().unwrap().parent().unwrap();
-    let fake = profile.join("examples").join("gate-fake-studio.exe");
-    assert!(
-        fake.is_file(),
-        "{} is missing: run plain `cargo test` (it builds examples), or `cargo build --example gate-fake-studio` first",
-        fake.display()
-    );
-    fake
-}
-
 fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("gate-it-studios-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+    temp_folder(&format!("gate-it-studios-{name}"))
 }
 
 fn free_port() -> u16 {
@@ -65,42 +57,16 @@ fn register(c: &Copies, id: &str, worktree: Option<&Path>) -> CopyEntry {
     e
 }
 
-/// A handle to wait on, opened while the process surely lives.
-struct Watch(windows::Win32::Foundation::HANDLE);
-
-impl Watch {
-    fn new(pid: u32) -> Watch {
-        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
-        Watch(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.expect("open process to watch"))
-    }
-
-    fn exited_within(&self, timeout: Duration) -> bool {
-        use windows::Win32::Foundation::WAIT_OBJECT_0;
-        use windows::Win32::System::Threading::WaitForSingleObject;
-        unsafe { WaitForSingleObject(self.0, timeout.as_millis() as u32) == WAIT_OBJECT_0 }
-    }
-}
-
-impl Drop for Watch {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
 /// The fake started outside gate (as an earlier serve's leftover would be), naming `file`.
 fn stray(file: &Path) -> Child {
-    use std::os::windows::process::CommandExt;
-    Command::new(fake_studio())
-        .arg(file)
-        .args(["--sleep-ms", "60000"])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
+    let mut cmd = Command::new(fake_studio());
+    cmd.arg(file).args(["--sleep-ms", "60000"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.spawn().unwrap()
 }
 
 struct Serve {
@@ -174,6 +140,7 @@ fn copy<'a>(list: &'a Value, id: &str) -> &'a Value {
 }
 
 #[test]
+#[cfg(windows)]
 fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     let home = tmp("serve");
     let dot = home.join(".gate");
@@ -220,7 +187,7 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     let (code, again) = serve.gate(&["studio", "up", "a"]);
     assert_eq!((code, again["alreadyUp"].as_bool(), again["pid"].as_u64()), (0, Some(true), Some(pid_a as u64)), "{again}");
     // the hidden Studio's command line names its copy file
-    let procs = gate::runner::list_processes_named("gate-fake-studio.exe").unwrap();
+    let procs = gate::runner::list_processes_named(&fake_name()).unwrap();
     let line = &procs.iter().find(|(p, _)| *p == pid_a).unwrap().1;
     assert!(line.contains("gate-a.rbxl"), "{line}");
 
@@ -312,6 +279,7 @@ fn in_process(home: &Path, budget: Budget, free: Arc<AtomicU64>) -> Studios {
 }
 
 #[test]
+#[cfg(windows)]
 fn watchdog_stops_idle_copies_when_ram_runs_low_and_admission_counts_ram() {
     let home = tmp("watchdog").join(".gate");
     let c = Copies::new(&home);
@@ -351,7 +319,7 @@ fn watchdog_stops_idle_copies_when_ram_runs_low_and_admission_counts_ram() {
     assert_eq!(code, 200, "{v}");
     let w2 = Watch::new(v["pid"].as_u64().unwrap() as u32);
     // a Studio that exits by itself (here: killed from outside) is noticed
-    gate::runner::kill_pid(v["pid"].as_u64().unwrap() as u32).unwrap();
+    common::kill(v["pid"].as_u64().unwrap() as u32);
     assert!(w2.exited_within(Duration::from_secs(10).mul_f64(scale())));
     let (_, list) = st.list();
     assert_eq!(list["copies"][0]["state"], "down", "{list}");
@@ -364,6 +332,7 @@ fn watchdog_stops_idle_copies_when_ram_runs_low_and_admission_counts_ram() {
 /// A copy adopted from a handover is the watchdog's like any other: under low RAM the new
 /// supervisor stops it (its job came back with kill-on-close).
 #[test]
+#[cfg(windows)]
 fn the_watchdog_stops_an_adopted_copy_when_ram_runs_low() {
     let home = tmp("adopt-watchdog").join(".gate");
     let c = Copies::new(&home);
@@ -401,6 +370,7 @@ fn the_watchdog_stops_an_adopted_copy_when_ram_runs_low() {
 /// keeps one that is playing, one that was just edited, and one running a multiplayer test (a
 /// second Studio process in its job), whose test processes go instead.
 #[test]
+#[cfg(windows)]
 fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     let home = tmp("activity").join(".gate");
     let c = Copies::new(&home);
@@ -477,6 +447,7 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
 /// gets it put back; a change the person's own Studio made while the copy ran is kept. Uses a
 /// temporary folder for `%LOCALAPPDATA%\Roblox`, never the real one.
 #[test]
+#[cfg(windows)]
 fn copies_closing_never_change_the_persons_studio_settings() {
     let home = tmp("settings").join(".gate");
     let roblox = home.parent().unwrap().join("roblox");
@@ -549,6 +520,7 @@ fn copies_closing_never_change_the_persons_studio_settings() {
 /// to a Studio's size yet (12-05: admission only at start let Studios grow past the budget);
 /// it goes once free RAM covers that growth too.
 #[test]
+#[cfg(windows)]
 fn a_booting_studio_holds_its_ram_for_admission() {
     let home = tmp("reserve").join(".gate");
     let c = Copies::new(&home);
@@ -556,7 +528,13 @@ fn a_booting_studio_holds_its_ram_for_admission() {
     register(&c, "b", None);
     let budget = Budget::default();
     let free = Arc::new(AtomicU64::new(budget.min_free_after_launch_mb + budget.launch_estimate_mb));
-    let st = in_process(&home, budget, free.clone());
+    let mut st = in_process(&home, budget, free.clone());
+    // the system saying memory is short refuses a start too (macOS), whatever is free
+    st.cfg.pressure = Arc::new(|| true);
+    let (code, v) = st.up("a");
+    assert_eq!((code, v["retry"].as_bool(), v["waitingFor"].as_str()), (409, Some(true), Some("memory")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("memory pressure"), "{v}");
+    st.cfg.pressure = Arc::new(|| false);
     let (code, v) = st.up("a");
     assert_eq!(code, 200, "{v}");
     let (code, v) = st.up("b");
@@ -566,6 +544,14 @@ fn a_booting_studio_holds_its_ram_for_admission() {
     let (code, v) = st.up("b");
     assert_eq!((code, v["waitingFor"].as_str()), (409, Some("memory")), "up but not grown yet: {v}");
     assert!(v["error"].as_str().unwrap().contains("will still grow"), "{v}");
+    // and never when the RAM check is off (both 0)
+    st.cfg.pressure = Arc::new(|| true);
+    st.cfg.budget = Budget { min_free_after_launch_mb: 0, launch_estimate_mb: 0, ..budget };
+    let (code, v) = st.up("b");
+    assert_eq!(code, 200, "{v}");
+    st.down("b");
+    st.cfg.pressure = Arc::new(|| false);
+    st.cfg.budget = budget;
     free.fetch_add(budget.launch_estimate_mb, Ordering::Relaxed);
     let (code, v) = st.up("b");
     assert_eq!(code, 200, "{v}");
@@ -578,6 +564,7 @@ fn a_booting_studio_holds_its_ram_for_admission() {
 /// refusal says it waits for memory with the numbers, and `budget` shows the measurement and how
 /// many more fit; the start goes once free RAM covers it.
 #[test]
+#[cfg(windows)]
 fn studio_up_waits_for_memory_measured_from_running_studios() {
     let home = tmp("measured").join(".gate");
     let c = Copies::new(&home);
@@ -623,6 +610,7 @@ fn studio_up_waits_for_memory_measured_from_running_studios() {
 /// every pass); below the hard floor the test Studios go, newest first, the copy in use never;
 /// RAM back above the floor is said too.
 #[test]
+#[cfg(windows)]
 fn below_the_hard_floor_the_newest_test_studio_goes_and_serve_warns() {
     let home = tmp("hardfloor").join(".gate");
     let c = Copies::new(&home);
@@ -708,6 +696,7 @@ fn below_the_hard_floor_the_newest_test_studio_goes_and_serve_warns() {
 /// has, it prints what it waits for (memory, with the numbers) and gives up after --wait-secs
 /// with the same reason; `gate copy list` shows the memory line (room for 0 more).
 #[test]
+#[cfg(windows)]
 fn studio_up_wait_says_it_waits_for_memory() {
     let home = tmp("waitmem");
     let dot = home.join(".gate");
@@ -747,6 +736,7 @@ fn studio_up_wait_says_it_waits_for_memory() {
 /// `gate studio up --wait` against an in-process serve whose free RAM the test sets: it waits
 /// for the slot, says when the reason turns to memory, and starts once memory frees.
 #[test]
+#[cfg(windows)]
 fn studio_up_wait_starts_once_memory_frees() {
     use std::io::BufRead;
     let home = tmp("waitfree");
@@ -822,6 +812,7 @@ fn studio_up_wait_starts_once_memory_frees() {
 /// seconds, live W4a test 12-04): the copy never looks down in between, and a plugin that begins
 /// then makes it up. A second timeout is final, with the log since the first launch.
 #[test]
+#[cfg(windows)]
 fn a_boot_timeout_retries_the_boot_once() {
     let home = tmp("bootretry").join(".gate");
     let logs = home.join("logs");
@@ -901,6 +892,7 @@ fn begin_place(port: u16, place: u64) -> (u16, Value) {
 }
 
 #[test]
+#[cfg(windows)]
 fn a_project_added_to_a_running_serve_is_served_at_once_and_kept() {
     let home = tmp("add");
     let project = |name: &str, places: &str| {
@@ -1030,6 +1022,7 @@ fn a_project_added_to_a_running_serve_is_served_at_once_and_kept() {
 }
 
 #[test]
+#[cfg(windows)]
 fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     let home = tmp("handover");
     let dot = home.join(".gate");
