@@ -233,7 +233,7 @@
             <p>With <a href="https://github.com/rojo-rbx/rokit">rokit</a>, run <code>rokit add StephenSHorton/gate</code>, or add this to your project’s <code>rokit.toml</code> and install:</p>
             <div class="snippet">
               <pre><code id="qs-rokit">[tools]
-gate = "StephenSHorton/gate@1.0.0"</code></pre>
+gate = "StephenSHorton/gate@1.1.0"</code></pre>
               <span class="copy">
                 <button type="button" class="copy-button" command="--copy" commandfor="qs-rokit" aria-label="Copy rokit.toml entry">
                   <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
@@ -373,10 +373,15 @@ gate land           # every land after that</code></pre>
     <section id="next" aria-labelledby="next-title">
       <div class="wrap">
         <p class="eyebrow">Coming next</p>
-        <h2 id="next-title">1.0 is out. Here’s what’s next.</h2>
+        <h2 id="next-title">1.1 is out. Here’s what’s next.</h2>
         <ul class="next">
           <li>
-            <span class="badge">New in 1.0</span>
+            <span class="badge">New in 1.1</span>
+            <h3>Models as files</h3>
+            <p>Rojo <code>.rbxm</code> and <code>.rbxmx</code> models reach the place whole, and <code>.csv</code> files become LocalizationTables. A model or table edited in Studio is kept; if the file changed too, gate refuses until <code>--force</code>.</p>
+          </li>
+          <li>
+            <span class="badge">Since 1.0</span>
             <h3>Copies that stay up</h3>
             <p>How many hidden copies run at once is decided by free memory (up to 3, configurable), and low memory stops idle copies first. Serve upgrades hand the copies over instead of killing them, and <code>gate serve add</code> adds a project without a restart.</p>
           </li>
@@ -387,8 +392,8 @@ gate land           # every land after that</code></pre>
           </li>
           <li>
             <span class="badge">Next</span>
-            <h3>Models as files</h3>
-            <p>Rojo <code>.rbxm</code> and <code>.rbxmx</code> models, <code>.csv</code> data, service properties such as Lighting, and properties that point at other instances. Then terrain and lighting as world, and pulling live world edits from the shared place back into git.</p>
+            <h3>See models outside Studio</h3>
+            <p>Double-click a <code>.rbxm</code> or <code>.rbxmx</code> file to open it in gate’s own viewer, so agents can build parts without opening Studio. After that: service properties such as Lighting, properties that point at other instances, terrain and lighting as world, and pulling live world edits back into git.</p>
           </li>
           <li>
             <span class="badge">Next</span>
