@@ -368,6 +368,12 @@ do
 	check(has(why, "is inside the model gate delivered from a file at ReplicatedStorage.Dest.Shelf") and #shelf:FindFirstChild("Sub"):GetChildren() == 0, "inside: deeper refuses at the root (" .. tostring(why) .. ")")
 	why = applyOp(op({ op = "props", path = modelPath("Shelf", "Sub"), class = "Folder", set = {}, unset = {}, stamp = "{}" }))
 	check(has(why, "is inside the model"), "inside: props refuses (" .. tostring(why) .. ")")
+	make("ModuleScript", "Kid", shelf:FindFirstChild("Sub"), { Source = "return 1\n" }, { GateHash = "h" })
+	why = applyOp(op({ op = "del", path = modelPath("Shelf", "Sub", "Kid"), expect = "return 1\n" }))
+	check(has(why, "is inside the model gate delivered from a file at ReplicatedStorage.Dest.Shelf") and shelf:FindFirstChild("Sub"):FindFirstChild("Kid") ~= nil, "inside: del refuses, not 'already gone' (" .. tostring(why) .. ")")
+	shelf:FindFirstChild("Sub"):SetAttribute("GateFolder", true)
+	why = applyOp(op({ op = "rmdir", path = modelPath("Shelf", "Sub"), class = "Folder" }))
+	check(has(why, "is inside the model gate delivered from a file at ReplicatedStorage.Dest.Shelf") and shelf:FindFirstChild("Sub") ~= nil, "inside: rmdir refuses, not 'already gone' (" .. tostring(why) .. ")")
 	check(not adoptable(dest), "inside: a folder holding a model isn't adoptable")
 end
 

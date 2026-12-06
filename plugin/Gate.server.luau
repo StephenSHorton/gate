@@ -645,6 +645,11 @@ local Models: { [string]: any } = { session = nil, job = 0 }
 -- resolve's answer when a path goes through a delivered model's root
 Models.INSIDE = "is inside the model gate delivered from a file at "
 
+-- `why` when it is resolve's refusal to go through a model's root, else nil (just missing).
+function Models.through(why: string?): string?
+	return if why and string.sub(why, 1, #Models.INSIDE) == Models.INSIDE then why else nil
+end
+
 -- Whether an ancestor of `i` (not `i` itself) carries MODEL: gate never looks inside a model.
 function Models.inside(i: Instance): boolean
 	local p = i.Parent
@@ -1594,10 +1599,7 @@ function Models.modelDel(op: any): string?
 	local path = op.path
 	local inst, why = resolve(path, #path, MODEL)
 	if not inst then
-		if why and string.sub(why, 1, #Models.INSIDE) == Models.INSIDE then
-			return why
-		end
-		return nil -- already gone
+		return Models.through(why) -- already gone, unless the path goes through a model
 	end
 	local raw = inst:GetAttribute(MODEL)
 	local st = Models.stamp(raw)
@@ -1798,9 +1800,9 @@ local function applyOp(op: any): (string?, boolean?, any?)
 		end
 		return "open in an editor; couldn't write safely"
 	elseif op.op == "del" then
-		local inst = resolve(path, #path, STAMP)
+		local inst, why = resolve(path, #path, STAMP)
 		if not inst then
-			return nil -- already gone
+			return Models.through(why) -- already gone, unless the path goes through a model
 		end
 		if inst:GetAttribute(STAMP) == nil then
 			return "gate didn't write it"
@@ -1831,9 +1833,9 @@ local function applyOp(op: any): (string?, boolean?, any?)
 		inst:Destroy()
 		return nil
 	elseif op.op == "rmdir" then
-		local inst = resolve(path, #path, DIR_MARK)
+		local inst, why = resolve(path, #path, DIR_MARK)
 		if not inst then
-			return nil -- already gone
+			return Models.through(why) -- already gone, unless the path goes through a model
 		end
 		if inst:GetAttribute(DIR_MARK) ~= true then
 			return "gate didn't create it"
@@ -3145,7 +3147,7 @@ function Models.read(forSession: string, job: number, kind: string, units: { any
 			end
 			local root, why = resolve(mp, #mp, MODEL)
 			if not root then
-				if why and string.sub(why, 1, #Models.INSIDE) == Models.INSIDE then
+				if Models.through(why) then
 					error(why, 0)
 				end
 				return { unit = u.id, found = false }
