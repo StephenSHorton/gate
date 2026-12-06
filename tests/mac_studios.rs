@@ -1,0 +1,765 @@
+//! What only a Mac has: each hidden Studio's holder process (`gate __hold`), its record, and the
+//! sweep that goes by records (design `docs/design/mac-studios.md`). `gate serve` end to end with
+//! `examples/gate-fake-studio.rs` standing in for Studio: never a real Studio, never a window,
+//! 127.0.0.1 only, and a temporary home. Tests signal only processes they or their serve started.
+//!
+//! The supervision tests run under both launch routes (`GATE_HOLD_ROUTE`): `exec`, where the
+//! holder is the Studio's parent, and `open`, where launchd is.
+#![cfg(target_os = "macos")]
+
+mod common;
+
+use common::{fake_name, fake_studio, temp_folder};
+use gate::copies::{Copies, CopyEntry};
+use gate_mac::record::{self, Id, Record, Verdict};
+use gate_mac::route::{Route, MAC_UNPROVEN};
+use gate_mac::sys;
+use gate_mac::wire::{Ask, Asked, Say, Start, WIRE};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const ROUTES: [&str; 2] = ["exec", "open"];
+
+/// How much longer than on a quiet Mac this file may wait (upper bounds only).
+fn patience(secs: u64) -> Duration {
+    let scale = std::env::var("GATE_TIME_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(10.0).clamp(1.0, 1000.0);
+    Duration::from_secs(secs).mul_f64(scale)
+}
+
+#[track_caller]
+fn until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < patience(secs), "never: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn gone(id: Id) -> bool {
+    sys::prove(id) == Verdict::Gone
+}
+
+#[track_caller]
+fn assert_lives(id: Id, what: &str) {
+    assert_eq!(sys::prove(id), Verdict::Ours, "{what} ({id:?}) should be running");
+}
+
+fn signal(what: &str, pid: i64) {
+    assert!(Command::new("kill").args([what, "--", &pid.to_string()]).status().unwrap().success(), "kill {what} {pid}");
+}
+
+/// Signals a process that is proven to be the one meant.
+#[track_caller]
+fn signal_id(what: &str, id: Id) {
+    assert_lives(id, "the process to signal");
+    signal(what, id.pid as i64);
+}
+
+/// Processes to end when the test does, however it does.
+#[derive(Default)]
+struct Tidy(Vec<Id>);
+
+impl Drop for Tidy {
+    fn drop(&mut self) {
+        for id in &self.0 {
+            sys::kill_proven(*id);
+        }
+    }
+}
+
+/// A temporary gate home with copies, and the settings of the serve to start there.
+struct Home {
+    dir: PathBuf,
+    env: Vec<(String, String)>,
+    port: u16,
+}
+
+impl Home {
+    fn new(name: &str, route: &str) -> Home {
+        let dir = temp_folder(&format!("gate-it-mac-{name}-{route}"));
+        std::fs::create_dir_all(dir.join(".gate")).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert_ne!(port, gate::DEFAULT_PORT);
+        let mut home = Home { dir, env: vec![], port };
+        home.budget(json!({}));
+        home.set("GATE_HOLD_ROUTE", route);
+        home.set("GATE_STUDIO_EXE", fake_studio().to_str().unwrap());
+        home
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        self.env.retain(|(k, _)| k != key);
+        self.env.push((key.into(), value.into()));
+    }
+
+    /// No RAM rule, so nothing depends on this Mac's free memory.
+    fn budget(&self, more: Value) {
+        let mut b = json!({"maxStudios": 5, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0, "watchdogFloorMb": 0, "hardFloorMb": 0, "bootTimeoutSecs": 600});
+        for (k, v) in more.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        std::fs::write(self.dir.join(".gate").join("budget.json"), b.to_string()).unwrap();
+    }
+
+    fn copies(&self) -> Copies {
+        Copies::new(&self.dir.join(".gate"))
+    }
+
+    fn records_dir(&self) -> PathBuf {
+        gate::runner::record_dir(&self.dir.join(".gate"))
+    }
+
+    fn records(&self) -> Vec<Record> {
+        record::all(&self.records_dir()).unwrap()
+    }
+
+    /// Nothing of any Studio is left in the record folder.
+    fn recorded_nothing(&self) -> bool {
+        record::keys(&self.records_dir()).unwrap().is_empty()
+    }
+
+    /// Registers copy `id`; its fake Studio gets `args`, one per line.
+    fn copy(&self, id: &str, args: &str) -> PathBuf {
+        let c = self.copies();
+        let file = c.file(id);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"").unwrap();
+        std::fs::write(format!("{}.fake-args", file.display()), args).unwrap();
+        let e: CopyEntry = serde_json::from_value(json!({
+            "id": id, "file": file, "sourcePlace": 1, "version": 7, "base": "00", "worktree": null,
+            "commit": null, "created": "2026-12-06T00:00:00Z"
+        }))
+        .unwrap();
+        c.update(move |reg| {
+            reg.copies.push(e);
+            Ok(())
+        })
+        .unwrap();
+        file
+    }
+
+    /// A copy whose fake lives two minutes and has a child.
+    fn family(&self, id: &str) -> PathBuf {
+        self.copy(id, &format!("--sleep-ms\n120000\n--grandchild\n{}\n", self.dir.join(format!("{id}-child.txt")).display()))
+    }
+
+    fn command(&self, program: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(&self.dir).env("USERPROFILE", &self.dir).env("HOME", &self.dir).env("GATE_TIME_SCALE", "10").env_remove("ROBLOX_API_KEY");
+        for k in ["GATE_HOLD_STOP", "GATE_HOLD_HANDOVER_SECS", "GATE_FAKE_SCREEN"] {
+            cmd.env_remove(k);
+        }
+        cmd.envs(self.env.iter().cloned());
+        cmd
+    }
+
+    fn serve(&self) -> Serve {
+        let project = self.dir.join("default.project.json");
+        std::fs::write(&project, r#"{"name": "g", "servePlaceIds": [1], "tree": {"$className": "DataModel"}}"#).unwrap();
+        let child = self
+            .command(Path::new(env!("CARGO_BIN_EXE_gate")))
+            .args(["serve", "--project", project.to_str().unwrap(), "--port", &self.port.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // a group of its own, as a terminal gives it
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let s = Serve(child);
+        until("gate serve answers", 20, || std::net::TcpStream::connect(("127.0.0.1", self.port)).is_ok());
+        // it listens a moment before it has swept: the list waits for that
+        until("gate serve runs copies", 20, || self.gate(&["copy", "list"]).1["serve"] == true);
+        s
+    }
+
+    fn gate(&self, args: &[&str]) -> (i32, Value) {
+        let out = self.command(Path::new(env!("CARGO_BIN_EXE_gate"))).args(args).args(["--port", &self.port.to_string(), "--json"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let v = serde_json::from_str(text.trim()).unwrap_or_else(|_| panic!("not one JSON object: {text:?} {}", String::from_utf8_lossy(&out.stderr)));
+        (out.status.code().unwrap(), v)
+    }
+
+    /// Starts copy `id`'s Studio; its record, once it names `children` of them.
+    #[track_caller]
+    fn up(&self, id: &str, children: usize) -> Up {
+        let (code, v) = self.gate(&["studio", "up", id]);
+        assert_eq!(code, 0, "{v}");
+        let mut found = None;
+        until("the record names the Studio and its children", 20, || {
+            found = self.records().into_iter().find(|r| r.copy.as_deref() == Some(id) && r.pid.is_some() && r.children.len() == children);
+            found.is_some()
+        });
+        let rec = found.unwrap();
+        let main = rec.main().unwrap();
+        assert_eq!(v["pid"].as_u64(), Some(main.pid as u64), "{v}");
+        let up = Up { all: [vec![main], rec.children.clone()].concat(), main, holder: rec.holder };
+        up.assert_lives();
+        assert_lives(up.holder, "the holder");
+        up
+    }
+
+    fn state(&self, id: &str) -> Value {
+        let (code, v) = self.gate(&["copy", "list"]);
+        assert_eq!(code, 0, "{v}");
+        v["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("no {id} in {v}")).clone()
+    }
+
+    /// This home's fake Studios, by their command lines.
+    fn fakes(&self) -> Vec<Id> {
+        let root = self.dir.to_string_lossy().into_owned();
+        let all = sys::list_named(&fake_name()).unwrap();
+        all.into_iter().filter(|(_, args)| args.join(" ").contains(&root)).filter_map(|(pid, _)| sys::id_of(pid)).collect()
+    }
+
+    fn done(self) {
+        until("every record is gone", 10, || self.recorded_nothing());
+        assert_eq!(self.fakes(), vec![], "fake Studios left running");
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Serve(Child);
+
+impl Serve {
+    fn id(&self) -> Id {
+        sys::id_of(self.0.id()).unwrap()
+    }
+    fn end(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+struct Up {
+    main: Id,
+    /// The Studio and its children.
+    all: Vec<Id>,
+    holder: Id,
+}
+
+impl Up {
+    #[track_caller]
+    fn assert_lives(&self) {
+        for id in &self.all {
+            assert_lives(*id, "the fake Studio or its child");
+        }
+    }
+    #[track_caller]
+    fn dies(&self, why: &str) {
+        for id in &self.all {
+            until(why, 10, || gone(*id));
+        }
+        until("its holder ends", 10, || gone(self.holder));
+    }
+    fn tidy(&self, t: &mut Tidy) {
+        t.0.extend(self.all.iter().copied().chain([self.holder]));
+    }
+}
+
+/// Kills serve and a holder so that neither can act on the other's death.
+fn kill_both(serve: &mut Serve, up: &Up) {
+    signal_id("-STOP", serve.id());
+    signal_id("-KILL", up.holder);
+    until("the holder is dead", 5, || gone(up.holder));
+    serve.end();
+    std::thread::sleep(Duration::from_millis(700));
+    up.assert_lives(); // the gap of section 3.4, or the test checks nothing
+}
+
+/// The fake, started by hand.
+#[allow(clippy::zombie_processes)] // a zombie counts as gone, and the test process ends soon
+fn stray(file: &Path, t: &mut Tidy) -> Id {
+    let child = Command::new(fake_studio()).arg(file).args(["--sleep-ms", "120000"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let id = sys::id_of(child.id()).unwrap();
+    t.0.push(id);
+    until("the stray shows in the process list", 5, || sys::list_named(&fake_name()).unwrap().iter().any(|(p, a)| *p == id.pid && a.len() > 1));
+    id
+}
+
+// --- serve dies ---
+
+#[test]
+fn killing_serve_kills_every_copy_studio() {
+    for route in ROUTES {
+        let (home, mut t) = (Home::new("kill9", route), Tidy::default());
+        home.family("a");
+        home.family("b");
+        let mut serve = home.serve();
+        let (a, b) = (home.up("a", 1), home.up("b", 1));
+        a.tidy(&mut t);
+        b.tidy(&mut t);
+        serve.end();
+        a.dies("a's Studio dies with serve");
+        b.dies("b's Studio dies with serve");
+        home.done();
+    }
+}
+
+#[test]
+fn ctrl_c_hangup_and_terminate_kill_every_copy_studio() {
+    for route in ROUTES {
+        for sig in ["-INT", "-HUP", "-TERM"] {
+            let (home, mut t) = (Home::new("signals", route), Tidy::default());
+            home.family("a");
+            let mut serve = home.serve();
+            let a = home.up("a", 1);
+            a.tidy(&mut t);
+            // to the whole group, as a terminal does
+            signal(sig, -(serve.0.id() as i64));
+            until("serve ends", 10, || serve.0.try_wait().unwrap().is_some());
+            a.dies(&format!("the Studio dies with serve ({sig})"));
+            home.done();
+        }
+    }
+}
+
+/// End-of-file on the socket can be held back by a process that inherited serve's end: serve's
+/// exit alone is enough. Here the test is that process, and a `sleep` stands for serve.
+#[test]
+fn a_child_holding_serves_socket_does_not_keep_the_studio_alive() {
+    for route in [Route::Exec, Route::Open] {
+        let (home, mut t) = (Home::new("socket", if route == Route::Exec { "exec" } else { "open" }), Tidy::default());
+        let file = home.family("a");
+        let mut serve = Command::new("/bin/sleep").arg("120").spawn().unwrap();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut holder = home.command(Path::new(env!("CARGO_BIN_EXE_gate")))
+            .arg("__hold")
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .spawn()
+            .unwrap();
+        let start = Start {
+            v: WIRE,
+            version: env!("CARGO_PKG_VERSION").into(),
+            key: sys::random_hex(16),
+            dir: home.records_dir(),
+            copy: Some("a".into()),
+            file: Some(file.clone()),
+            exe: fake_studio(),
+            args: vec![file.to_str().unwrap().into()],
+            cwd: None,
+            route,
+            memory_cap_mb: None,
+            serve: sys::id_of(serve.id()).unwrap(),
+        };
+        let mut line = serde_json::to_vec(&Asked { id: 1, ask: Ask::Start(Box::new(start)) }).unwrap();
+        line.push(b'\n');
+        (&ours).write_all(&line).unwrap();
+        let mut answer = String::new();
+        BufReader::new(ours.try_clone().unwrap()).read_line(&mut answer).unwrap();
+        let Say::Started { studio, .. } = serde_json::from_str(&answer).unwrap() else { panic!("{answer}") };
+        t.0.extend([studio, sys::id_of(holder.id()).unwrap()]);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_lives(studio, "the Studio, while serve lives");
+        serve.kill().unwrap();
+        serve.wait().unwrap();
+        until("the Studio dies though the socket is open", 10, || gone(studio));
+        holder.wait().unwrap();
+        drop(ours);
+        home.done();
+    }
+}
+
+// --- the holder dies ---
+
+#[test]
+fn killing_the_holder_kills_its_studio() {
+    for route in ROUTES {
+        for sig in ["-KILL", "-TERM"] {
+            let (home, mut t) = (Home::new("holder", route), Tidy::default());
+            home.family("a");
+            home.family("b");
+            let _serve = home.serve();
+            let (a, b) = (home.up("a", 1), home.up("b", 1));
+            a.tidy(&mut t);
+            b.tidy(&mut t);
+            signal_id(sig, a.holder);
+            a.dies(&format!("the Studio dies with its holder ({sig})"));
+            let s = home.state("a");
+            assert_eq!(s["state"], "down", "{s}");
+            assert!(s["lastKill"].as_str().unwrap().contains("holder process"), "{s}");
+            b.assert_lives();
+            assert_eq!(home.gate(&["studio", "down", "b"]).1["stopped"], true);
+            b.dies("b stops when asked");
+            home.done();
+        }
+    }
+}
+
+#[test]
+fn killing_both_leaves_it_to_the_next_sweep() {
+    for route in ROUTES {
+        let (home, mut t) = (Home::new("both", route), Tidy::default());
+        home.family("a");
+        let mut serve = home.serve();
+        let a = home.up("a", 1);
+        a.tidy(&mut t);
+        kill_both(&mut serve, &a);
+        // straight from `gate serve`, so no copy command sweeps first
+        let project = home.dir.join("default.project.json");
+        let child = home
+            .command(Path::new(env!("CARGO_BIN_EXE_gate")))
+            .args(["serve", "--project", project.to_str().unwrap(), "--port", &home.port.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _serve = Serve(child);
+        a.dies("the next serve's sweep ends it");
+        until("serve answers", 20, || home.gate(&["copy", "list"]).1["serve"] == true);
+        let (_, v) = home.gate(&["copy", "list"]);
+        let o = v["orphans"].as_array().unwrap_or_else(|| panic!("no orphans: {v}"));
+        assert!(o.iter().any(|o| o["pid"].as_u64() == Some(a.main.pid as u64) && o["killed"] == true && o["file"] == "gate-a.rbxl"), "{v}");
+        home.done();
+    }
+}
+
+#[test]
+fn a_copy_command_sweeps_a_dead_holders_studio() {
+    for route in ROUTES {
+        let (home, mut t) = (Home::new("cli", route), Tidy::default());
+        home.family("a");
+        let mut serve = home.serve();
+        let a = home.up("a", 1);
+        a.tidy(&mut t);
+        // a live one is left alone
+        home.gate(&["copy", "list"]);
+        a.assert_lives();
+        kill_both(&mut serve, &a);
+        let lock = home.dir.join(".gate").join("copies-serve.lock");
+        std::fs::remove_file(&lock).unwrap();
+        let (code, v) = home.gate(&["copy", "list"]);
+        assert_eq!((code, &v["serve"]), (0, &json!(false)), "{v}");
+        a.dies("the copy command's sweep ends it");
+        assert!(!lock.exists(), "a copy command touched copies-serve.lock");
+        home.done();
+    }
+}
+
+#[test]
+fn the_next_serve_ends_a_stopped_holder() {
+    for route in ROUTES {
+        let (home, mut t) = (Home::new("stopped", route), Tidy::default());
+        home.family("a");
+        let mut serve = home.serve();
+        let a = home.up("a", 1);
+        a.tidy(&mut t);
+        signal_id("-STOP", a.holder);
+        serve.end();
+        std::thread::sleep(Duration::from_millis(700));
+        a.assert_lives();
+        // a command may not end a live holder: only a serve that owns the copies may
+        home.gate(&["copy", "list"]);
+        a.assert_lives();
+        let _serve = home.serve();
+        a.dies("the next serve ends the stopped holder and its Studio");
+        home.done();
+    }
+}
+
+/// The record has no pid yet: the Studio is found by the key in its environment.
+#[test]
+fn a_holder_killed_before_the_pid_is_written_leaves_nothing() {
+    for route in ROUTES {
+        let (mut home, mut t) = (Home::new("nopid", route), Tidy::default());
+        home.set("GATE_HOLD_STOP", "1");
+        home.copy("a", "--sleep-ms\n120000\n");
+        let _serve = home.serve();
+        let (code, v) = home.gate(&["studio", "up", "a"]);
+        assert_eq!(code, 1, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("holder"), "{v}");
+        let rec = home.records().pop().expect("a record");
+        assert_eq!(rec.main(), None, "the holder stopped too late: {rec:?}");
+        t.0.push(rec.holder);
+        let fakes = home.fakes();
+        assert_eq!(fakes.len(), 1, "one Studio was started");
+        t.0.extend(&fakes);
+        assert_lives(fakes[0], "the Studio without a record of its pid");
+        signal_id("-KILL", rec.holder);
+        until("serve ends it by its key", 10, || gone(fakes[0]));
+        home.done();
+    }
+}
+
+// --- the sweep kills only what is proven ---
+
+#[test]
+fn the_sweep_never_kills_a_studio_it_has_no_record_of() {
+    let (home, mut t) = (Home::new("norecord", "exec"), Tidy::default());
+    let file = home.copy("a", "");
+    let mine = stray(&file, &mut t);
+    home.gate(&["copy", "list"]);
+    let _serve = home.serve();
+    let (_, v) = home.gate(&["copy", "list"]);
+    let o = v["orphans"].as_array().unwrap_or_else(|| panic!("no orphans: {v}")).iter().find(|o| o["pid"].as_u64() == Some(mine.pid as u64)).unwrap_or_else(|| panic!("{v}")).clone();
+    assert_eq!((o["killed"].as_bool(), o["gateCopy"].as_bool()), (Some(false), Some(true)), "{o}");
+    assert!(o["note"].as_str().unwrap().contains("no record"), "{o}");
+    assert_lives(mine, "the person's Studio");
+    drop(t);
+    until("the stray is gone", 5, || gone(mine));
+    home.done();
+}
+
+#[test]
+fn a_record_with_another_start_time_kills_nothing() {
+    let (home, mut t) = (Home::new("reused", "exec"), Tidy::default());
+    let file = home.copy("a", "");
+    let mine = stray(&file, &mut t);
+    let dead = {
+        let mut c = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = c.id();
+        c.wait().unwrap();
+        Id { pid, created: 1 }
+    };
+    let write = |wrong: Id| {
+        std::fs::create_dir_all(home.records_dir()).unwrap();
+        let rec = Record {
+            v: record::VERSION,
+            key: sys::random_hex(16),
+            copy: Some("a".into()),
+            file: Some(file.clone()),
+            at: mine.created - 1,
+            route: Route::Exec,
+            pid: Some(wrong.pid),
+            created: Some(wrong.created),
+            children: vec![wrong],
+            holder: wrong,
+            handover: None,
+        };
+        record::write(&home.records_dir(), &rec).unwrap();
+    };
+    // Dead holder, reused pid (a later start): the record goes, the process stays.
+    write(Id { created: mine.created + 1, ..mine });
+    home.gate(&["copy", "list"]);
+    assert!(home.recorded_nothing(), "the command's sweep dropped the record");
+    assert_lives(mine, "the process that has the pid now");
+    write(Id { created: mine.created - 1, ..mine });
+    write(dead);
+    {
+        let _serve = home.serve();
+        assert!(home.recorded_nothing(), "the serve's sweep dropped the records");
+        assert_lives(mine, "the process that has the pid now");
+    }
+    // and the same record with the right start time would have killed it
+    write(mine);
+    home.gate(&["copy", "list"]);
+    until("a proven process is killed", 5, || gone(mine));
+    home.done();
+}
+
+/// The proof isn't the program's path: an update that replaced Studio doesn't make it unkillable.
+#[test]
+fn a_moved_studio_can_still_be_killed() {
+    for route in ROUTES {
+        let (mut home, mut t) = (Home::new("moved", route), Tidy::default());
+        let bin = home.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join(fake_name());
+        std::fs::copy(fake_studio(), &exe).unwrap();
+        // macOS checks a program it hasn't seen as it starts, and kills it if its file moves
+        // meanwhile: that check is over once it has run.
+        assert!(Command::new(&exe).args(["--sleep-ms", "0"]).status().unwrap().success());
+        home.set("GATE_STUDIO_EXE", exe.to_str().unwrap());
+        for id in ["a", "b"] {
+            home.copy(id, "--sleep-ms\n120000\n");
+        }
+        let mut serve = home.serve();
+        let (a, b) = (home.up("a", 0), home.up("b", 0));
+        a.tidy(&mut t);
+        b.tidy(&mut t);
+        let moved = bin.join("elsewhere");
+        std::fs::rename(&exe, &moved).unwrap();
+        std::fs::remove_file(&moved).unwrap();
+        assert_eq!(home.gate(&["studio", "down", "a"]).1["stopped"], true);
+        a.dies("it stops when asked");
+        kill_both(&mut serve, &b);
+        home.gate(&["copy", "list"]);
+        b.dies("the sweep ends it");
+        home.done();
+    }
+}
+
+// --- handover ---
+
+#[test]
+fn a_handed_over_studio_dies_when_no_serve_comes() {
+    for route in ROUTES {
+        let (mut home, mut t) = (Home::new("nobody", route), Tidy::default());
+        home.set("GATE_HOLD_HANDOVER_SECS", "3");
+        home.family("a");
+        let mut serve = home.serve();
+        let a = home.up("a", 1);
+        a.tidy(&mut t);
+        let (code, v) = home.gate(&["serve", "stop", "--handover"]);
+        assert_eq!((code, &v["handedOver"]), (0, &json!(["a"])), "{v}");
+        until("serve exits", 10, || serve.0.try_wait().unwrap().is_some());
+        std::thread::sleep(Duration::from_millis(500));
+        a.assert_lives();
+        a.dies("nobody took it over in time");
+        home.done();
+    }
+}
+
+// --- the launch ---
+
+#[test]
+fn studio_inherits_nothing_from_serve() {
+    for route in ROUTES {
+        let (home, mut t) = (Home::new("fds", route), Tidy::default());
+        home.copy("a", "--sleep-ms\n120000\n");
+        let _serve = home.serve();
+        let a = home.up("a", 0);
+        a.tidy(&mut t);
+        std::thread::sleep(Duration::from_millis(300));
+        let out = Command::new("/usr/sbin/lsof").args(["-n", "-P", "-p", &a.main.pid.to_string(), "-F", "fn"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let lines: Vec<&str> = text.lines().collect();
+        let mut open: Vec<(u32, String)> = lines
+            .windows(2)
+            .filter_map(|w| Some((w[0].strip_prefix('f')?.parse().ok()?, w[1].strip_prefix('n')?.to_string())))
+            .collect();
+        open.sort();
+        let want: Vec<(u32, String)> = (0..3).map(|n| (n, "/dev/null".to_string())).collect();
+        assert_eq!(open, want, "{text}");
+        assert_eq!(home.gate(&["studio", "down", "a"]).0, 0);
+        home.done();
+    }
+}
+
+#[test]
+fn a_launch_without_a_record_folder_is_refused() {
+    gate::runner::set_holder_exe(env!("CARGO_BIN_EXE_gate"));
+    let opts = gate::runner::LaunchOptions::new(fake_studio(), vec![]);
+    let e = gate::runner::launch(&opts).unwrap_err();
+    assert!(e.contains("folder to record it in"), "{e}");
+}
+
+/// A made-up `.app` folder holding the fake: neither its place nor its name may be a Studio's.
+#[test]
+fn a_real_studio_is_refused_until_proven() {
+    for (name, path) in [("app", "Fake.app/Contents/MacOS/gate-fake-studio"), ("name", "bin/RobloxStudio")] {
+        let mut home = Home::new(&format!("real-{name}"), "exec");
+        let exe = home.dir.join(path);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::copy(fake_studio(), &exe).unwrap();
+        // a link with an innocent name is followed
+        let link = home.dir.join("innocent");
+        std::os::unix::fs::symlink(&exe, &link).unwrap();
+        home.copy("a", "");
+        for exe in [&exe, &link] {
+            home.set("GATE_STUDIO_EXE", exe.to_str().unwrap());
+            let mut serve = home.serve();
+            let (code, v) = home.gate(&["studio", "up", "a"]);
+            assert_eq!(code, 1, "{v}");
+            assert!(v["error"].as_str().unwrap().contains(MAC_UNPROVEN), "{v}");
+            assert!(home.recorded_nothing());
+            serve.end();
+        }
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+}
+
+// --- memory and windows ---
+
+#[test]
+fn the_memory_cap_stops_a_runaway_studio() {
+    for route in ROUTES {
+        let (home, mut t) = (Home::new("cap", route), Tidy::default());
+        home.budget(json!({"processMemoryCapMb": 150}));
+        home.copy("big", "--sleep-ms\n120000\n--alloc-mb\n300\n");
+        home.copy("small", "--sleep-ms\n120000\n--alloc-mb\n50\n");
+        let _serve = home.serve();
+        let small = home.up("small", 0);
+        small.tidy(&mut t);
+        let (code, v) = home.gate(&["studio", "up", "big"]);
+        assert_eq!(code, 0, "{v}");
+        until("the big one is stopped", 10, || home.state("big")["state"] == "down");
+        let s = home.state("big");
+        assert!(s["lastKill"].as_str().unwrap().contains("more than 150 MB"), "{s}");
+        small.assert_lives();
+        assert_eq!(home.gate(&["studio", "down", "small"]).0, 0);
+        home.done();
+    }
+}
+
+/// The holder reads what it "sees" from a file (`GATE_FAKE_SCREEN`). No kill while it boots (20 s).
+#[test]
+fn a_studio_that_keeps_showing_is_stopped_and_the_next_start_refused() {
+    let (mut home, mut t) = (Home::new("showing", "exec"), Tidy::default());
+    let screen = home.dir.join("screen.txt");
+    std::fs::write(&screen, "").unwrap();
+    home.set("GATE_FAKE_SCREEN", screen.to_str().unwrap());
+    for id in ["a", "b", "c"] {
+        home.copy(id, "--sleep-ms\n300000\n");
+    }
+    let _serve = home.serve();
+    let (a, b) = (home.up("a", 0), home.up("b", 0));
+    a.tidy(&mut t);
+    b.tidy(&mut t);
+    // a short show while it boots: counted, hidden, never a kill
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::write(&screen, "screen front").unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    std::fs::write(&screen, "").unwrap();
+    until("the show is counted", 5, || home.state("a")["shown"] == 1);
+    a.assert_lives();
+    std::thread::sleep(Duration::from_secs(21)); // boot settles
+    a.assert_lives();
+    b.assert_lives();
+    std::fs::write(&screen, "screen").unwrap();
+    a.dies("a Studio that won't stay hidden is stopped");
+    b.dies("a Studio that won't stay hidden is stopped");
+    std::fs::write(&screen, "").unwrap();
+    for id in ["a", "b"] {
+        let s = home.state(id);
+        assert!(s["lastKill"].as_str().unwrap().contains("wouldn't stay hidden"), "{s}");
+    }
+    let (code, v) = home.gate(&["studio", "up", "c"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("can't keep Studio hidden on this Mac"), "{v}");
+    let (code, v) = home.gate(&["status"]);
+    assert_eq!(code, 0, "{v}");
+    home.done();
+}
+
+// --- copies ---
+
+#[test]
+fn copy_rm_ignores_gates_studios_on_other_copies() {
+    let (home, mut t) = (Home::new("rm", "exec"), Tidy::default());
+    home.copy("a", "--sleep-ms\n120000\n");
+    // a name of its own: which Studio has a file goes by the file's name
+    let b = home.copy("rm-b", "");
+    let _serve = home.serve();
+    let a = home.up("a", 0);
+    a.tidy(&mut t);
+    let lock = gate::copies::lock_file(&b);
+    std::fs::write(&lock, "").unwrap();
+    // while the person has b's file open, it stays
+    let person = stray(&b, &mut t);
+    let (code, v) = home.gate(&["copy", "rm", "rm-b"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("still has"), "{v}");
+    assert!(b.exists());
+    // closed: the lock it left, and gate's Studio on a, don't hold it
+    sys::kill_proven(person);
+    until("the person's Studio is closed", 5, || gone(person));
+    let (code, v) = home.gate(&["copy", "rm", "rm-b"]);
+    assert_eq!((code, &v["removed"]), (0, &json!(true)), "{v}");
+    a.assert_lives();
+    assert_eq!(home.gate(&["studio", "down", "a"]).0, 0);
+    home.done();
+}

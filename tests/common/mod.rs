@@ -72,6 +72,7 @@ impl Drop for Watch {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unused_imports)]
 pub use mac::Watch;
 
 /// [`Watch`] on kqueue. The calls are declared here: the tests have no `libc`.
