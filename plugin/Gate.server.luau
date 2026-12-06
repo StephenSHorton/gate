@@ -3229,7 +3229,11 @@ function Models.read(forSession: string, job: number, kind: string, units: { any
 		end
 	end
 	local settled = Models.settleAll(roots)
-	for k, root in roots do
+	for k = 1, #units do
+		local root = roots[k]
+		if not root then
+			continue
+		end
 		local u = units[k]
 		local ok, r = pcall(function()
 			local bytes = settled[k]

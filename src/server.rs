@@ -2408,7 +2408,9 @@ impl Gate {
 
     fn push_snapshot(&self, target: &Target, dry_run: bool, client_gate: Option<&str>) -> Result<PushSnapshot, (u16, Value)> {
         if !dry_run {
-            if let Some(j) = self.jobs.get(target) {
+            // a models read in the slot lets the push plan: `queue_model_read` waits on the same
+            // read or refuses, and `install` refuses while the slot is held
+            if let Some(j) = self.jobs.get(target).filter(|j| j.world.as_ref().is_none_or(|w| !w.models)) {
                 return Err(retry(format!("push {} to {target} is still being applied", j.id)));
             }
         }
@@ -3455,8 +3457,10 @@ mod model_read_tests {
         let p = |n: &str| vec!["ReplicatedStorage".to_string(), n.to_string()];
         let paths = vec![p("A"), p("B")];
         let first = g.queue_model_read(&snap, &paths).unwrap();
-        // the push that gave up on it pushes again: the same job, sent or not
-        assert_eq!(g.queue_model_read(&snap, &paths).unwrap(), first);
+        // the push that gave up on it pushes again: its snapshot isn't refused, it gets the same
+        // job, sent or not
+        let again = g.push_snapshot(&t, false, None).unwrap();
+        assert_eq!(g.queue_model_read(&again, &paths).unwrap(), first);
         g.jobs.get_mut(&t).unwrap().sent_session = Some("s1".into());
         assert_eq!(g.queue_model_read(&snap, &paths).unwrap(), first);
         // another read, or one sent to another Studio session: the slot is busy
@@ -3465,6 +3469,11 @@ mod model_read_tests {
         assert_eq!(busy(g.queue_model_read(&snap, &[p("B"), p("A")])), format!("job {first} to {t} is still being applied"));
         g.jobs.get_mut(&t).unwrap().sent_session = Some("s0".into());
         assert!(busy(g.queue_model_read(&snap, &paths)).contains("still being applied"));
+        // a push that needs no read plans, but isn't installed while the read holds the slot
+        let plan = deliver::PlanOut::default();
+        let route = Route { target: t.clone(), project: PathBuf::new(), test: false };
+        let (code, v) = g.install(&again, route, plan);
+        assert_eq!((code, v["error"].as_str().unwrap_or("")), (409, format!("push {first} to {t} is still being applied").as_str()));
         // a failed one is never waited on
         g.jobs.get_mut(&t).unwrap().sent_session = None;
         g.jobs.get_mut(&t).unwrap().state = JobState::Failed;

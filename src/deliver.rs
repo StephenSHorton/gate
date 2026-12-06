@@ -368,7 +368,7 @@ fn plan_model(
     // person's edit of one would go with it, unseen)
     if let Some(b) = below {
         return Err(format!(
-            "Studio has {b}, which gate tracks, inside the {} at {dotted}; replacing it with the model from {file} would destroy that too. This push deletes what gate wrote there that nobody edited (inside a $path); push again after. Whatever stays is listed under kept: ask the person to delete it or move it out in Studio",
+            "Studio has {b}, which gate tracks, inside the {} at {dotted}; replacing it with the model from {file} would destroy that too. A push deletes what gate wrote there that nobody edited (inside a $path; a land does with --partial, or once main is without the model file), then push the model again. Whatever stays is listed under kept: ask the person to delete it or move it out in Studio",
             r.class
         ));
     }
@@ -3065,7 +3065,7 @@ mod tests {
         let l = with_folders(l, &[(1, "ReplicatedStorage.TS", true, false)]);
         assert_eq!(model_reads(&d, &l, PushOpts::default()), vec![v("ReplicatedStorage.TS.Shelf")]);
         let r = reads(&[("ReplicatedStorage.TS.Shelf", ModelRead { class: "Folder".into(), ..read(None, "fnv1", "fp1") })]);
-        let want = "Studio has ReplicatedStorage.TS.Shelf.Other, which gate tracks, inside the Folder at ReplicatedStorage.TS.Shelf; replacing it with the model from src/Shelf.rbxm would destroy that too. This push deletes what gate wrote there that nobody edited (inside a $path); push again after. Whatever stays is listed under kept: ask the person to delete it or move it out in Studio";
+        let want = "Studio has ReplicatedStorage.TS.Shelf.Other, which gate tracks, inside the Folder at ReplicatedStorage.TS.Shelf; replacing it with the model from src/Shelf.rbxm would destroy that too. A push deletes what gate wrote there that nobody edited (inside a $path; a land does with --partial, or once main is without the model file), then push the model again. Whatever stays is listed under kept: ask the person to delete it or move it out in Studio";
         for opts in [PushOpts::default(), ADOPT, FORCE] {
             let p = plan_r(&d, &l, &o, opts, &r);
             assert!(!p.ops.iter().any(|op| matches!(op, Op::Model { .. })), "{:?}", p.ops);
