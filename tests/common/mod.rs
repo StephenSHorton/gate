@@ -3,7 +3,6 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// The fake Studio's process name.
 pub fn fake_name() -> String {
@@ -56,7 +55,7 @@ impl Watch {
         Watch(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.expect("open process to watch"))
     }
 
-    pub fn exited_within(&self, timeout: Duration) -> bool {
+    pub fn exited_within(&self, timeout: std::time::Duration) -> bool {
         use windows::Win32::Foundation::WAIT_OBJECT_0;
         use windows::Win32::System::Threading::WaitForSingleObject;
         unsafe { WaitForSingleObject(self.0, timeout.as_millis() as u32) == WAIT_OBJECT_0 }
