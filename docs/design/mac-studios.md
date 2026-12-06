@@ -10,7 +10,7 @@ Goal: `gate studio up`/`down` and `gate test` work on a Mac as they do on Window
 
 Windows behaviour doesn't change.
 
-How to read the claims: **[R]** read in this repo (file:line at 4197c81) or in the libc 0.2.191 source; **[S]** from the research notes for this design (Apple, XNU or Roblox pages), not read again; **[I]** inferred. Nothing here was run on a Mac.
+How to read the claims: **[R]** read in this repo (file:line at 4197c81) or in the libc 0.2.191 source; **[S]** from the research notes for this design (Apple, XNU or Roblox pages), not read again; **[W]** read for the review of this design, with its URL; **[I]** inferred. Nothing here was run on a Mac.
 
 ## 1. What Windows gives for free
 
@@ -42,7 +42,11 @@ gate serve --socket pair-- gate __hold (own session) --parent of-- RobloxStudio 
 
 **Why a process and not threads in serve:** only something outside serve can act after a SIGKILL of serve. It also makes handover simple, and gives the AppKit calls the main run loop they need [S].
 
-**Cheap under the Studios lock.** `tick`, `list` and `stop` call `StudioJob` while holding a lock the plugin heartbeat needs (studios.rs [R]). A reader thread per job keeps the holder's last report in memory, so `is_alive`, `processes`, `exit_code` and `exit_time` only read it, and `memory` is one system call per pid. Only `launch`, `kill`, `wait`, `hand_off` and `take_back` wait for an answer, each with a limit.
+**Cheap under the Studios lock.** `tick`, `list` and `stop` call `StudioJob` while holding a lock the plugin heartbeat needs (studios.rs [R]). A reader thread per job keeps the holder's last report in memory, so `processes` only reads it and `memory` is one system call per pid. `is_alive` is a live check in serve, as on Windows: one read of the pid's start time and state, so a Studio is never called alive after it died. `exit_code` and `exit_time` of a dead Studio wait up to 1 s, once per job, for the holder's report (the real exit time matters: the settings guard judges writes by it); past that they are unknown, which callers already handle. The holder watches Studio with kqueue, so that report is normally immediate. `launch`, `kill`, `kill_process`, `wait`, `hand_off` and `take_back` wait for an answer, each with a limit; `stop` already waits under this lock today (up to 10 s, studios.rs [R]).
+
+`kill_process` asks the holder, which walks the tree afresh before it decides whether the pid is one of its own, so a child born since the last look is not refused.
+
+**Exit codes.** A normal exit gives its code. A Studio gate killed gives 1, as on Windows. Any other signal gives 128 + the signal.
 
 **Launch route** (M1 picks):
 
@@ -53,7 +57,7 @@ gate serve --socket pair-- gate __hold (own session) --parent of-- RobloxStudio 
 
 | Alternative | Why not |
 |---|---|
-| signal handlers in serve | can't see SIGKILL; the socket covers every death, so handlers would only add a second path to get wrong |
+| signal handlers in serve | can't see SIGKILL; the holder's two ties (3.2) cover every death, so handlers would only add another path to get wrong |
 | `open -n -g -j` from the shell | gives no pid [I]; B is the same thing with one |
 | AppleScript or Accessibility to hide | needs a privacy grant, so a prompt [S] |
 | a launchd agent as a permanent reaper | leaves something installed on the Mac; section 3.4 covers most of what it would |
@@ -65,68 +69,89 @@ gate serve --socket pair-- gate __hold (own session) --parent of-- RobloxStudio 
 
 ### 3.1 Starting
 
-1. Serve makes a socket pair and spawns the holder with one end as its stdin. Every other fd is close-on-exec. The holder calls `setsid`, so a terminal's Ctrl-C or hang-up reaches neither it nor Studio.
-2. The holder checks that its gate version is serve's (after a binary swap, an old serve would start a new holder) and that it runs in a logged-in desktop session, not bare SSH. Otherwise it answers with an error and exits.
-3. It creates the record (section 4) and takes its lock.
-4. It spawns Studio **suspended**, in its own process group, with every other fd closed: `POSIX_SPAWN_START_SUSPENDED`, `POSIX_SPAWN_SETPGROUP`, `POSIX_SPAWN_CLOEXEC_DEFAULT`, all in libc [R]. It writes pid and start time to the record, syncs it, sets the priority, then sends SIGCONT. This is the Windows order (suspended, into the job, resumed). That Studio tolerates a suspended start is [I].
+1. Serve makes a random 128-bit key and a socket pair, and spawns the holder with one end as its stdin. It tells it the key, the record folder and copy (section 10), and serve's own pid and start time. The holder calls `setsid`, so a terminal's Ctrl-C or hang-up reaches neither it nor Studio.
+2. The holder checks that its gate version is serve's (after a binary swap, an old serve would start a new holder) and that it runs in a logged-in desktop session, not bare SSH. Otherwise it answers with an error and exits. It starts the guard thread (3.2).
+3. It creates `<key>.lock` and locks it, checks that the open file and the path are still the same inode (else it fails the launch), and only then writes the record (section 4).
+4. It spawns Studio **suspended**, in its own process group: `POSIX_SPAWN_START_SUSPENDED`, `POSIX_SPAWN_SETPGROUP`, `POSIX_SPAWN_CLOEXEC_DEFAULT`, all in libc [R]. Explicit file actions open `/dev/null` as 0, 1 and 2; everything else is closed, the record lock included. `GATE_STUDIO_KEY=<key>` is in its environment. The holder writes pid and start time to the record, syncs it, sets the priority, then sends SIGCONT. This is the Windows order (suspended, into the job, resumed). That Studio tolerates a suspended start is [I].
 5. It answers `started {pid, created}`. Serve waits 5 s at most; past that it closes the socket, so the holder kills what it has, and reports a failed launch.
 
-The last fd rule matters most: if Studio inherited the holder's end or serve's, end-of-file would never arrive.
+Why the fd rules: Studio writes verbose logs to stdout when launched from a command line [W: https://create.roblox.com/docs/studio/cli.md], and with 0 to 2 closed, the next files it opened could get those numbers and receive that text [I]. If Studio inherited the record lock, "lock taken" would outlive the holder.
 
-Route B replaces step 4: NSWorkspace gives the pid after Studio has started, so there is a moment with no pid in the record. A holder killed in that moment leaves a Studio gate can't prove is its own, and gate then only reports it.
+**A holder killed between the spawn and the pid's write** leaves a suspended Studio and a record without a pid. The sweep then looks for a process of ours whose environment holds the key and that started after the record was made (section 7); when serve lives, it runs that for this one record at once. Route B has the same moment, since NSWorkspace gives the pid only after Studio started, and the same answer. macOS shows another process's environment unless that program is code-signing "restricted" [W: `sysctl_procargsx`, https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c]. Whether Studio is restricted is M4; if so, the gap stays (3.4). The fake can't answer that.
 
 ### 3.2 Dying
 
-The rule, in the holder: **end-of-file on the socket means kill the tree, then exit**, unless the Studio was handed over. The kernel closes a dead process's sockets, so this needs no cooperation from serve.
+The rule, in the holder: **serve gone means kill the tree, then exit**, unless the Studio was handed over. Two independent ties say serve is gone, and either one is enough:
+
+- **end-of-file on the socket**, which the kernel gives whatever killed serve;
+- **serve's exit**, by kqueue (`EVFILT_PROC`, `NOTE_EXIT`) on its pid. After registering, the holder checks that the pid still has serve's start time, so a serve that died first is seen too.
+
+Two, because end-of-file alone can be held back. macOS has no atomic close-on-exec for a socket pair: Rust makes the pair, then sets the flag [W: `new_pair`, https://github.com/rust-lang/rust/blob/stable/library/std/src/sys/net/connection/socket/unix.rs]. A git started from another thread in that instant (server.rs:773, mirror.rs:23 [R]) inherits an end, and one that outlives serve keeps it open [I]. For the same reason serve watches each holder's exit by kqueue as well as by end-of-file.
+
+**The guard thread.** Both ties, the deadline, SIGTERM, the tree walk, the memory cap and the kill run on a thread of the holder that never calls AppKit or CoreGraphics, so a hung window-server call can't delay them. The main thread only hides. If it hasn't finished a look for 10 s of awake time (a clock that stops in sleep), the guard thread kills the Studio: "gate couldn't watch its window".
 
 | What dies | What ends the Studios |
 |---|---|
 | `gate serve stop` | `stop_all`, as today |
-| Ctrl-C, closed terminal, SIGTERM, panic, crash, **kill -9 of serve** | end-of-file in each holder |
-| the holder, by SIGTERM (logout, `pkill gate`) | its handler kills the tree first |
-| **kill -9 of the holder** | serve sees end-of-file and kills the tree by proven identity |
+| Ctrl-C, closed terminal, SIGTERM, panic, crash, **kill -9 of serve** | either tie, in each holder |
+| the holder, by SIGTERM (`pkill gate`) | its handler kills the tree first |
+| **kill -9 of the holder** | serve sees it and kills the tree by proof (or by the key, 3.1) |
 | **kill -9 of both at once** | the next sweep (3.4) |
 | Studio itself | the holder reports code and time, kills what is left of the tree, and exits |
+| **logout, restart, shutdown** | the holder, on the will-power-off notice (below); **unproven** |
 
 As on Windows, an unclean death leaves the registry and test places for the next serve start to tidy.
 
-**The kill** is SIGKILL only: the settings guard relies on a killed Studio writing nothing (studios.rs:764-766 [R]), and a polite quit could show a save dialog. The holder kills the group's members and every remembered descendant, each after its identity check, and repeats until a pass finds none. It kills the tree even when Studio itself is already dead. If the holder doesn't confirm within 2 s, serve kills by proven identity itself.
+**Logout is not a SIGTERM.** loginwindow asks apps to quit, an app may answer with a save dialog, and one that doesn't reply for 45 s aborts the logout. Background processes get a quit event and then SIGKILL [W, dated 2016: https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/Lifecycle.html]. So a hidden Studio with unsaved changes could block the person's logout, or close cleanly and write settings, or be reopened visibly at the next login [I]. The holder therefore observes `NSWorkspace.willPowerOffNotification`, posted when the user requests a logout or power-off [W: https://developer.apple.com/documentation/appkit/nsworkspace/willpoweroffnotification], and has the guard thread SIGKILL the tree at once. A cancelled logout costs the running copies. Whether the notice reaches a process with no `NSApplication`, and before Studio is asked to quit, is a spike question; real Studios stay refused until it is answered.
 
-**Descendants.** macOS can't follow forks for us [S]. Every 500 ms the holder lists the group and walks parent pids, and remembers each child's pid and start time, so a child reparented to launchd stays in the set. A child born and reparented between two passes, and outside the group, is missed: M4 says whether Studio makes any.
+**The kill** is SIGKILL only: the settings guard relies on a killed Studio writing nothing (studios.rs:764-766 [R]), and a polite quit could show a save dialog. On route A the holder kills its own child **unconditionally, with no proof**: it is the parent and hasn't reaped it, so neither the pid nor the process group's number can be reused [I]. So it signals the pid and the whole group. Remembered descendants outside the group, and everything on route B, need the proof of section 4. It repeats until a pass finds none, also when Studio itself is already dead. If the holder doesn't confirm within 2 s, serve kills by proof itself.
+
+**Descendants.** macOS can't follow forks for us [S]. Every 500 ms the guard thread lists the group and walks parent pids, and remembers each child's pid and start time, so a child reparented to launchd stays in the set. A child born and reparented between two passes, and outside the group, is missed: M4 says whether Studio makes any.
 
 ### 3.3 Handover between serves
 
 The `Handoff` struct stays as it is, so the Windows code and its JSON don't change: on a Mac `created` holds the start time in microseconds and `job_handle` is 0. The holder is found from pid and `created`, through the record.
 
-- **`hand_off`**: the holder opens a named socket (mode 0600), writes its path and a random token to the record, starts a **10 minute** deadline, and from then on ignores end-of-file.
+- **`hand_off`**: the holder opens a named socket (mode 0600), writes its path and a random token to the record, starts a **10 minute** deadline, and drops both ties to serve.
 - **`take_back`** cancels exactly that.
-- **`adopt`**: connect, send the token. The holder refuses a second adopter, closes the named socket, and is tied to the new serve. The holder never stopped being Studio's parent, so children, hiding and the exit code all survive adoption.
+- **`adopt`**: connect, send the token. The holder refuses a second adopter, closes the named socket, and is tied to the new serve both ways (its pid is watched from then on). Its answer carries a fresh tree walk. The holder never stopped being Studio's parent, so children, hiding and the exit code all survive adoption.
+- **Refused** (copy removed, unknown wire version, command-line mismatch): the sweep that follows adoption ends it at once (section 7), as on Windows.
 - **Nobody comes**: at the deadline the holder kills the Studio. Windows keeps a handed-over Studio until the next serve; on a Mac that would break rule 2.
 
 A Unix socket path holds at most 104 bytes [R: `sun_path` in libc], and a test home under `/private/var/folders` can pass that. So sockets are `gate-<8 hex>.sock` in the per-user temp folder, never under `~/.gate`.
 
-A new serve may meet an older gate's holder. Messages carry a wire version; a holder whose version the serve doesn't know is refused, and its Studio ends at the deadline.
+A new serve may meet an older gate's holder. Messages carry a wire version; a holder whose version the serve doesn't know is refused.
 
-### 3.4 The gap that stays
+### 3.4 The gaps that stay
 
-`kill -9` of serve **and** a holder together (`pkill -9 gate` does it) leaves that Studio running until a sweep. Windows has no such gap. To keep it short, the sweep also runs at the start of every `gate studio`, `gate copy` and `gate test` command when no serve holds `copies-serve.lock`. A Studio whose holder lives is never swept, so this is safe during a handover.
+Windows has none of these. Each leaves a Studio running until a sweep, or longer where it says so:
+
+- **`kill -9` of serve and a holder together** (`pkill -9 gate` does it): until any sweep.
+- **A stopped or wholly hung holder whose serve also dies**: until the next serve starts, since only that one may kill a live holder (section 7).
+- **A holder killed before the pid is written**, if Studio's environment can't be read (3.1): a stopped Studio until someone kills it by hand. Gate reports it if it can see its command line.
+
+To keep the first short, a sweep also runs at the start of every `gate studio`, `gate copy` and `gate test` command. It touches only records whose lock is free, which is right whether or not a serve runs. It **never tries `copies-serve.lock`**: that lock is taken with one try (studios.rs:164-188) and a serve that misses it runs without copies for good (main.rs:2681-2686 [R]), so a probe could cost a starting serve its copies. Sweeps take turns on their own `studios-sweep.lock`; a CLI command that finds it taken skips its sweep.
 
 ## 4. Identity: the record
 
-One file per Studio, `~/.gate/studios/<key>.json` (random key), written by the holder and readable without a serve:
+One file per Studio, `~/.gate/studios/<key>.json`, written by the holder and readable without a serve:
 
 ```json
-{"v": 1, "copy": "shelf", "file": "/Users/x/.gate/copies/shelf/gate-shelf.rbxl",
- "exe": "/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio",
+{"v": 1, "key": "9f3c...", "copy": "shelf", "file": "/Users/x/.gate/copies/shelf/gate-shelf.rbxl",
+ "at": 1796500000100000,
  "pid": 4711, "created": 1796500000123456, "children": [{"pid": 4720, "created": 1796500031000001}],
- "holder": 4710, "handover": null}
+ "holder": {"pid": 4710, "created": 1796500000090000}, "handover": null}
 ```
 
-The holder keeps an exclusive lock on `<key>.lock` (a separate file, since the record is replaced by rename) for its whole life, and deletes both once the tree is dead. **Lock taken: a holder owns this Studio. Lock free: the holder died.** The kernel decides, so it can't be stale.
+The holder keeps an exclusive lock on `<key>.lock` (a separate file, since the record is replaced by rename) for its whole life. **Lock taken: a holder lives** (perhaps hung). **Lock free: the holder died.** The kernel decides, so it can't be stale.
 
-**Proof.** Gate may signal a pid only if a record names it (as main or child) and, read right before the signal, its user is ours, its start time equals the record's to the microsecond (`proc_pidinfo` [S]), and, for the main process, its executable path equals the record's. Any read that fails means no signal.
+The order that keeps this true: the lock is made and taken **before** the record is written (3.1). Anyone else judges or deletes a record only while holding its lock, re-reads the record after taking it, and unlinks the record first, the lock file second. The holder does the same once the tree is dead.
 
-**Pid reuse.** On route A the main pid can't be reused while the holder lives: the holder is the parent and reaps Studio only after the whole tree is dead, so the pid stays taken by the zombie [I]. Everywhere else the start time decides. What remains is the instant between check and signal. A zombie counts as dead.
+**Proof.** Gate may signal a pid only if a record names it (main, child or holder) and, read right before the signal, its user is ours and its start time equals the record's to the microsecond (`proc_pidinfo` [S]). A read that fails means no signal, and the record stays. Two cases need no such proof: the holder's own un-reaped child (3.2), and a process whose environment holds a record's key (3.1).
+
+The executable path is deliberately **not** part of it. macOS rebuilds the path from the live file and looks it up again, returning an error when that fails [W: `proc_pidpathinfo_internal`, https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/proc_info.c]. A Studio update that replaced the app while copies ran could then make gate unable to kill its own Studio [I], and after a start-time match the path adds almost nothing.
+
+**Pid reuse.** On route A the main pid can't be reused while the holder lives: it reaps Studio only after the whole tree is dead, so the pid stays taken by the zombie [I]. Everywhere else the start time decides. What remains is the instant between check and signal. A zombie counts as dead.
 
 A matching command line is **never** proof: the person may have opened the copy file themselves. Nor is being hidden: the person may have pressed Cmd-H.
 
@@ -134,23 +159,26 @@ A matching command line is **never** proof: the person may have opened the copy 
 
 **Starting hidden.** Route A with `--background`, then `NSRunningApplication.hide()` as soon as the app registers. `--background` promises no focus theft, not an invisible window [S], so M1 must look for a flash.
 
-**Staying hidden.** The holder looks every 100 ms while booting and every 500 ms after. It asks two things: does any tracked pid own an on-screen window (`CGWindowListCopyWindowInfo`, on-screen only; owner pids need no privacy grant [I]), and is one of them the frontmost app. The holder turns its main run loop between looks, since AppKit's values only refresh then [S]. It never creates an `NSApplication`, so it has no Dock icon itself [I].
+**Staying hidden.** The holder looks every 100 ms while booting and every 500 ms after. It asks three things: does any tracked pid own an on-screen window (`CGWindowListCopyWindowInfo`, on-screen only; owner pids need no privacy grant [I]); is one of them the frontmost app; and does any say `isHidden` is false. The third catches a Studio that unhid itself on another Space or behind a full-screen app, where the on-screen list probably leaves it out [I]. The holder turns its main run loop between looks, since AppKit's values only refresh then [S]. It never creates an `NSApplication`, so it has no Dock icon itself [I].
 
-**If a Studio shows anyway**, a pure state machine (`hide::step`) fed those two answers decides:
+**If a Studio shows anyway**, a pure state machine (`hide::step`) fed those answers decides:
 
 | Seen | The holder |
 |---|---|
+| not hidden, but neither on screen nor frontmost | calls `hide()` at every look; doesn't count as shown |
 | on screen or frontmost | calls `hide()` at once, and again at every look; serve logs a warning and counts it as `shown` in `gate copy list` |
 | still on screen after 2 s of hiding | kills it: "its window wouldn't stay hidden" |
 | shown 3 separate times in 60 s | kills it, same reason |
 
 A Studio killed for showing isn't booted again by itself. After the **second** such kill in one serve, `studio up` and `gate test` refuse until serve restarts (409, no `retry`): "gate can't keep Studio hidden on this Mac". Watching detects a window; it can't prevent a flash shorter than one look.
 
-**The routing danger.** macOS may hand a double-clicked `.rbxl` or an "Edit in Studio" link to a running instance, perhaps gate's hidden one [I]. The person would then work in a Studio that gate hides and kills. The table above isn't safe in that case, so if M1 sees it, real Studios stay refused (section 12).
+**The routing danger.** By default macOS opens the already running app instead of a new instance [W: https://developer.apple.com/documentation/appkit/nsworkspace/openconfiguration/createsnewapplicationinstance]. So with only gate's hidden Studio running, the person's ordinary ways in (Dock icon, Spotlight, Finder on the app, a double-clicked `.rbxl`, an "Edit in Studio" link) may all land in gate's copy, which gate hides and, on the third try, kills: **the person couldn't open Studio while copies run**. That an exec-started Studio counts as the running instance is [I]. M1 tests each way; if any one lands in gate's Studio, real Studios stay refused (section 12).
+
+A way out to try in the spike only: when gate's Studio is activated, the holder hides it and opens a new instance for the person (`createsNewApplicationInstance`). It can't tell a Dock click from a Cmd-Tab, can't forward the file or link, and is gate opening a window, so it needs Stephen's yes.
 
 **A hidden Studio may still have a Dock icon and a Cmd-Tab entry** [I, M1]. Clicking one shows the copy and the holder hides it again. Whether the icons are acceptable is Stephen's call.
 
-**Until M1 and M2 pass, real Studios are refused.** On macOS `launch` accepts only an executable that isn't inside an `.app` (the fake). A real one gets `MAC_UNPROVEN`: "hidden Studios on macOS aren't proven yet: gate starts none on this Mac, so no window can show. Run this on the Windows PC." Lifting that is phase 3's first commit, so everything else can merge before it.
+**Until every condition of phase 3 (section 14) is met, real Studios are refused.** On macOS `launch` accepts only an executable that isn't inside an `.app` (the fake). A real one gets `MAC_UNPROVEN`: "hidden Studios on macOS aren't proven yet: gate starts none on this Mac, so no window can show. Run this on the Windows PC." Lifting that is phase 3's first commit, so everything else can merge before it.
 
 ## 6. Memory and CPU
 
@@ -158,11 +186,11 @@ A Studio killed for showing isn't booted again by itself. After the **second** s
 
 **Free RAM** (`free_ram_mb`): `(free - speculative + file-backed + purgeable) * page size` from `host_statistics64`, which is about what the system can give without compressing or swapping an app [I]. Not `kern.memorystatus_level` and not "active + inactive": both count memory apps are using [S], so admission would be far too generous. The page size is read, never assumed.
 
-**Pressure:** a second check, on starting only. When `kern.memorystatus_vm_pressure_level` isn't normal, `up` answers 409 `retry`, `waitingFor: memory`. It stops nothing that runs.
+**Pressure:** a second check, on starting only. When `kern.memorystatus_vm_pressure_level` isn't normal, `up` answers 409 `retry`, `waitingFor: memory`. It stops nothing that runs. It is a field of `Config` beside `free_ram`: `Config::new` always says normal (so in-process tests don't depend on the Mac), `Config::load` sets the real one. Like the RAM check, it is off when `minFreeAfterLaunchMb` and `launchEstimateMb` are both 0.
 
 **The cap:** the holder checks each process's footprint every 500 ms and kills one over `processMemoryCapMb`. It can overshoot by one look. Serve's watchdog (`runner::watchdog`, its floors and what it stops first) works unchanged.
 
-**Why it died:** a Studio its holder killed (cap, shown) must not read as "exited by itself", which would also let the settings guard blame it for writes. `runner::ended_why(&job) -> Option<String>` gives the reason to `Studios::reap` and `stop`; on Windows it is always `None`.
+**Why it died:** a Studio its holder killed (cap, shown, logout, unwatched window) must not read as "exited by itself", which would also let the settings guard blame it for writes. `runner::ended_why(&job) -> Option<String>` gives the reason to `Studios::reap` and `stop`; the holder sends it before the signal; on Windows it is always `None`.
 
 **Default budget.** Today's defaults want 12.5 GB free for a first Studio (4608 MB + 8192 MB, `Budget::default` in runner.rs [R]), so a 16 GB Mac would almost never start one. On macOS `Config::load` starts from the Mac's RAM instead: headroom = RAM / 8, kept between 2 and 8 GB; soft floor 3/4 and hard floor 1/2 of that; the rest as on Windows until M4 has numbers. A 16 GB Mac then needs 6.5 GB free. `~/.gate/budget.json` still overrides.
 
@@ -170,14 +198,25 @@ A Studio killed for showing isn't booted again by itself. After the **second** s
 
 ## 7. The orphan sweep
 
-On macOS `Studios::sweep` walks the **records**, not command lines, so it works even if Studio's arguments name no file (M4):
+On macOS `Studios::sweep` walks the **records**, not command lines, so it works even if Studio's arguments name no file (M4). Two sweeps, one rule for what is dead:
 
-| The record | The sweep |
+| The record's lock | CLI sweep (3.4) | Serve start |
+|---|---|---|
+| free | judge it, holding the lock | the same |
+| taken, a holder this serve adopted | skip | skip |
+| taken, any other holder | skip | a leftover: wait 3 s for the lock, then SIGKILL the **proven** holder (pid, user, start time), take the lock and judge it. Not provable, or the lock stays taken: keep and report |
+
+Serve may do that because it owns `copies-serve.lock` and has finished adopting, so no other serve can own a holder of this home. That covers hung and stopped holders and refused adoptions.
+
+**Judging** takes the main process and each child separately, main dead or not:
+
+| The process | The sweep |
 |---|---|
-| lock taken | a live holder: skip |
-| lock free, pid proven (section 4) | kill it and its proven children; `killed: true` |
-| lock free, no such process any more | delete the record |
-| lock free, no pid in it (the holder died while starting) | delete the record, kill nothing |
+| proven (section 4) | kill it; `killed: true` |
+| gone, or the pid has another start time | drop it from the record |
+| can't be read | keep it and report it: the next sweep tries again |
+
+A record with no pid is judged by its key instead: kill a process of ours whose environment holds it and that started after the record's `at`. If processes can't be listed, keep the record. The record is deleted only when nothing in it is left.
 
 Then every other running Studio whose command line names a `gate-*.rbxl` is **reported, never killed**: `killed: false`, with "gate has no record of starting it; close it by hand".
 
@@ -185,7 +224,7 @@ The order at serve start stays adopt, reset, sweep, remove stale tests (main.rs 
 
 ## 8. Settings, logs, files
 
-**Settings guard:** off on macOS until M5, as it is today (its folder is Windows-only: `Config::load` in studios.rs [R]). The exposure is small: gate always kills, and a killed Studio writes nothing on Windows. If M5 finds XML files as on Windows, set the folder and, off Windows only, re-read a file until its size, time and bytes agree twice: a read during a write can succeed on macOS with half a file [I], and a torn snapshot must never be put back. A preferences **plist is never restored by its bytes**: macOS caches those in a daemon [I].
+**Settings guard:** off on macOS until M5, as it is today (its folder is Windows-only: `Config::load` in studios.rs [R]). That isn't safe by itself: "a killed Studio writes nothing" was checked for Windows's XML files (settings_guard.rs:20-22 [R]), while macOS preferences go to a daemon as they are set, so a kill may not undo them [I]. So **M5 is a condition of real Studios**: compare Studio's preference domain and settings files before and after a hidden run ended by SIGKILL, with the person's Studio open and then closed. If anything the person set changes, real Studios stay refused until it is guarded per key or Stephen says yes. Worth trying in the spike: `CFFIXED_USER_HOME` for the copy's Studio, if sign-in and the plugin survive it. If M5 finds XML files as on Windows, set the folder and, off Windows only, re-read a file until its size, time and bytes agree twice: a read during a write can succeed on macOS with half a file [I], and a torn snapshot must never be put back. A preferences **plist is never restored by its bytes**: macOS caches those in a daemon [I].
 
 **Logs:** `Config::logs` gets the Mac folder from M5 (probably `~/Library/Logs/Roblox` [S]). Until then a boot timeout shows no log tail.
 
@@ -208,7 +247,10 @@ No code of its own. The run makes its place, calls `Studios::up`, pushes over HT
 
 Timings to watch: the 45 s boot and 30 s stuck limits depend on the plugin's `task.wait` loops, which App Nap could slow [I, M2].
 
-Multiplayer tests start more Studios. If macOS starts those through launchd (M4) they are in no group or tree of gate's, so gate could neither hide nor kill them. Then the skill rules multiplayer tests out in Mac copies; gate doesn't guess at pids.
+**Multiplayer tests** start more Studios, and Studio starts those itself, so they get neither `--background` nor gate's hidden launch. In the tree, each may show with focus before the next look, and several could trip the three-shows kill. Started through launchd, gate could neither hide nor kill them. So M1/M4 start a local server with 2 clients from a hidden Studio and watch. Until that shows all of them hidden and in the tree:
+
+- **In the tree:** the holder of a **real** Studio kills any further Studio process on sight: "multiplayer tests aren't available in Mac copies". A window can still flash, so this too needs Stephen's yes. The fake's children are left alone: the opened tests need them. If ordinary Play starts Studio processes on a Mac (M4), this can't be used.
+- **Through launchd:** gate can't enforce anything, and a sentence in the skill isn't enforcement. Real Studios then need **Stephen's explicit yes**.
 
 ## 10. Module layout
 
@@ -220,11 +262,20 @@ Multiplayer tests start more Studios. If macOS starts those through launchd (M4)
 | `mac/src/{record,hide,wire,tree,mem}.rs` | pure, compiled on **every** OS: proof rules, hide state machine, holder states and messages, descendant set, free-RAM sum and argument parsing |
 | `mac/src/{sys,hold,job}.rs` | `cfg(target_os = "macos")`: system calls, the holder, the client |
 | `src/runner/mac.rs` (new) | glue only: `launch`, `adopt`, `StudioJob` and the free functions, in gate's types |
-| `src/runner.rs` | `mod mac` on macOS; the stub and the test `off_windows_every_call_says_windows` narrow to neither Windows nor macOS. New small functions whose Windows body is today's behaviour: `studio_exe()` (Mac: newest of `/Applications` and `~/Applications/RobloxStudio.app`), `STUDIO_PROCESS` (Mac: `RobloxStudio`, M4), `ended_why()`, `memory_pressure()`, `Budget::for_mac()` |
-| `src/studios.rs` | calls those; the Mac sweep body; the Mac half of `up`'s lock check; the "hidden desktop" wording per OS |
+| `src/runner.rs` | `mod mac` on macOS; the stub and the test `off_windows_every_call_says_windows` narrow to neither Windows nor macOS. Plumbing (below). New small functions whose Windows body is today's behaviour: `studio_exe()` (Mac: newest of `/Applications` and `~/Applications/RobloxStudio.app`), `STUDIO_PROCESS` (Mac: `RobloxStudio`, M4), `ended_why()`, `Budget::for_mac()` |
+| `src/studios.rs` | calls those; `Config`'s pressure check; the Mac sweep body; the Mac half of `up`'s lock check; the "hidden desktop" wording per OS |
 | `src/copies.rs` | the Mac `studio_has_file`; `unix_processes` stays for Linux |
 | `src/main.rs` | the hidden `__hold` subcommand (macOS only); the report line for a Studio with no record; the sweep of 3.4 |
 | `Cargo.toml` | the member, and `gate-mac` as a macOS-only dependency, so the Windows binary links nothing new |
+
+**Plumbing: where the record goes.** Nothing in today's runner API says which gate home or copy a Studio is for; only `Studios` knows (`self.copies.home`), and in-process tests use a temporary home without changing `HOME` (tests/studios.rs:306 [R]). So, in phase 0:
+
+- `LaunchOptions` gains `record_dir: Option<PathBuf>` and `copy: Option<String>` (its only struct literal is in `LaunchOptions::new`, runner.rs:189 [R]). `Studios::launch` sets them; Windows ignores them.
+- `runner::adopt(&Handoff)` stays. A new `runner::adopt_in(&Handoff, record_dir)` is what `Studios` calls; on Windows it calls `adopt`.
+- `studio_has_file` takes the home, from `Copies::remove`, its one caller.
+- On macOS a launch without a `record_dir` is **refused**. Nothing falls back to `$HOME`, so a test can't write into the person's real `~/.gate`.
+
+`list_processes_named` ignores case on macOS, as on Windows. It takes the name from the process's arguments when its path can't be read. Nothing in `src` calls `kill_pid` on macOS.
 
 `NEEDS_WINDOWS` stays, for Linux. `LaunchOptions.desktop` and the `desktop` JSON key stay, as a label without meaning on a Mac.
 
@@ -236,14 +287,17 @@ Multiplayer tests start more Studios. If macOS starts those through launchd (M4)
 
 **PC, pure (`cargo test -p gate-mac`; the last one `cargo test --lib`)**
 
-- `record::tests::a_kill_needs_pid_start_time_user_and_exe`: each one wrong or unreadable refuses.
-- `record::tests::a_record_without_a_pid_authorizes_nothing`
-- `record::tests::a_held_record_is_never_an_orphan`
-- `wire::tests::losing_serve_kills_unless_handed_over`
+- `record::tests::a_kill_needs_pid_start_time_and_user`: each one wrong or unreadable refuses; the executable path plays no part.
+- `record::tests::a_dead_main_with_a_living_child_still_kills_the_child`
+- `record::tests::an_unreadable_process_keeps_the_record`
+- `record::tests::a_record_without_a_pid_authorizes_only_its_key`
+- `record::tests::only_the_owning_serve_may_end_a_live_holder`
+- `wire::tests::losing_serve_kills_unless_handed_over`: end-of-file alone, exit alone, both.
 - `wire::tests::a_handover_nobody_takes_ends_at_its_deadline`
 - `wire::tests::a_second_adopter_or_wrong_token_is_refused`
 - `wire::tests::take_back_ties_it_to_serve_again`
 - `hide::tests::a_shown_studio_is_hidden_at_once`
+- `hide::tests::unhidden_off_screen_is_hidden_and_not_counted`
 - `hide::tests::one_that_stays_on_screen_is_killed`
 - `hide::tests::three_shows_in_a_minute_kill_it_and_two_do_not`
 - `tree::tests::a_reparented_child_stays_and_a_reused_pid_goes`
@@ -257,11 +311,16 @@ Multiplayer tests start more Studios. If macOS starts those through launchd (M4)
 - `ctrl_c_hangup_and_terminate_kill_every_copy_studio`
 - `killing_the_holder_kills_its_studio`
 - `killing_both_leaves_it_to_the_next_sweep`
-- `a_copy_command_sweeps_when_no_serve_runs`
+- `a_child_holding_serves_socket_does_not_keep_the_studio_alive`
+- `the_next_serve_ends_a_stopped_holder` (SIGSTOP, then SIGKILL of serve)
+- `a_holder_killed_before_the_pid_is_written_leaves_nothing` (a test hook stops it there)
+- `a_moved_studio_can_still_be_killed` (renames a copy of the fake while it runs)
+- `a_copy_command_sweeps_a_dead_holders_studio` (and never takes `copies-serve.lock`)
 - `the_sweep_never_kills_a_studio_it_has_no_record_of` (the fake, started by hand on a copy file)
 - `a_record_with_another_start_time_kills_nothing`
 - `a_handed_over_studio_dies_when_no_serve_comes`
-- `studio_inherits_nothing_from_serve` (its open fds)
+- `studio_inherits_nothing_from_serve` (its open fds: 0 to 2 are `/dev/null`, no others of gate's)
+- `a_launch_without_a_record_folder_is_refused`
 - `the_memory_cap_stops_a_runaway_studio`
 - `a_studio_that_keeps_showing_is_stopped_and_the_next_start_refused`
 - `copy_rm_ignores_gates_studios_on_other_copies`
@@ -271,8 +330,14 @@ The fake has no window and never registers as an app [I], so the showing test us
 
 **Mac, existing tests opened up**
 
-- `tests/studios.rs`: all 13, without their CPU-cap asserts; the stray in `serve_starts_lists_stops_and_takes_copy_studios_down_with_it` must be left alone on a Mac.
-- `tests/runner.rs`: `wait_and_exit_code`, `under_the_cap_memory_is_committed_and_reported`, `kill_process_only_touches_its_own_job`, `orphan_sweep_reads_command_lines_and_skips_held_pids`, `free_ram_is_plausible`, `a_handed_off_job_outlives_its_holder_and_is_adopted_whole`. The desktop, priority, CPU-cap and commit-cap tests stay Windows-only.
+- `tests/studios.rs`: all 13, without their CPU-cap asserts and with a test-side kill in place of `runner::kill_pid`; the stray in `serve_starts_lists_stops_and_takes_copy_studios_down_with_it` must be left alone on a Mac.
+- `tests/runner.rs`, which needs its file-wide `cfg(windows)` split and a temporary `record_dir` in `launch_fake`:
+  - `wait_and_exit_code`, `free_ram_is_plausible`: as they are.
+  - `under_the_cap_memory_is_committed_and_reported`: as it is (`Some(1)` is gate's own kill, section 2).
+  - `kill_process_only_touches_its_own_job`: as it is, with the fresh walk of section 2.
+  - `orphan_sweep_reads_command_lines_and_skips_held_pids`: the name from `EXE_SUFFIX` in both cases, a `/nowhere/` path.
+  - `a_handed_off_job_outlives_its_holder_and_is_adopted_whole`: `adopt_in`; without the CPU-cap and priority-class asserts.
+  - The desktop, CPU-cap and commit-cap tests stay Windows-only.
 - The Windows-only tests in `tests/testrun.rs` and `tests/protocol5.rs`, after a fix: both look for `gate-fake-studio.exe`, and `fakes_for` (testrun.rs) turns `/` to `\` on one side only, so on a Mac their "Studio is gone" checks would **pass while checking nothing** [R].
 - Shared helpers: the fake's name from `EXE_SUFFIX`; `Watch` on kqueue; canonical temp folders (`/var` is `/private/var` [I]).
 
@@ -287,7 +352,9 @@ The fake has no window and never registers as an app [I], so the showing test us
 | | a brief flash at launch, no focus change | counts as showing: real Studios stay refused; Stephen decides |
 | | hidden, but with a Dock icon or Cmd-Tab entry | build on; **Stephen's yes** before phase 3 ships |
 | | hiding needs a privacy grant or prompts | **Stephen's yes**; unsigned releases may ask again at each upgrade [I] |
-| | the person's double-click can land in gate's Studio, or gate's launch in theirs | real Studios stay refused: rule 3 can't be met |
+| | any of the person's ways into Studio (section 5) lands in gate's, or gate's launch in theirs | real Studios stay refused: rule 3 can't be met. The way out in section 5 needs **Stephen's yes** |
+| | at logout the notice comes too late or not at all | real Studios stay refused, unless a hidden Studio quits with no dialog, changes no settings and isn't reopened at login |
+| | multiplayer Studios show, or leave the tree | section 9; **Stephen's yes** |
 | | **can't be hidden, or takes focus** | refused: see below |
 | **M2** plugin while hidden | connects and stays under the limits | nothing |
 | | slow (App Nap) | try the per-process argument `-NSAppSleepDisabled YES`; else Mac defaults for `bootTimeoutSecs` and `stuckAfterSecs`. `defaults write` changes the person's own Studio too: **Stephen's yes** |
@@ -298,16 +365,27 @@ The fake has no window and never registers as an app [I], so the showing test us
 | **M4** processes | name and arguments as expected | fills in `STUDIO_PROCESS` and the budget numbers |
 | | arguments name no file | sweep and lifetime unaffected (records). `adopt_handover`'s command-line check (studios.rs:552-560) is skipped on macOS, since the holder's token proves more. `studio_has_file` can't see which file the person's Studio holds, so rule 3 counts each of them |
 | | Studio re-execs or an updater replaces it | same pid: nothing. New pid: refuse to start while an update is pending; a 2020 report has a second start during an update breaking the first [S] |
-| | multiplayer Studios come from launchd | none in Mac copies (section 9) |
+| | multiplayer Studios come from launchd | gate can't enforce anything: **Stephen's explicit yes** (section 9) |
+| | Studio's environment can't be read | the third gap of 3.4 stays |
 | | a footprint that won't fit the Mac | the budget refuses, with numbers; no code change |
-| **M5** files | XML settings as on Windows | guard on, with the torn-read rule |
-| | a plist | unguarded, and docs/agents.md says so |
+| **M5** files | a killed hidden Studio changes nothing the person set | the settings condition is met |
+| | it changes something | refused until guarded per key, or **Stephen's yes** |
+| | XML settings as on Windows | guard on, with the torn-read rule |
+| | a plist | never restored by its bytes; the two rows above decide |
 | | no `<file>.lock` | `up` and `remove` on macOS call `studio_has_file` without it, leaving out rule 3 (else any Finder-opened Studio would block every `copy rm`). A copy file the person opened from Finder can then go unnoticed: documented, **Stephen's yes** |
 | | log folder | `Config::logs` |
 
 **If M1 says a Studio can't be hidden,** gate keeps refusing real Studios on the Mac with a message that says why, and the skill keeps sending Studio cards to the PC. It doesn't minimize, move windows off-screen or wait for an idle person: each shows something sooner or later. Phases 0 to 2 can still merge: they are safe with refusal on, and fix `wait_exit` and `copy rm`. The next thing to try is a **second macOS account, signed in by fast user switching**: its windows belong to another login session, the closest thing macOS has to a hidden desktop [I]. Serve would stay with the person and a small launcher would run there. It needs a second account, a Roblox sign-in in it, and shared access to the copy files, so it is Stephen's decision and its own spike.
 
-**Extra questions for the spike:** can a plain command-line process hide another app with no prompt; does Studio survive a suspended start; is anything drawn between launch and hidden; does Studio make `<file>.lock` and keep it after SIGKILL; what does a double-click on a `.rbxl` do while a hidden Studio runs; how much RAM has the Mac, and how much is normally free.
+**Extra questions for the spike:**
+
+- **Routing,** with only a hidden copy running: the pinned Dock icon, Spotlight, Finder on RobloxStudio.app, a place opened from the start page, a double-clicked `.rbxl`, a `roblox-studio:` link. Which Studio gets each?
+- **Logout:** does `willPowerOffNotification` reach a process with no `NSApplication`, and before Studio is asked to quit; what does a hidden Studio with unsaved changes do; is it reopened at the next login? Needs a logout Stephen agrees to.
+- **Multiplayer:** a local server with 2 clients from a hidden Studio: windows, focus, parent pids. Does ordinary Play start processes?
+- **Spaces:** does a Studio that unhides while the person is in a full-screen app appear in the on-screen list?
+- **Environment:** does `KERN_PROCARGS2` show a running Studio's?
+- **Settings:** the comparison of section 8.
+- **The rest:** can a plain command-line process hide another app with no prompt; does Studio survive a suspended start; is anything drawn between launch and hidden; does Studio make `<file>.lock` and keep it after SIGKILL; how much RAM has the Mac, and how much is normally free.
 
 ## 13. Docs, skill, release
 
@@ -319,13 +397,15 @@ The fake has no window and never registers as an app [I], so the showing test us
 
 | | Who | Files | Done when |
 |---|---|---|---|
-| **0. Seams** | PC | `src/runner.rs`, `src/studios.rs`, `src/copies.rs` (call the new small functions); the test helper fixes of section 11 | "Windows unchanged" (section 11) passes; macOS still refuses |
+| **0. Seams** | PC | `src/runner.rs`, `src/studios.rs`, `src/copies.rs` (the new small functions, the plumbing of section 10, the pressure check); the test helper fixes of section 11 | "Windows unchanged" (section 11) passes; macOS still refuses |
 | **1. Mac layer, pure and typed** | PC | `mac/`, `Cargo.toml` | the PC tests pass; the cross-check was tried and its result written into section 11 |
 | **2. Supervision with the fake** | Mac; the PC re-checks Windows | `src/runner/mac.rs`, `src/runner.rs`, `src/studios.rs`, `src/copies.rs`, `src/main.rs`, `Cargo.toml`, `tests/` | on the Mac, `tests/mac_studios.rs` and the opened tests pass; on the PC, "Windows unchanged". Real Studios still refused |
-| **3. Real Studio** | Mac, after M1, M2, M4 and the yeses in section 12 | lift `MAC_UNPROVEN`; route, names, budget, guard and logs from the answers | live, at a moment Stephen agrees to: up, push, Play, `gate test`, down; `kill -9` of serve; a handover; his own Studio open throughout and untouched; no window or focus change seen |
+| **3. Real Studio** | Mac, after the conditions below | lift `MAC_UNPROVEN`; route, names, budget, guard and logs from the answers | live, at a moment Stephen agrees to: up, push, Play, `gate test`, down; `kill -9` of serve; a handover; his own Studio open throughout and untouched; no window or focus change seen |
 | **4. Docs and release** | the PC writes and tags, the Mac builds its zips | section 13 | 1.2.0 out; SKILL.md:362 changed |
 
 Phases 0 and 1 touch different files and run in parallel with each other and with the spike. Phase 2 needs both, not the spike. In phase 2 the new sweep is committed before, or with, the process list (section 1).
+
+**Conditions for phase 3**, all of them: M1 (hidden, no focus, routing), M2 (plugin works hidden), M4 (processes), M5 (the person's settings survive a killed copy), the logout answer, the multiplayer answer, and every yes of Stephen's that those answers call for.
 
 ## 15. Not in this design
 
