@@ -239,7 +239,17 @@ pub fn machine() -> String {
     std::env::var("GATE_MACHINE")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "unknown".into())
+        .ok()
+        .filter(|n| !n.trim().is_empty())
+        .or_else(host_command)
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// `hostname`'s answer: macOS exports neither COMPUTERNAME nor HOSTNAME to child processes.
+fn host_command() -> Option<String> {
+    let out = std::process::Command::new("hostname").output().ok().filter(|o| o.status.success())?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
 }
 
 /// A fresh id for one land (the lease's identity: user and machine can repeat).
@@ -357,6 +367,12 @@ pub fn parse_ops(v: &Value) -> Result<Vec<RecordOp>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hostname_command_names_this_machine() {
+        let name = host_command().expect("hostname answers");
+        assert!(!name.is_empty() && !name.contains('\n'));
+    }
 
     #[test]
     fn versions_compare_by_number() {
