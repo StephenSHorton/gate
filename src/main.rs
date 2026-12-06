@@ -282,8 +282,8 @@ enum Cmd {
         cmd: SkillCmd,
     },
     /// The place's world (parts, models, terrain-free units) in git: world/units/<id>.rbxm,
-    /// pulled from and pushed into your copy. The shared place takes world through Coord until
-    /// world lands (W4).
+    /// pulled from and pushed into your copy. `gate land` merges units into the shared place;
+    /// world outside units is edited live there under Coord claims.
     World {
         #[command(subcommand)]
         cmd: WorldCmd,
@@ -330,8 +330,8 @@ enum WorldCmd {
         /// Declare only, with this root class, when the copy doesn't have it yet.
         #[arg(long)]
         class: Option<String>,
-        /// Owned by the code: gate land lands it into the shared place (whole), and nobody
-        /// hand-edits inside it there.
+        /// Owned by the code: gate land merges it into the shared place per property, keeping
+        /// live edits that don't clash.
         #[arg(long)]
         owned: bool,
         #[command(flatten)]
