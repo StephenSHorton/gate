@@ -294,6 +294,8 @@ Playtests belong in your copy. Play the shared place only when the check needs i
 
 Lint only what you built, and fix everything it reports before you finish.
 
+**Check what you built:** `gate world pull <unit> && gate view world/units/<unit>.rbxm --shots out --json`, then read `out/iso.png`, `front.png`, `top.png`. Read `approximated` in the JSON first: MeshParts and unions are drawn as their bounding boxes until assets load, so judge layout and size, not looks (docs/agents.md "Seeing what you built").
+
 **`ServerStorage.AgentTools` (`LintGeometry`, `Ground`, `Coord`) and `Style` exist only in places that installed them.** Check with `search_game_tree` or `game.ServerStorage:FindFirstChild("AgentTools")` first. Where they're missing (Test Gate, for one), check geometry by hand in `execute_luau`: for each part or model, raycast down from its bottom (`workspace:Raycast(origin, Vector3.new(0, -50, 0), params)` with your own model excluded) and report the gap between its bottom face and the hit (within 0.2 studs; negative is sunk in); find overlaps with `workspace:GetPartBoundsInBox(part.CFrame, part.Size - Vector3.new(0.05, 0.05, 0.05), params)` (the shrink skips flush neighbours), excluding the part itself. Return the counts and the worst offenders in one table. Pick colours and materials by hand, consistent with what's around them.
 
 - **Neon only for parts that give off light** (attribute `LightSource = true`).

@@ -398,11 +398,9 @@ mod tests {
 
     #[test]
     fn cli_stub_modes_fail_with_exit_1() {
-        for args in [&["m.rbxm", "--info"][..], &["m.rbxm", "--shot", "a.png"][..], &["--status"][..]] {
-            let a = p(args).unwrap();
-            let f = dispatch(&a).unwrap_err();
-            assert_eq!(f.code, EXIT_ERROR);
-            assert!(f.message.contains("isn't built yet"), "{}", f.message);
-        }
+        // --shot/--shots/--info are built (phase 1b); --status waits for 1a.
+        let f = dispatch(&p(&["--status"]).unwrap()).unwrap_err();
+        assert_eq!(f.code, EXIT_ERROR);
+        assert!(f.message.contains("isn't built yet"), "{}", f.message);
     }
 }
