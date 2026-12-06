@@ -205,7 +205,7 @@ gate logout                                  # revoke and forget the sign-in
 - **What gate may do:** `openid profile` (your name), `legacy-asset:manage` (download places), `asset:read` (list their saved versions).
 - **Where tokens live:** Windows Credential Manager or the macOS Keychain, else `~/.gate/token.json`. gate renews the access token by itself; the sign-in lasts 90 days from its last use. Remove gate any time in Roblox Settings > Security, or with `gate logout`.
 - **API keys still work:** without a sign-in, gate uses `ROBLOX_API_KEY` from the environment, else `ROBLOX_API_KEY=...` in `~/.gate/.env`, else the Windows credential `gate-opencloud`. It must be a user key (group keys can't download places) with `legacy-asset:manage` and `asset:read`.
-- **Your own OAuth app:** gate's client id is built in. To use your own, pass `--client-id`, set `GATE_OAUTH_CLIENT_ID`, or put `GATE_OAUTH_CLIENT_ID=<id>` in `~/.gate/config`. The app (Creator Dashboard > OAuth 2.0 Apps) needs the redirect URL `http://localhost:34881/callback` (one per `--port` you use) and the four scopes above. Private apps allow 10 users.
+- **Your own OAuth app:** gate's client id is built in. To use your own, pass `--client-id`, set `GATE_OAUTH_CLIENT_ID`, or put `GATE_OAUTH_CLIENT_ID=<id>` in `~/.gate/config`. The app (Creator Dashboard > OAuth 2.0 Apps) needs the redirect URL `http://localhost:34881/callback` (one per `--port` you use) and the four scopes above. Private apps allow 10 users, and gate's built-in app is private until Roblox reviews it, so past 10 people use your own app.
 
 ## The mirror
 
