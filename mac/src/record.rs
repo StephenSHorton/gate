@@ -4,7 +4,7 @@
 //! and, read right before the signal, the process is this user's and started at exactly the
 //! recorded time. The executable's path and the command line play no part.
 
-use crate::route::Route;
+use crate::route::{Route, OPEN_LIMIT};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -121,6 +121,14 @@ pub fn by_key(rec: &Record, our_uid: u32, procs: &[Keyed]) -> Vec<Id> {
     }
     let ours = |p: &&Keyed| p.key.as_deref() == Some(rec.key.as_str()) && p.uid == our_uid && p.id.created >= rec.at && p.id.pid > 1;
     procs.iter().filter(ours).map(|p| p.id).collect()
+}
+
+/// Whether the Studio of a record without a pid may yet appear: macOS may still be opening the
+/// app (route B) when its holder is already gone. Until it can't, the record stays. `now` is in
+/// microseconds since 1970.
+pub fn may_appear(rec: &Record, now: u64) -> bool {
+    let limit = 2 * OPEN_LIMIT.as_micros() as u64; // twice, to be safe
+    rec.main().is_none() && !rec.route.is_parent() && now < rec.at.saturating_add(limit)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,6 +319,17 @@ mod tests {
         assert_eq!(judge(&no_pid, UID, |_| panic!("no pid to ask about")), Judged::default());
         // Once the pid is known the key authorizes nothing more.
         assert!(by_key(&rec(), UID, &procs).is_empty());
+    }
+
+    #[test]
+    fn a_studio_macos_may_still_open_keeps_its_record() {
+        let no_pid = Record { pid: None, created: None, children: vec![], ..rec() };
+        let limit = 2 * OPEN_LIMIT.as_micros() as u64;
+        assert!(may_appear(&no_pid, no_pid.at) && may_appear(&no_pid, no_pid.at + limit - 1));
+        assert!(!may_appear(&no_pid, no_pid.at + limit));
+        // One whose pid is known is there already, and so is one the holder spawned itself.
+        assert!(!may_appear(&rec(), rec().at));
+        assert!(!may_appear(&Record { route: Route::Exec, ..no_pid.clone() }, no_pid.at));
     }
 
     #[test]

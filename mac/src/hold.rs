@@ -367,7 +367,7 @@ impl Guard {
             } else if let Some((_, since)) = self.dying {
                 // The main thread is still starting it, and will tell. If it never does, the
                 // record without a pid is the next sweep's.
-                if now.saturating_sub(since) > launch::OPEN_LIMIT.as_millis() as u64 + 5_000 {
+                if now.saturating_sub(since) > route::OPEN_LIMIT.as_millis() as u64 + 5_000 {
                     leave(1);
                 }
             }

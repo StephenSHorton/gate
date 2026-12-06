@@ -229,7 +229,7 @@ Serve may do that because it owns `copies-serve.lock` and has finished adopting,
 | gone, or the pid has another start time | drop it from the record |
 | can't be read | keep it and report it: the next sweep tries again |
 
-A record with no pid is judged by its key instead: kill a process of ours whose environment holds it and that started after the record's `at`. If processes can't be listed, keep the record. The record is deleted only when nothing in it is left.
+A record with no pid is judged by its key instead: kill a process of ours whose environment holds it and that started after the record's `at`. If processes can't be listed, keep the record. On route B it is also kept for a minute after `at` while nothing is found, since macOS may still be opening the app (`record::may_appear`); a running serve looks every 500 ms meanwhile. The record is deleted only when nothing in it is left.
 
 Then every other running Studio whose command line names a `gate-*.rbxl` is **reported, never killed**: `killed: false`, with "gate has no record of starting it; close it by hand".
 

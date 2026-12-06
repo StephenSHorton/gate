@@ -37,12 +37,16 @@ pub fn sweep(dir: &Path, who: Sweeper, adopted: &[String]) -> Result<Vec<Swept>,
 }
 
 /// Ends what one dead holder left; a live one's is left alone. For serve, when it sees one of its
-/// holders die.
+/// holders die: on a thread of its own, since it waits for a Studio that may still appear.
 pub fn after_holder(dir: &Path, key: &str) -> Option<Swept> {
-    if !record::path(dir, key).exists() {
-        return None; // it tidied up itself
+    while let Ok(Some(rec)) = record::read(dir, key) {
+        let swept = one(dir, key, Sweeper::Cli, false);
+        if swept.is_some() || !record::may_appear(&rec, sys::now_us()) {
+            return swept;
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
-    one(dir, key, Sweeper::Cli, false)
+    None // it tidied up itself
 }
 
 fn lock_within(path: &Path, wait: Duration) -> Result<Option<File>, String> {
@@ -141,6 +145,9 @@ fn judge(dir: &Path, key: &str) -> Option<Swept> {
             }
         }
         if j.kill.is_empty() && j.keep.is_empty() {
+            if killed.is_none() && record::may_appear(&rec, sys::now_us()) {
+                return None;
+            }
             remove(dir, &rec);
             return killed.map(|id| Swept { killed: true, note: None, ..report(key, Some(&rec), Some(id.pid), String::new()) });
         }

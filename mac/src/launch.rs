@@ -1,7 +1,7 @@
 //! Starting a Studio: the one place that knows how the two routes work ([`Route`]).
 
 use crate::record::Id;
-use crate::route::{self, Route};
+use crate::route::{self, Route, OPEN_LIMIT};
 use crate::screen;
 use crate::sys;
 use crate::wire::{Start, KEY_ENV};
@@ -17,10 +17,6 @@ use std::time::{Duration, Instant};
 
 /// Below normal, like the Windows priority class. Children inherit it.
 const NICE: i32 = 5;
-
-/// How long macOS may take to open an app. Serve stops waiting long before; the holder doesn't,
-/// so it can kill one that comes late.
-pub const OPEN_LIMIT: Duration = Duration::from_secs(30);
 
 pub struct Failed {
     pub why: String,

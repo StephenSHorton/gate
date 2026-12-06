@@ -3,10 +3,15 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Why gate starts no real Studio on a Mac yet (design section 5).
 pub const MAC_UNPROVEN: &str = "hidden Studios on macOS aren't proven yet: gate starts none on this Mac, so no \
 window can show. Run this on the Windows PC.";
+
+/// How long macOS may take to open an app. Serve stops waiting long before; the holder doesn't,
+/// so it can kill one that comes late.
+pub const OPEN_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]

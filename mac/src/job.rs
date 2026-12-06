@@ -182,11 +182,12 @@ fn watch_holder(inner: &Arc<Inner>, dir: PathBuf, wait: impl FnOnce() + Send + '
     let inner = inner.clone();
     let watch = move || {
         wait();
-        sweep::after_holder(&dir, &inner.key);
         let mut st = inner.state();
         st.closed = true;
         st.holder_gone = true;
+        drop(st);
         inner.news.notify_all();
+        sweep::after_holder(&dir, &inner.key);
     };
     // Without this thread end-of-file and the next sweep remain.
     let _ = std::thread::Builder::new().name("studio-holder".into()).spawn(watch);
