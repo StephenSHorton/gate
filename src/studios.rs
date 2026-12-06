@@ -398,7 +398,11 @@ struct RamAlarm {
     warned: Instant,
     /// When it began (ISO), kept across repeats.
     since: String,
+    /// Below the hard floor as of the latest pass (what `level` shows).
     critical: bool,
+    /// Whether the last warning said critical: RAM hovering at the hard floor warns again at
+    /// once only the first time it turns critical, not on every dip.
+    warned_critical: bool,
     /// Free RAM and the message as of the latest watchdog pass.
     free_mb: u64,
     message: String,
@@ -1038,13 +1042,13 @@ impl Studios {
                 );
                 // said at once, again every RAM_ALARM_EVERY, and at once when it turns
                 // critical; the numbers in `ramAlarm` follow every pass
-                let warn = inner.ram_alarm.as_ref().is_none_or(|a| a.warned.elapsed() >= RAM_ALARM_EVERY || (plan.critical && !a.critical));
+                let warn = inner.ram_alarm.as_ref().is_none_or(|a| a.warned.elapsed() >= RAM_ALARM_EVERY || (plan.critical && !a.warned_critical));
                 let since = inner.ram_alarm.as_ref().map(|a| a.since.clone()).unwrap_or_else(|| crate::auth::iso(crate::auth::now()));
-                let warned = match &inner.ram_alarm {
-                    Some(a) if !warn => a.warned,
-                    _ => Instant::now(),
+                let (warned, warned_critical) = match &inner.ram_alarm {
+                    Some(a) if !warn => (a.warned, a.warned_critical),
+                    _ => (Instant::now(), plan.critical),
                 };
-                inner.ram_alarm = Some(RamAlarm { warned, since, critical: plan.critical, free_mb: free, message: message.clone() });
+                inner.ram_alarm = Some(RamAlarm { warned, since, critical: plan.critical, warned_critical, free_mb: free, message: message.clone() });
                 if warn {
                     eprintln!("gate: {message}");
                     self.events.warn(message);

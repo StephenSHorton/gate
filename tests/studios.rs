@@ -684,6 +684,15 @@ fn below_the_hard_floor_the_newest_test_studio_goes_and_serve_warns() {
     let w = warnings(&st);
     assert!(w.iter().any(|t| t.contains("RAM CRITICALLY LOW")), "{w:?}");
     assert_eq!(st.budget()["ramAlarm"]["level"], "critical");
+    // hovering at the hard floor: the level follows, the warning doesn't repeat each dip
+    free.store(5000, Ordering::Relaxed);
+    st.tick();
+    assert_eq!(st.budget()["ramAlarm"]["level"], "low");
+    free.store(1024, Ordering::Relaxed);
+    st.tick();
+    assert_eq!(st.budget()["ramAlarm"]["level"], "critical");
+    let critical = warnings(&st).iter().filter(|t| t.contains("RAM CRITICALLY LOW")).count();
+    assert_eq!(critical, 1, "warned once more per dip: {:?}", warnings(&st));
 
     // RAM back: said once
     free.store(64 * 1024, Ordering::Relaxed);
