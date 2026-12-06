@@ -288,10 +288,16 @@ pub struct PushOpts {
 
 /// The stamp: the git blob id of the text (what `git hash-object` prints).
 pub fn hash(text: &str) -> String {
+    hash_bytes(text.as_bytes())
+}
+
+/// The git blob id of raw bytes (a model or csv file, CRLF and all): what `git hash-object`
+/// prints.
+pub fn hash_bytes(bytes: &[u8]) -> String {
     use sha1::{Digest, Sha1};
     let mut h = Sha1::new();
-    h.update(format!("blob {}\0", text.len()).as_bytes());
-    h.update(text.as_bytes());
+    h.update(format!("blob {}\0", bytes.len()).as_bytes());
+    h.update(bytes);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
