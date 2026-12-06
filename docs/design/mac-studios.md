@@ -1,6 +1,6 @@
 # Hidden Studios on macOS
 
-Status: design (12-06); phase 1 (the `gate-mac` crate) is built and type-checked on the PC, nothing has run on a Mac. The first Mac spike has answered (section 0) and wins wherever the text below says something else is unknown or preferred. A second round is out.
+Status: design (12-06); phases 0 and 1 (the seams, and the `gate-mac` crate) are built on the PC; nothing has run on a Mac, and section 16 is the list for whoever does phase 2 there. The first Mac spike has answered (section 0) and wins wherever the text below says something else is unknown or preferred. A second round is out.
 
 Goal: `gate studio up`/`down` and `gate test` work on a Mac as they do on Windows, so agents there can build and test whole cards. Three rules come before any feature:
 
@@ -296,7 +296,7 @@ Timings to watch: the 45 s boot and 30 s stuck limits depend on the plugin's `ta
 
 ## 11. Tests and checks
 
-**What the PC can check.** `cargo check --target aarch64-apple-darwin` on gate itself probably fails on Windows: `ring` and `zstd-sys` (in Cargo.lock [R]) compile C for the target [I]. That is why the Mac layer is its own crate: `gate-mac` has no such dependency, and the PC's stable toolchain already has the Mac target's std [R]. So `cargo check -p gate-mac --target aarch64-apple-darwin` should type-check everything but the glue. **Tried first in phase 1 (12-06), and it works**: rustc 1.97.1 on the PC, with the crate's real dependencies (`libc`, `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit`, `objc2-core-foundation`, `objc2-core-graphics`, all already in Cargo.lock). `cargo clippy -p gate-mac --all-targets --target aarch64-apple-darwin` works the same way; both must keep passing. They check types only: nothing is linked or run, so a symbol macOS doesn't have shows only on the Mac.
+**What the PC can check.** `cargo check --target aarch64-apple-darwin` on gate itself fails on Windows (tried 12-06): a dependency compiles C for the target, and the PC has no `cc`. That is why the Mac layer is its own crate: `gate-mac` has no such dependency, and the PC's stable toolchain already has the Mac target's std [R]. So `cargo check -p gate-mac --target aarch64-apple-darwin` should type-check everything but the glue. **Tried first in phase 1 (12-06), and it works**: rustc 1.97.1 on the PC, with the crate's real dependencies (`libc`, `objc2`, `block2`, `objc2-foundation`, `objc2-app-kit`, `objc2-core-foundation`, `objc2-core-graphics`, all already in Cargo.lock). `cargo clippy -p gate-mac --all-targets --target aarch64-apple-darwin` works the same way; both must keep passing. They check types only: nothing is linked or run, so a symbol macOS doesn't have shows only on the Mac.
 
 **PC, pure (`cargo test -p gate-mac`; the last one `cargo test --lib`)**
 
@@ -429,3 +429,56 @@ Phases 0 and 1 touch different files and run in parallel with each other and wit
 - Keeping the Mac awake while agents work.
 - The stale-lock refusal in `up` on Windows (section 8).
 - Studio MCP's `screen_capture` of a hidden Mac copy: unknown, and gate doesn't need it.
+
+## 16. Phases 0 and 1 built
+
+Branch `mac-studio`. On Windows, clippy of the workspace, the 33 `gate-mac` tests and the six "Windows unchanged" tests pass; `gate-mac` type-checks for macOS. Nothing has been compiled whole, linked or run on a Mac: `src/runner.rs`, `tests/common` and the opened test files there least of all. On macOS gate depends on `gate-mac` but calls none of it: the stub in `runner.rs` still answers everything with `NEEDS_WINDOWS`.
+
+### What phase 2 must do, on a Mac
+
+Rules: no real Studio, no window, no focus change; tests keep their own home and port, on 127.0.0.1; `mod win` isn't edited; real Studios stay refused (`route::check`, already in `job::launch` and in the holder). Work in a logged-in desktop session, not over SSH: the holder refuses to start without one, for the fake too.
+
+In this order, each a commit that builds:
+
+1. **Build as it is.** `cargo build -p gate-mac`, `cargo test -p gate-mac --lib`, `cargo clippy --all-targets`. First chance for a symbol that doesn't link. `cargo build --example gate-fake-studio` before any `--test` run.
+2. **`gate __hold`** (`src/main.rs`): a hidden subcommand, macOS only, handled before anything else starts a thread or prints: `std::process::exit(gate_mac::hold::run(env!("CARGO_PKG_VERSION")))`. Everything it needs comes over stdin.
+3. **`src/runner/mac.rs`**, with the table below; `#[cfg(target_os = "macos")] mod mac` and its `pub use` in `runner.rs`; the stub, its `pub use` and the test `off_windows_every_call_says_windows` narrow to neither Windows nor macOS. `list_processes_named` and `pids_named` **keep returning an error** here. That test's message check has a Mac twin: a launch with no `record_dir` is refused.
+4. **The sweep** (`Studios::sweep`, a macOS body): `gate_mac::sweep::sweep(&record_dir(home), Sweeper::Serve, &keys)`, `keys` = `StudioJob::key()` of every held job. Each `Swept` becomes `{pid, file, gateCopy: true, onScreen: false, killed, note}`; then every Studio from `sys::list_named` naming a `gate-*.rbxl` that is neither held nor just killed is added with `killed: false` and "gate has no record of starting it; close it by hand". It never calls `kill_pid` or `has_window_on_this_desktop`. `start_studios` (`main.rs`) prints `note`. The sweep of 3.4: `Sweeper::Cli`, no keys, at the start of `gate studio`, `gate copy` and `gate test`.
+5. **Then the process list** (with 4 or after it, never before: section 1). `adopt_handover` needs it: while it errors, every copy is refused as "isn't a Studio on ... any more".
+6. **The small ones:** the per-OS bodies in `runner.rs` (below); `copies::studio_has_file` (section 8's four rules; records through `gate_mac::record::all`, `sys::list_named`, whose arguments are empty when they can't be read: in use); `up`'s lock check asks it too; "hidden desktop" wording per OS (`studios.rs`: the two boot-timeout texts and the stuck one; `main.rs`: `StudioCmd::Up`); `shown` in `gate copy list` and a warning event when it rises; two kills for showing refuse further starts until serve restarts (a job was killed for showing when its `ended_why` equals `wire::Why::Shown.text()`).
+7. **Tests** (below), then section 13's "with the code" docs, then the PC re-runs "Windows unchanged".
+
+### The glue, call by call
+
+`StudioJob` on macOS is `{ job: gate_mac::job::Job, desktop: String }`; dropping it ends the Studio, so it needs no `Drop` of its own. `MB` is 1024 * 1024.
+
+| `runner` | from `gate_mac` |
+|---|---|
+| `launch(&opts)` | `job::launch(&Launch {...})`: `exe`, `cwd`, `record_dir`, `copy`, `file` straight from `opts`; `args` each by `OsString::into_string` (an error, not a lossy one); `memory_cap_mb` = `process_memory_cap_mb`; `route: None`; `version` = gate's `CARGO_PKG_VERSION`; `holder` = `set_holder_exe`'s path, else `current_exe()`. `cpu_cap_percent` is ignored |
+| `adopt_in(h, dir)` | `job::adopt(dir, Id { pid: h.pid, created: h.created })`, `desktop` from `h` |
+| `adopt(h)` | an error: a Mac Studio can only be found through its record folder |
+| `pid`, `is_alive`, `exit_code`, `exit_time`, `wait`, `kill`, `kill_process` | the same names, the same types. Route B: `exit_code` and `wait` are `None` for a Studio that ended by itself |
+| `processes`, `cpu_time` | the same, in `Ok`. `processes` is as of the holder's last look, up to 500 ms old; `cpu_time` leaves out processes that ended |
+| `memory` | each `(pid, bytes)` as `ProcessMemory` with both numbers = `bytes`, in `Ok` |
+| `process_memory(pid)` | `sys::footprint(pid)`, the same way |
+| `set_cpu_cap`, `cpu_cap_percent` | `Ok(())`, `Ok(None)` |
+| `hand_off` | `job.hand_off()`, then `Handoff { pid, created: job.created(), job_handle: 0, desktop }` |
+| `take_back(&Handoff)` | `job.take_back()` |
+| `ended_why(&job)` | `job.ended_why()` |
+| `free_ram_mb`, `total_ram_mb` | `sys::free_ram_bytes()` and `sys::total_ram_bytes()` / `MB` |
+| `memory_pressure` | `!sys::pressure_normal()` |
+| `wait_exit(pid, t)` | `sys::wait_exit(pid, t)` |
+| `pids_named` | `sys::pids_named` |
+| `list_processes_named` | `sys::list_named`; the arguments joined with spaces, unquoted (`gate_place_file` and `names_file_under` only search the text); leave out those with none |
+| `priority_class`, `current_desktop_name`, `kill_pid` | an error (nothing in `src` calls them on macOS) |
+| `has_window_on_this_desktop` | `true`, so that nothing that asks ever kills |
+
+### Tests
+
+- **Hooks**, all ignored for a program inside an `.app`: `GATE_FAKE_SCREEN` (a file of the words `screen`, `front`, `unhidden`), `GATE_HOLD_STOP` (the holder stops right before the pid is written), `GATE_HOLD_ROUTE` (`exec` or `open`: the fake by route A, its default, or by route B's rules, a shell that exits so that launchd is the parent). `GATE_HOLD_HANDOVER_SECS` shortens the 10 minutes. Set them on the serve that the test starts; the holder inherits them.
+- **Both routes:** `tests/mac_studios.rs` (section 11, to be written) runs each supervision test under `exec` and `open`. Under `open` the fake inherits ignored TERM, HUP, INT and QUIT, so a test ends it with SIGKILL, and its own exit code is unknown.
+- **Open the existing tests** one at a time: `#[cfg(windows)]` becomes `#[cfg(any(windows, target_os = "macos"))]`, for the lists in section 11. To change there, on macOS only: every `cpuCapPercent` and CPU-cap assert (null there); `priority_class`; `serve_starts_lists_stops_...` (its stray in `copies/old` is left alone and reported, not killed); `studio_up_wait_says_it_waits_for_memory` (`hardFloorMb` is 4096 only from 64 GB up). In-process tests (`tests/runner.rs`, part of `tests/studios.rs`) call `runner::set_holder_exe(env!("CARGO_BIN_EXE_gate"))` first.
+- **The boot grace delays a kill for showing** by 20 to 60 s of real time; `a_studio_that_keeps_showing_...` waits that out (write the fake screen only after 20 s; before that a show is never a kill).
+- **Put the answer into this document** where the crate's authors couldn't know: suspended spawn and SIGCONT; `waitid` with `WNOWAIT` (`CLD_EXITED` is written out as 1 in `hold.rs`); zombies reading as gone; kqueue seeing an ignored SIGTERM; `other_user` for other users' pids; the two `sysctl` names; `host_statistics64`'s numbers against Activity Monitor; what 10 ms looks cost in CPU.
+
+**Done when** section 14's phase 2 row holds. Not part of it: lifting `MAC_UNPROVEN`, section 9's kill of extra Studios, and route B through NSWorkspace, which can't be reached while `.app` paths are refused.
