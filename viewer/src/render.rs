@@ -627,6 +627,7 @@ mod tests {
         let off = Offscreen::new(AdapterPref::Software).expect("software adapter (WARP)");
         assert!(off.adapter().software, "{:?}", off.adapter());
         assert_eq!(off.adapter().backend, "dx12");
+        assert_eq!(off.renderer.sample_count(), 4, "WARP does 4x MSAA");
         let gs = off.upload(&scene);
         let expect_front = lit(color, -Vec3::Z);
         let bg = BACKGROUND_SRGB;

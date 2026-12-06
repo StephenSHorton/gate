@@ -203,6 +203,35 @@ mod tests {
     }
 
     #[test]
+    fn load_decoder_log_warnings_are_collected_per_thread() {
+        let ((), lines) = collect_warnings(|| {
+            log::warn!("skipped Part.Foo");
+            log::info!("not a warning");
+        });
+        assert_eq!(lines, vec!["skipped Part.Foo".to_string()]);
+        // Outside a load nothing is kept, and another thread's load keeps its own lines.
+        log::warn!("stray");
+        let other = std::thread::spawn(|| collect_warnings(|| log::warn!("other thread")).1).join().unwrap();
+        assert_eq!(other, vec!["other thread".to_string()]);
+        assert!(collect_warnings(|| ()).1.is_empty());
+    }
+
+    #[test]
+    fn load_unknown_xml_value_type_is_a_warning_not_a_failure() {
+        // A value element of a type rbx_xml doesn't know: the property is skipped, the file
+        // loads, and the decoder's line becomes a warning.
+        let xml = br#"<roblox version="4"><Item class="Part" referent="RBX0"><Properties>
+            <string name="Name">P</string>
+            <QuantumFlux name="Flux"><A>1</A></QuantumFlux>
+        </Properties></Item></roblox>"#;
+        let l = load_bytes(xml).unwrap();
+        let p = l.dom.get_by_ref(l.dom.root().children()[0]).unwrap();
+        assert_eq!(p.name, "P");
+        assert_eq!(l.warnings.len(), 1, "{:?}", l.warnings);
+        assert!(l.warnings[0].contains("QuantumFlux") && l.warnings[0].contains("Part.Flux"), "{:?}", l.warnings);
+    }
+
+    #[test]
     fn load_unknown_xml_property_is_kept_and_no_failure() {
         let xml = br#"<roblox version="4"><Item class="Part" referent="RBX0"><Properties>
             <string name="Name">P</string>

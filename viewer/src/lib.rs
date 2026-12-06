@@ -7,11 +7,16 @@
 //! - [`mesh`]: every part-shape geometry (unit meshes, how `Size` scales them).
 //! - [`camera`]: named views, explicit cameras, orbit math. No GPU.
 //! - [`render`]: wgpu device, renderer (shared by the window and shots), offscreen + PNG.
-//! - [`cli`]: the flags, the modes, exit codes.
+//! - [`cli`]: the flags, the modes, exit codes; `dispatch` hands each mode to its module:
+//!   [`window`] (phase 1a), [`shots`] (`--shot`/`--shots`/`--info`, phase 1b), [`assoc`]
+//!   (`--register`/`--unregister`/`--status`, phase 1a).
 
+pub mod assoc;
 pub mod camera;
 pub mod cli;
 pub mod load;
 pub mod mesh;
 pub mod render;
 pub mod scene;
+pub mod shots;
+pub mod window;

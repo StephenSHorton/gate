@@ -267,21 +267,18 @@ impl Failure {
     }
 }
 
-fn not_built(what: &str) -> Failure {
+/// The error of a mode not built yet.
+pub fn not_built(what: &str) -> Failure {
     Failure::error(format!("{what} isn't built yet in this gate-view (viewer phase 1 in progress); update gate"))
 }
 
-/// Runs one mode. The builders of phase 1a (window, registration) and 1b (shots, info,
-/// JSON) replace these stubs; each returns the JSON object to print on success.
+/// Runs one mode; each returns the JSON object to print on success. The window lives in
+/// `window.rs`, the headless modes in `shots.rs`, the file association in `assoc.rs`.
 pub fn dispatch(args: &Args) -> Result<serde_json::Value, Failure> {
     match &args.mode {
-        Mode::Window { .. } => Err(not_built("the viewer window")),
-        Mode::Shot { .. } => Err(not_built("--shot")),
-        Mode::Shots { .. } => Err(not_built("--shots")),
-        Mode::Info { .. } => Err(not_built("--info")),
-        Mode::Register { .. } => Err(not_built("--register")),
-        Mode::Unregister => Err(not_built("--unregister")),
-        Mode::Status => Err(not_built("--status")),
+        Mode::Window { .. } => crate::window::run(args),
+        Mode::Shot { .. } | Mode::Shots { .. } | Mode::Info { .. } => crate::shots::run(args),
+        Mode::Register { .. } | Mode::Unregister | Mode::Status => crate::assoc::run(args),
     }
 }
 

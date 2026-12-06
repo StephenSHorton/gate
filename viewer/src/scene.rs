@@ -338,6 +338,16 @@ fn classify(inst: &Instance) -> (Shape, Option<(Why, Option<String>)>) {
     (Shape::Block, Some((Why::UnsupportedShape, Some(format!("{class} drawn as a block")))))
 }
 
+/// The scene of a loaded file, the decoder's warnings first in `warnings` (so they survive
+/// dropping the `Loaded`). What the modes call.
+pub fn scene_of(loaded: &crate::load::Loaded, opts: &SceneOptions) -> Scene {
+    let mut s = build_scene(&loaded.dom, loaded.kind, opts);
+    let mut w = loaded.warnings.clone();
+    w.append(&mut s.warnings);
+    s.warnings = w;
+    s
+}
+
 /// Builds the scene of a decoded file.
 pub fn build_scene(dom: &WeakDom, kind: Kind, opts: &SceneOptions) -> Scene {
     let mut s = Scene {
@@ -553,6 +563,13 @@ mod tests {
         assert!(s.draws.iter().all(|d| !d.path.starts_with("Root.Nested")));
         assert_eq!(s.counts.drawn + s.counts.approximated + s.counts.not_drawn, s.counts.instances);
         assert_eq!(s.warnings, vec!["--hide Root.Nope: no instance at that path".to_string()]);
+        // Decoder warnings come first and outlive the Loaded.
+        let mut l = l;
+        l.warnings.push("Unsupported prop type X, skipping property".into());
+        let s = scene_of(&l, &opts);
+        drop(l);
+        assert_eq!(s.warnings[0], "Unsupported prop type X, skipping property");
+        assert_eq!(s.report("f.rbxm").warnings.len(), 2);
 
         // A place draws only under Workspace.
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
