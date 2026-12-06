@@ -1110,6 +1110,7 @@ impl Studios {
     /// kills those whose command line names a file under `~/.gate/copies` (an earlier serve's
     /// copies) and that have no window on the caller's (the person's) desktop. Others are only
     /// reported. Returns what it found.
+    #[cfg(not(target_os = "macos"))]
     pub fn sweep(&self) -> Result<Vec<Value>, String> {
         let held: Vec<u32> = self.inner().held.values().flat_map(|h| h.job.processes().unwrap_or_default()).collect();
         let found = runner::sweep_orphans_named(&self.exe_name(), &held)?;
@@ -1126,6 +1127,38 @@ impl Studios {
                 json!({"pid": o.pid, "file": o.file, "gateCopy": ours, "onScreen": on_screen, "killed": killed})
             })
             .collect();
+        self.inner().orphans = out.clone();
+        Ok(out)
+    }
+
+    /// Serve start, once it owns the copies and has adopted what was handed over: ends the
+    /// Studios an earlier serve left, going by their records (`gate_mac::sweep`), never by a
+    /// command line. Any other Studio on a `gate-*.rbxl` is only reported: it may be the
+    /// person's. Returns what it found, with a `note` where something is to be done by hand.
+    #[cfg(target_os = "macos")]
+    pub fn sweep(&self) -> Result<Vec<Value>, String> {
+        use gate_mac::record::Sweeper;
+        let (keys, held): (Vec<String>, Vec<u32>) = {
+            let inner = self.inner();
+            let jobs = || inner.held.values().map(|h| &h.job);
+            (jobs().map(|j| j.key().to_string()).collect(), jobs().flat_map(|j| j.processes().unwrap_or_default()).collect())
+        };
+        let swept = gate_mac::sweep::sweep(&runner::record_dir(&self.copies.home), Sweeper::Serve, &keys)?;
+        let done: Vec<u32> = swept.iter().filter_map(|s| s.pid).chain(held).collect();
+        let mut out: Vec<Value> = swept
+            .into_iter()
+            .map(|s| {
+                let file = s.file.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+                json!({"pid": s.pid, "file": file, "gateCopy": true, "onScreen": false, "killed": s.killed, "note": s.note})
+            })
+            .collect();
+        let root = self.copies.home.join("copies");
+        let lines: Vec<(u32, String)> =
+            gate_mac::sys::list_named(&self.exe_name())?.into_iter().map(|(pid, args)| (pid, args.join(" "))).collect();
+        out.extend(runner::orphan_candidates(&lines, &done).into_iter().map(|o| {
+            json!({"pid": o.pid, "file": o.file, "gateCopy": names_file_under(&o, &root), "onScreen": false, "killed": false,
+                   "note": "gate has no record of starting it; close it by hand"})
+        }));
         self.inner().orphans = out.clone();
         Ok(out)
     }

@@ -696,6 +696,10 @@ fn main() {
         }
         Err(e) => e.exit(),
     };
+    #[cfg(target_os = "macos")]
+    if matches!(cli.cmd, Cmd::Copy { .. } | Cmd::Studio { .. } | Cmd::Test { .. }) {
+        sweep_dead_studios();
+    }
     match cli.cmd {
         Cmd::Serve { cmd: Some(ServeCmd::Add { project, place, json, port }), .. } => serve_add(&project, &place, json, port),
         Cmd::Serve { cmd: Some(ServeCmd::Remove { project, json, port }), .. } => serve_remove(&project, json, port),
@@ -2706,7 +2710,9 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
     match st.sweep() {
         Ok(found) => {
             for o in &found {
-                let what = if o["killed"] == true {
+                let what = if let Some(note) = o["note"].as_str() {
+                    note
+                } else if o["killed"] == true {
                     "stopped it (an earlier gate serve's copy)"
                 } else if o["onScreen"] == true {
                     "left it alone: it's open on your screen"
@@ -2726,6 +2732,22 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
         println!("  removed test place {id} an earlier gate serve left");
     }
     (Ok(Arc::new(st)), Some(owner))
+}
+
+/// macOS, at the start of a copy command: ends the Studios whose holder and serve both died (a
+/// live holder's are left alone), so none runs on unseen until the next gate serve.
+#[cfg(target_os = "macos")]
+fn sweep_dead_studios() {
+    let Some(home) = gate::auth::gate_dir() else { return };
+    let found = gate_mac::sweep::sweep(&gate::runner::record_dir(&home), gate_mac::record::Sweeper::Cli, &[]);
+    if json_requested() {
+        return;
+    }
+    for s in found.unwrap_or_default() {
+        let pid = s.pid.map(|p| format!(" pid {p}")).unwrap_or_default();
+        let what = s.note.unwrap_or_else(|| "stopped it (its gate serve is gone)".into());
+        eprintln!("gate: orphan Studio{pid}: {what}");
+    }
 }
 
 fn studio_up(id: &str, wait: bool, wait_for: Duration, json_mode: bool, port: u16) {
