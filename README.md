@@ -142,7 +142,7 @@ gate copy rm boxes-7            # when the work is done
 ```sh
 git merge main                       # in your branch: build, test, push into your copy
 git -C <main worktree> merge --ff-only <branch>
-gate land --init                     # the first land of a place only (ask its owner first)
+gate land --init                     # the first land of a place only (ask first if it holds someone's work)
 gate land                            # every land after that
 ```
 

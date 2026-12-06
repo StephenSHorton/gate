@@ -31,7 +31,7 @@ This is the only Roblox skill. A place without gate (no project file with `serve
 6. **No input tests while the person is at the PC.** No `user_keyboard_input`, `user_mouse_input` or focus-grabbing harnesses unless they said they're away. Never use the Studio MCP `subagent` tool (Roblox's own playtest agent): it spends the person's capped Roblox AI usage and can't be steered.
 7. **Never `Player:Kick()` in a test.** It pops a "Disconnected" modal. To end a test, stop play (below).
 8. **Short Studio scripts, no undo.** `execute_luau` runs on Studio's main thread and freezes it until it yields: keep calls short and add `task.wait()` between chunks of heavy work. Never use undo (Ctrl+Z, ChangeHistoryService undo) and never create ChangeHistoryService recordings: in the shared place undo history is everyone's.
-9. **Nothing that overrides gate's guards on the shared place without the person's yes:** no `gate land --force` or `--partial`, no `--force` or `--adopt` push into the shared place, no first `gate land --init` on a place someone else runs. Each can throw away someone's work. (In your own copy, `--force` is fine.)
+9. **Nothing that overrides gate's guards on the shared place without the person's yes:** no `gate land --force` or `--partial`, no `--force` or `--adopt` push into the shared place, no `gate land --replace` or `--take-ours`, no first `gate land --init` into a place that already holds someone's work or that the person didn't give this project. Each can throw away someone's work. The first `gate land --init` into an empty place (only Roblox's defaults) the person gave this project needs no yes: just run it. (In your own copy, `--force` is fine.)
 
 ## The workflow
 
@@ -131,6 +131,8 @@ It is a one-shot run of the project's specs in a fresh hidden test Studio (`gate
 
 ### 8. Land
 
+**Land each working piece as it's done,** so the person sees the game grow in Studio. Don't let finished, tested work sit on a branch, or wait for a yes that rule 9 doesn't ask for.
+
 You land your own card:
 
 1. Merge `main` into your branch, with a message that ends in your commits' `Co-Authored-By` trailer (a plain `git merge main` writes a message without it):
@@ -162,7 +164,7 @@ The shared place has to be open in the person's Studio with the Gate plugin conn
 | `... took the lease at the same moment` / `the land lease ran out during the build` (exit 1 or 2; nothing was pushed) | Two lands raced. | `gate land` again. |
 | `this place needs gate <v> or newer` / `update gate` (exit 1) | The place's `GateMinGate` is newer than this gate. | Tell the person: gate needs updating on this PC (`gate serve stop --handover`, install the new gate, `gate plugin install`, `gate serve`; copy Studios survive and reconnect, but keep the old plugin until they restart, and stay `stuck` across a protocol change; the person restarts their own Studio). Hand in without landing. |
 | `this clone is shallow` (exit 1) | gate names the record by the repo's root commit. | `git fetch --unshallow`, land again. |
-| `place <id> has never been landed` (exit 2) | The place has no landed record yet (and no local ref). | Ask the person (or the lead) before the first `gate land --init`. |
+| `place <id> has never been landed` (exit 2) | The place has no landed record yet (and no local ref). | An empty place (only Roblox's defaults) the person gave this project: `gate land --init`, without asking. A place that holds someone's work, or isn't yours to use: ask the person first. |
 | `place <id> is already landed` (exit 2) | `--init` on a landed place. | `gate land` without `--init`. |
 | `not landed, and nothing written: ... were landed from history main ... lacks` (exit 2) | Another land wrote those scripts (each `refused[].reason` says whose): from a commit `main` doesn't contain, one this clone doesn't have, or another repo. | Same repo: fetch, merge that commit into your branch, re-test, fast-forward `main`, land again. Another repo: tell the lead or the person. `--partial` only with the person's yes. |
 | `not landed: Studio kept some scripts` (exit 2) | Someone edited those scripts in the shared Studio on the same lines; the record didn't move. | Read the `refused` paths and their `conflicts` (each clash: Studio's line, and the base, Studio and git text there). For more context, see what Studio has (the mirror branch `studio/<placeId>`, or `script_read` on the shared `studio_id`, read-only). Bring their edit into the source in your branch, re-test, fast-forward `main`, land again. Never `--force`/`--adopt` without the person's yes. |
@@ -367,6 +369,6 @@ Cards running together depend on each other's names: an attribute, a world hook,
 ## Setting up a new place for gate
 
 - The project file lists the place in `servePlaceIds`; with `gate serve` already running, `gate serve add <file>` serves it at once (no restart; copies keep running). Otherwise `gate serve --project <file>` runs on the PC with the shared place open in the person's Studio and the Gate plugin installed (`gate plugin install`, then they restart Studio).
-- The first land of the place needs the person's yes: `gate land --init`.
+- First land: `gate land --init`, as soon as something works. Don't ask if the person gave this project the place and it's empty (only Roblox's defaults); ask if it holds someone's work.
 - If `ServerStorage.AgentTools` is missing (needed only for live world edits), create `Coord` and `LintGeometry` from this skill's `scripts/AgentCoord.luau` and `scripts/LintGeometry.luau` as ModuleScripts in the shared place (paste the sources; HTTP to localhost is blocked). Set the `SharedPaths` attribute on `AgentTools` if the place's shared world paths differ from Coord's defaults.
 - **Updating Coord while agents run:** create the new version beside it as `AgentTools.CoordNext`, test it, then in one `execute_luau` destroy `Coord` and rename `CoordNext` to `Coord`. Claims live in `AgentTools.Claims`, so they survive the swap.
