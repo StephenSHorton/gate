@@ -1,19 +1,353 @@
-//! Headless modes (phase 1b): `--shot`, `--shots`, `--info` and their JSON. Not built yet.
+//! Headless modes (phase 1b): `--shot`, `--shots`, `--info` and their JSON (design section 1).
 //!
-//! The pieces: [`crate::load::load_path`] -> [`crate::scene::scene_of`] (then drop the
-//! `Loaded` before any GPU work, S1) -> [`crate::scene::Scene::report`] plus `shots` and
-//! `adapter`; cameras from [`crate::camera::resolve`] (`--focus` bounds from
-//! [`crate::scene::Scene::bounds_under`]); one [`crate::render::Offscreen`] per process,
-//! [`crate::render::Offscreen::render_png`] per view.
+//! One path for all three: [`load_scene`] reads the file and builds the [`Scene`], dropping the
+//! decoded DOM before any GPU work (S1: the DOM is the memory cost); [`target_bounds`] picks
+//! what the named views frame (`--focus`); [`render_views`] renders every camera on one
+//! [`Offscreen`] (one adapter per process); [`report`] is the JSON. `--info` never opens a GPU
+//! adapter. The golden tests (`viewer/tests/goldens.rs`) call [`render_views`] too, so they
+//! test the pixels `--shot` writes.
+//!
+//! JSON choices the design left open (written into `docs/design/viewer.md`, "Phase 1b"):
+//! every mode gives the same keys (`--info`: `shots: []`, `adapter: null`); a shot's `view` is
+//! the view's name, or null for an explicit `--camera`; `path` is where the PNG was written
+//! (`<dir>/<view>.png` for `--shots`, as given for `--shot`); `--focus` adds
+//! `focus: {path, bounds}`, and a `--focus` with nothing drawn at or under it is exit 1.
 
-use crate::cli::{not_built, Args, Failure, Mode};
+use std::path::{Path, PathBuf};
 
-/// `--shot`, `--shots` or `--info`.
-pub fn run(args: &Args) -> Result<serde_json::Value, Failure> {
-    match &args.mode {
-        Mode::Shot { .. } => Err(not_built("--shot")),
-        Mode::Shots { .. } => Err(not_built("--shots")),
-        Mode::Info { .. } => Err(not_built("--info")),
+use serde_json::{json, Value};
+
+use crate::camera::{resolve, Camera, CameraSpec, View};
+use crate::cli::{Args, Failure, Mode};
+use crate::load::load_path;
+use crate::render::{encode_png, AdapterInfo, Offscreen};
+use crate::scene::{scene_of, Bounds, Scene, SceneOptions};
+
+/// One rendered image.
+pub struct Image {
+    /// The named view, or None for an explicit camera.
+    pub view: Option<View>,
+    /// The camera used (framed, for a named view).
+    pub camera: Camera,
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8 sRGB, top row first.
+    pub rgba: Vec<u8>,
+}
+
+/// A written shot, for the JSON.
+pub struct Written {
+    pub path: PathBuf,
+    pub image: Image,
+}
+
+/// `--shot`, `--shots` or `--info`. Without `--json` prints a short text summary to stdout.
+pub fn run(args: &Args) -> Result<Value, Failure> {
+    let (file, specs, out): (&Path, Vec<CameraSpec>, Out) = match &args.mode {
+        Mode::Shot { file, out, camera } => (file, vec![*camera], Out::File(out.clone())),
+        Mode::Shots { file, dir, views } => (file, views.iter().map(|v| CameraSpec::View(*v)).collect(), Out::Dir(dir.clone())),
+        Mode::Info { file } => (file, vec![], Out::None),
         _ => unreachable!("shots::run takes --shot, --shots or --info"),
+    };
+    let scene = load_scene(file, &args.hide)?;
+    let bounds = target_bounds(&scene, args.focus.as_deref())?;
+    let file_s = file.display().to_string();
+    let (written, adapter) = if matches!(out, Out::None) {
+        (vec![], None)
+    } else {
+        let off = Offscreen::new(args.adapter).map_err(Failure::error)?;
+        let gs = off.upload(&scene);
+        let images = render_views(&off, &gs, &specs, bounds.as_ref(), args.size)?;
+        drop(gs);
+        let written = write_images(&out, images)?;
+        (written, Some(off.adapter().clone()))
+    };
+    let v = report(&scene, &file_s, args.focus.as_deref().map(|p| (p, bounds.as_ref())), &written, adapter.as_ref());
+    if !args.json {
+        print!("{}", text(&v));
+    }
+    Ok(v)
+}
+
+enum Out {
+    None,
+    File(PathBuf),
+    Dir(PathBuf),
+}
+
+/// Reads `file` and builds its scene; the decoded DOM is dropped before this returns.
+pub fn load_scene(file: &Path, hide: &[String]) -> Result<Scene, Failure> {
+    let loaded = load_path(file).map_err(|e| Failure::error(e.0))?;
+    let scene = scene_of(&loaded, &SceneOptions { hide: hide.to_vec() });
+    drop(loaded);
+    Ok(scene)
+}
+
+/// What the named views frame: `--focus`'s drawn parts, else everything drawn (None when
+/// nothing is drawn: the camera frames a 4-stud box at the origin).
+pub fn target_bounds(scene: &Scene, focus: Option<&str>) -> Result<Option<Bounds>, Failure> {
+    let Some(path) = focus else { return Ok(scene.bounds) };
+    match scene.bounds_under(path) {
+        Some(b) => Ok(Some(b)),
+        None => Err(Failure::error(format!(
+            "--focus {path}: nothing drawn at or under that path (a dot path from the file's root, e.g. {}; \
+             parts under --hide, with Transparency 1, or in a place outside Workspace aren't drawn). Run --info --json to see the drawn paths' bounds and counts",
+            scene.draws.first().map(|d| d.path.as_str()).unwrap_or("Model.Part")
+        ))),
+    }
+}
+
+/// Renders each camera spec at `size`, named views framed to `bounds`.
+pub fn render_views(off: &Offscreen, gs: &crate::render::GpuScene, specs: &[CameraSpec], bounds: Option<&Bounds>, size: (u32, u32)) -> Result<Vec<Image>, Failure> {
+    let (w, h) = size;
+    let aspect = w as f32 / h as f32;
+    specs
+        .iter()
+        .map(|spec| {
+            let camera = resolve(*spec, bounds, aspect);
+            let rgba = off.render_rgba(gs, &camera, w, h).map_err(Failure::error)?;
+            let view = match spec {
+                CameraSpec::View(v) => Some(*v),
+                CameraSpec::Explicit(_) => None,
+            };
+            Ok(Image { view, camera, width: w, height: h, rgba })
+        })
+        .collect()
+}
+
+fn write_images(out: &Out, images: Vec<Image>) -> Result<Vec<Written>, Failure> {
+    let mut written = vec![];
+    for image in images {
+        let path = match out {
+            Out::File(p) => p.clone(),
+            Out::Dir(d) => d.join(format!("{}.png", image.view.map(View::name).unwrap_or("shot"))),
+            Out::None => unreachable!("no images without an output"),
+        };
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| Failure::error(format!("can't create the folder {}: {e}; pick another output path", parent.display())))?;
+        }
+        let png = encode_png(&image.rgba, image.width, image.height);
+        std::fs::write(&path, png).map_err(|e| Failure::error(format!("can't write {}: {e}; pick another output path", path.display())))?;
+        written.push(Written { path, image });
+    }
+    Ok(written)
+}
+
+/// The JSON of design section 1: the scene's report plus `shots`, `adapter` (null for
+/// `--info`) and, with `--focus`, `focus`.
+pub fn report(scene: &Scene, file: &str, focus: Option<(&str, Option<&Bounds>)>, shots: &[Written], adapter: Option<&AdapterInfo>) -> Value {
+    let mut v = serde_json::to_value(scene.report(file)).expect("the report serializes");
+    let o = v.as_object_mut().expect("the report is an object");
+    let shots: Vec<Value> = shots
+        .iter()
+        .map(|s| {
+            json!({
+                "path": s.path.display().to_string(),
+                "view": s.image.view.map(View::name),
+                "width": s.image.width,
+                "height": s.image.height,
+                "camera": s.image.camera.json(),
+            })
+        })
+        .collect();
+    o.insert("shots".into(), Value::Array(shots));
+    o.insert("adapter".into(), serde_json::to_value(adapter).expect("adapter serializes"));
+    if let Some((path, b)) = focus {
+        o.insert("focus".into(), json!({"path": path, "bounds": b}));
+    }
+    v
+}
+
+/// The text output (no `--json`): what was written, the counts, what is approximated.
+pub fn text(v: &Value) -> String {
+    let mut s = String::new();
+    for shot in v["shots"].as_array().into_iter().flatten() {
+        let cam = &shot["camera"];
+        let f = |a: &Value| a.as_array().map(|x| x.iter().map(|n| format!("{:.2}", n.as_f64().unwrap_or(0.0))).collect::<Vec<_>>().join(",")).unwrap_or_default();
+        s += &format!("wrote {} ({}x{}, camera pos={};look={};fov={})\n", shot["path"].as_str().unwrap_or(""), shot["width"], shot["height"], f(&cam["pos"]), f(&cam["look"]), cam["fov"]);
+    }
+    let c = &v["counts"];
+    s += &format!(
+        "{} {}: {} instances, {} parts; drawn {}, approximated {}, not drawn {}\n",
+        v["kind"].as_str().unwrap_or(""),
+        v["file"].as_str().unwrap_or(""),
+        c["instances"],
+        c["parts"],
+        c["drawn"],
+        c["approximated"],
+        c["notDrawn"]
+    );
+    if let Some(b) = v["bounds"].as_object() {
+        s += &format!("bounds: min {} max {} size {}\n", b["min"], b["max"], b["size"]);
+    }
+    if let Some(t) = v["approximatedTotals"].as_object().filter(|t| !t.is_empty()) {
+        let list: Vec<String> = t.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        s += &format!("approximated: {} (drawn as boxes or simplified; --json lists them)\n", list.join(", "));
+    }
+    if let Some(a) = v["adapter"].as_object() {
+        s += &format!("adapter: {} ({}{})\n", a["name"].as_str().unwrap_or(""), a["backend"].as_str().unwrap_or(""), if a["software"] == true { ", software" } else { "" });
+    }
+    for w in v["warnings"].as_array().into_iter().flatten() {
+        s += &format!("warning: {}\n", w.as_str().unwrap_or(""));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::parse;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gate-view-shots-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A model file: Root > Base (block), Nested > Tower (wedge), Mesh (MeshPart).
+    fn model_file(dir: &Path) -> PathBuf {
+        use rbx_dom_weak::types::{CFrame, Color3uint8, Matrix3, Vector3};
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let top = dom.root_ref();
+        let m = dom.insert(top, InstanceBuilder::new("Model").with_name("Root"));
+        let p = |class: &str, name: &str, pos: [f32; 3], size: [f32; 3]| {
+            InstanceBuilder::new(class)
+                .with_name(name)
+                .with_property("Size", Vector3::new(size[0], size[1], size[2]))
+                .with_property("CFrame", CFrame::new(Vector3::new(pos[0], pos[1], pos[2]), Matrix3::identity()))
+                .with_property("Color", Color3uint8::new(90, 140, 200))
+        };
+        dom.insert(m, p("Part", "Base", [0., 0., 0.], [8., 1., 8.]));
+        let n = dom.insert(m, InstanceBuilder::new("Model").with_name("Nested"));
+        dom.insert(n, p("WedgePart", "Tower", [2., 2., 2.], [2., 3., 2.]));
+        dom.insert(m, p("MeshPart", "Mesh", [-2., 1., -2.], [1., 1., 1.]));
+        let mut bytes = vec![];
+        rbx_binary::to_writer(&mut bytes, &dom, &[m]).unwrap();
+        let f = dir.join("m.rbxm");
+        std::fs::write(&f, bytes).unwrap();
+        f
+    }
+
+    fn args(a: &[&str]) -> Args {
+        parse(std::iter::once("gate-view").chain(a.iter().copied()), None).unwrap()
+    }
+
+    #[test]
+    fn shots_info_json_has_every_key_and_no_adapter() {
+        let d = scratch("info");
+        let f = model_file(&d);
+        let fs = f.to_str().unwrap();
+        let v = run(&args(&[fs, "--info", "--json"])).unwrap();
+        for k in ["file", "kind", "shots", "bounds", "counts", "approximated", "approximatedTotals", "notDrawnTotals", "adapter", "warnings"] {
+            assert!(v.get(k).is_some(), "missing {k}: {v}");
+        }
+        assert_eq!(v["file"], fs);
+        assert_eq!(v["kind"], "model");
+        assert_eq!(v["shots"], json!([]));
+        assert_eq!(v["adapter"], Value::Null);
+        assert_eq!(v["counts"], json!({"instances": 5, "parts": 3, "drawn": 2, "approximated": 1, "notDrawn": 2}));
+        assert_eq!(v["approximated"], json!([{"path": "Root.Mesh", "class": "MeshPart", "why": "meshAsBox", "detail": "drawn as its bounding box: meshes aren't loaded yet"}]));
+        assert_eq!(v["approximatedTotals"], json!({"meshAsBox": 1}));
+        assert_eq!(v["bounds"]["min"], json!([-4.0, -0.5, -4.0]));
+        assert!(v.get("focus").is_none());
+        // --focus adds the focused bounds; one that matches nothing is exit 1.
+        let v = run(&args(&[fs, "--info", "--focus", "Root.Nested"])).unwrap();
+        assert_eq!(v["focus"], json!({"path": "Root.Nested", "bounds": {"min": [1.0, 0.5, 1.0], "max": [3.0, 3.5, 3.0], "size": [2.0, 3.0, 2.0]}}));
+        let e = run(&args(&[fs, "--info", "--focus", "Root.Nope"])).unwrap_err();
+        assert_eq!(e.code, 1);
+        assert!(e.message.contains("--focus Root.Nope: nothing drawn"), "{}", e.message);
+        // --hide takes a subtree out of the drawing and the bounds.
+        let v = run(&args(&[fs, "--info", "--hide", "Root.Nested"])).unwrap();
+        assert_eq!(v["counts"]["drawn"], 1);
+        assert_eq!(v["bounds"]["max"], json!([4.0, 1.5, 4.0]));
+        // An unreadable file is exit 1 with a message naming it.
+        let bad = d.join("bad.rbxm");
+        std::fs::write(&bad, b"<roblox!\x89\xff\x0d\x0a\x1a\x0a\x00\x00garbage").unwrap();
+        let e = run(&args(&[bad.to_str().unwrap(), "--info"])).unwrap_err();
+        assert_eq!(e.code, 1);
+        let e = run(&args(&[d.join("missing.rbxm").to_str().unwrap(), "--info"])).unwrap_err();
+        assert!(e.code == 1 && e.message.contains("can't read"), "{}", e.message);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `approximated` lists at most 50; the totals and counts cover every one.
+    #[test]
+    fn shots_info_lists_50_approximations_and_counts_all() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let d = scratch("cap");
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let top = dom.root_ref();
+        let m = dom.insert(top, InstanceBuilder::new("Model").with_name("Root"));
+        for k in 0..60 {
+            dom.insert(
+                m,
+                InstanceBuilder::new("MeshPart")
+                    .with_name(format!("M{k}"))
+                    .with_property("Size", Vector3::new(1., 1., 1.))
+                    .with_property("CFrame", CFrame::new(Vector3::new(k as f32 * 2., 0., 0.), Matrix3::identity())),
+            );
+        }
+        let mut bytes = vec![];
+        rbx_binary::to_writer(&mut bytes, &dom, &[m]).unwrap();
+        let f = d.join("many.rbxm");
+        std::fs::write(&f, bytes).unwrap();
+        let v = run(&args(&[f.to_str().unwrap(), "--info", "--json"])).unwrap();
+        assert_eq!(v["approximated"].as_array().unwrap().len(), 50);
+        assert_eq!(v["approximated"][49]["path"], "Root.M49");
+        assert_eq!(v["approximatedTotals"], json!({"meshAsBox": 60}));
+        assert_eq!(v["counts"], json!({"instances": 61, "parts": 60, "drawn": 0, "approximated": 60, "notDrawn": 1}));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shots_text_summary_names_counts_and_approximations() {
+        let d = scratch("text");
+        let f = model_file(&d);
+        let v = run(&args(&[f.to_str().unwrap(), "--info", "--json"])).unwrap();
+        let t = text(&v);
+        assert!(t.contains("model ") && t.contains("5 instances, 3 parts; drawn 2, approximated 1, not drawn 2"), "{t}");
+        assert!(t.contains("approximated: meshAsBox 1"), "{t}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Software adapter only: --shots writes one PNG per view, --shot takes an explicit camera.
+    #[cfg(windows)]
+    #[test]
+    fn shots_write_pngs_and_json_on_the_software_adapter() {
+        let d = scratch("render");
+        let f = model_file(&d);
+        let fs = f.to_str().unwrap();
+        let out = d.join("out");
+        let v = run(&args(&[fs, "--shots", out.to_str().unwrap(), "--views", "iso,front,top", "--size", "64x48", "--adapter", "software", "--json"])).unwrap();
+        assert_eq!(v["adapter"]["software"], true, "{v}");
+        assert_eq!(v["adapter"]["backend"], "dx12");
+        let shots = v["shots"].as_array().unwrap();
+        assert_eq!(shots.len(), 3);
+        for (s, view) in shots.iter().zip(["iso", "front", "top"]) {
+            assert_eq!(s["view"], view);
+            assert_eq!((s["width"].as_u64(), s["height"].as_u64()), (Some(64), Some(48)));
+            let p = PathBuf::from(s["path"].as_str().unwrap());
+            assert_eq!(p, out.join(format!("{view}.png")));
+            let info = png::Decoder::new(std::io::Cursor::new(std::fs::read(&p).unwrap())).read_info().unwrap().info().clone();
+            assert_eq!((info.width, info.height), (64, 48));
+            assert_eq!(s["camera"]["fov"], 70.0);
+        }
+        // front: the camera on the -Z side, looking at the bounds' centre.
+        let front = &shots[1]["camera"];
+        assert!(front["pos"][2].as_f64().unwrap() < -4.0 && front["look"] == json!([0.0, 1.5, 0.0]), "{front}");
+        // --shot with an explicit camera: view null, camera given back as passed.
+        let one = d.join("deep/one.png");
+        let v = run(&args(&[fs, "--shot", one.to_str().unwrap(), "--size", "40x30", "--camera", "pos=10,10,-10;look=0,0,0;fov=50", "--adapter", "software", "--json"])).unwrap();
+        let s = &v["shots"][0];
+        assert_eq!(s["view"], Value::Null);
+        assert_eq!(s["camera"], json!({"pos": [10.0, 10.0, -10.0], "look": [0.0, 0.0, 0.0], "fov": 50.0}));
+        assert!(one.is_file());
+        // A --focus that matches nothing fails before any adapter is opened.
+        let e = run(&args(&[fs, "--shot", one.to_str().unwrap(), "--focus", "Root.Nope", "--adapter", "software"])).unwrap_err();
+        assert_eq!(e.code, 1);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

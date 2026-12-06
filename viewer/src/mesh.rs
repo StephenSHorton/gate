@@ -5,7 +5,8 @@
 //! measurement. Cylinder along X with its diameter from the smaller of Y/Z; Ball the sphere
 //! inscribed in the smallest axis; Wedge full height at the back (+Z), sloping down to the
 //! bottom-front edge (-Z, the front face); CornerWedge with its apex above the (+X, -Z)
-//! corner. S8 compares Studio screenshots with the first goldens before any are blessed.
+//! corner. The goldens (`viewer/tests/goldens`) pin this convention; S8 compares them with
+//! Studio screenshots, and what differs is fixed here and re-blessed.
 
 use glam::Vec3;
 use serde::Serialize;

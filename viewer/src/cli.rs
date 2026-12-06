@@ -267,11 +267,6 @@ impl Failure {
     }
 }
 
-/// The error of a mode not built yet.
-pub fn not_built(what: &str) -> Failure {
-    Failure::error(format!("{what} isn't built yet in this gate-view (viewer phase 1 in progress); update gate"))
-}
-
 /// Runs one mode; each returns the JSON object to print on success. The window lives in
 /// `window.rs`, the headless modes in `shots.rs`, the file association in `assoc.rs`.
 pub fn dispatch(args: &Args) -> Result<serde_json::Value, Failure> {
@@ -401,16 +396,5 @@ mod tests {
             assert!(!e.display_only && e.message.contains(needle), "{args:?}: {}", e.message);
         }
         assert!(p(&["--help"]).unwrap_err().display_only);
-    }
-
-    #[test]
-    fn cli_stub_modes_fail_with_exit_1() {
-        // Never a register mode here: those read and write the real registry (assoc.rs).
-        for args in [&["m.rbxm", "--info"][..], &["m.rbxm", "--shot", "a.png"][..]] {
-            let a = p(args).unwrap();
-            let f = dispatch(&a).unwrap_err();
-            assert_eq!(f.code, EXIT_ERROR);
-            assert!(f.message.contains("isn't built yet"), "{}", f.message);
-        }
     }
 }
