@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>gate: your Roblox code in git, delivered into live Team Create places</title>
-  <meta name="description" content="gate is an open-source Rojo replacement. gate push delivers a roblox-ts or Luau project into a live Team Create place script by script, merges with edits made in Studio, refuses real clashes, and mirrors the place into git.">
+  <meta name="description" content="gate is an open-source Rojo replacement for live Team Create places. Each AI agent works in its own hidden copy of the place, and gate land delivers your main branch, code and world, into the shared place, merged with what people edited live in Studio.">
   <meta name="theme-color" content="#181b20">
   <link rel="canonical" href="https://stephenshorton.github.io/gate/">
   <link rel="icon" href="favicon.png" type="image/png" sizes="64x64">
@@ -15,7 +15,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="gate">
   <meta property="og:title" content="gate: your Roblox code in git, delivered into live Team Create places">
-  <meta property="og:description" content="Push a roblox-ts or Luau project into a live Team Create place without overwriting anyone. Studio edits are merged, real clashes refused, and the place gets a git history.">
+  <meta property="og:description" content="Land a roblox-ts or Luau project into a live Team Create place without overwriting anyone. Agents get hidden copies of the place, Studio edits are merged, real clashes refused.">
   <meta property="og:url" content="https://stephenshorton.github.io/gate/">
   <meta property="og:image" content="https://stephenshorton.github.io/gate/og-image.png">
   <meta property="og:image:width" content="1200">
@@ -23,7 +23,7 @@
   <meta property="og:image:alt" content="The gate logo, a torii gateway with a glowing code symbol passing through it, beside the name gate and its tagline.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="gate: your Roblox code in git, delivered into live Team Create places">
-  <meta name="twitter:description" content="Push a roblox-ts or Luau project into a live Team Create place without overwriting anyone.">
+  <meta name="twitter:description" content="Land a roblox-ts or Luau project into a live Team Create place without overwriting anyone.">
   <meta name="twitter:image" content="https://stephenshorton.github.io/gate/og-image.png">
 
   <script src="site.js" defer></script>
@@ -69,7 +69,7 @@
       <div>
         <h1>gate</h1>
         <p class="promise">Your Roblox code in git, delivered into live Team Create places without overwriting anyone.</p>
-        <p class="lede">An open-source Rojo replacement. People and agents keep editing the place together in Studio while <code>gate push</code> writes your project in, script by script.</p>
+        <p class="lede">An open-source Rojo replacement, now 1.0. Each AI agent works in its own hidden copy of the place. People keep editing the shared place in Studio, and <code>gate land</code> merges your <code>main</code> branch into it, code and world.</p>
         <div class="actions">
           <div class="snippet">
             <pre><code id="hero-install"><span class="prompt" aria-hidden="true">$ </span>rokit add StephenSHorton/gate</code></pre>
@@ -101,7 +101,7 @@
         <figure class="map">
           <svg class="wide" viewBox="34 26 1032 360" role="img" aria-labelledby="map-title map-desc" focusable="false">
             <title id="map-title">How code moves through gate</title>
-            <desc id="map-desc">Code travels along the main line from your editor to project files (build), to gate serve (gate push), to the Gate plugin (outbox), and into the Team Create place (safe write). Agents' worktrees branch off the editor and share the same repo and merge bases. People and agents edit the place live in Studio. A loop mirrors the place back to the studio/&lt;place&gt; branch in git, where it is reviewed and merged back into your project.</desc>
+            <desc id="map-desc">Code travels along the main line from your editor to project files (build), to gate serve (gate land), to the Gate plugin (outbox), and into the Team Create place (safe write). Agents' worktrees branch off the editor, each with its own hidden copy of the place. People and agents edit the place live in Studio. A loop mirrors the place back to the studio/&lt;place&gt; branch in git, where it is reviewed and merged back into your project.</desc>
             <path class="ln amber" d="M66,180 L66,88 L106,48 L330,48"/>
             <path class="ln red" d="M1034,48 L1034,180"/>
             <path class="ln green" d="M1034,180 L1060,206 L1060,310 L1034,336 L66,336 L40,310 L40,206 L66,180"/>
@@ -115,13 +115,13 @@
             <text class="name" x="54" y="219" text-anchor="start">Your editor</text><text class="sub" x="54" y="239" text-anchor="start">roblox-ts or Luau</text>
             <text class="name" x="330" y="219" text-anchor="middle">Project files</text><text class="sub" x="330" y="239" text-anchor="middle">default.project.json</text>
             <text class="name" x="583" y="219" text-anchor="middle">gate serve</text><text class="sub" x="583" y="239" text-anchor="middle">plans and merges</text>
-            <text class="name" x="825" y="219" text-anchor="middle">Gate plugin</text><text class="sub" x="825" y="239" text-anchor="middle">per-script compare-and-swap</text>
+            <text class="name" x="825" y="219" text-anchor="middle">Gate plugin</text><text class="sub" x="825" y="239" text-anchor="middle">writes only what it expects</text>
             <text class="name" x="1046" y="219" text-anchor="end">Team Create place</text><text class="sub" x="1046" y="239" text-anchor="end">the shared game</text>
             <text class="edge" x="198" y="161" text-anchor="middle">build</text>
-            <text class="edge" x="457" y="161" text-anchor="middle">gate push</text>
-            <text class="edge" x="704" y="161" text-anchor="middle">outbox</text>
+            <text class="edge" x="457" y="161" text-anchor="middle">gate land</text>
+            <text class="edge" x="704" y="161" text-anchor="middle">queued writes</text>
             <text class="edge" x="930" y="161" text-anchor="middle">safe write</text>
-            <text class="name" x="354" y="54">Agents’ worktrees</text><text class="sub" x="354" y="74">same repo, same merge bases</text>
+            <text class="name" x="354" y="54">Agents’ worktrees</text><text class="sub" x="354" y="74">each with its own hidden copy</text>
             <text class="name" x="1010" y="54" text-anchor="end">People and agents</text><text class="sub" x="1010" y="74" text-anchor="end">edit live in Studio</text>
             <text class="name" x="583" y="374" text-anchor="middle">studio/&lt;place&gt; branch</text>
             <text class="edge green" x="825" y="320" text-anchor="middle">mirror</text><text class="edge green" x="319" y="320" text-anchor="middle">review and merge</text>
@@ -129,7 +129,7 @@
           </svg>
           <svg class="tall" viewBox="0 0 360 700" role="img" aria-labelledby="map-title-tall map-desc-tall" focusable="false">
             <title id="map-title-tall">How code moves through gate</title>
-            <desc id="map-desc-tall">Code travels along the main line from your editor to project files (build), to gate serve (gate push), to the Gate plugin (outbox), and into the Team Create place (safe write). Agents' worktrees branch off the editor and share the same repo and merge bases. People and agents edit the place live in Studio. A loop mirrors the place back to the studio/&lt;place&gt; branch in git, where it is reviewed and merged back into your project.</desc>
+            <desc id="map-desc-tall">Code travels along the main line from your editor to project files (build), to gate serve (gate land), to the Gate plugin (outbox), and into the Team Create place (safe write). Agents' worktrees branch off the editor, each with its own hidden copy of the place. People and agents edit the place live in Studio. A loop mirrors the place back to the studio/&lt;place&gt; branch in git, where it is reviewed and merged back into your project.</desc>
             <path class="ln amber" d="M92,124 L92,58 L116,34 L136,34"/>
             <path class="ln red" d="M92,572 L92,642 L116,666 L136,666"/>
             <path class="ln green" d="M92,572 L60,572 L36,548 L36,148 L60,124 L92,124"/>
@@ -143,13 +143,13 @@
             <text class="name" x="120" y="125">Your editor</text><text class="sub" x="120" y="145">roblox-ts or Luau</text>
             <text class="name" x="120" y="237">Project files</text><text class="sub" x="120" y="257">default.project.json</text>
             <text class="name" x="120" y="349">gate serve</text><text class="sub" x="120" y="369">plans and merges</text>
-            <text class="name" x="120" y="461">Gate plugin</text><text class="sub" x="120" y="481">per-script compare-and-swap</text>
+            <text class="name" x="120" y="461">Gate plugin</text><text class="sub" x="120" y="481">writes only what it expects</text>
             <text class="name" x="120" y="573">Team Create place</text><text class="sub" x="120" y="593">the shared game</text>
             <text class="edge" x="120" y="192">build</text>
-            <text class="edge" x="120" y="304">gate push</text>
-            <text class="edge" x="120" y="416">outbox</text>
+            <text class="edge" x="120" y="304">gate land</text>
+            <text class="edge" x="120" y="416">queued writes</text>
             <text class="edge" x="120" y="528">safe write</text>
-            <text class="name" x="160" y="31">Agents’ worktrees</text><text class="sub" x="160" y="51">same repo, same merge bases</text>
+            <text class="name" x="160" y="31">Agents’ worktrees</text><text class="sub" x="160" y="51">each with its own hidden copy</text>
             <text class="name" x="160" y="663">People and agents</text><text class="sub" x="160" y="683">edit live in Studio</text>
             <text class="name" x="16" y="348" text-anchor="middle" transform="rotate(-90 16 348)">studio/&lt;place&gt; branch</text>
             <text class="edge green" x="65" y="460" text-anchor="middle" transform="rotate(-90 65 460)">mirror</text>
@@ -164,8 +164,12 @@
             <p>Keep your roblox-ts or Luau project in a repo with its Rojo-format project file. Each project lists the places it may be delivered into.</p>
           </li>
           <li>
-            <h3>Push through the gate</h3>
-            <p><code>gate push</code> writes each script into the live place. Every write is a compare-and-swap: where Studio was edited, gate merges both edits line by line, or refuses that script and leaves Studio's text alone.</p>
+            <h3>Work in a copy</h3>
+            <p>Each agent's worktree gets its own copy of the place in a hidden Studio. <code>gate push</code> writes into that copy, and <code>gate test</code> runs Jest in a fresh test place, so nobody waits on anyone's playtest.</p>
+          </li>
+          <li>
+            <h3>Land main</h3>
+            <p><code>gate land</code> builds <code>main</code> and delivers it into the shared place. Every write is a compare-and-swap (written only if Studio still holds what gate last saw): Studio edits are merged line by line and property by property, and a real clash refuses the land before anything is written.</p>
           </li>
           <li>
             <h3>Mirror back</h3>
@@ -186,7 +190,7 @@
           </li>
           <li>
             <h3>Refuses real clashes</h3>
-            <p>When two edits truly collide, gate refuses that script and keeps Studio's text. It never deletes scripts it didn't write.</p>
+            <p>When two edits truly collide, gate refuses the land before writing anything and keeps Studio's text. It never deletes scripts it didn't write.</p>
           </li>
           <li>
             <h3>A git history of the place</h3>
@@ -194,15 +198,23 @@
           </li>
           <li>
             <h3>roblox-ts and Luau as they are</h3>
-            <p>gate reads Rojo-format project files and writes Rojo sourcemaps for luau-lsp, so existing projects work as they are: add the place to <code>servePlaceIds</code> and push.</p>
+            <p>gate reads Rojo-format project files and writes Rojo sourcemaps for luau-lsp, so most existing projects work as they are: add the place to <code>servePlaceIds</code> and land. (<code>.rbxm</code>, <code>.rbxmx</code> and <code>.csv</code> files aren’t delivered yet.)</p>
           </li>
           <li>
             <h3>Several places, one serve</h3>
-            <p>One <code>gate serve</code> per computer handles a lobby and a game place (or more) at once, one <code>--project</code> per place.</p>
+            <p>One <code>gate serve</code> per computer handles a lobby and a game place (or more) at once, one <code>--project</code> per project, or add one to a running serve with <code>gate serve add</code>.</p>
           </li>
           <li>
-            <h3>Made for AI agents too</h3>
-            <p>Plain exit codes, one JSON object per command with <code>--json</code>, and every error says what to do next.</p>
+            <h3>A private copy per agent</h3>
+            <p>Agents build and playtest in hidden copies of the place, sized to your free memory, and only <code>main</code> reaches the shared game. Copies need Windows.</p>
+          </li>
+          <li>
+            <h3>World, not just scripts</h3>
+            <p>Models and maps can live in git as world units. A land merges them per property with what people built live, and repairs procedural models Team Create doubled.</p>
+          </li>
+          <li>
+            <h3>Made for AI agents</h3>
+            <p>Plain exit codes, one JSON object per command with <code>--json</code>, every error says what to do next, and <code>gate skill install</code> teaches Claude Code the workflow.</p>
           </li>
         </ul>
       </div>
@@ -213,15 +225,15 @@
         <div class="start-head">
           <p class="eyebrow">Quick start</p>
           <h2 id="start-title">From repo to live place.</h2>
-          <p class="section-intro">Install gate and its Studio plugin once. After that, a project goes live with a serve and a push.</p>
+          <p class="section-intro">Install gate and its Studio plugin once. After that, a project goes live with a serve and a land.</p>
         </div>
         <ol class="quick">
           <li>
             <h3>Install gate</h3>
-            <p>Add it to your project's <code>rokit.toml</code>, then install:</p>
+            <p>With <a href="https://github.com/rojo-rbx/rokit">rokit</a>, run <code>rokit add StephenSHorton/gate</code>, or add this to your project’s <code>rokit.toml</code> and install:</p>
             <div class="snippet">
               <pre><code id="qs-rokit">[tools]
-gate = "StephenSHorton/gate@0.3.0"</code></pre>
+gate = "StephenSHorton/gate@1.0.0"</code></pre>
               <span class="copy">
                 <button type="button" class="copy-button" command="--copy" commandfor="qs-rokit" aria-label="Copy rokit.toml entry">
                   <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
@@ -240,7 +252,21 @@ gate = "StephenSHorton/gate@0.3.0"</code></pre>
                 <span class="tip" role="status"></span>
               </span>
             </div>
-            <p>Or build it with Cargo: <code class="long">cargo install --git https://github.com/StephenSHorton/gate gate</code></p>
+            <p>Or download the Windows or Mac zip from the <a href="https://github.com/StephenSHorton/gate/releases/latest">latest release</a>, or build it with Cargo: <code class="long">cargo install --git https://github.com/StephenSHorton/gate gate</code>. Check it with <code>gate --version</code>.</p>
+          </li>
+          <li>
+            <h3>Sign in with Roblox</h3>
+            <p>Only agent copies need it: they download the place’s latest Team Create save. On Roblox’s consent page, click Allow for the place’s owner (you or your group). Push and land work without it.</p>
+            <div class="snippet">
+              <pre><code id="qs-login">gate login</code></pre>
+              <span class="copy">
+                <button type="button" class="copy-button" command="--copy" commandfor="qs-login" aria-label="Copy login command">
+                  <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
+                  <svg class="i-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
+                </button>
+                <span class="tip" role="status"></span>
+              </span>
+            </div>
           </li>
           <li>
             <h3>Install the Studio plugin</h3>
@@ -258,12 +284,16 @@ gate = "StephenSHorton/gate@0.3.0"</code></pre>
           </li>
           <li>
             <h3>Name the place</h3>
-            <p>Each project lists the places it may be delivered into, with Rojo's <code>servePlaceIds</code> field:</p>
+            <p>Save it as <code>default.project.json</code>. <code>servePlaceIds</code> lists the places it may go into: the number in the place’s URL, not the universe id.</p>
             <div class="snippet">
               <pre><code id="qs-project">{
   "name": "game",
   "servePlaceIds": [1234567],
-  "tree": { "$className": "DataModel" }
+  "tree": {
+    "$className": "DataModel",
+    "ServerScriptService": { "$path": "out/server" },
+    "ReplicatedStorage": { "$path": "out/shared" }
+  }
 }</code></pre>
               <span class="copy">
                 <button type="button" class="copy-button" command="--copy" commandfor="qs-project" aria-label="Copy project file example">
@@ -276,7 +306,7 @@ gate = "StephenSHorton/gate@0.3.0"</code></pre>
           </li>
           <li>
             <h3>Start the serve</h3>
-            <p>One serve per computer. Open the place in Studio and the plugin connects by itself. Add <code>--mirror &lt;repo&gt;</code> to commit the place to git.</p>
+            <p>Leave it running in its own terminal: one serve per computer. Open the place in Studio and the plugin connects by itself; <code>gate status</code> shows it. Add <code>--mirror &lt;folder&gt;</code> (a separate git repo) to commit the place to git.</p>
             <div class="snippet">
               <pre><code id="qs-serve">gate serve</code></pre>
               <span class="copy">
@@ -289,10 +319,10 @@ gate = "StephenSHorton/gate@0.3.0"</code></pre>
             </div>
           </li>
           <li>
-            <h3>See what would change</h3>
-            <p>A dry run lists every write gate would make, and changes nothing in Studio.</p>
+            <h3>See what a land would do</h3>
+            <p>gate land delivers your <code>main</code> branch as committed, not your working files, and runs your <code>package.json</code> build itself (Luau projects need none). A dry run lists every write it would make and changes nothing. The first time, add <code>--init</code>.</p>
             <div class="snippet">
-              <pre><code id="qs-dry">gate push --dry-run</code></pre>
+              <pre><code id="qs-dry">gate land --init --dry-run</code></pre>
               <span class="copy">
                 <button type="button" class="copy-button" command="--copy" commandfor="qs-dry" aria-label="Copy dry run command">
                   <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
@@ -303,12 +333,13 @@ gate = "StephenSHorton/gate@0.3.0"</code></pre>
             </div>
           </li>
           <li>
-            <h3>Push</h3>
-            <p>Deliver the project into its place. Merged scripts and refusals are listed by name.</p>
+            <h3>Land main</h3>
+            <p>Merges and refusals are listed by name, and the place records what was landed, so every computer sees it. Agents on Windows then get their own copies with <code>gate copy new</code> and <code>gate studio up</code>: see the README.</p>
             <div class="snippet">
-              <pre><code id="qs-push">gate push</code></pre>
+              <pre><code id="qs-land">gate land --init    # the first land of a place only
+gate land           # every land after that</code></pre>
               <span class="copy">
-                <button type="button" class="copy-button" command="--copy" commandfor="qs-push" aria-label="Copy push command">
+                <button type="button" class="copy-button" command="--copy" commandfor="qs-land" aria-label="Copy land command">
                   <svg class="i-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>
                   <svg class="i-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
                 </button>
@@ -325,7 +356,7 @@ gate = "StephenSHorton/gate@0.3.0"</code></pre>
         <div>
           <p class="eyebrow">For agents</p>
           <h2 id="agents-title">An agent can drive it end to end.</h2>
-          <p class="section-intro">Commands, exit codes, JSON shapes and what to do about a refusal are written down in one page for AI agents.</p>
+          <p class="section-intro">Commands, exit codes, JSON shapes and what to do about a refusal are written down in one page for AI agents. <code>gate skill install</code> gives Claude Code the <code>roblox-gate</code> skill: copies, tests, landing and working beside other agents.</p>
           <div class="actions">
             <a class="button" href="https://github.com/StephenSHorton/gate/blob/main/docs/agents.md">Read docs/agents.md</a>
           </div>
@@ -333,7 +364,7 @@ gate = "StephenSHorton/gate@0.3.0"</code></pre>
         <dl>
           <div><dt>exit 0</dt><dd>ok</dd></div>
           <div><dt>exit 1</dt><dd>error: no serve, no Studio connected, bad project, or Studio never applied the push. The message says what to do next.</dd></div>
-          <div><dt>exit 2</dt><dd>some scripts were refused or not applied.</dd></div>
+          <div><dt>exit 2</dt><dd>refused or not applied: a clash, a script gate didn’t write, a failing <code>gate test</code>, or Roblox refusing access. docs/agents.md lists each command’s cases.</dd></div>
           <div><dt>--json</dt><dd>exactly one JSON object on stdout, errors included.</dd></div>
         </dl>
       </div>
@@ -342,17 +373,32 @@ gate = "StephenSHorton/gate@0.3.0"</code></pre>
     <section id="next" aria-labelledby="next-title">
       <div class="wrap">
         <p class="eyebrow">Coming next</p>
-        <h2 id="next-title">Being built now.</h2>
+        <h2 id="next-title">1.0 is out. Here’s what’s next.</h2>
         <ul class="next">
           <li>
-            <span class="badge">New in 0.3.0</span>
-            <h3>Sign in with Roblox</h3>
-            <p><code>gate login</code> signs you in with your Roblox account in the browser: no API key to make. <code>gate place download</code> then saves a place's latest Team Create save as a <code>.rbxl</code>.</p>
+            <span class="badge">New in 1.0</span>
+            <h3>Copies that stay up</h3>
+            <p>How many hidden copies run at once is decided by free memory (up to 3, configurable), and low memory stops idle copies first. Serve upgrades hand the copies over instead of killing them, and <code>gate serve add</code> adds a project without a restart.</p>
           </li>
           <li>
-            <span class="badge">In progress</span>
-            <h3>Place copies for agents</h3>
-            <p>Each agent will get its own private copy of the place in a hidden Studio, to playtest without waiting on anyone. <code>gate land</code> will then deliver main into the shared place.</p>
+            <span class="badge">Since 0.3</span>
+            <h3>Copies, tests and landing</h3>
+            <p>Every agent gets a hidden copy of the place to push and playtest in, <code>gate test</code> runs Jest in a fresh hidden test place, and <code>gate land</code> merges <code>main</code>, scripts and world units, into the shared place. Lands from a Mac and a PC into one place, and the repair of procedural models Team Create doubled, are proven live.</p>
+          </li>
+          <li>
+            <span class="badge">Next</span>
+            <h3>Models as files</h3>
+            <p>Rojo <code>.rbxm</code> and <code>.rbxmx</code> models, <code>.csv</code> data, service properties such as Lighting, and properties that point at other instances. Then terrain and lighting as world, and pulling live world edits from the shared place back into git.</p>
+          </li>
+          <li>
+            <span class="badge">Next</span>
+            <h3>Sign-in for everyone</h3>
+            <p>gate’s Roblox sign-in app is private for now, which caps sign-in (used only for agent copies) at 10 users. Push and land don’t need it. Making it public needs Roblox’s review; past 10, the README shows how to use your own app.</p>
+          </li>
+          <li>
+            <span class="badge">Next</span>
+            <h3>Copies on Mac</h3>
+            <p>Hidden Studios, for copies and <code>gate test</code>, run on Windows today. On a Mac, serve, push, land and the mirror all work.</p>
           </li>
         </ul>
       </div>
