@@ -124,6 +124,7 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
 - `dir`: a container the project wants that Studio hasn't reported. It is created, or, when it's already there, counted in `unchanged` (and adopted, see "Folders" below).
 - `delete`: a script gate wrote that the project no longer has. `rmdir`: a container gate created (a Folder, or any class: a `RemoteEvent` from `$className`, a `.txt`'s `StringValue`) that the project no longer has, once everything in it goes too.
 - `props` (with `keys`): properties, attributes (`@Name`) and tags (`Tags`) set on the instance at `path` (see "Properties" below).
+- `model` (with `file` and `replace`): a model file delivered whole, new (`replace: false`) or replacing the one Studio has; `modelDel`: a delivered model whose file the project dropped; `table` (with `file` and `entries`, how many): a `.csv`'s LocalizationTable entries (see "Model files" below).
 - `swap` (with `from` and `to` classes): the instance at `path` is replaced by one of another class, and everything in it moves into the new one (see "Swaps" below). The text output says `swap Folder -> ModuleScript ReplicatedStorage.TS.Lib`.
 
 A dry run queues nothing and changes nothing in Studio. Its exit code is 2 when the plan has refusals.
