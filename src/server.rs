@@ -76,6 +76,8 @@
 //! - `POST /gate/serve/stop {handover?: bool}` -> `{pid, handedOver, killedTests, failed, file}`:
 //!   serve stops after answering. With `handover` its copy Studios outlive it and the next serve
 //!   adopts them (`studios::Studios::hand_over`); without, copies die with serve as on Ctrl-C.
+//! - Both refuse (403) a request carrying `Origin`: only a browser sends one (a web page could
+//!   post them without a preflight); the CLI never does and the plugin never calls them.
 //!
 //! Copies (CLI, see `studios`): `POST /gate/studio/up {id}`, `POST /gate/studio/down {id}`,
 //! `GET /gate/copies`. They run outside the Gate lock. Serve holds every copy Studio's job, runs

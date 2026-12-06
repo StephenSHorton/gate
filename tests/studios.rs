@@ -757,6 +757,25 @@ fn a_project_added_to_a_running_serve_is_served_at_once_and_kept() {
     assert_eq!((code, &v["handover"]), (0, &json!(false)), "{v}");
     assert!(serve.child.wait().unwrap().success());
     drop(serve);
+
+    // A plain serve where default.project.json is (no --project): served, not saved.
+    let mut serve = start_serve_with(&home, port, &[]);
+    let (code, v) = begin_place(port, 1);
+    assert_eq!(code, 200, "{v}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&saved_file).unwrap()).unwrap();
+    assert_eq!(saved["projects"].as_array().unwrap().len(), 0, "the implicit project was saved: {saved}");
+    // Added by name (with a pin): saved, and the pin comes back with the implicit project.
+    let (code, v) = serve.gate(&["serve", "add", "default.project.json", "--place", "9"]);
+    assert_eq!(code, 0, "{v}");
+    serve.child.kill().unwrap();
+    let _ = serve.child.wait();
+    drop(serve);
+    let mut serve = start_serve_with(&home, port, &[]);
+    let (code, v) = begin_place(port, 9);
+    assert_eq!(code, 200, "the saved pin of the implicit project came back: {v}");
+    serve.child.kill().unwrap();
+    let _ = serve.child.wait();
+    drop(serve);
     let _ = std::fs::remove_dir_all(&home);
 }
 

@@ -719,7 +719,24 @@ fn main() {
             let mut restored: Vec<String> = vec![];
             let mut unloaded: Vec<gate::server::SavedProject> = vec![];
             for sp in &saved.projects {
-                if served.iter().any(|s| gate::server::same_file(&s.project, &sp.project)) {
+                if let Some(i) = served.iter().position(|s| gate::server::same_file(&s.project, &sp.project)) {
+                    // Served from the command line already: keep its saved --place pins unless
+                    // the command line gave it its own.
+                    let pinned = pins.iter().any(|(p, _)| gate::server::same_file(p, &served[i].project));
+                    if !pinned && !sp.places.is_empty() {
+                        let mut s = served[i].clone();
+                        s.places.extend(sp.places.iter().copied());
+                        s.places.sort_unstable();
+                        s.places.dedup();
+                        let others: Vec<Served> = served.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, o)| o.clone()).collect();
+                        match gate::server::place_clash(&others, &s) {
+                            Some(e) => restored.push(format!("  saved --place pins {:?} of {} skipped: {e}", sp.places, s.project.display())),
+                            None => {
+                                pins.push((s.project.clone(), sp.places.clone()));
+                                served[i] = s;
+                            }
+                        }
+                    }
                     continue;
                 }
                 match gate::server::served_project(&sp.project, &sp.places) {
