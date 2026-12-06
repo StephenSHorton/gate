@@ -501,7 +501,8 @@ Branch `mac-studio-phase2`; macOS 27.2, Apple silicon. gate on a Mac now uses `g
 
 **What differs from the design**
 
-- `GATE_FAKE_SCREEN`'s test starts two copies, so one pass checks both kills and the refusal after them.
+- A serve that can't get `studios-sweep.lock` within 10 s sweeps anyway: it sweeps only once, and each record has its own lock. Only a command skips.
+- The refusal after two kills for showing comes before the RAM and slot checks, so it never says `retry`.
 - `a_real_studio_is_refused_until_proven` is written already (a made-up `.app`, a program named `RobloxStudio`, and a link to each). Phase 3 turns it round.
 - `a_child_holding_serves_socket_...` talks to a holder directly, with a `sleep` standing for serve and the test keeping the socket open.
 - The warning for a window that showed doesn't tell shows during boot from later ones, so a real Studio will warn at most starts. Phase 3 decides.

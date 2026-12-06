@@ -393,6 +393,16 @@ fn mb(bytes: u64) -> u64 {
     bytes.div_ceil(1024 * 1024)
 }
 
+/// The refusal once Studios keep showing their windows (macOS). No `retry`: waiting doesn't help.
+fn cant_hide(inner: &Inner) -> Option<Reply> {
+    (inner.show_kills >= MAX_SHOW_KILLS).then(|| {
+        err(
+            409,
+            format!("gate can't keep Studio hidden on this Mac: {} Studios were stopped because their window wouldn't stay hidden. It starts no more until gate serve is restarted", inner.show_kills),
+        )
+    })
+}
+
 /// Dead, and not by gate's own supervision: only such a Studio may have written settings as it
 /// closed.
 fn exited_itself(job: &StudioJob) -> bool {
@@ -665,6 +675,9 @@ impl Studios {
         if let Some(h) = inner.held.get(id) {
             return (200, up_reply(&entry, h, true));
         }
+        if let Some(no) = cant_hide(&inner) {
+            return no;
+        }
         if !entry.file.is_file() {
             return err(409, format!("{} is missing. Remove the copy (gate copy rm {id}) and make it again (gate copy new)", entry.file.display()));
         }
@@ -719,11 +732,8 @@ impl Studios {
                 json!({"error": format!("gate serve is stopping for an upgrade (gate serve stop --handover), so it starts no Studio for {id}. Run this again once the new gate serve is up"), "retry": true, "waitingFor": "serve"}),
             );
         }
-        if inner.show_kills >= MAX_SHOW_KILLS {
-            return err(
-                409,
-                format!("gate can't keep Studio hidden on this Mac: {} Studios were stopped because their window wouldn't stay hidden. It starts no more until gate serve is restarted", inner.show_kills),
-            );
+        if let Some(no) = cant_hide(inner) {
+            return no;
         }
         let exe = match self.studio_exe() {
             Ok(x) => x,
@@ -808,7 +818,8 @@ impl Studios {
 
     /// Kills and forgets one held Studio; true if there was one.
     fn stop(&self, inner: &mut Inner, id: &str, why: Option<&str>) -> bool {
-        let Some(h) = inner.held.remove(id) else { return false };
+        let Some(mut h) = inner.held.remove(id) else { return false };
+        self.warn_shown(id, &mut h);
         // Exit times of Studios that closed by themselves: this one if it already had, and any
         // other held one found dead too (reaped next), so the guard judges a write against all
         // of them. A Studio gate kills writes nothing (S3), so a kill adds none.
@@ -962,13 +973,17 @@ impl Studios {
     /// Warns of a hidden Studio whose window showed since the last pass (macOS).
     fn note_shown(&self, inner: &mut Inner) {
         for (id, h) in inner.held.iter_mut() {
-            let n = runner::shown(&h.job);
-            if n > h.shown {
-                h.shown = n;
-                let message = format!("{}: its Studio's window showed on the screen ({n} times so far); gate hid it", noun(id));
-                eprintln!("gate: {message}");
-                self.events.warn(message);
-            }
+            self.warn_shown(id, h);
+        }
+    }
+
+    fn warn_shown(&self, id: &str, h: &mut Held) {
+        let n = runner::shown(&h.job);
+        if n > h.shown {
+            h.shown = n;
+            let message = format!("{}: its Studio's window showed on the screen ({n} times so far); gate hid it", noun(id));
+            eprintln!("gate: {message}");
+            self.events.warn(message);
         }
     }
 

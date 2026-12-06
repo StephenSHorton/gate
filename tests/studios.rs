@@ -147,7 +147,8 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     std::fs::create_dir_all(&dot).unwrap();
     std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0}"#).unwrap();
     register(&c, "a", Some(&home));
-    register(&c, "b", Some(&home.join("gone-worktree")));
+    // a name of its own: on a Mac, which Studio has a file goes by the file's name
+    register(&c, "serve-b", Some(&home.join("gone-worktree")));
     let ce = register(&c, "c", None);
     // a dead serve's state is reset at start
     c.set_state("c", CopyState::Up, Some(4)).unwrap();
@@ -178,7 +179,7 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["serve"], true);
     assert_eq!(copy(&v, "c")["state"], "down", "reset at serve start: {v}");
-    assert_eq!(copy(&v, "b")["state"], "orphan", "its worktree is gone: {v}");
+    assert_eq!(copy(&v, "serve-b")["state"], "orphan", "its worktree is gone: {v}");
     let orphan = |file: &str| v["orphans"].as_array().unwrap().iter().find(|o| o["file"] == file).unwrap_or_else(|| panic!("no {file} in {v}"));
     assert_eq!((orphan("gate-old.rbxl")["gateCopy"].as_bool(), orphan("gate-old.rbxl")["killed"].as_bool()), (Some(true), Some(cfg!(windows))), "{v}");
     assert_eq!((orphan("gate-stray.rbxl")["gateCopy"].as_bool(), orphan("gate-stray.rbxl")["killed"].as_bool()), (Some(false), Some(false)), "{v}");
@@ -213,7 +214,7 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     assert_eq!(st["budget"]["studios"], 1);
 
     // a second slot, then the budget says no (and --wait gives up after its time)
-    let (code, v) = serve.gate(&["studio", "up", "b"]);
+    let (code, v) = serve.gate(&["studio", "up", "serve-b"]);
     assert_eq!(code, 0, "{v}");
     let b_w = Watch::new(v["pid"].as_u64().unwrap() as u32);
     let (code, v) = serve.gate(&["studio", "up", "c"]);
@@ -228,26 +229,26 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     assert!(v["error"].as_str().unwrap().contains("no copy nope"), "{v}");
 
     // down stops it and frees the slot; again is a no-op
-    let (code, v) = serve.gate(&["studio", "down", "b"]);
+    let (code, v) = serve.gate(&["studio", "down", "serve-b"]);
     assert_eq!((code, &v["stopped"]), (0, &Value::Bool(true)), "{v}");
     assert!(b_w.exited_within(Duration::from_secs(10).mul_f64(scale())));
-    let (code, v) = serve.gate(&["studio", "down", "b"]);
+    let (code, v) = serve.gate(&["studio", "down", "serve-b"]);
     assert_eq!((code, &v["stopped"]), (0, &Value::Bool(false)), "{v}");
-    assert_eq!(c.get("b").unwrap().unwrap().state, CopyState::Down);
+    assert_eq!(c.get("serve-b").unwrap().unwrap().state, CopyState::Down);
     // a Studio gate didn't start holding the file (its lock file) is refused
-    let lock = gate::copies::lock_file(&c.file("b"));
+    let lock = gate::copies::lock_file(&c.file("serve-b"));
     std::fs::write(&lock, b"").unwrap();
     // on a Mac the lock alone isn't enough: a Studio must really have the file
-    let mut person = cfg!(target_os = "macos").then(|| stray(&c.file("b")));
-    let (code, v) = serve.gate(&["studio", "up", "b"]);
+    let mut person = cfg!(target_os = "macos").then(|| stray(&c.file("serve-b")));
+    let (code, v) = serve.gate(&["studio", "up", "serve-b"]);
     assert_eq!(code, 1);
     assert!(v["error"].as_str().unwrap().contains("another Studio"), "{v}");
     if let Some(p) = &mut person {
         let _ = p.kill();
         let _ = p.wait();
-        let (code, v) = serve.gate(&["studio", "up", "b"]);
+        let (code, v) = serve.gate(&["studio", "up", "serve-b"]);
         assert_eq!(code, 0, "a lock nobody holds blocked the copy: {v}");
-        assert_eq!(serve.gate(&["studio", "down", "b"]).0, 0);
+        assert_eq!(serve.gate(&["studio", "down", "serve-b"]).0, 0);
     }
     let _ = std::fs::remove_file(&lock);
 
@@ -1103,9 +1104,9 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     // under the new serve's CPU cap (not the old job's), and its plugin's next begin is welcome.
     std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0, "cpuCapPercent": 30}"#).unwrap();
     let mut second = start_serve_with(&home, port, &["--project", project.to_str().unwrap()]);
-    assert!(!dot.join("handover.json").exists(), "the handover file was left for a later serve");
     let (code, v) = second.gate(&["copy", "list"]);
     assert_eq!(code, 0, "{v}");
+    assert!(!dot.join("handover.json").exists(), "the handover file was left for a later serve");
     let ca = copy(&v, "a");
     assert_eq!(
         (ca["state"].as_str(), ca["pid"].as_u64(), ca["adopted"].as_bool(), ca["cpuCapPercent"].as_u64(), ca["processes"].as_u64()),

@@ -25,15 +25,21 @@ pub struct Swept {
 }
 
 /// Sweeps the record folder. `adopted`: the keys of the holders this serve took over (none for a
-/// command). A command that finds another sweep at work leaves it to that one.
+/// command). A command that finds another sweep at work leaves it to that one; a serve, whose only
+/// sweep this is, goes on after 10 s: each record's own lock still guards it.
 pub fn sweep(dir: &Path, who: Sweeper, adopted: &[String]) -> Result<Vec<Swept>, String> {
     let keys = record::keys(dir)?;
     if keys.is_empty() {
         return Ok(Vec::new());
     }
     let wait = if who == Sweeper::Serve { Duration::from_secs(10) } else { Duration::ZERO };
-    let Some(_turn) = lock_within(&dir.join(TURN), wait)? else { return Ok(Vec::new()) };
-    Ok(keys.iter().filter_map(|k| one(dir, k, who, adopted.contains(k))).collect())
+    let turn = lock_within(&dir.join(TURN), wait)?;
+    if turn.is_none() && who == Sweeper::Cli {
+        return Ok(Vec::new());
+    }
+    let swept = keys.iter().filter_map(|k| one(dir, k, who, adopted.contains(k))).collect();
+    drop(turn);
+    Ok(swept)
 }
 
 /// Ends what one dead holder left; a live one's is left alone. For serve, when it sees one of its

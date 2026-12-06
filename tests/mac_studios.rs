@@ -159,7 +159,8 @@ impl Home {
         cmd
     }
 
-    fn serve(&self) -> Serve {
+    /// Starts serve and returns at once, so that no copy command sweeps before serve does.
+    fn spawn_serve(&self) -> Serve {
         let project = self.dir.join("default.project.json");
         std::fs::write(&project, r#"{"name": "g", "servePlaceIds": [1], "tree": {"$className": "DataModel"}}"#).unwrap();
         let child = self
@@ -172,7 +173,11 @@ impl Home {
             .process_group(0)
             .spawn()
             .unwrap();
-        let s = Serve(child);
+        Serve(child)
+    }
+
+    fn serve(&self) -> Serve {
+        let s = self.spawn_serve();
         until("gate serve answers", 20, || std::net::TcpStream::connect(("127.0.0.1", self.port)).is_ok());
         // it listens a moment before it has swept: the list waits for that
         until("gate serve runs copies", 20, || self.gate(&["copy", "list"]).1["serve"] == true);
@@ -407,17 +412,7 @@ fn killing_both_leaves_it_to_the_next_sweep() {
         let a = home.up("a", 1);
         a.tidy(&mut t);
         kill_both(&mut serve, &a);
-        // straight from `gate serve`, so no copy command sweeps first
-        let project = home.dir.join("default.project.json");
-        let child = home
-            .command(Path::new(env!("CARGO_BIN_EXE_gate")))
-            .args(["serve", "--project", project.to_str().unwrap(), "--port", &home.port.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let _serve = Serve(child);
+        let _serve = home.spawn_serve();
         a.dies("the next serve's sweep ends it");
         until("serve answers", 20, || home.gate(&["copy", "list"]).1["serve"] == true);
         let (_, v) = home.gate(&["copy", "list"]);
@@ -549,8 +544,8 @@ fn a_record_with_another_start_time_kills_nothing() {
     write(Id { created: mine.created - 1, ..mine });
     write(dead);
     {
-        let _serve = home.serve();
-        assert!(home.recorded_nothing(), "the serve's sweep dropped the records");
+        let _serve = home.spawn_serve();
+        until("the serve's own sweep drops the records", 20, || home.recorded_nothing());
         assert_lives(mine, "the process that has the pid now");
     }
     // and the same record with the right start time would have killed it
@@ -598,7 +593,7 @@ fn a_moved_studio_can_still_be_killed() {
 fn a_handed_over_studio_dies_when_no_serve_comes() {
     for route in ROUTES {
         let (mut home, mut t) = (Home::new("nobody", route), Tidy::default());
-        home.set("GATE_HOLD_HANDOVER_SECS", "3");
+        home.set("GATE_HOLD_HANDOVER_SECS", "10");
         home.family("a");
         let mut serve = home.serve();
         let a = home.up("a", 1);
@@ -608,6 +603,7 @@ fn a_handed_over_studio_dies_when_no_serve_comes() {
         until("serve exits", 10, || serve.0.try_wait().unwrap().is_some());
         std::thread::sleep(Duration::from_millis(500));
         a.assert_lives();
+        // the deadline is 10 s; `dies` waits longer
         a.dies("nobody took it over in time");
         home.done();
     }
@@ -706,24 +702,42 @@ fn a_studio_that_keeps_showing_is_stopped_and_the_next_start_refused() {
         home.copy(id, "--sleep-ms\n300000\n");
     }
     let _serve = home.serve();
-    let (a, b) = (home.up("a", 0), home.up("b", 0));
+    let warned = |id: &str| {
+        let (code, body) = gate::http1::request(home.port, "GET", "/gate/events?since=0", b"", patience(1)).unwrap();
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        v["events"].as_array().unwrap().iter().any(|e| e["level"] == "warn" && e["text"].as_str().unwrap().starts_with(&format!("copy {id}: its Studio's window showed")))
+    };
+    let a = home.up("a", 0);
     a.tidy(&mut t);
-    b.tidy(&mut t);
     // a short show while it boots: counted, hidden, never a kill
     std::thread::sleep(Duration::from_secs(1));
+    assert!(!warned("a"));
     std::fs::write(&screen, "screen front").unwrap();
     std::thread::sleep(Duration::from_secs(3));
     std::fs::write(&screen, "").unwrap();
     until("the show is counted", 5, || home.state("a")["shown"] == 1);
+    until("the show is warned of", 10, || warned("a"));
     a.assert_lives();
-    std::thread::sleep(Duration::from_secs(21)); // boot settles
-    a.assert_lives();
-    b.assert_lives();
+    // one that shows and is stopped before serve's next look at it still gets its warning
+    let b = home.up("b", 0);
+    b.tidy(&mut t);
+    std::thread::sleep(Duration::from_secs(1));
     std::fs::write(&screen, "screen").unwrap();
-    a.dies("a Studio that won't stay hidden is stopped");
-    b.dies("a Studio that won't stay hidden is stopped");
+    until("b's show is counted", 5, || home.state("b")["shown"] == 1);
+    assert_eq!(home.gate(&["studio", "down", "b"]).1["stopped"], true);
+    assert!(warned("b"));
     std::fs::write(&screen, "").unwrap();
+    b.dies("b stops when asked");
+    // booted: one that won't stay hidden is stopped; the first such stop refuses nothing yet
     for id in ["a", "b"] {
+        let up = home.up(id, 0); // `a` is still up
+        up.tidy(&mut t);
+        std::thread::sleep(Duration::from_secs(27)); // boot settles
+        up.assert_lives();
+        std::fs::write(&screen, "screen").unwrap();
+        up.dies("a Studio that won't stay hidden is stopped");
+        std::fs::write(&screen, "").unwrap();
         let s = home.state(id);
         assert!(s["lastKill"].as_str().unwrap().contains("wouldn't stay hidden"), "{s}");
     }
