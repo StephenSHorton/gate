@@ -1236,8 +1236,9 @@ fn push(port: u16, project: &Path, to: &PushTo, dry_run: bool, json_mode: bool, 
     let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
     let (copy, shared_warning) = push_target(to, &cwd).unwrap_or_else(|e| finish_err(json_mode, 1, e));
     let mut report = push_report(port, project, to.place, copy.as_deref(), dry_run, json_mode, adopt, force, None);
-    // Warnings only ever concern the real place: a push into a copy never warns.
-    let mut warnings: Vec<String> = vec![];
+    // The push's own warnings (a model written but not fingerprinted), then the real place's: a
+    // push into a copy never warns about the place.
+    let mut warnings: Vec<String> = report["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect();
     if copy.is_none() {
         // A place landed from main through `gate land`: a direct push still goes in, but the
         // next land overwrites whatever of it main lacks.
@@ -1897,7 +1898,9 @@ fn land(a: &LandArgs) {
         if let Ok(d) = gate::project::load(&in_land) {
             roots = json!(gate::deliver::roots(&d));
             root_mounts = json!(gate::deliver::root_mounts(&d));
-            if let Some(w) = gate::project::props_gate_warning(&d, a.min_gate.as_deref().or(min_gate.as_deref())) {
+            let min = a.min_gate.as_deref().or(min_gate.as_deref());
+            // and model files or tables while older gates (which skip them) may land here
+            for w in [gate::project::props_gate_warning(&d, min), gate::project::models_gate_warning(&d, min)].into_iter().flatten() {
                 if !jm {
                     eprintln!("gate: WARNING: {w}");
                 }
@@ -1930,9 +1933,21 @@ fn land(a: &LandArgs) {
         let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts});
         let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
+        // the push's own warnings (a model written but not fingerprinted) join the land's
+        let pushed: Vec<Value> = report["warnings"].as_array().cloned().unwrap_or_default();
         let mut merged = report;
         for (k, v) in out.as_object().unwrap() {
             merged[k] = v.clone();
+        }
+        if let Some(l) = merged["warnings"].as_array_mut() {
+            for w in pushed {
+                if !jm {
+                    if let Some(t) = w.as_str() {
+                        eprintln!("gate: WARNING: {t}");
+                    }
+                }
+                l.push(w);
+            }
         }
         (merged, code)
     };
@@ -2201,7 +2216,8 @@ fn push_text(r: &Value, took: Duration) -> String {
             };
             let keys: Vec<&str> = op["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             let keys = if keys.is_empty() { String::new() } else { format!(" ({})", keys.join(", ")) };
-            out += &format!("  {kind} {}{keys}\n", op["path"].as_str().unwrap_or("?"));
+            let file = op["file"].as_str().map(|f| format!(" from {f}")).unwrap_or_default();
+            out += &format!("  {kind} {}{keys}{file}\n", op["path"].as_str().unwrap_or("?"));
         }
     } else {
         out += &format!(

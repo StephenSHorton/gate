@@ -9,8 +9,10 @@
 //! Since protocol 8 (design `docs/design/models.md`): `$properties` and `$attributes` on project
 //! nodes below the services, `properties`/`attributes` in `init.meta.json` and `<name>.meta.json`,
 //! `.txt` (StringValue), `.json` (a ModuleScript returning it) and `.model.json` (its instance
-//! tree). Other files (`.rbxm`, `.rbxmx`, `.csv`, ...) are skipped and listed in `skipped`, and
-//! so are `$properties` on services.
+//! tree). Since protocol 11 (design section 4): `.rbxm`/`.rbxmx` (the file's one root, delivered
+//! whole, `DInst.model`) and `.csv` (a `LocalizationTable`, `DInst.table`; `init.csv` makes its
+//! folder one). Other files (`.toml`, ...) are skipped and listed in `skipped`, and so are
+//! `$properties` on services.
 
 use crate::props::{self, Props};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -29,6 +31,28 @@ pub struct DInst {
     pub props: Props,
     /// The meta file that gave it properties or its class, for the sourcemap.
     pub meta: Option<PathBuf>,
+    /// A model file (`.rbxm`/`.rbxmx`): its root is this instance, delivered whole.
+    pub model: Option<ModelFile>,
+    /// A `.csv`: this instance is a `LocalizationTable` holding its entries.
+    pub table: Option<TableFile>,
+}
+
+/// A model file's bytes, read with `fs::read` and never converted (CRLF and all).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelFile {
+    /// Git blob id of exactly `bytes` (`deliver::hash_bytes`).
+    pub blob: String,
+    pub bytes: Vec<u8>,
+    /// `.rbxmx` (XML) rather than binary `.rbxm`.
+    pub xml: bool,
+}
+
+/// A `.csv`'s entries, as `SetEntries` takes them (`models::csv_entries`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableFile {
+    /// Git blob id of the csv's raw bytes.
+    pub blob: String,
+    pub entries: Value,
 }
 
 /// Everything the project wants, keyed by instance path from the service down (the service
@@ -83,6 +107,10 @@ pub enum FileKind {
     Json,
     /// `.model.json`: the instance tree in the file.
     Model,
+    /// `.rbxm` (false) or `.rbxmx` (true): the file's one root, delivered whole.
+    ModelFile(bool),
+    /// `.csv`: a LocalizationTable holding its entries.
+    Csv,
 }
 
 /// `"Foo.txt"` -> `("Foo", Txt)`; None for files gate doesn't deliver (and meta and project
@@ -91,7 +119,14 @@ pub fn file_kind(file_name: &str) -> Option<(String, FileKind)> {
     if file_name.ends_with(".meta.json") || file_name.ends_with(".project.json") {
         return None;
     }
-    for (suffix, kind) in [(".model.json", FileKind::Model), (".json", FileKind::Json), (".txt", FileKind::Txt)] {
+    for (suffix, kind) in [
+        (".model.json", FileKind::Model),
+        (".json", FileKind::Json),
+        (".txt", FileKind::Txt),
+        (".rbxmx", FileKind::ModelFile(true)),
+        (".rbxm", FileKind::ModelFile(false)),
+        (".csv", FileKind::Csv),
+    ] {
         if let Some(stem) = file_name.strip_suffix(suffix) {
             return (!stem.is_empty()).then(|| (stem.to_string(), kind));
         }
@@ -132,6 +167,7 @@ pub fn load(project_file: &Path) -> Result<Desired, String> {
     for (name, node) in tree.iter().filter(|(k, _)| !k.starts_with('$')) {
         walker.node(vec![name.clone()], node, true, &root)?;
     }
+    walker.nothing_inside_models()?;
     Ok(walker.d)
 }
 
@@ -188,7 +224,9 @@ impl Walker {
     fn insert(&mut self, path: Vec<String>, mut inst: DInst, what: String) -> bool {
         if let Some(old) = self.d.insts.get(&path) {
             // a script, or two containers of different classes (`Foo.txt` beside `Foo/`)
-            if old.source.is_some() || inst.source.is_some() || (old.class != inst.class && (!old.props.is_empty() || !inst.props.is_empty())) {
+            // a model or a csv clashes with anything else at its path, like a script
+            let whole = |i: &DInst| i.source.is_some() || i.model.is_some() || i.table.is_some();
+            if whole(old) || whole(&inst) || (old.class != inst.class && (!old.props.is_empty() || !inst.props.is_empty())) {
                 let first = self.whats.get(&path).cloned().unwrap_or_default();
                 self.d.clashes.push((path, format!("{first} and {what}")));
                 return false;
@@ -231,6 +269,20 @@ impl Walker {
         let what = self.rel(p);
         let inst = match kind {
             FileKind::Model => return self.model(path, p),
+            FileKind::ModelFile(xml) => {
+                let bytes = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                let name = path.last().cloned().unwrap_or_default();
+                let class = crate::models::check_model(&what, &bytes, xml, &name)?;
+                if let Some(m) = meta_candidates(p).into_iter().find(|m| m.is_file() && !self.ignored(m)) {
+                    return Err(format!(
+                        "{}: a model file takes no meta file (gate delivers {what} whole); put its properties in the model in Studio and export it again",
+                        self.rel(&m)
+                    ));
+                }
+                let model = ModelFile { blob: crate::deliver::hash_bytes(&bytes), bytes, xml };
+                DInst { class, file: Some(p.into()), model: Some(model), ..Default::default() }
+            }
+            FileKind::Csv => DInst { class: "LocalizationTable".into(), file: Some(p.into()), table: Some(read_table(p, &what)?), ..Default::default() },
             FileKind::Script(class) => DInst { class: class.into(), source: Some(read_source(p)?), file: Some(p.into()), ..Default::default() },
             FileKind::Json => {
                 let v: Value = serde_json::from_str(&read_file(p)?).map_err(|e| format!("{what}: {e}"))?;
@@ -325,6 +377,12 @@ impl Walker {
             }
         }
         let (props, attrs) = (node.get("$properties"), node.get("$attributes"));
+        if let Some(file) = self.model_file_at(&path) {
+            if props.is_some() || attrs.is_some() {
+                let what = if props.is_some() { "$properties" } else { "$attributes" };
+                return Err(format!("project node {}: {file} is a model gate delivers whole; nothing can go inside it in the project (move {what} out)", path.join(".")));
+            }
+        }
         if service && (props.is_some() || attrs.is_some()) {
             // service properties are world (design world.md section 7, W6), not code
             self.d.skipped.push(PathBuf::from(format!("{} ($properties)", path.join("."))));
@@ -363,6 +421,9 @@ impl Walker {
             let Some((_, kind)) = file_kind(&name) else {
                 return Err(format!("{} maps {}, which gate can't deliver yet", path.join("."), p.display()));
             };
+            if service && matches!(kind, FileKind::ModelFile(_) | FileKind::Csv) {
+                return Err(service_refusal(&path, &self.rel(p)));
+            }
             return self.file(path, p, kind);
         }
         self.enter(p)?;
@@ -403,14 +464,33 @@ impl Walker {
             let e = entries.iter().find(|e| file_name(e) == *want && !self.ignored(e))?;
             Some((e.clone(), classify(want)?.1))
         });
+        let init_csv = entries.iter().find(|e| file_name(e) == "init.csv" && !self.ignored(e)).cloned();
+        if service {
+            if let Some(csv) = &init_csv {
+                return Err(service_refusal(&path, &self.rel(csv)));
+            }
+        }
         if !service {
             let meta_file = p.join("init.meta.json");
             let meta = if self.ignored(&meta_file) { None } else { read_meta(&meta_file)? };
-            let inst = match &init {
-                Some((file, c)) => DInst { class: (*c).into(), source: Some(read_source(file)?), file: Some(file.clone()), ..Default::default() },
-                None => {
-                    let meta_class = meta.as_ref().and_then(|m| m.get("className")).and_then(Value::as_str).map(String::from);
-                    DInst { class: meta_class.or(class.map(String::from)).unwrap_or("Folder".into()), ..Default::default() }
+            let meta_class = meta.as_ref().and_then(|m| m.get("className")).and_then(Value::as_str).map(String::from);
+            let inst = match (&init, &init_csv) {
+                (Some((file, c)), None) => DInst { class: (*c).into(), source: Some(read_source(file)?), file: Some(file.clone()), ..Default::default() },
+                (None, None) => DInst { class: meta_class.or(class.map(String::from)).unwrap_or("Folder".into()), ..Default::default() },
+                (_, Some(csv)) => {
+                    // init.csv makes the folder a LocalizationTable, only where it would be a Folder
+                    let other = match (&init, meta_class.as_deref().or(class)) {
+                        (Some((file, _)), _) => Some(file_name(file)),
+                        (None, Some(c)) if c != "Folder" => Some(format!("className {c}")),
+                        _ => None,
+                    };
+                    let rel = self.rel(csv);
+                    if let Some(other) = other {
+                        return Err(format!(
+                            "{rel}: init.csv can only be used if the instance produced by the containing directory would be a Folder (it has {other}); move the csv out or drop the other"
+                        ));
+                    }
+                    DInst { class: "LocalizationTable".into(), file: Some(csv.clone()), table: Some(read_table(csv, &rel)?), ..Default::default() }
                 }
             };
             let what = format!("{}/", self.rel(p));
@@ -437,7 +517,8 @@ impl Walker {
                 cp.push(child);
                 self.fs(cp, &e, None, false)?;
             } else if let Some((stem, kind)) = file_kind(&name) {
-                if stem == "init" && matches!(kind, FileKind::Script(_)) {
+                // init scripts and init.csv are the folder's own; init.rbxm is a model named init
+                if stem == "init" && matches!(kind, FileKind::Script(_) | FileKind::Csv) {
                     continue;
                 }
                 let mut cp = path.clone();
@@ -449,6 +530,58 @@ impl Walker {
         }
         Ok(true)
     }
+}
+
+impl Walker {
+    /// The model file delivered at `path`, relative to the project folder, if `path` is a model.
+    fn model_file_at(&self, path: &[String]) -> Option<String> {
+        let i = self.d.insts.get(path)?;
+        i.model.as_ref()?;
+        Some(i.file.as_deref().map(|f| self.rel(f)).unwrap_or_default())
+    }
+
+    /// Nothing in the project goes inside a model file: it is delivered whole.
+    fn nothing_inside_models(&self) -> Result<(), String> {
+        for path in self.d.insts.keys() {
+            for n in 1..path.len() {
+                if let Some(file) = self.model_file_at(&path[..n]) {
+                    let child = self.whats.get(path).cloned().unwrap_or_else(|| path.join("."));
+                    return Err(format!(
+                        "project node {}: {file} is a model gate delivers whole; nothing can go inside it in the project (move {child} out)",
+                        path[..n].join(".")
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A model or csv mapped straight onto a service.
+fn service_refusal(path: &[String], file: &str) -> String {
+    let service = path.first().cloned().unwrap_or_default();
+    format!("{}: a model or .csv can't map onto the service {service}; map it to a child of the service ({file})", path.join("."))
+}
+
+/// A `.csv`'s entries and blob. `what` names it (relative to the project folder).
+fn read_table(p: &Path, what: &str) -> Result<TableFile, String> {
+    let bytes = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let text = String::from_utf8(bytes.clone()).map_err(|_| format!("{what} line 1: not UTF-8 text; fix the csv"))?;
+    Ok(TableFile { blob: crate::deliver::hash_bytes(&bytes), entries: crate::models::csv_entries(what, &text)? })
+}
+
+/// The meta file names Rojo might read for file `p`: `Foo.meta.json`, then the full-stem form.
+fn meta_candidates(p: &Path) -> Vec<PathBuf> {
+    let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let Some((stem, _)) = file_kind(&name) else { return vec![] };
+    let mut out = vec![p.with_file_name(format!("{stem}.meta.json"))];
+    if let Some((before_ext, _)) = name.rsplit_once('.') {
+        let full = p.with_file_name(format!("{before_ext}.meta.json"));
+        if !out.contains(&full) {
+            out.push(full);
+        }
+    }
+    out
 }
 
 fn read_file(p: &Path) -> Result<String, String> {
@@ -477,16 +610,11 @@ fn read_meta(p: &Path) -> Result<Option<Value>, String> {
 /// takes either, the first if both exist).
 fn file_meta(p: &Path) -> Result<Option<(PathBuf, Value)>, String> {
     let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-    let Some((stem, kind)) = file_kind(&name) else { return Ok(None) };
-    if kind == FileKind::Model {
+    let Some((_, kind)) = file_kind(&name) else { return Ok(None) };
+    if matches!(kind, FileKind::Model | FileKind::ModelFile(_)) {
         return Ok(None);
     }
-    let mut candidates = vec![format!("{stem}.meta.json")];
-    if let Some((before_ext, _)) = name.rsplit_once('.') {
-        candidates.push(format!("{before_ext}.meta.json"));
-    }
-    for c in candidates {
-        let m = p.with_file_name(&c);
+    for m in meta_candidates(p) {
         if let Some(v) = read_meta(&m)? {
             return Ok(Some((m, v)));
         }
@@ -578,6 +706,25 @@ pub fn props_gate_warning(d: &Desired, min: Option<&str>) -> Option<String> {
     Some(format!(
         "the project delivers properties or data files (.txt, .json, .model.json), and a gate older than {v} pushing or landing here would delete what gate made for the data files and leave the properties alone. Once every PC that pushes or lands here runs {v} or newer, land once with --min-gate {v} (ask the person first)",
         v = crate::PROPS_MIN_GATE
+    ))
+}
+
+/// Whether the project delivers model files or localization tables (`.rbxm`, `.rbxmx`, `.csv`),
+/// which gates older than [`crate::MODELS_MIN_GATE`] skip.
+pub fn uses_models(d: &Desired) -> bool {
+    d.insts.values().any(|i| i.model.is_some() || i.table.is_some())
+}
+
+/// A land's warning when the project delivers model files or tables but the place lets in gates
+/// that skip them (`min`: the place's `GateMinGate`, or the one this land sets).
+pub fn models_gate_warning(d: &Desired, min: Option<&str>) -> Option<String> {
+    let need = crate::record::parse_version(crate::MODELS_MIN_GATE)?;
+    if !uses_models(d) || min.and_then(crate::record::parse_version).is_some_and(|m| m >= need) {
+        return None;
+    }
+    Some(format!(
+        "the project delivers model files and localization tables (.rbxm, .rbxmx, .csv), and a gate older than {v} landing here skips them but still records main as landed, so a later land of the same main says alreadyLanded without delivering them (gate land --again does). Once every PC that lands here runs {v} or newer, land once with --min-gate {v} (ask the person first)",
+        v = crate::MODELS_MIN_GATE
     ))
 }
 
@@ -884,10 +1031,12 @@ mod tests {
         assert_eq!(get("ReplicatedStorage.Shared.Lamp.Glow").props["Range"]["t"], "num");
         let s = get("ReplicatedStorage.Shared.Lamp.Script");
         assert_eq!((s.class.as_str(), s.source.as_deref()), ("Script", Some("print('lamp')")));
-        // not delivered: the csv, and the service's properties
+        // the csv is a LocalizationTable now (protocol 11); only the service's properties aren't delivered
         let skipped: Vec<String> = p.skipped.iter().map(|f| f.file_name().unwrap().to_string_lossy().to_string()).collect();
-        assert_eq!(skipped, vec!["Lighting ($properties)", "Map.csv"]);
-        assert!(!p.insts.contains_key(&key("ReplicatedStorage.Shared.Map")));
+        assert_eq!(skipped, vec!["Lighting ($properties)"]);
+        let map = get("ReplicatedStorage.Shared.Map");
+        assert_eq!(map.class, "LocalizationTable");
+        assert_eq!(map.table.as_ref().unwrap().entries, serde_json::json!([{"Key": "hi", "Source": "", "Context": "", "Example": "", "Values": {"en": "Hello"}}]));
 
         let map = sourcemap(&p, &services(&d.join("default.project.json")).unwrap());
         let rs = map["children"].as_array().unwrap().iter().find(|c| c["name"] == "ReplicatedStorage").unwrap();
@@ -916,6 +1065,146 @@ mod tests {
         let d2 = fixture("dupmodel", &[("default.project.json", TOP), ("src/M.model.json", r#"{"className":"Model","children":[{"name":"A","className":"Part"},{"name":"A","className":"Part"}]}"#)]);
         let e = load(&d2.join("default.project.json")).unwrap_err();
         assert!(e.contains("two children named A"), "{e}");
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&d2);
+    }
+
+    /// An rbxm holding one `class` root named `name`, with a script inside.
+    fn rbxm(class: &str, name: &str) -> Vec<u8> {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let top = dom.root_ref();
+        let m = dom.insert(top, InstanceBuilder::new(class).with_name(name));
+        dom.insert(m, InstanceBuilder::new("Script").with_name("Spin").with_property("Source", "print(1)"));
+        let mut out = vec![];
+        rbx_binary::to_writer(&mut out, &dom, &[m]).unwrap();
+        out
+    }
+
+    const SIGN_XML: &str = r#"<roblox version="4"><Item class="Part" referent="RBX1"><Properties><string name="Name">Sign</string></Properties></Item></roblox>"#;
+
+    #[test]
+    fn models_and_tables_load_like_rojo() {
+        let d = fixture(
+            "models",
+            &[
+                ("default.project.json", TOP),
+                ("src/Sign.rbxmx", SIGN_XML),
+                ("src/Loc.csv", "Key,Source,es\r\nhi,Hello,Hola\r\n"),
+                ("src/Loc.meta.json", r#"{"properties":{"SourceLocaleId":"en-us"}}"#),
+                ("src/Lang/init.csv", "Key,fr\nbye,Salut"),
+                ("src/Lang/Extra.luau", "return 1"),
+            ],
+        );
+        let shelf = rbxm("Model", "Whatever");
+        fs::write(d.join("src/Shelf.rbxm"), &shelf).unwrap();
+        fs::create_dir_all(d.join("src/Pkg")).unwrap();
+        fs::write(d.join("src/Pkg/init.rbxm"), rbxm("ModuleScript", "x")).unwrap();
+        let p = load(&d.join("default.project.json")).unwrap();
+        let get = |k: &str| p.insts.get(&key(k)).unwrap_or_else(|| panic!("no {k} in {:?}", p.insts.keys()));
+        let s = get("ReplicatedStorage.Shared.Shelf");
+        assert_eq!((s.class.as_str(), s.source.as_deref()), ("Model", None));
+        let m = s.model.as_ref().unwrap();
+        assert_eq!((m.blob.as_str(), m.xml, &m.bytes), (crate::deliver::hash_bytes(&shelf).as_str(), false, &shelf));
+        let sign = get("ReplicatedStorage.Shared.Sign");
+        assert_eq!((sign.class.as_str(), sign.model.as_ref().unwrap().xml), ("Part", true));
+        assert_eq!(sign.model.as_ref().unwrap().blob, crate::deliver::hash(SIGN_XML));
+        let loc = get("ReplicatedStorage.Shared.Loc");
+        assert_eq!(loc.class, "LocalizationTable");
+        assert_eq!(loc.table.as_ref().unwrap().entries, serde_json::json!([{"Key": "hi", "Source": "Hello", "Context": "", "Example": "", "Values": {"es": "Hola"}}]));
+        assert_eq!(loc.table.as_ref().unwrap().blob, crate::deliver::hash("Key,Source,es\r\nhi,Hello,Hola\r\n"));
+        assert_eq!(loc.props["SourceLocaleId"]["v"], "en-us");
+        assert!(loc.meta.as_ref().unwrap().ends_with("Loc.meta.json"));
+        // init.rbxm is a model named init (Rojo has no init.rbxm)
+        let init = get("ReplicatedStorage.Shared.Pkg.init");
+        assert_eq!((init.class.as_str(), init.model.is_some()), ("ModuleScript", true));
+        assert_eq!(get("ReplicatedStorage.Shared.Pkg").class, "Folder");
+        // init.csv makes its folder the table; its other children stay inside it
+        let lang = get("ReplicatedStorage.Shared.Lang");
+        assert_eq!(lang.class, "LocalizationTable");
+        assert_eq!(lang.table.as_ref().unwrap().entries[0]["Key"], "bye");
+        assert!(p.insts.contains_key(&key("ReplicatedStorage.Shared.Lang.Extra")));
+        assert!(!p.insts.contains_key(&key("ReplicatedStorage.Shared.Lang.init")));
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+        assert!(p.clashes.is_empty(), "{:?}", p.clashes);
+        assert!(uses_models(&p));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nothing_goes_inside_a_model_in_the_project() {
+        let shelf = rbxm("Model", "Shelf");
+        let project = |tree: &str| format!(r#"{{"name":"top","tree":{{"$className":"DataModel","ReplicatedStorage":{{"$className":"ReplicatedStorage",{tree}}}}}}}"#);
+        let case = |tag: &str, tree: &str, extra: &[(&str, &str)]| {
+            let mut files = vec![("default.project.json".to_string(), project(tree))];
+            files.extend(extra.iter().map(|(a, b)| (a.to_string(), b.to_string())));
+            let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            let d = fixture(tag, &refs);
+            fs::create_dir_all(d.join("src")).unwrap();
+            fs::write(d.join("src/Shelf.rbxm"), &shelf).unwrap();
+            let e = load(&d.join("default.project.json")).unwrap_err();
+            let _ = fs::remove_dir_all(&d);
+            e
+        };
+        let e = case("inmodel1", r#""Shelf":{"$path":"src/Shelf.rbxm","Inner":{"$className":"Folder"}}"#, &[]);
+        assert_eq!(e, "project node ReplicatedStorage.Shelf: src/Shelf.rbxm is a model gate delivers whole; nothing can go inside it in the project (move project node ReplicatedStorage.Shelf.Inner out)");
+        let e = case("inmodel2", r#""Shelf":{"$path":"src/Shelf.rbxm","$properties":{"Name":"x"}}"#, &[]);
+        assert_eq!(e, "project node ReplicatedStorage.Shelf: src/Shelf.rbxm is a model gate delivers whole; nothing can go inside it in the project (move $properties out)");
+        let e = case("inmodel3", r#""Shared":{"$path":"src"}"#, &[("src/Shelf.meta.json", r#"{"properties":{}}"#)]);
+        assert_eq!(e, "src/Shelf.meta.json: a model file takes no meta file (gate delivers src/Shelf.rbxm whole); put its properties in the model in Studio and export it again");
+        let e = case("inmodel4", r#""Shelf":{"$path":"src/Shelf.rbxm","Code":{"$path":"src/code"}}"#, &[("src/code/A.luau", "return 1")]);
+        assert!(e.starts_with("project node ReplicatedStorage.Shelf: src/Shelf.rbxm is a model gate delivers whole"), "{e}");
+        // and never onto a service
+        let d = fixture("onservice", &[("default.project.json", r#"{"tree":{"ReplicatedStorage":{"$path":"Loc.csv"}}}"#), ("Loc.csv", "Key,en\nhi,Hello")]);
+        assert_eq!(load(&d.join("default.project.json")).unwrap_err(), "ReplicatedStorage: a model or .csv can't map onto the service ReplicatedStorage; map it to a child of the service (Loc.csv)");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn init_csv_needs_a_folder() {
+        let d = fixture("initcsv1", &[("default.project.json", TOP), ("src/Lang/init.csv", "Key,en\nhi,Hello"), ("src/Lang/init.server.luau", "print(1)")]);
+        assert_eq!(
+            load(&d.join("default.project.json")).unwrap_err(),
+            "src/Lang/init.csv: init.csv can only be used if the instance produced by the containing directory would be a Folder (it has init.server.luau); move the csv out or drop the other"
+        );
+        let _ = fs::remove_dir_all(&d);
+        let d = fixture("initcsv2", &[("default.project.json", TOP), ("src/Lang/init.csv", "Key,en\nhi,Hello"), ("src/Lang/init.meta.json", r#"{"className":"Configuration"}"#)]);
+        assert_eq!(
+            load(&d.join("default.project.json")).unwrap_err(),
+            "src/Lang/init.csv: init.csv can only be used if the instance produced by the containing directory would be a Folder (it has className Configuration); move the csv out or drop the other"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_model_or_csv_beside_its_namesake_is_a_clash() {
+        let d = fixture("modelclash", &[("default.project.json", TOP), ("src/Foo/A.luau", "return 1"), ("src/Loc.csv", "Key,en\nhi,Hello"), ("src/Loc.luau", "return 2")]);
+        fs::write(d.join("src/Foo.rbxm"), rbxm("Model", "Foo")).unwrap();
+        let p = load(&d.join("default.project.json")).unwrap();
+        assert_eq!(
+            p.clashes,
+            vec![
+                (key("ReplicatedStorage.Shared.Foo"), "src/Foo/ and src/Foo.rbxm".to_string()),
+                (key("ReplicatedStorage.Shared.Loc"), "src/Loc.csv and src/Loc.luau".to_string()),
+            ]
+        );
+        assert_eq!(p.insts[&key("ReplicatedStorage.Shared.Foo")].class, "Folder");
+        assert!(p.insts[&key("ReplicatedStorage.Shared.Loc")].table.is_some());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_land_warns_while_older_gates_skip_models() {
+        let d = fixture("modelsgate", &[("default.project.json", TOP), ("src/A.luau", "return 1")]);
+        let p = load(&d.join("default.project.json")).unwrap();
+        assert_eq!(models_gate_warning(&p, None), None);
+        let d2 = fixture("modelsgate2", &[("default.project.json", TOP), ("src/Loc.csv", "Key,en\nhi,Hello")]);
+        let p = load(&d2.join("default.project.json")).unwrap();
+        let w = models_gate_warning(&p, None).unwrap();
+        assert!(w.contains("(.rbxm, .rbxmx, .csv)") && w.contains("--min-gate 1.1.0") && w.contains("gate land --again"), "{w}");
+        assert!(models_gate_warning(&p, Some("1.0.0")).is_some());
+        assert_eq!(models_gate_warning(&p, Some("1.1.0")), None);
+        assert_eq!(models_gate_warning(&p, Some("2.0.0")), None);
         let _ = fs::remove_dir_all(&d);
         let _ = fs::remove_dir_all(&d2);
     }

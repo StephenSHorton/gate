@@ -41,8 +41,18 @@
 //! where the project changed refuses the instance (`--force` sets it). A key with no base is set
 //! only if Studio holds the project's value or the class default (`new`, checked by the plugin;
 //! `--adopt` sets it anyway). One `props` op per instance, after every create and swap.
+//!
+//! Model files and tables (protocol 11, design section 4): a model file (`.rbxm`/`.rbxmx`) is
+//! delivered whole by a `model` op (the plugin deserializes the file's bytes) and stamped
+//! `GateModel {blob, fp}`; a model is opaque (nothing is planned into it). Serve reads the live
+//! fingerprint of every model that may change before it plans ([`model_reads`], [`ModelReads`]):
+//! unchanged file -> nothing; changed and unedited -> replace; changed and edited -> refused
+//! (`--force` replaces); dropped and unedited -> `modelDel`; dropped and edited -> left. A `.csv`
+//! is a `LocalizationTable` (`dir`, `rmdir`) whose entries a `table` op sets whole, by the same
+//! table against its `GateTable` stamp and the plugin's `edited`.
 
 use crate::layout::{FolderMsg, Place, PropsMsg, ScriptMsg};
+use crate::models;
 use crate::project::{DInst, Desired};
 use crate::props::{self, Props};
 use serde::Serialize;
@@ -110,6 +120,19 @@ pub enum Op {
     /// written with no yield between, then `GateProps` is set to `stamp` (removed when `{}`).
     /// `unset` removes attributes the project no longer has.
     Props { path: Vec<String>, class: String, set: Vec<PropSet>, unset: Vec<PropUnset>, stamp: String, adopt: bool },
+    /// Deliver a model file whole (protocol 11): the plugin fetches the file (the push job's
+    /// `key`), deserializes its one root, names it, stamps it `GateModel {blob, fp}` and puts it
+    /// at `path`. `expect` null: nothing may be there; `{"fp": <fnv>}`: the instance there must
+    /// still serialize to that (and carry `GateModel`, or `adopt`), and is replaced.
+    Model { path: Vec<String>, class: String, key: String, blob: String, expect: Option<serde_json::Value>, adopt: bool },
+    /// Delete a delivered model whose `GateModel` blob is `blob` and that still serializes to
+    /// `expect.fp`.
+    #[serde(rename = "modelDel")]
+    ModelDel { path: Vec<String>, blob: String, expect: serde_json::Value },
+    /// Set a `LocalizationTable`'s entries whole and stamp it `GateTable`. `expect`: `{"fp"}` (its
+    /// entries are still what gate set), `{"t": "new"}` (no entries, or already these, unless
+    /// `adopt`) or `{"t": "any"}` (`--force`).
+    Table { path: Vec<String>, entries: serde_json::Value, blob: String, expect: serde_json::Value, adopt: bool },
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -133,7 +156,10 @@ impl Op {
             | Op::Del { path, .. }
             | Op::Rmdir { path, .. }
             | Op::Swap { path, .. }
-            | Op::Props { path, .. } => path,
+            | Op::Props { path, .. }
+            | Op::Model { path, .. }
+            | Op::ModelDel { path, .. }
+            | Op::Table { path, .. } => path,
         }
     }
 }
@@ -209,6 +235,169 @@ pub struct PlanOut {
     /// Every base a script in the place may carry after this push: keep them reachable.
     #[serde(skip)]
     pub keep: BTreeSet<String>,
+    /// The model files the push's `model` ops deliver, by op `key` (the push job carries them).
+    #[serde(skip)]
+    pub files: BTreeMap<String, Vec<u8>>,
+    /// The project file (relative to the project folder) of each model and table op's path, for
+    /// the dry run's report.
+    #[serde(skip)]
+    pub op_files: BTreeMap<Vec<String>, String>,
+    /// How many models serve read in Studio to plan this push (`modelReads`).
+    #[serde(skip)]
+    pub model_reads: usize,
+}
+
+/// What serve learned of a live model at plan time (design 4.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelRead {
+    /// Something is at the path.
+    pub found: bool,
+    /// The raw `GateModel` on it; None: it carries none.
+    pub stamp: Option<String>,
+    pub class: String,
+    /// The plugin's FNV of its settled serialization: a `model`/`modelDel` op's `expect`.
+    pub fnv: String,
+    /// [`models::fingerprint`] of the uploaded serialization: compared with the stamp's `fp`.
+    pub fp: Result<String, String>,
+    /// The plugin couldn't read it.
+    pub error: Option<String>,
+}
+
+/// Reads by model path.
+pub type ModelReads = BTreeMap<Vec<String>, ModelRead>;
+
+/// The live models (reported roots carrying `GateModel`), by path.
+fn live_models(live: &Place) -> BTreeMap<Vec<String>, &FolderMsg> {
+    live.folders.values().filter(|f| f.model.is_some()).map(|f| (f.path(), f)).collect()
+}
+
+/// The models serve must read in Studio before it plans (design 4.4): where the project wants a
+/// model and no reported model root is; a reported root whose stamp's blob isn't the project's
+/// file or doesn't parse (every stamped one with `--force`); a reported root inside a `$path`
+/// the project no longer has. An unchanged model is never read.
+pub fn model_reads(desired: &Desired, live: &Place, opts: PushOpts) -> Vec<Vec<String>> {
+    let roots = live_models(live);
+    let mut out: BTreeSet<Vec<String>> = BTreeSet::new();
+    for (path, want) in &desired.insts {
+        let Some(m) = &want.model else { continue };
+        match roots.get(path).and_then(|f| f.model.as_deref()) {
+            None => {
+                out.insert(path.clone());
+            }
+            Some(raw) => {
+                if opts.force || models::parse_stamp(raw).is_none_or(|st| st.blob != m.blob) {
+                    out.insert(path.clone());
+                }
+            }
+        }
+    }
+    let in_mount = |path: &Vec<String>| desired.mounts.iter().any(|m| path.starts_with(m) && path != m);
+    for (path, f) in &roots {
+        let readable = f.model.as_deref().and_then(models::parse_stamp).is_some();
+        if !desired.insts.contains_key(path) && in_mount(path) && readable {
+            out.insert(path.clone());
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// `gate couldn't read it in Studio (<why>); push again`.
+fn unread(why: &str) -> String {
+    format!("gate couldn't read it in Studio ({why}); push again")
+}
+
+/// The plan for a model the project wants at `path` (outside every live model): Ok(None)
+/// unchanged, Ok(Some(op)) a write (its `key` filled in later), Err(why) refused.
+#[allow(clippy::too_many_arguments)]
+fn plan_model(
+    path: &[String],
+    want: &DInst,
+    file: &str,
+    script: Option<&ScriptMsg>,
+    container: Option<&FolderMsg>,
+    reported: Option<&str>,
+    reads: &ModelReads,
+    opts: PushOpts,
+) -> Result<Option<Op>, String> {
+    let m = want.model.as_ref().expect("a model");
+    let dotted = path.join(".");
+    if let Some(l) = script {
+        return Err(format!(
+            "is a {} script in Studio but the project wants the model from {file}; ask the person to delete or move the script in Studio, then push again",
+            l.class()
+        ));
+    }
+    if let (Some(f), None) = (container, reported) {
+        return Err(format!(
+            "Studio has a {} gate made from the project at {dotted}, and the project now wants the model from {file} there; push once without anything at {dotted} (gate deletes it if unedited), then push the model",
+            f.class()
+        ));
+    }
+    let stamp = reported.map(models::parse_stamp);
+    if let Some(Some(st)) = &stamp {
+        if st.blob == m.blob && !opts.force {
+            return Ok(None);
+        }
+    }
+    let op = |expect: Option<serde_json::Value>, adopt: bool| {
+        Ok(Some(Op::Model { path: path.to_vec(), class: want.class.clone(), key: String::new(), blob: m.blob.clone(), expect, adopt }))
+    };
+    let Some(r) = reads.get(path) else { return Err(unread("Studio didn't answer gate's read")) };
+    if let Some(e) = &r.error {
+        return Err(unread(e));
+    }
+    if !r.found {
+        if reported.is_some() {
+            return Err(unread("it wasn't there when gate looked"));
+        }
+        return op(None, false);
+    }
+    let fnv = Some(serde_json::json!({"fp": r.fnv}));
+    let raw = reported.map(String::from).or_else(|| r.stamp.clone());
+    let Some(raw) = raw else {
+        // something gate didn't put there (a Rojo-synced or hand-made instance)
+        if opts.adopt || opts.force {
+            return op(fnv, true);
+        }
+        return Err("already in Studio and gate didn't put it there (gate push --adopt replaces it whole)".into());
+    };
+    let live_fp = r.fp.as_ref().map_err(|e| unread(e))?;
+    let st = models::parse_stamp(&raw);
+    let unedited = st.as_ref().is_some_and(|st| !st.fp.is_empty() && st.fp == *live_fp);
+    let same_blob = st.as_ref().is_some_and(|st| st.blob == m.blob);
+    if same_blob {
+        // only with --force: restore the file over an edit, nothing when unedited
+        return if unedited { Ok(None) } else { op(fnv, false) };
+    }
+    if unedited || opts.force {
+        return op(fnv, false);
+    }
+    Err(format!("edited in Studio and changed in the project (gate push --force replaces it with {file}, losing the edit)"))
+}
+
+/// The plan for a table's entries at `path`: Ok(None) nothing, Err(why) refused.
+fn plan_table(path: &[String], want: &DInst, live: Option<&crate::layout::TableMsg>, fresh: bool, opts: PushOpts) -> Result<Option<Op>, String> {
+    use serde_json::json;
+    let t = want.table.as_ref().expect("a table");
+    let op = |expect: serde_json::Value| {
+        Ok(Some(Op::Table { path: path.to_vec(), entries: t.entries.clone(), blob: t.blob.clone(), expect, adopt: opts.adopt || opts.force }))
+    };
+    let Some(l) = live.filter(|_| !fresh) else { return op(json!({"t": "new"})) };
+    let st = models::parse_stamp(&l.stamp);
+    let edited = l.edited || st.is_none();
+    match st {
+        Some(st) if st.blob == t.blob => {
+            if edited && opts.force {
+                op(json!({"t": "any"}))
+            } else {
+                // unchanged, or a person's edit of entries the project didn't change: they stay
+                Ok(None)
+            }
+        }
+        Some(st) if !edited => op(json!({"fp": st.fp})),
+        _ if opts.force => op(json!({"t": "any"})),
+        _ => Err("entries edited in Studio and changed in the project (gate push --force sets the csv's)".into()),
+    }
 }
 
 /// Containers Roblox itself makes (by name and class): a land never deletes one, even one gate
@@ -288,10 +477,16 @@ pub struct PushOpts {
 
 /// The stamp: the git blob id of the text (what `git hash-object` prints).
 pub fn hash(text: &str) -> String {
+    hash_bytes(text.as_bytes())
+}
+
+/// The git blob id of raw bytes (a model or csv file, CRLF and all): what `git hash-object`
+/// prints.
+pub fn hash_bytes(bytes: &[u8]) -> String {
     use sha1::{Digest, Sha1};
     let mut h = Sha1::new();
-    h.update(format!("blob {}\0", text.len()).as_bytes());
-    h.update(text.as_bytes());
+    h.update(format!("blob {}\0", bytes.len()).as_bytes());
+    h.update(bytes);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -984,13 +1179,15 @@ fn names(s: &ScriptMsg) -> Vec<String> {
 
 /// The plan for one push. `live` is the mirror's view of the place.
 pub fn plan(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts) -> PlanOut {
-    plan_with(desired, live, objects, opts, None)
+    plan_with(desired, live, objects, opts, None, &ModelReads::new())
 }
 
 /// The plan for one push; `prov` (a `gate land` only) stamps what it writes and keeps it off
-/// scripts other lands wrote from history it lacks.
-pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts, prov: Option<&Provenance>) -> PlanOut {
-    let mut out = PlanOut::default();
+/// scripts other lands wrote from history it lacks; `reads` are the live models serve read for
+/// it ([`model_reads`]).
+pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushOpts, prov: Option<&Provenance>, reads: &ModelReads) -> PlanOut {
+    let mut out = PlanOut { model_reads: reads.len(), ..Default::default() };
+    let rel = |f: &Path| f.strip_prefix(&desired.root).unwrap_or(f).to_string_lossy().replace('\\', "/");
     let land = prov.map(|p| p.stamp.clone());
     let foreign = |l: &ScriptMsg| prov.and_then(|p| p.blocks(l)).map(|why| format!("{why}; landing would revert it"));
     // live scripts by path; prefer the stamped one when names repeat
@@ -1018,17 +1215,20 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             chain_class.insert(p[..i].to_vec(), s.chain[i - 1].class.as_str());
         }
     }
-    // reported folders by path; prefer gate's when names repeat
+    // reported folders by path; prefer a delivered model, then gate's, when names repeat
     let mut folders: HashMap<Vec<String>, &FolderMsg> = HashMap::new();
+    let rank = |f: &FolderMsg| (f.model.is_some(), f.gate);
     for f in live.folders.values() {
         let p = f.path();
         for i in 1..=p.len() {
             known.insert(p[..i].to_vec());
         }
-        if folders.get(&p).is_none_or(|old| !old.gate && f.gate) {
+        if folders.get(&p).is_none_or(|old| rank(old) < rank(f)) {
             folders.insert(p, f);
         }
     }
+    // delivered models (opaque: nothing is planned into one) by path
+    let models_live = live_models(live);
     // where gate may delete what the project no longer has: only inside a `$path` (as in 0.5.0).
     // What a previous land delivered outside one and the project dropped is reported (kept),
     // never deleted: telling gate's own instances from ones gate 0.5.0 adopted needs a creation
@@ -1045,6 +1245,37 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         // insts is sorted, so a blocked container comes before everything inside it
         if let Some((outer, why)) = blocked.iter().find(|(b, _)| path.starts_with(b)) {
             out.refused.push(Refusal { path: dotted, reason: format!("is inside {}, which {why}", outer.join(".")), ..Default::default() });
+            continue;
+        }
+        // at or inside a model gate delivered: never written into or over (design 4.5)
+        if let Some(at) = (1..=path.len()).map(|n| &path[..n]).find(|a| models_live.contains_key(*a)) {
+            if at.len() < path.len() || want.model.is_none() {
+                let p = at.join(".");
+                let then = format!("Push once without anything at {p} (gate deletes the model if nobody edited it), then add it; or, with the person's yes, delete the model in Studio");
+                let reason = if at.len() == path.len() {
+                    format!("is at {p}, where Studio has the model gate delivered from a file; the project now wants a {} there. {then}", want.class)
+                } else {
+                    format!("is inside {p}, where Studio has the model gate delivered from a file; nothing is written into a model. {then}")
+                };
+                out.refused.push(Refusal { path: dotted, reason, ..Default::default() });
+                continue;
+            }
+        }
+        if want.model.is_some() {
+            let file = want.file.as_deref().map(rel).unwrap_or_default();
+            let reported = models_live.get(path).and_then(|f| f.model.as_deref());
+            let container = folders.get(path).copied();
+            match plan_model(path, want, &file, by_path.get(path).copied(), container, reported, reads, opts) {
+                Ok(Some(op)) => {
+                    out.op_files.insert(path.clone(), file);
+                    puts.push(op);
+                }
+                Ok(None) => out.unchanged += 1,
+                Err(why) => {
+                    out.refused.push(Refusal { path: dotted, reason: why.clone(), ..Default::default() });
+                    blocked.push((path.clone(), why));
+                }
+            }
             continue;
         }
         let Some(source) = &want.source else {
@@ -1254,6 +1485,9 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         if refused_now.contains(&dotted) {
             continue;
         }
+        if want.model.is_some() {
+            continue;
+        }
         let live = if fresh.contains(path) {
             None
         } else {
@@ -1269,13 +1503,32 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             }
             by_path.get(path).and_then(|s| s.props.as_ref()).or_else(|| folders.get(path).and_then(|f| f.props.as_ref()))
         };
-        if want.props.is_empty() && live.is_none() {
-            continue;
+        if !want.props.is_empty() || live.is_some() {
+            match plan_props(path, want, live, opts) {
+                Ok(Some(op)) => prop_ops.push(op),
+                Ok(None) => {}
+                Err(why) => {
+                    out.refused.push(Refusal { path: dotted, reason: why, ..Default::default() });
+                    continue;
+                }
+            }
         }
-        match plan_props(path, want, live, opts) {
-            Ok(Some(op)) => prop_ops.push(op),
-            Ok(None) => {}
-            Err(why) => out.refused.push(Refusal { path: dotted, reason: why, ..Default::default() }),
+        // a csv's entries, with the props ops (after the dir that makes the table)
+        if want.table.is_some() {
+            let made = out.ops.iter().any(|o| matches!(o, Op::Dir { path: p, .. } if p == path));
+            let class = folders.get(path).map(|f| f.class()).or_else(|| chain_class.get(path).copied());
+            if !made && class.is_some_and(|c| c != want.class) {
+                continue; // another class is there: refused above, or left alone
+            }
+            let reported = folders.get(path).and_then(|f| f.table.as_ref());
+            match plan_table(path, want, reported, made, opts) {
+                Ok(Some(op)) => {
+                    out.op_files.insert(path.clone(), want.file.as_deref().map(rel).unwrap_or_default());
+                    prop_ops.push(op);
+                }
+                Ok(None) => {}
+                Err(why) => out.refused.push(Refusal { path: dotted, reason: why, ..Default::default() }),
+            }
         }
     }
 
@@ -1331,8 +1584,45 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
     let mut by_depth: Vec<&FolderMsg> = live.folders.values().collect();
     by_depth.sort_by(|a, b| b.chain.len().cmp(&a.chain.len()).then(a.id.cmp(&b.id)));
     let mut gone: HashSet<u64> = HashSet::new();
+    // delivered models the project dropped (inside a $path): one goes when nobody edited it, so
+    // its folder can go in the same push; one that stays keeps what is above it (below)
+    for (p, f) in &models_live {
+        if desired.insts.contains_key(p) || !in_mount(p) || folders.get(p).map(|r| r.id) != Some(f.id) {
+            continue;
+        }
+        let Some(st) = f.model.as_deref().and_then(models::parse_stamp) else {
+            out.kept.push(Refusal {
+                path: p.join("."),
+                reason: "removed from the project but edited in Studio; left in place (if the edit isn't wanted, delete it in Studio, asking the person first)".into(),
+                ..Default::default()
+            });
+            continue;
+        };
+        let read = reads.get(p);
+        let reason = match read {
+            None => Some(format!("removed from the project, but {}", unread("Studio didn't answer gate's read"))),
+            Some(r) if r.error.is_some() || !r.found => Some(format!("removed from the project, but {}", unread(r.error.as_deref().unwrap_or("it wasn't there when gate looked")))),
+            Some(r) => match &r.fp {
+                Err(e) => Some(format!("removed from the project, but {}", unread(e))),
+                Ok(fp) if st.fp.is_empty() || *fp != st.fp => {
+                    Some("removed from the project but edited in Studio; left in place (if the edit isn't wanted, delete it in Studio, asking the person first)".into())
+                }
+                Ok(_) => None,
+            },
+        };
+        match (reason, read) {
+            (None, Some(r)) => {
+                gone.insert(f.id);
+                dels.push(Op::ModelDel { path: p.clone(), blob: st.blob.clone(), expect: serde_json::json!({"fp": r.fnv}) });
+            }
+            (why, _) => out.kept.push(Refusal { path: p.join("."), reason: why.unwrap_or_default(), ..Default::default() }),
+        }
+    }
     for f in by_depth {
         let p = f.path();
+        if f.model.is_some() && gone.contains(&f.id) {
+            continue;
+        }
         let goes = 'goes: {
             if !f.gate || desired.insts.contains_key(&p) || !in_mount(&p) || (p.last().map(String::as_str) == Some(f.class()) && ROBLOX_MADE.contains(&f.class())) {
                 break 'goes false;
@@ -1361,6 +1651,14 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
                 out.kept.push(Refusal {
                     path: p.join("."),
                     reason: format!("removed from the project but {} edited in Studio; left in place", keys.join(", ")), ..Default::default()
+                });
+                break 'goes false;
+            }
+            if f.table.as_ref().is_some_and(|t| t.edited || models::parse_stamp(&t.stamp).is_none()) {
+                out.kept.push(Refusal {
+                    path: p.join("."),
+                    reason: "removed from the project but its entries were edited in Studio; left in place (if the edit isn't wanted, delete it in Studio, asking the person first)".into(),
+                    ..Default::default()
                 });
                 break 'goes false;
             }
@@ -1428,7 +1726,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         .chain(
             live.folders
                 .values()
-                .filter(|f| f.gate && !(f.path().last().map(String::as_str) == Some(f.class()) && ROBLOX_MADE.contains(&f.class())))
+                .filter(|f| f.model.is_some() || (f.gate && !(f.path().last().map(String::as_str) == Some(f.class()) && ROBLOX_MADE.contains(&f.class()))))
                 .map(|f| f.path()),
         )
         .filter(|p| !desired.insts.contains_key(p) && !in_mount(p) && zones.iter().any(|z| p.starts_with(z)))
@@ -1458,6 +1756,17 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
     creates.sort_by(|a, b| depth(a).cmp(&depth(b)).then(key(a).cmp(&key(b))));
     dels.sort_by(|a, b| depth(b).cmp(&depth(a)).then(key(a).cmp(&key(b))));
     out.ops = creates.into_iter().chain(prop_ops).chain(dels).collect();
+    // each model op names its file in the push job by key
+    let mut n = 0;
+    for op in &mut out.ops {
+        if let Op::Model { path, key, .. } = op {
+            *key = format!("m{n}");
+            n += 1;
+            if let Some(m) = desired.insts.get(path).and_then(|i| i.model.as_ref()) {
+                out.files.insert(key.clone(), m.bytes.clone());
+            }
+        }
+    }
     // files in node_modules (READMEs, typings, licences) aren't worth listing
     out.skipped = desired
         .skipped
@@ -1524,6 +1833,9 @@ mod tests {
                     Op::Del { .. } => "del",
                     Op::Rmdir { .. } => "rmdir",
                     Op::Props { .. } => "props",
+                    Op::Model { .. } => "model",
+                    Op::ModelDel { .. } => "modelDel",
+                    Op::Table { .. } => "table",
                     Op::Swap { from, class, .. } => return format!("swap {from}->{class} {}", o.path().join(".")),
                 };
                 format!("{k} {}", o.path().join("."))
@@ -1552,7 +1864,7 @@ mod tests {
                     class: if i == 0 { n.to_string() } else { "Folder".into() },
                 })
                 .collect();
-            place.upsert_folder(FolderMsg { id: *id, chain, gate: *gate, foreign: *foreign, extras: *extras, props: None }).unwrap();
+            place.upsert_folder(FolderMsg { id: *id, chain, gate: *gate, foreign: *foreign, extras: *extras, props: None, model: None, table: None }).unwrap();
         }
         place
     }
@@ -1787,7 +2099,7 @@ mod tests {
         l = with_folders(l, &[(3, "ReplicatedStorage.TS.Outer", true, false)]);
         let mut chain = l.scripts[&1].chain.clone();
         chain.push(Link { id: 2, name: "Assets".into(), class: "Folder".into() });
-        l.upsert_folder(FolderMsg { id: 2, chain, gate: true, foreign: false, extras: false, props: edited_props("@Kind", true) }).unwrap();
+        l.upsert_folder(FolderMsg { id: 2, chain, gate: true, foreign: false, extras: false, props: edited_props("@Kind", true), model: None, table: None }).unwrap();
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", kinds(&p));
         let refused: Vec<(&str, &str)> = p.kept.iter().map(|r| (r.path.as_str(), r.reason.as_str())).collect();
@@ -2100,7 +2412,7 @@ mod tests {
             .map(|o| match o {
                 Op::Dir { path, .. } => format!("dir {}", path.join(".")),
                 Op::Put { path, expect, .. } => format!("put {} {}", path.join("."), expect.is_none()),
-                Op::Del { path, .. } | Op::Rmdir { path, .. } | Op::Swap { path, .. } | Op::Props { path, .. } => format!("del {}", path.join(".")),
+                other => format!("del {}", other.path().join(".")),
             })
             .collect();
         assert_eq!(
@@ -2166,7 +2478,7 @@ mod tests {
         }
         l.scripts.get_mut(&4).unwrap().land = Some("r:old".into());
         let prov = Provenance { stamp: "r:tip".into(), foreign: [("r:other".to_string(), "was landed by PC-B".to_string())].into(), prev_roots: vec![], prev_mounts: vec![] };
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov), &ModelReads::new());
         // another land's script with other text is refused, also for a delete; same text is fine
         let refused: Vec<&str> = p.refused.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(refused, ["ReplicatedStorage.TS.Changed", "ReplicatedStorage.TS.Gone"], "{:?}", p.refused);
@@ -2200,11 +2512,11 @@ mod tests {
             l.scripts.get_mut(&id).unwrap().land = Some("x:1".into());
         }
         let prov = Provenance { stamp: "r:tip".into(), foreign: [("x:1".to_string(), "was landed from another repo".to_string())].into(), prev_roots: vec![], prev_mounts: vec![] };
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov), &ModelReads::new());
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert_eq!(p.provenance, 2);
         // without the land's check both swap, and the script swap carries the stamp
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![], prev_mounts: vec![] }));
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![], prev_mounts: vec![] }), &ModelReads::new());
         assert_eq!(kinds(&p), ["swap ModuleScript->Folder ReplicatedStorage.TS.A", "swap ModuleScript->Script ReplicatedStorage.TS.B"]);
         assert!(matches!(&p.ops[0], Op::Swap { land: None, .. }));
         assert!(matches!(&p.ops[1], Op::Swap { land: Some(x), .. } if x == "r:tip"));
@@ -2540,7 +2852,7 @@ mod tests {
         let l = live(&[(1, "ServerStorage.Templates.Copy", "ModuleScript", src, Some(o.put(src).unwrap()))]);
         let l = with_folders(l, &[(2, "ServerStorage.Templates", true, false)]);
         let prov = Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![v("ServerStorage.Templates")], prev_mounts: vec![] };
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov));
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov), &ModelReads::new());
         assert!(!p.ops.iter().any(|o| matches!(o, Op::Del { .. } | Op::Rmdir { .. })), "{:?}", p.ops);
         assert!(p.kept.is_empty() && p.pending_roots.is_empty(), "{:?}", p.kept);
     }
@@ -2575,26 +2887,26 @@ mod tests {
         let l = live(&[(3, "ReplicatedStorage.Remotes.Mod", "ModuleScript", src, Some(o.put(src).unwrap()))]);
         let mut l = with_folders(l, &[(4, "ReplicatedStorage.Remotes", true, false), (5, "Lighting.Sky", true, false)]);
         l.folders.get_mut(&5).unwrap().chain[1].class = "Sky".into();
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov(&["ReplicatedStorage.Remotes", "ReplicatedStorage.Remotes.Mod", "Lighting.Sky"])));
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov(&["ReplicatedStorage.Remotes", "ReplicatedStorage.Remotes.Mod", "Lighting.Sky"])), &ModelReads::new());
         assert_eq!(dels(&p), 0, "{:?}", p.ops);
         assert_eq!(p.pending_roots, vec![v("ReplicatedStorage.Remotes"), v("ReplicatedStorage.Remotes.Mod"), v("Lighting.Sky")]);
         assert_eq!(p.kept.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(), vec!["Lighting.Sky", "ReplicatedStorage.Remotes"]);
         assert!(p.kept[0].reason.contains("delete it in Studio"));
         assert!(!p.refuses_land());
         // once a person deleted them, nothing is pending
-        let p = plan_with(&d, &Place::default(), &o, PushOpts::default(), Some(&prov(&["ReplicatedStorage.Remotes", "Lighting.Sky"])));
+        let p = plan_with(&d, &Place::default(), &o, PushOpts::default(), Some(&prov(&["ReplicatedStorage.Remotes", "Lighting.Sky"])), &ModelReads::new());
         assert!(p.pending_roots.is_empty() && p.kept.is_empty());
         // a Roblox container and a person's instance gate only set values on: never listed
         let mut l = with_folders(Place::default(), &[(6, "StarterPlayer.StarterPlayerScripts", true, false), (7, "Workspace.SpawnLocation", false, false)]);
         l.folders.get_mut(&6).unwrap().chain[1].class = "StarterPlayerScripts".into();
-        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov(&["StarterPlayer.StarterPlayerScripts", "Workspace.SpawnLocation"])));
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov(&["StarterPlayer.StarterPlayerScripts", "Workspace.SpawnLocation"])), &ModelReads::new());
         assert!(p.kept.is_empty() && p.pending_roots.is_empty(), "{:?}", p.kept);
         // a former $path that is a plain node now: what it delivered is listed and stays pending
         let mut d2 = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
         d2.mounts = vec![v("ReplicatedStorage.TS.Shared")];
         let l = live(&[(8, "ReplicatedStorage.TS.Client.Foo", "LocalScript", src, Some(o.put(src).unwrap()))]);
         let pm = Provenance { prev_mounts: vec![v("ReplicatedStorage.TS")], ..prov(&["ReplicatedStorage.TS"]) };
-        let p = plan_with(&d2, &l, &o, PushOpts::default(), Some(&pm));
+        let p = plan_with(&d2, &l, &o, PushOpts::default(), Some(&pm), &ModelReads::new());
         assert_eq!(dels(&p), 0);
         assert_eq!(p.kept.iter().map(|k| k.path.as_str()).collect::<Vec<_>>(), vec!["ReplicatedStorage.TS.Client.Foo"]);
         assert_eq!(p.pending_roots, vec![v("ReplicatedStorage.TS")]);
@@ -2608,6 +2920,342 @@ mod tests {
         d.mounts = vec![v("StarterPlayer.StarterPlayerScripts.TS")];
         with_props(&mut d, "ReplicatedStorage.Note", "StringValue", &[("Value", s("x"))]);
         assert_eq!(roots(&d), vec![v("ReplicatedStorage.Note"), v("StarterPlayer.StarterPlayerScripts"), v("StarterPlayer.StarterPlayerScripts.TS")]);
+    }
+
+    // ---- model files and tables (protocol 11) ----
+
+    const B1: &str = "1111111111111111111111111111111111111111";
+    const B2: &str = "2222222222222222222222222222222222222222";
+
+    /// The project wants the model file `blob` at `path` (class Model).
+    fn want_model(d: &mut Desired, path: &str, blob: &str) {
+        let file = PathBuf::from(format!("src/{}.rbxm", path.rsplit('.').next().unwrap()));
+        let model = crate::project::ModelFile { blob: blob.into(), bytes: blob.as_bytes().to_vec(), xml: false };
+        d.insts.insert(v(path), DInst { class: "Model".into(), file: Some(file), model: Some(model), ..Default::default() });
+    }
+
+    /// A reported model root at `path` carrying `stamp` (raw `GateModel`).
+    fn live_model(mut place: Place, id: u64, path: &str, stamp: &str) -> Place {
+        place = with_folders(place, &[(id, path, false, false)]);
+        let f = place.folders.get_mut(&id).unwrap();
+        f.chain.last_mut().unwrap().class = "Model".into();
+        f.model = Some(stamp.into());
+        place
+    }
+
+    fn st(blob: &str, fp: &str) -> String {
+        models::stamp_text(blob, fp)
+    }
+
+    /// A read: found with `stamp`, the plugin's FNV `fnv`, Rust's fingerprint `fp`.
+    fn read(stamp: Option<&str>, fnv: &str, fp: &str) -> ModelRead {
+        ModelRead { found: true, stamp: stamp.map(String::from), class: "Model".into(), fnv: fnv.into(), fp: Ok(fp.into()), error: None }
+    }
+
+    fn reads(items: &[(&str, ModelRead)]) -> ModelReads {
+        items.iter().map(|(p, r)| (v(p), r.clone())).collect()
+    }
+
+    fn plan_r(d: &Desired, l: &Place, o: &Objects, opts: PushOpts, r: &ModelReads) -> PlanOut {
+        plan_with(d, l, o, opts, None, r)
+    }
+
+    const FORCE: PushOpts = PushOpts { force: true, adopt: false };
+    const ADOPT: PushOpts = PushOpts { force: false, adopt: true };
+
+    #[test]
+    fn model_reads_are_only_the_models_that_may_change() {
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        want_model(&mut d, "ReplicatedStorage.TS.New", B1);
+        want_model(&mut d, "ReplicatedStorage.TS.Changed", B2);
+        want_model(&mut d, "ReplicatedStorage.TS.Bad", B1);
+        want_model(&mut d, "ReplicatedStorage.TS.Same", B1);
+        let mut l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false)]);
+        l = live_model(l, 2, "ReplicatedStorage.TS.Changed", &st(B1, "f"));
+        l = live_model(l, 3, "ReplicatedStorage.TS.Bad", "garbage");
+        l = live_model(l, 4, "ReplicatedStorage.TS.Same", &st(B1, "f"));
+        l = live_model(l, 5, "ReplicatedStorage.TS.Dropped", &st(B1, "f"));
+        l = live_model(l, 6, "ServerStorage.Outside", &st(B1, "f"));
+        let names = |r: Vec<Vec<String>>| r.iter().map(|p| p.join(".")).collect::<Vec<_>>();
+        assert_eq!(
+            names(model_reads(&d, &l, PushOpts::default())),
+            vec!["ReplicatedStorage.TS.Bad", "ReplicatedStorage.TS.Changed", "ReplicatedStorage.TS.Dropped", "ReplicatedStorage.TS.New"]
+        );
+        assert_eq!(
+            names(model_reads(&d, &l, FORCE)),
+            vec!["ReplicatedStorage.TS.Bad", "ReplicatedStorage.TS.Changed", "ReplicatedStorage.TS.Dropped", "ReplicatedStorage.TS.New", "ReplicatedStorage.TS.Same"]
+        );
+        // a push without models reads nothing
+        assert!(model_reads(&desired(&[("ReplicatedStorage.TS", "Folder", None)]), &Place::default(), FORCE).is_empty());
+    }
+
+    #[test]
+    fn a_new_model_is_created_and_one_gate_did_not_put_there_needs_adopt() {
+        let o = objects();
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        want_model(&mut d, "ReplicatedStorage.TS.Shelf", B1);
+        let l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false)]);
+        let gone = ModelRead { found: false, stamp: None, class: String::new(), fnv: String::new(), fp: Err("none".into()), error: None };
+        let p = plan_r(&d, &l, &o, PushOpts::default(), &reads(&[("ReplicatedStorage.TS.Shelf", gone)]));
+        assert_eq!(
+            p.ops,
+            vec![Op::Model { path: v("ReplicatedStorage.TS.Shelf"), class: "Model".into(), key: "m0".into(), blob: B1.into(), expect: None, adopt: false }]
+        );
+        assert_eq!(p.files["m0"], B1.as_bytes());
+        assert_eq!(p.model_reads, 1);
+        // serialized: expect is null, never left out
+        let j = serde_json::to_value(&p.ops[0]).unwrap();
+        assert_eq!(j, serde_json::json!({"op": "model", "path": ["ReplicatedStorage", "TS", "Shelf"], "class": "Model", "key": "m0", "blob": B1, "expect": null, "adopt": false}));
+        // something gate didn't put there (Rojo synced it, or a person made it)
+        let theirs = reads(&[("ReplicatedStorage.TS.Shelf", read(None, "fnv1", "fp1"))]);
+        let p = plan_r(&d, &l, &o, PushOpts::default(), &theirs);
+        assert!(p.ops.is_empty());
+        assert_eq!(p.refused[0].reason, "already in Studio and gate didn't put it there (gate push --adopt replaces it whole)");
+        assert!(p.refuses_land());
+        let p = plan_r(&d, &l, &o, ADOPT, &theirs);
+        assert!(matches!(&p.ops[..], [Op::Model { expect: Some(e), adopt: true, .. }] if *e == serde_json::json!({"fp": "fnv1"})), "{:?}", p.ops);
+    }
+
+    #[test]
+    fn a_changed_model_replaces_whole_unless_edited_in_studio() {
+        let o = objects();
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        want_model(&mut d, "ReplicatedStorage.TS.Shelf", B2);
+        let at = |stamp: &str| live_model(with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false)]), 2, "ReplicatedStorage.TS.Shelf", stamp);
+        let r = |fp: &str| reads(&[("ReplicatedStorage.TS.Shelf", read(Some(&st(B1, "fpA")), "fnvX", fp))]);
+        // unedited: replaced, expecting what the plugin read
+        let p = plan_r(&d, &at(&st(B1, "fpA")), &o, PushOpts::default(), &r("fpA"));
+        assert!(matches!(&p.ops[..], [Op::Model { expect: Some(e), adopt: false, blob, .. }] if *e == serde_json::json!({"fp": "fnvX"}) && blob == B2), "{:?}", p.ops);
+        // edited in Studio: refused, before anything is written
+        let p = plan_r(&d, &at(&st(B1, "fpA")), &o, PushOpts::default(), &r("fpEdited"));
+        assert!(p.ops.is_empty());
+        assert_eq!(p.refused[0].path, "ReplicatedStorage.TS.Shelf");
+        assert!(p.refused[0].reason.starts_with("edited in Studio and changed in the project (gate push --force replaces it with src/Shelf.rbxm"), "{:?}", p.refused);
+        assert!(p.refuses_land());
+        // written but never fingerprinted: refused the same way
+        let p = plan_r(&d, &at(&st(B1, "")), &o, PushOpts::default(), &r(""));
+        assert!(p.ops.is_empty() && p.refused[0].reason.starts_with("edited in Studio and changed"), "{:?}", p.refused);
+        // an unreadable stamp counts as edited
+        let p = plan_r(&d, &at(r#"{"blob":"x"}"#), &o, PushOpts::default(), &r("fpA"));
+        assert!(p.ops.is_empty() && p.refused[0].reason.starts_with("edited in Studio and changed"), "{:?}", p.refused);
+        // --force replaces the edit
+        let p = plan_r(&d, &at(&st(B1, "fpA")), &o, FORCE, &r("fpEdited"));
+        assert!(matches!(&p.ops[..], [Op::Model { expect: Some(_), .. }]), "{:?}", p.ops);
+    }
+
+    #[test]
+    fn an_unchanged_model_is_never_written_and_force_restores_an_edit() {
+        let o = objects();
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        want_model(&mut d, "ReplicatedStorage.TS.Shelf", B1);
+        let l = live_model(with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false)]), 2, "ReplicatedStorage.TS.Shelf", &st(B1, "fpA"));
+        // same file: nothing, and no read was needed
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused.is_empty(), "{:?} {:?}", p.ops, p.refused);
+        assert_eq!(p.unchanged, 1);
+        // --force restores the file over an edit
+        let edited = reads(&[("ReplicatedStorage.TS.Shelf", read(Some(&st(B1, "fpA")), "fnvE", "fpEdited"))]);
+        let p = plan_r(&d, &l, &o, FORCE, &edited);
+        assert!(matches!(&p.ops[..], [Op::Model { expect: Some(e), .. }] if *e == serde_json::json!({"fp": "fnvE"})), "{:?}", p.ops);
+        // --force with nothing edited: nothing
+        let clean = reads(&[("ReplicatedStorage.TS.Shelf", read(Some(&st(B1, "fpA")), "fnvA", "fpA"))]);
+        let p = plan_r(&d, &l, &o, FORCE, &clean);
+        assert!(p.ops.is_empty() && p.refused.is_empty(), "{:?} {:?}", p.ops, p.refused);
+    }
+
+    #[test]
+    fn a_dropped_model_goes_unless_edited_and_takes_its_folder_along() {
+        let o = objects();
+        let src = "return 1\n";
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let place = || {
+            let l = live(&[(9, "ReplicatedStorage.TS.Props.Helper", "ModuleScript", src, Some(o.put(src).unwrap()))]);
+            let l = with_folders(l, &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.TS.Props", true, false)]);
+            live_model(l, 3, "ReplicatedStorage.TS.Props.Shelf", &st(B1, "fpA"))
+        };
+        let r = |fp: &str| reads(&[("ReplicatedStorage.TS.Props.Shelf", read(Some(&st(B1, "fpA")), "fnvA", fp))]);
+        let p = plan_r(&d, &place(), &o, PushOpts::default(), &r("fpA"));
+        assert_eq!(kinds(&p), vec!["del ReplicatedStorage.TS.Props.Helper", "modelDel ReplicatedStorage.TS.Props.Shelf", "rmdir ReplicatedStorage.TS.Props"]);
+        assert!(p.ops.contains(&Op::ModelDel { path: v("ReplicatedStorage.TS.Props.Shelf"), blob: B1.into(), expect: serde_json::json!({"fp": "fnvA"}) }));
+        // edited: left, and with it its folder and the rest of the dropped group
+        let p = plan_r(&d, &place(), &o, PushOpts::default(), &r("fpEdited"));
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        let kept = |path: &str| p.kept.iter().find(|k| k.path == path).map(|k| k.reason.clone()).unwrap_or_default();
+        assert_eq!(kept("ReplicatedStorage.TS.Props.Shelf"), "removed from the project but edited in Studio; left in place (if the edit isn't wanted, delete it in Studio, asking the person first)");
+        assert!(kept("ReplicatedStorage.TS.Props.Helper").contains("goes whole"), "{:?}", p.kept);
+        assert!(!p.refuses_land());
+        // a model in a dropped script keeps the script
+        let l = live(&[(9, "ReplicatedStorage.TS.Pkg", "ModuleScript", src, Some(o.put(src).unwrap()))]);
+        let l = live_model(with_folders(l, &[(1, "ReplicatedStorage.TS", true, false)]), 3, "ReplicatedStorage.TS.Pkg.Shelf", &st(B1, "fpA"));
+        let p = plan_r(&d, &l, &o, PushOpts::default(), &reads(&[("ReplicatedStorage.TS.Pkg.Shelf", read(Some(&st(B1, "fpA")), "fnvA", "fpEdited"))]));
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        assert!(p.kept.iter().any(|k| k.path == "ReplicatedStorage.TS.Pkg"), "{:?}", p.kept);
+    }
+
+    #[test]
+    fn a_model_gate_could_not_read_is_refused_and_blocks_a_land() {
+        let o = objects();
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        want_model(&mut d, "ReplicatedStorage.TS.Shelf", B1);
+        let l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false)]);
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.ops.is_empty());
+        assert_eq!(p.refused[0].reason, "gate couldn't read it in Studio (Studio didn't answer gate's read); push again");
+        assert!(p.refuses_land());
+        let failed = ModelRead { error: Some("SerializeInstancesAsync failed".into()), ..read(None, "", "") };
+        let p = plan_r(&d, &l, &o, PushOpts::default(), &reads(&[("ReplicatedStorage.TS.Shelf", failed)]));
+        assert_eq!(p.refused[0].reason, "gate couldn't read it in Studio (SerializeInstancesAsync failed); push again");
+        assert!(p.refuses_land());
+        // a stamped one whose upload didn't fingerprint
+        let l = live_model(l, 2, "ReplicatedStorage.TS.Shelf", &st(B2, "fpA"));
+        let bad = ModelRead { fp: Err("the rbxm didn't decode".into()), ..read(Some(&st(B2, "fpA")), "fnv", "") };
+        let p = plan_r(&d, &l, &o, FORCE, &reads(&[("ReplicatedStorage.TS.Shelf", bad)]));
+        assert!(p.refused[0].reason.contains("didn't decode"), "{:?}", p.refused);
+        assert!(p.refuses_land());
+    }
+
+    #[test]
+    fn nothing_is_planned_into_or_over_a_delivered_model() {
+        let o = objects();
+        let src = "return 1\n";
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None), ("ReplicatedStorage.TS.Shelf", "Folder", None), ("ReplicatedStorage.TS.Shelf.A", "ModuleScript", Some(src))]);
+        want_model(&mut d, "ReplicatedStorage.TS.Gf", B1);
+        want_model(&mut d, "ReplicatedStorage.TS.Code", B1);
+        let l = live(&[(7, "ReplicatedStorage.TS.Code", "ModuleScript", src, Some(o.put(src).unwrap()))]);
+        let l = with_folders(l, &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.TS.Gf", true, false)]);
+        let l = live_model(l, 3, "ReplicatedStorage.TS.Shelf", &st(B1, "fpA"));
+        let r = reads(&[("ReplicatedStorage.TS.Gf", read(None, "x", "x")), ("ReplicatedStorage.TS.Code", read(None, "x", "x"))]);
+        let p = plan_r(&d, &l, &o, FORCE, &r);
+        assert!(p.ops.iter().all(|op| !op.path().starts_with(&v("ReplicatedStorage.TS.Shelf")) && !matches!(op, Op::Model { .. })), "{:?}", p.ops);
+        let why = |path: &str| p.refused.iter().find(|x| x.path == path).map(|x| x.reason.clone()).unwrap_or_else(|| panic!("{path} not refused: {:?}", p.refused));
+        assert!(why("ReplicatedStorage.TS.Shelf").starts_with("is at ReplicatedStorage.TS.Shelf, where Studio has the model gate delivered from a file; the project now wants a Folder there. Push once without anything at ReplicatedStorage.TS.Shelf"));
+        assert!(why("ReplicatedStorage.TS.Shelf.A").starts_with("is inside ReplicatedStorage.TS.Shelf, where Studio has the model gate delivered from a file"));
+        assert!(why("ReplicatedStorage.TS.Gf").starts_with("Studio has a Folder gate made from the project at ReplicatedStorage.TS.Gf, and the project now wants the model from src/Gf.rbxm there; push once without anything at ReplicatedStorage.TS.Gf"));
+        assert!(why("ReplicatedStorage.TS.Code").starts_with("is a ModuleScript script in Studio but the project wants the model from src/Code.rbxm"));
+        assert!(p.refuses_land());
+    }
+
+    /// A reported table at `path` (gate made it) with `GateTable` `stamp` and `edited`.
+    fn live_table(place: Place, id: u64, path: &str, stamp: &str, edited: bool) -> Place {
+        let mut place = with_folders(place, &[(id, path, true, false)]);
+        let f = place.folders.get_mut(&id).unwrap();
+        f.chain.last_mut().unwrap().class = "LocalizationTable".into();
+        f.table = Some(crate::layout::TableMsg { stamp: stamp.into(), edited });
+        place
+    }
+
+    fn want_table(d: &mut Desired, path: &str, blob: &str) {
+        let table = crate::project::TableFile { blob: blob.into(), entries: serde_json::json!([{"Key": "hi", "Source": "", "Context": "", "Example": "", "Values": {"es": "Hola"}}]) };
+        d.insts.insert(v(path), DInst { class: "LocalizationTable".into(), file: Some(PathBuf::from("src/Loc.csv")), table: Some(table), ..Default::default() });
+    }
+
+    fn table_expect(p: &PlanOut) -> Option<serde_json::Value> {
+        p.ops.iter().find_map(|o| if let Op::Table { expect, .. } = o { Some(expect.clone()) } else { None })
+    }
+
+    #[test]
+    fn tables_follow_the_models_plan_table() {
+        use serde_json::json;
+        let o = objects();
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        want_table(&mut d, "ReplicatedStorage.TS.Loc", B2);
+        let base = || with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false)]);
+        // new: made by dir, entries set expecting none gate didn't set
+        let p = plan(&d, &base(), &o, PushOpts::default());
+        assert_eq!(kinds(&p), vec!["dir ReplicatedStorage.TS.Loc", "table ReplicatedStorage.TS.Loc"]);
+        assert_eq!(table_expect(&p), Some(json!({"t": "new"})));
+        // unchanged
+        let p = plan(&d, &live_table(base(), 2, "ReplicatedStorage.TS.Loc", &st(B2, "fp1"), false), &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused.is_empty(), "{:?}", p.ops);
+        // same blob, edited in Studio: the person's entries stay; --force sets the csv's
+        let ed = live_table(base(), 2, "ReplicatedStorage.TS.Loc", &st(B2, "fp1"), true);
+        assert!(plan(&d, &ed, &o, PushOpts::default()).ops.is_empty());
+        assert_eq!(table_expect(&plan(&d, &ed, &o, FORCE)), Some(json!({"t": "any"})));
+        // changed, unedited: set, expecting the stamp's fingerprint
+        let p = plan(&d, &live_table(base(), 2, "ReplicatedStorage.TS.Loc", &st(B1, "fp1"), false), &o, PushOpts::default());
+        assert_eq!(table_expect(&p), Some(json!({"fp": "fp1"})));
+        // changed and edited (or an unreadable stamp): refused; --force sets it
+        for l in [live_table(base(), 2, "ReplicatedStorage.TS.Loc", &st(B1, "fp1"), true), live_table(base(), 2, "ReplicatedStorage.TS.Loc", "nope", false)] {
+            let p = plan(&d, &l, &o, PushOpts::default());
+            assert!(p.ops.is_empty());
+            assert_eq!(p.refused[0].reason, "entries edited in Studio and changed in the project (gate push --force sets the csv's)");
+            assert!(p.refuses_land());
+            assert_eq!(table_expect(&plan(&d, &l, &o, FORCE)), Some(json!({"t": "any"})));
+        }
+        // a person's table the project now names: entries set only if they are none or the same
+        let mut theirs = with_folders(base(), &[(2, "ReplicatedStorage.TS.Loc", false, false)]);
+        theirs.folders.get_mut(&2).unwrap().chain[2].class = "LocalizationTable".into();
+        let p = plan(&d, &theirs, &o, ADOPT);
+        assert!(matches!(&p.ops[..], [Op::Table { adopt: true, expect, .. }] if *expect == json!({"t": "new"})), "{:?}", p.ops);
+    }
+
+    #[test]
+    fn a_dropped_table_goes_by_rmdir_unless_edited() {
+        let o = objects();
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let base = || with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false)]);
+        let p = plan(&d, &live_table(base(), 2, "ReplicatedStorage.TS.Loc", &st(B1, "fp1"), false), &o, PushOpts::default());
+        assert_eq!(p.ops, vec![Op::Rmdir { path: v("ReplicatedStorage.TS.Loc"), class: "LocalizationTable".into() }]);
+        for l in [live_table(base(), 2, "ReplicatedStorage.TS.Loc", &st(B1, "fp1"), true), live_table(base(), 2, "ReplicatedStorage.TS.Loc", "x", false)] {
+            let p = plan(&d, &l, &o, FORCE);
+            assert!(p.ops.is_empty(), "{:?}", p.ops);
+            assert_eq!(p.kept[0].reason, "removed from the project but its entries were edited in Studio; left in place (if the edit isn't wanted, delete it in Studio, asking the person first)");
+            assert!(!p.refuses_land());
+        }
+    }
+
+    #[test]
+    fn model_and_table_ops_take_their_place_in_the_push() {
+        let o = objects();
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None), ("ReplicatedStorage.TS.New", "Folder", None)]);
+        want_model(&mut d, "ReplicatedStorage.TS.New.Shelf", B1);
+        want_model(&mut d, "ReplicatedStorage.TS.Top", B2);
+        want_table(&mut d, "ReplicatedStorage.TS.Loc", B1);
+        with_props(&mut d, "ReplicatedStorage.TS.Note", "StringValue", &[("Value", s("x"))]);
+        let l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.TS.OldDir", true, false)]);
+        let l = live_model(l, 3, "ReplicatedStorage.TS.OldDir.Old", &st(B1, "fpA"));
+        let none = || ModelRead { found: false, stamp: None, class: String::new(), fnv: String::new(), fp: Err("none".into()), error: None };
+        let r = reads(&[
+            ("ReplicatedStorage.TS.New.Shelf", none()),
+            ("ReplicatedStorage.TS.Top", none()),
+            ("ReplicatedStorage.TS.OldDir.Old", read(Some(&st(B1, "fpA")), "fnvA", "fpA")),
+        ]);
+        let p = plan_r(&d, &l, &o, PushOpts::default(), &r);
+        assert_eq!(
+            kinds(&p),
+            vec![
+                "dir ReplicatedStorage.TS.Loc",
+                "dir ReplicatedStorage.TS.New",
+                "dir ReplicatedStorage.TS.Note",
+                "model ReplicatedStorage.TS.Top",
+                "model ReplicatedStorage.TS.New.Shelf",
+                "table ReplicatedStorage.TS.Loc",
+                "props ReplicatedStorage.TS.Note",
+                "modelDel ReplicatedStorage.TS.OldDir.Old",
+                "rmdir ReplicatedStorage.TS.OldDir",
+            ]
+        );
+        // keys in op order, each with its file
+        let keys: Vec<(String, String)> = p.ops.iter().filter_map(|o| if let Op::Model { key, blob, .. } = o { Some((key.clone(), blob.clone())) } else { None }).collect();
+        assert_eq!(keys, vec![("m0".to_string(), B2.to_string()), ("m1".to_string(), B1.to_string())]);
+        assert_eq!(p.files["m0"], B2.as_bytes());
+        assert_eq!(p.files["m1"], B1.as_bytes());
+        assert_eq!(p.op_files[&v("ReplicatedStorage.TS.Loc")], "src/Loc.csv");
+    }
+
+    #[test]
+    fn stamped_models_outside_every_path_are_listed_for_a_person() {
+        let o = objects();
+        let d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        let l = live_model(Place::default(), 3, "ReplicatedStorage.Remotes.Shelf", &st(B1, "fpA"));
+        let prov = Provenance { stamp: "r:tip".into(), foreign: Default::default(), prev_roots: vec![v("ReplicatedStorage.Remotes")], prev_mounts: vec![] };
+        let p = plan_with(&d, &l, &o, PushOpts::default(), Some(&prov), &ModelReads::new());
+        assert_eq!(kinds(&p), vec!["dir ReplicatedStorage.TS"]);
+        assert_eq!(p.kept.len(), 1, "{:?}", p.kept);
+        assert_eq!(p.kept[0].path, "ReplicatedStorage.Remotes.Shelf");
+        assert!(p.kept[0].reason.contains("gate deletes only inside a $path, so delete it in Studio"));
+        assert_eq!(p.pending_roots, vec![v("ReplicatedStorage.Remotes")]);
+        assert!(!p.refuses_land());
     }
 
     #[test]

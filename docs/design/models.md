@@ -1,6 +1,6 @@
 # Models and `$properties` in code pushes
 
-Status: part 1 (properties, meta files, `.json`, `.txt`, `.model.json`) built and tested with fakes only (protocol 8). Part 2 (`.rbxm`, `.rbxmx`, `.csv`; protocol 11, gate 1.1.0) is a written contract (section 4, 12-06), split into a Rust and a plugin build; not built.
+Status: part 1 (properties, meta files, `.json`, `.txt`, `.model.json`) built and tested with fakes only (protocol 8). Part 2 (`.rbxm`, `.rbxmx`, `.csv`; protocol 11, gate 1.1.0) is a written contract (section 4, 12-06), split into a Rust and a plugin build; the Rust side is built and tested with fakes only (branch models-rust); the plugin side is separate.
 
 `gate push`, copy pushes and `gate land` deliver a Rojo-format project. Until protocol 8 they delivered scripts and containers only: `$properties`, meta-file properties and attributes, `.txt`, `.json`, `.csv`, `.model.json` and `.rbxm`/`.rbxmx` were skipped (`src/project.rs`). This note says what Rojo 7 gives a project for each of those, and how gate delivers the same without breaking its delivery rules (CLAUDE.md "Writes to the place"): every write is a compare-and-swap against what gate last delivered, a person's Studio edit is kept or refused (never silently overwritten), and gate only deletes what it made.
 
