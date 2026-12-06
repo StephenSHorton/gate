@@ -23,6 +23,18 @@ Run by Macbook Studio Lead: macOS 27.2, M5 Max, 128 GB, Studio 0.749.0.7491426. 
 - **M4:** process `RobloxStudio`, arguments visible to `ps`. Each Studio has a `RobloxCrashHandler --studioPid <pid>` with parent 1 in another group; it was gone within 4 s of `kill -9`, with no dump. A hidden Studio used 3.4 GB on a nearly empty place. The person's own Studio starts further Studios with `-parentPid`.
 - **M5:** `kill -9` rewrote no file. **Startup** rewrites `com.roblox.RobloxStudio.plist` and `ClientSettings/*`, among others. A polite quit brought the window and a dialog back and never exited: SIGKILL only. The saved panel layout in the plist changed during the spike, cause unproven. Logs: `~/Library/Logs/Roblox`. Settings: `~/Library/Roblox`.
 
+### Second spike (12-06): wins over the first
+
+- **Launch: route A.** The bundle's binary with `--background --task EditFile --localPlaceFile <file>` never took focus. `--background <file>` ignores the file and opens no place. Now the default (`route.rs`).
+- **The window shows at launch on every route** (every run that opened a file): several times, up to 2 s at a time, the last one 6.7 s after launch, always **behind** the front app's window. Whether that is acceptable is **Stephen's yes, not given yet**. macOS full screen: untested.
+- **Works while hidden:** the plugin connects, a push applies, and the session held for 15 minutes with a steady Heartbeat (about 92/s); Play (no further Studio processes, no window); `screen_capture`. Memory 3.9 GB, peak 4.5 GB. Multiplayer tests: not tried.
+- **Studio's environment is readable** (`ps -E`), so the key search of 3.1 works. `<file>.lock` is made, and stays after SIGKILL.
+- **Settings:** launches ended by SIGKILL changed no `LayoutSettings` key. They add the copy to the person's Recent Files and change `StartNumAfterUpdate`, `gamepadKeyboardMapping` and `File_Sync_Persistence_Record_V1:*`. The first spike's layout change is suspected of its self-quits and polite quits: on a Mac gate only ever ends Studio by SIGKILL, and never uses RunScript with `--quitAfterExecution`.
+- **Auto-recovery:** after about 15 minutes Studio writes `~/Library/Application Support/Roblox/RobloxStudio/AutoSaves/<copy file's stem>_AutoRecovery_<n>.rbxl`, which outlives SIGKILL and may make the person's Studio offer a recovery. Phase 3: when a copy's Studio ends, delete exactly that copy's, and only for a `gate-*` stem.
+- **Sound:** a real game playing in a hidden copy would probably be heard. Unsolved; phase 3 needs an answer.
+- **A hidden Studio is a regular app:** expect a Dock icon and a Cmd-Tab entry.
+- **Routing** (section 5, where the person's next open lands): untested, since the person's Studios were open.
+
 ## 1. What Windows gives for free
 
 | Windows mechanism | What it guarantees | On macOS |

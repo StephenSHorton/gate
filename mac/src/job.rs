@@ -112,7 +112,7 @@ pub fn launch(l: &Launch) -> Result<Job, String> {
         dir,
         copy: l.copy.clone(),
         file: l.file.clone(),
-        route: Route::pick(asked, &l.exe),
+        route: Route::pick(asked),
         exe: l.exe.clone(),
         args: l.args.clone(),
         cwd: l.cwd.clone(),

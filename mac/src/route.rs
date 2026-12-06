@@ -16,19 +16,18 @@ pub const OPEN_LIMIT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum Route {
-    /// Route A: the holder runs the program itself, suspended, in its own process group.
-    Exec,
-    /// Route B: macOS opens the app (LaunchServices), so launchd is the parent. It never took
-    /// focus in the first spike, so it is the default.
+    /// Route A: the holder runs the program itself, suspended, in its own process group. With
+    /// `--background` ([`args`]) Studio takes no focus (second spike), so it is the default.
     #[default]
+    Exec,
+    /// Route B: macOS opens the app (LaunchServices), so launchd is the parent.
     Open,
 }
 
 impl Route {
-    /// The route to use: what was asked for, else B for an app and A for a plain program (the
-    /// tests' fake Studio, which LaunchServices can't open).
-    pub fn pick(asked: Option<Route>, exe: &Path) -> Route {
-        asked.unwrap_or(if app_of(exe).is_some() { Route::default() } else { Route::Exec })
+    /// The route to use: what was asked for, else A.
+    pub fn pick(asked: Option<Route>) -> Route {
+        asked.unwrap_or_default()
     }
 
     /// Whether the holder is the Studio's parent. Then the pid can't be reused until the holder
@@ -71,12 +70,20 @@ pub fn check(exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The arguments to start with: a Studio run directly also gets its flag not to take focus.
+/// The arguments to start with: a Studio run directly also gets its flag not to take focus. With
+/// that flag Studio ignores a file given as a bare argument and opens no place at all, so a lone
+/// file becomes `--task EditFile --localPlaceFile <file>`.
 pub fn args(route: Route, exe: &Path, args: &[String]) -> Vec<String> {
-    let mut out = args.to_vec();
+    let mut out = vec![];
     if route == Route::Exec && app_of(exe).is_some() {
         out.push("--background".into());
+        if let [file] = args {
+            if !file.starts_with('-') {
+                out.extend(["--task", "EditFile", "--localPlaceFile"].map(String::from));
+            }
+        }
     }
+    out.extend_from_slice(args);
     out
 }
 
@@ -101,17 +108,21 @@ mod tests {
     }
 
     #[test]
-    fn launch_services_is_the_default_and_its_rules_follow() {
+    fn exec_is_the_default_and_each_routes_rules_follow() {
         let (real, fake) = (Path::new(REAL), Path::new("/tmp/gate-fake-studio"));
-        assert_eq!(Route::pick(None, real), Route::Open);
-        assert_eq!(Route::pick(None, fake), Route::Exec);
-        assert_eq!(Route::pick(Some(Route::Exec), real), Route::Exec);
-        assert_eq!(Route::pick(Some(Route::Open), fake), Route::Open);
+        assert_eq!(Route::pick(None), Route::Exec);
+        assert_eq!(Route::pick(Some(Route::Exec)), Route::Exec);
+        assert_eq!(Route::pick(Some(Route::Open)), Route::Open);
         assert!(!Route::Open.is_parent() && !Route::Open.starts_suspended());
         assert!(Route::Exec.is_parent() && Route::Exec.starts_suspended());
         let a = vec!["/x/gate-a.rbxl".to_string()];
         assert_eq!(args(Route::Open, real, &a), a);
-        assert_eq!(args(Route::Exec, real, &a), ["/x/gate-a.rbxl", "--background"]);
+        assert_eq!(
+            args(Route::Exec, real, &a),
+            ["--background", "--task", "EditFile", "--localPlaceFile", "/x/gate-a.rbxl"]
+        );
+        let flags = vec!["--task".to_string(), "RunScript".to_string()];
+        assert_eq!(args(Route::Exec, real, &flags), ["--background", "--task", "RunScript"]);
         assert_eq!(args(Route::Exec, fake, &a), a);
     }
 
