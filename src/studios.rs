@@ -315,6 +315,9 @@ struct Inner {
     /// `gate test` runs in progress (their place may be waiting for RAM, not held yet): never
     /// stale.
     live_tests: std::collections::BTreeSet<String>,
+    /// Set once a handover went through: serve exits next, so no Studio may start any more
+    /// (it would die with serve, after the CLI was told every copy was handed over).
+    stopping: bool,
 }
 
 pub struct Studios {
@@ -382,6 +385,7 @@ impl Studios {
             orphans: vec![],
             last_watchdog: None,
             live_tests: Default::default(),
+            stopping: false,
             guard: SettingsGuard::new(cfg.roblox_dir.clone()),
         };
         Studios { copies, cfg, inner: Mutex::new(inner), events: Default::default() }
@@ -410,18 +414,16 @@ impl Studios {
     /// Upgrade without killing copies (`gate serve stop --handover`): leaves every copy
     /// Studio's job handle inside the Studio itself (so the jobs outlive this serve, limits and
     /// kill-on-close intact), writes `~/.gate/handover.json` for the next serve, and lets go of
-    /// them. `gate test` Studios are killed (their run lives here). Serve exits right after.
-    /// On a failure to write the file every Studio is taken back and serve keeps running.
+    /// them. `gate test` Studios are killed (their run lives here), once the file is written.
+    /// Serve exits right after; no Studio starts from then on. On a failure to write the file
+    /// every Studio is taken back and serve keeps running, its test runs untouched.
     pub fn hand_over(&self) -> Result<Value, String> {
         let mut inner = self.inner();
         self.reap(&mut inner);
         let tests: Vec<String> = inner.held.iter().filter(|(_, h)| h.test).map(|(id, _)| id.clone()).collect();
-        for id in &tests {
-            self.stop(&mut inner, id, Some("serve was handed over (gate serve stop --handover): a gate test run can't move to the next serve"));
-        }
         let mut copies = vec![];
         let mut failed = vec![];
-        for (id, h) in &inner.held {
+        for (id, h) in inner.held.iter().filter(|(_, h)| !h.test) {
             match h.job.hand_off() {
                 Ok(job) => copies.push(HandedOver {
                     id: id.clone(),
@@ -447,9 +449,13 @@ impl Studios {
             }
             return Err(format!("couldn't write {}: {e}. Nothing was handed over; serve keeps running", file.display()));
         }
+        inner.stopping = true;
         // Let go: closing this serve's handles no longer ends the jobs.
         for c in &doc.copies {
             inner.held.remove(&c.id);
+        }
+        for id in &tests {
+            self.stop(&mut inner, id, Some("serve was handed over (gate serve stop --handover): a gate test run can't move to the next serve"));
         }
         // A copy whose handle couldn't be handed over dies with this serve, as before.
         for (id, e) in &failed {
@@ -622,6 +628,12 @@ impl Studios {
     /// launch's start, on that retry.
     fn launch(&self, inner: &mut Inner, entry: &CopyEntry, retry_of: Option<SystemTime>) -> Reply {
         let id = entry.id.as_str();
+        if inner.stopping {
+            return (
+                409,
+                json!({"error": format!("gate serve is stopping for an upgrade (gate serve stop --handover), so it starts no Studio for {id}. Run this again once the new gate serve is up"), "retry": true}),
+            );
+        }
         let exe = match self.studio_exe() {
             Ok(x) => x,
             Err(e) => return err(500, e),

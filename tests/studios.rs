@@ -361,6 +361,42 @@ fn watchdog_stops_idle_copies_when_ram_runs_low_and_admission_counts_ram() {
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
+/// A copy adopted from a handover is the watchdog's like any other: under low RAM the new
+/// supervisor stops it (its job came back with kill-on-close).
+#[test]
+fn the_watchdog_stops_an_adopted_copy_when_ram_runs_low() {
+    let home = tmp("adopt-watchdog").join(".gate");
+    let c = Copies::new(&home);
+    let e = register(&c, "aw", None);
+    std::fs::write(format!("{}.fake-args", e.file.display()), "--sleep-ms\n600000\n").unwrap();
+    let free = Arc::new(AtomicU64::new(64 * 1024));
+    let budget = Budget { idle_after_secs: 0, ..Budget::default() };
+    let first = in_process(&home, budget, free.clone());
+    let (code, v) = first.up("aw");
+    assert_eq!(code, 200, "{v}");
+    let w = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    assert!(first.copy_began("aw"));
+    let v = first.hand_over().unwrap();
+    assert_eq!(v["handedOver"], json!(["aw"]), "{v}");
+    // a start after the handover is refused (serve exits next), retryable
+    let (code, v) = first.up("aw");
+    assert_eq!((code, &v["retry"]), (409, &json!(true)), "{v}");
+    drop(first);
+    assert!(!w.exited_within(Duration::from_millis(500)), "the copy died with the old supervisor");
+
+    let second = in_process(&home, budget, free.clone());
+    let adopted = second.adopt_handover();
+    assert_eq!(adopted.first().map(|a| &a["adopted"]), Some(&json!(true)), "{adopted:?}");
+    second.tick();
+    assert!(!w.exited_within(Duration::from_millis(200)), "plenty of RAM: nothing happens");
+    free.store(1024, Ordering::Relaxed);
+    second.tick();
+    assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the watchdog didn't stop the adopted copy");
+    assert!(second.list().1["copies"][0]["lastKill"].as_str().unwrap().contains("low RAM"));
+    drop(second);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
 /// Activity keeps a copy from idling: under low RAM the watchdog stops the copy nobody uses and
 /// keeps one that is playing, one that was just edited, and one running a multiplayer test (a
 /// second Studio process in its job), whose test processes go instead.
@@ -655,8 +691,26 @@ fn a_project_added_to_a_running_serve_is_served_at_once_and_kept() {
     let (code, v) = serve.gate(&["serve", "add", lobby.to_str().unwrap(), "--place", "4"]);
     assert_eq!(code, 0, "{v}");
     assert_eq!((&v["added"]["places"], &v["again"]), (&json!([2, 4]), &json!(true)), "{v}");
+    // Re-added without --place (to re-read servePlaceIds): the pin stays.
+    let (code, v) = serve.gate(&["serve", "add", lobby.to_str().unwrap()]);
+    assert_eq!((code, &v["added"]["places"]), (0, &json!([2, 4])), "{v}");
     let (code, v) = serve.gate(&["serve", "add", gone.to_str().unwrap()]);
     assert_eq!(code, 0, "{v}");
+    // A web page can't change what serve serves, nor stop it: a browser always sends Origin.
+    for (path, body) in [("/gate/projects", json!({"remove": lobby})), ("/gate/serve/stop", json!({}))] {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let body = body.to_string();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://example.com\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        std::io::Write::write_all(&mut s, head.as_bytes()).unwrap();
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut s, &mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 403"), "{path}: {out}");
+    }
+    let (_, st) = serve.gate(&["status"]);
+    assert_eq!(st["projects"].as_array().unwrap().len(), 3, "a refused request changed nothing: {st}");
     // Saved for the next serve on this port.
     let saved_file = home.join(".gate").join(format!("serve-{port}.json"));
     let saved: Value = serde_json::from_slice(&std::fs::read(&saved_file).unwrap()).unwrap();
@@ -677,7 +731,8 @@ fn a_project_added_to_a_running_serve_is_served_at_once_and_kept() {
     assert_eq!(code, 200, "the saved --place pin came back: {v}");
     let saved: Value = serde_json::from_slice(&std::fs::read(&saved_file).unwrap()).unwrap();
     assert_eq!(saved["projects"].as_array().unwrap().len(), 3, "the skipped project was forgotten: {saved}");
-    let (code, v) = serve.gate(&["serve", "remove", gone.to_str().unwrap()]);
+    // Spelled with forward slashes (Git Bash) after the file is gone: still found.
+    let (code, v) = serve.gate(&["serve", "remove", &gone.to_str().unwrap().replace('\\', "/")]);
     assert_eq!(code, 0, "remove forgets a skipped one: {v}");
 
     // Removed: its places are refused again, and the next serve won't have it.
@@ -769,7 +824,8 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     assert!(dot.join("handover.json").is_file());
 
     // The next serve (same home and port) adopts it before its orphan sweep: same pid, up,
-    // capped, and its plugin's next begin is welcome.
+    // under the new serve's CPU cap (not the old job's), and its plugin's next begin is welcome.
+    std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0, "cpuCapPercent": 30}"#).unwrap();
     let mut second = start_serve_with(&home, port, &["--project", project.to_str().unwrap()]);
     assert!(!dot.join("handover.json").exists(), "the handover file was left for a later serve");
     let (code, v) = second.gate(&["copy", "list"]);
@@ -777,7 +833,7 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     let ca = copy(&v, "a");
     assert_eq!(
         (ca["state"].as_str(), ca["pid"].as_u64(), ca["adopted"].as_bool(), ca["cpuCapPercent"].as_u64(), ca["processes"].as_u64()),
-        (Some("up"), Some(pid), Some(true), Some(12), Some(2)),
+        (Some("up"), Some(pid), Some(true), Some(30), Some(2)),
         "{v}"
     );
     assert_eq!(ca["firstPush"]["state"], "skipped", "the first push went across: {v}");

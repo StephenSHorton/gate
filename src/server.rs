@@ -690,6 +690,33 @@ pub fn canonical(p: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
+/// `p` made absolute against `base` without touching the disk (for a file that may be gone,
+/// where [`canonical`] fails): `.` and `..` resolved, a `\\?\` disk prefix made plain, the
+/// platform's own separators (`C:/a/../b` is `C:\b` on Windows).
+pub fn lexical_abs(p: &Path, base: &Path) -> PathBuf {
+    use std::path::Component;
+    let joined = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::Prefix(pre) => {
+                let raw = pre.as_os_str().to_string_lossy().into_owned();
+                match raw.strip_prefix(r"\\?\") {
+                    Some(rest) if !rest.starts_with("UNC\\") => out.push(rest),
+                    _ => out.push(pre.as_os_str()),
+                }
+            }
+            Component::RootDir => out.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(n) => out.push(n),
+        }
+    }
+    out
+}
+
 /// The git dir shared by every worktree of the repo holding `file`, or None outside git.
 /// Local git only: never touches the network.
 fn common_dir(file: &Path) -> Option<PathBuf> {
@@ -994,7 +1021,7 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
         return Err(refuse(
             400,
             format!(
-                "{} isn't a project this serve delivers: push one of its projects ({}) or a project in the same git repo as one (another worktree). To deliver this one, restart gate serve with --project {}",
+                "{} isn't a project this serve delivers: push one of its projects ({}) or a project in the same git repo as one (another worktree). To deliver this one, run gate serve add {} (no restart needed; if its places are another served project's, gate serve remove that one first)",
                 project.display(),
                 list.join(", "),
                 project.display()
@@ -1057,7 +1084,8 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
 /// to the places the served project is bound to.
 fn clone_elsewhere(project: &Path, places: &[u64], connected: &[u64]) -> String {
     format!(
-        "{} is another clone of a project this serve delivers, so it goes only to that project's places {places:?} (connected: {connected:?}). Open one of those in Studio, or run gate serve add {} to deliver this clone's project to other places",
+        "{} is another clone of a project this serve delivers, so it goes only to that project's places {places:?} (connected: {connected:?}). Open one of those in Studio. To push this clone to other places, give it its own servePlaceIds and run gate serve add {}; to have it take over the served project's places, gate serve remove that project first, then gate serve add {}",
+        project.display(),
         project.display(),
         project.display()
     )
@@ -1283,6 +1311,10 @@ pub struct Gate {
     /// Saved projects this serve couldn't load at start (missing, broken, clashing): kept in the
     /// saved state so one bad restart doesn't forget them; `gate serve remove` drops one.
     pub unloaded: Vec<SavedProject>,
+    /// Projects served only because serve ran where `default.project.json` is (no `--project`):
+    /// served, never saved (so one serve started in a worktree doesn't stick), unless the saved
+    /// state already listed it or `gate serve add` names it.
+    pub transient: Vec<PathBuf>,
     /// Where serve saves its projects and mirror for the next plain `gate serve`
     /// (`~/.gate/serve-<port>.json`); None: not saved (tests, a serve that doesn't own copies).
     pub state_file: Option<PathBuf>,
@@ -1354,8 +1386,11 @@ pub fn place_clash(served: &[Served], s: &Served) -> Option<String> {
     })
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+/// Whether two project paths name the same file, by spelling (the file may be gone): compared
+/// after [`lexical_abs`], ignoring case.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| lexical_abs(p, Path::new("")).to_string_lossy().into_owned();
+    norm(a).eq_ignore_ascii_case(&norm(b))
 }
 
 /// The `copy` part of a protocol 5 `begin`: the copy's `ServerStorage` marker.
@@ -1506,6 +1541,7 @@ impl Gate {
             extra_places: extra,
             pins: BTreeMap::new(),
             unloaded: vec![],
+            transient: vec![],
             state_file: None,
         }
     }
@@ -1528,6 +1564,7 @@ impl Gate {
             projects: self
                 .projects
                 .iter()
+                .filter(|s| !self.transient.iter().any(|t| same_file(t, &s.project)))
                 .map(|s| SavedProject { project: s.project.clone(), places: self.pins.get(&s.project).cloned().unwrap_or_default() })
                 .chain(self.unloaded.iter().filter(|u| !self.projects.iter().any(|s| same_file(&s.project, &u.project))).cloned())
                 .collect(),
@@ -1551,8 +1588,9 @@ impl Gate {
     /// project file is served already, takes its places afresh. 409 on a place clash.
     pub fn add_project(&mut self, s: Served, pins: Vec<u64>) -> (u16, Value) {
         if let Some(e) = place_clash(&self.projects, &s) {
-            return (409, json!({"error": e}));
+            return (409, json!({"error": format!("{e}. To move the place to this project, gate serve remove the other one first, then add this one; or take the place out of one project's servePlaceIds")}));
         }
+        self.transient.retain(|t| !same_file(t, &s.project));
         let again = self.projects.iter().position(|o| same_file(&o.project, &s.project));
         let dropped: Vec<u64> = again.map(|i| self.projects[i].places.iter().copied().filter(|x| !s.places.contains(x)).collect()).unwrap_or_default();
         match again {
@@ -1577,6 +1615,19 @@ impl Gate {
         (200, v)
     }
 
+    /// The `--place` pins `project` is served with now (none when it isn't served): a re-add
+    /// without `--place` keeps them.
+    pub fn pins_for(&self, project: &Path) -> Vec<u64> {
+        self.pins.iter().find(|(p, _)| same_file(p, project)).map(|(_, v)| v.clone()).unwrap_or_default()
+    }
+
+    /// Restricts serve to the places its projects name, even when none loaded: a serve whose
+    /// saved state named projects is never a mirror-only "any place" serve.
+    pub fn places_named(&mut self) {
+        self.any_place = false;
+        self.recompute_places();
+    }
+
     /// Stops serving `project`: its places' live sessions end (their Studios are refused at
     /// their next `begin`). 404 when it isn't served.
     pub fn remove_project(&mut self, project: &Path) -> (u16, Value) {
@@ -1593,10 +1644,15 @@ impl Gate {
         }
         let Some(i) = self.projects.iter().position(|o| same_file(&o.project, &abs) || same_file(&o.project, project)) else {
             let list: Vec<String> = self.projects.iter().map(|s| s.project.display().to_string()).collect();
-            return (404, json!({"error": format!("{} isn't served (served: {list:?}). gate status lists the projects", abs.display())}));
+            let kept: Vec<String> = self.unloaded.iter().map(|u| u.project.display().to_string()).collect();
+            return (
+                404,
+                json!({"error": format!("{} isn't served (served: {list:?}; saved but not loaded: {kept:?}). Give the path as one of those lists spells it", abs.display())}),
+            );
         };
         let gone = self.projects.remove(i);
         self.pins.remove(&gone.project);
+        self.transient.retain(|t| !same_file(t, &gone.project));
         self.recompute_places();
         self.end_unserved_sessions(&gone.places);
         self.events().info(format!("project {} removed: places {:?} no longer served", gone.project.display(), gone.places));
@@ -2943,7 +2999,11 @@ pub fn projects_request(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
     let Some(p) = v["add"].as_str() else {
         return (400, json!({"error": "the request names no project: {\"add\": <project file>} or {\"remove\": <project file>}"}));
     };
-    let pins: Vec<u64> = v["places"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    let mut pins: Vec<u64> = v["places"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    if pins.is_empty() {
+        // a re-add (to re-read servePlaceIds) keeps the pins it was added with
+        pins = gate.lock().unwrap().pins_for(&canonical(Path::new(p)).unwrap_or_else(|_| PathBuf::from(p)));
+    }
     match served_project(Path::new(p), &pins) {
         Ok(s) => gate.lock().unwrap().add_project(s, pins),
         Err(e) => (400, json!({"error": e})),
@@ -3017,6 +3077,13 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
         let method = req.method().as_str().to_string();
         let url = req.url().to_string();
         let path = url.split('?').next().unwrap_or(&url).to_string();
+        // A web page open in the person's browser can POST here without asking first; the CLI
+        // never sends Origin, a browser always does. Guards the routes that change what serve
+        // serves or stop it (the plugin never calls these).
+        if method == "POST" && (path == "/gate/projects" || path == "/gate/serve/stop") && req.headers().iter().any(|h| h.field.equiv("Origin")) {
+            respond(req, 403, json!({"error": "gate serve takes this only from the gate CLI on this computer, never from a web page"}));
+            continue;
+        }
         if method == "GET" && path == "/gate/world/blob" {
             let got = gate.lock().unwrap().world_download(&url);
             match got {
@@ -3144,5 +3211,43 @@ mod remote_tests {
         }
         assert_ne!(norm_remote("https://github.com/someone/other-game"), want);
         assert_eq!(norm_remote(r"C:\Users\x\Game\"), "c:/users/x/game");
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_gone_projects_path_matches_however_it_is_spelled() {
+        let saved = Path::new(r"C:\Users\x\gone\default.project.json");
+        for spelling in [r"C:/Users/x/gone/default.project.json", r"c:\users\x\other\..\gone\.\default.project.json", r"\\?\C:\Users\x\gone\default.project.json"] {
+            assert!(same_file(saved, Path::new(spelling)), "{spelling}");
+        }
+        assert!(!same_file(saved, Path::new(r"C:\Users\x\gone2\default.project.json")));
+        assert_eq!(lexical_abs(Path::new("../gone/default.project.json"), Path::new(r"C:\Users\x\wt")), PathBuf::from(r"C:\Users\x\gone\default.project.json"));
+    }
+
+    #[test]
+    fn the_implicit_project_is_served_but_not_saved_until_added() {
+        let dir = std::env::temp_dir().join(format!("gate-transient-{}", std::process::id()));
+        let a = dir.join("a").join("default.project.json");
+        let b = dir.join("b").join("default.project.json");
+        let mut g = Gate::new(None, vec![Served { project: a.clone(), places: vec![1] }, Served { project: b.clone(), places: vec![2] }], vec![], Duration::from_secs(1), false);
+        g.transient = vec![a.clone()];
+        g.pins.insert(b.clone(), vec![7]);
+        let saved: Vec<PathBuf> = g.serve_state().projects.into_iter().map(|p| p.project).collect();
+        assert_eq!(saved, vec![b.clone()]);
+        // a re-add without --place keeps the pins; an add of the implicit one saves it
+        assert_eq!(g.pins_for(&b), vec![7]);
+        let (code, v) = g.add_project(Served { project: a.clone(), places: vec![1] }, vec![]);
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(g.serve_state().projects.len(), 2);
+        // a saved state that named projects never makes an any-place serve
+        let mut m = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
+        assert!(m.any_place);
+        m.places_named();
+        assert!(!m.any_place && m.places.is_empty());
     }
 }

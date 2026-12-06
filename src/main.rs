@@ -686,10 +686,14 @@ fn main() {
         Cmd::Serve { cmd: Some(ServeCmd::Stop { handover, json, port }), .. } => serve_stop(handover, json, port),
         Cmd::Serve { cmd: None, project, mirror, place, port, quiet, git_push, share_bases } => {
             let mut projects = project;
+            // `./default.project.json` without --project: served, but saved only if the saved
+            // state already lists it (a serve started in a worktree mustn't stick to it).
+            let mut implicit = false;
             if projects.is_empty() {
                 let d = PathBuf::from("default.project.json");
                 if d.exists() {
                     projects.push(d);
+                    implicit = true;
                 }
             }
             if projects.len() > 1 && !place.is_empty() {
@@ -715,7 +719,7 @@ fn main() {
             let mut restored: Vec<String> = vec![];
             let mut unloaded: Vec<gate::server::SavedProject> = vec![];
             for sp in &saved.projects {
-                if served.iter().any(|s| s.project.to_string_lossy().eq_ignore_ascii_case(&sp.project.to_string_lossy())) {
+                if served.iter().any(|s| gate::server::same_file(&s.project, &sp.project)) {
                     continue;
                 }
                 match gate::server::served_project(&sp.project, &sp.places) {
@@ -763,7 +767,7 @@ fn main() {
             // Loopback only: nothing outside this computer can reach it, and no firewall prompt.
             let server = tiny_http::Server::http(("127.0.0.1", port)).unwrap_or_else(|e| {
                 fail(format!(
-                    "can't listen on 127.0.0.1:{port}: {e}. Is another gate serve running? One serve handles every place: stop it and start one with a --project per place (or pass --port)"
+                    "can't listen on 127.0.0.1:{port}: {e}. Is another gate serve running? One serve handles every place: add a project to it with gate serve add <project.json> (no restart), or pass --port"
                 ))
             });
             println!("gate {} on 127.0.0.1:{port}", env!("CARGO_PKG_VERSION"));
@@ -787,6 +791,12 @@ fn main() {
             g.share_bases = share_bases;
             g.pins = pins.into_iter().collect();
             g.unloaded = unloaded;
+            if implicit {
+                g.transient = g.projects.iter().map(|s| s.project.clone()).filter(|p| !saved.projects.iter().any(|sp| gate::server::same_file(&sp.project, p))).collect();
+            }
+            if !saved.projects.is_empty() {
+                g.places_named();
+            }
             match studios {
                 Ok(st) => {
                     g.studios = Some(st);
@@ -2709,12 +2719,12 @@ const OLD_SERVE: &str = "the running gate serve is older than copy Studios. Stop
 
 /// A serve too old for `gate serve add/remove/stop`.
 fn old_serve_for(what: &str) -> String {
-    format!("the running gate serve is older than {what} (gate 1.0). Restart it once with this gate (its copy Studios die with that restart; later upgrades can hand them over: gate serve stop --handover)")
+    format!("the running gate serve is older than {what}. Restart it once with this gate (its copy Studios die with that restart; later upgrades can hand them over: gate serve stop --handover)")
 }
 
 /// A project path as serve should read it: absolute (serve's folder may be another).
 fn abs_path(p: &Path) -> PathBuf {
-    gate::server::canonical(p).unwrap_or_else(|_| std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf()))
+    gate::server::canonical(p).unwrap_or_else(|_| gate::server::lexical_abs(p, &std::env::current_dir().unwrap_or_default()))
 }
 
 fn serve_add(project: &Path, places: &[u64], json_mode: bool, port: u16) {

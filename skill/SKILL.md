@@ -160,7 +160,7 @@ The shared place has to be open in the person's Studio with the Gate plugin conn
 | `... was landed into place <id>, and this clone doesn't have that commit` (exit 2) | Someone landed from another clone or PC (gate already fetched your remotes once). | Get it from where they push (`git fetch <their remote>`, or pull `main` from there), merge their `main` into your branch, re-test, fast-forward `main`, land again. |
 | `another land into place <id> holds the lease ...` (exit 2) | Another PC is landing right now. | Land again in a few minutes, or with a longer `--wait`. A lease from a land that died runs out by itself. |
 | `... took the lease at the same moment` / `the land lease ran out during the build` (exit 1 or 2; nothing was pushed) | Two lands raced. | `gate land` again. |
-| `this place needs gate <v> or newer` / `update gate` (exit 1) | The place's `GateMinGate` is newer than this gate. | Tell the person: gate needs updating on this PC (new gate, `gate plugin install`, restart Studio and `gate serve`). Hand in without landing. |
+| `this place needs gate <v> or newer` / `update gate` (exit 1) | The place's `GateMinGate` is newer than this gate. | Tell the person: gate needs updating on this PC (`gate serve stop --handover`, install the new gate, `gate plugin install`, `gate serve`; copy Studios survive and reconnect, but keep the old plugin until they restart, and stay `stuck` across a protocol change; the person restarts their own Studio). Hand in without landing. |
 | `this clone is shallow` (exit 1) | gate names the record by the repo's root commit. | `git fetch --unshallow`, land again. |
 | `place <id> has never been landed` (exit 2) | The place has no landed record yet (and no local ref). | Ask the person (or the lead) before the first `gate land --init`. |
 | `place <id> is already landed` (exit 2) | `--init` on a landed place. | `gate land` without `--init`. |
@@ -364,7 +364,7 @@ Cards running together depend on each other's names: an attribute, a world hook,
 
 ## Setting up a new place for gate
 
-- The project file lists the place in `servePlaceIds`; `gate serve --project <file>` runs on the PC with the shared place open in the person's Studio and the Gate plugin installed (`gate plugin install`, then they restart Studio).
+- The project file lists the place in `servePlaceIds`; with `gate serve` already running, `gate serve add <file>` serves it at once (no restart; copies keep running). Otherwise `gate serve --project <file>` runs on the PC with the shared place open in the person's Studio and the Gate plugin installed (`gate plugin install`, then they restart Studio).
 - The first land of the place needs the person's yes: `gate land --init`.
 - If `ServerStorage.AgentTools` is missing (needed only for live world edits), create `Coord` and `LintGeometry` from this skill's `scripts/AgentCoord.luau` and `scripts/LintGeometry.luau` as ModuleScripts in the shared place (paste the sources; HTTP to localhost is blocked). Set the `SharedPaths` attribute on `AgentTools` if the place's shared world paths differ from Coord's defaults.
 - **Updating Coord while agents run:** create the new version beside it as `AgentTools.CoordNext`, test it, then in one `execute_luau` destroy `Coord` and rename `CoordNext` to `Coord`. Claims live in `AgentTools.Claims`, so they survive the swap.
