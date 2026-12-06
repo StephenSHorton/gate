@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Build gate's Windows zip: gate.exe, gate-view.exe, LICENSE, README.md and
+# THIRD-PARTY-LICENSES as dist/gate-<ver>-windows-x86_64.zip.
+#
+#   scripts/release-windows.sh <tag-or-commit> [--upload] [--force]
+#
+# Builds from the ref itself (a detached git worktree of it, never the current
+# checkout): `cargo build --release --locked -p gate -p gate-view`, then
+# THIRD-PARTY-LICENSES with cargo-about (installed if missing) under the
+# licence policy in about.toml, which this script only reads: a crate under a
+# licence not listed there fails the build until someone adds it on purpose.
+#
+# Without --upload (the default) it only builds into dist/, from any ref.
+# --upload needs a tag v<ver> whose crate version is <ver> and an existing
+# GitHub release, and attaches the zip; a zip the release already has is left
+# alone unless --force. Other assets (the macOS zips) are never touched.
+#
+# GATE_RELEASE_TARGET_DIR: cargo's target folder (default
+# ~/.cache/gate-release/target, shared across runs so builds are incremental).
+#
+# Needs: Windows (Git Bash), the MSVC toolchain and Windows SDK (rc.exe embeds
+# gate-view's icon), and for --upload gh signed in with write access.
+set -euo pipefail
+
+usage() { echo "usage: scripts/release-windows.sh <tag-or-commit> [--upload] [--force]" >&2; exit 1; }
+
+ref=""
+upload=0
+force=0
+for arg in "$@"; do
+  case "$arg" in
+    --upload) upload=1 ;;
+    --force) force=1 ;;
+    -h|--help) usage ;;
+    -*) echo "unknown option $arg" >&2; usage ;;
+    *) [[ -z "$ref" ]] || usage; ref="$arg" ;;
+  esac
+done
+[[ -n "$ref" ]] || usage
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) ;;
+  *) echo "error: run this on Windows (Git Bash): it builds the Windows zip" >&2; exit 1 ;;
+esac
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+if (( upload )); then
+  git rev-parse -q --verify "refs/tags/$ref" >/dev/null || git fetch --quiet origin "refs/tags/$ref:refs/tags/$ref" \
+    || { echo "error: --upload needs a tag; no tag $ref here or on origin (push the tag first)" >&2; exit 1; }
+fi
+commit="$(git rev-parse -q --verify "$ref^{commit}")" || { echo "error: $ref is no tag or commit here" >&2; exit 1; }
+
+existing=""
+if (( upload )); then
+  existing="$(gh release view "$ref" --json assets -q '.assets[].name')" \
+    || { echo "error: no GitHub release for $ref; create it first (gh release create $ref)" >&2; exit 1; }
+fi
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/gate-release-windows.XXXXXX")"
+wt="$work/src"
+cleanup() { git -C "$repo_root" worktree remove --force "$wt" >/dev/null 2>&1 || true; rm -rf "$work"; }
+trap cleanup EXIT
+
+git worktree add --quiet --detach "$wt" "$commit"
+
+[[ -f "$wt/viewer/Cargo.toml" ]] || { echo "error: $ref has no viewer/ (gate-view); this script builds releases from viewer phase 1 on" >&2; exit 1; }
+[[ -f "$wt/about.toml" && -f "$wt/about.hbs" ]] || { echo "error: $ref has no about.toml/about.hbs (cargo-about's licence policy and template)" >&2; exit 1; }
+
+crate_ver="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$wt/Cargo.toml" | head -n1)"
+view_ver="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$wt/viewer/Cargo.toml" | head -n1)"
+[[ "$crate_ver" == "$view_ver" ]] || { echo "error: $ref holds gate $crate_ver but gate-view $view_ver; give them one version" >&2; exit 1; }
+if (( upload )); then
+  [[ "$ref" == "v$crate_ver" ]] || { echo "error: tag $ref holds crate version $crate_ver; --upload wants tag v$crate_ver" >&2; exit 1; }
+fi
+ver="$crate_ver"
+name="gate-$ver-windows-x86_64.zip"
+dist="$repo_root/dist"
+mkdir -p "$dist"
+
+if (( upload && !force )) && grep -qx "$name" <<<"$existing"; then
+  echo "$ref: $name already attached; left unchanged (--force to replace)"
+  exit 0
+fi
+
+target_dir="${GATE_RELEASE_TARGET_DIR:-$HOME/.cache/gate-release/target}"
+echo "$ref ($commit): building gate and gate-view $ver"
+(cd "$wt" && cargo build --release --locked -p gate -p gate-view --target-dir "$target_dir")
+
+if ! cargo about --version >/dev/null 2>&1; then
+  echo "$ref: installing cargo-about (THIRD-PARTY-LICENSES)"
+  cargo install cargo-about --locked --features cli
+fi
+stage="$work/stage"
+mkdir -p "$stage"
+echo "$ref: THIRD-PARTY-LICENSES (cargo-about $(cargo about --version | awk '{print $2}'), policy $wt/about.toml)"
+(cd "$wt" && cargo about generate --workspace --locked --fail --target x86_64-pc-windows-msvc \
+  -c about.toml about.hbs -o "$stage/THIRD-PARTY-LICENSES")
+grep -q "OFL-1.1" "$stage/THIRD-PARTY-LICENSES" \
+  || { echo "error: THIRD-PARTY-LICENSES lacks egui's font licences (OFL-1.1); check egui's default_fonts" >&2; exit 1; }
+
+cp "$target_dir/release/gate.exe" "$target_dir/release/gate-view.exe" "$wt/LICENSE" "$wt/README.md" "$stage/"
+rm -f "$dist/$name"
+# Windows' own bsdtar writes zips (-a by the .zip name); Git Bash's tar can't.
+/c/Windows/System32/tar.exe -a -c -f "$(cygpath -w "$dist/$name")" -C "$(cygpath -w "$stage")" \
+  gate.exe gate-view.exe LICENSE README.md THIRD-PARTY-LICENSES
+echo "$ref: $dist/$name $(sha256sum "$dist/$name" | cut -d' ' -f1)"
+/c/Windows/System32/tar.exe -t -v -f "$(cygpath -w "$dist/$name")"
+
+if (( upload )); then
+  gh release upload "$ref" "$dist/$name" --clobber
+  echo "$ref: attached $name"
+fi

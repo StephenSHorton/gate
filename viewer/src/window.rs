@@ -680,5 +680,8 @@ mod tests {
         assert!(!near(px(size.0 / 2, size.1 * 2 / 3), bg), "the part isn't drawn: {:?}", px(size.0 / 2, size.1 * 2 / 3));
         // Top row: egui's panel fill, not the background.
         assert!(!near(px(size.0 - 3, 2), bg), "the bar isn't drawn: {:?}", px(size.0 - 3, 2));
+        // And its text: dark pixels in the bar's first rows (no fonts = blank labels).
+        let dark = (0..20).flat_map(|y| (0..size.0).map(move |x| (x, y))).filter(|(x, y)| px(*x, *y).iter().all(|c| *c < 90)).count();
+        assert!(dark > 10, "no text in the bar ({dark} dark pixels)");
     }
 }
