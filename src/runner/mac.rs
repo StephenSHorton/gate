@@ -165,10 +165,13 @@ pub fn has_window_on_this_desktop(_pid: u32) -> bool {
     true
 }
 
-// Not answered before the sweep goes by records.
-pub fn list_processes_named(_exe_name: &str) -> Result<Vec<(u32, String)>, String> {
-    Err(NOT_ON_A_MAC.into())
+/// The arguments are joined with spaces, unquoted: callers only search the text. Processes whose
+/// arguments can't be read are left out.
+pub fn list_processes_named(exe_name: &str) -> Result<Vec<(u32, String)>, String> {
+    let all = sys::list_named(exe_name)?.into_iter();
+    Ok(all.filter(|(_, args)| !args.is_empty()).map(|(pid, args)| (pid, args.join(" "))).collect())
 }
-pub fn pids_named(_exe_name: &str) -> Result<Vec<u32>, String> {
-    Err(NOT_ON_A_MAC.into())
+
+pub fn pids_named(exe_name: &str) -> Result<Vec<u32>, String> {
+    sys::pids_named(exe_name)
 }
