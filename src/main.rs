@@ -659,6 +659,12 @@ fn json_requested() -> bool {
 }
 
 fn main() {
+    // A hidden Mac Studio's holder (`gate __hold`, started only by gate serve): before anything
+    // else prints or starts a thread. What it needs comes over stdin.
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "__hold") {
+        std::process::exit(gate_mac::hold::run(env!("CARGO_PKG_VERSION")));
+    }
     // the subcommand only: never flag values (a key or a secret)
     gate::trace::mark(|| format!("cli start {}", std::env::args().skip(1).take_while(|a| !a.starts_with('-')).take(3).collect::<Vec<_>>().join(" ")));
     let json_mode = json_requested();
