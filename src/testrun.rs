@@ -845,6 +845,7 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
             std::thread::sleep(Duration::from_secs(2));
             continue;
         }
+        runs.update(id, |r| r.waiting = None);
         return Err(msg);
     }
     runs.update(id, |r| {

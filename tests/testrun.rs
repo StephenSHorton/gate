@@ -400,6 +400,35 @@ fn boot_timeout_and_full_budget_exit_1() {
     assert_cleaned(&r, v["id"].as_str().unwrap());
 }
 
+/// Below the hard floor the watchdog stops a `gate test` Studio mid-run (12-05: the PC ran out
+/// with test Studios nobody could stop): the run ends at once, exit 1, with the reason and what
+/// to do, not at its --timeout.
+#[test]
+fn a_test_studio_stopped_below_the_hard_floor_fails_the_run_with_the_reason() {
+    let home = temp_home("hardfloor");
+    let proj = project(&home, RUNTIME);
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(64 * 1024));
+    let f2 = free.clone();
+    let r = start(&home, move |c| c.free_ram = Arc::new(move || Ok(f2.load(Ordering::Relaxed))));
+    let (seen, stop, h) = plugin(&r, json!(["test"]), Answer::Silent);
+    let (port, p2, h2) = (r.port, proj.clone(), home.clone());
+    let t = Instant::now();
+    let run = std::thread::spawn(move || cli(port, &p2, &h2, &["--timeout", "600"]));
+    while seen.lock().unwrap().test_op.is_none() {
+        assert!(t.elapsed() < Duration::from_secs(60).mul_f64(scale()), "the run never started");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    free.store(1024, Ordering::Relaxed);
+    let (code, v) = run.join().unwrap();
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!(code, 1, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("hard floor") && e.contains("gate test --wait"), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(300), "ended by its --timeout, not the watchdog");
+    assert_cleaned(&r, v["id"].as_str().unwrap());
+}
+
 /// Test Studios take no copy slot: with every slot taken (here maxStudios 0) a run still goes,
 /// and the budget counts it apart from copies while it runs.
 #[test]
