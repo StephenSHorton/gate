@@ -29,6 +29,7 @@ local CLASS_PROPS = {
 	Script = { Source = "", Enabled = true, Disabled = false },
 	LocalScript = { Source = "", Enabled = true, Disabled = false },
 	ModuleScript = { Source = "" },
+	LocalizationTable = { SourceLocaleId = "en-us" },
 }
 local IS_A = {
 	Script = { BaseScript = true, LuaSourceContainer = true },
@@ -177,6 +178,9 @@ Inst.__newindex = function(i, k, v)
 	if k == "Parent" then
 		if rawget(i, "_destroyed") then
 			error("The Parent property of " .. i.Name .. " is locked", 2)
+		end
+		if ON_PARENT then
+			ON_PARENT(i, v) -- a test's look at an instance as it is parented
 		end
 		setParent(i, v)
 		return
@@ -452,6 +456,182 @@ WARNINGS = {}
 warn = function(...)
 	table.insert(WARNINGS, table.concat({ ... }, " "))
 end
+
+-- Models and tables (protocol 11): SerializationService, LocalizationTable entries and the
+-- world/blob routes of gate serve (and an outbox: OUTBOX holds the JSON texts it answers).
+do
+	-- A deterministic text dump of each subtree (class, name, properties and attributes, sorted),
+	-- one line per item; Deserialize is its inverse. A test writes such text (or Serialize's)
+	-- into BLOBS to hand the plugin a file, with any number of roots.
+	local function dump(out, i, depth)
+		table.insert(out, "I\t" .. depth .. "\t" .. encodeJson(rawget(i, "ClassName")) .. "\t" .. encodeJson(rawget(i, "Name")))
+		for _, kind in { { "P", i._props }, { "A", i._attrs } } do
+			local keys = {}
+			for k, v in kind[2] do
+				local t = type(v)
+				if t == "string" or t == "number" or t == "boolean" then
+					table.insert(keys, k)
+				end
+			end
+			table.sort(keys)
+			for _, k in keys do
+				table.insert(out, kind[1] .. "\t" .. encodeJson(k) .. "\t" .. encodeJson(kind[2][k]))
+			end
+		end
+		for _, c in i._children do
+			dump(out, c, depth + 1)
+		end
+	end
+	function SERIALIZE_TEXT(list)
+		local out = {}
+		for _, r in list do
+			dump(out, r, 0)
+		end
+		return table.concat(out, "\n")
+	end
+	local ser = service("SerializationService")
+	ser._extra.SerializeInstancesAsync = function(_, list)
+		if #list == 0 then
+			error("No instances provided for serialization")
+		end
+		SERIALIZED += 1
+		return buffer.fromstring(SERIALIZE_TEXT(list))
+	end
+	ser._extra.DeserializeInstancesAsync = function(_, b)
+		local roots, stack = {}, {}
+		for _, line in string.split(buffer.tostring(b), "\n") do
+			local f = string.split(line, "\t")
+			if f[1] == "I" then
+				local depth = tonumber(f[2]) :: number
+				local i = newInst(decodeJson(f[3]))
+				rawset(i, "Name", decodeJson(f[4]))
+				stack[depth] = i
+				if depth == 0 then
+					table.insert(roots, i)
+				else
+					setParent(i, stack[depth - 1])
+				end
+				stack.top = i
+			elseif f[1] == "P" then
+				stack.top._props[decodeJson(f[2])] = decodeJson(f[3])
+			elseif f[1] == "A" then
+				stack.top._attrs[decodeJson(f[2])] = decodeJson(f[3])
+			elseif line ~= "" then
+				error("Invalid XML")
+			end
+		end
+		return roots
+	end
+
+	-- LocalizationTable: entries come back in SetEntries order with all four fields as strings
+	-- and no empty texts; a failing SetEntries (SET_ENTRIES_FAIL, a non-string Key, a repeated
+	-- Key) changes nothing; GET_ENTRIES_FAIL makes GetEntries error.
+	local function entriesOf(list)
+		local out = {}
+		for _, e in list do
+			local values = {}
+			for k, v in e.Values or {} do
+				if v ~= "" then
+					values[k] = v
+				end
+			end
+			table.insert(out, { Key = e.Key or "", Source = e.Source or "", Context = e.Context or "", Example = e.Example or "", Values = values })
+		end
+		return out
+	end
+	methods.GetEntries = function(self)
+		assert(rawget(self, "ClassName") == "LocalizationTable", "GetEntries on a " .. rawget(self, "ClassName"))
+		if GET_ENTRIES_FAIL then
+			error("GetEntries failed")
+		end
+		return entriesOf(rawget(self, "_entries") or {})
+	end
+	methods.SetEntries = function(self, list)
+		assert(rawget(self, "ClassName") == "LocalizationTable", "SetEntries on a " .. rawget(self, "ClassName"))
+		if SET_ENTRIES_FAIL == "partial" then
+			-- worse than Studio (whose failing call changes nothing): half-applies once, then errors
+			SET_ENTRIES_FAIL = false
+			rawset(self, "_entries", entriesOf(if type(list) == "table" then list else {}))
+			error("SetEntries refused halfway (test)")
+		elseif SET_ENTRIES_FAIL then
+			error("SetEntries refused (test)")
+		end
+		if type(list) ~= "table" then
+			error("Unable to cast value to Entries")
+		end
+		local keys = {}
+		for n, e in list do
+			if e.Key ~= nil and type(e.Key) ~= "string" then
+				error("Entry at index " .. n .. " has a Key that isn't a string")
+			end
+			if e.Key and e.Key ~= "" then
+				if keys[e.Key] then
+					error("Entry at index " .. n .. " has the same (key) or (key,source,context) tuple as another entry")
+				end
+				keys[e.Key] = true
+			end
+		end
+		rawset(self, "_entries", entriesOf(list))
+	end
+
+	-- gate serve's world/blob: GET answers BLOBS[unit]; POST collects parts into UPLOADS[unit]
+	-- and answers UPLOAD_ANSWER(unit, text) (default {"ok":true}, with an fp for a ~written
+	-- upload), or 500 for a unit in UPLOAD_FAIL. A scripts post is kept in POSTS (decoded).
+	-- Anything else has no network, as before.
+	http._extra.UrlEncode = function(_, s)
+		return (string.gsub(s, "[^%w%-_%.]", function(c)
+			return string.format("%%%02X", string.byte(c))
+		end))
+	end
+	local function urlDecode(s)
+		return (string.gsub(s, "%%(%x%x)", function(h)
+			return string.char(tonumber(h, 16) :: number)
+		end))
+	end
+	http._extra.RequestAsync = function(_, req)
+		local path = string.match(req.Url, "/gate/(.*)$") or ""
+		local route, query = string.match(path, "^([^?]*)%??(.*)$")
+		local q = {}
+		for k, v in string.gmatch(query or "", "([^&=]+)=([^&]*)") do
+			q[k] = urlDecode(v)
+		end
+		if route == "world/blob" and req.Method == "GET" then
+			local text = BLOBS[q.unit]
+			if text == nil then
+				return { Success = false, StatusCode = 404, Body = "no file for unit " .. tostring(q.unit) }
+			end
+			return { Success = true, StatusCode = 200, Body = text }
+		elseif route == "world/blob" and req.Method == "POST" then
+			if UPLOAD_FAIL[q.unit] then
+				return { Success = false, StatusCode = 500, Body = "upload refused (test)" }
+			end
+			local part = tonumber(q.part) or 0
+			UPLOADS[q.unit] = (if part == 0 then "" else UPLOADS[q.unit] or "") .. (req.Body or "")
+			local body = if UPLOAD_ANSWER then UPLOAD_ANSWER(q.unit, UPLOADS[q.unit]) else nil
+			if body == nil then
+				body = if string.find(q.unit, "~written", 1, true) then '{"ok":true,"fp":"tree-' .. #UPLOADS[q.unit] .. '"}' else '{"ok":true}'
+			end
+			return { Success = true, StatusCode = 200, Body = body }
+		elseif route == "outbox" and req.Method == "GET" then
+			return { Success = true, StatusCode = 200, Body = table.remove(OUTBOX, 1) or "{}" }
+		elseif route == "scripts" and req.Method == "POST" then
+			table.insert(POSTS, decodeJson(req.Body))
+			return { Success = true, StatusCode = 200, Body = '{"ok":true}' }
+		end
+		error("no network in plugin tests")
+	end
+end
+BLOBS, UPLOADS, UPLOAD_FAIL, POSTS, OUTBOX = {}, {}, {}, {}, {}
+ON_PARENT = nil
+UPLOAD_ANSWER = nil
+SERIALIZED = 0
+SET_ENTRIES_FAIL, GET_ENTRIES_FAIL = false, false
+-- the plugin's log lines (say) carry a time
+DateTime = {
+	now = function()
+		return { UnixTimestampMillis = 0 }
+	end,
+}
 
 -- Test helpers.
 ON_SET = nil

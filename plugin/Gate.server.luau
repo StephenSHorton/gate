@@ -52,6 +52,17 @@
 -- events (GET /gate/events). It polls serve only while it is open and Gate is on, on its own
 -- task, and writes nothing to the place. Tests: in a copy, ServerStorage attribute
 -- GatePanelTest = true makes it there too, open.
+--
+-- Models and tables (protocol 11, design models.md section 4): a .rbxm/.rbxmx file reaches the
+-- place whole. A `model` op deserializes the file gate serve sends, names the root, stamps it
+-- GateModel = {blob, fp} (fp: what the plugin serialized right after the write, fingerprinted by
+-- serve) and replaces the old root as a compare-and-swap of its settled serialization; `modelDel`
+-- deletes an unedited one. A delivered model is opaque: nothing inside it is tracked, reported,
+-- adopted or written; only its root is reported, as a container carrying `model`. A world job
+-- {kind = read, models = true} (in any place or copy: it only reads) serializes the models gate
+-- serve may write, so it can plan. A .csv becomes a LocalizationTable whose entries the `table`
+-- op sets whole (GateTable = {blob, fp of the canonical entries}); the report says whether its
+-- entries were edited since.
 
 local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
@@ -227,7 +238,7 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 	return
 end
 
-local PROTOCOL = 10
+local PROTOCOL = 11
 local STAMP = "GateHash"
 -- `<repoId>:<sha>` of the gate land that last wrote a script (protocol 9, world design Layer 3).
 -- Only lands set it; serve refuses a land over a script another land wrote from history it lacks.
@@ -236,6 +247,9 @@ local LAND_STAMP = "GateLand"
 local DIR_MARK = "GateFolder"
 -- Set on every instance gate delivered properties, attributes or tags to: what it delivered.
 local PROPS = "GateProps"
+-- On a delivered model's root, and on a LocalizationTable whose entries gate set: {blob, fp}
+-- (protocol 11). Gate's own attributes, like the ones above.
+local MODEL, TABLE = "GateModel", "GateTable"
 -- Studio refuses .Source assignments of this many characters or more; UpdateSourceAsync takes them.
 local SOURCE_LIMIT = 200000
 local POLL_SECONDS = 0.5
@@ -614,11 +628,126 @@ local function propsReport(i: Instance): (any?, string)
 		raw .. "\0" .. table.concat(edited, ",") .. "\0" .. table.concat(textKeys, "\0") .. "\0" .. table.concat(valueKeys, "\0")
 end
 
+-- FNV-1a over the bytes, and the length: tells a changed serialization apart.
+local function fingerprint(b: buffer): string
+	local h = 2166136261
+	for i = 0, buffer.len(b) - 1 do
+		h = bit32.bxor(h, buffer.readu8(b, i))
+		-- h * 16777619 mod 2^32, without losing bits in a double
+		h = (bit32.lshift(h, 24) + h * 403) % 4294967296
+	end
+	return string.format("%08x-%d", h, buffer.len(b))
+end
+
+-- Delivered models and tables (protocol 11, see the top). `session`/`job`: the push job being
+-- applied (a model op downloads its file from it and uploads what it wrote).
+local Models: { [string]: any } = { session = nil, job = 0 }
+-- resolve's answer when a path goes through a delivered model's root
+Models.INSIDE = "is inside the model gate delivered from a file at "
+
+-- `why` when it is resolve's refusal to go through a model's root, else nil (just missing).
+function Models.through(why: string?): string?
+	return if why and string.sub(why, 1, #Models.INSIDE) == Models.INSIDE then why else nil
+end
+
+-- Whether an ancestor of `i` (not `i` itself) carries MODEL: gate never looks inside a model.
+function Models.inside(i: Instance): boolean
+	local p = i.Parent
+	while p and p ~= game do
+		if p:GetAttribute(MODEL) ~= nil then
+			return true
+		end
+		p = p.Parent
+	end
+	return false
+end
+
+local ENTRY_ORDER = { 1, 3, 2, 4 } -- Key, Context, Source, Example
+-- LocalizationTable entries as one deterministic text (design 4.7): each entry's four fields
+-- ("" when missing) and its non-empty texts sorted by locale, entries sorted; arrays only, so
+-- JSONEncode writes the same text for the same entries whatever their order.
+function Models.canonical(list: any): string
+	local function str(x: any): string
+		return if type(x) == "string" then x else ""
+	end
+	local rows = {}
+	for _, e in (if type(list) == "table" then list else {}) do
+		if type(e) ~= "table" then
+			continue
+		end
+		local values = {}
+		if type(e.Values) == "table" then
+			for locale, text in e.Values do
+				if type(text) == "string" and text ~= "" then
+					table.insert(values, { tostring(locale), text })
+				end
+			end
+		end
+		table.sort(values, function(a, b)
+			return a[1] < b[1]
+		end)
+		table.insert(rows, { str(e.Key), str(e.Source), str(e.Context), str(e.Example), values })
+	end
+	table.sort(rows, function(a, b)
+		for _, k in ENTRY_ORDER do
+			if a[k] ~= b[k] then
+				return a[k] < b[k]
+			end
+		end
+		return false
+	end)
+	return HttpService:JSONEncode(rows)
+end
+
+function Models.canonicalFp(list: any): string
+	return fingerprint(buffer.fromstring(Models.canonical(list)))
+end
+
+-- The canonical fp of what the table holds now; nil when GetEntries errors.
+function Models.liveFp(t: Instance): string?
+	local ok, list = pcall(function()
+		return (t :: any):GetEntries()
+	end)
+	return if ok then Models.canonicalFp(list) else nil
+end
+
+-- A GateModel/GateTable stamp's {blob, fp}; nil when it doesn't parse as that (edited).
+function Models.stamp(raw: any): any?
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local ok, t = pcall(HttpService.JSONDecode, HttpService, raw)
+	if ok and type(t) == "table" and type(t.blob) == "string" and type(t.fp) == "string" then
+		return t
+	end
+	return nil
+end
+
+-- Whether a table's entries differ from what gate set (an unreadable stamp counts as edited).
+function Models.tableEdited(t: Instance): boolean
+	local st = Models.stamp(t:GetAttribute(TABLE))
+	if not st then
+		return true
+	end
+	local fp = Models.liveFp(t)
+	return fp == nil or fp ~= st.fp
+end
+
+-- The folder entry's `table` for a LocalizationTable carrying TABLE, and a key for it.
+function Models.tableReport(i: Instance): (any?, string)
+	local raw = i:GetAttribute(TABLE)
+	if raw == nil or i.ClassName ~= "LocalizationTable" then
+		return nil, ""
+	end
+	local edited = Models.tableEdited(i)
+	return { stamp = tostring(raw), edited = edited }, tostring(raw) .. "\0" .. tostring(edited)
+end
+
 -- Attributes or tags on `i` other than `mark`, PROPS and what PROPS lists: things gate never set.
 local function extrasBeyond(i: Instance, mark: string): boolean
 	local stamp = propsOf(i) or {}
 	for name in i:GetAttributes() do
-		if name ~= mark and name ~= PROPS and name ~= LAND_STAMP and stamp["@" .. name] == nil then
+		if name ~= mark and name ~= PROPS and name ~= LAND_STAMP and name ~= MODEL and name ~= TABLE and stamp["@" .. name] == nil then
 			return true
 		end
 	end
@@ -637,23 +766,41 @@ local function extrasBeyond(i: Instance, mark: string): boolean
 	return false
 end
 
-local function track(i: Instance)
-	if isScript(i) then
+-- `known`: the caller already knows no ancestor carries MODEL. Nothing inside a delivered model
+-- is ever tracked; its root is reported as a container, even a ModuleScript one.
+local function track(i: Instance, known: boolean?)
+	if not known and Models.inside(i) then
+		return
+	end
+	if i:GetAttribute(MODEL) ~= nil then
+		folders[i] = true
+	elseif isScript(i) then
 		tracked[i] = true
-	elseif i:GetAttribute(DIR_MARK) == true or i:GetAttribute(PROPS) ~= nil then
+	elseif
+		i:GetAttribute(DIR_MARK) == true
+		or i:GetAttribute(PROPS) ~= nil
+		or (i:GetAttribute(TABLE) ~= nil and i.ClassName == "LocalizationTable")
+	then
 		folders[i] = true
 	end
 end
 
 -- The first look at a root: what `track` picks up later (a person's instance gate delivered
--- values to carries PROPS but no DIR_MARK, and must be reported after a restart too).
+-- values to carries PROPS but no DIR_MARK, and must be reported after a restart too). Never
+-- goes below a delivered model's root, so nothing in it gets an id.
 local function scanRoot(svc: Instance)
-	for _, d in svc:GetDescendants() do
-		track(d)
-		if isScript(d) then
-			chainOf(d) -- hands out ids in Studio's child order
+	local function walk(p: Instance)
+		for _, d in p:GetChildren() do
+			track(d, true)
+			if tracked[d] then
+				chainOf(d) -- hands out ids in Studio's child order
+			end
+			if d:GetAttribute(MODEL) == nil then
+				walk(d)
+			end
 		end
 	end
+	walk(svc)
 end
 
 -- Attributes or tags gate didn't set on a container (it sets DIR_MARK, PROPS and what PROPS lists).
@@ -672,7 +819,7 @@ local function foreignOf(f: Instance): boolean
 		return true
 	end
 	for _, c in f:GetChildren() do
-		if not isScript(c) and c:GetAttribute(DIR_MARK) ~= true then
+		if not isScript(c) and c:GetAttribute(DIR_MARK) ~= true and c:GetAttribute(MODEL) == nil then
 			return true
 		end
 	end
@@ -682,11 +829,13 @@ end
 -- Whether an unmarked container is gate's to take over: no attributes or tags, and nothing in
 -- it but stamped scripts and plain folders (gate 0.2.x created folders without marking them).
 local function adoptable(i: Instance): boolean
-	if hasExtras(i) then
+	if hasExtras(i) or i:GetAttribute(MODEL) ~= nil then
 		return false
 	end
 	for _, d in i:GetDescendants() do
-		if isScript(d) then
+		if d:GetAttribute(MODEL) ~= nil then
+			return false
+		elseif isScript(d) then
 			if d:GetAttribute(STAMP) == nil then
 				return false
 			end
@@ -1023,11 +1172,18 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 		if s.Parent then
 			chain, key = chainOf(s)
 		end
-		if not chain then
+		local isModel = s:GetAttribute(MODEL) ~= nil
+		if not chain or isModel or Models.inside(s) then
+			-- gone, or now inside a delivered model (moved in, or an ancestor got the stamp), or a
+			-- model root itself (reported as a container from now on, under a new id)
 			tracked[s] = nil
 			if sentId[s] then
 				pendingRemoved[sentId[s]] = true
 				sentSource[s], sentKey[s], sentStamp[s], sentId[s] = nil, nil, nil, nil
+			end
+			if chain and isModel and not Models.inside(s) then
+				ids[s] = nil
+				folders[s] = true
 			end
 		else
 			local okSrc, src = pcall(function()
@@ -1076,17 +1232,27 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 		if f.Parent then
 			chain, key = chainOf(f)
 		end
-		if not chain or isScript(f) then
+		local modelRaw = f:GetAttribute(MODEL)
+		local inside = chain ~= nil and Models.inside(f)
+		if not chain or (isScript(f) and modelRaw == nil) or inside then
 			folders[f] = nil
 			if sentFolderId[f] then
 				pendingRemoved[sentFolderId[f]] = true
 				sentFolderKey[f], sentFolderId[f] = nil, nil
 			end
+			if chain and not inside and isScript(f) then
+				-- a model root whose stamp went: a script again, under a new id
+				ids[f] = nil
+				tracked[f] = true
+			end
 		else
+			local model = if modelRaw == nil then nil else tostring(modelRaw)
 			local gate = f:GetAttribute(DIR_MARK) == true
-			local foreign = foreignOf(f)
-			local extras = hasExtras(f)
+			-- a model root holds nothing gate looks at, and its stamp is gate's
+			local foreign = model == nil and foreignOf(f)
+			local extras = model == nil and hasExtras(f)
 			local props, propsKey = propsReport(f)
+			local tbl, tableKey = Models.tableReport(f)
 			local fkey = (key :: string)
 				.. "\0g:"
 				.. tostring(gate)
@@ -1096,11 +1262,21 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 				.. tostring(extras)
 				.. "\0p:"
 				.. propsKey
+				.. "\0m:"
+				.. (model or "")
+				.. "\0t:"
+				.. tableKey
 			if fkey ~= sentFolderKey[f] then
-				table.insert(
-					folderBatch,
-					{ id = idOf(f), chain = chain, gate = gate, foreign = foreign, extras = extras, props = props }
-				)
+				table.insert(folderBatch, {
+					id = idOf(f),
+					chain = chain,
+					gate = gate,
+					foreign = foreign,
+					extras = extras,
+					props = props,
+					model = model,
+					table = tbl,
+				})
 				table.insert(folderInsts, f)
 				table.insert(folderKeys, fkey)
 			end
@@ -1158,6 +1334,8 @@ local function gateOwned(c: Instance, mark: string?): boolean
 		return c:GetAttribute(STAMP) ~= nil
 	elseif mark == DIR_MARK then
 		return c:GetAttribute(DIR_MARK) == true
+	elseif mark == MODEL then
+		return c:GetAttribute(MODEL) ~= nil
 	end
 	return c:GetAttribute(STAMP) ~= nil or c:GetAttribute(DIR_MARK) == true or c:GetAttribute(PROPS) ~= nil
 end
@@ -1179,6 +1357,7 @@ local function childNamed(parent: Instance, name: string, mark: string?): Instan
 end
 
 -- The instance at path[1..upTo]; `leafMark` picks among same-named siblings at the last step.
+-- Never steps into a delivered model's root on the way to something deeper in `path`.
 local function resolve(path: { string }, upTo: number, leafMark: string?): (Instance?, string?)
 	local ok, node = pcall(game.GetService, game, path[1])
 	if not ok or not node then
@@ -1191,6 +1370,9 @@ local function resolve(path: { string }, upTo: number, leafMark: string?): (Inst
 		node = childNamed(node, path[i], if i == upTo then leafMark else nil)
 		if not node then
 			return nil, "missing " .. table.concat(path, ".", 1, i)
+		end
+		if i < #path and node:GetAttribute(MODEL) ~= nil then
+			return nil, Models.INSIDE .. table.concat(path, ".", 1, i)
 		end
 	end
 	return node, nil
@@ -1264,8 +1446,226 @@ local function swapBlocker(op: any, old: Instance, parent: Instance): string?
 	return nil
 end
 
--- One op. Returns nil on success, or why it wasn't applied.
-local function applyOp(op: any): (string?, boolean?)
+-- World blobs (also a push's model files, protocol 11) ------------------------------------------
+
+local SerializationService = game:GetService("SerializationService")
+
+local function requestRaw(method: string, path: string, body: string?): (boolean, number, string)
+	local ok, res = pcall(HttpService.RequestAsync, HttpService, {
+		Url = BASE .. path,
+		Method = method,
+		Headers = { ["Content-Type"] = "application/octet-stream" },
+		Body = body,
+	})
+	if not ok then
+		return false, 0, tostring(res)
+	end
+	return res.Success, res.StatusCode, res.Body
+end
+
+local function serializeSettled(root: Instance): buffer
+	local prev = SerializationService:SerializeInstancesAsync({ root })
+	for _ = 1, 20 do
+		task.wait(0.5)
+		local cur = SerializationService:SerializeInstancesAsync({ root })
+		if buffer.tostring(cur) == buffer.tostring(prev) then
+			return cur
+		end
+		prev = cur
+	end
+	return prev
+end
+
+-- Uploads `b` as `unit` in 1 MB parts; returns gate serve's decoded answer to the last part (a
+-- model's `<key>~written` upload into a push job is answered with its fingerprint).
+local function upload(forSession: string, job: number, unit: string, b: buffer): any
+	local s = buffer.tostring(b)
+	local parts = math.max(1, math.ceil(#s / CHUNK_BYTES))
+	local answer = nil
+	for p = 0, parts - 1 do
+		local q = string.format("world/blob?session=%s&job=%d&unit=%s&part=%d&parts=%d", HttpService:UrlEncode(forSession), job, HttpService:UrlEncode(unit), p, parts)
+		local ok, code, body = requestRaw("POST", q, string.sub(s, p * CHUNK_BYTES + 1, (p + 1) * CHUNK_BYTES))
+		if not ok then
+			error("uploading unit " .. unit .. " to gate serve failed (" .. tostring(code) .. "): " .. tostring(body), 0)
+		end
+		if p == parts - 1 then
+			pcall(function()
+				answer = HttpService:JSONDecode(body)
+			end)
+		end
+	end
+	return answer
+end
+
+-- The file gate serve holds for `unit` in this job, deserialized (not parented): every root.
+function Models.files(forSession: string, job: number, unit: string): { Instance }
+	local q = string.format("world/blob?session=%s&job=%d&unit=%s", HttpService:UrlEncode(forSession), job, HttpService:UrlEncode(unit))
+	local ok, code, body = requestRaw("GET", q, nil)
+	if not ok then
+		error("fetching unit " .. unit .. "'s file from gate serve failed (" .. tostring(code) .. "): " .. tostring(body), 0)
+	end
+	return SerializationService:DeserializeInstancesAsync(buffer.fromstring(body))
+end
+
+local function modelStampText(blob: any, fp: string): string
+	return HttpService:JSONEncode({ blob = tostring(blob), fp = fp })
+end
+
+-- `model` (design 4.6): the file's one root replaces what is at op.path whole, as a compare-and-
+-- swap of the old root's settled serialization (op.expect.fp), or lands where nothing is
+-- (op.expect null). Returns nil and {fp} or {warning} on success, else why.
+function Models.model(op: any): (string?, any?)
+	local path = op.path
+	local where = table.concat(path, ".")
+	local name = path[#path]
+	local parent, why = resolve(path, #path - 1)
+	if not parent then
+		return why
+	end
+	local okGet, list = pcall(Models.files, Models.session, Models.job, tostring(op.key))
+	if not okGet then
+		return cleanMessage(list)
+	end
+	if #list ~= 1 then
+		for _, r in list do
+			pcall(r.Destroy, r)
+		end
+		return "the file holds " .. #list .. " root instances, not one"
+	end
+	local new = list[1]
+	-- named and stamped before it is parented, so nothing in it is ever tracked
+	local okStamp, stampErr = pcall(function()
+		new.Name = name
+		new:SetAttribute(MODEL, modelStampText(op.blob, ""))
+	end)
+	if not okStamp then
+		new:Destroy()
+		return "couldn't stamp the model: " .. cleanMessage(stampErr)
+	end
+	local adopt = op.adopt == true
+	local old: Instance? = nil
+	if op.expect == nil then
+		if parent:FindFirstChild(name) then
+			new:Destroy()
+			return "something is already at " .. where .. " in Studio (gate didn't put it there); push again"
+		end
+	else
+		old = resolve(path, #path, MODEL)
+		local okSer, bytes = false, nil
+		if old and (old:GetAttribute(MODEL) ~= nil or adopt) then
+			okSer, bytes = pcall(serializeSettled, old)
+		end
+		-- no yield from the last serialization to the write
+		if
+			not old
+			or not okSer
+			or old.Parent ~= parent
+			or (old:GetAttribute(MODEL) == nil and not adopt)
+			or type(op.expect) ~= "table"
+			or fingerprint(bytes) ~= op.expect.fp
+		then
+			new:Destroy()
+			return "changed in Studio since gate read it; push again"
+		end
+	end
+	local okAdd, addErr = pcall(function()
+		new.Parent = parent
+	end)
+	if not okAdd then
+		new:Destroy()
+		return "couldn't add the model: " .. cleanMessage(addErr)
+	end
+	if old then
+		old:Destroy()
+	end
+	folders[new] = true
+	-- the stamp's fp: what Studio holds right after the write, fingerprinted by serve
+	local okUp, answer = pcall(function()
+		return upload(Models.session, Models.job, tostring(op.key) .. "~written", SerializationService:SerializeInstancesAsync({ new }))
+	end)
+	if okUp and type(answer) == "table" and type(answer.fp) == "string" and answer.fp ~= "" then
+		new:SetAttribute(MODEL, modelStampText(op.blob, answer.fp))
+		return nil, { fp = answer.fp }
+	end
+	local reason = if not okUp
+		then cleanMessage(answer)
+		elseif type(answer) == "table" and type(answer.fpError) == "string" then answer.fpError
+		else "gate serve's answer held no fingerprint"
+	return nil, { warning = "written, but not fingerprinted (" .. reason .. "): the next change to it is refused until --force" }
+end
+
+-- `modelDel`: deletes the model gate delivered at op.path while it is unedited.
+function Models.modelDel(op: any): string?
+	local path = op.path
+	local inst, why = resolve(path, #path, MODEL)
+	if not inst then
+		return Models.through(why) -- already gone, unless the path goes through a model
+	end
+	local raw = inst:GetAttribute(MODEL)
+	local st = Models.stamp(raw)
+	if not st or st.blob ~= op.blob then
+		return "changed in Studio since gate looked"
+	end
+	local parent = inst.Parent
+	local okSer, bytes = pcall(serializeSettled, inst)
+	if not okSer then
+		return "couldn't serialize it: " .. cleanMessage(bytes)
+	end
+	-- no yield from here to the delete
+	if inst.Parent ~= parent or inst:GetAttribute(MODEL) ~= raw or type(op.expect) ~= "table" or fingerprint(bytes) ~= op.expect.fp then
+		return "edited in Studio since gate read it; left in place"
+	end
+	inst:Destroy()
+	return nil
+end
+
+-- `table`: sets a LocalizationTable's entries whole (design 4.6), checked against op.expect.
+function Models.table(op: any): string?
+	local path = op.path
+	local t, why = resolve(path, #path)
+	if not t then
+		return why
+	end
+	if t.ClassName ~= "LocalizationTable" then
+		return "is a " .. t.ClassName .. " in Studio, not a LocalizationTable"
+	end
+	local e = if type(op.expect) == "table" then op.expect else {}
+	-- from the read to the write nothing yields
+	local okGet, old = pcall(function()
+		return (t :: any):GetEntries()
+	end)
+	if not okGet then
+		return "couldn't read its entries: " .. cleanMessage(old)
+	end
+	if type(e.fp) == "string" then
+		if Models.canonicalFp(old) ~= e.fp then
+			return "entries edited in Studio since gate looked"
+		end
+	elseif e.t == "new" then
+		if #old > 0 and not op.adopt and Models.canonicalFp(old) ~= Models.canonicalFp(op.entries) then
+			return "already has entries gate didn't set (gate push --adopt replaces them)"
+		end
+	elseif e.t ~= "any" then
+		return "a table op came without an expect gate knows"
+	end
+	local okSet, setErr = pcall(function()
+		(t :: any):SetEntries(op.entries)
+	end)
+	if not okSet then
+		pcall(function()
+			(t :: any):SetEntries(old)
+		end)
+		return "Studio refused the entries: " .. cleanMessage(setErr)
+	end
+	-- read back, so the stamp is what Studio holds
+	t:SetAttribute(TABLE, modelStampText(op.blob, Models.liveFp(t) or ""))
+	folders[t] = true
+	return nil
+end
+
+-- One op. Returns nil on success, or why it wasn't applied (and whether it was there already, and
+-- for a model op its result's fp or warning).
+local function applyOp(op: any): (string?, boolean?, any?)
 	local path = op.path
 	if op.op == "dir" then
 		local parent, why = resolve(path, #path - 1)
@@ -1400,9 +1800,9 @@ local function applyOp(op: any): (string?, boolean?)
 		end
 		return "open in an editor; couldn't write safely"
 	elseif op.op == "del" then
-		local inst = resolve(path, #path, STAMP)
+		local inst, why = resolve(path, #path, STAMP)
 		if not inst then
-			return nil -- already gone
+			return Models.through(why) -- already gone, unless the path goes through a model
 		end
 		if inst:GetAttribute(STAMP) == nil then
 			return "gate didn't write it"
@@ -1433,9 +1833,9 @@ local function applyOp(op: any): (string?, boolean?)
 		inst:Destroy()
 		return nil
 	elseif op.op == "rmdir" then
-		local inst = resolve(path, #path, DIR_MARK)
+		local inst, why = resolve(path, #path, DIR_MARK)
 		if not inst then
-			return nil -- already gone
+			return Models.through(why) -- already gone, unless the path goes through a model
 		end
 		if inst:GetAttribute(DIR_MARK) ~= true then
 			return "gate didn't create it"
@@ -1447,6 +1847,9 @@ local function applyOp(op: any): (string?, boolean?)
 		local edited = editedKeys(inst, propsOf(inst) or {})
 		if #edited > 0 then
 			return table.concat(edited, ", ") .. " edited in Studio since gate looked"
+		end
+		if inst.ClassName == "LocalizationTable" and inst:GetAttribute(TABLE) ~= nil and Models.tableEdited(inst) then
+			return "entries edited in Studio since gate looked"
 		end
 		-- Checked and destroyed with no yield in between, so nothing can land in it meanwhile.
 		if #inst:GetChildren() > 0 then
@@ -1596,6 +1999,13 @@ local function applyOp(op: any): (string?, boolean?)
 			folders[inst] = true
 		end
 		return nil
+	elseif op.op == "model" then
+		local why, extra = Models.model(op)
+		return why, nil, extra
+	elseif op.op == "modelDel" then
+		return Models.modelDel(op)
+	elseif op.op == "table" then
+		return Models.table(op)
 	end
 	return "unknown op " .. tostring(op.op)
 end
@@ -1771,7 +2181,6 @@ end
 -- Derived subtrees (DERIVED: a GeneratedFolder under a ProceduralModel, which Studio regenerates)
 -- are never scanned, given ids or merged; they stay in the bytes.
 local CollectionService = game:GetService("CollectionService")
-local SerializationService = game:GetService("SerializationService")
 local GATE_ID = "GateId"
 local GATE_UNIT = "GateUnit"
 local WORLD_FOLDER = "GateWorld"
@@ -1791,19 +2200,6 @@ local function derivedRoot(i: Instance): boolean
 	return kids ~= nil and kids[i.ClassName] == true
 end
 
-local function requestRaw(method: string, path: string, body: string?): (boolean, number, string)
-	local ok, res = pcall(HttpService.RequestAsync, HttpService, {
-		Url = BASE .. path,
-		Method = method,
-		Headers = { ["Content-Type"] = "application/octet-stream" },
-		Body = body,
-	})
-	if not ok then
-		return false, 0, tostring(res)
-	end
-	return res.Success, res.StatusCode, res.Body
-end
-
 local function pathOf(i: Instance): string
 	local names = {}
 	local at: Instance? = i
@@ -1814,29 +2210,6 @@ local function pathOf(i: Instance): string
 	return table.concat(names, ".")
 end
 
--- FNV-1a over the bytes, and the length: tells a changed serialization apart.
-local function fingerprint(b: buffer): string
-	local h = 2166136261
-	for i = 0, buffer.len(b) - 1 do
-		h = bit32.bxor(h, buffer.readu8(b, i))
-		-- h * 16777619 mod 2^32, without losing bits in a double
-		h = (bit32.lshift(h, 24) + h * 403) % 4294967296
-	end
-	return string.format("%08x-%d", h, buffer.len(b))
-end
-
-local function serializeSettled(root: Instance): buffer
-	local prev = SerializationService:SerializeInstancesAsync({ root })
-	for _ = 1, 20 do
-		task.wait(0.5)
-		local cur = SerializationService:SerializeInstancesAsync({ root })
-		if buffer.tostring(cur) == buffer.tostring(prev) then
-			return cur
-		end
-		prev = cur
-	end
-	return prev
-end
 
 local function stamps(): { [string]: string }
 	local f = ServerStorage:FindFirstChild(WORLD_FOLDER)
@@ -1924,26 +2297,9 @@ local function findUnit(u: any, adopt: boolean): (Instance?, string?)
 	return at, nil
 end
 
-local function upload(forSession: string, job: number, unit: string, b: buffer)
-	local s = buffer.tostring(b)
-	local parts = math.max(1, math.ceil(#s / CHUNK_BYTES))
-	for p = 0, parts - 1 do
-		local q = string.format("world/blob?session=%s&job=%d&unit=%s&part=%d&parts=%d", HttpService:UrlEncode(forSession), job, HttpService:UrlEncode(unit), p, parts)
-		local ok, code, body = requestRaw("POST", q, string.sub(s, p * CHUNK_BYTES + 1, (p + 1) * CHUNK_BYTES))
-		if not ok then
-			error("uploading unit " .. unit .. " to gate serve failed (" .. tostring(code) .. "): " .. tostring(body), 0)
-		end
-	end
-end
-
 -- The unit as the worktree's file has it, deserialized (not parented).
 local function download(forSession: string, job: number, unit: string): Instance
-	local q = string.format("world/blob?session=%s&job=%d&unit=%s", HttpService:UrlEncode(forSession), job, HttpService:UrlEncode(unit))
-	local ok, code, body = requestRaw("GET", q, nil)
-	if not ok then
-		error("fetching unit " .. unit .. "'s file from gate serve failed (" .. tostring(code) .. "): " .. tostring(body), 0)
-	end
-	local list = SerializationService:DeserializeInstancesAsync(buffer.fromstring(body))
+	local list = Models.files(forSession, job, unit)
 	assert(#list == 1, "the file of unit " .. unit .. " holds " .. #list .. " root instances, not one")
 	return list[1]
 end
@@ -2774,10 +3130,54 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 end
 
 -- A world job: one result per unit, in the order asked.
+-- A models read (protocol 11, design 4.4 step 3): per unit {id, modelPath}, the settled
+-- serialization of the instance at modelPath (the sibling carrying MODEL first), uploaded as the
+-- unit, with its FNV and its stamp. It only reads, so it runs in any place or copy.
+function Models.read(forSession: string, job: number, kind: string, units: { any }): { any }
+	local results = {}
+	for k, u in units do
+		if kind ~= "read" then
+			results[k] = { unit = u.id, error = "a models job only reads models, it doesn't " .. kind }
+			continue
+		end
+		local ok, r = pcall(function()
+			local mp = u.modelPath
+			if type(mp) ~= "table" or #mp == 0 then
+				error("the unit came without a modelPath", 0)
+			end
+			local root, why = resolve(mp, #mp, MODEL)
+			if not root then
+				if Models.through(why) then
+					error(why, 0)
+				end
+				return { unit = u.id, found = false }
+			end
+			local bytes = serializeSettled(root)
+			upload(forSession, job, tostring(u.id), bytes)
+			local raw = root:GetAttribute(MODEL)
+			return {
+				unit = u.id,
+				found = true,
+				path = pathOf(root),
+				class = root.ClassName,
+				stamp = if raw == nil then nil else tostring(raw),
+				fp = fingerprint(bytes),
+				blob = true,
+			}
+		end)
+		results[k] = if ok then r else { unit = u.id, error = cleanMessage(r) }
+	end
+	say(string.format("models %s %d: %d model(s)", kind, job, #results), true)
+	return results
+end
+
 local function runWorld(forSession: string, job: number, w: any): { any }
 	local results = {}
 	local units = if type(w.units) == "table" then w.units else {}
 	local shared = w.shared == true
+	if w.models == true then
+		return Models.read(forSession, job, tostring(w.kind), units)
+	end
 	-- gate world: only in an agent's copy (a copy is never published: gate serve refuses a
 	-- GateCopy marker in a place with a PlaceId). gate land: only in the real place, read and
 	-- whole-unit apply only.
@@ -3060,6 +3460,7 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 	local results = {}
 	local applied, failed = 0, 0
 	local stopped = false
+	Models.session, Models.job = forSession, v.job
 	recorded("Gate push", function()
 		for i, op in v.ops do
 			if not stopped and not (running and generation == myGeneration and session == forSession) then
@@ -3070,7 +3471,7 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 				results[i] = { ok = false, reason = "Gate was turned off" }
 				continue
 			end
-			local okOp, why, existed = pcall(applyOp, op)
+			local okOp, why, existed, extra = pcall(applyOp, op)
 			if not okOp then
 				why = "error: " .. tostring(why)
 			end
@@ -3081,7 +3482,8 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 				results[i] = { ok = true, existed = true }
 			else
 				applied += 1
-				results[i] = { ok = true }
+				-- a model op's result carries the stamp's fp, or a warning that it has none
+				results[i] = { ok = true, fp = extra and extra.fp, warning = extra and extra.warning }
 			end
 			if i % PER_FRAME == 0 then
 				task.wait()
