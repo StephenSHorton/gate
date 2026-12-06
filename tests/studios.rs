@@ -655,6 +655,15 @@ fn below_the_hard_floor_the_newest_test_studio_goes_and_serve_warns() {
     let w = warnings(&st);
     assert_eq!(w.len(), 1, "warned once, not every pass: {w:?}");
     assert!(w[0].contains("RAM LOW") && w[0].contains("gate studio down"), "{w:?}");
+    // and where agents look: gate copy list / gate status carry it while it lasts
+    let alarm = st.budget()["ramAlarm"].clone();
+    assert_eq!((alarm["level"].as_str(), alarm["freeRamMb"].as_u64()), (Some("low"), Some(5000)), "{alarm}");
+    assert!(alarm["message"].as_str().unwrap().starts_with("RAM LOW") && alarm["since"].is_string(), "{alarm}");
+    free.store(4800, Ordering::Relaxed);
+    st.tick();
+    let a2 = st.list().1["budget"]["ramAlarm"].clone();
+    assert_eq!((a2["freeRamMb"].as_u64(), &a2["since"]), (Some(4800), &alarm["since"]), "numbers follow, since stays: {a2}");
+    assert_eq!(warnings(&st).len(), 1, "still said once");
     for id in ["busy", "test-1", "test-2"] {
         assert!(!watch[id].exited_within(Duration::from_millis(1)), "{id} was stopped above the hard floor");
     }
@@ -674,12 +683,14 @@ fn below_the_hard_floor_the_newest_test_studio_goes_and_serve_warns() {
     // nothing left to stop: still critical, so serve said so loudly (a new level, not the 60 s repeat)
     let w = warnings(&st);
     assert!(w.iter().any(|t| t.contains("RAM CRITICALLY LOW")), "{w:?}");
+    assert_eq!(st.budget()["ramAlarm"]["level"], "critical");
 
     // RAM back: said once
     free.store(64 * 1024, Ordering::Relaxed);
     st.tick();
     let back = st.events.since(0).0.into_iter().filter(|e| e.text.contains("RAM back above")).count();
     assert_eq!(back, 1);
+    assert!(st.budget()["ramAlarm"].is_null());
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
@@ -721,6 +732,79 @@ fn studio_up_wait_says_it_waits_for_memory() {
     assert_eq!(code, 0, "{v}");
     assert_eq!((v["budget"]["fits"].as_u64(), v["budget"]["hardFloorMb"].as_u64()), (Some(0), Some(4096)), "{v}");
     drop(serve);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `gate studio up --wait` against an in-process serve whose free RAM the test sets: it waits
+/// for the slot, says when the reason turns to memory, and starts once memory frees.
+#[test]
+fn studio_up_wait_starts_once_memory_frees() {
+    use std::io::BufRead;
+    let home = tmp("waitfree");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    register(&c, "a", None);
+    register(&c, "b", None);
+    let free = Arc::new(AtomicU64::new(64 * 1024));
+    // floors at 0: the watchdog stays out of it (an idle copy under a floor would go)
+    let budget = Budget { max_studios: 1, launch_estimate_mb: 100, min_free_after_launch_mb: 1000, watchdog_floor_mb: 0, hard_floor_mb: 0, ..Budget::default() };
+    let st = Arc::new(in_process(&dot, budget, free.clone()));
+    gate::set_time_scale(scale());
+    let mut g = gate::server::Gate::new(None, vec![], vec![], Duration::from_millis(100), false);
+    g.studios = Some(st.clone());
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s2 = stop.clone();
+    let serving = std::thread::spawn(move || gate::server::serve(server, Arc::new(std::sync::Mutex::new(g)), s2));
+
+    let (code, v) = st.up("a");
+    assert_eq!(code, 200, "{v}");
+    free.store(500, Ordering::Relaxed);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gate"))
+        .args(["studio", "up", "b", "--wait", "--wait-secs", "600", "--port", &port.to_string()])
+        .current_dir(&home)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env("GATE_TIME_SCALE", scale().to_string())
+        .env_remove("ROBLOX_API_KEY")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let patience = Duration::from_secs(30).mul_f64(scale());
+    let line = rx.recv_timeout(patience).expect("never said what it waits for");
+    assert!(line.starts_with("waiting for slot: no slot for another copy Studio"), "{line}");
+    // the slot frees, memory is still short: it says the new reason
+    let (code, v) = st.down("a");
+    assert_eq!(code, 200, "{v}");
+    let line = rx.recv_timeout(patience).expect("never said it waits for memory");
+    assert!(line.starts_with("waiting for memory: not enough free RAM") && line.contains("500 MB free"), "{line}");
+    // memory frees: it starts
+    free.store(64 * 1024, Ordering::Relaxed);
+    let t = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(t.elapsed() < patience, "--wait never started the Studio once memory freed");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut out).unwrap();
+    assert_eq!(status.code(), Some(0), "{out}");
+    assert!(out.contains("Copy b's Studio started hidden"), "{out}");
+    assert!(st.budget()["studios"] == 1, "{}", st.budget());
+    stop.store(true, Ordering::SeqCst);
+    serving.join().unwrap();
+    drop(st);
     let _ = std::fs::remove_dir_all(&home);
 }
 

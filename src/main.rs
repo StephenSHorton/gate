@@ -1128,6 +1128,10 @@ fn copies_text(s: &Value) -> String {
         let keep = b["minFreeAfterLaunchMb"].as_u64().unwrap_or(0);
         out += &format!("  memory: about {per} MB per Studio{measured}{reserve}, {keep} MB kept free: room for {fits} more copy Studios now\n");
     }
+    // RAM below the floor with nothing gate may stop: tell the person
+    if let Some(m) = b["ramAlarm"]["message"].as_str() {
+        out += &format!("  {m}\n");
+    }
     for c in s["copies"].as_array().into_iter().flatten() {
         let state = c["state"].as_str().unwrap_or("?");
         let live = match c["pid"].as_u64() {

@@ -519,7 +519,8 @@ pub fn watchdog(budget: &Budget, free_mb: u64, running: &[Running]) -> WatchdogP
 
     if freed < hard_need {
         let critical = format!(
-            "RAM critically low: {free_mb} MB free, below the {hard_floor} MB hard floor, so gate stopped gate test Studios (newest first).              Run the tests again once memory is free (gate test --wait waits for it)"
+            "RAM critically low: {free_mb} MB free, below the {hard_floor} MB hard floor, so gate stopped gate test Studios (newest first). \
+             Run the tests again once memory is free (gate test --wait waits for it)"
         );
         for r in newest.iter().filter(|r| !r.interactive) {
             if freed >= hard_need {

@@ -187,8 +187,12 @@ pub fn own_copies(home: &Path, port: u16) -> Result<std::fs::File, String> {
 }
 
 /// Overrides budget fields from a JSON object such as `{"maxStudios": 2}`.
-pub fn apply_budget(b: &mut Budget, v: &Value) -> Result<(), String> {
+/// The floors must keep their order, hardFloorMb <= watchdogFloorMb <= minFreeAfterLaunchMb, so
+/// a start that just passed admission never trips the watchdog (minFreeAfterLaunchMb 0: no
+/// headroom, the RAM check off as tests use it). A refused object changes nothing.
+pub fn apply_budget(out: &mut Budget, v: &Value) -> Result<(), String> {
     let Some(o) = v.as_object() else { return Err("expected a JSON object such as {\"maxStudios\": 2}".into()) };
+    let mut b = *out;
     for (k, x) in o {
         let n = x.as_u64().ok_or_else(|| format!("{k} must be a whole number"))?;
         match k.as_str() {
@@ -206,6 +210,20 @@ pub fn apply_budget(b: &mut Budget, v: &Value) -> Result<(), String> {
             _ => return Err(format!("unknown budget field {k}")),
         }
     }
+    let order = "the floors go hardFloorMb <= watchdogFloorMb <= minFreeAfterLaunchMb, so a Studio that just started never trips the low-RAM watchdog";
+    if b.hard_floor_mb > b.watchdog_floor_mb {
+        return Err(format!(
+            "hardFloorMb {} is above watchdogFloorMb {}: {order}. Lower hardFloorMb or raise watchdogFloorMb",
+            b.hard_floor_mb, b.watchdog_floor_mb
+        ));
+    }
+    if b.min_free_after_launch_mb > 0 && b.min_free_after_launch_mb < b.watchdog_floor_mb {
+        return Err(format!(
+            "minFreeAfterLaunchMb {} is below watchdogFloorMb {}: {order}. Raise minFreeAfterLaunchMb or lower watchdogFloorMb",
+            b.min_free_after_launch_mb, b.watchdog_floor_mb
+        ));
+    }
+    *out = b;
     Ok(())
 }
 
@@ -317,7 +335,7 @@ struct Inner {
     /// When serve last warned that RAM stays below the floor with nothing more it may stop
     /// (the warning repeats every `RAM_ALARM_EVERY` while it lasts, and at once when it turns
     /// critical), and whether that was critical.
-    ram_alarm: Option<(Instant, bool)>,
+    ram_alarm: Option<RamAlarm>,
     /// The person's Studio settings, kept from copies.
     guard: SettingsGuard,
     /// `gate test` runs in progress (their place may be waiting for RAM, not held yet): never
@@ -366,9 +384,30 @@ fn copy_studios(held: &BTreeMap<String, Held>) -> usize {
 /// Every held Studio's working set now, for admission (`runner::room`): what it holds, and
 /// whether it is still booting (not grown yet).
 fn measure(held: &BTreeMap<String, Held>) -> Vec<Measured> {
+    // a Studio that died holds nothing and will grow into nothing (until `reap` drops it)
     held.values()
+        .filter(|h| h.job.is_alive())
         .map(|h| Measured::of(h.job.pid(), &h.job.memory().unwrap_or_default(), h.state == CopyState::Booting))
         .collect()
+}
+
+/// RAM below the watchdog floor with nothing more gate may stop: what serve warns about, and
+/// what `gate copy list` / `gate status` show as `ramAlarm` while it lasts.
+struct RamAlarm {
+    /// When serve last said it (the warning repeats every `RAM_ALARM_EVERY`).
+    warned: Instant,
+    /// When it began (ISO), kept across repeats.
+    since: String,
+    critical: bool,
+    /// Free RAM and the message as of the latest watchdog pass.
+    free_mb: u64,
+    message: String,
+}
+
+impl RamAlarm {
+    fn json(&self) -> Value {
+        json!({"level": if self.critical { "critical" } else { "low" }, "since": self.since, "freeRamMb": self.free_mb, "message": self.message})
+    }
 }
 
 /// How often serve repeats its warning while RAM stays below the floor with nothing gate may
@@ -981,25 +1020,35 @@ impl Studios {
             // Nothing more gate may stop and RAM still below the floor: say so loudly (every
             // copy left is in use; the rest of the RAM is other programs'), rather than let the
             // machine run out quietly.
-            let again = |(t, critical): (Instant, bool)| t.elapsed() >= RAM_ALARM_EVERY || (plan.critical && !critical);
-            if plan.still_short_mb > 0 && inner.ram_alarm.is_none_or(again) {
-                inner.ram_alarm = Some((Instant::now(), plan.critical));
+            if plan.still_short_mb > 0 {
                 let b = &self.cfg.budget;
                 let level = if plan.critical {
                     format!("RAM CRITICALLY LOW: {free} MB free, below the {} MB hard floor", b.hard_floor_mb.min(b.watchdog_floor_mb))
                 } else {
                     format!("RAM LOW: {free} MB free, below the {} MB floor", b.watchdog_floor_mb)
                 };
-                let held_mb: u64 = measure(&inner.held).iter().map(|m| m.job_mb).sum();
+                let left = measure(&inner.held);
+                let held_mb: u64 = left.iter().map(|m| m.job_mb).sum();
                 let stopped = if plan.stops.is_empty() { String::new() } else { format!(" after stopping {} things", plan.stops.len()) };
-                let msg = format!(
+                let message = format!(
                     "{level}{stopped}; gate's {} Studios left hold {held_mb} MB and are all in use (or running a gate test above the hard floor), so gate stops nothing more. \
                      Close other programs (a test suite, a game) or stop a copy you're done with (gate studio down <id>); \
                      new copies wait for memory",
-                    inner.held.len()
+                    left.len()
                 );
-                eprintln!("gate: {msg}");
-                self.events.warn(msg);
+                // said at once, again every RAM_ALARM_EVERY, and at once when it turns
+                // critical; the numbers in `ramAlarm` follow every pass
+                let warn = inner.ram_alarm.as_ref().is_none_or(|a| a.warned.elapsed() >= RAM_ALARM_EVERY || (plan.critical && !a.critical));
+                let since = inner.ram_alarm.as_ref().map(|a| a.since.clone()).unwrap_or_else(|| crate::auth::iso(crate::auth::now()));
+                let warned = match &inner.ram_alarm {
+                    Some(a) if !warn => a.warned,
+                    _ => Instant::now(),
+                };
+                inner.ram_alarm = Some(RamAlarm { warned, since, critical: plan.critical, free_mb: free, message: message.clone() });
+                if warn {
+                    eprintln!("gate: {message}");
+                    self.events.warn(message);
+                }
             }
         }
     }
@@ -1059,7 +1108,7 @@ impl Studios {
     /// The budget now: `{studios, testStudios, maxStudios, freeRamMb, ...the limits}`.
     pub fn budget(&self) -> Value {
         let inner = self.inner();
-        budget_with_tests(&self.cfg.budget, &inner.held, (self.cfg.free_ram)().ok())
+        budget_with_tests(&self.cfg.budget, &inner, (self.cfg.free_ram)().ok())
     }
 
     /// Every registered copy with its live state.
@@ -1080,7 +1129,7 @@ impl Studios {
                 v
             })
             .collect();
-        let budget = budget_with_tests(&self.cfg.budget, &inner.held, (self.cfg.free_ram)().ok());
+        let budget = budget_with_tests(&self.cfg.budget, &inner, (self.cfg.free_ram)().ok());
         let mut v = json!({"copies": copies, "budget": budget, "serve": true});
         if !inner.orphans.is_empty() {
             v["orphans"] = json!(inner.orphans);
@@ -1153,9 +1202,14 @@ fn names_file_under(o: &Orphan, root: &Path) -> bool {
 
 /// `studios`: copy Studios, the ones `maxStudios` limits; `testStudios`: `gate test` Studios
 /// running now (RAM only, no slot).
-fn budget_with_tests(b: &Budget, held: &BTreeMap<String, Held>, free: Option<u64>) -> Value {
+/// `ramAlarm`: RAM below the watchdog floor with nothing more gate may stop (`{level, since,
+/// freeRamMb, message}`), null when clear.
+fn budget_with_tests(b: &Budget, inner: &Inner, free: Option<u64>) -> Value {
+    let held = &inner.held;
     let studios = copy_studios(held);
-    budget_json(b, studios, held.len() - studios, free.map(|f| runner::room(b, f, &measure(held))))
+    let mut v = budget_json(b, studios, held.len() - studios, free.map(|f| runner::room(b, f, &measure(held))));
+    v["ramAlarm"] = inner.ram_alarm.as_ref().map(RamAlarm::json).unwrap_or(Value::Null);
+    v
 }
 
 /// The budget as `gate copy list` / `gate status` show it: the limits, and with free RAM known
@@ -1264,6 +1318,23 @@ mod tests {
         assert!(apply_budget(&mut b, &json!({"nope": 1})).unwrap_err().contains("unknown"));
         assert!(apply_budget(&mut b, &json!({"maxStudios": "x"})).unwrap_err().contains("whole number"));
         assert!(apply_budget(&mut b, &json!([1])).is_err());
+    }
+
+    #[test]
+    fn budget_floors_keep_their_order() {
+        let mut b = Budget::default();
+        let before = b;
+        // a headroom under the soft floor: every start would trip the watchdog
+        let e = apply_budget(&mut b, &json!({"minFreeAfterLaunchMb": 4096})).unwrap_err();
+        assert!(e.contains("minFreeAfterLaunchMb 4096 is below watchdogFloorMb") && e.contains("hardFloorMb <= watchdogFloorMb"), "{e}");
+        let e = apply_budget(&mut b, &json!({"hardFloorMb": 7000})).unwrap_err();
+        assert!(e.contains("hardFloorMb 7000 is above watchdogFloorMb"), "{e}");
+        assert_eq!(b, before, "a refused object changes nothing");
+        // equal floors, a whole new order, and the RAM check off (0/0) all go
+        apply_budget(&mut b, &json!({"hardFloorMb": 6144})).unwrap();
+        apply_budget(&mut b, &json!({"hardFloorMb": 1000, "watchdogFloorMb": 2000, "minFreeAfterLaunchMb": 3000})).unwrap();
+        assert_eq!((b.hard_floor_mb, b.watchdog_floor_mb, b.min_free_after_launch_mb), (1000, 2000, 3000));
+        apply_budget(&mut b, &json!({"minFreeAfterLaunchMb": 0, "launchEstimateMb": 0})).unwrap();
     }
 
     #[test]

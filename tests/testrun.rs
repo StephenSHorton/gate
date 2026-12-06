@@ -429,6 +429,45 @@ fn a_test_studio_stopped_below_the_hard_floor_fails_the_run_with_the_reason() {
     assert_cleaned(&r, v["id"].as_str().unwrap());
 }
 
+/// `gate test --wait` with RAM short: the run is `waiting`, with what for (memory, the
+/// numbers), and goes on once memory frees; the finished run carries no `waiting`.
+#[test]
+fn a_run_with_wait_waits_for_memory_and_says_so() {
+    let home = temp_home("waitmem");
+    let proj = project(&home, RUNTIME);
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(1024));
+    let f2 = free.clone();
+    let r = start(&home, move |c| {
+        c.budget.min_free_after_launch_mb = 8192;
+        c.free_ram = Arc::new(move || Ok(f2.load(Ordering::Relaxed)));
+    });
+    let (_seen, stop, h) = plugin(&r, json!(["test"]), Answer::Result(passing()));
+    let (port, p2, h2) = (r.port, proj.clone(), home.clone());
+    let run = std::thread::spawn(move || cli(port, &p2, &h2, &["--wait"]));
+    // the run's place shows in the copies; its run says what it waits for
+    let t = Instant::now();
+    let waiting = loop {
+        assert!(t.elapsed() < Duration::from_secs(60).mul_f64(scale()), "the run never said it waits");
+        let list = get(&r.base, "/gate/copies");
+        if let Some(id) = list["copies"].as_array().unwrap().iter().find(|c| c["kind"] == "test").and_then(|c| c["id"].as_str()) {
+            let v = get(&r.base, &format!("/gate/test?id={id}"));
+            if v["state"] == "waiting" {
+                break v;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    let w = waiting["waiting"].as_str().unwrap_or_default();
+    assert!(w.starts_with("waiting for memory: not enough free RAM") && w.contains("1024 MB free"), "{waiting}");
+    free.store(64 * 1024, Ordering::Relaxed);
+    let (code, v) = run.join().unwrap();
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!(code, 0, "{v}");
+    assert!(v["waiting"].is_null(), "{v}");
+    assert_cleaned(&r, v["id"].as_str().unwrap());
+}
+
 /// Test Studios take no copy slot: with every slot taken (here maxStudios 0) a run still goes,
 /// and the budget counts it apart from copies while it runs.
 #[test]
