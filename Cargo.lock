@@ -875,6 +875,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "flate2",
+ "gate-mac",
  "getrandom 0.2.17",
  "globset",
  "keyring",

@@ -104,6 +104,8 @@ pub enum Why {
     PowerOff,
     /// Its record couldn't be written.
     NoRecord,
+    /// Serve's own reason: the holder died without a word, so serve kills what it left.
+    HolderGone,
 }
 
 impl Why {
@@ -118,6 +120,7 @@ impl Why {
             Why::Shown => "its window wouldn't stay hidden".into(),
             Why::Unwatched => "gate couldn't watch its window".into(),
             Why::PowerOff => "the Mac is logging out or shutting down".into(),
+            Why::HolderGone => "its holder process (gate __hold) died".into(),
             Why::NoRecord => "gate couldn't write down that it started it".into(),
         })
     }

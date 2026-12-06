@@ -217,6 +217,8 @@ pub struct LaunchOptions {
     pub record_dir: Option<PathBuf>,
     /// macOS: the copy id the record names. Windows ignores it.
     pub copy: Option<String>,
+    /// macOS: the place file the record names. Windows ignores it.
+    pub file: Option<PathBuf>,
 }
 
 impl LaunchOptions {
@@ -231,6 +233,7 @@ impl LaunchOptions {
             cpu_cap_percent: cpu_cap(Budget::default().cpu_cap_percent),
             record_dir: None,
             copy: None,
+            file: None,
         }
     }
 }

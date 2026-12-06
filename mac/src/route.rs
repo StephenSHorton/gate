@@ -44,6 +44,19 @@ impl Route {
     }
 }
 
+/// Tests only: `exec` or `open`, the route of a program that isn't an app, so the fake Studio can
+/// be run under both.
+pub const ROUTE_ENV: &str = "GATE_HOLD_ROUTE";
+
+/// The route [`ROUTE_ENV`] asks for. Never for an app.
+pub fn asked_by_test(exe: &Path, value: Option<&str>) -> Option<Route> {
+    match value.filter(|_| app_of(exe).is_none())? {
+        "exec" => Some(Route::Exec),
+        "open" => Some(Route::Open),
+        _ => None,
+    }
+}
+
 /// The `.app` folder a program is in, if any.
 pub fn app_of(exe: &Path) -> Option<PathBuf> {
     exe.ancestors().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))).map(Path::to_path_buf)
@@ -100,6 +113,15 @@ mod tests {
         assert_eq!(args(Route::Open, real, &a), a);
         assert_eq!(args(Route::Exec, real, &a), ["/x/gate-a.rbxl", "--background"]);
         assert_eq!(args(Route::Exec, fake, &a), a);
+    }
+
+    #[test]
+    fn only_a_program_that_is_no_app_takes_its_route_from_the_environment() {
+        let (real, fake) = (Path::new(REAL), Path::new("/tmp/gate-fake-studio"));
+        assert_eq!(asked_by_test(fake, Some("open")), Some(Route::Open));
+        assert_eq!(asked_by_test(fake, Some("exec")), Some(Route::Exec));
+        assert_eq!((asked_by_test(fake, Some("x")), asked_by_test(fake, None)), (None, None));
+        assert_eq!((asked_by_test(real, Some("open")), asked_by_test(real, Some("exec"))), (None, None));
     }
 
     #[test]

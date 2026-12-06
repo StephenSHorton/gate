@@ -6,7 +6,7 @@ use crate::record::{self, Id, Verdict};
 use crate::route::{self, Route};
 use crate::sweep;
 use crate::sys;
-use crate::wire::{Ask, Asked, Say, Start, WIRE};
+use crate::wire::{Ask, Asked, Say, Start, Why, WIRE};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
@@ -21,6 +21,8 @@ const START_LIMIT: Duration = Duration::from_secs(5);
 const ANSWER_LIMIT: Duration = Duration::from_secs(2);
 /// How long a dead Studio's report is waited for, once.
 const REPORT_LIMIT: Duration = Duration::from_secs(1);
+/// How long what a dead holder still said is read.
+const LAST_WORDS: Duration = Duration::from_millis(500);
 
 /// How to start one Studio.
 #[derive(Debug, Clone)]
@@ -33,7 +35,7 @@ pub struct Launch {
     pub copy: Option<String>,
     pub file: Option<PathBuf>,
     pub memory_cap_mb: Option<u64>,
-    /// `None`: [`Route::pick`] decides.
+    /// `None`: [`Route::pick`] decides (and, for a fake Studio, [`route::ROUTE_ENV`]).
     pub route: Option<Route>,
     /// The gate program, run as `<holder> __hold`, and its version.
     pub holder: PathBuf,
@@ -78,6 +80,7 @@ pub fn launch(l: &Launch) -> Result<Job, String> {
     let dir = l.record_dir.clone().ok_or("gate starts no Studio without a folder to record it in")?;
     route::check(&l.exe)?;
     route::check(&l.exe.canonicalize().map_err(|e| format!("can't find {}: {e}", l.exe.display()))?)?;
+    let asked = l.route.or_else(|| route::asked_by_test(&l.exe, std::env::var(route::ROUTE_ENV).ok().as_deref()));
     let serve = sys::me().ok_or("gate can't read its own start time")?;
     let holder_err = |e: std::io::Error| format!("can't start the Studio's holder ({} __hold): {e}", l.holder.display());
     let (ours, theirs) = UnixStream::pair().map_err(holder_err)?;
@@ -109,7 +112,7 @@ pub fn launch(l: &Launch) -> Result<Job, String> {
         dir,
         copy: l.copy.clone(),
         file: l.file.clone(),
-        route: Route::pick(l.route, &l.exe),
+        route: Route::pick(asked, &l.exe),
         exe: l.exe.clone(),
         args: l.args.clone(),
         cwd: l.cwd.clone(),
@@ -182,9 +185,16 @@ fn watch_holder(inner: &Arc<Inner>, dir: PathBuf, wait: impl FnOnce() + Send + '
     let inner = inner.clone();
     let watch = move || {
         wait();
+        inner.state().holder_gone = true;
+        // Its last words may still be unread. End-of-file follows them, unless another process
+        // inherited the socket: so not for long.
+        inner.until(LAST_WORDS, |_| None::<()>);
         let mut st = inner.state();
         st.closed = true;
-        st.holder_gone = true;
+        if st.ended.is_none() && st.why.is_none() {
+            // Said before the kill below, or that would read as the Studio's own exit.
+            st.why = Why::HolderGone.text();
+        }
         drop(st);
         inner.news.notify_all();
         sweep::after_holder(&dir, &inner.key);
@@ -333,8 +343,16 @@ impl Job {
 
     /// Waits for the Studio to end; its exit code, if it did and that is known.
     pub fn wait(&self, timeout: Duration) -> Option<u32> {
-        if self.is_alive() {
-            sys::wait_exit(self.pid(), timeout);
+        let until = Instant::now() + timeout;
+        while self.is_alive() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            // Told of its exit, it can still look alive for a moment.
+            if sys::wait_exit(self.pid(), left) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
         self.exit_code()
     }

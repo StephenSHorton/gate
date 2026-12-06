@@ -60,6 +60,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# The same on macOS (mac/): the glue `src/runner/mac.rs` is phase 2 of docs/design/mac-studios.md.
+[target.'cfg(target_os = "macos")'.dependencies]
+gate-mac = { path = "mac" }
+
 # Test helper for tests/runner.rs: a stand-in for Studio (sleeps, spawns a grandchild,
 # allocates memory, reports its desktop). An example, so it is never installed as a binary.
 [[example]]

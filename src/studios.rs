@@ -718,6 +718,7 @@ impl Studios {
         opts.cwd = entry.file.parent().map(Path::to_path_buf);
         opts.record_dir = Some(runner::record_dir(&self.copies.home));
         opts.copy = Some(entry.id.clone());
+        opts.file = Some(entry.file.clone());
         let held = inner.held.len();
         inner.guard.before_launch(held);
         let started_at = SystemTime::now();
