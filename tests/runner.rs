@@ -1,8 +1,15 @@
-//! The runner's Windows path, end to end, with `examples/gate-fake-studio.rs` standing in for
+//! The runner, end to end, with `examples/gate-fake-studio.rs` standing in for
 //! Studio. Never starts Studio and never shows a window: the fake is a windowless GUI-subsystem
 //! program on a private desktop.
-#![cfg(windows)]
+//!
+//! Runs on Windows and on a Mac, except the tests of what only Windows has (desktops, CPU caps,
+//! commit caps). What only a Mac has is in `tests/mac_studios.rs`.
+#![cfg(any(windows, target_os = "macos"))]
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
+mod common;
+
+use common::{fake_name, fake_studio, temp_folder, Watch};
 use gate::runner::{self, LaunchOptions, StudioJob, BELOW_NORMAL_PRIORITY};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -17,29 +24,27 @@ fn scale() -> f64 {
     std::env::var("GATE_TIME_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(10.0).clamp(1.0, 1000.0)
 }
 
-/// `cargo test` builds examples next to the test binaries: target/<profile>/examples.
-fn fake_studio() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let profile = exe.parent().unwrap().parent().unwrap();
-    let fake = profile.join("examples").join("gate-fake-studio.exe");
-    assert!(
-        fake.is_file(),
-        "{} is missing: run plain `cargo test` (it builds examples), or `cargo build --example gate-fake-studio` first",
-        fake.display()
-    );
-    fake
+fn scratch(name: &str) -> PathBuf {
+    temp_folder(&format!("gate-runner-it-{name}"))
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("gate-runner-it-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// Where the Studios' records go on a Mac: never the real `~/.gate`.
+fn records() -> PathBuf {
+    std::env::temp_dir().join(format!("gate-runner-it-records-{}", std::process::id()))
+}
+
+/// `exe args` on the test desktop, recorded in [`records`].
+fn options(exe: impl Into<PathBuf>, args: Vec<OsString>) -> LaunchOptions {
+    #[cfg(target_os = "macos")]
+    runner::set_holder_exe(env!("CARGO_BIN_EXE_gate"));
+    let mut opts = LaunchOptions::new(exe, args);
+    opts.desktop = TEST_DESKTOP.into();
+    opts.record_dir = Some(records());
+    opts
 }
 
 fn launch_fake(args: &[&str], cap_mb: Option<u64>) -> StudioJob {
-    let mut opts = LaunchOptions::new(fake_studio(), args.iter().map(OsString::from).collect());
-    opts.desktop = TEST_DESKTOP.into();
+    let mut opts = options(fake_studio(), args.iter().map(OsString::from).collect());
     opts.process_memory_cap_mb = cap_mb;
     runner::launch(&opts).expect("launch the fake Studio")
 }
@@ -59,32 +64,8 @@ fn report(file: &Path) -> std::collections::HashMap<String, String> {
     }
 }
 
-/// A handle to wait on, opened while the process surely lives (so a reused pid can't fool
-/// the check, and an exited process still held open elsewhere counts as exited).
-struct Watch(windows::Win32::Foundation::HANDLE);
-
-impl Watch {
-    fn new(pid: u32) -> Watch {
-        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
-        Watch(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.expect("open process to watch"))
-    }
-
-    fn exited_within(&self, timeout: Duration) -> bool {
-        use windows::Win32::Foundation::WAIT_OBJECT_0;
-        use windows::Win32::System::Threading::WaitForSingleObject;
-        unsafe { WaitForSingleObject(self.0, timeout.as_millis() as u32) == WAIT_OBJECT_0 }
-    }
-}
-
-impl Drop for Watch {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
 #[test]
+#[cfg(windows)]
 fn runs_hidden_below_normal_and_the_job_holds_the_grandchild_until_dropped() {
     let dir = scratch("tree");
     let (me, gc) = (dir.join("me.txt"), dir.join("gc.txt"));
@@ -135,6 +116,7 @@ fn runs_hidden_below_normal_and_the_job_holds_the_grandchild_until_dropped() {
 }
 
 #[test]
+#[cfg(windows)]
 fn the_per_process_memory_cap_refuses_a_big_commit() {
     let dir = scratch("cap");
     let file = dir.join("r.txt");
@@ -173,10 +155,10 @@ fn wait_and_exit_code() {
 
 /// The hard CPU cap holds a job that wants every core to its share of the whole machine.
 #[test]
+#[cfg(windows)]
 fn the_cpu_cap_holds_a_busy_job_to_its_share() {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let mut opts = LaunchOptions::new(fake_studio(), vec!["--spin-threads".into(), cores.to_string().into(), "--sleep-ms".into(), "5000".into()]);
-    opts.desktop = TEST_DESKTOP.into();
+    let mut opts = options(fake_studio(), vec!["--spin-threads".into(), cores.to_string().into(), "--sleep-ms".into(), "5000".into()]);
     opts.process_memory_cap_mb = Some(256);
     opts.cpu_cap_percent = Some(10);
     let job = runner::launch(&opts).expect("launch the fake Studio");
@@ -193,8 +175,7 @@ fn the_cpu_cap_holds_a_busy_job_to_its_share() {
     job.kill().unwrap();
 
     // No cap asked: Windows holds none.
-    let mut opts = LaunchOptions::new(fake_studio(), vec!["--sleep-ms".into(), "100".into()]);
-    opts.desktop = TEST_DESKTOP.into();
+    let mut opts = options(fake_studio(), vec!["--sleep-ms".into(), "100".into()]);
     opts.cpu_cap_percent = None;
     let job = runner::launch(&opts).unwrap();
     assert_eq!(job.cpu_cap_percent().unwrap(), None);
@@ -230,19 +211,19 @@ fn kill_process_only_touches_its_own_job() {
 fn orphan_sweep_reads_command_lines_and_skips_held_pids() {
     let dir = scratch("orphan");
     let file = dir.join("r.txt");
-    let place = format!(r"C:\nowhere\gate-orphan-{}.rbxl", std::process::id());
+    let place = format!("{}gate-orphan-{}.rbxl", if cfg!(windows) { r"C:\nowhere\" } else { "/nowhere/" }, std::process::id());
     let job = launch_fake(&[&place, "--report", file.to_str().unwrap()], Some(256));
     report(&file);
 
-    let all = runner::list_processes_named("gate-fake-studio.exe").unwrap();
+    let all = runner::list_processes_named(&fake_name()).unwrap();
     let (_, line) = all.iter().find(|(p, _)| *p == job.pid()).expect("the fake in the process list");
     assert!(line.contains(&place), "{line}");
 
-    let found = runner::sweep_orphans_named("GATE-FAKE-STUDIO.EXE", &[]).unwrap();
+    let found = runner::sweep_orphans_named(&fake_name().to_ascii_uppercase(), &[]).unwrap();
     let o = found.iter().find(|o| o.pid == job.pid()).expect("an orphan candidate");
     assert_eq!(o.file, format!("gate-orphan-{}.rbxl", std::process::id()));
 
-    let held = runner::sweep_orphans_named("gate-fake-studio.exe", &[job.pid()]).unwrap();
+    let held = runner::sweep_orphans_named(&fake_name(), &[job.pid()]).unwrap();
     assert!(held.iter().all(|o| o.pid != job.pid()));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -254,16 +235,17 @@ fn free_ram_is_plausible() {
 }
 
 #[test]
+#[cfg(windows)]
 fn launch_refuses_the_persons_desktop_and_a_missing_exe() {
-    let mut opts = LaunchOptions::new(fake_studio(), vec![]);
+    let mut opts = options(fake_studio(), vec![]);
     opts.desktop = "Default".into();
     assert!(runner::launch(&opts).unwrap_err().contains("isn't a private desktop"));
-    let mut opts = LaunchOptions::new(r"C:\nowhere\RobloxStudioBeta.exe", vec![]);
-    opts.desktop = TEST_DESKTOP.into();
+    let opts = options(r"C:\nowhere\RobloxStudioBeta.exe", vec![]);
     assert!(runner::launch(&opts).unwrap_err().contains("doesn't exist"));
 }
 
 #[test]
+#[cfg(windows)]
 fn window_check_sees_the_persons_screen_only() {
     // Explorer owns the taskbar on this desktop when tests run in a normal session.
     if runner::current_desktop_name().as_deref() == Ok("Default") {
@@ -278,11 +260,10 @@ fn window_check_sees_the_persons_screen_only() {
 fn a_handed_off_job_outlives_its_holder_and_is_adopted_whole() {
     let dir = scratch("handoff");
     let (me, gc) = (dir.join("me.txt"), dir.join("gc.txt"));
-    let mut opts = LaunchOptions::new(
+    let mut opts = options(
         fake_studio(),
         ["--report", me.to_str().unwrap(), "--grandchild", gc.to_str().unwrap(), "--sleep-ms", "120000"].iter().map(OsString::from).collect(),
     );
-    opts.desktop = TEST_DESKTOP.into();
     opts.process_memory_cap_mb = Some(256);
     opts.cpu_cap_percent = Some(7);
     let job = runner::launch(&opts).expect("launch the fake Studio");
@@ -298,11 +279,11 @@ fn a_handed_off_job_outlives_its_holder_and_is_adopted_whole() {
     assert!(!gc_w.exited_within(Duration::from_millis(50)), "its child died with the old holder");
 
     // A reused pid (another start time) is refused, and leaves the hand-off as it was.
-    let e = runner::adopt(&runner::Handoff { created: h.created + 1, ..h.clone() }).unwrap_err();
+    let e = runner::adopt_in(&runner::Handoff { created: h.created + 1, ..h.clone() }, &records()).unwrap_err();
     assert!(e.contains("pid was reused"), "{e}");
 
     // Adopted: the same job, limits and all; the new holder sees both processes and can kill one.
-    let job = runner::adopt(&h).unwrap();
+    let job = runner::adopt_in(&h, &records()).unwrap();
     assert_eq!(job.pid(), h.pid);
     assert!(job.is_alive());
     let mut pids = job.processes().unwrap();
@@ -310,12 +291,14 @@ fn a_handed_off_job_outlives_its_holder_and_is_adopted_whole() {
     let mut want = vec![h.pid, gc_pid];
     want.sort();
     assert_eq!(pids, want);
-    assert_eq!(job.cpu_cap_percent().unwrap(), Some(7), "the CPU cap went across");
-    job.set_cpu_cap(9).unwrap();
-    assert_eq!(job.cpu_cap_percent().unwrap(), Some(9));
-    assert_eq!(runner::priority_class(gc_pid).unwrap(), BELOW_NORMAL_PRIORITY);
+    if cfg!(windows) {
+        assert_eq!(job.cpu_cap_percent().unwrap(), Some(7), "the CPU cap went across");
+        job.set_cpu_cap(9).unwrap();
+        assert_eq!(job.cpu_cap_percent().unwrap(), Some(9));
+        assert_eq!(runner::priority_class(gc_pid).unwrap(), BELOW_NORMAL_PRIORITY);
+    }
     // The Studio's own handle is gone: adopting twice fails.
-    assert!(runner::adopt(&h).is_err(), "the job handle was left inside the Studio");
+    assert!(runner::adopt_in(&h, &records()).is_err(), "the job handle was left inside the Studio");
 
     // Kill-on-close holds again: the new holder's drop kills both.
     drop(job);

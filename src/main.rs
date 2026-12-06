@@ -461,7 +461,7 @@ enum ServeCmd {
 
 #[derive(Subcommand)]
 enum StudioCmd {
-    /// Start copy <id>'s Studio on gate's hidden desktop (never on your screen). Studio MCP
+    /// Start copy <id>'s Studio hidden (never on your screen). Studio MCP
     /// lists it as gate-<id>.rbxl (the row's file, and its name once loaded).
     #[command(after_help = EXIT_CODES)]
     Up {
@@ -659,6 +659,12 @@ fn json_requested() -> bool {
 }
 
 fn main() {
+    // A hidden Mac Studio's holder (`gate __hold`, started only by gate serve): before anything
+    // else prints or starts a thread. What it needs comes over stdin.
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "__hold") {
+        std::process::exit(gate_mac::hold::run(env!("CARGO_PKG_VERSION")));
+    }
     // the subcommand only: never flag values (a key or a secret)
     gate::trace::mark(|| format!("cli start {}", std::env::args().skip(1).take_while(|a| !a.starts_with('-')).take(3).collect::<Vec<_>>().join(" ")));
     let json_mode = json_requested();
@@ -690,6 +696,10 @@ fn main() {
         }
         Err(e) => e.exit(),
     };
+    #[cfg(target_os = "macos")]
+    if matches!(cli.cmd, Cmd::Copy { .. } | Cmd::Studio { .. } | Cmd::Test { .. }) {
+        sweep_dead_studios();
+    }
     match cli.cmd {
         Cmd::Serve { cmd: Some(ServeCmd::Add { project, place, json, port }), .. } => serve_add(&project, &place, json, port),
         Cmd::Serve { cmd: Some(ServeCmd::Remove { project, json, port }), .. } => serve_remove(&project, json, port),
@@ -2700,7 +2710,9 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
     match st.sweep() {
         Ok(found) => {
             for o in &found {
-                let what = if o["killed"] == true {
+                let what = if let Some(note) = o["note"].as_str() {
+                    note
+                } else if o["killed"] == true {
                     "stopped it (an earlier gate serve's copy)"
                 } else if o["onScreen"] == true {
                     "left it alone: it's open on your screen"
@@ -2720,6 +2732,22 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
         println!("  removed test place {id} an earlier gate serve left");
     }
     (Ok(Arc::new(st)), Some(owner))
+}
+
+/// macOS, at the start of a copy command: ends the Studios whose holder and serve both died (a
+/// live holder's are left alone), so none runs on unseen until the next gate serve.
+#[cfg(target_os = "macos")]
+fn sweep_dead_studios() {
+    let Some(home) = gate::auth::gate_dir() else { return };
+    let found = gate_mac::sweep::sweep(&gate::runner::record_dir(&home), gate_mac::record::Sweeper::Cli, &[]);
+    if json_requested() {
+        return;
+    }
+    for s in found.unwrap_or_default() {
+        let pid = s.pid.map(|p| format!(" pid {p}")).unwrap_or_default();
+        let what = s.note.unwrap_or_else(|| "stopped it (its gate serve is gone)".into());
+        eprintln!("gate: orphan Studio{pid}: {what}");
+    }
 }
 
 fn studio_up(id: &str, wait: bool, wait_for: Duration, json_mode: bool, port: u16) {

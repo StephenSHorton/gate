@@ -9,7 +9,7 @@ publish = false
 # with no dependency on gate. The root package stays the default member, so `cargo build`,
 # `cargo test` and scripts/test-all.sh at the root still build only gate.
 [workspace]
-members = ["viewer"]
+members = ["viewer", "mac"]
 
 [lib]
 name = "gate"
@@ -59,6 +59,10 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# The same on macOS (mac/): the glue `src/runner/mac.rs` is phase 2 of docs/design/mac-studios.md.
+[target.'cfg(target_os = "macos")'.dependencies]
+gate-mac = { path = "mac" }
 
 # Test helper for tests/runner.rs: a stand-in for Studio (sleeps, spawns a grandchild,
 # allocates memory, reports its desktop). An example, so it is never installed as a binary.

@@ -1,0 +1,24 @@
+[package]
+name = "gate-mac"
+version = "1.1.0"
+edition = "2021"
+description = "gate's macOS layer: holds hidden Roblox Studios the way a Windows job object does"
+license = "MIT"
+publish = false
+
+# Design: docs/design/mac-studios.md. No dependency on gate, and none that compiles C, so the PC
+# can type-check the Mac code: cargo check -p gate-mac --target aarch64-apple-darwin
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Versions already in the lock (through winit, wgpu and webbrowser); nothing new is downloaded.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSDictionary", "NSError", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "libc", "NSRunningApplication", "NSWorkspace"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFBase", "CFDictionary", "CFNumber", "CFRunLoop", "CFString", "CFDate"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGSession", "CGWindow"] }

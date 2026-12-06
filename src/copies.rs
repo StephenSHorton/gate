@@ -385,7 +385,7 @@ impl Copies {
             let Some(entry) = reg.get(id).cloned() else {
                 return Ok(Err(RemoveError::NotFound(format!("no copy {id}. gate copy list shows the copies there are"))));
             };
-            if entry.lock_file().exists() && studio_has_file(&entry.file) {
+            if entry.lock_file().exists() && studio_has_file(&self.home, &entry.file) {
                 return Ok(Err(RemoveError::InUse(format!(
                     "a Studio still has {} open ({} exists). Close that Studio (one gate didn't start; gate copy rm stops gate's own through serve), then run gate copy rm {id} again",
                     entry.file.display(),
@@ -563,20 +563,21 @@ pub fn worktree_of(dir: &Path) -> (Option<PathBuf>, Option<String>) {
     (top, head)
 }
 
-/// Whether a running Studio names `file` (its `gate-<id>.rbxl` name) on its command line. Studio
+/// Whether a running Studio has `file`, a copy of the gate home `_home`, open: it names `file` (its `gate-<id>.rbxl` name) on its command line. Studio
 /// keeps `<file>.lock` while the file is open but leaves it behind when killed, so the lock alone
 /// doesn't say the file is in use. The Studio executable is `GATE_STUDIO_EXE`'s file name when
-/// set (tests), else `RobloxStudioBeta.exe` (`RobloxStudio` off Windows, where Studio opened from
-/// Finder names no file: any real Studio running counts there). When processes can't be listed,
+/// set (tests), else `runner::STUDIO_PROCESS` (off Windows a Studio opened from Finder names no
+/// file: any real Studio running counts there). When processes can't be listed,
 /// the file counts as in use.
-pub fn studio_has_file(file: &Path) -> bool {
+#[cfg(not(target_os = "macos"))]
+pub fn studio_has_file(_home: &Path, file: &Path) -> bool {
     let fake = std::env::var_os(crate::studios::STUDIO_EXE_ENV)
         .filter(|v| !v.is_empty())
         .and_then(|v| PathBuf::from(v).file_name().map(|n| n.to_string_lossy().into_owned()));
     let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return true };
     #[cfg(windows)]
     {
-        let exe = fake.unwrap_or_else(|| crate::runner::STUDIO_EXE.to_string());
+        let exe = fake.unwrap_or_else(|| crate::runner::STUDIO_PROCESS.to_string());
         match crate::runner::list_processes_named(&exe) {
             Ok(procs) => procs.iter().any(|(_, line)| line.to_ascii_lowercase().contains(&name)),
             Err(_) => true,
@@ -585,7 +586,7 @@ pub fn studio_has_file(file: &Path) -> bool {
     #[cfg(not(windows))]
     {
         let real = fake.is_none();
-        let exe = fake.unwrap_or_else(|| "RobloxStudio".to_string());
+        let exe = fake.unwrap_or_else(|| crate::runner::STUDIO_PROCESS.to_string());
         match unix_processes() {
             Ok(procs) => procs
                 .iter()
@@ -596,8 +597,43 @@ pub fn studio_has_file(file: &Path) -> bool {
     }
 }
 
+/// Whether a running Studio has `file`, a copy of the gate home `home`, open (design
+/// `docs/design/mac-studios.md`, section 8). gate's own Studios are known by their records; of
+/// the others, one whose command line names the file has it, and so may one that names no place
+/// (opened from Finder). What can't be read counts as in use.
+#[cfg(target_os = "macos")]
+pub fn studio_has_file(home: &Path, file: &Path) -> bool {
+    use gate_mac::{record, sys};
+    let fake = std::env::var_os(crate::studios::STUDIO_EXE_ENV)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| PathBuf::from(v).file_name().map(|n| n.to_string_lossy().into_owned()));
+    let real = fake.is_none();
+    let exe = fake.unwrap_or_else(|| crate::runner::STUDIO_PROCESS.to_string());
+    let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return true };
+    let (Ok(records), Ok(studios)) = (record::all(&crate::runner::record_dir(home)), sys::list_named(&exe)) else { return true };
+    let alive = |id: &record::Id| sys::prove(*id) != record::Verdict::Gone;
+    let mut ours = vec![];
+    for r in &records {
+        // Without a pid yet, the holder that is starting it stands for it.
+        let ids: Vec<record::Id> = r.main().or(Some(r.holder)).into_iter().chain(r.children.iter().copied()).filter(alive).collect();
+        if !ids.is_empty() && r.file.as_deref().is_some_and(|f| same_path(f, file)) {
+            return true;
+        }
+        ours.extend(ids.iter().map(|i| i.pid));
+    }
+    studios.iter().filter(|(pid, _)| !ours.contains(pid)).any(|(_, args)| {
+        let line = args.join(" ").to_ascii_lowercase();
+        line.is_empty() || line.contains(&name) || (real && !line.contains(".rbxl"))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Every process as (executable path, command line), from `ps`.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn unix_processes() -> Result<Vec<(String, String)>, String> {
     let ps = |field: &str| -> Result<BTreeMap<u32, String>, String> {
         let out = std::process::Command::new("ps")
