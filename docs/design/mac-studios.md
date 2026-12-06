@@ -1,6 +1,6 @@
 # Hidden Studios on macOS
 
-Status: design (12-06); phases 0 and 1 (the seams, and the `gate-mac` crate) are built on the PC; nothing has run on a Mac, and section 16 is the list for whoever does phase 2 there. The first Mac spike has answered (section 0) and wins wherever the text below says something else is unknown or preferred. A second round is out.
+Status (12-06): phases 0 to 2 are built, and phase 2's tests pass on a Mac with the fake Studio (section 17). Real Studios are still refused (phase 3). The spikes' answers (section 0) win wherever the text below says something else is unknown or preferred.
 
 Goal: `gate studio up`/`down` and `gate test` work on a Mac as they do on Windows, so agents there can build and test whole cards. Three rules come before any feature:
 
@@ -494,3 +494,27 @@ In this order, each a commit that builds:
 - **Put the answer into this document** where the crate's authors couldn't know: suspended spawn and SIGCONT; `waitid` with `WNOWAIT` (`CLD_EXITED` is written out as 1 in `hold.rs`); zombies reading as gone; kqueue seeing an ignored SIGTERM; `other_user` for other users' pids; the two `sysctl` names; `host_statistics64`'s numbers against Activity Monitor; what 10 ms looks cost in CPU.
 
 **Done when** section 14's phase 2 row holds. Not part of it: lifting `MAC_UNPROVEN`, section 9's kill of extra Studios, and route B through NSWorkspace, which can't be reached while `.app` paths are refused.
+
+## 17. Phase 2 built (12-06, on a Mac)
+
+Branch `mac-studio-phase2`; macOS 27.2, Apple silicon. gate on a Mac now uses `gate-mac`, for the fake Studio only.
+
+**What differs from the design**
+
+- `GATE_FAKE_SCREEN`'s test starts two copies, so one pass checks both kills and the refusal after them.
+- `a_real_studio_is_refused_until_proven` is written already (a made-up `.app`, a program named `RobloxStudio`, and a link to each). Phase 3 turns it round.
+- `a_child_holding_serves_socket_...` talks to a holder directly, with a `sleep` standing for serve and the test keeping the socket open.
+- The warning for a window that showed doesn't tell shows during boot from later ones, so a real Studio will warn at most starts. Phase 3 decides.
+
+**What the crate's authors couldn't know**
+
+- A suspended spawn and SIGCONT work, as does `waitid` with `WNOWAIT` (exit codes 0 and 1 come through). A zombie reads as gone.
+- kqueue sees a SIGTERM that the holder ignores. The test ends a holder that way.
+- Another user's pid (launchd) reads as that user with no start time, so it is never proven ours. No pid of 546 was unreadable.
+- Both `sysctl` names answer. Free RAM read 55,821 MB of 131,072 with pressure normal; it wasn't compared with Activity Monitor.
+- Listing this user's processes takes 0.6 ms, by name 1 to 2 ms, with their environments 4.5 ms.
+- A holder uses about 1% of one core while it looks every 10 ms, 0.4% after that, and 14 MB. That is with a fake that has no window.
+- The first holder run moved no focus and left no entry in the list of running apps.
+- **macOS kills a program it hasn't seen before if its file is moved or deleted right after the start** (SIGKILL). Running it once first, or waiting 2 s, avoids it.
+
+**Not proven**: everything about a real Studio. Besides section 14's conditions: whether Studio opens a file whose `<file>.lock` was left behind (`up` goes ahead now when nothing has the file), logout, and a full handover between two gate versions.

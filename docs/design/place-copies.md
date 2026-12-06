@@ -150,7 +150,7 @@ Replaces jest-roblox-cli (studio-cli backend), keeping what it got right: hidden
 ```
 Exit 0 all pass, 2 a test or spec file failed, 1 couldn't run (no serve, bad project, no slot, boot, push, timeout, no test ran at all). `file` is Jest's path (instance path below the root), not the `.ts` file.
 
-**Later: `--copy <id>`** runs the same handler inside a running copy (no boot). Needs the patched RuntimeLib in that copy's run-mode DataModel; spike S6 decides how. **Mac:** exit 1 "no Studio here"; an Open Cloud Luau-execution backend on a scratch place is possible but not planned.
+**Later: `--copy <id>`** runs the same handler inside a running copy (no boot). Needs the patched RuntimeLib in that copy's run-mode DataModel; spike S6 decides how. **Mac:** no real Studio yet (`mac-studios.md`); an Open Cloud Luau-execution backend on a scratch place is possible but not planned.
 
 **Template change** (roblox-ts-template and test-gate): `"test": "bun run build && gate test"`, drop `jest-roblox` from `rokit.toml`, `jest.config.json` becomes `gate.test` in the project or flags; the tests skill becomes a section of the gate skill.
 
