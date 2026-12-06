@@ -1,6 +1,6 @@
 [package]
 name = "gate"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Git for live Team Create places: deliver code and world from git to Studio without overwriting live edits, with hidden place copies for agents"
 publish = false
@@ -35,6 +35,8 @@ rbx_binary = "3.0.1"
 rbx_dom_weak = "4.2"
 rbx_reflection = "7"
 rbx_reflection_database = "3.0.1"
+# Model files (.rbxmx) in a project: read to check them at load (src/models.rs); never written.
+rbx_xml = "3.0.0"
 
 # The copy runner (src/runner.rs): hidden desktop, job objects, process queries.
 [target.'cfg(windows)'.dependencies]

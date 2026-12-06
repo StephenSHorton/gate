@@ -95,6 +95,27 @@ pub struct FolderMsg {
     /// Its `GateProps` stamp, when it carries one (protocol 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub props: Option<PropsMsg>,
+    /// The raw `GateModel` attribute of a delivered model's root (protocol 11, design
+    /// `docs/design/models.md` 4.3). Nothing inside a model is ever reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// A `LocalizationTable` carrying `GateTable` (protocol 11): the raw stamp and whether its
+    /// entries differ from what the stamp says gate set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableMsg>,
+    /// A `LocalizationTable` with no `GateTable` that holds entries (or whose entries the plugin
+    /// couldn't read): gate didn't set them (its `table` op failed or never ran), so a gate-made
+    /// table like that is a person's now and is never deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unstamped_entries: bool,
+}
+
+/// What the plugin reports about a table carrying `GateTable`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct TableMsg {
+    pub stamp: String,
+    #[serde(default)]
+    pub edited: bool,
 }
 
 fn yes() -> bool {

@@ -409,6 +409,7 @@ fn boot_timeout_and_full_budget_exit_1() {
 /// with test Studios nobody could stop): the run ends at once, exit 1, with the reason and what
 /// to do, not at its --timeout.
 #[test]
+#[cfg(windows)] // starts hidden Studios, which gate does only on Windows
 fn a_test_studio_stopped_below_the_hard_floor_fails_the_run_with_the_reason() {
     let home = temp_home("hardfloor");
     let proj = project(&home, RUNTIME);
@@ -437,6 +438,7 @@ fn a_test_studio_stopped_below_the_hard_floor_fails_the_run_with_the_reason() {
 /// `gate test --wait` with RAM short: the run is `waiting`, with what for (memory, the
 /// numbers), and goes on once memory frees; the finished run carries no `waiting`.
 #[test]
+#[cfg(windows)] // starts hidden Studios, which gate does only on Windows
 fn a_run_with_wait_waits_for_memory_and_says_so() {
     let home = temp_home("waitmem");
     let proj = project(&home, RUNTIME);

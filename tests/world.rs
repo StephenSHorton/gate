@@ -200,6 +200,16 @@ struct Place {
     fail_finish: bool,
     /// Units whose uploads arrive as bytes that aren't an rbxm (a reply gate can't read).
     garble: HashSet<String>,
+    /// Models and tables (protocol 11): push ops are applied to the dom, and after every job
+    /// the fake reports scripts, gate's folders, model roots and tables as the plugin's sweep
+    /// does. Off for the older tests, whose pushes only answer ok.
+    report: bool,
+    /// The plugin's per-session ids.
+    ids: HashMap<Ref, u64>,
+    /// Ids the last report sent (the next one sends those gone in `removed`).
+    reported: HashSet<u64>,
+    /// Each `LocalizationTable`'s entries (`SetEntries`/`GetEntries`).
+    entries: HashMap<Ref, Value>,
 }
 
 fn attrs_of(dom: &WeakDom, r: Ref) -> Attributes {
@@ -537,6 +547,96 @@ fn fingerprint(b: &[u8]) -> String {
     gate::world::rbxm::sha256_hex(b)
 }
 
+/// Some ancestor of `r` (not `r`) carries `GateModel`: inside a delivered model.
+fn inside_model(dom: &WeakDom, r: Ref) -> bool {
+    let mut at = dom.get_by_ref(r).unwrap().parent();
+    while let Some(i) = dom.get_by_ref(at) {
+        if attr_str(dom, at, "GateModel").is_some() {
+            return true;
+        }
+        at = i.parent();
+    }
+    false
+}
+
+/// The plugin's canonical entries (design 4.7): each `[Key, Source, Context, Example, [[locale,
+/// text]...]]` with non-empty texts sorted by locale, entries sorted by Key, Context, Source,
+/// Example, as JSON.
+type Entry = (String, String, String, String, Vec<(String, String)>);
+
+fn canonical_entries(entries: &Value) -> String {
+    let mut list: Vec<Entry> = entries
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            let f = |k: &str| e[k].as_str().unwrap_or("").to_string();
+            let mut values: Vec<(String, String)> = e["Values"].as_object().into_iter().flatten().filter_map(|(l, t)| t.as_str().filter(|t| !t.is_empty()).map(|t| (l.clone(), t.to_string()))).collect();
+            values.sort();
+            (f("Key"), f("Source"), f("Context"), f("Example"), values)
+        })
+        .collect();
+    list.sort_by(|a, b| (&a.0, &a.2, &a.1, &a.3).cmp(&(&b.0, &b.2, &b.1, &b.3)));
+    let arr: Vec<Value> = list.into_iter().map(|(k, s, c, x, v)| json!([k, s, c, x, v.into_iter().map(|(l, t)| json!([l, t])).collect::<Vec<_>>()])).collect();
+    serde_json::to_string(&arr).unwrap()
+}
+
+fn canonical_fp(entries: &Value) -> String {
+    fingerprint(canonical_entries(entries).as_bytes())
+}
+
+/// The push job's model file, raw.
+fn download_raw(base: &str, session: &str, job: u64, unit: &str) -> Vec<u8> {
+    let resp = AGENT.get(&format!("{base}/gate/world/blob?session={session}&job={job}&unit={unit}")).call().unwrap();
+    let mut b = vec![];
+    resp.into_reader().read_to_end(&mut b).unwrap();
+    b
+}
+
+/// Uploads in two parts and returns serve's answer to the last.
+fn upload_answer(base: &str, session: &str, job: u64, unit: &str, bytes: &[u8]) -> Value {
+    let mid = bytes.len() / 2;
+    let mut last = Value::Null;
+    for (k, part) in [&bytes[..mid], &bytes[mid..]].iter().enumerate() {
+        let url = format!("{base}/gate/world/blob?session={session}&job={job}&unit={unit}&part={k}&parts=2");
+        last = AGENT.post(&url).send_bytes(part).unwrap().into_json().unwrap();
+    }
+    last
+}
+
+/// A push's read of live models (`models: true`), as the plugin answers it.
+fn model_read_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place>) -> Vec<Value> {
+    let p = place.lock().unwrap();
+    let mut out = vec![];
+    for u in w["units"].as_array().unwrap() {
+        let unit = u["id"].as_str().unwrap();
+        let path = u["modelPath"].as_array().unwrap();
+        let Some(r) = p.resolve_names(path, true) else {
+            out.push(json!({"unit": unit, "found": false}));
+            continue;
+        };
+        let bytes = serialize(&p.dom, r);
+        upload(base, session, job, unit, &bytes);
+        let i = p.dom.get_by_ref(r).unwrap();
+        out.push(json!({"unit": unit, "found": true, "path": path_of(&p.dom, r), "class": i.class.as_str(), "stamp": attr_str(&p.dom, r, "GateModel"), "fp": fingerprint(&bytes), "blob": true}));
+    }
+    out
+}
+
+/// After every job, as the plugin's sweep: what the place holds now (reporting places only).
+fn post_report(base: &str, session: &str, place: &Mutex<Place>) {
+    let mut p = place.lock().unwrap();
+    if !p.report {
+        return;
+    }
+    let mut m = p.report_msg();
+    drop(p);
+    m["session"] = json!(session);
+    let (code, v) = post(base, "/gate/scripts", m);
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["errors"], json!([]), "{v}");
+}
+
 /// Copies `src` (from `from`) and its subtree under `parent`, references kept as they are (so
 /// they point into `from` until re-pointed).
 fn copy_in(from: &WeakDom, src: Ref, dom: &mut WeakDom, parent: Ref) -> Ref {
@@ -556,7 +656,257 @@ impl Place {
         let root = dom.root_ref();
         dom.insert(root, InstanceBuilder::new("Folder").with_name("Workspace"));
         dom.insert(root, InstanceBuilder::new("Folder").with_name("ServerStorage"));
-        Place { dom, stamps: BTreeMap::new(), gone: HashMap::new(), before_apply: vec![], after_write: vec![], fail_finish: false, garble: HashSet::new() }
+        Place {
+            dom,
+            stamps: BTreeMap::new(),
+            gone: HashMap::new(),
+            before_apply: vec![],
+            after_write: vec![],
+            fail_finish: false,
+            garble: HashSet::new(),
+            report: false,
+            ids: HashMap::new(),
+            reported: HashSet::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    /// A place that applies push ops and reports (models and tables), with ReplicatedStorage.
+    fn reporting() -> Place {
+        let mut p = Place::new();
+        let root = p.dom.root_ref();
+        p.dom.insert(root, InstanceBuilder::new("Folder").with_name("ReplicatedStorage"));
+        p.report = true;
+        p
+    }
+
+    fn id_of(&mut self, r: Ref) -> u64 {
+        let next = self.ids.len() as u64 + 100;
+        *self.ids.entry(r).or_insert(next)
+    }
+
+    /// From the service down to `r`, as the plugin's links.
+    fn chain(&mut self, r: Ref) -> Vec<Value> {
+        let mut refs = vec![];
+        let mut at = r;
+        while at != self.dom.root_ref() {
+            refs.push(at);
+            at = self.dom.get_by_ref(at).unwrap().parent();
+        }
+        refs.reverse();
+        refs.into_iter()
+            .map(|x| {
+                let id = self.id_of(x);
+                let i = self.dom.get_by_ref(x).unwrap();
+                json!({"id": id, "name": i.name, "class": i.class.as_str()})
+            })
+            .collect()
+    }
+
+    /// What the plugin's sweep sends: scripts outside models, gate's folders, model roots (never
+    /// what is inside one) and tables carrying `GateTable`, and the ids gone since.
+    fn report_msg(&mut self) -> Value {
+        let (mut scripts, mut folders) = (vec![], vec![]);
+        let all = subtree(&self.dom, self.dom.root_ref());
+        for r in all.into_iter().skip(1) {
+            if inside_model(&self.dom, r) || self.dom.get_by_ref(r).unwrap().parent() == self.dom.root_ref() {
+                continue;
+            }
+            let class = self.dom.get_by_ref(r).unwrap().class.to_string();
+            let model = attr_str(&self.dom, r, "GateModel");
+            let table = attr_str(&self.dom, r, "GateTable");
+            let gate = attrs_of(&self.dom, r).get("GateFolder").is_some();
+            if model.is_none() && ["Script", "LocalScript", "ModuleScript"].contains(&class.as_str()) {
+                let source = match self.dom.get_by_ref(r).unwrap().properties.get(&ustr("Source")) {
+                    Some(Variant::String(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let mut m = json!({"id": self.id_of(r), "chain": self.chain(r), "source": source});
+                if let Some(h) = attr_str(&self.dom, r, "GateHash") {
+                    m["stamp"] = json!(h);
+                }
+                if let Some(l) = attr_str(&self.dom, r, "GateLand") {
+                    m["land"] = json!(l);
+                }
+                scripts.push(m);
+            } else if gate || model.is_some() || table.is_some() {
+                let mut m = json!({"id": self.id_of(r), "chain": self.chain(r), "gate": gate, "foreign": false, "extras": false});
+                if let Some(raw) = model {
+                    m["model"] = json!(raw);
+                }
+                if let (Some(raw), "LocalizationTable") = (table, class.as_str()) {
+                    let live = canonical_fp(self.entries.get(&r).unwrap_or(&json!([])));
+                    let edited = gate::models::parse_stamp(&raw).is_none_or(|st| st.fp != live);
+                    m["table"] = json!({"stamp": raw, "edited": edited});
+                }
+                folders.push(m);
+            }
+        }
+        let now: HashSet<u64> = scripts.iter().chain(folders.iter()).map(|m| m["id"].as_u64().unwrap()).collect();
+        let removed: Vec<u64> = self.reported.difference(&now).copied().collect();
+        self.reported = now;
+        json!({"scripts": scripts, "folders": folders, "removed": removed})
+    }
+
+    /// The instance at `path` (names from the service down); at the last step a sibling
+    /// carrying `GateModel` wins when `model`.
+    fn resolve_names(&self, path: &[Value], model: bool) -> Option<Ref> {
+        let mut at = self.dom.root_ref();
+        for (k, n) in path.iter().enumerate() {
+            let n = n.as_str()?;
+            let kids: Vec<Ref> = self.dom.get_by_ref(at)?.children().iter().copied().filter(|c| self.dom.get_by_ref(*c).unwrap().name == n).collect();
+            let last = k + 1 == path.len();
+            at = match (last && model).then(|| kids.iter().copied().find(|c| attr_str(&self.dom, *c, "GateModel").is_some())).flatten() {
+                Some(m) => m,
+                None => *kids.first()?,
+            };
+        }
+        Some(at)
+    }
+
+    /// A push's ops as the plugin applies them (the ones these tests use).
+    fn apply_push(&mut self, base: &str, session: &str, job: u64, ops: &[Value]) -> Vec<Value> {
+        ops.iter().map(|op| self.push_op(base, session, job, op)).collect()
+    }
+
+    fn push_op(&mut self, base: &str, session: &str, job: u64, op: &Value) -> Value {
+        let path = op["path"].as_array().unwrap();
+        let dotted = path.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(".");
+        let last = path.last().and_then(Value::as_str).unwrap_or("").to_string();
+        let parent = self.resolve_names(&path[..path.len() - 1], false);
+        let fail = |why: String| json!({"ok": false, "reason": why});
+        match op["op"].as_str().unwrap() {
+            "dir" => {
+                let Some(parent) = parent else { return fail(format!("missing {dotted}")) };
+                if let Some(r) = child_named(&self.dom, parent, &last) {
+                    if self.dom.get_by_ref(r).unwrap().class == "Folder" {
+                        set_attr(&mut self.dom, r, "GateFolder", Some(Variant::Bool(true)));
+                    }
+                    return json!({"ok": true, "existed": true});
+                }
+                let r = self.dom.insert(parent, InstanceBuilder::new(op["class"].as_str().unwrap()).with_name(last));
+                set_attr(&mut self.dom, r, "GateFolder", Some(Variant::Bool(true)));
+                json!({"ok": true})
+            }
+            "rmdir" => {
+                let Some(r) = self.resolve_names(path, false) else { return json!({"ok": true}) };
+                if let Some(raw) = attr_str(&self.dom, r, "GateTable") {
+                    let live = canonical_fp(self.entries.get(&r).unwrap_or(&json!([])));
+                    if gate::models::parse_stamp(&raw).is_none_or(|st| st.fp != live) {
+                        return fail("entries edited in Studio since gate looked".into());
+                    }
+                }
+                if !self.dom.get_by_ref(r).unwrap().children().is_empty() {
+                    return fail("not empty".into());
+                }
+                self.dom.destroy(r);
+                self.entries.remove(&r);
+                json!({"ok": true})
+            }
+            "put" => {
+                let Some(parent) = parent else { return fail(format!("missing {dotted}")) };
+                let source = op["source"].as_str().unwrap();
+                let r = match (child_named(&self.dom, parent, &last), op["expect"].as_str()) {
+                    (Some(_), None) => return fail("already exists".into()),
+                    (None, Some(_)) => return fail("gone".into()),
+                    (None, None) => self.dom.insert(parent, InstanceBuilder::new(op["class"].as_str().unwrap()).with_name(last)),
+                    (Some(r), Some(expect)) => {
+                        let now = match self.dom.get_by_ref(r).unwrap().properties.get(&ustr("Source")) {
+                            Some(Variant::String(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        if now != expect {
+                            return fail("changed in Studio".into());
+                        }
+                        r
+                    }
+                };
+                self.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr("Source"), Variant::String(source.into()));
+                set_attr(&mut self.dom, r, "GateHash", Some(Variant::String(op["stamp"].as_str().unwrap().into())));
+                if let Some(l) = op["land"].as_str() {
+                    set_attr(&mut self.dom, r, "GateLand", Some(Variant::String(l.into())));
+                }
+                json!({"ok": true})
+            }
+            "model" => {
+                let Some(parent) = parent else { return fail(format!("missing {dotted}")) };
+                let key = op["key"].as_str().unwrap();
+                let blob = op["blob"].as_str().unwrap();
+                let bytes = download_raw(base, session, job, key);
+                let file = if bytes.starts_with(b"<roblox!") { rbx_binary::from_reader(&bytes[..]).unwrap() } else { rbx_xml::from_reader_default(&bytes[..]).unwrap() };
+                let tops = file.root().children().to_vec();
+                if tops.len() != 1 {
+                    return fail(format!("the file holds {} root instances, not one", tops.len()));
+                }
+                // compare-and-swap with what gate read
+                let old = match op["expect"].get("fp").and_then(Value::as_str) {
+                    None => {
+                        if child_named(&self.dom, parent, &last).is_some() {
+                            return fail(format!("something is already at {dotted} in Studio (gate didn't put it there); push again"));
+                        }
+                        None
+                    }
+                    Some(fp) => {
+                        let old = self.resolve_names(path, true);
+                        let ok = old.is_some_and(|o| (attr_str(&self.dom, o, "GateModel").is_some() || op["adopt"] == true) && fingerprint(&serialize(&self.dom, o)) == fp);
+                        if !ok {
+                            return fail("changed in Studio since gate read it; push again".into());
+                        }
+                        old
+                    }
+                };
+                let new = copy_in(&file, tops[0], &mut self.dom, parent);
+                self.dom.get_by_ref_mut(new).unwrap().name = last.clone();
+                set_attr(&mut self.dom, new, "GateModel", Some(Variant::String(gate::models::stamp_text(blob, ""))));
+                if let Some(o) = old {
+                    self.dom.destroy(o);
+                }
+                let answer = upload_answer(base, session, job, &format!("{key}~written"), &serialize(&self.dom, new));
+                match answer["fp"].as_str() {
+                    Some(fp) => {
+                        set_attr(&mut self.dom, new, "GateModel", Some(Variant::String(gate::models::stamp_text(blob, fp))));
+                        json!({"ok": true, "fp": fp})
+                    }
+                    None => json!({"ok": true, "warning": format!("written, but not fingerprinted ({}): the next change to it is refused until --force", answer["fpError"])}),
+                }
+            }
+            "modelDel" => {
+                let Some(r) = self.resolve_names(path, true) else { return json!({"ok": true}) };
+                let st = attr_str(&self.dom, r, "GateModel").and_then(|raw| gate::models::parse_stamp(&raw));
+                if st.is_none_or(|st| st.blob != op["blob"].as_str().unwrap()) {
+                    return fail("changed in Studio since gate looked".into());
+                }
+                if Some(fingerprint(&serialize(&self.dom, r)).as_str()) != op["expect"]["fp"].as_str() {
+                    return fail("edited in Studio since gate read it; left in place".into());
+                }
+                self.dom.destroy(r);
+                json!({"ok": true})
+            }
+            "table" => {
+                let Some(r) = self.resolve_names(path, false) else { return fail(format!("missing {dotted}")) };
+                let class = self.dom.get_by_ref(r).unwrap().class.to_string();
+                if class != "LocalizationTable" {
+                    return fail(format!("is a {class} in Studio, not a LocalizationTable"));
+                }
+                let now = self.entries.get(&r).cloned().unwrap_or(json!([]));
+                let expect = &op["expect"];
+                if let Some(fp) = expect["fp"].as_str() {
+                    if canonical_fp(&now) != fp {
+                        return fail("entries edited in Studio since gate looked".into());
+                    }
+                } else if expect["t"] == "new" {
+                    let empty = now.as_array().is_none_or(|a| a.is_empty());
+                    if !empty && canonical_fp(&now) != canonical_fp(&op["entries"]) && op["adopt"] != true {
+                        return fail("already has entries gate didn't set (gate push --adopt replaces them)".into());
+                    }
+                }
+                self.entries.insert(r, op["entries"].clone());
+                let fp = canonical_fp(&op["entries"]);
+                set_attr(&mut self.dom, r, "GateTable", Some(Variant::String(gate::models::stamp_text(op["blob"].as_str().unwrap(), &fp))));
+                json!({"ok": true})
+            }
+            _ => json!({"ok": true}),
+        }
     }
 
     fn unit_root(&self, id: &str) -> Vec<Ref> {
@@ -1080,7 +1430,15 @@ impl Plugin {
                     let attrs = attrs.as_ref().expect("a record job in a copy");
                     let results = record_ops(&mut attrs.lock().unwrap(), out["ops"].as_array().unwrap());
                     let ga = json!(attrs.lock().unwrap().clone());
+                    post_report(&base, &session, &place);
                     post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results, "gateAttrs": ga}));
+                    continue;
+                }
+                if out["world"]["models"] == true {
+                    // a push's read of its models: in any place or copy (it only reads)
+                    let results = model_read_job(&base, &session, job, &out["world"], &place);
+                    post_report(&base, &session, &place);
+                    post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
                     continue;
                 }
                 if out["regen"].is_object() {
@@ -1096,8 +1454,13 @@ impl Plugin {
                 }
                 let results: Vec<Value> = match out.get("world") {
                     Some(w) => world_job(&base, &session, job, w, &place),
+                    None if place.lock().unwrap().report => {
+                        let ops = out["ops"].as_array().unwrap().clone();
+                        place.lock().unwrap().apply_push(&base, &session, job, &ops)
+                    }
                     None => out["ops"].as_array().unwrap().iter().map(|_| json!({"ok": true})).collect(),
                 };
+                post_report(&base, &session, &place);
                 post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
             }
         });
@@ -2425,4 +2788,289 @@ fn references_out_of_a_unit_land_as_compare_and_swaps_and_clear() {
     assert_eq!(record(&attrs)["world"]["units"]["shelf"]["refs"], json!([]), "{v}");
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
     assert_eq!((code, world_units(&v).len()), (0, 0), "{v}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// model files and localization tables (protocol 11, design models.md section 4)
+
+/// A model file: a Model (named `Whatever` in the file: gate names it after the file) holding a
+/// Part `Board` of `color` and a Script.
+fn shelf_rbxm(color: [u8; 3]) -> Vec<u8> {
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let top = dom.root_ref();
+    let m = dom.insert(top, InstanceBuilder::new("Model").with_name("Whatever"));
+    dom.insert(m, part("Board", [0.0, 1.0, 0.0], color));
+    dom.insert(m, InstanceBuilder::new("Script").with_name("Spin").with_property("Source", "print('spin')"));
+    let mut out = vec![];
+    rbx_binary::to_writer(&mut out, &dom, &[m]).unwrap();
+    out
+}
+
+/// An XML model file: one Part.
+fn sign_rbxmx() -> Vec<u8> {
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let top = dom.root_ref();
+    let s = dom.insert(top, InstanceBuilder::new("Part").with_name("Sign").with_property("Anchored", true));
+    let mut out = vec![];
+    rbx_xml::to_writer_default(&mut out, &dom, &[s]).unwrap();
+    out
+}
+
+/// A repo on `main` whose project maps `out` to ReplicatedStorage.TS, with `out/A.luau` and
+/// `files` (path under `out`, bytes), committed.
+fn models_repo(home: &Path, files: &[(&str, Vec<u8>)]) -> (PathBuf, PathBuf) {
+    let wt = home.join("repo");
+    std::fs::create_dir_all(wt.join("out")).unwrap();
+    git(&wt, &["init", "-q", "-b", "main"]);
+    set_test_config(&wt, "false");
+    std::fs::write(
+        wt.join("default.project.json"),
+        r#"{"name":"t","servePlaceIds":[1],"tree":{"$className":"DataModel","ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(wt.join("out/A.luau"), "return 'a'\n").unwrap();
+    for (f, b) in files {
+        let p = wt.join("out").join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b).unwrap();
+    }
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "init"]);
+    let top = gate::copies::worktree_of(&wt).0.unwrap();
+    let project = top.join("default.project.json");
+    (top, project)
+}
+
+/// A reporting copy `a` of the repo's place, its plugin running.
+fn models_copy(home: &Path, files: &[(&str, Vec<u8>)]) -> (PathBuf, Running, Arc<Mutex<Place>>, String, Plugin) {
+    let (repo, project) = models_repo(home, files);
+    register(&Copies::new(&home.join(".gate")), "a", Some(&repo));
+    let r = start(home, &project);
+    let place = Arc::new(Mutex::new(Place::reporting()));
+    let s = connect(&r, "a", &["world"]);
+    let plugin = Plugin::run(&r.base, &s, place.clone());
+    (repo, r, place, s, plugin)
+}
+
+fn gate_model(p: &Mutex<Place>, path: &str) -> gate::models::Stamp {
+    let p = p.lock().unwrap();
+    let raw = attr_str(&p.dom, p.at(path), "GateModel").unwrap_or_else(|| panic!("{path} carries no GateModel"));
+    gate::models::parse_stamp(&raw).unwrap()
+}
+
+fn color_of(p: &Mutex<Place>, path: &str) -> Variant {
+    let p = p.lock().unwrap();
+    p.dom.get_by_ref(p.at(path)).unwrap().properties.get(&ustr("Color")).cloned().unwrap()
+}
+
+fn rgb(c: [u8; 3]) -> Variant {
+    Variant::Color3uint8(Color3uint8::new(c[0], c[1], c[2]))
+}
+
+fn exists(p: &Mutex<Place>, path: &str) -> bool {
+    resolve_path(&p.lock().unwrap().dom, path).is_some()
+}
+
+#[test]
+fn models_reach_a_copy_whole_and_an_unchanged_file_writes_nothing() {
+    let home = temp_home("models");
+    let shelf = shelf_rbxm([200, 0, 0]);
+    let sign = sign_rbxmx();
+    let (repo, r, place, _s, _pa) = models_copy(&home, &[("Props/Shelf.rbxm", shelf.clone()), ("Sign.rbxmx", sign.clone())]);
+    let (code, v, err) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["modelReads"], 2, "{v}");
+    assert_eq!(v["warnings"], json!([]), "{v}");
+    {
+        let p = place.lock().unwrap();
+        let s = p.at("ReplicatedStorage.TS.Props.Shelf");
+        assert_eq!(p.dom.get_by_ref(s).unwrap().class, "Model");
+        assert!(resolve_path(&p.dom, "ReplicatedStorage.TS.Props.Shelf.Board").is_some());
+        assert_eq!(p.dom.get_by_ref(p.at("ReplicatedStorage.TS.Sign")).unwrap().class, "Part");
+    }
+    for (path, file) in [("ReplicatedStorage.TS.Props.Shelf", &shelf), ("ReplicatedStorage.TS.Sign", &sign)] {
+        let st = gate_model(&place, path);
+        assert_eq!(st.blob, gate::deliver::hash_bytes(file), "{path}");
+        let p = place.lock().unwrap();
+        assert_eq!(st.fp, gate::models::fingerprint(&serialize(&p.dom, p.at(path))).unwrap(), "{path}");
+    }
+    // the same files again: nothing read, nothing planned
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((v["modelReads"].as_u64(), v["ops"].as_u64()), (Some(0), Some(0)), "{v}");
+}
+
+#[test]
+fn a_changed_model_replaces_whole_and_an_edited_one_waits_for_force() {
+    let home = temp_home("models-change");
+    let (repo, r, place, _s, _pa) = models_copy(&home, &[("Shelf.rbxm", shelf_rbxm([200, 0, 0]))]);
+    let shelf = "ReplicatedStorage.TS.Shelf";
+    let board = "ReplicatedStorage.TS.Shelf.Board";
+    assert_eq!(cli(&r, &repo, &["push"]).0, 0);
+    let old = place.lock().unwrap().at(shelf);
+    // the file changed, nobody edited it: replaced whole
+    let green = shelf_rbxm([0, 200, 0]);
+    std::fs::write(repo.join("out/Shelf.rbxm"), &green).unwrap();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["modelReads"], 1, "{v}");
+    let new = place.lock().unwrap().at(shelf);
+    assert_ne!(old, new);
+    assert!(place.lock().unwrap().dom.get_by_ref(old).is_none(), "the old root is gone");
+    assert_eq!(gate_model(&place, shelf).blob, gate::deliver::hash_bytes(&green));
+    assert_eq!(color_of(&place, board), rgb([0, 200, 0]));
+    // a person edits it in the copy, and the file changes too: refused, nothing written
+    place.lock().unwrap().set(board, "Color", rgb([1, 2, 3]));
+    std::fs::write(repo.join("out/Shelf.rbxm"), shelf_rbxm([0, 0, 200])).unwrap();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["refused"][0]["path"], shelf, "{v}");
+    assert!(v["refused"][0]["reason"].as_str().unwrap().starts_with("edited in Studio and changed in the project"), "{v}");
+    assert_eq!(color_of(&place, board), rgb([1, 2, 3]));
+    // --force replaces it with the file
+    let (code, v, _) = cli(&r, &repo, &["push", "--force"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(color_of(&place, board), rgb([0, 0, 200]));
+}
+
+#[test]
+fn a_dropped_model_goes_unless_edited() {
+    let home = temp_home("models-drop");
+    let (repo, r, place, _s, _pa) = models_copy(&home, &[("Props/Shelf.rbxm", shelf_rbxm([200, 0, 0]))]);
+    assert_eq!(cli(&r, &repo, &["push"]).0, 0);
+    assert!(exists(&place, "ReplicatedStorage.TS.Props.Shelf"));
+    // dropped, unedited: it goes, and its now-empty gate folder with it
+    std::fs::remove_dir_all(repo.join("out/Props")).unwrap();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!exists(&place, "ReplicatedStorage.TS.Props.Shelf") && !exists(&place, "ReplicatedStorage.TS.Props"), "{v}");
+    // back, edited, dropped again: left in place, and its folder too
+    std::fs::create_dir_all(repo.join("out/Props")).unwrap();
+    std::fs::write(repo.join("out/Props/Shelf.rbxm"), shelf_rbxm([200, 0, 0])).unwrap();
+    assert_eq!(cli(&r, &repo, &["push"]).0, 0);
+    place.lock().unwrap().set("ReplicatedStorage.TS.Props.Shelf.Board", "Color", rgb([1, 2, 3]));
+    std::fs::remove_dir_all(repo.join("out/Props")).unwrap();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 0, "a removal left in place isn't a refusal: {v}");
+    let kept: Vec<&str> = v["kept"].as_array().unwrap().iter().filter_map(|k| k["path"].as_str()).collect();
+    assert!(kept.contains(&"ReplicatedStorage.TS.Props.Shelf"), "{v}");
+    assert!(v["kept"].as_array().unwrap().iter().any(|k| k["reason"].as_str().unwrap().contains("edited in Studio; left in place")), "{v}");
+    assert!(exists(&place, "ReplicatedStorage.TS.Props.Shelf") && exists(&place, "ReplicatedStorage.TS.Props"));
+}
+
+#[test]
+fn a_land_refuses_whole_on_an_edited_model_before_anything_is_written() {
+    let home = temp_home("models-land");
+    let (repo, project) = models_repo(&home, &[("Shelf.rbxm", shelf_rbxm([200, 0, 0]))]);
+    let r = start(&home, &project);
+    let attrs: Attrs = Arc::new(Mutex::new(BTreeMap::new()));
+    let shared = Arc::new(Mutex::new(Place::reporting()));
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "pc1"), shared.clone(), attrs.clone());
+    let (code, v, err) = land(&r, &repo, "pc1", &["--init"]);
+    assert_eq!(code, 0, "{v} {err}");
+    let source = |p: &Mutex<Place>| {
+        let at = p_at(p, "ReplicatedStorage.TS.A");
+        match p.lock().unwrap().dom.get_by_ref(at).unwrap().properties.get(&ustr("Source")) {
+            Some(Variant::String(s)) => s.clone(),
+            _ => String::new(),
+        }
+    };
+    assert_eq!(source(&shared), "return 'a'\n");
+    let landed = record(&attrs)["sha"].clone();
+    // a person edits the model in the shared place; main changes it and the script
+    shared.lock().unwrap().set("ReplicatedStorage.TS.Shelf.Board", "Color", rgb([1, 2, 3]));
+    std::fs::write(repo.join("out/Shelf.rbxm"), shelf_rbxm([0, 200, 0])).unwrap();
+    std::fs::write(repo.join("out/A.luau"), "return 'b'\n").unwrap();
+    git(&repo, &["commit", "-qam", "change both"]);
+    // refused whole: nothing written, the record unmoved
+    let (code, v, _) = land(&r, &repo, "pc1", &[]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["wholeRefused"], true, "{v}");
+    assert_eq!(v["refused"][0]["path"], "ReplicatedStorage.TS.Shelf", "{v}");
+    assert_eq!(source(&shared), "return 'a'\n");
+    assert_eq!(record(&attrs)["sha"], landed);
+    // a dry run says so
+    let (code, v, _) = land(&r, &repo, "pc1", &["--dry-run"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["wholeRefused"], true, "{v}");
+    assert!(v["refused"].as_array().unwrap().iter().any(|x| x["path"] == "ReplicatedStorage.TS.Shelf"), "{v}");
+    assert_eq!(v["modelReads"], 1, "{v}");
+    // --partial lands the script and leaves the model
+    let (_, v, _) = land(&r, &repo, "pc1", &["--partial"]);
+    assert_eq!(source(&shared), "return 'b'\n", "{v}");
+    assert_eq!(color_of(&shared, "ReplicatedStorage.TS.Shelf.Board"), rgb([1, 2, 3]));
+}
+
+#[test]
+fn localization_tables_deliver_from_csv_and_keep_studio_edits() {
+    let home = temp_home("tables");
+    let csv = "Key,Source,es\nhi,Hello,Hola\n";
+    let (repo, r, place, s, _pa) = models_copy(&home, &[("Loc.csv", csv.as_bytes().to_vec())]);
+    let loc = "ReplicatedStorage.TS.Loc";
+    let entries = |p: &Mutex<Place>| {
+        let p = p.lock().unwrap();
+        p.entries.get(&p.at(loc)).cloned().unwrap_or(Value::Null)
+    };
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 0, "{v}");
+    let at = p_at(&place, loc);
+    assert_eq!(place.lock().unwrap().dom.get_by_ref(at).unwrap().class, "LocalizationTable");
+    assert_eq!(entries(&place), json!([{"Key": "hi", "Source": "Hello", "Context": "", "Example": "", "Values": {"es": "Hola"}}]));
+    let raw = attr_str(&place.lock().unwrap().dom, at, "GateTable").unwrap();
+    assert_eq!(gate::models::parse_stamp(&raw).unwrap().blob, gate::deliver::hash(csv));
+    assert_eq!(cli(&r, &repo, &["push"]).1["ops"], 0);
+    // the csv changes: delivered
+    std::fs::write(repo.join("out/Loc.csv"), "Key,Source,es\nhi,Hello,Buenas\n").unwrap();
+    assert_eq!(cli(&r, &repo, &["push"]).0, 0);
+    assert_eq!(entries(&place)[0]["Values"]["es"], "Buenas");
+    // an entry edited in Studio, and the csv changes too: refused; --force sets the csv's
+    {
+        let mut p = place.lock().unwrap();
+        let t = p.at(loc);
+        p.entries.insert(t, json!([{"Key": "hi", "Source": "Hello", "Context": "", "Example": "", "Values": {"es": "Mine"}}]));
+    }
+    post_report(&r.base, &s, &place);
+    std::fs::write(repo.join("out/Loc.csv"), "Key,Source,es\nhi,Hello,Ole\n").unwrap();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["refused"][0]["reason"], "entries edited in Studio and changed in the project (gate push --force sets the csv's)", "{v}");
+    assert_eq!(entries(&place)[0]["Values"]["es"], "Mine");
+    assert_eq!(cli(&r, &repo, &["push", "--force"]).0, 0);
+    assert_eq!(entries(&place)[0]["Values"]["es"], "Ole");
+    // dropped and unedited: gone by rmdir
+    std::fs::remove_file(repo.join("out/Loc.csv")).unwrap();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!exists(&place, loc), "{v}");
+}
+
+#[test]
+fn a_dry_run_reads_models_but_writes_nothing() {
+    let home = temp_home("models-dry");
+    let (repo, r, place, _s, _pa) = models_copy(&home, &[("Shelf.rbxm", shelf_rbxm([200, 0, 0])), ("Sign.rbxmx", sign_rbxmx())]);
+    let (code, v, _) = cli(&r, &repo, &["push", "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["modelReads"], 2, "{v}");
+    let models: Vec<&Value> = v["plan"].as_array().unwrap().iter().filter(|o| o["op"] == "model").collect();
+    assert_eq!(models.len(), 2, "{v}");
+    assert!(models.iter().any(|o| o["path"] == "ReplicatedStorage.TS.Shelf" && o["file"] == "out/Shelf.rbxm" && o["replace"] == false), "{v}");
+    assert!(!exists(&place, "ReplicatedStorage.TS"), "a dry run wrote");
+}
+
+#[test]
+fn a_land_of_models_warns_while_older_gates_can_land_here() {
+    let home = temp_home("models-warn");
+    let (repo, project) = models_repo(&home, &[("Loc.csv", b"Key,en\nhi,Hello\n".to_vec())]);
+    let r = start(&home, &project);
+    let attrs: Attrs = Arc::new(Mutex::new(BTreeMap::new()));
+    let shared = Arc::new(Mutex::new(Place::reporting()));
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "pc1"), shared.clone(), attrs.clone());
+    let warns = |v: &Value| v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("(.rbxm, .rbxmx, .csv)"));
+    let (code, v, err) = land(&r, &repo, "pc1", &["--init"]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert!(warns(&v), "{v}");
+    let (code, v, _) = land(&r, &repo, "pc1", &["--min-gate", "1.1.0"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!warns(&v), "{v}");
+    assert_eq!(attrs.lock().unwrap().get("GateMinGate").map(String::as_str), Some("1.1.0"));
 }
