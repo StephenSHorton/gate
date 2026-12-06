@@ -15,8 +15,9 @@
 //!   handle inside its own Studio, so the job (kill-on-close and all) outlives the serve; the
 //!   next serve takes the handle back out ([`Handoff`], design "Serve without restarts").
 //!
-//! Windows only. On other systems the same functions exist and return [`NEEDS_WINDOWS`], so
-//! the Mac build compiles and its tests pass; the pure logic works everywhere.
+//! On macOS `runner/mac.rs` does the same with a holder process per Studio (design
+//! `docs/design/mac-studios.md`; real Studios are still refused there). On any other system the
+//! functions exist and return [`NEEDS_WINDOWS`]; the pure logic works everywhere.
 
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
@@ -280,6 +281,9 @@ pub fn record_dir(home: &Path) -> PathBuf {
 /// [`adopt`] for a Studio whose record (macOS) is in `record_dir`. Windows has no records: the
 /// job handle in `h` is all it needs.
 pub fn adopt_in(h: &Handoff, _record_dir: &Path) -> Result<StudioJob, String> {
+    #[cfg(target_os = "macos")]
+    return mac::adopt_from(h, _record_dir);
+    #[cfg(not(target_os = "macos"))]
     adopt(h)
 }
 
@@ -287,11 +291,15 @@ pub fn adopt_in(h: &Handoff, _record_dir: &Path) -> Result<StudioJob, String> {
 /// that wouldn't stay hidden), so it doesn't read as "exited by itself". Always `None` on
 /// Windows, where the job does the supervising.
 pub fn ended_why(_job: &StudioJob) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return _job.ended_why();
+    #[cfg(not(target_os = "macos"))]
     None
 }
 
 /// Whether the system itself says memory is short now, whatever [`free_ram_mb`] says. Only
-/// macOS has such a signal (not read yet); elsewhere never.
+/// macOS has such a signal; elsewhere never.
+#[cfg(not(target_os = "macos"))]
 pub fn memory_pressure() -> bool {
     false
 }
@@ -302,8 +310,11 @@ pub fn default_budget() -> Budget {
     total_ram_mb().map(Budget::for_mac).unwrap_or_default()
 }
 
-/// A Mac's RAM in MB, for [`default_budget`]. `None` elsewhere (and on a Mac not read yet).
+/// A Mac's RAM in MB, for [`default_budget`]. `None` elsewhere.
 fn total_ram_mb() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    return mac::total_ram_mb();
+    #[cfg(not(target_os = "macos"))]
     None
 }
 
@@ -1283,15 +1294,27 @@ mod win {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Not Windows: same API, every call says so.
+// macOS: `runner/mac.rs`.
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod mac;
+
+#[cfg(target_os = "macos")]
+pub use mac::{
+    adopt, current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named,
+    memory_pressure, pids_named, priority_class, process_memory, set_holder_exe, wait_exit, StudioJob,
+};
+
+// ---------------------------------------------------------------------------------------------
+// Neither: same API, every call says so.
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use stub::{
     adopt, current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named,
     pids_named, priority_class, process_memory, wait_exit, StudioJob,
 };
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod stub {
     use super::{Handoff, LaunchOptions, ProcessMemory, NEEDS_WINDOWS};
     use std::time::Duration;
@@ -1727,7 +1750,7 @@ mod tests {
         assert!(admit_ram(&room(&b, 6655, &[])).is_err());
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn off_windows_every_call_says_windows() {
         let e = launch(&LaunchOptions::new("/bin/true", vec![])).unwrap_err();
@@ -1735,5 +1758,12 @@ mod tests {
         assert!(free_ram_mb().unwrap_err().contains("need Windows"));
         assert!(sweep_orphans(&[]).unwrap_err().contains("need Windows"));
         assert!(default_versions_root().unwrap_err().contains("need Windows"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_launch_needs_a_record_folder() {
+        let e = launch(&LaunchOptions::new("/usr/bin/true", vec![])).unwrap_err();
+        assert!(e.contains("folder to record it in"), "{e}");
     }
 }

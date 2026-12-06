@@ -1,0 +1,174 @@
+//! The runner on macOS: `gate_mac` in gate's types (design `docs/design/mac-studios.md`). Each
+//! Studio has a holder process (`gate __hold`) that does what a job object does on Windows.
+
+use super::{Handoff, LaunchOptions, ProcessMemory, MB};
+use gate_mac::job::{self, Job, Launch};
+use gate_mac::record::Id;
+use gate_mac::sys;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
+
+const NOT_ON_A_MAC: &str = "gate doesn't do that on a Mac";
+
+static HOLDER: OnceLock<PathBuf> = OnceLock::new();
+
+/// Tests that run the supervisor in their own process: the gate program that holds Studios.
+#[doc(hidden)]
+pub fn set_holder_exe(exe: impl Into<PathBuf>) {
+    let _ = HOLDER.set(exe.into());
+}
+
+/// A hidden Studio. Dropping it ends the Studio, unless it was handed off.
+#[derive(Debug)]
+pub struct StudioJob {
+    job: Job,
+    desktop: String,
+}
+
+pub fn launch(opts: &LaunchOptions) -> Result<StudioJob, String> {
+    let holder = match HOLDER.get() {
+        Some(p) => p.clone(),
+        None => std::env::current_exe().map_err(|e| format!("gate can't find its own program: {e}"))?,
+    };
+    let arg = |a: &std::ffi::OsString| a.clone().into_string().map_err(|a| format!("{a:?} isn't text Studio can be given"));
+    let job = job::launch(&Launch {
+        exe: opts.exe.clone(),
+        args: opts.args.iter().map(arg).collect::<Result<_, _>>()?,
+        cwd: opts.cwd.clone(),
+        record_dir: opts.record_dir.clone(),
+        copy: opts.copy.clone(),
+        file: opts.file.clone(),
+        memory_cap_mb: opts.process_memory_cap_mb,
+        route: None,
+        holder,
+        version: env!("CARGO_PKG_VERSION").into(),
+    })?;
+    Ok(StudioJob { job, desktop: opts.desktop.clone() })
+}
+
+/// A Mac Studio is found through its record folder: [`super::adopt_in`].
+pub fn adopt(_h: &Handoff) -> Result<StudioJob, String> {
+    Err("a Studio on a Mac can only be taken over through its record folder".into())
+}
+
+pub fn adopt_from(h: &Handoff, record_dir: &Path) -> Result<StudioJob, String> {
+    let job = job::adopt(record_dir, Id { pid: h.pid, created: h.created })?;
+    Ok(StudioJob { job, desktop: h.desktop.clone() })
+}
+
+fn memory_of(pid: u32, bytes: u64) -> ProcessMemory {
+    ProcessMemory { pid, working_set_bytes: bytes, private_bytes: bytes }
+}
+
+impl StudioJob {
+    pub fn pid(&self) -> u32 {
+        self.job.pid()
+    }
+    pub fn desktop(&self) -> &str {
+        &self.desktop
+    }
+    /// The key of its record.
+    pub fn key(&self) -> &str {
+        self.job.key()
+    }
+    /// How often its window showed.
+    pub fn shown(&self) -> u32 {
+        self.job.shown()
+    }
+    /// Why its holder killed it, if it did on its own account.
+    pub fn ended_why(&self) -> Option<String> {
+        self.job.ended_why()
+    }
+    /// As of the holder's last look, up to half a second ago.
+    pub fn processes(&self) -> Result<Vec<u32>, String> {
+        Ok(self.job.processes())
+    }
+    pub fn memory(&self) -> Result<Vec<ProcessMemory>, String> {
+        Ok(self.job.memory().into_iter().map(|(pid, bytes)| memory_of(pid, bytes)).collect())
+    }
+    pub fn is_alive(&self) -> bool {
+        self.job.is_alive()
+    }
+    /// macOS has no CPU cap: Studio only runs at a lower priority.
+    pub fn cpu_cap_percent(&self) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
+    /// Does nothing (see [`StudioJob::cpu_cap_percent`]).
+    pub fn set_cpu_cap(&self, _pct: u32) -> Result<(), String> {
+        Ok(())
+    }
+    /// Of the processes that still run.
+    pub fn cpu_time(&self) -> Result<Duration, String> {
+        Ok(self.job.cpu_time())
+    }
+    pub fn exit_code(&self) -> Option<u32> {
+        self.job.exit_code()
+    }
+    pub fn exit_time(&self) -> Option<SystemTime> {
+        self.job.exit_time()
+    }
+    pub fn wait(&self, timeout: Duration) -> Option<u32> {
+        self.job.wait(timeout)
+    }
+    pub fn kill(&self) -> Result<(), String> {
+        self.job.kill()
+    }
+    pub fn kill_process(&self, pid: u32) -> Result<(), String> {
+        self.job.kill_process(pid)
+    }
+    pub fn hand_off(&self) -> Result<Handoff, String> {
+        self.job.hand_off()?;
+        Ok(Handoff { pid: self.job.pid(), created: self.job.created(), job_handle: 0, desktop: self.desktop.clone() })
+    }
+    pub fn take_back(&self, _h: &Handoff) -> Result<(), String> {
+        self.job.take_back()
+    }
+}
+
+pub fn wait_exit(pid: u32, timeout: Duration) -> bool {
+    sys::wait_exit(pid, timeout)
+}
+
+pub fn process_memory(pid: u32) -> Result<ProcessMemory, String> {
+    sys::footprint(pid).map(|b| memory_of(pid, b)).ok_or_else(|| format!("gate can't read the memory of process {pid}"))
+}
+
+pub fn free_ram_mb() -> Result<u64, String> {
+    Ok(sys::free_ram_bytes()? / MB)
+}
+
+pub fn total_ram_mb() -> Option<u64> {
+    Some(sys::total_ram_bytes()? / MB)
+}
+
+pub fn memory_pressure() -> bool {
+    !sys::pressure_normal()
+}
+
+pub fn priority_class(_pid: u32) -> Result<u32, String> {
+    Err(NOT_ON_A_MAC.into())
+}
+
+pub fn current_desktop_name() -> Result<String, String> {
+    Err(NOT_ON_A_MAC.into())
+}
+
+/// Always refused: on a Mac only a Studio that a record proves gate's is ended
+/// (`gate_mac::sweep`).
+pub fn kill_pid(_pid: u32) -> Result<(), String> {
+    Err(NOT_ON_A_MAC.into())
+}
+
+/// Always true, so that nothing that asks before a kill ever kills.
+pub fn has_window_on_this_desktop(_pid: u32) -> bool {
+    true
+}
+
+// Not answered before the sweep goes by records.
+pub fn list_processes_named(_exe_name: &str) -> Result<Vec<(u32, String)>, String> {
+    Err(NOT_ON_A_MAC.into())
+}
+pub fn pids_named(_exe_name: &str) -> Result<Vec<u32>, String> {
+    Err(NOT_ON_A_MAC.into())
+}
