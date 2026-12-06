@@ -3,8 +3,7 @@
 //! windowless GUI-subsystem program, started on a private desktop), listens on 127.0.0.1 only,
 //! and uses a temporary home, never ~/.gate.
 //!
-//! Every test is Windows-only so far; on a Mac the file compiles, so its tests can be opened one
-//! by one (design `docs/design/mac-studios.md`, section 11).
+//! Runs on Windows and on a Mac; what only a Mac has is in `tests/mac_studios.rs`.
 #![cfg(any(windows, target_os = "macos"))]
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
@@ -140,7 +139,6 @@ fn copy<'a>(list: &'a Value, id: &str) -> &'a Value {
 }
 
 #[test]
-#[cfg(windows)]
 fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     let home = tmp("serve");
     let dot = home.join(".gate");
@@ -154,7 +152,8 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     // a dead serve's state is reset at start
     c.set_state("c", CopyState::Up, Some(4)).unwrap();
 
-    // leftovers: one of an earlier serve's copies (killed), one gate-*.rbxl elsewhere (left alone)
+    // leftovers: one of an earlier serve's copies (killed; on a Mac only reported, since no record
+    // says gate started it), one gate-*.rbxl elsewhere (left alone)
     let mut old = stray(&dot.join("copies").join("old").join("gate-old.rbxl"));
     let mut elsewhere = stray(&home.join("elsewhere").join("gate-stray.rbxl"));
     let old_w = Watch::new(old.id());
@@ -163,8 +162,14 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     std::thread::sleep(Duration::from_millis(500));
 
     let mut serve = start_serve(&home);
-    assert!(old_w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the orphan copy Studio was swept");
+    if cfg!(windows) {
+        assert!(old_w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the orphan copy Studio was swept");
+    }
     assert!(!elsewhere_w.exited_within(Duration::from_millis(300)), "a gate-*.rbxl outside ~/.gate/copies is left alone");
+    if cfg!(target_os = "macos") {
+        assert!(!old_w.exited_within(Duration::from_millis(300)), "a Studio gate has no record of was killed");
+        let _ = old.kill();
+    }
     let _ = elsewhere.kill();
     let _ = elsewhere.wait();
     let _ = old.wait();
@@ -174,7 +179,9 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     assert_eq!(v["serve"], true);
     assert_eq!(copy(&v, "c")["state"], "down", "reset at serve start: {v}");
     assert_eq!(copy(&v, "b")["state"], "orphan", "its worktree is gone: {v}");
-    assert!(v["orphans"].as_array().unwrap().iter().any(|o| o["killed"] == true && o["gateCopy"] == true), "{v}");
+    let orphan = |file: &str| v["orphans"].as_array().unwrap().iter().find(|o| o["file"] == file).unwrap_or_else(|| panic!("no {file} in {v}"));
+    assert_eq!((orphan("gate-old.rbxl")["gateCopy"].as_bool(), orphan("gate-old.rbxl")["killed"].as_bool()), (Some(true), Some(cfg!(windows))), "{v}");
+    assert_eq!((orphan("gate-stray.rbxl")["gateCopy"].as_bool(), orphan("gate-stray.rbxl")["killed"].as_bool()), (Some(false), Some(false)), "{v}");
 
     // up: booting (ready needs the plugin), the fake runs hidden, again is a no-op
     let (code, v) = serve.gate(&["studio", "up", "a"]);
@@ -230,10 +237,19 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     // a Studio gate didn't start holding the file (its lock file) is refused
     let lock = gate::copies::lock_file(&c.file("b"));
     std::fs::write(&lock, b"").unwrap();
+    // on a Mac the lock alone isn't enough: a Studio must really have the file
+    let mut person = cfg!(target_os = "macos").then(|| stray(&c.file("b")));
     let (code, v) = serve.gate(&["studio", "up", "b"]);
     assert_eq!(code, 1);
     assert!(v["error"].as_str().unwrap().contains("another Studio"), "{v}");
-    std::fs::remove_file(&lock).unwrap();
+    if let Some(p) = &mut person {
+        let _ = p.kill();
+        let _ = p.wait();
+        let (code, v) = serve.gate(&["studio", "up", "b"]);
+        assert_eq!(code, 0, "a lock nobody holds blocked the copy: {v}");
+        assert_eq!(serve.gate(&["studio", "down", "b"]).0, 0);
+    }
+    let _ = std::fs::remove_file(&lock);
 
     // copy rm stops the Studio through serve, then deletes
     let (code, v) = serve.gate(&["copy", "rm", "a"]);
@@ -270,16 +286,22 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The fake, for a supervisor in this test's own process: on a Mac the holder is the gate program.
+fn supervised_fake() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    gate::runner::set_holder_exe(env!("CARGO_BIN_EXE_gate"));
+    fake_studio()
+}
+
 fn in_process(home: &Path, budget: Budget, free: Arc<AtomicU64>) -> Studios {
     let free_ram: gate::studios::FreeRam = Arc::new(move || Ok(free.load(Ordering::Relaxed)));
     let mut cfg = Config::new(budget, free_ram);
-    cfg.exe = Some(fake_studio());
+    cfg.exe = Some(supervised_fake());
     cfg.desktop = TEST_DESKTOP.into();
     Studios::new(Copies::new(home), cfg)
 }
 
 #[test]
-#[cfg(windows)]
 fn watchdog_stops_idle_copies_when_ram_runs_low_and_admission_counts_ram() {
     let home = tmp("watchdog").join(".gate");
     let c = Copies::new(&home);
@@ -332,7 +354,6 @@ fn watchdog_stops_idle_copies_when_ram_runs_low_and_admission_counts_ram() {
 /// A copy adopted from a handover is the watchdog's like any other: under low RAM the new
 /// supervisor stops it (its job came back with kill-on-close).
 #[test]
-#[cfg(windows)]
 fn the_watchdog_stops_an_adopted_copy_when_ram_runs_low() {
     let home = tmp("adopt-watchdog").join(".gate");
     let c = Copies::new(&home);
@@ -370,7 +391,6 @@ fn the_watchdog_stops_an_adopted_copy_when_ram_runs_low() {
 /// keeps one that is playing, one that was just edited, and one running a multiplayer test (a
 /// second Studio process in its job), whose test processes go instead.
 #[test]
-#[cfg(windows)]
 fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     let home = tmp("activity").join(".gate");
     let c = Copies::new(&home);
@@ -416,7 +436,7 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     assert_eq!(p["idleSecs"], 0, "{p}");
     let t = copy("test");
     assert_eq!((t["testProcesses"].as_u64(), t["lastActivity"].as_str()), (Some(1), Some("multiplayer test")), "{t}");
-    assert_eq!(t["cpuCapPercent"], 12, "the default cap is on the job: {t}");
+    assert_eq!(t["cpuCapPercent"], if cfg!(windows) { json!(12) } else { Value::Null }, "the default cap is on the job: {t}");
     assert!(t["cpuSecs"].is_number(), "{t}");
     st.play_ended("play");
     assert_eq!(st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == "play").unwrap()["playing"], false);
@@ -447,7 +467,6 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
 /// gets it put back; a change the person's own Studio made while the copy ran is kept. Uses a
 /// temporary folder for `%LOCALAPPDATA%\Roblox`, never the real one.
 #[test]
-#[cfg(windows)]
 fn copies_closing_never_change_the_persons_studio_settings() {
     let home = tmp("settings").join(".gate");
     let roblox = home.parent().unwrap().join("roblox");
@@ -462,7 +481,7 @@ fn copies_closing_never_change_the_persons_studio_settings() {
     let free = Arc::new(AtomicU64::new(64 * 1024));
     let free_ram: gate::studios::FreeRam = Arc::new(move || Ok(free.load(Ordering::Relaxed)));
     let mut cfg = Config::new(Budget::default(), free_ram);
-    cfg.exe = Some(fake_studio());
+    cfg.exe = Some(supervised_fake());
     cfg.desktop = TEST_DESKTOP.into();
     cfg.roblox_dir = Some(roblox.clone());
     let st = Studios::new(Copies::new(&home), cfg);
@@ -520,7 +539,6 @@ fn copies_closing_never_change_the_persons_studio_settings() {
 /// to a Studio's size yet (12-05: admission only at start let Studios grow past the budget);
 /// it goes once free RAM covers that growth too.
 #[test]
-#[cfg(windows)]
 fn a_booting_studio_holds_its_ram_for_admission() {
     let home = tmp("reserve").join(".gate");
     let c = Copies::new(&home);
@@ -564,7 +582,6 @@ fn a_booting_studio_holds_its_ram_for_admission() {
 /// refusal says it waits for memory with the numbers, and `budget` shows the measurement and how
 /// many more fit; the start goes once free RAM covers it.
 #[test]
-#[cfg(windows)]
 fn studio_up_waits_for_memory_measured_from_running_studios() {
     let home = tmp("measured").join(".gate");
     let c = Copies::new(&home);
@@ -610,7 +627,6 @@ fn studio_up_waits_for_memory_measured_from_running_studios() {
 /// every pass); below the hard floor the test Studios go, newest first, the copy in use never;
 /// RAM back above the floor is said too.
 #[test]
-#[cfg(windows)]
 fn below_the_hard_floor_the_newest_test_studio_goes_and_serve_warns() {
     let home = tmp("hardfloor").join(".gate");
     let c = Copies::new(&home);
@@ -696,7 +712,6 @@ fn below_the_hard_floor_the_newest_test_studio_goes_and_serve_warns() {
 /// has, it prints what it waits for (memory, with the numbers) and gives up after --wait-secs
 /// with the same reason; `gate copy list` shows the memory line (room for 0 more).
 #[test]
-#[cfg(windows)]
 fn studio_up_wait_says_it_waits_for_memory() {
     let home = tmp("waitmem");
     let dot = home.join(".gate");
@@ -728,7 +743,8 @@ fn studio_up_wait_says_it_waits_for_memory() {
     assert!(text.contains("of 3 copy Studios running (the ceiling)") && text.contains("room for 0 more copy Studios now"), "{text}");
     let (code, v) = serve.gate(&["copy", "list"]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!((v["budget"]["fits"].as_u64(), v["budget"]["hardFloorMb"].as_u64()), (Some(0), Some(4096)), "{v}");
+    assert_eq!(v["budget"]["fits"].as_u64(), Some(0), "{v}");
+    assert_eq!(v["budget"]["hardFloorMb"].as_u64(), Some(gate::runner::default_budget().hard_floor_mb), "{v}");
     drop(serve);
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -736,7 +752,6 @@ fn studio_up_wait_says_it_waits_for_memory() {
 /// `gate studio up --wait` against an in-process serve whose free RAM the test sets: it waits
 /// for the slot, says when the reason turns to memory, and starts once memory frees.
 #[test]
-#[cfg(windows)]
 fn studio_up_wait_starts_once_memory_frees() {
     use std::io::BufRead;
     let home = tmp("waitfree");
@@ -812,7 +827,6 @@ fn studio_up_wait_starts_once_memory_frees() {
 /// seconds, live W4a test 12-04): the copy never looks down in between, and a plugin that begins
 /// then makes it up. A second timeout is final, with the log since the first launch.
 #[test]
-#[cfg(windows)]
 fn a_boot_timeout_retries_the_boot_once() {
     let home = tmp("bootretry").join(".gate");
     let logs = home.join("logs");
@@ -822,7 +836,7 @@ fn a_boot_timeout_retries_the_boot_once() {
     register(&c, "dead", None);
     let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
     let mut cfg = Config::new(Budget::default(), free_ram);
-    cfg.exe = Some(fake_studio());
+    cfg.exe = Some(supervised_fake());
     cfg.desktop = TEST_DESKTOP.into();
     cfg.boot_timeout = Duration::from_millis(600);
     cfg.log_dir = Some(logs.clone());
@@ -892,7 +906,6 @@ fn begin_place(port: u16, place: u64) -> (u16, Value) {
 }
 
 #[test]
-#[cfg(windows)]
 fn a_project_added_to_a_running_serve_is_served_at_once_and_kept() {
     let home = tmp("add");
     let project = |name: &str, places: &str| {
@@ -958,7 +971,7 @@ fn a_project_added_to_a_running_serve_is_served_at_once_and_kept() {
     let saved: Value = serde_json::from_slice(&std::fs::read(&saved_file).unwrap()).unwrap();
     let list = saved["projects"].as_array().unwrap();
     assert_eq!(list.len(), 3, "{saved}");
-    assert!(list.iter().any(|p| p["project"].as_str().unwrap().to_lowercase().ends_with("lobby\\default.project.json") && p["places"] == json!([4])), "{saved}");
+    assert!(list.iter().any(|p| p["project"].as_str().unwrap().to_lowercase().replace('\\', "/").ends_with("lobby/default.project.json") && p["places"] == json!([4])), "{saved}");
 
     // A plain restart on the same port (no --project; its folder's default.project.json and the
     // saved ones are served).
@@ -1022,7 +1035,6 @@ fn a_project_added_to_a_running_serve_is_served_at_once_and_kept() {
 }
 
 #[test]
-#[cfg(windows)]
 fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     let home = tmp("handover");
     let dot = home.join(".gate");
@@ -1074,7 +1086,7 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     };
     let gc_w = Watch::new(gc_pid);
     let (_, v) = first.gate(&["copy", "list"]);
-    assert_eq!((copy(&v, "a")["state"].as_str(), copy(&v, "a")["cpuCapPercent"].as_u64()), (Some("up"), Some(12)), "{v}");
+    assert_eq!((copy(&v, "a")["state"].as_str(), copy(&v, "a")["cpuCapPercent"].as_u64()), (Some("up"), cfg!(windows).then_some(12)), "{v}");
     assert_eq!(copy(&v, "a")["firstPush"]["state"], "skipped", "{v}");
 
     // Stop for an upgrade: serve exits by itself, the copy and its child live on.
@@ -1097,7 +1109,7 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     let ca = copy(&v, "a");
     assert_eq!(
         (ca["state"].as_str(), ca["pid"].as_u64(), ca["adopted"].as_bool(), ca["cpuCapPercent"].as_u64(), ca["processes"].as_u64()),
-        (Some("up"), Some(pid), Some(true), Some(30), Some(2)),
+        (Some("up"), Some(pid), Some(true), cfg!(windows).then_some(30), Some(2)),
         "{v}"
     );
     assert_eq!(ca["firstPush"]["state"], "skipped", "the first push went across: {v}");

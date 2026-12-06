@@ -111,6 +111,8 @@ fn start(home: &Path, project: Option<&Path>, with_copies: bool, tweak: impl FnO
     if with_copies {
         let budget = Budget { min_free_after_launch_mb: 0, launch_estimate_mb: 0, ..Budget::default() };
         let mut cfg = Config::new(budget, Arc::new(|| Ok(64 * 1024)));
+        #[cfg(target_os = "macos")]
+        gate::runner::set_holder_exe(env!("CARGO_BIN_EXE_gate"));
         cfg.exe = Some(fake_studio());
         cfg.desktop = TEST_DESKTOP.into();
         cfg.watchdog_every = Duration::from_millis(100);
@@ -408,7 +410,7 @@ fn pushes_go_to_the_worktrees_copy_and_shared_only_when_asked() {
 }
 
 #[test]
-#[cfg(windows)] // starts hidden Studios, which gate does only on Windows
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
 fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     let home = temp_home("life");
     let (wt, project) = worktree(&home);
@@ -434,6 +436,8 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     let v = up("boot");
     assert_eq!(v["state"], "booting");
     let boot_pid = v["pid"].as_u64().unwrap() as u32;
+    let fake_runs = |pid: u32| gate::runner::list_processes_named(&format!("gate-fake-studio{}", std::env::consts::EXE_SUFFIX)).unwrap().iter().any(|(p, _)| *p == pid);
+    assert!(fake_runs(boot_pid), "the check below sees a running fake");
     let lines: String = (0..20).map(|i| format!("log line {i}\n")).collect();
     std::fs::write(home.join("logs").join("studio_x_last.log"), lines).unwrap();
     // an older plugin in it begins and is refused: nobody sees that in a hidden Studio, so the
@@ -468,7 +472,7 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     assert!(k.contains("boot timeout") && k.contains("log line 19") && k.contains("log line 5") && !k.contains("log line 4
 "), "{k}");
     assert!(k.contains("refused") && k.contains("protocol 5") && k.contains("gate plugin install"), "{k}");
-    assert!(!gate::runner::list_processes_named(&format!("gate-fake-studio{}", std::env::consts::EXE_SUFFIX)).unwrap().iter().any(|(p, _)| *p == boot_pid));
+    assert!(!fake_runs(boot_pid));
     // the live copy kept its heartbeat, so it isn't stuck
     assert_eq!(copy_of(&l, "live")["state"], "up", "{l}");
 
@@ -546,7 +550,7 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
 /// plugin in Play's server DataModel posts `/gate/activity`; each resets the copy's idle time,
 /// so under low RAM the watchdog stops only the copy that reported nothing.
 #[test]
-#[cfg(windows)] // starts hidden Studios, which gate does only on Windows
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
 fn reported_play_and_edits_keep_copies_from_idling() {
     let home = temp_home("activity");
     let c = Copies::new(&home.join(".gate"));

@@ -3,9 +3,9 @@
 //! desktop) and a thread playing the test place's Gate plugin: it begins as the test copy,
 //! applies the push, and answers the `test` op with a result the way the run-mode plugin does.
 //! Never real Studio; a temporary home, never ~/.gate.
-//! Tests that start a hidden Studio run only on Windows (gate starts them only there); the
-//! rest run everywhere, so their Windows-only helpers go unused elsewhere.
-#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+//! Tests that start a hidden Studio run only on Windows and on a Mac (gate starts them only
+//! there); the rest run everywhere, so their helpers go unused elsewhere.
+#![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code, unused_imports))]
 
 use gate::copies::Copies;
 use gate::runner::Budget;
@@ -90,6 +90,8 @@ fn start(home: &Path, tweak: impl FnOnce(&mut Config)) -> Running {
     let mut g = Gate::new(None, vec![], vec![], Duration::from_millis(100), false);
     let budget = Budget { min_free_after_launch_mb: 0, launch_estimate_mb: 0, ..Budget::default() };
     let mut cfg = Config::new(budget, Arc::new(|| Ok(64 * 1024)));
+    #[cfg(target_os = "macos")]
+    gate::runner::set_holder_exe(env!("CARGO_BIN_EXE_gate"));
     cfg.exe = Some(fake_studio());
     cfg.desktop = TEST_DESKTOP.into();
     cfg.watchdog_every = Duration::from_millis(100);
@@ -247,7 +249,7 @@ fn passing() -> Value {
 }
 
 #[test]
-#[cfg(windows)] // starts hidden Studios, which gate does only on Windows
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
 fn a_passing_run_builds_the_test_place_and_cleans_up() {
     let home = temp_home("pass");
     let proj = project(&home, RUNTIME);
@@ -313,7 +315,7 @@ fn wait_until_fakes_gone(r: &Running, id: &str) {
 }
 
 #[test]
-#[cfg(windows)] // starts hidden Studios, which gate does only on Windows
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
 fn failures_exit_2_and_errors_exit_1() {
     let home = temp_home("fail");
     let proj = project(&home, RUNTIME);
@@ -376,7 +378,7 @@ fn failures_exit_2_and_errors_exit_1() {
 }
 
 #[test]
-#[cfg(windows)] // starts hidden Studios, which gate does only on Windows
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
 fn boot_timeout_and_full_budget_exit_1() {
     let home = temp_home("boot");
     let proj = project(&home, RUNTIME);
@@ -415,7 +417,7 @@ fn boot_timeout_and_full_budget_exit_1() {
 /// with test Studios nobody could stop): the run ends at once, exit 1, with the reason and what
 /// to do, not at its --timeout.
 #[test]
-#[cfg(windows)] // starts hidden Studios, which gate does only on Windows
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
 fn a_test_studio_stopped_below_the_hard_floor_fails_the_run_with_the_reason() {
     let home = temp_home("hardfloor");
     let proj = project(&home, RUNTIME);
@@ -444,7 +446,7 @@ fn a_test_studio_stopped_below_the_hard_floor_fails_the_run_with_the_reason() {
 /// `gate test --wait` with RAM short: the run is `waiting`, with what for (memory, the
 /// numbers), and goes on once memory frees; the finished run carries no `waiting`.
 #[test]
-#[cfg(windows)] // starts hidden Studios, which gate does only on Windows
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
 fn a_run_with_wait_waits_for_memory_and_says_so() {
     let home = temp_home("waitmem");
     let proj = project(&home, RUNTIME);
@@ -484,7 +486,7 @@ fn a_run_with_wait_waits_for_memory_and_says_so() {
 /// Test Studios take no copy slot: with every slot taken (here maxStudios 0) a run still goes,
 /// and the budget counts it apart from copies while it runs.
 #[test]
-#[cfg(windows)] // starts hidden Studios, which gate does only on Windows
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
 fn test_studios_take_no_copy_slot() {
     let home = temp_home("noslot");
     let proj = project(&home, RUNTIME);

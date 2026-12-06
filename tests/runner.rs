@@ -1,9 +1,9 @@
-//! The runner's Windows path, end to end, with `examples/gate-fake-studio.rs` standing in for
+//! The runner, end to end, with `examples/gate-fake-studio.rs` standing in for
 //! Studio. Never starts Studio and never shows a window: the fake is a windowless GUI-subsystem
 //! program on a private desktop.
 //!
-//! Every test is Windows-only so far; on a Mac the file compiles, so its tests can be opened one
-//! by one (design `docs/design/mac-studios.md`, section 11).
+//! Runs on Windows and on a Mac, except the tests of what only Windows has (desktops, CPU caps,
+//! commit caps). What only a Mac has is in `tests/mac_studios.rs`.
 #![cfg(any(windows, target_os = "macos"))]
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
@@ -35,6 +35,8 @@ fn records() -> PathBuf {
 
 /// `exe args` on the test desktop, recorded in [`records`].
 fn options(exe: impl Into<PathBuf>, args: Vec<OsString>) -> LaunchOptions {
+    #[cfg(target_os = "macos")]
+    runner::set_holder_exe(env!("CARGO_BIN_EXE_gate"));
     let mut opts = LaunchOptions::new(exe, args);
     opts.desktop = TEST_DESKTOP.into();
     opts.record_dir = Some(records());
@@ -126,7 +128,6 @@ fn the_per_process_memory_cap_refuses_a_big_commit() {
 }
 
 #[test]
-#[cfg(windows)]
 fn under_the_cap_memory_is_committed_and_reported() {
     let dir = scratch("mem");
     let file = dir.join("r.txt");
@@ -140,7 +141,6 @@ fn under_the_cap_memory_is_committed_and_reported() {
 }
 
 #[test]
-#[cfg(windows)]
 fn wait_and_exit_code() {
     let job = launch_fake(&["--sleep-ms", "100"], Some(256));
     assert_eq!(job.wait(Duration::from_secs(20).mul_f64(scale())), Some(0));
@@ -183,7 +183,6 @@ fn the_cpu_cap_holds_a_busy_job_to_its_share() {
 }
 
 #[test]
-#[cfg(windows)]
 fn kill_process_only_touches_its_own_job() {
     let dir = scratch("killone");
     let (me, gc) = (dir.join("me.txt"), dir.join("gc.txt"));
@@ -209,7 +208,6 @@ fn kill_process_only_touches_its_own_job() {
 }
 
 #[test]
-#[cfg(windows)]
 fn orphan_sweep_reads_command_lines_and_skips_held_pids() {
     let dir = scratch("orphan");
     let file = dir.join("r.txt");
@@ -231,7 +229,6 @@ fn orphan_sweep_reads_command_lines_and_skips_held_pids() {
 }
 
 #[test]
-#[cfg(windows)]
 fn free_ram_is_plausible() {
     let free = runner::free_ram_mb().unwrap();
     assert!(free > 0 && free < 16 * 1024 * 1024, "{free}");
@@ -260,7 +257,6 @@ fn window_check_sees_the_persons_screen_only() {
 }
 
 #[test]
-#[cfg(windows)]
 fn a_handed_off_job_outlives_its_holder_and_is_adopted_whole() {
     let dir = scratch("handoff");
     let (me, gc) = (dir.join("me.txt"), dir.join("gc.txt"));
@@ -295,10 +291,12 @@ fn a_handed_off_job_outlives_its_holder_and_is_adopted_whole() {
     let mut want = vec![h.pid, gc_pid];
     want.sort();
     assert_eq!(pids, want);
-    assert_eq!(job.cpu_cap_percent().unwrap(), Some(7), "the CPU cap went across");
-    job.set_cpu_cap(9).unwrap();
-    assert_eq!(job.cpu_cap_percent().unwrap(), Some(9));
-    assert_eq!(runner::priority_class(gc_pid).unwrap(), BELOW_NORMAL_PRIORITY);
+    if cfg!(windows) {
+        assert_eq!(job.cpu_cap_percent().unwrap(), Some(7), "the CPU cap went across");
+        job.set_cpu_cap(9).unwrap();
+        assert_eq!(job.cpu_cap_percent().unwrap(), Some(9));
+        assert_eq!(runner::priority_class(gc_pid).unwrap(), BELOW_NORMAL_PRIORITY);
+    }
     // The Studio's own handle is gone: adopting twice fails.
     assert!(runner::adopt_in(&h, &records()).is_err(), "the job handle was left inside the Studio");
 
