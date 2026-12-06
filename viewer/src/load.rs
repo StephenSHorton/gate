@@ -1,0 +1,268 @@
+//! Reading model and place files (design section 1, `<file>`): the format comes from the
+//! header (`<roblox!` binary, `<roblox` XML), never the extension; model vs place from the
+//! root's children (services or not). Read-only: nothing here ever writes a file.
+//!
+//! Properties the decoders can't read are skipped by them and reported only through `log`;
+//! [`load_bytes`] collects those into [`Loaded::warnings`] instead of failing the file.
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::sync::Once;
+
+use rbx_dom_weak::WeakDom;
+use serde::Serialize;
+
+/// How the file was encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Format {
+    Binary,
+    Xml,
+}
+
+/// A model (any instances) or a place (services at the root).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Model,
+    Place,
+}
+
+/// A decoded file. The `dom`'s root is rbx-dom's own placeholder; the file's roots are its
+/// children.
+pub struct Loaded {
+    pub dom: WeakDom,
+    pub format: Format,
+    pub kind: Kind,
+    /// Properties or chunks the decoder skipped, one line each (never a failure).
+    pub warnings: Vec<String>,
+}
+
+/// Why a file couldn't be read at all. The message says what to do next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadError(pub String);
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// Reads and decodes a file.
+pub fn load_path(path: &Path) -> Result<Loaded, LoadError> {
+    let bytes = std::fs::read(path).map_err(|e| LoadError(format!("can't read {}: {e}", path.display())))?;
+    load_bytes(&bytes).map_err(|e| LoadError(format!("{}: {}", path.display(), e.0)))
+}
+
+/// The format from the first bytes, or None when it's no Roblox file.
+pub fn sniff(bytes: &[u8]) -> Option<Format> {
+    if bytes.starts_with(b"<roblox!") {
+        return Some(Format::Binary);
+    }
+    let trim = |r: &[u8]| r.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(r.len());
+    let rest = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let mut rest = &rest[trim(rest)..];
+    // One XML declaration (`<?xml version="1.0" encoding="utf-8"?>`) may come first.
+    if rest.starts_with(b"<?xml") {
+        let end = rest.windows(2).position(|w| w == b"?>")?;
+        rest = &rest[end + 2..];
+        rest = &rest[trim(rest)..];
+    }
+    match rest.strip_prefix(b"<roblox") {
+        Some(after) if after.first().is_some_and(|b| b.is_ascii_whitespace() || *b == b'>') => Some(Format::Xml),
+        _ => None,
+    }
+}
+
+/// Decodes a file's bytes.
+pub fn load_bytes(bytes: &[u8]) -> Result<Loaded, LoadError> {
+    let format = sniff(bytes).ok_or_else(|| {
+        LoadError("not a Roblox model or place file (no `<roblox!` or `<roblox` header); open a .rbxm, .rbxmx, .rbxl or .rbxlx".into())
+    })?;
+    let (dom, warnings) = collect_warnings(|| match format {
+        Format::Binary => rbx_binary::from_reader(bytes).map_err(|e| e.to_string()),
+        Format::Xml => {
+            // Keep properties newer than rbx_xml's database rather than dropping them silently.
+            let opts = rbx_xml::DecodeOptions::new().property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
+            rbx_xml::from_reader(bytes, opts).map_err(|e| e.to_string())
+        }
+    });
+    let what = match format {
+        Format::Binary => "binary",
+        Format::Xml => "XML",
+    };
+    let dom = dom.map_err(|e| LoadError(format!("can't decode this {what} file: {e}; check it opens in Studio")))?;
+    let kind = kind_of(&dom);
+    Ok(Loaded { dom, format, kind, warnings })
+}
+
+/// Place when any root is a service (by the reflection database's `Service` tag).
+pub fn kind_of(dom: &WeakDom) -> Kind {
+    let db = rbx_reflection_database::get().ok();
+    let place = dom.root().children().iter().filter_map(|r| dom.get_by_ref(*r)).any(|inst| {
+        inst.class == "Workspace"
+            || db
+                .and_then(|db| db.classes.get(inst.class.as_str()))
+                .is_some_and(|c| c.tags.contains(&rbx_reflection::ClassTag::Service))
+    });
+    if place {
+        Kind::Place
+    } else {
+        Kind::Model
+    }
+}
+
+// The decoders log what they skip (`log::warn!`). A process-wide logger hands each record to
+// the thread that is loading, so parallel loads (and parallel tests) keep their own lines.
+
+thread_local! {
+    static SINK: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+struct Collector;
+
+impl log::Log for Collector {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Warn
+    }
+    fn log(&self, r: &log::Record) {
+        if r.level() <= log::Level::Warn {
+            SINK.with(|s| {
+                if let Some(v) = s.borrow_mut().as_mut() {
+                    v.push(r.args().to_string());
+                }
+            });
+        }
+    }
+    fn flush(&self) {}
+}
+
+static COLLECTOR: Collector = Collector;
+static INSTALL: Once = Once::new();
+
+fn collect_warnings<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    INSTALL.call_once(|| {
+        // Another logger already set (a host binary): warnings then just aren't collected.
+        if log::set_logger(&COLLECTOR).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+    });
+    SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let lines = SINK.with(|s| s.borrow_mut().take()).unwrap_or_default();
+    (out, lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    fn binary(classes: &[&str]) -> Vec<u8> {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let refs: Vec<_> = classes.iter().map(|c| dom.insert(root, InstanceBuilder::new(*c).with_name(*c))).collect();
+        let mut out = vec![];
+        rbx_binary::to_writer(&mut out, &dom, &refs).unwrap();
+        out
+    }
+
+    #[test]
+    fn load_sniffs_header_not_extension() {
+        assert_eq!(sniff(b"<roblox!\x89\xff"), Some(Format::Binary));
+        assert_eq!(sniff(b"\xEF\xBB\xBF  \n<roblox version=\"4\">"), Some(Format::Xml));
+        assert_eq!(sniff(b"<roblox>"), Some(Format::Xml));
+        assert_eq!(sniff(b"<robloxian>"), None);
+        assert_eq!(sniff(b"PK\x03\x04"), None);
+        let err = load_bytes(b"hello").err().unwrap();
+        assert!(err.0.contains("not a Roblox model or place file"), "{err}");
+    }
+
+    #[test]
+    fn load_xml_with_declaration_first() {
+        let decl = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
+        assert_eq!(sniff(b"<?xml version=\"1.0\"?><roblox version=\"4\">"), Some(Format::Xml));
+        assert_eq!(sniff(b"\xEF\xBB\xBF<?xml version=\"1.0\"?>\r\n  <roblox>"), Some(Format::Xml));
+        assert_eq!(sniff(b"<?xml version=\"1.0\"?><html>"), None);
+        assert_eq!(sniff(b"<?xml version=\"1.0\""), None, "an unclosed declaration");
+        let mut bytes = decl.to_vec();
+        bytes.extend_from_slice(br#"<roblox version="4"><Item class="Part" referent="RBX0"><Properties>
+            <string name="Name">P</string></Properties></Item></roblox>"#);
+        let l = load_bytes(&bytes).unwrap();
+        assert_eq!((l.format, l.kind), (Format::Xml, Kind::Model));
+        assert_eq!(l.dom.get_by_ref(l.dom.root().children()[0]).unwrap().name, "P");
+    }
+
+    #[test]
+    fn load_model_vs_place_from_roots() {
+        let model = load_bytes(&binary(&["Model", "Part"])).unwrap();
+        assert_eq!((model.format, model.kind), (Format::Binary, Kind::Model));
+        let place = load_bytes(&binary(&["Workspace", "Lighting", "ReplicatedStorage"])).unwrap();
+        assert_eq!(place.kind, Kind::Place);
+        // A Folder named like a service is still a model.
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let f = dom.insert(root, InstanceBuilder::new("Folder").with_name("Workspace"));
+        let mut out = vec![];
+        rbx_binary::to_writer(&mut out, &dom, &[f]).unwrap();
+        assert_eq!(load_bytes(&out).unwrap().kind, Kind::Model);
+        // XML the same way.
+        let mut xml = vec![];
+        let place_dom = load_bytes(&binary(&["Workspace"])).unwrap().dom;
+        rbx_xml::to_writer_default(&mut xml, &place_dom, place_dom.root().children()).unwrap();
+        let x = load_bytes(&xml).unwrap();
+        assert_eq!((x.format, x.kind), (Format::Xml, Kind::Place));
+    }
+
+    #[test]
+    fn load_truncated_file_is_an_error_not_a_panic() {
+        let b = binary(&["Model"]);
+        let err = load_bytes(&b[..b.len() / 2]).err().unwrap();
+        assert!(err.0.contains("can't decode this binary file"), "{err}");
+    }
+
+    #[test]
+    fn load_decoder_log_warnings_are_collected_per_thread() {
+        let ((), lines) = collect_warnings(|| {
+            log::warn!("skipped Part.Foo");
+            log::info!("not a warning");
+        });
+        assert_eq!(lines, vec!["skipped Part.Foo".to_string()]);
+        // Outside a load nothing is kept, and another thread's load keeps its own lines.
+        log::warn!("stray");
+        let other = std::thread::spawn(|| collect_warnings(|| log::warn!("other thread")).1).join().unwrap();
+        assert_eq!(other, vec!["other thread".to_string()]);
+        assert!(collect_warnings(|| ()).1.is_empty());
+    }
+
+    #[test]
+    fn load_unknown_xml_value_type_is_a_warning_not_a_failure() {
+        // A value element of a type rbx_xml doesn't know: the property is skipped, the file
+        // loads, and the decoder's line becomes a warning.
+        let xml = br#"<roblox version="4"><Item class="Part" referent="RBX0"><Properties>
+            <string name="Name">P</string>
+            <QuantumFlux name="Flux"><A>1</A></QuantumFlux>
+        </Properties></Item></roblox>"#;
+        let l = load_bytes(xml).unwrap();
+        let p = l.dom.get_by_ref(l.dom.root().children()[0]).unwrap();
+        assert_eq!(p.name, "P");
+        assert_eq!(l.warnings.len(), 1, "{:?}", l.warnings);
+        assert!(l.warnings[0].contains("QuantumFlux") && l.warnings[0].contains("Part.Flux"), "{:?}", l.warnings);
+    }
+
+    #[test]
+    fn load_unknown_xml_property_is_kept_and_no_failure() {
+        let xml = br#"<roblox version="4"><Item class="Part" referent="RBX0"><Properties>
+            <string name="Name">P</string>
+            <float name="SomePropertyFromTheFuture">2</float>
+            <Vector3 name="size"><X>2</X><Y>3</Y><Z>4</Z></Vector3>
+        </Properties></Item></roblox>"#;
+        let l = load_bytes(xml).unwrap();
+        assert_eq!(l.kind, Kind::Model);
+        let p = l.dom.get_by_ref(l.dom.root().children()[0]).unwrap();
+        assert_eq!(p.name, "P");
+        assert!(p.properties.contains_key(&rbx_dom_weak::ustr("Size")), "{:?}", p.properties.keys().collect::<Vec<_>>());
+    }
+}

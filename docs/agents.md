@@ -33,6 +33,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate world adopt <unit> --shared [--place <id>] [--project <file>] [--json] [--port]` | Take over a declared unit that is already in the shared place but no land of this repo put there (a land refuses it, naming this command): under the land lease, mark it there and give it ids, write what the place holds into `world/units/<id>.rbxm` and its sidecars, commit that (the world folder only) on the current branch and stamp it in the place's landed record, so the next land merges from it. Needs a landed record (`gate land --init --code-only` first) and a world folder with nothing uncommitted, and refuses a unit already stamped. Merge the adopt commit into `main` before the next land: until then that land refuses the unit. Writes ids into the shared place: with the person's yes. JSON: `{placeId, unit, stamp, commit, warnings, exitCode}`. |
 | `gate world textconv <file>` | A unit file as text: git's diff driver for `world/**/*.rbxm` (set up by `add`/`pull`). |
 | `gate skill install [--path <dir>] [--json]` | Write the `roblox-gate` agent skill (`SKILL.md` and `scripts/`) into `~/.claude/skills/roblox-gate` (or `--path`). Files already current are left alone; other files in the folder are kept. |
+| `gate view <file> --shots <dir> \| --shot <out.png> \| --info [--json]` | Render a model or place file to PNGs without a window, or just count it; read-only, no serve. See "Seeing what you built". (`gate view <file>` opens a window for a person; `--register`/`--unregister`/`--status` are the person's file association, never an agent's.) |
 
 Rules of thumb:
 
@@ -402,6 +403,64 @@ After the guard, `gate land` reads every declared unit whose file, path or refer
 - `gate world status`/`diff` show `owned` per unit.
 - **Raise `GateMinGate` to 0.6.0 in a place whose project has properties or data files** (`$properties`, `$attributes`, meta `properties`/`attributes`, `.txt`, `.json`, `.model.json`; `gate land --min-gate 0.6.0`, once every PC that pushes or lands there runs 0.6.0 or newer; the person's call). A gate before 0.6.0 doesn't know those files: it deletes the scripts gate made for `.json` files and leaves properties alone, and the next newer land puts them back. Until then `gate land` warns ("the project delivers properties or data files ...").
 - **Raise `GateMinGate` to 0.6.0 in a place that uses world lands** (`gate land --min-gate 0.6.0`, once every PC that pushes or lands there runs 0.6.0 or newer; the person's call, as below). The stamps live in the record's `world` field, which gate 0.4.0 doesn't know: a land with 0.4.0 rewrites the record without them, and the next land of a newer gate then refuses every unit as not gate's. Gate 0.5.0 (owned units landed whole) reads a merged unit's stamp as "nobody edited it" and lands it whole over the live edits the merge kept, and drops other units' stamps. `GateMinGate` 0.6.0 keeps both out; while a place's `GateMinGate` is lower, a land with world units warns (`warnings`).
+
+## Seeing what you built
+
+`gate view` renders a model or place file to PNGs without a window (design `docs/design/viewer.md`), so you can look at what you built. Needs `gate-view` next to `gate` (it is in the release zip). It only reads the file: it never talks to serve, Studio or a place.
+
+The usual loop, for a world unit you built in your copy:
+
+```
+gate world pull harbor && gate view world/units/harbor.rbxm --shots out --json
+```
+
+Then read `out/iso.png`, `out/front.png` and `out/top.png`. `gate place download` output (`<placeId>.rbxl`) works the same way.
+
+| Command | What it does |
+|---|---|
+| `gate view <file> --shots <dir> [--views iso,front,top,...] [--size 1024x768] [--focus <path>] [--hide <path>]... [--adapter auto\|hardware\|software] [--json]` | One load, several views, `<dir>/<view>.png` each (default views `iso,front,top`). Use this for more than one picture: each process start costs seconds on a busy PC. |
+| `gate view <file> --shot <out.png> [--camera <cam>] [--size ...] [--focus/--hide/--adapter as --shots] [--json]` | One PNG. |
+| `gate view <file> --info [--focus <path>] [--hide <path>]... [--json]` | No picture and no GPU: counts, bounds, what would be approximated. |
+
+- `<file>`: `.rbxm`, `.rbxmx`, `.rbxl`, `.rbxlx`; the format is read from the file, not the name. A model draws every part in it; a place draws its `Workspace`.
+- **Views:** `iso` (front-right-above), `front`, `back`, `left`, `right`, `top`, `bottom`, each framed to what is drawn. Roblox axes: Y up, a part's front is -Z, so `front` looks from the -Z side toward +Z and shows world +X on the picture's left; `top` has +Z (the back) at the top of the picture.
+- `--camera` (`--shot` only): a view name, `fit` (= `iso`), or `pos=x,y,z;look=x,y,z[;fov=70]` in studs, world space. The JSON gives back every camera it used in that form's numbers, so nudge one and pass it back.
+- **Places:** a place frames its whole `Workspace`, baseplate included, so shoot it with `--focus` on what you built (`--focus Workspace.Map.Harbor`), or everything else is specks on a huge floor.
+- `--focus Harbor.Crane`: frame only what is drawn at or under that dot path (from the file's root; in a place `Workspace.Map.Harbor`). Nothing drawn there is exit 1. `--hide <path>` (repeatable) leaves a subtree out of the picture and the bounds; a path that matches nothing is a warning.
+- `--adapter`: `auto` (default; the GPU, else the software adapter), `hardware`, `software` (Windows' WARP: slower on big scenes, uses no VRAM; use it when VRAM is short). Also `GATE_VIEW_ADAPTER`; the flag wins.
+
+**Read `approximated` before you trust the picture.** Until assets are loaded, MeshParts and unions are drawn as their bounding boxes (`meshAsBox`, `unionAsBox`), trusses as solid boxes, and materials and textures aren't drawn. A model made of MeshParts is a set of boxes of the right size in the right places: check layout, size and placement from it, not looks. Not drawn at all: anything with `Transparency` 1, terrain, and everything that isn't a part (scripts, attachments, GUIs, effects).
+
+### `gate view --json`
+
+`--shot`, `--shots` and `--info` give the same keys (`--info`: `shots` is `[]`, `adapter` null):
+
+```json
+{
+  "file": "world/units/harbor.rbxm",
+  "kind": "model",
+  "shots": [{"path": "out/iso.png", "view": "iso", "width": 1024, "height": 768,
+             "camera": {"pos": [41.2, 30.5, -38.0], "look": [0.0, 4.0, 0.0], "fov": 70.0}}],
+  "bounds": {"min": [-20.0, 0.0, -14.0], "max": [20.0, 8.0, 14.0], "size": [40.0, 8.0, 28.0]},
+  "counts": {"instances": 812, "parts": 640, "drawn": 601, "approximated": 39, "notDrawn": 172},
+  "approximated": [{"path": "Harbor.Crane.Hook", "class": "MeshPart", "why": "meshAsBox", "detail": "drawn as its bounding box: meshes aren't loaded yet"}],
+  "approximatedTotals": {"meshAsBox": 31, "unionAsBox": 8},
+  "notDrawnTotals": {"Model": 42, "Script": 40, "Attachment": 90},
+  "adapter": {"name": "NVIDIA GeForce RTX 5080", "backend": "dx12", "software": false},
+  "warnings": [],
+  "exitCode": 0
+}
+```
+
+- `shots[].path`: where the PNG was written (`<dir>/<view>.png`, joined with the platform's separator, so `out\iso.png` in JSON on Windows; or `--shot`'s path as given). `view`: the view's name, or null for an explicit `--camera`.
+- `bounds`: of everything drawn, in studs, world space (null when nothing is drawn).
+- `counts`: `drawn + approximated + notDrawn == instances`. `parts` are the parts in scope, drawn or not (a hidden or fully transparent part counts in `parts` and `notDrawn`).
+- `approximated`: at most 50 entries; `approximatedTotals` counts all of them by `why`: `meshAsBox`, `unionAsBox`, `materialApprox` (a truss as a box), `unsupportedShape` (a part class or shape drawn as a block), `specialMeshApprox` (a `SpecialMesh`, `BlockMesh`, `CylinderMesh` or `FileMesh` child isn't applied: the part's own shape is drawn at its `Size`), `decalMissing` / `textureMissing` (a `Decal` / `Texture` child isn't drawn; `detail` names the face); one entry per part, the first that applies in that order (class, mesh child, decal, texture). A `NegateOperation` is `unionAsBox`, drawn see-through as Studio shows it; later phases add `terrainSkipped`.
+- `notDrawnTotals`: instances not drawn, by class.
+- `focus` (with `--focus`): `{path, bounds}` of what was framed.
+- `warnings`: properties the file holds that the decoder couldn't read (skipped, the file still loads), `--hide` paths that matched nothing, and `associationStale: ...` when the double-click association points at a gate-view that is gone or another copy (re-run `gate view --register`; the person's call).
+
+Exit codes: **0** ok (approximations are not failures), **1** error (the file can't be read or isn't a Roblox file, no GPU adapter at all: try `--adapter software`, a `--focus` with nothing drawn, the PNG can't be written, `gate-view` missing, or `gate view`'s time limit: a piped run, everything but the window, that takes longer than `GATE_VIEW_TIMEOUT_SECS` seconds (default 300) is stopped with "gate-view didn't finish in N s"; set it higher for a large place on `--adapter software`), **2** usage error (unknown flag, flags that don't go together such as `--camera` with `--shots`). With `--json` every path, errors included, prints one object: `{"error": "...", "exitCode": 1}`. Without `--json` it prints a short summary (what it wrote, the counts, the approximation totals) to stdout.
 
 ## Landing
 

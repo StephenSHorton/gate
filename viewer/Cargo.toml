@@ -1,0 +1,54 @@
+[package]
+name = "gate-view"
+version = "1.1.0"
+edition = "2021"
+description = "gate's model and place viewer: a read-only window and headless shots of .rbxm/.rbxmx/.rbxl/.rbxlx files"
+license = "MIT"
+publish = false
+
+# Design: docs/design/viewer.md. No dependency on gate (section 1 "Two binaries").
+# Versions are the pinned table of section 3 (spike S2, 12-06); move them together.
+
+build = "build.rs"
+
+[lib]
+name = "gate_view"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gate-view"
+path = "src/main.rs"
+
+[dependencies]
+rbx_binary = "3.0.1"
+rbx_xml = "3.0.1"
+rbx_dom_weak = "4.2"
+rbx_reflection = "7"
+rbx_reflection_database = "3.0.1"
+# rbx_binary/rbx_xml report properties they skip only through `log`; load.rs collects them.
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+glam = "0.34.3"
+bytemuck = { version = "1", features = ["derive"] }
+png = "0.18.1"
+pollster = "1.0.3"
+# DX12 on Windows, Metal on Mac; no gles and no vulkan: the only set that made no window at all (S2).
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal"] }
+# The window (phase 1a). Declared now so the lock is settled once; not used by the core yet.
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+# default_fonts: 0.38 ships none by default, and without fonts every label is blank.
+egui = { version = "0.38.0", features = ["default_fonts"] }
+# Its defaults turn every wgpu backend back on (plus webgl).
+egui-wgpu = { version = "0.38.0", default-features = false, features = ["winit"] }
+egui-winit = { version = "0.38.0", default-features = false }
+
+# File association (assoc.rs: registry, SHChangeNotify) and the window's last-resort error box.
+# 0.61 is already in the lock through other crates.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# Icon and VERSIONINFO ("Gate Viewer" in Open with), Windows only (build.rs).
+[build-dependencies]
+embed-resource = "3"

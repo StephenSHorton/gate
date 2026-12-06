@@ -29,6 +29,7 @@ pub mod settings_guard;
 pub mod studios;
 pub mod testrun;
 pub mod trace;
+pub mod view;
 pub mod world;
 
 /// How much longer than its defaults gate waits on a slow machine: `GATE_TIME_SCALE` (at least
@@ -192,7 +193,7 @@ mod skill_tests {
         for gone in ["copy new --up", "copy refresh", "gate doctor", "gate auth", "test --copy", "world merge", "pull --from shared", "--set-min-gate", "lockPlaytest("] {
             assert!(!skill.contains(gone), "SKILL.md mentions {gone:?}");
         }
-        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "--take-ours", "PlayLock.<COMPUTER>"] {
+        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "--take-ours", "PlayLock.<COMPUTER>", "gate view world/units/<unit>.rbxm --shots"] {
             assert!(skill.contains(cmd), "SKILL.md lacks {cmd:?}");
         }
     }

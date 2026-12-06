@@ -1,0 +1,24 @@
+Third-party software in gate and gate-view
+==========================================
+
+gate and gate-view are MIT-licensed (see LICENSE). They are built from the open-source
+crates below, whose licences require their notices to travel with the binaries. Generated
+by cargo-about from the release build's dependency graph.
+
+Overview
+--------
+{{#each overview}}
+{{{name}}} ({{id}}): {{count}} crate(s)
+{{/each}}
+
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{{name}}} ({{id}})
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}
