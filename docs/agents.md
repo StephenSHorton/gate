@@ -443,14 +443,14 @@ Then read `out/iso.png`, `out/front.png` and `out/top.png`. `gate place download
   "counts": {"instances": 812, "parts": 640, "drawn": 601, "approximated": 39, "notDrawn": 172},
   "approximated": [{"path": "Harbor.Crane.Hook", "class": "MeshPart", "why": "meshAsBox", "detail": "drawn as its bounding box: meshes aren't loaded yet"}],
   "approximatedTotals": {"meshAsBox": 31, "unionAsBox": 8},
-  "notDrawnTotals": {"Model": 40, "Script": 40, "Attachment": 90},
+  "notDrawnTotals": {"Model": 42, "Script": 40, "Attachment": 90},
   "adapter": {"name": "NVIDIA GeForce RTX 5080", "backend": "dx12", "software": false},
   "warnings": [],
   "exitCode": 0
 }
 ```
 
-- `shots[].path`: where the PNG was written (`<dir>/<view>.png`, or `--shot`'s path). `view`: the view's name, or null for an explicit `--camera`.
+- `shots[].path`: where the PNG was written (`<dir>/<view>.png`, joined with the platform's separator, so `out\iso.png` in JSON on Windows; or `--shot`'s path as given). `view`: the view's name, or null for an explicit `--camera`.
 - `bounds`: of everything drawn, in studs, world space (null when nothing is drawn).
 - `counts`: `drawn + approximated + notDrawn == instances`. `parts` are the parts in scope, drawn or not (a hidden or fully transparent part counts in `parts` and `notDrawn`).
 - `approximated`: at most 50 entries; `approximatedTotals` counts all of them by `why`: `meshAsBox`, `unionAsBox`, `materialApprox` (a truss as a box), `unsupportedShape` (a part class or shape drawn as a block); later phases add `textureMissing`, `decalMissing`, `specialMeshApprox`, `terrainSkipped`.

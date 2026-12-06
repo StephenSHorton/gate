@@ -272,6 +272,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// `approximated` lists at most 50; the totals and counts cover every one.
+    #[test]
+    fn shots_info_lists_50_approximations_and_counts_all() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let d = scratch("cap");
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let top = dom.root_ref();
+        let m = dom.insert(top, InstanceBuilder::new("Model").with_name("Root"));
+        for k in 0..60 {
+            dom.insert(
+                m,
+                InstanceBuilder::new("MeshPart")
+                    .with_name(format!("M{k}"))
+                    .with_property("Size", Vector3::new(1., 1., 1.))
+                    .with_property("CFrame", CFrame::new(Vector3::new(k as f32 * 2., 0., 0.), Matrix3::identity())),
+            );
+        }
+        let mut bytes = vec![];
+        rbx_binary::to_writer(&mut bytes, &dom, &[m]).unwrap();
+        let f = d.join("many.rbxm");
+        std::fs::write(&f, bytes).unwrap();
+        let v = run(&args(&[f.to_str().unwrap(), "--info", "--json"])).unwrap();
+        assert_eq!(v["approximated"].as_array().unwrap().len(), 50);
+        assert_eq!(v["approximated"][49]["path"], "Root.M49");
+        assert_eq!(v["approximatedTotals"], json!({"meshAsBox": 60}));
+        assert_eq!(v["counts"], json!({"instances": 61, "parts": 60, "drawn": 0, "approximated": 60, "notDrawn": 1}));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn shots_text_summary_names_counts_and_approximations() {
         let d = scratch("text");
