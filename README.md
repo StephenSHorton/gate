@@ -29,7 +29,7 @@ Download the zip for your computer from the [latest release](https://github.com/
 | Mac, Apple silicon | `gate-<version>-macos-aarch64.zip` |
 | Mac, Intel | `gate-<version>-macos-x86_64.zip` |
 
-Unzip it and put `gate` (`gate.exe` on Windows) in a folder on your `PATH`. If macOS refuses to open it, run `xattr -d com.apple.quarantine gate` once.
+Unzip it and put `gate` (`gate.exe` on Windows) in a folder on your `PATH`. On Windows keep `gate-view.exe`, the model viewer, in the same folder ([Viewing models](#viewing-models)). If macOS refuses to open it, run `xattr -d com.apple.quarantine gate` once.
 
 Or build it from source with Rust:
 
@@ -183,6 +183,31 @@ Each hidden Studio takes about 4-5 GB of RAM. Free memory decides how many run:
 - Each copy Studio gets at most 12% of the machine's CPU once it has booted.
 
 `gate copy list` shows free RAM, each copy's size and how many more fit. Change the limits in `~/.gate/budget.json`, for example `{"maxStudios": 2}`.
+
+## Viewing models
+
+`gate view` opens a `.rbxm`, `.rbxmx`, `.rbxl` or `.rbxlx` file in gate's own viewer (`gate-view.exe`, in the Windows zip next to `gate.exe`; Mac comes later). It only reads the file: it never writes it and never talks to Studio.
+
+```sh
+gate view world/units/harbor.rbxm                        # a window; gate returns at once
+gate view place.rbxl --select Workspace.Map.Harbor       # frame one instance
+```
+
+Drag with the left or right mouse button to orbit, the middle button (or Shift + left) to pan, the wheel to zoom, `F` to frame everything again.
+
+**Double-click** needs one step, once per user (no admin):
+
+```sh
+gate view --register          # .rbxm and .rbxmx open in Gate Viewer
+gate view --status            # what is registered and where it points
+gate view --unregister        # removes exactly what --register wrote
+```
+
+Windows may ask "How do you want to open this file?" the first time: pick Gate Viewer. Places (`.rbxl`, `.rbxlx`) stay Studio's: `--register --places` adds Gate Viewer to their right-click "Open with" without touching Studio's default (`--take` makes it the default anyway). If `.rbxm` already opens in another app, `--register` says so and leaves it (exit 2); `--take` takes it. The registration names the folder `gate-view.exe` is in, so keep gate in one folder; after moving it, run `gate view --register` again.
+
+**Boxes for now:** MeshParts and unions are drawn as boxes of the right size in the right place until gate fetches their meshes (a later version). The window's top bar says how many, so a model made of meshes reads as boxes, not as broken.
+
+For agents, `gate view <file> --shot out.png --json` renders without a window and says what it drew and what it only approximated ([docs/agents.md](docs/agents.md)).
 
 ## The agent skill
 

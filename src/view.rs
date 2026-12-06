@@ -1,12 +1,13 @@
 //! `gate view`: finds `gate-view` and runs it (design `docs/design/viewer.md` section 1).
 //!
 //! gate only routes: every argument goes to gate-view unchanged, which parses and checks them.
-//! - **Window** (a file and no headless or association flag, no `--wait`): spawned detached
+//! - **Window** (a file, and no flags but `--select`, `--assets`, `--adapter`): spawned detached
 //!   with all three std handles null, so the viewer never writes into a pipe whose reader has
 //!   exited; gate returns at once.
 //! - **Everything else** (`--shot`, `--shots`, `--info`, `--register`, `--unregister`,
-//!   `--status`, `--json`, `--wait`, help, or no file at all so gate-view can say what's
-//!   missing): stdout and stderr piped and relayed, gate-view's exit code passed through,
+//!   `--status`, `--json`, `--wait`, help, any flag the window doesn't take, or no file at
+//!   all, so gate-view's usage error comes back; no arguments at all is gate's own usage
+//!   error, exit 2): stdout and stderr piped and relayed, gate-view's exit code passed through,
 //!   under a timeout (`GATE_VIEW_TIMEOUT_SECS`, default 300; none for `--wait`).
 //!
 //! Which gate-view: `GATE_VIEW_EXE` when set (tests point it at a fake; it wins over the
@@ -34,8 +35,8 @@ pub enum Launch {
     Relay { wait: bool },
 }
 
-/// gate-view's flags that switch to a piped run.
-const RELAY_FLAGS: [&str; 11] = ["--shot", "--shots", "--info", "--register", "--unregister", "--status", "--json", "--help", "-h", "--version", "-V"];
+/// The flags a detached window run takes; any other flag means a piped run.
+const WINDOW_FLAGS: [&str; 3] = ["--select", "--assets", "--adapter"];
 /// Flags that take a value (so the value isn't taken for the file).
 const VALUE_FLAGS: [&str; 10] = ["--select", "--shot", "--shots", "--views", "--size", "--camera", "--focus", "--hide", "--assets", "--adapter"];
 
@@ -59,7 +60,9 @@ pub fn classify(args: &[OsString]) -> Launch {
             }
             break;
         }
-        if RELAY_FLAGS.iter().any(|f| flag_is(a, f)) {
+        // Any flag the window doesn't take (a typo too) goes to a piped run, so gate-view's
+        // usage error comes back instead of vanishing into a detached process.
+        if s.starts_with('-') && !WINDOW_FLAGS.iter().any(|f| flag_is(a, f)) {
             relay = true;
         }
         if flag_is(a, "--wait") {
@@ -123,6 +126,10 @@ fn error_out(json: bool, code: i32, msg: &str) -> i32 {
 /// `gate view <args>`: returns the exit code.
 pub fn run(args: Vec<OsString>) -> i32 {
     let json = json_requested(&args);
+    if args.is_empty() {
+        // Never start gate-view without arguments: that is its "double-clicked exe" window.
+        return error_out(false, 2, "gate view needs a file: gate view <file.rbxm|.rbxmx|.rbxl|.rbxlx> (gate view --help lists the flags)");
+    }
     let gate_exe = std::env::current_exe().unwrap_or_default();
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     let viewer = match find_viewer(std::env::var_os("GATE_VIEW_EXE").as_deref(), &gate_exe, home.as_deref()) {
@@ -273,6 +280,8 @@ mod tests {
             &["--status", "--json"][..],
             &["--help"][..],
             &[][..],
+            &["m.rbxm", "--frobnicate"][..],
+            &["m.rbxm", "--camera", "top"][..],
             &["--select", "A"][..],
         ] {
             assert_eq!(c(a), Launch::Relay { wait: false }, "{a:?}");

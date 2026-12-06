@@ -390,6 +390,7 @@ impl App {
         let aspect = config.width as f32 / config.height as f32;
         self.orbit = Some(initial_orbit(&self.content, aspect));
         let (msaa, depth) = attachments(&gpu.device, view_format, (config.width, config.height), samples);
+        window.request_redraw();
         self.live = Some(Live { window, surface, config, view_format, device: gpu.device, queue: gpu.queue, renderer, gs, msaa, depth, egui_ctx, egui_state, egui_renderer });
         Ok(())
     }
@@ -409,6 +410,8 @@ impl App {
         let input = l.egui_state.take_egui_input(&l.window);
         let full = ui(&l.egui_ctx, input, &self.content);
         let platform = full.platform_output.clone();
+        // egui asks for another frame at once (an animation, a hover change): give it one.
+        let again = full.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero());
         let size = (l.config.width, l.config.height);
         let color = l.msaa.as_ref().unwrap_or(&target);
         let t = Targets { color, target: &target, depth: &l.depth, size };
@@ -417,6 +420,9 @@ impl App {
         l.window.pre_present_notify();
         l.queue.present(frame);
         l.egui_state.handle_platform_output(&l.window, platform);
+        if again {
+            l.window.request_redraw();
+        }
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -615,11 +621,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The whole frame (scene pass + egui pass) offscreen on the software adapter: no
-    /// validation error, the bar drawn over the top, the part in the middle.
+    /// Renders one whole frame (scene pass + egui pass) offscreen on the software adapter:
+    /// RGBA rows, and any wgpu validation errors.
     #[cfg(windows)]
-    #[test]
-    fn window_frame_renders_offscreen_on_software_adapter() {
+    fn render_test_frame(content: &Content, size: (u32, u32)) -> (Vec<u8>, Vec<String>) {
         let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
         let gpu = request_gpu(&crate::render::new_instance(), AdapterPref::Software, None, wgpu::MemoryHints::MemoryUsage).unwrap();
         assert!(gpu.info.software);
@@ -628,19 +633,12 @@ mod tests {
         gpu.device.on_uncaptured_error(Arc::new(move |e| e2.lock().unwrap().push(e.to_string())));
         let samples = pick_sample_count(&gpu.adapter, fmt);
         let renderer = Renderer::new(&gpu.device, fmt, samples);
-        let mut s = scene();
-        s.draws.truncate(1);
-        s.bounds = Bounds::from_points(s.draws[0].corners());
-        let gs = renderer.upload(&gpu.device, &s);
-        let content = Content { title: String::new(), file_name: "m.rbxm".into(), scene: Some(s), error: None, select: None, notes: vec![] };
-        let size = (200u32, 150u32);
-        let orbit = initial_orbit(&content, size.0 as f32 / size.1 as f32);
+        let gs = content.scene.as_ref().map(|s| renderer.upload(&gpu.device, s));
+        let orbit = initial_orbit(content, size.0 as f32 / size.1 as f32);
         let ctx = egui::Context::default();
         ctx.set_visuals(egui::Visuals::light());
         let mut er = egui_wgpu::Renderer::new(&gpu.device, fmt, egui_wgpu::RendererOptions::default());
-        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0 as f32, size.1 as f32))), ..Default::default() };
-        let full = ui(&ctx, input, &content);
-
+        let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0 as f32, size.1 as f32))), ..Default::default() };
         let out = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -654,8 +652,12 @@ mod tests {
         let target = out.create_view(&Default::default());
         let (msaa, depth) = attachments(&gpu.device, fmt, size, samples);
         let t = Targets { color: msaa.as_ref().unwrap_or(&target), target: &target, depth: &depth, size };
-        let mut enc = record_frame(&gpu.device, &gpu.queue, &renderer, Some(&gs), &orbit, &mut er, &ctx, full, &t);
-
+        // Two frames, as the window does: egui sizes its panels from the frame before.
+        let full = ui(&ctx, input(), content);
+        let first = record_frame(&gpu.device, &gpu.queue, &renderer, gs.as_ref(), &orbit, &mut er, &ctx, full, &t);
+        gpu.queue.submit([first.finish()]);
+        let full = ui(&ctx, input(), content);
+        let mut enc = record_frame(&gpu.device, &gpu.queue, &renderer, gs.as_ref(), &orbit, &mut er, &ctx, full, &t);
         let padded = (size.0 * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (padded * size.1) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
         enc.copy_texture_to_buffer(
@@ -668,11 +670,30 @@ mod tests {
         slice.map_async(wgpu::MapMode::Read, |_| {});
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let data = slice.get_mapped_range().unwrap();
+        let mut px = vec![];
+        for r in data.chunks(padded as usize).take(size.1 as usize) {
+            px.extend_from_slice(&r[..(size.0 * 4) as usize]);
+        }
+        let errs = errors.lock().unwrap().clone();
+        (px, errs)
+    }
+
+    /// The whole frame offscreen on the software adapter: no validation error, the bar (and
+    /// its text) drawn over the top, the part in the middle; a load error draws its message.
+    #[cfg(windows)]
+    #[test]
+    fn window_frame_renders_offscreen_on_software_adapter() {
+        let mut s = scene();
+        s.draws.truncate(1);
+        s.bounds = Bounds::from_points(s.draws[0].corners());
+        let content = Content { title: String::new(), file_name: "m.rbxm".into(), scene: Some(s), error: None, select: None, notes: vec![] };
+        let size = (200u32, 150u32);
+        let (data, errors) = render_test_frame(&content, size);
+        assert_eq!(errors, Vec::<String>::new());
         let px = |x: u32, y: u32| -> [u8; 3] {
-            let i = (y * padded + x * 4) as usize;
+            let i = ((y * size.0 + x) * 4) as usize;
             [data[i], data[i + 1], data[i + 2]]
         };
-        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
         let bg = crate::render::BACKGROUND_SRGB;
         let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 3);
         // Bottom corner: background. Centre (below the bar): the part, not background.
@@ -681,7 +702,17 @@ mod tests {
         // Top row: egui's panel fill, not the background.
         assert!(!near(px(size.0 - 3, 2), bg), "the bar isn't drawn: {:?}", px(size.0 - 3, 2));
         // And its text: dark pixels in the bar's first rows (no fonts = blank labels).
-        let dark = (0..20).flat_map(|y| (0..size.0).map(move |x| (x, y))).filter(|(x, y)| px(*x, *y).iter().all(|c| *c < 90)).count();
-        assert!(dark > 10, "no text in the bar ({dark} dark pixels)");
+        let dark = |data: &[u8], w: u32, rows: std::ops::Range<u32>| rows.flat_map(|y| (0..w).map(move |x| (x, y))).filter(|(x, y)| data[((y * w + x) * 4) as usize..][..3].iter().all(|c| *c < 90)).count();
+        assert!(dark(&data, size.0, 0..20) > 10, "no text in the bar");
+
+        // A file that didn't open: background plus the error text in the middle.
+        let err = Content { title: String::new(), file_name: "bad.rbxm".into(), scene: None, error: Some("Couldn't open bad.rbxm: not a Roblox file".into()), select: None, notes: vec![] };
+        let (data, errors) = render_test_frame(&err, size);
+        assert_eq!(errors, Vec::<String>::new());
+        let reddish = (size.1 / 3..size.1 * 2 / 3).flat_map(|y| (0..size.0).map(move |x| (x, y))).filter(|(x, y)| {
+            let i = ((y * size.0 + x) * 4) as usize;
+            data[i] > 100 && data[i + 1] < 80 && data[i + 2] < 80
+        });
+        assert!(reddish.count() > 10, "no error text in the middle");
     }
 }

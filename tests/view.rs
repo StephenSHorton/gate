@@ -81,6 +81,17 @@ fn view_window_mode_is_detached_with_null_handles() {
     let v: Value = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(v["args"], serde_json::json!(["m.rbxm", "--select", "Workspace.A"]));
 
+    // No arguments: gate's own usage error, gate-view never started (it would open its
+    // "no file" window). A flag the window doesn't take: piped, so its error comes back.
+    std::fs::remove_file(&mark).unwrap();
+    let (code, _, err, _) = gate(&dir, &["view"], &[("GATE_FAKE_VIEW_MARK", &mark_s)]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("gate view needs a file"), "{err}");
+    assert!(!mark.exists(), "gate-view was started with no arguments");
+    let (code, out, _, _) = gate(&dir, &["view", "m.rbxm", "--frobnicate"], &[("GATE_FAKE_VIEW_EXIT", "2")]);
+    assert_eq!(code, 2);
+    assert!(out.contains("--frobnicate"), "relayed, not detached: {out}");
+
     // A missing file is gate's own error, before anything starts.
     let (code, _, err, _) = gate(&dir, &["view", "missing.rbxm"], &[("GATE_FAKE_VIEW_MARK", &mark_s)]);
     assert_eq!(code, 1);

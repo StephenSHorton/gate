@@ -10,6 +10,11 @@
 # unless --force, which rebuilds and replaces it. Other assets (the Windows
 # zip) are never touched. --no-upload only builds, into dist/.
 #
+# gate-view (the viewer) isn't in the Mac zips yet: Gate Viewer.app, its
+# THIRD-PARTY-LICENSES (cargo-about, about.toml) and `-p gate-view` come with
+# viewer phase 2 (docs/design/viewer.md); scripts/release-windows.sh shows the
+# Windows half. A plain `cargo build` here still builds only gate.
+#
 # Needs: macOS, rustup targets aarch64-apple-darwin and x86_64-apple-darwin,
 # and gh signed in with write access to the repo.
 set -euo pipefail
