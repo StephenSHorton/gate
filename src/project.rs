@@ -37,10 +37,11 @@ pub struct DInst {
     pub table: Option<TableFile>,
 }
 
-/// A model file's bytes, read with `fs::read` and never converted (CRLF and all).
+/// A model file's bytes, read with `fs::read` and never converted (CRLF and all): what Studio
+/// decodes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelFile {
-    /// Git blob id of exactly `bytes` (`deliver::hash_bytes`).
+    /// Git blob id of `bytes`, an `.rbxmx`'s with CRLF read as LF (`file_blob`).
     pub blob: String,
     pub bytes: Vec<u8>,
     /// `.rbxmx` (XML) rather than binary `.rbxm`.
@@ -50,7 +51,7 @@ pub struct ModelFile {
 /// A `.csv`'s entries, as `SetEntries` takes them (`models::csv_entries`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableFile {
-    /// Git blob id of the csv's raw bytes.
+    /// Git blob id of the csv's text with CRLF read as LF (what its entries are parsed from).
     pub blob: String,
     pub entries: Value,
 }
@@ -273,13 +274,15 @@ impl Walker {
                 let bytes = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
                 let name = path.last().cloned().unwrap_or_default();
                 let class = crate::models::check_model(&what, &bytes, xml, &name)?;
-                if let Some(m) = meta_candidates(p).into_iter().find(|m| m.is_file() && !self.ignored(m)) {
+                // init.meta.json beside init.rbxm is the folder's own (read in `dir`), not the model's
+                let own = |m: &PathBuf| path.last().map(String::as_str) != Some("init") || m.file_name().is_none_or(|n| n != "init.meta.json");
+                if let Some(m) = meta_candidates(p).into_iter().find(|m| own(m) && m.is_file() && !self.ignored(m)) {
                     return Err(format!(
                         "{}: a model file takes no meta file (gate delivers {what} whole); put its properties in the model in Studio and export it again",
                         self.rel(&m)
                     ));
                 }
-                let model = ModelFile { blob: crate::deliver::hash_bytes(&bytes), bytes, xml };
+                let model = ModelFile { blob: file_blob(&bytes, xml), bytes, xml };
                 DInst { class, file: Some(p.into()), model: Some(model), ..Default::default() }
             }
             FileKind::Csv => DInst { class: "LocalizationTable".into(), file: Some(p.into()), table: Some(read_table(p, &what)?), ..Default::default() },
@@ -566,8 +569,28 @@ fn service_refusal(path: &[String], file: &str) -> String {
 /// A `.csv`'s entries and blob. `what` names it (relative to the project folder).
 fn read_table(p: &Path, what: &str) -> Result<TableFile, String> {
     let bytes = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let text = String::from_utf8(bytes.clone()).map_err(|_| format!("{what} line 1: not UTF-8 text; fix the csv"))?;
-    Ok(TableFile { blob: crate::deliver::hash_bytes(&bytes), entries: crate::models::csv_entries(what, &text)? })
+    let text = String::from_utf8(bytes).map_err(|_| format!("{what} line 1: not UTF-8 text; fix the csv"))?;
+    // CRLF read as LF (git's core.autocrlf checks a text file out either way, and the same
+    // commit must stamp the same blob on every PC); the entries come from the same text
+    let text = text.replace("\r\n", "\n");
+    Ok(TableFile { blob: crate::deliver::hash(&text), entries: crate::models::csv_entries(what, &text)? })
+}
+
+/// A model file's blob: the git blob id of its bytes, with CRLF read as LF for an `.rbxmx`
+/// (text: git's `core.autocrlf` checks it out either way, and the same commit must stamp the
+/// same blob on every PC). A binary `.rbxm` is hashed as it is. The bytes delivered stay the
+/// file's own either way.
+fn file_blob(bytes: &[u8], xml: bool) -> String {
+    if !xml {
+        return crate::deliver::hash_bytes(bytes);
+    }
+    let mut lf = Vec::with_capacity(bytes.len());
+    for (i, b) in bytes.iter().enumerate() {
+        if *b != b'\r' || bytes.get(i + 1) != Some(&b'\n') {
+            lf.push(*b);
+        }
+    }
+    crate::deliver::hash_bytes(&lf)
 }
 
 /// The meta file names Rojo might read for file `p`: `Foo.meta.json`, then the full-stem form.
@@ -1094,11 +1117,12 @@ mod tests {
                 ("src/Loc.meta.json", r#"{"properties":{"SourceLocaleId":"en-us"}}"#),
                 ("src/Lang/init.csv", "Key,fr\nbye,Salut"),
                 ("src/Lang/Extra.luau", "return 1"),
+                // the folder's own meta file, beside init.rbxm: not the model's
+                ("src/Pkg/init.meta.json", r#"{"className":"Configuration"}"#),
             ],
         );
         let shelf = rbxm("Model", "Whatever");
         fs::write(d.join("src/Shelf.rbxm"), &shelf).unwrap();
-        fs::create_dir_all(d.join("src/Pkg")).unwrap();
         fs::write(d.join("src/Pkg/init.rbxm"), rbxm("ModuleScript", "x")).unwrap();
         let p = load(&d.join("default.project.json")).unwrap();
         let get = |k: &str| p.insts.get(&key(k)).unwrap_or_else(|| panic!("no {k} in {:?}", p.insts.keys()));
@@ -1112,13 +1136,14 @@ mod tests {
         let loc = get("ReplicatedStorage.Shared.Loc");
         assert_eq!(loc.class, "LocalizationTable");
         assert_eq!(loc.table.as_ref().unwrap().entries, serde_json::json!([{"Key": "hi", "Source": "Hello", "Context": "", "Example": "", "Values": {"es": "Hola"}}]));
-        assert_eq!(loc.table.as_ref().unwrap().blob, crate::deliver::hash("Key,Source,es\r\nhi,Hello,Hola\r\n"));
+        // CRLF counts as LF: an autocrlf checkout stamps what an LF one does
+        assert_eq!(loc.table.as_ref().unwrap().blob, crate::deliver::hash("Key,Source,es\nhi,Hello,Hola\n"));
         assert_eq!(loc.props["SourceLocaleId"]["v"], "en-us");
         assert!(loc.meta.as_ref().unwrap().ends_with("Loc.meta.json"));
         // init.rbxm is a model named init (Rojo has no init.rbxm)
         let init = get("ReplicatedStorage.Shared.Pkg.init");
         assert_eq!((init.class.as_str(), init.model.is_some()), ("ModuleScript", true));
-        assert_eq!(get("ReplicatedStorage.Shared.Pkg").class, "Folder");
+        assert_eq!(get("ReplicatedStorage.Shared.Pkg").class, "Configuration");
         // init.csv makes its folder the table; its other children stay inside it
         let lang = get("ReplicatedStorage.Shared.Lang");
         assert_eq!(lang.class, "LocalizationTable");
@@ -1129,6 +1154,30 @@ mod tests {
         assert!(p.clashes.is_empty(), "{:?}", p.clashes);
         assert!(uses_models(&p));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn model_and_csv_blobs_ignore_checkout_line_endings() {
+        let xml_lf = "<roblox version=\"4\">\n<Item class=\"Part\" referent=\"RBX1\"><Properties><string name=\"Name\">Sign</string></Properties></Item>\n</roblox>\n";
+        let xml_crlf = xml_lf.replace('\n', "\r\n");
+        let load_one = |tag: &str, xml: &str, csv: &str| {
+            let d = fixture(tag, &[("default.project.json", TOP), ("src/Sign.rbxmx", xml), ("src/Loc.csv", csv)]);
+            let p = load(&d.join("default.project.json")).unwrap();
+            let _ = fs::remove_dir_all(&d);
+            let sign = p.insts[&key("ReplicatedStorage.Shared.Sign")].model.clone().unwrap();
+            let loc = p.insts[&key("ReplicatedStorage.Shared.Loc")].table.clone().unwrap();
+            (sign, loc)
+        };
+        let (s1, t1) = load_one("crlf1", xml_lf, "Key,en\nhi,\"two\nlines\"\n");
+        let (s2, t2) = load_one("crlf2", &xml_crlf, "Key,en\r\nhi,\"two\r\nlines\"\r\n");
+        assert_eq!(s1.blob, s2.blob);
+        assert_eq!(s1.blob, crate::deliver::hash(xml_lf));
+        // the bytes Studio decodes stay the file's own
+        assert_eq!(s2.bytes, xml_crlf.as_bytes());
+        assert_eq!((t1.blob, t1.entries), (t2.blob, t2.entries));
+        // a binary .rbxm is hashed as it is, CR bytes and all
+        let bin = b"<roblox!\x89\xff\r\n\x1a\n\0\0\r\n".to_vec();
+        assert_eq!(file_blob(&bin, false), crate::deliver::hash_bytes(&bin));
     }
 
     #[test]

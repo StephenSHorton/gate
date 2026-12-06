@@ -733,6 +733,18 @@ function Models.tableEdited(t: Instance): boolean
 	return fp == nil or fp ~= st.fp
 end
 
+-- A LocalizationTable with no TABLE that holds entries, or whose entries can't be read: gate
+-- didn't set them (its table op failed or never ran), so they are a person's.
+function Models.unstampedEntries(t: Instance): boolean
+	if t.ClassName ~= "LocalizationTable" or t:GetAttribute(TABLE) ~= nil then
+		return false
+	end
+	local ok, list = pcall(function()
+		return (t :: any):GetEntries()
+	end)
+	return not ok or #list > 0
+end
+
 -- The folder entry's `table` for a LocalizationTable carrying TABLE, and a key for it.
 function Models.tableReport(i: Instance): (any?, string)
 	local raw = i:GetAttribute(TABLE)
@@ -1253,6 +1265,7 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 			local extras = model == nil and hasExtras(f)
 			local props, propsKey = propsReport(f)
 			local tbl, tableKey = Models.tableReport(f)
+			local loose = Models.unstampedEntries(f)
 			local fkey = (key :: string)
 				.. "\0g:"
 				.. tostring(gate)
@@ -1266,6 +1279,8 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 				.. (model or "")
 				.. "\0t:"
 				.. tableKey
+				.. "\0e:"
+				.. tostring(loose)
 			if fkey ~= sentFolderKey[f] then
 				table.insert(folderBatch, {
 					id = idOf(f),
@@ -1276,6 +1291,7 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 					props = props,
 					model = model,
 					table = tbl,
+					unstamped_entries = if loose then true else nil,
 				})
 				table.insert(folderInsts, f)
 				table.insert(folderKeys, fkey)
@@ -1850,6 +1866,9 @@ local function applyOp(op: any): (string?, boolean?, any?)
 		end
 		if inst.ClassName == "LocalizationTable" and inst:GetAttribute(TABLE) ~= nil and Models.tableEdited(inst) then
 			return "entries edited in Studio since gate looked"
+		end
+		if Models.unstampedEntries(inst) then
+			return "holds entries gate didn't set"
 		end
 		-- Checked and destroyed with no yield in between, so nothing can land in it meanwhile.
 		if #inst:GetChildren() > 0 then
@@ -3133,8 +3152,56 @@ end
 -- A models read (protocol 11, design 4.4 step 3): per unit {id, modelPath}, the settled
 -- serialization of the instance at modelPath (the sibling carrying MODEL first), uploaded as the
 -- unit, with its FNV and its stamp. It only reads, so it runs in any place or copy.
+-- Every root settled at once (k -> buffer, or the error text): one shared 0.5 s wait per round
+-- and only the ones still changing serialized again, so a read of many models costs about one
+-- settle, not one per model (serve waits at most 40 s for the whole read).
+function Models.settleAll(roots: { [number]: Instance }): { [number]: any }
+	local out, prev, pending = {}, {}, {}
+	local function ser(k: number): buffer?
+		local ok, b = pcall(function()
+			return SerializationService:SerializeInstancesAsync({ roots[k] })
+		end)
+		if not ok then
+			out[k] = cleanMessage(b)
+			return nil
+		end
+		return b
+	end
+	for k in roots do
+		local b = ser(k)
+		if b then
+			prev[k], pending[k] = b, true
+		end
+	end
+	for _ = 1, 20 do
+		if next(pending) == nil then
+			break
+		end
+		task.wait(0.5)
+		local still = {}
+		for k in pending do
+			table.insert(still, k)
+		end
+		for _, k in still do
+			local b = ser(k)
+			if not b then
+				pending[k] = nil
+			elseif buffer.tostring(b) == buffer.tostring(prev[k]) then
+				out[k], pending[k] = b, nil
+			else
+				prev[k] = b
+			end
+		end
+	end
+	for k in pending do
+		out[k] = prev[k]
+	end
+	return out
+end
+
 function Models.read(forSession: string, job: number, kind: string, units: { any }): { any }
 	local results = {}
+	local roots: { [number]: Instance } = {}
 	for k, u in units do
 		if kind ~= "read" then
 			results[k] = { unit = u.id, error = "a models job only reads models, it doesn't " .. kind }
@@ -3152,7 +3219,23 @@ function Models.read(forSession: string, job: number, kind: string, units: { any
 				end
 				return { unit = u.id, found = false }
 			end
-			local bytes = serializeSettled(root)
+			roots[k] = root
+			return nil
+		end)
+		if not ok then
+			results[k] = { unit = u.id, error = cleanMessage(r) }
+		elseif r then
+			results[k] = r
+		end
+	end
+	local settled = Models.settleAll(roots)
+	for k, root in roots do
+		local u = units[k]
+		local ok, r = pcall(function()
+			local bytes = settled[k]
+			if type(bytes) == "string" then
+				error(bytes, 0)
+			end
 			upload(forSession, job, tostring(u.id), bytes)
 			local raw = root:GetAttribute(MODEL)
 			return {

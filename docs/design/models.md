@@ -95,7 +95,7 @@ pub struct ModelFile { pub blob: String, pub bytes: Vec<u8>, pub xml: bool }   /
 pub struct TableFile { pub blob: String, pub entries: serde_json::Value }      // entries: the SetEntries array (4.7)
 ```
 
-Bytes are read with `fs::read`, never converted (CRLF and all): the blob is `git hash-object` of exactly those bytes (`deliver::hash_bytes`, the byte form of `deliver::hash`). `Desired.skipped` no longer lists `.rbxm`, `.rbxmx` or `.csv`. The sourcemap lists the file under `filePaths` as for any instance.
+Bytes are read with `fs::read` and delivered unconverted (CRLF and all). The blob is `git hash-object` of those bytes for a binary `.rbxm`; for the text formats (`.rbxmx`, `.csv`) it is of the bytes with CRLF read as LF (`project::file_blob`, `read_table`), because git's `core.autocrlf` checks a text file out with CRLF on one PC and LF on another, and the same commit must stamp the same blob everywhere (else every push from the other PC reads the model as changed). A `.csv`'s entries are parsed from that same LF text. `Desired.skipped` no longer lists `.rbxm`, `.rbxmx` or `.csv`. The sourcemap lists the file under `filePaths` as for any instance.
 
 ### 4.2 Stamps
 
@@ -131,8 +131,8 @@ A land must refuse whole before anything is written, and `--dry-run` must show m
 
    An unchanged model is never read (no Studio freeze for it); a push with no models reads nothing.
 2. **The read job** (`Gate::queue_model_read(snap, units) -> Result<u64, (u16, Value)>`, under the lock briefly): a world job (`WorldWork`, kind `read`, new field `models: true`) in the target's push slot, for a copy (test copies included) or a real place alike. 409 `retry` when the slot is busy (`job N to <target> is still being applied`; a dry run that needs a read waits its turn like a push) or the session is no longer the snapshot's (`Studio reconnected while gate planned the push; push again`). The outbox sends `{job, world: {kind: "read", models: true, units: [{id: "m0", modelPath: ["ReplicatedStorage", "Assets", "Shelf"]}]}}`. It counts as no push (`landed` doesn't move, `gate status` doesn't show it); its event line is skipped like a record read.
-3. **The plugin** (`runWorld` with `w.models`): allowed in any place and copy (it only reads; the copy-only and shared-only refusals don't apply; any other kind with `models` is refused). Per unit: `resolve(modelPath, #modelPath, MODEL)` (the sibling carrying `GateModel` wins among same-named ones); none -> `{unit, found: false}`; else `serializeSettled(root)`, upload as unit `m0` (the world blob upload), answer `{unit, found: true, path, class, stamp: <raw GateModel or nil>, fp: fingerprint(bytes), blob: true}`; an error -> `{unit, error}`. No `scan`, `outsideRefs`, `GateWorld` stamps or ids.
-4. **Serve waits** for the job outside the lock (the push handler already runs on its own thread; checking `job_report` every 50 ms, at most `MODEL_READ_WAIT` = 40 s stretched by `gate::patience`, which stays under the CLI's 60 s HTTP limit for `/gate/push` (`main.rs` `http`), so serve never installs a push the CLI already gave up on; past that: 409 `retry`, "Studio didn't answer gate's read of N model(s) in time; push again", nothing installed; the read job stays in the slot until the plugin answers or `JOB_TIMEOUT`, so the next push gets `retry` meanwhile), then fetches each upload from the job's `incoming` and builds `deliver::ModelReads = BTreeMap<Vec<String>, ModelRead>`:
+3. **The plugin** (`runWorld` with `w.models`): allowed in any place and copy (it only reads; the copy-only and shared-only refusals don't apply; any other kind with `models` is refused). Per unit: `resolve(modelPath, #modelPath, MODEL)` (the sibling carrying `GateModel` wins among same-named ones); none -> `{unit, found: false}`; else the found roots settle together (`Models.settleAll`: each serialized, one shared 0.5 s wait per round, only the ones still changing serialized again, at most 20 rounds), then each is uploaded as unit `m0` (the world blob upload), answer `{unit, found: true, path, class, stamp: <raw GateModel or nil>, fp: fingerprint(bytes), blob: true}`; an error -> `{unit, error}`. No `scan`, `outsideRefs`, `GateWorld` stamps or ids.
+4. **Serve waits** for the job outside the lock (the push handler already runs on its own thread; checking `job_report` every 50 ms, at most `MODEL_READ_WAIT` = 40 s stretched by `gate::patience`, which stays under the CLI's 60 s HTTP limit for `/gate/push` (`main.rs` `http`), so serve never installs a push the CLI already gave up on; past that: 409 `retry`, "Studio didn't answer gate's read of N model(s) in time; push again", nothing installed; the read job stays in the slot until the plugin answers or `JOB_TIMEOUT`; the next push for the same session asking the same paths in the same order waits on that job instead of starting over, any other gets `retry` meanwhile), then fetches each upload from the job's `incoming` and builds `deliver::ModelReads = BTreeMap<Vec<String>, ModelRead>`:
 
 ```rust
 pub struct ModelRead {
@@ -157,7 +157,10 @@ pub struct ModelRead {
 | model | nothing (read: `found: false`) | `model` create (`expect: null`) |
 | model | an instance with no `GateModel` (read found it; a Rojo-synced or hand-made one) | refuse "already in Studio and gate didn't put it there (gate push --adopt replaces it whole)"; `--adopt`/`--force` -> `model` replace (`expect` = read's fnv, `adopt: true`) |
 | model | a script (in `by_path`) | refuse "is a <class> script in Studio but the project wants the model from <file>; ..." |
-| model | a gate container or a person's container gate set values on (reported, no `GateModel`) | refuse "Studio has a <class> gate made from the project at P, and the project now wants the model from <file> there; push once without anything at P (gate deletes it if unedited), then push the model" |
+| model | a gate container (reported, `GateFolder`, no `GateModel`) | refuse "Studio has a <class> gate made from the project at P, and the project now wants the model from <file> there; push once without anything at P (gate deletes it if unedited), then push the model" |
+| model | a person's container gate set values or entries on (reported, `GateProps` or `GateTable`, no `GateFolder`) | refuse "Studio has a person's <class> at P that gate set values on from the project, ...; gate never replaces it: ask the person to delete or move it in Studio, then push again" (no flag overrides) |
+| model | any other reported container (a model root whose `GateModel` a person deleted) | read like an unreported instance: the "gate didn't put it there" row |
+| model | an instance holding something gate tracks below P (a stamped script, a reported folder: a Rojo-migrated or 0.2.x unmarked Folder) | refuse "Studio has <Q>, which gate tracks, inside the <class> at P; replacing it with the model from <file> would destroy that too. This push deletes what gate wrote there that nobody edited (inside a $path); push again after. Whatever stays is listed under kept: ...", with every flag (a replace would destroy a person's edit unseen) |
 | model, same blob as the stamp | stamped root | nothing (`unchanged`; no read) |
 | model, same blob, `--force` | stamped root, live fp != stamp fp | `model` replace (the file over the edit) |
 | model, same blob, `--force` | stamped root, live fp == stamp fp | nothing |
@@ -184,6 +187,7 @@ A model that stays (kept, refused) keeps everything above it, like a script: the
 | csv, blob changed | present | yes (or unreadable stamp) | refuse "entries edited in Studio and changed in the project"; `--force` -> `table`, `expect: {"t": "any"}` |
 | none (P inside a `$path`) | present (gate made it: `GateFolder`) | no | `rmdir {class: "LocalizationTable"}` (existing rules: empty, nothing foreign) |
 | none | present | yes | kept "removed from the project but its entries were edited in Studio; left in place (if the edit isn't wanted, delete it in Studio, asking the person first)"; the plugin's `rmdir` refuses an edited table too |
+| none | none, but gate made it (`GateFolder`: its `table` op failed or never ran) and it holds entries (the plugin reports `unstamped_entries`; unreadable entries count) | | kept "removed from the project but holds entries gate didn't set; left in place (...)"; the plugin's `rmdir` refuses it too ("holds entries gate didn't set"). Gate 1.0.0 deletes such a table (it has no `GateTable` to check); `MODELS_MIN_GATE` keeps 1.0.0 lands out |
 | none | a person's table (no `GateFolder`) | | never deleted (as today); its stamp stays |
 
 A class mismatch at P (a `Folder` where the project now wants a table) is the existing refusal. Properties from `Loc.meta.json` are a `props` op as in section 2.
@@ -244,7 +248,7 @@ Apply failures (`failed`): the texts in 4.6.
 ### 4.9 Reports (`docs/agents.md`)
 
 - Push and land reports: model and table ops appear in `plan` (dry run) as in 4.6; refusals in `refused`, deletions left in `kept`, write failures in `failed`, as today. New fields: `warnings` (array of strings, `"<path>: <warning>"`, from model results; `[]` when none) and `modelReads` (how many models serve read in Studio to plan, `0` when none). `skipped` no longer lists `.rbxm`, `.rbxmx` or `.csv`.
-- Op results (`GET /gate/push?id=`): `model` `{ok, fp?, warning?}`; `modelDel` and `table` `{ok, reason?}`.
+- Op results (the plugin's answers to serve): `model` `{ok, fp?, warning?}`; `modelDel` and `table` `{ok, reason?}`. The push report (`GET /gate/push?id=`) doesn't list them: a failed op is a `failed` entry `{path, reason}`, a `warning` goes into `warnings` as `"<path>: <warning>"`.
 - `gate land` warnings gain the min-gate one (4.10).
 
 ### 4.10 Old gates, min gate, protocol

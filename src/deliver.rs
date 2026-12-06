@@ -307,7 +307,8 @@ fn unread(why: &str) -> String {
 }
 
 /// The plan for a model the project wants at `path` (outside every live model): Ok(None)
-/// unchanged, Ok(Some(op)) a write (its `key` filled in later), Err(why) refused.
+/// unchanged, Ok(Some(op)) a write (its `key` filled in later), Err(why) refused. `below`:
+/// something gate tracks (a stamped script, a reported folder) inside what Studio has there.
 #[allow(clippy::too_many_arguments)]
 fn plan_model(
     path: &[String],
@@ -316,6 +317,7 @@ fn plan_model(
     script: Option<&ScriptMsg>,
     container: Option<&FolderMsg>,
     reported: Option<&str>,
+    below: Option<&str>,
     reads: &ModelReads,
     opts: PushOpts,
 ) -> Result<Option<Op>, String> {
@@ -327,11 +329,21 @@ fn plan_model(
             l.class()
         ));
     }
+    // a container gate made, or a person's that gate set values or entries on (design 4.5);
+    // any other reported container (a model root whose stamp a person deleted) is read below
     if let (Some(f), None) = (container, reported) {
-        return Err(format!(
-            "Studio has a {} gate made from the project at {dotted}, and the project now wants the model from {file} there; push once without anything at {dotted} (gate deletes it if unedited), then push the model",
-            f.class()
-        ));
+        if f.gate {
+            return Err(format!(
+                "Studio has a {} gate made from the project at {dotted}, and the project now wants the model from {file} there; push once without anything at {dotted} (gate deletes it if unedited), then push the model",
+                f.class()
+            ));
+        }
+        if f.props.is_some() || f.table.is_some() {
+            return Err(format!(
+                "Studio has a person's {} at {dotted} that gate set values on from the project, and the project now wants the model from {file} there; gate never replaces it: ask the person to delete or move it in Studio, then push again",
+                f.class()
+            ));
+        }
     }
     let stamp = reported.map(models::parse_stamp);
     if let Some(Some(st)) = &stamp {
@@ -351,6 +363,14 @@ fn plan_model(
             return Err(unread("it wasn't there when gate looked"));
         }
         return op(None, false);
+    }
+    // the model replaces what is there whole: never over gate's own things inside it (a
+    // person's edit of one would go with it, unseen)
+    if let Some(b) = below {
+        return Err(format!(
+            "Studio has {b}, which gate tracks, inside the {} at {dotted}; replacing it with the model from {file} would destroy that too. This push deletes what gate wrote there that nobody edited (inside a $path); push again after. Whatever stays is listed under kept: ask the person to delete it or move it out in Studio",
+            r.class
+        ));
     }
     let fnv = Some(serde_json::json!({"fp": r.fnv}));
     let raw = reported.map(String::from).or_else(|| r.stamp.clone());
@@ -480,8 +500,7 @@ pub fn hash(text: &str) -> String {
     hash_bytes(text.as_bytes())
 }
 
-/// The git blob id of raw bytes (a model or csv file, CRLF and all): what `git hash-object`
-/// prints.
+/// The git blob id of raw bytes: what `git hash-object` prints.
 pub fn hash_bytes(bytes: &[u8]) -> String {
     use sha1::{Digest, Sha1};
     let mut h = Sha1::new();
@@ -1265,7 +1284,15 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             let file = want.file.as_deref().map(rel).unwrap_or_default();
             let reported = models_live.get(path).and_then(|f| f.model.as_deref());
             let container = folders.get(path).copied();
-            match plan_model(path, want, &file, by_path.get(path).copied(), container, reported, reads, opts) {
+            let inside = |q: &Vec<String>| q.len() > path.len() && q.starts_with(path);
+            let below = by_path
+                .iter()
+                .filter(|(q, s)| s.stamp.is_some() && inside(q))
+                .map(|(q, _)| q)
+                .chain(folders.keys().filter(|q| inside(q)))
+                .min()
+                .map(|q| q.join("."));
+            match plan_model(path, want, &file, by_path.get(path).copied(), container, reported, below.as_deref(), reads, opts) {
                 Ok(Some(op)) => {
                     out.op_files.insert(path.clone(), file);
                     puts.push(op);
@@ -1654,6 +1681,14 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
                 });
                 break 'goes false;
             }
+            if f.unstamped_entries {
+                out.kept.push(Refusal {
+                    path: p.join("."),
+                    reason: "removed from the project but holds entries gate didn't set; left in place (if they aren't wanted, delete it in Studio, asking the person first)".into(),
+                    ..Default::default()
+                });
+                break 'goes false;
+            }
             if f.table.as_ref().is_some_and(|t| t.edited || models::parse_stamp(&t.stamp).is_none()) {
                 out.kept.push(Refusal {
                     path: p.join("."),
@@ -1864,7 +1899,7 @@ mod tests {
                     class: if i == 0 { n.to_string() } else { "Folder".into() },
                 })
                 .collect();
-            place.upsert_folder(FolderMsg { id: *id, chain, gate: *gate, foreign: *foreign, extras: *extras, props: None, model: None, table: None }).unwrap();
+            place.upsert_folder(FolderMsg { id: *id, chain, gate: *gate, foreign: *foreign, extras: *extras, props: None, model: None, table: None, unstamped_entries: false }).unwrap();
         }
         place
     }
@@ -2099,7 +2134,7 @@ mod tests {
         l = with_folders(l, &[(3, "ReplicatedStorage.TS.Outer", true, false)]);
         let mut chain = l.scripts[&1].chain.clone();
         chain.push(Link { id: 2, name: "Assets".into(), class: "Folder".into() });
-        l.upsert_folder(FolderMsg { id: 2, chain, gate: true, foreign: false, extras: false, props: edited_props("@Kind", true), model: None, table: None }).unwrap();
+        l.upsert_folder(FolderMsg { id: 2, chain, gate: true, foreign: false, extras: false, props: edited_props("@Kind", true), model: None, table: None, unstamped_entries: false }).unwrap();
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", kinds(&p));
         let refused: Vec<(&str, &str)> = p.kept.iter().map(|r| (r.path.as_str(), r.reason.as_str())).collect();
@@ -3017,6 +3052,65 @@ mod tests {
     }
 
     #[test]
+    fn a_model_never_replaces_a_container_holding_gates_own_things() {
+        let o = objects();
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        want_model(&mut d, "ReplicatedStorage.TS.Shelf", B1);
+        // an unmarked Folder (Rojo-migrated, gate 0.2.x): known only from its scripts' chains
+        let (clean, edited) = ("return 1\n", "return 2\n");
+        let l = live(&[
+            (7, "ReplicatedStorage.TS.Shelf.Other", "ModuleScript", clean, Some(o.put(clean).unwrap())),
+            (8, "ReplicatedStorage.TS.Shelf.Spin", "ModuleScript", edited, Some(o.put("return 0\n").unwrap())),
+        ]);
+        let l = with_folders(l, &[(1, "ReplicatedStorage.TS", true, false)]);
+        assert_eq!(model_reads(&d, &l, PushOpts::default()), vec![v("ReplicatedStorage.TS.Shelf")]);
+        let r = reads(&[("ReplicatedStorage.TS.Shelf", ModelRead { class: "Folder".into(), ..read(None, "fnv1", "fp1") })]);
+        let want = "Studio has ReplicatedStorage.TS.Shelf.Other, which gate tracks, inside the Folder at ReplicatedStorage.TS.Shelf; replacing it with the model from src/Shelf.rbxm would destroy that too. This push deletes what gate wrote there that nobody edited (inside a $path); push again after. Whatever stays is listed under kept: ask the person to delete it or move it out in Studio";
+        for opts in [PushOpts::default(), ADOPT, FORCE] {
+            let p = plan_r(&d, &l, &o, opts, &r);
+            assert!(!p.ops.iter().any(|op| matches!(op, Op::Model { .. })), "{:?}", p.ops);
+            assert_eq!(p.refused.iter().map(|x| (x.path.as_str(), x.reason.as_str())).collect::<Vec<_>>(), vec![("ReplicatedStorage.TS.Shelf", want)]);
+            assert!(p.refuses_land());
+            if !opts.force {
+                // the deletion pass does what the text says: the unedited script goes, the edit stays
+                assert_eq!(kinds(&p), vec!["del ReplicatedStorage.TS.Shelf.Other"]);
+                assert!(p.kept.iter().any(|k| k.path == "ReplicatedStorage.TS.Shelf.Spin"), "{:?}", p.kept);
+            }
+        }
+        // a gate folder inside counts too
+        let l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false), (2, "ReplicatedStorage.TS.Shelf.Bits", true, false)]);
+        let p = plan_r(&d, &l, &o, ADOPT, &r);
+        assert!(p.refused[0].reason.starts_with("Studio has ReplicatedStorage.TS.Shelf.Bits, which gate tracks"), "{:?}", p.refused);
+        // a person's unstamped script inside is theirs to lose with --adopt (replaced whole)
+        let l = with_folders(live(&[(7, "ReplicatedStorage.TS.Shelf.Mine", "Script", clean, None)]), &[(1, "ReplicatedStorage.TS", true, false)]);
+        let p = plan_r(&d, &l, &o, ADOPT, &r);
+        assert!(matches!(&p.ops[..], [Op::Model { adopt: true, .. }]), "{:?} {:?}", p.ops, p.refused);
+    }
+
+    #[test]
+    fn a_reported_container_gate_did_not_make_at_a_model_path_is_read() {
+        let o = objects();
+        let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        want_model(&mut d, "ReplicatedStorage.TS.Shelf", B1);
+        // a delivered Model whose GateModel a person deleted (still reported until Studio restarts)
+        let mut l = with_folders(Place::default(), &[(1, "ReplicatedStorage.TS", true, false), (3, "ReplicatedStorage.TS.Shelf", false, false)]);
+        l.folders.get_mut(&3).unwrap().chain.last_mut().unwrap().class = "Model".into();
+        assert_eq!(model_reads(&d, &l, PushOpts::default()), vec![v("ReplicatedStorage.TS.Shelf")]);
+        let r = reads(&[("ReplicatedStorage.TS.Shelf", read(None, "fnv1", "fp1"))]);
+        let p = plan_r(&d, &l, &o, PushOpts::default(), &r);
+        assert_eq!(p.refused[0].reason, "already in Studio and gate didn't put it there (gate push --adopt replaces it whole)");
+        let p = plan_r(&d, &l, &o, ADOPT, &r);
+        assert!(matches!(&p.ops[..], [Op::Model { adopt: true, expect: Some(_), .. }]), "{:?} {:?}", p.ops, p.refused);
+        // a person's container gate set values on: never replaced, by any flag
+        l.folders.get_mut(&3).unwrap().props = Some(crate::layout::PropsMsg { stamp: "{}".into(), ..Default::default() });
+        for opts in [PushOpts::default(), ADOPT, FORCE] {
+            let p = plan_r(&d, &l, &o, opts, &r);
+            assert!(p.ops.is_empty(), "{:?}", p.ops);
+            assert_eq!(p.refused[0].reason, "Studio has a person's Model at ReplicatedStorage.TS.Shelf that gate set values on from the project, and the project now wants the model from src/Shelf.rbxm there; gate never replaces it: ask the person to delete or move it in Studio, then push again");
+        }
+    }
+
+    #[test]
     fn a_changed_model_replaces_whole_unless_edited_in_studio() {
         let o = objects();
         let mut d = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
@@ -3202,6 +3296,19 @@ mod tests {
             assert_eq!(p.kept[0].reason, "removed from the project but its entries were edited in Studio; left in place (if the edit isn't wanted, delete it in Studio, asking the person first)");
             assert!(!p.refuses_land());
         }
+        // made by dir but never stamped (Studio refused the entries), then filled in by a person
+        let mut l = with_folders(base(), &[(2, "ReplicatedStorage.TS.Loc", true, false)]);
+        l.folders.get_mut(&2).unwrap().chain.last_mut().unwrap().class = "LocalizationTable".into();
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert_eq!(p.ops, vec![Op::Rmdir { path: v("ReplicatedStorage.TS.Loc"), class: "LocalizationTable".into() }]);
+        l.folders.get_mut(&2).unwrap().unstamped_entries = true;
+        let p = plan(&d, &l, &o, FORCE);
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        assert_eq!(p.kept[0].reason, "removed from the project but holds entries gate didn't set; left in place (if they aren't wanted, delete it in Studio, asking the person first)");
+        // still wanted: the table op keeps expecting none gate didn't set (the plugin decides)
+        let mut d2 = desired(&[("ReplicatedStorage.TS", "Folder", None)]);
+        want_table(&mut d2, "ReplicatedStorage.TS.Loc", B2);
+        assert_eq!(table_expect(&plan(&d2, &l, &o, PushOpts::default())), Some(serde_json::json!({"t": "new"})));
     }
 
     #[test]

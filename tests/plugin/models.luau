@@ -242,6 +242,17 @@ do
 	IS_COPY, COPY_ID = false, nil
 	rawset(game, "PlaceId", 4242)
 	readIn("read in a real place")
+	-- the found models settle together: one shared wait, not one per model
+	local waits, oldWait = 0, task.wait
+	task.wait = function(...)
+		waits += 1
+		return oldWait(...)
+	end
+	local serialized = SERIALIZED
+	readIn("read with waits counted")
+	task.wait = oldWait
+	-- 2 each by the read, 1 each by readIn's own fpOf checks
+	check(waits == 1 and SERIALIZED - serialized == 6, "read: two found models settle in one shared wait (" .. waits .. " waits, " .. (SERIALIZED - serialized) .. " serializations)")
 	local r = runWorld("s", 10, op({ kind = "apply", models = true, units = units }))
 	check(#r == 3 and has(r[1].error, "only reads") and has(r[3].error, "only reads"), "read: another kind with models is refused (" .. tostring(r[1].error) .. ")")
 	rawset(game, "PlaceId", 0)
@@ -354,6 +365,28 @@ do
 	loc:SetAttribute("GateTable", stampText("c2", Models.liveFp(loc)))
 	why = applyOp(op({ op = "rmdir", path = modelPath("Loc"), class = "LocalizationTable" }))
 	check(why == nil and loc.Parent == nil, "rmdir: an unedited one goes (" .. tostring(why) .. ")")
+end
+
+-- 10b. A table gate made (dir) whose table op never stamped it: reported with
+-- unstamped_entries once a person fills it in, and rmdir leaves it; an empty one goes.
+do
+	local loc = make("LocalizationTable", "Loose", dest, nil, { GateFolder = true })
+	folders[loc] = true -- as the dir op that made it does
+	check(not Models.unstampedEntries(loc), "unstamped: an empty one holds nothing of a person's")
+	loc:SetEntries({ { Key = "hi", Source = "Hi", Values = { es = "Hola" } } })
+	check(Models.unstampedEntries(loc), "unstamped: entries gate didn't set")
+	local from = #POSTS
+	sweep(generation, false)
+	local le = entryNamed(posted(from).folders, "Loose")
+	check(le ~= nil and le.unstamped_entries == true and le.table == nil, "unstamped: the sweep reports it")
+	local why = applyOp(op({ op = "rmdir", path = modelPath("Loose"), class = "LocalizationTable" }))
+	check(has(why, "holds entries gate didn't set") and loc.Parent == dest, "unstamped: rmdir leaves a person's entries (" .. tostring(why) .. ")")
+	GET_ENTRIES_FAIL = true
+	check(Models.unstampedEntries(loc), "unstamped: unreadable entries count as a person's")
+	GET_ENTRIES_FAIL = false
+	loc:SetEntries({})
+	why = applyOp(op({ op = "rmdir", path = modelPath("Loose"), class = "LocalizationTable" }))
+	check(why == nil and loc.Parent == nil, "unstamped: an empty one goes (" .. tostring(why) .. ")")
 end
 
 -- 11. put and dir never step into a model root.

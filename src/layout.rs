@@ -103,6 +103,11 @@ pub struct FolderMsg {
     /// entries differ from what the stamp says gate set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table: Option<TableMsg>,
+    /// A `LocalizationTable` with no `GateTable` that holds entries (or whose entries the plugin
+    /// couldn't read): gate didn't set them (its `table` op failed or never ran), so a gate-made
+    /// table like that is a person's now and is never deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unstamped_entries: bool,
 }
 
 /// What the plugin reports about a table carrying `GateTable`.

@@ -1234,7 +1234,7 @@ fn read_models(gate: &Mutex<Gate>, snap: &PushSnapshot, paths: &[Vec<String>]) -
         }
         drop(g);
         if Instant::now() > deadline {
-            return Err(retry(format!("Studio didn't answer gate's read of {} model(s) in time; push again", paths.len())));
+            return Err(retry(format!("Studio didn't answer gate's read of {} model(s) in time; push again (the read goes on in Studio, and the next push waits on it)", paths.len())));
         }
     }
 }
@@ -2809,10 +2809,19 @@ impl Gate {
         if self.sessions.get(&target).is_none_or(|s| s.id != snap.session || !s.live()) {
             return Err(retry("Studio reconnected while gate planned the push; push again"));
         }
+        let units: Vec<Value> = paths.iter().enumerate().map(|(k, p)| json!({"id": format!("m{k}"), "modelPath": p})).collect();
         if let Some(j) = self.jobs.get(&target) {
+            // The same read, still running for this session (an earlier push gave up waiting on
+            // it and the CLI pushed again): wait on it rather than start over, so a read longer
+            // than one push's wait still finishes.
+            let same = j.state != JobState::Failed
+                && j.sent_session.as_deref().is_none_or(|s| s == snap.session)
+                && j.world.as_ref().is_some_and(|w| w.models && w.spec["units"].as_array() == Some(&units));
+            if same {
+                return Ok(j.id);
+            }
             return Err(retry(format!("job {} to {target} is still being applied", j.id)));
         }
-        let units: Vec<Value> = paths.iter().enumerate().map(|(k, p)| json!({"id": format!("m{k}"), "modelPath": p})).collect();
         self.next_job += 1;
         let job = Job {
             id: self.next_job,
@@ -3404,6 +3413,62 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
     // Copies die with serve.
     if let Some(st) = &studios {
         st.stop_all();
+    }
+}
+
+#[cfg(test)]
+mod model_read_tests {
+    use super::*;
+
+    fn session(target: &Target, id: &str) -> Session {
+        Session {
+            id: id.into(),
+            client: String::new(),
+            target: target.clone(),
+            place_id: 7,
+            source_place: None,
+            place_name: String::new(),
+            user_id: None,
+            place: Place::default(),
+            initial_done: true,
+            snapshot_pending: false,
+            dirty: false,
+            last_change: Instant::now(),
+            first_dirty: None,
+            pending: BTreeMap::new(),
+            credits: BTreeSet::new(),
+            claims: vec![],
+            last_seen: Instant::now(),
+            gate_attrs: BTreeMap::new(),
+            features: vec![],
+            test: false,
+            gone_noted: false,
+        }
+    }
+
+    #[test]
+    fn a_retried_push_waits_on_the_same_models_read_still_running() {
+        let mut g = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
+        let t = Target::Place(7);
+        g.sessions.insert(t.clone(), session(&t, "s1"));
+        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new() };
+        let p = |n: &str| vec!["ReplicatedStorage".to_string(), n.to_string()];
+        let paths = vec![p("A"), p("B")];
+        let first = g.queue_model_read(&snap, &paths).unwrap();
+        // the push that gave up on it pushes again: the same job, sent or not
+        assert_eq!(g.queue_model_read(&snap, &paths).unwrap(), first);
+        g.jobs.get_mut(&t).unwrap().sent_session = Some("s1".into());
+        assert_eq!(g.queue_model_read(&snap, &paths).unwrap(), first);
+        // another read, or one sent to another Studio session: the slot is busy
+        let busy = |r: Result<u64, (u16, Value)>| r.unwrap_err().1["error"].as_str().unwrap_or("").to_string();
+        assert_eq!(busy(g.queue_model_read(&snap, &[p("A")])), format!("job {first} to {t} is still being applied"));
+        assert_eq!(busy(g.queue_model_read(&snap, &[p("B"), p("A")])), format!("job {first} to {t} is still being applied"));
+        g.jobs.get_mut(&t).unwrap().sent_session = Some("s0".into());
+        assert!(busy(g.queue_model_read(&snap, &paths)).contains("still being applied"));
+        // a failed one is never waited on
+        g.jobs.get_mut(&t).unwrap().sent_session = None;
+        g.jobs.get_mut(&t).unwrap().state = JobState::Failed;
+        assert!(g.queue_model_read(&snap, &paths).is_err());
     }
 }
 

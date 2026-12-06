@@ -260,7 +260,8 @@ impl Repo {
         git(&self.here, &["update-ref", &landed_ref(place), new, old.unwrap_or("")]).map(|_| ())
     }
 
-    /// Checks `commit` out, detached, in `.gate/land`, adding the worktree when needed, and
+    /// Checks `commit` out, detached, in `.gate/land`, adding the worktree when needed (with
+    /// `core.autocrlf=false`: the commit's bytes, the same on every PC, as the mirror does), and
     /// removes everything else from it except `node_modules` and `.gate` (so stale build output
     /// from an earlier land can't be pushed). Returns the worktree's folder.
     pub fn prepare_worktree(&self, commit: &str) -> Result<PathBuf, String> {
@@ -268,7 +269,7 @@ impl Repo {
         self.exclude_gate_dir();
         let registered = dir.join(".git").exists() && git(&dir, &["rev-parse", "--show-toplevel"]).map(|t| clean_path(PathBuf::from(t)) == clean_path(dir.clone())).unwrap_or(false);
         if registered {
-            git(&dir, &["checkout", "--quiet", "--detach", "--force", commit])?;
+            git(&dir, &["-c", "core.autocrlf=false", "checkout", "--quiet", "--detach", "--force", commit])?;
         } else {
             let _ = git(&self.here, &["worktree", "prune"]);
             if dir.exists() {
@@ -276,7 +277,7 @@ impl Repo {
             }
             std::fs::create_dir_all(dir.parent().unwrap()).map_err(|e| format!("create {}: {e}", dir.display()))?;
             let d = dir.to_string_lossy().to_string();
-            git(&self.here, &["worktree", "add", "--quiet", "--force", "--detach", &d, commit])?;
+            git(&self.here, &["-c", "core.autocrlf=false", "worktree", "add", "--quiet", "--force", "--detach", &d, commit])?;
         }
         git(&dir, &["clean", "-ffdxq", "-e", "node_modules", "-e", ".gate"])?;
         Ok(clean_path(dir))
