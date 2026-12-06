@@ -1,6 +1,6 @@
 # Hidden Studios on macOS
 
-Status: design only (12-06), nothing built. The Mac spike (M1 to M5, section 12) hasn't answered yet; what depends on it says so.
+Status: design (12-06), nothing built. The first Mac spike has answered (section 0) and wins wherever the text below says something else is unknown or preferred. A second round is out.
 
 Goal: `gate studio up`/`down` and `gate test` work on a Mac as they do on Windows, so agents there can build and test whole cards. Three rules come before any feature:
 
@@ -11,6 +11,17 @@ Goal: `gate studio up`/`down` and `gate test` work on a Mac as they do on Window
 Windows behaviour doesn't change.
 
 How to read the claims: **[R]** read in this repo (file:line at 4197c81) or in the libc 0.2.191 source; **[S]** from the research notes for this design (Apple, XNU or Roblox pages), not read again; **[W]** read for the review of this design, with its URL; **[I]** inferred. Nothing here was run on a Mac.
+
+## 0. First spike result (12-06)
+
+Run by Macbook Studio Lead: macOS 27.2, M5 Max, 128 GB, Studio 0.749.0.7491426. One or two launches per case, windows sampled about every 0.2 s.
+
+- **M1, launch:** running the bundle's binary directly **took focus** (without `--background`, which wasn't tried). `open -n -g -j` with the file in `--args` never moved focus in any run, but `-j` doesn't hide the window, and Studio re-shows itself while it loads. With a loop that hides it by pid (checked every 10 ms for 20 s), a copy showed no full-size window (1 run) and a RunScript launch flashed for about 1.5 s (1 run). `hide()` returns false even when it worked: read `isHidden`.
+  - So **route B (LaunchServices) is the default** until round 2 shows that exec with `--background` keeps focus. The parent is then pid 1. The boot-time look of section 5 is every 10 ms, and its kill rules (2 s on screen, 3 shows in 60 s) apply only after boot settles, or every launch would be killed.
+- **M2, hidden:** Heartbeat held 120/s for about 2.5 minutes; the Gate plugin loaded; Studio MCP lists the copy; no sign-in or prompt seen (one brief unidentified 603x162 window). Not tested: Play, the plugin talking to a serve, longer runs.
+- **M3:** RunScript with our flags works and quits by itself in about 4 s.
+- **M4:** process `RobloxStudio`, arguments visible to `ps`. Each Studio has a `RobloxCrashHandler --studioPid <pid>` with parent 1 in another group; it was gone within 4 s of `kill -9`, with no dump. A hidden Studio used 3.4 GB on a nearly empty place. The person's own Studio starts further Studios with `-parentPid`.
+- **M5:** `kill -9` rewrote no file. **Startup** rewrites `com.roblox.RobloxStudio.plist` and `ClientSettings/*`, among others. A polite quit brought the window and a dialog back and never exited: SIGKILL only. The saved panel layout in the plist changed during the spike, cause unproven. Logs: `~/Library/Logs/Roblox`. Settings: `~/Library/Roblox`.
 
 ## 1. What Windows gives for free
 
