@@ -154,6 +154,36 @@ fn snapshot_then_quiet_commits() {
 }
 
 #[test]
+fn delivered_models_make_no_mirror_files() {
+    let r = start(None, 100);
+    let s = begin(&r, 6);
+    let (c, v) = post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "Config", "return 1")], "initialDone": true}));
+    assert_eq!(c, 200, "{v}");
+    assert_eq!(git(&r, &["rev-list", "--count", "HEAD"]), "1");
+    // a delivered ModuleScript package root (a model, never a script) and a table gate stamped
+    let link = |id: u64, name: &str, class: &str| json!({"id": id, "name": name, "class": class});
+    let pkg = json!({"id": 20, "chain": [link(1, "ReplicatedStorage", "ReplicatedStorage"), link(2, "Shared", "Folder"), link(20, "Pkg", "ModuleScript")],
+        "gate": false, "foreign": false, "extras": false, "model": "{\"blob\":\"1111111111111111111111111111111111111111\",\"fp\":\"ab\"}"});
+    let loc = json!({"id": 21, "chain": [link(1, "ReplicatedStorage", "ReplicatedStorage"), link(2, "Shared", "Folder"), link(21, "Loc", "LocalizationTable")],
+        "gate": true, "foreign": false, "extras": false, "table": {"stamp": "{\"blob\":\"1111111111111111111111111111111111111111\",\"fp\":\"cd\"}", "edited": true}});
+    let (c, v) = post(&r, "/gate/scripts", json!({"session": s, "folders": [pkg, loc]}));
+    assert_eq!(c, 200, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["errors"], json!([]), "{v}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(git(&r, &["rev-list", "--count", "HEAD"]), "1", "a model or table made a commit");
+    assert!(!r.dir.join("src/ReplicatedStorage/Shared/Pkg.luau").exists());
+    assert!(!r.dir.join("src/ReplicatedStorage/Shared/Pkg").exists());
+    assert!(!r.dir.join("src/ReplicatedStorage/Shared/Loc").exists());
+    assert_eq!(get(&r, "/gate/status")["places"][0]["scripts"], 1);
+    // gone again: removed like any folder, still no commit
+    let (c, _) = post(&r, "/gate/scripts", json!({"session": s, "removed": [20, 21]}));
+    assert_eq!(c, 200);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(git(&r, &["rev-list", "--count", "HEAD"]), "1");
+}
+
+#[test]
 fn rename_folder_moves_files_in_one_commit() {
     let r = start(None, 100);
     let s = begin(&r, 5);
@@ -1265,7 +1295,7 @@ fn properties_meta_and_data_files_deliver_and_keep_studio_edits() {
             ("Boot.meta.json", r#"{"properties":{"Disabled":true}}"#),
             ("Data.json", r#"{"speed": 3}"#),
             ("Lamp.model.json", r#"{"className":"Part","properties":{"Anchored":true},"attributes":{"Lit":true}}"#),
-            ("Old.rbxm", "not delivered yet"),
+            ("Old.toml", "not delivered"),
         ],
     );
     let r = start_with(None, 100, Some(repo.join("default.project.json")));
@@ -1290,7 +1320,7 @@ fn properties_meta_and_data_files_deliver_and_keep_studio_edits() {
     assert_eq!(lamp["keys"], json!(["@Lit", "Anchored"]));
     let (code, v) = post(&r, "/gate/push", json!({"project": pf}));
     assert_eq!(code, 200, "{v}");
-    assert_eq!(v["skipped"], json!(["out/Old.rbxm"]), "{v}");
+    assert_eq!(v["skipped"], json!(["out/Old.toml"]), "{v}");
     assert_eq!(place.apply(&r, &s), 8);
     assert_eq!(place.live["ReplicatedStorage.TS.Note"]["Value"], json!({"t": "str", "v": "hello"}));
     assert_eq!(place.place.classes["ReplicatedStorage.TS.Boot"], "Script");
