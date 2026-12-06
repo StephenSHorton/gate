@@ -1,0 +1,393 @@
+//! Cameras (design section 1, `--camera`): named views framed to bounds, explicit
+//! `pos=..;look=..;fov=..`, and the window's orbit math. Pure functions, no GPU.
+//!
+//! Roblox axes: Y up, an instance's front face is -Z (its `LookVector`). `front` puts the
+//! camera on the -Z side looking toward +Z, so world +X is on the left of the picture (the
+//! model's right side, seen from its front). `left` looks at the model's left side (-X), from
+//! -X. `iso` is yaw 45 degrees from `front` toward +X and pitch -30 degrees: the camera sits
+//! front-right-above (+X, +Y, -Z) and sees the front, top and right faces. `top` and `bottom`
+//! keep +Z (the back) at the top of the picture.
+
+use glam::{Mat4, Vec3};
+use serde::Serialize;
+
+use crate::scene::Bounds;
+
+/// Vertical field of view in degrees when none is given (Studio's default).
+pub const DEFAULT_FOV: f32 = 70.0;
+/// Room left around the framed bounds: 1.0 = touching the edges.
+pub const MARGIN: f32 = 1.1;
+
+/// A camera in world studs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    pub pos: Vec3,
+    pub look: Vec3,
+    pub up: Vec3,
+    /// Vertical field of view, degrees.
+    pub fov: f32,
+}
+
+/// What the JSON gives back, so an agent can nudge it and pass it as `--camera`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct CameraJson {
+    pub pos: [f32; 3],
+    pub look: [f32; 3],
+    pub fov: f32,
+}
+
+impl Camera {
+    /// A camera from `pos` toward `look`, Y up (Z when looking straight up or down).
+    pub fn looking(pos: Vec3, look: Vec3, fov: f32) -> Camera {
+        let f = (look - pos).normalize_or_zero();
+        let up = if f.cross(Vec3::Y).length_squared() < 1e-6 { Vec3::Z } else { Vec3::Y };
+        Camera { pos, look, up, fov }
+    }
+
+    pub fn json(&self) -> CameraJson {
+        CameraJson { pos: self.pos.to_array(), look: self.look.to_array(), fov: self.fov }
+    }
+
+    /// `pos=x,y,z;look=x,y,z;fov=f` as `--camera` takes it.
+    pub fn to_arg(&self) -> String {
+        let v = |p: Vec3| format!("{},{},{}", p.x, p.y, p.z);
+        format!("pos={};look={};fov={}", v(self.pos), v(self.look), self.fov)
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        (self.look - self.pos).normalize_or(Vec3::Z)
+    }
+
+    pub fn view(&self) -> Mat4 {
+        glam::camera::rh::view::look_at_mat4(self.pos, self.look, self.up)
+    }
+
+    /// Perspective with wgpu's 0..1 depth.
+    pub fn projection(&self, aspect: f32, near: f32, far: f32) -> Mat4 {
+        glam::camera::rh::proj::directx::perspective(self.fov.to_radians(), aspect, near, far)
+    }
+
+    /// Near and far planes that hold `bounds` (or a default range without bounds).
+    pub fn clip_planes(&self, bounds: Option<&Bounds>) -> (f32, f32) {
+        let f = self.forward();
+        let Some(b) = bounds else { return (0.1, 10_000.0) };
+        let depths: Vec<f32> = b.corners().iter().map(|c| (*c - self.pos).dot(f)).collect();
+        let far = depths.iter().cloned().fold(f32::MIN, f32::max).max(1.0) * 1.05 + 1.0;
+        let nearest = depths.iter().cloned().fold(f32::MAX, f32::min);
+        let near = (nearest * 0.9).max(far * 1e-5).max(0.01);
+        (near, far)
+    }
+
+    /// Projection * view for an image of this aspect, clipped to `bounds`.
+    pub fn view_proj(&self, aspect: f32, bounds: Option<&Bounds>) -> Mat4 {
+        let (n, f) = self.clip_planes(bounds);
+        self.projection(aspect, n, f) * self.view()
+    }
+}
+
+/// The named views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum View {
+    Iso,
+    Front,
+    Back,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl View {
+    pub const ALL: [View; 7] = [View::Iso, View::Front, View::Back, View::Left, View::Right, View::Top, View::Bottom];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            View::Iso => "iso",
+            View::Front => "front",
+            View::Back => "back",
+            View::Left => "left",
+            View::Right => "right",
+            View::Top => "top",
+            View::Bottom => "bottom",
+        }
+    }
+
+    /// `fit` is `iso`.
+    pub fn parse(s: &str) -> Option<View> {
+        let s = s.trim().to_ascii_lowercase();
+        if s == "fit" {
+            return Some(View::Iso);
+        }
+        View::ALL.into_iter().find(|v| v.name() == s)
+    }
+
+    /// Unit vector from the target toward the camera.
+    pub fn direction(self) -> Vec3 {
+        match self {
+            View::Iso => orbit_direction(45f32.to_radians(), -30f32.to_radians()),
+            View::Front => -Vec3::Z,
+            View::Back => Vec3::Z,
+            View::Left => -Vec3::X,
+            View::Right => Vec3::X,
+            View::Top => Vec3::Y,
+            View::Bottom => -Vec3::Y,
+        }
+    }
+
+    pub fn up(self) -> Vec3 {
+        match self {
+            View::Top | View::Bottom => Vec3::Z,
+            _ => Vec3::Y,
+        }
+    }
+}
+
+/// `--camera`: a named view (framed later) or an explicit camera.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CameraSpec {
+    View(View),
+    Explicit(Camera),
+}
+
+/// Parses `--camera`: `fit`, a view name, or `pos=x,y,z;look=x,y,z[;fov=70]`.
+pub fn parse_camera(s: &str) -> Result<CameraSpec, String> {
+    if let Some(v) = View::parse(s) {
+        return Ok(CameraSpec::View(v));
+    }
+    let usage = "use fit, iso, front, back, left, right, top, bottom, or pos=x,y,z;look=x,y,z[;fov=70] (studs, world space)";
+    if !s.contains('=') {
+        return Err(format!("unknown camera {s:?}: {usage}"));
+    }
+    let (mut pos, mut look, mut fov) = (None, None, DEFAULT_FOV);
+    for part in s.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let (k, v) = part.split_once('=').ok_or_else(|| format!("camera part {part:?} has no '=': {usage}"))?;
+        let vec = |v: &str| -> Result<Vec3, String> {
+            let n: Vec<f32> = v.split(',').map(|x| x.trim().parse::<f32>()).collect::<Result<_, _>>().map_err(|_| format!("camera {k}={v}: not numbers; {usage}"))?;
+            match n[..] {
+                [x, y, z] if x.is_finite() && y.is_finite() && z.is_finite() => Ok(Vec3::new(x, y, z)),
+                _ => Err(format!("camera {k}={v}: needs three numbers x,y,z")),
+            }
+        };
+        match k.trim() {
+            "pos" => pos = Some(vec(v)?),
+            "look" => look = Some(vec(v)?),
+            "fov" => {
+                fov = v.trim().parse::<f32>().map_err(|_| format!("camera fov={v}: not a number"))?;
+                if !(1.0..=170.0).contains(&fov) {
+                    return Err(format!("camera fov={v}: give degrees between 1 and 170"));
+                }
+            }
+            other => return Err(format!("unknown camera part {other:?}: {usage}")),
+        }
+    }
+    let (Some(pos), Some(look)) = (pos, look) else { return Err(format!("camera needs both pos and look: {usage}")) };
+    if (look - pos).length() < 1e-4 {
+        return Err("camera pos and look are the same point; move one".into());
+    }
+    Ok(CameraSpec::Explicit(Camera::looking(pos, look, fov)))
+}
+
+/// The camera for a spec: named views framed to `bounds` (a 4-stud box at the origin when
+/// nothing is drawn), explicit cameras as given.
+pub fn resolve(spec: CameraSpec, bounds: Option<&Bounds>, aspect: f32) -> Camera {
+    match spec {
+        CameraSpec::View(v) => frame(v, bounds, aspect, DEFAULT_FOV),
+        CameraSpec::Explicit(c) => c,
+    }
+}
+
+fn fallback_bounds() -> Bounds {
+    Bounds { min: [-2.0; 3], max: [2.0; 3], size: [4.0; 3] }
+}
+
+/// Frames `bounds` from a named view: every corner of the box inside the picture with
+/// [`MARGIN`], at vertical fov `fov` (degrees) and `aspect` = width / height.
+pub fn frame(view: View, bounds: Option<&Bounds>, aspect: f32, fov: f32) -> Camera {
+    let fb = fallback_bounds();
+    let b = bounds.unwrap_or(&fb);
+    frame_dir(view.direction(), view.up(), b, aspect, fov)
+}
+
+/// As [`frame`] for any direction (target -> camera).
+pub fn frame_dir(dir: Vec3, up: Vec3, b: &Bounds, aspect: f32, fov: f32) -> Camera {
+    let dir = dir.normalize();
+    let center = b.center();
+    let fwd = -dir;
+    let right = fwd.cross(up).normalize();
+    let cam_up = right.cross(fwd);
+    let tan_v = (fov.to_radians() * 0.5).tan() / MARGIN;
+    let tan_h = tan_v * aspect.max(1e-3);
+    let mut dist: f32 = 0.0;
+    for c in b.corners() {
+        let p = c - center;
+        let (x, y, z) = (p.dot(right), p.dot(cam_up), p.dot(dir));
+        dist = dist.max(z + x.abs() / tan_h).max(z + y.abs() / tan_v);
+    }
+    let radius = Vec3::from(b.size).length() * 0.5;
+    let dist = dist.max(radius * 0.05).max(0.5);
+    Camera { pos: center + dir * dist, look: center, up, fov }
+}
+
+/// Unit vector from target to camera for a yaw (radians, 0 = front, toward +X positive) and
+/// pitch (radians, negative = camera above, looking down).
+pub fn orbit_direction(yaw: f32, pitch: f32) -> Vec3 {
+    let c = pitch.cos();
+    Vec3::new(yaw.sin() * c, -pitch.sin(), -yaw.cos() * c)
+}
+
+/// The window's orbit camera: around `target` at `distance`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Orbit {
+    pub target: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub fov: f32,
+}
+
+/// Pitch stays short of straight up/down so the up vector stays defined.
+pub const PITCH_LIMIT: f32 = 89.0 * std::f32::consts::PI / 180.0;
+
+impl Orbit {
+    /// The orbit that reproduces `cam` (yaw/pitch from its direction).
+    pub fn from_camera(cam: &Camera) -> Orbit {
+        let d = cam.pos - cam.look;
+        let distance = d.length().max(1e-3);
+        let n = d / distance;
+        let pitch = (-n.y).clamp(-1.0, 1.0).asin().clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        let yaw = n.x.atan2(-n.z);
+        Orbit { target: cam.look, yaw, pitch, distance, fov: cam.fov }
+    }
+
+    pub fn camera(&self) -> Camera {
+        let dir = orbit_direction(self.yaw, self.pitch);
+        Camera { pos: self.target + dir * self.distance, look: self.target, up: Vec3::Y, fov: self.fov }
+    }
+
+    /// Mouse drag in radians (dx turns around Y, dy tilts).
+    pub fn rotate(&mut self, dyaw: f32, dpitch: f32) {
+        self.yaw = (self.yaw + dyaw).rem_euclid(std::f32::consts::TAU);
+        self.pitch = (self.pitch + dpitch).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+    }
+
+    /// Wheel: `factor` < 1 moves closer.
+    pub fn zoom(&mut self, factor: f32) {
+        self.distance = (self.distance * factor).clamp(0.05, 1.0e6);
+    }
+
+    /// Moves the target in the view plane; `dx`, `dy` in fractions of the view height.
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        let cam = self.camera();
+        let fwd = cam.forward();
+        let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up = right.cross(fwd);
+        let h = 2.0 * self.distance * (self.fov.to_radians() * 0.5).tan();
+        self.target += (right * -dx + up * dy) * h;
+    }
+
+    /// Frame-all / `F`: look at `bounds` from the current direction.
+    pub fn frame(&mut self, bounds: &Bounds, aspect: f32) {
+        let cam = frame_dir(orbit_direction(self.yaw, self.pitch), Vec3::Y, bounds, aspect, self.fov);
+        self.target = cam.look;
+        self.distance = (cam.pos - cam.look).length();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bounds(min: [f32; 3], max: [f32; 3]) -> Bounds {
+        Bounds::from_points([Vec3::from(min), Vec3::from(max)]).unwrap()
+    }
+
+    fn ndc(cam: &Camera, aspect: f32, b: &Bounds, p: Vec3) -> Vec3 {
+        cam.view_proj(aspect, Some(b)).project_point3(p)
+    }
+
+    #[test]
+    fn camera_named_views_axes_and_mirror() {
+        let b = bounds([-1., -1., -1.], [1., 1., 1.]);
+        let front = frame(View::Front, Some(&b), 1.0, 70.0);
+        assert!(front.pos.z < 0.0 && front.pos.x.abs() < 1e-5 && front.pos.y.abs() < 1e-5, "{:?}", front.pos);
+        // Seen from the front, world +X is on the left of the picture; +Y up.
+        assert!(ndc(&front, 1.0, &b, Vec3::X).x < 0.0);
+        assert!(ndc(&front, 1.0, &b, Vec3::Y).y > 0.0);
+        let back = frame(View::Back, Some(&b), 1.0, 70.0);
+        assert!(back.pos.z > 0.0 && ndc(&back, 1.0, &b, Vec3::X).x > 0.0);
+        assert!(frame(View::Left, Some(&b), 1.0, 70.0).pos.x < 0.0);
+        assert!(frame(View::Right, Some(&b), 1.0, 70.0).pos.x > 0.0);
+        let top = frame(View::Top, Some(&b), 1.0, 70.0);
+        assert!(top.pos.y > 0.0);
+        // Top keeps the back (+Z) at the top of the picture, front at the bottom.
+        assert!(ndc(&top, 1.0, &b, Vec3::Z).y > 0.0);
+        let bottom = frame(View::Bottom, Some(&b), 1.0, 70.0);
+        assert!(bottom.pos.y < 0.0 && ndc(&bottom, 1.0, &b, Vec3::Z).y > 0.0);
+        let iso = frame(View::Iso, Some(&b), 1.0, 70.0);
+        assert!(iso.pos.x > 0.0 && iso.pos.y > 0.0 && iso.pos.z < 0.0, "{:?}", iso.pos);
+        let d = (iso.pos - iso.look).normalize();
+        assert!((d.y - 0.5).abs() < 1e-4, "pitch -30 => sin 0.5 up: {d}");
+        assert!((d.x + d.z).abs() < 1e-4, "yaw 45: {d}");
+        assert_eq!(View::parse("FIT"), Some(View::Iso));
+        assert_eq!(View::parse("sideways"), None);
+    }
+
+    #[test]
+    fn camera_framing_fits_bounds_with_margin() {
+        // A flat, wide, off-centre box, framed at two aspects: every corner inside the
+        // picture, and the tightest edge close to the margin (not lost in empty space).
+        let b = bounds([10., 0., -3.], [50., 2., 5.]);
+        for view in View::ALL {
+            for aspect in [1.0f32, 16.0 / 9.0, 0.5] {
+                let cam = frame(view, Some(&b), aspect, 70.0);
+                let mut worst: f32 = 0.0;
+                for c in b.corners() {
+                    let p = ndc(&cam, aspect, &b, c);
+                    assert!(p.x.abs() <= 1.0 && p.y.abs() <= 1.0 && (0.0..=1.0).contains(&p.z), "{view:?} {aspect} corner {c} -> {p}");
+                    worst = worst.max(p.x.abs()).max(p.y.abs());
+                }
+                assert!(worst > 0.75 / MARGIN, "{view:?} {aspect}: framed loosely ({worst})");
+                assert!(cam.look.distance(b.center()) < 1e-4);
+            }
+        }
+        // Nothing drawn: still a finite camera.
+        let c = resolve(CameraSpec::View(View::Iso), None, 1.0);
+        assert!(c.pos.is_finite() && c.pos != c.look);
+    }
+
+    #[test]
+    fn camera_explicit_parse() {
+        let CameraSpec::Explicit(c) = parse_camera("pos=1,2,3; look=0,0,0").unwrap() else { panic!() };
+        assert_eq!((c.pos, c.look, c.fov), (Vec3::new(1., 2., 3.), Vec3::ZERO, 70.0));
+        let CameraSpec::Explicit(c) = parse_camera("look=0,0,0;pos=0,10,0;fov=40").unwrap() else { panic!() };
+        assert_eq!((c.fov, c.up), (40.0, Vec3::Z), "straight down gets a Z up");
+        assert_eq!(parse_camera("top").unwrap(), CameraSpec::View(View::Top));
+        for bad in ["pos=1,2;look=0,0,0", "pos=1,2,3", "pos=a,b,c;look=0,0,0", "pos=1,1,1;look=1,1,1", "pos=1,2,3;look=0,0,0;fov=0", "sideways", "pos=1,2,3;look=0,0,0;zoom=2"] {
+            assert!(parse_camera(bad).is_err(), "{bad}");
+        }
+        // The JSON's camera parses back to itself.
+        let again = parse_camera(&c.to_arg()).unwrap();
+        assert_eq!(again, CameraSpec::Explicit(c));
+    }
+
+    #[test]
+    fn camera_orbit_round_trip_and_limits() {
+        let b = bounds([-1., -1., -1.], [1., 1., 1.]);
+        let iso = frame(View::Iso, Some(&b), 1.0, 70.0);
+        let mut o = Orbit::from_camera(&iso);
+        let back = o.camera();
+        assert!(back.pos.distance(iso.pos) < 1e-3, "{} vs {}", back.pos, iso.pos);
+        o.rotate(0.0, -10.0);
+        assert_eq!(o.pitch, -PITCH_LIMIT);
+        assert!(o.camera().pos.is_finite());
+        let d0 = o.distance;
+        o.zoom(0.5);
+        assert!((o.distance - d0 * 0.5).abs() < 1e-4);
+        let t0 = o.target;
+        o.pan(0.1, 0.0);
+        assert!(o.target.distance(t0) > 0.0);
+        o.frame(&b, 1.0);
+        assert!(o.target.distance(Vec3::ZERO) < 1e-4);
+    }
+}

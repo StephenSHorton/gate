@@ -1,6 +1,6 @@
 # Viewer: double-click a model file, see it in gate
 
-Status: design only, nothing built. Spikes in section 7 come first; where this note says **unsure**, a spike decides it. S1 and S2 ran 12-06 (results under the section 7 table; sections 1 and 3 updated from them).
+Status: phase 1 core built (branch `viewer-core`, 12-06): the workspace, `viewer/` crate `gate-view` with load, scene, camera, renderer and the flag parser; every mode is still a stub ("isn't built yet", exit 1). Next, in parallel: 1a (window, `--register`, `gate view`) and 1b (`--shot`/`--shots`/`--info`, JSON, goldens). What the core decided where this note was open: "Phase 1 core" at the end of section 1. Spikes in section 7 come first; where this note says **unsure**, a spike decides it. S1 and S2 ran 12-06 (results under the section 7 table; sections 1 and 3 updated from them).
 
 The ask: double-click a `.rbxm`/`.rbxmx` (and, opt-in, `.rbxl`/`.rbxlx`) and it opens in a renderer that ships with gate. The same renderer runs headless so agents can get a screenshot of what they built, with JSON saying what it drew and what it only approximated.
 
@@ -44,8 +44,8 @@ A GUI-subsystem process still writes to std handles it inherits. For `--shot`/`-
 | Command | What it does |
 |---|---|
 | `gate view <file> [--select <path>]` | Opens a window on the file and returns at once (detached), unless `--wait`. `--select Workspace.Map.Harbor` selects and frames that instance. |
-| `gate view <file> --shot <out.png> [--size 1024x768] [--camera <cam>] [--focus <path>] [--hide <path>]... [--assets cache\|fetch\|off] [--json]` | Headless: no window, no focus taken, no sound. Renders one PNG and exits. |
-| `gate view <file> --shots <dir> [--views iso,front,top,...] [--size ...] [--json]` | One load, several views, `<dir>/<view>.png` each. Agents usually want `iso,front,top`. |
+| `gate view <file> --shot <out.png> [--size 1024x768] [--camera <cam>] [--focus <path>] [--hide <path>]... [--assets cache\|fetch\|off] [--adapter auto\|hardware\|software] [--json]` | Headless: no window, no focus taken, no sound. Renders one PNG and exits. |
+| `gate view <file> --shots <dir> [--views iso,front,top,...] [--size ...] [--focus/--hide/--assets/--adapter as --shot] [--json]` | One load, several views, `<dir>/<view>.png` each. Agents usually want `iso,front,top`. |
 | `gate view <file> --info [--json]` | No render: the tree summary, bounds, counts, what would be approximated. Fast, no GPU. |
 | `gate view --register [--places] [--take] [--json]` | Opt-in file association (section 2). |
 | `gate view --unregister [--json]` | Removes exactly what `--register` wrote. |
@@ -82,6 +82,20 @@ A GUI-subsystem process still writes to std handles it inherits. For `--shot`/`-
 Agents build in hidden copies (`gate copy`, `gate studio up`). The copy's `.rbxl` on disk is only as new as Studio's last save, so it's not the source. **World units** are: `gate world pull <unit>` writes `world/units/<id>.rbxm` from the copy's live state, Studio's own bytes. So the loop is `gate world pull harbor && gate view world/units/harbor.rbxm --shots out --json`. The `roblox-gate` skill gets that one line under "check what you built". `gate place download` output (`<placeId>.rbxl`) views the same way.
 
 **Open gap:** this works only for declared world units. `gate world add` marks the copy and gives ids, so an agent who built something outside a unit has no file to shoot without changing its copy. A later read-only command that serializes a copy's subtree to a temp file (no marks, no ids) closes it; not designed here.
+
+### Phase 1 core: what it decided (12-06)
+
+Built on `viewer-core`; the builders of 1a and 1b extend it. Code map in CLAUDE.md ("Viewer"). Where the core settled something this note left open, or differs from it:
+
+- **Crate layout:** `viewer/` is a lib (`gate_view`) plus a thin `main.rs` (`windows_subsystem = "windows"`). The root package stays the workspace's default member, so `cargo build`/`cargo test`/`scripts/test-all.sh` at the root still build only gate. All of section 3's pinned crates are declared now (winit and egui unused so far) so the lock is settled once; `Cargo.lock` only gained packages.
+- **`--adapter auto|hardware|software`** is in the flag set (section 3 named it, the command table didn't), with `GATE_VIEW_ADAPTER` as its default (the flag wins). `auto` = hardware, else the software adapter. The command table's shot rows take it.
+- **Flags per mode:** `--camera` only with `--shot` (`--shots` takes `--views`); `--focus` and `--hide` with `--shot`, `--shots` and `--info`; `--json` with every mode but the window; `--select`/`--wait` window only; `--places`/`--take` only with `--register`. Two modes at once, a mode missing its file, or `--register`/`--unregister`/`--status` given a file: usage error. **Usage errors are exit 2** (as clap and gate), JSON under `--json`.
+- **Counts:** `drawn` = parts drawn exactly, `approximated` = parts drawn approximately, `notDrawn` = every other instance, so `drawn + approximated + notDrawn == instances` (the section 1 example satisfies this). `parts` = the `BasePart`s in scope (a model's whole tree, a place's `Workspace`; `Terrain` excepted) drawn or not: parts with `Transparency` 1 or under a `--hide` path count in `parts` and in `notDrawn`/`notDrawnTotals`, and so do a place's parts outside `Workspace` (but not in `parts`). `instances` excludes rbx-dom's placeholder root.
+- **Classes:** `Part` and its subclasses (`Seat`, `SpawnLocation`, ...) by `Shape` (enum item names from the reflection database, never hard-coded numbers); `WedgePart` wedge; `CornerWedgePart` corner wedge; `TrussPart` a box with `materialApprox` ("truss drawn as a solid box"); every `MeshPart` subclass `meshAsBox`; every `PartOperation` subclass `unionAsBox`; any other `BasePart` a box with `unsupportedShape`. `Terrain` is only counted in `notDrawnTotals` (no `terrainSkipped` entry until phase 5 can say whether it holds anything). A `--hide` path that matches nothing is a warning.
+- **Defaults:** a property the file omits takes the reflection database's default for the class; `Color` falls back to `BrickColor` (old files).
+- **Unreadable properties:** XML decodes with `DecodePropertyBehavior::ReadUnknown` (properties newer than the database are kept, not dropped); what either decoder skips it reports only through `log::warn!`, which a thread-local collector turns into `warnings` lines. A file that doesn't decode at all is exit 1.
+- **Cameras:** `iso` sits front-right-above (+X, +Y, -Z), sees the front, top and right faces. `front` shows world +X on the left of the picture (the model's right, seen from its front). `top` and `bottom` keep +Z (the back) at the top of the picture. Framing fits all eight corners of the bounds (not a bounding sphere) with margin 1.1 at the image's aspect; nothing drawn frames a 4-stud box at the origin.
+- **Rendering:** `MSAA` 4x when the adapter supports it (WARP does); sun + ambient + hemisphere fill with fixed model defaults (`render::lit` is the CPU mirror tests use); background sRGB (206, 214, 224); transparent parts sorted back to front by part centre, blended, no depth write. Shape geometry (one place: `viewer/src/mesh.rs`) is from memory until S8: CornerWedge's apex sits above its (+X, -Z) corner.
 
 ## 2. Double-click
 

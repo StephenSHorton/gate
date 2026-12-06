@@ -5,6 +5,12 @@ edition = "2021"
 description = "Git for live Team Create places: deliver code and world from git to Studio without overwriting live edits, with hidden place copies for agents"
 publish = false
 
+# The viewer (`viewer/`, crate gate-view; design docs/design/viewer.md) is a workspace member
+# with no dependency on gate. The root package stays the default member, so `cargo build`,
+# `cargo test` and scripts/test-all.sh at the root still build only gate.
+[workspace]
+members = ["viewer"]
+
 [lib]
 name = "gate"
 path = "src/lib.rs"

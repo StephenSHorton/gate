@@ -1,0 +1,652 @@
+//! The renderer (design sections 3 and 4): wgpu, one code path for the window and `--shot`.
+//!
+//! Three layers, so the window can share the middle one:
+//! 1. **Device:** [`new_instance`] + [`request_gpu`]: DX12 on Windows, Metal on Mac (no gles,
+//!    no vulkan: S2's only setup that made no window at all), hardware or the software adapter
+//!    (WARP on Windows), reported as [`AdapterInfo`]. The window passes its surface.
+//! 2. **Drawing:** [`Renderer::new`] for a target format and sample count, [`Renderer::upload`]
+//!    a [`Scene`] once, [`Renderer::draw`] into views the caller owns (an offscreen texture or
+//!    a surface texture). Instanced unit meshes per shape; opaque first, then transparent
+//!    parts sorted back to front with blending. Lighting: one sun + ambient + hemisphere fill
+//!    (section 4.3, model defaults; Lighting from places is phase 3).
+//! 3. **Offscreen:** [`Offscreen`] renders into a texture of a given size and reads back RGBA
+//!    (rows unpadded), [`encode_png`], and the one-call [`render_png`].
+//!
+//! Colours: part colours are sRGB bytes, converted to linear for the shader; targets are
+//! `*Srgb` formats, so the hardware converts back. A window surface without an sRGB format
+//! needs the conversion in the shader instead.
+
+use glam::{Mat3, Vec3};
+use serde::Serialize;
+use wgpu::util::DeviceExt;
+
+use crate::camera::Camera;
+use crate::mesh::{unit_mesh, Shape, Vertex};
+use crate::scene::{Bounds, Scene};
+
+/// Offscreen colour format.
+pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Background of a model shot (sRGB).
+pub const BACKGROUND_SRGB: [u8; 3] = [206, 214, 224];
+
+// Lighting (linear, multiplied into the part's linear colour). The CPU mirror is `lit`.
+const SUN_DIR: [f32; 3] = [0.3, 1.0, -0.55];
+const SUN: f32 = 0.65;
+const AMBIENT: f32 = 0.2;
+const SKY: f32 = 0.2;
+const GROUND: f32 = 0.08;
+
+/// Which adapter to ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AdapterPref {
+    /// Hardware, else the software adapter.
+    #[default]
+    Auto,
+    Hardware,
+    /// The software adapter (WARP on Windows): golden tests, or when VRAM is short.
+    Software,
+}
+
+impl AdapterPref {
+    pub fn parse(s: &str) -> Option<AdapterPref> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(AdapterPref::Auto),
+            "hardware" | "gpu" => Some(AdapterPref::Hardware),
+            "software" | "cpu" | "warp" => Some(AdapterPref::Software),
+            _ => None,
+        }
+    }
+}
+
+/// The JSON's `adapter`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdapterInfo {
+    pub name: String,
+    /// `dx12`, `metal`.
+    pub backend: String,
+    pub software: bool,
+}
+
+/// The backends compiled in for this OS.
+pub fn backends() -> wgpu::Backends {
+    if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::DX12
+    }
+}
+
+/// A wgpu instance on [`backends`]. Headless needs no display handle; the window creates its
+/// surface from this same instance.
+pub fn new_instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backends();
+    wgpu::Instance::new(desc)
+}
+
+/// Adapter, device and queue.
+pub struct Gpu {
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub info: AdapterInfo,
+}
+
+/// Picks an adapter by `pref` (compatible with `surface` when given) and opens a device.
+/// `hints`: `MemoryHints::MemoryUsage` for shots (S2: 16 MB reserved instead of 256 MB).
+pub fn request_gpu(instance: &wgpu::Instance, pref: AdapterPref, surface: Option<&wgpu::Surface<'_>>, hints: wgpu::MemoryHints) -> Result<Gpu, String> {
+    let ask = |soft: bool| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: soft,
+            compatible_surface: surface,
+            apply_limit_buckets: false,
+        }))
+        .ok()
+    };
+    let adapter = match pref {
+        AdapterPref::Hardware => ask(false),
+        AdapterPref::Software => ask(true),
+        AdapterPref::Auto => ask(false).or_else(|| ask(true)),
+    };
+    let adapter = adapter.ok_or_else(|| {
+        let what = match pref {
+            AdapterPref::Software => "the software adapter (WARP)",
+            AdapterPref::Hardware => "a hardware GPU adapter",
+            AdapterPref::Auto => "any GPU adapter, hardware or software",
+        };
+        format!("no {what} found ({:?}); update the graphics driver, or try --adapter software", backends())
+    })?;
+    let ai = adapter.get_info();
+    let info = AdapterInfo {
+        name: ai.name.clone(),
+        backend: format!("{:?}", ai.backend).to_ascii_lowercase(),
+        software: ai.device_type == wgpu::DeviceType::Cpu,
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("gate-view"),
+        memory_hints: hints,
+        ..Default::default()
+    }))
+    .map_err(|e| format!("couldn't open the GPU device on {}: {e}", info.name))?;
+    Ok(Gpu { adapter, device, queue, info })
+}
+
+/// The highest of 4 or 1 samples the adapter supports for `format`.
+pub fn pick_sample_count(adapter: &wgpu::Adapter, format: wgpu::TextureFormat) -> u32 {
+    let f = adapter.get_texture_format_features(format);
+    if f.flags.sample_count_supported(4) && adapter.get_texture_format_features(DEPTH_FORMAT).flags.sample_count_supported(4) {
+        4
+    } else {
+        1
+    }
+}
+
+fn srgb_to_linear(c: u8) -> f32 {
+    let c = c as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0).round() as u8
+}
+
+/// The clear colour as wgpu wants it for an sRGB target (linear).
+pub fn background() -> wgpu::Color {
+    let [r, g, b] = BACKGROUND_SRGB.map(|c| srgb_to_linear(c) as f64);
+    wgpu::Color { r, g, b, a: 1.0 }
+}
+
+/// CPU mirror of the shader: the sRGB colour an opaque face with world normal `normal`
+/// shows (tests compare pixels against it).
+pub fn lit(color: [u8; 3], normal: Vec3) -> [u8; 3] {
+    let n = normal.normalize();
+    let sun = Vec3::from(SUN_DIR).normalize();
+    let hemi = GROUND + (SKY - GROUND) * (n.y * 0.5 + 0.5);
+    let light = AMBIENT + hemi + SUN * n.dot(sun).max(0.0);
+    color.map(|c| linear_to_srgb(srgb_to_linear(c) * light))
+}
+
+const SHADER: &str = r#"
+struct U {
+    view_proj: mat4x4<f32>,
+    sun_dir: vec4<f32>,
+    // x sun, y ambient, z sky, w ground
+    light: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: U;
+
+struct VIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) m0: vec4<f32>,
+    @location(3) m1: vec4<f32>,
+    @location(4) m2: vec4<f32>,
+    @location(5) m3: vec4<f32>,
+    @location(6) n0: vec4<f32>,
+    @location(7) n1: vec4<f32>,
+    @location(8) n2: vec4<f32>,
+    @location(9) color: vec4<f32>,
+};
+struct VOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex fn vs(v: VIn) -> VOut {
+    let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    let nm = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
+    var o: VOut;
+    o.clip = u.view_proj * model * vec4<f32>(v.pos, 1.0);
+    o.normal = nm * v.normal;
+    o.color = v.color;
+    return o;
+}
+
+@fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
+    let n = normalize(i.normal);
+    let hemi = mix(u.light.w, u.light.z, n.y * 0.5 + 0.5);
+    let k = u.light.y + hemi + u.light.x * max(dot(n, u.sun_dir.xyz), 0.0);
+    return vec4<f32>(i.color.rgb * k, i.color.a);
+}
+"#;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    view_proj: [f32; 16],
+    sun_dir: [f32; 4],
+    light: [f32; 4],
+}
+
+/// Per-part instance data: model matrix, normal matrix (inverse transpose, so slopes of
+/// scaled wedges light right), linear colour with alpha = 1 - Transparency.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct InstanceRaw {
+    model: [f32; 16],
+    normal: [f32; 12],
+    color: [f32; 4],
+}
+
+const INSTANCE_ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+    2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4,
+    6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4
+];
+const VERTEX_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+
+struct MeshBuf {
+    buf: wgpu::Buffer,
+    count: u32,
+}
+
+/// Pipelines and unit meshes for one target format and sample count.
+pub struct Renderer {
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+    opaque: wgpu::RenderPipeline,
+    blended: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    uniforms: wgpu::Buffer,
+    meshes: Vec<MeshBuf>,
+}
+
+/// A scene on the GPU: one instance buffer per shape for opaque parts; transparent parts are
+/// sorted per camera at draw time into their own buffer.
+pub struct GpuScene {
+    opaque: Vec<(Shape, wgpu::Buffer, u32)>,
+    transparent: Vec<(Shape, Vec3, InstanceRaw)>,
+    transparent_buf: Option<wgpu::Buffer>,
+    pub bounds: Option<Bounds>,
+}
+
+impl Renderer {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u32) -> Renderer {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("parts"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("uniforms"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uniforms"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("parts"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        let pipeline = |blend: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if blend { "parts-blended" } else { "parts-opaque" }),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &VERTEX_ATTRS }),
+                        Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<InstanceRaw>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &INSTANCE_ATTRS }),
+                    ],
+                },
+                primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(!blend),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(if blend { wgpu::BlendState::ALPHA_BLENDING } else { wgpu::BlendState::REPLACE }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let (opaque, blended) = (pipeline(false), pipeline(true));
+        let meshes = Shape::ALL
+            .iter()
+            .map(|s| {
+                let v = unit_mesh(*s);
+                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("unit mesh"), contents: bytemuck::cast_slice(&v), usage: wgpu::BufferUsages::VERTEX });
+                MeshBuf { buf, count: v.len() as u32 }
+            })
+            .collect();
+        Renderer { format, sample_count, opaque, blended, bind_group, uniforms, meshes }
+    }
+
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    pub fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    /// Puts a scene's parts into GPU buffers (once per scene; the scene can be dropped after).
+    pub fn upload(&self, device: &wgpu::Device, scene: &Scene) -> GpuScene {
+        let mut per_shape: Vec<Vec<InstanceRaw>> = vec![vec![]; Shape::ALL.len()];
+        let mut transparent = vec![];
+        for d in &scene.draws {
+            let model = d.model_matrix();
+            let nm = Mat3::from_mat4(model).inverse().transpose();
+            let pad = |v: Vec3| [v.x, v.y, v.z, 0.0];
+            let [r, g, b] = d.color.map(srgb_to_linear);
+            let raw = InstanceRaw {
+                model: model.to_cols_array(),
+                normal: [pad(nm.x_axis), pad(nm.y_axis), pad(nm.z_axis)].concat().try_into().expect("12 floats"),
+                color: [r, g, b, 1.0 - d.transparency],
+            };
+            if d.transparency > 0.0 {
+                transparent.push((d.shape, Vec3::from(d.position), raw));
+            } else {
+                per_shape[d.shape.index()].push(raw);
+            }
+        }
+        let opaque = Shape::ALL
+            .iter()
+            .zip(per_shape)
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(s, v)| {
+                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("instances"), contents: bytemuck::cast_slice(&v), usage: wgpu::BufferUsages::VERTEX });
+                (*s, buf, v.len() as u32)
+            })
+            .collect();
+        let transparent_buf = (!transparent.is_empty()).then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("transparent instances"),
+                size: (transparent.len() * std::mem::size_of::<InstanceRaw>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        GpuScene { opaque, transparent, transparent_buf, bounds: scene.bounds }
+    }
+
+    /// Records one frame into `encoder`: clears to `clear`, draws `gs` from `camera`.
+    /// `color` is the render attachment (multisampled when the renderer is), `resolve` the
+    /// single-sample texture to resolve into (None when `sample_count` is 1), `depth` a
+    /// [`DEPTH_FORMAT`] view with the same sample count. Writes this camera's uniforms and
+    /// transparent order through `queue` now: submit before drawing another camera.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        resolve: Option<&wgpu::TextureView>,
+        depth: &wgpu::TextureView,
+        gs: &GpuScene,
+        camera: &Camera,
+        aspect: f32,
+        clear: wgpu::Color,
+    ) {
+        let sun = Vec3::from(SUN_DIR).normalize();
+        let u = Uniforms {
+            view_proj: camera.view_proj(aspect, gs.bounds.as_ref()).to_cols_array(),
+            sun_dir: [sun.x, sun.y, sun.z, 0.0],
+            light: [SUN, AMBIENT, SKY, GROUND],
+        };
+        queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
+        // Back to front by the part's centre's distance from the camera.
+        let mut order: Vec<usize> = (0..gs.transparent.len()).collect();
+        let dist = |i: usize| gs.transparent[i].1.distance_squared(camera.pos);
+        order.sort_by(|a, b| dist(*b).total_cmp(&dist(*a)).then(a.cmp(b)));
+        if let Some(buf) = &gs.transparent_buf {
+            let sorted: Vec<InstanceRaw> = order.iter().map(|i| gs.transparent[*i].2).collect();
+            queue.write_buffer(buf, 0, bytemuck::cast_slice(&sorted));
+        }
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("parts"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color,
+                depth_slice: None,
+                resolve_target: resolve,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rp.set_bind_group(0, &self.bind_group, &[]);
+        rp.set_pipeline(&self.opaque);
+        for (shape, buf, n) in &gs.opaque {
+            let m = &self.meshes[shape.index()];
+            rp.set_vertex_buffer(0, m.buf.slice(..));
+            rp.set_vertex_buffer(1, buf.slice(..));
+            rp.draw(0..m.count, 0..*n);
+        }
+        if let Some(buf) = &gs.transparent_buf {
+            rp.set_pipeline(&self.blended);
+            rp.set_vertex_buffer(1, buf.slice(..));
+            // Runs of the same shape in sorted order share a draw.
+            let mut k = 0;
+            while k < order.len() {
+                let shape = gs.transparent[order[k]].0;
+                let mut end = k + 1;
+                while end < order.len() && gs.transparent[order[end]].0 == shape {
+                    end += 1;
+                }
+                let m = &self.meshes[shape.index()];
+                rp.set_vertex_buffer(0, m.buf.slice(..));
+                rp.draw(0..m.count, k as u32..end as u32);
+                k = end;
+            }
+        }
+    }
+}
+
+/// Headless rendering: a device, a renderer for [`COLOR_FORMAT`], render targets per call.
+pub struct Offscreen {
+    pub gpu: Gpu,
+    pub renderer: Renderer,
+}
+
+impl Offscreen {
+    /// Opens the adapter (`MemoryHints::MemoryUsage`) and builds the pipelines.
+    pub fn new(pref: AdapterPref) -> Result<Offscreen, String> {
+        let instance = new_instance();
+        let gpu = request_gpu(&instance, pref, None, wgpu::MemoryHints::MemoryUsage)?;
+        let samples = pick_sample_count(&gpu.adapter, COLOR_FORMAT);
+        let renderer = Renderer::new(&gpu.device, COLOR_FORMAT, samples);
+        Ok(Offscreen { gpu, renderer })
+    }
+
+    pub fn adapter(&self) -> &AdapterInfo {
+        &self.gpu.info
+    }
+
+    pub fn upload(&self, scene: &Scene) -> GpuScene {
+        self.renderer.upload(&self.gpu.device, scene)
+    }
+
+    /// Renders `gs` from `camera` at `width` x `height`; RGBA8 sRGB rows, top row first.
+    pub fn render_rgba(&self, gs: &GpuScene, camera: &Camera, width: u32, height: u32) -> Result<Vec<u8>, String> {
+        let max = self.gpu.device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max || height > max {
+            return Err(format!("image size {width}x{height} out of range: 1 to {max} each way"));
+        }
+        let dev = &self.gpu.device;
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let tex = |format, samples, usage| {
+            dev.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let samples = self.renderer.sample_count();
+        let out = tex(COLOR_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let msaa = (samples > 1).then(|| tex(COLOR_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT));
+        let depth = tex(DEPTH_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let out_view = out.create_view(&Default::default());
+        let msaa_view = msaa.as_ref().map(|t| t.create_view(&Default::default()));
+        let depth_view = depth.create_view(&Default::default());
+        let mut enc = dev.create_command_encoder(&Default::default());
+        let (color, resolve) = match &msaa_view {
+            Some(m) => (m, Some(&out_view)),
+            None => (&out_view, None),
+        };
+        self.renderer.draw(&self.gpu.queue, &mut enc, color, resolve, &depth_view, gs, camera, width as f32 / height as f32, background());
+        let padded = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (padded * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            out.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: None } },
+            size,
+        );
+        self.gpu.queue.submit([enc.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        dev.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("GPU wait failed: {e}"))?;
+        rx.recv().map_err(|_| "GPU readback never finished".to_string())?.map_err(|e| format!("GPU readback failed: {e}"))?;
+        let data = slice.get_mapped_range().map_err(|e| format!("GPU readback failed: {e}"))?;
+        let row = (width * 4) as usize;
+        let mut px = Vec::with_capacity(row * height as usize);
+        for r in data.chunks(padded as usize).take(height as usize) {
+            px.extend_from_slice(&r[..row]);
+        }
+        Ok(px)
+    }
+
+    pub fn render_png(&self, gs: &GpuScene, camera: &Camera, width: u32, height: u32) -> Result<Vec<u8>, String> {
+        Ok(encode_png(&self.render_rgba(gs, camera, width, height)?, width, height))
+    }
+}
+
+/// RGBA8 rows -> PNG bytes.
+pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = vec![];
+    {
+        let mut e = png::Encoder::new(&mut out, width, height);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        let mut w = e.write_header().expect("PNG header into memory");
+        w.write_image_data(rgba).expect("PNG data into memory");
+    }
+    out
+}
+
+/// One shot: opens the adapter, renders, encodes. For several views use [`Offscreen`] once.
+pub fn render_png(scene: &Scene, camera: &Camera, size: (u32, u32), pref: AdapterPref) -> Result<(Vec<u8>, AdapterInfo), String> {
+    let off = Offscreen::new(pref)?;
+    let gs = off.upload(scene);
+    let png = off.render_png(&gs, camera, size.0, size.1)?;
+    Ok((png, off.gpu.info.clone()))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::camera::{frame, View};
+    use crate::load::Kind;
+    use crate::scene::{Counts, Draw};
+    use std::collections::BTreeMap;
+
+    fn one_block(color: [u8; 3]) -> Scene {
+        let d = Draw {
+            path: "B".into(),
+            class: "Part".into(),
+            shape: Shape::Block,
+            size: [4.0, 4.0, 4.0],
+            position: [0.0; 3],
+            rotation: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            color,
+            transparency: 0.0,
+            approximated: None,
+        };
+        let bounds = Bounds::from_points(d.corners());
+        Scene {
+            kind: Kind::Model,
+            draws: vec![d],
+            counts: Counts { instances: 1, parts: 1, drawn: 1, ..Default::default() },
+            approximations: vec![],
+            not_drawn_totals: BTreeMap::new(),
+            bounds,
+            warnings: vec![],
+        }
+    }
+
+    fn px(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 3] {
+        let i = ((y * w + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2]]
+    }
+
+    fn close(a: [u8; 3], b: [u8; 3], tol: u8) -> bool {
+        a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= tol)
+    }
+
+    /// Software adapter only (never the hardware GPU in a test): one block, front view.
+    #[test]
+    fn render_block_software_centre_lit_corner_background() {
+        let color = [200, 40, 40];
+        let scene = one_block(color);
+        let off = Offscreen::new(AdapterPref::Software).expect("software adapter (WARP)");
+        assert!(off.adapter().software, "{:?}", off.adapter());
+        assert_eq!(off.adapter().backend, "dx12");
+        let gs = off.upload(&scene);
+        let expect_front = lit(color, -Vec3::Z);
+        let bg = BACKGROUND_SRGB;
+        // 64 wide is exactly 256 bytes a row; 70 wide needs the row padding taken out.
+        for (w, h) in [(64u32, 64u32), (70, 50)] {
+            let cam = frame(View::Front, scene.bounds.as_ref(), w as f32 / h as f32, 70.0);
+            let rgba = off.render_rgba(&gs, &cam, w, h).unwrap();
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            let c = px(&rgba, w, w / 2, h / 2);
+            assert!(close(c, expect_front, 2), "{w}x{h} centre {c:?}, expected the lit front face {expect_front:?}");
+            for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                let p = px(&rgba, w, x, y);
+                assert!(close(p, bg, 1), "{w}x{h} corner ({x},{y}) {p:?}, expected background {bg:?}");
+            }
+            assert!(rgba.chunks(4).all(|p| p[3] == 255), "opaque image");
+        }
+        // The PNG wrapper decodes to the same size.
+        let cam = frame(View::Iso, scene.bounds.as_ref(), 1.0, 70.0);
+        let png = off.render_png(&gs, &cam, 32, 32).unwrap();
+        let info = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap().info().clone();
+        assert_eq!((info.width, info.height), (32, 32));
+    }
+}
