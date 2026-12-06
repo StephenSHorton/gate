@@ -6,7 +6,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 
 | Command | What it does |
 |---|---|
-| `gate serve [--project <file>]... [--mirror <repo>] [--place <id>]... [--port 34880]` | The one long-running process per computer. Give one `--project` per place's project (lobby + game = two). Each project is bound to the places in its `servePlaceIds`; `--place` adds to it only when there is exactly one `--project`. Also serves what the last serve on that port served (`~/.gate/serve-<port>.json`; a saved project that is gone, broken or clashes is skipped with a line), and adopts the copy Studios a `gate serve stop --handover` left running. Only an explicit `--project` (or `gate serve add`) is saved: the `./default.project.json` picked up without `--project` is served but not saved, unless the saved file already lists it. |
+| `gate serve [--project <file>]... [--mirror <repo>] [--place <id>]... [--quiet 15] [--git-push] [--share-bases] [--port 34880]` | The one long-running process per computer. Give one `--project` per place's project (lobby + game = two). Each project is bound to the places in its `servePlaceIds`; `--place` adds to it only when there is exactly one `--project`. Also serves what the last serve on that port served (`~/.gate/serve-<port>.json`; a saved project that is gone, broken or clashes is skipped with a line), and adopts the copy Studios a `gate serve stop --handover` left running. Only an explicit `--project` (or `gate serve add`) is saved: the `./default.project.json` picked up without `--project` is served but not saved, unless the saved file already lists it. `--mirror`: commit what Studio holds to that repo (see "Several places"); `--quiet`: seconds of quiet before a mirror commit; `--git-push`: push each mirror branch to `origin` after a commit; `--share-bases`: push `refs/gate/bases` (the texts gate merges against) to the project repo's `origin` after each push, so pushes from other clones can merge too (worktrees of one repo share them without it). |
 | `gate serve add <project.json> [--place <id>]... [--json] [--port]` | Serve one more project on the running serve, no restart: its places' Studios connect by themselves. Already served: re-reads its `servePlaceIds` and keeps its `--place` pins unless new ones are given (remove + add clears them). Refused (exit 1): no places, or a place another served project holds (`gate serve remove` that one first). Saved for the next `gate serve`. JSON: `{projects, places, anyPlace, unloaded, saved, added: {project, places}, again, warnings?}`. |
 | `gate serve remove <project.json> [--json] [--port]` | Stop serving a project; its places' live sessions end and their Studios are refused from then on. Also forgets a saved project that didn't load (`unloaded`; its file may be gone: any spelling of the path works). JSON: `{projects, places, anyPlace, unloaded, saved, removed, warnings?}`. Exit 1 when it isn't served (the error lists the served and the unloaded paths). |
 | `gate serve stop [--handover] [--json] [--port]` | Stop the running serve and wait until its process has exited. Without `--handover` its copy Studios die with it. With `--handover` (for an upgrade: stop, install the new gate, `gate serve`) they keep running and the next serve adopts them: same pid, state kept, plugins reconnect by themselves; `gate test` runs end (`killedTests`). JSON: `{pid, handover, handedOver: [ids], killedTests: [ids], failed: [{id, error}], file?, note?, ms}` (`note`: a serve that runs no copies had nothing to hand over). After a handover the old serve starts no Studio (`studio up` gets a retryable refusal until the new serve is up). |
@@ -107,6 +107,7 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
 - `skipped`: project files gate doesn't deliver yet (`.rbxm`, `.rbxmx`, `.csv`, `.toml`, ...), relative to the project folder, and services whose `$properties` it doesn't (`"Lighting ($properties)"`: service properties are world, not code). Nothing in Studio changes for them.
 - `late`: Studio reported after gate had given up on it; the results are real.
 - `queuedAt`, `finishedAt`: when gate made the job and when it finished, unix seconds (`finishedAt` null while in flight).
+- `pendingRoots` (only when there are some): instance paths (each a list of names) a land delivered earlier that the project dropped and that still hold something after this push; a land keeps them in its record so a later land finishes them.
 
 `--dry-run` gives the same shape with `"dryRun": true`, `"job": null`, `"state": "planned"`, and `plan`, every write it would make:
 
@@ -158,7 +159,7 @@ The push report of the land (as `gate push --json`, `plan` included on a dry run
 ```json
 {
   "gate": "0.6.0",
-  "protocol": 9,
+  "protocol": 10,
   "connected": true,
   "projects": [{"project": "C:/work/game/lobby.project.json", "places": [111]},
                {"project": "C:/work/game/game.project.json", "places": [222]}],
@@ -268,6 +269,7 @@ Serve also keeps an event log for the Gate panel in Studio: `GET /gate/events?si
 - `cpuCapPercent`: the hard CPU cap Windows holds on the copy's job (the whole Studio with any test processes, in percent of the whole machine; null when none, as while it boots). `cpuSecs`: CPU time the job has used so far.
 - `lastKill`: why gate last stopped something of this copy, e.g. `low RAM: ...` or `Studio exited by itself (exit code 0x80000003)` (that code is a Studio crash, such as `OutOfMemoryGraphics`).
 - `settingsGuard` (serve only): copies share your Studio settings files in `%LOCALAPPDATA%\Roblox` (`GlobalSettings_*.xml`, `GlobalBasicSettings_*_Studio.xml`, `frm.cfg`). Serve snapshots them before a copy starts and, when a copy's Studio exits by itself (a crash or close, not a gate stop), puts back any file written within seconds of that exit; a change made at another time (your own Studio) is kept. `holding`: a snapshot is held; `last`: the latest `{copy?, file, action: restored|adopted, error?, at}` (no `copy` when a watchdog pass kept a change of yours).
+- `adopted` (while serve holds the copy's Studio): true when this serve took the Studio over from one stopped with `gate serve stop --handover` (same pid, kept running across the upgrade).
 - `serve: false`: no gate serve answered, so nothing of gate's runs and every copy is `down`/`orphan`; `budget.studios` is 0.
 - Also, when there's something to say: `orphans` (Studios on `gate-*.rbxl` files the serve found at start; `killed` true for ones under `~/.gate/copies`, `onScreen` true for one open on your screen, which is left alone), `lastWatchdog` (the last low-RAM action).
 
@@ -333,6 +335,8 @@ Received: 1 ..."}],
 ## Copies
 
 A copy is a local `.rbxl` of a shared place, for one agent's worktree: the agent pushes and playtests in it without touching the shared place. gate makes, lists and removes the files, starts and stops a hidden Studio on each, and pushes into it.
+
+**Hidden Studios need Windows.** Only a serve on a Windows PC with Studio installed starts copy Studios and `gate test` Studios; elsewhere `gate studio up` and `gate test` exit 1 ("hidden copies need Windows ..."). Run agents that need copies on the Windows PC.
 
 - **Make one from the worktree:** `gate copy new --id <card>`. The place is `--place`, else the one place in the project's `servePlaceIds` (`--project`, default `default.project.json`). Without `--id` the id is the worktree folder's name, lowercased, with `-2`, `-3` added when taken. Ids starting with `test-` belong to `gate test` and are refused (a worktree named `test` or `test-*` gets `copy-test...`). The project file is recorded too: serve pushes it into the copy whenever the copy's Studio starts.
 - **Then:** `gate studio up <id>`; `gate copy list` shows `up` once the plugin in it connected (and `firstPush`); then `gate push` from the worktree goes into the copy.
@@ -428,7 +432,7 @@ The record lives in the place, so every PC in the Team Create session sees the s
 | `not landed, and nothing written: N script(s) listed under refused were landed from history main <sha> lacks ...` (exit 2, `wholeRefused`) | Those scripts carry another land's `GateLand`: one from a commit `main` doesn't contain (it lost the lease race, or was forced), one this clone doesn't have, or one from another repo. Each `refused[].reason` says which, and who landed it when the place's record knows. | Same repo: fetch and merge that commit into `main`, re-test, land again. Another repo: two repos land the same script; take it out of one project. With the person's yes, `--partial` lands the rest. |
 | `another land into place <id> holds the lease ...` (exit 2) | Another PC is landing (`--wait` ran out). | Wait for it, then land again; it re-checks against that land. |
 | `another land ... took the lease at the same moment` / `the land lease ran out during the build` / `another land recorded itself ... during this land's build` (exit 2) | Two lands raced; nothing was pushed. | `gate land` again. |
-| `this place needs gate <v> or newer ... update gate ...` (exit 1) | The place's `GateMinGate` is newer than this gate. | Install the newer gate, `gate plugin install`, restart Studio and `gate serve`, land again. |
+| `this place needs gate <v> or newer ... update gate ...` (exit 1) | The place's `GateMinGate` is newer than this gate. | Update gate on this PC: `gate serve stop --handover`, install the newer gate, `gate plugin install`, `gate serve` (copy Studios are adopted and reconnect; the person restarts their own Studio so it loads the new plugin). Land again. |
 | `place <id> is already landed ...` (exit 2) | `--init` on a landed place. | `gate land` without `--init`. |
 | `not landed: Studio kept some scripts ...` (exit 2) | The push had refusals or ops not applied; the ref did not move. | As for a push: "What to do about a refusal" below, then land again. |
 | `the build ... failed` (exit 1) | `main`'s build fails in a clean checkout. | Fix it on a branch, fast-forward `main`, land again. |
