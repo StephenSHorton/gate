@@ -563,13 +563,13 @@ pub fn worktree_of(dir: &Path) -> (Option<PathBuf>, Option<String>) {
     (top, head)
 }
 
-/// Whether a running Studio has `file`, a copy of the gate home `_home` (for the Mac's records of
-/// the Studios gate started, not read yet), open: it names `file` (its `gate-<id>.rbxl` name) on its command line. Studio
+/// Whether a running Studio has `file`, a copy of the gate home `_home`, open: it names `file` (its `gate-<id>.rbxl` name) on its command line. Studio
 /// keeps `<file>.lock` while the file is open but leaves it behind when killed, so the lock alone
 /// doesn't say the file is in use. The Studio executable is `GATE_STUDIO_EXE`'s file name when
 /// set (tests), else `runner::STUDIO_PROCESS` (off Windows a Studio opened from Finder names no
 /// file: any real Studio running counts there). When processes can't be listed,
 /// the file counts as in use.
+#[cfg(not(target_os = "macos"))]
 pub fn studio_has_file(_home: &Path, file: &Path) -> bool {
     let fake = std::env::var_os(crate::studios::STUDIO_EXE_ENV)
         .filter(|v| !v.is_empty())
@@ -597,8 +597,43 @@ pub fn studio_has_file(_home: &Path, file: &Path) -> bool {
     }
 }
 
+/// Whether a running Studio has `file`, a copy of the gate home `home`, open (design
+/// `docs/design/mac-studios.md`, section 8). gate's own Studios are known by their records; of
+/// the others, one whose command line names the file has it, and so may one that names no place
+/// (opened from Finder). What can't be read counts as in use.
+#[cfg(target_os = "macos")]
+pub fn studio_has_file(home: &Path, file: &Path) -> bool {
+    use gate_mac::{record, sys};
+    let fake = std::env::var_os(crate::studios::STUDIO_EXE_ENV)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| PathBuf::from(v).file_name().map(|n| n.to_string_lossy().into_owned()));
+    let real = fake.is_none();
+    let exe = fake.unwrap_or_else(|| crate::runner::STUDIO_PROCESS.to_string());
+    let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return true };
+    let (Ok(records), Ok(studios)) = (record::all(&crate::runner::record_dir(home)), sys::list_named(&exe)) else { return true };
+    let alive = |id: &record::Id| sys::prove(*id) != record::Verdict::Gone;
+    let mut ours = vec![];
+    for r in &records {
+        // Without a pid yet, the holder that is starting it stands for it.
+        let ids: Vec<record::Id> = r.main().or(Some(r.holder)).into_iter().chain(r.children.iter().copied()).filter(alive).collect();
+        if !ids.is_empty() && r.file.as_deref().is_some_and(|f| same_path(f, file)) {
+            return true;
+        }
+        ours.extend(ids.iter().map(|i| i.pid));
+    }
+    studios.iter().filter(|(pid, _)| !ours.contains(pid)).any(|(_, args)| {
+        let line = args.join(" ").to_ascii_lowercase();
+        line.is_empty() || line.contains(&name) || (real && !line.contains(".rbxl"))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Every process as (executable path, command line), from `ps`.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn unix_processes() -> Result<Vec<(String, String)>, String> {
     let ps = |field: &str| -> Result<BTreeMap<u32, String>, String> {
         let out = std::process::Command::new("ps")

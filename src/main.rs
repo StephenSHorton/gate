@@ -461,7 +461,7 @@ enum ServeCmd {
 
 #[derive(Subcommand)]
 enum StudioCmd {
-    /// Start copy <id>'s Studio on gate's hidden desktop (never on your screen). Studio MCP
+    /// Start copy <id>'s Studio hidden (never on your screen). Studio MCP
     /// lists it as gate-<id>.rbxl (the row's file, and its name once loaded).
     #[command(after_help = EXIT_CODES)]
     Up {

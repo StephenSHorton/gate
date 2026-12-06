@@ -297,6 +297,22 @@ pub fn ended_why(_job: &StudioJob) -> Option<String> {
     None
 }
 
+/// How often a Studio's window showed on the person's screen (macOS; elsewhere it can't).
+pub fn shown(_job: &StudioJob) -> u32 {
+    #[cfg(target_os = "macos")]
+    return _job.shown();
+    #[cfg(not(target_os = "macos"))]
+    0
+}
+
+/// Whether gate ended a Studio because its window wouldn't stay hidden (macOS).
+pub fn ended_for_showing(_job: &StudioJob) -> bool {
+    #[cfg(target_os = "macos")]
+    return _job.ended_why().is_some_and(|w| Some(w) == gate_mac::wire::Why::Shown.text());
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 /// Whether the system itself says memory is short now, whatever [`free_ram_mb`] says. Only
 /// macOS has such a signal; elsewhere never.
 #[cfg(not(target_os = "macos"))]

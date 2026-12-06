@@ -72,6 +72,12 @@ const LOG_TAIL_LINES: usize = 15;
 
 const BOOTING_NOTE: &str = "booting: waiting for the Gate plugin in the copy to connect (usually about 8 s). Once it does, the copy is up and serve pushes the copy's project into it";
 
+/// Where nobody sees a hidden Studio's dialog.
+const HIDDEN: &str = if cfg!(target_os = "macos") { "in the hidden Studio" } else { "on the hidden desktop" };
+
+/// Studios ended because their window wouldn't stay hidden before serve starts no more (macOS).
+const MAX_SHOW_KILLS: u32 = 2;
+
 /// Free physical RAM in MB, injectable for tests.
 pub type FreeRam = Arc<dyn Fn() -> Result<u64, String> + Send + Sync>;
 
@@ -298,6 +304,8 @@ struct Held {
     retry_of: Option<SystemTime>,
     /// Started by an earlier serve and handed over to this one (`gate serve stop --handover`).
     adopted: bool,
+    /// How often its window had shown at the last pass (macOS).
+    shown: u32,
 }
 
 /// `~/.gate/handover.json`: what a serve stopping with `--handover` left running for the next.
@@ -348,6 +356,8 @@ struct Inner {
     /// `gate test` runs in progress (their place may be waiting for RAM, not held yet): never
     /// stale.
     live_tests: std::collections::BTreeSet<String>,
+    /// Studios ended because their window wouldn't stay hidden (macOS).
+    show_kills: u32,
     /// Set once a handover went through: serve exits next, so no Studio may start any more
     /// (it would die with serve, after the CLI was told every copy was handed over).
     stopping: bool,
@@ -450,6 +460,7 @@ impl Studios {
             last_watchdog: None,
             ram_alarm: None,
             live_tests: Default::default(),
+            show_kills: 0,
             stopping: false,
             guard: SettingsGuard::new(cfg.roblox_dir.clone()),
         };
@@ -578,6 +589,7 @@ impl Studios {
                     continue;
                 }
             };
+            let shown = runner::shown(&job);
             let booting = c.state == CopyState::Booting;
             if !booting {
                 if let Some(pct) = runner::cpu_cap(self.cfg.budget.cpu_cap_percent) {
@@ -613,6 +625,7 @@ impl Studios {
                 refused: None,
                 retry_of: None,
                 adopted: true,
+                shown,
             };
             inner.seq = inner.seq.max(c.seq);
             let _ = self.copies.set_state(&id, state, Some(c.job.pid));
@@ -655,7 +668,8 @@ impl Studios {
         if !entry.file.is_file() {
             return err(409, format!("{} is missing. Remove the copy (gate copy rm {id}) and make it again (gate copy new)", entry.file.display()));
         }
-        if entry.lock_file().exists() {
+        // On a Mac the lock alone isn't enough: a killed Studio leaves it behind.
+        if entry.lock_file().exists() && (!cfg!(target_os = "macos") || crate::copies::studio_has_file(&self.copies.home, &entry.file)) {
             return err(
                 409,
                 format!(
@@ -705,6 +719,12 @@ impl Studios {
                 json!({"error": format!("gate serve is stopping for an upgrade (gate serve stop --handover), so it starts no Studio for {id}. Run this again once the new gate serve is up"), "retry": true, "waitingFor": "serve"}),
             );
         }
+        if inner.show_kills >= MAX_SHOW_KILLS {
+            return err(
+                409,
+                format!("gate can't keep Studio hidden on this Mac: {} Studios were stopped because their window wouldn't stay hidden. It starts no more until gate serve is restarted", inner.show_kills),
+            );
+        }
         let exe = match self.studio_exe() {
             Ok(x) => x,
             Err(e) => return err(500, e),
@@ -745,6 +765,7 @@ impl Studios {
             refused: None,
             retry_of,
             adopted: false,
+            shown: 0,
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
@@ -794,6 +815,9 @@ impl Studios {
         let mut exits: Vec<SystemTime> =
             inner.held.values().filter(|o| exited_itself(&o.job)).filter_map(|o| o.job.exit_time()).collect();
         let by_itself = exited_itself(&h.job);
+        if runner::ended_for_showing(&h.job) {
+            inner.show_kills += 1;
+        }
         let _ = h.job.kill();
         let _ = h.job.wait(Duration::from_secs(10));
         if by_itself {
@@ -935,6 +959,19 @@ impl Studios {
         }
     }
 
+    /// Warns of a hidden Studio whose window showed since the last pass (macOS).
+    fn note_shown(&self, inner: &mut Inner) {
+        for (id, h) in inner.held.iter_mut() {
+            let n = runner::shown(&h.job);
+            if n > h.shown {
+                h.shown = n;
+                let message = format!("{}: its Studio's window showed on the screen ({n} times so far); gate hid it", noun(id));
+                eprintln!("gate: {message}");
+                self.events.warn(message);
+            }
+        }
+    }
+
     /// True once per launch, for the plugin's first full upload: serve then pushes the copy's
     /// project into it.
     pub fn take_first_push(&self, id: &str) -> bool {
@@ -960,6 +997,7 @@ impl Studios {
     pub fn tick(&self) {
         let mut inner = self.inner();
         {
+            self.note_shown(&mut inner);
             self.reap(&mut inner);
             // Every held Studio is alive now: older settings changes are the person's.
             for d in inner.guard.settle(SystemTime::now()) {
@@ -1093,10 +1131,10 @@ impl Studios {
         let mut why = match refused {
             Some(r) => format!("boot timeout: the Gate plugin in the copy connected within {secs} s but gate serve refused it, so gate killed its Studio: {r}"),
             None if retried => format!(
-                "boot timeout: the Gate plugin in the copy didn't connect within {secs} s, twice (gate started Studio once more after the first timeout), so gate killed its Studio. Usually Studio isn't signed in, a dialog is waiting on the hidden desktop, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission"
+                "boot timeout: the Gate plugin in the copy didn't connect within {secs} s, twice (gate started Studio once more after the first timeout), so gate killed its Studio. Usually Studio isn't signed in, a dialog is waiting {HIDDEN}, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission"
             ),
             None => format!(
-                "boot timeout: the Gate plugin in the copy didn't connect within {secs} s, so gate killed its Studio. Usually Studio isn't signed in, a dialog is waiting on the hidden desktop, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission"
+                "boot timeout: the Gate plugin in the copy didn't connect within {secs} s, so gate killed its Studio. Usually Studio isn't signed in, a dialog is waiting {HIDDEN}, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission"
             ),
         };
         match self.cfg.logs().and_then(|d| newest_log_tail(&d, since, LOG_TAIL_LINES)) {
@@ -1316,7 +1354,7 @@ fn state_note(h: &Held) -> Option<String> {
     match h.state {
         CopyState::Booting => Some(BOOTING_NOTE.into()),
         CopyState::Stuck => Some(format!(
-            "stuck: Studio runs but its Gate plugin hasn't reported for {} s (a dialog on the hidden desktop, or a script hanging Studio?). gate studio down, then up, restarts it",
+            "stuck: Studio runs but its Gate plugin hasn't reported for {} s (a dialog {HIDDEN}, or a script hanging Studio?). gate studio down, then up, restarts it",
             h.seen.map(|t| t.elapsed().as_secs()).unwrap_or(0)
         )),
         _ => None,
@@ -1346,6 +1384,9 @@ fn live_json(c: &CopyEntry, h: Option<&Held>, last_kill: Option<&String>) -> Val
             v["firstPush"] = h.first_push.clone().unwrap_or(Value::Null);
             v["note"] = json!(state_note(h));
             v["adopted"] = json!(h.adopted);
+            if cfg!(target_os = "macos") {
+                v["shown"] = json!(runner::shown(&h.job));
+            }
         }
         None => {
             v["state"] = json!(resting_state(c).as_str());
