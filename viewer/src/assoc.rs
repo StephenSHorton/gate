@@ -14,7 +14,8 @@
 //!   without `--take`: everything else is still written (the ProgID, "Open with", the
 //!   right-click verb), the default is skipped and listed in `heldBy`, and the exit code is
 //!   2 (refused), with the report as the JSON. `--take` then takes the default too.
-//! - Places never get a default without `--places --take`; Studio holding them is not a
+//! - Places never get a default without `--places --take` in that same call (an earlier
+//!   `--places` alone doesn't make a later `--take` take them); Studio holding them is not a
 //!   refusal (that's the design: "Open with" is their route).
 //! - The bookkeeping (`~/.gate/view-assoc.json`) lists every value gate wrote, every key
 //!   it created, and the previous `(Default)` of every extension it took. A re-register keeps
@@ -263,6 +264,9 @@ pub struct Registered {
 /// extended). Writes the store; the caller saves `book`.
 pub fn register(store: &mut dyn AssocStore, prior: Option<Book>, exe: &str, places: bool, take: bool) -> Result<Registered, String> {
     let mut book = prior.unwrap_or_default();
+    // A place default is taken only when this call says `--places --take`; the stored
+    // `places` (an earlier `--places`) keeps only the place ProgID and "Open with" current.
+    let take_places = places && take;
     let places = places || book.places;
     book.places = places;
     book.exe = exe.to_string();
@@ -284,7 +288,7 @@ pub fn register(store: &mut dyn AssocStore, prior: Option<Book>, exe: &str, plac
                 values.push(BookValue { key: (*ext).into(), name: String::new(), value: RegValue::sz(*progid) });
                 "set"
             }
-            _ if take => {
+            _ if take && (*model || take_places) => {
                 // HKCU's own value is what comes back on --unregister; a machine-wide default
                 // isn't touched (HKCU's value just goes in front of it).
                 let previous = store.get(ext, "")?.and_then(|v| v.as_str().map(str::to_string)).filter(|s| !s.is_empty());
@@ -373,6 +377,11 @@ pub fn unregister(store: &mut dyn AssocStore, book: Option<&Book>) -> Result<Val
         }
     }
     for v in &book.values {
+        // An extension's `(Default)` that `--take` took is the taken loop's alone: it was put
+        // back (or reported) there, so a plain `set` record of the same value says nothing more.
+        if v.name.is_empty() && book.taken.iter().any(|t| t.ext.eq_ignore_ascii_case(&v.key)) {
+            continue;
+        }
         match store.get(&v.key, &v.name)? {
             Some(cur) if cur == v.value => {
                 store.delete_value(&v.key, &v.name)?;
@@ -961,6 +970,50 @@ mod tests {
         assert!(!s.key_exists(r"SystemFileAssociations\.rbxm").unwrap());
         // Nothing to unregister without a book.
         assert_eq!(unregister(&mut s, None).unwrap()["registered"], false);
+    }
+
+    #[test]
+    fn assoc_take_without_places_leaves_place_defaults() {
+        let mut s = MemStore::new();
+        for ext in PLACE_EXTS {
+            s.set(ext, "", &RegValue::sz("Roblox.Place")).unwrap();
+        }
+        let r = register(&mut s, None, EXE, true, false).unwrap();
+        assert!(r.book.places);
+        // Another app takes .rbxm; the person re-registers with --take only (what the refusal says).
+        s.set(".rbxm", "", &RegValue::sz("Other.App")).unwrap();
+        let refused = register(&mut s, Some(r.book), EXE, false, false).unwrap();
+        assert_eq!(refused.exit_code, EXIT_REFUSED);
+        let r = register(&mut s, Some(refused.book), EXE, false, true).unwrap();
+        assert_eq!(r.exit_code, EXIT_OK, "{}", r.report);
+        assert_eq!(r.report["defaults"][".rbxm"], "taken");
+        assert_eq!(r.report["defaults"][".rbxl"], "heldBy", "{}", r.report);
+        assert_eq!(r.report["defaults"][".rbxlx"], "heldBy");
+        for ext in PLACE_EXTS {
+            assert_eq!(values_of(&s, ext, ""), Some(RegValue::sz("Roblox.Place")), "{ext}");
+        }
+        assert!(r.book.taken.iter().all(|t| MODEL_EXTS.contains(&t.ext.as_str())), "{:?}", r.book.taken);
+        // Still registered for places (Open with kept current).
+        assert_eq!(values_of(&s, r".rbxl\OpenWithProgids", PLACE_PROGID), Some(RegValue::None));
+        // --places --take in one call still takes them.
+        let r = register(&mut s, Some(r.book), EXE, true, true).unwrap();
+        assert_eq!(r.report["defaults"][".rbxl"], "taken");
+        assert_eq!(values_of(&s, ".rbxl", ""), Some(RegValue::sz(PLACE_PROGID)));
+    }
+
+    #[test]
+    fn assoc_unregister_after_set_then_take_reports_nothing_left_alone() {
+        let mut s = MemStore::new();
+        let r = register(&mut s, None, EXE, false, false).unwrap();
+        assert_eq!(r.report["defaults"][".rbxm"], "set");
+        s.set(".rbxm", "", &RegValue::sz("Other.App")).unwrap();
+        let r = register(&mut s, Some(r.book), EXE, false, true).unwrap();
+        assert_eq!(r.report["defaults"][".rbxm"], "taken");
+        let u = unregister(&mut s, Some(&r.book)).unwrap();
+        assert_eq!(u["leftAlone"], json!([]), "{u}");
+        assert_eq!(u["warnings"], json!([]));
+        assert_eq!(values_of(&s, ".rbxm", ""), Some(RegValue::sz("Other.App")));
+        assert_eq!(s.key_names(), vec![".rbxm".to_string()]);
     }
 
     #[test]

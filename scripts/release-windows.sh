@@ -24,6 +24,36 @@ set -euo pipefail
 
 usage() { echo "usage: scripts/release-windows.sh <tag-or-commit> [--upload] [--force]" >&2; exit 1; }
 
+# egui's default fonts (crate epaint_default_fonts) ship notices cargo-about can't see: it
+# emits only the licence ids of the crate's SPDX expression, so Hack's Bitstream Vera
+# licence and copyright lines (fonts/Hack-Regular.txt), the emoji icon font's MIT notice
+# and the fonts' own copyright lines never reach THIRD-PARTY-LICENSES. Append every
+# fonts/*.txt of the crate verbatim. $1 = source checkout, $2 = THIRD-PARTY-LICENSES.
+append_font_notices() {
+  local manifest dir f
+  manifest="$(cd "$1" && cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc \
+    | grep -o '"manifest_path":"[^"]*epaint_default_fonts-[^"]*Cargo.toml"' | head -n1 \
+    | sed -e 's/^"manifest_path":"//' -e 's/"$//' -e 's/\\\\/\//g')"
+  [[ -n "$manifest" ]] || { echo "error: epaint_default_fonts isn't in the build graph; check egui's default_fonts and this script's font notices" >&2; exit 1; }
+  dir="$(dirname "$(cygpath -u "$manifest")")/fonts"
+  {
+    printf '\n%s\n' "--------------------------------------------------------------------------------"
+    echo "Font notices bundled with $(basename "$(dirname "$dir")") (egui's default fonts, embedded in gate-view)"
+    for f in "$dir"/*.txt; do
+      printf '\n==> fonts/%s <==\n\n' "$(basename "$f")"
+      cat "$f"
+    done
+  } >>"$2"
+}
+
+# The font licences every gate-view release must carry. $1 = THIRD-PARTY-LICENSES.
+check_font_notices() {
+  local want
+  for want in "OFL-1.1" "UBUNTU FONT LICENCE" "BITSTREAM VERA LICENSE" "Source Foundry Authors" "John Slegers"; do
+    grep -q "$want" "$1" || { echo "error: THIRD-PARTY-LICENSES lacks \"$want\" (egui's font notices); check egui's default_fonts and append_font_notices" >&2; exit 1; }
+  done
+}
+
 ref=""
 upload=0
 force=0
@@ -97,8 +127,8 @@ mkdir -p "$stage"
 echo "$ref: THIRD-PARTY-LICENSES (cargo-about $(cargo about --version | awk '{print $2}'), policy $wt/about.toml)"
 (cd "$wt" && cargo about generate --workspace --locked --fail --target x86_64-pc-windows-msvc \
   -c about.toml about.hbs -o "$stage/THIRD-PARTY-LICENSES")
-grep -q "OFL-1.1" "$stage/THIRD-PARTY-LICENSES" \
-  || { echo "error: THIRD-PARTY-LICENSES lacks egui's font licences (OFL-1.1); check egui's default_fonts" >&2; exit 1; }
+append_font_notices "$wt" "$stage/THIRD-PARTY-LICENSES"
+check_font_notices "$stage/THIRD-PARTY-LICENSES"
 
 cp "$target_dir/release/gate.exe" "$target_dir/release/gate-view.exe" "$wt/LICENSE" "$wt/README.md" "$stage/"
 rm -f "$dist/$name"

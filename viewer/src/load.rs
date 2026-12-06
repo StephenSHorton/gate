@@ -61,9 +61,15 @@ pub fn sniff(bytes: &[u8]) -> Option<Format> {
     if bytes.starts_with(b"<roblox!") {
         return Some(Format::Binary);
     }
+    let trim = |r: &[u8]| r.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(r.len());
     let rest = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let start = rest.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(rest.len());
-    let rest = &rest[start..];
+    let mut rest = &rest[trim(rest)..];
+    // One XML declaration (`<?xml version="1.0" encoding="utf-8"?>`) may come first.
+    if rest.starts_with(b"<?xml") {
+        let end = rest.windows(2).position(|w| w == b"?>")?;
+        rest = &rest[end + 2..];
+        rest = &rest[trim(rest)..];
+    }
     match rest.strip_prefix(b"<roblox") {
         Some(after) if after.first().is_some_and(|b| b.is_ascii_whitespace() || *b == b'>') => Some(Format::Xml),
         _ => None,
@@ -172,6 +178,21 @@ mod tests {
         assert_eq!(sniff(b"PK\x03\x04"), None);
         let err = load_bytes(b"hello").err().unwrap();
         assert!(err.0.contains("not a Roblox model or place file"), "{err}");
+    }
+
+    #[test]
+    fn load_xml_with_declaration_first() {
+        let decl = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
+        assert_eq!(sniff(b"<?xml version=\"1.0\"?><roblox version=\"4\">"), Some(Format::Xml));
+        assert_eq!(sniff(b"\xEF\xBB\xBF<?xml version=\"1.0\"?>\r\n  <roblox>"), Some(Format::Xml));
+        assert_eq!(sniff(b"<?xml version=\"1.0\"?><html>"), None);
+        assert_eq!(sniff(b"<?xml version=\"1.0\""), None, "an unclosed declaration");
+        let mut bytes = decl.to_vec();
+        bytes.extend_from_slice(br#"<roblox version="4"><Item class="Part" referent="RBX0"><Properties>
+            <string name="Name">P</string></Properties></Item></roblox>"#);
+        let l = load_bytes(&bytes).unwrap();
+        assert_eq!((l.format, l.kind), (Format::Xml, Kind::Model));
+        assert_eq!(l.dom.get_by_ref(l.dom.root().children()[0]).unwrap().name, "P");
     }
 
     #[test]

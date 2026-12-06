@@ -24,6 +24,9 @@ use crate::mesh::{mesh_scale, Shape};
 /// How many approximation entries the report lists; the totals count all of them.
 pub const APPROXIMATED_LISTED: usize = 50;
 
+/// The least transparency a `NegateOperation` is drawn with (blended pass).
+pub const NEGATE_TRANSPARENCY: f32 = 0.7;
+
 /// Why a part is drawn other than exactly (design section 1, `why`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,10 +98,12 @@ impl Draw {
         Mat4::from_translation(Vec3::from(self.position)) * Mat4::from_mat3(self.rotation_mat3()) * Mat4::from_scale(scale)
     }
 
-    /// The eight corners of the part's `Size` box in world space.
+    /// The eight corners of the box around what is drawn, in world space: the `Size` box
+    /// for most shapes, smaller for a Ball or Cylinder in a non-uniform `Size` (see
+    /// [`mesh_scale`]), so bounds and framing cover the drawn shape, not empty space.
     pub fn corners(&self) -> [Vec3; 8] {
         let rot = self.rotation_mat3();
-        let half = Vec3::from(self.size) * 0.5;
+        let half = mesh_scale(self.shape, Vec3::from(self.size)) * 0.5;
         let pos = Vec3::from(self.position);
         let mut out = [Vec3::ZERO; 8];
         for (k, c) in out.iter_mut().enumerate() {
@@ -295,16 +300,23 @@ fn cframe(inst: &Instance) -> ([f32; 3], [[f32; 3]; 3]) {
     }
 }
 
-/// `Part.Shape`, by the `PartType` enum's item names in the reflection database.
-fn part_shape(inst: &Instance) -> Option<Shape> {
-    let value = match prop(inst, "Shape") {
-        Some(Variant::Enum(e)) => e.to_u32(),
-        Some(Variant::EnumItem(e)) => e.value,
-        None => return Some(Shape::Block),
+/// The name of an enum property's item (`Shape` -> `"Ball"`), by the reflection database's
+/// item names, never hard-coded numbers; the class default when the file omits it.
+fn enum_item(inst: &Instance, prop_name: &str, enum_name: &str) -> Option<&'static str> {
+    let value = match prop(inst, prop_name)? {
+        Variant::Enum(e) => e.to_u32(),
+        Variant::EnumItem(e) => e.value,
         _ => return None,
     };
-    let name = db().enums.get("PartType")?.items.iter().find(|(_, v)| **v == value).map(|(k, _)| *k)?;
-    match name {
+    db().enums.get(enum_name)?.items.iter().find(|(_, v)| **v == value).map(|(k, _)| *k)
+}
+
+/// `Part.Shape`, by the `PartType` enum's item names in the reflection database.
+fn part_shape(inst: &Instance) -> Option<Shape> {
+    if prop(inst, "Shape").is_none() {
+        return Some(Shape::Block);
+    }
+    match enum_item(inst, "Shape", "PartType")? {
         "Block" => Some(Shape::Block),
         "Ball" => Some(Shape::Ball),
         "Cylinder" => Some(Shape::Cylinder),
@@ -314,11 +326,25 @@ fn part_shape(inst: &Instance) -> Option<Shape> {
     }
 }
 
-/// How a BasePart is drawn: shape and, when approximate, why and a detail.
-fn classify(inst: &Instance) -> (Shape, Option<(Why, Option<String>)>) {
+/// How a BasePart is drawn: shape and, when approximate, why and a detail. One reason per
+/// part, the first that applies: the part's class (mesh, union, truss, unsupported shape),
+/// then a mesh child (`specialMeshApprox`), then a `Decal` (`decalMissing`), then a `Texture`
+/// (`textureMissing`).
+fn classify(dom: &WeakDom, inst: &Instance) -> (Shape, Option<(Why, Option<String>)>) {
+    let (shape, approx) = classify_class(inst);
+    if approx.is_some() {
+        return (shape, approx);
+    }
+    (shape, child_approximation(dom, inst))
+}
+
+fn classify_class(inst: &Instance) -> (Shape, Option<(Why, Option<String>)>) {
     let class = inst.class.as_str();
     if is_a(class, "MeshPart") {
         return (Shape::Block, Some((Why::MeshAsBox, Some("drawn as its bounding box: meshes aren't loaded yet".into()))));
+    }
+    if class == "NegateOperation" {
+        return (Shape::Block, Some((Why::UnionAsBox, Some("negate part drawn see-through as its bounding box, as Studio shows one not yet unioned".into()))));
     }
     if is_a(class, "PartOperation") {
         return (Shape::Block, Some((Why::UnionAsBox, Some("drawn as its bounding box: union geometry isn't loaded yet".into()))));
@@ -327,6 +353,8 @@ fn classify(inst: &Instance) -> (Shape, Option<(Why, Option<String>)>) {
         "WedgePart" => return (Shape::Wedge, None),
         "CornerWedgePart" => return (Shape::CornerWedge, None),
         "TrussPart" => return (Shape::Block, Some((Why::MaterialApprox, Some("truss drawn as a solid box".into())))),
+        // A BasePart of its own (not a Part), a box in Studio.
+        "VehicleSeat" => return (Shape::Block, None),
         _ => {}
     }
     if is_a(class, "Part") {
@@ -336,6 +364,28 @@ fn classify(inst: &Instance) -> (Shape, Option<(Why, Option<String>)>) {
         };
     }
     (Shape::Block, Some((Why::UnsupportedShape, Some(format!("{class} drawn as a block")))))
+}
+
+/// A direct child that changes how the part looks and isn't drawn yet: a mesh
+/// (`SpecialMesh`, `BlockMesh`, `CylinderMesh`, `FileMesh`), else a `Decal`, else a `Texture`.
+fn child_approximation(dom: &WeakDom, inst: &Instance) -> Option<(Why, Option<String>)> {
+    let children: Vec<&Instance> = inst.children().iter().filter_map(|r| dom.get_by_ref(*r)).collect();
+    if let Some(m) = children.iter().find(|c| is_a(c.class.as_str(), "DataModelMesh")) {
+        let what = match enum_item(m, "MeshType", "MeshType") {
+            Some(t) => format!("{} MeshType {t}", m.class),
+            None => m.class.to_string(),
+        };
+        return Some((Why::SpecialMeshApprox, Some(format!("{what} not applied: drawn as the part's own shape at its Size"))));
+    }
+    // `Texture` is a `Decal` subclass: match the class exactly first.
+    let face = |c: &Instance| enum_item(c, "Face", "NormalId").unwrap_or("?");
+    if let Some(d) = children.iter().find(|c| c.class != "Texture" && is_a(c.class.as_str(), "Decal")) {
+        return Some((Why::DecalMissing, Some(format!("{} on the {} face not drawn", d.class, face(d)))));
+    }
+    if let Some(t) = children.iter().find(|c| is_a(c.class.as_str(), "Texture")) {
+        return Some((Why::TextureMissing, Some(format!("Texture on the {} face not drawn", face(t)))));
+    }
+    None
 }
 
 /// The scene of a loaded file, the decoder's warnings first in `warnings` (so they survive
@@ -387,9 +437,14 @@ pub fn build_scene(dom: &WeakDom, kind: Kind, opts: &SceneOptions) -> Scene {
         let mut drew = false;
         if drawable {
             s.counts.parts += 1;
-            let transparency = float(inst, "Transparency").unwrap_or(0.0).clamp(0.0, 1.0);
+            let mut transparency = float(inst, "Transparency").unwrap_or(0.0).clamp(0.0, 1.0);
             if !hidden && transparency < 1.0 {
-                let (shape, approx) = classify(inst);
+                if class == "NegateOperation" {
+                    // Studio shows a loose negate part see-through (and it's invisible in game),
+                    // never as a solid block hiding what it cuts away.
+                    transparency = transparency.max(NEGATE_TRANSPARENCY);
+                }
+                let (shape, approx) = classify(dom, inst);
                 let (position, rotation) = cframe(inst);
                 let size = vec3(inst, "Size", Vec3::new(4.0, 1.0, 2.0));
                 if let Some((why, detail)) = &approx {
@@ -617,5 +672,108 @@ mod tests {
         assert_eq!(bare.position, [0.0; 3]);
         // BrickColor 21 is Bright red (196, 40, 28).
         assert_eq!(s.draws[1].color, [196, 40, 28]);
+    }
+
+    fn enum_value(enum_name: &str, item: &str) -> u32 {
+        *db().enums.get(enum_name).unwrap().items.get(item).unwrap()
+    }
+
+    fn one_model(build: impl FnOnce(&mut WeakDom, Ref)) -> Scene {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let top = dom.root_ref();
+        let m = dom.insert(top, InstanceBuilder::new("Model").with_name("M"));
+        build(&mut dom, m);
+        let l = load_bytes(&write(&dom, &[m])).unwrap();
+        build_scene(&l.dom, l.kind, &SceneOptions::default())
+    }
+
+    #[test]
+    fn scene_vehicle_seat_is_an_exact_block() {
+        // VehicleSeat is a BasePart of its own, not a Part (the reflection database says so).
+        assert!(is_a("VehicleSeat", "BasePart") && !is_a("VehicleSeat", "Part"));
+        let s = one_model(|dom, m| {
+            dom.insert(m, part("VehicleSeat", "Seat", (0.0, 0.0, 0.0), (4.0, 1.0, 4.0)));
+        });
+        assert_eq!(s.draws.len(), 1);
+        assert_eq!((s.draws[0].shape, s.draws[0].approximated), (Shape::Block, None));
+        assert_eq!((s.counts.drawn, s.counts.approximated), (1, 0));
+        assert!(s.approximations.is_empty());
+    }
+
+    #[test]
+    fn scene_mesh_decal_and_texture_children_are_approximated() {
+        assert!(is_a("Texture", "Decal"), "Texture must be matched before Decal");
+        let s = one_model(|dom, m| {
+            let h = dom.insert(m, part("Part", "Handle", (0.0, 0.0, 0.0), (2.0, 2.0, 2.0)));
+            dom.insert(h, InstanceBuilder::new("SpecialMesh").with_property("MeshType", Enum::from_u32(enum_value("MeshType", "FileMesh"))));
+            dom.insert(h, InstanceBuilder::new("Decal").with_property("Face", Enum::from_u32(enum_value("NormalId", "Top"))));
+            let b = dom.insert(m, part("Part", "Brick", (5.0, 0.0, 0.0), (2.0, 2.0, 2.0)));
+            dom.insert(b, InstanceBuilder::new("BlockMesh"));
+            let sign = dom.insert(m, part("Part", "Sign", (10.0, 0.0, 0.0), (6.0, 3.0, 0.2)));
+            dom.insert(sign, InstanceBuilder::new("Decal").with_property("Face", Enum::from_u32(enum_value("NormalId", "Front"))));
+            let wall = dom.insert(m, part("Part", "Wall", (20.0, 0.0, 0.0), (6.0, 3.0, 1.0)));
+            dom.insert(wall, InstanceBuilder::new("Texture").with_property("Face", Enum::from_u32(enum_value("NormalId", "Back"))));
+            // A truss keeps its class reason; a decal on it doesn't add a second entry.
+            let t = dom.insert(m, part("TrussPart", "Truss", (30.0, 0.0, 0.0), (2.0, 10.0, 2.0)));
+            dom.insert(t, InstanceBuilder::new("Decal"));
+            // Other children (a script, a weld) change nothing.
+            let plain = dom.insert(m, part("Part", "Plain", (40.0, 0.0, 0.0), (1.0, 1.0, 1.0)));
+            dom.insert(plain, InstanceBuilder::new("Script"));
+        });
+        let got: Vec<(&str, Option<Why>)> = s.draws.iter().map(|d| (d.path.as_str(), d.approximated)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("M.Handle", Some(Why::SpecialMeshApprox)),
+                ("M.Brick", Some(Why::SpecialMeshApprox)),
+                ("M.Sign", Some(Why::DecalMissing)),
+                ("M.Wall", Some(Why::TextureMissing)),
+                ("M.Truss", Some(Why::MaterialApprox)),
+                ("M.Plain", None),
+            ]
+        );
+        assert_eq!((s.counts.drawn, s.counts.approximated), (1, 5));
+        assert_eq!(s.counts.drawn + s.counts.approximated + s.counts.not_drawn, s.counts.instances);
+        let detail = |p: &str| s.approximations.iter().find(|a| a.path == p).unwrap().detail.clone().unwrap();
+        assert!(detail("M.Handle").contains("SpecialMesh MeshType FileMesh"), "{}", detail("M.Handle"));
+        assert!(detail("M.Brick").contains("BlockMesh"), "{}", detail("M.Brick"));
+        assert!(detail("M.Sign").contains("Front face"), "{}", detail("M.Sign"));
+        assert!(detail("M.Wall").contains("Back face"), "{}", detail("M.Wall"));
+        let j = serde_json::to_value(s.report("m.rbxm")).unwrap();
+        assert_eq!(
+            j["approximatedTotals"],
+            serde_json::json!({"specialMeshApprox": 2, "decalMissing": 1, "textureMissing": 1, "materialApprox": 1})
+        );
+    }
+
+    #[test]
+    fn scene_negate_operation_drawn_see_through() {
+        let s = one_model(|dom, m| {
+            dom.insert(m, part("NegateOperation", "Door", (0.0, 0.0, 0.0), (2.0, 4.0, 2.0)));
+            dom.insert(m, part("UnionOperation", "U", (5.0, 0.0, 0.0), (2.0, 2.0, 2.0)));
+            dom.insert(m, part("NegateOperation", "Gone", (9.0, 0.0, 0.0), (2.0, 2.0, 2.0)).with_property("Transparency", 1.0f32));
+        });
+        let door = s.draws.iter().find(|d| d.path == "M.Door").unwrap();
+        assert_eq!((door.transparency, door.approximated), (NEGATE_TRANSPARENCY, Some(Why::UnionAsBox)));
+        let u = s.draws.iter().find(|d| d.path == "M.U").unwrap();
+        assert_eq!(u.transparency, 0.0);
+        assert!(s.draws.iter().all(|d| d.path != "M.Gone"));
+        assert!(s.approximations[0].detail.as_deref().unwrap().contains("negate"));
+    }
+
+    #[test]
+    fn scene_bounds_follow_drawn_ball_and_cylinder() {
+        let s = one_model(|dom, m| {
+            dom.insert(m, part("Part", "B", (0.0, 0.0, 0.0), (20.0, 2.0, 2.0)).with_property("Shape", Enum::from_u32(shape_value("Ball"))));
+        });
+        let b = s.bounds.unwrap();
+        assert_eq!((b.min, b.max), ([-1.0; 3], [1.0; 3]));
+        let s = one_model(|dom, m| {
+            dom.insert(m, part("Part", "C", (0.0, 0.0, 0.0), (2.0, 10.0, 1.0)).with_property("Shape", Enum::from_u32(shape_value("Cylinder"))));
+        });
+        // Along X (length 2), diameter min(Y, Z) = 1.
+        let b = s.bounds.unwrap();
+        assert_eq!((b.min, b.max), ([-1.0, -0.5, -0.5], [1.0, 0.5, 0.5]));
+        assert_eq!(s.bounds_under("M.C"), s.bounds);
     }
 }
