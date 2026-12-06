@@ -168,7 +168,11 @@ pub fn lock_path(dir: &Path, key: &str) -> PathBuf {
 pub fn write(dir: &Path, rec: &Record) -> Result<(), String> {
     let (to, tmp) = (path(dir, &rec.key), dir.join(format!("{}.tmp", rec.key)));
     let go = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut open = std::fs::File::options();
+        open.write(true).create(true).truncate(true);
+        #[cfg(unix)] // it may hold a handover's token
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let mut f = open.open(&tmp)?;
         f.write_all(&serde_json::to_vec(rec)?)?;
         f.sync_all()?;
         drop(f);

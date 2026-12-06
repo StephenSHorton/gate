@@ -1,6 +1,6 @@
 # Hidden Studios on macOS
 
-Status: design (12-06), nothing built. The first Mac spike has answered (section 0) and wins wherever the text below says something else is unknown or preferred. A second round is out.
+Status: design (12-06); phase 1 (the `gate-mac` crate) is built and type-checked on the PC, nothing has run on a Mac. The first Mac spike has answered (section 0) and wins wherever the text below says something else is unknown or preferred. A second round is out.
 
 Goal: `gate studio up`/`down` and `gate test` work on a Mac as they do on Windows, so agents there can build and test whole cards. Three rules come before any feature:
 
@@ -191,6 +191,8 @@ A way out to try in the spike only: when gate's Studio is activated, the holder 
 
 **Until every condition of phase 3 (section 14) is met, real Studios are refused.** On macOS `launch` accepts only an executable that isn't inside an `.app` (the fake). A real one gets `MAC_UNPROVEN`: "hidden Studios on macOS aren't proven yet: gate starts none on this Mac, so no window can show. Run this on the Windows PC." Lifting that is phase 3's first commit, so everything else can merge before it.
 
+**Boot grace** (as built, from section 0): while booting, a look every 10 ms and no kill. Boot has settled after 20 s with the last 5 s hidden; at 60 s it counts as settled anyway, so one that never stops showing is still killed. Shows during boot are reported but don't count towards the three. Two shows are separate only with 1 s hidden between them, so a window that flickers while being hidden is one show.
+
 ## 6. Memory and CPU
 
 **Per process:** `proc_pid_rusage` gives the physical footprint, used for both `working_set_bytes` and `private_bytes`; resident size probably leaves out compressed memory [I].
@@ -270,8 +272,8 @@ Timings to watch: the 45 s boot and 30 s stuck limits depend on the plugin's `ta
 | Where | What |
 |---|---|
 | `mac/` (new workspace member, crate `gate-mac`) | the whole Mac layer; depends on `libc`, `serde`, `serde_json` and, on macOS, `objc2-app-kit` and `objc2-core-graphics` (both already in Cargo.lock [R]) |
-| `mac/src/{record,hide,wire,tree,mem}.rs` | pure, compiled on **every** OS: proof rules, hide state machine, holder states and messages, descendant set, free-RAM sum and argument parsing |
-| `mac/src/{sys,hold,job}.rs` | `cfg(target_os = "macos")`: system calls, the holder, the client |
+| `mac/src/{record,hide,wire,tree,mem,route}.rs` | pure, compiled on **every** OS: proof rules, hide state machine, holder states and messages, descendant set, free-RAM sum and argument parsing, the launch routes and the refusal of real Studios |
+| `mac/src/{sys,hold,job,screen,launch,sweep}.rs` | `cfg(target_os = "macos")`: system calls, the holder, the client, AppKit and CoreGraphics, the one seam that starts a Studio by either route, the record sweep |
 | `src/runner/mac.rs` (new) | glue only: `launch`, `adopt`, `StudioJob` and the free functions, in gate's types |
 | `src/runner.rs` | `mod mac` on macOS; the stub and the test `off_windows_every_call_says_windows` narrow to neither Windows nor macOS. Plumbing (below). New small functions whose Windows body is today's behaviour: `studio_exe()` (Mac: newest of `/Applications` and `~/Applications/RobloxStudio.app`), `STUDIO_PROCESS` (Mac: `RobloxStudio`, M4), `ended_why()`, `Budget::for_mac()` |
 | `src/studios.rs` | calls those; `Config`'s pressure check; the Mac sweep body; the Mac half of `up`'s lock check; the "hidden desktop" wording per OS |
@@ -312,6 +314,9 @@ Timings to watch: the 45 s boot and 30 s stuck limits depend on the plugin's `ta
 - `hide::tests::one_that_stays_on_screen_is_killed`
 - `hide::tests::three_shows_in_a_minute_kill_it_and_two_do_not`
 - `tree::tests::a_reparented_child_stays_and_a_reused_pid_goes`
+- Boot grace: `hide::tests::while_booting_showing_is_hidden_and_never_killed`, `boot_settles_once_it_has_been_quiet`, `the_kill_rules_start_fresh_when_boot_ends`, `it_looks_fast_for_a_while_after_showing`.
+- Route B: `route::tests::launch_services_is_the_default_and_its_rules_follow`, `route::tests::a_studio_that_was_already_running_is_not_ours`, `tree::tests::opened_by_launchd_only_parent_pids_count`, `wire::tests::opened_by_launchd_the_exit_code_is_known_only_for_gates_own_kill`. LaunchServices can't open the fake, so on the Mac route B's rules are tried with it by asking for `Route::Open`: a shell starts it and ends, which leaves launchd as its parent.
+- `route::tests::a_real_studio_is_refused`
 - `mem::tests::free_ram_leaves_out_what_apps_use`
 - `mem::tests::arguments_parse_from_procargs2`: spaces in paths, a truncated buffer.
 - `runner::tests::mac_budget_follows_ram_and_keeps_the_floor_order`: 8, 16, 32 and 64 GB.
