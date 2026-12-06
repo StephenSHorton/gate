@@ -468,7 +468,7 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     assert!(k.contains("boot timeout") && k.contains("log line 19") && k.contains("log line 5") && !k.contains("log line 4
 "), "{k}");
     assert!(k.contains("refused") && k.contains("protocol 5") && k.contains("gate plugin install"), "{k}");
-    assert!(!gate::runner::list_processes_named("gate-fake-studio.exe").unwrap().iter().any(|(p, _)| *p == boot_pid));
+    assert!(!gate::runner::list_processes_named(&format!("gate-fake-studio{}", std::env::consts::EXE_SUFFIX)).unwrap().iter().any(|(p, _)| *p == boot_pid));
     // the live copy kept its heartbeat, so it isn't stuck
     assert_eq!(copy_of(&l, "live")["state"], "up", "{l}");
 

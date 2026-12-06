@@ -136,6 +136,8 @@ struct Seen {
     marker: Option<gate::rbxl::Marker>,
     ops: Vec<Value>,
     test_op: Option<Value>,
+    /// [`fakes_for`] the test place while its Studio surely ran, so a later 0 means it is gone.
+    fakes: usize,
 }
 
 /// The test place's Gate plugin: waits for a booting test copy, reads the marker from its file,
@@ -143,7 +145,7 @@ struct Seen {
 fn plugin(r: &Running, features: Value, answer: Answer) -> (Arc<Mutex<Seen>>, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let stop = Arc::new(AtomicBool::new(false));
-    let (base, s, st) = (r.base.clone(), seen.clone(), stop.clone());
+    let (base, home, s, st) = (r.base.clone(), r.home.clone(), seen.clone(), stop.clone());
     let h = std::thread::spawn(move || {
         let copy = loop {
             if st.load(Ordering::SeqCst) {
@@ -162,6 +164,7 @@ fn plugin(r: &Running, features: Value, answer: Answer) -> (Arc<Mutex<Seen>>, Ar
             let mut g = s.lock().unwrap();
             g.copy = Some(id.clone());
             g.marker = Some(marker);
+            g.fakes = fakes_for(&home, &id);
         }
         let (code, v) = post(
             &base,
@@ -215,10 +218,12 @@ fn cli(port: u16, cwd: &Path, home: &Path, args: &[&str]) -> (i32, Value) {
 /// Fake Studios still open on test place `id` of this test's serve: their command line names
 /// the copy's file under this test's home, so fakes other tests and other test binaries run at
 /// the same time (scripts/test-all.sh) never count.
-fn fakes_for(r: &Running, id: &str) -> usize {
-    let file = Copies::new(&r.home.join(".gate")).file(id).to_string_lossy().to_ascii_lowercase();
-    let procs = gate::runner::list_processes_named("gate-fake-studio.exe").unwrap();
-    procs.iter().filter(|(_, line)| line.to_ascii_lowercase().replace('/', "\\").contains(&file)).count()
+fn fakes_for(home: &Path, id: &str) -> usize {
+    // the same separators and case on both sides, or nothing ever matches
+    let norm = |s: &str| s.to_ascii_lowercase().replace('\\', "/");
+    let file = norm(&Copies::new(&home.join(".gate")).file(id).to_string_lossy());
+    let procs = gate::runner::list_processes_named(&format!("gate-fake-studio{}", std::env::consts::EXE_SUFFIX)).unwrap();
+    procs.iter().filter(|(_, line)| norm(line).contains(&file)).count()
 }
 
 /// After a run: no test copy registered, no copy folder, the fake Studio gone (killed).
@@ -260,6 +265,7 @@ fn a_passing_run_builds_the_test_place_and_cleans_up() {
     assert_eq!((id.as_str(), v["studioName"].as_str()), ("test-1", Some("gate-test-1.rbxl")));
 
     let seen = seen.lock().unwrap();
+    assert_eq!(seen.fakes, 1, "the check for a running fake Studio sees one");
     // the file carries the copy marker of a place made of no place
     assert_eq!(seen.marker, Some(gate::rbxl::Marker { id: "test-1".into(), source_place: 0 }));
     // the push: the project, the patched RuntimeLib, a jest.config per root
@@ -300,7 +306,7 @@ fn a_passing_run_builds_the_test_place_and_cleans_up() {
 
 fn wait_until_fakes_gone(r: &Running, id: &str) {
     let t = Instant::now();
-    while fakes_for(r, id) > 0 {
+    while fakes_for(&r.home, id) > 0 {
         assert!(t.elapsed() < Duration::from_secs(10).mul_f64(scale()), "the fake Studio is still running");
         std::thread::sleep(Duration::from_millis(50));
     }
