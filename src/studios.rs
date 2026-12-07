@@ -304,8 +304,8 @@ struct Held {
     retry_of: Option<SystemTime>,
     /// Started by an earlier serve and handed over to this one (`gate serve stop --handover`).
     adopted: bool,
-    /// How often its window had shown at the last pass (macOS).
-    shown: u32,
+    /// How often its window had shown at the last pass: while it started, and after (macOS).
+    shown: (u32, u32),
 }
 
 /// `~/.gate/handover.json`: what a serve stopping with `--handover` left running for the next.
@@ -681,8 +681,12 @@ impl Studios {
         if !entry.file.is_file() {
             return err(409, format!("{} is missing. Remove the copy (gate copy rm {id}) and make it again (gate copy new)", entry.file.display()));
         }
-        // On a Mac the lock alone isn't enough: a killed Studio leaves it behind.
-        if entry.lock_file().exists() && (!cfg!(target_os = "macos") || crate::copies::studio_has_file(&self.copies.home, &entry.file)) {
+        // On a Mac a lock nothing holds, left by a killed Studio, is removed instead.
+        #[cfg(target_os = "macos")]
+        let free = || !crate::copies::studio_has_file(&self.copies.home, &entry.file) && gate_mac::file_lock::clear(&runner::record_dir(&self.copies.home), None, &entry.file);
+        #[cfg(not(target_os = "macos"))]
+        let free = || false;
+        if entry.lock_file().exists() && !free() {
             return err(
                 409,
                 format!(
@@ -775,7 +779,7 @@ impl Studios {
             refused: None,
             retry_of,
             adopted: false,
-            shown: 0,
+            shown: (0, 0),
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
@@ -834,12 +838,18 @@ impl Studios {
         if by_itself {
             exits.push(h.job.exit_time().unwrap_or_else(SystemTime::now));
         }
+        #[cfg(target_os = "macos")]
+        let (dead, key) = (!h.job.is_alive(), h.job.key().to_string());
         // Closes the job handle (the stub off Windows has nothing to close).
         #[cfg_attr(not(windows), allow(dropping_copy_types, clippy::drop_non_drop))]
         drop(h);
         // A killed Studio leaves its lock file behind: it would block `copy rm` and the next `up`.
-        let lock = crate::copies::lock_file(&self.copies.file(id));
-        let _ = std::fs::remove_file(lock);
+        #[cfg(not(target_os = "macos"))]
+        let _ = std::fs::remove_file(crate::copies::lock_file(&self.copies.file(id)));
+        #[cfg(target_os = "macos")]
+        if dead {
+            gate_mac::file_lock::clear(&runner::record_dir(&self.copies.home), Some(&key), &self.copies.file(id));
+        }
         match why {
             Some(w) => {
                 inner.last_kill.insert(id.to_string(), w.to_string());
@@ -978,12 +988,18 @@ impl Studios {
     }
 
     fn warn_shown(&self, id: &str, h: &mut Held) {
-        let n = runner::shown(&h.job);
-        if n > h.shown {
-            h.shown = n;
-            let message = format!("{}: its Studio's window showed on the screen ({n} times so far); gate hid it", noun(id));
+        let (starting, later) = runner::shown(&h.job);
+        let (had_starting, had_later) = std::mem::replace(&mut h.shown, (starting, later));
+        let times = |n: u32| if n == 1 { "once".to_string() } else { format!("{n} times") };
+        let warn = |message: String| {
             eprintln!("gate: {message}");
             self.events.warn(message);
+        };
+        if starting > had_starting {
+            warn(format!("{}: its Studio's window showed on the screen while it started ({} so far); gate hid it", noun(id), times(starting)));
+        }
+        if later > had_later {
+            warn(format!("{}: its Studio's window showed on the screen after it had started ({} so far); gate hid it", noun(id), times(later)));
         }
     }
 
@@ -1400,7 +1416,9 @@ fn live_json(c: &CopyEntry, h: Option<&Held>, last_kill: Option<&String>) -> Val
             v["note"] = json!(state_note(h));
             v["adopted"] = json!(h.adopted);
             if cfg!(target_os = "macos") {
-                v["shown"] = json!(runner::shown(&h.job));
+                let (starting, later) = runner::shown(&h.job);
+                v["shown"] = json!(starting + later);
+                v["shownStarting"] = json!(starting);
             }
         }
         None => {

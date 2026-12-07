@@ -21,6 +21,8 @@ pub mod tree;
 pub mod wire;
 
 #[cfg(target_os = "macos")]
+pub mod file_lock;
+#[cfg(target_os = "macos")]
 pub mod hold;
 #[cfg(target_os = "macos")]
 pub mod job;

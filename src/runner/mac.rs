@@ -72,8 +72,8 @@ impl StudioJob {
     pub fn key(&self) -> &str {
         self.job.key()
     }
-    /// How often its window showed.
-    pub fn shown(&self) -> u32 {
+    /// How often its window showed: while it started, and after.
+    pub fn shown(&self) -> (u32, u32) {
         self.job.shown()
     }
     /// Why its holder killed it, if it did on its own account.

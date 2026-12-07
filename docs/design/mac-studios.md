@@ -189,7 +189,7 @@ A matching command line is **never** proof: the person may have opened the copy 
 | Seen | The holder |
 |---|---|
 | not hidden, but neither on screen nor frontmost | calls `hide()` at every look; doesn't count as shown |
-| on screen or frontmost | calls `hide()` at once, and again at every look; serve logs a warning and counts it as `shown` in `gate copy list` |
+| on screen or frontmost | calls `hide()` at once, and again at every look; serve logs a warning, which says whether Studio was still starting, and counts it as `shown` (and `shownStarting`) in `gate copy list` |
 | still on screen after 2 s of hiding | kills it: "its window wouldn't stay hidden" |
 | shown 3 separate times in 60 s | kills it, same reason |
 
@@ -262,7 +262,7 @@ The order at serve start stays adopt, reset, sweep, remove stale tests (main.rs 
 
 A process list that can't be read means in use. It reads arguments with `KERN_PROCARGS2` instead of running `ps` twice, and records are files, so it works in the CLI with no serve.
 
-**The lock file.** `remove` looks at processes only when `<file>.lock` exists, and `up` refuses whenever it exists (copies.rs:388, studios.rs:645 [R]). Whether Mac Studio makes that file is unknown (M5). Separately, a lock left by a crash makes `up` refuse wrongly, **on Windows too** [I, from the code]: only `stop`, `remove` and the test cleanup delete it. On macOS `up` asks `studio_has_file` as well. The Windows half is Stephen's decision, not part of this work.
+**The lock file.** `remove` looks at processes only when `<file>.lock` exists, and `up` refuses whenever it exists (copies.rs:388, studios.rs:645 [R]). Whether Mac Studio makes that file is unknown (M5). Separately, a lock left by a crash makes `up` refuse wrongly, **on Windows too** [I, from the code]: only `stop`, `remove` and the test cleanup delete it. On macOS see section 18. The Windows half is Stephen's decision, not part of this work.
 
 **`wait_exit`:** off Windows it returns `true` at once (runner.rs:1270 [R]), so `gate serve stop` on a Mac waits only for the port. It gets a real wait.
 
@@ -505,7 +505,6 @@ Branch `mac-studio-phase2`; macOS 27.2, Apple silicon. gate on a Mac now uses `g
 - The refusal after two kills for showing comes before the RAM and slot checks, so it never says `retry`.
 - `a_real_studio_is_refused_until_proven` is written already (a made-up `.app`, a program named `RobloxStudio`, and a link to each). Phase 3 turns it round.
 - `a_child_holding_serves_socket_...` talks to a holder directly, with a `sleep` standing for serve and the test keeping the socket open.
-- The warning for a window that showed doesn't tell shows during boot from later ones, so a real Studio will warn at most starts. Phase 3 decides.
 
 **What the crate's authors couldn't know**
 
@@ -518,4 +517,14 @@ Branch `mac-studio-phase2`; macOS 27.2, Apple silicon. gate on a Mac now uses `g
 - The first holder run moved no focus and left no entry in the list of running apps.
 - **macOS kills a program it hasn't seen before if its file is moved or deleted right after the start** (SIGKILL). Running it once first, or waiting 2 s, avoids it.
 
-**Not proven**: everything about a real Studio. Besides section 14's conditions: whether Studio opens a file whose `<file>.lock` was left behind (`up` goes ahead now when nothing has the file), logout, and a full handover between two gate versions.
+**Not proven**: everything about a real Studio. Besides section 14's conditions: whether Studio holds `<file>.lock` open (section 18), logout, and a full handover between two gate versions.
+
+## 18. Leftovers of phase 2 (12-07)
+
+**Windows that show.** The warning and `gate copy list` tell shows while Studio starts (the holder's boot grace, 20 to 60 s) from later ones. Both are still warnings, and hiding is unchanged: whether a flash at startup is acceptable is Stephen's decision.
+
+**The lock left behind.** Studio makes `<file>.lock` and doesn't remove it when killed (seen with a real Studio, section 0), and gate always kills. Serve's `stop` removed it, but nothing did when the Studio ended without it: serve killed, a handover nobody took, or the holder dead too. Now whoever sees the Studio dead removes it (`gate_mac::file_lock`): its holder, a sweep or serve. `studio up` removes one left over, as from a power cut.
+
+It stays if anything may hold it: another record's living Studio on the file, a command line naming the file, or a process with the lock or the file open (`proc_listpidspath`, about 50 ms each). On macOS that now also goes for `stop`, which removed it unasked.
+
+**Not proven:** whether a real Studio keeps the lock or the place file open. If it keeps neither, one that opened the copy from Finder while gate's Studio had it isn't seen, and its lock goes with gate's Studio. And while a Studio that names no place runs, `up` still refuses a leftover lock (`studio_has_file`).

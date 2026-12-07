@@ -702,22 +702,25 @@ fn a_studio_that_keeps_showing_is_stopped_and_the_next_start_refused() {
         home.copy(id, "--sleep-ms\n300000\n");
     }
     let _serve = home.serve();
-    let warned = |id: &str| {
+    const STARTING: &str = "while it started (once so far)";
+    const LATER: &str = "after it had started";
+    let warned = |id: &str, when: &str| {
         let (code, body) = gate::http1::request(home.port, "GET", "/gate/events?since=0", b"", patience(1)).unwrap();
         assert_eq!(code, 200);
         let v: Value = serde_json::from_slice(&body).unwrap();
-        v["events"].as_array().unwrap().iter().any(|e| e["level"] == "warn" && e["text"].as_str().unwrap().starts_with(&format!("copy {id}: its Studio's window showed")))
+        v["events"].as_array().unwrap().iter().any(|e| e["level"] == "warn" && e["text"].as_str().unwrap().starts_with(&format!("copy {id}: its Studio's window showed on the screen {when}")))
     };
     let a = home.up("a", 0);
     a.tidy(&mut t);
     // a short show while it boots: counted, hidden, never a kill
     std::thread::sleep(Duration::from_secs(1));
-    assert!(!warned("a"));
+    assert!(!warned("a", ""));
     std::fs::write(&screen, "screen front").unwrap();
     std::thread::sleep(Duration::from_secs(3));
     std::fs::write(&screen, "").unwrap();
     until("the show is counted", 5, || home.state("a")["shown"] == 1);
-    until("the show is warned of", 10, || warned("a"));
+    until("the show is warned of", 10, || warned("a", STARTING));
+    assert_eq!(home.state("a")["shownStarting"], 1);
     a.assert_lives();
     // one that shows and is stopped before serve's next look at it still gets its warning
     let b = home.up("b", 0);
@@ -726,7 +729,7 @@ fn a_studio_that_keeps_showing_is_stopped_and_the_next_start_refused() {
     std::fs::write(&screen, "screen").unwrap();
     until("b's show is counted", 5, || home.state("b")["shown"] == 1);
     assert_eq!(home.gate(&["studio", "down", "b"]).1["stopped"], true);
-    assert!(warned("b"));
+    assert!(warned("b", STARTING));
     std::fs::write(&screen, "").unwrap();
     b.dies("b stops when asked");
     // booted: one that won't stay hidden is stopped; the first such stop refuses nothing yet
@@ -735,6 +738,18 @@ fn a_studio_that_keeps_showing_is_stopped_and_the_next_start_refused() {
         up.tidy(&mut t);
         std::thread::sleep(Duration::from_secs(27)); // boot settles
         up.assert_lives();
+        assert!(!warned(id, LATER));
+        if id == "a" {
+            // a short show now is another kind
+            std::fs::write(&screen, "screen").unwrap();
+            // b's show above was a's too: they share the screen
+            until("the later show is counted", 5, || home.state("a")["shown"] == 3);
+            std::fs::write(&screen, "").unwrap();
+            assert_eq!(home.state("a")["shownStarting"], 2);
+            until("the later show is warned of", 10, || warned("a", LATER));
+            up.assert_lives();
+            std::thread::sleep(Duration::from_secs(2));
+        }
         std::fs::write(&screen, "screen").unwrap();
         up.dies("a Studio that won't stay hidden is stopped");
         std::fs::write(&screen, "").unwrap();
@@ -775,5 +790,80 @@ fn copy_rm_ignores_gates_studios_on_other_copies() {
     assert_eq!((code, &v["removed"]), (0, &json!(true)), "{v}");
     a.assert_lives();
     assert_eq!(home.gate(&["studio", "down", "a"]).0, 0);
+    home.done();
+}
+
+// --- Studio's lock beside the copy's file ---
+
+/// Writes the lock Studio makes (the fake makes none).
+fn lock_beside(file: &Path) -> PathBuf {
+    let lock = gate::copies::lock_file(file);
+    std::fs::write(&lock, b"").unwrap();
+    lock
+}
+
+#[test]
+fn a_dead_studios_file_lock_goes_however_it_ended() {
+    for route in ROUTES {
+        let (home, mut t) = (Home::new("flock", route), Tidy::default());
+        let files: Vec<PathBuf> = ["a", "b", "c"].iter().map(|id| home.family(id)).collect();
+        let mut serve = home.serve();
+        let ups: Vec<Up> = ["a", "b", "c"].iter().map(|id| home.up(id, 1)).collect();
+        ups.iter().for_each(|u| u.tidy(&mut t));
+        let locks: Vec<PathBuf> = files.iter().map(|f| lock_beside(f)).collect();
+        // asked to stop: gone by the time the command returns
+        assert_eq!(home.gate(&["studio", "down", "a"]).1["stopped"], true);
+        assert!(!locks[0].exists());
+        // serve and b's holder die: the next command's sweep. c's holder sees serve die.
+        kill_both(&mut serve, &ups[1]);
+        ups[2].dies("c's Studio dies with serve");
+        assert!(!locks[2].exists(), "c's holder left the lock");
+        assert!(locks[1].exists(), "b still runs");
+        home.gate(&["copy", "list"]);
+        ups[1].dies("a command sweeps b's Studio");
+        assert!(!locks[1].exists(), "the sweep left the lock");
+        home.done();
+    }
+}
+
+#[test]
+fn a_file_lock_something_holds_stays() {
+    let (home, mut t) = (Home::new("flock-held", "exec"), Tidy::default());
+    let opened = home.copy("flock-a", "--sleep-ms\n120000\n");
+    let named = home.copy("flock-b", "--sleep-ms\n120000\n");
+    let left = home.copy("flock-c", "--sleep-ms\n120000\n");
+    let mut serve = home.serve();
+    let (a, b) = (home.up("flock-a", 0), home.up("flock-b", 0));
+    a.tidy(&mut t);
+    b.tidy(&mut t);
+    let (lock_a, lock_b) = (lock_beside(&opened), lock_beside(&named));
+    // one process has a's lock open; another Studio names b's file
+    let mut reader = Command::new("sleep").arg("120").stdin(std::fs::File::open(&lock_a).unwrap()).spawn().unwrap();
+    t.0.push(sys::id_of(reader.id()).unwrap());
+    let other = stray(&named, &mut t);
+    assert_eq!(home.gate(&["studio", "down", "flock-a"]).1["stopped"], true);
+    serve.end(); // b's is left to its holder
+    a.dies("a stops when asked");
+    b.dies("b dies with serve");
+    assert!(lock_a.exists() && lock_b.exists());
+    assert_lives(other, "the Studio gate didn't start");
+    let _serve = home.serve();
+    for id in ["flock-a", "flock-b"] {
+        let (code, v) = home.gate(&["studio", "up", id]);
+        assert_eq!(code, 1, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("another Studio has"), "{v}");
+    }
+    assert!(lock_a.exists() && lock_b.exists());
+    // nothing holds it any more, or never did: the next start removes it
+    reader.kill().unwrap();
+    reader.wait().unwrap();
+    let lock_c = lock_beside(&left);
+    for (id, lock) in [("flock-a", &lock_a), ("flock-c", &lock_c)] {
+        home.up(id, 0).tidy(&mut t);
+        assert!(!lock.exists());
+        assert_eq!(home.gate(&["studio", "down", id]).1["stopped"], true);
+    }
+    sys::kill_proven(other);
+    until("the stray ends", 5, || gone(other));
     home.done();
 }

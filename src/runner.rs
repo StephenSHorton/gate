@@ -297,12 +297,13 @@ pub fn ended_why(_job: &StudioJob) -> Option<String> {
     None
 }
 
-/// How often a Studio's window showed on the person's screen (macOS; elsewhere it can't).
-pub fn shown(_job: &StudioJob) -> u32 {
+/// How often a Studio's window showed on the person's screen: while it started, and after
+/// (macOS; elsewhere it can't).
+pub fn shown(_job: &StudioJob) -> (u32, u32) {
     #[cfg(target_os = "macos")]
     return _job.shown();
     #[cfg(not(target_os = "macos"))]
-    0
+    (0, 0)
 }
 
 /// Whether gate ended a Studio because its window wouldn't stay hidden (macOS).

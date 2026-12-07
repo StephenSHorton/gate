@@ -2,6 +2,7 @@
 //! records, never command lines. A record is judged, changed or deleted only while its lock is
 //! held, after reading it again.
 
+use crate::file_lock;
 use crate::record::{self, Action, Id, Record, Sweeper, Verdict};
 use crate::sys;
 use crate::tree::Tree;
@@ -170,6 +171,9 @@ fn judge(dir: &Path, key: &str) -> Option<Swept> {
 }
 
 fn remove(dir: &Path, rec: &Record) {
+    if let Some(f) = &rec.file {
+        file_lock::clear(dir, Some(&rec.key), f);
+    }
     if let Some(h) = &rec.handover {
         let _ = std::fs::remove_file(&h.socket);
     }
