@@ -76,6 +76,9 @@ pub struct Draw {
     pub color: [u8; 3],
     /// 0 opaque .. <1; parts at 1 aren't drawn.
     pub transparency: f32,
+    /// The part's `CastShadow`.
+    #[serde(skip)]
+    pub cast_shadow: bool,
     /// Set when the part is drawn approximately.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approximated: Option<Why>,
@@ -462,6 +465,7 @@ pub fn build_scene(dom: &WeakDom, kind: Kind, opts: &SceneOptions) -> Scene {
                     rotation,
                     color: color(inst),
                     transparency,
+                    cast_shadow: !matches!(prop(inst, "CastShadow"), Some(Variant::Bool(false))),
                     approximated: approx.map(|a| a.0),
                 });
                 drew = true;

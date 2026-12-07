@@ -546,6 +546,7 @@ mod tests {
             rotation: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
             color: [200, 60, 40],
             transparency: 0.0,
+            cast_shadow: true,
             approximated: why,
         }
     }
