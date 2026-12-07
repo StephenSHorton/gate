@@ -1,10 +1,11 @@
 //! The viewer window (phase 1a; design sections 1 and 4.5): winit + egui over the core
 //! [`Renderer`], read-only.
 //!
-//! - Opens on the file, frames everything from `iso` (or the `--select` instance), orbit /
-//!   pan / zoom with the mouse: left or right drag orbits, middle drag (or Shift + left) pans,
-//!   the wheel zooms, `F` frames the selection (else everything) again.
-//! - A top bar: file name, kind, counts, how many parts are drawn as boxes until meshes are
+//! - Opens on the file, frames everything from `iso` (or the `--select` instance). Studio's
+//!   camera: right drag looks around, WASD and Q/E fly (Shift: slower), arrows move and turn,
+//!   middle drag pans, the wheel moves toward the cursor, a click selects a part, `F` goes to it
+//!   (else frames everything). Left drag orbits what is in the middle of the picture.
+//! - A top bar: buttons (reset, named views, focus, reload, shadows, speed), file name, kind, counts, how many parts are drawn as boxes until meshes are
 //!   supported (phase 4), warnings. A file that doesn't load still opens the window, with the
 //!   error in it (a double-clicked gate-view has no console). Only "no GPU at all" falls
 //!   back to a message box.
@@ -18,19 +19,23 @@
 //! the software adapter. Nothing here is ever run by a test with a real window: no test shows
 //! a window, takes focus or sends input.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
+
+use glam::{Vec3, Vec4Swizzles};
 
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::camera::{frame_centred, Orbit, View, DEFAULT_FOV};
 use crate::cli::{Args, Failure, Mode, EXIT_ERROR, EXIT_OK};
 use crate::render::{background, pick_sample_count, request_gpu, AdapterPref, GpuScene, Renderer, DEPTH_FORMAT};
-use crate::scene::{Bounds, Scene, SceneOptions, Why};
+use crate::scene::{Bounds, Draw, Scene, SceneOptions, Why};
 
 /// `gate-view <file> [--select <path>] [--wait]`. Returns when the window closes.
 pub fn run(args: &Args) -> Result<serde_json::Value, Failure> {
@@ -40,7 +45,7 @@ pub fn run(args: &Args) -> Result<serde_json::Value, Failure> {
     if let Some(w) = crate::assoc::stale_warning() {
         content.notes.push(w);
     }
-    open(content, args.adapter).map(|_| serde_json::json!({}))
+    open(content, args.adapter, Some((file.clone(), select.clone()))).map(|_| serde_json::json!({}))
 }
 
 /// gate-view started with no arguments (the exe itself double-clicked): a window that says
@@ -54,7 +59,7 @@ pub fn run_without_file() -> i32 {
         select: None,
         notes: vec![],
     };
-    match open(c, AdapterPref::Auto) {
+    match open(c, AdapterPref::Auto, None) {
         Ok(()) => EXIT_OK,
         Err(_) => EXIT_ERROR,
     }
@@ -122,10 +127,138 @@ pub fn bar_text(file_name: &str, scene: &Scene) -> (String, Option<String>) {
 }
 
 /// Mouse drag in pixels -> orbit (yaw, pitch) in radians: a drag across the view's height
-/// turns half a circle.
+/// turns half a circle, and what is near the camera follows the mouse.
 pub fn drag_to_orbit(dx: f32, dy: f32, height: f32) -> (f32, f32) {
     let k = std::f32::consts::PI / height.max(1.0);
-    (-dx * k, dy * k)
+    (dx * k, -dy * k)
+}
+
+/// Right drag in mouse counts -> look (yaw, pitch) in radians.
+pub fn drag_to_look(dx: f32, dy: f32) -> (f32, f32) {
+    let k = 0.25f32.to_radians();
+    (dx * k, -dy * k)
+}
+
+/// The flying keys: what is held -> direction (x right, y up, z forward; at most 1 long) and
+/// how fast the arrows turn.
+pub fn fly_input(held: &HashSet<KeyCode>) -> (Vec3, f32) {
+    use KeyCode::*;
+    let axis = |plus: &[KeyCode], minus: &[KeyCode]| {
+        let on = |keys: &[KeyCode]| f32::from(u8::from(keys.iter().any(|k| held.contains(k))));
+        on(plus) - on(minus)
+    };
+    let dir = Vec3::new(axis(&[KeyD], &[KeyA]), axis(&[KeyE], &[KeyQ]), axis(&[KeyW, ArrowUp], &[KeyS, ArrowDown]));
+    (dir.clamp_length_max(1.0), axis(&[ArrowRight], &[ArrowLeft]))
+}
+
+/// Flying speed in studs a second at slider 1: by the size of what is shown.
+pub fn fly_speed(bounds: Option<&Bounds>) -> f32 {
+    (bounds.map_or(0.0, |b| Vec3::from(b.size).length()) * 0.3).clamp(8.0, 120.0)
+}
+
+/// The nearest part a ray from `from` (unit `dir`) meets, by its box: (index, distance).
+pub fn pick(draws: &[Draw], from: Vec3, dir: Vec3) -> Option<(usize, f32)> {
+    let hit = |d: &Draw| {
+        let m = d.model_matrix().inverse();
+        let (o, v) = (m.transform_point3(from), m.transform_vector3(dir));
+        let (a, b) = ((Vec3::splat(-0.5) - o) / v, (Vec3::splat(0.5) - o) / v);
+        let (near, far) = (a.min(b).max_element(), a.max(b).min_element());
+        (near.is_finite() && near <= far && near > 0.0).then_some(near)
+    };
+    draws.iter().enumerate().filter_map(|(i, d)| hit(d).map(|t| (i, t))).min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// The edges of a part's box on a picture of `size`, cut off at the camera.
+pub fn outline(d: &Draw, orbit: &Orbit, size: (f32, f32)) -> Vec<[(f32, f32); 2]> {
+    let aspect = size.0 / size.1.max(1.0);
+    let cam = orbit.camera();
+    let vp = cam.projection(aspect, 0.05, 1.0e5) * cam.view();
+    let c = d.corners().map(|p| vp * p.extend(1.0));
+    let mut out = vec![];
+    for i in 0..8usize {
+        for bit in [1, 2, 4] {
+            let j = i | bit;
+            if j == i {
+                continue;
+            }
+            let (mut a, mut b) = (c[i], c[j]);
+            if a.w.min(b.w) < 0.05 {
+                if a.w.max(b.w) < 0.05 {
+                    continue;
+                }
+                let cut = a + (b - a) * ((0.05 - a.w) / (b.w - a.w));
+                if a.w < 0.05 {
+                    a = cut;
+                } else {
+                    b = cut;
+                }
+            }
+            out.push([a, b].map(|p| {
+                let n = p.xyz() / p.w;
+                ((n.x * 0.5 + 0.5) * size.0, (0.5 - n.y * 0.5) * size.1)
+            }));
+        }
+    }
+    out
+}
+
+/// What the bar's buttons ask for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Action {
+    Reset,
+    Face(View),
+    Focus,
+    Reload,
+}
+
+/// The window's own state that the bar shows and changes.
+#[derive(Debug, Clone)]
+pub struct UiState {
+    /// The speed slider: times [`fly_speed`].
+    pub speed: f32,
+    pub shadows: bool,
+    /// The selected part's path.
+    pub selected: Option<String>,
+    /// Its outline, in egui points.
+    pub outline: Vec<[(f32, f32); 2]>,
+    /// Whether there is a file to reload.
+    pub can_reload: bool,
+    pub action: Option<Action>,
+}
+
+impl Default for UiState {
+    fn default() -> UiState {
+        UiState { speed: 1.0, shadows: true, selected: None, outline: vec![], can_reload: false, action: None }
+    }
+}
+
+fn buttons(ui: &mut egui::Ui, st: &mut UiState, has_scene: bool) {
+    ui.horizontal_wrapped(|ui| {
+        if has_scene {
+            if ui.button("Reset view").on_hover_text("Back to how the file opened").clicked() {
+                st.action = Some(Action::Reset);
+            }
+            ui.menu_button("View", |ui| {
+                for (v, name) in [(View::Front, "Front"), (View::Back, "Back"), (View::Left, "Left"), (View::Right, "Right"), (View::Top, "Top"), (View::Bottom, "Bottom")] {
+                    if ui.button(name).clicked() {
+                        st.action = Some(Action::Face(v));
+                        ui.close();
+                    }
+                }
+            });
+            if ui.button("Focus").on_hover_text("Go to the selected part, or everything (F)").clicked() {
+                st.action = Some(Action::Focus);
+            }
+        }
+        if st.can_reload && ui.button("Reload").on_hover_text("Read the file again").clicked() {
+            st.action = Some(Action::Reload);
+        }
+        if has_scene {
+            ui.checkbox(&mut st.shadows, "Shadows");
+            ui.label("Speed");
+            ui.add(egui::Slider::new(&mut st.speed, 0.1..=10.0).logarithmic(true).show_value(false)).on_hover_text("How fast the keys fly");
+        }
+    });
 }
 
 /// Mouse drag in pixels -> pan in fractions of the view height (what `Orbit::pan` takes).
@@ -145,15 +278,23 @@ pub fn initial_orbit(content: &Content, aspect: f32) -> Orbit {
 }
 
 /// The egui part of a frame: the top bar and, for a file that didn't open, the error.
-pub fn ui(ctx: &egui::Context, input: egui::RawInput, content: &Content) -> egui::FullOutput {
+pub fn ui(ctx: &egui::Context, input: egui::RawInput, content: &Content, st: &mut UiState) -> egui::FullOutput {
     ctx.run_ui(input, |ui| {
+        let painter = ui.ctx().layer_painter(egui::LayerId::background());
+        for [a, b] in &st.outline {
+            painter.line_segment([egui::pos2(a.0, a.1), egui::pos2(b.0, b.1)], egui::Stroke::new(1.5, egui::Color32::from_rgb(0, 162, 255)));
+        }
         egui::Panel::top("bar").show(ui, |ui| {
+            buttons(ui, st, content.scene.is_some());
             match &content.scene {
                 Some(scene) => {
                     let (summary, approx) = bar_text(&content.file_name, scene);
                     ui.label(egui::RichText::new(summary).strong());
                     if let Some(a) = approx {
                         ui.label(a);
+                    }
+                    if let Some(s) = &st.selected {
+                        ui.label(format!("Selected: {s}"));
                     }
                 }
                 None => {
@@ -303,12 +444,24 @@ struct Live {
     egui_renderer: egui_wgpu::Renderer,
 }
 
-#[derive(Default, Clone, Copy)]
-struct Drag {
-    orbit: bool,
-    pan: bool,
-    shift: bool,
-    last: Option<(f64, f64)>,
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DragMode {
+    Look,
+    Orbit,
+    Pan,
+}
+
+#[derive(Default)]
+struct Input {
+    /// What a drag does, and the button that ends it.
+    drag: Option<(DragMode, MouseButton)>,
+    /// Where the left button went down, until the mouse moves away: a click.
+    click: Option<(f64, f64)>,
+    cursor: (f64, f64),
+    mods: winit::keyboard::ModifiersState,
+    held: HashSet<KeyCode>,
+    /// The last flying frame.
+    tick: Option<Instant>,
 }
 
 struct App {
@@ -316,14 +469,19 @@ struct App {
     adapter: AdapterPref,
     live: Option<Live>,
     orbit: Option<Orbit>,
-    drag: Drag,
+    input: Input,
+    ui: UiState,
+    selected: Option<usize>,
+    /// The file and `--select`, to reload.
+    source: Option<(PathBuf, Option<String>)>,
     failed: Option<String>,
 }
 
-fn open(content: Content, adapter: AdapterPref) -> Result<(), Failure> {
+fn open(content: Content, adapter: AdapterPref, source: Option<(PathBuf, Option<String>)>) -> Result<(), Failure> {
     let event_loop = EventLoop::new().map_err(|e| fatal(format!("couldn't start the window: {e}")))?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = App { content, adapter, live: None, orbit: None, drag: Drag::default(), failed: None };
+    let ui = UiState { can_reload: source.is_some(), ..Default::default() };
+    let mut app = App { content, adapter, live: None, orbit: None, input: Input::default(), ui, selected: None, source, failed: None };
     event_loop.run_app(&mut app).map_err(|e| fatal(format!("the window failed: {e}")))?;
     match app.failed {
         Some(e) => Err(fatal(e)),
@@ -396,7 +554,15 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        let flying = self.fly();
         let (Some(l), Some(orbit)) = (self.live.as_mut(), self.orbit) else { return };
+        if let Some(gs) = l.gs.as_mut() {
+            gs.shadows = self.ui.shadows;
+        }
+        let part = self.selected.and_then(|i| self.content.scene.as_ref()?.draws.get(i));
+        self.ui.selected = part.map(|d| d.path.clone());
+        let ppp = l.egui_ctx.pixels_per_point();
+        self.ui.outline = part.map(|d| outline(d, &orbit, (l.config.width as f32 / ppp, l.config.height as f32 / ppp))).unwrap_or_default();
         let frame = match l.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -408,7 +574,9 @@ impl App {
         };
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(l.view_format), ..Default::default() });
         let input = l.egui_state.take_egui_input(&l.window);
-        let full = ui(&l.egui_ctx, input, &self.content);
+        let full = ui(&l.egui_ctx, input, &self.content, &mut self.ui);
+        // The bar has nothing to type in: keep the keys flying after a click on it.
+        l.egui_ctx.memory_mut(|m| m.stop_text_input());
         let platform = full.platform_output.clone();
         // egui asks for another frame at once (an animation, a hover change): give it one.
         let again = full.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero());
@@ -420,8 +588,190 @@ impl App {
         l.window.pre_present_notify();
         l.queue.present(frame);
         l.egui_state.handle_platform_output(&l.window, platform);
-        if again {
+        if again || flying {
             l.window.request_redraw();
+        }
+        if let Some(a) = self.ui.action.take() {
+            self.act(a);
+        }
+    }
+
+    /// Moves the camera for the keys held since the last frame; whether any is.
+    fn fly(&mut self) -> bool {
+        let (dir, turn) = fly_input(&self.input.held);
+        let Some(o) = self.orbit.as_mut().filter(|_| dir != Vec3::ZERO || turn != 0.0) else {
+            self.input.tick = None;
+            return false;
+        };
+        let now = Instant::now();
+        let dt = self.input.tick.map_or(1.0 / 60.0, |t| (now - t).as_secs_f32().min(0.1));
+        self.input.tick = Some(now);
+        let slow = if self.input.mods.shift_key() { 0.25 } else { 1.0 };
+        let speed = fly_speed(self.content.scene.as_ref().and_then(|s| s.bounds).as_ref()) * self.ui.speed * slow;
+        o.fly(dir * speed * dt);
+        o.look(turn * dt * 1.5, 0.0);
+        true
+    }
+
+    fn aspect(&self) -> f32 {
+        self.live.as_ref().map_or(1.0, |l| l.config.width as f32 / l.config.height.max(1) as f32)
+    }
+
+    /// The direction through the cursor (or the middle of the picture) and the part there.
+    fn under(&self, cursor: bool) -> Option<(Vec3, Option<(usize, f32)>)> {
+        let (l, o) = (self.live.as_ref()?, self.orbit?);
+        let (w, h) = (f64::from(l.config.width), f64::from(l.config.height));
+        let at = if cursor { self.input.cursor } else { (w / 2.0, h / 2.0) };
+        let dir = o.ray(((at.0 / w * 2.0 - 1.0) as f32, (1.0 - at.1 / h * 2.0) as f32), self.aspect());
+        Some((dir, self.content.scene.as_ref().and_then(|s| pick(&s.draws, o.camera().pos, dir))))
+    }
+
+    /// Orbit around, or pan as fast as, what is in the middle of the picture (else the model).
+    fn set_pivot(&mut self) {
+        let hit = self.under(false).and_then(|(_, h)| h).map(|h| h.1);
+        let centre = self.content.scene.as_ref().and_then(|s| s.bounds).map(|b| b.center());
+        if let Some(o) = self.orbit.as_mut() {
+            let ahead = centre.map(|c| (c - o.camera().pos).dot(o.axes().2)).filter(|d| *d > 1.0);
+            o.pivot_at(hit.or(ahead).unwrap_or(o.distance));
+        }
+    }
+
+    fn act(&mut self, a: Action) {
+        let aspect = self.aspect();
+        let all = self.content.scene.as_ref().and_then(|s| s.bounds);
+        match a {
+            Action::Reset => self.orbit = Some(initial_orbit(&self.content, aspect)),
+            Action::Face(v) => {
+                if let (Some(o), Some(b)) = (self.orbit.as_mut(), all) {
+                    o.face(v);
+                    o.frame(&b, aspect);
+                }
+            }
+            Action::Focus => {
+                let part = self.selected.and_then(|i| Bounds::from_points(self.content.scene.as_ref()?.draws.get(i)?.corners()));
+                if let (Some(o), Some(b)) = (self.orbit.as_mut(), part.or(self.content.select).or(all)) {
+                    o.frame(&b, aspect);
+                }
+            }
+            Action::Reload => {
+                if let Some((file, select)) = &self.source {
+                    let had = self.content.scene.is_some();
+                    let path = self.ui.selected.take();
+                    self.content = load_content(file, select.as_deref());
+                    self.selected = path.and_then(|p| self.content.scene.as_ref()?.draws.iter().position(|d| d.path == p));
+                    if let Some(l) = self.live.as_mut() {
+                        l.gs = self.content.scene.as_ref().map(|s| l.renderer.upload(&l.device, s));
+                    }
+                    if !had {
+                        self.orbit = Some(initial_orbit(&self.content, aspect));
+                    }
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn request_redraw(&self) {
+        if let Some(l) = &self.live {
+            l.window.request_redraw();
+        }
+    }
+
+    /// While looking around, the cursor stays where it is, out of sight.
+    fn grab_cursor(&self, on: bool) {
+        let Some(l) = &self.live else { return };
+        l.window.set_cursor_visible(!on);
+        if !on {
+            let _ = l.window.set_cursor_grab(CursorGrabMode::None);
+        } else if l.window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
+            let _ = l.window.set_cursor_grab(CursorGrabMode::Confined);
+        }
+    }
+
+    fn end_drag(&mut self) {
+        if let Some((DragMode::Look, _)) = self.input.drag.take() {
+            self.grab_cursor(false);
+        }
+    }
+
+    fn mouse_button(&mut self, button: MouseButton, down: bool, on_egui: bool) {
+        if !down {
+            if self.input.drag.is_some_and(|d| d.1 == button) {
+                self.end_drag();
+            }
+            if button == MouseButton::Left && self.input.click.take().is_some() {
+                self.selected = self.under(true).and_then(|(_, h)| h).map(|h| h.0);
+                self.request_redraw();
+            }
+            return;
+        }
+        if on_egui || self.input.drag.is_some() {
+            return;
+        }
+        let mode = match button {
+            MouseButton::Right => DragMode::Look,
+            MouseButton::Middle => DragMode::Pan,
+            MouseButton::Left if self.input.mods.shift_key() => DragMode::Pan,
+            MouseButton::Left => DragMode::Orbit,
+            _ => return,
+        };
+        self.input.click = (button == MouseButton::Left).then_some(self.input.cursor);
+        self.input.drag = Some((mode, button));
+        match mode {
+            DragMode::Look => self.grab_cursor(true),
+            _ => self.set_pivot(),
+        }
+    }
+
+    fn cursor_moved(&mut self, p: (f64, f64)) {
+        let last = std::mem::replace(&mut self.input.cursor, p);
+        if let Some(c) = self.input.click {
+            if (p.0 - c.0).hypot(p.1 - c.1) < 4.0 {
+                return;
+            }
+            self.input.click = None;
+        }
+        let (Some(l), Some(o), Some((mode, _))) = (self.live.as_ref(), self.orbit.as_mut(), self.input.drag) else { return };
+        let (dx, dy, height) = ((p.0 - last.0) as f32, (p.1 - last.1) as f32, l.config.height as f32);
+        match mode {
+            // by raw mouse movement (device_event): the cursor is held still
+            DragMode::Look => return,
+            DragMode::Orbit => {
+                let (a, b) = drag_to_orbit(dx, dy, height);
+                o.rotate(a, b);
+            }
+            DragMode::Pan => {
+                let (a, b) = drag_to_pan(dx, dy, height);
+                o.pan(a, b);
+            }
+        }
+        l.window.request_redraw();
+    }
+
+    /// The wheel moves along the cursor's ray, by a part of the way to what is there.
+    fn wheel(&mut self, lines: f32) {
+        let Some((dir, hit)) = self.under(true) else { return };
+        if let Some(o) = self.orbit.as_mut() {
+            let reach = hit.map_or(o.distance, |h| h.1);
+            o.target += dir * (reach * (1.0 - wheel_factor(lines.abs()))).max(0.5) * lines.signum();
+        }
+        self.request_redraw();
+    }
+
+    fn key(&mut self, code: KeyCode, down: bool, on_egui: bool) {
+        if !down {
+            self.input.held.remove(&code);
+            return;
+        }
+        let m = self.input.mods;
+        if on_egui || m.control_key() || m.alt_key() || m.super_key() {
+            return;
+        }
+        if code == KeyCode::KeyF {
+            self.act(Action::Focus);
+        } else {
+            self.input.held.insert(code);
+            self.request_redraw();
         }
     }
 
@@ -436,15 +786,6 @@ impl App {
         let (msaa, depth) = attachments(&l.device, l.view_format, (w, h), l.renderer.sample_count());
         l.msaa = msaa;
         l.depth = depth;
-        l.window.request_redraw();
-    }
-
-    fn frame_all(&mut self) {
-        let (Some(l), Some(o)) = (self.live.as_ref(), self.orbit.as_mut()) else { return };
-        let bounds = self.content.select.or(self.content.scene.as_ref().and_then(|s| s.bounds));
-        if let Some(b) = bounds {
-            o.frame(&b, l.config.width as f32 / l.config.height.max(1) as f32);
-        }
         l.window.request_redraw();
     }
 }
@@ -471,59 +812,38 @@ impl ApplicationHandler for App {
         if r.repaint {
             l.window.request_redraw();
         }
-        let height = l.config.height as f32;
-        let egui_wants_pointer = l.egui_ctx.egui_wants_pointer_input();
+        let on_egui = r.consumed || l.egui_ctx.egui_wants_pointer_input();
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(s) => self.resize(s.width, s.height),
             WindowEvent::RedrawRequested => self.redraw(),
-            WindowEvent::ModifiersChanged(m) => self.drag.shift = m.state().shift_key(),
-            WindowEvent::MouseInput { state, button, .. } => {
-                let down = state == ElementState::Pressed;
-                if down && (r.consumed || egui_wants_pointer) {
-                    return;
-                }
-                match button {
-                    MouseButton::Left if self.drag.shift => self.drag.pan = down,
-                    MouseButton::Left | MouseButton::Right => self.drag.orbit = down,
-                    MouseButton::Middle => self.drag.pan = down,
-                    _ => {}
-                }
-                if !down {
-                    self.drag.orbit &= button != MouseButton::Left && button != MouseButton::Right;
-                    self.drag.pan &= button != MouseButton::Middle && button != MouseButton::Left;
-                }
+            WindowEvent::ModifiersChanged(m) => self.input.mods = m.state(),
+            // Releases that happen elsewhere never arrive.
+            WindowEvent::Focused(false) => {
+                self.end_drag();
+                self.input.held.clear();
+                self.input.click = None;
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                let p = (position.x, position.y);
-                if let (Some(last), Some(o)) = (self.drag.last, self.orbit.as_mut()) {
-                    let (dx, dy) = ((p.0 - last.0) as f32, (p.1 - last.1) as f32);
-                    if self.drag.orbit {
-                        let (a, b) = drag_to_orbit(dx, dy, height);
-                        o.rotate(a, b);
-                        l.window.request_redraw();
-                    } else if self.drag.pan {
-                        let (a, b) = drag_to_pan(dx, dy, height);
-                        o.pan(a, b);
-                        l.window.request_redraw();
-                    }
+            WindowEvent::MouseInput { state, button, .. } => self.mouse_button(button, state == ElementState::Pressed, on_egui),
+            WindowEvent::CursorMoved { position, .. } => self.cursor_moved((position.x, position.y)),
+            WindowEvent::MouseWheel { delta, .. } if !on_egui => self.wheel(match delta {
+                MouseScrollDelta::LineDelta(_, y) => y,
+                MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+            }),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    self.key(code, event.state == ElementState::Pressed, r.consumed);
                 }
-                self.drag.last = Some(p);
-            }
-            WindowEvent::MouseWheel { delta, .. } if !r.consumed && !egui_wants_pointer => {
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
-                };
-                if let Some(o) = self.orbit.as_mut() {
-                    o.zoom(wheel_factor(lines));
-                    l.window.request_redraw();
-                }
-            }
-            WindowEvent::KeyboardInput { event, .. } if !r.consumed && event.state == ElementState::Pressed && event.physical_key == PhysicalKey::Code(KeyCode::KeyF) => {
-                self.frame_all();
             }
             _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let (DeviceEvent::MouseMotion { delta }, Some((DragMode::Look, _)), Some(o)) = (event, self.input.drag, self.orbit.as_mut()) {
+            let (a, b) = drag_to_look(delta.0 as f32, delta.1 as f32);
+            o.look(a, b);
+            self.request_redraw();
         }
     }
 }
@@ -591,12 +911,31 @@ mod tests {
         assert!((all.target - s.bounds.unwrap().center()).length() < 1e-3);
         assert!(all.distance > o.distance);
 
-        // A drag across the full height turns half a circle; right = camera goes left.
+        // A drag across the full height turns half a circle.
         let (yaw, pitch) = drag_to_orbit(600.0, 0.0, 600.0);
-        assert!((yaw + std::f32::consts::PI).abs() < 1e-5 && pitch == 0.0);
+        assert!((yaw - std::f32::consts::PI).abs() < 1e-5 && pitch == 0.0);
         assert_eq!(drag_to_pan(30.0, -60.0, 600.0), (0.05, -0.1));
         assert!(wheel_factor(1.0) < 1.0 && wheel_factor(-1.0) > 1.0 && wheel_factor(0.0) == 1.0);
         assert_eq!(wheel_factor(1000.0), wheel_factor(20.0));
+
+        use KeyCode::*;
+        assert_eq!(fly_input(&HashSet::from([KeyW, KeyS, KeyE])), (Vec3::Y, 0.0));
+        let (d, turn) = fly_input(&HashSet::from([KeyW, KeyD, ArrowLeft]));
+        assert!((d.length() - 1.0).abs() < 1e-5 && d.x > 0.0 && d.z > 0.0 && turn == -1.0);
+        assert_eq!(fly_input(&HashSet::from([ArrowUp])).0, Vec3::Z);
+        assert_eq!(fly_input(&HashSet::from([KeyR])), (Vec3::ZERO, 0.0));
+
+        // The nearest part along the ray, none behind it; the outline is around it.
+        assert_eq!(pick(&s.draws, Vec3::new(50.0, 0.0, 0.0), -Vec3::X), Some((2, 18.0)));
+        assert_eq!(pick(&s.draws, Vec3::new(10.0, 0.0, 0.0), -Vec3::X), Some((0, 8.0)));
+        assert_eq!(pick(&s.draws, Vec3::new(50.0, 0.0, 0.0), Vec3::X), None);
+        let mut o = all;
+        o.frame(&Bounds::from_points(s.draws[0].corners()).unwrap(), 1.5);
+        let lines = outline(&s.draws[0], &o, (300.0, 200.0));
+        assert_eq!(lines.len(), 12);
+        assert!(lines.iter().flatten().all(|p| p.0 > 0.0 && p.0 < 300.0 && p.1 > 0.0 && p.1 < 200.0), "{lines:?}");
+        o.fly(Vec3::new(0.0, 0.0, o.distance));
+        assert!(outline(&s.draws[0], &o, (300.0, 200.0)).iter().flatten().all(|p| p.0.is_finite() && p.1.is_finite()), "from inside it");
     }
 
     #[test]
@@ -653,11 +992,12 @@ mod tests {
         let target = out.create_view(&Default::default());
         let (msaa, depth) = attachments(&gpu.device, fmt, size, samples);
         let t = Targets { color: msaa.as_ref().unwrap_or(&target), target: &target, depth: &depth, size };
+        let mut st = UiState::default();
         // Two frames, as the window does: egui sizes its panels from the frame before.
-        let full = ui(&ctx, input(), content);
+        let full = ui(&ctx, input(), content, &mut st);
         let first = record_frame(&gpu.device, &gpu.queue, &renderer, gs.as_ref(), &orbit, &mut er, &ctx, full, &t);
         gpu.queue.submit([first.finish()]);
-        let full = ui(&ctx, input(), content);
+        let full = ui(&ctx, input(), content, &mut st);
         let mut enc = record_frame(&gpu.device, &gpu.queue, &renderer, gs.as_ref(), &orbit, &mut er, &ctx, full, &t);
         let padded = (size.0 * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (padded * size.1) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
@@ -688,7 +1028,7 @@ mod tests {
         s.draws.truncate(1);
         s.bounds = Bounds::from_points(s.draws[0].corners());
         let content = Content { title: String::new(), file_name: "m.rbxm".into(), scene: Some(s), error: None, select: None, notes: vec![] };
-        let size = (200u32, 150u32);
+        let size = (400u32, 300u32);
         let (data, errors) = render_test_frame(&content, size);
         assert_eq!(errors, Vec::<String>::new());
         let px = |x: u32, y: u32| -> [u8; 3] {
