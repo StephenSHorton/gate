@@ -200,6 +200,22 @@ pub fn list_named(name: &str) -> Result<Vec<(u32, Vec<String>)>, String> {
     Ok(pids_named(name)?.into_iter().map(|p| (p, args_of(p).map(|a| a.args).unwrap_or_default())).collect())
 }
 
+unsafe extern "C" {
+    // <libproc.h>
+    fn proc_listpidspath(kind: u32, info: u32, path: *const libc::c_char, flags: u32, buf: *mut libc::c_void, size: i32) -> i32;
+}
+
+/// Whether a process of this user has `path` open (or works in it). True when that can't be told.
+pub fn open_somewhere(path: &Path) -> bool {
+    const UID_ONLY: u32 = 4; // <sys/proc_info.h>
+    const EXCLUDE_EVENT_ONLY: u32 = 2;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return true };
+    let mut pids = [0i32; 64];
+    let size = std::mem::size_of_val(&pids) as i32;
+    unsafe { proc_listpidspath(UID_ONLY, uid(), c.as_ptr(), EXCLUDE_EVENT_ONLY, pids.as_mut_ptr().cast(), size) != 0 }
+}
+
 /// Waits until a process is gone, or the time is up (false).
 pub fn wait_exit(pid: u32, timeout: Duration) -> bool {
     let until = Instant::now() + timeout;

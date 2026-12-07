@@ -6,6 +6,7 @@
 //! must not: both ties to serve, the handover, the process tree, the memory cap, the record, and
 //! the kill. Only the guard ends the process.
 
+use crate::file_lock;
 use crate::hide::{self, Hide, Shown};
 use crate::launch::{self, Failed};
 use crate::record::{self, Handover, Id, Record, Verdict};
@@ -212,6 +213,7 @@ fn prepare(version: &str, ask: Ask, sock: Option<UnixStream>, ask_id: u64) -> Re
         ended: false,
         dying: None,
         shown: 0,
+        shown_starting: 0,
         kill_asks: Vec::new(),
         handover_ms,
         last_tick: now,
@@ -338,7 +340,9 @@ struct Guard {
     ended: bool,
     /// Why it must be killed, and since when.
     dying: Option<(Why, u64)>,
+    /// Its window's shows so far, and those of them while it started.
     shown: u32,
+    shown_starting: u32,
     /// Kill requests, answered once everything is dead.
     kill_asks: Vec<u64>,
     handover_ms: u64,
@@ -388,6 +392,9 @@ impl Guard {
                     Note::Launched(Err(f)) => self.launch_failed(f),
                     Note::Shown(s) => {
                         self.shown = s.total;
+                        if s.booting {
+                            self.shown_starting = s.total;
+                        }
                         self.say(Say::Shown { total: s.total, booting: s.booting });
                     }
                     Note::WontHide => self.die(Why::Shown),
@@ -584,7 +591,7 @@ impl Guard {
         self.watch_serve();
         self.walk();
         let tree = self.tree.as_ref().ok_or("it has no Studio")?;
-        Ok(Say::Adopted { id, studio: tree.main, children: tree.children.clone(), shown: self.shown })
+        Ok(Say::Adopted { id, studio: tree.main, children: tree.children.clone(), shown: self.shown, shown_starting: self.shown_starting })
     }
 
     fn close_door(&mut self) {
@@ -692,6 +699,10 @@ impl Guard {
             }
             std::thread::sleep(Duration::from_millis(if spent < 1000 { 10 } else { 100 }));
         };
+        // Before serve hears of the end and may start the next one.
+        if let (true, Some(f)) = (clean, &self.start.file) {
+            file_lock::clear(&self.start.dir, Some(&self.start.key), f);
+        }
         if let Some(why) = why {
             let code = wire::exit_code(self.exit_of(main), true);
             self.say(Say::Ended { code, at: at.unwrap_or_else(sys::now_us), why: why.text() });

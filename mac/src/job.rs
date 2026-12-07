@@ -60,6 +60,8 @@ struct State {
     answers: HashMap<u64, Say>,
     children: Vec<Id>,
     shown: u32,
+    /// Of those, while it started.
+    shown_starting: u32,
     ended: Option<(Option<u32>, u64)>,
     why: Option<String>,
     /// The connection or the holder is gone: no more news.
@@ -143,10 +145,11 @@ pub fn adopt(dir: &Path, studio: Id) -> Result<Job, String> {
     let inner = connect(sock, rec.key, rec.children, 0)?;
     let _ = inner.studio.set(studio);
     match inner.ask(Ask::Adopt { v: WIRE, token: door.token, serve }, START_LIMIT) {
-        Ok(Say::Adopted { studio: s, children, shown, .. }) if s == studio => {
+        Ok(Say::Adopted { studio: s, children, shown, shown_starting, .. }) if s == studio => {
             let mut st = inner.state();
             st.children = children;
             st.shown = st.shown.max(shown);
+            st.shown_starting = st.shown_starting.max(shown_starting);
             drop(st);
         }
         other => {
@@ -214,7 +217,12 @@ impl Inner {
         let mut st = self.state();
         match say {
             Say::Tree { children } => st.children = children,
-            Say::Shown { total, .. } => st.shown = total,
+            Say::Shown { total, booting } => {
+                st.shown = total;
+                if booting {
+                    st.shown_starting = total;
+                }
+            }
             Say::Dying { why } => st.why = Some(why),
             Say::Ended { code, at, why } => {
                 st.ended = Some((code, at));
@@ -367,9 +375,10 @@ impl Job {
         self.0.state().why.clone()
     }
 
-    /// How often its window showed.
-    pub fn shown(&self) -> u32 {
-        self.0.state().shown
+    /// How often its window showed: while it started, and after.
+    pub fn shown(&self) -> (u32, u32) {
+        let st = self.0.state();
+        (st.shown_starting, st.shown.saturating_sub(st.shown_starting))
     }
 
     /// Ends the Studio and everything it started.

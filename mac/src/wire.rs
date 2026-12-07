@@ -69,7 +69,15 @@ pub enum Say {
     Ok { id: u64 },
     No { id: u64, why: String },
     Started { id: u64, studio: Id },
-    Adopted { id: u64, studio: Id, children: Vec<Id>, shown: u32 },
+    Adopted {
+        id: u64,
+        studio: Id,
+        children: Vec<Id>,
+        shown: u32,
+        /// Of those, while it started. A holder of gate 1.2.1 or older doesn't say.
+        #[serde(default)]
+        shown_starting: u32,
+    },
     // News.
     Tree { children: Vec<Id> },
     Shown { total: u32, booting: bool },

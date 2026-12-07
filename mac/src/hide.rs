@@ -50,6 +50,8 @@ impl Look {
     }
 }
 
+/// A show. Those while it boots come before all others, so the total at the last of them is how
+/// many they were.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shown {
     /// Shows so far, boot included.
