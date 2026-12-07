@@ -62,9 +62,10 @@ impl Camera {
         glam::camera::rh::view::look_at_mat4(self.pos, self.look, self.up)
     }
 
-    /// Perspective with wgpu's 0..1 depth.
+    /// Perspective with reversed depth, 1 at `near` to 0 at `far`: a float depth buffer then
+    /// stays exact far away even with `near` very close (flying inside a big model).
     pub fn projection(&self, aspect: f32, near: f32, far: f32) -> Mat4 {
-        glam::camera::rh::proj::directx::perspective(self.fov.to_radians(), aspect, near, far)
+        glam::camera::rh::proj::directx::perspective(self.fov.to_radians(), aspect, far, near)
     }
 
     /// Near and far planes that hold `bounds` (or a default range without bounds).
@@ -339,12 +340,55 @@ impl Orbit {
         self.distance = (self.distance * factor).clamp(0.05, 1.0e6);
     }
 
+    /// Looks around from where the camera is (Studio's right drag); angles as [`Orbit::rotate`].
+    pub fn look(&mut self, dyaw: f32, dpitch: f32) {
+        let pos = self.camera().pos;
+        self.rotate(dyaw, dpitch);
+        self.target = pos - orbit_direction(self.yaw, self.pitch) * self.distance;
+    }
+
+    /// The camera's right, up and forward.
+    pub fn axes(&self) -> (Vec3, Vec3, Vec3) {
+        let fwd = -orbit_direction(self.yaw, self.pitch);
+        let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+        (right, right.cross(fwd), fwd)
+    }
+
+    /// Flies by `v` studs: x right, y up, z forward.
+    pub fn fly(&mut self, v: Vec3) {
+        let (r, u, f) = self.axes();
+        self.target += r * v.x + u * v.y + f * v.z;
+    }
+
+    /// The world direction through a point of the picture (-1..1, y up).
+    pub fn ray(&self, ndc: (f32, f32), aspect: f32) -> Vec3 {
+        let (r, u, f) = self.axes();
+        let t = (self.fov.to_radians() * 0.5).tan();
+        (f + r * (ndc.0 * t * aspect) + u * (ndc.1 * t)).normalize()
+    }
+
+    /// Moves the pivot along the view to `distance`; the picture doesn't change.
+    pub fn pivot_at(&mut self, distance: f32) {
+        let cam = self.camera();
+        self.distance = distance.clamp(0.05, 1.0e6);
+        self.target = cam.pos + cam.forward() * self.distance;
+    }
+
+    /// Turns to a named view, around the same target.
+    pub fn face(&mut self, view: View) {
+        (self.yaw, self.pitch) = match view {
+            View::Top => (0.0, -PITCH_LIMIT),
+            View::Bottom => (std::f32::consts::PI, PITCH_LIMIT),
+            v => {
+                let d = v.direction();
+                (d.x.atan2(-d.z), (-d.y).asin())
+            }
+        };
+    }
+
     /// Moves the target in the view plane; `dx`, `dy` in fractions of the view height.
     pub fn pan(&mut self, dx: f32, dy: f32) {
-        let cam = self.camera();
-        let fwd = cam.forward();
-        let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
-        let up = right.cross(fwd);
+        let (right, up, _) = self.axes();
         let h = 2.0 * self.distance * (self.fov.to_radians() * 0.5).tan();
         self.target += (right * -dx + up * dy) * h;
     }
@@ -460,6 +504,38 @@ mod tests {
         let t0 = o.target;
         o.pan(0.1, 0.0);
         assert!(o.target.distance(t0) > 0.0);
+
+        // Looking around stays put; right (a positive yaw) brings what was on the right nearer
+        // the middle. Orbiting the same way takes what is near the camera to the right.
+        let mut o = Orbit::from_camera(&frame(View::Front, Some(&b), 1.0, 70.0));
+        let (pos, (r, u, f)) = (o.camera().pos, o.axes());
+        let p = pos + f * 10.0 + r * 5.0;
+        let x0 = ndc(&o.camera(), 1.0, &b, p).x;
+        o.look(0.1, 0.0);
+        assert!(o.camera().pos.distance(pos) < 1e-4 && x0 > 0.0 && ndc(&o.camera(), 1.0, &b, p).x < x0);
+        o.look(-0.1, -0.1);
+        assert!(o.axes().2.y < f.y, "a negative pitch looks down");
+        o.look(0.0, 0.1);
+        o.fly(Vec3::new(1.0, 2.0, 3.0));
+        assert!(o.camera().pos.distance(pos + r + u * 2.0 + f * 3.0) < 1e-3);
+        let before = o.camera().pos;
+        o.pivot_at(2.5);
+        assert!(o.camera().pos.distance(before) < 1e-4 && (o.distance - 2.5).abs() < 1e-6);
+        let mut o = Orbit::from_camera(&frame(View::Front, Some(&b), 1.0, 70.0));
+        o.rotate(0.1, 0.0);
+        assert!(ndc(&o.camera(), 1.0, &b, -Vec3::Z).x > 0.0);
+        // A ray goes through the point that is drawn there.
+        let q = Vec3::new(0.7, 0.4, 0.2);
+        let at = ndc(&o.camera(), 1.5, &b, q);
+        assert!(o.ray((at.x, at.y), 1.5).distance((q - o.camera().pos).normalize()) < 1e-3);
+        for v in View::ALL {
+            o.face(v);
+            assert!(orbit_direction(o.yaw, o.pitch).distance(v.direction()) < 0.02, "{v:?}");
+        }
+        o.face(View::Top);
+        assert!(o.axes().1.z > 0.9, "the back at the top of the picture");
+        o.face(View::Bottom);
+        assert!(o.axes().1.z > 0.9);
         o.frame(&b, 1.0);
         assert!(o.target.distance(Vec3::ZERO) < 1e-4);
     }

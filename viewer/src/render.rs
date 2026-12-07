@@ -331,6 +331,8 @@ pub struct GpuScene {
     shadow_group: wgpu::BindGroup,
     sun_view_proj: Mat4,
     shadow_px: f32,
+    /// Whether parts cast shadows.
+    pub shadows: bool,
     transparent: Vec<(Shape, Vec3, InstanceRaw)>,
     transparent_buf: Option<wgpu::Buffer>,
     pub bounds: Option<Bounds>,
@@ -420,7 +422,7 @@ impl Renderer {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(!blend),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -520,7 +522,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
             ],
         });
-        GpuScene { opaque, shadow_view, shadow_group, sun_view_proj, shadow_px, transparent, transparent_buf, bounds: scene.bounds }
+        GpuScene { opaque, shadow_view, shadow_group, sun_view_proj, shadow_px, shadows: true, transparent, transparent_buf, bounds: scene.bounds }
     }
 
     /// Records one frame into `encoder`: clears to `clear`, draws `gs` from `camera`.
@@ -575,7 +577,7 @@ impl Renderer {
             rp.set_bind_group(0, &self.bind_group, &[]);
             rp.set_pipeline(&self.shadow);
             // See-through parts cast none.
-            for (shape, buf, _, casts) in gs.opaque.iter().filter(|o| o.3 > 0) {
+            for (shape, buf, _, casts) in gs.opaque.iter().filter(|o| gs.shadows && o.3 > 0) {
                 let m = &self.meshes[shape.index()];
                 rp.set_vertex_buffer(0, m.buf.slice(..));
                 rp.set_vertex_buffer(1, buf.slice(..));
@@ -592,7 +594,7 @@ impl Renderer {
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,

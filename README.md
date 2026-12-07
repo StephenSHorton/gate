@@ -193,7 +193,7 @@ gate view world/units/harbor.rbxm                        # a window; gate return
 gate view place.rbxl --select Workspace.Map.Harbor       # frame one instance
 ```
 
-Drag with the left or right mouse button to orbit, the middle button (or Shift + left) to pan, the wheel to zoom, `F` to frame everything again.
+The camera moves as in Studio: hold the right button to look around, WASD and Q/E to fly (Shift: slower), the middle button to pan, the wheel to move in and out, click a part and press `F` to go to it. Dragging with the left button orbits.
 
 **Double-click** needs one step, once per user (no admin):
 
