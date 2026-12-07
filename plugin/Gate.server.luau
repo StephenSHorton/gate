@@ -2192,7 +2192,7 @@ end
 -- record), all of one land in one ChangeHistory recording:
 --   read:  as in a copy, plus u.inbound: the references from elsewhere in the place into those
 --          instances (a land refuses to delete what something still points at).
---   apply: whole (insertUnit, whole) or u.merge: the unit's fingerprint must still be expectFp,
+--   apply: whole (insertUnit, whole) or u.merge (u.pivotMerge: with pivot ops): the unit's fingerprint must still be expectFp,
 --          then the ops (plus pair: a hand-added instance takes main's id), the ~written upload,
 --          the settle wait, then joints (u.joints: Weld/Motor6D to outside parts, which
 --          serialization drops) and references. A replace re-points inbound references.
@@ -2204,14 +2204,12 @@ local GATE_ID = "GateId"
 local GATE_UNIT = "GateUnit"
 local WORLD_FOLDER = "GateWorld"
 -- Written together with the joints off, so welded parts don't drag each other (W-S2 step 3).
-local ASSEMBLY = { CFrame = true, C0 = true, C1 = true, PivotOffset = true }
+local ASSEMBLY = { CFrame = true, C0 = true, C1 = true, PivotOffset = true, WorldPivot = true }
 -- Reference properties re-pointed after inserts and replaces (from the file's instances, or
 -- from a replaced instance, to the copy's instance with the same GateId).
 local REF_PROPS = { "Part0", "Part1", "PrimaryPart", "Attachment0", "Attachment1", "Adornee", "Value", "Generator" }
 -- parent class -> child class whose subtree is derived (src/world/tree.rs DERIVED)
 local DERIVED = { ProceduralModel = { GeneratedFolder = true } }
-
-local repointInbound: (Instance, Instance, Instance) -> ()
 
 local function derivedRoot(i: Instance): boolean
 	local p = i.Parent
@@ -2373,10 +2371,140 @@ local function gidOf(i: Instance?): string?
 	return if type(g) == "string" then g else nil
 end
 
+-- What in the place may hold a reference: one look through the whole place, shared by everything
+-- in a world job that asks who points at an instance (the inbound scan of a read, the replaces of
+-- a land). Never one look per instance: 193 replaces once froze Studio that way.
+-- `open` yields every few ms and keeps the instances whose class has a reference property;
+-- DescendantAdded adds the ones made later, until `close`. `find` then reads just those.
+local RefWalk: { [string]: any } = {
+	SLICE = 0.008, -- seconds of work before it yields
+	BEAT = HEARTBEAT_SECONDS,
+	LIMIT = 60, -- seconds before it gives up (serve gives a job 120)
+	props = {} :: { [string]: { string } },
+}
+
+function RefWalk.read(d: any, prop: string): any
+	return d[prop]
+end
+
+-- The REF_PROPS `d` has, by class: asking for one it lacks errors, which is slow. (A value that
+-- isn't an instance, like a StringValue's, never becomes one.)
+function RefWalk.propsOf(d: Instance): { string }
+	local class = d.ClassName
+	local known = RefWalk.props[class]
+	if known then
+		return known
+	end
+	local list, sure = {}, true
+	for _, prop in REF_PROPS do
+		local ok, v = pcall(RefWalk.read, d, prop)
+		if ok and (v == nil or typeof(v) == "Instance") then
+			table.insert(list, prop)
+			-- a child of that name reads like a property: says nothing about the class
+			if v ~= nil and v.Parent == d and v.Name == prop then
+				sure = false
+			end
+		end
+	end
+	if sure then
+		RefWalk.props[class] = list
+	end
+	return list
+end
+
+-- Errors once Gate was turned off, or lost the session a job came from, while the job yielded.
+function RefWalk.connected(forSession: string)
+	if session ~= forSession then
+		error("Gate was turned off or lost gate serve meanwhile, so this wasn't written", 0)
+	end
+end
+
+-- Yields when the slice is used up. A long look (a Studio running slowly) takes bigger slices,
+-- and keeps the session alive: the poll loop waits for the job.
+function RefWalk.breathe(t: { [string]: any })
+	local now = os.clock()
+	local took = now - t.started
+	if now - t.slice <= (if took > 5 then RefWalk.SLICE * 5 else RefWalk.SLICE) then
+		return
+	end
+	if took > RefWalk.LIMIT then
+		error("looking through the place for references took over " .. RefWalk.LIMIT .. " s; nothing was written. Run the command again when Studio is less busy", 0)
+	end
+	if now - t.beat > RefWalk.BEAT then
+		post(t.session, {}, {}, {}, false, {}, {}, {})
+		t.beat = os.clock()
+	end
+	task.wait()
+	RefWalk.connected(t.session)
+	t.slice = os.clock()
+end
+
+function RefWalk.timer(forSession: string): { [string]: any }
+	local now = os.clock()
+	return { session = forSession, started = now, slice = now, beat = now }
+end
+
+function RefWalk.close(walk: any)
+	if walk and walk.conn then
+		walk.conn:Disconnect()
+		walk.conn = nil
+	end
+end
+
+function RefWalk.open(forSession: string): any
+	local holders: { Instance } = {}
+	local seen: { [Instance]: boolean } = {}
+	local walk: { [string]: any } = { holders = holders }
+	local function add(d: Instance)
+		-- (one that can't be read at all is skipped)
+		local ok, list = pcall(RefWalk.propsOf, d)
+		if ok and #list > 0 and not seen[d] then
+			seen[d] = true
+			table.insert(holders, d)
+		end
+	end
+	walk.conn = game.DescendantAdded:Connect(add)
+	local ok, err = pcall(function()
+		local t = RefWalk.timer(forSession)
+		for _, d in game:GetDescendants() do
+			add(d)
+			RefWalk.breathe(t)
+		end
+	end)
+	if not ok then
+		RefWalk.close(walk)
+		error(err, 0)
+	end
+	return walk
+end
+
+-- Every reference held in the place now to an instance `targets` has as a key: {holder, prop,
+-- target}. Yields only with `t` (a timer).
+function RefWalk.find(walk: any, targets: { [Instance]: any }, t: any?): { any }
+	local out = {}
+	local function look(d: Instance)
+		for _, prop in RefWalk.propsOf(d) do
+			local v = (d :: any)[prop]
+			if v ~= nil and targets[v] then
+				table.insert(out, { holder = d, prop = prop, target = v })
+			end
+		end
+	end
+	local n = 1
+	while n <= #walk.holders do
+		pcall(look, walk.holders[n])
+		n += 1
+		if t then
+			RefWalk.breathe(t)
+		end
+	end
+	return out
+end
+
 -- References from instances outside the unit (anywhere in the place) to the instances with
--- GateIds `gids` or anything under them: {holder, property, target = gid, targetPath}. Walks the
--- place, yielding now and then (a read job); only asked for when a land deletes or replaces.
-local function inboundRefs(root: Instance, gids: { string }): { any }
+-- GateIds `gids` or anything under them: {holder, property, target = gid, targetPath}. Yields
+-- (a read job); only asked for when a land deletes or replaces.
+local function inboundRefs(root: Instance, gids: { string }, walk: any, forSession: string): { any }
 	local live = byGid(root)
 	local targets: { [Instance]: string } = {}
 	for _, g in gids do
@@ -2389,49 +2517,13 @@ local function inboundRefs(root: Instance, gids: { string }): { any }
 		end
 	end
 	local out = {}
-	local ok, all = pcall(function()
-		return game:GetDescendants()
-	end)
-	if not ok then
-		return out
-	end
-	for n, d in all do
-		if n % 4000 == 0 then
-			task.wait()
-		end
-		if d ~= root and not d:IsDescendantOf(root) then
-			for _, prop in REF_PROPS do
-				local okRead, v = pcall(function()
-					return (d :: any)[prop]
-				end)
-				if okRead and typeof(v) == "Instance" and targets[v] then
-					table.insert(out, { holder = pathOf(d), property = prop, target = targets[v], targetPath = pathOf(v) })
-				end
-			end
+	for _, x in RefWalk.find(walk, targets, RefWalk.timer(forSession)) do
+		local d = x.holder
+		if d ~= root and not d:IsDescendantOf(root) and d:IsDescendantOf(game) then
+			table.insert(out, { holder = pathOf(d), property = x.prop, target = targets[x.target], targetPath = pathOf(x.target) })
 		end
 	end
 	return out
-end
-
--- Points every reference from outside the unit at `old` to `new` (a replace keeps them; no yield).
-repointInbound = function(root: Instance, old: Instance, new: Instance)
-	local ok, all = pcall(function()
-		return game:GetDescendants()
-	end)
-	if not ok then
-		return
-	end
-	for _, d in all do
-		if d ~= root and not d:IsDescendantOf(root) then
-			for _, prop in REF_PROPS do
-				pcall(function()
-					if (d :: any)[prop] == old then
-						(d :: any)[prop] = new
-					end
-				end)
-			end
-		end
-	end
 end
 
 local function cfText(cf: CFrame): any
@@ -2499,13 +2591,56 @@ local function restoreJoints(root: Instance, joints: any): { string }
 	return warnings
 end
 
+-- A ProceduralModel's pivot set to `to`, and what it generated with it, by the same move: Studio
+-- only does that itself in PivotTo (which would also move the model's own children, whose CFrames
+-- are ops of their own) and when it generates again. Returns the writes {instance, property,
+-- value}: absolute targets, all read before anything is written, since what is generated may be
+-- welded (the caller has the joints off).
+local function pivotWrites(model: any, to: CFrame): { any }
+	local delta = to * model.WorldPivot:Inverse()
+	local writes: { any } = { { model, "WorldPivot", to } }
+	for _, c in model:GetChildren() do
+		if derivedRoot(c) then
+			for _, d in c:GetDescendants() do
+				if d:IsA("BasePart") then
+					table.insert(writes, { d, "CFrame", delta * d.CFrame })
+				elseif d:IsA("Model") then
+					table.insert(writes, { d, "WorldPivot", delta * (d :: any).WorldPivot })
+				end
+			end
+		end
+	end
+	return writes
+end
+
 -- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes;
--- the assembly sets together with the joints off). Returns one result per op.
-local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shared: boolean?): { any }
+-- the assembly sets together with the joints off). Returns one result per op. No yield.
+-- `walk` (a land whose ops replace): a replace points what points at the old instance at the new.
+local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shared: boolean?, walk: any?): { any }
 	local here = if shared then "the place" else "the copy"
 	local live = byGid(root)
 	local file = if ours then byGid(ours) else {}
 	local results = {}
+	-- old instance -> the references to it. Read here, with no yield before the ops, so one
+	-- pointed at it or away while the job yielded counts as it is now.
+	local inbound: { [Instance]: { any } } = {}
+	if walk then
+		for _, op in ops do
+			local old = if op.op == "replace" then live[op.gid] else nil
+			if old then
+				inbound[old] = {}
+			end
+		end
+		for _, x in if next(inbound) then RefWalk.find(walk, inbound) else {} do
+			-- the unit's own joints wait for the loop at the end: pointed at a moved replacement
+			-- before the assembly sets, an enabled one drags its other part there
+			local d = x.holder
+			local joint = d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint")
+			if not (joint and d:IsDescendantOf(root)) then
+				table.insert(inbound[x.target], x)
+			end
+		end
+	end
 	local function track(i: Instance)
 		eachOwnInstance(i, function(d)
 			local g = gidOf(d)
@@ -2597,8 +2732,13 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			for _, c in inst:GetChildren() do
 				c.Parent = new
 			end
-			if shared then
-				repointInbound(root, inst, new)
+			-- before the Destroy: a Model's PrimaryPart is cleared when the part leaves it
+			for _, x in inbound[inst] or {} do
+				pcall(function()
+					if x.holder[x.prop] == inst then
+						x.holder[x.prop] = new
+					end
+				end)
 			end
 			inst:Destroy()
 			live[op.gid] = new
@@ -2674,7 +2814,7 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 	end
 	local assembly, deletes = {}, {}
 	for i, op in ops do
-		if op.op == "set" and ASSEMBLY[op.prop] then
+		if op.op == "pivot" or (op.op == "set" and ASSEMBLY[op.prop]) then
 			table.insert(assembly, i)
 		elseif op.op == "delete" then
 			table.insert(deletes, i)
@@ -2688,6 +2828,15 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		for _, i in assembly do
 			local ok, w = pcall(setOne, ops[i])
 			why = why or (if ok then w else "error: " .. cleanMessage(w))
+		end
+		local writes: { [number]: { any } } = {}
+		for _, i in if why then {} else assembly do
+			local op = ops[i]
+			local ok, err = pcall(function()
+				local v = decodeValue(op.value, live)
+				writes[i] = if op.op == "pivot" then pivotWrites(live[op.gid], v) else { { live[op.gid], op.prop, v } }
+			end)
+			why = why or (if ok then nil else "error: " .. cleanMessage(err))
 		end
 		if why then
 			for _, i in assembly do
@@ -2708,7 +2857,9 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			end
 			for _, i in assembly do
 				local ok, err = pcall(function()
-					(live[ops[i].gid] :: any)[ops[i].prop] = decodeValue(ops[i].value, live)
+					for _, w in writes[i] do
+						w[1][w[2]] = w[3]
+					end
 				end)
 				results[i] = if ok then { ok = true } else { ok = false, reason = "error: " .. cleanMessage(err) }
 			end
@@ -3081,7 +3232,7 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 			error("unit " .. u.id .. " changed in " .. where .. " since gate read it; run the command again", 0)
 		end
 		st.written = true
-		r.results = applyWorldOps(root :: Instance, u.ops or {}, ours, shared)
+		r.results = applyWorldOps(root :: Instance, u.ops or {}, ours, shared, st.refs and st.refs.walk)
 		if ours then
 			ours:Destroy()
 		end
@@ -3119,9 +3270,12 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		return
 	end
 	if kind == "read" and shared and type(u.inbound) == "table" and #u.inbound > 0 then
-		r.inbound = inboundRefs(root, u.inbound)
+		st.refs.walk = st.refs.walk or RefWalk.open(forSession)
+		r.inbound = inboundRefs(root, u.inbound, st.refs.walk, forSession)
 	end
 	if shared then
+		-- what this plugin can do that an older one can't (src/world/land.rs PIVOT_FEATURE)
+		r.features = { "pivot" }
 		-- the outside references the place holds now: a land stamps them, and the next one
 		-- compares (they serialize as nil, so the fingerprint can't see a person re-point one)
 		local _, insts = scan(root)
@@ -3288,17 +3442,43 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	local function failed(u: any, st: any, err: any): { [string]: any }
 		return { unit = u.id, error = cleanMessage(err), written = if st.written then true else nil }
 	end
+	-- the job's one look through the place (RefWalk): before anything is checked or written, and
+	-- outside the recording, when a land replaces; else when a read asks for inbound references
+	local refs: { [string]: any } = {}
+	if shared and kind == "apply" then
+		local replaces = false
+		for _, u in units do
+			for _, op in if (u.merge or u.pivotMerge) and type(u.ops) == "table" then u.ops else {} do
+				replaces = replaces or op.op == "replace"
+			end
+		end
+		if replaces then
+			local ok, walk = pcall(RefWalk.open, forSession)
+			if not ok then
+				for k, u in units do
+					results[k] = failed(u, {}, walk)
+				end
+				return results
+			end
+			refs.walk = walk
+		end
+	end
 	local function body()
 		local states = {}
 		-- every unit written first ...
 		for k, u in units do
-			local st = {}
+			local st = { refs = refs }
 			states[k] = st
 			local ok, r
-			if shared and kind == "apply" and not (u.insertUnit or u.whole or u.refsOnly or u.merge) then
+			if shared and kind == "apply" and not (u.insertUnit or u.whole or u.refsOnly or u.merge or u.pivotMerge) then
 				ok, r = false, "gate land lands whole units or merges"
 			else
-				ok, r = pcall(worldUnit, forSession, job, kind, u, shared, st)
+				ok, r = pcall(function()
+					if shared and kind == "apply" then
+						RefWalk.connected(forSession)
+					end
+					return worldUnit(forSession, job, kind, u, shared, st)
+				end)
 			end
 			if ok then
 				results[k] = r
@@ -3331,10 +3511,16 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 			end
 		end
 	end
-	if kind == "read" then
-		body()
-	else
-		recorded(if shared then "Gate land world" else "Gate world " .. kind, body)
+	local okRun, errRun = pcall(function()
+		if kind == "read" then
+			body()
+		else
+			recorded(if shared then "Gate land world" else "Gate world " .. kind, body)
+		end
+	end)
+	RefWalk.close(refs.walk)
+	if not okRun then
+		error(errRun, 0)
 	end
 	say(string.format("world %s %d: %d unit(s)", kind, job, #results), true)
 	return results

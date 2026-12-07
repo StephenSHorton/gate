@@ -54,3 +54,15 @@ fn plugin_models_and_tables_apply_whole_and_stay_opaque() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/models.luau")).unwrap();
     run(&body, "models");
 }
+
+#[test]
+fn plugin_many_replaces_look_through_the_place_once() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/world.luau")).unwrap();
+    run(&body, "world");
+}
+
+#[test]
+fn plugin_moves_a_procedural_model_with_what_it_generated() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/pivot.luau")).unwrap();
+    run(&body, "pivot");
+}

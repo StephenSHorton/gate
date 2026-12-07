@@ -60,21 +60,42 @@ fn http_json(port: u16, method: &str, path: &str, body: Option<&Value>) -> Resul
     Ok((code, serde_json::from_slice(&out).unwrap_or(Value::Null)))
 }
 
+/// Why a world job gave no report.
+pub(crate) struct JobError {
+    pub error: String,
+    /// The plugin may have run it (it was queued, or may have been): what it wrote is unknown.
+    /// False: gate serve refused it, so nothing ran.
+    pub may_have_run: bool,
+}
+
+impl From<JobError> for String {
+    fn from(e: JobError) -> String {
+        e.error
+    }
+}
+
 /// Queues a world job and waits for the plugin to report it. Returns the job report.
-pub(crate) fn run_job(port: u16, body: &Value) -> Result<Value, String> {
+pub(crate) fn run_job(port: u16, body: &Value) -> Result<Value, JobError> {
+    let queued = queue_job(port, body)?;
+    wait_job(port, body, queued).map_err(|error| JobError { error, may_have_run: true })
+}
+
+/// Queues a world job (waiting while the place is busy). Returns serve's answer.
+fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
+    let refused = |error: String| JobError { error, may_have_run: false };
     let started = Instant::now();
     let mut backoff = Duration::from_millis(250);
-    let v = loop {
-        let (code, v) = http_json(port, "POST", "/gate/world", Some(body))?;
+    loop {
+        let (code, v) = http_json(port, "POST", "/gate/world", Some(body)).map_err(|error| JobError { error, may_have_run: true })?;
         if code == 200 {
-            break v;
+            return Ok(v);
         }
         let msg = v["error"].as_str().unwrap_or("the world job was refused").to_string();
         if code == 404 && msg.contains("no route") {
-            return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate and has no world jobs: stop it and start gate serve again with this gate"));
+            return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and has no world jobs: stop it and start gate serve again with this gate")));
         }
         if code == 400 && msg.contains("works in copies only") && body.get("place").is_some() {
-            return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't land world units: stop it and start gate serve again with this gate"));
+            return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't land world units: stop it and start gate serve again with this gate")));
         }
         if code == 409 && v["retry"] == true && started.elapsed() < crate::patience(BUSY_WAIT) {
             if backoff == Duration::from_millis(250) {
@@ -84,10 +105,13 @@ pub(crate) fn run_job(port: u16, body: &Value) -> Result<Value, String> {
             backoff = (backoff * 2).min(Duration::from_secs(4));
             continue;
         }
-        return Err(msg);
-    };
-    let id = v["job"].as_u64().unwrap_or(0);
-    let mut report = v;
+        return Err(refused(msg));
+    }
+}
+
+/// Waits for the plugin's report of a queued world job (`report`: serve's answer so far).
+fn wait_job(port: u16, body: &Value, mut report: Value) -> Result<Value, String> {
+    let id = report["job"].as_u64().unwrap_or(0);
     let waiting = Instant::now();
     while report["state"] == "queued" || report["state"] == "sent" {
         if waiting.elapsed() > crate::patience(JOB_WAIT) {
@@ -253,9 +277,9 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             Some((_, t)) => changes(&t.pruned(), &tree.pruned()),
             None => vec![json!({"kind": "added", "text": format!("{} [{}]: new unit, {} instances", tree.path(0), tree.nodes[0].class, tree.nodes.len())})],
         };
-        // the same bytes, or the same unit outside what Studio regenerates (derived subtrees,
-        // references into them): the file stays as it is, so a pull of an untouched unit is quiet
-        let same = old.as_ref().is_some_and(|(b, t)| *b == bytes || t.fingerprint() == tree.fingerprint());
+        // the same bytes, or the same unit outside what Studio makes itself (derived subtrees,
+        // references into them, a model's mesh caches): the file stays as it is, so a pull of an untouched unit is quiet
+        let same = old.as_ref().is_some_and(|(b, t)| *b == bytes || t.same_content(&tree));
         // references to outside the unit came out nil in the bytes: the plugin listed them
         let refs: Vec<OutRef> = match r.get("refs") {
             Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's references for {} didn't read ({e}); run gate plugin install", u.id))?,
@@ -573,7 +597,7 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
             }
             let live_bytes = live.bytes.clone().unwrap_or_default();
             let lt = Tree::read(&live_bytes).map_err(|e| format!("the copy's serialization of {} didn't read: {e}", u.id))?;
-            if lt.hash == ours.hash || lt.fingerprint() == ours.fingerprint() {
+            if lt.hash == ours.hash || lt.same_content(&ours) {
                 units.push(json!({"id": u.id, "state": "unchanged", "ops": 0}));
                 continue;
             }
@@ -670,12 +694,12 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
     run().unwrap_or_else(|e| Out::err(1, e))
 }
 
-/// Same unit, as far as the hash goes (packing aside) or, failing that, the fingerprint
-/// (derived subtrees aside).
+/// Same unit, as far as the hash goes (packing aside) or, failing that, its content (derived
+/// subtrees and the engine's caches aside).
 pub(crate) fn same_unit(a: &[u8], b: &[u8]) -> bool {
     a == b
         || matches!((super::rbxm::unpacked_hash(a), super::rbxm::unpacked_hash(b)), (Ok(x), Ok(y)) if x == y)
-        || matches!((Tree::read(a), Tree::read(b)), (Ok(x), Ok(y)) if x.fingerprint() == y.fingerprint())
+        || matches!((Tree::read(a), Tree::read(b)), (Ok(x), Ok(y)) if x.same_content(&y))
 }
 
 pub(crate) struct Applied {
@@ -699,12 +723,12 @@ pub(crate) struct Applied {
 }
 
 fn apply(port: u16, copy: &str, work: &[Work]) -> Result<BTreeMap<String, Applied>, String> {
-    apply_job(port, &json!({"copy": copy}), "apply", work)
+    Ok(apply_job(port, &json!({"copy": copy}), "apply", work)?)
 }
 
 /// Runs an apply job (`target` is `{copy}` or `{place, shared: true, gate}`) and collects each
 /// unit's results and its serialization afterwards.
-pub(crate) fn apply_job(port: u16, target: &Value, kind: &str, work: &[Work]) -> Result<BTreeMap<String, Applied>, String> {
+pub(crate) fn apply_job(port: u16, target: &Value, kind: &str, work: &[Work]) -> Result<BTreeMap<String, Applied>, JobError> {
     use base64::Engine;
     let mut blobs = serde_json::Map::new();
     let mut specs = vec![];
@@ -773,6 +797,7 @@ pub(crate) fn op_words(o: &Value) -> String {
         "replace" => format!("replace {path} [{}] (a property ops can't set differs)", o["class"].as_str().unwrap_or("")),
         "set" => format!("set {gid}.{}", o["prop"].as_str().unwrap_or("?")),
         "attr" => format!("set attribute {gid}@{}", o["name"].as_str().unwrap_or("?")),
+        "pivot" => format!("move {path} (its pivot, and what it generated with it)"),
         "tags" => format!("set tags of {gid} to {}", o["value"]),
         "pair" => format!("give {path} (added by hand in the shared place too) main's id {gid}"),
         other => format!("{other} {path}"),
@@ -811,7 +836,7 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
                 (Some((_, ft)), Some(l)) => {
                     let lt = Tree::read(l.bytes.as_deref().unwrap_or_default()).map_err(|e| format!("the copy's serialization of {} didn't read: {e}", u.id))?;
                     v["copy"] = json!({"bytes": l.bytes.as_ref().map(Vec::len), "hash": lt.hash, "instances": lt.nodes.len()});
-                    if lt.hash == ft.hash || lt.fingerprint() == ft.fingerprint() {
+                    if lt.hash == ft.hash || lt.same_content(ft) {
                         "clean"
                     } else {
                         v["changes"] = json!(texts(&changes(&ft.pruned(), &lt.pruned())));

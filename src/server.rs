@@ -240,6 +240,10 @@
 //!   joints and points references. A `replace` op in the shared place re-points references from
 //!   elsewhere at the new instance. A `delete` op carries `keep: [GateId]` (instances main keeps
 //!   that an earlier `move` took out); the plugin refuses it while one is still inside.
+//! - A merge that moves a `ProceduralModel` carries `pivotMerge: true` instead of `merge` and
+//!   `pivot {gid, prop, value, expect, path}` ops (`WorldPivot`, and what the model generated with
+//!   it). Only for a plugin whose shared results say `features: ["pivot"]`; an older one refuses
+//!   the unit whole. (No protocol bump: serve only relays it.)
 //! - A merge's `refs` entries may lack `target` (clear the reference) and carry `check: true`
 //!   with `expect` (the path the plan read; absent: empty): a compare-and-swap. One that no longer
 //!   matches is left and reported in the unit's `refsContended: [{instance, property, path, ours,
