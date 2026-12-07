@@ -1,6 +1,6 @@
 [package]
 name = "gate-mac"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "gate's macOS layer: holds hidden Roblox Studios the way a Windows job object does"
 license = "MIT"

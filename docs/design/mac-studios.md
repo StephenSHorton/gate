@@ -419,7 +419,7 @@ The fake has no window and never registers as an app [I], so the showing test us
 
 - **With the code:** CLAUDE.md "Copy Studios", docs/agents.md (the record folder, `shown`, null `cpuCapPercent`, the sweep's report), place-copies.md where it says the Mac has no Studio.
 - **Only after the live run (phase 3):** README's Windows-only notes, docs/agents.md's "Hidden Studios need Windows", and last of all skill/SKILL.md:362 ("a Mac has none" [R]). That line is what keeps leads from sending cards to the Mac.
-- **Release:** gate 1.2.0, protocol unchanged. `scripts/release-mac.sh` needs no change: the holder is inside `gate`. Install notes: hand over first (`gate serve stop --handover`), and replace the binary by rename, since macOS may kill a running program whose file is overwritten [I].
+- **Release:** gate 1.3.0, protocol unchanged. `scripts/release-mac.sh` needs no change: the holder is inside `gate`. Install notes: hand over first (`gate serve stop --handover`), and replace the binary by rename, since macOS may kill a running program whose file is overwritten [I].
 
 ## 14. Phases
 
@@ -429,7 +429,7 @@ The fake has no window and never registers as an app [I], so the showing test us
 | **1. Mac layer, pure and typed** | PC | `mac/`, `Cargo.toml` | the PC tests pass; the cross-check was tried and its result written into section 11 |
 | **2. Supervision with the fake** | Mac; the PC re-checks Windows | `src/runner/mac.rs`, `src/runner.rs`, `src/studios.rs`, `src/copies.rs`, `src/main.rs`, `Cargo.toml`, `tests/` | on the Mac, `tests/mac_studios.rs` and the opened tests pass; on the PC, "Windows unchanged". Real Studios still refused |
 | **3. Real Studio** | Mac, after the conditions below | lift `MAC_UNPROVEN`; route, names, budget, guard and logs from the answers | live, at a moment Stephen agrees to: up, push, Play, `gate test`, down; `kill -9` of serve; a handover; his own Studio open throughout and untouched; no window or focus change seen |
-| **4. Docs and release** | the PC writes and tags, the Mac builds its zips | section 13 | 1.2.0 out; SKILL.md:362 changed |
+| **4. Docs and release** | the PC writes and tags, the Mac builds its zips | section 13 | 1.3.0 out; SKILL.md:362 changed |
 
 Phases 0 and 1 touch different files and run in parallel with each other and with the spike. Phase 2 needs both, not the spike. In phase 2 the new sweep is committed before, or with, the process list (section 1).
 
