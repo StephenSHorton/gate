@@ -6,6 +6,7 @@ use crate::hide::Look;
 use crate::record::{Id, Verdict};
 use crate::route;
 use crate::sys;
+use crate::tree::Kind;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -43,13 +44,15 @@ pub fn on_power_off(f: impl Fn() + 'static) -> Retained<ProtocolObject<dyn NSObj
 /// Looks at and hides the windows of one Studio, or pretends to for a fake one.
 pub struct Screen {
     fake: Option<PathBuf>,
+    program: String,
 }
 
 impl Screen {
     /// `GATE_FAKE_SCREEN` (tests) counts only for a program that isn't an app.
     pub fn new(exe: &Path) -> Screen {
         let fake = std::env::var_os("GATE_FAKE_SCREEN").map(PathBuf::from);
-        Screen { fake: fake.filter(|_| route::app_of(exe).is_none()) }
+        let program = exe.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        Screen { fake: fake.filter(|_| route::app_of(exe).is_none()), program }
     }
 
     pub fn look(&self, ids: &[Id]) -> Look {
@@ -65,7 +68,7 @@ impl Screen {
         }
     }
 
-    /// Asks every one of them that isn't hidden to hide. The answer of `hide()` means nothing
+    /// The first of `ids` is the Studio. Asks every one of them that isn't hidden to hide. The answer of `hide()` means nothing
     /// (spike M1): the next look tells.
     pub fn hide(&self, ids: &[Id]) {
         if self.fake.is_some() {
@@ -73,8 +76,9 @@ impl Screen {
         }
         for id in ids {
             if let Some(a) = app(id).filter(|a| !a.isHidden()) {
-                // Never the person's app that has its pid by now.
-                if sys::prove(*id) == Verdict::Ours {
+                // Never the person's app that has its pid by now, nor another Studio.
+                let ours = ids.first() == Some(id) || sys::kind(*id, &self.program) == Kind::Other;
+                if ours && sys::prove(*id) == Verdict::Ours {
                     a.hide();
                 }
             }

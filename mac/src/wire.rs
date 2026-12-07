@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 /// The version of these messages. A serve refuses a holder that speaks another, and the other way
 /// round; they meet only at a handover across an upgrade.
-pub const WIRE: u32 = 1;
+/// 2: a holder of 1 would also end the person's Studios under its own (`tree`), so it isn't adopted:
+/// the sweep ends that holder, then judges what it had by today's rules.
+pub const WIRE: u32 = 2;
 
 /// In the Studio's environment, so one whose pid never reached the record can be found.
 pub const KEY_ENV: &str = "GATE_STUDIO_KEY";
@@ -77,10 +79,13 @@ pub enum Say {
         /// Of those, while it started. A holder of gate 1.2.1 or older doesn't say.
         #[serde(default)]
         shown_starting: u32,
+        another: Option<u32>,
     },
     // News.
     Tree { children: Vec<Id> },
     Shown { total: u32, booting: bool },
+    /// Another Studio runs under this one (its pid), said once. It is left alone.
+    Another { pid: u32 },
     /// The holder is about to kill the Studio on its own account.
     Dying { why: String },
     /// The Studio is dead. `at`: microseconds since 1970.

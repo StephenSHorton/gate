@@ -9,6 +9,10 @@
 //! - `--alloc-mb <n>`: commit and touch n MB first; `alloc=refused` and exit 3 if the job's
 //!   memory cap says no.
 //! - `--grandchild <file>`: start a copy of itself with `--report <file>` and the same sleep.
+//!   On a Mac the copy has another name (`<file>.helper`), since there a child with Studio's own
+//!   program isn't gate's.
+//! - `--studio-child <file> <mb>`: start itself under its own name, as the hidden Studio starts the
+//!   person's on a Mac, with `--report <file>`, `--grandchild <file>.child` and `--alloc-mb <mb>`.
 //! - `--sleep-ms <n>`: then sleep this long (default 60 s) and exit 0.
 //! - `--spin-threads <n>`: keep n threads busy (pure CPU) for the whole sleep, so tests can see
 //!   the job's CPU cap hold it back.
@@ -24,6 +28,7 @@ use std::time::Duration;
 fn main() {
     let mut report: Option<PathBuf> = None;
     let mut grandchild: Option<PathBuf> = None;
+    let mut studio_child: Option<(String, String)> = None;
     let mut alloc_mb = 0usize;
     let mut sleep_ms = 60_000u64;
     let mut spin_threads = 0usize;
@@ -46,6 +51,7 @@ fn main() {
             }
             "--report" => report = args.next().map(PathBuf::from),
             "--grandchild" => grandchild = args.next().map(PathBuf::from),
+            "--studio-child" => studio_child = args.next().zip(args.next()),
             "--alloc-mb" => alloc_mb = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--spin-threads" => spin_threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--sleep-ms" => sleep_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(sleep_ms),
@@ -71,7 +77,13 @@ fn main() {
     }
 
     if let Some(file) = &grandchild {
-        let exe = std::env::current_exe().expect("own path");
+        let mut exe = std::env::current_exe().expect("own path");
+        if cfg!(target_os = "macos") {
+            let mut helper = file.clone().into_os_string();
+            helper.push(".helper");
+            std::fs::copy(&exe, &helper).expect("copy itself");
+            exe = helper.into();
+        }
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--report").arg(file).arg("--sleep-ms").arg(sleep_ms.to_string());
         #[cfg(windows)]
@@ -82,6 +94,15 @@ fn main() {
         match cmd.spawn() {
             Ok(child) => lines.push(format!("grandchild={}", child.id())),
             Err(e) => lines.push(format!("grandchild=error: {e}")),
+        }
+    }
+
+    if let Some((file, mb)) = &studio_child {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("own path"));
+        cmd.args(["--report", file, "--grandchild", &format!("{file}.child"), "--alloc-mb", mb, "--sleep-ms", &sleep_ms.to_string()]);
+        match cmd.spawn() {
+            Ok(child) => lines.push(format!("studio-child={}", child.id())),
+            Err(e) => lines.push(format!("studio-child=error: {e}")),
         }
     }
 

@@ -306,6 +306,8 @@ struct Held {
     adopted: bool,
     /// How often its window had shown at the last pass: while it started, and after (macOS).
     shown: (u32, u32),
+    /// Another Studio under it was warned of (macOS).
+    warned_another: bool,
 }
 
 /// `~/.gate/handover.json`: what a serve stopping with `--handover` left running for the next.
@@ -636,6 +638,7 @@ impl Studios {
                 retry_of: None,
                 adopted: true,
                 shown,
+                warned_another: false,
             };
             inner.seq = inner.seq.max(c.seq);
             let _ = self.copies.set_state(&id, state, Some(c.job.pid));
@@ -780,6 +783,7 @@ impl Studios {
             retry_of,
             adopted: false,
             shown: (0, 0),
+            warned_another: false,
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
@@ -980,7 +984,8 @@ impl Studios {
         }
     }
 
-    /// Warns of a hidden Studio whose window showed since the last pass (macOS).
+    /// Warns of a hidden Studio whose window showed since the last pass, and once of another
+    /// Studio under it (macOS).
     fn note_shown(&self, inner: &mut Inner) {
         for (id, h) in inner.held.iter_mut() {
             self.warn_shown(id, h);
@@ -1000,6 +1005,13 @@ impl Studios {
         }
         if later > had_later {
             warn(format!("{}: its Studio's window showed on the screen after it had started ({} so far); gate hid it", noun(id), times(later)));
+        }
+        if let (Some(pid), false) = (runner::another_studio(&h.job), h.warned_another) {
+            h.warned_another = true;
+            warn(format!(
+                "{}: its Studio started another one (pid {pid}). It may be yours (macOS gives a file you open to the Studio that is running), so gate leaves it alone; if it isn't, close it by hand",
+                noun(id)
+            ));
         }
     }
 

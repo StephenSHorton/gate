@@ -392,6 +392,7 @@ fn the_watchdog_stops_an_adopted_copy_when_ram_runs_low() {
 /// keeps one that is playing, one that was just edited, and one running a multiplayer test (a
 /// second Studio process in its job), whose test processes go instead.
 #[test]
+#[cfg(not(target_os = "macos"))] // there gate doesn't track a multiplayer test's Studios
 fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     let home = tmp("activity").join(".gate");
     let c = Copies::new(&home);

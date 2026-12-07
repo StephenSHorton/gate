@@ -49,6 +49,8 @@ struct Inner {
     /// Set before anyone gets the job.
     studio: OnceLock<Id>,
     key: String,
+    /// What the Studio's program is called.
+    program: String,
     sock: UnixStream,
     state: Mutex<State>,
     news: Condvar,
@@ -62,6 +64,7 @@ struct State {
     shown: u32,
     /// Of those, while it started.
     shown_starting: u32,
+    another: Option<u32>,
     ended: Option<(Option<u32>, u64)>,
     why: Option<String>,
     /// The connection or the holder is gone: no more news.
@@ -96,7 +99,7 @@ pub fn launch(l: &Launch) -> Result<Job, String> {
         .spawn()
         .map_err(holder_err)?;
     let key = sys::random_hex(16);
-    let inner = match connect(ours, key.clone(), Vec::new(), 0) {
+    let inner = match connect(ours, key.clone(), &l.exe.canonicalize().unwrap_or_else(|_| l.exe.clone())) {
         Ok(i) => i,
         Err(e) => {
             // Its socket is closed, so it ends; it is ours to reap.
@@ -142,12 +145,14 @@ pub fn adopt(dir: &Path, studio: Id) -> Result<Job, String> {
     let door = rec.handover.ok_or_else(|| format!("Studio {} wasn't handed over", studio.pid))?;
     let serve = sys::me().ok_or("gate can't read its own start time")?;
     let sock = UnixStream::connect(&door.socket).map_err(|e| format!("can't reach the holder of Studio {}: {e}", studio.pid))?;
-    let inner = connect(sock, rec.key, rec.children, 0)?;
+    let exe = rec.exe.ok_or_else(|| format!("Studio {} was started by an older gate", studio.pid))?;
+    let inner = connect(sock, rec.key, &exe)?;
     let _ = inner.studio.set(studio);
     match inner.ask(Ask::Adopt { v: WIRE, token: door.token, serve }, START_LIMIT) {
-        Ok(Say::Adopted { studio: s, children, shown, shown_starting, .. }) if s == studio => {
+        Ok(Say::Adopted { studio: s, children, shown, shown_starting, another, .. }) if s == studio => {
             let mut st = inner.state();
             st.children = children;
+            st.another = another.or(st.another);
             st.shown = st.shown.max(shown);
             st.shown_starting = st.shown_starting.max(shown_starting);
             drop(st);
@@ -167,12 +172,12 @@ pub fn adopt(dir: &Path, studio: Id) -> Result<Job, String> {
 }
 
 /// Starts reading what a holder says.
-fn connect(sock: UnixStream, key: String, children: Vec<Id>, shown: u32) -> Result<Arc<Inner>, String> {
+fn connect(sock: UnixStream, key: String, exe: &Path) -> Result<Arc<Inner>, String> {
     let err = |e: std::io::Error| format!("can't talk to the Studio's holder: {e}");
     sock.set_write_timeout(Some(ANSWER_LIMIT)).map_err(err)?;
     let lines = BufReader::new(sock.try_clone().map_err(err)?).lines();
-    let state = State { children, shown, ..State::default() };
-    let inner = Arc::new(Inner { studio: OnceLock::new(), key, sock, state: Mutex::new(state), news: Condvar::new() });
+    let program = exe.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let inner = Arc::new(Inner { studio: OnceLock::new(), key, program, sock, state: Mutex::default(), news: Condvar::new() });
     let reader = inner.clone();
     let read = move || {
         for say in lines.map_while(Result::ok).filter_map(|l| serde_json::from_str(&l).ok()) {
@@ -223,6 +228,7 @@ impl Inner {
                     st.shown_starting = total;
                 }
             }
+            Say::Another { pid } => st.another = Some(pid),
             Say::Dying { why } => st.why = Some(why),
             Say::Ended { code, at, why } => {
                 st.ended = Some((code, at));
@@ -285,7 +291,9 @@ impl Inner {
     fn kill_by_proof(&self) -> Result<(), String> {
         let end = Instant::now() + ANSWER_LIMIT;
         loop {
-            let left: Vec<Id> = self.ids().into_iter().filter(|i| sys::kill_proven(*i) != Verdict::Gone).collect();
+            let main = self.studio();
+            let kill = |i: Id| if Some(i) == main { sys::kill_proven(i) } else { sys::kill_child(i, &self.program) };
+            let left: Vec<Id> = self.ids().into_iter().filter(|i| kill(*i) != Verdict::Gone).collect();
             match left.first() {
                 None => return Ok(()),
                 Some(id) if Instant::now() >= end => return Err(format!("gate can't end process {}", id.pid)),
@@ -381,7 +389,12 @@ impl Job {
         (st.shown_starting, st.shown.saturating_sub(st.shown_starting))
     }
 
-    /// Ends the Studio and everything it started.
+    /// Another Studio that runs, or ran, under this one: not gate's.
+    pub fn another(&self) -> Option<u32> {
+        self.0.state().another
+    }
+
+    /// Ends the Studio and everything it started that is gate's.
     pub fn kill(&self) -> Result<(), String> {
         match self.0.ask(Ask::Kill, ANSWER_LIMIT) {
             Ok(_) => Ok(()),

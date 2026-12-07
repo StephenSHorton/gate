@@ -119,6 +119,11 @@ fn judge(dir: &Path, key: &str) -> Option<Swept> {
         }
         Err(e) => return Some(report(key, None, None, e)),
     };
+    if rec.exe.is_none() {
+        // An older gate also listed the person's: only what proves itself now counts.
+        rec.children.clear();
+        rec.exe = rec.main().and_then(studio_of);
+    }
     let mut killed: Option<Id> = None;
     let until = Instant::now() + Duration::from_secs(5);
     loop {
@@ -126,9 +131,10 @@ fn judge(dir: &Path, key: &str) -> Option<Swept> {
         let before = rec.children.clone();
         match rec.main() {
             Some(main) => {
-                if let Some(snap) = sys::snapshot() {
-                    let mut tree = Tree { main, route: rec.route, children: before.clone() };
-                    tree.look(&snap, false);
+                let program = rec.program();
+                if let (Some(program), Some(snap)) = (program, sys::snapshot()) {
+                    let mut tree = Tree { children: before.clone(), ..Tree::new(main) };
+                    tree.look(&snap, |id| sys::kind(id, &program));
                     rec.children = tree.children;
                 }
             }
@@ -136,8 +142,18 @@ fn judge(dir: &Path, key: &str) -> Option<Swept> {
                 let Some(procs) = sys::keyed() else {
                     return Some(report(key, Some(&rec), None, "gate can't list this Mac's processes".into()));
                 };
-                let found = record::by_key(&rec, sys::uid(), &procs);
-                rec.children.extend(found.into_iter().filter(|f| !before.contains(f)));
+                match record::by_key(&rec, sys::uid(), &procs)[..] {
+                    [] => {}
+                    [id] => {
+                        // Named first; the next pass looks for what it started, then kills.
+                        rec.set_main(Some(id));
+                        if let Err(e) = record::write(dir, &rec) {
+                            return Some(report(key, Some(&rec), None, e));
+                        }
+                        continue;
+                    }
+                    _ => return Some(report(key, Some(&rec), None, "gate can't tell which Studio it started: close it by hand".into())),
+                }
             }
         }
         if rec.children != before {
@@ -147,7 +163,8 @@ fn judge(dir: &Path, key: &str) -> Option<Swept> {
         }
         let j = record::judge(&rec, sys::uid(), sys::look);
         for id in &j.kill {
-            if sys::kill_proven(*id) == Verdict::Ours {
+            let v = if rec.main() == Some(*id) { sys::kill_proven(*id) } else { kill_child(&rec, *id) };
+            if v == Verdict::Ours {
                 killed = killed.or(Some(*id));
             }
         }
@@ -168,6 +185,15 @@ fn judge(dir: &Path, key: &str) -> Option<Swept> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The program of a running Studio.
+fn studio_of(main: Id) -> Option<PathBuf> {
+    sys::program(main.pid).filter(|_| sys::id_of(main.pid) == Some(main)).map(PathBuf::from)
+}
+
+fn kill_child(rec: &Record, id: Id) -> Verdict {
+    rec.program().map_or(Verdict::Unknown, |p| sys::kill_child(id, &p))
 }
 
 fn remove(dir: &Path, rec: &Record) {

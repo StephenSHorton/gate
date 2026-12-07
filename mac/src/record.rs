@@ -5,6 +5,7 @@
 //! recorded time. The executable's path and the command line play no part.
 
 use crate::route::{Route, OPEN_LIMIT};
+use crate::tree::{kind_of, Kind};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -35,6 +36,9 @@ pub struct Record {
     pub at: u64,
     #[serde(default)]
     pub route: Route,
+    /// The Studio's program. None: an older gate's record, whose children may be the person's.
+    #[serde(default)]
+    pub exe: Option<PathBuf>,
     /// The Studio; unset until it has started.
     pub pid: Option<u32>,
     pub created: Option<u64>,
@@ -46,6 +50,11 @@ pub struct Record {
 impl Record {
     pub fn main(&self) -> Option<Id> {
         Some(Id { pid: self.pid?, created: self.created? })
+    }
+
+    /// What its Studio's program is called.
+    pub fn program(&self) -> Option<String> {
+        Some(self.exe.as_ref()?.file_name()?.to_string_lossy().into_owned())
     }
 
     pub fn set_main(&mut self, id: Option<Id>) {
@@ -111,15 +120,26 @@ pub struct Keyed {
     pub id: Id,
     pub uid: u32,
     pub key: Option<String>,
+    pub ppid: u32,
+    pub program: String,
+    pub args: Vec<String>,
 }
 
-/// A record without a pid: the processes it authorizes a kill of. They carry its key, are ours,
-/// and started after it was made.
+/// A record without a pid: what may be its Studio. It carries the key, is ours, started after the
+/// record was made and runs on its file. The person's Studio may have the key too: the hidden one
+/// starts it (`tree`) and it inherits it. That one has a Studio for a parent, or says it had.
 pub fn by_key(rec: &Record, our_uid: u32, procs: &[Keyed]) -> Vec<Id> {
     if rec.main().is_some() {
         return Vec::new();
     }
-    let ours = |p: &&Keyed| p.key.as_deref() == Some(rec.key.as_str()) && p.uid == our_uid && p.id.created >= rec.at && p.id.pid > 1;
+    let Some(file) = rec.file.as_ref().map(|f| f.to_string_lossy().into_owned()) else { return Vec::new() };
+    let name = rec.program().unwrap_or_default();
+    let studio = |p: &Keyed| kind_of(&p.program, &name) == Kind::Studio;
+    let parented = |p: &Keyed| {
+        p.args.iter().any(|a| a.trim_start_matches('-').eq_ignore_ascii_case("parentPid")) || procs.iter().any(|q| q.id.pid == p.ppid && studio(q))
+    };
+    let named = |p: &Keyed| p.args.iter().skip(1).any(|a| *a == file);
+    let ours = |p: &&Keyed| studio(p) && named(p) && !parented(p) && p.key.as_deref() == Some(rec.key.as_str()) && p.uid == our_uid && p.id.created >= rec.at && p.id.pid > 1;
     procs.iter().filter(ours).map(|p| p.id).collect()
 }
 
@@ -255,6 +275,7 @@ mod tests {
             file: Some("/x/gate-shelf.rbxl".into()),
             at: 1000,
             route: Route::Open,
+            exe: Some("/x/Studio".into()),
             pid: Some(50),
             created: Some(2000),
             children: vec![id(60, 3000)],
@@ -305,7 +326,14 @@ mod tests {
 
     #[test]
     fn a_record_without_a_pid_authorizes_only_its_key() {
-        let p = |pid, created, uid, key: Option<&str>| Keyed { id: id(pid, created), uid, key: key.map(str::to_string) };
+        let p = |pid, created, uid, key: Option<&str>| Keyed {
+            id: id(pid, created),
+            uid,
+            key: key.map(str::to_string),
+            ppid: 49,
+            program: "/y/Studio".into(),
+            args: vec!["Studio".into(), "/x/gate-shelf.rbxl".into()],
+        };
         let procs = [
             p(70, 1500, UID, Some(KEY)),
             p(71, 1000, UID, Some(KEY)),
@@ -316,6 +344,15 @@ mod tests {
         ];
         let no_pid = Record { pid: None, created: None, children: vec![], ..rec() };
         assert_eq!(by_key(&no_pid, UID, &procs), [id(70, 1500), id(71, 1000)]);
+        // The person's, which the Studio started: by its parent, or by what it says of a dead one.
+        let mine = p(70, 1500, UID, Some(KEY));
+        let child = Keyed { ppid: 70, ..p(80, 1600, UID, Some(KEY)) };
+        assert_eq!(by_key(&no_pid, UID, &[mine.clone(), child.clone()]), [id(70, 1500)]);
+        let args = ["Studio", "-localPlaceFile", "/x/gate-shelf.rbxl", "-parentPid", "70"].map(String::from).to_vec();
+        assert!(by_key(&no_pid, UID, &[Keyed { ppid: 1, args, ..child }]).is_empty());
+        // On another file, or a helper that inherited the key.
+        assert!(by_key(&no_pid, UID, &[Keyed { args: vec!["Studio".into(), "/x/b.rbxl".into()], ..mine.clone() }]).is_empty());
+        assert!(by_key(&no_pid, UID, &[Keyed { program: "/bin/sh".into(), ..mine }]).is_empty());
         assert_eq!(judge(&no_pid, UID, |_| panic!("no pid to ask about")), Judged::default());
         // Once the pid is known the key authorizes nothing more.
         assert!(by_key(&rec(), UID, &procs).is_empty());

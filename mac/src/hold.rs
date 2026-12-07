@@ -186,6 +186,7 @@ fn prepare(version: &str, ask: Ask, sock: Option<UnixStream>, ask_id: u64) -> Re
         file: start.file.clone(),
         at,
         route: start.route,
+        exe: Some(start.exe.clone()),
         pid: None,
         created: None,
         children: Vec::new(),
@@ -210,6 +211,8 @@ fn prepare(version: &str, ask: Ask, sock: Option<UnixStream>, ask_id: u64) -> Re
         record,
         _lock: lock,
         tree: None,
+        program: start.exe.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        another: None,
         ended: false,
         dying: None,
         shown: 0,
@@ -336,6 +339,10 @@ struct Guard {
     _lock: File,
     /// Set once the Studio has started.
     tree: Option<Tree>,
+    /// What its program is called.
+    program: String,
+    /// Another Studio was seen under it (the first one's pid).
+    another: Option<u32>,
     /// The Studio died by itself.
     ended: bool,
     /// Why it must be killed, and since when.
@@ -437,7 +444,7 @@ impl Guard {
         if std::env::var_os(STOP_ENV).is_some() && route::app_of(&self.start.exe).is_none() {
             unsafe { libc::raise(libc::SIGSTOP) };
         }
-        self.tree = Some(Tree::new(id, self.start.route));
+        self.tree = Some(Tree::new(id));
         self.record.set_main(Some(id));
         if self.save().is_err() {
             self.say(Say::No { id: self.ask_id, why: Why::NoRecord.text().unwrap_or_default() });
@@ -541,7 +548,8 @@ impl Guard {
     fn kill_process(&mut self, pid: u32) -> Result<(), String> {
         self.walk();
         let id = self.tree.as_ref().and_then(|t| t.holds(pid)).ok_or_else(|| format!("process {pid} isn't one of this Studio's; not killed"))?;
-        match sys::kill_proven(id) {
+        let main = self.tree.as_ref().is_some_and(|t| t.main == id);
+        match if main { sys::kill_proven(id) } else { sys::kill_child(id, &self.program) } {
             Verdict::Unknown => Err(format!("gate can't prove process {pid} is this Studio's")),
             _ => Ok(()),
         }
@@ -591,7 +599,7 @@ impl Guard {
         self.watch_serve();
         self.walk();
         let tree = self.tree.as_ref().ok_or("it has no Studio")?;
-        Ok(Say::Adopted { id, studio: tree.main, children: tree.children.clone(), shown: self.shown, shown_starting: self.shown_starting })
+        Ok(Say::Adopted { id, studio: tree.main, children: tree.children.clone(), shown: self.shown, shown_starting: self.shown_starting, another: self.another })
     }
 
     fn close_door(&mut self) {
@@ -628,14 +636,21 @@ impl Guard {
 
     /// Brings the tree up to date, everywhere it is kept.
     fn walk(&mut self) {
-        let unreaped = self.start.route.is_parent();
         let (Some(tree), Some(snap)) = (&mut self.tree, sys::snapshot()) else { return };
-        if tree.look(&snap, unreaped) {
+        let before = std::mem::take(&mut tree.studios);
+        let changed = tree.look(&snap, |id| sys::kind(id, &self.program));
+        // Seen twice: what was only just forked still looks like a Studio.
+        let another = tree.studios.iter().find(|s| before.contains(s)).map(|s| s.pid);
+        if changed {
             let children = tree.children.clone();
             *locked(&self.shared.ids) = tree.ids();
             self.record.children = children.clone();
             let _ = self.save();
             self.say(Say::Tree { children });
+        }
+        if let (Some(pid), None) = (another, self.another) {
+            self.another = another;
+            self.say(Say::Another { pid });
         }
     }
 
@@ -649,7 +664,7 @@ impl Guard {
             if id == main {
                 self.die(Why::Memory { cap_mb });
             } else {
-                sys::kill_proven(id);
+                sys::kill_child(id, &self.program);
             }
         }
     }
@@ -672,19 +687,17 @@ impl Guard {
         }
         let began = sys::awake_ms();
         let clean = loop {
-            // The first blow doesn't wait for the walk.
+            // Looked at while the Studio still lives: a dead one's children can't be found. Never
+            // its process group: the person's Studio may be in it (`tree`).
+            let listed = sys::snapshot().map(|s| tree.look(&s, |id| sys::kind(id, &self.program))).is_some();
             if route.is_parent() {
-                // Our own child, not reaped yet: no one else can have its pid or its group.
-                unsafe {
-                    libc::kill(main.pid as i32, libc::SIGKILL);
-                    libc::kill(-(main.pid as i32), libc::SIGKILL);
-                }
+                // Our own child, not reaped yet: no one else can have its pid.
+                unsafe { libc::kill(main.pid as i32, libc::SIGKILL) };
             } else {
                 sys::kill_proven(main);
             }
-            let listed = sys::snapshot().map(|s| tree.look(&s, route.is_parent())).is_some();
             for c in &tree.children {
-                sys::kill_proven(*c);
+                sys::kill_child(*c, &self.program);
             }
             let dead = sys::prove(main) == Verdict::Gone;
             if dead && at.is_none() {

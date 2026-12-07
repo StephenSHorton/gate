@@ -3,7 +3,7 @@
 
 use crate::mem::{self, Pages, ProcArgs};
 use crate::record::{self, Id, Keyed, Look, Verdict};
-use crate::tree::{Proc, Snapshot};
+use crate::tree::{self, Kind, Proc, Snapshot};
 use crate::wire::KEY_ENV;
 use std::ffi::{c_int, c_void};
 use std::fs::File;
@@ -114,6 +114,26 @@ pub fn kill_proven(id: Id) -> Verdict {
     v
 }
 
+/// What a process runs, under a Studio whose program is called `studio`.
+pub fn kind(id: Id, studio: &str) -> Kind {
+    let path = program(id.pid);
+    // Read after the path, so it is this process's.
+    match path.filter(|_| id_of(id.pid) == Some(id)) {
+        Some(p) => tree::kind_of(&p, studio),
+        None => Kind::Unknown,
+    }
+}
+
+/// Kills a process of a Studio's tree, unless it is, or may be, a Studio itself: that one may be
+/// the person's. `Unknown` when it is left alone.
+pub fn kill_child(id: Id, studio: &str) -> Verdict {
+    match prove(id) {
+        Verdict::Ours if kind(id, studio) == Kind::Other => kill_proven(id),
+        Verdict::Ours => Verdict::Unknown,
+        v => v,
+    }
+}
+
 fn all_pids() -> Option<Vec<u32>> {
     // With no buffer it answers with a count; leave room for those started meanwhile.
     let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -137,7 +157,7 @@ pub fn snapshot() -> Option<Snapshot> {
     for pid in all_pids()? {
         match bsd_info(pid) {
             Ok(b) if b.pbi_status == libc::SZOMB || b.pbi_uid != me => {}
-            Ok(b) => out.procs.push(Proc { id: Id { pid, created: created(&b) }, ppid: b.pbi_ppid, pgid: b.pbi_pgid }),
+            Ok(b) => out.procs.push(Proc { id: Id { pid, created: created(&b) }, ppid: b.pbi_ppid }),
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
             Err(_) if other_user(pid).is_some() => {}
             Err(_) => out.unreadable.push(pid),
@@ -168,10 +188,15 @@ pub fn args_of(pid: u32) -> Option<ProcArgs> {
 /// This user's processes with the gate key in their environment, for a record without a pid.
 pub fn keyed() -> Option<Vec<Keyed>> {
     let me = uid();
-    let key = |pid| args_of(pid)?.env_var(KEY_ENV).map(str::to_string);
-    // The start time is read again after the key, so both are of the same process.
-    let keyed = |p: Proc| Some(Keyed { key: key(p.id.pid), uid: me, id: id_of(p.id.pid).filter(|i| *i == p.id)? });
-    Some(snapshot()?.procs.into_iter().filter_map(keyed).filter(|k| k.key.is_some()).collect())
+    let keyed = |p: Proc| {
+        let a = args_of(p.id.pid)?;
+        let key = Some(a.env_var(KEY_ENV)?.to_string());
+        let program = exe_path(p.id.pid).unwrap_or(a.exe);
+        // The start time is read again after the rest, so all of it is of the same process.
+        let id = id_of(p.id.pid).filter(|i| *i == p.id)?;
+        Some(Keyed { id, uid: me, key, ppid: p.ppid, program, args: a.args })
+    };
+    Some(snapshot()?.procs.into_iter().filter_map(keyed).collect())
 }
 
 fn exe_path(pid: u32) -> Option<String> {
@@ -184,13 +209,16 @@ fn exe_path(pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// This user's processes of that program name, whatever its case. The name comes from the
-/// arguments when the path can't be read.
+/// The program a process runs. It comes from the arguments when the path can't be read.
+pub fn program(pid: u32) -> Option<String> {
+    exe_path(pid).or_else(|| args_of(pid).map(|a| a.exe))
+}
+
+/// This user's processes of that program name, whatever its case.
 pub fn pids_named(name: &str) -> Result<Vec<u32>, String> {
     let snap = snapshot().ok_or("gate can't list this Mac's processes")?;
     let named = |pid: &u32| {
-        let path = exe_path(*pid).or_else(|| args_of(*pid).map(|a| a.exe));
-        path.is_some_and(|p| p.rsplit('/').next().unwrap_or("").eq_ignore_ascii_case(name))
+        program(*pid).is_some_and(|p| p.rsplit('/').next().unwrap_or("").eq_ignore_ascii_case(name))
     };
     Ok(snap.procs.iter().map(|p| p.id.pid).filter(named).collect())
 }
