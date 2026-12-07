@@ -76,6 +76,10 @@ impl StudioJob {
     pub fn shown(&self) -> (u32, u32) {
         self.job.shown()
     }
+    /// Another Studio seen under it, which gate leaves alone.
+    pub fn another(&self) -> Option<u32> {
+        self.job.another()
+    }
     /// Why its holder killed it, if it did on its own account.
     pub fn ended_why(&self) -> Option<String> {
         self.job.ended_why()

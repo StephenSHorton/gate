@@ -306,6 +306,15 @@ pub fn shown(_job: &StudioJob) -> (u32, u32) {
     (0, 0)
 }
 
+/// Another Studio running under this one, which may be the person's, so gate leaves it alone
+/// (macOS; elsewhere the job holds them all).
+pub fn another_studio(_job: &StudioJob) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    return _job.another();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// Whether gate ended a Studio because its window wouldn't stay hidden (macOS).
 pub fn ended_for_showing(_job: &StudioJob) -> bool {
     #[cfg(target_os = "macos")]

@@ -11,6 +11,7 @@ mod common;
 
 use common::{fake_name, fake_studio, temp_folder};
 use gate::copies::{Copies, CopyEntry};
+use gate_mac::job;
 use gate_mac::record::{self, Id, Record, Verdict};
 use gate_mac::route::{Route, MAC_UNPROVEN};
 use gate_mac::sys;
@@ -149,6 +150,28 @@ impl Home {
         self.copy(id, &format!("--sleep-ms\n120000\n--grandchild\n{}\n", self.dir.join(format!("{id}-child.txt")).display()))
     }
 
+    /// A copy with a child of gate's and another Studio under it, which stands for the person's.
+    fn mixed(&self, id: &str, mb: u32) -> PathBuf {
+        let f = |n: &str| self.dir.join(format!("{id}-{n}.txt")).display().to_string();
+        self.copy(id, &format!("--sleep-ms\n120000\n--grandchild\n{}\n--studio-child\n{}\n{mb}\n", f("child"), f("person")))
+    }
+
+    /// The person's Studio under copy `id`, and its child.
+    fn person(&self, id: &str, t: &mut Tidy) -> Vec<Id> {
+        let pid = |name: String| {
+            let mut pid = None;
+            until("the person's Studio reports", 20, || {
+                let text = std::fs::read_to_string(self.dir.join(&name)).unwrap_or_default();
+                pid = text.lines().find_map(|l| l.strip_prefix("pid=")?.parse::<u32>().ok());
+                pid.is_some()
+            });
+            sys::id_of(pid.unwrap()).expect("the person's Studio runs")
+        };
+        let both = vec![pid(format!("{id}-person.txt")), pid(format!("{id}-person.txt.child"))];
+        t.0.extend(&both);
+        both
+    }
+
     fn command(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
         cmd.current_dir(&self.dir).env("USERPROFILE", &self.dir).env("HOME", &self.dir).env("GATE_TIME_SCALE", "10").env_remove("ROBLOX_API_KEY");
@@ -216,11 +239,14 @@ impl Home {
         v["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("no {id} in {v}")).clone()
     }
 
-    /// This home's fake Studios, by their command lines.
+    /// This home's fake Studios and their helpers, by their command lines.
     fn fakes(&self) -> Vec<Id> {
         let root = self.dir.to_string_lossy().into_owned();
-        let all = sys::list_named(&fake_name()).unwrap();
-        all.into_iter().filter(|(_, args)| args.join(" ").contains(&root)).filter_map(|(pid, _)| sys::id_of(pid)).collect()
+        let ours = |id: &Id| {
+            let fake = sys::program(id.pid).is_some_and(|p| p.ends_with(&fake_name()) || p.ends_with(".helper"));
+            fake && sys::args_of(id.pid).is_some_and(|a| a.args.join(" ").contains(&root))
+        };
+        sys::snapshot().unwrap().procs.into_iter().map(|p| p.id).filter(ours).collect()
     }
 
     fn done(self) {
@@ -528,6 +554,7 @@ fn a_record_with_another_start_time_kills_nothing() {
             file: Some(file.clone()),
             at: mine.created - 1,
             route: Route::Exec,
+            exe: Some(fake_studio()),
             pid: Some(wrong.pid),
             created: Some(wrong.created),
             children: vec![wrong],
@@ -866,4 +893,207 @@ fn a_file_lock_something_holds_stays() {
     sys::kill_proven(other);
     until("the stray ends", 5, || gone(other));
     home.done();
+}
+
+// --- the person's Studio under a hidden one (section 19) ---
+
+/// Both still run, some looks after gate's own are dead.
+#[track_caller]
+fn assert_spared(person: &[Id]) {
+    std::thread::sleep(Duration::from_millis(1200));
+    for id in person {
+        assert_lives(*id, "the person's Studio or its child");
+    }
+}
+
+fn end(person: &[Id]) {
+    for id in person {
+        sys::kill_proven(*id);
+        until("the person's Studio is closed", 5, || gone(*id));
+    }
+}
+
+#[test]
+fn a_studio_under_a_copy_outlives_a_stop_a_crash_and_serves_end() {
+    for route in ROUTES {
+        for how in ["down", "crash", "serve", "serve-term", "handover", "nobody"] {
+            let (mut home, mut t) = (Home::new(&format!("person-end-{how}"), route), Tidy::default());
+            if how == "nobody" {
+                home.set("GATE_HOLD_HANDOVER_SECS", "3");
+            }
+            home.mixed("a", 0);
+            let mut serve = home.serve();
+            let a = home.up("a", 1);
+            a.tidy(&mut t);
+            let person = home.person("a", &mut t);
+            std::thread::sleep(Duration::from_millis(1200));
+            assert_eq!(home.records()[0].children, a.all[1..], "{how}: only gate's own child");
+            match how {
+                "down" => assert_eq!(home.gate(&["studio", "down", "a"]).1["stopped"], true),
+                "crash" => signal_id("-KILL", a.main),
+                "serve" => serve.end(),
+                "serve-term" => signal_id("-TERM", serve.id()),
+                _ => {
+                    let (code, v) = home.gate(&["serve", "stop", "--handover"]);
+                    assert_eq!((code, &v["handedOver"]), (0, &json!(["a"])), "{v}");
+                    until("serve exits", 10, || serve.0.try_wait().unwrap().is_some());
+                    if how == "handover" {
+                        serve = home.serve();
+                        a.assert_lives();
+                        assert_spared(&person);
+                        assert_eq!(home.gate(&["studio", "down", "a"]).1["stopped"], true);
+                    }
+                }
+            }
+            a.dies(how);
+            assert_spared(&person);
+            end(&person);
+            home.done();
+        }
+    }
+}
+
+#[test]
+fn a_studio_under_a_copy_outlives_its_holder_and_every_sweep() {
+    for route in ROUTES {
+        // serve lives and ends what the holder left
+        for sig in ["-KILL", "-TERM"] {
+            let (home, mut t) = (Home::new("person-holder", route), Tidy::default());
+            home.mixed("a", 0);
+            let _serve = home.serve();
+            let a = home.up("a", 1);
+            a.tidy(&mut t);
+            let person = home.person("a", &mut t);
+            signal_id(sig, a.holder);
+            a.dies(sig);
+            assert_spared(&person);
+            end(&person);
+            home.done();
+        }
+        // both dead: a command's or a serve's sweep, whatever the record says
+        for how in ["cli", "serve", "listed", "old", "nopid", "nomain"] {
+            let (home, mut t) = (Home::new(&format!("person-sweep-{how}"), route), Tidy::default());
+            home.mixed("a", 0);
+            let mut serve = home.serve();
+            let a = home.up("a", 1);
+            a.tidy(&mut t);
+            let person = home.person("a", &mut t);
+            kill_both(&mut serve, &a);
+            let mut rec = home.records().pop().unwrap();
+            match how {
+                "listed" => rec.children.push(person[0]),
+                // an older gate's record: everything below, and no program
+                "old" => {
+                    rec.children.extend(&person);
+                    rec.exe = None;
+                }
+                // the person's Studio inherited the key, too
+                "nopid" => {
+                    rec.set_main(None);
+                    rec.children.clear();
+                }
+                // the hidden one is dead, so nothing shows whose child the other was
+                "nomain" => {
+                    signal_id("-KILL", a.main);
+                    until("it is dead", 5, || gone(a.main));
+                    rec.children.push(person[0]);
+                }
+                _ => {}
+            }
+            record::write(&home.records_dir(), &rec).unwrap();
+            if how == "serve" {
+                serve = home.serve();
+            } else {
+                home.gate(&["copy", "list"]);
+            }
+            a.dies(how);
+            assert_spared(&person);
+            serve.end();
+            end(&person);
+            home.done();
+        }
+    }
+}
+
+#[test]
+fn a_studio_under_a_copy_is_warned_of_once_and_not_held_to_the_cap() {
+    for route in ROUTES {
+        let (home, mut t) = (Home::new("person-cap", route), Tidy::default());
+        home.budget(json!({"processMemoryCapMb": 150}));
+        home.mixed("a", 300);
+        let _serve = home.serve();
+        let a = home.up("a", 1);
+        a.tidy(&mut t);
+        let person = home.person("a", &mut t);
+        let warnings = || {
+            let (_, body) = gate::http1::request(home.port, "GET", "/gate/events?since=0", b"", patience(1)).unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            let one = format!("its Studio started another one (pid {})", person[0].pid);
+            v["events"].as_array().unwrap().iter().filter(|e| e["level"] == "warn" && e["text"].as_str().unwrap().contains(&one)).count()
+        };
+        until("it is warned of", 20, || warnings() == 1);
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(warnings(), 1);
+        a.assert_lives();
+        assert_spared(&person);
+        let s = home.state("a");
+        assert!(s["ramMb"].as_u64().unwrap() < 150, "its memory isn't the copy's: {s}");
+        assert_eq!(home.gate(&["studio", "down", "a"]).0, 0);
+        a.dies("it stops when asked");
+        assert_spared(&person);
+        end(&person);
+        home.done();
+    }
+}
+
+/// The last check before a kill, whatever the tree said a moment ago.
+#[test]
+fn a_child_that_is_a_studio_is_never_killed() {
+    let (home, mut t) = (Home::new("person-last", "exec"), Tidy::default());
+    let id = stray(&home.copy("a", ""), &mut t);
+    assert_eq!(sys::kill_child(id, &fake_name()), Verdict::Unknown);
+    assert_spared(&[id]);
+    assert_eq!(sys::kill_child(id, "another-program"), Verdict::Ours);
+    until("a helper is killed", 5, || gone(id));
+    home.done();
+}
+
+/// Serve's own kills: one process, and all of it when the holder hangs.
+#[test]
+fn serve_itself_never_kills_a_studio_under_a_copy() {
+    for (name, route) in [("exec", Route::Exec), ("open", Route::Open)] {
+        let (home, mut t) = (Home::new("person-job", name), Tidy::default());
+        let file = home.mixed("a", 0);
+        let job = job::launch(&job::Launch {
+            exe: fake_studio(),
+            args: vec![file.to_str().unwrap().into()],
+            cwd: None,
+            record_dir: Some(home.records_dir()),
+            copy: Some("a".into()),
+            file: Some(file),
+            memory_cap_mb: None,
+            route: Some(route),
+            holder: env!("CARGO_BIN_EXE_gate").into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        })
+        .unwrap();
+        let person = home.person("a", &mut t);
+        until("its own child is known", 10, || job.processes().len() == 2);
+        until("the other Studio is known", 10, || job.another() == Some(person[0].pid));
+        let rec = home.records().pop().unwrap();
+        t.0.extend(rec.main().into_iter().chain(rec.children.clone()).chain([rec.holder]));
+        for id in &person {
+            assert!(job.kill_process(id.pid).unwrap_err().contains("isn't one of"));
+        }
+        signal_id("-STOP", rec.holder);
+        job.kill().unwrap();
+        assert!(gone(rec.main().unwrap()) && gone(rec.children[0]));
+        assert_spared(&person);
+        signal_id("-CONT", rec.holder);
+        until("the holder ends", 10, || gone(rec.holder));
+        assert_spared(&person);
+        drop(job);
+        end(&person);
+        home.done();
+    }
 }

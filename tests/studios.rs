@@ -393,6 +393,8 @@ fn the_watchdog_stops_an_adopted_copy_when_ram_runs_low() {
 /// second Studio process in its job), whose test processes go instead.
 #[test]
 fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
+    // on a Mac gate doesn't track a multiplayer test's Studios: its copy just counts as idle
+    let mac = cfg!(target_os = "macos");
     let home = tmp("activity").join(".gate");
     let c = Copies::new(&home);
     register(&c, "play", None);
@@ -404,7 +406,8 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     let budget = Budget { idle_after_secs: 1, ..Budget::default() };
     let st = in_process(&home, budget, free.clone());
     let mut watch = std::collections::HashMap::new();
-    for id in ["play", "idle", "test"] {
+    let ids: &[&str] = if mac { &["play", "idle"] } else { &["play", "idle", "test"] };
+    for id in ids.iter().copied() {
         let (code, v) = st.up(id);
         assert_eq!(code, 200, "{v}");
         let booting = st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
@@ -412,13 +415,15 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
         assert!(st.copy_began(id));
         watch.insert(id, Watch::new(v["pid"].as_u64().unwrap() as u32));
     }
-    let start = Instant::now();
-    while !gc_report.exists() {
-        assert!(start.elapsed() < Duration::from_secs(20).mul_f64(scale()), "the test copy's child never started");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let gc_pid: u32 = std::fs::read_to_string(&gc_report).unwrap().lines().find_map(|l| l.strip_prefix("pid=")).unwrap().parse().unwrap();
-    let gc = Watch::new(gc_pid);
+    let gc = (!mac).then(|| {
+        let start = Instant::now();
+        while !gc_report.exists() {
+            assert!(start.elapsed() < Duration::from_secs(20).mul_f64(scale()), "the test copy's child never started");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let gc_pid: u32 = std::fs::read_to_string(&gc_report).unwrap().lines().find_map(|l| l.strip_prefix("pid=")).unwrap().parse().unwrap();
+        Watch::new(gc_pid)
+    });
 
     std::thread::sleep(Duration::from_millis(1300)); // everything is idle now...
     assert!(st.playing("play", gate::studios::PLAY_FROM_TEST_SERVER)); // ...but this one plays
@@ -426,17 +431,17 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     free.store(1024, Ordering::Relaxed);
     st.tick();
     assert!(watch["idle"].exited_within(Duration::from_secs(10).mul_f64(scale())), "the idle copy is stopped");
-    assert!(gc.exited_within(Duration::from_secs(10).mul_f64(scale())), "the test's extra process is killed instead of its Studio");
+    assert!(gc.is_none_or(|g| g.exited_within(Duration::from_secs(10).mul_f64(scale()))), "the test's extra process is killed instead of its Studio");
     assert!(!watch["play"].exited_within(Duration::from_millis(200)), "the playing copy lives");
-    assert!(!watch["test"].exited_within(Duration::from_millis(1)), "the testing copy's Studio lives");
+    assert!(mac || !watch["test"].exited_within(Duration::from_millis(1)), "the testing copy's Studio lives");
     let (_, list) = st.list();
     let copy = |id: &str| list["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
     assert_eq!(copy("idle")["state"], "down", "{list}");
     let p = copy("play");
     assert_eq!((p["playing"].as_bool(), p["lastActivity"].as_str()), (Some(true), Some("play (test server)")), "{p}");
     assert_eq!(p["idleSecs"], 0, "{p}");
-    let t = copy("test");
-    assert_eq!((t["testProcesses"].as_u64(), t["lastActivity"].as_str()), (Some(1), Some("multiplayer test")), "{t}");
+    let t = copy(if mac { "play" } else { "test" });
+    assert!(mac || (t["testProcesses"].as_u64(), t["lastActivity"].as_str()) == (Some(1), Some("multiplayer test")), "{t}");
     assert_eq!(t["cpuCapPercent"], if cfg!(windows) { json!(12) } else { Value::Null }, "the default cap is on the job: {t}");
     assert!(t["cpuSecs"].is_number(), "{t}");
     st.play_ended("play");

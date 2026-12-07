@@ -31,7 +31,7 @@ impl Route {
     }
 
     /// Whether the holder is the Studio's parent. Then the pid can't be reused until the holder
-    /// reaps it, so it and its process group are killed without further proof, and the exit code
+    /// reaps it, so it is killed without further proof, and the exit code
     /// is known. If not, the start time in the record is the only proof.
     pub fn is_parent(self) -> bool {
         self == Route::Exec

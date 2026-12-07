@@ -127,9 +127,9 @@ As on Windows, an unclean death leaves the registry and test places for the next
 
 **Logout is not a SIGTERM.** loginwindow asks apps to quit, an app may answer with a save dialog, and one that doesn't reply for 45 s aborts the logout. Background processes get a quit event and then SIGKILL [W, dated 2016: https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/Lifecycle.html]. So a hidden Studio with unsaved changes could block the person's logout, or close cleanly and write settings, or be reopened visibly at the next login [I]. The holder therefore observes `NSWorkspace.willPowerOffNotification`, posted when the user requests a logout or power-off [W: https://developer.apple.com/documentation/appkit/nsworkspace/willpoweroffnotification], and has the guard thread SIGKILL the tree at once. A cancelled logout costs the running copies. Whether the notice reaches a process with no `NSApplication`, and before Studio is asked to quit, is a spike question; real Studios stay refused until it is answered.
 
-**The kill** is SIGKILL only: the settings guard relies on a killed Studio writing nothing (studios.rs:764-766 [R]), and a polite quit could show a save dialog. On route A the holder kills its own child **unconditionally, with no proof**: it is the parent and hasn't reaped it, so neither the pid nor the process group's number can be reused [I]. So it signals the pid and the whole group. Remembered descendants outside the group, and everything on route B, need the proof of section 4. It repeats until a pass finds none, also when Studio itself is already dead. If the holder doesn't confirm within 2 s, serve kills by proof itself.
+**The kill** is SIGKILL only: the settings guard relies on a killed Studio writing nothing (studios.rs:764-766 [R]), and a polite quit could show a save dialog. On route A the holder kills its own child **unconditionally, with no proof**: it is the parent and hasn't reaped it, so neither the pid nor the process group's number can be reused [I]. So it signals the pid, but never the group (section 19). Descendants, and everything on route B, need the proof of section 4. It repeats until a pass finds none, also when Studio itself is already dead. If the holder doesn't confirm within 2 s, serve kills by proof itself.
 
-**Descendants.** macOS can't follow forks for us [S]. Every 500 ms the guard thread lists the group and walks parent pids, and remembers each child's pid and start time, so a child reparented to launchd stays in the set. A child born and reparented between two passes, and outside the group, is missed: M4 says whether Studio makes any.
+**Descendants.** macOS can't follow forks for us [S]. Every 500 ms the guard thread walks parent pids and remembers each child's pid and start time, so a child reparented to launchd stays in the set. One born and reparented between two passes is missed. Another Studio, and all below it, never counts (section 19).
 
 ### 3.3 Handover between serves
 
@@ -272,10 +272,7 @@ No code of its own. The run makes its place, calls `Studios::up`, pushes over HT
 
 Timings to watch: the 45 s boot and 30 s stuck limits depend on the plugin's `task.wait` loops, which App Nap could slow [I, M2].
 
-**Multiplayer tests** start more Studios, and Studio starts those itself, so they get neither `--background` nor gate's hidden launch. In the tree, each may show with focus before the next look, and several could trip the three-shows kill. Started through launchd, gate could neither hide nor kill them. So M1/M4 start a local server with 2 clients from a hidden Studio and watch. Until that shows all of them hidden and in the tree:
-
-- **In the tree:** the holder of a **real** Studio kills any further Studio process on sight: "multiplayer tests aren't available in Mac copies". A window can still flash, so this too needs Stephen's yes. The fake's children are left alone: the opened tests need them. If ordinary Play starts Studio processes on a Mac (M4), this can't be used.
-- **Through launchd:** gate can't enforce anything, and a sentence in the skill isn't enforcement. Real Studios then need **Stephen's explicit yes**.
+**Multiplayer tests** start more Studios, and Studio starts those itself. On a Mac gate doesn't end, hide, count or cap them (section 19): it warns once that another Studio runs under the copy. Cleaning up after a multiplayer test is given up for now; close its Studios by hand.
 
 ## 10. Module layout
 
@@ -517,7 +514,7 @@ Branch `mac-studio-phase2`; macOS 27.2, Apple silicon. gate on a Mac now uses `g
 - The first holder run moved no focus and left no entry in the list of running apps.
 - **macOS kills a program it hasn't seen before if its file is moved or deleted right after the start** (SIGKILL). Running it once first, or waiting 2 s, avoids it.
 
-**Not proven**: everything about a real Studio. Besides section 14's conditions: whether Studio holds `<file>.lock` open (section 18), logout, and a full handover between two gate versions.
+**Not proven**: everything about a real Studio. Besides section 14's conditions: logout, and a full handover between two gate versions.
 
 ## 18. Leftovers of phase 2 (12-07)
 
@@ -527,4 +524,19 @@ Branch `mac-studio-phase2`; macOS 27.2, Apple silicon. gate on a Mac now uses `g
 
 It stays if anything may hold it: another record's living Studio on the file, a command line naming the file, or a process with the lock or the file open (`proc_listpidspath`, about 50 ms each). On macOS that now also goes for `stop`, which removed it unasked.
 
-**Not proven:** whether a real Studio keeps the lock or the place file open. If it keeps neither, one that opened the copy from Finder while gate's Studio had it isn't seen, and its lock goes with gate's Studio. And while a Studio that names no place runs, `up` still refuses a leftover lock (`studio_has_file`).
+**A real Studio** keeps `<file>.lock` open and not the place file (R2, 12-07), so the open lock is what shows that the file is in use. While a Studio that names no place runs, `up` still refuses a leftover lock (`studio_has_file`).
+
+## 19. The person's Studio under a hidden one (12-07)
+
+**What R2 found** (real Studio, one run each): with a hidden copy running and no other Studio, `open -g second.rbxl` went to the copy, which started a Studio for that file as its own child (`-parentPid <copy>`), and the copy came out of hiding. `open -g -a RobloxStudio` started nothing. So a Studio under a copy may be the person's, with unsaved work.
+
+**The rule:** only with proof is a Studio child gate's, and for now none has it. `tree.rs` leaves every other Studio, and everything below it, out of the tree: no kill, no cap, no memory count, no hiding. Gate warns once per copy and serve.
+
+- **What is a Studio:** the program's name starts with `RobloxStudio`, or is the copy's own program's (the fake). One just forked still has its parent's, and one that can't be read is unknown: neither is gate's until a later look says otherwise. It is asked again right before a child is killed or hidden.
+- **The process group is no proof,** since the person's Studio inherits it. It is neither listed nor signalled any more.
+- **Nor is `GATE_STUDIO_KEY`,** inherited too. A record without a pid now means only a Studio that has the key, names the record's file, has no Studio for a parent and wasn't given `-parentPid`. Two such: gate kills neither.
+- **Old records** (no `exe`) lose their children, and only those that still hang under the living Studio come back. Old holders (wire version 1) aren't adopted: the sweep ends the holder and then judges by these rules.
+
+**The price:** multiplayer tests aren't cleaned up, and a helper whose Studio dies within half a second of starting it is left running.
+
+**Still open:** does the person's Studio quit by itself when the copy that started it is killed? How can the person's opens be kept away from the copy at all? Real Studios stay refused.
