@@ -2378,6 +2378,7 @@ end
 -- DescendantAdded adds the ones made later, until `close`. `find` then reads just those.
 local RefWalk: { [string]: any } = {
 	SLICE = 0.008, -- seconds of work before it yields
+	BEAT = HEARTBEAT_SECONDS,
 	LIMIT = 60, -- seconds before it gives up (serve gives a job 120)
 	props = {} :: { [string]: { string } },
 }
@@ -2422,7 +2423,7 @@ function RefWalk.breathe(t: { [string]: any })
 	if took > RefWalk.LIMIT then
 		error("looking through the place for references took over " .. RefWalk.LIMIT .. " s; nothing was written. Run the command again when Studio is less busy", 0)
 	end
-	if now - t.beat > HEARTBEAT_SECONDS then
+	if now - t.beat > RefWalk.BEAT then
 		post(t.session, {}, {}, {}, false, {}, {}, {})
 		t.beat = os.clock()
 	end
@@ -2600,7 +2601,7 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 				inbound[old] = {}
 			end
 		end
-		for _, x in RefWalk.find(walk, inbound) do
+		for _, x in if next(inbound) then RefWalk.find(walk, inbound) else {} do
 			table.insert(inbound[x.target], x)
 		end
 	end

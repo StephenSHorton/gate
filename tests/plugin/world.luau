@@ -94,6 +94,9 @@ do
 	}
 	-- other people's edits while the job yields: in the walk, and in the settle wait after it
 	RefWalk.SLICE = 0
+	-- ... and a slow look keeps gate serve's session alive
+	session, RefWalk.BEAT = "s", 0
+	local posts = #POSTS
 	local realWait = task.wait
 	local elsewhere = make("Part", "Elsewhere", WS)
 	local sliced, settles, born = 0, 0, nil
@@ -129,6 +132,8 @@ do
 	check(walks == 1, "replaces: one look through the place (" .. walks .. ")")
 	check(sliced > 1000 and settles > 0, "replaces: the look yields (" .. sliced .. ")")
 	check(connected == false, "replaces: it stops listening")
+	check(#POSTS > posts and session == "s", "replaces: a slow look is heard by gate serve (" .. #POSTS - posts .. ")")
+	session, RefWalk.BEAT = nil, 10
 	local now = {}
 	for _, c in inner:GetChildren() do
 		now[c.Name] = c
