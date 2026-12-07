@@ -239,11 +239,14 @@ impl Home {
         v["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("no {id} in {v}")).clone()
     }
 
-    /// This home's fake Studios, by their command lines.
+    /// This home's fake Studios and their helpers, by their command lines.
     fn fakes(&self) -> Vec<Id> {
         let root = self.dir.to_string_lossy().into_owned();
-        let all = sys::list_named(&fake_name()).unwrap();
-        all.into_iter().filter(|(_, args)| args.join(" ").contains(&root)).filter_map(|(pid, _)| sys::id_of(pid)).collect()
+        let ours = |id: &Id| {
+            let fake = sys::program(id.pid).is_some_and(|p| p.ends_with(&fake_name()) || p.ends_with(".helper"));
+            fake && sys::args_of(id.pid).is_some_and(|a| a.args.join(" ").contains(&root))
+        };
+        sys::snapshot().unwrap().procs.into_iter().map(|p| p.id).filter(ours).collect()
     }
 
     fn done(self) {
@@ -914,7 +917,7 @@ fn end(person: &[Id]) {
 fn a_studio_under_a_copy_outlives_a_stop_a_crash_and_serves_end() {
     for route in ROUTES {
         for how in ["down", "crash", "serve", "serve-term", "handover", "nobody"] {
-            let (mut home, mut t) = (Home::new(&format!("person-{how}"), route), Tidy::default());
+            let (mut home, mut t) = (Home::new(&format!("person-end-{how}"), route), Tidy::default());
             if how == "nobody" {
                 home.set("GATE_HOLD_HANDOVER_SECS", "3");
             }
@@ -969,7 +972,7 @@ fn a_studio_under_a_copy_outlives_its_holder_and_every_sweep() {
         }
         // both dead: a command's or a serve's sweep, whatever the record says
         for how in ["cli", "serve", "listed", "old", "nopid", "nomain"] {
-            let (home, mut t) = (Home::new(&format!("person-{how}"), route), Tidy::default());
+            let (home, mut t) = (Home::new(&format!("person-sweep-{how}"), route), Tidy::default());
             home.mixed("a", 0);
             let mut serve = home.serve();
             let a = home.up("a", 1);
@@ -1041,6 +1044,18 @@ fn a_studio_under_a_copy_is_warned_of_once_and_not_held_to_the_cap() {
         end(&person);
         home.done();
     }
+}
+
+/// The last check before a kill, whatever the tree said a moment ago.
+#[test]
+fn a_child_that_is_a_studio_is_never_killed() {
+    let (home, mut t) = (Home::new("person-last", "exec"), Tidy::default());
+    let id = stray(&home.copy("a", ""), &mut t);
+    assert_eq!(sys::kill_child(id, &fake_name()), Verdict::Unknown);
+    assert_spared(&[id]);
+    assert_eq!(sys::kill_child(id, "another-program"), Verdict::Ours);
+    until("a helper is killed", 5, || gone(id));
+    home.done();
 }
 
 /// Serve's own kills: one process, and all of it when the holder hangs.
