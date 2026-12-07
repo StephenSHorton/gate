@@ -37,6 +37,7 @@ local CLASS_PROPS = {
 	ObjectValue = { Value = NONE },
 	WeldConstraint = { Part0 = NONE, Part1 = NONE, Enabled = true },
 	WorldModel = { PrimaryPart = NONE },
+	Weld = { Part0 = NONE, Part1 = NONE, Enabled = true },
 }
 local IS_A = {
 	Script = { BaseScript = true, LuaSourceContainer = true },
@@ -48,6 +49,7 @@ local IS_A = {
 	UnionOperation = { BasePart = true },
 	WorldModel = { Model = true },
 	WeldConstraint = { WeldConstraint = true },
+	Weld = { JointInstance = true },
 }
 
 local Inst = {}

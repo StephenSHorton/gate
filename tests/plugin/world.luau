@@ -133,7 +133,7 @@ do
 	check(sliced > 1000 and settles > 0, "replaces: the look yields (" .. sliced .. ")")
 	check(connected == false, "replaces: it stops listening")
 	check(#POSTS > posts and session == "s", "replaces: a slow look is heard by gate serve (" .. #POSTS - posts .. ")")
-	session, RefWalk.BEAT = nil, 10
+	RefWalk.BEAT = 10
 	local now = {}
 	for _, c in inner:GetChildren() do
 		now[c.Name] = c
@@ -166,6 +166,51 @@ do
 	walks = 0
 	rs = job("apply", { merge = true, ops = { { op = "attr", gid = "u1", name = "X", value = { t = "str", v = "y" } } } })
 	check(walks == 0, "no replace: no look through the place (" .. walks .. ")")
+
+	-- a unit part welded, inside the unit, to a replaced one that main moved: the weld isn't
+	-- pointed at the replacement before the part's own CFrame is checked and set
+	CFrame = {
+		new = function(...)
+			return table.concat({ ... }, ", ")
+		end,
+	}
+	local function at(x)
+		return { t = "CF", v = { x, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 } }
+	end
+	local function text(x)
+		return table.concat(at(x).v, ", ")
+	end
+	local hub = make("MeshPart", "Hub", unit, { CFrame = text(0) }, { GateId = "hub" })
+	local arm = make("Part", "Arm", unit, { CFrame = text(5) }, { GateId = "arm" })
+	local joint = make("Weld", "Joint", unit, { Part0 = hub, Part1 = arm }, { GateId = "joint" })
+	hub.CFrame = text(100)
+	BLOBS.dock = SERIALIZE_TEXT({ unit })
+	hub.CFrame = text(0)
+	-- Studio snaps Part1 to Part0 when an enabled weld gets one
+	ON_SET = function(i, k, v)
+		if i == joint and k == "Part0" and v and joint.Enabled then
+			arm._props.CFrame = if v.CFrame == text(0) then text(5) else text(105)
+		end
+	end
+	rs = job("apply", { merge = true, blob = true, ops = { { op = "replace", gid = "hub" }, { op = "set", gid = "arm", prop = "CFrame", value = at(105), expect = at(5) } } })
+	ON_SET = nil
+	r = rs[1]
+	check(r.error == nil and r.results[1].ok and r.results[2].ok, "welded inside: both written " .. tostring(r.error or r.results[2].reason))
+	check(arm.CFrame == text(105) and joint.Part0 ~= hub and joint.Part0 == unit:FindFirstChild("Hub") and joint.Part0.CFrame == text(100), "welded inside: the weld ends on the replacement")
+
+	-- Gate turned off during the look: nothing is written
+	local kept = unit:FindFirstChild("Hub")
+	task.wait = function(s)
+		session = nil
+		return realWait(s)
+	end
+	rs = job("apply", { merge = true, blob = true, ops = { { op = "replace", gid = "hub" } } })
+	task.wait = realWait
+	check(string.find(rs[1].error or "", "Gate was turned off", 1, true) ~= nil and rs[1].written == nil and kept.Parent == unit and connected == false, "turned off: nothing written " .. tostring(rs[1].error))
+	-- ... also when it happens before a unit of a job that needs no look
+	rs = job("apply", { merge = true, ops = { { op = "attr", gid = "hub", name = "Y", value = { t = "str", v = "y" } } } })
+	check(string.find(rs[1].error or "", "Gate was turned off", 1, true) ~= nil and kept:GetAttribute("Y") == nil, "turned off: no look either")
+	session = "s"
 
 	-- a look that takes too long writes nothing
 	RefWalk.LIMIT = -1

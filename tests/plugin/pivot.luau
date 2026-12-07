@@ -4,6 +4,7 @@
 do
 	local WS = game:GetService("Workspace")
 	rawset(game, "PlaceId", 1)
+	session = "s"
 	game:GetService("CollectionService")._extra.GetTagged = function(_, tag)
 		local out = {}
 		for _, d in game:GetDescendants() do

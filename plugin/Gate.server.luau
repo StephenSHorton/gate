@@ -2412,6 +2412,13 @@ function RefWalk.propsOf(d: Instance): { string }
 	return list
 end
 
+-- Errors once Gate was turned off, or lost the session a job came from, while the job yielded.
+function RefWalk.connected(forSession: string)
+	if session ~= forSession then
+		error("Gate was turned off or lost gate serve meanwhile, so this wasn't written", 0)
+	end
+end
+
 -- Yields when the slice is used up. A long look (a Studio running slowly) takes bigger slices,
 -- and keeps the session alive: the poll loop waits for the job.
 function RefWalk.breathe(t: { [string]: any })
@@ -2428,6 +2435,7 @@ function RefWalk.breathe(t: { [string]: any })
 		t.beat = os.clock()
 	end
 	task.wait()
+	RefWalk.connected(t.session)
 	t.slice = os.clock()
 end
 
@@ -2624,7 +2632,13 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			end
 		end
 		for _, x in if next(inbound) then RefWalk.find(walk, inbound) else {} do
-			table.insert(inbound[x.target], x)
+			-- the unit's own joints wait for the loop at the end: pointed at a moved replacement
+			-- before the assembly sets, an enabled one drags its other part there
+			local d = x.holder
+			local joint = d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint")
+			if not (joint and d:IsDescendantOf(root)) then
+				table.insert(inbound[x.target], x)
+			end
 		end
 	end
 	local function track(i: Instance)
@@ -3459,7 +3473,12 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 			if shared and kind == "apply" and not (u.insertUnit or u.whole or u.refsOnly or u.merge or u.pivotMerge) then
 				ok, r = false, "gate land lands whole units or merges"
 			else
-				ok, r = pcall(worldUnit, forSession, job, kind, u, shared, st)
+				ok, r = pcall(function()
+					if shared and kind == "apply" then
+						RefWalk.connected(forSession)
+					end
+					return worldUnit(forSession, job, kind, u, shared, st)
+				end)
 			end
 			if ok then
 				results[k] = r
