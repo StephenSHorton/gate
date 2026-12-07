@@ -1510,7 +1510,7 @@ fn regen_wait_ms() -> u64 {
 /// Whether a land wrote into the place: code ops applied, or world units written.
 fn land_wrote(merged: &Value) -> bool {
     let written = |u: &Value| {
-        matches!(u["state"].as_str(), Some("inserted" | "replaced" | "merged" | "unstamped" | "changedDuringLand" | "contended")) || u["applied"].as_u64().unwrap_or(0) > 0
+        matches!(u["state"].as_str(), Some("inserted" | "replaced" | "merged" | "unstamped" | "changedDuringLand" | "contended" | "unknown")) || u["applied"].as_u64().unwrap_or(0) > 0
     };
     merged["applied"].as_u64().unwrap_or(0) > 0 || merged["world"]["units"].as_array().into_iter().flatten().any(written)
 }
@@ -1989,19 +1989,20 @@ fn land(a: &LandArgs) {
                 land_end(jm, merged, 2, Some(&why), started);
             }
         }
-        match gate::world::land::write_world(&wctx, plan, &units, &stamps) {
-            Ok(o) => {
-                merged["world"]["units"] = json!(o.units);
-                for w in o.warnings {
-                    if !jm {
-                        eprintln!("gate: WARNING: {w}");
-                    }
-                    merged["warnings"].as_array_mut().unwrap().push(json!(w));
-                }
-                new_stamps = o.stamps;
-                world_code = o.code;
+        let o = gate::world::land::write_world(&wctx, plan, &units, &stamps);
+        merged["world"]["units"] = json!(o.units);
+        for w in o.warnings {
+            if !jm {
+                eprintln!("gate: WARNING: {w}");
             }
-            Err(e) => world_err = Some(e),
+            merged["warnings"].as_array_mut().unwrap().push(json!(w));
+        }
+        new_stamps = o.stamps;
+        world_code = o.code;
+        if let Some(e) = o.error {
+            // not the code push's "done", whatever the record step below says
+            merged["state"] = json!("failed");
+            world_err = Some(format!("{e} (under world.units: `unknown` units may have been written or not)"));
         }
     }
     new_stamps.retain(|id, _| a.code_only || units.iter().any(|o| &o.decl.id == id));
@@ -2083,13 +2084,14 @@ fn land(a: &LandArgs) {
         {"op": "landRecord", "name": &landed_name, "expect": raw_record, "value": value, "lease": &lease_name, "landId": &land_id},
         {"op": "landRelease", "name": &lease_name, "landId": &land_id},
     ]);
+    let also = world_err.as_ref().map(|e| format!(". Before that the world units failed: {e}")).unwrap_or_default();
     let res = match record_job(a.port, place, &ops) {
         Ok(r) => r,
-        Err(e) => land_end(jm, merged, 1, Some(&format!("pushed, but couldn't record the land in the place: {e}. Run gate land again")), started),
+        Err(e) => land_end(jm, merged, 1, Some(&format!("pushed, but couldn't record the land in the place: {e}. Run gate land again{also}")), started),
     };
     if res[0]["ok"] != true {
         let why = format!(
-            "pushed, but couldn't record the land in the place ({}: now {}); another land got in. Run gate land again: it re-checks against that land",
+            "pushed, but couldn't record the land in the place ({}: now {}); another land got in. Run gate land again: it re-checks against that land{also}",
             res[0]["reason"].as_str().unwrap_or("?"),
             res[0]["value"].as_str().unwrap_or("nothing")
         );
@@ -2122,7 +2124,7 @@ fn land(a: &LandArgs) {
     }
     // 9. land_end repairs the ProceduralModels Team Create doubled (`regen_after_land`).
     if let Some(e) = world_err {
-        let why = format!("landed and recorded the code, but not the world units: {e}. Land again: it reads and merges them again");
+        let why = format!("landed and recorded the code, but not every world unit: {e}. Land again: it reads and merges them again");
         land_end(jm, merged, 1, Some(&why), started);
     }
     if world_code != 0 {

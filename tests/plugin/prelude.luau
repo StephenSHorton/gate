@@ -13,6 +13,9 @@ function Signal:Connect()
 end
 function Signal:Wait() end
 
+-- A property whose default is nil (a nil can't be listed).
+NONE = {}
+
 -- Properties each class has, with defaults; reading any other member errors, as in Studio.
 local CLASS_PROPS = {
 	Folder = {},
@@ -30,6 +33,10 @@ local CLASS_PROPS = {
 	LocalScript = { Source = "", Enabled = true, Disabled = false },
 	ModuleScript = { Source = "" },
 	LocalizationTable = { SourceLocaleId = "en-us" },
+	UnionOperation = { Anchored = false },
+	ObjectValue = { Value = NONE },
+	WeldConstraint = { Part0 = NONE, Part1 = NONE, Enabled = true },
+	WorldModel = { PrimaryPart = NONE },
 }
 local IS_A = {
 	Script = { BaseScript = true, LuaSourceContainer = true },
@@ -38,6 +45,9 @@ local IS_A = {
 	Part = { BasePart = true },
 	ProceduralModel = { Model = true },
 	MeshPart = { BasePart = true },
+	UnionOperation = { BasePart = true },
+	WorldModel = { Model = true },
+	WeldConstraint = { WeldConstraint = true },
 }
 
 local Inst = {}
@@ -204,13 +214,29 @@ local function newInst(class: string, service: boolean?)
 	local cp = CLASS_PROPS[class]
 	if cp then
 		for k, v in cp do
-			i._props[k] = v
+			if v ~= NONE then
+				i._props[k] = v
+			end
 		end
 	elseif not service and class ~= "DataModel" then
 		error("Unable to create an Instance of type \"" .. class .. "\"")
 	end
 	instances[i] = true
 	return i
+end
+
+methods.Archivable = true
+-- References keep pointing where the original's do (Studio re-points the ones inside the copy).
+function methods:Clone()
+	local c = newInst(rawget(self, "ClassName"))
+	rawset(c, "Name", rawget(self, "Name"))
+	rawset(c, "_props", table.clone(self._props))
+	rawset(c, "_attrs", table.clone(self._attrs))
+	rawset(c, "_tags", table.clone(self._tags))
+	for _, k in self._children do
+		setParent(k:Clone(), c)
+	end
+	return c
 end
 
 Instance = {
@@ -351,6 +377,7 @@ end
 
 game = newInst("DataModel")
 rawset(game, "PlaceId", 0)
+game._extra.DescendantAdded = Signal.new()
 local function service(name: string)
 	local s = game:FindFirstChild(name)
 	if not s then

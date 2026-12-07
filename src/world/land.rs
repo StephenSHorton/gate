@@ -34,7 +34,7 @@
 //!   instance.
 //! - **Derived subtrees** (`GeneratedFolder` under `ProceduralModel`) never count.
 
-use super::cli::{apply_job, fetch_blob, op_words, result_for, results, run_job, Applied, Work};
+use super::cli::{apply_job, fetch_blob, op_words, result_for, results, run_job, Applied, JobError, Work};
 use super::diff::changes;
 use super::files::{parse_joints, parse_refs, parse_units, Joint, OutRef, UnitDecl};
 use super::merge::{merge, read_back, Conflict, Merge};
@@ -221,8 +221,10 @@ pub struct LandCtx<'a> {
 
 /// What the world part did: one JSON object per unit, the stamps to record (all of them, the
 /// untouched ones carried over), warnings, and the exit code it asks for (0, or 2 when a unit
-/// was refused or not applied).
+/// was refused or not applied, 1 with `error`).
 pub struct Outcome {
+    /// A world job that gave no report (the units say which: `unknown` or `notApplied`).
+    pub error: Option<String>,
     pub units: Vec<Value>,
     pub stamps: Stamps,
     pub warnings: Vec<String>,
@@ -727,13 +729,22 @@ fn changed_since_read(a: &Applied) -> bool {
 
 /// Writes what `plan` decided (units it refuses are left alone: the caller only gets here with
 /// none, or with `--partial`). `units` are every declared unit in main (for references into a
-/// replaced one), `stamps` what the record holds now. An apply job that never reported ends the
-/// land with exit 1 (whether it wrote is unknown then).
-pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Stamps) -> Result<Outcome, String> {
-    let mut out = Outcome { units: vec![], stamps: stamps.clone(), warnings: vec![], code: 0 };
+/// replaced one), `stamps` what the record holds now. An apply job that never reported leaves its
+/// units `unknown` (their old stamps stay) and sets `error`: the land exits 1.
+pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Stamps) -> Outcome {
+    let mut out = Outcome { error: None, units: vec![], stamps: stamps.clone(), warnings: vec![], code: 0 };
     if plan.order.is_empty() {
-        return Ok(out);
+        return out;
     }
+    // units whose job gave no report: (state, why)
+    let mut lost: BTreeMap<String, (&str, String)> = BTreeMap::new();
+    let no_report = |e: JobError| {
+        if e.may_have_run {
+            ("unknown", format!("{}. Whether the shared Studio wrote this is unknown: it may have written all, some or none of it, and may still. Look at it in Studio, then land again: that reads it again and merges from the last stamp", e.error))
+        } else {
+            ("notApplied", format!("{}. Nothing of it was written; land again", e.error))
+        }
+    };
     let target = json!({"place": c.place, "shared": true, "gate": env!("CARGO_PKG_VERSION")});
     let unit = |id: &str| units.iter().find(|u| u.decl.id == id).unwrap();
     let mut work: Vec<Work> = vec![];
@@ -767,7 +778,12 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
     let mut applied = if !work.iter().any(|w| w.spec["refsOnly"] != true) {
         BTreeMap::new()
     } else {
-        apply_job(c.port, &target, "apply", &work).map_err(|e| format!("{e}. Whether the shared Studio wrote the units is unknown (it may still): the next land reads them again and merges from the last stamps"))?
+        apply_job(c.port, &target, "apply", &work).unwrap_or_else(|e| {
+            out.error = Some(e.error.clone());
+            let why = no_report(e);
+            lost.extend(work.iter().filter(|w| w.spec["refsOnly"] != true).map(|w| (w.spec["id"].as_str().unwrap_or("").to_string(), why.clone())));
+            BTreeMap::new()
+        })
     };
     // a unit someone changed between the plan's read and the write: read and plan it once more
     let retry: Vec<String> = plan.order.iter().filter(|id| matches!(plan.decided.get(*id), Some(Decision::Merge(_))) && applied.get(*id).is_some_and(changed_since_read)).cloned().collect();
@@ -782,19 +798,39 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                 (unit(id), removes)
             })
             .collect();
-        let lives = read_units(c, &list)?;
-        let mut again = vec![];
-        for id in &retry {
-            let d = decide(c, unit(id), &plan.ours[id].1, &lives[id], stamps.get(id).filter(|s| s.path == unit(id).decl.path), &mut plan.fetched)?;
-            if let Some(w) = work_for(unit(id), &d, &plan.ours[id].0, c.settle) {
-                again.push(w);
+        // (read and decided for all of them before any is written)
+        let planned = read_units(c, &list).and_then(|lives| {
+            let mut l = vec![];
+            for id in &retry {
+                l.push(decide(c, unit(id), &plan.ours[id].1, &lives[id], stamps.get(id).filter(|s| s.path == unit(id).decl.path), &mut plan.fetched)?);
             }
-            plan.decided.insert(id.clone(), d);
-            applied.remove(id);
-        }
-        if !again.is_empty() {
-            let second = apply_job(c.port, &target, "apply", &again).map_err(|e| format!("{e}. Whether the shared Studio wrote the units is unknown (it may still): land again"))?;
-            applied.extend(second);
+            Ok(l)
+        });
+        match planned {
+            Ok(l) => {
+                let mut again = vec![];
+                for (id, d) in retry.iter().zip(l) {
+                    again.extend(work_for(unit(id), &d, &plan.ours[id].0, c.settle));
+                    plan.decided.insert(id.clone(), d);
+                    applied.remove(id);
+                }
+                if !again.is_empty() {
+                    match apply_job(c.port, &target, "apply", &again) {
+                        Ok(second) => applied.extend(second),
+                        Err(e) => {
+                            out.error = Some(e.error.clone());
+                            let why = no_report(e);
+                            lost.extend(again.iter().map(|w| (w.spec["id"].as_str().unwrap_or("").to_string(), why.clone())));
+                        }
+                    }
+                }
+            }
+            // the first job left them alone (they had changed), so nothing of them was written
+            Err(error) => {
+                out.error = Some(error.clone());
+                let why = no_report(JobError { error, may_have_run: false });
+                lost.extend(retry.iter().map(|id| (id.clone(), why.clone())));
+            }
         }
     }
     for w in work.iter().filter(|w| w.spec["refsOnly"] == true) {
@@ -839,6 +875,12 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                     _ => "merged",
                 };
                 v.as_object_mut().unwrap().remove("action");
+                if let Some((state, why)) = lost.get(id) {
+                    v["state"] = json!(state);
+                    v["error"] = json!(why);
+                    out.units.push(v);
+                    continue;
+                }
                 let Some(a) = applied.get(id) else {
                     v["state"] = json!("notApplied");
                     v["error"] = json!("the plugin didn't report this unit; land again");
@@ -951,7 +993,10 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
     if out.units.iter().any(|u| matches!(u["state"].as_str(), Some("refused" | "notApplied" | "unstamped" | "changedDuringLand" | "contended"))) {
         out.code = 2;
     }
-    Ok(out)
+    if out.error.is_some() {
+        out.code = 1;
+    }
+    out
 }
 
 /// The world part of a land in words (text mode).
@@ -962,6 +1007,7 @@ pub fn text(units: &[Value]) -> String {
         let state = u["state"].as_str().unwrap_or("?");
         let words = match (state, u["action"].as_str()) {
             ("planned", Some(a)) => format!("would {a}"),
+            ("unknown", _) => "unknown whether it was written".to_string(),
             ("alreadyThere", _) => "already holds main's changes (stamped)".to_string(),
             (s, _) => s.to_string(),
         };

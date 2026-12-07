@@ -193,6 +193,9 @@ struct Place {
     /// Run once at the next apply job, before its checks: a person editing between gate's read
     /// and its write.
     before_apply: Vec<Hook>,
+    /// The plugin dies in the next apply job (after `before_apply`), never reports it, and Studio
+    /// comes back with a new session.
+    lose_apply: bool,
     /// Run once after the next whole-unit write, before the settled serialization: a person
     /// editing while gate reads the unit back.
     after_write: Vec<Hook>,
@@ -661,6 +664,7 @@ impl Place {
             stamps: BTreeMap::new(),
             gone: HashMap::new(),
             before_apply: vec![],
+            lose_apply: false,
             after_write: vec![],
             fail_finish: false,
             garble: HashSet::new(),
@@ -1420,7 +1424,7 @@ impl Plugin {
 
     fn run_with(base: &str, session: &str, place: Arc<Mutex<Place>>, attrs: Option<Attrs>) -> Plugin {
         let stop = Arc::new(AtomicBool::new(false));
-        let (base, session, st) = (base.to_string(), session.to_string(), stop.clone());
+        let (base, mut session, st) = (base.to_string(), session.to_string(), stop.clone());
         let handle = std::thread::spawn(move || {
             while !st.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(30));
@@ -1451,6 +1455,14 @@ impl Plugin {
                 if let Some(w) = out.get("world") {
                     // as the plugin: shared jobs only in the real place, copy jobs only in copies
                     assert_eq!(w["shared"] == true, attrs.is_some(), "a world job in the wrong kind of place: {out}");
+                }
+                if out["world"]["kind"] == "apply" && std::mem::take(&mut place.lock().unwrap().lose_apply) {
+                    let hooks = std::mem::take(&mut place.lock().unwrap().before_apply);
+                    for h in hooks {
+                        h(&mut place.lock().unwrap());
+                    }
+                    session = connect_base(&base, attrs.as_ref().unwrap(), "PC-A", &["test", "world", "worldLand", "regen"]);
+                    continue;
                 }
                 let results: Vec<Value> = match out.get("world") {
                     Some(w) => world_job(&base, &session, job, w, &place),
@@ -1867,12 +1879,16 @@ fn connect_place(r: &Running, attrs: &Attrs, machine: &str) -> String {
 }
 
 fn connect_place_with(r: &Running, attrs: &Attrs, machine: &str, features: &[&str]) -> String {
+    connect_base(&r.base, attrs, machine, features)
+}
+
+fn connect_base(base: &str, attrs: &Attrs, machine: &str, features: &[&str]) -> String {
     let ga = json!(attrs.lock().unwrap().clone());
     let b = json!({"protocol": gate::PROTOCOL, "placeId": 1, "placeName": "Shared", "userId": 7, "client": format!("studio-{machine}"), "features": features, "gateAttrs": ga});
-    let (code, v) = post(&r.base, "/gate/begin", b);
+    let (code, v) = post(base, "/gate/begin", b);
     assert_eq!(code, 200, "{v}");
     let s = v["session"].as_str().unwrap().to_string();
-    let (code, v) = post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    let (code, v) = post(base, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
     assert_eq!(code, 200, "{v}");
     s
 }
@@ -2415,6 +2431,45 @@ fn edits_racing_a_land_are_never_stamped_as_gates() {
     let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("changedDuringLand")), "{v}");
     assert!(unit_state(&v, "shelf")["changes"].to_string().contains("Anchored true -> false"), "{v}");
+}
+
+#[test]
+fn a_land_whose_world_write_is_never_reported_says_unknown() {
+    let home = temp_home("land-lost");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+    let stamp = record(&attrs)["world"]["units"]["shelf"].clone();
+    std::fs::write(repo.join("out/A.luau"), "return 'lost'
+").unwrap();
+    sign_change(&r, &repo, &copy, [1, 2, 3]);
+    let main = git(&repo, &["rev-parse", "main"]).trim().to_string();
+
+    // first with code in the same land, the plugin dying before it wrote; then units only, dying
+    // after it wrote: gate can't tell which, and never says done or planned
+    for units_only in [false, true] {
+        let mut p = shared.lock().unwrap();
+        p.lose_apply = true;
+        if units_only {
+            p.before_apply.push(Box::new(|p: &mut Place| p.set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(1, 2, 3)))));
+        }
+        drop(p);
+        let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+        assert!(!shared.lock().unwrap().lose_apply, "the plugin never got the apply job: {v}");
+        assert_eq!((code, v["state"].as_str(), unit_state(&v, "shelf")["state"].as_str()), (1, Some("failed"), Some("unknown")), "{v}");
+        assert!(unit_state(&v, "shelf")["error"].as_str().unwrap().contains("unknown"), "{v}");
+        assert!(v["error"].as_str().unwrap().contains("not every world unit"), "{v}");
+        assert_eq!((v["landed"].as_str(), v["codeAlreadyLanded"].as_bool()), (Some(main.as_str()), Some(units_only)), "{v}");
+        assert_eq!(record(&attrs)["world"]["units"]["shelf"], stamp, "the old stamp stays");
+    }
+
+    // the next land reads it again
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, v["state"].as_str(), unit_state(&v, "shelf")["state"].as_str()), (0, Some("done"), Some("alreadyThere")), "{v}");
 }
 
 #[test]
