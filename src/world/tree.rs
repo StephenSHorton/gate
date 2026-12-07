@@ -30,6 +30,19 @@ pub fn derived_root(parent_class: &str, class: &str) -> bool {
     DERIVED.iter().any(|(p, c)| *p == parent_class && *c == class)
 }
 
+/// Properties of a `Model` (and its subclasses) the engine keeps for itself: the mesh it draws a
+/// far model with, and where that mesh is. No plugin can read or set them, `ModelMeshCFrame` adds
+/// up every `PivotTo` the model ever had, and the rest is rebuilt from the parts, so they are no
+/// one's edit: merges, plans and change lists leave them out. [`Tree::fingerprint`] (which lands
+/// stamp) keeps them; [`Tree::same_content`] doesn't.
+pub const CACHES: &[&str] = &["ModelMeshCFrame", "ModelMeshData", "ModelMeshSize", "SlimHash", "SlimNormalizationData"];
+
+/// Whether a property is one of the engine's [`CACHES`] (no other class has properties of these
+/// names).
+pub fn is_cache(prop: &str) -> bool {
+    CACHES.contains(&prop)
+}
+
 /// One instance of a unit.
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -270,6 +283,17 @@ impl Tree {
     /// derived subtrees (or in packing) have the same fingerprint. It is what a land stamps and
     /// compares, never the bytes.
     pub fn fingerprint(&self) -> String {
+        self.digest(true)
+    }
+
+    /// Whether two units hold the same: as the fingerprints say, the engine's [`CACHES`] aside.
+    /// (Never stored: stamps hold fingerprints.)
+    pub fn same_content(&self, other: &Tree) -> bool {
+        self.digest(false) == other.digest(false)
+    }
+
+    /// The hash behind [`fingerprint`](Tree::fingerprint), with or without the [`CACHES`].
+    fn digest(&self, caches: bool) -> String {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         let mut line = |s: String| {
@@ -285,7 +309,7 @@ impl Tree {
                 continue;
             }
             line(format!("node {:?} {:?} {:?}", self.path(i), n.class, n.gid));
-            for (k, v) in &n.props {
+            for (k, v) in n.props.iter().filter(|(k, _)| caches || !is_cache(k)) {
                 line(format!("p {k:?} {}", value(v)));
             }
             for (k, v) in &n.attrs {
@@ -294,7 +318,7 @@ impl Tree {
             line(format!("t {:?}", n.tags));
         }
         let outside: BTreeSet<&str> = self.nodes.iter().filter(|n| !n.derived).map(|n| n.class.as_str()).collect();
-        for o in self.opaque.iter().filter(|o| outside.contains(o.class.as_str())) {
+        for o in self.opaque.iter().filter(|o| outside.contains(o.class.as_str()) && (caches || !is_cache(&o.prop))) {
             line(format!("o {:?} {:?} {} {}", o.class, o.prop, o.ty, o.sha));
         }
         super::rbxm::hex(&h.finalize())
@@ -393,6 +417,25 @@ mod tests {
         // a real edit still shows
         let d = Tree::read(&unit_with(3, 0.0, 8.0, true)).unwrap();
         assert_ne!(a.fingerprint(), d.fingerprint());
+    }
+
+    #[test]
+    fn a_models_engine_caches_are_no_change() {
+        let b = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pivot/root0.rbxm")).unwrap();
+        let a = Tree::read(&b).unwrap();
+        let mut c = a.clone();
+        c.nodes[0].props.insert("ModelMeshCFrame".into(), Variant::CFrame(CFrame::new(Vector3::new(7.0, 0.0, 0.0), Matrix3::identity())));
+        c.hash = "another".into();
+        c.opaque.push(Opaque { class: "ProceduralModel".into(), prop: "SlimHash".into(), ty: 1, sha: "x".into() });
+        // the stamp's fingerprint keeps them (stamps from before still match), nothing else does
+        assert_ne!(a.fingerprint(), c.fingerprint());
+        assert!(a.same_content(&c));
+        assert!(changes(&a.pruned(), &c.pruned()).is_empty(), "{:?}", changes(&a.pruned(), &c.pruned()));
+        assert_eq!(crate::world::diff::plan(&a.pruned(), &c.pruned()), Default::default());
+        // a real change still shows
+        c.nodes[0].props.insert("WorldPivotData".into(), Variant::OptionalCFrame(None));
+        assert!(!a.same_content(&c));
+        assert_eq!(changes(&a.pruned(), &c.pruned()).len(), 1);
     }
 
     #[test]

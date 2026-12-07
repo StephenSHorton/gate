@@ -277,9 +277,9 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             Some((_, t)) => changes(&t.pruned(), &tree.pruned()),
             None => vec![json!({"kind": "added", "text": format!("{} [{}]: new unit, {} instances", tree.path(0), tree.nodes[0].class, tree.nodes.len())})],
         };
-        // the same bytes, or the same unit outside what Studio regenerates (derived subtrees,
-        // references into them): the file stays as it is, so a pull of an untouched unit is quiet
-        let same = old.as_ref().is_some_and(|(b, t)| *b == bytes || t.fingerprint() == tree.fingerprint());
+        // the same bytes, or the same unit outside what Studio makes itself (derived subtrees,
+        // references into them, a model's mesh caches): the file stays as it is, so a pull of an untouched unit is quiet
+        let same = old.as_ref().is_some_and(|(b, t)| *b == bytes || t.same_content(&tree));
         // references to outside the unit came out nil in the bytes: the plugin listed them
         let refs: Vec<OutRef> = match r.get("refs") {
             Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's references for {} didn't read ({e}); run gate plugin install", u.id))?,
@@ -597,7 +597,7 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
             }
             let live_bytes = live.bytes.clone().unwrap_or_default();
             let lt = Tree::read(&live_bytes).map_err(|e| format!("the copy's serialization of {} didn't read: {e}", u.id))?;
-            if lt.hash == ours.hash || lt.fingerprint() == ours.fingerprint() {
+            if lt.hash == ours.hash || lt.same_content(&ours) {
                 units.push(json!({"id": u.id, "state": "unchanged", "ops": 0}));
                 continue;
             }
@@ -694,12 +694,12 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
     run().unwrap_or_else(|e| Out::err(1, e))
 }
 
-/// Same unit, as far as the hash goes (packing aside) or, failing that, the fingerprint
-/// (derived subtrees aside).
+/// Same unit, as far as the hash goes (packing aside) or, failing that, its content (derived
+/// subtrees and the engine's caches aside).
 pub(crate) fn same_unit(a: &[u8], b: &[u8]) -> bool {
     a == b
         || matches!((super::rbxm::unpacked_hash(a), super::rbxm::unpacked_hash(b)), (Ok(x), Ok(y)) if x == y)
-        || matches!((Tree::read(a), Tree::read(b)), (Ok(x), Ok(y)) if x.fingerprint() == y.fingerprint())
+        || matches!((Tree::read(a), Tree::read(b)), (Ok(x), Ok(y)) if x.same_content(&y))
 }
 
 pub(crate) struct Applied {
@@ -797,6 +797,7 @@ pub(crate) fn op_words(o: &Value) -> String {
         "replace" => format!("replace {path} [{}] (a property ops can't set differs)", o["class"].as_str().unwrap_or("")),
         "set" => format!("set {gid}.{}", o["prop"].as_str().unwrap_or("?")),
         "attr" => format!("set attribute {gid}@{}", o["name"].as_str().unwrap_or("?")),
+        "pivot" => format!("move {path} (its pivot, and what it generated with it)"),
         "tags" => format!("set tags of {gid} to {}", o["value"]),
         "pair" => format!("give {path} (added by hand in the shared place too) main's id {gid}"),
         other => format!("{other} {path}"),
@@ -835,7 +836,7 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
                 (Some((_, ft)), Some(l)) => {
                     let lt = Tree::read(l.bytes.as_deref().unwrap_or_default()).map_err(|e| format!("the copy's serialization of {} didn't read: {e}", u.id))?;
                     v["copy"] = json!({"bytes": l.bytes.as_ref().map(Vec::len), "hash": lt.hash, "instances": lt.nodes.len()});
-                    if lt.hash == ft.hash || lt.fingerprint() == ft.fingerprint() {
+                    if lt.hash == ft.hash || lt.same_content(ft) {
                         "clean"
                     } else {
                         v["changes"] = json!(texts(&changes(&ft.pruned(), &lt.pruned())));

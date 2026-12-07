@@ -16,9 +16,14 @@
 //! - **Deleted in ours:** deleted only when the live instance and everything under it is as base
 //!   left it (no person's edit, no instance a person added under it); else refused.
 //! - **Changed in ours, deleted live:** refused, never resurrected.
+//! - **A moved model:** `WorldPivotData` is how a `Model`'s scriptable `WorldPivot` serializes, so
+//!   it lands as a `set` of `WorldPivot` (which moves nothing: the parts' `CFrame`s are their own
+//!   ops). On a `ProceduralModel` it lands as a `pivot` op, which moves what the model generated
+//!   too. The engine's caches (`tree::CACHES`) are never compared.
 //! - **A property a plugin can't set** (or one in a chunk gate can't decode, compared by its
 //!   bytes): delivered by `replace` (ours' instance, the live children moved across), only when
-//!   the live instance equals base's in everything.
+//!   the live instance equals base's in everything. Never the unit's root: that refuses, and only
+//!   `--replace` lands it.
 //! - **Duplicate ids in live** (Ctrl+D, copy-paste): refused by path, never guessed (the plugin
 //!   finds instances by id, so an op on a duplicated id could land on the copy).
 //!
@@ -28,7 +33,7 @@
 //! deleted live.
 
 use super::text::{enum_of, words};
-use super::tree::{same_value, Tree};
+use super::tree::{is_cache, same_value, Tree, DERIVED};
 use super::value::{encode, settable};
 use rbx_dom_weak::types::Variant;
 use serde::Serialize;
@@ -47,18 +52,26 @@ pub struct Conflict {
     pub ours: String,
     pub live: String,
     pub text: String,
+    /// Not a clash over a value: gate can't write this to the instance in place, so only
+    /// `--replace <unit>` lands it (`--take-ours` doesn't).
+    #[serde(rename = "needsReplace", skip_serializing_if = "std::ops::Not::not")]
+    pub needs_replace: bool,
 }
+
+/// How a `Model`'s `WorldPivot` is named in its serialization (an `OptionalCFrame`: none while
+/// nothing ever set it).
+const PIVOT: &str = "WorldPivotData";
 
 /// What a land does to one unit.
 #[derive(Debug, Default)]
 pub struct Merge {
     /// In the order the plugin applies them: `pair`, `insert`, `move`, `replace`, `set` /
-    /// `attr` / `tags`, `delete` (the plugin writes a unit's assembly sets together).
+    /// `pivot` / `attr` / `tags`, `delete` (the plugin writes a unit's assembly sets together).
     pub ops: Vec<Value>,
     pub conflicts: Vec<Conflict>,
     /// Live edits the merge keeps, in words (a combination nobody tested in a copy).
     pub kept: Vec<String>,
-    /// `(gid, key)` of every value a `set`, `attr` or `tags` op writes: read back after the
+    /// `(gid, key)` of every value a `set`, `pivot`, `attr` or `tags` op writes: read back after the
     /// settle wait (`contended`).
     pub written: Vec<(String, String)>,
     /// Instances `delete` or `replace` takes away: the plugin scans the place for references
@@ -123,14 +136,15 @@ fn key_words(t: &Tree, i: usize, key: &str) -> String {
     }
 }
 
-/// Every key two nodes carry between them: `Name`, the properties, `@attributes`, `Tags`.
+/// Every key two nodes carry between them: `Name`, the properties (the engine's caches aside),
+/// `@attributes`, `Tags`.
 fn keys(a: &Tree, ai: usize, b: &Tree, bi: usize, c: Option<(&Tree, usize)>) -> Vec<String> {
     let mut k: BTreeSet<String> = BTreeSet::new();
     k.insert("Name".into());
     k.insert("Tags".into());
     for (t, i) in [(a, ai), (b, bi)].into_iter().chain(c) {
         let n = &t.nodes[i];
-        k.extend(n.props.keys().cloned());
+        k.extend(n.props.keys().filter(|k| !is_cache(k)).cloned());
         k.extend(n.attrs.keys().map(|a| format!("@{a}")));
     }
     k.into_iter().collect()
@@ -160,11 +174,11 @@ fn node_diff(a: &Tree, ai: usize, b: &Tree, bi: usize, opaque: &HashSet<String>)
     out
 }
 
-/// Classes whose opaque chunk differs between two trees.
+/// Classes whose opaque chunk differs between two trees (the engine's caches aside).
 fn opaque_changed(a: &Tree, b: &Tree) -> HashSet<String> {
     let ka: HashMap<(&str, &str), &str> = a.opaque.iter().map(|o| ((o.class.as_str(), o.prop.as_str()), o.sha.as_str())).collect();
     let kb: HashMap<(&str, &str), &str> = b.opaque.iter().map(|o| ((o.class.as_str(), o.prop.as_str()), o.sha.as_str())).collect();
-    ka.keys().chain(kb.keys()).filter(|k| ka.get(*k) != kb.get(*k)).map(|k| k.0.to_string()).collect()
+    ka.keys().chain(kb.keys()).filter(|k| !is_cache(k.1) && ka.get(*k) != kb.get(*k)).map(|k| k.0.to_string()).collect()
 }
 
 struct Cx<'a> {
@@ -194,7 +208,7 @@ impl Cx<'_> {
         let g = gid(self.ours, i).to_string();
         let what = prop.map(|p| format!(" {p}")).unwrap_or_default();
         let text = format!("{path} ({g}){what}: base {base} / main {ours} / live {live}");
-        m.conflicts.push(Conflict { gid: g, path, prop: prop.map(String::from), base, ours, live, text });
+        m.conflicts.push(Conflict { gid: g, path, prop: prop.map(String::from), base, ours, live, text, needs_replace: false });
     }
 
     /// Ours' node `i` against live node `l` (and base node `b`, when base has it).
@@ -285,14 +299,12 @@ impl Cx<'_> {
         }
         // replace: ours' instance whole, only over a live instance base left as it was
         if i == 0 {
-            self.conflict(
-                m,
-                i,
-                None,
-                String::new(),
-                format!("{} (the unit's root itself can't be replaced per instance; `gate land --replace <unit>` lands the unit whole, with the person's yes)", why_replace.join(", ")),
-                String::new(),
-            );
+            let why = why_replace.join(", ");
+            let edits = b.map(|b| self.lost_edits(i, b, l)).unwrap_or_default();
+            let as_left = "(as the last land left it)".to_string();
+            let live = if edits.is_empty() { as_left.clone() } else { format!("changed since ({})", edits.join("; ")) };
+            let text = format!("{path} ({g}): main changed {why}, which gate can't write to the unit's root in place; live {live}");
+            m.conflicts.push(Conflict { gid: g, path, prop: None, base: as_left, ours: why, live, text, needs_replace: true });
             return;
         }
         let live_edits = match b {
@@ -363,6 +375,20 @@ impl Cx<'_> {
             let expect = enc(live.nodes[l].attrs.get(a), live)?;
             return Some(json!({"op": "attr", "gid": g, "name": a, "value": value, "expect": expect, "path": ours.path(i)}));
         }
+        if k == PIVOT {
+            // set through WorldPivot; nothing sets it back to none
+            let Some(Variant::OptionalCFrame(Some(to))) = n.props.get(k) else { return None };
+            let generates = DERIVED.iter().any(|(p, _)| *p == n.class);
+            let expect = match live.nodes[l].props.get(k) {
+                Some(Variant::OptionalCFrame(Some(c))) => encode(&Variant::CFrame(*c), live, None)?,
+                // (unproven where what it generated is then)
+                _ if generates => return None,
+                // unset, it reads as the middle of the parts: the unit's expectFp guards it
+                _ => json!({"t": "any"}),
+            };
+            let op = if generates { "pivot" } else { "set" };
+            return Some(json!({"op": op, "gid": g, "prop": "WorldPivot", "value": encode(&Variant::CFrame(*to), ours, None)?, "expect": expect, "path": ours.path(i)}));
+        }
         let e = settable(&n.class, k)?.or_else(|| enum_of(&n.class, k));
         let value = encode(n.props.get(k)?, ours, e)?;
         let expect = match live.nodes[l].props.get(k) {
@@ -377,7 +403,7 @@ impl Cx<'_> {
 pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
     let mut m = Merge::default();
     let whole = |m: &mut Merge, text: String| {
-        m.conflicts.push(Conflict { gid: String::new(), path: ours.path(0), prop: None, base: String::new(), ours: String::new(), live: String::new(), text })
+        m.conflicts.push(Conflict { gid: String::new(), path: ours.path(0), prop: None, base: String::new(), ours: String::new(), live: String::new(), text, needs_replace: false })
     };
     if !ours.without_gid().is_empty() || !ours.duplicate_gids().is_empty() {
         whole(&mut m, format!("{}: main's file has instances without a GateId or with a duplicated one; pull the unit again in a copy and commit it", ours.path(0)));
@@ -388,7 +414,11 @@ pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
         return m;
     }
     if base.nodes[0].gid != ours.nodes[0].gid || live.nodes[0].gid != ours.nodes[0].gid || live.nodes[0].class != ours.nodes[0].class {
-        whole(&mut m, format!("{}: the unit's root isn't the same instance in main, the last land and the shared place (another GateId or class); `gate land --replace <unit>` lands it whole, with the person's yes", ours.path(0)));
+        whole(&mut m, format!("{}: the unit's root isn't the same instance in main, the last land and the shared place (another GateId or class)", ours.path(0)));
+        for c in &mut m.conflicts {
+            let w = |t: &Tree| format!("{} ({})", t.nodes[0].class, t.nodes[0].gid.as_deref().unwrap_or("no GateId"));
+            (c.base, c.ours, c.live, c.needs_replace) = (w(base), w(ours), w(live), true);
+        }
         return m;
     }
     let dups: HashSet<String> = live.duplicate_gids().into_iter().collect();
@@ -406,6 +436,7 @@ pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
                 paths.len(),
                 paths.join(", ")
             ),
+            needs_replace: false,
         });
     }
     let lb = live.by_gid();
@@ -534,14 +565,14 @@ pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
                     "{path} ({xg}) Parent: base {bw} / main {ow} / live {lw}: main deletes {} ({g}) but keeps this instance, which was moved into it in the shared place since the last land; deleting would take it along. Move it out in Studio (with the person's yes) or delete it in main too, then land again",
                     base.path(bi)
                 );
-                m.conflicts.push(Conflict { gid: xg, path, prop: Some("Parent".into()), base: bw, ours: ow, live: lw, text });
+                m.conflicts.push(Conflict { gid: xg, path, prop: Some("Parent".into()), base: bw, ours: ow, live: lw, text, needs_replace: false });
             }
             continue;
         }
         if !edits.is_empty() && !take(g, "*") {
             let path = base.path(bi);
             let text = format!("{path} ({g}): deleted in main, changed in the shared place since the last land ({})", edits.join("; "));
-            m.conflicts.push(Conflict { gid: g.into(), path, prop: None, base: "(as the last land left it)".into(), ours: "deleted".into(), live: format!("changed ({})", edits.join("; ")), text });
+            m.conflicts.push(Conflict { gid: g.into(), path, prop: None, base: "(as the last land left it)".into(), ours: "deleted".into(), live: format!("changed ({})", edits.join("; ")), text, needs_replace: false });
             continue;
         }
         m.removes.push(g.to_string());
@@ -671,6 +702,103 @@ mod tests {
         let m = merge(&base, &ours, &live, &none);
         assert_eq!(m.conflicts.len(), 1, "{:?}", m.conflicts);
         assert!(m.conflicts[0].live.contains("Color"), "{:?}", m.conflicts);
+    }
+
+    /// A unit moved by `PivotTo` in a copy, as Studio serialized it.
+    fn fixture(name: &str) -> Tree {
+        Tree::read(&std::fs::read(format!("{}/tests/fixtures/pivot/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap().pruned()
+    }
+
+    fn pivot(x: f32) -> Variant {
+        Variant::OptionalCFrame(Some(CFrame::new(Vector3::new(x, 0.0, 0.0), Matrix3::identity())))
+    }
+
+    #[test]
+    fn a_moved_procedural_model_lands_as_one_pivot_op() {
+        let (base, ours) = (fixture("root0.rbxm"), fixture("root1.rbxm"));
+        let g = gid(&base, 0).to_string();
+        let with = |t: &Tree, k: &str, v: Variant| {
+            let mut t = t.clone();
+            t.nodes[0].props.insert(k.into(), v);
+            t
+        };
+        let mesh = Variant::CFrame(CFrame::new(Vector3::new(1.0, 2.0, 3.0), Matrix3::identity()));
+        // live as the last land left it, or with a mesh cache of its own (an earlier move landed)
+        for live in [base.clone(), with(&base, "ModelMeshCFrame", mesh.clone())] {
+            let m = merge(&base, &ours, &live, &none);
+            assert!(m.conflicts.is_empty() && m.kept.is_empty() && m.removes.is_empty(), "{m:?}");
+            assert_eq!(m.ops.len(), 1, "{:?}", m.ops);
+            let o = &m.ops[0];
+            assert_eq!((o["op"].as_str(), o["prop"].as_str(), o["gid"].as_str()), (Some("pivot"), Some("WorldPivot"), Some(g.as_str())));
+            assert_eq!((&o["value"]["t"], &o["value"]["v"][2], &o["expect"]["v"][2]), (&json!("CF"), &json!("6.5e1"), &json!("4e1")), "{o}");
+            assert_eq!(m.written, vec![(g.clone(), "WorldPivotData".to_string())]);
+            assert!(!m.needs_blob());
+            // what it wrote reads back, the mesh cache it couldn't write aside
+            let landed = with(&live, "WorldPivotData", ours.nodes[0].props["WorldPivotData"].clone());
+            assert!(read_back(&ours, &landed, &m.written).is_empty());
+            assert_eq!(read_back(&ours, &live, &m.written).len(), 1);
+            let m = merge(&ours, &ours, &landed, &none);
+            assert!(m.ops.is_empty() && m.conflicts.is_empty() && m.kept.is_empty(), "{m:?}");
+        }
+        // a person's edit to another property is kept
+        let mut live = base.clone();
+        live.nodes[0].attrs.insert("CapHeight".into(), Variant::Float64(9.0));
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!((m.ops.len(), m.kept.len()), (1, 1), "{m:?}");
+        // only a person moved it: kept
+        let live = with(&with(&base, "WorldPivotData", pivot(5.0)), "ModelMeshCFrame", mesh);
+        let m = merge(&base, &base, &live, &none);
+        assert!(m.ops.is_empty() && m.conflicts.is_empty(), "{m:?}");
+        assert_eq!(m.kept.len(), 1, "{:?}", m.kept);
+        // both moved it: a clash with three values, which --take-ours settles
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.ops.is_empty() && m.conflicts.len() == 1, "{m:?}");
+        let c = &m.conflicts[0];
+        assert_eq!((c.prop.as_deref(), c.needs_replace), (Some("WorldPivotData"), false));
+        assert!(c.base.contains("(140, 2, 40)") && c.ours.contains("(140, 2, 65)") && c.live.contains("(5, 0, 0)"), "{c:?}");
+        let m = merge(&base, &ours, &live, &|x: &str, k: &str| x == g && k == "WorldPivotData");
+        assert_eq!((m.conflicts.len(), &m.ops[0]["expect"]["v"][0]), (0, &json!("5e0")), "{m:?}");
+        // where a live one's content is without a pivot isn't known, and nothing unsets one: refused,
+        // saying what and that it isn't a clash
+        let unset = with(&base, "WorldPivotData", Variant::OptionalCFrame(None));
+        for (b, o, l) in [(&unset, &ours, &unset), (&base, &unset, &base)] {
+            let m = merge(b, o, l, &|_: &str, _: &str| true);
+            assert!(m.ops.is_empty() && m.conflicts.len() == 1, "{m:?}");
+            let c = &m.conflicts[0];
+            assert!(c.needs_replace && c.ours.contains("WorldPivotData"), "{c:?}");
+            assert_eq!((c.base.as_str(), c.live.as_str()), ("(as the last land left it)", "(as the last land left it)"));
+        }
+    }
+
+    #[test]
+    fn moved_models_inside_a_unit_need_no_replace() {
+        let (base, ours) = (fixture("nested0.rbxm"), fixture("nested1.rbxm"));
+        // a person recoloured a part of a model main moved
+        let mut live = base.clone();
+        let part = (0..live.nodes.len()).find(|i| live.nodes[*i].class == "Part" && live.path(*i).starts_with("Probe.A.")).unwrap();
+        live.nodes[part].props.insert("Color".into(), Variant::Color3uint8(Color3uint8::new(1, 2, 3)));
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty() && m.removes.is_empty(), "{m:?}");
+        assert!(m.kept.len() == 1 && m.kept[0].contains("Color"), "{:?}", m.kept);
+        let class = |o: &Value| ours.nodes[ours.by_gid()[o["gid"].as_str().unwrap()]].class.clone();
+        let (mut plain, mut unset, mut pivots) = (0, 0, 0);
+        for o in &m.ops {
+            match (o["op"].as_str().unwrap(), o["prop"].as_str().unwrap()) {
+                ("set", "CFrame") => {}
+                ("set", "WorldPivot") => {
+                    assert_eq!(class(o), "Model", "{o}");
+                    *(if o["expect"]["t"] == "any" { &mut unset } else { &mut plain }) += 1;
+                }
+                ("pivot", "WorldPivot") => {
+                    assert_eq!((class(o).as_str(), &o["expect"]["t"]), ("ProceduralModel", &json!("CF")), "{o}");
+                    pivots += 1;
+                }
+                _ => panic!("{o}"),
+            }
+        }
+        // A3, B3 had a pivot; A, B, D, D.N, D.NB had none; P, D.NP, D.NP_ generate
+        assert_eq!((plain, unset, pivots), (2, 5, 3), "{:?}", m.ops);
     }
 
     #[test]

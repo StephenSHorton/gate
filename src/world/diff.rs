@@ -5,7 +5,7 @@
 //! bytes, and when it differs every instance of that class counts as changed on it (4.1).
 
 use super::text::{change_words, enum_of};
-use super::tree::{same_value, Node, Tree};
+use super::tree::{is_cache, same_value, Node, Tree};
 use super::value::{encode, settable};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -19,6 +19,7 @@ fn gid_of(n: &Node) -> &str {
 
 /// The changes from `old` to `new`, one JSON object each: `{kind, path, gid, prop?, text}` with
 /// `kind` one of `added`, `removed`, `moved`, `prop`, `attr`, `tags`, `opaque`, `order`, `noId`.
+/// The engine's own caches (`tree::CACHES`) are no change.
 pub fn changes(old: &Tree, new: &Tree) -> Vec<Value> {
     let mut out = vec![];
     let (ob, nb) = (old.by_gid(), new.by_gid());
@@ -45,7 +46,7 @@ pub fn changes(old: &Tree, new: &Tree) -> Vec<Value> {
         if o.name != n.name {
             out.push(line("prop", path.clone(), g, Some("Name"), format!("{path}: renamed from {opath}")));
         }
-        let keys: BTreeSet<&String> = o.props.keys().chain(n.props.keys()).collect();
+        let keys: BTreeSet<&String> = o.props.keys().chain(n.props.keys()).filter(|k| !is_cache(k)).collect();
         for k in keys {
             let (a, b) = (o.props.get(k), n.props.get(k));
             if !same_value(a, old, b, new) {
@@ -76,7 +77,7 @@ pub fn changes(old: &Tree, new: &Tree) -> Vec<Value> {
     }
     let ok: BTreeMap<(&str, &str), &str> = old.opaque.iter().map(|o| ((o.class.as_str(), o.prop.as_str()), o.sha.as_str())).collect();
     let nk: BTreeMap<(&str, &str), &str> = new.opaque.iter().map(|o| ((o.class.as_str(), o.prop.as_str()), o.sha.as_str())).collect();
-    for k in ok.keys().chain(nk.keys()).collect::<BTreeSet<_>>() {
+    for k in ok.keys().chain(nk.keys()).filter(|k| !is_cache(k.1)).collect::<BTreeSet<_>>() {
         if ok.get(k) != nk.get(k) {
             out.push(line("opaque", String::new(), "", Some(k.1), format!("{}.{}: changed (a property gate can't read: compared by its bytes)", k.0, k.1)));
         }
@@ -131,7 +132,7 @@ pub fn plan(live: &Tree, ours: &Tree) -> Plan {
     let opaque_changed: HashSet<&str> = {
         let lk: HashMap<(&str, &str), &str> = live.opaque.iter().map(|o| ((o.class.as_str(), o.prop.as_str()), o.sha.as_str())).collect();
         let ok: HashMap<(&str, &str), &str> = ours.opaque.iter().map(|o| ((o.class.as_str(), o.prop.as_str()), o.sha.as_str())).collect();
-        lk.keys().chain(ok.keys()).filter(|k| lk.get(*k) != ok.get(*k)).map(|k| k.0).collect()
+        lk.keys().chain(ok.keys()).filter(|k| !is_cache(k.1) && lk.get(*k) != ok.get(*k)).map(|k| k.0).collect()
     };
     let is_new = |i: usize| !lb.contains_key(ours.nodes[i].gid.as_deref().unwrap_or(""));
     for (i, n) in ours.nodes.iter().enumerate() {
@@ -161,7 +162,7 @@ pub fn plan(live: &Tree, ours: &Tree) -> Plan {
         if l.name != n.name {
             ops.push(json!({"op": "set", "gid": g, "prop": "Name", "value": {"t": "str", "v": n.name}, "expect": {"t": "str", "v": l.name}}));
         }
-        let keys: BTreeSet<&String> = l.props.keys().chain(n.props.keys()).collect();
+        let keys: BTreeSet<&String> = l.props.keys().chain(n.props.keys()).filter(|k| !is_cache(k)).collect();
         for k in keys {
             let (lv, ov) = (l.props.get(k), n.props.get(k));
             if same_value(lv, live, ov, ours) {

@@ -2192,7 +2192,7 @@ end
 -- record), all of one land in one ChangeHistory recording:
 --   read:  as in a copy, plus u.inbound: the references from elsewhere in the place into those
 --          instances (a land refuses to delete what something still points at).
---   apply: whole (insertUnit, whole) or u.merge: the unit's fingerprint must still be expectFp,
+--   apply: whole (insertUnit, whole) or u.merge (u.pivotMerge: with pivot ops): the unit's fingerprint must still be expectFp,
 --          then the ops (plus pair: a hand-added instance takes main's id), the ~written upload,
 --          the settle wait, then joints (u.joints: Weld/Motor6D to outside parts, which
 --          serialization drops) and references. A replace re-points inbound references.
@@ -2204,7 +2204,7 @@ local GATE_ID = "GateId"
 local GATE_UNIT = "GateUnit"
 local WORLD_FOLDER = "GateWorld"
 -- Written together with the joints off, so welded parts don't drag each other (W-S2 step 3).
-local ASSEMBLY = { CFrame = true, C0 = true, C1 = true, PivotOffset = true }
+local ASSEMBLY = { CFrame = true, C0 = true, C1 = true, PivotOffset = true, WorldPivot = true }
 -- Reference properties re-pointed after inserts and replaces (from the file's instances, or
 -- from a replaced instance, to the copy's instance with the same GateId).
 local REF_PROPS = { "Part0", "Part1", "PrimaryPart", "Attachment0", "Attachment1", "Adornee", "Value", "Generator" }
@@ -2583,6 +2583,28 @@ local function restoreJoints(root: Instance, joints: any): { string }
 	return warnings
 end
 
+-- A ProceduralModel's pivot set to `to`, and what it generated with it, by the same move: Studio
+-- only does that itself in PivotTo (which would also move the model's own children, whose CFrames
+-- are ops of their own) and when it generates again. Returns the writes {instance, property,
+-- value}: absolute targets, all read before anything is written, since what is generated may be
+-- welded (the caller has the joints off).
+local function pivotWrites(model: any, to: CFrame): { any }
+	local delta = to * model.WorldPivot:Inverse()
+	local writes: { any } = { { model, "WorldPivot", to } }
+	for _, c in model:GetChildren() do
+		if derivedRoot(c) then
+			for _, d in c:GetDescendants() do
+				if d:IsA("BasePart") then
+					table.insert(writes, { d, "CFrame", delta * d.CFrame })
+				elseif d:IsA("Model") then
+					table.insert(writes, { d, "WorldPivot", delta * (d :: any).WorldPivot })
+				end
+			end
+		end
+	end
+	return writes
+end
+
 -- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes;
 -- the assembly sets together with the joints off). Returns one result per op. No yield.
 -- `walk` (a land whose ops replace): a replace points what points at the old instance at the new.
@@ -2778,7 +2800,7 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 	end
 	local assembly, deletes = {}, {}
 	for i, op in ops do
-		if op.op == "set" and ASSEMBLY[op.prop] then
+		if op.op == "pivot" or (op.op == "set" and ASSEMBLY[op.prop]) then
 			table.insert(assembly, i)
 		elseif op.op == "delete" then
 			table.insert(deletes, i)
@@ -2792,6 +2814,15 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		for _, i in assembly do
 			local ok, w = pcall(setOne, ops[i])
 			why = why or (if ok then w else "error: " .. cleanMessage(w))
+		end
+		local writes: { [number]: { any } } = {}
+		for _, i in if why then {} else assembly do
+			local op = ops[i]
+			local ok, err = pcall(function()
+				local v = decodeValue(op.value, live)
+				writes[i] = if op.op == "pivot" then pivotWrites(live[op.gid], v) else { { live[op.gid], op.prop, v } }
+			end)
+			why = why or (if ok then nil else "error: " .. cleanMessage(err))
 		end
 		if why then
 			for _, i in assembly do
@@ -2812,7 +2843,9 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			end
 			for _, i in assembly do
 				local ok, err = pcall(function()
-					(live[ops[i].gid] :: any)[ops[i].prop] = decodeValue(ops[i].value, live)
+					for _, w in writes[i] do
+						w[1][w[2]] = w[3]
+					end
 				end)
 				results[i] = if ok then { ok = true } else { ok = false, reason = "error: " .. cleanMessage(err) }
 			end
@@ -3227,6 +3260,8 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		r.inbound = inboundRefs(root, u.inbound, st.refs.walk, forSession)
 	end
 	if shared then
+		-- what this plugin can do that an older one can't (src/world/land.rs PIVOT_FEATURE)
+		r.features = { "pivot" }
 		-- the outside references the place holds now: a land stamps them, and the next one
 		-- compares (they serialize as nil, so the fingerprint can't see a person re-point one)
 		local _, insts = scan(root)
@@ -3399,7 +3434,7 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	if shared and kind == "apply" then
 		local replaces = false
 		for _, u in units do
-			for _, op in if u.merge and type(u.ops) == "table" then u.ops else {} do
+			for _, op in if (u.merge or u.pivotMerge) and type(u.ops) == "table" then u.ops else {} do
 				replaces = replaces or op.op == "replace"
 			end
 		end
@@ -3421,7 +3456,7 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 			local st = { refs = refs }
 			states[k] = st
 			local ok, r
-			if shared and kind == "apply" and not (u.insertUnit or u.whole or u.refsOnly or u.merge) then
+			if shared and kind == "apply" and not (u.insertUnit or u.whole or u.refsOnly or u.merge or u.pivotMerge) then
 				ok, r = false, "gate land lands whole units or merges"
 			else
 				ok, r = pcall(worldUnit, forSession, job, kind, u, shared, st)

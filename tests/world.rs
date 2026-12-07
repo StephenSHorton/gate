@@ -201,6 +201,8 @@ struct Place {
     after_write: Vec<Hook>,
     /// The next finish (after a write) fails, as an upload that errors.
     fail_finish: bool,
+    /// A plugin from before `pivot` ops.
+    no_pivot: bool,
     /// Units whose uploads arrive as bytes that aren't an rbxm (a reply gate can't read).
     garble: HashSet<String>,
     /// Models and tables (protocol 11): push ops are applied to the dom, and after every job
@@ -667,6 +669,7 @@ impl Place {
             lose_apply: false,
             after_write: vec![],
             fail_finish: false,
+            no_pivot: false,
             garble: HashSet::new(),
             report: false,
             ids: HashMap::new(),
@@ -1026,6 +1029,28 @@ impl Place {
                         self.gone.insert(inst, gid.to_string());
                         self.dom.destroy(inst);
                     }
+                    // a model's WorldPivot serializes as WorldPivotData; `pivot` moves what a
+                    // ProceduralModel generated too
+                    kind @ ("set" | "pivot") if op["prop"] == "WorldPivot" => {
+                        let inst = inst.ok_or("missing")?;
+                        if kind == "pivot" && self.no_pivot {
+                            return Err("unknown op pivot".into());
+                        }
+                        let old = match self.dom.get_by_ref(inst).unwrap().properties.get(&ustr("WorldPivotData")) {
+                            Some(Variant::OptionalCFrame(Some(c))) => Some(*c),
+                            _ => None,
+                        };
+                        if op["expect"]["t"] != "any" && decode(&op["expect"], None, &resolve) != old.map(Variant::CFrame) {
+                            return Err("WorldPivot changed meanwhile".into());
+                        }
+                        let Some(Variant::CFrame(to)) = decode(&op["value"], None, &resolve) else { return Err("can't decode".into()) };
+                        self.dom.get_by_ref_mut(inst).unwrap().properties.insert(ustr("WorldPivotData"), Variant::OptionalCFrame(Some(to)));
+                        if kind == "pivot" {
+                            // (no rotation here)
+                            let (a, b) = (old.unwrap().position, to.position);
+                            shift_generated(&mut self.dom, inst, Vector3::new(b.x - a.x, b.y - a.y, b.z - a.z));
+                        }
+                    }
                     "set" => {
                         let inst = inst.ok_or("missing")?;
                         let prop = op["prop"].as_str().unwrap();
@@ -1205,6 +1230,9 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
             None => return json!({"unit": id, "found": false}),
         }
     } else if kind == "apply" {
+        if p.no_pivot && u["merge"] != true && shared {
+            return json!({"unit": id, "error": "gate land lands whole units or merges"});
+        }
         // as the plugin: the whole unit as gate read it, or nothing
         if let Some(fp) = u["expectFp"].as_str() {
             if fingerprint(&serialize(&p.dom, root.unwrap())) != fp {
@@ -1297,6 +1325,9 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
         return;
     }
     if shared {
+        if !p.no_pivot {
+            r["features"] = json!(["pivot"]);
+        }
         r["refs"] = json!(outside_refs(&p.dom, root));
     }
     let bytes = serialize(&p.dom, root);
@@ -1477,6 +1508,19 @@ impl Plugin {
             }
         });
         Plugin { stop, handle: Some(handle) }
+    }
+}
+
+/// Moves the parts `model` generated.
+fn shift_generated(dom: &mut WeakDom, model: Ref, by: Vector3) {
+    for c in dom.get_by_ref(model).unwrap().children().to_vec() {
+        if derived_root(dom, c) {
+            for x in subtree(dom, c) {
+                if let Some(Variant::CFrame(f)) = dom.get_by_ref_mut(x).unwrap().properties.get_mut(&ustr("CFrame")) {
+                    f.position = Vector3::new(f.position.x + by.x, f.position.y + by.y, f.position.z + by.z);
+                }
+            }
+        }
     }
 }
 
@@ -2183,6 +2227,147 @@ fn add_board(r: &Running, repo: &Path, copy: &Mutex<Place>) {
     assert_eq!(code, 0, "{v}");
     git(repo, &["add", "-A"]);
     git(repo, &["commit", "-q", "-m", "board"]);
+}
+
+fn cf_at(z: f32) -> CFrame {
+    CFrame::new(Vector3::new(0.0, 0.0, z), Matrix3::identity())
+}
+
+fn prop_at(p: &Mutex<Place>, path: &str, prop: &str) -> Option<Variant> {
+    let p = p.lock().unwrap();
+    p.dom.get_by_ref(p.at(path)).unwrap().properties.get(&ustr(prop)).cloned()
+}
+
+fn z_of(p: &Mutex<Place>, path: &str) -> f32 {
+    match prop_at(p, path, "CFrame") {
+        Some(Variant::CFrame(c)) => c.position.z,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Studio's `Shelf:PivotTo` to `z`: the shelf's pivot, its mesh cache, its sign and its boards.
+fn pivot_shelf(p: &Mutex<Place>, z: f32) {
+    let mut p = p.lock().unwrap();
+    let s = p.at("Workspace.Shelf");
+    let old = match p.dom.get_by_ref(s).unwrap().properties.get(&ustr("WorldPivotData")) {
+        Some(Variant::OptionalCFrame(Some(c))) => c.position.z,
+        _ => 0.0,
+    };
+    p.set("Workspace.Shelf", "WorldPivotData", Variant::OptionalCFrame(Some(cf_at(z))));
+    p.set("Workspace.Shelf", "ModelMeshCFrame", Variant::CFrame(cf_at(z)));
+    p.set("Workspace.Shelf.Sign", "CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 4.0, z), Matrix3::identity())));
+    shift_generated(&mut p.dom, s, Vector3::new(0.0, 0.0, z - old));
+}
+
+fn pull_and_commit(r: &Running, repo: &Path, what: &str) {
+    let (code, v, _) = cli(r, repo, &["world", "pull", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    git(repo, &["commit", "-qam", what]);
+}
+
+#[test]
+fn a_moved_unit_lands_without_replace() {
+    let home = temp_home("land-pivot");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    pivot_shelf(&copy, 1.0);
+    pull_and_commit(&r, &repo, "placed");
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+    // what a person did in the shared place since: another property, and something pointing at it
+    let shelf = p_at(&shared, "Workspace.Shelf");
+    {
+        let mut p = shared.lock().unwrap();
+        p.set("Workspace.Shelf.Sign", "Anchored", Variant::Bool(false));
+        let ss = p.at("ServerStorage");
+        p.dom.insert(ss, InstanceBuilder::new("ObjectValue").with_name("Pointer").with_property("Value", shelf));
+    }
+    pivot_shelf(&copy, 26.0);
+    pull_and_commit(&r, &repo, "moved");
+    let as_before = |why: &str| {
+        assert_eq!((z_of(&shared, "Workspace.Shelf.Sign"), z_of(&shared, "Workspace.Shelf.Generated.Board1")), (1.0, 1.0), "{why}");
+        assert_eq!(prop_at(&shared, "Workspace.Shelf", "WorldPivotData"), Some(Variant::OptionalCFrame(Some(cf_at(1.0)))), "{why}");
+    };
+
+    // a plugin that can't move what the shelf generated: refused, saying what to do
+    shared.lock().unwrap().no_pivot = true;
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, v["state"].as_str(), unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused"), Some("refused")), "{v}");
+    let why = unit_state(&v, "shelf")["error"].as_str().unwrap();
+    assert!(why.contains("gate plugin install") && why.contains("restart its Studio") && why.contains("Shelf"), "{why}");
+    as_before("refused");
+    // ... one that takes over between the plan and the write: nothing of the unit is written
+    {
+        let mut p = shared.lock().unwrap();
+        p.no_pivot = false;
+        p.before_apply.push(Box::new(|p: &mut Place| p.no_pivot = true));
+    }
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("notApplied")), "{v}");
+    as_before("an older plugin got the write");
+    shared.lock().unwrap().no_pivot = false;
+
+    // it lands in place, around the person's edit, with what it generated
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--dry-run"]);
+    assert_eq!((code, unit_state(&v, "shelf")["action"].as_str()), (0, Some("merge")), "{v}");
+    assert!(unit_state(&v, "shelf")["ops"].to_string().contains("move Shelf (its pivot"), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let u = unit_state(&v, "shelf");
+    assert_eq!((code, u["state"].as_str(), u["applied"].as_u64()), (0, Some("merged"), Some(2)), "{v}");
+    assert!(u["kept"].as_array().unwrap().len() == 1 && u["kept"].to_string().contains("Anchored"), "{v}");
+    assert_eq!((z_of(&shared, "Workspace.Shelf.Sign"), z_of(&shared, "Workspace.Shelf.Generated.Board1")), (26.0, 26.0));
+    assert_eq!(prop_at(&shared, "Workspace.Shelf", "WorldPivotData"), Some(Variant::OptionalCFrame(Some(cf_at(26.0)))));
+    assert_eq!(prop_at(&shared, "Workspace.Shelf.Sign", "Anchored"), Some(Variant::Bool(false)));
+    assert_eq!((p_at(&shared, "Workspace.Shelf"), prop_at(&shared, "ServerStorage.Pointer", "Value")), (shelf, Some(Variant::Ref(shelf))), "the shelf is another instance");
+    // the engine's mesh cache stays as it was there (no plugin can set it): no one's edit, in the
+    // next land or in a copy
+    assert_eq!(prop_at(&shared, "Workspace.Shelf", "ModelMeshCFrame"), Some(Variant::CFrame(cf_at(1.0))));
+    copy.lock().unwrap().set("Workspace.Shelf", "ModelMeshCFrame", Variant::CFrame(cf_at(500.0)));
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+    assert_eq!(git(&repo, &["status", "--porcelain"]).trim(), "");
+    let (code, v, _) = cli(&r, &repo, &["world", "status"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("clean")), "{v}");
+
+    // a person moved it in the shared place too: a clash, with the values
+    pivot_shelf(&shared, 7.0);
+    pivot_shelf(&copy, 50.0);
+    pull_and_commit(&r, &repo, "moved again");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    let u = unit_state(&v, "shelf");
+    assert!(u["error"].as_str().unwrap().contains("--take-ours shelf/"), "{v}");
+    let cs = u["conflicts"].as_array().unwrap();
+    assert_eq!(cs.len(), 2, "the pivot and the sign's CFrame, nothing else: {v}");
+    let c = cs.iter().find(|c| c["prop"] == "WorldPivotData").unwrap();
+    for (k, z) in [("base", "(0, 0, 26)"), ("ours", "(0, 0, 50)"), ("live", "(0, 0, 7)")] {
+        assert!(c[k].as_str().unwrap().contains(z), "{c}");
+    }
+    assert!(c.get("needsReplace").is_none(), "{c}");
+    assert_eq!((z_of(&shared, "Workspace.Shelf.Sign"), z_of(&shared, "Workspace.Shelf.Generated.Board1")), (7.0, 7.0), "the person's move was lost");
+    let mut args = vec![];
+    for c in cs {
+        args.push("--take-ours".to_string());
+        args.push(format!("shelf/{}.{}", c["gid"].as_str().unwrap(), c["prop"].as_str().unwrap()));
+    }
+    let (code, v, _) = land(&r, &repo, "PC-A", &args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!((z_of(&shared, "Workspace.Shelf.Sign"), z_of(&shared, "Workspace.Shelf.Generated.Board1")), (50.0, 50.0));
+
+    // what still can't land in place says so, without blaming an edit
+    copy.lock().unwrap().set("Workspace.Shelf", "WorldPivotData", Variant::OptionalCFrame(None));
+    pull_and_commit(&r, &repo, "no pivot");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let u = unit_state(&v, "shelf");
+    assert_eq!((code, u["state"].as_str()), (2, Some("refused")), "{v}");
+    let why = u["error"].as_str().unwrap();
+    assert!(why.contains("gate land --replace shelf") && why.contains("WorldPivotData") && why.contains("--take-ours can't") && why.contains("Anchored"), "{why}");
+    assert!(!why.contains("clashes") && !why.contains("someone changed"), "{why}");
+    let c = &u["conflicts"][0];
+    assert_eq!((c["needsReplace"].as_bool(), c["base"].as_str(), c["live"].as_str()), (Some(true), Some("(as the last land left it)"), Some("(as the last land left it)")), "{c}");
 }
 
 #[test]
