@@ -107,7 +107,9 @@ pub trait Mac {
     fn copy(&self, from: &Path, to: &Path) -> Result<(), String>;
     /// Checks a bundle's signature (`codesign -v`).
     fn verify(&self, bundle: &Path) -> Result<(), String>;
-    /// Whether macOS has registered this bundle, by its path.
+    /// Whether an app running from this bundle has checked in with Launch Services, which
+    /// registers the bundle. (Asking Launch Services by bundle id answers only the preferred copy,
+    /// `/Applications`: seen 12-08.)
     fn registered(&self, bundle: &Path) -> bool;
     /// Takes the bundle out of Launch Services (`lsregister -u`).
     fn unregister(&self, bundle: &Path) -> Result<(), String>;
@@ -303,7 +305,8 @@ fn tidy(mac: &dyn Mac, root: &Path, keep: &Path) {
         if now_secs().saturating_sub(notes.handed) < HANDED_GRACE || mac.in_use(&app) {
             continue;
         }
-        if mac.registered(&app) && mac.unregister(&app).is_err() {
+        // A copy a Studio was started from may be registered; one never handed out isn't.
+        if notes.handed > 0 && mac.unregister(&app).is_err() {
             continue;
         }
         let _ = std::fs::remove_dir_all(&path);
@@ -321,6 +324,8 @@ pub fn confirm(mac: &dyn Mac, p: &Prepared, root: &Path, limit: Duration) -> Res
     let began = Instant::now();
     let registered = loop {
         if mac.registered(&p.app) {
+            // Launch Services may still be settling what the check-in changed.
+            mac.pause(Duration::from_secs(1));
             break true;
         }
         if began.elapsed() >= limit {
@@ -375,6 +380,13 @@ fn refuse(mac: &dyn Mac, probes: &Path, app: &Path, dir: &Path, notes: Notes, ta
 #[cfg(test)]
 fn age(dir: &Path) {
     let n = read_notes(dir).unwrap().unwrap();
+    write_notes(dir, &Notes { handed: 1, ..n }).unwrap();
+}
+
+/// Tests: makes a copy look never handed out, so no Studio can have registered it.
+#[cfg(test)]
+fn never_launched(dir: &Path) {
+    let n = read_notes(dir).unwrap().unwrap();
     write_notes(dir, &Notes { handed: 0, ..n }).unwrap();
 }
 
@@ -424,8 +436,15 @@ mod real {
             run(Command::new("/usr/bin/codesign").arg("-v").arg(bundle)).map(|_| ())
         }
         fn registered(&self, bundle: &Path) -> bool {
-            let Ok(id) = plist_key(bundle, "CFBundleIdentifier") else { return false };
-            ls::apps_with_id(&id).iter().any(|p| super::same_path(p, bundle))
+            let Ok(bundle) = bundle.canonicalize() else { return false };
+            let Some(snap) = crate::sys::snapshot() else { return false };
+            let inside = |exe: &str| Path::new(exe).canonicalize().is_ok_and(|e| e.starts_with(&bundle));
+            snap.procs.iter().filter(|p| crate::sys::program(p.id.pid).is_some_and(|e| inside(&e))).any(|p| {
+                let asn = run(Command::new("/usr/bin/lsappinfo").arg("find").arg(format!("pid={}", p.id.pid))).unwrap_or_default();
+                let Some(asn) = asn.split_whitespace().next().filter(|a| a.starts_with("ASN:")) else { return false };
+                let info = run(Command::new("/usr/bin/lsappinfo").args(["info", "-only", "bundlepath", asn])).unwrap_or_default();
+                checked_in(&info).is_some_and(|p| super::same_path(&p, &bundle))
+            })
         }
         fn unregister(&self, bundle: &Path) -> Result<(), String> {
             run(Command::new(LSREGISTER).arg("-u").arg(bundle)).map(|_| ())
@@ -459,6 +478,12 @@ mod real {
         }
     }
 
+    /// The bundle path in `lsappinfo info -only bundlepath` output.
+    fn checked_in(info: &str) -> Option<PathBuf> {
+        let rest = &info[info.find("bundle path=\"")? + "bundle path=\"".len()..];
+        Some(PathBuf::from(&rest[..rest.find('"')?]))
+    }
+
     /// Launch Services' C calls, read only.
     mod ls {
         use super::*;
@@ -480,7 +505,6 @@ mod real {
             fn LSCopyDefaultApplicationURLForURL(url: Ref, roles: u32, err: *mut Ref) -> Ref;
             fn LSCopyApplicationURLsForURL(url: Ref, roles: u32) -> Ref;
             fn LSCopyDefaultApplicationURLForContentType(t: Ref, roles: u32, err: *mut Ref) -> Ref;
-            fn LSCopyApplicationURLsForBundleIdentifier(id: Ref, err: *mut Ref) -> Ref;
         }
 
         /// Owns one CF reference.
@@ -531,11 +555,6 @@ mod real {
             let s = cf_string(t);
             let d = Owned(unsafe { LSCopyDefaultApplicationURLForContentType(s.0, ROLES_ALL, std::ptr::null_mut()) });
             if d.0.is_null() { None } else { path_of(d.0) }
-        }
-
-        pub fn apps_with_id(id: &str) -> Vec<PathBuf> {
-            let s = cf_string(id);
-            paths_of(&Owned(unsafe { LSCopyApplicationURLsForBundleIdentifier(s.0, std::ptr::null_mut()) }))
         }
     }
 
@@ -599,13 +618,18 @@ mod real {
             assert!(p.check);
             run(Command::new("/usr/bin/codesign").arg("-v").arg(&p.app)).unwrap();
             assert!(!r.registered(&p.app));
+            let mut runs = Command::new(&p.exe).arg("30").spawn().unwrap();
+            assert!(!r.registered(&p.app), "a program that isn't an app never checks in");
+            let _ = runs.kill();
+            let _ = runs.wait();
             // Never registered within the limit: stays unchecked, nothing refused.
             super::super::confirm(&r, &p, &root, std::time::Duration::from_millis(300)).unwrap();
             assert!(super::super::prepare(&r, &bundle, &exe, &root).unwrap().check);
             // A process runs from the copy; Studio updates.
             let mut child = Command::new(&p.exe).arg("30").spawn().unwrap();
             set_version(&bundle, &id, "2.0");
-            super::super::age(&p.dir);
+            // Its program ran, but no app checked in: never registered, so no lsregister runs.
+            super::super::never_launched(&p.dir);
             let new = super::super::prepare(&r, &bundle, &exe, &root).unwrap();
             assert_eq!(new.dir, root.join("2.0"));
             assert!(p.exe.is_file(), "the copy a process runs from stays");
@@ -615,6 +639,14 @@ mod real {
             assert!(!p.dir.exists(), "the unused old copy is removed");
             assert!(new.exe.is_file());
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_check_in_is_read_from_lsappinfo() {
+            let out = "[ NULL ]  ASN:0x0-0x2c96c94: \n    bundleID=[ NULL ] \n    bundle path=\"/x/studio-apps/1.0/Roblox Studio.app\"\n    executable path=[ NULL ] \n";
+            assert_eq!(checked_in(out), Some(PathBuf::from("/x/studio-apps/1.0/Roblox Studio.app")));
+            assert_eq!(checked_in("    bundle path=[ NULL ] \n"), None);
+            assert_eq!(checked_in(""), None);
         }
 
         trait OrSelf {
@@ -789,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn an_old_copy_never_registered_is_deleted_without_unregistering() {
+    fn an_old_copy_is_unregistered_only_if_a_studio_was_started_from_it() {
         let t = setup("unreg", "1.0");
         let mac = Fake { registers: false, ..fake() };
         let old = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
@@ -797,10 +829,19 @@ mod tests {
         // Just handed out, its Studio may not have a record yet: kept, though nothing uses it.
         prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
         assert!(old.app.exists(), "a copy just handed out is kept");
+        // Handed out long ago: a Studio may have registered it, so it is unregistered first.
         age(&old.dir);
         prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
         assert!(!old.dir.exists());
-        assert!(mac.unregistered.borrow().is_empty());
+        assert_eq!(*mac.unregistered.borrow(), vec![old.app.clone()]);
+        // Never handed out (a 3.0 copy made, then 4.0 installed): deleted without lsregister.
+        std::fs::write(t.bundle.join("version"), "3.0").unwrap();
+        let three = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
+        never_launched(&three.dir);
+        std::fs::write(t.bundle.join("version"), "4.0").unwrap();
+        prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
+        assert!(!three.dir.exists());
+        assert_eq!(mac.unregistered.borrow().len(), 1);
     }
 
     #[test]
