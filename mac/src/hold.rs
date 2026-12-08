@@ -215,7 +215,6 @@ fn prepare(version: &str, ask: Ask, sock: Option<UnixStream>, ask_id: u64) -> Re
         another: None,
         ended: false,
         dying: None,
-        asked_at: 0,
         released: false,
         shown: 0,
         shown_starting: 0,
@@ -349,8 +348,6 @@ struct Guard {
     ended: bool,
     /// Why it must be killed, and since when.
     dying: Option<(Why, u64)>,
-    /// The same moment since 1970, for [`crate::sign_in`].
-    asked_at: u64,
     /// It runs: until then it can't have signed in.
     released: bool,
     /// Its window's shows so far, and those of them while it started.
@@ -377,9 +374,9 @@ impl Guard {
             }
             if self.tree.is_some() {
                 match self.dying {
-                    Some((why, _)) if self.ended || self.sign_in_left(why) == 0 => self.finish(Some(why)),
+                    Some((why, since)) if self.ended || self.sign_in_left(why, since) == 0 => self.finish(Some(why)),
                     // Looked at again below, every tick at least.
-                    Some((why, _)) => next = next.min(now + self.sign_in_left(why).div_ceil(1000).max(1)),
+                    Some((why, since)) => next = next.min(now + self.sign_in_left(why, since).div_ceil(1000).max(1)),
                     None if self.ended => self.finish(None),
                     None => {}
                 }
@@ -426,15 +423,14 @@ impl Guard {
     fn die(&mut self, why: Why) {
         if self.dying.is_none() {
             self.dying = Some((why, sys::awake_ms()));
-            self.asked_at = sys::now_us();
         }
     }
 
     /// How much longer the kill waits, so that Studio doesn't lose the person's sign-in
     /// (microseconds). Not at a logout, which would wait too.
-    fn sign_in_left(&self, why: Why) -> u64 {
+    fn sign_in_left(&self, why: Why, since: u64) -> u64 {
         match &self.tree {
-            Some(t) if self.released && why != Why::PowerOff && crate::sign_in::matters(&self.start.exe) => crate::sign_in::left_now(t.main, self.asked_at),
+            Some(t) if self.released && why != Why::PowerOff && crate::sign_in::matters(&self.start.exe) => crate::sign_in::left_now(t.main, since),
             _ => 0,
         }
     }

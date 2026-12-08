@@ -442,7 +442,8 @@ fn a_young_studio_is_not_killed_before_its_sign_in_is_safe() {
                 b.assert_lives();
                 let began = Instant::now();
                 assert_eq!(home.gate(&["studio", "down", "b"]).1["stopped"], true);
-                assert!(began.elapsed() < patience(2), "{how}: {:?}", began.elapsed());
+                // Not `patience`: a full wait is 10 s.
+                assert!(began.elapsed() < Duration::from_secs(8), "{how}: {:?}", began.elapsed());
             }
             _ => {}
         }

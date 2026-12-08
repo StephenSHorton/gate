@@ -91,10 +91,13 @@ fn one(dir: &Path, key: &str, who: Sweeper, adopted: bool) -> Option<Swept> {
     swept
 }
 
-/// A holder no serve has: it gets 3 s to end by itself.
+/// A holder no serve has: it gets 3 s to end by itself, or the time its Studio's sign-in may take
+/// (it goes on hiding the window meanwhile).
 fn end_holder(dir: &Path, key: &str, path: &Path) -> Result<File, Box<Swept>> {
     let fail = |rec: Option<&Record>, pid, e: String| Box::new(report(key, rec, pid, e));
-    if let Some(l) = lock_within(path, Duration::from_secs(3)).map_err(|e| fail(None, None, e))? {
+    let waits = record::read(dir, key).ok().flatten().and_then(|r| r.exe).is_some_and(|e| crate::sign_in::matters(&e));
+    let limit = if waits { Duration::from_micros(crate::sign_in::CAP_US + 2_000_000) } else { Duration::from_secs(3) };
+    if let Some(l) = lock_within(path, limit).map_err(|e| fail(None, None, e))? {
         return Ok(l);
     }
     let rec = record::read(dir, key).map_err(|e| fail(None, None, e))?;

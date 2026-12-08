@@ -4,6 +4,7 @@
 
 use crate::record::{self, Id, Verdict};
 use crate::route::{self, Route};
+use crate::tree::Tree;
 use crate::{sign_in, sweep, sys};
 use crate::wire::{Ask, Asked, Say, Start, Why, WIRE};
 use std::collections::HashMap;
@@ -296,14 +297,21 @@ impl Inner {
 
     /// When the holder won't: kills what is proven to be this Studio's.
     fn kill_by_proof(&self) -> Result<(), String> {
+        let mut ids = self.ids();
         if let Some(main) = self.studio() {
             sign_in::wait(main);
+            // What it started meanwhile, looked for while it lives: a dead one's can't be found.
+            if let Some(snap) = sys::snapshot() {
+                let mut tree = Tree { children: self.state().children.clone(), ..Tree::new(main) };
+                tree.look(&snap, |id| sys::kind(id, &self.program));
+                ids = tree.ids();
+            }
         }
         let end = Instant::now() + ANSWER_LIMIT;
         loop {
             let main = self.studio();
             let kill = |i: Id| if Some(i) == main { sys::kill_proven(i) } else { sys::kill_child(i, &self.program) };
-            let left: Vec<Id> = self.ids().into_iter().filter(|i| kill(*i) != Verdict::Gone).collect();
+            let left: Vec<Id> = ids.iter().copied().filter(|i| kill(*i) != Verdict::Gone).collect();
             match left.first() {
                 None => return Ok(()),
                 Some(id) if Instant::now() >= end => return Err(format!("gate can't end process {}", id.pid)),

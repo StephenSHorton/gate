@@ -9,16 +9,17 @@
 pub const SAVED_US: u64 = 5_000_000;
 /// How old a Studio must be. Enough by itself when its log can't be found.
 pub const YOUNG_US: u64 = 10_000_000;
-/// The longest a kill waits.
-pub const CAP_US: u64 = 10_000_000;
+/// The longest a kill waits: enough for a token saved just before a Studio is [`YOUNG_US`] old.
+pub const CAP_US: u64 = YOUNG_US + SAVED_US;
 
-/// How much longer a kill must wait (microseconds; 0: kill). Times are since 1970: `asked`, when
-/// the kill was first wanted; `created`, when the Studio started; `saved`, when its log says it last
-/// saved a token (`None` if it didn't, or has no log gate can read).
-pub fn left(now: u64, asked: u64, created: u64, saved: Option<u64>) -> u64 {
+/// How much longer a kill must wait (microseconds; 0: kill). Times are since 1970:
+/// `created`, when the Studio started; `saved`, when its log says it last saved a token (`None` if
+/// it didn't, or has no log gate can read). `waited` is how long the kill has waited, by a clock
+/// nobody can set, so the cap holds whatever the Mac's clock does.
+pub fn left(now: u64, created: u64, saved: Option<u64>, waited: u64) -> u64 {
     let rest = |since: u64, need: u64| need.saturating_sub(now.saturating_sub(since));
     let want = rest(created, YOUNG_US).max(saved.map_or(0, |s| rest(s, SAVED_US)));
-    want.min(rest(asked, CAP_US))
+    want.min(CAP_US.saturating_sub(waited))
 }
 
 /// When a Studio's log (or the end of it) says it last saved a refresh token.
@@ -62,10 +63,11 @@ mod real {
         route::app_of(exe).is_some() || std::env::var_os(TEST_ENV).is_some()
     }
 
-    /// [`super::left`] for a running Studio, by the log that process itself has open.
+    /// [`super::left`] for a running Studio, by the log that process itself has open. `asked`: when the
+    /// kill was first wanted ([`sys::awake_ms`]).
     pub fn left_now(studio: Id, asked: u64) -> u64 {
         let saved = sys::open_files(studio.pid).iter().find(|p| is_log(p)).and_then(|p| tail(p)).and_then(|t| super::last_saved(&t));
-        super::left(sys::now_us(), asked, studio.created, saved)
+        super::left(sys::now_us(), studio.created, saved, sys::awake_ms().saturating_sub(asked) * 1000)
     }
 
     fn is_log(p: &Path) -> bool {
@@ -88,7 +90,7 @@ mod real {
         if sys::prove(studio) != Verdict::Ours || !sys::program(studio.pid).is_some_and(|p| matters(Path::new(&p))) {
             return;
         }
-        let asked = sys::now_us();
+        let asked = sys::awake_ms();
         loop {
             let left = left_now(studio, asked);
             if left == 0 || sys::prove(studio) != Verdict::Ours {
@@ -128,32 +130,40 @@ mod tests {
     #[test]
     fn a_kill_waits_for_a_token_just_saved() {
         let old = NOW - 100 * S;
-        assert_eq!(left(NOW, NOW, old, Some(NOW - 2 * S)), 3 * S);
-        assert_eq!(left(NOW, NOW, old, Some(NOW - 5 * S)), 0);
-        assert_eq!(left(NOW, NOW, old, None), 0);
+        assert_eq!(left(NOW, old, Some(NOW - 2 * S), 0), 3 * S);
+        assert_eq!(left(NOW, old, Some(NOW - 5 * S), 0), 0);
+        assert_eq!(left(NOW, old, None, 0), 0);
     }
 
     #[test]
     fn a_kill_waits_for_a_young_studio() {
-        assert_eq!(left(NOW, NOW, NOW - 4 * S, Some(NOW - 3 * S)), 6 * S);
-        assert_eq!(left(NOW, NOW, NOW - 9 * S, Some(NOW - S)), 4 * S);
-        assert_eq!(left(NOW, NOW, NOW - 10 * S, None), 0);
+        assert_eq!(left(NOW, NOW - 4 * S, Some(NOW - 3 * S), 0), 6 * S);
+        assert_eq!(left(NOW, NOW - 9 * S, Some(NOW - S), 0), 4 * S);
+        assert_eq!(left(NOW, NOW - 10 * S, None, 0), 0);
+    }
+
+    #[test]
+    fn a_token_saved_late_in_a_young_studios_wait_still_gets_its_time() {
+        // Asked at age 1 s, saved at age 9 s: killed at age 14 s.
+        assert_eq!(left(NOW, NOW - 10 * S, Some(NOW - S), 9 * S), 4 * S);
+        assert_eq!(left(NOW, NOW - 13 * S, Some(NOW - 4 * S), 12 * S), S);
+        assert_eq!(left(NOW, NOW - 14 * S, Some(NOW - 5 * S), 13 * S), 0);
     }
 
     #[test]
     fn without_a_log_it_waits_until_ten_seconds_old_and_no_more() {
-        assert_eq!(left(NOW, NOW, NOW, None), 10 * S);
-        assert_eq!(left(NOW, NOW - 3 * S, NOW - 3 * S, None), 7 * S);
-        assert_eq!(left(NOW, NOW, NOW - 11 * S, None), 0);
+        assert_eq!(left(NOW, NOW, None, 0), 10 * S);
+        assert_eq!(left(NOW, NOW - 3 * S, None, 3 * S), 7 * S);
+        assert_eq!(left(NOW, NOW - 11 * S, None, 0), 0);
     }
 
     #[test]
     fn no_wait_goes_past_the_cap() {
-        // Saved again and again, or clocks that disagree.
-        assert_eq!(left(NOW, NOW - 8 * S, NOW - 60 * S, Some(NOW)), 2 * S);
-        assert_eq!(left(NOW, NOW - 10 * S, NOW - 60 * S, Some(NOW)), 0);
-        assert_eq!(left(NOW, NOW - 10 * S, NOW + 900 * S, Some(NOW + 900 * S)), 0);
-        assert!(left(NOW, NOW, NOW + 900 * S, None) <= CAP_US);
+        // Saved again and again, or a clock set back by a quarter of an hour.
+        assert_eq!(left(NOW, NOW - 60 * S, Some(NOW), 13 * S), 2 * S);
+        assert_eq!(left(NOW, NOW - 60 * S, Some(NOW), CAP_US), 0);
+        assert_eq!(left(NOW, NOW + 900 * S, Some(NOW + 900 * S), CAP_US), 0);
+        assert!(left(NOW, NOW + 900 * S, None, 0) <= CAP_US);
     }
 
     #[test]
