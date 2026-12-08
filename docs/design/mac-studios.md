@@ -533,10 +533,55 @@ It stays if anything may hold it: another record's living Studio on the file, a 
 **The rule:** only with proof is a Studio child gate's, and for now none has it. `tree.rs` leaves every other Studio, and everything below it, out of the tree: no kill, no cap, no memory count, no hiding. Gate warns once per copy and serve.
 
 - **What is a Studio:** the program's name starts with `RobloxStudio`, or is the copy's own program's (the fake). One just forked still has its parent's, and one that can't be read is unknown: neither is gate's until a later look says otherwise. It is asked again right before a child is killed or hidden.
-- **The process group is no proof,** since the person's Studio inherits it. It is neither listed nor signalled any more.
+- **The process group is no proof:** in R2 we took the person's Studio to share the copy's group, but in the 12-08 test (one run) it had its own. Either way it is neither listed nor signalled any more.
 - **Nor is `GATE_STUDIO_KEY`,** inherited too. A record without a pid now means only a Studio that has the key, names the record's file, has no Studio for a parent and wasn't given `-parentPid`. Two such: gate kills neither.
 - **Old records** (no `exe`) lose their children, and only those that still hang under the living Studio come back. Old holders (wire version 1) aren't adopted: the sweep ends the holder and then judges by these rules.
 
 **The price:** multiplayer tests aren't cleaned up, and a helper whose Studio dies within half a second of starting it is left running.
 
-**Still open:** does the person's Studio quit by itself when the copy that started it is killed? How can the person's opens be kept away from the copy at all? Real Studios stay refused.
+**Answered 12-08** (section 20): the person's Studio outlives the copy, and an unmodified copy of the app at another path keeps their opens away. Real Studios stay refused.
+
+## 20. gate's own copy of the Studio app (12-08)
+
+**Test 1, the person's Studio when the copy dies** (real Studio, one run, main 0f35d6f, no gate):
+- With a hidden copy running (`--background --task EditFile --localPlaceFile`), `open -g second.rbxl` landed as its child (`-parentPid <copy> -parentSessionGuid …`).
+- The child had **its own process group**, not the copy's.
+- An unsaved edit was made in it through Studio MCP, then the copy was killed with SIGKILL, as `finish` does.
+- The child **lived**: it was reparented to launchd, Studio MCP still answered with the edit in place, a new edit worked, and there was no quit within 70 s.
+- So killing a copy costs the person nothing. Only gate killing the child would, and section 19 stops that.
+- The killed copy's `<file>.lock` stays after the SIGKILL (`file_lock.rs`).
+
+**Test 2, an unmodified copy of the app** (real Studio, one run, no other Studio open):
+- `/Applications/RobloxStudio.app` was copied with `ditto` (`codesign -v` passes).
+- A hidden Studio launched from the copy's program **registered the copy** with Launch Services. The default app and the app list for `.rbxl`, `.rbxlx` and `com.roblox.robloxstudio-document` stayed `/Applications` only.
+- `open -g second.rbxl` (the default app, as a double-click) started a new `/Applications` Studio: no `-parentPid`, parent launchd. The copy got nothing.
+- `lsregister -u` and deleting the copy left the defaults as before.
+- Not tried: with the person's Studio already running, or `open -a <copy>`.
+
+**What gate does** (`app_copy.rs`, built with fakes only; real Studios stay refused, and `route::check` runs before anything is copied):
+- **One copy per Studio version:** `~/.gate/studio-apps/<CFBundleShortVersionString>/RobloxStudio.app`. It is made with `ditto` into `.new-<version>`, checked with `codesign -v`, its version is read again (Studio may update mid-copy), and then it is renamed into place, all under `studio-apps/lock`.
+- **gate's notes** (`copy.json`: version, source, guard, the defaults before) sit beside the copy, never in it. Nothing inside a copy is changed.
+- **The guard:**
+  - Before a launch from a copy not yet checked, gate records who opens `.rbxl`, `.rbxlx` (empty probe files in `studio-apps/probe`: macOS answers only for a file that exists) and `com.roblox.robloxstudio-document`.
+  - After the launch, gate waits up to 30 s for the copy to be registered (`LSCopyApplicationURLsForBundleIdentifier`, compared by path: the copy and the original share a bundle id), then reads the handlers again.
+  - **The copy is a default or among the apps** for one of them: it is unregistered (`lsregister -u`), the Studio started from it is killed, its app is deleted, and `copy.json` keeps `refused` with the reason. Every later launch of that version is refused with it, until the folder is deleted.
+  - If the defaults still differ from before after unregistering, the error says so. gate never writes handler settings.
+  - **Not registered within 30 s:** the copy stays unchecked and is checked at the next launch.
+  - **Registered and clean:** `clean`, and the copy isn't checked again.
+- **Old versions:**
+  - Removed at the next launch once no living process runs a program inside them and no record names them (unreadable = in use).
+  - Unregistered first if Launch Services has them.
+  - Half-made `.new-*` folders are removed too.
+- **The tree fix stays the safety net:** any other Studio under a copy is still left alone (section 19).
+- **Open for phase 3:**
+  - Whether Studio's own updater touches a copy it was started from.
+  - The guard's 30 s wait on a copy's first launch.
+  - Whether the startup flash can be prevented.
+
+**Tests:**
+- `app_copy::tests` (fakes): a copy made once and reused; a new copy on a version change, the old one removed only once unused; one never registered deleted without `lsregister`; refused for good when it takes `.rbxl`; the error when the defaults don't come back; an unregistered copy checked at the next launch; a bad signature or a mid-copy update leaving nothing.
+- `app_copy::real::tests` (Mac):
+  - Launch Services is only read.
+  - A fake bundle (a folder not named `.app` holding a copy of `sleep`, signed ad hoc, under a unique bundle id, so never registered) goes through real `ditto`, `codesign` and reuse, and is replaced while a process runs from the old copy.
+- `tests/mac_studios.rs` `a_real_studio_is_refused_until_proven` checks that nothing is copied.
+- No test runs `lsregister`, opens a bundle or touches `/Applications`.

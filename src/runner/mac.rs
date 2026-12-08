@@ -2,7 +2,9 @@
 //! Studio has a holder process (`gate __hold`) that does what a job object does on Windows.
 
 use super::{Handoff, LaunchOptions, ProcessMemory, MB};
+use gate_mac::app_copy::{self, Prepared};
 use gate_mac::job::{self, Job, Launch};
+use gate_mac::route;
 use gate_mac::record::Id;
 use gate_mac::sys;
 use std::path::{Path, PathBuf};
@@ -32,8 +34,9 @@ pub fn launch(opts: &LaunchOptions) -> Result<StudioJob, String> {
         None => std::env::current_exe().map_err(|e| format!("gate can't find its own program: {e}"))?,
     };
     let arg = |a: &std::ffi::OsString| a.clone().into_string().map_err(|a| format!("{a:?} isn't text Studio can be given"));
+    let copy = app_copy_of(opts)?;
     let job = job::launch(&Launch {
-        exe: opts.exe.clone(),
+        exe: copy.as_ref().map_or_else(|| opts.exe.clone(), |(p, _)| p.exe.clone()),
         args: opts.args.iter().map(arg).collect::<Result<_, _>>()?,
         cwd: opts.cwd.clone(),
         record_dir: opts.record_dir.clone(),
@@ -44,7 +47,28 @@ pub fn launch(opts: &LaunchOptions) -> Result<StudioJob, String> {
         holder,
         version: env!("CARGO_PKG_VERSION").into(),
     })?;
+    if let Some((p, real)) = &copy {
+        let root = p.dir.parent().unwrap_or(&p.dir);
+        if let Err(e) = app_copy::confirm(real, p, root, app_copy::REGISTER_LIMIT) {
+            let _ = job.kill();
+            return Err(e);
+        }
+    }
     Ok(StudioJob { job, desktop: opts.desktop.clone() })
+}
+
+/// A Studio inside an app is started from gate's own copy of that app (design section 20), so
+/// the person's opens don't go to it. Refused first while real Studios are unproven, so nothing
+/// is copied for a Studio that won't start.
+fn app_copy_of(opts: &LaunchOptions) -> Result<Option<(Prepared, app_copy::Real)>, String> {
+    let exe = opts.exe.canonicalize().unwrap_or_else(|_| opts.exe.clone());
+    let Some(bundle) = route::app_of(&exe) else { return Ok(None) };
+    route::check(&exe)?;
+    let records = opts.record_dir.clone().ok_or("gate starts no Studio without a folder to record it in")?;
+    let home = records.parent().ok_or("the record folder has no parent")?;
+    let real = app_copy::Real { records: records.clone() };
+    let p = app_copy::prepare(&real, &bundle, &exe, &app_copy::root(home))?;
+    Ok(Some((p, real)))
 }
 
 /// A Mac Studio is found through its record folder: [`super::adopt_in`].
