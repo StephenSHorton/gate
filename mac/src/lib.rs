@@ -18,6 +18,7 @@ pub mod hide;
 pub mod mem;
 pub mod record;
 pub mod route;
+pub mod sign_in;
 pub mod tree;
 pub mod wire;
 

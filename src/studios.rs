@@ -1260,6 +1260,14 @@ impl Studios {
     /// Stops every held Studio (serve is stopping and can't answer a plugin any more: kill).
     pub fn stop_all(&self) {
         let mut inner = self.inner();
+        // On a Mac each kill may wait some seconds (`gate_mac::sign_in`): all at once.
+        #[cfg(target_os = "macos")]
+        std::thread::scope(|s| {
+            for h in inner.held.values() {
+                let job = &h.job;
+                s.spawn(move || job.kill());
+            }
+        });
         let ids: Vec<String> = inner.held.keys().cloned().collect();
         for id in ids {
             self.stop(&mut inner, &id, None);

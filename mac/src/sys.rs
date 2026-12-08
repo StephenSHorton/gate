@@ -228,8 +228,43 @@ pub fn list_named(name: &str) -> Result<Vec<(u32, Vec<String>)>, String> {
     Ok(pids_named(name)?.into_iter().map(|p| (p, args_of(p).map(|a| a.args).unwrap_or_default())).collect())
 }
 
+/// The paths of the files a process has open; those that can't be read are left out.
+pub fn open_files(pid: u32) -> Vec<PathBuf> {
+    // <sys/proc_info.h>: proc_fdinfo is {i32 fd, u32 type}; vnode_fdinfowithpath is proc_fileinfo
+    // (24 bytes), vnode_info (152), then the path.
+    const LIST_FDS: c_int = 1;
+    const VNODE: u32 = 1;
+    const VNODE_PATH: c_int = 2;
+    const PATH_AT: usize = 24 + 152;
+    const SIZE: usize = PATH_AT + 1024;
+    let size_of_fd = size_of::<[u32; 2]>();
+    let n = unsafe { libc::proc_pidinfo(pid as c_int, LIST_FDS, 0, std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        return vec![];
+    }
+    let mut fds = vec![[0u32; 2]; n as usize / size_of_fd + 32];
+    let n = unsafe { libc::proc_pidinfo(pid as c_int, LIST_FDS, 0, fds.as_mut_ptr().cast(), (fds.len() * size_of_fd) as c_int) };
+    fds.truncate(n.max(0) as usize / size_of_fd);
+    fds.iter()
+        .filter(|f| f[1] == VNODE)
+        .filter_map(|f| {
+            let mut buf = [0u64; SIZE / 8];
+            let n = unsafe { proc_pidfdinfo(pid as c_int, f[0] as c_int, VNODE_PATH, buf.as_mut_ptr().cast(), SIZE as c_int) };
+            if n != SIZE as c_int {
+                return None;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), SIZE) };
+            let path = &bytes[PATH_AT..];
+            let end = path.iter().position(|b| *b == 0)?;
+            use std::os::unix::ffi::OsStrExt;
+            (end > 0).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&path[..end])))
+        })
+        .collect()
+}
+
 unsafe extern "C" {
     // <libproc.h>
+    fn proc_pidfdinfo(pid: c_int, fd: c_int, flavor: c_int, buf: *mut c_void, size: c_int) -> c_int;
     fn proc_listpidspath(kind: u32, info: u32, path: *const libc::c_char, flags: u32, buf: *mut libc::c_void, size: i32) -> i32;
 }
 

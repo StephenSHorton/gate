@@ -175,7 +175,7 @@ impl Home {
     fn command(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
         cmd.current_dir(&self.dir).env("USERPROFILE", &self.dir).env("HOME", &self.dir).env("GATE_TIME_SCALE", "10").env_remove("ROBLOX_API_KEY");
-        for k in ["GATE_HOLD_STOP", "GATE_HOLD_HANDOVER_SECS", "GATE_FAKE_SCREEN"] {
+        for k in ["GATE_HOLD_SIGN_IN", "GATE_HOLD_STOP", "GATE_HOLD_HANDOVER_SECS", "GATE_FAKE_SCREEN"] {
             cmd.env_remove(k);
         }
         cmd.envs(self.env.iter().cloned());
@@ -399,6 +399,54 @@ fn a_child_holding_serves_socket_does_not_keep_the_studio_alive() {
         until("the Studio dies though the socket is open", 10, || gone(studio));
         holder.wait().unwrap();
         drop(ours);
+        home.done();
+    }
+}
+
+// --- the sign-in ---
+
+/// Every kill gate chooses leaves a Studio the time to keep the person signed in. The fake has no
+/// log, so that is until it is 10 s old.
+#[test]
+fn a_young_studio_is_not_killed_before_its_sign_in_is_safe() {
+    for how in ["down", "serve dies", "serve stops", "holder dies"] {
+        let (mut home, mut t) = (Home::new(&format!("signin-{}", how.replace(' ', "-")), "exec"), Tidy::default());
+        home.set("GATE_HOLD_SIGN_IN", "1");
+        home.family("a");
+        home.family("b");
+        let mut serve = home.serve();
+        let (a, b) = (home.up("a", 1), home.up("b", 1));
+        a.tidy(&mut t);
+        b.tidy(&mut t);
+        match how {
+            "down" => assert_eq!(home.gate(&["studio", "down", "a"]).1["stopped"], true),
+            "serve dies" => serve.end(),
+            "serve stops" => assert_eq!(home.gate(&["serve", "stop"]).0, 0),
+            _ => signal_id("-KILL", a.holder),
+        }
+        let mut lived = 0;
+        until(how, 20, || {
+            if gone(a.main) {
+                return true;
+            }
+            lived = sys::now_us() - a.main.created;
+            false
+        });
+        // "down" and "serve stops" answer only once it is gone, so there only the age now is known.
+        let age = if matches!(how, "down" | "serve stops") { sys::now_us() - a.main.created } else { lived };
+        assert!(age >= 9_500_000, "{how}: killed at {age} us");
+        a.dies(how);
+        match how {
+            "down" | "holder dies" => {
+                // Old enough by now: at once.
+                b.assert_lives();
+                let began = Instant::now();
+                assert_eq!(home.gate(&["studio", "down", "b"]).1["stopped"], true);
+                assert!(began.elapsed() < patience(2), "{how}: {:?}", began.elapsed());
+            }
+            _ => {}
+        }
+        b.dies(how);
         home.done();
     }
 }

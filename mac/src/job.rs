@@ -4,8 +4,7 @@
 
 use crate::record::{self, Id, Verdict};
 use crate::route::{self, Route};
-use crate::sweep;
-use crate::sys;
+use crate::{sign_in, sweep, sys};
 use crate::wire::{Ask, Asked, Say, Start, Why, WIRE};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -19,6 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const START_LIMIT: Duration = Duration::from_secs(5);
 const ANSWER_LIMIT: Duration = Duration::from_secs(2);
+/// A kill's answer: the holder may first wait for Studio's sign-in ([`sign_in`]).
+const KILL_LIMIT: Duration = Duration::from_micros(sign_in::CAP_US + 2_000_000);
 /// How long a dead Studio's report is waited for, once.
 const REPORT_LIMIT: Duration = Duration::from_secs(1);
 /// How long what a dead holder still said is read.
@@ -279,6 +280,12 @@ impl Inner {
         }
     }
 
+    /// How long the holder gets to end its Studio.
+    fn kill_limit(&self) -> Duration {
+        let waits = self.studio().and_then(|s| sys::program(s.pid)).is_some_and(|p| sign_in::matters(Path::new(&p)));
+        if waits { KILL_LIMIT } else { ANSWER_LIMIT }
+    }
+
     fn studio(&self) -> Option<Id> {
         self.studio.get().copied()
     }
@@ -289,6 +296,9 @@ impl Inner {
 
     /// When the holder won't: kills what is proven to be this Studio's.
     fn kill_by_proof(&self) -> Result<(), String> {
+        if let Some(main) = self.studio() {
+            sign_in::wait(main);
+        }
         let end = Instant::now() + ANSWER_LIMIT;
         loop {
             let main = self.studio();
@@ -396,7 +406,7 @@ impl Job {
 
     /// Ends the Studio and everything it started that is gate's.
     pub fn kill(&self) -> Result<(), String> {
-        match self.0.ask(Ask::Kill, ANSWER_LIMIT) {
+        match self.0.ask(Ask::Kill, self.0.kill_limit()) {
             Ok(_) => Ok(()),
             Err(_) => self.0.kill_by_proof(),
         }
@@ -427,11 +437,12 @@ impl Drop for Job {
         if self.0.state().handed_over {
             return;
         }
-        // End-of-file: the holder kills the Studio and ends. One that hangs gets 2 s.
+        // End-of-file: the holder kills the Studio and ends. One that hangs gets 2 s more
+        // than a sign-in may take.
         let _ = self.0.sock.shutdown(Shutdown::Both);
         let inner = self.0.clone();
         let check = move || {
-            let end = Instant::now() + ANSWER_LIMIT;
+            let end = Instant::now() + inner.kill_limit();
             while !inner.state().holder_gone && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(50));
             }

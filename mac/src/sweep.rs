@@ -125,7 +125,8 @@ fn judge(dir: &Path, key: &str) -> Option<Swept> {
         rec.exe = rec.main().and_then(studio_of);
     }
     let mut killed: Option<Id> = None;
-    let until = Instant::now() + Duration::from_secs(5);
+    let mut until = Instant::now() + Duration::from_secs(5);
+    let mut waited = false;
     loop {
         // What it started since the record was written is named in it before it is killed.
         let before = rec.children.clone();
@@ -162,6 +163,14 @@ fn judge(dir: &Path, key: &str) -> Option<Swept> {
             }
         }
         let j = record::judge(&rec, sys::uid(), sys::look);
+        if let Some(main) = rec.main().filter(|m| !waited && j.kill.contains(m)) {
+            // Its sign-in first; it may have started more meanwhile.
+            waited = true;
+            let began = Instant::now();
+            crate::sign_in::wait(main);
+            until += began.elapsed();
+            continue;
+        }
         for id in &j.kill {
             let v = if rec.main() == Some(*id) { sys::kill_proven(*id) } else { kill_child(&rec, *id) };
             if v == Verdict::Ours {

@@ -215,6 +215,8 @@ fn prepare(version: &str, ask: Ask, sock: Option<UnixStream>, ask_id: u64) -> Re
         another: None,
         ended: false,
         dying: None,
+        asked_at: 0,
+        released: false,
         shown: 0,
         shown_starting: 0,
         kill_asks: Vec::new(),
@@ -347,6 +349,10 @@ struct Guard {
     ended: bool,
     /// Why it must be killed, and since when.
     dying: Option<(Why, u64)>,
+    /// The same moment since 1970, for [`crate::sign_in`].
+    asked_at: u64,
+    /// It runs: until then it can't have signed in.
+    released: bool,
     /// Its window's shows so far, and those of them while it started.
     shown: u32,
     shown_starting: u32,
@@ -371,7 +377,9 @@ impl Guard {
             }
             if self.tree.is_some() {
                 match self.dying {
-                    Some((why, _)) => self.finish(Some(why)),
+                    Some((why, _)) if self.ended || self.sign_in_left(why) == 0 => self.finish(Some(why)),
+                    // Looked at again below, every tick at least.
+                    Some((why, _)) => next = next.min(now + self.sign_in_left(why).div_ceil(1000).max(1)),
                     None if self.ended => self.finish(None),
                     None => {}
                 }
@@ -405,7 +413,11 @@ impl Guard {
                         self.say(Say::Shown { total: s.total, booting: s.booting });
                     }
                     Note::WontHide => self.die(Why::Shown),
-                    Note::PowerOff => self.die(Why::PowerOff),
+                    Note::PowerOff => {
+                        // Over any reason that waits.
+                        self.die(Why::PowerOff);
+                        self.dying = self.dying.map(|(_, since)| (Why::PowerOff, since));
+                    },
                 }
             }
         }
@@ -414,6 +426,16 @@ impl Guard {
     fn die(&mut self, why: Why) {
         if self.dying.is_none() {
             self.dying = Some((why, sys::awake_ms()));
+            self.asked_at = sys::now_us();
+        }
+    }
+
+    /// How much longer the kill waits, so that Studio doesn't lose the person's sign-in
+    /// (microseconds). Not at a logout, which would wait too.
+    fn sign_in_left(&self, why: Why) -> u64 {
+        match &self.tree {
+            Some(t) if self.released && why != Why::PowerOff && crate::sign_in::matters(&self.start.exe) => crate::sign_in::left_now(t.main, self.asked_at),
+            _ => 0,
         }
     }
 
@@ -458,6 +480,7 @@ impl Guard {
             // Without the watch the walk notices, half a second later.
             _ => self.ended = sys::prove(id) == Verdict::Gone,
         }
+        self.released = true;
         launch::release(self.start.route, id);
         self.say(Say::Started { id: self.ask_id, studio: id });
     }
@@ -549,7 +572,11 @@ impl Guard {
         self.walk();
         let id = self.tree.as_ref().and_then(|t| t.holds(pid)).ok_or_else(|| format!("process {pid} isn't one of this Studio's; not killed"))?;
         let main = self.tree.as_ref().is_some_and(|t| t.main == id);
-        match if main { sys::kill_proven(id) } else { sys::kill_child(id, &self.program) } {
+        if main {
+            self.die(Why::Asked);
+            return Ok(());
+        }
+        match sys::kill_child(id, &self.program) {
             Verdict::Unknown => Err(format!("gate can't prove process {pid} is this Studio's")),
             _ => Ok(()),
         }
