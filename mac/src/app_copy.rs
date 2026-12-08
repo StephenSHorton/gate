@@ -239,11 +239,16 @@ pub fn prepare(mac: &dyn Mac, bundle: &Path, exe: &Path, root: &Path) -> Result<
     let version = mac.version(bundle)?;
     let dir = root.join(folder_of(&version)?);
     tidy(mac, root, &dir);
-    let notes = match read_notes(&dir)? {
+    let app = dir.join(name);
+    let mut found = read_notes(&dir)?;
+    if found.as_ref().is_some_and(refused_by_1_3_0) && !mac.in_use(&app) && mac.unregister(&app).is_ok() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("can't remove {}: {e}", dir.display()))?;
+        found = None;
+    }
+    let notes = match found {
         Some(n) => n,
         None => make(mac, bundle, &version, &dir, name)?,
     };
-    let app = dir.join(name);
     if let Guard::Refused { why } = &notes.guard {
         if app.exists() && !mac.in_use(&app) && mac.unregister(&app).is_ok() {
             let _ = std::fs::remove_dir_all(&app);
@@ -269,6 +274,12 @@ pub fn prepare(mac: &dyn Mac, bundle: &Path, exe: &Path, root: &Path) -> Result<
     }
     write_notes(&dir, &notes)?;
     Ok(Prepared { exe: app.join(inner), app, dir, check })
+}
+
+/// Whether a refusal is gate 1.3.0's, which refused a copy merely listed for places: its notes
+/// have no `after`, which every refusal since has. It is no verdict: the copy is made again.
+fn refused_by_1_3_0(n: &Notes) -> bool {
+    matches!(n.guard, Guard::Refused { .. }) && n.after.is_empty()
 }
 
 /// Makes the copy of `bundle` in `dir`: copied into a temporary folder in the same root, checked,
@@ -351,19 +362,39 @@ pub fn confirm(mac: &dyn Mac, p: &Prepared, root: &Path, limit: Duration, stop: 
         }
         mac.pause(Duration::from_millis(250));
     };
-    let probes = probes(root)?;
-    let after = mac.handlers(&probes)?;
+    // Fails closed: when the check can't be made, or finds the copy taken but can't go on to refuse
+    // it, the Studio is ended and the copy unregistered all the same.
+    let mut close = |e: String| {
+        let _ = stop();
+        match mac.unregister(&p.app) {
+            Ok(()) => e,
+            Err(u) => format!("{e} (and gate couldn't unregister its copy of Studio at {}: {u})", p.app.display()),
+        }
+    };
+    let (probes, after) = match probes(root).and_then(|d| mac.handlers(&d).map(|h| (d, h))) {
+        Ok(x) => x,
+        Err(e) => return Err(close(e)),
+    };
     let taken = taken_by(&p.app, &after);
     let listed = listed_for(&p.app, &after);
-    let _lock = lock(mac, root)?;
-    let Some(notes) = read_notes(&p.dir)? else {
-        return Err(format!("gate's notes on {} are gone: delete that folder to have gate make the copy again", p.dir.display()));
-    };
-    // Another gate's launch from the same copy may have refused it meanwhile: this Studio goes too
-    // (the caller ends it), and a refusal is never undone.
-    if let Guard::Refused { why } = &notes.guard {
-        return Err(refused(why, &p.dir));
+    if !taken.is_empty() {
+        // Before anything that can fail or wait. [`refuse`] does it again once the Studio is gone.
+        let _ = mac.unregister(&p.app);
     }
+    let locked = lock(mac, root).and_then(|l| {
+        let notes = read_notes(&p.dir)?.ok_or_else(|| format!("gate's notes on {} are gone: delete that folder to have gate make the copy again", p.dir.display()))?;
+        // Another gate's launch from the same copy may have refused it meanwhile: this Studio goes
+        // too, and a refusal is never undone.
+        match &notes.guard {
+            Guard::Refused { why } => Err(refused(why, &p.dir)),
+            _ => Ok((l, notes)),
+        }
+    });
+    let (_lock, notes) = match locked {
+        Ok(x) => x,
+        Err(e) if taken.is_empty() => return Err(e),
+        Err(e) => return Err(close(e)),
+    };
     let notes = Notes { after, ..notes };
     if !taken.is_empty() {
         return Err(refuse(mac, &probes, &p.app, &p.dir, notes, &taken, stop));
@@ -537,7 +568,9 @@ mod real {
             Ok(())
         }
         fn in_use(&self, bundle: &Path) -> bool {
-            let Ok(bundle) = bundle.canonicalize() else { return true };
+            // A bundle already deleted can still be named by a record or a process.
+            let whole = bundle.canonicalize().or_else(|_| Ok::<_, std::io::Error>(bundle.parent().unwrap_or(bundle).canonicalize()?.join(bundle.file_name().unwrap_or_default())));
+            let Ok(bundle) = whole else { return true };
             let inside = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()).starts_with(&bundle);
             match record::all(&self.records) {
                 Ok(recs) if recs.iter().any(|r| r.exe.as_deref().is_some_and(inside)) => return true,
@@ -775,6 +808,9 @@ mod tests {
         /// Studio is updated to this version while it is copied.
         update_to: Option<String>,
         bad_signature: bool,
+        /// The lock, or asking who opens the watched kinds, fails.
+        lock_fails: std::cell::Cell<bool>,
+        ask_fails: std::cell::Cell<bool>,
         base: Vec<Handler>,
     }
 
@@ -800,7 +836,6 @@ mod tests {
             self.registered.borrow().contains(b)
         }
         fn unregister(&self, b: &Path) -> Result<(), String> {
-            assert!(b.exists(), "an app is unregistered before it is deleted");
             self.registered.borrow_mut().remove(b);
             self.unregistered.borrow_mut().push(b.into());
             Ok(())
@@ -810,6 +845,9 @@ mod tests {
         }
         fn handlers(&self, probes: &Path) -> Result<Vec<Handler>, String> {
             assert!(probes.join("probe.rbxl").is_file() && probes.join("probe.rbxlx").is_file());
+            if self.ask_fails.get() {
+                return Err("can't ask macOS".into());
+            }
             let mut h = self.base.clone();
             if self.takes {
                 for app in self.registered.borrow().iter() {
@@ -826,7 +864,7 @@ mod tests {
             Ok(h)
         }
         fn try_lock(&self, _p: &Path) -> Result<Option<Box<dyn std::any::Any>>, String> {
-            Ok(Some(Box::new(())))
+            if self.lock_fails.get() { Err("can't lock".into()) } else { Ok(Some(Box::new(()))) }
         }
         fn pause(&self, _d: Duration) {}
     }
@@ -950,7 +988,8 @@ mod tests {
         let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
         let e = confirm(&mac, &p, &t.root, Duration::ZERO, &mut || Ok(())).unwrap_err();
         assert!(e.contains("became the default app for .rbxl") && e.contains("as before") && e.contains("Delete"), "{e}");
-        assert_eq!(*mac.unregistered.borrow(), vec![p.app.clone()]);
+        // At once, and again once its Studio is gone.
+        assert_eq!(*mac.unregistered.borrow(), vec![p.app.clone(), p.app.clone()]);
         assert!(!p.app.exists(), "the refused copy's app is deleted");
         assert!(matches!(read_notes(&p.dir).unwrap().unwrap().guard, Guard::Refused { .. }));
         // Every later launch is refused before anything starts, and nothing is copied again.
@@ -991,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_ends_its_studio_before_it_touches_the_copy() {
+    fn a_refusal_ends_its_studio_before_it_deletes_the_copy() {
         let t = setup("stop-first", "1.0");
         let mac = Fake { takes: true, ..fake() };
         let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
@@ -999,7 +1038,7 @@ mod tests {
         let mut stops = 0;
         confirm(&mac, &p, &t.root, Duration::ZERO, &mut || {
             stops += 1;
-            assert!(p.exe.is_file() && mac.unregistered.borrow().is_empty(), "nothing is touched under a running Studio");
+            assert!(p.exe.is_file(), "nothing is deleted under a running Studio");
             mac.used.borrow_mut().clear();
             Ok(())
         })
@@ -1024,6 +1063,54 @@ mod tests {
         prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap_err();
         assert!(!p.app.exists());
         assert!(matches!(read_notes(&p.dir).unwrap().unwrap().guard, Guard::Refused { .. }));
+    }
+
+    #[test]
+    fn a_refusal_by_gate_1_3_0_is_made_again_once_nothing_runs_from_it() {
+        let t = setup("stale", "1.0");
+        let mac = Fake { lists: true, ..fake() };
+        let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
+        // As 1.3.0 left it: refused, no `after` in the notes, the app deleted.
+        let why = "became an app for .rbxl, .rbxlx".to_string();
+        let mut v = serde_json::to_value(Notes { guard: Guard::Refused { why }, ..read_notes(&p.dir).unwrap().unwrap() }).unwrap();
+        v.as_object_mut().unwrap().remove("after");
+        std::fs::write(p.dir.join(NOTES), v.to_string()).unwrap();
+        std::fs::remove_dir_all(&p.app).unwrap();
+        // Kept while a Studio still runs from it.
+        mac.used.borrow_mut().insert(p.app.clone());
+        let e = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap_err();
+        assert!(e.contains("became an app") && *mac.copies.borrow() == 1 && mac.unregistered.borrow().is_empty(), "{e}");
+        mac.used.borrow_mut().clear();
+        let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
+        assert!(p.check && p.exe.is_file() && *mac.copies.borrow() == 2);
+        assert_eq!(*mac.unregistered.borrow(), vec![p.app.clone()]);
+        confirm(&mac, &p, &t.root, Duration::ZERO, &mut || Ok(())).unwrap();
+        assert_eq!(read_notes(&p.dir).unwrap().unwrap().guard, Guard::Clean);
+    }
+
+    #[test]
+    fn a_taken_copy_is_unregistered_even_when_it_cannot_be_refused() {
+        for broken in ["lock", "damaged notes", "no notes", "ask"] {
+            let t = setup(&format!("closed-{}", broken.replace(' ', "-")), "1.0");
+            let mac = Fake { takes: true, ..fake() };
+            let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
+            match broken {
+                "lock" => mac.lock_fails.set(true),
+                "damaged notes" => std::fs::write(p.dir.join(NOTES), "{").unwrap(),
+                "no notes" => std::fs::remove_file(p.dir.join(NOTES)).unwrap(),
+                _ => mac.ask_fails.set(true),
+            }
+            let mut stops = 0;
+            confirm(&mac, &p, &t.root, Duration::ZERO, &mut || {
+                stops += 1;
+                // Unregistered before the step that failed, except when the asking itself did.
+                assert_eq!(mac.unregistered.borrow().is_empty(), broken == "ask", "{broken}");
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(stops, 1, "{broken}");
+            assert!(mac.registered.borrow().is_empty(), "{broken}: still registered");
+        }
     }
 
     #[test]
