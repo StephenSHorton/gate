@@ -11,8 +11,9 @@
 //! The decisions are pure and compiled on every OS, so the PC can test them: [`record`] (what may
 //! be signalled), [`hide`] (what to do about a window), [`wire`] (who the holder is tied to, and
 //! the messages), [`tree`] (which processes are the Studio's), [`mem`] (free RAM, reading
-//! arguments) and [`route`] (how a Studio is started). The rest is macOS only.
+//! arguments) and [`route`] (how a Studio is started), and [`app_copy`] (gate's own copy of the Studio app, through a seam). The rest is macOS only.
 
+pub mod app_copy;
 pub mod hide;
 pub mod mem;
 pub mod record;

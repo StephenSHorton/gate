@@ -689,6 +689,8 @@ fn a_real_studio_is_refused_until_proven() {
             assert_eq!(code, 1, "{v}");
             assert!(v["error"].as_str().unwrap().contains(MAC_UNPROVEN), "{v}");
             assert!(home.recorded_nothing());
+            // Refused before anything is copied (design section 20).
+            assert!(!home.dir.join(".gate").join(gate_mac::app_copy::DIR).exists());
             serve.end();
         }
         let _ = std::fs::remove_dir_all(&home.dir);
