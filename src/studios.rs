@@ -874,8 +874,12 @@ impl Studios {
     fn reap(&self, inner: &mut Inner) {
         let why = |job: &StudioJob| {
             runner::ended_why(job).unwrap_or_else(|| {
-                let code = job.exit_code().map(|c| format!("{c:#x}")).unwrap_or_else(|| "?".into());
-                format!("Studio exited by itself (exit code {code})")
+                let exit = job.exit_code();
+                let code = exit.map(|c| format!("{c:#x}")).unwrap_or_else(|| "?".into());
+                match runner::crash_note(exit, cfg!(target_os = "macos")) {
+                    Some(note) => format!("Studio exited by itself (exit code {code}); {note}"),
+                    None => format!("Studio exited by itself (exit code {code})"),
+                }
             })
         };
         let gone: Vec<(String, String)> =

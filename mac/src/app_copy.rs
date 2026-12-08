@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 /// The folder in gate's home that holds the copies.
 pub const DIR: &str = "studio-apps";
 /// gate's notes on one copy, beside it.
-const NOTES: &str = "copy.json";
+pub const NOTES: &str = "copy.json";
+/// Roblox Studio's bundle id: gate copies no other app.
+pub const STUDIO_ID: &str = "com.Roblox.RobloxStudio";
 /// The empty files the defaults are asked about (macOS only answers for a file that exists).
 const PROBES: &str = "probe";
 /// A copy being made; never used, removed by the next [`prepare`].
@@ -213,11 +215,11 @@ fn probes(root: &Path) -> Result<PathBuf, String> {
 
 /// The copy of `bundle` (`exe` is the program inside it) to start Studio from: made if this
 /// version has none, refused if the guard refused it. Old versions' copies nothing uses are
-/// removed. Callers refuse what may not run (`route::check`) before this, so no copy is made for a
-/// Studio that won't start.
+/// removed. Nothing is made for a bundle whose version can't be read.
 pub fn prepare(mac: &dyn Mac, bundle: &Path, exe: &Path, root: &Path) -> Result<Prepared, String> {
     let inner = exe.strip_prefix(bundle).map_err(|_| format!("{} isn't inside {}", exe.display(), bundle.display()))?;
     let name = bundle.file_name().ok_or_else(|| format!("{} has no name", bundle.display()))?;
+    mac.version(bundle)?;
     std::fs::create_dir_all(root).map_err(|e| format!("can't make {}: {e}", root.display()))?;
     let _lock = lock(mac, root)?;
     let version = mac.version(bundle)?;
@@ -391,7 +393,7 @@ fn never_launched(dir: &Path) {
 }
 
 #[cfg(target_os = "macos")]
-pub use real::Real;
+pub use real::{check_studio, Real};
 
 #[cfg(target_os = "macos")]
 mod real {
@@ -421,6 +423,15 @@ mod real {
     fn plist_key(bundle: &Path, key: &str) -> Result<String, String> {
         let plist = bundle.join("Contents").join("Info.plist");
         run(Command::new("/usr/bin/plutil").args(["-extract", key, "raw", "-o", "-"]).arg(&plist))
+    }
+
+    /// Refuses a bundle that isn't Roblox Studio, before anything is copied.
+    pub fn check_studio(bundle: &Path) -> Result<(), String> {
+        match plist_key(bundle, "CFBundleIdentifier") {
+            Ok(id) if id == super::STUDIO_ID => Ok(()),
+            Ok(id) => Err(format!("{} is {id}, not Roblox Studio: gate starts only Studio, from its own copy", bundle.display())),
+            Err(e) => Err(format!("{} isn't Roblox Studio (no bundle id: {e}): leave the Studio to gate (unset GATE_STUDIO_EXE)", bundle.display())),
+        }
     }
 
     impl Mac for Real {
@@ -580,7 +591,7 @@ mod real {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        /// A fake bundle (a folder not named `.app`, so `route::check` would pass it, holding a
+        /// A fake bundle (a folder not named `.app`, holding a
         /// copy of `sleep` signed ad hoc) under a bundle id nobody has, so it is never registered
         /// and `lsregister` never runs.
         fn fake_bundle(at: &Path, id: &str, version: &str) -> PathBuf {

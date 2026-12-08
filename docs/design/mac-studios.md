@@ -1,6 +1,6 @@
 # Hidden Studios on macOS
 
-Status (12-06): phases 0 to 2 are built, and phase 2's tests pass on a Mac with the fake Studio (section 17). Real Studios are still refused (phase 3). The spikes' answers (section 0) win wherever the text below says something else is unknown or preferred.
+Status (12-08): phases 0 to 2 are built and tested with the fake Studio (section 17). Phase 3 ran real Studios through gate on a Mac (section 21). Since phase 4, real Studios start only from gate's own copy of the app (section 20); every other Studio is refused. The spikes' answers (section 0) win wherever the text below says something else is unknown or preferred.
 
 Goal: `gate studio up`/`down` and `gate test` work on a Mac as they do on Windows, so agents there can build and test whole cards. Three rules come before any feature:
 
@@ -201,7 +201,7 @@ A way out to try in the spike only: when gate's Studio is activated, the holder 
 
 **A hidden Studio may still have a Dock icon and a Cmd-Tab entry** [I, M1]. Clicking one shows the copy and the holder hides it again. Whether the icons are acceptable is Stephen's call.
 
-**Until every condition of phase 3 (section 14) is met, real Studios are refused.** On macOS `launch` accepts only an executable that isn't inside an `.app` (the fake). A real one gets `MAC_UNPROVEN`: "hidden Studios on macOS aren't proven yet: gate starts none on this Mac, so no window can show. Run this on the Windows PC." Lifting that is phase 3's first commit, so everything else can merge before it.
+**Real Studios start only from gate's own copy of the app** (phase 4, section 21). `route::check` accepts a program in `<home>/studio-apps/<version>/<app>` with `copy.json` beside it, and a program that is neither in an app nor named like Studio (the fake). Anything else gets `NOT_A_COPY`. Until phase 4 every real Studio got `MAC_UNPROVEN`.
 
 **Boot grace** (as built, from section 0): while booting, a look every 10 ms and no kill. Boot has settled after 20 s with the last 5 s hidden; at 60 s it counts as settled anyway, so one that never stops showing is still killed. Shows during boot are reported but don't count towards the three. Two shows are separate only with 1 s hidden between them, so a window that flickers while being hidden is one show.
 
@@ -325,7 +325,7 @@ Timings to watch: the 45 s boot and 30 s stuck limits depend on the plugin's `ta
 - `tree::tests::a_reparented_child_stays_and_a_reused_pid_goes`
 - Boot grace: `hide::tests::while_booting_showing_is_hidden_and_never_killed`, `boot_settles_once_it_has_been_quiet`, `the_kill_rules_start_fresh_when_boot_ends`, `it_looks_fast_for_a_while_after_showing`.
 - Route B: `route::tests::launch_services_is_the_default_and_its_rules_follow`, `route::tests::a_studio_that_was_already_running_is_not_ours`, `tree::tests::opened_by_launchd_only_parent_pids_count`, `wire::tests::opened_by_launchd_the_exit_code_is_known_only_for_gates_own_kill`. LaunchServices can't open the fake, so on the Mac route B's rules are tried with it by asking for `Route::Open`: a shell starts it and ends, which leaves launchd as its parent.
-- `route::tests::a_real_studio_is_refused`
+- `route::tests::a_real_studio_runs_only_from_gates_copy` (was `a_real_studio_is_refused` until phase 4)
 - `mem::tests::free_ram_leaves_out_what_apps_use`
 - `mem::tests::arguments_parse_from_procargs2`: spaces in paths, a truncated buffer.
 - `runner::tests::mac_budget_follows_ram_and_keeps_the_floor_order`: 8, 16, 32 and 64 GB.
@@ -349,7 +349,7 @@ Timings to watch: the 45 s boot and 30 s stuck limits depend on the plugin's `ta
 - `the_memory_cap_stops_a_runaway_studio`
 - `a_studio_that_keeps_showing_is_stopped_and_the_next_start_refused`
 - `copy_rm_ignores_gates_studios_on_other_copies`
-- `a_real_studio_is_refused_until_proven` (a made-up `.app` folder; nothing is spawned; goes in phase 3)
+- `a_studio_outside_gates_copy_is_refused` (a made-up `.app` folder and a program named `RobloxStudio`; nothing is spawned or copied; was `a_real_studio_is_refused_until_proven` until phase 4)
 
 The fake has no window and never registers as an app [I], so the showing test uses `GATE_FAKE_SCREEN`, a file the holder reads instead of asking the window server. It is ignored when the executable is inside an `.app`. Only phase 3 proves real hiding.
 
@@ -500,7 +500,7 @@ Branch `mac-studio-phase2`; macOS 27.2, Apple silicon. gate on a Mac now uses `g
 
 - A serve that can't get `studios-sweep.lock` within 10 s sweeps anyway: it sweeps only once, and each record has its own lock. Only a command skips.
 - The refusal after two kills for showing comes before the RAM and slot checks, so it never says `retry`.
-- `a_real_studio_is_refused_until_proven` is written already (a made-up `.app`, a program named `RobloxStudio`, and a link to each). Phase 3 turns it round.
+- `a_real_studio_is_refused_until_proven` is written already (a made-up `.app`, a program named `RobloxStudio`, and a link to each). Phase 4 turned it into `a_studio_outside_gates_copy_is_refused`.
 - `a_child_holding_serves_socket_...` talks to a holder directly, with a `sleep` standing for serve and the test keeping the socket open.
 
 **What the crate's authors couldn't know**
@@ -558,12 +558,12 @@ It stays if anything may hold it: another record's living Studio on the file, a 
 - `lsregister -u` and deleting the copy left the defaults as before.
 - Not tried: with the person's Studio already running, or `open -a <copy>`.
 
-**What gate does** (`app_copy.rs`, built with fakes only; real Studios stay refused, and `route::check` runs before anything is copied):
+**What gate does** (`app_copy.rs`, first built with fakes only while real Studios were refused; since phase 4 a bundle that isn't Studio is refused before anything is copied, and `route::check` lets a Studio run only from a copy, section 21):
 - **One copy per Studio version:** `~/.gate/studio-apps/<CFBundleShortVersionString>/RobloxStudio.app`. It is made with `ditto` into `.new-<version>`, checked with `codesign -v`, its version is read again (Studio may update mid-copy), and then it is renamed into place, all under `studio-apps/lock`.
 - **gate's notes** (`copy.json`: version, source, guard, the defaults before) sit beside the copy, never in it. Nothing inside a copy is changed.
 - **The guard:**
   - Before every launch from a copy not yet checked, gate asks who opens `.rbxl`, `.rbxlx` (empty probe files in `studio-apps/probe`: macOS answers only for a file that exists) and `com.roblox.robloxstudio-document`. The first answer is kept as the baseline. A copy that is already one of their apps (registered late by an earlier launch) is refused right there, before anything starts.
-  - After the launch, gate waits up to 30 s for the copy to be registered (`LSCopyApplicationURLsForBundleIdentifier`, compared by path: the copy and the original share a bundle id), then reads the handlers again.
+  - After the launch, gate waits up to 30 s for the copy to be registered (since gate#17: an app running from the copy has checked in, by `lsappinfo` and path, then a 1 s settle; Launch Services' by-id lookup answers only `/Applications`, and the copy and the original share a bundle id), then reads the handlers again.
   - **The copy is a default or among the apps** for one of them: it is unregistered (`lsregister -u`), the Studio started from it is killed, its app is deleted, and `copy.json` keeps `refused` with the reason. Every later launch of that version is refused with it, until the folder is deleted.
   - If the defaults still differ from before after unregistering, the error says so. gate never writes handler settings.
   - A check that finds the copy already refused by another launch fails too, so that Studio is killed. A refusal is never undone.
@@ -584,5 +584,41 @@ It stays if anything may hold it: another record's living Studio on the file, a 
 - `app_copy::real::tests` (Mac):
   - Launch Services is only read.
   - A fake bundle (a folder not named `.app` holding a copy of `sleep`, signed ad hoc, under a unique bundle id, so never registered) goes through real `ditto`, `codesign` and reuse, and is replaced while a process runs from the old copy.
-- `tests/mac_studios.rs` `a_real_studio_is_refused_until_proven` checks that nothing is copied.
+- `tests/mac_studios.rs` `a_studio_outside_gates_copy_is_refused` checks that nothing is copied.
 - No test runs `lsregister`, opens a bundle or touches `/Applications`.
+
+## 21. Phase 3: real Studios through gate (12-08), and phase 4
+
+Each run below took place while Stephen was away from the Mac (no input for 10+ minutes) and his Studio was closed. A watcher stood ready to end the branch gate and every test Studio if input returned; it never fired. Places were throwaway files and local copies of the blank test template (no download, no keychain). The branch lifted `MAC_UNPROVEN` and moved gate's home to a scratch folder; `HOME` stayed, so Studio kept Stephen's sign-in.
+
+**1. The startup flash can't be prevented** with launch options that leave drawing alone (window samples every 5 ms, 3 runs each):
+- Direct start: 0.28, 0.19, 0.18 s on screen in short bursts, behind the front app; focus never moved.
+- Route B with `hides = true`, `activates = false`: 0.18, 0.12, 0.27 s. Studio registers as not hidden either way.
+- `QT_QPA_PLATFORM=offscreen` showed nothing but crashed Studio 5.6 s in, during sign-in. Dropped, as is anything else that changes how Studio draws or signs in.
+
+**The crash dialog is a known cost.** A crashed hidden Studio makes macOS show its "RobloxStudio quit unexpectedly" dialog (UserNotificationCenter, not Studio), which gate can't hide or close. The same happens to the person's own Studio when it crashes; gate's kills (SIGKILL) show none. Since phase 4 the warning for a copy whose Studio exited by itself with a crash signal, or an unknown code, says the dialog is that copy's (`runner::crash_note`). Turning the dialog off is a system setting (`com.apple.CrashReporter DialogType`), Stephen's to decide; gate doesn't touch it.
+
+**2. `studio up`, a push, `studio down`, `gate test`:**
+- The copy is made under gate's home and Studio runs from it. The plugin connected and the copy went `up`; a push applied in 0.3 s. The window showed once while starting, never after.
+- `studio down` left no Studio, lock or record, and no crash dialog.
+- `gate test` (one Luau spec, Jest mapped from a local `node_modules`) passed in 4.8 s: boot 2.5 s, push of 512 ops 0.7 s, run 1.1 s. The test place was deleted.
+- **A bug it found** (fixed in gate#17): Launch Services' by-id lookup answers only the preferred copy, `/Applications`, so the guard never saw gate's copy registered. Every launch waited 30 s and no copy became `clean`. A copy now counts as registered once an app running from it has checked in (`lsappinfo`). After the fix, `studio up` took 1.6 s and the copy went `clean`.
+
+**3. With the person's Studio already running** (an `/Applications` Studio opened on a throwaway file): with a copy `up`, a file opened the default way went to the person's Studio, which started it as its own child. gate's copy got nothing.
+
+**4. `open -a <gate's copy> file`:** the running copy took the file and started a Studio for it as its child, as R2 found for `/Applications`. gate warned once ("its Studio started another one"), never touched it, and `studio down` stopped only the copy. The copy came out of hiding once more (`shown` 2) and was hidden again. Only someone who picks gate's copy by hand reaches it; section 19 covers that.
+
+**5. The updater:** after seven Studios ran from it, the copy passed `codesign -v --deep --strict`, and a content hash over all its files equalled `/Applications/RobloxStudio.app`'s. No Studio update was available, so a real version change wasn't seen.
+
+**After every run** the apps for `.rbxl`, `.rbxlx` and `com.roblox.robloxstudio-document` matched the baseline, and the copies were unregistered and deleted at the end. Studio's own recent-files list keeps the scratch places' names: Studio writes it, and gate doesn't edit Studio's settings.
+
+**Phase 4 (main):**
+- `route::check` lets a real Studio run only from gate's copy (`is_gate_copy`). Before copying, the glue refuses a bundle that isn't Studio (`app_copy::check_studio`, bundle id `com.Roblox.RobloxStudio`) and an exe that already is in a copy.
+- The crash note above.
+- `docs/agents.md`, `README.md` and the skill say hidden Studios run on a Mac, with the flash and the crash dialog as one line each.
+
+**Still untested:**
+- A Studio update while a copy exists (the new copy, the old one's removal, the updater and a running copy).
+- Multiplayer tests from a copy: their extra Studios are other Studios under it, left alone, so not cleaned up (section 19).
+- Logout, restart or shutdown with copies running.
+- A handover (`gate serve stop --handover`) across a Studio version change.

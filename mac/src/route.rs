@@ -5,9 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Why gate starts no real Studio on a Mac yet (design section 5).
-pub const MAC_UNPROVEN: &str = "hidden Studios on macOS aren't proven yet: gate starts none on this Mac, so no \
-window can show. Run this on the Windows PC.";
+/// Why gate refuses a Studio that isn't in its own copy of the app (design sections 20, 21): one
+/// started from the installed app is where the person's opens would go.
+pub const NOT_A_COPY: &str = "gate starts a Studio on a Mac only from its own copy of the Studio app (in \
+~/.gate/studio-apps), so the places you open never go to a hidden one. This program isn't in such a copy: \
+leave the Studio to gate (unset GATE_STUDIO_EXE) and it makes the copy itself";
 
 /// How long macOS may take to open an app. Serve stops waiting long before; the holder doesn't,
 /// so it can kill one that comes late.
@@ -61,13 +63,24 @@ pub fn app_of(exe: &Path) -> Option<PathBuf> {
     exe.ancestors().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))).map(Path::to_path_buf)
 }
 
-/// Refuses a real Studio. Callers pass the path with links resolved.
+/// Refuses a real Studio unless it is in gate's own copy of the app: a bundle in
+/// `studio-apps/<version>/` with gate's notes beside it ([`crate::app_copy`]). A program that is
+/// neither in an app nor named like Studio (the fake) passes. Callers pass the path with links
+/// resolved too.
 pub fn check(exe: &Path) -> Result<(), String> {
     let studio = exe.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("robloxstudio"));
-    if studio || app_of(exe).is_some() {
-        return Err(MAC_UNPROVEN.into());
+    match app_of(exe) {
+        Some(app) if is_gate_copy(&app) => Ok(()),
+        None if !studio => Ok(()),
+        _ => Err(NOT_A_COPY.into()),
     }
-    Ok(())
+}
+
+/// Whether `app` is one of gate's copies: `<home>/studio-apps/<version>/<app>` with `copy.json`
+/// beside it.
+pub fn is_gate_copy(app: &Path) -> bool {
+    let Some(dir) = app.parent() else { return false };
+    dir.parent().and_then(|r| r.file_name()).is_some_and(|n| n == crate::app_copy::DIR) && dir.join(crate::app_copy::NOTES).is_file()
 }
 
 /// The arguments to start with: a Studio run directly also gets its flag not to take focus. With
@@ -100,11 +113,25 @@ mod tests {
     const REAL: &str = "/Applications/RobloxStudio.app/Contents/MacOS/RobloxStudio";
 
     #[test]
-    fn a_real_studio_is_refused() {
+    fn a_real_studio_runs_only_from_gates_copy() {
         for p in [REAL, "/Users/x/Applications/Roblox Studio.APP/Contents/MacOS/thing", "/tmp/RobloxStudio"] {
-            assert_eq!(check(Path::new(p)), Err(MAC_UNPROVEN.to_string()), "{p}");
+            assert_eq!(check(Path::new(p)), Err(NOT_A_COPY.to_string()), "{p}");
         }
         assert_eq!(check(Path::new("/tmp/target/debug/examples/gate-fake-studio")), Ok(()));
+        let home = std::env::temp_dir().join(format!("gate-route-copy-{}", std::process::id()));
+        let dir = home.join(crate::app_copy::DIR).join("0.749.0.1");
+        let exe = dir.join("RobloxStudio.app").join("Contents").join("MacOS").join("RobloxStudio");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        // The folder alone isn't enough: gate's notes must be beside the app.
+        assert_eq!(check(&exe), Err(NOT_A_COPY.to_string()));
+        std::fs::write(dir.join(crate::app_copy::NOTES), b"{}").unwrap();
+        assert_eq!(check(&exe), Ok(()));
+        // The same layout under another folder name isn't gate's.
+        let other = home.join("apps").join("0.749.0.1").join("RobloxStudio.app").join("Contents").join("MacOS").join("RobloxStudio");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(home.join("apps").join("0.749.0.1").join(crate::app_copy::NOTES), b"{}").unwrap();
+        assert_eq!(check(&other), Err(NOT_A_COPY.to_string()));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

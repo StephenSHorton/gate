@@ -13,7 +13,7 @@ use common::{fake_name, fake_studio, temp_folder};
 use gate::copies::{Copies, CopyEntry};
 use gate_mac::job;
 use gate_mac::record::{self, Id, Record, Verdict};
-use gate_mac::route::{Route, MAC_UNPROVEN};
+use gate_mac::route::{Route, NOT_A_COPY};
 use gate_mac::sys;
 use gate_mac::wire::{Ask, Asked, Say, Start, WIRE};
 use serde_json::{json, Value};
@@ -670,10 +670,14 @@ fn a_launch_without_a_record_folder_is_refused() {
     assert!(e.contains("folder to record it in"), "{e}");
 }
 
-/// A made-up `.app` folder holding the fake: neither its place nor its name may be a Studio's.
+/// A Studio runs only from gate's own copy of Studio's app (design section 21): a made-up `.app`
+/// isn't Studio, so nothing is copied, and a program named like Studio outside any app is refused.
 #[test]
-fn a_real_studio_is_refused_until_proven() {
-    for (name, path) in [("app", "Fake.app/Contents/MacOS/gate-fake-studio"), ("name", "bin/RobloxStudio")] {
+fn a_studio_outside_gates_copy_is_refused() {
+    for (name, path, why) in [
+        ("app", "Fake.app/Contents/MacOS/gate-fake-studio", "isn't Roblox Studio"),
+        ("name", "bin/RobloxStudio", NOT_A_COPY),
+    ] {
         let mut home = Home::new(&format!("real-{name}"), "exec");
         let exe = home.dir.join(path);
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
@@ -687,9 +691,9 @@ fn a_real_studio_is_refused_until_proven() {
             let mut serve = home.serve();
             let (code, v) = home.gate(&["studio", "up", "a"]);
             assert_eq!(code, 1, "{v}");
-            assert!(v["error"].as_str().unwrap().contains(MAC_UNPROVEN), "{v}");
+            assert!(v["error"].as_str().unwrap().contains(why), "{v}");
             assert!(home.recorded_nothing());
-            // Refused before anything is copied (design section 20).
+            // Refused before anything is copied.
             assert!(!home.dir.join(".gate").join(gate_mac::app_copy::DIR).exists());
             serve.end();
         }

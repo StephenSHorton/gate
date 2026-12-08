@@ -297,6 +297,27 @@ pub fn ended_why(_job: &StudioJob) -> Option<String> {
     None
 }
 
+/// What to add when a Studio exited by itself with `code` (as `StudioJob::exit_code` gives it): on
+/// a Mac a crash makes macOS show its own "RobloxStudio quit unexpectedly" dialog, which gate can't
+/// hide, so the warning says the dialog is this hidden Studio's (design section 21). A crash is a
+/// fatal signal (128 + SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGBUS, SIGSEGV); an unknown code may be
+/// one. None for a plain exit, and always off a Mac.
+pub fn crash_note(code: Option<u32>, mac: bool) -> Option<&'static str> {
+    const CRASH: [u32; 6] = [128 + 4, 128 + 5, 128 + 6, 128 + 8, 128 + 10, 128 + 11];
+    if !mac {
+        return None;
+    }
+    match code {
+        Some(c) if CRASH.contains(&c) => Some(
+            "it crashed, so macOS may show a \"RobloxStudio quit unexpectedly\" dialog for it: that dialog is this hidden Studio's, not yours (Ignore closes it)",
+        ),
+        Some(_) => None,
+        None => Some(
+            "it may have crashed (macOS didn't say how it ended): if a \"RobloxStudio quit unexpectedly\" dialog shows, it is this hidden Studio's, not yours (Ignore closes it)",
+        ),
+    }
+}
+
 /// How often a Studio's window showed on the person's screen: while it started, and after
 /// (macOS; elsewhere it can't).
 pub fn shown(_job: &StudioJob) -> (u32, u32) {
@@ -1441,6 +1462,18 @@ mod stub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crash_on_a_mac_is_named_and_a_plain_exit_is_not() {
+        for sig in [4u32, 5, 6, 8, 10, 11] {
+            assert!(crash_note(Some(128 + sig), true).is_some_and(|n| n.contains("quit unexpectedly")), "{sig}");
+        }
+        assert!(crash_note(None, true).is_some_and(|n| n.starts_with("it may have crashed")), "an unknown exit may be a crash, never said to be one");
+        for code in [0u32, 1, 128 + 9, 128 + 15] {
+            assert_eq!(crash_note(Some(code), true), None, "{code}");
+        }
+        assert_eq!(crash_note(Some(128 + 11), false), None, "only a Mac shows the dialog");
+    }
 
     fn pm(pid: u32, private_mb: u64) -> ProcessMemory {
         ProcessMemory { pid, working_set_bytes: private_mb * MB, private_bytes: private_mb * MB }
