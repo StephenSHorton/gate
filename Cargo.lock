@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "gate"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "gate-mac"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "block2 0.6.2",
  "libc",
@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "gate-view"
-version = "1.2.1"
+version = "1.3.0"
 dependencies = [
  "bytemuck",
  "clap",
