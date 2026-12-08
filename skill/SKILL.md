@@ -363,7 +363,7 @@ Cards running together depend on each other's names: an attribute, a world hook,
 - **Give out what's unowned,** and write each cross-card contract (attribute names, hooks, Config keys) on every card involved, with one owner.
 - **Gym slots and world territory:** give each card that adds an exhibit its slot (centre and footprint).
 - **Budget:** at most 3 copy Studios on the PC (`gate test` Studios come on top, limited by RAM only). Run no more Studio cards at once than fit (`gate copy list` shows the budget); the rest wait with `gate studio up --wait` or stay held. After a run, `gate copy prune` clears left-over copies.
-- **Pin every card to the computer that runs `gate serve`** (the one with Studio; a Mac has none), and hold it (`p_held`) until you start it on purpose.
+- **Pin every card to the computer that runs `gate serve`** (the one with Studio, Windows or a Mac), and hold it (`p_held`) until you start it on purpose. On a Mac a hidden Studio's window flashes briefly as it starts, and a crash shows macOS's "quit unexpectedly" dialog for that copy.
 - **Landing order:** cards land themselves, one at a time per repo. When two cards change the same shared file, the second merges `main` and re-tests before it lands; that's the whole protocol.
 - **While they run:** quote `gate copy list`, `gate status` and `Coord.summary()`; don't state from memory. Re-read the board before saying it's clear.
 - **Saving the shared place:** Team Create autosaves; don't save by hand.

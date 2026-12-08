@@ -39,7 +39,7 @@ cargo install --git https://github.com/StephenSHorton/gate gate
 
 Check it with `gate --version`.
 
-**Windows or Mac?** Everything works on both, except hidden Studios: copies and `gate test` need a Windows PC with Studio installed. Run the agents that use copies on that PC.
+**Windows or Mac?** Everything works on both. Hidden Studios (copies and `gate test`) run on a Windows PC or a Mac with Studio installed (on a Mac since 1.3.0: gate starts them from its own copy of Studio's app in `~/.gate/studio-apps`, so the places you open still go to your Studio; a hidden Studio's window flashes for a fraction of a second as it starts, and if one crashes macOS shows its "quit unexpectedly" dialog, which gate names in its warning).
 
 ## 2. Sign in
 

@@ -57,13 +57,16 @@ pub fn launch(opts: &LaunchOptions) -> Result<StudioJob, String> {
     Ok(StudioJob { job, desktop: opts.desktop.clone() })
 }
 
-/// A Studio inside an app is started from gate's own copy of that app (design section 20), so
-/// the person's opens don't go to it. Refused first while real Studios are unproven, so nothing
-/// is copied for a Studio that won't start.
+/// A Studio inside an app is started from gate's own copy of that app (design sections 20, 21),
+/// so the person's opens don't go to it. An app that isn't Studio is refused before anything is
+/// copied; `job::launch` refuses any Studio that isn't in a copy (`route::check`).
 fn app_copy_of(opts: &LaunchOptions) -> Result<Option<(Prepared, app_copy::Real)>, String> {
     let exe = opts.exe.canonicalize().unwrap_or_else(|_| opts.exe.clone());
     let Some(bundle) = route::app_of(&exe) else { return Ok(None) };
-    route::check(&exe)?;
+    if route::is_gate_copy(&bundle) {
+        return Err(format!("{} is gate's own copy of Studio: point at the installed app, and gate starts its copy", bundle.display()));
+    }
+    app_copy::check_studio(&bundle)?;
     let records = opts.record_dir.clone().ok_or("gate starts no Studio without a folder to record it in")?;
     let home = records.parent().ok_or("the record folder has no parent")?;
     let real = app_copy::Real { records: records.clone() };
