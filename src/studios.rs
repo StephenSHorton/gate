@@ -61,7 +61,7 @@ pub const WATCHDOG_EVERY: Duration = Duration::from_secs(5);
 pub const STUDIO_EXE_ENV: &str = "GATE_STUDIO_EXE";
 /// Env var naming the hidden desktop (default `gate-studio`); tests use their own.
 pub const STUDIO_DESKTOP_ENV: &str = "GATE_STUDIO_DESKTOP";
-/// Env var naming the folder of Studio's logs (default `%LOCALAPPDATA%\Roblox\logs`).
+/// Env var naming the folder of Studio's logs (default `%LOCALAPPDATA%\Roblox\logs`; on a Mac `~/Library/Logs/Roblox`).
 pub const STUDIO_LOGS_ENV: &str = "GATE_STUDIO_LOGS";
 /// Env var naming the folder of the person's Studio settings files the guard keeps (default
 /// `%LOCALAPPDATA%\Roblox`). Tests that start serve set it to a temporary folder.
@@ -101,7 +101,7 @@ pub struct Config {
     pub stuck_after: Duration,
     /// How often serve runs [`Studios::tick`].
     pub watchdog_every: Duration,
-    /// Studio's log folder, for the boot-timeout report. None = `%LOCALAPPDATA%\Roblox\logs`.
+    /// Studio's log folder, for the boot-timeout report. None = [`default_logs`].
     pub log_dir: Option<PathBuf>,
     /// Folder of the person's Studio settings files (`%LOCALAPPDATA%\Roblox`) that
     /// `settings_guard` keeps copies from changing. None: the guard is off (`Config::new`, so
@@ -167,7 +167,7 @@ impl Config {
     }
 
     fn logs(&self) -> Option<PathBuf> {
-        self.log_dir.clone().or_else(|| std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Roblox").join("logs")))
+        self.log_dir.clone().or_else(|| default_logs(cfg!(target_os = "macos"), |k| std::env::var_os(k)))
     }
 }
 
@@ -240,8 +240,16 @@ pub fn apply_budget(out: &mut Budget, v: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Where Studio writes its logs: `%LOCALAPPDATA%\Roblox\logs`, on a Mac `~/Library/Logs/Roblox`.
+fn default_logs(mac: bool, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if mac {
+        return env("HOME").map(|h| PathBuf::from(h).join("Library").join("Logs").join("Roblox"));
+    }
+    env("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Roblox").join("logs"))
+}
+
 /// The last `n` non-blank lines of the newest `*.log` in `dir` written since `since` (Studio
-/// writes one log per start). None when there is none. With several Studios starting at once
+/// writes one log per start). The Roblox player logs there too (`..._Player_...`): not its. None when there is none. With several Studios starting at once
 /// the newest log may be another one's; the report says which file it read.
 pub fn newest_log_tail(dir: &Path, since: SystemTime, n: usize) -> Option<(PathBuf, Vec<String>)> {
     use std::io::{Read, Seek, SeekFrom};
@@ -250,6 +258,7 @@ pub fn newest_log_tail(dir: &Path, since: SystemTime, n: usize) -> Option<(PathB
         .ok()?
         .filter_map(Result::ok)
         .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("log")))
+        .filter(|e| !e.file_name().to_string_lossy().contains("_Player_"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .filter(|(m, _)| *m >= since)
         .max_by_key(|(m, _)| *m)?
@@ -1251,6 +1260,14 @@ impl Studios {
     /// Stops every held Studio (serve is stopping and can't answer a plugin any more: kill).
     pub fn stop_all(&self) {
         let mut inner = self.inner();
+        // On a Mac each kill may wait some seconds (`gate_mac::sign_in`): all at once.
+        #[cfg(target_os = "macos")]
+        std::thread::scope(|s| {
+            for h in inner.held.values() {
+                let job = &h.job;
+                s.spawn(move || job.kill());
+            }
+        });
         let ids: Vec<String> = inner.held.keys().cloned().collect();
         for id in ids {
             self.stop(&mut inner, &id, None);
@@ -1466,6 +1483,26 @@ fn up_reply(c: &CopyEntry, h: &Held, already: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studios_log_is_found_on_a_mac_and_the_players_is_not_taken_for_it() {
+        let home = std::env::temp_dir().join(format!("gate-logs-{}", std::process::id()));
+        let env = |k: &str| (k == "HOME").then(|| home.clone().into_os_string());
+        let dir = default_logs(true, env).unwrap();
+        assert_eq!(dir, home.join("Library").join("Logs").join("Roblox"));
+        assert_eq!(default_logs(false, env), None);
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = SystemTime::now();
+        let studio = dir.join("0.749.0.7491426_20261208T205050Z_Studio_7dafe_last.log");
+        std::fs::write(&studio, "one\n\nshow login dialog\n").unwrap();
+        // The player, running all along, wrote later.
+        let player = dir.join("0.749.0.7491426_20261207T162928Z_Player_2962f_last.log");
+        std::fs::write(&player, "player\n").unwrap();
+        std::fs::File::options().write(true).open(&player).unwrap().set_modified(start + Duration::from_secs(60)).unwrap();
+        let got = newest_log_tail(&dir, start, 1);
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(got, Some((studio, vec!["show login dialog".to_string()])));
+    }
 
     #[test]
     fn budget_overrides() {

@@ -91,10 +91,13 @@ fn one(dir: &Path, key: &str, who: Sweeper, adopted: bool) -> Option<Swept> {
     swept
 }
 
-/// A holder no serve has: it gets 3 s to end by itself.
+/// A holder no serve has: it gets 3 s to end by itself, or the time its Studio's sign-in may take
+/// (it goes on hiding the window meanwhile).
 fn end_holder(dir: &Path, key: &str, path: &Path) -> Result<File, Box<Swept>> {
     let fail = |rec: Option<&Record>, pid, e: String| Box::new(report(key, rec, pid, e));
-    if let Some(l) = lock_within(path, Duration::from_secs(3)).map_err(|e| fail(None, None, e))? {
+    let waits = record::read(dir, key).ok().flatten().and_then(|r| r.exe).is_some_and(|e| crate::sign_in::matters(&e));
+    let limit = if waits { Duration::from_micros(crate::sign_in::CAP_US + 2_000_000) } else { Duration::from_secs(3) };
+    if let Some(l) = lock_within(path, limit).map_err(|e| fail(None, None, e))? {
         return Ok(l);
     }
     let rec = record::read(dir, key).map_err(|e| fail(None, None, e))?;
@@ -125,7 +128,8 @@ fn judge(dir: &Path, key: &str) -> Option<Swept> {
         rec.exe = rec.main().and_then(studio_of);
     }
     let mut killed: Option<Id> = None;
-    let until = Instant::now() + Duration::from_secs(5);
+    let mut until = Instant::now() + Duration::from_secs(5);
+    let mut waited = false;
     loop {
         // What it started since the record was written is named in it before it is killed.
         let before = rec.children.clone();
@@ -162,6 +166,14 @@ fn judge(dir: &Path, key: &str) -> Option<Swept> {
             }
         }
         let j = record::judge(&rec, sys::uid(), sys::look);
+        if let Some(main) = rec.main().filter(|m| !waited && j.kill.contains(m)) {
+            // Its sign-in first; it may have started more meanwhile.
+            waited = true;
+            let began = Instant::now();
+            crate::sign_in::wait(main);
+            until += began.elapsed();
+            continue;
+        }
         for id in &j.kill {
             let v = if rec.main() == Some(*id) { sys::kill_proven(*id) } else { kill_child(&rec, *id) };
             if v == Verdict::Ours {

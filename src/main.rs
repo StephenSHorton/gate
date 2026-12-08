@@ -665,6 +665,20 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|a| a == "__hold") {
         std::process::exit(gate_mac::hold::run(env!("CARGO_PKG_VERSION")));
     }
+    // Who opens place files (`gate __handlers <probes>`, run only by gate): asked in a new process,
+    // because one that has asked before can go on getting its old answer.
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "__handlers") {
+        let probes = std::path::PathBuf::from(std::env::args_os().nth(2).unwrap_or_default());
+        match gate_mac::app_copy::handlers_here(&probes).and_then(|h| serde_json::to_string(&h).map_err(|e| e.to_string())) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     // the subcommand only: never flag values (a key or a secret)
     gate::trace::mark(|| format!("cli start {}", std::env::args().skip(1).take_while(|a| !a.starts_with('-')).take(3).collect::<Vec<_>>().join(" ")));
     let json_mode = json_requested();

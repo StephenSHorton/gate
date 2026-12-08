@@ -28,11 +28,18 @@ pub struct StudioJob {
     desktop: String,
 }
 
+fn holder_exe() -> Result<PathBuf, String> {
+    match HOLDER.get() {
+        Some(p) => Ok(p.clone()),
+        None => std::env::current_exe().map_err(|e| format!("gate can't find its own program: {e}")),
+    }
+}
+
+/// How long a Studio from a refused copy may take to die.
+const STOP_LIMIT: Duration = Duration::from_secs(10);
+
 pub fn launch(opts: &LaunchOptions) -> Result<StudioJob, String> {
-    let holder = match HOLDER.get() {
-        Some(p) => p.clone(),
-        None => std::env::current_exe().map_err(|e| format!("gate can't find its own program: {e}"))?,
-    };
+    let holder = holder_exe()?;
     let arg = |a: &std::ffi::OsString| a.clone().into_string().map_err(|a| format!("{a:?} isn't text Studio can be given"));
     let copy = app_copy_of(opts)?;
     let job = job::launch(&Launch {
@@ -49,9 +56,18 @@ pub fn launch(opts: &LaunchOptions) -> Result<StudioJob, String> {
     })?;
     if let Some((p, real)) = &copy {
         let root = p.dir.parent().unwrap_or(&p.dir);
-        if let Err(e) = app_copy::confirm(real, p, root, app_copy::REGISTER_LIMIT) {
-            let _ = job.kill();
-            return Err(e);
+        let mut stop = || {
+            job.kill()?;
+            job.wait(STOP_LIMIT);
+            if job.is_alive() { Err(format!("Studio {} didn't end", job.pid())) } else { Ok(()) }
+        };
+        match app_copy::confirm(real, p, root, app_copy::REGISTER_LIMIT, &mut stop) {
+            Ok(None) => {}
+            Ok(Some(line)) => eprintln!("{line}"),
+            Err(e) => {
+                let _ = stop();
+                return Err(e);
+            }
         }
     }
     Ok(StudioJob { job, desktop: opts.desktop.clone() })
@@ -69,7 +85,7 @@ fn app_copy_of(opts: &LaunchOptions) -> Result<Option<(Prepared, app_copy::Real)
     app_copy::check_studio(&bundle)?;
     let records = opts.record_dir.clone().ok_or("gate starts no Studio without a folder to record it in")?;
     let home = records.parent().ok_or("the record folder has no parent")?;
-    let real = app_copy::Real { records: records.clone() };
+    let real = app_copy::Real { records: records.clone(), asker: Some(holder_exe()?) };
     let p = app_copy::prepare(&real, &bundle, &exe, &app_copy::root(home))?;
     Ok(Some((p, real)))
 }
