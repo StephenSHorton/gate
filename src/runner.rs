@@ -512,6 +512,11 @@ impl Room {
     }
 }
 
+/// `waitingFor` while another Studio signs in (macOS). It is short, so a start waits for it unasked.
+pub const SIGN_IN: &str = "sign-in";
+/// How long a start waits for that unasked.
+pub const SIGN_IN_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Why a hidden Studio may not start now. Both are worth waiting for (`--wait`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {

@@ -175,7 +175,7 @@ impl Home {
     fn command(&self, program: &Path) -> Command {
         let mut cmd = Command::new(program);
         cmd.current_dir(&self.dir).env("USERPROFILE", &self.dir).env("HOME", &self.dir).env("GATE_TIME_SCALE", "10").env_remove("ROBLOX_API_KEY");
-        for k in ["GATE_HOLD_SIGN_IN", "GATE_HOLD_STOP", "GATE_HOLD_HANDOVER_SECS", "GATE_FAKE_SCREEN"] {
+        for k in ["GATE_HOLD_SIGN_IN", "GATE_START_TURNS", "GATE_HOLD_STOP", "GATE_HOLD_HANDOVER_SECS", "GATE_FAKE_SCREEN"] {
             cmd.env_remove(k);
         }
         cmd.envs(self.env.iter().cloned());
@@ -450,6 +450,66 @@ fn a_young_studio_is_not_killed_before_its_sign_in_is_safe() {
         b.dies(how);
         home.done();
     }
+}
+
+/// A copy whose fake has `log` open as Studio does, and the log.
+fn with_log(home: &mut Home, id: &str) -> PathBuf {
+    let dir = home.dir.join("Logs").join("Roblox");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join(format!("1_Studio_{id}_last.log"));
+    std::fs::write(&log, "").unwrap();
+    home.copy(id, &format!("--sleep-ms\n120000\n--hold-open\n{}\n", log.display()));
+    let folder = home.dir.display().to_string();
+    home.set("GATE_START_TURNS", &folder);
+    log
+}
+
+/// Two Studios that sign in at once can sign the person out, so the second start waits, unasked.
+#[test]
+fn studios_start_one_at_a_time() {
+    let (mut home, mut t) = (Home::new("turns", "exec"), Tidy::default());
+    let log = with_log(&mut home, "a");
+    with_log(&mut home, "b");
+    let mut serve = home.serve();
+    let a = home.up("a", 0);
+    a.tidy(&mut t);
+    std::thread::scope(|s| {
+        let second = s.spawn(|| home.gate(&["studio", "up", "b"]));
+        std::thread::sleep(Duration::from_secs(5));
+        let early = home.records().iter().any(|r| r.copy.as_deref() == Some("b"));
+        let alive = !gone(a.main);
+        let age = sys::now_us() - a.main.created;
+        std::fs::write(&log, "x [FLog::StudioTimingLog] Authenticated : YES\n").unwrap();
+        let (code, v) = second.join().unwrap();
+        assert!(alive && !early, "b started while a was signing in");
+        assert!(age < 25_000_000, "too slow to tell: a was {age} us old");
+        assert_eq!(code, 0, "{v}");
+        // Long before the 30 s a start can hold up another.
+        assert!(sys::now_us() - a.main.created < 29_000_000, "b waited for a's age, not its sign-in");
+    });
+    let b = home.up("b", 0); // already up
+    b.tidy(&mut t);
+    serve.end();
+    a.dies("serve died");
+    b.dies("serve died");
+    home.done();
+}
+
+/// A Studio at its login dialog is stopped and not started again.
+#[test]
+fn a_signed_out_studio_is_stopped_and_not_retried() {
+    let (mut home, mut t) = (Home::new("signedout", "exec"), Tidy::default());
+    let log = with_log(&mut home, "a");
+    let mut serve = home.serve();
+    let a = home.up("a", 0);
+    a.tidy(&mut t);
+    std::fs::write(&log, "x falling back to className: RBX::Studio::LoginDialog\n").unwrap();
+    until("the signed-out Studio is stopped", 30, || gone(a.main));
+    until("gate says why", 10, || home.state("a")["lastKill"].as_str().is_some_and(|w| w.contains("signed out of Roblox")));
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(home.recorded_nothing(), "it was started again");
+    serve.end();
+    home.done();
 }
 
 // --- the holder dies ---

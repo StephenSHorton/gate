@@ -18,6 +18,7 @@
 //!   the job's CPU cap hold it back.
 //! - `--write-on-exit <file> <text>`: write `<text>` to `<file>` just before exiting (as Studio
 //!   rewrites its settings files when it closes).
+//! - `--hold-open <file>`: keep `<file>` open until exit, as Studio does its log.
 //! - A `<place>.rbxl` argument whose `<place>.rbxl.fake-args` exists: that file's lines are
 //!   read as more arguments (serve launches a copy with the place file alone).
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -41,6 +42,7 @@ fn main() {
             all.extend(text.lines().filter(|l| !l.is_empty()).map(String::from));
         }
     }
+    let mut open: Vec<std::fs::File> = vec![];
     let mut args = all.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -49,6 +51,7 @@ fn main() {
                     write_on_exit = Some((PathBuf::from(f), t));
                 }
             }
+            "--hold-open" => open.extend(args.next().and_then(|f| std::fs::File::open(f).ok())),
             "--report" => report = args.next().map(PathBuf::from),
             "--grandchild" => grandchild = args.next().map(PathBuf::from),
             "--studio-child" => studio_child = args.next().zip(args.next()),
@@ -119,7 +122,7 @@ fn main() {
     }
     write_report(report.as_ref(), &lines);
     std::thread::sleep(Duration::from_millis(sleep_ms));
-    std::hint::black_box(&held);
+    std::hint::black_box((&held, &open));
     if let Some((f, t)) = write_on_exit {
         let _ = std::fs::write(f, t);
     }

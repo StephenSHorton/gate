@@ -6,7 +6,7 @@
 //! Endpoints (CLI):
 //! - `POST /gate/studio/up {id}` -> `{id, pid, studioName, state, file, alreadyUp, bootMs, note}`;
 //!   404 no such copy, 409 another Studio holds the file, 409 `retry: true` no slot or RAM,
-//!   with `waitingFor` (`slot`, `memory` or `serve`) and `room` (`runner::Room`: free RAM, the
+//!   with `waitingFor` (`slot`, `memory`, `serve`, or on a Mac `sign-in`) and `room` (`runner::Room`: free RAM, the
 //!   measured per-Studio size, what held Studios will still grow into) (`gate studio up --wait`
 //!   retries), 500 the launch failed.
 //! - `POST /gate/studio/down {id}` -> `{id, stopped}` (stopped false: it wasn't running). Serve
@@ -734,7 +734,38 @@ impl Studios {
             );
             return (409, json!({"error": e, "retry": true, "waitingFor": "memory", "room": room}));
         }
+        if let Some(pid) = self.signing_in() {
+            let e = format!(
+                "another Studio (pid {pid}) is still signing in to Roblox. Two that sign in at once can sign the person out, \
+                 so gate starts {id} in a moment (at most about 30 s after the other started). Run this again, or use --wait."
+            );
+            return (409, json!({"error": e, "retry": true, "waitingFor": runner::SIGN_IN}));
+        }
         self.launch(&mut inner, &entry, None)
+    }
+
+    /// macOS: a Studio that may still be signing in, so that no other may start (`gate_mac::sign_in`).
+    fn signing_in(&self) -> Option<u32> {
+        #[cfg(target_os = "macos")]
+        return self.studio_exe().ok().and_then(|exe| gate_mac::sign_in::starting_now(&exe, &self.exe_name()));
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    /// macOS: stops the booting Studios that show the login dialog, which a retry would meet too.
+    fn stop_signed_out(&self, inner: &mut Inner) {
+        #[cfg(target_os = "macos")]
+        {
+            let out = |h: &Held| h.state == CopyState::Booting && gate_mac::sign_in::at_login(h.job.pid());
+            let ids: Vec<String> = inner.held.iter().filter(|(_, h)| out(h)).map(|(id, _)| id.clone()).collect();
+            for id in ids {
+                let why = "Studio is signed out of Roblox, so gate stopped the copy's hidden Studio. Ask the person to open Roblox Studio themselves and sign in; then start the copy again";
+                eprintln!("gate: copy {id}: {why}");
+                self.stop(inner, &id, Some(why));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = inner;
     }
 
     /// Starts a hidden Studio on `entry` and holds it (`up` checked the slot and RAM first; a
@@ -1059,6 +1090,7 @@ impl Studios {
             for d in inner.guard.settle(SystemTime::now()) {
                 eprintln!("gate: Studio setting file {} changed outside any copy's exit: kept", d["file"].as_str().unwrap_or("?"));
             }
+            self.stop_signed_out(&mut inner);
             // Boot timeout: Studio started but the plugin never began. Killed, and started once
             // more (the first start of a newly updated Studio can spend longer than the timeout
             // loading plugins; the retry then boots in seconds), in the same lock hold, so
@@ -1072,6 +1104,9 @@ impl Studios {
                 .collect();
             for (id, since, refused, retry_of) in late {
                 let retry = refused.is_none() && retry_of.is_none();
+                if retry && self.signing_in().is_some() {
+                    continue; // the retry is a start too: at a later pass
+                }
                 let why = self.boot_timeout_message(retry_of.unwrap_or(since), refused.as_deref(), retry_of.is_some());
                 eprintln!("gate: copy {id}: {why}");
                 self.stop(&mut inner, &id, Some(&why));
