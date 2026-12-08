@@ -562,7 +562,7 @@ It stays if anything may hold it: another record's living Studio on the file, a 
 - **One copy per Studio version:** `~/.gate/studio-apps/<CFBundleShortVersionString>/RobloxStudio.app`. It is made with `ditto` into `.new-<version>`, checked with `codesign -v`, its version is read again (Studio may update mid-copy), and then it is renamed into place, all under `studio-apps/lock`.
 - **gate's notes** (`copy.json`: version, source, guard, the defaults before) sit beside the copy, never in it. Nothing inside a copy is changed.
 - **The guard:**
-  - Before every launch from a copy not yet checked, gate asks who opens `.rbxl`, `.rbxlx` (empty probe files in `studio-apps/probe`: macOS answers only for a file that exists) and `com.roblox.robloxstudio-document`. The first answer is kept as the baseline. A copy that is already one of their apps (registered late by an earlier launch) is refused right there, before anything starts.
+  - (Since section 22: before every launch, and only a copy that became the default is refused.) Before every launch from a copy not yet checked, gate asks who opens `.rbxl`, `.rbxlx` (empty probe files in `studio-apps/probe`: macOS answers only for a file that exists) and `com.roblox.robloxstudio-document`. The first answer is kept as the baseline. A copy that is already one of their apps (registered late by an earlier launch) is refused right there, before anything starts.
   - After the launch, gate waits up to 30 s for the copy to be registered (since gate#17: an app running from the copy has checked in, by `lsappinfo` and path, then a 1 s settle; Launch Services' by-id lookup answers only `/Applications`, and the copy and the original share a bundle id), then reads the handlers again.
   - **The copy is a default or among the apps** for one of them: it is unregistered (`lsregister -u`), the Studio started from it is killed, its app is deleted, and `copy.json` keeps `refused` with the reason. Every later launch of that version is refused with it, until the folder is deleted.
   - If the defaults still differ from before after unregistering, the error says so. gate never writes handler settings.
@@ -622,3 +622,17 @@ Each run below took place while Stephen was away from the Mac (no input for 10+ 
 - Multiplayer tests from a copy: their extra Studios are other Studios under it, left alone, so not cleaned up (section 19).
 - Logout, restart or shutdown with copies running.
 - A handover (`gate serve stop --handover`) across a Studio version change.
+
+## 22. A copy in a real home is listed for place files (12-08)
+
+The first `studio up` in a real `~/.gate` (gate 1.3.0) was refused: the copy had become "an app for .rbxl, .rbxlx". This replaces what section 20 says about a copy that is merely listed.
+
+| Copy in | In Launch Services | Listed for `.rbxl`, `.rbxlx` | Default |
+|---|---|---|---|
+| a folder in the home (`~/.gate...`) | yes, once Studio checks in | yes, within a second of that | `/Applications` before, during and after |
+| `/private/tmp` (every run of phases 3 and 4) | yes | never | `/Applications` |
+
+- **Listed is harmless.** With the copy running and listed, `open -g` on a place file started a Studio from `/Applications`. So gate refuses a copy only when it becomes the **default**. A listed one gets one line in serve's log. `copy.json` keeps the answers before and after.
+- **A process can go on getting its old answer.** The probe's own process never saw the copy listed, while a new process did at once. The guard asked in serve's process, so it could have missed a real takeover. gate now asks in a new process (`gate __handlers`), before every launch as well as after a copy's first.
+- **The crash:** the refusal deleted the app while its Studio ran, and Studio died of SIGTRAP. Now the Studio is ended first, and an app a Studio still runs from is never deleted: the next launch that finds it unused does that.
+- **The entry left in `lsregister -dump`:** stale, its folder gone. In the probe `-u` worked on a running Studio and the entry stayed away for 14 s, so what brought it back at 13:03 isn't known; the crash is the likely cause. gate now reads the dump after `-u` and says so if the copy is still there. `-u` fails with -10814 on a bundle that isn't registered; that counts as done.

@@ -9,11 +9,13 @@
 //!   into place. Nothing inside it is ever changed. gate's notes (`copy.json`) sit beside it.
 //! - **A copy whose version isn't the installed one** is removed (`lsregister -u`, then deleted)
 //!   once no process runs from it and no record names it.
-//! - **The guard:** before the first launch from a new copy, who opens `.rbxl`, `.rbxlx` and
-//!   `com.roblox.robloxstudio-document` is written down; after it, once macOS has registered the
-//!   copy, it is read again. A copy that has become one of their apps is unregistered and refused
-//!   for good (its app is deleted, its notes keep why), and the Studio started from it is killed
-//!   by the caller. The copy and the original share a bundle id, so only the path tells them apart.
+//! - **The guard:** before every launch, and after a new copy's first once macOS has registered
+//!   it, gate reads who opens `.rbxl`, `.rbxlx` and `com.roblox.robloxstudio-document`. A copy that
+//!   has become the **default** for one is refused for good: its Studio is ended first, then it is
+//!   unregistered and its app deleted, and its notes keep why. Being merely listed among the apps
+//!   for them is normal (macOS lists every app that declares a type once it has run, except in
+//!   temporary folders), and the person's opens still go to the default (section 22). The copy and
+//!   the original share a bundle id, so only the path tells them apart.
 //!
 //! The decisions here are plain code over the [`Mac`] seam, so they run with fakes on every OS;
 //! the real calls are [`Real`], macOS only.
@@ -38,6 +40,8 @@ pub const PLACE_TYPE: &str = "com.roblox.robloxstudio-document";
 pub const PLACE_EXTENSIONS: [&str; 2] = ["rbxl", "rbxlx"];
 /// How long [`confirm`] waits for macOS to register a new copy.
 pub const REGISTER_LIMIT: Duration = Duration::from_secs(30);
+/// How long a refusal waits for the Studios of its copy to be gone.
+const EXIT_LIMIT: Duration = Duration::from_secs(10);
 /// How long [`prepare`] waits for another gate making a copy.
 const LOCK_LIMIT: Duration = Duration::from_secs(300);
 
@@ -57,9 +61,9 @@ pub struct Handler {
 pub enum Guard {
     /// Not yet seen registered: the defaults are checked around the next launch.
     Unchecked,
-    /// Registered, and none of the watched kinds goes to it.
+    /// Registered, and not the default for any watched kind.
     Clean,
-    /// It became an app for a watched kind: gate starts nothing from it.
+    /// It became the default app for a watched kind: gate starts nothing from it.
     Refused { why: String },
 }
 
@@ -75,6 +79,9 @@ pub struct Notes {
     /// Who opened the watched kinds before the launch the guard is checked around.
     #[serde(default)]
     pub before: Vec<Handler>,
+    /// Who opened them after it (or when the copy was refused).
+    #[serde(default)]
+    pub after: Vec<Handler>,
     /// When [`prepare`] last handed it out (Unix seconds): until its Studio's record is written,
     /// nothing else shows it is in use, so [`tidy`] leaves it alone for [`HANDED_GRACE`].
     #[serde(default)]
@@ -113,12 +120,14 @@ pub trait Mac {
     /// registers the bundle. (Asking Launch Services by bundle id answers only the preferred copy,
     /// `/Applications`: seen 12-08.)
     fn registered(&self, bundle: &Path) -> bool;
-    /// Takes the bundle out of Launch Services (`lsregister -u`).
+    /// Takes the bundle out of Launch Services (`lsregister -u`). `Err` if macOS still has it; one
+    /// it never had is fine.
     fn unregister(&self, bundle: &Path) -> Result<(), String>;
     /// Whether anything still uses this bundle: a living process runs a program inside it, or a
     /// record names one. True when that can't be told.
     fn in_use(&self, bundle: &Path) -> bool;
-    /// Who opens each watched kind now; `probes` holds an empty file of each watched extension.
+    /// Who opens each watched kind now, as a new process sees it: a process that has asked before
+    /// can go on getting its old answer (seen 12-08). `probes` holds an empty file of each watched extension.
     fn handlers(&self, probes: &Path) -> Result<Vec<Handler>, String>;
     /// An exclusive lock on `path`, held until the value is dropped; `None` while another has it.
     fn try_lock(&self, path: &Path) -> Result<Option<Box<dyn std::any::Any>>, String>;
@@ -128,10 +137,15 @@ pub trait Mac {
     }
 }
 
-/// The watched kinds for which `app` is the default or one of the apps offered.
+/// The watched kinds whose default app is `app`.
 pub fn taken_by(app: &Path, handlers: &[Handler]) -> Vec<String> {
-    let is = |p: &Path| same_path(p, app);
-    handlers.iter().filter(|h| h.default.as_deref().is_some_and(is) || h.all.iter().any(|p| is(p))).map(|h| h.what.clone()).collect()
+    handlers.iter().filter(|h| h.default.as_deref().is_some_and(|p| same_path(p, app))).map(|h| h.what.clone()).collect()
+}
+
+/// The watched kinds `app` is listed for without being their default.
+pub fn listed_for(app: &Path, handlers: &[Handler]) -> Vec<String> {
+    let taken = taken_by(app, handlers);
+    handlers.iter().filter(|h| h.all.iter().any(|p| same_path(p, app)) && !taken.contains(&h.what)).map(|h| h.what.clone()).collect()
 }
 
 /// The watched kinds whose apps differ from `before`.
@@ -229,27 +243,29 @@ pub fn prepare(mac: &dyn Mac, bundle: &Path, exe: &Path, root: &Path) -> Result<
         Some(n) => n,
         None => make(mac, bundle, &version, &dir, name)?,
     };
+    let app = dir.join(name);
     if let Guard::Refused { why } = &notes.guard {
+        if app.exists() && !mac.in_use(&app) && mac.unregister(&app).is_ok() {
+            let _ = std::fs::remove_dir_all(&app);
+        }
         return Err(refused(why, &dir));
     }
-    let app = dir.join(name);
     if !app.join(inner).is_file() {
         return Err(format!("gate's copy of Studio at {} has no {}: delete {} to have it made again", app.display(), inner.display(), dir.display()));
     }
     let check = notes.guard == Guard::Unchecked;
     let mut notes = Notes { handed: now_secs(), ..notes };
-    if check {
-        // Asked again before every unchecked launch: a copy an earlier launch registered late may
-        // have become an app for places meanwhile. The first answer stays the baseline.
-        let probes = probes(root)?;
-        let now = mac.handlers(&probes)?;
-        let taken = taken_by(&app, &now);
-        if !taken.is_empty() {
-            return Err(refuse(mac, &probes, &app, &dir, notes, &taken));
-        }
-        if notes.before.is_empty() {
-            notes.before = now;
-        }
+    // Asked before every launch: the copy may have become the default meanwhile. The first answer
+    // stays the baseline.
+    let probes = probes(root)?;
+    let now = mac.handlers(&probes)?;
+    let taken = taken_by(&app, &now);
+    if !taken.is_empty() {
+        notes.after = now;
+        return Err(refuse(mac, &probes, &app, &dir, notes, &taken, &mut || Ok(())));
+    }
+    if notes.before.is_empty() {
+        notes.before = now;
     }
     write_notes(&dir, &notes)?;
     Ok(Prepared { exe: app.join(inner), app, dir, check })
@@ -270,7 +286,7 @@ fn make(mac: &dyn Mac, bundle: &Path, version: &str, dir: &Path, name: &std::ffi
         if got != version {
             return Err(format!("Studio changed from {version} to {got} while gate copied it: try again"));
         }
-        let notes = Notes { version: version.into(), source: bundle.into(), app: dir.join(name), guard: Guard::Unchecked, before: vec![], handed: 0 };
+        let notes = Notes { version: version.into(), source: bundle.into(), app: dir.join(name), guard: Guard::Unchecked, before: vec![], after: vec![], handed: 0 };
         write_notes(&tmp, &notes)?;
         std::fs::rename(&tmp, dir).map_err(|e| format!("can't move {} to {}: {e}", tmp.display(), dir.display()))?;
         Ok(notes)
@@ -316,12 +332,12 @@ fn tidy(mac: &dyn Mac, root: &Path, keep: &Path) {
 }
 
 /// After a launch from `p`: checks the defaults once macOS has registered the copy. `Err` when the
-/// copy became an app for a watched kind: it is unregistered and refused for good, and the caller
-/// kills the Studio it started. A copy not registered within `limit` stays unchecked, for the next
-/// launch.
-pub fn confirm(mac: &dyn Mac, p: &Prepared, root: &Path, limit: Duration) -> Result<(), String> {
+/// copy became the default for a watched kind: `stop`, which ends the Studio just started and waits
+/// for it, is called before the copy is unregistered, and it is refused for good. A copy not
+/// registered within `limit` stays unchecked, for the next launch. `Ok(Some)` is a line to log.
+pub fn confirm(mac: &dyn Mac, p: &Prepared, root: &Path, limit: Duration, stop: &mut dyn FnMut() -> Result<(), String>) -> Result<Option<String>, String> {
     if !p.check {
-        return Ok(());
+        return Ok(None);
     }
     let began = Instant::now();
     let registered = loop {
@@ -338,32 +354,48 @@ pub fn confirm(mac: &dyn Mac, p: &Prepared, root: &Path, limit: Duration) -> Res
     let probes = probes(root)?;
     let after = mac.handlers(&probes)?;
     let taken = taken_by(&p.app, &after);
+    let listed = listed_for(&p.app, &after);
     let _lock = lock(mac, root)?;
     let Some(notes) = read_notes(&p.dir)? else {
         return Err(format!("gate's notes on {} are gone: delete that folder to have gate make the copy again", p.dir.display()));
     };
-    // Another gate's launch from the same copy may have refused it meanwhile: this Studio goes too,
-    // and a refusal is never undone.
+    // Another gate's launch from the same copy may have refused it meanwhile: this Studio goes too
+    // (the caller ends it), and a refusal is never undone.
     if let Guard::Refused { why } = &notes.guard {
         return Err(refused(why, &p.dir));
     }
-    if taken.is_empty() {
-        if registered {
-            write_notes(&p.dir, &Notes { guard: Guard::Clean, ..notes })?;
-        }
-        return Ok(());
+    let notes = Notes { after, ..notes };
+    if !taken.is_empty() {
+        return Err(refuse(mac, &probes, &p.app, &p.dir, notes, &taken, stop));
     }
-    Err(refuse(mac, &probes, &p.app, &p.dir, notes, &taken))
+    let guard = if registered { Guard::Clean } else { Guard::Unchecked };
+    write_notes(&p.dir, &Notes { guard, ..notes })?;
+    Ok((!listed.is_empty()).then(|| format!("macOS lists gate's copy of Studio among the apps for {}, which is normal: it isn't the default, so the places you open still go to your own Studio", listed.join(", "))))
 }
 
 fn refused(why: &str, dir: &Path) -> String {
     format!("{why} gate starts no Studio from it. Delete {} to let gate try again.", dir.display())
 }
 
-/// Refuses a copy for good, under the lock: unregisters it, says whether the apps for the watched
-/// kinds are back to `notes.before`, keeps why in its notes, deletes its app. The error to return.
-fn refuse(mac: &dyn Mac, probes: &Path, app: &Path, dir: &Path, notes: Notes, taken: &[String]) -> String {
-    let mut why = format!("gate's copy of Studio at {} became an app for {}, so the person's places could open in gate's hidden Studio.", app.display(), taken.join(", "));
+/// Refuses a copy for good, under the lock: keeps why in its notes, ends the Studio just started
+/// (`stop`), unregisters the copy, says whether the apps for the watched kinds are back to
+/// `notes.before`, and deletes its app, unless a Studio still runs from it (deleting an app under
+/// its Studio crashed it, 12-08): then the next [`prepare`] that finds it unused deletes it. The
+/// error to return.
+fn refuse(mac: &dyn Mac, probes: &Path, app: &Path, dir: &Path, notes: Notes, taken: &[String], stop: &mut dyn FnMut() -> Result<(), String>) -> String {
+    let mut why = format!("gate's copy of Studio at {} became the default app for {}, so the person's places would open in it.", app.display(), taken.join(", "));
+    // First of all, so that no other launch starts from it meanwhile.
+    let note = |why: &str| write_notes(dir, &Notes { guard: Guard::Refused { why: why.into() }, ..notes.clone() });
+    let _ = note(&why);
+    let stopped = stop();
+    let began = Instant::now();
+    let mut used = mac.in_use(app);
+    while used && stopped.is_ok() && began.elapsed() < EXIT_LIMIT {
+        mac.pause(Duration::from_millis(100));
+        used = mac.in_use(app);
+    }
+    // Taking it out of Launch Services does a running Studio no harm, and gives the person's files
+    // back at once.
     match mac.unregister(app) {
         Err(e) => why.push_str(&format!(" gate couldn't unregister it ({e}): run `lsregister -u` on it by hand.")),
         Ok(()) => match mac.handlers(probes) {
@@ -373,8 +405,13 @@ fn refuse(mac: &dyn Mac, probes: &Path, app: &Path, dir: &Path, notes: Notes, ta
             Err(e) => why.push_str(&format!(" gate unregistered it but can't read the apps again ({e}): check them in Finder (Get Info, Open with).")),
         },
     }
-    let _ = write_notes(dir, &Notes { guard: Guard::Refused { why: why.clone() }, ..notes });
-    let _ = std::fs::remove_dir_all(app);
+    if used {
+        why.push_str(" A Studio may still be running from it, so gate left its app in place.");
+    }
+    let _ = note(&why);
+    if !used {
+        let _ = std::fs::remove_dir_all(app);
+    }
     refused(&why, dir)
 }
 
@@ -393,7 +430,7 @@ fn never_launched(dir: &Path) {
 }
 
 #[cfg(target_os = "macos")]
-pub use real::{check_studio, Real};
+pub use real::{check_studio, handlers_here, Real};
 
 #[cfg(target_os = "macos")]
 mod real {
@@ -408,6 +445,33 @@ mod real {
     /// The real calls. `records`: the Studios' record folder, whose records count as using a copy.
     pub struct Real {
         pub records: PathBuf,
+        /// The gate program, run as `<gate> __handlers <probes>` to ask Launch Services in a new
+        /// process. `None` (tests) asks in this one.
+        pub asker: Option<PathBuf>,
+    }
+
+    /// Who opens each watched kind, as this process sees it: [`Real::handlers`] without a new
+    /// process, and what `gate __handlers` prints.
+    pub fn handlers_here(probes: &Path) -> Result<Vec<Handler>, String> {
+        let mut out = vec![];
+        for ext in PLACE_EXTENSIONS {
+            let (default, all) = ls::for_file(&probes.join(format!("probe.{ext}")))?;
+            out.push(Handler { what: format!(".{ext}"), default, all });
+        }
+        out.push(Handler { what: PLACE_TYPE.into(), default: ls::default_for_type(PLACE_TYPE), all: vec![] });
+        Ok(out)
+    }
+
+    /// What `lsregister -u` says of a bundle Launch Services doesn't have.
+    const NOT_REGISTERED: &str = "-10814";
+
+    /// Whether an `lsregister -dump` has an entry for this bundle.
+    fn in_dump(dump: &str, bundle: &Path) -> bool {
+        dump.lines().filter_map(|l| l.strip_prefix("path:")).any(|l| {
+            let l = l.trim();
+            let path = l.rfind(" (0x").map_or(l, |i| &l[..i]);
+            Path::new(path) == bundle || super::same_path(Path::new(path), bundle)
+        })
     }
 
     fn run(cmd: &mut Command) -> Result<String, String> {
@@ -458,7 +522,19 @@ mod real {
             })
         }
         fn unregister(&self, bundle: &Path) -> Result<(), String> {
-            run(Command::new(LSREGISTER).arg("-u").arg(bundle)).map(|_| ())
+            let out = Command::new(LSREGISTER).arg("-u").arg(bundle).output().map_err(|e| format!("can't run lsregister: {e}"))?;
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            if !out.status.success() && !said.contains(NOT_REGISTERED) {
+                return Err(format!("lsregister -u failed ({}): {}", out.status, said.trim()));
+            }
+            let dump = Command::new(LSREGISTER).arg("-dump").output().map_err(|e| format!("can't run lsregister: {e}"))?;
+            if !dump.status.success() {
+                return Err(format!("can't tell whether it worked: lsregister -dump failed ({})", dump.status));
+            }
+            if in_dump(&String::from_utf8_lossy(&dump.stdout), bundle) {
+                return Err("macOS still lists it".into());
+            }
+            Ok(())
         }
         fn in_use(&self, bundle: &Path) -> bool {
             let Ok(bundle) = bundle.canonicalize() else { return true };
@@ -475,14 +551,9 @@ mod real {
             snap.procs.iter().any(|p| crate::sys::program(p.id.pid).is_some_and(|exe| inside(Path::new(&exe))))
         }
         fn handlers(&self, probes: &Path) -> Result<Vec<Handler>, String> {
-            let mut out = vec![];
-            for ext in PLACE_EXTENSIONS {
-                let f = probes.join(format!("probe.{ext}"));
-                let (default, all) = ls::for_file(&f)?;
-                out.push(Handler { what: format!(".{ext}"), default, all });
-            }
-            out.push(Handler { what: PLACE_TYPE.into(), default: ls::default_for_type(PLACE_TYPE), all: vec![] });
-            Ok(out)
+            let Some(gate) = &self.asker else { return handlers_here(probes) };
+            let said = run(Command::new(gate).arg("__handlers").arg(probes))?;
+            serde_json::from_str(&said).map_err(|e| format!("can't read what {} __handlers said ({e})", gate.display()))
         }
         fn try_lock(&self, path: &Path) -> Result<Option<Box<dyn std::any::Any>>, String> {
             Ok(crate::sys::try_lock(path)?.map(|f| Box::new(f) as Box<dyn std::any::Any>))
@@ -579,7 +650,7 @@ mod real {
         fn handlers_are_read_without_changing_anything() {
             let dir = std::env::temp_dir().join(format!("gate-appcopy-ls-{}", crate::sys::random_hex(6)));
             let probes = super::super::probes(&dir).unwrap();
-            let r = Real { records: dir.join("studios") };
+            let r = Real { records: dir.join("studios"), asker: None };
             let h = r.handlers(&probes).unwrap();
             assert_eq!(h.iter().map(|h| h.what.as_str()).collect::<Vec<_>>(), [".rbxl", ".rbxlx", PLACE_TYPE]);
             for x in &h {
@@ -589,6 +660,14 @@ mod real {
             }
             assert!(!r.registered(&dir.join("Nothing.app")));
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_dump_entry_is_matched_by_its_whole_path() {
+            let d = "bundle id: x\npath:                       /x/studio-apps/1.0/RobloxStudio.app (0x1c48)\nname: y\n";
+            assert!(in_dump(d, Path::new("/x/studio-apps/1.0/RobloxStudio.app")));
+            assert!(!in_dump(d, Path::new("/x/studio-apps/1.0")));
+            assert!(!in_dump(d, Path::new("/x/studio-apps/2.0/RobloxStudio.app")));
         }
 
         /// A fake bundle (a folder not named `.app`, holding a
@@ -623,7 +702,7 @@ mod real {
             let bundle = dir.join("src").join("FakeStudio");
             let exe = fake_bundle(&bundle, &id, "1.0");
             let root = dir.join("home").join(super::super::DIR);
-            let r = Real { records: dir.join("home").join("studios") };
+            let r = Real { records: dir.join("home").join("studios"), asker: None };
             let p = super::super::prepare(&r, &bundle, &exe, &root).unwrap();
             assert_eq!(p.exe, root.join("1.0").join("FakeStudio").join("Contents").join("MacOS").join("fake"));
             assert!(p.check);
@@ -634,7 +713,7 @@ mod real {
             let _ = runs.kill();
             let _ = runs.wait();
             // Never registered within the limit: stays unchecked, nothing refused.
-            super::super::confirm(&r, &p, &root, std::time::Duration::from_millis(300)).unwrap();
+            super::super::confirm(&r, &p, &root, std::time::Duration::from_millis(300), &mut || Ok(())).unwrap();
             assert!(super::super::prepare(&r, &bundle, &exe, &root).unwrap().check);
             // A process runs from the copy; Studio updates.
             let mut child = Command::new(&p.exe).arg("30").spawn().unwrap();
@@ -689,6 +768,8 @@ mod tests {
         copies: RefCell<u32>,
         /// Launching registers the copy, and it then takes `.rbxl`.
         takes: bool,
+        /// Once registered, the copy is listed for `.rbxl` and `.rbxlx`, not their default.
+        lists: bool,
         /// The copy is registered as soon as it is asked about.
         registers: bool,
         /// Studio is updated to this version while it is copied.
@@ -719,6 +800,7 @@ mod tests {
             self.registered.borrow().contains(b)
         }
         fn unregister(&self, b: &Path) -> Result<(), String> {
+            assert!(b.exists(), "an app is unregistered before it is deleted");
             self.registered.borrow_mut().remove(b);
             self.unregistered.borrow_mut().push(b.into());
             Ok(())
@@ -733,6 +815,12 @@ mod tests {
                 for app in self.registered.borrow().iter() {
                     h[0].default = Some(app.clone());
                     h[0].all.push(app.clone());
+                }
+            }
+            if self.lists {
+                for app in self.registered.borrow().iter() {
+                    h[0].all.push(app.clone());
+                    h[1].all.push(app.clone());
                 }
             }
             Ok(h)
@@ -797,7 +885,7 @@ mod tests {
         assert!(p.exe.is_file() && p.check);
         let notes = read_notes(&p.dir).unwrap().unwrap();
         assert_eq!((notes.guard, notes.before, notes.source), (Guard::Unchecked, base(), t.bundle.clone()));
-        confirm(&mac, &p, &t.root, Duration::ZERO).unwrap();
+        confirm(&mac, &p, &t.root, Duration::ZERO, &mut || Ok(())).unwrap();
         assert_eq!(read_notes(&p.dir).unwrap().unwrap().guard, Guard::Clean);
         let again = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
         assert_eq!((again.exe, again.check), (p.exe.clone(), false));
@@ -812,7 +900,7 @@ mod tests {
         let t = setup("version", "1.0");
         let mac = fake();
         let old = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
-        confirm(&mac, &old, &t.root, Duration::ZERO).unwrap();
+        confirm(&mac, &old, &t.root, Duration::ZERO, &mut || Ok(())).unwrap();
         // Studio updates while a Studio still runs from the old copy.
         std::fs::write(t.bundle.join("version"), "2.0").unwrap();
         mac.used.borrow_mut().insert(old.app.clone());
@@ -860,20 +948,82 @@ mod tests {
         let t = setup("refuse", "1.0");
         let mac = Fake { takes: true, ..fake() };
         let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
-        let e = confirm(&mac, &p, &t.root, Duration::ZERO).unwrap_err();
-        assert!(e.contains("became an app for .rbxl") && e.contains("as before") && e.contains("Delete"), "{e}");
+        let e = confirm(&mac, &p, &t.root, Duration::ZERO, &mut || Ok(())).unwrap_err();
+        assert!(e.contains("became the default app for .rbxl") && e.contains("as before") && e.contains("Delete"), "{e}");
         assert_eq!(*mac.unregistered.borrow(), vec![p.app.clone()]);
         assert!(!p.app.exists(), "the refused copy's app is deleted");
         assert!(matches!(read_notes(&p.dir).unwrap().unwrap().guard, Guard::Refused { .. }));
         // Every later launch is refused before anything starts, and nothing is copied again.
         let e2 = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap_err();
-        assert!(e2.contains("became an app for .rbxl"), "{e2}");
+        assert!(e2.contains("became the default app for .rbxl"), "{e2}");
         assert_eq!(*mac.copies.borrow(), 1);
         // A new Studio version gets its own try; the refused folder stays, with its reason.
         std::fs::write(t.bundle.join("version"), "2.0").unwrap();
         let mac2 = fake();
         prepare(&mac2, &t.bundle, &t.exe, &t.root).unwrap();
         assert!(p.dir.join(NOTES).exists());
+    }
+
+    #[test]
+    fn a_copy_only_listed_for_places_is_clean_and_logged_once() {
+        let t = setup("listed", "1.0");
+        let mac = Fake { lists: true, ..fake() };
+        let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
+        let line = confirm(&mac, &p, &t.root, Duration::ZERO, &mut || panic!("nothing to stop")).unwrap();
+        assert!(line.unwrap().contains(".rbxl, .rbxlx"));
+        let n = read_notes(&p.dir).unwrap().unwrap();
+        assert_eq!((n.guard, n.before), (Guard::Clean, base()));
+        assert!(n.after[0].all.contains(&p.app), "the notes keep the state after too");
+        let again = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
+        assert_eq!(confirm(&mac, &again, &t.root, Duration::ZERO, &mut || Ok(())).unwrap(), None);
+        assert!(p.app.exists() && mac.unregistered.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_clean_copy_that_became_the_default_is_refused_before_the_next_launch() {
+        let t = setup("clean-take", "1.0");
+        let mut mac = fake();
+        let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
+        confirm(&mac, &p, &t.root, Duration::ZERO, &mut || Ok(())).unwrap();
+        mac.takes = true;
+        let e = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap_err();
+        assert!(e.contains("became the default app for .rbxl"), "{e}");
+    }
+
+    #[test]
+    fn a_refusal_ends_its_studio_before_it_touches_the_copy() {
+        let t = setup("stop-first", "1.0");
+        let mac = Fake { takes: true, ..fake() };
+        let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
+        mac.used.borrow_mut().insert(p.app.clone());
+        let mut stops = 0;
+        confirm(&mac, &p, &t.root, Duration::ZERO, &mut || {
+            stops += 1;
+            assert!(p.exe.is_file() && mac.unregistered.borrow().is_empty(), "nothing is touched under a running Studio");
+            mac.used.borrow_mut().clear();
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(stops, 1);
+        assert!(!p.app.exists());
+    }
+
+    #[test]
+    fn a_refusal_never_deletes_an_app_while_a_studio_runs_from_it() {
+        let t = setup("running", "1.0");
+        let mac = Fake { takes: true, ..fake() };
+        let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
+        mac.used.borrow_mut().insert(p.app.clone());
+        let e = confirm(&mac, &p, &t.root, Duration::ZERO, &mut || Err("it won't die".into())).unwrap_err();
+        assert!(e.contains("left its app in place"), "{e}");
+        assert!(p.exe.is_file());
+        prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap_err();
+        assert!(p.exe.is_file(), "still running");
+        // Once it is gone, the next launch deletes the app, and is refused all the same.
+        mac.used.borrow_mut().clear();
+        prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap_err();
+        assert!(!p.app.exists());
+        assert!(matches!(read_notes(&p.dir).unwrap().unwrap().guard, Guard::Refused { .. }));
     }
 
     #[test]
@@ -900,7 +1050,7 @@ mod tests {
         }
         let mac = Stuck(fake());
         let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
-        let e = confirm(&mac, &p, &t.root, Duration::ZERO).unwrap_err();
+        let e = confirm(&mac, &p, &t.root, Duration::ZERO, &mut || Ok(())).unwrap_err();
         assert!(e.contains("still differ from before") && e.contains(".rbxlx"), "{e}");
     }
 
@@ -913,9 +1063,9 @@ mod tests {
         assert!(a.check && b.check);
         // A's check refuses the copy; by B's check it is unregistered, so B sees nothing taken.
         let takes = Fake { takes: true, ..fake() };
-        confirm(&takes, &a, &t.root, Duration::ZERO).unwrap_err();
-        let e = confirm(&mac, &b, &t.root, Duration::ZERO).unwrap_err();
-        assert!(e.contains("became an app for .rbxl"), "{e}");
+        confirm(&takes, &a, &t.root, Duration::ZERO, &mut || Ok(())).unwrap_err();
+        let e = confirm(&mac, &b, &t.root, Duration::ZERO, &mut || Ok(())).unwrap_err();
+        assert!(e.contains("became the default app for .rbxl"), "{e}");
         assert!(matches!(read_notes(&b.dir).unwrap().unwrap().guard, Guard::Refused { .. }), "a refusal is never undone");
     }
 
@@ -926,10 +1076,10 @@ mod tests {
         let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
         // Not registered within the wait: unchecked. Then its Studio registers it late, and macOS
         // gives it .rbxl.
-        confirm(&mac, &p, &t.root, Duration::ZERO).unwrap();
+        confirm(&mac, &p, &t.root, Duration::ZERO, &mut || Ok(())).unwrap();
         mac.registered.borrow_mut().insert(p.app.clone());
         let e = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap_err();
-        assert!(e.contains("became an app for .rbxl") && e.contains("as before"), "the first baseline is kept: {e}");
+        assert!(e.contains("became the default app for .rbxl") && e.contains("as before"), "the first baseline is kept: {e}");
         assert_eq!(*mac.unregistered.borrow(), vec![p.app.clone()]);
         assert!(!p.app.exists());
     }
@@ -939,7 +1089,7 @@ mod tests {
         let t = setup("late", "1.0");
         let mac = Fake { registers: false, ..fake() };
         let p = prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap();
-        confirm(&mac, &p, &t.root, Duration::ZERO).unwrap();
+        confirm(&mac, &p, &t.root, Duration::ZERO, &mut || Ok(())).unwrap();
         assert_eq!(read_notes(&p.dir).unwrap().unwrap().guard, Guard::Unchecked);
         assert!(prepare(&mac, &t.bundle, &t.exe, &t.root).unwrap().check);
     }
@@ -963,10 +1113,11 @@ mod tests {
     fn the_verdicts_compare_paths_not_ids() {
         let copy = PathBuf::from("/Users/x/.gate/studio-apps/1.0/RobloxStudio.app");
         let mut h = base();
-        assert!(taken_by(&copy, &h).is_empty());
+        assert!(taken_by(&copy, &h).is_empty() && listed_for(&copy, &h).is_empty());
         h[1].all.push(copy.join(""));
         h[2].default = Some(copy.clone());
-        assert_eq!(taken_by(&copy, &h), [".rbxlx", PLACE_TYPE]);
+        assert_eq!(taken_by(&copy, &h), [PLACE_TYPE], "listed only is not taken");
+        assert_eq!(listed_for(&copy, &h), [".rbxlx"]);
         assert_eq!(changed(&base(), &h), [".rbxlx", PLACE_TYPE]);
         assert!(changed(&base(), &base()).is_empty());
         assert_eq!(changed(&base(), &base()[..2]), [PLACE_TYPE]);
