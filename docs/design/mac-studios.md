@@ -562,14 +562,15 @@ It stays if anything may hold it: another record's living Studio on the file, a 
 - **One copy per Studio version:** `~/.gate/studio-apps/<CFBundleShortVersionString>/RobloxStudio.app`. It is made with `ditto` into `.new-<version>`, checked with `codesign -v`, its version is read again (Studio may update mid-copy), and then it is renamed into place, all under `studio-apps/lock`.
 - **gate's notes** (`copy.json`: version, source, guard, the defaults before) sit beside the copy, never in it. Nothing inside a copy is changed.
 - **The guard:**
-  - Before a launch from a copy not yet checked, gate records who opens `.rbxl`, `.rbxlx` (empty probe files in `studio-apps/probe`: macOS answers only for a file that exists) and `com.roblox.robloxstudio-document`.
+  - Before every launch from a copy not yet checked, gate asks who opens `.rbxl`, `.rbxlx` (empty probe files in `studio-apps/probe`: macOS answers only for a file that exists) and `com.roblox.robloxstudio-document`. The first answer is kept as the baseline. A copy that is already one of their apps (registered late by an earlier launch) is refused right there, before anything starts.
   - After the launch, gate waits up to 30 s for the copy to be registered (`LSCopyApplicationURLsForBundleIdentifier`, compared by path: the copy and the original share a bundle id), then reads the handlers again.
   - **The copy is a default or among the apps** for one of them: it is unregistered (`lsregister -u`), the Studio started from it is killed, its app is deleted, and `copy.json` keeps `refused` with the reason. Every later launch of that version is refused with it, until the folder is deleted.
   - If the defaults still differ from before after unregistering, the error says so. gate never writes handler settings.
+  - A check that finds the copy already refused by another launch fails too, so that Studio is killed. A refusal is never undone.
   - **Not registered within 30 s:** the copy stays unchecked and is checked at the next launch.
   - **Registered and clean:** `clean`, and the copy isn't checked again.
 - **Old versions:**
-  - Removed at the next launch once no living process runs a program inside them and no record names them (unreadable = in use).
+  - Removed at the next launch once no living process runs a program inside them, no record names them (unreadable = in use), and it is more than 10 minutes since a launch was handed them (`handed` in `copy.json`: until its holder writes the record, nothing else shows a copy in use).
   - Unregistered first if Launch Services has them.
   - Half-made `.new-*` folders are removed too.
 - **The tree fix stays the safety net:** any other Studio under a copy is still left alone (section 19).
@@ -579,7 +580,7 @@ It stays if anything may hold it: another record's living Studio on the file, a 
   - Whether the startup flash can be prevented.
 
 **Tests:**
-- `app_copy::tests` (fakes): a copy made once and reused; a new copy on a version change, the old one removed only once unused; one never registered deleted without `lsregister`; refused for good when it takes `.rbxl`; the error when the defaults don't come back; an unregistered copy checked at the next launch; a bad signature or a mid-copy update leaving nothing.
+- `app_copy::tests` (fakes): a copy made once and reused; a new copy on a version change, the old one removed only once unused; one never registered deleted without `lsregister`; refused for good when it takes `.rbxl`; a launch whose copy another launch refused fails too; a copy that took `.rbxl` since its last launch refused before the next one; the error when the defaults don't come back; an unregistered copy checked at the next launch; a bad signature or a mid-copy update leaving nothing.
 - `app_copy::real::tests` (Mac):
   - Launch Services is only read.
   - A fake bundle (a folder not named `.app` holding a copy of `sleep`, signed ad hoc, under a unique bundle id, so never registered) goes through real `ditto`, `codesign` and reuse, and is replaced while a process runs from the old copy.
