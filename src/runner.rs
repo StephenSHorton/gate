@@ -304,13 +304,18 @@ pub fn ended_why(_job: &StudioJob) -> Option<String> {
 /// one. None for a plain exit, and always off a Mac.
 pub fn crash_note(code: Option<u32>, mac: bool) -> Option<&'static str> {
     const CRASH: [u32; 6] = [128 + 4, 128 + 5, 128 + 6, 128 + 8, 128 + 10, 128 + 11];
-    let crashed = match code {
-        Some(c) => CRASH.contains(&c),
-        None => true,
-    };
-    (mac && crashed).then_some(
-        "it crashed, so macOS may show a \"RobloxStudio quit unexpectedly\" dialog for it: that dialog is this hidden Studio's, not yours (Ignore closes it; Reopen would start it again in sight)",
-    )
+    if !mac {
+        return None;
+    }
+    match code {
+        Some(c) if CRASH.contains(&c) => Some(
+            "it crashed, so macOS may show a \"RobloxStudio quit unexpectedly\" dialog for it: that dialog is this hidden Studio's, not yours (Ignore closes it)",
+        ),
+        Some(_) => None,
+        None => Some(
+            "it may have crashed (macOS didn't say how it ended): if a \"RobloxStudio quit unexpectedly\" dialog shows, it is this hidden Studio's, not yours (Ignore closes it)",
+        ),
+    }
 }
 
 /// How often a Studio's window showed on the person's screen: while it started, and after
@@ -1463,7 +1468,7 @@ mod tests {
         for sig in [4u32, 5, 6, 8, 10, 11] {
             assert!(crash_note(Some(128 + sig), true).is_some_and(|n| n.contains("quit unexpectedly")), "{sig}");
         }
-        assert!(crash_note(None, true).is_some(), "an unknown exit may be a crash");
+        assert!(crash_note(None, true).is_some_and(|n| n.starts_with("it may have crashed")), "an unknown exit may be a crash, never said to be one");
         for code in [0u32, 1, 128 + 9, 128 + 15] {
             assert_eq!(crash_note(Some(code), true), None, "{code}");
         }

@@ -325,7 +325,7 @@ Timings to watch: the 45 s boot and 30 s stuck limits depend on the plugin's `ta
 - `tree::tests::a_reparented_child_stays_and_a_reused_pid_goes`
 - Boot grace: `hide::tests::while_booting_showing_is_hidden_and_never_killed`, `boot_settles_once_it_has_been_quiet`, `the_kill_rules_start_fresh_when_boot_ends`, `it_looks_fast_for_a_while_after_showing`.
 - Route B: `route::tests::launch_services_is_the_default_and_its_rules_follow`, `route::tests::a_studio_that_was_already_running_is_not_ours`, `tree::tests::opened_by_launchd_only_parent_pids_count`, `wire::tests::opened_by_launchd_the_exit_code_is_known_only_for_gates_own_kill`. LaunchServices can't open the fake, so on the Mac route B's rules are tried with it by asking for `Route::Open`: a shell starts it and ends, which leaves launchd as its parent.
-- `route::tests::a_real_studio_is_refused`
+- `route::tests::a_real_studio_runs_only_from_gates_copy` (was `a_real_studio_is_refused` until phase 4)
 - `mem::tests::free_ram_leaves_out_what_apps_use`
 - `mem::tests::arguments_parse_from_procargs2`: spaces in paths, a truncated buffer.
 - `runner::tests::mac_budget_follows_ram_and_keeps_the_floor_order`: 8, 16, 32 and 64 GB.
@@ -558,12 +558,12 @@ It stays if anything may hold it: another record's living Studio on the file, a 
 - `lsregister -u` and deleting the copy left the defaults as before.
 - Not tried: with the person's Studio already running, or `open -a <copy>`.
 
-**What gate does** (`app_copy.rs`, built with fakes only; real Studios stay refused, and `route::check` runs before anything is copied):
+**What gate does** (`app_copy.rs`, first built with fakes only while real Studios were refused; since phase 4 a bundle that isn't Studio is refused before anything is copied, and `route::check` lets a Studio run only from a copy, section 21):
 - **One copy per Studio version:** `~/.gate/studio-apps/<CFBundleShortVersionString>/RobloxStudio.app`. It is made with `ditto` into `.new-<version>`, checked with `codesign -v`, its version is read again (Studio may update mid-copy), and then it is renamed into place, all under `studio-apps/lock`.
 - **gate's notes** (`copy.json`: version, source, guard, the defaults before) sit beside the copy, never in it. Nothing inside a copy is changed.
 - **The guard:**
   - Before every launch from a copy not yet checked, gate asks who opens `.rbxl`, `.rbxlx` (empty probe files in `studio-apps/probe`: macOS answers only for a file that exists) and `com.roblox.robloxstudio-document`. The first answer is kept as the baseline. A copy that is already one of their apps (registered late by an earlier launch) is refused right there, before anything starts.
-  - After the launch, gate waits up to 30 s for the copy to be registered (`LSCopyApplicationURLsForBundleIdentifier`, compared by path: the copy and the original share a bundle id), then reads the handlers again.
+  - After the launch, gate waits up to 30 s for the copy to be registered (since gate#17: an app running from the copy has checked in, by `lsappinfo` and path, then a 1 s settle; Launch Services' by-id lookup answers only `/Applications`, and the copy and the original share a bundle id), then reads the handlers again.
   - **The copy is a default or among the apps** for one of them: it is unregistered (`lsregister -u`), the Studio started from it is killed, its app is deleted, and `copy.json` keeps `refused` with the reason. Every later launch of that version is refused with it, until the folder is deleted.
   - If the defaults still differ from before after unregistering, the error says so. gate never writes handler settings.
   - A check that finds the copy already refused by another launch fails too, so that Studio is killed. A refusal is never undone.
