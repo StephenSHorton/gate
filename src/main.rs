@@ -2773,7 +2773,7 @@ fn studio_up(id: &str, wait: bool, wait_for: Duration, json_mode: bool, port: u1
     let mut v = loop {
         match http(port, "POST", "/gate/studio/up", Some(json!({"id": id}))) {
             Ok((200, v)) => break v,
-            Ok((409, v)) if wait && v["retry"] == true && started.elapsed() < wait_for => {
+            Ok((409, v)) if v["retry"] == true && (wait && started.elapsed() < wait_for || v["waitingFor"] == gate::runner::SIGN_IN && started.elapsed() < gate::runner::SIGN_IN_WAIT) => {
                 // Say what it waits for (a slot, memory, a serve restarting) whenever that
                 // changes, and the numbers again every 30 s while it waits for memory.
                 let what = v["waitingFor"].as_str().unwrap_or("a slot or memory").to_string();

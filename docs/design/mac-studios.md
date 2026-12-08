@@ -644,3 +644,12 @@ The first `studio up` in a real `~/.gate` (gate 1.3.0) was refused: the copy had
 - Before a kill gate chooses (`studio down`, the end of `gate test`, memory, a refused copy, a window that won't hide, serve or its holder ending, a sweep), a Studio gets 5 s since its log last says it saved a refresh token, and 10 s since it started (`mac/src/sign_in.rs`). Never more than 15 s in all, so that a token saved near the end of the 10 s gets its 5. The log is the one that process has open; without it only the 10 s since the start count.
 - A start that hasn't run yet, and a logout, don't wait.
 - **Known costs:** a stop can take up to 15 s longer. A crash, a force quit, a logout, or a power cut right after a renewal can still sign the person out, and so can a kill in the moment between Roblox renewing a token and Studio logging that it saved it. If the holder dies, nothing hides the Studio's window while it waits.
+
+## 23. Studios start one at a time (12-08)
+
+At 15:57:38 two cards started hidden Studios in the same second (gate 1.3.1). The first renewed the saved sign-in and saved the new token at 39.85. The second's request, made with the old token, got `invalid_grant: Token has been revoked` at 40.08, and it deleted the sign-in every Studio on the Mac shares. The automatic boot retry then found no sign-in and met the login dialog.
+
+- **Studio renews only as it starts**, if the token has run out. In the logs kept, the only saves were in the first 2 s, but for one when the person signed in; two Studios that ran 36 and 8 hours, overlapping, never saved again. So taking turns to start is enough; running together is safe.
+- **The rule** (`sign_in::starting`): no Studio starts while another one on the Mac, gate's or the person's, may be signing in. That is until its log says `Authenticated : YES` or shows the login dialog, at most 30 s from its start, and 5 s after it saves a token. `studio up` then answers 409 `waitingFor: "sign-in"`; the command and `gate test` wait for that without `--wait`, up to 2 minutes. A boot retry waits too.
+- **A booting Studio at the login dialog** is stopped at the next watchdog pass, saying Studio is signed out, and isn't retried.
+- **Known costs:** gate can't hold back a person who opens Studio while a hidden one signs in, nor Studio's own multiplayer tests. Two gate serves with different homes can pick the same instant. A first start of a Studio slower than 30 s to sign in no longer holds up the next.

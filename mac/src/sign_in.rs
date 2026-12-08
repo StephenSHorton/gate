@@ -4,6 +4,10 @@
 //! before a kill gate chooses, a Studio gets time: [`SAVED_US`] since it last saved a token, going
 //! by its own log, and [`YOUNG_US`] since it started, for one it may be about to save. Never more
 //! than [`CAP_US`] in all.
+//!
+//! Two Studios that start together can both renew with the same token: Roblox refuses the second,
+//! which then deletes the sign-in they share. Studio renews only as it starts, so gate starts one
+//! at a time ([`starting`]).
 
 /// How long macOS gets to write a token Studio saved.
 pub const SAVED_US: u64 = 5_000_000;
@@ -27,6 +31,24 @@ pub fn last_saved(log: &str) -> Option<u64> {
     log.lines().rev().find(|l| l.contains("Saving ") && l.contains("oauth2RefreshToken")).and_then(|l| time_of(l.split(',').next()?))
 }
 
+/// How long a start can keep the next one waiting, if its log never says how its sign-in went.
+pub const START_US: u64 = 30_000_000;
+
+/// Whether a Studio may still be renewing its sign-in, so that no other may start: until its log
+/// says it signed in or shows the login dialog, at most [`START_US`], and [`SAVED_US`] after any
+/// token it saved, so that the next one reads that. A time in the future (the clock was set back)
+/// holds nothing up.
+pub fn starting(now: u64, created: u64, log: Option<&str>) -> bool {
+    let within = |since: u64, limit: u64| now.checked_sub(since).is_some_and(|age| age < limit);
+    let done = log.is_some_and(|l| l.contains("Authenticated : YES") || signed_out(l));
+    (!done && within(created, START_US)) || log.and_then(last_saved).is_some_and(|s| within(s, SAVED_US))
+}
+
+/// Whether a Studio's log shows its login dialog.
+pub fn signed_out(log: &str) -> bool {
+    log.contains("RBX::Studio::LoginDialog")
+}
+
 /// `2026-12-08T20:03:38.019Z` in microseconds since 1970.
 fn time_of(s: &str) -> Option<u64> {
     let s = s.trim().strip_suffix('Z')?;
@@ -45,7 +67,7 @@ fn time_of(s: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-pub use real::{left_now, matters, wait};
+pub use real::{at_login, left_now, matters, starting_now, wait};
 
 #[cfg(target_os = "macos")]
 mod real {
@@ -66,8 +88,34 @@ mod real {
     /// [`super::left`] for a running Studio, by the log that process itself has open. `asked`: when the
     /// kill was first wanted ([`sys::awake_ms`]).
     pub fn left_now(studio: Id, asked: u64) -> u64 {
-        let saved = sys::open_files(studio.pid).iter().find(|p| is_log(p)).and_then(|p| tail(p)).and_then(|t| super::last_saved(&t));
+        let saved = log_of(studio.pid).and_then(|t| super::last_saved(&t));
         super::left(sys::now_us(), studio.created, saved, sys::awake_ms().saturating_sub(asked) * 1000)
+    }
+
+    /// The end of the log a process has open.
+    fn log_of(pid: u32) -> Option<String> {
+        sys::open_files(pid).iter().find(|p| is_log(p)).and_then(|p| tail(p))
+    }
+
+    /// Tests only: the fakes whose arguments name this folder take turns too.
+    const TEST_TURNS: &str = "GATE_START_TURNS";
+
+    /// A Studio of program name `name` (gate's, the person's or another gate's) that may still be
+    /// renewing its sign-in, if starting `exe` must wait for it ([`super::starting`]).
+    pub fn starting_now(exe: &Path, name: &str) -> Option<u32> {
+        let only = std::env::var(TEST_TURNS).ok();
+        if route::app_of(exe).is_none() && only.is_none() {
+            return None;
+        }
+        let studios = sys::list_named(name).unwrap_or_default().into_iter();
+        studios.filter(|(_, args)| only.as_ref().is_none_or(|dir| args.join(" ").contains(dir))).map(|(pid, _)| pid).find(|pid| {
+            sys::id_of(*pid).is_some_and(|id| super::starting(sys::now_us(), id.created, log_of(*pid).as_deref()))
+        })
+    }
+
+    /// Whether a Studio shows its login dialog.
+    pub fn at_login(pid: u32) -> bool {
+        log_of(pid).is_some_and(|l| super::signed_out(&l))
     }
 
     fn is_log(p: &Path) -> bool {
@@ -164,6 +212,29 @@ mod tests {
         assert_eq!(left(NOW, NOW - 60 * S, Some(NOW), CAP_US), 0);
         assert_eq!(left(NOW, NOW + 900 * S, Some(NOW + 900 * S), CAP_US), 0);
         assert!(left(NOW, NOW + 900 * S, None, 0) <= CAP_US);
+    }
+
+    #[test]
+    fn a_start_waits_until_the_last_ones_sign_in_is_done() {
+        let yes = "x [FLog::StudioTimingLog] Authenticated : YES\n";
+        let no = "x [FLog::StudioTimingLog] Authenticated : NO\n";
+        let dialog = "x falling back to className: RBX::Studio::LoginDialog\n";
+        // 1_796_760_218 s is the save below.
+        let saved = "2026-12-08T20:03:38.000Z,2.0,x Saving 857 bytes to key https://www.roblox.com/RobloxStudioAuth/oauth2RefreshToken1.\n";
+        let at = 1_796_760_218 * S;
+        assert!(starting(NOW, NOW - 2 * S, None));
+        assert!(starting(NOW, NOW - 29 * S, Some(no)));
+        assert!(!starting(NOW, NOW - 30 * S, Some(no)));
+        assert!(!starting(NOW, NOW - 30 * S, None));
+        assert!(!starting(NOW, NOW - 2 * S, Some(yes)));
+        assert!(!starting(NOW, NOW - 2 * S, Some(dialog)));
+        // Signed in, but the token isn't on disk yet, however old the Studio (the person signing in).
+        assert!(starting(at + 4 * S, at - 2 * S, Some(&format!("{saved}{yes}"))));
+        assert!(starting(at + 4 * S, at - 3600 * S, Some(&format!("{yes}{saved}"))));
+        assert!(!starting(at + 5 * S, at - 2 * S, Some(&format!("{saved}{yes}"))));
+        // The clock was set back.
+        assert!(!starting(NOW, NOW + 900 * S, None));
+        assert!(!starting(at - S, at - 60 * S, Some(saved)));
     }
 
     #[test]

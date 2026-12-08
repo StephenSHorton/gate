@@ -838,7 +838,8 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
             break;
         }
         let msg = v["error"].as_str().unwrap_or("couldn't start the test Studio").to_string();
-        if req.wait && v["retry"] == true && slot_wait.elapsed() < Duration::from_secs(600) {
+        let turn = v["waitingFor"] == crate::runner::SIGN_IN && slot_wait.elapsed() < crate::runner::SIGN_IN_WAIT;
+        if v["retry"] == true && (req.wait && slot_wait.elapsed() < Duration::from_secs(600) || turn) {
             let what = format!("waiting for {}: {msg}", v["waitingFor"].as_str().unwrap_or("memory"));
             runs.update(id, |r| {
                 r.state = "waiting";
