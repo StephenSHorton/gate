@@ -39,9 +39,10 @@
 use super::cli::{apply_job, fetch_blob, op_words, result_for, results, run_job, Applied, JobError, Work};
 use super::diff::changes;
 use super::files::{parse_joints, parse_refs, parse_units, Joint, OutRef, UnitDecl};
-use super::merge::{merge, read_back, Conflict, Merge};
+use super::merge::{merge_made, read_back, Conflict, Merge};
 use super::tree::Tree;
 use crate::land::{git, git_bytes, Repo};
+use rbx_dom_weak::types::Variant;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -218,6 +219,8 @@ pub struct LandCtx<'a> {
     pub place: u64,
     pub repo: &'a Repo,
     pub tip: &'a str,
+    /// The commit whose code the place holds (the last land's).
+    pub landed: Option<&'a str>,
     pub dry_run: bool,
     pub replace: Option<&'a [String]>,
     /// `--take-ours`, parsed (`parse_take`).
@@ -424,6 +427,73 @@ fn blob_bytes(repo: &Repo, blob: &str, fetched: &mut bool) -> Option<Vec<u8>> {
     None
 }
 
+/// The one file of the module `target`'s name in the repo at `sha`, with its text (the place's path
+/// names the built file, not its source).
+fn module_source(repo: &Repo, sha: &str, target: &str) -> Option<(String, String)> {
+    let module = target.rsplit('.').next().unwrap_or(target);
+    let all = git(&repo.here, &["ls-tree", "-r", "-z", "--name-only", "--full-tree", sha]).ok()?;
+    let mut files = all.split('\0').filter(|f| {
+        let name = f.rsplit('/').next().unwrap_or(f);
+        name.strip_prefix(module).is_some_and(|ext| matches!(ext, ".ts" | ".tsx" | ".lua" | ".luau"))
+    });
+    let file = files.next().filter(|_| files.next().is_none())?.to_string();
+    let text = git(&repo.here, &["show", &format!("{sha}:{file}")]).ok()?;
+    Some((file, text))
+}
+
+/// Whether a `ProceduralModel`'s generator made `attr` come (`now`: its value in the place) or go,
+/// by its source at the unit's last land (`was`) and at the last land of code (`landed`): gone when
+/// only the older source says the name, new when only the newer one does, with that value. Unsure
+/// is no: then it counts as a person's edit, as any other change.
+fn generator_did(sources: [&Option<(String, String)>; 2], attr: &str, now: Option<&Variant>) -> bool {
+    let [Some((f0, old)), Some((f1, new))] = sources else { return false };
+    if f0 != f1 {
+        return false;
+    }
+    match now {
+        None => says(old, attr).next().is_some() && says(new, attr).next().is_none(),
+        Some(v) => says(old, attr).next().is_none() && gives(new, attr, v),
+    }
+}
+
+/// What follows each mention of the name `word` in `source`.
+fn says<'a>(source: &'a str, word: &'a str) -> impl Iterator<Item = &'a str> {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    source.match_indices(word).filter_map(move |(i, _)| {
+        let rest = &source[i + word.len()..];
+        (!source[..i].ends_with(part) && !rest.starts_with(part)).then_some(rest)
+    })
+}
+
+/// Whether `source` gives the name the value `v` (`Width: 2.6,`, `Kind = "Wood"`) and never another
+/// one: a second value (a preset, a limit) may be what a person set it to.
+fn gives(source: &str, word: &str, v: &Variant) -> bool {
+    let mut given = says(source, word).filter_map(|rest| {
+        let rest = rest.trim_start();
+        rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))
+    });
+    given.next().is_some_and(|rest| is_literal(rest, v)) && given.all(|rest| is_literal(rest, v))
+}
+
+/// Whether `rest` starts with the value `v`. Only numbers, booleans and plain strings can be told.
+fn is_literal(rest: &str, v: &Variant) -> bool {
+    let lit = rest.split([',', ';', '\n', '\r', '}']).next().unwrap_or("").trim();
+    match v {
+        Variant::Bool(b) => lit == b.to_string(),
+        Variant::Float64(n) => lit.parse() == Ok(*n),
+        Variant::Float32(n) => lit.parse() == Ok(*n),
+        Variant::Int32(n) => lit.parse() == Ok(*n),
+        Variant::Int64(n) => lit.parse() == Ok(*n),
+        Variant::BinaryString(b) => std::str::from_utf8(b.as_ref()).is_ok_and(|s| is_literal_text(lit, s)),
+        Variant::String(s) => is_literal_text(lit, s),
+        _ => false,
+    }
+}
+
+fn is_literal_text(lit: &str, s: &str) -> bool {
+    ['"', '`'].iter().any(|q| lit == format!("{q}{s}{q}")) || lit == format!("'{s}'")
+}
+
 /// Decides one unit from main's file and what the shared place holds.
 fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&Stamp>, fetched: &mut bool) -> Result<Decision, String> {
     let id = &o.decl.id;
@@ -502,11 +572,22 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     };
     let bt = Tree::read(&base_bytes).map_err(|e| format!("the file {id} last landed (blob {}) didn't read: {e}", short(&stamp.blob)))?;
     let take = |g: &str, k: &str| c.take.iter().any(|(u, tg, tk)| u == id && tg == g && (tk == k || tk == "*"));
-    let mut m = merge(&bt.pruned(), &ours.pruned(), &lt.pruned(), &take);
-    // references out of the unit, three ways (base: the sidecar the last land delivered, at
-    // the stamp's commit)
+    // (base: the sidecar the last land delivered, at the stamp's commit)
     let base_refs: Vec<OutRef> = refs_at(c.repo, &stamp.sha, &o.refs_file);
     let live_refs = live.refs.clone().unwrap_or_default();
+    // (per generator: its source at the unit's last land and at the last land of code)
+    let sources = std::cell::RefCell::new(BTreeMap::new());
+    let made = |g: &str, attr: &str, now: Option<&Variant>| {
+        let generator = |refs: &[OutRef]| refs.iter().find(|r| r.instance == g && r.property == "Generator").map(|r| r.target.clone());
+        let (Some(landed), Some(target)) = (c.landed, generator(&live_refs)) else { return false };
+        generator(&base_refs).as_ref() == Some(&target) && {
+            let mut known = sources.borrow_mut();
+            let [was, is] = known.entry(target).or_insert_with_key(|t| [stamp.sha.as_str(), landed].map(|sha| module_source(c.repo, sha, t)));
+            generator_did([was, is], attr, now)
+        }
+    };
+    let mut m = merge_made(&bt.pruned(), &ours.pruned(), &lt.pruned(), &take, &made);
+    // references out of the unit, three ways
     // instances this land makes fresh: inserted ones (their references and joints come from
     // main) and replaced ones (their references merge three ways and are all pointed again)
     let mut inserted: HashSet<String> = HashSet::new();
@@ -1080,6 +1161,18 @@ pub fn text(units: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_generators_source_says_an_attributes_first_value() {
+        let is = |src: &str, word: &str, v: Variant| gives(src, word, &v);
+        let src = "// Panels: PanelWidth wide\nconst Attributes = {\n\tPanelWidth: 2.6,\n\tOpen: false,\n\tKind: \"Wood\",\n\tTint: Color3.fromRGB(1, 2, 3),\n};";
+        assert!(is(src, "PanelWidth", Variant::Float64(2.6)) && is(src, "Open", Variant::Bool(false)) && is(src, "Kind", Variant::String("Wood".into())));
+        assert!(is("local A = { PanelWidth = 2.6 }", "PanelWidth", Variant::Float64(2.6)));
+        assert!(!is(src, "PanelWidth", Variant::Float64(3.0)) && !is(src, "Width", Variant::Float64(2.6)) && !is(src, "Panel", Variant::Float64(2.6)));
+        assert!(!is("A = { W = 2 } MAX = { W = 4 }", "W", Variant::Float64(4.0)));
+        assert!(!is("if (PanelWidth == 2) {}", "PanelWidth", Variant::Float64(2.0)));
+    }
+
 
     fn r(inst: &str, prop: &str, target: &str) -> OutRef {
         OutRef { instance: inst.into(), property: prop.into(), target: target.into() }

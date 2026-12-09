@@ -3035,6 +3035,64 @@ fn references_out_of_a_unit_land_as_compare_and_swaps_and_clear() {
 
 /// A model file: a Model (named `Whatever` in the file: gate names it after the file) holding a
 /// Part `Board` of `color` and a Script.
+#[test]
+fn a_landed_generators_own_attributes_dont_clash_with_mains_delete() {
+    let home = temp_home("land-generated-attrs");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    let wall_source = |text: &str, what: &str| {
+        std::fs::write(repo.join("out/Wall.luau"), format!("return {{ Attributes = {{ {text} }} }}\n")).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", what]);
+    };
+    wall_source("RibPitch = 1", "wall generator");
+    {
+        let mut p = copy.lock().unwrap();
+        let g = add_module(&mut p, "Wall");
+        let shelf = p.at("Workspace.Shelf");
+        let wall = p.dom.insert(shelf, InstanceBuilder::new("ProceduralModel").with_name("Wall").with_property("Generator", g));
+        set_attr(&mut p.dom, wall, "RibPitch", Some(Variant::Float64(1.0)));
+    }
+    pull_and_commit(&r, &repo, "wall");
+    let shared = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = shared.lock().unwrap();
+        add_generator(&mut p);
+        add_module(&mut p, "Wall");
+    }
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+
+    // a landed change to the generator: Studio swaps the attributes on the live wall
+    wall_source("PanelWidth = 2.6", "panels");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!(code, 0, "{v}");
+    let panel = |w: f64| {
+        let mut p = shared.lock().unwrap();
+        let wall = p.at("Workspace.Shelf.Wall");
+        set_attr(&mut p.dom, wall, "RibPitch", None);
+        set_attr(&mut p.dom, wall, "PanelWidth", Some(Variant::Float64(w)));
+    };
+
+    // main deletes the wall: a person's own value still refuses, the generator's doesn't
+    {
+        let mut p = copy.lock().unwrap();
+        let wall = p.at("Workspace.Shelf.Wall");
+        p.dom.destroy(wall);
+    }
+    pull_and_commit(&r, &repo, "no wall");
+    panel(3.0);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
+    let text = unit_state(&v, "shelf")["conflicts"].to_string();
+    assert!(text.contains("PanelWidth") && !text.contains("RibPitch"), "{v}");
+    panel(2.6);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(children_named(&shared, "Workspace.Shelf", "Wall").is_empty());
+}
+
 fn shelf_rbxm(color: [u8; 3]) -> Vec<u8> {
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let top = dom.root_ref();

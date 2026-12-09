@@ -1878,7 +1878,7 @@ fn land(a: &LandArgs) {
     // 3b. World units: read and plan every one before anything is written (Stephen's 12-04
     // decision): a planned clash refuses the whole land, code included, unless --partial.
     let settle_ms = std::env::var("GATE_LAND_SETTLE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000u64);
-    let wctx = gate::world::land::LandCtx { port: a.port, place, repo: &repo, tip: &main, dry_run: a.dry_run, replace: a.replace.as_deref(), take: &take, settle: settle_ms as f64 / 1000.0 };
+    let wctx = gate::world::land::LandCtx { port: a.port, place, repo: &repo, tip: &main, landed: previous.as_ref().map(|p| p.sha.as_str()), dry_run: a.dry_run, replace: a.replace.as_deref(), take: &take, settle: settle_ms as f64 / 1000.0 };
     let plan = if pending.is_empty() {
         None
     } else {
