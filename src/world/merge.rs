@@ -14,7 +14,9 @@
 //!   (`pair`): equal properties merge, different ones conflict (no base), and the live one takes
 //!   ours' id. Without this the land would insert it a second time.
 //! - **Deleted in ours:** deleted only when the live instance and everything under it is as base
-//!   left it (no person's edit, no instance a person added under it); else refused.
+//!   left it (no person's edit, no instance a person added under it); else refused. Attributes a
+//!   `ProceduralModel`'s generator added or dropped since base ([`Made`]) are no one's edit, here
+//!   and where a `replace` looks for edits it would lose.
 //! - **Changed in ours, deleted live:** refused, never resurrected.
 //! - **A moved model:** `WorldPivotData` is how a `Model`'s scriptable `WorldPivot` serializes, so
 //!   it lands as a `set` of `WorldPivot` (which moves nothing: the parts' `CFrame`s are their own
@@ -92,6 +94,11 @@ impl Merge {
 /// Whether `--take-ours` names `(gid, key)`; `key` `*` asks for the instance as a whole.
 pub type Take<'a> = &'a dyn Fn(&str, &str) -> bool;
 
+/// Whether a `ProceduralModel`'s generator, not a person, made its attribute come or go since base:
+/// the model's `GateId`, the attribute, and its value live (None: gone). Studio gives the model
+/// the attributes its generator declares, and takes back those it no longer does.
+pub type Made<'a> = &'a dyn Fn(&str, &str, Option<&Variant>) -> bool;
+
 fn gid(t: &Tree, i: usize) -> &str {
     t.nodes[i].gid.as_deref().unwrap_or("")
 }
@@ -151,7 +158,8 @@ fn keys(a: &Tree, ai: usize, b: &Tree, bi: usize, c: Option<(&Tree, usize)>) -> 
 }
 
 /// What differs between node `ai` of `a` and node `bi` of `b` (parents by `GateId`), in words.
-fn node_diff(a: &Tree, ai: usize, b: &Tree, bi: usize, opaque: &HashSet<String>) -> Vec<String> {
+/// `skip`: keys that don't count.
+fn node_diff(a: &Tree, ai: usize, b: &Tree, bi: usize, opaque: &HashSet<String>, skip: &dyn Fn(&str) -> bool) -> Vec<String> {
     let (x, y) = (&a.nodes[ai], &b.nodes[bi]);
     let path = b.path(bi);
     let mut out = vec![];
@@ -164,7 +172,7 @@ fn node_diff(a: &Tree, ai: usize, b: &Tree, bi: usize, opaque: &HashSet<String>)
         out.push(format!("{path}: moved from {}", x.parent.map(|p| a.path(p)).unwrap_or_default()));
     }
     for k in keys(a, ai, b, bi, None) {
-        if !same_key(a, ai, b, bi, &k) {
+        if !same_key(a, ai, b, bi, &k) && !skip(&k) {
             out.push(format!("{path}: {k} {} -> {}", key_words(a, ai, &k), key_words(b, bi, &k)));
         }
     }
@@ -186,6 +194,7 @@ struct Cx<'a> {
     ours: &'a Tree,
     live: &'a Tree,
     take: Take<'a>,
+    made: Made<'a>,
     /// live node -> the `GateId` it counts as (unique ids, and paired ones)
     lgid: Vec<Option<String>>,
     /// `GateId` -> live node
@@ -199,6 +208,18 @@ struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    /// Whether key `k` differs between base node `b` and live node `l` only by the generator's doing
+    /// ([`Made`]); an attribute on both sides with another value is a person's.
+    fn made_by_generator(&self, b: usize, l: usize, k: &str) -> bool {
+        let (bn, ln) = (&self.base.nodes[b], &self.live.nodes[l]);
+        let Some(a) = k.strip_prefix('@') else { return false };
+        let generates = |c: &str| DERIVED.iter().any(|(p, _)| *p == c);
+        generates(&bn.class)
+            && bn.class == ln.class
+            && bn.attrs.contains_key(a) != ln.attrs.contains_key(a)
+            && (self.made)(gid(self.base, b), a, ln.attrs.get(a))
+    }
+
     fn live_parent(&self, l: usize) -> Option<String> {
         self.live.nodes[l].parent.and_then(|p| self.lgid[p].clone())
     }
@@ -344,7 +365,7 @@ impl Cx<'_> {
             out.push(format!("{path}: moved from {}", bn.parent.map(|p| base.path(p)).unwrap_or_default()));
         }
         for k in keys(base, b, live, l, Some((ours, i))) {
-            if !same_key(base, b, live, l, &k) && !same_key(ours, i, live, l, &k) {
+            if !same_key(base, b, live, l, &k) && !same_key(ours, i, live, l, &k) && !self.made_by_generator(b, l, &k) {
                 out.push(format!("{path}: {k} {} -> {}", key_words(base, b, &k), key_words(live, l, &k)));
             }
         }
@@ -401,6 +422,11 @@ impl Cx<'_> {
 
 /// The merge of one unit (see the module doc). `base`, `ours` and `live` are pruned trees.
 pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
+    merge_made(base, ours, live, take, &|_, _, _| false)
+}
+
+/// [`merge`], told what the generators did.
+pub fn merge_made<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take<'a>, made: Made<'a>) -> Merge {
     let mut m = Merge::default();
     let whole = |m: &mut Merge, text: String| {
         m.conflicts.push(Conflict { gid: String::new(), path: ours.path(0), prop: None, base: String::new(), ours: String::new(), live: String::new(), text, needs_replace: false })
@@ -445,6 +471,7 @@ pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
         ours,
         live,
         take,
+        made,
         lgid: live.nodes.iter().map(|n| n.gid.clone().filter(|g| !dups.contains(g))).collect(),
         lof: lb.iter().map(|(g, i)| (g.to_string(), *i)).collect(),
         bb: base.by_gid(),
@@ -505,7 +532,7 @@ pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
             }
             (Some(b), None) => {
                 // deleted live: fine unless ours changed it
-                let changed = node_diff(base, b, ours, i, &cx.opaque_ours);
+                let changed = node_diff(base, b, ours, i, &cx.opaque_ours, &|_| false);
                 if !changed.is_empty() {
                     cx.conflict(
                         &mut m,
@@ -548,7 +575,7 @@ pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
                 }
                 Some(xg) => match cx.bb.get(xg) {
                     None => edits.push(format!("{}: added in the shared place", live.path(x))),
-                    Some(&xb) => edits.extend(node_diff(base, xb, live, x, &cx.opaque_live)),
+                    Some(&xb) => edits.extend(node_diff(base, xb, live, x, &cx.opaque_live, &|k| cx.made_by_generator(xb, x, k))),
                 },
             }
             stack.extend(live.nodes[x].children.iter().copied());
@@ -702,6 +729,49 @@ mod tests {
         let m = merge(&base, &ours, &live, &none);
         assert_eq!(m.conflicts.len(), 1, "{:?}", m.conflicts);
         assert!(m.conflicts[0].live.contains("Color"), "{:?}", m.conflicts);
+    }
+
+    #[test]
+    fn a_generators_own_attributes_are_no_edit_to_what_main_deletes() {
+        // M > Wall, with these attributes
+        let wall = |class: &str, attrs: &[(&str, f64)]| {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let root = dom.root_ref();
+            let m = dom.insert(root, InstanceBuilder::new("Model").with_name("M").with_property("Attributes", Attributes::new().with(GATE_ID, "m")));
+            if !class.is_empty() {
+                let a = attrs.iter().fold(Attributes::new().with(GATE_ID, "w"), |a, (k, v)| a.with(*k, *v));
+                dom.insert(m, InstanceBuilder::new(class).with_name("Wall").with_property("Attributes", a));
+            }
+            let mut out = vec![];
+            rbx_binary::to_writer(&mut out, &dom, &[m]).unwrap();
+            Tree::read(&out).unwrap().pruned()
+        };
+        let made = |g: &str, a: &str, now: Option<&Variant>| match a {
+            "RibPitch" => g == "w" && now.is_none(),
+            "PanelWidth" => g == "w" && now == Some(&Variant::Float64(2.6)),
+            _ => a == "Height",
+        };
+        let pm = "ProceduralModel";
+        let base = wall(pm, &[("RibPitch", 1.0), ("Height", 8.0)]);
+        let ours = wall("", &[]);
+        let of = |base: &Tree, live: &Tree| merge_made(base, &ours, live, &none, &made);
+        let live = wall(pm, &[("PanelWidth", 2.6), ("Height", 8.0)]);
+        let m = of(&base, &live);
+        assert!(m.conflicts.is_empty() && m.ops.len() == 1 && m.ops[0]["op"] == "delete", "{:?} {:?}", m.conflicts, m.ops);
+        // nobody says the generator did it
+        assert_eq!(merge(&base, &ours, &live, &none).conflicts.len(), 1);
+        // a person's: a value changed, a tuned new one, a note
+        for live in [
+            wall(pm, &[("PanelWidth", 2.6), ("Height", 9.0)]),
+            wall(pm, &[("PanelWidth", 3.0), ("Height", 8.0)]),
+            wall(pm, &[("PanelWidth", 2.6), ("Height", 8.0), ("Note", 1.0)]),
+        ] {
+            let m = of(&base, &live);
+            assert!(m.ops.is_empty() && m.conflicts.len() == 1 && !m.conflicts[0].text.contains("RibPitch"), "{:?}", m.conflicts);
+        }
+        // not a ProceduralModel
+        let m = of(&wall("Model", &[("RibPitch", 1.0)]), &wall("Model", &[]));
+        assert_eq!(m.conflicts.len(), 1, "{:?}", m.conflicts);
     }
 
     /// A unit moved by `PivotTo` in a copy, as Studio serialized it.
