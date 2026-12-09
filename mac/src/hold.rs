@@ -58,6 +58,7 @@ enum Note {
     Launched(Result<Id, Failed>),
     Shown(Shown),
     WontHide,
+    Hung,
     PowerOff,
 }
 
@@ -247,10 +248,12 @@ fn hold(guard: Guard, shared: Arc<Shared>, start: Start, at: u64) -> ! {
     }
     let screen = Screen::new(&start.exe);
     let mut hide = Hide::new(sys::awake_ms());
+    let mut read_log = 0;
     loop {
         objc2::rc::autoreleasepool(|_| {
             let ids = locked(&shared.ids).clone();
-            let step = hide.step(sys::awake_ms(), screen.look(&ids));
+            let look = screen.look(&ids);
+            let step = hide.step(sys::awake_ms(), look);
             if step.hide {
                 screen.hide(&ids);
             }
@@ -258,6 +261,14 @@ fn hold(guard: Guard, shared: Arc<Shared>, start: Start, at: u64) -> ! {
             shared.last_look.store(now, Ordering::SeqCst);
             if let Some(s) = step.shown {
                 shared.tell(Note::Shown(s));
+            }
+            // While it shows, its log tells once a second whether that is the box nothing hides; before
+            // any kill too, since that is the better reason.
+            if look.showing() && (step.kill || now.saturating_sub(read_log) >= 1000) {
+                read_log = now;
+                if ids.first().is_some_and(|id| crate::sign_in::at_box(id.pid)) {
+                    shared.tell(Note::Hung);
+                }
             }
             if step.kill {
                 shared.tell(Note::WontHide);
@@ -410,6 +421,7 @@ impl Guard {
                         self.say(Say::Shown { total: s.total, booting: s.booting });
                     }
                     Note::WontHide => self.die(Why::Shown),
+                    Note::Hung => self.die(Why::Hung),
                     Note::PowerOff => {
                         // Over any reason that waits.
                         self.die(Why::PowerOff);

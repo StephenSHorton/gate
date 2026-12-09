@@ -49,6 +49,13 @@ pub fn signed_out(log: &str) -> bool {
     log.contains("RBX::Studio::LoginDialog")
 }
 
+/// Whether a Studio's log shows its box about a plugin that doesn't respond, still open: Studio waits
+/// on it, and it can't be hidden. gate's own plugin runs `gate test`'s specs, so a slow one brings it up.
+pub fn hung(log: &str) -> bool {
+    let open = log.lines().rev().find(|l| (l.contains("Showing native message box") && l.contains("is not responding")) || (l.contains("PluginHangMonitorLog") && l.contains("Native dialog closed")));
+    open.is_some_and(|l| l.contains("is not responding"))
+}
+
 /// `2026-12-08T20:03:38.019Z` in microseconds since 1970.
 fn time_of(s: &str) -> Option<u64> {
     let s = s.trim().strip_suffix('Z')?;
@@ -67,7 +74,7 @@ fn time_of(s: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-pub use real::{at_login, left_now, matters, starting_now, wait};
+pub use real::{at_box, at_login, left_now, matters, starting_now, wait};
 
 #[cfg(target_os = "macos")]
 mod real {
@@ -116,6 +123,11 @@ mod real {
     /// Whether a Studio shows its login dialog.
     pub fn at_login(pid: u32) -> bool {
         log_of(pid).is_some_and(|l| super::signed_out(&l))
+    }
+
+    /// Whether a Studio shows its "not responding" box ([`super::hung`]).
+    pub fn at_box(pid: u32) -> bool {
+        log_of(pid).is_some_and(|l| super::hung(&l))
     }
 
     fn is_log(p: &Path) -> bool {
@@ -235,6 +247,15 @@ mod tests {
         // The clock was set back.
         assert!(!starting(NOW, NOW + 900 * S, None));
         assert!(!starting(at - S, at - 60 * S, Some(saved)));
+    }
+
+    #[test]
+    fn the_not_responding_box_is_read_from_the_log() {
+        let shown = "t,16.8,x,6,Warning [FLog::NativeDialogManagerLog] Showing native message box with title: user_Gate.lua is not responding, text: Would you like Studio to stop this plugin?\n";
+        let closed = "t,20.0,x,6,Info [FLog::PluginHangMonitorLog] Native dialog closed\n";
+        assert!(hung(shown) && hung(&format!("{shown}x\n")) && hung(&format!("{shown}{closed}{shown}")));
+        assert!(!hung("") && !hung(&format!("{shown}{closed}")));
+        assert!(!hung("t [FLog::NativeDialogManagerLog] Showing native message box with title: Save?, text: x\n"));
     }
 
     #[test]

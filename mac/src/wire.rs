@@ -113,6 +113,8 @@ pub enum Why {
     Terminated,
     Memory { cap_mb: u64 },
     Shown,
+    /// Studio shows its box about a plugin that doesn't respond ([`crate::sign_in::hung`]).
+    Hung,
     Unwatched,
     PowerOff,
     /// Its record couldn't be written.
@@ -131,6 +133,7 @@ impl Why {
             Why::Terminated => "its holder process (gate __hold) was told to quit".into(),
             Why::Memory { cap_mb } => format!("it used more than {cap_mb} MB of memory (processMemoryCapMb)"),
             Why::Shown => "its window wouldn't stay hidden".into(),
+            Why::Hung => "a script ran for about 10 s without yielding (in gate test, a spec), so Studio showed its \"not responding\" box, which gate can't hide. Make it faster, or have it yield (task.wait()) now and then".into(),
             Why::Unwatched => "gate couldn't watch its window".into(),
             Why::PowerOff => "the Mac is logging out or shutting down".into(),
             Why::HolderGone => "its holder process (gate __hold) died".into(),
