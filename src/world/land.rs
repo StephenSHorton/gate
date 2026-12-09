@@ -427,30 +427,32 @@ fn blob_bytes(repo: &Repo, blob: &str, fetched: &mut bool) -> Option<Vec<u8>> {
     None
 }
 
-/// Whether the generator module at `target` made `attr` come (`now`: its value in the place) or go,
+/// The one file of the module `target`'s name in the repo at `sha`, with its text (the place's path
+/// names the built file, not its source).
+fn module_source(repo: &Repo, sha: &str, target: &str) -> Option<(String, String)> {
+    let module = target.rsplit('.').next().unwrap_or(target);
+    let all = git(&repo.here, &["ls-tree", "-r", "-z", "--name-only", "--full-tree", sha]).ok()?;
+    let mut files = all.split('\0').filter(|f| {
+        let name = f.rsplit('/').next().unwrap_or(f);
+        name.strip_prefix(module).is_some_and(|ext| matches!(ext, ".ts" | ".tsx" | ".lua" | ".luau"))
+    });
+    let file = files.next().filter(|_| files.next().is_none())?.to_string();
+    let text = git(&repo.here, &["show", &format!("{sha}:{file}")]).ok()?;
+    Some((file, text))
+}
+
+/// Whether a `ProceduralModel`'s generator made `attr` come (`now`: its value in the place) or go,
 /// by its source at the unit's last land (`was`) and at the last land of code (`landed`): gone when
 /// only the older source says the name, new when only the newer one does, with that value. Unsure
 /// is no: then it counts as a person's edit, as any other change.
-fn generator_did(repo: &Repo, was: &str, landed: &str, target: &str, attr: &str, now: Option<&Variant>) -> bool {
-    let module = target.rsplit('.').next().unwrap_or(target);
-    // the one file of that name in the repo (the place's path names the built file, not its source)
-    let source = |sha: &str| {
-        let all = git(&repo.here, &["ls-tree", "-r", "-z", "--name-only", "--full-tree", sha]).ok()?;
-        let mut files = all.split('\0').filter(|f| {
-            let name = f.rsplit('/').next().unwrap_or(f);
-            name.strip_prefix(module).is_some_and(|ext| matches!(ext, ".ts" | ".tsx" | ".lua" | ".luau"))
-        });
-        let file = files.next().filter(|_| files.next().is_none())?.to_string();
-        let text = git(&repo.here, &["show", &format!("{sha}:{file}")]).ok()?;
-        Some((file, text))
-    };
-    let (Some((f0, old)), Some((f1, new))) = (source(was), source(landed)) else { return false };
+fn generator_did(sources: [&Option<(String, String)>; 2], attr: &str, now: Option<&Variant>) -> bool {
+    let [Some((f0, old)), Some((f1, new))] = sources else { return false };
     if f0 != f1 {
         return false;
     }
     match now {
-        None => says(&old, attr).next().is_some() && says(&new, attr).next().is_none(),
-        Some(v) => says(&old, attr).next().is_none() && says(&new, attr).any(|rest| is_literal(rest, v)),
+        None => says(old, attr).next().is_some() && says(new, attr).next().is_none(),
+        Some(v) => says(old, attr).next().is_none() && gives(new, attr, v),
     }
 }
 
@@ -463,11 +465,18 @@ fn says<'a>(source: &'a str, word: &'a str) -> impl Iterator<Item = &'a str> {
     })
 }
 
-/// Whether `rest` (of a source, after a name) gives it the value `v`: `: 2.6,` or ` = "Wood"`.
-/// Only numbers, booleans and plain strings can be told.
+/// Whether `source` gives the name the value `v` (`Width: 2.6,`, `Kind = "Wood"`) and never another
+/// one: a second value (a preset, a limit) may be what a person set it to.
+fn gives(source: &str, word: &str, v: &Variant) -> bool {
+    let mut given = says(source, word).filter_map(|rest| {
+        let rest = rest.trim_start();
+        rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))
+    });
+    given.next().is_some_and(|rest| is_literal(rest, v)) && given.all(|rest| is_literal(rest, v))
+}
+
+/// Whether `rest` starts with the value `v`. Only numbers, booleans and plain strings can be told.
 fn is_literal(rest: &str, v: &Variant) -> bool {
-    let rest = rest.trim_start();
-    let Some(rest) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) else { return false };
     let lit = rest.split([',', ';', '\n', '\r', '}']).next().unwrap_or("").trim();
     match v {
         Variant::Bool(b) => lit == b.to_string(),
@@ -566,10 +575,16 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     // (base: the sidecar the last land delivered, at the stamp's commit)
     let base_refs: Vec<OutRef> = refs_at(c.repo, &stamp.sha, &o.refs_file);
     let live_refs = live.refs.clone().unwrap_or_default();
+    // (per generator: its source at the unit's last land and at the last land of code)
+    let sources = std::cell::RefCell::new(BTreeMap::new());
     let made = |g: &str, attr: &str, now: Option<&Variant>| {
         let generator = |refs: &[OutRef]| refs.iter().find(|r| r.instance == g && r.property == "Generator").map(|r| r.target.clone());
         let (Some(landed), Some(target)) = (c.landed, generator(&live_refs)) else { return false };
-        generator(&base_refs).as_ref() == Some(&target) && generator_did(c.repo, &stamp.sha, landed, &target, attr, now)
+        generator(&base_refs).as_ref() == Some(&target) && {
+            let mut known = sources.borrow_mut();
+            let [was, is] = known.entry(target).or_insert_with_key(|t| [stamp.sha.as_str(), landed].map(|sha| module_source(c.repo, sha, t)));
+            generator_did([was, is], attr, now)
+        }
     };
     let mut m = merge_made(&bt.pruned(), &ours.pruned(), &lt.pruned(), &take, &made);
     // references out of the unit, three ways
@@ -1149,11 +1164,12 @@ mod tests {
 
     #[test]
     fn a_generators_source_says_an_attributes_first_value() {
-        let is = |src: &str, word: &str, v: Variant| says(src, word).any(|r| is_literal(r, &v));
+        let is = |src: &str, word: &str, v: Variant| gives(src, word, &v);
         let src = "// Panels: PanelWidth wide\nconst Attributes = {\n\tPanelWidth: 2.6,\n\tOpen: false,\n\tKind: \"Wood\",\n\tTint: Color3.fromRGB(1, 2, 3),\n};";
         assert!(is(src, "PanelWidth", Variant::Float64(2.6)) && is(src, "Open", Variant::Bool(false)) && is(src, "Kind", Variant::String("Wood".into())));
         assert!(is("local A = { PanelWidth = 2.6 }", "PanelWidth", Variant::Float64(2.6)));
         assert!(!is(src, "PanelWidth", Variant::Float64(3.0)) && !is(src, "Width", Variant::Float64(2.6)) && !is(src, "Panel", Variant::Float64(2.6)));
+        assert!(!is("A = { W = 2 } MAX = { W = 4 }", "W", Variant::Float64(4.0)));
         assert!(!is("if (PanelWidth == 2) {}", "PanelWidth", Variant::Float64(2.0)));
     }
 
