@@ -906,6 +906,31 @@ fn a_studio_that_keeps_showing_is_stopped_and_the_next_start_refused() {
     home.done();
 }
 
+/// Studio's own box about a slow spec can't be hidden: it is stopped at once, booting or not, and that
+/// is no reason to refuse the next start.
+#[test]
+fn a_studio_with_a_hung_spec_is_stopped_at_once_and_refuses_nothing() {
+    let (mut home, mut t) = (Home::new("hung", "exec"), Tidy::default());
+    let screen = home.dir.join("screen.txt");
+    home.set("GATE_FAKE_SCREEN", screen.to_str().unwrap());
+    let log = with_log(&mut home, "a");
+    let mut serve = home.serve();
+    for _ in 0..3 {
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&screen, "").unwrap();
+        let a = home.up("a", 0);
+        a.tidy(&mut t);
+        std::fs::write(&log, "x [FLog::NativeDialogManagerLog] Showing native message box with title: user_Gate.lua is not responding, text: Would you like Studio to stop this plugin?\n").unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        a.assert_lives(); // nothing shows yet
+        std::fs::write(&screen, "screen").unwrap();
+        until("the Studio is stopped", 4, || gone(a.main));
+        until("gate says why", 10, || home.state("a")["lastKill"].as_str().is_some_and(|w| w.contains("without yielding")));
+    }
+    serve.end();
+    home.done();
+}
+
 // --- copies ---
 
 #[test]
