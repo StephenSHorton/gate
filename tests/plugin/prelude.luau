@@ -63,6 +63,15 @@ function methods:GetAttribute(name)
 end
 function methods:SetAttribute(name, v)
 	self._attrs[name] = v
+	-- Studio puts back, at its default, an attribute a ProceduralModel's generator declares
+	-- (GENERATOR_DECLARES: module -> {name = default}; nil in most tests)
+	if v == nil and GENERATOR_DECLARES and rawget(self, "ClassName") == "ProceduralModel" then
+		local g = self._props.Generator
+		local declared = g and GENERATOR_DECLARES[g]
+		if declared and declared[name] ~= nil then
+			self._attrs[name] = declared[name]
+		end
+	end
 end
 function methods:GetAttributes()
 	return table.clone(self._attrs)
@@ -655,6 +664,7 @@ end
 BLOBS, UPLOADS, UPLOAD_FAIL, POSTS, OUTBOX = {}, {}, {}, {}, {}
 ON_PARENT = nil
 UPLOAD_ANSWER = nil
+GENERATOR_DECLARES = nil
 SERIALIZED = 0
 SET_ENTRIES_FAIL, GET_ENTRIES_FAIL = false, false
 -- the plugin's log lines (say) carry a time

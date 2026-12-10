@@ -2196,6 +2196,9 @@ end
 --          then the ops (plus pair: a hand-added instance takes main's id), the ~written upload,
 --          the settle wait, then joints (u.joints: Weld/Motor6D to outside parts, which
 --          serialization drops) and references. A replace re-points inbound references.
+--          An attr op marked afterRefs (a removal on a model whose Generator the land
+--          re-points) runs after the references, and the settle is waited again before the
+--          read-back; its result says late = true.
 --   adopt: `gate world adopt --shared`: marks and gives ids like a pull in a copy.
 -- Derived subtrees (DERIVED: a GeneratedFolder under a ProceduralModel, which Studio regenerates)
 -- are never scanned, given ids or merged; they stay in the bytes.
@@ -3403,7 +3406,35 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 			error("unit " .. u.id .. " changed in " .. where .. " since gate read it; run the command again", 0)
 		end
 		st.written = true
-		r.results = applyWorldOps(root :: Instance, u.ops or {}, ours, shared, st.refs and st.refs.walk)
+		-- `afterRefs`: an attribute removal on a model whose Generator this land re-points. Run
+		-- now, the old generator would put the attribute back, so it waits for pointUnit. Its
+		-- result slot says so until then (results stay one per op, in the plan's order).
+		local all = u.ops or {}
+		local first, late = {}, {}
+		for i, op in all do
+			if type(op) == "table" and op.afterRefs == true then
+				table.insert(late, i)
+			else
+				table.insert(first, i)
+			end
+		end
+		if #late == 0 then
+			r.results = applyWorldOps(root :: Instance, all, ours, shared, st.refs and st.refs.walk)
+		else
+			local ops = {}
+			for _, i in first do
+				table.insert(ops, all[i])
+			end
+			local res = applyWorldOps(root :: Instance, ops, ours, shared, st.refs and st.refs.walk)
+			r.results = {}
+			for n, i in first do
+				r.results[i] = res[n]
+			end
+			for _, i in late do
+				r.results[i] = { ok = false, late = true, reason = "held until the references were pointed, and not run" }
+			end
+			st.late = late
+		end
 		if ours then
 			ours:Destroy()
 		end
@@ -3421,22 +3452,57 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 	return r
 end
 
--- The second half: references pointed again (apply), the unit serialized and uploaded, stamped
--- (copies).
-local function finishUnit(forSession: string, job: number, kind: string, u: any, shared: boolean, st: any, r: { [string]: any })
+-- The second half of an apply, part one: joints and references pointed again, then the removals
+-- held for after them (`st.late`, see worldUnit), each through the same compare-and-swap. A held
+-- removal runs only on a model whose Generator now points where the land meant it to (a person
+-- re-pointed it, or the module is missing: left, and reported failed).
+local function pointUnit(u: any, shared: boolean, st: any, r: { [string]: any })
 	local root = st.root :: Instance
-	if kind == "apply" then
-		-- joints first: an inserted instance comes without its joints across the unit's edge
-		local warnings = if st.refsOnly then {} else restoreJoints(root, u.joints)
-		local pointWarnings, contended = pointRefs(root, u.refs, st.refsOnly)
-		for _, w in pointWarnings do
-			table.insert(warnings, w)
+	-- joints first: an inserted instance comes without its joints across the unit's edge
+	local warnings = if st.refsOnly then {} else restoreJoints(root, u.joints)
+	local pointWarnings, contended = pointRefs(root, u.refs, st.refsOnly)
+	for _, w in pointWarnings do
+		table.insert(warnings, w)
+	end
+	r.refWarnings = warnings
+	if #contended > 0 then
+		r.refsContended = contended
+	end
+	if not st.late then
+		return
+	end
+	local live = byGid(root)
+	local run, runAt = {}, {}
+	for _, i in st.late do
+		local op = u.ops[i]
+		local target, holder = nil, live[tostring(op.gid)]
+		for _, x in if type(u.refs) == "table" then u.refs else {} do
+			if x.instance == op.gid and x.property == "Generator" and x.target ~= nil then
+				target = resolveUnitPath(tostring(x.target))
+			end
 		end
-		r.refWarnings = warnings
-		if #contended > 0 then
-			r.refsContended = contended
+		local okRead, cur = pcall(function()
+			return (holder :: any).Generator
+		end)
+		if holder and target and okRead and cur == target then
+			table.insert(run, op)
+			table.insert(runAt, i)
+		else
+			r.results[i] = { ok = false, late = true, reason = "its Generator isn't where this land pointed it, so attribute " .. tostring(op.name) .. " was left" }
 		end
 	end
+	if #run > 0 then
+		local res = applyWorldOps(root, run, nil, shared, nil)
+		for n, i in runAt do
+			local x = res[n] or { ok = false, reason = "no result" }
+			r.results[i] = { ok = x.ok, reason = x.reason, late = true }
+		end
+	end
+end
+
+-- The second half, part two: the unit serialized and uploaded, stamped (copies).
+local function finishUnit(forSession: string, job: number, kind: string, u: any, shared: boolean, st: any, r: { [string]: any })
+	local root = st.root :: Instance
 	if st.refsOnly then
 		return
 	end
@@ -3660,8 +3726,8 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 		end
 		-- a land waits the settle time before reading back what it wrote (design 5.6: a value
 		-- someone else's write replaced meanwhile is `contended`)
+		local settle = 0
 		if shared and kind == "apply" then
-			local settle = 0
 			for _, u in units do
 				if type(u.settle) == "number" then
 					settle = math.max(settle, math.min(u.settle, 10))
@@ -3671,7 +3737,27 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 				task.wait(settle)
 			end
 		end
-		-- ... then references (into units written above too) and serializations
+		-- ... then references (into units written above too) and the removals held for after them
+		if kind == "apply" then
+			local late = false
+			for k, u in units do
+				local st = states[k]
+				if st.root then
+					local ok, err = pcall(pointUnit, u, shared, st, results[k])
+					if not ok then
+						results[k] = failed(u, st, err)
+						st.root = nil
+					end
+					late = late or st.late ~= nil
+				end
+			end
+			-- removals held for after the references: the settle again, so a value put back
+			-- meanwhile reads back as `contended`, not stamped as gone
+			if late and settle > 0 then
+				task.wait(settle)
+			end
+		end
+		-- ... then serializations
 		for k, u in units do
 			local st = states[k]
 			if st.root then

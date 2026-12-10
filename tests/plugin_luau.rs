@@ -103,3 +103,19 @@ fn plugin_inserted_joint_is_off_until_the_end() {
 fn plugin_land_without_drag_risk_toggles_no_joints() {
     joints("untouched");
 }
+
+/// `tests/plugin/generator_switch.luau` with `CASE` set to one of its cases.
+fn generator_switch(case: &str) {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/generator_switch.luau")).unwrap();
+    run(&format!("CASE = \"{case}\"\n{body}"), &format!("generator-{case}"));
+}
+
+#[test]
+fn plugin_removes_an_old_generators_attribute_after_the_generator_moves() {
+    generator_switch("switch");
+}
+
+#[test]
+fn plugin_waits_the_settle_again_before_reading_back_late_removals() {
+    generator_switch("settle");
+}

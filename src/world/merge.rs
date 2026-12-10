@@ -97,7 +97,8 @@ pub type Take<'a> = &'a dyn Fn(&str, &str) -> bool;
 
 /// Whether a `ProceduralModel`'s generator, not a person, made its attribute come or go since base:
 /// the model's `GateId`, the attribute, and its value live (None: gone). Studio gives the model
-/// the attributes its generator declares, and takes back those it no longer does.
+/// the attributes its generator declares, and takes back those a changed generator no longer
+/// does. A switch to another module takes none back (`land::hold_removals`).
 pub type Made<'a> = &'a dyn Fn(&str, &str, Option<&Variant>) -> bool;
 
 fn gid(t: &Tree, i: usize) -> &str {
