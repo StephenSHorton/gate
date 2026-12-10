@@ -248,6 +248,11 @@
 //!   with `expect` (the path the plan read; absent: empty): a compare-and-swap. One that no longer
 //!   matches is left and reported in the unit's `refsContended: [{instance, property, path, ours,
 //!   now}]` (the land then marks the unit `contended`).
+//! - An `attr` removal in a merge may carry `afterRefs: true` (the land re-points that model's
+//!   `Generator`): the plugin runs it after the references, only if the Generator now points at
+//!   the land's target, and waits `settle` again before the read-back. Its result says
+//!   `late: true`; results stay one per op, in order. (No protocol bump: an older plugin runs
+//!   it with the rest, and the unit ends `contended`.)
 //! - `joints: [{class, name, parent, part0, part1, c0, c1, enabled}]` (on `insertUnit`, `whole`
 //!   and `merge`): `Weld`/`Motor6D` joints to a part outside the unit, which serialization drops
 //!   whole; the plugin makes each again when its parent lacks one of that name and class

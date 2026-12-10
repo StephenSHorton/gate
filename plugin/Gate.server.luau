@@ -3426,12 +3426,14 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 				table.insert(ops, all[i])
 			end
 			local res = applyWorldOps(root :: Instance, ops, ours, shared, st.refs and st.refs.walk)
-			r.results = {}
+			-- (filled in order, so it encodes as a JSON array)
+			local at = {}
 			for n, i in first do
-				r.results[i] = res[n]
+				at[i] = res[n]
 			end
-			for _, i in late do
-				r.results[i] = { ok = false, late = true, reason = "held until the references were pointed, and not run" }
+			r.results = {}
+			for i = 1, #all do
+				table.insert(r.results, at[i] or { ok = false, late = true, reason = "held until the references were pointed, and not run" })
 			end
 			st.late = late
 		end
