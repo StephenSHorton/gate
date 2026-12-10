@@ -119,6 +119,14 @@ do
 	r = applyTo(holds, { order("holds", { "a", "b", "c" }, { "b", "c", "a" }) })
 	check(r[1].ok == true and r[1].skipped ~= nil and moves == 0 and names(holds) == "B,C,A", "order: a moved child holding a weld to an unanchored part is skipped (" .. names(holds) .. ")")
 
+	-- a moved anchored part joined to an unanchored part that stays (the weld in the one that stays)
+	local joined, jp = rig("joined", true)
+	jp.A.Anchored = false
+	make("WeldConstraint", "Weld", jp.A, { Part0 = jp.A, Part1 = jp.B })
+	moves = 0
+	r = applyTo(joined, { order("joined", { "a", "b", "c" }, { "b", "c", "a" }) })
+	check(r[1].ok == true and r[1].skipped ~= nil and moves == 0 and names(joined) == "B,C,A", "order: a moved anchored part welded to an unanchored one is skipped (" .. names(joined) .. ")")
+
 	-- anchored welded parts: reordered, and only the children that must move
 	local fixed, fp = rig("fixed", true)
 	make("WeldConstraint", "Weld", fp.A, { Part0 = fp.A, Part1 = fp.B })

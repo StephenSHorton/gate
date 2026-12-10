@@ -271,9 +271,9 @@ fn subtree(dom: &WeakDom, r: Ref) -> Vec<Ref> {
     out
 }
 
-/// The plugin's `weldedLoose`: taking `r` out and back could let Studio settle a part (an
-/// unanchored part in it that an enabled joint anywhere joins, or an enabled joint in it holding
-/// an unanchored part). Studio's defaults: `Enabled` on, `Anchored` off.
+/// The plugin's `weldedLoose`: taking `r` out and back could let Studio settle a part (an enabled
+/// joint in it, or one anywhere joining a part in it, that holds an unanchored part). Studio's
+/// defaults: `Enabled` on, `Anchored` off.
 fn welded_loose(dom: &WeakDom, r: Ref) -> bool {
     const PARTS: &[&str] = &["Part", "WedgePart", "CornerWedgePart", "TrussPart", "MeshPart", "UnionOperation", "SpawnLocation", "Seat"];
     const JOINTS: &[&str] = &["Weld", "WeldConstraint", "RigidConstraint", "Motor6D", "ManualWeld", "Snap", "Glue"];
@@ -294,7 +294,7 @@ fn welded_loose(dom: &WeakDom, r: Ref) -> bool {
                 _ => None,
             })
             .collect();
-        (inside.contains(&j) && ends.iter().any(loose)) || ends.iter().any(|e| inside.contains(e) && loose(e))
+        (inside.contains(&j) || ends.iter().any(|e| inside.contains(e))) && ends.iter().any(loose)
     })
 }
 

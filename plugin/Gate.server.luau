@@ -2650,10 +2650,10 @@ local function holdsLoosePart(j: Instance): boolean
 	return false
 end
 
--- Whether taking `c` out of the DataModel and back could make Studio settle a part: an
--- unanchored part in it that an enabled joint joins (wherever the joint is), or an enabled joint
--- in it that holds an unanchored part. Studio re-activates such a joint when it comes back and
--- may put the part up to about 2.5e-4 studs away, which gate's exact compares read as a person's
+-- Whether taking `c` out of the DataModel and back could make Studio settle a part: an enabled
+-- joint in it, or one anywhere that joins a part in it, that holds an unanchored part (the moved
+-- one or the one it is joined to). Studio re-activates such a joint when it comes back and may
+-- put the part up to about 2.5e-4 studs away, which gate's exact compares read as a person's
 -- edit. Unsure is yes.
 local function weldedLoose(c: Instance): boolean
 	local all = c:GetDescendants()
@@ -2664,26 +2664,15 @@ local function weldedLoose(c: Instance): boolean
 				return true
 			end
 		elseif d:IsA("BasePart") then
-			local okA, anchored = pcall(function()
-				return (d :: any).Anchored
+			local ok, joints = pcall(function()
+				return (d :: any):GetJoints()
 			end)
-			if not okA then
+			if not ok or type(joints) ~= "table" then
 				return true
 			end
-			if anchored ~= true then
-				local ok, joints = pcall(function()
-					return (d :: any):GetJoints()
-				end)
-				if not ok or type(joints) ~= "table" then
+			for _, j in joints do
+				if holdsLoosePart(j) then
 					return true
-				end
-				for _, j in joints do
-					local okE, enabled = pcall(function()
-						return (j :: any).Enabled
-					end)
-					if not okE or enabled ~= false then
-						return true
-					end
 				end
 			end
 		end
