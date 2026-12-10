@@ -15,8 +15,9 @@
 //!   ours' id. Without this the land would insert it a second time.
 //! - **Deleted in ours:** deleted only when the live instance and everything under it is as base
 //!   left it (no person's edit, no instance a person added under it); else refused. Attributes a
-//!   `ProceduralModel`'s generator added or dropped since base ([`Made`]) are no one's edit, here
-//!   and where a `replace` looks for edits it would lose.
+//!   `ProceduralModel`'s generator added or dropped since base ([`Made`]) are no one's edit, here,
+//!   where a `replace` looks for edits it would lose, and against main's own value for that
+//!   attribute (main's goes, a compare-and-swap over the generator's).
 //! - **Changed in ours, deleted live:** refused, never resurrected.
 //! - **A moved model:** `WorldPivotData` is how a `Model`'s scriptable `WorldPivot` serializes, so
 //!   it lands as a `set` of `WorldPivot` (which moves nothing: the parts' `CFrame`s are their own
@@ -287,7 +288,8 @@ impl Cx<'_> {
         for k in keys(ours, i, live, l, b.map(|b| (base, b))) {
             let ours_live = same_key(ours, i, live, l, &k);
             let (ours_ch, live_ch) = match b {
-                Some(b) => (!same_key(base, b, ours, i, &k), !same_key(base, b, live, l, &k)),
+                // what the generator added or dropped live is no one's edit: main's value goes
+                Some(b) => (!same_key(base, b, ours, i, &k), !same_key(base, b, live, l, &k) && !self.made_by_generator(b, l, &k)),
                 None => (!ours_live, !ours_live),
             };
             if !ours_ch {
@@ -772,6 +774,50 @@ mod tests {
         // not a ProceduralModel
         let m = of(&wall("Model", &[("RibPitch", 1.0)]), &wall("Model", &[]));
         assert_eq!(m.conflicts.len(), 1, "{:?}", m.conflicts);
+    }
+
+    #[test]
+    fn main_sets_an_attribute_over_the_generators_own() {
+        // M > Wall (a ProceduralModel), with these attributes
+        let wall = |attrs: &[(&str, f64)]| {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let root = dom.root_ref();
+            let m = dom.insert(root, InstanceBuilder::new("Model").with_name("M").with_property("Attributes", Attributes::new().with(GATE_ID, "m")));
+            let a = attrs.iter().fold(Attributes::new().with(GATE_ID, "w"), |a, (k, v)| a.with(*k, *v));
+            dom.insert(m, InstanceBuilder::new("ProceduralModel").with_name("Wall").with_property("Attributes", a));
+            let mut out = vec![];
+            rbx_binary::to_writer(&mut out, &dom, &[m]).unwrap();
+            Tree::read(&out).unwrap().pruned()
+        };
+        // the generator added PanelWidth = 2.6 and dropped RibPitch
+        let made = |g: &str, a: &str, now: Option<&Variant>| {
+            g == "w" && ((a == "PanelWidth" && now == Some(&Variant::Float64(2.6))) || (a == "RibPitch" && now.is_none()))
+        };
+        let base = wall(&[("RibPitch", 1.0), ("Height", 8.0)]);
+        let live = wall(&[("PanelWidth", 2.6), ("Height", 8.0)]);
+        // main sets the new one: a set over the generator's value, no clash
+        let ours = wall(&[("PanelWidth", 6.0), ("Height", 8.0)]);
+        let m = merge_made(&base, &ours, &live, &none, &made);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(m.ops.len(), 1, "{:?}", m.ops);
+        assert_eq!((m.ops[0]["op"].as_str(), m.ops[0]["name"].as_str()), (Some("attr"), Some("PanelWidth")), "{:?}", m.ops);
+        // main sets the dropped one again: written back
+        let ours = wall(&[("RibPitch", 2.0), ("Height", 8.0)]);
+        let m = merge_made(&base, &ours, &live, &none, &made);
+        assert!(m.conflicts.is_empty() && m.ops.len() == 1 && m.ops[0]["name"] == "RibPitch", "{:?} {:?}", m.conflicts, m.ops);
+        // main leaves both: live keeps the generator's, nothing written, nothing reported kept
+        let m = merge_made(&base, &base, &live, &none, &made);
+        assert!(m.conflicts.is_empty() && m.ops.is_empty() && m.kept.is_empty(), "{:?} {:?} {:?}", m.conflicts, m.ops, m.kept);
+        // nobody says the generator did it, or a person tuned it: still a clash
+        let ours = wall(&[("PanelWidth", 6.0), ("Height", 8.0)]);
+        assert_eq!(merge(&base, &ours, &live, &none).conflicts.len(), 1);
+        let tuned = wall(&[("PanelWidth", 3.0), ("Height", 8.0)]);
+        assert_eq!(merge_made(&base, &ours, &tuned, &none, &made).conflicts.len(), 1);
+        // a value changed on both sides is a person's, whatever the generator did
+        let ours = wall(&[("PanelWidth", 6.0), ("Height", 9.0)]);
+        let live = wall(&[("PanelWidth", 2.6), ("Height", 7.0)]);
+        let m = merge_made(&base, &ours, &live, &none, &made);
+        assert!(m.conflicts.len() == 1 && m.conflicts[0].prop.as_deref() == Some("@Height"), "{:?}", m.conflicts);
     }
 
     /// A unit moved by `PivotTo` in a copy, as Studio serialized it.
