@@ -456,13 +456,36 @@ fn generator_did(sources: [&Option<(String, String)>; 2], attr: &str, now: Optio
     }
 }
 
-/// What follows each mention of the name `word` in `source`.
+/// What follows each mention of the name `word` in `source`, outside comments (`// - Width: how
+/// wide` is no value).
 fn says<'a>(source: &'a str, word: &'a str) -> impl Iterator<Item = &'a str> {
     let part = |c: char| c.is_alphanumeric() || c == '_';
     source.match_indices(word).filter_map(move |(i, _)| {
         let rest = &source[i + word.len()..];
-        (!source[..i].ends_with(part) && !rest.starts_with(part)).then_some(rest)
+        (!source[..i].ends_with(part) && !rest.starts_with(part) && !in_comment(source, i)).then_some(rest)
     })
+}
+
+/// Whether byte `i` of TypeScript or Luau `source` is inside a comment: after `//` or `--` on its
+/// line, or in a `/* */` or `--[[ ]]` block. (Strings aren't told apart: a `//` in a string
+/// before the name on the same line counts as one and hides that mention.)
+fn in_comment(source: &str, i: usize) -> bool {
+    let before = &source[..i];
+    let open = |a: &str, z: &str| before.rfind(a).is_some_and(|o| before.rfind(z).is_none_or(|c| c < o));
+    if open("/*", "*/") || open("--[[", "]]") {
+        return true;
+    }
+    // this line: a line comment before the name, past blocks that close on it
+    let mut rest = &before[before.rfind('\n').map_or(0, |n| n + 1)..];
+    loop {
+        let Some(a) = ["//", "--", "/*"].iter().filter_map(|m| rest.find(m)).min() else { return false };
+        let s = &rest[a..];
+        let (from, to) = if s.starts_with("--[[") { (4, "]]") } else if s.starts_with("/*") { (2, "*/") } else { return true };
+        match s[from..].find(to) {
+            Some(z) => rest = &s[from + z + to.len()..],
+            None => return true,
+        }
+    }
 }
 
 /// Whether `source` gives the name the value `v` (`Width: 2.6,`, `Kind = "Wood"`) and never another
@@ -919,10 +942,13 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
             })
             .collect();
         // (read and decided for all of them before any is written)
+        // (the code is in the place by now, main's own: what its generators did is judged by main's
+        // source, so a generator this land changed doesn't clash with itself)
+        let after = LandCtx { landed: Some(c.tip), ..*c };
         let planned = read_units(c, &list).and_then(|lives| {
             let mut l = vec![];
             for id in &retry {
-                l.push(decide(c, unit(id), &plan.ours[id].1, &lives[id], stamps.get(id).filter(|s| s.path == unit(id).decl.path), &mut plan.fetched)?);
+                l.push(decide(&after, unit(id), &plan.ours[id].1, &lives[id], stamps.get(id).filter(|s| s.path == unit(id).decl.path), &mut plan.fetched)?);
             }
             Ok(l)
         });
@@ -1171,6 +1197,14 @@ mod tests {
         assert!(!is(src, "PanelWidth", Variant::Float64(3.0)) && !is(src, "Width", Variant::Float64(2.6)) && !is(src, "Panel", Variant::Float64(2.6)));
         assert!(!is("A = { W = 2 } MAX = { W = 4 }", "W", Variant::Float64(4.0)));
         assert!(!is("if (PanelWidth == 2) {}", "PanelWidth", Variant::Float64(2.0)));
+        // comments are no values: line comments, TypeScript and Luau, and blocks
+        let racks = "// - Thickness: how many times its usual thickness each piece is (default 1)\nconst Attributes = {\n\tThickness: 1, // Thickness: 3 is too much\n};";
+        assert!(is(racks, "Thickness", Variant::Float64(1.0)));
+        assert!(is("-- Thickness: thick\nlocal A = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        assert!(is("/* Thickness: 2\n Thickness: 3 */ A = { Thickness: 1 }", "Thickness", Variant::Float64(1.0)));
+        assert!(is("--[[ Thickness = 2 ]] local A = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        // a name only in a comment isn't said at all
+        assert!(says("// Thickness: gone now\nconst A = {};", "Thickness").next().is_none());
     }
 
 
