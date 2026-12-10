@@ -3155,6 +3155,57 @@ fn main_sets_an_attribute_a_landed_generator_added_live() {
     assert_eq!(attrs_of(&p.dom, wall).get("PanelWidth"), Some(&Variant::Float64(6.0)));
 }
 
+#[test]
+fn a_generator_this_land_changes_doesnt_clash_with_itself() {
+    let home = temp_home("land-generator-same-land");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    let wall_source = |text: &str| std::fs::write(repo.join("out/Wall.luau"), format!("-- Wall: Width: how wide each panel is\nreturn {{ Attributes = {{ {text} }} }}\n")).unwrap();
+    wall_source("RibPitch = 1");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "wall generator"]);
+    {
+        let mut p = copy.lock().unwrap();
+        let g = add_module(&mut p, "Wall");
+        let shelf = p.at("Workspace.Shelf");
+        let wall = p.dom.insert(shelf, InstanceBuilder::new("ProceduralModel").with_name("Wall").with_property("Generator", g));
+        set_attr(&mut p.dom, wall, "RibPitch", Some(Variant::Float64(1.0)));
+    }
+    pull_and_commit(&r, &repo, "wall");
+    let shared = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = shared.lock().unwrap();
+        add_generator(&mut p);
+        add_module(&mut p, "Wall");
+    }
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+
+    // one commit changes the generator (a comment names the new attribute with a colon) and
+    // sets the new attribute on the wall
+    wall_source("Width = 2.6");
+    {
+        let mut p = copy.lock().unwrap();
+        let wall = p.at("Workspace.Shelf.Wall");
+        set_attr(&mut p.dom, wall, "RibPitch", None);
+        set_attr(&mut p.dom, wall, "Width", Some(Variant::Float64(6.0)));
+    }
+    pull_and_commit(&r, &repo, "wider panels");
+    // the land's code push makes Studio swap the live wall's attributes before the units are written
+    shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| {
+        let wall = p.at("Workspace.Shelf.Wall");
+        set_attr(&mut p.dom, wall, "RibPitch", None);
+        set_attr(&mut p.dom, wall, "Width", Some(Variant::Float64(2.6)));
+    }));
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    let p = shared.lock().unwrap();
+    let wall = p.at("Workspace.Shelf.Wall");
+    assert_eq!(attrs_of(&p.dom, wall).get("Width"), Some(&Variant::Float64(6.0)));
+    assert_eq!(attrs_of(&p.dom, wall).get("RibPitch"), None);
+}
+
 fn shelf_rbxm(color: [u8; 3]) -> Vec<u8> {
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let top = dom.root_ref();

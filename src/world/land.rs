@@ -450,25 +450,100 @@ fn generator_did(sources: [&Option<(String, String)>; 2], attr: &str, now: Optio
     if f0 != f1 {
         return false;
     }
+    let lua = f0.ends_with(".lua") || f0.ends_with(".luau");
     match now {
-        None => says(old, attr).next().is_some() && says(new, attr).next().is_none(),
-        Some(v) => says(old, attr).next().is_none() && gives(new, attr, v),
+        None => says(old, attr, lua).next().is_some() && says(new, attr, lua).next().is_none(),
+        Some(v) => says(old, attr, lua).next().is_none() && gives(new, attr, v, lua),
     }
 }
 
-/// What follows each mention of the name `word` in `source`.
-fn says<'a>(source: &'a str, word: &'a str) -> impl Iterator<Item = &'a str> {
+/// What follows each mention of the name `word` in `source` (Luau when `lua`, else TypeScript),
+/// outside comments (`// - Width: how wide` is no value). Mentions in strings still count.
+fn says<'a>(source: &'a str, word: &'a str, lua: bool) -> impl Iterator<Item = &'a str> {
     let part = |c: char| c.is_alphanumeric() || c == '_';
+    let comments = comments(source, lua);
     source.match_indices(word).filter_map(move |(i, _)| {
         let rest = &source[i + word.len()..];
-        (!source[..i].ends_with(part) && !rest.starts_with(part)).then_some(rest)
+        (!source[..i].ends_with(part) && !rest.starts_with(part) && !comments.iter().any(|c| c.contains(&i))).then_some(rest)
     })
+}
+
+/// The byte ranges of `source`'s comments, in one scan that steps over strings: Luau `--` to the
+/// line's end and `--[[ ]]` (any `=` level), TypeScript `//` and `/* */`. Where it loses track of
+/// a string it stops, so later comments count as code: that only makes gate unsure, never sure.
+fn comments(source: &str, lua: bool) -> Vec<std::ops::Range<usize>> {
+    let b = source.as_bytes();
+    let line_end = |from: usize| b[from..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| from + n);
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'"' | b'\'' | b'`') => {
+                // a string the scan can't follow to its end on its line (a template's `${}`, a
+                // line continuation, Luau's `\z`, no close at all): stop here, so every later
+                // comment counts as code, which only leaves gate unsure
+                i += 1;
+                loop {
+                    let Some(&c) = b.get(i) else { return out };
+                    let next = b.get(i + 1).copied();
+                    if c == q {
+                        i += 1;
+                        break;
+                    }
+                    if (c == b'\n' && q != b'`') || (q == b'`' && c == b'$' && next == Some(b'{')) {
+                        return out;
+                    }
+                    if c == b'\\' {
+                        if matches!(next, None | Some(b'\r' | b'\n')) || (lua && next == Some(b'z')) {
+                            return out;
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' if lua && b.get(i + 1) == Some(&b'-') => {
+                let start = i;
+                i = long_bracket(b, i + 2).unwrap_or_else(|| line_end(i));
+                out.push(start..i);
+            }
+            b'[' if lua => i = long_bracket(b, i).unwrap_or(i + 1),
+            b'/' if !lua && b.get(i + 1) == Some(&b'/') => {
+                let start = i;
+                i = line_end(i);
+                out.push(start..i);
+            }
+            b'/' if !lua && b.get(i + 1) == Some(&b'*') => {
+                let start = i;
+                i = source[i + 2..].find("*/").map_or(b.len(), |n| i + 2 + n + 2);
+                out.push(start..i);
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// Where a Luau long bracket opening at `at` (`[[`, `[==[`) ends, past its close (the source's
+/// end if it never closes); None when `at` opens none.
+fn long_bracket(b: &[u8], at: usize) -> Option<usize> {
+    if b.get(at) != Some(&b'[') {
+        return None;
+    }
+    let level = b[at + 1..].iter().take_while(|&&c| c == b'=').count();
+    if b.get(at + 1 + level) != Some(&b'[') {
+        return None;
+    }
+    let close = format!("]{}]", "=".repeat(level));
+    let from = at + 2 + level;
+    Some(std::str::from_utf8(&b[from..]).ok().and_then(|s| s.find(&close)).map_or(b.len(), |n| from + n + close.len()))
 }
 
 /// Whether `source` gives the name the value `v` (`Width: 2.6,`, `Kind = "Wood"`) and never another
 /// one: a second value (a preset, a limit) may be what a person set it to.
-fn gives(source: &str, word: &str, v: &Variant) -> bool {
-    let mut given = says(source, word).filter_map(|rest| {
+fn gives(source: &str, word: &str, v: &Variant, lua: bool) -> bool {
+    let mut given = says(source, word, lua).filter_map(|rest| {
         let rest = rest.trim_start();
         rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))
     });
@@ -919,10 +994,13 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
             })
             .collect();
         // (read and decided for all of them before any is written)
+        // (the code is in the place by now, main's own: what its generators did is judged by main's
+        // source, so a generator this land changed doesn't clash with itself)
+        let after = LandCtx { landed: Some(c.tip), ..*c };
         let planned = read_units(c, &list).and_then(|lives| {
             let mut l = vec![];
             for id in &retry {
-                l.push(decide(c, unit(id), &plan.ours[id].1, &lives[id], stamps.get(id).filter(|s| s.path == unit(id).decl.path), &mut plan.fetched)?);
+                l.push(decide(&after, unit(id), &plan.ours[id].1, &lives[id], stamps.get(id).filter(|s| s.path == unit(id).decl.path), &mut plan.fetched)?);
             }
             Ok(l)
         });
@@ -1164,13 +1242,37 @@ mod tests {
 
     #[test]
     fn a_generators_source_says_an_attributes_first_value() {
-        let is = |src: &str, word: &str, v: Variant| gives(src, word, &v);
+        let is = |src: &str, word: &str, v: Variant| gives(src, word, &v, false);
+        let lua = |src: &str, word: &str, v: Variant| gives(src, word, &v, true);
         let src = "// Panels: PanelWidth wide\nconst Attributes = {\n\tPanelWidth: 2.6,\n\tOpen: false,\n\tKind: \"Wood\",\n\tTint: Color3.fromRGB(1, 2, 3),\n};";
         assert!(is(src, "PanelWidth", Variant::Float64(2.6)) && is(src, "Open", Variant::Bool(false)) && is(src, "Kind", Variant::String("Wood".into())));
-        assert!(is("local A = { PanelWidth = 2.6 }", "PanelWidth", Variant::Float64(2.6)));
+        assert!(lua("local A = { PanelWidth = 2.6 }", "PanelWidth", Variant::Float64(2.6)));
         assert!(!is(src, "PanelWidth", Variant::Float64(3.0)) && !is(src, "Width", Variant::Float64(2.6)) && !is(src, "Panel", Variant::Float64(2.6)));
-        assert!(!is("A = { W = 2 } MAX = { W = 4 }", "W", Variant::Float64(4.0)));
+        assert!(!lua("A = { W = 2 } MAX = { W = 4 }", "W", Variant::Float64(4.0)));
         assert!(!is("if (PanelWidth == 2) {}", "PanelWidth", Variant::Float64(2.0)));
+        // comments are no values: line comments and blocks, TypeScript and Luau
+        let racks = "// - Thickness: how many times its usual thickness each piece is (default 1)\nconst Attributes = {\n\tThickness: 1, // Thickness: 3 is too much\n};";
+        assert!(is(racks, "Thickness", Variant::Float64(1.0)));
+        assert!(is("/* Thickness: 2\n Thickness: 3 */ A = { Thickness: 1 }", "Thickness", Variant::Float64(1.0)));
+        assert!(lua("-- Thickness: thick\nlocal A = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        assert!(lua("--[[ Thickness = 2 ]] local A = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        assert!(lua("--[==[ Thickness = 2\n]] Thickness = 3 ]==] local A = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        assert!(says("// Thickness: gone now\nconst A = {};", "Thickness", false).next().is_none());
+        // ... but what only looks like one isn't: a later value still counts
+        assert!(!lua("-- under Workspace/*\nlocal P = { Thickness = 3 }\nlocal A = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        assert!(!is("// src/**/*.ts\nconst P = { Thickness: 3 };\nconst A = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
+        assert!(!lua("local p = \"a/*\"\nlocal P = { Thickness = 3 }\nlocal A = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        assert!(!lua("---[[\nlocal P = { Thickness = 3 }\n--]]\nlocal A = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        assert!(!is("const A = { Icon: \"rbxassetid://1\", Thickness: 3 }; const B = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
+        assert!(!is("for (let i = 9; i > 0; i--) { x = { Thickness: 3 } } const A = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
+        assert!(!lua("local s = [[ -- ]] local P = { Thickness = 3 }\nlocal A = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        // a string it can't follow stops the scan: later comments count as code
+        assert!(!is("const A = { Image: `${hd ? `rbxassetid://${HD}` : \"\"}`, Thickness: 3 };\nconst B = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
+        assert!(!lua("local d = \"rack \\z\n    shelves\" local SEP, A = \"--\", { Thickness = 3 }\nlocal B = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        assert!(!is("const d = \"a\\\r\nb\"; const S = \"//\", A = { Thickness: 3 };\nconst B = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
+        assert!(!is("const d = \"never closed\nconst S = \"//\", A = { Thickness: 3 };\nconst B = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
+        // one that closes doesn't
+        assert!(is("const d = \"a//b\";\n// Thickness: 3\nconst B = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
     }
 
 
