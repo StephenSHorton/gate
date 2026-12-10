@@ -2614,7 +2614,8 @@ local function pivotWrites(model: any, to: CFrame): { any }
 end
 
 -- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes;
--- the assembly sets together with the joints off). Returns one result per op. No yield.
+-- the sets' expects all checked before any is written; the assembly sets together with the joints
+-- off). Returns one result per op. No yield.
 -- `walk` (a land whose ops replace): a replace points what points at the old instance at the new.
 local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shared: boolean?, walk: any?): { any }
 	local here = if shared then "the place" else "the copy"
@@ -2665,6 +2666,49 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			return op.prop .. " changed in " .. here .. " meanwhile"
 		end
 		return nil
+	end
+	-- A plain set's, attr's or tags' compare-and-swap. "skip" (plain set and attr only): the
+	-- place doesn't hold what the plan read, but already holds what the op writes.
+	local function checkOne(op: any): (string?, boolean?)
+		local inst = live[op.gid]
+		if not inst then
+			return "not in " .. here .. "'s unit"
+		end
+		local cur, why
+		if op.op == "set" then
+			why = setOne(op)
+			if why then
+				cur = (inst :: any)[op.prop]
+			end
+		elseif op.op == "attr" then
+			cur = inst:GetAttribute(op.name)
+			if op.expect == nil then
+				if cur ~= nil then
+					why = "attribute " .. op.name .. " was added in " .. here .. " meanwhile"
+				end
+			elseif not sameAs(cur, op.expect, decodeValue(op.expect, live)) then
+				why = "attribute " .. op.name .. " changed in " .. here .. " meanwhile"
+			end
+		else
+			local tags = inst:GetTags()
+			table.sort(tags)
+			if table.concat(tags, "\0") ~= table.concat(op.expect or {}, "\0") then
+				return "tags changed in " .. here .. " meanwhile"
+			end
+			return nil
+		end
+		if why and why ~= "can't read " .. tostring(op.prop) then
+			local there
+			if op.value == nil then
+				there = cur == nil
+			else
+				there = sameAs(cur, op.value, decodeValue(op.value, live))
+			end
+			if there then
+				return nil, true
+			end
+		end
+		return why
 	end
 	local function one(op: any): string?
 		local kind = op.op
@@ -2743,29 +2787,13 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			inst:Destroy()
 			live[op.gid] = new
 		elseif kind == "set" then
-			local why = setOne(op)
-			if why then
-				return why
-			end
+			-- set, attr, tags: checkOne checked the expect before any of them was written
 			local v = decodeValue(op.value, live);
 			(inst :: any)[op.prop] = v
 		elseif kind == "attr" then
-			local cur = inst:GetAttribute(op.name)
-			if op.expect == nil then
-				if cur ~= nil then
-					return "attribute " .. op.name .. " was added in " .. here .. " meanwhile"
-				end
-			elseif not sameAs(cur, op.expect, decodeValue(op.expect, live)) then
-				return "attribute " .. op.name .. " changed in " .. here .. " meanwhile"
-			end
 			inst:SetAttribute(op.name, decodeValue(op.value, live))
 		elseif kind == "tags" then
 			local cur = inst:GetTags()
-			table.sort(cur)
-			local want = op.expect or {}
-			if table.concat(cur, "\0") ~= table.concat(want, "\0") then
-				return "tags changed in " .. here .. " meanwhile"
-			end
 			local keep = {}
 			for _, t in op.value do
 				keep[t] = true
@@ -2812,22 +2840,58 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		end
 		results[i] = if why then { ok = false, reason = why } else { ok = true }
 	end
-	local assembly, deletes = {}, {}
+	local assembly, deletes, plain = {}, {}, {}
 	for i, op in ops do
 		if op.op == "pivot" or (op.op == "set" and ASSEMBLY[op.prop]) then
 			table.insert(assembly, i)
 		elseif op.op == "delete" then
 			table.insert(deletes, i)
+		elseif op.op == "set" or op.op == "attr" or op.op == "tags" then
+			table.insert(plain, i)
 		else
 			run(i, op)
 		end
 	end
+	-- Every set, attr, tags and assembly expect is checked before any of them is written, with no
+	-- yield until the writes are done. A value one of these writes changes as Studio's own side
+	-- effect (TextScaled = true sets TextWrapped) isn't taken for a person's edit, and a person's
+	-- edit is still caught: the checks read the state the plan judged against.
+	local failed: { [number]: string } = {}
+	local skip: { [number]: boolean } = {}
+	for _, i in plain do
+		local ok, why, there = pcall(checkOne, ops[i])
+		if not ok then
+			failed[i] = "error: " .. cleanMessage(why)
+		elseif why then
+			failed[i] = why
+		elseif there then
+			skip[i] = true
+		end
+	end
+	-- an assembly op never skips: a pivot also moves what was generated, and a pivot already at
+	-- its target doesn't mean those are
+	for _, i in assembly do
+		local ok, why = pcall(setOne, ops[i])
+		if not ok then
+			failed[i] = "error: " .. cleanMessage(why)
+		elseif why then
+			failed[i] = why
+		end
+	end
+	for _, i in plain do
+		if failed[i] then
+			results[i] = { ok = false, reason = failed[i] }
+		elseif skip[i] then
+			results[i] = { ok = true }
+		else
+			run(i, ops[i])
+		end
+	end
 	if #assembly > 0 then
-		-- check every expect first; write all or none, with the unit's joints off meanwhile
+		-- write all or none, with the unit's joints off meanwhile
 		local why = nil
 		for _, i in assembly do
-			local ok, w = pcall(setOne, ops[i])
-			why = why or (if ok then w else "error: " .. cleanMessage(w))
+			why = why or failed[i]
 		end
 		local writes: { [number]: { any } } = {}
 		for _, i in if why then {} else assembly do

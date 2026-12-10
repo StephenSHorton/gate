@@ -1152,7 +1152,7 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                         v["state"] = json!("contended");
                         v["contended"] = json!(lost.iter().map(|(g, k, p, o, n)| json!({"gid": g, "prop": k, "path": p, "ours": o, "now": n})).collect::<Vec<_>>());
                         v["error"] = json!(format!(
-                            "{id}: {} value(s) gate wrote or was about to write read otherwise (under contended): someone else's write landed on the same property while the land ran (a reference re-pointed meanwhile is left as the person set it). Its old stamp stays, so the next land shows the clash with three values; ask who edited it",
+                            "{id}: {} value(s) gate wrote or was about to write read otherwise (under contended): someone else's write (or Studio itself) changed the same property while the land ran (a reference re-pointed meanwhile is left as the person set it). Its old stamp stays, so the next land shows the clash with three values; ask who edited it",
                             lost.len()
                         ));
                         out.units.push(v);

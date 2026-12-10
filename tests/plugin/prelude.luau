@@ -23,6 +23,8 @@ local CLASS_PROPS = {
 	Configuration = {},
 	StringValue = { Value = "" },
 	BoolValue = { Value = false },
+	-- Studio sets TextWrapped when TextScaled is set; a test plays that with ON_SET
+	TextLabel = { TextScaled = false, TextWrapped = false },
 	-- CFrame and Size are strings here: equal values print the same, as in Studio
 	Part = { Anchored = false, Transparency = 0, CFrame = "0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1", Size = "4, 1, 2" },
 	-- Generator's default is nil in Studio; false stands in (a nil default can't be listed)

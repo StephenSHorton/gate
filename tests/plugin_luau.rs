@@ -66,3 +66,9 @@ fn plugin_moves_a_procedural_model_with_what_it_generated() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/pivot.luau")).unwrap();
     run(&body, "pivot");
 }
+
+#[test]
+fn plugin_engine_side_effects_are_not_clashes() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/coupled.luau")).unwrap();
+    run(&body, "coupled");
+}
