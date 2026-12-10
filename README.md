@@ -9,6 +9,8 @@
 
 Your Roblox code in git, delivered into live Team Create places without overwriting anyone. People and agents keep editing the place together in Studio. gate writes your project in script by script, merges with edits made in Studio, and refuses real clashes. It reads Rojo-format project files, so roblox-ts and Luau projects work as they are. It replaces Rojo, and it is built for AI agents: each agent works in its own hidden copy of the place, and only `main` reaches the shared place, through `gate land`.
 
+**Starting a new game?** Follow [docs/new-game.md](docs/new-game.md), from an empty place to agents landing code.
+
 **AI agents:** read [docs/agents.md](docs/agents.md). It has every command, the exit codes, the `--json` shapes and what to do about each refusal. This page doesn't repeat them.
 
 ## What it does
