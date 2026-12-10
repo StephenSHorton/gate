@@ -666,15 +666,22 @@ fn child_gids(t: &Tree, x: usize) -> Vec<&str> {
 
 /// The ids at the end of live's children (`before`) that an earlier land's replace put there
 /// (`replaced`: [`Merge::already_replaced`]), with nothing after them but more of those or ids
-/// base and ours don't share. They read as gate's doing, not a person's reorder.
-fn gate_put_last<'a>(before: &[&'a str], in_base: &dyn Fn(&str) -> bool, in_ours: &dyn Fn(&str) -> bool, replaced: &HashSet<&str>) -> HashSet<&'a str> {
-    let mut out = HashSet::new();
+/// base and ours don't share, and in ours' order among themselves (gate replaces in ours' order:
+/// any other order is a person's). They read as gate's doing, not a person's reorder.
+fn gate_put_last<'a>(before: &[&'a str], ours: &[&str], in_base: &dyn Fn(&str) -> bool, in_ours: &dyn Fn(&str) -> bool, replaced: &HashSet<&str>) -> HashSet<&'a str> {
+    let mut tail = vec![];
     for &g in before.iter().rev() {
         if replaced.contains(g) {
-            out.insert(g);
+            tail.push(g);
         } else if in_base(g) && in_ours(g) {
             break;
         }
+    }
+    tail.reverse();
+    let out: HashSet<&'a str> = tail.iter().copied().collect();
+    let in_ours_order: Vec<&str> = ours.iter().copied().filter(|g| out.contains(g)).collect();
+    if in_ours_order != tail {
+        return HashSet::new();
     }
     out
 }
@@ -777,7 +784,7 @@ fn plan_order(cx: &Cx, m: &mut Merge) -> Vec<Value> {
         let in_after: HashSet<&str> = after.iter().copied().collect();
         let (in_bk, in_ok, in_before): (HashSet<&str>, HashSet<&str>, HashSet<&str>) =
             (bk.iter().copied().collect(), ok.iter().copied().collect(), before.iter().copied().collect());
-        let gates = gate_put_last(&before, &|g| in_bk.contains(g), &|g| in_ok.contains(g), &replaced);
+        let gates = gate_put_last(&before, &ok, &|g| in_bk.contains(g), &|g| in_ok.contains(g), &replaced);
         let shared = |v: &[&str]| -> Vec<String> { v.iter().filter(|g| in_bk.contains(*g) && in_ok.contains(*g) && in_before.contains(*g) && !gates.contains(*g)).map(|g| g.to_string()).collect() };
         let (bs, os, ls) = (shared(&bk), shared(&ok), shared(&before));
         let kids: Vec<&str> = ok.iter().copied().filter(|g| in_after.contains(g)).collect();
@@ -862,7 +869,8 @@ fn plan_order_simple(cx: &Cx, m: &mut Merge) -> Vec<Value> {
         let kids_of = |t: &Tree, x: usize| -> Vec<String> { t.nodes[x].children.iter().map(|c| gid(t, *c).to_string()).collect() };
         let (bk, ok) = (kids_of(base, b), kids_of(ours, i));
         let before_s: Vec<&str> = before.iter().map(String::as_str).collect();
-        let gates = gate_put_last(&before_s, &|g| bk.iter().any(|x| x == g), &|g| ok.iter().any(|x| x == g), &replaced);
+        let ok_s: Vec<&str> = ok.iter().map(String::as_str).collect();
+        let gates = gate_put_last(&before_s, &ok_s, &|g| bk.iter().any(|x| x == g), &|g| ok.iter().any(|x| x == g), &replaced);
         let shared = |v: &[String]| -> Vec<String> { v.iter().filter(|g| bk.contains(g) && ok.contains(g) && before.contains(g) && !gates.contains(g.as_str())).cloned().collect() };
         let (bs, os, ls) = (shared(&bk), shared(&ok), shared(&before));
         let kids: Vec<String> = ok.iter().filter(|g| after.contains(g)).cloned().collect();
@@ -1389,6 +1397,16 @@ mod tests {
         let live = kids(&[("C", "c", "Part"), ("A", "a", "Part"), ("D", "d", "Part"), ("B", "b", "WedgePart")]);
         let m = merge(&base, &ours, &live, &none);
         assert!(m.conflicts.is_empty() && m.ops.is_empty(), "{m:?}");
+        // two replaced, last in main's order: main's order back
+        let ours = kids(&[("A", "a", "WedgePart"), ("B", "b", "WedgePart"), ("C", "c", "Part"), ("D", "d", "Part")]);
+        let live = kids(&[("C", "c", "Part"), ("D", "d", "Part"), ("A", "a", "WedgePart"), ("B", "b", "WedgePart")]);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty() && m.kept.is_empty(), "{m:?}");
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "b", "c", "d"]), json!(["c", "d", "a", "b"]))]);
+        // ... swapped: a person's doing, live's order stays
+        let live = kids(&[("C", "c", "Part"), ("D", "d", "Part"), ("B", "b", "WedgePart"), ("A", "a", "WedgePart")]);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty() && m.ops.is_empty(), "{m:?}");
     }
 
     /// `n` parts under M with these ids, in this order (the first part's values copied).
@@ -1442,7 +1460,7 @@ mod tests {
         let o = orders(&m);
         assert_eq!(o.len(), 1);
         assert_eq!((o[0].0.as_str(), &o[0].1, &o[0].2), ("m", &json!(want), &json!(expect)));
-        // nothing reordered: no order op, the parent skipped
+        // nothing reordered in main: no order op
         let m = merge(&base, &base, &live, &none);
         assert!(m.ops.is_empty() && m.conflicts.is_empty(), "{:?}", m.ops.first());
     }
