@@ -1119,6 +1119,32 @@ impl Place {
                         }
                         self.dom.destroy(inst);
                     }
+                    "order" => {
+                        // as the plugin: the listed children (by id, as `expect` says they are now)
+                        // in main's order, in their own slots; the rest stay where they are
+                        let inst = inst.ok_or("missing")?;
+                        let list = |k: &str| -> Vec<String> { op[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() };
+                        let (want, expect) = (list("children"), list("expect"));
+                        let kids = self.dom.get_by_ref(inst).unwrap().children().to_vec();
+                        let named = |c: &Ref| gid_of(&self.dom, *c).filter(|g| expect.contains(g));
+                        if kids.iter().filter_map(named).collect::<Vec<_>>() != expect {
+                            return Err("its children were reordered meanwhile".into());
+                        }
+                        let mut next = want.iter();
+                        let order: Vec<Ref> = kids
+                            .iter()
+                            .map(|c| match named(c) {
+                                Some(_) => {
+                                    let w = next.next().unwrap();
+                                    *kids.iter().find(|k| gid_of(&self.dom, **k).as_deref() == Some(w.as_str())).unwrap()
+                                }
+                                None => *c,
+                            })
+                            .collect();
+                        for c in order {
+                            self.dom.transfer_within(c, inst);
+                        }
+                    }
                     other => return Err(format!("unknown op {other}")),
                 }
                 Ok(())
@@ -1384,7 +1410,7 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     }
     if shared {
         if !p.no_pivot {
-            r["features"] = json!(["pivot"]);
+            r["features"] = json!(["pivot", "order"]);
         }
         r["refs"] = json!(outside_refs(&p.dom, root));
     }
@@ -2969,6 +2995,75 @@ fn a_hand_added_part_is_paired_not_inserted_twice_and_deleting_a_live_edit_refus
     let (code, v, _) = land(&r, &repo, "PC-A", &["--take-ours", &format!("shelf/{lamp_gid}")]);
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
     assert!(children_named(&shared, "Workspace.Shelf", "Lamp").is_empty());
+}
+
+#[test]
+fn a_land_that_replaces_leaves_live_in_mains_child_order() {
+    let home = temp_home("land-order");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    {
+        let mut p = copy.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        for (n, name) in ["A", "B", "C"].into_iter().enumerate() {
+            p.dom.insert(shelf, part(name, [n as f32, 8.0, 0.0], [10, 20, 30]));
+        }
+    }
+    pull_and_commit(&r, &repo, "parts");
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+    let names = |p: &Mutex<Place>| -> Vec<String> {
+        let p = p.lock().unwrap();
+        let s = p.at("Workspace.Shelf");
+        p.dom.get_by_ref(s).unwrap().children().iter().map(|c| p.dom.get_by_ref(*c).unwrap().name.clone()).collect()
+    };
+    let mains = vec!["Generated", "Sign", "A", "B", "C"];
+    assert_eq!(names(&shared), mains);
+    // main changes B's class: only a replace delivers that, and a replace puts B last
+    {
+        let mut p = copy.lock().unwrap();
+        let b = p.at("Workspace.Shelf.B");
+        p.dom.get_by_ref_mut(b).unwrap().class = ustr("WedgePart");
+    }
+    pull_and_commit(&r, &repo, "wedge");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    let ops = unit_state(&v, "shelf")["ops"].to_string();
+    assert!(ops.contains("replace Shelf.B") && ops.contains("put Shelf's children in main's order"), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let u = unit_state(&v, "shelf");
+    assert_eq!((code, u["state"].as_str(), u["applied"].as_u64()), (0, Some("merged"), Some(2)), "{v}");
+    assert!(u["kept"].as_array().is_none_or(|k| k.is_empty()), "{v}");
+    assert_eq!(names(&shared), mains, "B stayed last");
+    {
+        let p = shared.lock().unwrap();
+        assert_eq!(p.dom.get_by_ref(p.at("Workspace.Shelf.B")).unwrap().class.as_str(), "WedgePart");
+    }
+    // nothing differs from main's file, child order included
+    let main = gate::world::tree::Tree::read(&git_bytes(&repo, &["cat-file", "-p", "HEAD:world/units/shelf.rbxm"])).unwrap();
+    let bytes = shared.lock().unwrap().unit_bytes("shelf");
+    let live = gate::world::tree::Tree::read(&bytes).unwrap();
+    let drift = gate::world::diff::changes(&main.pruned(), &live.pruned());
+    assert!(drift.is_empty(), "{drift:?}");
+    // a copy made from the shared place now pulls unchanged
+    {
+        let mut p = copy.lock().unwrap();
+        let old = p.at("Workspace.Shelf");
+        p.dom.destroy(old);
+        let file: WeakDom = rbx_binary::from_reader(&bytes[..]).unwrap();
+        let src = file.get_by_ref(file.root_ref()).unwrap().children()[0];
+        let ws = p.at("Workspace");
+        copy_in(&file, src, &mut p.dom, ws);
+        // (a reference out of the unit serializes as nil: point it again, as the copy had it)
+        let g = p.at("ReplicatedStorage.Generators.Shelf");
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(g));
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+    assert_eq!(git(&repo, &["status", "--porcelain"]).trim(), "");
 }
 
 #[test]

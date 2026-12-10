@@ -62,6 +62,12 @@ fn plugin_many_replaces_look_through_the_place_once() {
 }
 
 #[test]
+fn plugin_world_order_op_restores_mains_order() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/world_order.luau")).unwrap();
+    run(&body, "world-order");
+}
+
+#[test]
 fn plugin_moves_a_procedural_model_with_what_it_generated() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/pivot.luau")).unwrap();
     run(&body, "pivot");

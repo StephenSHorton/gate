@@ -2618,13 +2618,100 @@ local function pivotWrites(model: any, to: CFrame): { any }
 	return writes
 end
 
+-- An `order` op: `parent`'s children named in `op.expect` (by GateId, in the order they are now)
+-- put in the order of `op.children` (the same ids), in the slots those ids hold now. The rest (a
+-- person's instance without an id, what a generator made) stay where they are. Nil when done,
+-- else why not; nothing moves then. gate plans it three-way (src/world/merge.rs plan_order), so
+-- it never undoes a person's reorder: anything else that moved the children since fails it.
+local function orderChildren(parent: Instance, op: any): string?
+	local want, expect = op.children, op.expect
+	if type(want) ~= "table" or type(expect) ~= "table" or #want ~= #expect then
+		return "the order op lists no children"
+	end
+	local named = {}
+	for _, g in expect do
+		named[tostring(g)] = true
+	end
+	for _, g in want do
+		if not named[tostring(g)] then
+			return "the order op lists " .. tostring(g) .. " in one list only"
+		end
+	end
+	-- (a generated subtree is the generator's: never moved)
+	local kids, at, now = {}, {}, {}
+	for _, c in parent:GetChildren() do
+		if derivedRoot(c) then
+			continue
+		end
+		table.insert(kids, c)
+		local g = gidOf(c)
+		if g and named[g] then
+			if at[g] then
+				return "two of its children hold GateId " .. g
+			end
+			at[g] = c
+			table.insert(now, g)
+		end
+	end
+	if table.concat(now, "\0") ~= table.concat(expect, "\0") then
+		return "its children were added, taken away or reordered meanwhile"
+	end
+	local final, k = {}, 0
+	for _, c in kids do
+		local g = gidOf(c)
+		if g and named[g] then
+			k += 1
+			table.insert(final, at[tostring(want[k])])
+		else
+			table.insert(final, c)
+		end
+	end
+	local first = nil
+	for n, c in kids do
+		if final[n] ~= c then
+			first = n
+			break
+		end
+	end
+	if not first then
+		return nil
+	end
+	-- a Model's PrimaryPart is cleared when its part leaves the model, even for a moment
+	local primaries = {}
+	local a: Instance? = parent
+	while a and a ~= game do
+		local here = a :: Instance
+		local ok, pp = pcall(function()
+			return (here :: any).PrimaryPart
+		end)
+		if ok and typeof(pp) == "Instance" then
+			table.insert(primaries, { here, pp })
+		end
+		a = here.Parent
+	end
+	-- out and back in, in order, from the first that differs: each goes last
+	for n = first, #final do
+		local c = final[n]
+		c.Parent = nil
+		c.Parent = parent
+	end
+	for _, x in primaries do
+		pcall(function()
+			if x[1].PrimaryPart ~= x[2] and x[2]:IsDescendantOf(x[1]) then
+				x[1].PrimaryPart = x[2]
+			end
+		end)
+	end
+	return nil
+end
+
 local function isJoint(d: Instance): boolean
 	return d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint")
 end
 
--- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes;
--- the sets' expects all checked before any is written; the assembly sets written together; the
--- joints the ops can drag off throughout). Returns one result per op. No yield.
+-- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes,
+-- then `order`; the sets' expects all checked before any is written; the assembly sets written
+-- together; the joints the ops can drag off throughout). Returns one result per op. No yield.
 -- `walk` (a land whose ops replace): a replace points what points at the old instance at the new.
 local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shared: boolean?, walk: any?): { any }
 	local here = if shared then "the place" else "the copy"
@@ -2927,6 +3014,8 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 					inst:AddTag(t)
 				end
 			end
+		elseif kind == "order" then
+			return orderChildren(inst, op)
 		elseif kind == "delete" then
 			if inst.ClassName ~= op.class or inst.Name ~= op.name or gidOf(inst.Parent) ~= op.parent then
 				return "changed in " .. here .. " meanwhile"
@@ -2959,12 +3048,14 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		end
 		results[i] = if why then { ok = false, reason = why } else { ok = true }
 	end
-	local assembly, deletes, plain = {}, {}, {}
+	local assembly, deletes, plain, orders = {}, {}, {}, {}
 	for i, op in ops do
 		if op.op == "pivot" or (op.op == "set" and ASSEMBLY[op.prop]) then
 			table.insert(assembly, i)
 		elseif op.op == "delete" then
 			table.insert(deletes, i)
+		elseif op.op == "order" then
+			table.insert(orders, i)
 		elseif op.op == "set" or op.op == "attr" or op.op == "tags" then
 			table.insert(plain, i)
 		else
@@ -3037,6 +3128,11 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		end
 	end
 	for _, i in deletes do
+		run(i, ops[i])
+	end
+	-- main's child order, after everything that moves children (a replace or insert puts its
+	-- instance last)
+	for _, i in orders do
 		run(i, ops[i])
 	end
 	-- references still pointing at the file's instances or at replaced ones
@@ -3514,7 +3610,7 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 	end
 	if shared then
 		-- what this plugin can do that an older one can't (src/world/land.rs PIVOT_FEATURE)
-		r.features = { "pivot" }
+		r.features = { "pivot", "order" }
 		-- the outside references the place holds now: a land stamps them, and the next one
 		-- compares (they serialize as nil, so the fingerprint can't see a person re-point one)
 		local _, insts = scan(root)

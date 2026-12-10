@@ -34,6 +34,9 @@
 //!   instance.
 //! - **A moved `ProceduralModel`** lands as a `pivot` op, only with a plugin that says it knows it
 //!   (`features` in its read answer, [`PIVOT_FEATURE`]).
+//! - **Child order:** a land puts main's child order back with `order` ops (`merge::plan_order`;
+//!   a person's live reorder stays), only with a plugin that says it knows them
+//!   ([`ORDER_FEATURE`]); an older one gets none, and a replaced or inserted instance stays last.
 //! - **A `Generator` this land re-points:** an attribute removal on that model waits until the
 //!   references are pointed ([`hold_removals`]; the old generator would put it back), and its
 //!   result reaches the stamp, which `~written` was taken before.
@@ -72,6 +75,11 @@ pub struct Stamp {
 /// in `features` of a shared read's answer. It travels there rather than in `begin`'s features, so
 /// a gate serve from before it needs no restart.
 pub const PIVOT_FEATURE: &str = "pivot";
+
+/// What a plugin that takes `order` ops (main's child order put back) says in `features` of a
+/// shared read's answer, like [`PIVOT_FEATURE`]. An older plugin would fail the op, and with it
+/// every land of the unit: it gets no `order` ops.
+pub const ORDER_FEATURE: &str = "order";
 
 pub type Stamps = BTreeMap<String, Stamp>;
 
@@ -774,6 +782,9 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     // only makes missing ones)
     let fresh = |g: &str| inserted.contains(g) || replaced.contains(g) || m.already_replaced.iter().any(|x| x == g);
     let joints: Vec<Joint> = o.joints.iter().filter(|j| fresh(&j.parent) || !base_joints.contains(j)).cloned().collect();
+    if !live.r["features"].as_array().is_some_and(|f| f.iter().any(|x| x == ORDER_FEATURE)) {
+        m.ops.retain(|o| o["op"] != "order");
+    }
     if m.ops.is_empty() && point.is_empty() && joints.is_empty() {
         return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: std::mem::take(&mut m.kept) });
     }
