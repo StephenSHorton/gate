@@ -2678,18 +2678,32 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		end
 		return false
 	end
-	if next(drag) then
-		for _, d in root:GetDescendants() do
-			if isJoint(d) and drags(d) then
-				turnOff(d)
-			end
+	-- the joints go back on (an Enabled set's value instead), still in the same step
+	local function turnOn()
+		for _, d in off do
+			pcall(function()
+				if d:IsDescendantOf(game) then
+					local v = final[d];
+					(d :: any).Enabled = if v == nil then true else v
+				end
+			end)
 		end
 	end
 	-- old instance -> the references to it. Read here, with no yield before the ops, so one
 	-- pointed at it or away while the job yielded counts as it is now. The same look finds the
 	-- outside joints the ops can drag (without a walk, those stay as they are).
 	local inbound: { [Instance]: { any } } = {}
-	if walk then
+	local okPre, errPre = pcall(function()
+		if next(drag) then
+			for _, d in root:GetDescendants() do
+				if isJoint(d) and drags(d) then
+					turnOff(d)
+				end
+			end
+		end
+		if not walk then
+			return
+		end
 		local targets: { [Instance]: boolean } = {}
 		for _, op in ops do
 			local old = if op.op == "replace" then live[op.gid] else nil
@@ -2714,6 +2728,10 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 				table.insert(inbound[x.target], x)
 			end
 		end
+	end)
+	if not okPre then
+		turnOn()
+		error(errPre, 0)
 	end
 	local function track(i: Instance)
 		eachOwnInstance(i, function(d)
@@ -2878,8 +2896,13 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		elseif kind == "set" then
 			-- set, attr, tags: checkOne checked the expect before any of them was written
 			local v = decodeValue(op.value, live)
-			if op.prop == "Enabled" and wasOn[inst] then
-				final[inst] = v -- written when the joints go back on
+			if op.prop == "Enabled" and (wasOn[inst] or (v == true and isJoint(inst))) then
+				-- written when the joints go back on: turned on now, a joint main turns on would
+				-- drag its parts through the writes that follow
+				if not wasOn[inst] and final[inst] == nil then
+					table.insert(off, inst)
+				end
+				final[inst] = v
 			else
 				(inst :: any)[op.prop] = v
 			end
@@ -3031,15 +3054,7 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			end
 		end
 	end)
-	-- then the joints go back on (a set Enabled op's value instead), still in the same step
-	for _, d in off do
-		pcall(function()
-			if d:IsDescendantOf(game) then
-				local v = final[d];
-				(d :: any).Enabled = if v == nil then true else v
-			end
-		end)
-	end
+	turnOn()
 	if not okRefs then
 		error(errRefs, 0)
 	end

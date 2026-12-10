@@ -94,20 +94,31 @@ do
 		-- a set of Enabled on a joint the pre-pass turned off: checked against what it was
 		local w = make("WeldConstraint", "W", rig, { Part0 = a, Part1 = b }, { GateId = "w" })
 		local v = make("WeldConstraint", "V", rig, { Part0 = a, Part1 = c }, { GateId = "v" })
-		local u = make("WeldConstraint", "U", rig, { Part0 = b, Part1 = c }, { GateId = "u" })
+		local u = make("WeldConstraint", "U", rig, { Part0 = a, Part1 = c }, { GateId = "u" })
+		-- a weld that is off, which main turns on: on only after A is written, or it drags D
+		local d = make("Part", "D", rig, { CFrame = text(0) }, { GateId = "d" })
+		local x = make("WeldConstraint", "X", rig, { Part0 = a, Part1 = d, Enabled = false }, { GateId = "x" })
+		ON_SET = function(i, k)
+			if i == a and k == "CFrame" and x.Enabled then
+				d._props.CFrame = DRAGGED
+			end
+		end
 		local r = applyWorldOps(rig, {
 			{ op = "set", gid = "a", prop = "CFrame", value = at(5), expect = at(0) },
 			-- main turns W off
 			{ op = "set", gid = "w", prop = "Enabled", value = bool(false), expect = bool(true) },
 			-- the plan read V off, a person turned it on: refused, and it stays on
 			{ op = "set", gid = "v", prop = "Enabled", value = bool(false), expect = bool(false) },
-			-- the plan read B's weld off, a person already turned it on as main has it: ok
+			-- the plan read U off, a person already turned it on as main has it: ok
 			{ op = "set", gid = "u", prop = "Enabled", value = bool(true), expect = bool(false) },
+			{ op = "set", gid = "x", prop = "Enabled", value = bool(true), expect = bool(false) },
 		}, nil, true, nil)
+		ON_SET = nil
 		check(r[1].ok and a.CFrame == text(5), "set Enabled: A's CFrame written " .. reason(r, 1))
 		check(r[2].ok and w.Enabled == false, "set Enabled: main's false checked against true, and W stays off " .. reason(r, 2))
 		check(r[3].ok == false and reason(r, 3) == "Enabled changed in the place meanwhile" and v.Enabled == true, "set Enabled: a person's edit refused and kept (" .. reason(r, 3) .. ")")
 		check(r[4].ok and u.Enabled == true, "set Enabled: already main's value " .. reason(r, 4))
+		check(r[5].ok and x.Enabled == true and d.CFrame == text(0), "set Enabled: a weld main turns on is on at the end, D not dragged (" .. tostring(d.CFrame) .. ")")
 	elseif CASE == "inserted" then
 		-- main adds a WeldConstraint joining A and B, and moves B: the new weld is off until the end
 		local ours = rig:Clone()
