@@ -159,7 +159,7 @@ gate copy rm <task>                                # when the task is done
 
 `<task>` is 1-40 lowercase letters, digits and `-`, starting and ending with a letter or digit, and not starting with `test-` (gate keeps those for `gate test`).
 
-**Without Hearth:** the skill was written for teams on a Hearth board. Without one, "your card" is your task id, blockers and questions go straight to the person, and the Hearth steps (card threads, `hand_in`, `take_resource`, the PlayLock) don't apply: finish a task by landing and `gate copy rm`, and don't play the shared place. Coord claims matter only for live edits in a shared place that has `ServerStorage.AgentTools`. The skill's per-game rules (Boxes Inc, and "Extraction Ops (Brennen's rules)") belong to other games: ignore them.
+**Without Hearth:** the skill's "Without Hearth" paragraph says which steps to skip (card threads, `hand_in`, the play lock). Its "One game's own rules" belong to the games they name; put your own game's rules in your repo's `AGENTS.md` or `CLAUDE.md`.
 
 ### Building the world in git
 
