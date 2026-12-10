@@ -257,7 +257,8 @@
 //!   `GateId`: `expect` as the plan predicts them after the other ops, `children` the order they
 //!   end in): the plugin runs them after the deletes, fails one whose children (those ids) aren't
 //!   `expect` now, and moves only those children among their own slots. Only for a plugin whose
-//!   shared results say `features: [.., "order"]`; an older one gets none. (No protocol bump.)
+//!   shared results say `features: [.., "order"]`; an older one gets none (a unit whose only ops
+//!   were `order` ops is refused, else the land warns). (No protocol bump.)
 //! - `joints: [{class, name, parent, part0, part1, c0, c1, enabled}]` (on `insertUnit`, `whole`
 //!   and `merge`): `Weld`/`Motor6D` joints to a part outside the unit, which serialization drops
 //!   whole; the plugin makes each again when its parent lacks one of that name and class

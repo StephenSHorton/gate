@@ -36,7 +36,9 @@
 //!   (`features` in its read answer, [`PIVOT_FEATURE`]).
 //! - **Child order:** a land puts main's child order back with `order` ops (`merge::plan_order`;
 //!   a person's live reorder stays), only with a plugin that says it knows them
-//!   ([`ORDER_FEATURE`]); an older one gets none, and a replaced or inserted instance stays last.
+//!   ([`ORDER_FEATURE`]). An older one gets none: a unit with nothing else to write is refused
+//!   (its stamp stays, so a later land puts the order back), else the land warns that the order
+//!   under those parents wasn't applied, and a replaced or inserted instance stays last.
 //! - **A `Generator` this land re-points:** an attribute removal on that model waits until the
 //!   references are pointed ([`hold_removals`]; the old generator would put it back), and its
 //!   result reaches the stamp, which `~written` was taken before.
@@ -287,6 +289,8 @@ struct Merged {
     refs: Vec<Value>,
     /// Joints to make again (their parent is inserted).
     joints: Vec<Joint>,
+    /// What the land says about this unit, written or not (a dry run too).
+    warnings: Vec<String>,
 }
 
 /// What changed in the outside references, `was` -> `now`, in words (empty: none).
@@ -783,14 +787,31 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     // only makes missing ones)
     let fresh = |g: &str| inserted.contains(g) || replaced.contains(g) || m.already_replaced.iter().any(|x| x == g);
     let joints: Vec<Joint> = o.joints.iter().filter(|j| fresh(&j.parent) || !base_joints.contains(j)).cloned().collect();
+    // child order: an older plugin can't apply `order` ops. With nothing else to write, stamping
+    // main's file would lose main's order for good, so the unit is refused; with other ops, the
+    // land says what it leaves out
+    let mut warnings = vec![];
     if !live.r["features"].as_array().is_some_and(|f| f.iter().any(|x| x == ORDER_FEATURE)) {
+        let parents: Vec<String> = m.ops.iter().filter(|o| o["op"] == "order").map(|o| o["path"].as_str().unwrap_or("?").to_string()).collect();
         m.ops.retain(|o| o["op"] != "order");
+        if !parents.is_empty() {
+            if m.ops.is_empty() && point.is_empty() && joints.is_empty() {
+                return Ok(refuse(format!(
+                    "main changed the child order in {id} (under {}), and the Gate plugin in the shared Studio is too old to apply it, so nothing of the unit was written. Run `gate plugin install` on that PC, restart its Studio, and land again (`gate land --code-only` lands just the code meanwhile)",
+                    parents.join(", ")
+                )));
+            }
+            warnings.push(format!(
+                "{id}: main's child order under {} wasn't applied: the Gate plugin in the shared Studio is too old. Run `gate plugin install` on that PC and restart its Studio; the stamp takes main's file, so put that order right in Studio or land again with --replace {id}",
+                parents.join(", ")
+            ));
+        }
     }
     if m.ops.is_empty() && point.is_empty() && joints.is_empty() {
         return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: std::mem::take(&mut m.kept) });
     }
     hold_removals(&mut m.ops, &point, &live_refs);
-    Ok(Decision::Merge(Box::new(Merged { m, expect_fp, refs: point, joints })))
+    Ok(Decision::Merge(Box::new(Merged { m, expect_fp, refs: point, joints, warnings })))
 }
 
 /// Marks `afterRefs` on each attribute removal whose model's `Generator` this land points at
@@ -869,6 +890,9 @@ impl Plan {
                 v["ops"] = json!(mg.m.ops.iter().map(op_words).collect::<Vec<_>>());
                 if !mg.m.kept.is_empty() {
                     v["kept"] = json!(mg.m.kept);
+                }
+                if !mg.warnings.is_empty() {
+                    v["warnings"] = json!(mg.warnings);
                 }
             }
             None => {}
@@ -1094,6 +1118,9 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                 "gate wrote {id} into the shared place, but {why}, so it isn't stamped (its old stamp stays). Land again: it merges from the old stamp, so what this land wrote reads as already there"
             ));
         };
+        if let Decision::Merge(mg) = d {
+            out.warnings.extend(mg.warnings.iter().cloned());
+        }
         match d {
             Decision::Refuse { .. } => {}
             Decision::AlreadyThere { fp, refs, .. } => {

@@ -33,7 +33,8 @@
 //!   among its siblings, so after the other ops an `order` op puts main's order back, three-way
 //!   on the ids base, main and live share under that parent: live as base left it, main's order
 //!   goes; live reordered (a person), live's order stays, and when main reordered too a `kept`
-//!   note says so. Never a clash.
+//!   note says so. Never a clash. A child an earlier land's replace left last isn't a person's
+//!   reorder.
 //!
 //! `take` (`--take-ours <unit>/<gid>.<prop>`) resolves one conflict in ours' favour: the op then
 //! expects the live value the plan read. `<unit>/<gid>` takes every conflict of that instance,
@@ -46,7 +47,7 @@ use super::value::{encode, settable};
 use rbx_dom_weak::types::Variant;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// One clash: the instance, the property (`Color`, `@label` for an attribute, `Tags`, `Name`,
 /// `Parent`; None for the instance as a whole) and its three values in words.
@@ -623,17 +624,59 @@ pub fn merge_made<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take
     m.ops.extend(replaces);
     m.ops.extend(sets);
     m.ops.extend(deletes);
+    #[cfg(test)]
+    let orders = if SIMPLE_ORDER.with(|s| s.get()) { plan_order_simple(&cx, &mut m) } else { plan_order(&cx, &mut m) };
+    #[cfg(not(test))]
     let orders = plan_order(&cx, &mut m);
     m.ops.extend(orders);
     m
 }
 
-/// Puts `g` into `into` right after the nearest one before it in `by` that `into` holds (first
-/// when none does).
-fn place_after(into: &mut Vec<String>, g: &str, by: &[String]) {
-    let k = by.iter().position(|x| x == g).unwrap_or(by.len());
-    let at = by[..k].iter().rev().find_map(|p| into.iter().position(|x| x == p)).map_or(0, |j| j + 1);
-    into.insert(at, g.to_string());
+/// `base`, with the `by` entries `extra` says belong in it, each right after the nearest one
+/// before it in `by` that the result holds (first when none does). One pass over `by`.
+fn interleave<'a>(base: Vec<&'a str>, by: &[&'a str], anchor: impl Fn(&str) -> bool, extra: impl Fn(&str) -> bool) -> Vec<&'a str> {
+    let mut head = vec![];
+    let mut groups: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut at: Option<&str> = None;
+    for &g in by {
+        if anchor(g) {
+            at = Some(g);
+        } else if extra(g) {
+            // the nearest one before it is the anchor or the extras already after it
+            match at {
+                Some(a) => groups.entry(a).or_default().push(g),
+                None => head.push(g),
+            }
+        }
+    }
+    let mut out = head;
+    for g in base {
+        out.push(g);
+        if let Some(more) = groups.remove(g) {
+            out.extend(more);
+        }
+    }
+    out
+}
+
+/// The ids of node `x`'s children.
+fn child_gids(t: &Tree, x: usize) -> Vec<&str> {
+    t.nodes[x].children.iter().map(|c| gid(t, *c)).collect()
+}
+
+/// The ids at the end of live's children (`before`) that an earlier land's replace put there
+/// (`replaced`: [`Merge::already_replaced`]), with nothing after them but more of those or ids
+/// base and ours don't share. They read as gate's doing, not a person's reorder.
+fn gate_put_last<'a>(before: &[&'a str], in_base: &dyn Fn(&str) -> bool, in_ours: &dyn Fn(&str) -> bool, replaced: &HashSet<&str>) -> HashSet<&'a str> {
+    let mut out = HashSet::new();
+    for &g in before.iter().rev() {
+        if replaced.contains(g) {
+            out.insert(g);
+        } else if in_base(g) && in_ours(g) {
+            break;
+        }
+    }
+    out
 }
 
 /// The `order` ops of a plan (applied last): per parent live holds, the children's ids as the
@@ -645,8 +688,10 @@ fn place_after(into: &mut Vec<String>, g: &str, by: &[String]) {
 /// - live reordered (a person): live's order, ours' new instances after their sibling in ours;
 ///   when ours reordered too, a `kept` note says live's order stayed.
 ///
-/// A parent base doesn't have (paired, or added on both sides) keeps live's order: no op. Only
-/// where `expect` differs from `children`.
+/// A child an earlier land's replace left last ([`gate_put_last`]) isn't compared: main's order
+/// puts it back. A parent base doesn't have (paired, or added on both sides) keeps live's order:
+/// no op. Only where `expect` differs from `children`. A parent whose children are the same ids
+/// in the same order in base, ours and live, and that no op moves into or out of, is skipped.
 fn plan_order(cx: &Cx, m: &mut Merge) -> Vec<Value> {
     let (base, ours, live) = (cx.base, cx.ours, cx.live);
     let mut out = vec![];
@@ -657,13 +702,143 @@ fn plan_order(cx: &Cx, m: &mut Merge) -> Vec<Value> {
         .filter(|o| matches!(o["op"].as_str(), Some("insert" | "move" | "replace" | "delete")))
         .map(|o| [&o["op"], &o["gid"], &o["parent"]].map(|v| v.as_str().unwrap_or("").to_string()).into())
         .collect();
+    // each op by the parent it puts a child into, and by its id
+    let mut into_parent: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut of_gid: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (k, (op, g, parent)) in moving.iter().enumerate() {
+        if op == "insert" || op == "move" {
+            into_parent.entry(parent.as_str()).or_default().push(k);
+        }
+        of_gid.entry(g.as_str()).or_default().push(k);
+    }
+    let replaced: HashSet<&str> = m.already_replaced.iter().map(String::as_str).collect();
+    let mut kept = vec![];
     for i in 0..ours.nodes.len() {
         let pg = gid(ours, i);
         let (Some(&l), Some(&b)) = (cx.lof.get(pg), cx.bb.get(pg)) else { continue };
         if ours.nodes[i].children.is_empty() && live.nodes[l].children.is_empty() {
             continue;
         }
-        // live's children (by the id they count as) before the land, and after its other ops
+        // live's children (by the id they count as) before the land
+        let before: Vec<&str> = live.nodes[l].children.iter().filter_map(|c| cx.lgid[*c].as_deref()).collect();
+        let (bk, ok) = (child_gids(base, b), child_gids(ours, i));
+        // the ops that may touch this parent: into it, or of an id that is (or comes) under it
+        let mut ks: Vec<usize> = into_parent.get(pg).cloned().unwrap_or_default();
+        let came: Vec<&str> = ks.iter().map(|k| moving[*k].1.as_str()).collect();
+        for g in before.iter().chain(&came) {
+            ks.extend(of_gid.get(g).into_iter().flatten());
+        }
+        if ks.is_empty() && bk == ok && ok == before {
+            continue;
+        }
+        ks.sort_unstable();
+        ks.dedup();
+        // ... and after the plan's other ops
+        let mut slot: HashMap<&str, usize> = HashMap::new();
+        let mut held: BTreeMap<usize, &str> = BTreeMap::new();
+        for (n, g) in before.iter().enumerate() {
+            slot.insert(g, n);
+            held.insert(n, g);
+        }
+        let mut next = before.len();
+        let take = |slot: &mut HashMap<&str, usize>, held: &mut BTreeMap<usize, &str>, g: &str| -> bool {
+            match slot.remove(g) {
+                Some(n) => {
+                    held.remove(&n);
+                    true
+                }
+                None => false,
+            }
+        };
+        for k in ks {
+            let (op, g, parent) = &moving[k];
+            let (g, here) = (g.as_str(), parent == pg);
+            let put = match op.as_str() {
+                "insert" => here,
+                "move" => {
+                    take(&mut slot, &mut held, g);
+                    here
+                }
+                "replace" => take(&mut slot, &mut held, g),
+                "delete" => {
+                    take(&mut slot, &mut held, g);
+                    false
+                }
+                _ => false,
+            };
+            if put {
+                take(&mut slot, &mut held, g);
+                slot.insert(g, next);
+                held.insert(next, g);
+                next += 1;
+            }
+        }
+        let after: Vec<&str> = held.into_values().collect();
+        let in_after: HashSet<&str> = after.iter().copied().collect();
+        let (in_bk, in_ok, in_before): (HashSet<&str>, HashSet<&str>, HashSet<&str>) =
+            (bk.iter().copied().collect(), ok.iter().copied().collect(), before.iter().copied().collect());
+        let gates = gate_put_last(&before, &|g| in_bk.contains(g), &|g| in_ok.contains(g), &replaced);
+        let shared = |v: &[&str]| -> Vec<String> { v.iter().filter(|g| in_bk.contains(*g) && in_ok.contains(*g) && in_before.contains(*g) && !gates.contains(*g)).map(|g| g.to_string()).collect() };
+        let (bs, os, ls) = (shared(&bk), shared(&ok), shared(&before));
+        let kids: Vec<&str> = ok.iter().copied().filter(|g| in_after.contains(g)).collect();
+        let in_kids: HashSet<&str> = kids.iter().copied().collect();
+        let target = if ls == bs || ls == os {
+            interleave(kids.clone(), &before, |g| in_kids.contains(g), |g| in_after.contains(g))
+        } else {
+            if os != bs {
+                kept.push(format!("kept live's child order under {} (main reordered them too)", live.path(l)));
+            }
+            let t: Vec<&str> = before.iter().copied().filter(|g| in_after.contains(g)).collect();
+            interleave(t, &kids, |g| in_before.contains(g), |_| true)
+        };
+        // (never anything but the same ids in another order)
+        if target != after {
+            let mut same = (target.clone(), after.clone());
+            same.0.sort_unstable();
+            same.1.sort_unstable();
+            if same.0 == same.1 {
+                out.push(json!({"op": "order", "gid": pg, "children": target, "expect": after, "path": ours.path(i)}));
+            }
+        }
+    }
+    m.kept.extend(kept);
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: plan child order with [`plan_order_simple`] instead.
+    static SIMPLE_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Puts `g` into `into` right after the nearest one before it in `by` that `into` holds (first
+/// when none does).
+#[cfg(test)]
+fn place_after(into: &mut Vec<String>, g: &str, by: &[String]) {
+    let k = by.iter().position(|x| x == g).unwrap_or(by.len());
+    let at = by[..k].iter().rev().find_map(|p| into.iter().position(|x| x == p)).map_or(0, |j| j + 1);
+    into.insert(at, g.to_string());
+}
+
+/// [`plan_order`] the slow, plain way (every op per parent, lists searched): what it must equal.
+#[cfg(test)]
+fn plan_order_simple(cx: &Cx, m: &mut Merge) -> Vec<Value> {
+    let (base, ours, live) = (cx.base, cx.ours, cx.live);
+    let mut out = vec![];
+    let moving: Vec<(String, String, String)> = m
+        .ops
+        .iter()
+        .filter(|o| matches!(o["op"].as_str(), Some("insert" | "move" | "replace" | "delete")))
+        .map(|o| [&o["op"], &o["gid"], &o["parent"]].map(|v| v.as_str().unwrap_or("").to_string()).into())
+        .collect();
+    let replaced: HashSet<&str> = m.already_replaced.iter().map(String::as_str).collect();
+    let mut kept = vec![];
+    for i in 0..ours.nodes.len() {
+        let pg = gid(ours, i);
+        let (Some(&l), Some(&b)) = (cx.lof.get(pg), cx.bb.get(pg)) else { continue };
+        if ours.nodes[i].children.is_empty() && live.nodes[l].children.is_empty() {
+            continue;
+        }
         let before: Vec<String> = live.nodes[l].children.iter().filter_map(|c| cx.lgid[*c].clone()).collect();
         let mut after = before.clone();
         for (op, g, parent) in &moving {
@@ -686,7 +861,9 @@ fn plan_order(cx: &Cx, m: &mut Merge) -> Vec<Value> {
         }
         let kids_of = |t: &Tree, x: usize| -> Vec<String> { t.nodes[x].children.iter().map(|c| gid(t, *c).to_string()).collect() };
         let (bk, ok) = (kids_of(base, b), kids_of(ours, i));
-        let shared = |v: &[String]| -> Vec<String> { v.iter().filter(|g| bk.contains(g) && ok.contains(g) && before.contains(g)).cloned().collect() };
+        let before_s: Vec<&str> = before.iter().map(String::as_str).collect();
+        let gates = gate_put_last(&before_s, &|g| bk.iter().any(|x| x == g), &|g| ok.iter().any(|x| x == g), &replaced);
+        let shared = |v: &[String]| -> Vec<String> { v.iter().filter(|g| bk.contains(g) && ok.contains(g) && before.contains(g) && !gates.contains(g.as_str())).cloned().collect() };
         let (bs, os, ls) = (shared(&bk), shared(&ok), shared(&before));
         let kids: Vec<String> = ok.iter().filter(|g| after.contains(g)).cloned().collect();
         let target = if ls == bs || ls == os {
@@ -697,7 +874,7 @@ fn plan_order(cx: &Cx, m: &mut Merge) -> Vec<Value> {
             t
         } else {
             if os != bs {
-                m.kept.push(format!("kept live's child order under {} (main reordered them too)", live.path(l)));
+                kept.push(format!("kept live's child order under {} (main reordered them too)", live.path(l)));
             }
             let mut t: Vec<String> = before.iter().filter(|g| after.contains(g)).cloned().collect();
             for g in kids.iter().filter(|g| !before.contains(g)) {
@@ -705,7 +882,6 @@ fn plan_order(cx: &Cx, m: &mut Merge) -> Vec<Value> {
             }
             t
         };
-        // (never anything but the same ids in another order)
         let mut same = (target.clone(), after.clone());
         same.0.sort();
         same.1.sort();
@@ -713,6 +889,7 @@ fn plan_order(cx: &Cx, m: &mut Merge) -> Vec<Value> {
             out.push(json!({"op": "order", "gid": pg, "children": target, "expect": after, "path": ours.path(i)}));
         }
     }
+    m.kept.extend(kept);
     out
 }
 
@@ -1184,6 +1361,195 @@ mod tests {
         let m = merge(&base_k, &ours, &with_q, &none);
         assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
         assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "q", "b", "c"]), json!(["q", "b", "c", "a"]))]);
+    }
+
+    #[test]
+    fn gates_own_earlier_replace_is_not_a_persons_reorder() {
+        // main changes B's class; an earlier land replaced it (live holds main's class, B last)
+        // but never got to its order op and kept the old stamp
+        let base = kids(&[("A", "a", "Part"), ("B", "b", "Part"), ("C", "c", "Part"), ("D", "d", "Part")]);
+        let ours = kids(&[("A", "a", "Part"), ("B", "b", "WedgePart"), ("C", "c", "Part"), ("D", "d", "Part")]);
+        let live = kids(&[("A", "a", "Part"), ("C", "c", "Part"), ("D", "d", "Part"), ("B", "b", "WedgePart")]);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty() && m.kept.is_empty(), "{m:?}");
+        assert_eq!(m.already_replaced, vec!["b".to_string()]);
+        // main's order comes back, no replace again
+        let kinds: Vec<&str> = m.ops.iter().filter_map(|o| o["op"].as_str()).collect();
+        assert_eq!(kinds, vec!["order"], "{:?}", m.ops);
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "b", "c", "d"]), json!(["a", "c", "d", "b"]))]);
+        // a person's id-less part after it doesn't change that
+        let live = nested(&[("A", "a", "Part", None, 1), ("C", "c", "Part", None, 1), ("D", "d", "Part", None, 1), ("B", "b", "WedgePart", None, 1), ("Q", "q", "Part", None, 1)]);
+        let m = merge(&base, &ours, &live, &none);
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "b", "q", "c", "d"]), json!(["a", "c", "d", "b", "q"]))]);
+        // not last: a person put it there, and live's order stays
+        let live = kids(&[("B", "b", "WedgePart"), ("A", "a", "Part"), ("C", "c", "Part"), ("D", "d", "Part")]);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty() && m.ops.is_empty() && m.kept.is_empty(), "{m:?}");
+        // last, but a person also reordered the others: live's order stays
+        let live = kids(&[("C", "c", "Part"), ("A", "a", "Part"), ("D", "d", "Part"), ("B", "b", "WedgePart")]);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty() && m.ops.is_empty(), "{m:?}");
+    }
+
+    /// `n` parts under M with these ids, in this order (the first part's values copied).
+    fn flat(ids: &[String], wedge: &[&str]) -> Tree {
+        let mut t = kids(&[("P", "p", "Part")]);
+        let proto = t.nodes[1].clone();
+        t.nodes.truncate(1);
+        t.nodes[0].children.clear();
+        for g in ids {
+            let mut n = proto.clone();
+            (n.gid, n.name, n.parent) = (Some(g.clone()), g.to_uppercase(), Some(0));
+            if wedge.contains(&g.as_str()) {
+                n.class = "WedgePart".into();
+            }
+            let at = t.nodes.len();
+            t.nodes[0].children.push(at);
+            t.nodes.push(n);
+        }
+        t
+    }
+
+    #[test]
+    fn plan_order_on_a_large_flat_parent_is_fast() {
+        let n = 20000;
+        let c = |j: usize| format!("c{j}");
+        let base_ids: Vec<String> = (0..n).map(c).collect();
+        // main: C0 moved last, C5 a WedgePart (a replace puts it last live)
+        let mut ours_ids: Vec<String> = (1..n).map(c).collect();
+        ours_ids.push(c(0));
+        // live: base's order with a person's part (its own id) after every fourth
+        let mut live_ids = vec![];
+        for j in 0..n {
+            live_ids.push(c(j));
+            if j % 4 == 3 {
+                live_ids.push(format!("q{j}"));
+            }
+        }
+        let (base, ours, live) = (flat(&base_ids, &[]), flat(&ours_ids, &["c5"]), flat(&live_ids, &[]));
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty() && m.kept.is_empty(), "{:?}", m.conflicts.first());
+        let mut want = vec![];
+        for g in &ours_ids {
+            want.push(g.clone());
+            let j: usize = g[1..].parse().unwrap();
+            if j % 4 == 3 {
+                want.push(format!("q{j}"));
+            }
+        }
+        let mut expect: Vec<String> = live_ids.iter().filter(|g| *g != "c5").cloned().collect();
+        expect.push(c(5));
+        let o = orders(&m);
+        assert_eq!(o.len(), 1);
+        assert_eq!((o[0].0.as_str(), &o[0].1, &o[0].2), ("m", &json!(want), &json!(expect)));
+        // nothing reordered: no order op, the parent skipped
+        let m = merge(&base, &base, &live, &none);
+        assert!(m.ops.is_empty() && m.conflicts.is_empty(), "{:?}", m.ops.first());
+    }
+
+    #[test]
+    fn plan_order_matches_the_simple_version() {
+        // small random three-way cases under two parents, X and Y: the plan with the fast child
+        // order must equal the plan with the simple one, ops and notes
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = |k: u64| -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % k
+        };
+        // per parent (0 = X, 1 = Y): its children's (gid, class), in order
+        type Side = [Vec<(String, &'static str)>; 2];
+        fn build(side: &Side) -> Tree {
+            let mut parts: Vec<(&str, &str, &str, Option<usize>, u8)> = vec![("X", "x", "Part", None, 1), ("Y", "y", "Part", None, 1)];
+            let names: Vec<String> = side.iter().flatten().map(|(g, _)| g.to_uppercase()).collect();
+            let mut k = 0;
+            for (p, list) in side.iter().enumerate() {
+                for (g, class) in list {
+                    parts.push((names[k].as_str(), g.as_str(), class, Some(p), 1));
+                    k += 1;
+                }
+            }
+            nested(&parts)
+        }
+        let mut ops_seen = HashSet::new();
+        for _ in 0..300 {
+            let mut base: Side = [vec![], vec![]];
+            for g in ["a", "b", "c", "d", "e", "f"] {
+                if rnd(5) > 0 {
+                    base[rnd(2) as usize].push((g.to_string(), "Part"));
+                }
+            }
+            // ours: drops, class changes, moves, new ones, reorders
+            let mut ours: Side = [vec![], vec![]];
+            for (p, list) in base.iter().enumerate() {
+                for (g, _) in list {
+                    if rnd(7) == 0 {
+                        continue;
+                    }
+                    let class = if rnd(4) == 0 { "WedgePart" } else { "Part" };
+                    let to = if rnd(6) == 0 { 1 - p } else { p };
+                    ours[to].push((g.clone(), class));
+                }
+            }
+            for g in ["n1", "n2"] {
+                if rnd(3) == 0 {
+                    let p = rnd(2) as usize;
+                    let at = rnd(ours[p].len() as u64 + 1) as usize;
+                    ours[p].insert(at, (g.to_string(), "Part"));
+                }
+            }
+            for list in &mut ours {
+                if rnd(3) == 0 && list.len() > 1 {
+                    let (i, j) = (rnd(list.len() as u64) as usize, rnd(list.len() as u64) as usize);
+                    list.swap(i, j);
+                }
+            }
+            // live: drops, an earlier replace put last, a person's parts and reorders
+            let class_in_ours = |g: &str| ours.iter().flatten().find(|(x, _)| x == g).map(|(_, c)| *c);
+            let mut live: Side = [vec![], vec![]];
+            for (p, list) in base.iter().enumerate() {
+                for (g, _) in list {
+                    if rnd(9) == 0 {
+                        continue;
+                    }
+                    let to = if rnd(9) == 0 { 1 - p } else { p };
+                    live[to].push((g.clone(), "Part"));
+                }
+            }
+            for list in &mut live {
+                for k in 0..list.len() {
+                    if class_in_ours(&list[k].0) == Some("WedgePart") && rnd(2) == 0 {
+                        let mut x = list.remove(k);
+                        x.1 = "WedgePart";
+                        list.push(x);
+                    }
+                }
+                if rnd(4) == 0 && list.len() > 1 {
+                    let (i, j) = (rnd(list.len() as u64) as usize, rnd(list.len() as u64) as usize);
+                    list.swap(i, j);
+                }
+            }
+            for g in ["p1", "p2"] {
+                if rnd(3) == 0 {
+                    let p = rnd(2) as usize;
+                    let at = rnd(live[p].len() as u64 + 1) as usize;
+                    live[p].insert(at, (g.to_string(), "Part"));
+                }
+            }
+            let (bt, ot, lt) = (build(&base), build(&ours), build(&live));
+            let fast = merge(&bt, &ot, &lt, &none);
+            SIMPLE_ORDER.with(|s| s.set(true));
+            let simple = merge(&bt, &ot, &lt, &none);
+            SIMPLE_ORDER.with(|s| s.set(false));
+            assert_eq!((&fast.ops, &fast.kept), (&simple.ops, &simple.kept), "base {base:?} ours {ours:?} live {live:?}");
+            ops_seen.extend(fast.ops.iter().filter_map(|o| o["op"].as_str().map(String::from)));
+            if !fast.kept.is_empty() {
+                ops_seen.insert("kept".into());
+            }
+        }
+        // the cases reached every kind of op that moves children, and a kept order
+        for k in ["insert", "move", "replace", "delete", "order", "kept"] {
+            assert!(ops_seen.contains(k), "no {k} in {ops_seen:?}");
+        }
     }
 
     #[test]

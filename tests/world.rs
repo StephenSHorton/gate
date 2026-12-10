@@ -203,6 +203,8 @@ struct Place {
     fail_finish: bool,
     /// A plugin from before `pivot` ops.
     no_pivot: bool,
+    /// A plugin from before `order` ops (it knows `pivot`).
+    no_order: bool,
     /// Units whose uploads arrive as bytes that aren't an rbxm (a reply gate can't read).
     garble: HashSet<String>,
     /// Models and tables (protocol 11): push ops are applied to the dom, and after every job
@@ -676,6 +678,7 @@ impl Place {
             after_write: vec![],
             fail_finish: false,
             no_pivot: false,
+            no_order: false,
             garble: HashSet::new(),
             report: false,
             ids: HashMap::new(),
@@ -1410,7 +1413,7 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     }
     if shared {
         if !p.no_pivot {
-            r["features"] = json!(["pivot", "order"]);
+            r["features"] = if p.no_order { json!(["pivot"]) } else { json!(["pivot", "order"]) };
         }
         r["refs"] = json!(outside_refs(&p.dom, root));
     }
@@ -3074,6 +3077,82 @@ fn a_hand_added_part_is_paired_not_inserted_twice_and_deleting_a_live_edit_refus
     let (code, v, _) = land(&r, &repo, "PC-A", &["--take-ours", &format!("shelf/{lamp_gid}")]);
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
     assert!(children_named(&shared, "Workspace.Shelf", "Lamp").is_empty());
+}
+
+/// The owned shelf with parts A, B and C, landed into a fresh shared place; main then puts A
+/// last and unanchors it. With `person_too`, a person in the shared place unanchored A as well,
+/// so the order is all that is left to land.
+fn shelf_reordered(home: &Path, person_too: bool) -> (PathBuf, Running, Arc<Mutex<Place>>, Attrs, Vec<Plugin>) {
+    let (repo, r, copy, pa) = owned_shelf(home);
+    {
+        let mut p = copy.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        for (n, name) in ["A", "B", "C"].into_iter().enumerate() {
+            p.dom.insert(shelf, part(name, [n as f32, 8.0, 0.0], [10, 20, 30]));
+        }
+    }
+    pull_and_commit(&r, &repo, "parts");
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+    {
+        let mut p = copy.lock().unwrap();
+        let (a, shelf) = (p.at("Workspace.Shelf.A"), p.at("Workspace.Shelf"));
+        p.dom.transfer_within(a, shelf);
+        p.set("Workspace.Shelf.A", "Anchored", Variant::Bool(false));
+    }
+    pull_and_commit(&r, &repo, "A last");
+    if person_too {
+        shared.lock().unwrap().set("Workspace.Shelf.A", "Anchored", Variant::Bool(false));
+    }
+    (repo, r, shared, attrs, vec![pa, ps])
+}
+
+fn shelf_names(p: &Mutex<Place>) -> Vec<String> {
+    let p = p.lock().unwrap();
+    let s = p.at("Workspace.Shelf");
+    p.dom.get_by_ref(s).unwrap().children().iter().map(|c| p.dom.get_by_ref(*c).unwrap().name.clone()).collect()
+}
+
+#[test]
+fn a_reorder_only_land_with_an_old_plugin_refuses_and_keeps_the_stamp() {
+    let home = temp_home("land-order-old");
+    let (repo, r, shared, attrs, _plugins) = shelf_reordered(&home, true);
+    let stamp = record(&attrs)["world"]["units"]["shelf"].clone();
+    shared.lock().unwrap().no_order = true;
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let u = unit_state(&v, "shelf");
+    assert_eq!((code, u["state"].as_str()), (2, Some("refused")), "{v}");
+    let why = u["error"].as_str().unwrap();
+    assert!(why.contains("child order") && why.contains("too old") && why.contains("gate plugin install") && why.contains("restart its Studio"), "{why}");
+    assert_eq!(record(&attrs)["world"]["units"]["shelf"], stamp, "the stamp stays");
+    assert_eq!(shelf_names(&shared), ["Generated", "Sign", "A", "B", "C"]);
+    // the plugin updated: main's order lands
+    shared.lock().unwrap().no_order = false;
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(shelf_names(&shared), ["Generated", "Sign", "B", "C", "A"]);
+    assert_ne!(record(&attrs)["world"]["units"]["shelf"]["blob"], stamp["blob"]);
+}
+
+#[test]
+fn a_land_with_an_old_plugin_warns_that_mains_child_order_wasnt_applied() {
+    let home = temp_home("land-order-warn");
+    let (repo, r, shared, _attrs, _plugins) = shelf_reordered(&home, false);
+    shared.lock().unwrap().no_order = true;
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(unit_state(&v, "shelf")["warnings"].to_string().contains("child order under Shelf wasn't applied"), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("shelf: main's child order under Shelf wasn't applied") && w.contains("gate plugin install"), "{v}");
+    // the unanchor landed, the order didn't
+    assert_eq!(prop_at(&shared, "Workspace.Shelf.A", "Anchored"), Some(Variant::Bool(false)));
+    assert_eq!(shelf_names(&shared), ["Generated", "Sign", "A", "B", "C"]);
 }
 
 #[test]

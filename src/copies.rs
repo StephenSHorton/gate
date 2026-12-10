@@ -652,10 +652,18 @@ pub enum LockState {
     Absent,
     /// A running Studio has the file: why gate thinks so.
     Held(String),
-    /// Left by a Studio that is gone: safe to delete.
-    Stale,
+    /// Left by a Studio that is gone: safe to delete, as long as it still holds what was judged.
+    Stale(Judged),
     /// gate can't tell: why. Counts as held where a second Studio would start on the file.
     Unsure(String),
+}
+
+/// What a [`LockState::Stale`] lock held when gate judged it: its bytes and when it was written.
+/// [`clear_stale_lock`] deletes it only while it still holds these.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Judged {
+    pub bytes: Vec<u8>,
+    pub written: std::time::SystemTime,
 }
 
 /// The most a Studio lock file holds (a real one is under 100 bytes).
@@ -744,7 +752,7 @@ fn pid_lock_state(lock: &Path, exe: &str, hosts: &[String]) -> LockState {
             }
         }
     }
-    LockState::Stale
+    LockState::Stale(Judged { bytes, written })
 }
 
 /// Deletes `file`'s lock when it is [`LockState::Stale`]. Ok when there is no lock (any more);
@@ -753,10 +761,9 @@ pub fn clear_stale_lock(home: &Path, file: &Path) -> Result<(), String> {
     let lock = lock_file(file);
     let why = match lock_state(home, file) {
         LockState::Absent => return Ok(()),
-        LockState::Stale => match std::fs::remove_file(&lock) {
+        LockState::Stale(judged) => match delete_if_unchanged(&lock, &judged) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => format!("it looks stale but couldn't be deleted ({e}), so something still has it"),
+            Err(why) => why,
         },
         LockState::Held(why) | LockState::Unsure(why) => why,
     };
@@ -764,6 +771,59 @@ pub fn clear_stale_lock(home: &Path, file: &Path) -> Result<(), String> {
         "{} stays: {why}. Close that Studio, or delete the lock by hand if you are sure no Studio has the file",
         lock.display()
     ))
+}
+
+#[cfg(test)]
+type AsideHook = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once in [`delete_if_unchanged`] right after the lock is set aside (tests: a Studio
+    /// writing meanwhile).
+    static AFTER_ASIDE: std::cell::RefCell<Option<AsideHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Deletes `lock` only if it still holds what was `judged`, as a compare-and-swap: the lock is
+/// renamed aside first (one step, so a Studio that writes a new lock meanwhile writes a new
+/// file), then the aside file is read. The same as judged: deleted. Otherwise it goes back,
+/// only while the lock's path is still free (a Studio may have just opened the file). Ok when the
+/// lock is gone already; else why it stays.
+fn delete_if_unchanged(lock: &Path, judged: &Judged) -> Result<(), String> {
+    let mut aside = lock.as_os_str().to_owned();
+    aside.push(format!(".gate-stale-{}", std::process::id()));
+    let aside = PathBuf::from(aside);
+    match std::fs::rename(lock, &aside) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("it looks stale but couldn't be moved aside to delete it ({e}), so something still has it")),
+    }
+    #[cfg(test)]
+    {
+        if let Some(hook) = AFTER_ASIDE.with(|h| h.borrow_mut().take()) {
+            hook(&aside);
+        }
+    }
+    let now = std::fs::symlink_metadata(&aside).and_then(|m| Ok((std::fs::read(&aside)?, m.modified()?)));
+    if let Ok((bytes, written)) = &now {
+        if *bytes == judged.bytes && *written == judged.written {
+            return match std::fs::remove_file(&aside) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("it was stale, but {} couldn't be deleted ({e}); delete that file by hand", aside.display())),
+            };
+        }
+    }
+    // changed (or unreadable): put it back, never over a lock written meanwhile (a hard link
+    // fails when the path is taken)
+    let back = match std::fs::hard_link(&aside, lock) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&aside);
+            String::new()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => format!(" (a new lock is there now; the old one is kept as {})", aside.display()),
+        Err(e) => format!(" (and it couldn't be put back ({e}): it is kept as {}; rename it back by hand)", aside.display()),
+    };
+    Err(format!("the lock changed while gate checked it, so a Studio may have just opened the file{back}"))
 }
 
 /// Every process as (executable path, command line), from `ps`.
@@ -1033,11 +1093,76 @@ mod tests {
         child.wait().unwrap();
         drop(child); // the last handle: the pid is free
         let lock = write_lock(&dir, pid, &host());
-        assert_eq!(state(&lock), LockState::Stale);
+        assert!(matches!(state(&lock), LockState::Stale(_)));
         let file = dir.join("gate-x.rbxl");
         assert_eq!(clear_stale_lock(&dir, &file), Ok(()));
         assert!(!lock.exists());
         assert_eq!(lock_state(&dir, &file), LockState::Absent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_that_changes_while_judged_is_kept() {
+        let dir = tmp("lockchanged");
+        let mut child = spawn("1");
+        let pid = child.id();
+        child.wait().unwrap();
+        drop(child);
+        let lock = write_lock(&dir, pid, &host());
+        let LockState::Stale(judged) = state(&lock) else { panic!("not stale") };
+        // a Studio opens the file between the verdict and the delete: a new lock, its own pid
+        let fresh = format!("{}\nRobloxStudioBeta\n{}\nd7bf6215-0000-4000-8000-000000000000\n\n", std::process::id(), host());
+        std::fs::write(&lock, &fresh).unwrap();
+        let err = delete_if_unchanged(&lock, &judged).unwrap_err();
+        assert!(err.contains("changed while gate checked it"), "{err}");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), fresh, "the new lock is back in place");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "nothing set aside stays: {left:?}");
+        // the same bytes written again (a new mtime): still not what was judged
+        let f = std::fs::File::options().write(true).open(&lock).unwrap();
+        f.set_modified(judged.written + std::time::Duration::from_secs(5)).unwrap();
+        drop(f);
+        let same_bytes = Judged { bytes: std::fs::read(&lock).unwrap(), written: judged.written };
+        assert!(delete_if_unchanged(&lock, &same_bytes).is_err());
+        assert!(lock.exists());
+        // a Studio rewrites the lock while it is aside, and another writes a new one at its path:
+        // the new one is never overwritten, the changed one is kept aside
+        let LockState::Stale(judged) = ({
+            write_lock(&dir, pid, &host());
+            state(&lock)
+        }) else {
+            panic!("not stale")
+        };
+        let (l2, f2) = (lock.clone(), fresh.clone());
+        AFTER_ASIDE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |aside: &Path| {
+                std::fs::write(aside, "changed").unwrap();
+                std::fs::write(&l2, &f2).unwrap();
+            }))
+        });
+        let err = delete_if_unchanged(&lock, &judged).unwrap_err();
+        assert!(err.contains("changed while gate checked it") && err.contains("a new lock is there now"), "{err}");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), fresh);
+        let aside = PathBuf::from(format!("{}.gate-stale-{}", lock.display(), std::process::id()));
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "changed");
+        std::fs::remove_file(&aside).unwrap();
+        // the whole clear: a Studio writes the lock between gate's verdict and its delete
+        write_lock(&dir, pid, &host());
+        AFTER_ASIDE.with(|h| *h.borrow_mut() = Some(Box::new(|aside: &Path| std::fs::write(aside, "opened").unwrap())));
+        let err = clear_stale_lock(&dir, &dir.join("gate-x.rbxl")).unwrap_err();
+        assert!(err.contains("stays: the lock changed while gate checked it") && err.contains("by hand"), "{err}");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "opened", "put back");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // unchanged: deleted, nothing set aside left
+        let LockState::Stale(judged) = ({
+            write_lock(&dir, pid, &host());
+            state(&lock)
+        }) else {
+            panic!("not stale")
+        };
+        assert_eq!(delete_if_unchanged(&lock, &judged), Ok(()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1049,7 +1174,7 @@ mod tests {
         child.wait().unwrap();
         // `child` still holds its handle, so the process object (and pid) lives on, exited
         let lock = write_lock(&dir, child.id(), &host());
-        assert_eq!(state(&lock), LockState::Stale);
+        assert!(matches!(state(&lock), LockState::Stale(_)));
         drop(child);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1073,7 +1198,7 @@ mod tests {
         let dir = tmp("lockother");
         // this test program is no Studio: the pid was reused
         let lock = write_lock(&dir, std::process::id(), &host());
-        assert_eq!(state(&lock), LockState::Stale);
+        assert!(matches!(state(&lock), LockState::Stale(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1087,7 +1212,7 @@ mod tests {
         let f = std::fs::File::options().write(true).open(&lock).unwrap();
         f.set_modified(started - std::time::Duration::from_secs(60)).unwrap();
         drop(f);
-        assert_eq!(state(&lock), LockState::Stale);
+        assert!(matches!(state(&lock), LockState::Stale(_)));
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1102,7 +1227,7 @@ mod tests {
         let s = state(&lock);
         assert!(matches!(&s, LockState::Held(why) if why.contains(&child.id().to_string())), "{s:?}");
         // the same pid read as another program's: stale
-        assert_eq!(pid_lock_state(&lock, "RobloxStudioBeta.exe", &crate::runner::computer_names()), LockState::Stale);
+        assert!(matches!(pid_lock_state(&lock, "RobloxStudioBeta.exe", &crate::runner::computer_names()), LockState::Stale(_)));
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
