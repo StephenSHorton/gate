@@ -1136,3 +1136,87 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     drop(first);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A Studio lock file as Studio writes it, naming `pid` on this computer.
+#[cfg(windows)]
+fn studio_lock(file: &Path, pid: u32) -> PathBuf {
+    let lock = gate::copies::lock_file(file);
+    let host = gate::runner::computer_names().into_iter().next().unwrap();
+    std::fs::write(&lock, format!("{pid}\nRobloxStudioBeta\n{host}\nd7bf6215-0000-4000-8000-000000000000\n\n")).unwrap();
+    lock
+}
+
+/// The fake started outside gate naming no file (a Studio opened through File > Open).
+#[cfg(windows)]
+fn studio_naming_nothing(sleep_ms: &str) -> Child {
+    use std::os::windows::process::CommandExt;
+    Command::new(fake_studio())
+        .args(["--sleep-ms", sleep_ms])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn up_clears_a_dead_studios_lock_but_refuses_a_live_one() {
+    let home = tmp("uplock");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    std::fs::create_dir_all(&dot).unwrap();
+    std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0}"#).unwrap();
+    let e = register(&c, "lk", Some(&home));
+    let serve = start_serve(&home);
+    // a live Studio whose pid the lock names, written after it started
+    let mut other = studio_naming_nothing("60000");
+    let other_w = Watch::new(other.id());
+    let lock = studio_lock(&e.file, other.id());
+    let (code, v) = serve.gate(&["studio", "up", "lk"]);
+    assert_eq!(code, 1, "{v}");
+    let err = v["error"].as_str().unwrap();
+    assert!(err.contains("another Studio") && err.contains(&format!("pid {}", other.id())), "{v}");
+    assert!(lock.exists(), "a live Studio's lock stays");
+    // it dies without deleting its lock (killed): up clears the lock and starts the copy
+    other.kill().unwrap();
+    assert!(other_w.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    let _ = other.wait();
+    drop(other);
+    let (code, v) = serve.gate(&["studio", "up", "lk"]);
+    assert_eq!(code, 0, "a dead Studio's lock blocked the copy: {v}");
+    assert!(!lock.exists(), "the stale lock is gone");
+    assert_eq!(serve.gate(&["studio", "down", "lk"]).0, 0);
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(windows)]
+#[test]
+fn serve_start_clears_locks_a_killed_serve_left() {
+    let home = tmp("startlock");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    let dead = register(&c, "dead", Some(&home));
+    let live = register(&c, "live", Some(&home));
+    // a Studio that died without a clean exit: its pid is gone
+    let mut gone = studio_naming_nothing("0");
+    let gone_pid = gone.id();
+    gone.wait().unwrap();
+    drop(gone);
+    let dead_lock = studio_lock(&dead.file, gone_pid);
+    // a live Studio (another serve's, or the person's) wrote this one
+    let mut other = studio_naming_nothing("60000");
+    let live_lock = studio_lock(&live.file, other.id());
+    let serve = start_serve(&home);
+    // serve answers requests only once its start (and so the pass) is done
+    let (code, v) = serve.gate(&["copy", "list"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!dead_lock.exists(), "the lock of a dead Studio stayed");
+    assert!(live_lock.exists(), "the lock of a live Studio was deleted");
+    let _ = other.kill();
+    let _ = other.wait();
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&home);
+}

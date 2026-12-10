@@ -385,9 +385,20 @@ impl Copies {
             let Some(entry) = reg.get(id).cloned() else {
                 return Ok(Err(RemoveError::NotFound(format!("no copy {id}. gate copy list shows the copies there are"))));
             };
-            if entry.lock_file().exists() && studio_has_file(&self.home, &entry.file) {
+            // In use: a Studio names the file, or (Windows) the lock names a live Studio that
+            // started before it was written (one opened through File > Open names no file). A
+            // lock gate can't read is still deleted here, as before: only `up` refuses on those.
+            let held = if cfg!(windows) {
+                match lock_state(&self.home, &entry.file) {
+                    LockState::Held(why) => Some(why),
+                    _ => None,
+                }
+            } else {
+                (entry.lock_file().exists() && studio_has_file(&self.home, &entry.file)).then(|| "a Studio names it".to_string())
+            };
+            if let Some(why) = held {
                 return Ok(Err(RemoveError::InUse(format!(
-                    "a Studio still has {} open ({} exists). Close that Studio (one gate didn't start; gate copy rm stops gate's own through serve), then run gate copy rm {id} again",
+                    "a Studio still has {} open ({} exists: {why}). Close that Studio (one gate didn't start; gate copy rm stops gate's own through serve), then run gate copy rm {id} again",
                     entry.file.display(),
                     entry.lock_file().display()
                 ))));
@@ -632,6 +643,129 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// What a copy's `<file>.lock` says about who has the file. Studio writes the lock when it opens
+/// the file and deletes it only on a clean exit, and gate stops Studios by killing them, so a lock
+/// can outlive its Studio.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LockState {
+    /// No lock file.
+    Absent,
+    /// A running Studio has the file: why gate thinks so.
+    Held(String),
+    /// Left by a Studio that is gone: safe to delete.
+    Stale,
+    /// gate can't tell: why. Counts as held where a second Studio would start on the file.
+    Unsure(String),
+}
+
+/// The most a Studio lock file holds (a real one is under 100 bytes).
+const MAX_LOCK_BYTES: u64 = 4096;
+
+/// A Studio lock file's first three lines: `<pid>\n<program name>\n<computer name>\n`, then a
+/// GUID (the same for every lock, so not used). Anything else is an error.
+pub fn parse_lock(bytes: &[u8]) -> Result<(u32, String, String), String> {
+    if bytes.len() as u64 > MAX_LOCK_BYTES {
+        return Err(format!("it is {} bytes, more than a Studio lock holds", bytes.len()));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| "it isn't text".to_string())?;
+    let mut lines = text.lines().map(str::trim);
+    let pid = lines.next().filter(|l| !l.is_empty()).ok_or("it is empty")?;
+    let pid: u32 = pid.parse().map_err(|_| format!("its first line {pid:?} isn't a process id"))?;
+    let name = lines.next().filter(|l| !l.is_empty()).ok_or("it names no program")?;
+    let host = lines.next().filter(|l| !l.is_empty()).ok_or("it names no computer")?;
+    Ok((pid, name.to_string(), host.to_string()))
+}
+
+/// What `file`'s lock says (see [`LockState`]). A Studio that names the file on its command line
+/// holds it ([`studio_has_file`]). On Windows the lock's own pid is checked too: [`LockState::Stale`]
+/// only when the lock is this computer's and its process is gone, has exited, is another program
+/// (the pid was reused), or started after the lock was written. Anything gate can't read is
+/// `Unsure`. Off Windows a lock no Studio names is `Unsure` (macOS has `gate_mac::file_lock`).
+pub fn lock_state(home: &Path, file: &Path) -> LockState {
+    let lock = lock_file(file);
+    match std::fs::symlink_metadata(&lock) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LockState::Absent,
+        Err(e) => return LockState::Unsure(format!("couldn't read it: {e}")),
+        Ok(_) => {}
+    }
+    if studio_has_file(home, file) {
+        return LockState::Held("a running Studio names the file on its command line".into());
+    }
+    #[cfg(windows)]
+    {
+        let fake = std::env::var_os(crate::studios::STUDIO_EXE_ENV)
+            .filter(|v| !v.is_empty())
+            .and_then(|v| PathBuf::from(v).file_name().map(|n| n.to_string_lossy().into_owned()));
+        let exe = fake.unwrap_or_else(|| crate::runner::STUDIO_PROCESS.to_string());
+        pid_lock_state(&lock, &exe, &crate::runner::computer_names())
+    }
+    #[cfg(not(windows))]
+    LockState::Unsure("no Studio names the file, and gate checks a lock's process only on Windows".into())
+}
+
+/// The Windows half of [`lock_state`], after the command-line check: the lock's own pid, for a
+/// Studio program named `exe` on a computer called one of `hosts`.
+#[cfg(windows)]
+fn pid_lock_state(lock: &Path, exe: &str, hosts: &[String]) -> LockState {
+    use crate::runner::PidProbe;
+    let meta = match std::fs::symlink_metadata(lock) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LockState::Absent,
+        Err(e) => return LockState::Unsure(format!("couldn't read it: {e}")),
+    };
+    if !meta.is_file() {
+        return LockState::Unsure("it isn't a plain file".into());
+    }
+    if meta.len() > MAX_LOCK_BYTES {
+        return LockState::Unsure(format!("it is {} bytes, more than a Studio lock holds", meta.len()));
+    }
+    let Ok(written) = meta.modified() else { return LockState::Unsure("couldn't read when it was written".into()) };
+    let bytes = match std::fs::read(lock) {
+        Ok(b) => b,
+        Err(e) => return LockState::Unsure(format!("couldn't read it: {e}")),
+    };
+    let (pid, _, host) = match parse_lock(&bytes) {
+        Ok(l) => l,
+        Err(why) => return LockState::Unsure(format!("it isn't a Studio lock gate can read ({why})")),
+    };
+    if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+        return LockState::Unsure(format!("it was written on computer {host}, not this one"));
+    }
+    match crate::runner::probe_pid(pid) {
+        // gone, or exited: the Studio that wrote it is dead
+        PidProbe::Gone | PidProbe::Exited => {}
+        PidProbe::Unknown(why) => return LockState::Unsure(why),
+        PidProbe::Alive { image, started } => {
+            let is_studio = image.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(exe));
+            // Studio starts, then writes its lock: a Studio that started after the lock was
+            // written got a reused pid (2 s for the clocks' rounding).
+            if is_studio && started <= written + std::time::Duration::from_secs(2) {
+                return LockState::Held(format!("Studio pid {pid} is running and wrote it"));
+            }
+        }
+    }
+    LockState::Stale
+}
+
+/// Deletes `file`'s lock when it is [`LockState::Stale`]. Ok when there is no lock (any more);
+/// else why it stays, naming the lock and what to do.
+pub fn clear_stale_lock(home: &Path, file: &Path) -> Result<(), String> {
+    let lock = lock_file(file);
+    let why = match lock_state(home, file) {
+        LockState::Absent => return Ok(()),
+        LockState::Stale => match std::fs::remove_file(&lock) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => format!("it looks stale but couldn't be deleted ({e}), so something still has it"),
+        },
+        LockState::Held(why) | LockState::Unsure(why) => why,
+    };
+    Err(format!(
+        "{} stays: {why}. Close that Studio, or delete the lock by hand if you are sure no Studio has the file",
+        lock.display()
+    ))
+}
+
 /// Every process as (executable path, command line), from `ps`.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn unix_processes() -> Result<Vec<(String, String)>, String> {
@@ -658,15 +792,20 @@ fn unix_processes() -> Result<Vec<(String, String)>, String> {
 }
 
 #[cfg(test)]
+fn tests_tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("gate-copies-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("gate-copies-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        super::tests_tmp(name)
     }
 
     #[test]
@@ -822,5 +961,150 @@ mod tests {
         assert_eq!(b.version, None);
         assert!(c.version_index(1).is_empty());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn lock_parse_reads_pid_name_and_host() {
+        let real = b"74296\nRobloxStudioBeta\nDESKTOP-STEPHEN\nd7bf6215-0000-4000-8000-000000000000\n\n";
+        assert_eq!(parse_lock(real).unwrap(), (74296, "RobloxStudioBeta".to_string(), "DESKTOP-STEPHEN".to_string()));
+        assert_eq!(parse_lock(b"7\r\nRobloxStudioBeta\r\nPC\r\n").unwrap().0, 7, "CRLF lines read too");
+        for bad in [&b""[..], b"\n\n", b"x\nRobloxStudioBeta\nPC\n", b"-1\nRobloxStudioBeta\nPC\n", b"5\n", b"5\nRobloxStudioBeta\n", b"\xff\xfe"] {
+            assert!(parse_lock(bad).is_err(), "{bad:?}");
+        }
+        let mut big = b"5\nRobloxStudioBeta\nPC\n".to_vec();
+        big.resize(MAX_LOCK_BYTES as usize + 1, b'x');
+        assert!(parse_lock(&big).is_err());
+        // the same through the file: Unsure, never Stale
+        #[cfg(windows)]
+        {
+            let dir = tmp("lockparse");
+            let lock = dir.join("gate-x.rbxl.lock");
+            for bad in [&b""[..], b"x\nRobloxStudioBeta\nPC\n", &big[..]] {
+                std::fs::write(&lock, bad).unwrap();
+                assert!(matches!(pid_lock_state(&lock, "RobloxStudioBeta.exe", &crate::runner::computer_names()), LockState::Unsure(_)), "{:?}", &bad[..bad.len().min(20)]);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // The Windows lock checks with real processes: `ping` to 127.0.0.1 stands in for a Studio (no
+    // window, no sound, nothing outside this PC), its program name passed as the Studio's.
+
+    #[cfg(windows)]
+    const PING: &str = "PING.EXE";
+
+    #[cfg(windows)]
+    fn spawn(count: &str) -> std::process::Child {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        Command::new("ping")
+            .args(["-n", count, "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    fn host() -> String {
+        crate::runner::computer_names().into_iter().next().expect("this computer's name")
+    }
+
+    #[cfg(windows)]
+    fn write_lock(dir: &Path, pid: u32, host: &str) -> PathBuf {
+        let lock = dir.join("gate-x.rbxl.lock");
+        std::fs::write(&lock, format!("{pid}\nRobloxStudioBeta\n{host}\nd7bf6215-0000-4000-8000-000000000000\n\n")).unwrap();
+        lock
+    }
+
+    #[cfg(windows)]
+    fn state(lock: &Path) -> LockState {
+        pid_lock_state(lock, PING, &crate::runner::computer_names())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_whose_pid_is_dead_is_cleared() {
+        let dir = tmp("lockdead");
+        let mut child = spawn("1");
+        let pid = child.id();
+        child.wait().unwrap();
+        drop(child); // the last handle: the pid is free
+        let lock = write_lock(&dir, pid, &host());
+        assert_eq!(state(&lock), LockState::Stale);
+        let file = dir.join("gate-x.rbxl");
+        assert_eq!(clear_stale_lock(&dir, &file), Ok(()));
+        assert!(!lock.exists());
+        assert_eq!(lock_state(&dir, &file), LockState::Absent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_whose_process_exited_but_is_still_open_counts_dead() {
+        let dir = tmp("lockexited");
+        let mut child = spawn("1");
+        child.wait().unwrap();
+        // `child` still holds its handle, so the process object (and pid) lives on, exited
+        let lock = write_lock(&dir, child.id(), &host());
+        assert_eq!(state(&lock), LockState::Stale);
+        drop(child);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_from_another_host_is_kept() {
+        let dir = tmp("lockhost");
+        let lock = write_lock(&dir, std::process::id(), "SOME-OTHER-PC-0");
+        assert!(matches!(state(&lock), LockState::Unsure(why) if why.contains("SOME-OTHER-PC-0")));
+        let file = dir.join("gate-x.rbxl");
+        let err = clear_stale_lock(&dir, &file).unwrap_err();
+        assert!(err.contains("SOME-OTHER-PC-0") && err.contains("by hand"), "{err}");
+        assert!(lock.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_whose_pid_is_another_exe_is_cleared() {
+        let dir = tmp("lockother");
+        // this test program is no Studio: the pid was reused
+        let lock = write_lock(&dir, std::process::id(), &host());
+        assert_eq!(state(&lock), LockState::Stale);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_whose_studio_started_after_it_is_cleared() {
+        let dir = tmp("lockafter");
+        let mut child = spawn("60");
+        let lock = write_lock(&dir, child.id(), &host());
+        let started = crate::runner::process_created(child.id()).unwrap();
+        let f = std::fs::File::options().write(true).open(&lock).unwrap();
+        f.set_modified(started - std::time::Duration::from_secs(60)).unwrap();
+        drop(f);
+        assert_eq!(state(&lock), LockState::Stale);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_naming_a_live_studio_started_before_it_is_held() {
+        let dir = tmp("lockheld");
+        let mut child = spawn("60");
+        let lock = write_lock(&dir, child.id(), &host());
+        let s = state(&lock);
+        assert!(matches!(&s, LockState::Held(why) if why.contains(&child.id().to_string())), "{s:?}");
+        // the same pid read as another program's: stale
+        assert_eq!(pid_lock_state(&lock, "RobloxStudioBeta.exe", &crate::runner::computer_names()), LockState::Stale);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

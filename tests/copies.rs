@@ -197,6 +197,39 @@ fn copy_carries_the_marker_and_nothing_else_changes() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A Studio opened through File > Open names no file on its command line, but the lock names its
+/// pid: `copy rm` is refused while it runs and works once it is gone.
+#[cfg(windows)]
+#[test]
+fn rm_refuses_a_lock_whose_pid_is_a_live_studio_not_naming_the_file() {
+    use std::os::windows::process::CommandExt;
+    let home = tmp("rmpid");
+    let c = Copies::new(&home.join(".gate"));
+    let base = base_of(&c, 5, &fixture());
+    let req = NewCopy { id: Some("held".into()), default_id: "x".into(), place: 5, worktree: Some(home.clone()), commit: None, project: None };
+    let a = c.create(&req, &base).unwrap();
+    let mut studio = Command::new(fake_studio())
+        .args(["--sleep-ms", "60000"])
+        .stdin(std::process::Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn()
+        .unwrap();
+    let host = gate::runner::computer_names().into_iter().next().unwrap();
+    // written after the Studio started, as Studio writes its own
+    std::fs::write(a.lock_file(), format!("{}\nRobloxStudioBeta\n{host}\nd7bf6215-0000-4000-8000-000000000000\n\n", studio.id())).unwrap();
+    let (code, v) = gate(&home, &home, &["copy", "rm", "held", "--json"]);
+    assert_eq!(code, 1, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("Studio still has") && e.contains(&format!("pid {}", studio.id())), "{v}");
+    assert!(a.file.exists());
+    studio.kill().unwrap();
+    studio.wait().unwrap();
+    let (code, v) = gate(&home, &home, &["copy", "rm", "held", "--json"]);
+    assert_eq!((code, &v["removed"]), (0, &Value::Bool(true)), "{v}");
+    assert!(!a.lock_file().exists() && !c.dir("held").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn copy_new_says_which_place_to_pass() {
     let home = tmp("which");
