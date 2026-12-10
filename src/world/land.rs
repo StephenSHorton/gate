@@ -469,8 +469,8 @@ fn says<'a>(source: &'a str, word: &'a str, lua: bool) -> impl Iterator<Item = &
 }
 
 /// The byte ranges of `source`'s comments, in one scan that steps over strings: Luau `--` to the
-/// line's end and `--[[ ]]` (any `=` level), TypeScript `//` and `/* */`. Unsure spots (a regex
-/// literal, a template's `${}`) at worst leave a comment counted, which only makes gate unsure.
+/// line's end and `--[[ ]]` (any `=` level), TypeScript `//` and `/* */`. Where it loses track of
+/// a string it stops, so later comments count as code: that only makes gate unsure, never sure.
 fn comments(source: &str, lua: bool) -> Vec<std::ops::Range<usize>> {
     let b = source.as_bytes();
     let line_end = |from: usize| b[from..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| from + n);
@@ -479,11 +479,29 @@ fn comments(source: &str, lua: bool) -> Vec<std::ops::Range<usize>> {
     while i < b.len() {
         match b[i] {
             q @ (b'"' | b'\'' | b'`') => {
+                // a string the scan can't follow to its end on its line (a template's `${}`, a
+                // line continuation, Luau's `\z`, no close at all): stop here, so every later
+                // comment counts as code, which only leaves gate unsure
                 i += 1;
-                while i < b.len() && b[i] != q && (q == b'`' || b[i] != b'\n') {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
+                loop {
+                    let Some(&c) = b.get(i) else { return out };
+                    let next = b.get(i + 1).copied();
+                    if c == q {
+                        i += 1;
+                        break;
+                    }
+                    if (c == b'\n' && q != b'`') || (q == b'`' && c == b'$' && next == Some(b'{')) {
+                        return out;
+                    }
+                    if c == b'\\' {
+                        if matches!(next, None | Some(b'\r' | b'\n')) || (lua && next == Some(b'z')) {
+                            return out;
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 }
-                i += 1;
             }
             b'-' if lua && b.get(i + 1) == Some(&b'-') => {
                 let start = i;
@@ -1248,6 +1266,13 @@ mod tests {
         assert!(!is("const A = { Icon: \"rbxassetid://1\", Thickness: 3 }; const B = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
         assert!(!is("for (let i = 9; i > 0; i--) { x = { Thickness: 3 } } const A = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
         assert!(!lua("local s = [[ -- ]] local P = { Thickness = 3 }\nlocal A = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        // a string it can't follow stops the scan: later comments count as code
+        assert!(!is("const A = { Image: `${hd ? `rbxassetid://${HD}` : \"\"}`, Thickness: 3 };\nconst B = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
+        assert!(!lua("local d = \"rack \\z\n    shelves\" local SEP, A = \"--\", { Thickness = 3 }\nlocal B = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        assert!(!is("const d = \"a\\\r\nb\"; const S = \"//\", A = { Thickness: 3 };\nconst B = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
+        assert!(!is("const d = \"never closed\nconst S = \"//\", A = { Thickness: 3 };\nconst B = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
+        // one that closes doesn't
+        assert!(is("const d = \"a//b\";\n// Thickness: 3\nconst B = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
     }
 
 
