@@ -271,6 +271,33 @@ fn subtree(dom: &WeakDom, r: Ref) -> Vec<Ref> {
     out
 }
 
+/// The plugin's `weldedLoose`: taking `r` out and back could let Studio settle a part (an
+/// unanchored part in it that an enabled joint anywhere joins, or an enabled joint in it holding
+/// an unanchored part). Studio's defaults: `Enabled` on, `Anchored` off.
+fn welded_loose(dom: &WeakDom, r: Ref) -> bool {
+    const PARTS: &[&str] = &["Part", "WedgePart", "CornerWedgePart", "TrussPart", "MeshPart", "UnionOperation", "SpawnLocation", "Seat"];
+    const JOINTS: &[&str] = &["Weld", "WeldConstraint", "RigidConstraint", "Motor6D", "ManualWeld", "Snap", "Glue"];
+    let loose = |x: &Ref| {
+        dom.get_by_ref(*x)
+            .is_some_and(|i| PARTS.contains(&i.class.as_str()) && !matches!(i.properties.get(&ustr("Anchored")), Some(Variant::Bool(true))))
+    };
+    let inside = subtree(dom, r);
+    subtree(dom, dom.root_ref()).into_iter().any(|j| {
+        let i = dom.get_by_ref(j).unwrap();
+        if !JOINTS.contains(&i.class.as_str()) || matches!(i.properties.get(&ustr("Enabled")), Some(Variant::Bool(false))) {
+            return false;
+        }
+        let ends: Vec<Ref> = ["Part0", "Part1", "Attachment0", "Attachment1"]
+            .iter()
+            .filter_map(|k| match i.properties.get(&ustr(k)) {
+                Some(Variant::Ref(t)) if t.is_some() => dom.get_by_ref(*t).map(|e| if e.class.as_str() == "Attachment" { e.parent() } else { *t }),
+                _ => None,
+            })
+            .collect();
+        (inside.contains(&j) && ends.iter().any(loose)) || ends.iter().any(|e| inside.contains(e) && loose(e))
+    })
+}
+
 /// The plugin's `DERIVED` rule: a `GeneratedFolder` right under a `ProceduralModel`.
 fn derived_root(dom: &WeakDom, r: Ref) -> bool {
     let i = dom.get_by_ref(r).unwrap();
@@ -989,6 +1016,8 @@ impl Place {
             let resolve = |g: &str| live.get(g).copied();
             let gid = op["gid"].as_str().unwrap_or("");
             let inst = live.get(gid).copied();
+            // an op done by leaving things as they are on purpose (as the plugin's `skipped`)
+            let mut skipped: Option<&str> = None;
             let res: Result<(), String> = (|| {
                 match op["op"].as_str().unwrap() {
                     "pair" => {
@@ -1128,7 +1157,8 @@ impl Place {
                         let inst = inst.ok_or("missing")?;
                         let list = |k: &str| -> Vec<String> { op[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() };
                         let (want, expect) = (list("children"), list("expect"));
-                        let kids = self.dom.get_by_ref(inst).unwrap().children().to_vec();
+                        // (a generated subtree is the generator's: never moved)
+                        let kids: Vec<Ref> = self.dom.get_by_ref(inst).unwrap().children().iter().copied().filter(|c| !derived_root(&self.dom, *c)).collect();
                         let named = |c: &Ref| gid_of(&self.dom, *c).filter(|g| expect.contains(g));
                         if kids.iter().filter_map(named).collect::<Vec<_>>() != expect {
                             return Err("its children were reordered meanwhile".into());
@@ -1144,7 +1174,19 @@ impl Place {
                                 None => *c,
                             })
                             .collect();
-                        for c in order {
+                        // as the plugin: only those past the longest start already in order move,
+                        // and none when one of them is welded to an unanchored part
+                        let mut kept = 0;
+                        for c in &kids {
+                            if order.get(kept) == Some(c) {
+                                kept += 1;
+                            }
+                        }
+                        if order[kept..].iter().any(|c| welded_loose(&self.dom, *c)) {
+                            skipped = Some("welded unanchored parts; child order left as is");
+                            return Ok(());
+                        }
+                        for c in order.into_iter().skip(kept) {
                             self.dom.transfer_within(c, inst);
                         }
                     }
@@ -1153,6 +1195,7 @@ impl Place {
                 Ok(())
             })();
             results.push(match res {
+                Ok(()) if skipped.is_some() => json!({"ok": true, "skipped": skipped}),
                 Ok(()) => json!({"ok": true}),
                 Err(e) => json!({"ok": false, "reason": e}),
             });
@@ -3222,6 +3265,44 @@ fn a_land_that_replaces_leaves_live_in_mains_child_order() {
     let (code, v, _) = cli(&r, &repo, &["world", "pull", "shelf"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
     assert_eq!(git(&repo, &["status", "--porcelain"]).trim(), "");
+}
+
+#[test]
+fn a_skipped_order_op_lands_with_a_warning() {
+    let home = temp_home("land-order-welded");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    {
+        // C unanchored and welded to A: taking C out and back would let Studio move it
+        let mut p = copy.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        let a = p.dom.insert(shelf, part("A", [0.0, 8.0, 0.0], [10, 20, 30]));
+        p.dom.insert(shelf, part("B", [1.0, 8.0, 0.0], [10, 20, 30]));
+        let c = p.dom.insert(shelf, part("C", [2.0, 8.0, 0.0], [10, 20, 30]).with_property("Anchored", false));
+        p.dom.insert(c, InstanceBuilder::new("WeldConstraint").with_name("Weld").with_property("Part0", c).with_property("Part1", a));
+    }
+    pull_and_commit(&r, &repo, "parts");
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+    assert_eq!(shelf_names(&shared), ["Generated", "Sign", "A", "B", "C"]);
+    // a replace puts B last; putting it back would move C, so the order stays as it is
+    {
+        let mut p = copy.lock().unwrap();
+        let b = p.at("Workspace.Shelf.B");
+        p.dom.get_by_ref_mut(b).unwrap().class = ustr("WedgePart");
+    }
+    pull_and_commit(&r, &repo, "wedge");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let u = unit_state(&v, "shelf");
+    assert_eq!((code, u["state"].as_str(), u["applied"].as_u64()), (0, Some("merged"), Some(2)), "{v}");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("shelf: main's child order under Shelf wasn't put back (welded unanchored parts; child order left as is)"), "{v}");
+    assert_eq!(shelf_names(&shared), ["Generated", "Sign", "A", "C", "B"], "nothing moved but the replace");
+    let p = shared.lock().unwrap();
+    assert_eq!(p.dom.get_by_ref(p.at("Workspace.Shelf.B")).unwrap().class.as_str(), "WedgePart");
 }
 
 #[test]

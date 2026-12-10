@@ -85,6 +85,55 @@ do
 	r = applyWorldOps(shelf, { order("shelf", { "y", "x" }, { "x", "y" }) }, nil, true, nil)
 	check(r[1].ok == true and names(shelf) == "Generated,Y,X" and not genMoved, "order: the GeneratedFolder stays (" .. names(shelf) .. ")")
 	ON_PARENT = nil
+
+	-- Taking a part out of the DataModel and back re-activates its joints, and Studio may settle an
+	-- unanchored welded part a little away: such an order is left as it is (done, reported skipped)
+	local function rig(name, anchored)
+		local m = make("WorldModel", name, WS, nil, { GateId = name })
+		local parts = {}
+		for _, n in { "B", "C", "A" } do
+			parts[n] = make("Part", n, m, { Anchored = anchored }, { GateId = string.lower(n) })
+		end
+		return m, parts
+	end
+	local function applyTo(m, ops)
+		return applyWorldOps(m, ops, nil, true, nil)
+	end
+	ON_PARENT = function()
+		moves += 1
+	end
+
+	-- a weld in A (which stays) joins B (which would move), unanchored
+	local loose, lp = rig("loose", false)
+	make("WeldConstraint", "Weld", lp.A, { Part0 = lp.A, Part1 = lp.B })
+	moves = 0
+	r = applyTo(loose, { order("loose", { "a", "b", "c" }, { "b", "c", "a" }) })
+	check(r[1].ok == true and r[1].skipped == "welded unanchored parts; child order left as is", "order: welded unanchored parts are skipped (" .. tostring(r[1].skipped) .. ")")
+	check(moves == 0 and names(loose) == "B,C,A", "order: nothing moved (" .. names(loose) .. ")")
+
+	-- a moved child holds an enabled weld to an unanchored part that stays
+	local holds, hp = rig("holds", true)
+	hp.A.Anchored = false
+	make("WeldConstraint", "Weld", hp.C, { Part0 = hp.C, Part1 = hp.A })
+	moves = 0
+	r = applyTo(holds, { order("holds", { "a", "b", "c" }, { "b", "c", "a" }) })
+	check(r[1].ok == true and r[1].skipped ~= nil and moves == 0 and names(holds) == "B,C,A", "order: a moved child holding a weld to an unanchored part is skipped (" .. names(holds) .. ")")
+
+	-- anchored welded parts: reordered, and only the children that must move
+	local fixed, fp = rig("fixed", true)
+	make("WeldConstraint", "Weld", fp.A, { Part0 = fp.A, Part1 = fp.B })
+	moves = 0
+	r = applyTo(fixed, { order("fixed", { "a", "b", "c" }, { "b", "c", "a" }) })
+	check(r[1].ok == true and r[1].skipped == nil, "order: anchored welded parts are reordered (" .. tostring(r[1].skipped) .. ")")
+	check(names(fixed) == "A,B,C" and moves == 4, "order: only B and C moved, A stayed (" .. names(fixed) .. ", " .. moves .. " parent writes)")
+
+	-- a disabled weld doesn't stop it
+	local off, op = rig("off", false)
+	local w = make("WeldConstraint", "Weld", op.A, { Part0 = op.A, Part1 = op.B })
+	w.Enabled = false
+	r = applyTo(off, { order("off", { "a", "b", "c" }, { "b", "c", "a" }) })
+	check(r[1].ok == true and r[1].skipped == nil and names(off) == "A,B,C", "order: a disabled weld doesn't stop it (" .. names(off) .. ")")
+	ON_PARENT = nil
 end
 
 if FAILS > 0 then

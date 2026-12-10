@@ -106,6 +106,27 @@ function methods:GetDescendants()
 	walk(self)
 	return out
 end
+-- (BasePart:GetJoints) the joints and constraints in the whole tree that hold this part or an
+-- attachment of it, on or off
+function methods:GetJoints()
+	local top = self
+	while rawget(top, "_parent") do
+		top = rawget(top, "_parent")
+	end
+	local out = {}
+	for _, d in top:GetDescendants() do
+		if d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint") then
+			for _, k in { "Part0", "Part1", "Attachment0", "Attachment1" } do
+				local v = d._props[k]
+				if v ~= nil and (v == self or (type(v) == "table" and rawget(v, "_parent") == self)) then
+					table.insert(out, d)
+					break
+				end
+			end
+		end
+	end
+	return out
+end
 function methods:FindFirstChild(name)
 	for _, c in self._children do
 		if c.Name == name then

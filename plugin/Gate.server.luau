@@ -2618,12 +2618,86 @@ local function pivotWrites(model: any, to: CFrame): { any }
 	return writes
 end
 
+local function isJoint(d: Instance): boolean
+	return d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint")
+end
+
+-- Whether `j` (a joint or constraint) is on and holds an unanchored part at either end. Unsure
+-- (a property that doesn't read) is yes.
+local function holdsLoosePart(j: Instance): boolean
+	local okE, enabled = pcall(function()
+		return (j :: any).Enabled
+	end)
+	if okE and enabled == false then
+		return false
+	end
+	for prop in JOINT_REFS do
+		local ok, v = pcall(function()
+			return (j :: any)[prop]
+		end)
+		if ok and typeof(v) == "Instance" then
+			local p = if v:IsA("Attachment") then v.Parent else v
+			if p and p:IsA("BasePart") then
+				local okA, anchored = pcall(function()
+					return (p :: any).Anchored
+				end)
+				if not okA or anchored ~= true then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- Whether taking `c` out of the DataModel and back could make Studio settle a part: an
+-- unanchored part in it that an enabled joint joins (wherever the joint is), or an enabled joint
+-- in it that holds an unanchored part. Studio re-activates such a joint when it comes back and
+-- may put the part up to about 2.5e-4 studs away, which gate's exact compares read as a person's
+-- edit. Unsure is yes.
+local function weldedLoose(c: Instance): boolean
+	local all = c:GetDescendants()
+	table.insert(all, c)
+	for _, d in all do
+		if isJoint(d) then
+			if holdsLoosePart(d) then
+				return true
+			end
+		elseif d:IsA("BasePart") then
+			local okA, anchored = pcall(function()
+				return (d :: any).Anchored
+			end)
+			if not okA then
+				return true
+			end
+			if anchored ~= true then
+				local ok, joints = pcall(function()
+					return (d :: any):GetJoints()
+				end)
+				if not ok or type(joints) ~= "table" then
+					return true
+				end
+				for _, j in joints do
+					local okE, enabled = pcall(function()
+						return (j :: any).Enabled
+					end)
+					if not okE or enabled ~= false then
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
 -- An `order` op: `parent`'s children named in `op.expect` (by GateId, in the order they are now)
 -- put in the order of `op.children` (the same ids), in the slots those ids hold now. The rest (a
--- person's instance without an id, what a generator made) stay where they are. Nil when done,
--- else why not; nothing moves then. gate plans it three-way (src/world/merge.rs plan_order), so
--- it never undoes a person's reorder: anything else that moved the children since fails it.
-local function orderChildren(parent: Instance, op: any): string?
+-- person's instance without an id, what a generator made) stay where they are. Returns why not
+-- (nothing moves then), else nil and, when it left the order as it is on purpose, why (the op
+-- counts as done). gate plans it three-way (src/world/merge.rs plan_order), so it never undoes a
+-- person's reorder: anything else that moved the children since fails it.
+local function orderChildren(parent: Instance, op: any): (string?, string?)
 	local want, expect = op.children, op.expect
 	if type(want) ~= "table" or type(expect) ~= "table" or #want ~= #expect then
 		return "the order op lists no children"
@@ -2666,15 +2740,23 @@ local function orderChildren(parent: Instance, op: any): string?
 			table.insert(final, c)
 		end
 	end
-	local first = nil
-	for n, c in kids do
-		if final[n] ~= c then
-			first = n
-			break
+	-- A re-parent puts a child last, so the children that stay are the longest start of `final`
+	-- already in that order among `kids`; the rest go out and back in, in order.
+	local kept = 0
+	for _, c in kids do
+		if final[kept + 1] == c then
+			kept += 1
 		end
 	end
-	if not first then
+	if kept == #final then
 		return nil
+	end
+	-- out of the DataModel and back re-activates a joint: with an unanchored part in it, Studio
+	-- may settle that part a little away, which reads as a person's edit. Then the order stays.
+	for n = kept + 1, #final do
+		if weldedLoose(final[n]) then
+			return nil, "welded unanchored parts; child order left as is"
+		end
 	end
 	-- a Model's PrimaryPart is cleared when its part leaves the model, even for a moment
 	local primaries = {}
@@ -2689,8 +2771,7 @@ local function orderChildren(parent: Instance, op: any): string?
 		end
 		a = here.Parent
 	end
-	-- out and back in, in order, from the first that differs: each goes last
-	for n = first, #final do
+	for n = kept + 1, #final do
 		local c = final[n]
 		c.Parent = nil
 		c.Parent = parent
@@ -2703,10 +2784,6 @@ local function orderChildren(parent: Instance, op: any): string?
 		end)
 	end
 	return nil
-end
-
-local function isJoint(d: Instance): boolean
-	return d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint")
 end
 
 -- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes,
@@ -2896,7 +2973,7 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		end
 		return why
 	end
-	local function one(op: any): string?
+	local function one(op: any): (string?, string?)
 		local kind = op.op
 		local inst = live[op.gid]
 		if kind == "pair" then
@@ -3041,12 +3118,13 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		end
 		return nil
 	end
+	-- `skipped`: done by leaving things as they are on purpose (an order op), and why
 	local function run(i: number, op: any)
-		local ok, why = pcall(one, op)
+		local ok, why, skipped = pcall(one, op)
 		if not ok then
 			why = "error: " .. cleanMessage(why)
 		end
-		results[i] = if why then { ok = false, reason = why } else { ok = true }
+		results[i] = if why then { ok = false, reason = why } else { ok = true, skipped = skipped }
 	end
 	local assembly, deletes, plain, orders = {}, {}, {}, {}
 	for i, op in ops do

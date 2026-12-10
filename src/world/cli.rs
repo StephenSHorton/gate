@@ -737,6 +737,9 @@ pub(crate) struct Applied {
     /// Shared place: attribute removals the plugin ran after the references (`afterRefs` ops,
     /// result `late`) and applied, as `(gid, name)`: `now` was taken before them.
     pub late: Vec<(String, String)>,
+    /// Ops the plugin counted as done by leaving things as they are on purpose (an `order` op
+    /// over welded unanchored parts), in words naming the parent.
+    pub skipped: Vec<String>,
 }
 
 fn apply(port: u16, copy: &str, work: &[Work]) -> Result<BTreeMap<String, Applied>, String> {
@@ -772,10 +775,19 @@ pub(crate) fn apply_job(port: u16, target: &Value, kind: &str, work: &[Work]) ->
         let mut failed = vec![];
         let mut applied = 0;
         let mut late = vec![];
+        let mut skipped = vec![];
         for (i, x) in r["results"].as_array().into_iter().flatten().enumerate() {
             if x["ok"] == true {
                 applied += 1;
                 let op = ops.get(i).unwrap_or(&Value::Null);
+                if let Some(why) = x["skipped"].as_str() {
+                    let path = op["path"].as_str().or(op["gid"].as_str()).unwrap_or("?");
+                    skipped.push(if op["op"] == "order" {
+                        format!("main's child order under {path} wasn't put back ({why}): taking those parts out and back in would let Studio move them a little. Put the order right in Studio if it matters")
+                    } else {
+                        format!("{} left as it is ({why})", op_words(op))
+                    });
+                }
                 if x["late"] == true && op["op"] == "attr" && op["afterRefs"] == true {
                     late.push((op["gid"].as_str().unwrap_or("").to_string(), op["name"].as_str().unwrap_or("").to_string()));
                 }
@@ -803,7 +815,7 @@ pub(crate) fn apply_job(port: u16, target: &Value, kind: &str, work: &[Work]) ->
         let refs = r.get("refs").filter(|v| v.is_array()).and_then(|v| serde_json::from_value(v.clone()).ok());
         let ref_warnings = r["refWarnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
         let ref_contended = r["refsContended"].as_array().cloned().unwrap_or_default();
-        out.insert(id, Applied { applied, failed, after, fp: r["fp"].as_str().map(String::from), error, written, ref_warnings, now, refs, ref_contended, late });
+        out.insert(id, Applied { applied, failed, after, fp: r["fp"].as_str().map(String::from), error, written, ref_warnings, now, refs, ref_contended, late, skipped });
     }
     Ok(out)
 }

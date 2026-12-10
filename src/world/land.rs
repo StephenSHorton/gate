@@ -1148,7 +1148,7 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                     out.units.push(v);
                     continue;
                 };
-                for w in &a.ref_warnings {
+                for w in a.ref_warnings.iter().chain(&a.skipped) {
                     out.warnings.push(format!("{id}: {w}"));
                 }
                 if let Some(e) = &a.error {
