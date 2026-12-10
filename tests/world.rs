@@ -2752,6 +2752,73 @@ fn children_named(p: &Mutex<Place>, path: &str, name: &str) -> Vec<Ref> {
     p.dom.get_by_ref(at).unwrap().children().iter().copied().filter(|c| p.dom.get_by_ref(*c).unwrap().name == name).collect()
 }
 
+/// A copy holding Workspace.Crate (a box welded to the dock's post, a lid) pulled into a
+/// committed `world/units/crate.rbxm`, with its joints sidecar.
+fn pulled_crate(home: &Path) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
+    let (repo, project) = land_repo(home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let r = start(home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = copy.lock().unwrap();
+        build_dock(&mut p);
+        let ws = p.at("Workspace");
+        let crate_ = p.dom.insert(ws, InstanceBuilder::new("Model").with_name("Crate"));
+        build_crate_children(&mut p, crate_, [150, 90, 30]);
+    }
+    let pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Crate"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "crate"]);
+    (repo, r, copy, pa)
+}
+
+/// Puts the crate's box after its lid in the copy (as a replace in the place it came from does).
+fn box_last(copy: &Mutex<Place>) {
+    let mut p = copy.lock().unwrap();
+    let (b, crate_) = (p.at("Workspace.Crate.Box"), p.at("Workspace.Crate"));
+    p.dom.transfer_within(b, crate_);
+}
+
+#[test]
+fn a_pull_whose_only_change_is_child_order_keeps_the_file() {
+    let home = temp_home("pull-order");
+    let (repo, r, copy, _pa) = pulled_crate(&home);
+    let file = repo.join("world/units/crate.rbxm");
+    let joints_file = repo.join("world/units/crate.joints.json");
+    let (bytes, joints) = (std::fs::read(&file).unwrap(), std::fs::read(&joints_file).unwrap());
+    box_last(&copy);
+    // the sidecar is gone from the worktree: the pull still writes it
+    std::fs::remove_file(&joints_file).unwrap();
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "crate"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(state_of(&v, "crate"), "unchanged", "{v}");
+    assert_eq!(units(&v)[0]["changes"], json!(["Crate: children in another order"]), "{v}");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "the file keeps its bytes");
+    assert_eq!(std::fs::read(&joints_file).unwrap(), joints, "the joints are saved");
+    assert!(v["warnings"].to_string().contains("crate: the copy holds Crate's children in another order than the file"), "{v}");
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "", "{v}");
+}
+
+#[test]
+fn a_pull_with_order_and_a_real_change_writes_the_file() {
+    let home = temp_home("pull-order-change");
+    let (repo, r, copy, _pa) = pulled_crate(&home);
+    let file = repo.join("world/units/crate.rbxm");
+    let bytes = std::fs::read(&file).unwrap();
+    box_last(&copy);
+    copy.lock().unwrap().set("Workspace.Crate.Lid", "Anchored", Variant::Bool(false));
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "crate"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(state_of(&v, "crate"), "pulled", "{v}");
+    let changes = units(&v)[0]["changes"].to_string();
+    assert!(changes.contains("Crate: children in another order") && changes.contains("Crate.Lid: Anchored"), "{v}");
+    assert_ne!(std::fs::read(&file).unwrap(), bytes, "the file is written");
+    assert!(!v["warnings"].to_string().contains("in another order than the file"), "{v}");
+}
+
 #[test]
 fn a_cross_unit_weld_survives_and_a_builder_rebuild_lands_as_property_changes() {
     let home = temp_home("land-weld");
