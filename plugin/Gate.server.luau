@@ -2208,6 +2208,8 @@ local ASSEMBLY = { CFrame = true, C0 = true, C1 = true, PivotOffset = true, Worl
 -- Reference properties re-pointed after inserts and replaces (from the file's instances, or
 -- from a replaced instance, to the copy's instance with the same GateId).
 local REF_PROPS = { "Part0", "Part1", "PrimaryPart", "Attachment0", "Attachment1", "Adornee", "Value", "Generator" }
+-- The references by which a joint holds its parts.
+local JOINT_REFS = { Part0 = true, Part1 = true, Attachment0 = true, Attachment1 = true }
 -- parent class -> child class whose subtree is derived (src/world/tree.rs DERIVED)
 local DERIVED = { ProceduralModel = { GeneratedFolder = true } }
 
@@ -2613,31 +2615,102 @@ local function pivotWrites(model: any, to: CFrame): { any }
 	return writes
 end
 
+local function isJoint(d: Instance): boolean
+	return d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint")
+end
+
 -- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes;
--- the sets' expects all checked before any is written; the assembly sets together with the joints
--- off). Returns one result per op. No yield.
+-- the sets' expects all checked before any is written; the assembly sets written together; the
+-- joints the ops can drag off throughout). Returns one result per op. No yield.
 -- `walk` (a land whose ops replace): a replace points what points at the old instance at the new.
 local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shared: boolean?, walk: any?): { any }
 	local here = if shared then "the place" else "the copy"
 	local live = byGid(root)
 	local file = if ours then byGid(ours) else {}
 	local results = {}
+	-- The joints the ops can drag are off from before the first op until the references are
+	-- pointed again at the end: one whose part or attachment is (or is under) what a replace,
+	-- move or assembly op changes, or that such an op changes itself. On, one pulls its other part
+	-- while a replace carries its attachments to the new instance, or once a replace points an
+	-- outside weld at the new part, and that part's assembly expect then fails. Only those: each
+	-- toggle can make Studio settle an unanchored part a few ulps away.
+	local drag: { [Instance]: boolean } = {}
+	for _, op in ops do
+		local k = op.op
+		local inst = if k == "replace" or k == "move" or k == "pivot" or (k == "set" and ASSEMBLY[op.prop]) then live[op.gid] else nil
+		if inst and not drag[inst] then
+			drag[inst] = true
+			for _, d in inst:GetDescendants() do
+				drag[d] = true
+			end
+		end
+	end
+	-- joint -> it was on (it is off now); `final`: an Enabled set's value, written at the end
+	local wasOn: { [Instance]: boolean } = {}
+	local final: { [Instance]: any } = {}
+	local off: { Instance } = {}
+	local function turnOff(d: Instance)
+		if wasOn[d] then
+			return
+		end
+		local ok, enabled = pcall(function()
+			return (d :: any).Enabled
+		end)
+		if ok and enabled == true and pcall(function()
+			(d :: any).Enabled = false
+		end) then
+			wasOn[d] = true
+			table.insert(off, d)
+		end
+	end
+	local function drags(d: Instance): boolean
+		if drag[d] then
+			return true
+		end
+		local okP, props = pcall(RefWalk.propsOf, d)
+		for _, prop in if okP then props else {} do
+			if JOINT_REFS[prop] then
+				local ok, v = pcall(RefWalk.read, d, prop)
+				if ok and v ~= nil and drag[v] then
+					return true
+				end
+			end
+		end
+		return false
+	end
+	if next(drag) then
+		for _, d in root:GetDescendants() do
+			if isJoint(d) and drags(d) then
+				turnOff(d)
+			end
+		end
+	end
 	-- old instance -> the references to it. Read here, with no yield before the ops, so one
-	-- pointed at it or away while the job yielded counts as it is now.
+	-- pointed at it or away while the job yielded counts as it is now. The same look finds the
+	-- outside joints the ops can drag (without a walk, those stay as they are).
 	local inbound: { [Instance]: { any } } = {}
 	if walk then
+		local targets: { [Instance]: boolean } = {}
 		for _, op in ops do
 			local old = if op.op == "replace" then live[op.gid] else nil
 			if old then
 				inbound[old] = {}
+				targets[old] = true
 			end
 		end
-		for _, x in if next(inbound) then RefWalk.find(walk, inbound) else {} do
+		for d in drag do
+			targets[d] = true
+		end
+		for _, x in if next(targets) then RefWalk.find(walk, targets) else {} do
 			-- the unit's own joints wait for the loop at the end: pointed at a moved replacement
 			-- before the assembly sets, an enabled one drags its other part there
 			local d = x.holder
-			local joint = d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint")
-			if not (joint and d:IsDescendantOf(root)) then
+			local inUnit = d == root or d:IsDescendantOf(root)
+			local joint = isJoint(d)
+			if joint and not inUnit and JOINT_REFS[x.prop] and drag[x.target] and d:IsDescendantOf(game) then
+				turnOff(d)
+			end
+			if inbound[x.target] and not (joint and inUnit) then
 				table.insert(inbound[x.target], x)
 			end
 		end
@@ -2650,14 +2723,19 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			end
 		end)
 	end
+	-- a joint turned off above reads as it was
+	local function read(inst: Instance, prop: string): any
+		if prop == "Enabled" and wasOn[inst] then
+			return true
+		end
+		return (inst :: any)[prop]
+	end
 	local function setOne(op: any): string?
 		local inst = live[op.gid]
 		if not inst then
 			return "not in " .. here .. "'s unit"
 		end
-		local okRead, cur = pcall(function()
-			return (inst :: any)[op.prop]
-		end)
+		local okRead, cur = pcall(read, inst, op.prop)
 		if not okRead then
 			return "can't read " .. op.prop
 		end
@@ -2678,7 +2756,7 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		if op.op == "set" then
 			why = setOne(op)
 			if why then
-				cur = (inst :: any)[op.prop]
+				cur = read(inst, op.prop)
 			end
 		elseif op.op == "attr" then
 			cur = inst:GetAttribute(op.name)
@@ -2747,6 +2825,14 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			if not c then
 				return "can't clone it (not Archivable)"
 			end
+			-- off until the end, like the place's own (its references are the file's until then)
+			local all = c:GetDescendants()
+			table.insert(all, c)
+			for _, d in all do
+				if isJoint(d) then
+					turnOff(d)
+				end
+			end
 			c.Parent = parent
 			track(c)
 		elseif not inst then
@@ -2772,6 +2858,9 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			for _, c in new:GetChildren() do
 				c:Destroy()
 			end
+			if isJoint(new) then
+				turnOff(new)
+			end
 			new.Parent = inst.Parent
 			for _, c in inst:GetChildren() do
 				c.Parent = new
@@ -2788,8 +2877,12 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			live[op.gid] = new
 		elseif kind == "set" then
 			-- set, attr, tags: checkOne checked the expect before any of them was written
-			local v = decodeValue(op.value, live);
-			(inst :: any)[op.prop] = v
+			local v = decodeValue(op.value, live)
+			if op.prop == "Enabled" and wasOn[inst] then
+				final[inst] = v -- written when the joints go back on
+			else
+				(inst :: any)[op.prop] = v
+			end
 		elseif kind == "attr" then
 			inst:SetAttribute(op.name, decodeValue(op.value, live))
 		elseif kind == "tags" then
@@ -2888,7 +2981,7 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		end
 	end
 	if #assembly > 0 then
-		-- write all or none, with the unit's joints off meanwhile
+		-- write all or none (the joints they can drag are off)
 		local why = nil
 		for _, i in assembly do
 			why = why or failed[i]
@@ -2907,18 +3000,6 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 				results[i] = { ok = false, reason = "assembly group not written: " .. why }
 			end
 		else
-			local off = {}
-			for _, d in root:GetDescendants() do
-				if d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint") then
-					local okE, enabled = pcall(function()
-						return (d :: any).Enabled
-					end)
-					if okE and enabled then
-						(d :: any).Enabled = false
-						table.insert(off, d)
-					end
-				end
-			end
 			for _, i in assembly do
 				local ok, err = pcall(function()
 					for _, w in writes[i] do
@@ -2927,29 +3008,40 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 				end)
 				results[i] = if ok then { ok = true } else { ok = false, reason = "error: " .. cleanMessage(err) }
 			end
-			for _, d in off do
-				(d :: any).Enabled = true
-			end
 		end
 	end
 	for _, i in deletes do
 		run(i, ops[i])
 	end
 	-- references still pointing at the file's instances or at replaced ones
-	local all = root:GetDescendants()
-	table.insert(all, root)
-	for _, d in all do
-		for _, prop in REF_PROPS do
-			pcall(function()
-				local v = (d :: any)[prop]
-				if typeof(v) == "Instance" and not v:IsDescendantOf(game) then
-					local target = live[gidOf(v) or ""]
-					if target then
-						(d :: any)[prop] = target
+	local okRefs, errRefs = pcall(function()
+		local all = root:GetDescendants()
+		table.insert(all, root)
+		for _, d in all do
+			for _, prop in REF_PROPS do
+				pcall(function()
+					local v = (d :: any)[prop]
+					if typeof(v) == "Instance" and not v:IsDescendantOf(game) then
+						local target = live[gidOf(v) or ""]
+						if target then
+							(d :: any)[prop] = target
+						end
 					end
-				end
-			end)
+				end)
+			end
 		end
+	end)
+	-- then the joints go back on (a set Enabled op's value instead), still in the same step
+	for _, d in off do
+		pcall(function()
+			if d:IsDescendantOf(game) then
+				local v = final[d];
+				(d :: any).Enabled = if v == nil then true else v
+			end
+		end)
+	end
+	if not okRefs then
+		error(errRefs, 0)
 	end
 	return results
 end
