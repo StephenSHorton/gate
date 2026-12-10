@@ -2800,6 +2800,18 @@ fn a_pull_whose_only_change_is_child_order_keeps_the_file() {
     assert_eq!(std::fs::read(&joints_file).unwrap(), joints, "the joints are saved");
     assert!(v["warnings"].to_string().contains("crate: the copy holds Crate's children in another order than the file"), "{v}");
     assert_eq!(git(&repo, &["status", "--porcelain"]), "", "{v}");
+    // a push puts the copy back in the file's order, and the next pull is quiet
+    let (code, v, _) = cli(&r, &repo, &["world", "push", "crate"]);
+    assert_eq!(code, 0, "{v}");
+    {
+        let p = copy.lock().unwrap();
+        let kids: Vec<String> = p.dom.get_by_ref(p.at("Workspace.Crate")).unwrap().children().iter().map(|c| p.dom.get_by_ref(*c).unwrap().name.clone()).collect();
+        assert_eq!(kids, ["Box", "Lid"], "{v}");
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "crate"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((state_of(&v, "crate"), &units(&v)[0]["changes"]), ("unchanged".into(), &json!([])), "{v}");
+    assert!(!v["warnings"].to_string().contains("in another order"), "{v}");
 }
 
 #[test]
