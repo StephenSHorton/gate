@@ -545,7 +545,8 @@ fn long_bracket(b: &[u8], at: usize) -> Option<usize> {
 fn gives(source: &str, word: &str, v: &Variant, lua: bool) -> bool {
     let mut given = says(source, word, lua).filter_map(|rest| {
         let rest = rest.trim_start();
-        rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))
+        // `==`/`===` compares, it gives nothing
+        rest.strip_prefix(':').or_else(|| rest.strip_prefix('=').filter(|r| !r.starts_with('=')))
     });
     given.next().is_some_and(|rest| is_literal(rest, v)) && given.all(|rest| is_literal(rest, v))
 }
@@ -1266,6 +1267,13 @@ mod tests {
         assert!(!is("const A = { Icon: \"rbxassetid://1\", Thickness: 3 }; const B = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
         assert!(!is("for (let i = 9; i > 0; i--) { x = { Thickness: 3 } } const A = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
         assert!(!lua("local s = [[ -- ]] local P = { Thickness = 3 }\nlocal A = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
+        // a compare is no value: `attrs.Faces === 4` leaves `Faces: 2` the only one
+        assert!(is("const A = {
+	Faces: 2,
+};
+const all = attrs.Faces === 4;", "Faces", Variant::Float64(2.0)));
+        assert!(lua("local A = { Faces = 2 }
+if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         // a string it can't follow stops the scan: later comments count as code
         assert!(!is("const A = { Image: `${hd ? `rbxassetid://${HD}` : \"\"}`, Thickness: 3 };\nconst B = { Thickness: 1 };", "Thickness", Variant::Float64(1.0)));
         assert!(!lua("local d = \"rack \\z\n    shelves\" local SEP, A = \"--\", { Thickness = 3 }\nlocal B = { Thickness = 1 }", "Thickness", Variant::Float64(1.0)));
