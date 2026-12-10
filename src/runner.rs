@@ -753,21 +753,37 @@ pub fn sweep_orphans_named(exe_name: &str, held_pids: &[u32]) -> Result<Vec<Orph
 
 #[cfg(windows)]
 pub use win::{
-    adopt, current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch, list_processes_named,
-    pids_named, priority_class, process_memory, wait_exit, StudioJob,
+    adopt, computer_names, current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch,
+    list_processes_named, pids_named, priority_class, probe_pid, process_created, process_memory, wait_exit, StudioJob,
 };
+
+/// What [`probe_pid`] found out about a process id, all through one handle (so a reused pid
+/// can't answer half the questions).
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PidProbe {
+    /// No process has this id.
+    Gone,
+    /// The process has exited (something still holds a handle to it).
+    Exited,
+    /// Running: its executable and when it started.
+    Alive { image: PathBuf, started: std::time::SystemTime },
+    /// It couldn't be told (access denied, a read failed): why.
+    Unknown(String),
+}
 
 #[cfg(windows)]
 mod win {
     use super::{check_desktop_name, command_line, Handoff, LaunchOptions, ProcessMemory, MB};
+    use std::path::PathBuf;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Mutex;
     use std::time::Duration;
     use windows::core::{BOOL, PCWSTR, PWSTR};
     use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
     use windows::Win32::Foundation::{
-        CloseHandle, DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, ERROR_MORE_DATA, FILETIME,
-        GENERIC_ALL, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
+        FILETIME, GENERIC_ALL, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -791,7 +807,8 @@ mod win {
     use windows::Win32::System::Threading::{
         CreateProcessW, GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass, GetProcessTimes, OpenProcess, ResumeThread,
         TerminateProcess, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-        PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
         PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ, STARTUPINFOW,
     };
 
@@ -1271,6 +1288,65 @@ mod win {
     pub fn kill_pid(pid: u32) -> Result<(), String> {
         let h = open(pid, PROCESS_TERMINATE)?;
         unsafe { TerminateProcess(h.0, 1) }.map_err(|e| format!("kill process {pid}: {e}"))
+    }
+
+    /// 100 ns ticks since 1601 as a time.
+    fn ticks_time(ticks: u64) -> std::time::SystemTime {
+        const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+        let since = Duration::from_nanos(ticks.saturating_sub(UNIX_EPOCH_TICKS).saturating_mul(100));
+        std::time::UNIX_EPOCH + since
+    }
+
+    /// When process `pid` started.
+    pub fn process_created(pid: u32) -> Result<std::time::SystemTime, String> {
+        let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        created_ticks(h.0).map(ticks_time)
+    }
+
+    /// Whether process `pid` runs, and if so its executable and start time, through one handle.
+    pub fn probe_pid(pid: u32) -> super::PidProbe {
+        use super::PidProbe;
+        let h = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(h) => Owned(h),
+            Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return PidProbe::Gone,
+            Err(e) => return PidProbe::Unknown(format!("couldn't open process {pid}: {e}")),
+        };
+        let mut code = 0u32;
+        if let Err(e) = unsafe { GetExitCodeProcess(h.0, &mut code) } {
+            return PidProbe::Unknown(format!("couldn't read process {pid}'s state: {e}"));
+        }
+        if code != STILL_ACTIVE.0 as u32 {
+            return PidProbe::Exited;
+        }
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        if let Err(e) = unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) } {
+            return PidProbe::Unknown(format!("couldn't read process {pid}'s program: {e}"));
+        }
+        let image = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        match created_ticks(h.0) {
+            Ok(t) => PidProbe::Alive { image, started: ticks_time(t) },
+            Err(e) => PidProbe::Unknown(format!("process {pid}: {e}")),
+        }
+    }
+
+    /// This computer's names as a Studio lock file may give them (NetBIOS, then DNS host name).
+    pub fn computer_names() -> Vec<String> {
+        use windows::Win32::System::SystemInformation::{
+            ComputerNameDnsHostname, ComputerNameNetBIOS, GetComputerNameExW, COMPUTER_NAME_FORMAT,
+        };
+        let get = |kind: COMPUTER_NAME_FORMAT| -> Option<String> {
+            let mut buf = vec![0u16; 256];
+            let mut len = buf.len() as u32;
+            unsafe { GetComputerNameExW(kind, Some(PWSTR(buf.as_mut_ptr())), &mut len) }.ok()?;
+            Some(String::from_utf16_lossy(&buf[..len as usize])).filter(|n| !n.is_empty())
+        };
+        let mut names: Vec<String> = [get(ComputerNameNetBIOS), get(ComputerNameDnsHostname), std::env::var("COMPUTERNAME").ok()]
+            .into_iter()
+            .flatten()
+            .collect();
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        names
     }
 
     #[repr(C)]

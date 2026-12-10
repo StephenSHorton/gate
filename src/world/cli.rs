@@ -280,6 +280,19 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         // the same bytes, or the same unit outside what Studio makes itself (derived subtrees,
         // references into them, a model's mesh caches): the file stays as it is, so a pull of an untouched unit is quiet
         let same = old.as_ref().is_some_and(|(b, t)| *b == bytes || t.same_content(&tree));
+        // a copy that only holds some children in another order than the file (a land's replace
+        // or insert put them last in the place the copy came from): the file keeps its order,
+        // which gate world push puts back. Only from a copy: an adopt writes what the place holds.
+        let order_only = !same && old.is_some() && target["kind"] == "pull" && !changed.is_empty() && changed.iter().all(|c| c["kind"] == "order");
+        if order_only {
+            let parents: Vec<&str> = changed.iter().filter_map(|c| c["path"].as_str()).collect();
+            warnings.push(format!(
+                "{}: the copy holds {}'s children in another order than the file; the file keeps its order (gate world push puts it back)",
+                u.id,
+                parents.join(", ")
+            ));
+        }
+        let same = same || order_only;
         // references to outside the unit came out nil in the bytes: the plugin listed them
         let refs: Vec<OutRef> = match r.get("refs") {
             Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's references for {} didn't read ({e}); run gate plugin install", u.id))?,
@@ -341,7 +354,8 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
 /// What a pull writes for one unit once every unit has read.
 struct PullWrite {
     id: String,
-    /// `None`: the file stays (same bytes, or the same unit outside what Studio regenerates).
+    /// `None`: the file stays (same bytes, the same unit outside what Studio regenerates, or only
+    /// children in another order).
     bytes: Option<Vec<u8>>,
     refs: Vec<OutRef>,
     joints: Vec<super::files::Joint>,

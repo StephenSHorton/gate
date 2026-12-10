@@ -770,58 +770,64 @@ pub fn lexical_abs(p: &Path, base: &Path) -> PathBuf {
     out
 }
 
-/// The git dir shared by every worktree of the repo holding `file`, or None outside git.
-/// Local git only: never touches the network.
-fn common_dir(file: &Path) -> Option<PathBuf> {
+/// `git -C <folder of file> rev-parse <args>`: its trimmed output, None when the folder is
+/// outside git (no `.git` in it or above it), or why git failed in words for a person: the
+/// folder, git's own message and its exit status. Local git only: never touches the network.
+fn rev_parse(file: &Path, args: &[&str]) -> Result<Option<String>, String> {
     let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let failed = |why: String| format!("git couldn't read {}: {why}", folder.display());
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(folder)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .arg("rev-parse")
+        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
         .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+        .map_err(|e| failed(format!("couldn't run git ({e})")))?;
+    if out.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()));
     }
-    let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    canonical(&dir).ok()
+    // git found no repo because there is none: a plain "not in git", not a failure
+    let absolute = if folder.is_absolute() { folder.to_path_buf() } else { std::env::current_dir().map(|d| d.join(folder)).unwrap_or_default() };
+    if !absolute.ancestors().any(|d| d.join(".git").exists()) {
+        return Ok(None);
+    }
+    let said = String::from_utf8_lossy(&out.stderr).split_whitespace().collect::<Vec<_>>().join(" ");
+    let status = out.status.code().map_or_else(|| "no exit code".to_string(), |c| format!("exit {c}"));
+    Err(failed(if said.is_empty() { status } else { format!("{said} ({status})") }))
+}
+
+/// The git dir shared by every worktree of the repo holding `file`, None outside git, or why
+/// git couldn't tell (see [`rev_parse`]). Local git only.
+fn common_dir(file: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(out) = rev_parse(file, &["--path-format=absolute", "--git-common-dir"])? else { return Ok(None) };
+    canonical(Path::new(&out)).map(Some).map_err(|e| format!("git dir {out} of {}: {e}", file.display()))
 }
 
 /// Who a project file is across clones: its repo's id (the land record's `repoId`, see
 /// `record`) and its path in the repo, `/`-separated. None outside git or when the id can't be
-/// told (a shallow clone without `gate.repoId`). Local git only.
-fn repo_key(file: &Path) -> Option<(String, String)> {
-    let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(folder)
-        .args(["rev-parse", "--show-prefix"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let rel = format!("{}{}", String::from_utf8_lossy(&out.stdout).trim(), file.file_name()?.to_string_lossy());
-    Some((crate::record::repo_id_for_project(file)?, rel))
+/// told (a shallow clone without `gate.repoId`); an error when git couldn't read the folder.
+/// Local git only.
+fn repo_key(file: &Path) -> Result<Option<(String, String)>, String> {
+    let Some(prefix) = rev_parse(file, &["--show-prefix"])? else { return Ok(None) };
+    let Some(name) = file.file_name() else { return Ok(None) };
+    let rel = format!("{prefix}{}", name.to_string_lossy());
+    Ok(crate::record::repo_id_for_project(file).map(|id| (id, rel)))
 }
 
 /// Whether the repos holding project files `a` and `b` are clones of one another: they share a
 /// remote, or one's remote is the other's folder. A shared root commit or `gate.repoId` alone
-/// isn't enough (games started from one template share both). Local git only.
-fn linked_clones(a: &Path, b: &Path) -> bool {
-    let (Some(ca), Some(cb)) = (common_dir(a), common_dir(b)) else { return false };
+/// isn't enough (games started from one template share both). An error when git couldn't read
+/// either folder. Local git only.
+fn linked_clones(a: &Path, b: &Path) -> Result<bool, String> {
+    let (Some(ca), Some(cb)) = (common_dir(a)?, common_dir(b)?) else { return Ok(false) };
     let (ra, rb) = (remote_urls(&ca), remote_urls(&cb));
     let names = |c: &Path| -> Vec<String> {
         [Some(c.to_path_buf()), c.parent().map(Path::to_path_buf)].into_iter().flatten().map(|p| norm_remote(&p.to_string_lossy())).collect()
     };
     let (na, nb) = (names(&ca), names(&cb));
-    ra.iter().any(|u| rb.contains(u) || nb.contains(u)) || rb.iter().any(|u| na.contains(u))
+    Ok(ra.iter().any(|u| rb.contains(u) || nb.contains(u)) || rb.iter().any(|u| na.contains(u)))
 }
 
 /// The remote URLs of the repo whose git dir is `common`, normalized (`norm_remote`).
@@ -1034,6 +1040,17 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
         .map_err(|e| refuse(400, format!("project file {}: {e}. Pass --project <file> with the project to push", requested.display())))?;
     let mut same: Option<&Served> = None;
     let mut eligible = false;
+    // where git couldn't read a folder: such a project is treated as not the same repo (gate
+    // refuses when unsure), and the refusal says why
+    let mut git_failed: Vec<String> = vec![];
+    fn noted<T: Default>(r: Result<T, String>, git_failed: &mut Vec<String>) -> T {
+        r.unwrap_or_else(|e| {
+            if !git_failed.contains(&e) {
+                git_failed.push(e);
+            }
+            T::default()
+        })
+    }
     let mut mine: Option<Option<PathBuf>> = None;
     for s in &view.served {
         let Ok(sc) = canonical(&s.project) else { continue };
@@ -1045,8 +1062,8 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
         if eligible {
             continue;
         }
-        if let Some(repo) = common_dir(&sc) {
-            if mine.get_or_insert_with(|| common_dir(&project)).as_ref() == Some(&repo) {
+        if let Some(repo) = noted(common_dir(&sc), &mut git_failed) {
+            if mine.get_or_insert_with(|| noted(common_dir(&project), &mut git_failed)).as_ref() == Some(&repo) {
                 eligible = true;
             }
         }
@@ -1058,10 +1075,10 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
     let mut clone_places: Vec<u64> = vec![];
     let mut clone = false;
     if !eligible {
-        if let Some(key) = repo_key(&project) {
+        if let Some(key) = noted(repo_key(&project), &mut git_failed) {
             for s in &view.served {
                 let Ok(sc) = canonical(&s.project) else { continue };
-                if repo_key(&sc).as_ref() == Some(&key) && linked_clones(&sc, &project) {
+                if noted(repo_key(&sc), &mut git_failed).as_ref() == Some(&key) && noted(linked_clones(&sc, &project), &mut git_failed) {
                     eligible = true;
                     clone = true;
                     clone_places.extend(s.places.iter().copied());
@@ -1071,6 +1088,17 @@ fn route(view: &PushView, requested: &Path, place: Option<u64>) -> Result<Route,
     }
     if !eligible {
         let list: Vec<String> = view.served.iter().map(|s| s.project.display().to_string()).collect();
+        if !git_failed.is_empty() {
+            return Err(refuse(
+                400,
+                format!(
+                    "{}. So gate can't tell whether {} is in the same git repo as a project this serve delivers ({}), and it refuses the push. Fix what git says (git -C <folder> status shows it again) and push again",
+                    git_failed.join("; "),
+                    project.display(),
+                    list.join(", ")
+                ),
+            ));
+        }
         return Err(refuse(
             400,
             format!(
@@ -3552,5 +3580,40 @@ mod project_tests {
         assert!(m.any_place);
         m.places_named();
         assert!(!m.any_place && m.places.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A project folder git can't read is an error carrying git's own words and exit status,
+    /// not a quiet "not in git"; a folder with no `.git` anywhere above it is still None.
+    #[test]
+    fn common_dir_reports_git_failure() {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("gate-common-dir-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("default.project.json");
+        std::fs::write(&file, "{}").unwrap();
+        // outside git: no error, just no repo
+        assert_eq!(common_dir(&file), Ok(None));
+        assert_eq!(repo_key(&file), Ok(None));
+        git(&dir, &["init", "-q"]);
+        let healthy = common_dir(&file).unwrap().expect("a repo");
+        assert_eq!(healthy, canonical(&dir.join(".git")).unwrap());
+        // a repo format this git doesn't know: git refuses to read the folder
+        git(&dir, &["config", "core.repositoryformatversion", "99"]);
+        let e = common_dir(&file).unwrap_err();
+        assert!(e.starts_with("git couldn't read ") && e.contains(&dir.display().to_string()), "{e}");
+        assert!(e.contains("99") && e.contains("exit 128"), "{e}");
+        assert_eq!(repo_key(&file).unwrap_err(), e, "the same failure, said the same way");
+        assert_eq!(linked_clones(&file, &file).unwrap_err(), e);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

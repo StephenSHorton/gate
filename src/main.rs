@@ -2743,6 +2743,14 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
         Err(e) if e == gate::runner::NEEDS_WINDOWS => {}
         Err(e) => eprintln!("gate: orphan sweep: {e}"),
     }
+    // Locks the Studios of a serve that died hard left (no clean exit, so Studio never deleted them).
+    for l in st.clear_stale_locks() {
+        if l["cleared"] == true {
+            println!("  removed copy {}'s stale lock {}", l["id"].as_str().unwrap_or("?"), l["lock"].as_str().unwrap_or("?"));
+        } else {
+            println!("  kept copy {}'s lock: {}", l["id"].as_str().unwrap_or("?"), l["why"].as_str().unwrap_or("?"));
+        }
+    }
     // Test places of a serve that died (the sweep above stopped their Studios).
     for id in gate::testrun::remove_stale(&st.copies) {
         println!("  removed test place {id} an earlier gate serve left");

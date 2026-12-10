@@ -695,16 +695,28 @@ impl Studios {
         }
         // On a Mac a lock nothing holds, left by a killed Studio, is removed instead.
         #[cfg(target_os = "macos")]
-        let free = || !crate::copies::studio_has_file(&self.copies.home, &entry.file) && gate_mac::file_lock::clear(&runner::record_dir(&self.copies.home), None, &entry.file);
+        {
+            let free = || !crate::copies::studio_has_file(&self.copies.home, &entry.file) && gate_mac::file_lock::clear(&runner::record_dir(&self.copies.home), None, &entry.file);
+            if entry.lock_file().exists() && !free() {
+                return err(
+                    409,
+                    format!(
+                        "another Studio has {} open ({} exists), not one gate started. Close it first; one Studio per copy",
+                        entry.file.display(),
+                        entry.lock_file().display()
+                    ),
+                );
+            }
+        }
+        // Elsewhere a lock whose Studio is gone (a killed serve's) is removed; one gate can't
+        // prove stale still refuses (`copies::lock_state`).
         #[cfg(not(target_os = "macos"))]
-        let free = || false;
-        if entry.lock_file().exists() && !free() {
+        if let Err(why) = crate::copies::clear_stale_lock(&self.copies.home, &entry.file) {
             return err(
                 409,
                 format!(
-                    "another Studio has {} open ({} exists), not one gate started. Close it first; one Studio per copy",
-                    entry.file.display(),
-                    entry.lock_file().display()
+                    "another Studio may have {} open, not one gate started: {why}. One Studio per copy",
+                    entry.file.display()
                 ),
             );
         }
@@ -1290,6 +1302,37 @@ impl Studios {
         }));
         self.inner().orphans = out.clone();
         Ok(out)
+    }
+
+    /// Serve start, after the handover adoption and the orphan sweep: deletes the lock files
+    /// Studios gone without a clean exit left on registered copies this serve doesn't hold (a
+    /// serve killed hard takes its Studios with it, and their locks stay). A lock gate can't
+    /// prove stale stays, as does one a live Studio wrote (another serve's, or the person's).
+    /// Returns one line per lock found: `{id, lock, cleared, why}`.
+    #[cfg(windows)]
+    pub fn clear_stale_locks(&self) -> Vec<Value> {
+        let Ok(reg) = self.copies.load() else { return vec![] };
+        let inner = self.inner();
+        let mut out = vec![];
+        for c in reg.copies.iter().filter(|c| !inner.held.contains_key(&c.id)) {
+            let lock = c.lock_file();
+            if !lock.exists() {
+                continue;
+            }
+            let r = crate::copies::clear_stale_lock(&self.copies.home, &c.file);
+            let why = r.as_ref().err().cloned();
+            if r.is_ok() {
+                self.events.info(format!("{}: removed the lock a Studio gone without a clean exit left", noun(&c.id)));
+            }
+            out.push(json!({"id": c.id, "lock": crate::copies::display_path(&lock), "cleared": r.is_ok(), "why": why}));
+        }
+        out
+    }
+
+    /// Off Windows nothing is cleared at serve start (macOS removes a dead Studio's lock in `up`).
+    #[cfg(not(windows))]
+    pub fn clear_stale_locks(&self) -> Vec<Value> {
+        vec![]
     }
 
     /// Stops every held Studio (serve is stopping and can't answer a plugin any more: kill).

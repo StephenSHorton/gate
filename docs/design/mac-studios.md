@@ -245,7 +245,7 @@ A record with no pid is judged by its key instead: kill a process of ours whose 
 
 Then every other running Studio whose command line names a `gate-*.rbxl` is **reported, never killed**: `killed: false`, with "gate has no record of starting it; close it by hand".
 
-The order at serve start stays adopt, reset, sweep, remove stale tests (main.rs `start_studios` [R]). Windows keeps its sweep: the two are separate `cfg` bodies of one function.
+The order at serve start stays adopt, reset, sweep, remove stale tests (main.rs `start_studios` [R]). On Windows a pass that clears stale copy locks (section 8a) now runs between the sweep and the test removal. Windows keeps its sweep: the two are separate `cfg` bodies of one function.
 
 ## 8. Settings, logs, files
 
@@ -262,9 +262,19 @@ The order at serve start stays adopt, reset, sweep, remove stale tests (main.rs 
 
 A process list that can't be read means in use. It reads arguments with `KERN_PROCARGS2` instead of running `ps` twice, and records are files, so it works in the CLI with no serve.
 
-**The lock file.** `remove` looks at processes only when `<file>.lock` exists, and `up` refuses whenever it exists (copies.rs:388, studios.rs:645 [R]). Whether Mac Studio makes that file is unknown (M5). Separately, a lock left by a crash makes `up` refuse wrongly, **on Windows too** [I, from the code]: only `stop`, `remove` and the test cleanup delete it. On macOS see section 18. The Windows half is Stephen's decision, not part of this work.
+**The lock file.** `remove` looks at processes only when `<file>.lock` exists, and `up` refuses whenever it exists (copies.rs:388, studios.rs:645 [R]). Whether Mac Studio makes that file is unknown (M5). Separately, a lock left by a crash makes `up` refuse wrongly, **on Windows too** [I, from the code]: only `stop`, `remove` and the test cleanup delete it. On macOS see section 18. On Windows gate now checks the lock's own pid (section 8a).
 
 **`wait_exit`:** off Windows it returns `true` at once (runner.rs:1270 [R]), so `gate serve stop` on a Mac waits only for the port. It gets a real wait.
+
+### 8a. A stale lock on Windows
+
+A Windows Studio lock reads `<pid>\n<program>\n<computer>\n<guid>\n`. The GUID is the same in every lock, so gate doesn't use it. `copies::lock_state` gives `Held`, `Stale` or `Unsure`:
+
+1. A Studio whose command line names the file: held.
+2. A lock gate can't read (empty, not a number, over 4 KB, not a plain file), or one from another computer: unsure.
+3. Otherwise the pid decides. No such process, or one that has exited: stale. A running Studio (same program name as `studio_has_file` uses) that started before the lock was written, give or take 2 s: held. Another program, or a Studio that started later: the pid was reused, so stale. A process gate can't open or read: unsure.
+
+`up` deletes a stale lock and refuses on held and unsure, naming the reason. `copy rm` refuses only on held, and deletes an unsure lock as before. Serve start, after the handover and the orphan sweep, clears the stale locks of registered copies it doesn't hold. That cleans up after a serve that was killed hard, whose Studios died with its job. Not checked: whether a later Studio that opens the file through File > Open writes over an old lock.
 
 ## 9. `gate test`
 
@@ -436,7 +446,6 @@ Phases 0 and 1 touch different files and run in parallel with each other and wit
 
 - Linux: still `NEEDS_WINDOWS`.
 - Keeping the Mac awake while agents work.
-- The stale-lock refusal in `up` on Windows (section 8).
 - Studio MCP's `screen_capture` of a hidden Mac copy: unknown, and gate doesn't need it.
 
 ## 16. Phases 0 and 1 built
