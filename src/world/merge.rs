@@ -650,19 +650,29 @@ fn place_after(into: &mut Vec<String>, g: &str, by: &[String]) {
 fn plan_order(cx: &Cx, m: &mut Merge) -> Vec<Value> {
     let (base, ours, live) = (cx.base, cx.ours, cx.live);
     let mut out = vec![];
+    // the ops that move children, in the plugin's order: (op, gid, parent)
+    let moving: Vec<(String, String, String)> = m
+        .ops
+        .iter()
+        .filter(|o| matches!(o["op"].as_str(), Some("insert" | "move" | "replace" | "delete")))
+        .map(|o| [&o["op"], &o["gid"], &o["parent"]].map(|v| v.as_str().unwrap_or("").to_string()).into())
+        .collect();
     for i in 0..ours.nodes.len() {
         let pg = gid(ours, i);
         let (Some(&l), Some(&b)) = (cx.lof.get(pg), cx.bb.get(pg)) else { continue };
+        if ours.nodes[i].children.is_empty() && live.nodes[l].children.is_empty() {
+            continue;
+        }
         // live's children (by the id they count as) before the land, and after its other ops
         let before: Vec<String> = live.nodes[l].children.iter().filter_map(|c| cx.lgid[*c].clone()).collect();
         let mut after = before.clone();
-        for o in &m.ops {
-            let g = o["gid"].as_str().unwrap_or("");
-            match o["op"].as_str().unwrap_or("") {
-                "insert" if o["parent"] == pg => after.push(g.to_string()),
+        for (op, g, parent) in &moving {
+            let g = g.as_str();
+            match op.as_str() {
+                "insert" if parent == pg => after.push(g.to_string()),
                 "move" => {
                     after.retain(|x| x != g);
-                    if o["parent"] == pg {
+                    if parent == pg {
                         after.push(g.to_string());
                     }
                 }
@@ -681,8 +691,8 @@ fn plan_order(cx: &Cx, m: &mut Merge) -> Vec<Value> {
         let kids: Vec<String> = ok.iter().filter(|g| after.contains(g)).cloned().collect();
         let target = if ls == bs || ls == os {
             let mut t = kids.clone();
-            for g in after.iter().filter(|g| !kids.contains(g)) {
-                place_after(&mut t, g, &after);
+            for g in before.iter().filter(|g| after.contains(g) && !kids.contains(g)) {
+                place_after(&mut t, g, &before);
             }
             t
         } else {
@@ -1085,7 +1095,7 @@ mod tests {
         let kinds: Vec<&str> = m.ops.iter().filter_map(|o| o["op"].as_str()).collect();
         assert_eq!(kinds, vec!["replace", "order"], "{:?}", m.ops);
         assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "b", "c", "d"]), json!(["a", "c", "d", "b"]))]);
-        assert_eq!(crate::world::cli::op_words(&m.ops[1]), "put M's children in main's order");
+        assert_eq!(crate::world::cli::op_words(&m.ops[1]), "put M's children back in order");
     }
 
     #[test]
@@ -1169,6 +1179,11 @@ mod tests {
         let m = merge(&base_k, &ours, &with_q, &none);
         assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
         assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "q", "b", "c"]), json!(["a", "q", "c", "b"]))]);
+        // ... also when main replaces the one before it (which the plugin puts last)
+        let ours = kids(&[("A", "a", "WedgePart"), ("B", "b", "Part"), ("C", "c", "Part")]);
+        let m = merge(&base_k, &ours, &with_q, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "q", "b", "c"]), json!(["q", "b", "c", "a"]))]);
     }
 
     #[test]

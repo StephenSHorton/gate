@@ -808,7 +808,7 @@ pub(crate) fn op_words(o: &Value) -> String {
         "pivot" => format!("move {path} (its pivot, and what it generated with it)"),
         "tags" => format!("set tags of {gid} to {}", o["value"]),
         "pair" => format!("give {path} (added by hand in the shared place too) main's id {gid}"),
-        "order" => format!("put {path}'s children in main's order"),
+        "order" => format!("put {path}'s children back in order"),
         other => format!("{other} {path}"),
     }
 }

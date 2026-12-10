@@ -3032,7 +3032,7 @@ fn a_land_that_replaces_leaves_live_in_mains_child_order() {
     let (code, v, _) = land(&r, &repo, "PC-A", &["--dry-run"]);
     assert_eq!(code, 0, "{v}");
     let ops = unit_state(&v, "shelf")["ops"].to_string();
-    assert!(ops.contains("replace Shelf.B") && ops.contains("put Shelf's children in main's order"), "{v}");
+    assert!(ops.contains("replace Shelf.B") && ops.contains("put Shelf's children back in order"), "{v}");
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
     let u = unit_state(&v, "shelf");
     assert_eq!((code, u["state"].as_str(), u["applied"].as_u64()), (0, Some("merged"), Some(2)), "{v}");
