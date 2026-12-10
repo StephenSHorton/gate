@@ -29,6 +29,11 @@
 //!   `--replace` lands it.
 //! - **Duplicate ids in live** (Ctrl+D, copy-paste): refused by path, never guessed (the plugin
 //!   finds instances by id, so an op on a duplicated id could land on the copy).
+//! - **Child order** ([`plan_order`]): the plugin puts a replaced or inserted instance last
+//!   among its siblings, so after the other ops an `order` op puts main's order back, three-way
+//!   on the ids base, main and live share under that parent: live as base left it, main's order
+//!   goes; live reordered (a person), live's order stays, and when main reordered too a `kept`
+//!   note says so. Never a clash.
 //!
 //! `take` (`--take-ours <unit>/<gid>.<prop>`) resolves one conflict in ours' favour: the op then
 //! expects the live value the plan read. `<unit>/<gid>` takes every conflict of that instance,
@@ -69,7 +74,8 @@ const PIVOT: &str = "WorldPivotData";
 #[derive(Debug, Default)]
 pub struct Merge {
     /// In the order the plugin applies them: `pair`, `insert`, `move`, `replace`, `set` /
-    /// `pivot` / `attr` / `tags`, `delete` (the plugin writes a unit's assembly sets together).
+    /// `pivot` / `attr` / `tags`, `delete`, `order` (the plugin writes a unit's assembly sets
+    /// together).
     pub ops: Vec<Value>,
     pub conflicts: Vec<Conflict>,
     /// Live edits the merge keeps, in words (a combination nobody tested in a copy).
@@ -97,7 +103,8 @@ pub type Take<'a> = &'a dyn Fn(&str, &str) -> bool;
 
 /// Whether a `ProceduralModel`'s generator, not a person, made its attribute come or go since base:
 /// the model's `GateId`, the attribute, and its value live (None: gone). Studio gives the model
-/// the attributes its generator declares, and takes back those it no longer does.
+/// the attributes its generator declares, and takes back those a changed generator no longer
+/// does. A switch to another module takes none back (`land::hold_removals`).
 pub type Made<'a> = &'a dyn Fn(&str, &str, Option<&Variant>) -> bool;
 
 fn gid(t: &Tree, i: usize) -> &str {
@@ -616,7 +623,97 @@ pub fn merge_made<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take
     m.ops.extend(replaces);
     m.ops.extend(sets);
     m.ops.extend(deletes);
+    let orders = plan_order(&cx, &mut m);
+    m.ops.extend(orders);
     m
+}
+
+/// Puts `g` into `into` right after the nearest one before it in `by` that `into` holds (first
+/// when none does).
+fn place_after(into: &mut Vec<String>, g: &str, by: &[String]) {
+    let k = by.iter().position(|x| x == g).unwrap_or(by.len());
+    let at = by[..k].iter().rev().find_map(|p| into.iter().position(|x| x == p)).map_or(0, |j| j + 1);
+    into.insert(at, g.to_string());
+}
+
+/// The `order` ops of a plan (applied last): per parent live holds, the children's ids as the
+/// plugin will hold them after the plan's other ops (`expect`: a replace, insert or move in puts
+/// the instance last, a move out or delete takes it away), and the order they should end in
+/// (`children`, the same ids). Three-way on the ids base, ours and live share under the parent:
+/// - live's order as base's (or as ours'): ours' order; what live holds there that ours doesn't
+///   (a person's) keeps its place after the same sibling;
+/// - live reordered (a person): live's order, ours' new instances after their sibling in ours;
+///   when ours reordered too, a `kept` note says live's order stayed.
+///
+/// A parent base doesn't have (paired, or added on both sides) keeps live's order: no op. Only
+/// where `expect` differs from `children`.
+fn plan_order(cx: &Cx, m: &mut Merge) -> Vec<Value> {
+    let (base, ours, live) = (cx.base, cx.ours, cx.live);
+    let mut out = vec![];
+    // the ops that move children, in the plugin's order: (op, gid, parent)
+    let moving: Vec<(String, String, String)> = m
+        .ops
+        .iter()
+        .filter(|o| matches!(o["op"].as_str(), Some("insert" | "move" | "replace" | "delete")))
+        .map(|o| [&o["op"], &o["gid"], &o["parent"]].map(|v| v.as_str().unwrap_or("").to_string()).into())
+        .collect();
+    for i in 0..ours.nodes.len() {
+        let pg = gid(ours, i);
+        let (Some(&l), Some(&b)) = (cx.lof.get(pg), cx.bb.get(pg)) else { continue };
+        if ours.nodes[i].children.is_empty() && live.nodes[l].children.is_empty() {
+            continue;
+        }
+        // live's children (by the id they count as) before the land, and after its other ops
+        let before: Vec<String> = live.nodes[l].children.iter().filter_map(|c| cx.lgid[*c].clone()).collect();
+        let mut after = before.clone();
+        for (op, g, parent) in &moving {
+            let g = g.as_str();
+            match op.as_str() {
+                "insert" if parent == pg => after.push(g.to_string()),
+                "move" => {
+                    after.retain(|x| x != g);
+                    if parent == pg {
+                        after.push(g.to_string());
+                    }
+                }
+                "replace" if after.iter().any(|x| x == g) => {
+                    after.retain(|x| x != g);
+                    after.push(g.to_string());
+                }
+                "delete" => after.retain(|x| x != g),
+                _ => {}
+            }
+        }
+        let kids_of = |t: &Tree, x: usize| -> Vec<String> { t.nodes[x].children.iter().map(|c| gid(t, *c).to_string()).collect() };
+        let (bk, ok) = (kids_of(base, b), kids_of(ours, i));
+        let shared = |v: &[String]| -> Vec<String> { v.iter().filter(|g| bk.contains(g) && ok.contains(g) && before.contains(g)).cloned().collect() };
+        let (bs, os, ls) = (shared(&bk), shared(&ok), shared(&before));
+        let kids: Vec<String> = ok.iter().filter(|g| after.contains(g)).cloned().collect();
+        let target = if ls == bs || ls == os {
+            let mut t = kids.clone();
+            for g in before.iter().filter(|g| after.contains(g) && !kids.contains(g)) {
+                place_after(&mut t, g, &before);
+            }
+            t
+        } else {
+            if os != bs {
+                m.kept.push(format!("kept live's child order under {} (main reordered them too)", live.path(l)));
+            }
+            let mut t: Vec<String> = before.iter().filter(|g| after.contains(g)).cloned().collect();
+            for g in kids.iter().filter(|g| !before.contains(g)) {
+                place_after(&mut t, g, &kids);
+            }
+            t
+        };
+        // (never anything but the same ids in another order)
+        let mut same = (target.clone(), after.clone());
+        same.0.sort();
+        same.1.sort();
+        if target != after && same.0 == same.1 {
+            out.push(json!({"op": "order", "gid": pg, "children": target, "expect": after, "path": ours.path(i)}));
+        }
+    }
+    out
 }
 
 /// Values a land wrote that read back otherwise after the settle wait (someone else's write
@@ -975,5 +1072,136 @@ mod tests {
         let live = unit(&[("A", "a", 1), ("B", "b", 2), ("B", "b", 2)]);
         let m = merge(&base, &base, &live, &none);
         assert!(m.conflicts.iter().any(|c| c.text.contains("hold GateId b")), "{:?}", m.conflicts);
+    }
+
+    /// M's parts `(name, gid, class)`, in this order.
+    fn kids(parts: &[(&str, &str, &str)]) -> Tree {
+        let all: Vec<(&str, &str, &str, Option<usize>, u8)> = parts.iter().map(|(n, g, c)| (*n, *g, *c, None, 1)).collect();
+        nested(&all)
+    }
+
+    /// The plan's `order` ops as `(parent, children, expect)`.
+    fn orders(m: &Merge) -> Vec<(String, Value, Value)> {
+        m.ops.iter().filter(|o| o["op"] == "order").map(|o| (o["gid"].as_str().unwrap().to_string(), o["children"].clone(), o["expect"].clone())).collect()
+    }
+
+    #[test]
+    fn a_replace_plans_mains_child_order_back() {
+        let base = kids(&[("A", "a", "Part"), ("B", "b", "Part"), ("C", "c", "Part"), ("D", "d", "Part")]);
+        // a class change: only a replace delivers it, and the plugin puts B last
+        let ours = kids(&[("A", "a", "Part"), ("B", "b", "WedgePart"), ("C", "c", "Part"), ("D", "d", "Part")]);
+        let m = merge(&base, &ours, &base, &none);
+        assert!(m.conflicts.is_empty() && m.kept.is_empty(), "{m:?}");
+        let kinds: Vec<&str> = m.ops.iter().filter_map(|o| o["op"].as_str()).collect();
+        assert_eq!(kinds, vec!["replace", "order"], "{:?}", m.ops);
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "b", "c", "d"]), json!(["a", "c", "d", "b"]))]);
+        assert_eq!(crate::world::cli::op_words(&m.ops[1]), "put M's children back in order");
+    }
+
+    #[test]
+    fn an_insert_in_the_middle_plans_an_order_op() {
+        let base = kids(&[("A", "a", "Part"), ("B", "b", "Part"), ("C", "c", "Part")]);
+        let ours = kids(&[("A", "a", "Part"), ("B", "b", "Part"), ("X", "x", "Part"), ("C", "c", "Part")]);
+        let m = merge(&base, &ours, &base, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        let kinds: Vec<&str> = m.ops.iter().filter_map(|o| o["op"].as_str()).collect();
+        assert_eq!(kinds, vec!["insert", "order"], "{:?}", m.ops);
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "b", "x", "c"]), json!(["a", "b", "c", "x"]))]);
+        // last in main too: nothing to put back
+        let ours = kids(&[("A", "a", "Part"), ("B", "b", "Part"), ("C", "c", "Part"), ("X", "x", "Part")]);
+        assert!(orders(&merge(&base, &ours, &base, &none)).is_empty());
+    }
+
+    #[test]
+    fn a_persons_live_reorder_is_kept() {
+        let base = kids(&[("A", "a", "Part"), ("B", "b", "Part"), ("C", "c", "Part")]);
+        let ours = kids(&[("A", "a", "WedgePart"), ("B", "b", "Part"), ("C", "c", "Part")]);
+        let live = kids(&[("C", "c", "Part"), ("A", "a", "Part"), ("B", "b", "Part")]);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty() && m.kept.is_empty(), "{m:?}");
+        assert!(m.ops.iter().any(|o| o["op"] == "replace" && o["gid"] == "a"), "{:?}", m.ops);
+        // live's order, A back in its live slot (not main's [a, b, c])
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["c", "a", "b"]), json!(["c", "b", "a"]))]);
+        // nothing else to do: live's order stays as it is
+        let m = merge(&base, &base, &live, &none);
+        assert!(m.ops.is_empty() && m.conflicts.is_empty(), "{m:?}");
+        // a new instance of main's goes after its sibling in main
+        let ours = kids(&[("A", "a", "Part"), ("X", "x", "Part"), ("B", "b", "Part"), ("C", "c", "Part")]);
+        let m = merge(&base, &ours, &live, &none);
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["c", "a", "x", "b"]), json!(["c", "a", "b", "x"]))]);
+    }
+
+    #[test]
+    fn both_reordered_keeps_live_and_notes_it() {
+        let base = kids(&[("A", "a", "Part"), ("B", "b", "Part"), ("C", "c", "Part")]);
+        let ours = kids(&[("B", "b", "Part"), ("A", "a", "Part"), ("C", "c", "Part")]);
+        let live = kids(&[("A", "a", "Part"), ("C", "c", "Part"), ("B", "b", "Part")]);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty() && m.ops.is_empty(), "{m:?}");
+        assert!(m.kept.len() == 1 && m.kept[0].contains("kept live's child order under M"), "{:?}", m.kept);
+        // with a replace: live's order still, the replaced one back in its live slot
+        let ours = kids(&[("B", "b", "Part"), ("A", "a", "WedgePart"), ("C", "c", "Part")]);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty() && m.kept.len() == 1, "{m:?}");
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "c", "b"]), json!(["c", "b", "a"]))]);
+        // both reordered the same way: nothing to keep or note
+        let m = merge(&base, &ours, &kids(&[("B", "b", "Part"), ("A", "a", "Part"), ("C", "c", "Part")]), &none);
+        assert!(m.conflicts.is_empty() && m.kept.is_empty(), "{m:?}");
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["b", "a", "c"]), json!(["b", "c", "a"]))]);
+    }
+
+    #[test]
+    fn a_persons_live_child_stays_after_the_ordered_ones() {
+        // main changes B's class (a replace)
+        let ours = kids(&[("A", "a", "Part"), ("B", "b", "WedgePart"), ("C", "c", "Part")]);
+        let base_k = kids(&[("A", "a", "Part"), ("B", "b", "Part"), ("C", "c", "Part")]);
+        // live: a person's part without an id, last
+        let live = nested(&[("A", "a", "Part", None, 1), ("B", "b", "Part", None, 1), ("C", "c", "Part", None, 1)]);
+        let mut with_p = live.clone();
+        let p = with_p.nodes.len();
+        let mut node = with_p.nodes[1].clone();
+        (node.gid, node.name, node.children) = (None, "P".into(), vec![]);
+        with_p.nodes.push(node);
+        with_p.nodes[0].children.push(p);
+        let m = merge(&base_k, &ours, &with_p, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        // only ids, P never named (the plugin leaves it in its slot)
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "b", "c"]), json!(["a", "c", "b"]))]);
+        // a person's part with an id of its own (moved in from elsewhere) keeps its place after A
+        let mut with_q = live.clone();
+        let mut node = with_q.nodes[1].clone();
+        (node.gid, node.name, node.children) = (Some("q".into()), "Q".into(), vec![]);
+        with_q.nodes.insert(2, node);
+        for n in &mut with_q.nodes {
+            n.children = vec![];
+        }
+        with_q.nodes[0].children = vec![1, 2, 3, 4];
+        let m = merge(&base_k, &ours, &with_q, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "q", "b", "c"]), json!(["a", "q", "c", "b"]))]);
+        // ... also when main replaces the one before it (which the plugin puts last)
+        let ours = kids(&[("A", "a", "WedgePart"), ("B", "b", "Part"), ("C", "c", "Part")]);
+        let m = merge(&base_k, &ours, &with_q, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["a", "q", "b", "c"]), json!(["q", "b", "c", "a"]))]);
+    }
+
+    #[test]
+    fn no_order_op_when_live_already_matches() {
+        let base = kids(&[("A", "a", "Part"), ("B", "b", "Part"), ("C", "c", "Part"), ("D", "d", "Part")]);
+        // the last one replaced: it ends where it was
+        let ours = kids(&[("A", "a", "Part"), ("B", "b", "Part"), ("C", "c", "Part"), ("D", "d", "WedgePart")]);
+        let m = merge(&base, &ours, &base, &none);
+        assert!(m.conflicts.is_empty() && orders(&m).is_empty(), "{m:?}");
+        assert_eq!(m.ops.len(), 1, "{:?}", m.ops);
+        // nothing changed anywhere
+        let m = merge(&base, &base, &base, &none);
+        assert!(m.ops.is_empty() && m.conflicts.is_empty() && m.kept.is_empty(), "{m:?}");
+        // main's own reorder, live as base left it: an order op with no other op
+        let ours = kids(&[("B", "b", "Part"), ("A", "a", "Part"), ("C", "c", "Part"), ("D", "d", "Part")]);
+        let m = merge(&base, &ours, &base, &none);
+        assert_eq!(orders(&m), vec![("m".to_string(), json!(["b", "a", "c", "d"]), json!(["a", "b", "c", "d"]))]);
+        // ... and live already in main's order: none
+        assert!(merge(&base, &ours, &ours, &none).ops.is_empty());
     }
 }

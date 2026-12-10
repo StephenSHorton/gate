@@ -215,6 +215,12 @@ struct Place {
     reported: HashSet<u64>,
     /// Each `LocalizationTable`'s entries (`SetEntries`/`GetEntries`).
     entries: HashMap<Ref, Value>,
+    /// Studio's rule for a `ProceduralModel`: `(module path, attribute, default)`, an attribute
+    /// the module at that path declares. Removed while that module is the model's Generator,
+    /// Studio puts it back at the default (a switch doesn't take it away again).
+    declares: Vec<(String, String, Variant)>,
+    /// Each unit's last `~written` upload in a shared apply.
+    written: HashMap<String, Vec<u8>>,
 }
 
 fn attrs_of(dom: &WeakDom, r: Ref) -> Attributes {
@@ -675,7 +681,21 @@ impl Place {
             ids: HashMap::new(),
             reported: HashSet::new(),
             entries: HashMap::new(),
+            declares: vec![],
+            written: HashMap::new(),
         }
+    }
+
+    /// The default Studio puts back for attribute `name` of `inst`, removed now (see `declares`).
+    fn put_back(&self, inst: Ref, name: &str) -> Option<Variant> {
+        let i = self.dom.get_by_ref(inst)?;
+        if i.class.as_str() != "ProceduralModel" {
+            return None;
+        }
+        let Some(Variant::Ref(g)) = i.properties.get(&ustr("Generator")) else { return None };
+        self.dom.get_by_ref(*g)?;
+        let module = path_of(&self.dom, *g);
+        self.declares.iter().find(|(m, a, _)| *m == module && a == name).map(|(_, _, v)| v.clone())
     }
 
     /// A place that applies push ops and reports (models and tables), with ReplicatedStorage.
@@ -1075,6 +1095,7 @@ impl Place {
                             return Err("attribute changed meanwhile".into());
                         }
                         let v = if op["value"].is_null() { None } else { decode(&op["value"], cur.as_ref(), &resolve) };
+                        let v = if v.is_none() { self.put_back(inst, name) } else { v };
                         set_attr(&mut self.dom, inst, name, v);
                     }
                     "tags" => {
@@ -1097,6 +1118,32 @@ impl Place {
                             return Err("an instance main keeps is still inside it".into());
                         }
                         self.dom.destroy(inst);
+                    }
+                    "order" => {
+                        // as the plugin: the listed children (by id, as `expect` says they are now)
+                        // in main's order, in their own slots; the rest stay where they are
+                        let inst = inst.ok_or("missing")?;
+                        let list = |k: &str| -> Vec<String> { op[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() };
+                        let (want, expect) = (list("children"), list("expect"));
+                        let kids = self.dom.get_by_ref(inst).unwrap().children().to_vec();
+                        let named = |c: &Ref| gid_of(&self.dom, *c).filter(|g| expect.contains(g));
+                        if kids.iter().filter_map(named).collect::<Vec<_>>() != expect {
+                            return Err("its children were reordered meanwhile".into());
+                        }
+                        let mut next = want.iter();
+                        let order: Vec<Ref> = kids
+                            .iter()
+                            .map(|c| match named(c) {
+                                Some(_) => {
+                                    let w = next.next().unwrap();
+                                    *kids.iter().find(|k| gid_of(&self.dom, **k).as_deref() == Some(w.as_str())).unwrap()
+                                }
+                                None => *c,
+                            })
+                            .collect();
+                        for c in order {
+                            self.dom.transfer_within(c, inst);
+                        }
                     }
                     other => return Err(format!("unknown op {other}")),
                 }
@@ -1149,6 +1196,8 @@ struct UnitState {
     root: Option<Ref>,
     written: bool,
     refs_only: bool,
+    /// As the plugin: the indexes of the ops held for after the references (`afterRefs`).
+    late: Vec<usize>,
 }
 
 /// As the plugin: the first half of a unit (find, write, ids); `finish` runs once every unit of
@@ -1241,9 +1290,21 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         }
         let file = if u["blob"] == true { Some(download(base, session, job, id)) } else { None };
         st.written = true;
-        r["results"] = json!(p.apply_ops(root.unwrap(), u["ops"].as_array().unwrap(), file.as_ref(), shared));
+        // as the plugin: removals marked `afterRefs` wait for the references; their result
+        // slots say so until then
+        let all = u["ops"].as_array().unwrap();
+        let (late, first): (Vec<usize>, Vec<usize>) = (0..all.len()).partition(|&i| all[i]["afterRefs"] == true);
+        let ops: Vec<Value> = first.iter().map(|&i| all[i].clone()).collect();
+        let res = p.apply_ops(root.unwrap(), &ops, file.as_ref(), shared);
+        let mut results = vec![json!({"ok": false, "late": true, "reason": "held until the references were pointed, and not run"}); all.len()];
+        for (n, &i) in first.iter().enumerate() {
+            results[i] = res[n].clone();
+        }
+        r["results"] = json!(results);
+        st.late = late;
         if shared {
             let now = serialize(&p.dom, root.unwrap());
+            p.written.insert(id.to_string(), now.clone());
             drop(p);
             upload(base, session, job, &format!("{id}~written"), &now);
             p = place.lock().unwrap();
@@ -1297,21 +1358,44 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
     r
 }
 
-/// As the plugin: the second half (references, serialization, stamp).
+/// As the plugin's `pointUnit`: joints and references, then the removals held for after them
+/// (only on a model whose Generator now points where the land meant it to).
+fn point(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
+    let root = st.root.unwrap();
+    let mut p = cx.place.lock().unwrap();
+    let mut w = if st.refs_only { vec![] } else { restore_joints(&mut p.dom, root, &u["joints"]) };
+    let (pw, contended) = point_refs(&mut p.dom, root, &u["refs"], st.refs_only);
+    w.extend(pw);
+    r["refWarnings"] = json!(w);
+    if !contended.is_empty() {
+        r["refsContended"] = json!(contended);
+    }
+    let ops = u["ops"].as_array().cloned().unwrap_or_default();
+    let ids = by_gid(&p.dom, root);
+    for &i in &st.late {
+        let op = &ops[i];
+        let g = op["gid"].as_str().unwrap_or("");
+        let target = u["refs"].as_array().into_iter().flatten().find(|x| x["instance"] == g && x["property"] == "Generator").and_then(|x| x["target"].as_str()).and_then(|t| resolve_path(&p.dom, t));
+        let now = ids.get(g).and_then(|h| match p.dom.get_by_ref(*h).unwrap().properties.get(&ustr("Generator")) {
+            Some(Variant::Ref(t)) if t.is_some() => Some(*t),
+            _ => None,
+        });
+        r["results"][i] = if target.is_some() && now == target {
+            let mut x = p.apply_ops(root, std::slice::from_ref(op), None, cx.shared).remove(0);
+            x["late"] = json!(true);
+            x
+        } else {
+            json!({"ok": false, "late": true, "reason": "its Generator isn't where this land pointed it"})
+        };
+    }
+}
+
+/// As the plugin: the second half (serialization, stamp).
 fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     let JobCx { base, session, job, kind, place, shared } = *cx;
     let id = u["id"].as_str().unwrap();
     let root = st.root.unwrap();
     let mut p = place.lock().unwrap();
-    if kind == "apply" {
-        let mut w = if st.refs_only { vec![] } else { restore_joints(&mut p.dom, root, &u["joints"]) };
-        let (pw, contended) = point_refs(&mut p.dom, root, &u["refs"], st.refs_only);
-        w.extend(pw);
-        r["refWarnings"] = json!(w);
-        if !contended.is_empty() {
-            r["refsContended"] = json!(contended);
-        }
-    }
     if st.refs_only {
         return;
     }
@@ -1326,7 +1410,7 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     }
     if shared {
         if !p.no_pivot {
-            r["features"] = json!(["pivot"]);
+            r["features"] = json!(["pivot", "order"]);
         }
         r["refs"] = json!(outside_refs(&p.dom, root));
     }
@@ -1365,6 +1449,15 @@ fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place
     let mut states: Vec<UnitState> = units.iter().map(|_| UnitState::default()).collect();
     let cx = JobCx { base, session, job, kind, place, shared };
     let mut results: Vec<Value> = units.iter().zip(states.iter_mut()).map(|(u, st)| world_unit(&cx, u, st)).collect();
+    // (the plugin waits the settle here, and again after held removals: the fake's Studio does
+    // what it does at once, in `apply_ops`)
+    if kind == "apply" {
+        for (k, u) in units.iter().enumerate() {
+            if states[k].root.is_some() {
+                point(&cx, u, &states[k], &mut results[k]);
+            }
+        }
+    }
     for (k, u) in units.iter().enumerate() {
         if states[k].root.is_some() {
             finish(&cx, u, &states[k], &mut results[k]);
@@ -2984,6 +3077,75 @@ fn a_hand_added_part_is_paired_not_inserted_twice_and_deleting_a_live_edit_refus
 }
 
 #[test]
+fn a_land_that_replaces_leaves_live_in_mains_child_order() {
+    let home = temp_home("land-order");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    {
+        let mut p = copy.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        for (n, name) in ["A", "B", "C"].into_iter().enumerate() {
+            p.dom.insert(shelf, part(name, [n as f32, 8.0, 0.0], [10, 20, 30]));
+        }
+    }
+    pull_and_commit(&r, &repo, "parts");
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+    let names = |p: &Mutex<Place>| -> Vec<String> {
+        let p = p.lock().unwrap();
+        let s = p.at("Workspace.Shelf");
+        p.dom.get_by_ref(s).unwrap().children().iter().map(|c| p.dom.get_by_ref(*c).unwrap().name.clone()).collect()
+    };
+    let mains = vec!["Generated", "Sign", "A", "B", "C"];
+    assert_eq!(names(&shared), mains);
+    // main changes B's class: only a replace delivers that, and a replace puts B last
+    {
+        let mut p = copy.lock().unwrap();
+        let b = p.at("Workspace.Shelf.B");
+        p.dom.get_by_ref_mut(b).unwrap().class = ustr("WedgePart");
+    }
+    pull_and_commit(&r, &repo, "wedge");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    let ops = unit_state(&v, "shelf")["ops"].to_string();
+    assert!(ops.contains("replace Shelf.B") && ops.contains("put Shelf's children back in order"), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    let u = unit_state(&v, "shelf");
+    assert_eq!((code, u["state"].as_str(), u["applied"].as_u64()), (0, Some("merged"), Some(2)), "{v}");
+    assert!(u["kept"].as_array().is_none_or(|k| k.is_empty()), "{v}");
+    assert_eq!(names(&shared), mains, "B stayed last");
+    {
+        let p = shared.lock().unwrap();
+        assert_eq!(p.dom.get_by_ref(p.at("Workspace.Shelf.B")).unwrap().class.as_str(), "WedgePart");
+    }
+    // nothing differs from main's file, child order included
+    let main = gate::world::tree::Tree::read(&git_bytes(&repo, &["cat-file", "-p", "HEAD:world/units/shelf.rbxm"])).unwrap();
+    let bytes = shared.lock().unwrap().unit_bytes("shelf");
+    let live = gate::world::tree::Tree::read(&bytes).unwrap();
+    let drift = gate::world::diff::changes(&main.pruned(), &live.pruned());
+    assert!(drift.is_empty(), "{drift:?}");
+    // a copy made from the shared place now pulls unchanged
+    {
+        let mut p = copy.lock().unwrap();
+        let old = p.at("Workspace.Shelf");
+        p.dom.destroy(old);
+        let file: WeakDom = rbx_binary::from_reader(&bytes[..]).unwrap();
+        let src = file.get_by_ref(file.root_ref()).unwrap().children()[0];
+        let ws = p.at("Workspace");
+        copy_in(&file, src, &mut p.dom, ws);
+        // (a reference out of the unit serializes as nil: point it again, as the copy had it)
+        let g = p.at("ReplicatedStorage.Generators.Shelf");
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(g));
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+    assert_eq!(git(&repo, &["status", "--porcelain"]).trim(), "");
+}
+
+#[test]
 fn adopt_shared_takes_over_a_unit_no_land_put_there() {
     let home = temp_home("land-adopt");
     let (repo, r, _copy, _pa) = owned_shelf(&home);
@@ -3283,6 +3445,141 @@ fn a_generator_this_land_changes_doesnt_clash_with_itself() {
     let wall = p.at("Workspace.Shelf.Wall");
     assert_eq!(attrs_of(&p.dom, wall).get("Width"), Some(&Variant::Float64(6.0)));
     assert_eq!(attrs_of(&p.dom, wall).get("RibPitch"), None);
+}
+
+/// A shelf whose ProceduralModel `Wall` has Generator `ReplicatedStorage.Generators.Old` and a
+/// `Wear` of 0.25, landed (`--init`) into a shared place that has the modules `Old` and `New`.
+#[allow(clippy::type_complexity)]
+fn landed_wall(home: &Path) -> (PathBuf, Running, Arc<Mutex<Place>>, Arc<Mutex<Place>>, Attrs, Plugin, Plugin) {
+    let (repo, r, copy, pa) = owned_shelf(home);
+    {
+        let mut p = copy.lock().unwrap();
+        let old = add_module(&mut p, "Old");
+        add_module(&mut p, "New");
+        let shelf = p.at("Workspace.Shelf");
+        let wall = p.dom.insert(shelf, InstanceBuilder::new("ProceduralModel").with_name("Wall").with_property("Generator", old));
+        set_attr(&mut p.dom, wall, "Wear", Some(Variant::Float64(0.25)));
+    }
+    pull_and_commit(&r, &repo, "wall");
+    let shared = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = shared.lock().unwrap();
+        add_generator(&mut p);
+        add_module(&mut p, "Old");
+        add_module(&mut p, "New");
+    }
+    let attrs: Attrs = Arc::default();
+    let ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("inserted")), "{v}");
+    (repo, r, copy, shared, attrs, pa, ps)
+}
+
+/// In the copy: the wall's Generator moves to `New` and (with `drop`) its `Wear` goes; pulled
+/// and committed.
+fn switch_wall(r: &Running, repo: &Path, copy: &Mutex<Place>, drop: bool) {
+    {
+        let mut p = copy.lock().unwrap();
+        let new = p.at("ReplicatedStorage.Generators.New");
+        let wall = p.at("Workspace.Shelf.Wall");
+        p.dom.get_by_ref_mut(wall).unwrap().properties.insert(ustr("Generator"), Variant::Ref(new));
+        if drop {
+            set_attr(&mut p.dom, wall, "Wear", None);
+        }
+    }
+    pull_and_commit(r, repo, "wall on the new generator");
+}
+
+fn wear(p: &Mutex<Place>) -> Option<Variant> {
+    let p = p.lock().unwrap();
+    attrs_of(&p.dom, p.at("Workspace.Shelf.Wall")).get("Wear").cloned()
+}
+
+/// Studio's rule in the shared place: `Old` declares `Wear` (default 0.15).
+fn old_declares_wear(p: &Mutex<Place>) {
+    p.lock().unwrap().declares.push(("ReplicatedStorage.Generators.Old".into(), "Wear".into(), Variant::Float64(0.15)));
+}
+
+#[test]
+fn a_generator_switch_drops_the_old_generators_attribute_in_one_land() {
+    let home = temp_home("land-generator-switch");
+    let (repo, r, copy, shared, attrs, _pa, _ps) = landed_wall(&home);
+    old_declares_wear(&shared);
+    switch_wall(&r, &repo, &copy, true);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(unit_state(&v, "shelf")["contended"].is_null(), "{v}");
+    assert_eq!(wear(&shared), None, "the old generator's Wear stayed");
+    let new = p_at(&shared, "ReplicatedStorage.Generators.New");
+    assert_eq!(ref_prop(&shared.lock().unwrap(), "Workspace.Shelf.Wall", "Generator"), new);
+    // the stamp is the settled state: no later land sees an edit
+    let settled = gate::world::tree::Tree::read(&shared.lock().unwrap().unit_bytes("shelf")).unwrap().fingerprint();
+    assert_eq!(record(&attrs)["world"]["units"]["shelf"]["fp"].as_str(), Some(settled.as_str()), "{v}");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v).len()), (0, 0), "{v}");
+}
+
+#[test]
+fn a_removal_on_a_model_whose_generator_stays_is_not_held_back() {
+    let home = temp_home("land-generator-stays");
+    let (repo, r, copy, shared, _attrs, _pa, _ps) = landed_wall(&home);
+    {
+        let mut p = copy.lock().unwrap();
+        let wall = p.at("Workspace.Shelf.Wall");
+        set_attr(&mut p.dom, wall, "Wear", None);
+    }
+    pull_and_commit(&r, &repo, "no wear");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(wear(&shared), None);
+    // written in the first pass: `~written` has it gone already
+    let written = shared.lock().unwrap().written["shelf"].clone();
+    let t = gate::world::tree::Tree::read(&written).unwrap();
+    let wall = t.nodes.iter().find(|n| n.name == "Wall").unwrap();
+    assert!(!wall.attrs.contains_key("Wear"), "{:?}", wall.attrs);
+}
+
+#[test]
+fn a_person_edit_during_the_settle_is_not_stamped_by_a_late_removal() {
+    let home = temp_home("land-generator-edit");
+    let (repo, r, copy, shared, attrs, _pa, _ps) = landed_wall(&home);
+    old_declares_wear(&shared);
+    let stamp = record(&attrs)["world"]["units"]["shelf"].clone();
+    switch_wall(&r, &repo, &copy, true);
+    // a person sets Wear between the passes: the held removal's compare-and-swap fails
+    shared.lock().unwrap().after_write.push(Box::new(|p: &mut Place| {
+        let wall = p.at("Workspace.Shelf.Wall");
+        set_attr(&mut p.dom, wall, "Wear", Some(Variant::Float64(0.5)));
+    }));
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("notApplied")), "{v}");
+    assert!(unit_state(&v, "shelf")["failed"].to_string().contains("attribute changed meanwhile"), "{v}");
+    assert_eq!(wear(&shared), Some(Variant::Float64(0.5)), "the person's edit was overwritten");
+    assert_eq!(record(&attrs)["world"]["units"]["shelf"], stamp, "{v}");
+}
+
+#[test]
+fn a_stale_old_generator_value_still_clashes() {
+    let home = temp_home("land-generator-stale");
+    let (repo, r, copy, shared, _attrs, _pa, _ps) = landed_wall(&home);
+    old_declares_wear(&shared);
+    // live: switched in Studio, Wear left at the old generator's default
+    {
+        let mut p = shared.lock().unwrap();
+        let new = p.at("ReplicatedStorage.Generators.New");
+        let wall = p.at("Workspace.Shelf.Wall");
+        p.dom.get_by_ref_mut(wall).unwrap().properties.insert(ustr("Generator"), Variant::Ref(new));
+        set_attr(&mut p.dom, wall, "Wear", Some(Variant::Float64(0.15)));
+    }
+    switch_wall(&r, &repo, &copy, true);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
+    let c = &unit_state(&v, "shelf")["conflicts"];
+    assert!(c.to_string().contains("@Wear: base 0.25"), "{v}");
+    let wall = gid_at(&shared, "Workspace.Shelf.Wall");
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--take-ours", &format!("shelf/{wall}.@Wear")]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(wear(&shared), None);
 }
 
 fn shelf_rbxm(color: [u8; 3]) -> Vec<u8> {

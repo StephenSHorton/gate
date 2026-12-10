@@ -34,6 +34,12 @@
 //!   instance.
 //! - **A moved `ProceduralModel`** lands as a `pivot` op, only with a plugin that says it knows it
 //!   (`features` in its read answer, [`PIVOT_FEATURE`]).
+//! - **Child order:** a land puts main's child order back with `order` ops (`merge::plan_order`;
+//!   a person's live reorder stays), only with a plugin that says it knows them
+//!   ([`ORDER_FEATURE`]); an older one gets none, and a replaced or inserted instance stays last.
+//! - **A `Generator` this land re-points:** an attribute removal on that model waits until the
+//!   references are pointed ([`hold_removals`]; the old generator would put it back), and its
+//!   result reaches the stamp, which `~written` was taken before.
 //! - **Derived subtrees** (`GeneratedFolder` under `ProceduralModel`) never count.
 
 use super::cli::{apply_job, fetch_blob, op_words, result_for, results, run_job, Applied, JobError, Work};
@@ -69,6 +75,11 @@ pub struct Stamp {
 /// in `features` of a shared read's answer. It travels there rather than in `begin`'s features, so
 /// a gate serve from before it needs no restart.
 pub const PIVOT_FEATURE: &str = "pivot";
+
+/// What a plugin that takes `order` ops (main's child order put back) says in `features` of a
+/// shared read's answer, like [`PIVOT_FEATURE`]. An older plugin would fail the op, and with it
+/// every land of the unit: it gets no `order` ops.
+pub const ORDER_FEATURE: &str = "order";
 
 pub type Stamps = BTreeMap<String, Stamp>;
 
@@ -772,10 +783,34 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
     // only makes missing ones)
     let fresh = |g: &str| inserted.contains(g) || replaced.contains(g) || m.already_replaced.iter().any(|x| x == g);
     let joints: Vec<Joint> = o.joints.iter().filter(|j| fresh(&j.parent) || !base_joints.contains(j)).cloned().collect();
+    if !live.r["features"].as_array().is_some_and(|f| f.iter().any(|x| x == ORDER_FEATURE)) {
+        m.ops.retain(|o| o["op"] != "order");
+    }
     if m.ops.is_empty() && point.is_empty() && joints.is_empty() {
         return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: std::mem::take(&mut m.kept) });
     }
+    hold_removals(&mut m.ops, &point, &live_refs);
     Ok(Decision::Merge(Box::new(Merged { m, expect_fp, refs: point, joints })))
+}
+
+/// Marks `afterRefs` on each attribute removal whose model's `Generator` this land points at
+/// another module than live's. Studio gives a model the attributes its generator declares, and
+/// puts back one removed while that generator is still in charge; a switch doesn't take it
+/// away again. So the plugin runs these after the references, through the same
+/// compare-and-swap, and waits the settle again before the read-back. An older plugin ignores
+/// the flag: the unit then ends `contended`, as before.
+pub(crate) fn hold_removals(ops: &mut [Value], point: &[Value], live: &[OutRef]) {
+    for op in ops.iter_mut() {
+        if op["op"] != "attr" || !op["value"].is_null() {
+            continue;
+        }
+        let Some(g) = op["gid"].as_str() else { continue };
+        let now = live.iter().find(|r| r.instance == g && r.property == "Generator").map(|r| r.target.as_str());
+        let moved = point.iter().any(|p| p["instance"] == g && p["property"] == "Generator" && p["target"].as_str().is_some_and(|t| Some(t) != now));
+        if moved {
+            op["afterRefs"] = json!(true);
+        }
+    }
 }
 
 /// The plan of a land's world part: every pending unit read and decided, nothing written.
@@ -1119,7 +1154,7 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                     out.units.push(v);
                     continue;
                 };
-                let nt = match Tree::read(now_bytes) {
+                let mut nt = match Tree::read(now_bytes) {
                     Ok(t) => t,
                     Err(e) => {
                         unstamped(&mut v, format!("its serialization didn't read ({e})"));
@@ -1127,6 +1162,17 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                         continue;
                     }
                 };
+                // removals the plugin ran after the references (`afterRefs`) came after `now`
+                // was taken: the stamp holds them gone, nothing else
+                if a.now.is_some() {
+                    let at: Vec<(usize, &str)> = {
+                        let ids = nt.by_gid();
+                        a.late.iter().filter_map(|(g, name)| ids.get(g.as_str()).map(|&i| (i, name.as_str()))).collect()
+                    };
+                    for (i, name) in at {
+                        nt.nodes[i].attrs.remove(name);
+                    }
+                }
                 let fp = nt.fingerprint();
                 v["state"] = json!(action);
                 v["fp"] = json!(fp);
@@ -1153,7 +1199,7 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                         v["state"] = json!("contended");
                         v["contended"] = json!(lost.iter().map(|(g, k, p, o, n)| json!({"gid": g, "prop": k, "path": p, "ours": o, "now": n})).collect::<Vec<_>>());
                         v["error"] = json!(format!(
-                            "{id}: {} value(s) gate wrote or was about to write read otherwise (under contended): someone else's write landed on the same property while the land ran (a reference re-pointed meanwhile is left as the person set it). Its old stamp stays, so the next land shows the clash with three values; ask who edited it",
+                            "{id}: {} value(s) gate wrote or was about to write read otherwise (under contended): someone else's write (or Studio itself) changed the same property while the land ran (a reference re-pointed meanwhile is left as the person set it). Its old stamp stays, so the next land shows the clash with three values; ask who edited it",
                             lost.len()
                         ));
                         out.units.push(v);
@@ -1240,6 +1286,31 @@ pub fn text(units: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_removals_on_a_re_pointed_generator_wait_for_the_refs() {
+        let r = |inst: &str, target: &str| OutRef { instance: inst.into(), property: "Generator".into(), target: target.into() };
+        let live = vec![r("wall", "RS.Old"), r("post", "RS.Same")];
+        let point = vec![
+            json!({"instance": "wall", "property": "Generator", "target": "RS.New", "check": true, "expect": "RS.Old"}),
+            json!({"instance": "post", "property": "Generator", "target": "RS.Same", "check": true, "expect": "RS.Same"}),
+            json!({"instance": "gone", "property": "Generator", "check": true, "expect": "RS.Old"}),
+        ];
+        let attr = |g: &str, value: Value| json!({"op": "attr", "gid": g, "name": "Wear", "value": value, "expect": {"t": "num", "v": 0.25}});
+        let mut ops = vec![
+            attr("wall", Value::Null),
+            attr("wall", json!({"t": "num", "v": 0.5})),
+            attr("post", Value::Null),
+            attr("gone", Value::Null),
+            attr("other", Value::Null),
+            json!({"op": "set", "gid": "wall", "prop": "Name", "value": {"t": "str", "v": "W"}, "expect": {"t": "str", "v": "Wall"}}),
+        ];
+        hold_removals(&mut ops, &point, &live);
+        let held: Vec<bool> = ops.iter().map(|o| o["afterRefs"] == true).collect();
+        // only the removal on the model whose Generator moves to another module; not a set, not
+        // a model whose Generator stays, is cleared, or isn't pointed at all
+        assert_eq!(held, vec![true, false, false, false, false, false], "{ops:?}");
+    }
 
     #[test]
     fn a_generators_source_says_an_attributes_first_value() {
