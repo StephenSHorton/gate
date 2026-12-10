@@ -1198,8 +1198,10 @@ fn serve_start_clears_locks_a_killed_serve_left() {
     let home = tmp("startlock");
     let dot = home.join(".gate");
     let c = Copies::new(&dot);
-    let dead = register(&c, "dead", Some(&home));
-    let live = register(&c, "live", Some(&home));
+    // ids no other test uses: tests run at once, and a fake Studio of theirs naming gate-dead.rbxl
+    // would rightly keep this lock
+    let dead = register(&c, "killed-dead", Some(&home));
+    let live = register(&c, "killed-live", Some(&home));
     // a Studio that died without a clean exit: its pid is gone
     let mut gone = studio_naming_nothing("0");
     let gone_pid = gone.id();
