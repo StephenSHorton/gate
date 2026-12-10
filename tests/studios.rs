@@ -102,12 +102,28 @@ impl Serve {
 fn start_serve(home: &Path) -> Serve {
     let project = home.join("default.project.json");
     std::fs::write(&project, r#"{"name": "g", "servePlaceIds": [1], "tree": {"$className": "DataModel"}}"#).unwrap();
-    start_serve_with(home, free_port(), &["--project", project.to_str().unwrap()])
+    // Tests run at once and `free_port` can hand two of them the same port: the one whose serve
+    // can't listen tries another.
+    let mut last = String::new();
+    for _ in 0..5 {
+        match try_start_serve(home, free_port(), &["--project", project.to_str().unwrap()]) {
+            Ok(s) => return s,
+            Err(e) => last = e,
+        }
+    }
+    panic!("gate serve didn't start: {last}")
 }
 
 /// `gate serve <args>` on `port` with the test's home, fake Studio and desktop.
 fn start_serve_with(home: &Path, port: u16, args: &[&str]) -> Serve {
-    let child = Command::new(env!("CARGO_BIN_EXE_gate"))
+    try_start_serve(home, port, args).unwrap_or_else(|e| panic!("gate serve didn't start: {e}"))
+}
+
+/// Starts serve and waits for its own "listening" line, not just any answer on the port: another
+/// test's serve on the same port would answer for a home without this test's copies.
+fn try_start_serve(home: &Path, port: u16, args: &[&str]) -> Result<Serve, String> {
+    use std::io::BufRead;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gate"))
         .arg("serve")
         .args(args)
         .args(["--port", &port.to_string()])
@@ -121,18 +137,44 @@ fn start_serve_with(home: &Path, port: u16, args: &[&str]) -> Serve {
         .env("GATE_ROBLOX_DIR", home.join("roblox"))
         .env_remove("ROBLOX_API_KEY")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let s = Serve { child, port, home: home.to_path_buf() };
+    // serve prints "gate <version> on 127.0.0.1:<port>" once it listens; the rest is drained
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out = child.stdout.take().unwrap();
+    let want = format!(" on 127.0.0.1:{port}");
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            if line.starts_with("gate ") && line.ends_with(&want) {
+                let _ = tx.send(());
+            }
+        }
+    });
     let start = Instant::now();
+    loop {
+        if rx.try_recv().is_ok() {
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("serve on port {port} exited ({status}) before it listened"));
+        }
+        if start.elapsed() > Duration::from_secs(20).mul_f64(scale()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("serve on port {port} never said it listens"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let s = Serve { child, port, home: home.to_path_buf() };
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(start.elapsed() < Duration::from_secs(20).mul_f64(scale()), "gate serve didn't start");
         std::thread::sleep(Duration::from_millis(50));
     }
-    s
+    Ok(s)
 }
+
 
 fn copy<'a>(list: &'a Value, id: &str) -> &'a Value {
     list["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("no {id} in {list}"))
@@ -741,7 +783,7 @@ fn studio_up_wait_says_it_waits_for_memory() {
     let out = gate(&["studio", "up", "m", "--wait", "--wait-secs", "3"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
-    assert!(t.elapsed() >= Duration::from_secs(3), "gave up before --wait-secs");
+    assert!(t.elapsed() >= Duration::from_secs(3), "gave up before --wait-secs: {err}");
     assert_eq!(err.matches("waiting for memory: not enough free RAM").count(), 1, "said once: {err}");
     assert!(err.contains("1000000000 MB free"), "{err}");
     let out = gate(&["copy", "list"]);
