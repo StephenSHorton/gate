@@ -549,6 +549,31 @@ fn push_of_a_foreign_project_is_refused() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
+/// A project whose repo git can't read is refused with git's own words, not as a project the
+/// serve doesn't deliver: the person learns what to fix. Nothing is queued.
+#[test]
+fn push_from_unreadable_repo_says_git_failed() {
+    let repo = project_repo();
+    let broken = temp_dir();
+    let broken_pf = write_project(&broken, &[3], &[("A.luau", "return 'broken'
+")]);
+    let g = Mirror::new(&broken);
+    g.git(&["init", "-q"]).unwrap();
+    // a repo format this git doesn't know: every git command in it fails
+    g.git(&["config", "core.repositoryformatversion", "99"]).unwrap();
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    connected(&r);
+    let (code, v) = post(&r, "/gate/push", json!({"project": broken_pf}));
+    assert_eq!(code, 400, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.starts_with("git couldn't read ") && e.contains("99"), "{v}");
+    assert!(!e.contains("isn't a project this serve delivers"), "{v}");
+    assert_eq!(e.matches("git couldn't read").count(), 1, "one folder, said once: {v}");
+    assert!(get(&r, "/gate/status")["places"][0]["push"].is_null(), "nothing was queued");
+    let _ = std::fs::remove_dir_all(&broken);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
 /// The same project file in another clone of the served repo goes only to the served project's
 /// places, even when the clone's own servePlaceIds list another connected place.
 #[test]
