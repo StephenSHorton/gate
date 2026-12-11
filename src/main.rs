@@ -1679,6 +1679,22 @@ fn land(a: &LandArgs) {
     });
     let mut warnings: Vec<String> = vec![];
 
+    // 0. With a remote, what it holds at the landed ref now: the land pushes the ref there at
+    // the end with a lease against this value, so a land that raced this one isn't overwritten.
+    let ref_remote = if a.dry_run { None } else { gate::land::ref_remote(&repo.here).unwrap_or_else(|e| finish_err(jm, 1, e)) };
+    let remote_before = ref_remote.as_ref().map(|r| (r.clone(), gate::land::remote_landed(&repo.here, r, place)));
+    out["refPush"] = match &remote_before {
+        None => Value::Null,
+        Some((r, Ok(sha))) => json!({"remote": r, "expected": sha, "state": "notPushed"}),
+        Some((r, Err(e))) => {
+            warnings.push(format!(
+                "couldn't read {} from remote {r} ({e}), so this land won't push it there (only a push against what was read first is safe); the place's record is what counts",
+                gate::land::landed_ref(place)
+            ));
+            json!({"remote": r, "expected": null, "state": "skipped"})
+        }
+    };
+
     // 1. Read the place's record, taking the lease in the same step (a dry run only reads).
     let read = json!({"op": "landRead", "names": [&landed_name, &lease_name, record::MIN_GATE_ATTR]});
     let lease_op = |ttl: f64| json!({"op": "landLease", "name": &lease_name, "holder": &machine, "landId": &land_id, "ttl": ttl});
@@ -2124,6 +2140,27 @@ fn land(a: &LandArgs) {
             eprintln!("gate: WARNING: {w}");
         }
         merged["warnings"].as_array_mut().unwrap().push(json!(w));
+    }
+    // The shared remote's copy of the ref (a `git log` of lands): pushed with a lease against
+    // what it held before this land, so a racing update there is refused, not overwritten.
+    if let Some((remote, Ok(expected))) = &remote_before {
+        let pushed = gate::land::push_landed(&repo.here, remote, place, &main, expected.as_deref());
+        merged["refPush"]["state"] = json!(pushed.word());
+        let w = match &pushed {
+            gate::land::RefPush::Pushed => None,
+            gate::land::RefPush::Refused(_) => Some(format!(
+                "landed, but {} on remote {remote} changed during this land (it held {} before), so gate left it as it is: another land or a person moved it. The place's record is what counts; check who landed with gate status",
+                gate::land::landed_ref(place),
+                expected.as_deref().map(short).unwrap_or_else(|| "nothing".into())
+            )),
+            gate::land::RefPush::Failed(e) => Some(format!("landed, but couldn't push {} to remote {remote} ({e}); the place's record is what counts", gate::land::landed_ref(place))),
+        };
+        if let Some(w) = w {
+            if !jm {
+                eprintln!("gate: WARNING: {w}");
+            }
+            merged["warnings"].as_array_mut().unwrap().push(json!(w));
+        }
     }
     if let Some(m) = &a.min_gate {
         let ops = json!([{"op": "landMinGate", "expect": min_gate, "value": m}]);
