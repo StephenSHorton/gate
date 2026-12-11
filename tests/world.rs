@@ -2757,6 +2757,8 @@ fn edits_racing_a_land_are_never_stamped_as_gates() {
     sign_change(&r, &repo, &copy, [0, 200, 0]);
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("merged")), "{v}");
+    // the plan saw no live edit; the merge that landed kept the person's: the land says so
+    assert!(v["warnings"].to_string().contains("shelf: landed merged with 1 live edit(s) your copy didn't have (under kept; the plan said 0"), "{v}");
     assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 200, 0)));
     {
         let p = shared.lock().unwrap();

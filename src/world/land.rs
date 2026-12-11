@@ -339,6 +339,19 @@ pub(crate) fn untested_merge_warning(id: &str, kept: &[String]) -> Option<String
     })
 }
 
+/// The land's warning for a merge the write re-read and decided again (someone changed the unit
+/// between the plan's read and the write) whose live edits (`kept`) differ from what the plan
+/// warned about (`planned`): the plan's untested-merge words don't name what landed.
+pub(crate) fn retried_merge_warning(id: &str, planned: &[String], kept: &[String]) -> Option<String> {
+    (!kept.is_empty() && kept != planned).then(|| {
+        format!(
+            "{id}: landed merged with {} live edit(s) your copy didn't have (under kept; the plan said {}, someone edited it while the land ran): a combination nobody tested in a copy. Re-test it in a fresh copy",
+            kept.len(),
+            planned.len()
+        )
+    })
+}
+
 /// The plan's warning for a unit big enough that serializing it (the land's read, its write and
 /// read-back) freezes the shared Studio (the pull's thresholds, design 3.2).
 pub(crate) fn size_warning(id: &str, instances: usize, bytes: usize) -> Option<String> {
@@ -1089,6 +1102,8 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
         })
     };
     // a unit someone changed between the plan's read and the write: read and plan it once more
+    // retried merges whose kept live edits changed from the plan's: warned about once they land
+    let mut rewarn: BTreeMap<String, String> = BTreeMap::new();
     let retry: Vec<String> = plan.order.iter().filter(|id| matches!(plan.decided.get(*id), Some(Decision::Merge(_))) && applied.get(*id).is_some_and(changed_since_read)).cloned().collect();
     if !retry.is_empty() {
         let list: Vec<(&LandUnit, Vec<String>)> = retry
@@ -1116,6 +1131,11 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
             Ok(l) => {
                 let mut again = vec![];
                 for (id, d) in retry.iter().zip(l) {
+                    if let (Some(Decision::Merge(was)), Decision::Merge(mg)) = (plan.decided.get(id), &d) {
+                        if let Some(w) = retried_merge_warning(id, &was.m.kept, &mg.m.kept) {
+                            rewarn.insert(id.clone(), w);
+                        }
+                    }
                     again.extend(work_for(unit(id), &d, &plan.ours[id].0, c.settle));
                     plan.decided.insert(id.clone(), d);
                     applied.remove(id);
@@ -1254,6 +1274,7 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                 let (_, ot) = &plan.ours[id];
                 if let Decision::Merge(mg) = d {
                     v["applied"] = json!(a.applied);
+                    out.warnings.extend(rewarn.remove(id));
                     // read back after the settle wait: a value gate wrote that reads otherwise
                     // lost to someone else's write
                     let mut lost = match a.after.as_deref().map(Tree::read) {
@@ -1444,6 +1465,14 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
     fn plan_warnings_name_untested_merges_big_units_and_packages() {
         // untested merge: only when the merge keeps live edits, with how many
         assert_eq!(untested_merge_warning("shelf", &[]), None);
+        // a merge the write decided again: only when what it kept differs from the plan's
+        let a: Vec<String> = vec!["a".into()];
+        let ab: Vec<String> = vec!["a".into(), "b".into()];
+        assert_eq!(retried_merge_warning("shelf", &a, &a), None);
+        assert_eq!(retried_merge_warning("shelf", &a, &[]), None);
+        let w = retried_merge_warning("shelf", &[], &a).unwrap();
+        assert!(w.starts_with("shelf: landed merged with 1 live edit(s)") && w.contains("the plan said 0") && w.contains("Re-test"), "{w}");
+        assert!(retried_merge_warning("shelf", &a, &ab).unwrap().contains("2 live edit(s)"));
         let w = untested_merge_warning("shelf", &["a".into(), "b".into()]).unwrap();
         assert!(w.starts_with("shelf: ") && w.contains("2 live edit(s) your copy didn't have") && w.contains("re-test"), "{w}");
         // size: the pull's thresholds, either one
