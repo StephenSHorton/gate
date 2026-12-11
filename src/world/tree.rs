@@ -16,7 +16,7 @@
 
 use super::rbxm::{self, PropChunk};
 use super::{GATE_ID, GATE_UNIT};
-use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::types::{CFrame, Ref, Variant, Vector3};
 use rbx_reflection::{PropertyKind, PropertySerialization, ReflectionDatabase};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -347,6 +347,8 @@ impl Tree {
 }
 
 /// Whether two values (of `ta` and `tb`) are the same: exactly, references by their target.
+/// Every compare of git's files with each other (diffs, base against main) uses this; only
+/// compares against what Studio holds use [`same_value_settled`].
 pub fn same_value(a: Option<&Variant>, ta: &Tree, b: Option<&Variant>, tb: &Tree) -> bool {
     match (a, b) {
         (Some(Variant::Ref(x)), Some(Variant::Ref(y))) => ta.ref_key(x) == tb.ref_key(y),
@@ -356,11 +358,49 @@ pub fn same_value(a: Option<&Variant>, ta: &Tree, b: Option<&Variant>, tb: &Tree
     }
 }
 
+/// Assembly properties whose CFrame Studio may settle a hair away by itself: the engine re-solves
+/// an unanchored part when a `WeldConstraint` is toggled (up to ~2.5e-4 studs, live 12-10) and
+/// `PivotTo` leaves ulps (W-S1). `WorldPivotData` is how `WorldPivot` serializes, `CFrame0` and
+/// `CFrame1` a `WeldConstraint`'s own.
+pub const SETTLED_CFRAMES: &[&str] = &["CFrame", "C0", "C1", "PivotOffset", "WorldPivotData", "CFrame0", "CFrame1"];
+
+/// How far a settled CFrame may sit from the value it was given and still count as that value:
+/// studs per position component, and per rotation-matrix entry.
+pub const SETTLE_POSITION: f32 = 1e-3;
+pub const SETTLE_ROTATION: f32 = 1e-5;
+
+/// Whether two CFrames are within the settle tolerance of each other (NaN never is).
+pub fn cframes_settled(a: &CFrame, b: &CFrame) -> bool {
+    let near = |x: &Vector3, y: &Vector3, tol: f32| (x.x - y.x).abs() <= tol && (x.y - y.y).abs() <= tol && (x.z - y.z).abs() <= tol;
+    let (oa, ob) = (&a.orientation, &b.orientation);
+    near(&a.position, &b.position, SETTLE_POSITION) && near(&oa.x, &ob.x, SETTLE_ROTATION) && near(&oa.y, &ob.y, SETTLE_ROTATION) && near(&oa.z, &ob.z, SETTLE_ROTATION)
+}
+
+/// [`same_value`], or, for one of the [`SETTLED_CFRAMES`] (`key` is the merge's key: a property
+/// by its canonical name, `@name` for an attribute, which never matches), two CFrames within the
+/// settle tolerance. Only for compares against what Studio holds (the shared place's values in a
+/// land's merge, and its read-back): there engine noise must not read as a person's edit. Never
+/// for git's files against each other: a deliberate small edit in main still lands. Hashes and
+/// fingerprints stay exact.
+pub fn same_value_settled(key: &str, a: Option<&Variant>, ta: &Tree, b: Option<&Variant>, tb: &Tree) -> bool {
+    if same_value(a, ta, b, tb) {
+        return true;
+    }
+    if !SETTLED_CFRAMES.contains(&key) {
+        return false;
+    }
+    match (a, b) {
+        (Some(Variant::CFrame(x)), Some(Variant::CFrame(y))) => cframes_settled(x, y),
+        (Some(Variant::OptionalCFrame(Some(x))), Some(Variant::OptionalCFrame(Some(y)))) => cframes_settled(x, y),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::world::diff::changes;
-    use rbx_dom_weak::types::{Attributes, CFrame, Matrix3, Vector3};
+    use rbx_dom_weak::types::{Attributes, Matrix3};
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
     /// A ProceduralModel unit: a generator ref to a module outside it, a GeneratedFolder holding
@@ -464,5 +504,45 @@ mod tests {
         let d = crate::world::text::dump(&b);
         assert!(d.contains("Shelf.Generated  [GeneratedFolder]  derived: 6 instances"), "{d}");
         assert!(!d.contains("Board"), "{d}");
+    }
+
+    #[test]
+    fn same_value_settled_cframe_within_tolerance() {
+        let t = Tree::read(&unit(0, 0.0, 6.0)).unwrap();
+        let at = |x: f32, r: f32| {
+            let mut m = Matrix3::identity();
+            m.x.y = r;
+            CFrame::new(Vector3::new(10.0 + x, 2.0, -3.0), m)
+        };
+        let cf = |x: f32, r: f32| Variant::CFrame(at(x, r));
+        let opt = |x: f32, r: f32| Variant::OptionalCFrame(Some(at(x, r)));
+        let settled = |k: &str, a: &Variant, b: &Variant| same_value_settled(k, Some(a), &t, Some(b), &t);
+        // a weld's re-solve (2.5e-4 studs) and a rotation ulp: the same, for every assembly prop
+        for k in ["CFrame", "C0", "C1", "PivotOffset", "CFrame0", "CFrame1"] {
+            assert!(settled(k, &cf(0.0, 0.0), &cf(2.5e-4, 1e-6)), "{k}");
+            assert!(!same_value(Some(&cf(0.0, 0.0)), &t, Some(&cf(2.5e-4, 1e-6)), &t), "{k}: exact stays exact");
+            // a 0.01 stud move, or a real turn, is an edit
+            assert!(!settled(k, &cf(0.0, 0.0), &cf(0.01, 0.0)), "{k}");
+            assert!(!settled(k, &cf(0.0, 0.0), &cf(0.0, 1e-3)), "{k}");
+        }
+        // WorldPivotData: an OptionalCFrame; none against some is an edit
+        assert!(settled("WorldPivotData", &opt(0.0, 0.0), &opt(2.5e-4, 1e-6)));
+        assert!(!settled("WorldPivotData", &opt(0.0, 0.0), &opt(0.01, 0.0)));
+        assert!(!settled("WorldPivotData", &Variant::OptionalCFrame(None), &opt(0.0, 0.0)));
+        assert!(settled("WorldPivotData", &Variant::OptionalCFrame(None), &Variant::OptionalCFrame(None)));
+        // any other key stays exact: a Size, a CFrame attribute, a CFrame-typed cache
+        let v = |x: f32| Variant::Vector3(Vector3::new(4.0 + x, 1.0, 2.0));
+        assert!(!settled("Size", &v(0.0), &v(2.5e-4)));
+        assert!(settled("Size", &v(0.0), &v(0.0)));
+        assert!(!settled("@CFrame", &cf(0.0, 0.0), &cf(2.5e-4, 0.0)));
+        assert!(!settled("ModelMeshCFrame", &cf(0.0, 0.0), &cf(2.5e-4, 0.0)));
+        // NaN never settles
+        assert!(!settled("CFrame", &cf(f32::NAN, 0.0), &cf(0.0, 0.0)));
+        // the names are the ones the reflection database serializes, as CFrames
+        // (WorldPivotData: decoded as an OptionalCFrame, `a_models_engine_caches_are_no_change`)
+        for prop in ["CFrame", "C0", "C1", "PivotOffset", "CFrame0", "CFrame1", "WorldPivotData"] {
+            let found: Vec<String> = db().classes.values().filter_map(|c| c.properties.get(prop).map(|p| format!("{}.{prop} {:?}", c.name, p.data_type))).collect();
+            assert!(!found.is_empty() && found.iter().all(|f| f.contains("CFrame")), "{prop}: {found:?}");
+        }
     }
 }

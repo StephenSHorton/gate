@@ -462,6 +462,7 @@ local function keypointsSame(a: any, b: any, fields: { string }): boolean
 end
 
 -- Whether `cur` (read from Studio) is exactly what the tagged `tv` describes (`want` decoded).
+-- (A world op's assembly CFrame expect goes through sameSettled instead.)
 local function sameAs(cur: any, tv: any, want: any): boolean
 	local t = tv.t
 	if t == "any" then
@@ -2208,6 +2209,35 @@ local GATE_UNIT = "GateUnit"
 local WORLD_FOLDER = "GateWorld"
 -- Written together with the joints off, so welded parts don't drag each other (W-S2 step 3).
 local ASSEMBLY = { CFrame = true, C0 = true, C1 = true, PivotOffset = true, WorldPivot = true }
+-- How far Studio may settle an assembly CFrame from the value it was given and still hold that
+-- value: studs per position component, and per rotation-matrix entry (src/world/tree.rs
+-- SETTLE_POSITION, SETTLE_ROTATION). A welded unanchored part re-solves when a joint toggles
+-- (~2.5e-4 studs), PivotTo leaves ulps: neither is a person's edit.
+local SETTLE_POSITION, SETTLE_ROTATION = 1e-3, 1e-5
+
+-- sameAs for a world op's expect, read from Studio: an assembly prop's CFrame within the settle
+-- tolerance counts as the same. Everything else (and anything that isn't a CFrame) exactly.
+local function sameSettled(prop: string?, cur: any, tv: any, want: any): boolean
+	if sameAs(cur, tv, want) then
+		return true
+	end
+	if tv.t ~= "CF" or prop == nil or not ASSEMBLY[prop] or type(tv.v) ~= "table" then
+		return false
+	end
+	local ok, c = pcall(function()
+		return { (cur :: any):GetComponents() }
+	end)
+	if not ok or #c ~= 12 then
+		return false
+	end
+	for i = 1, 12 do
+		local tol = if i <= 3 then SETTLE_POSITION else SETTLE_ROTATION
+		if type(c[i]) ~= "number" or not (math.abs(c[i] - num(tv.v[i])) <= tol) then
+			return false
+		end
+	end
+	return true
+end
 -- Reference properties re-pointed after inserts and replaces (from the file's instances, or
 -- from a replaced instance, to the copy's instance with the same GateId).
 local REF_PROPS = { "Part0", "Part1", "PrimaryPart", "Attachment0", "Attachment1", "Adornee", "Value", "Generator" }
@@ -2914,7 +2944,8 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			return "can't read " .. op.prop
 		end
 		-- `any`: the copy's file has no value for it (decodeValue doesn't know `any`)
-		if op.expect.t ~= "any" and not sameAs(cur, op.expect, decodeValue(op.expect, live)) then
+		-- (an assembly CFrame Studio settled a hair away from the plan's read is still it)
+		if op.expect.t ~= "any" and not sameSettled(op.prop, cur, op.expect, decodeValue(op.expect, live)) then
 			return op.prop .. " changed in " .. here .. " meanwhile"
 		end
 		return nil

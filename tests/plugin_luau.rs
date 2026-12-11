@@ -79,6 +79,12 @@ fn plugin_engine_side_effects_are_not_clashes() {
     run(&body, "coupled");
 }
 
+#[test]
+fn plugin_settled_assembly_cframe_passes_expect_a_real_move_doesnt() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/settle.luau")).unwrap();
+    run(&body, "settle");
+}
+
 /// `tests/plugin/joints.luau` with `CASE` set to one of its cases.
 fn joints(case: &str) {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/joints.luau")).unwrap();
