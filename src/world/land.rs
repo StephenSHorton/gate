@@ -1571,6 +1571,14 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         assert_eq!(terrain_gate_warning(1, Some(&plain), Some("1.3.7")), None, "no terrain, nothing to lose");
         assert_eq!(terrain_gate_warning(1, None, Some("1.3.7")), None);
         assert!(crate::record::parse_version(TERRAIN_GATE) > crate::record::parse_version(MERGE_GATE));
+        // the release that ships this (the first after 1.3.7) is at least the floor, or the
+        // warning's --min-gate could never be set; drop the 1.3.7 clause once it has shipped
+        let mine = env!("CARGO_PKG_VERSION");
+        assert!(
+            crate::record::parse_version(mine) <= crate::record::parse_version("1.3.7")
+                || crate::record::min_gate_refusal(Some(TERRAIN_GATE), mine).is_none(),
+            "gate {mine} is below TERRAIN_GATE {TERRAIN_GATE}: bump to {TERRAIN_GATE} or later"
+        );
     }
 
     #[test]

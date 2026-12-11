@@ -1811,8 +1811,9 @@ fn land(a: &LandArgs) {
             warnings.push(w);
         }
     }
-    // any land rewrites the record (code-only and already-landed included): terrain stamps in it
-    // are dropped by the next land of a gate older than TERRAIN_GATE
+    // warned on every land (code-only and already-landed included, though an already-landed run
+    // writes no record): the risk is the place's, as the next land of a gate older than
+    // TERRAIN_GATE rebuilds the record and drops its terrain stamps
     {
         let read = raw_record.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok());
         let min = a.min_gate.as_deref().or(min_gate.as_deref());
