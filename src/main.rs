@@ -33,6 +33,14 @@ Exit codes:
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
 
+const DOCTOR_EXIT_CODES: &str = "\
+Exit codes:
+  0  every check is ok or only warns (no gate serve running is a warning, not a failure)
+  1  a check failed (each failed check says what to fix), or your home folder can't be found
+
+`--json` prints exactly one JSON object on stdout: {\"ok\", \"checks\", \"exitCode\"}.
+Guide for AI agents: docs/agents.md";
+
 #[derive(Parser)]
 #[command(
     name = "gate",
@@ -254,6 +262,18 @@ enum Cmd {
     Whoami {
         #[arg(long)]
         json: bool,
+    },
+    /// Is this computer ready for gate? Checks Studio, Studio's sign-in (its newest log), the Gate
+    /// plugin, gate's sign-in or API key (present or not: no value is read or shown), the
+    /// hidden-Studio budget and free RAM, the serve, and the other plugins in Studio's Plugins
+    /// folder. Changes nothing. Exit 1 when a check failed; warnings don't fail it.
+    #[command(after_help = DOCTOR_EXIT_CODES)]
+    Doctor {
+        /// Print one JSON object on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
     },
     /// Places on Roblox.
     Place {
@@ -896,6 +916,16 @@ fn main() {
         Cmd::Login { client_id, port, json } => login(client_id, port, json),
         Cmd::Logout { json } => logout(json),
         Cmd::Whoami { json } => whoami(json),
+        Cmd::Doctor { json, port } => {
+            let checks = gate::doctor::checks(&gate::doctor::gather(&gate_home(json), port));
+            let (code, v) = gate::doctor::report(&checks);
+            if json {
+                println!("{v}");
+            } else {
+                print!("{}", gate::doctor::text(&checks));
+            }
+            std::process::exit(code);
+        }
         Cmd::Place { cmd: PlaceCmd::Download { place_id, version, output, json } } => place_download(place_id, version, output, json),
         Cmd::Copy { cmd: CopyCmd::New { id, place, project, version, no_live: _, json } } => copy_new(id, place, project, version, json),
         Cmd::Copy { cmd: CopyCmd::List { json, port } } => copy_list(json, port),

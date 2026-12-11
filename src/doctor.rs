@@ -1,0 +1,836 @@
+//! `gate doctor`: is this computer ready for gate? Read-only checks of Studio, its sign-in, the
+//! Gate plugin, gate's own sign-in or API key, the hidden-Studio budget and free RAM, the serve,
+//! and the other plugins in Studio's Plugins folder.
+//!
+//! Doctor changes nothing and never reads a secret: the sign-in and API key are checked for
+//! presence only (`~/.gate/.env` is never opened, no token is loaded or refreshed, credential
+//! store entries are asked for their attributes), and no value is ever printed. `--fix` isn't
+//! built (it waits on a decision: roadmap D20).
+//!
+//! [`gather`] reads the computer into [`Inputs`]; [`checks`] is pure over them, so tests feed
+//! scratch folders and fake answers.
+
+use crate::runner::{self, Budget};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// How a check came out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Level {
+    Ok,
+    /// Worth knowing, but gate can work: doesn't fail `gate doctor`.
+    Warn,
+    /// Gate can't do its work until it is fixed: `gate doctor` exits 1.
+    Fail,
+}
+
+/// One check: what it found and, unless it is fine, what to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Check {
+    pub name: &'static str,
+    /// Not failed (a warning is still `ok`).
+    pub ok: bool,
+    pub level: Level,
+    pub detail: String,
+    pub fix: Option<String>,
+    /// Extra facts for agents (the log file read, the plugin list, the budget numbers).
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub data: Value,
+}
+
+fn check(name: &'static str, level: Level, detail: impl Into<String>, fix: Option<String>) -> Check {
+    Check { name, ok: level != Level::Fail, level, detail: detail.into(), fix, data: Value::Null }
+}
+
+impl Check {
+    fn with(mut self, data: Value) -> Check {
+        self.data = data;
+        self
+    }
+}
+
+/// gate's own Roblox access, as presence only.
+#[derive(Debug, Clone)]
+pub struct Creds {
+    /// Where a sign-in is stored, if one is; Err when the credential store couldn't be asked.
+    pub signed_in: Result<Option<String>, String>,
+    /// `ROBLOX_API_KEY` is set and not empty in this process's environment.
+    pub env_key: bool,
+    /// `~/.gate/.env`, when that file exists (never opened: it may hold a key).
+    pub dotenv: Option<PathBuf>,
+    /// The `gate-opencloud` credential exists.
+    pub key_credential: Result<bool, String>,
+}
+
+impl Default for Creds {
+    fn default() -> Self {
+        Creds { signed_in: Ok(None), env_key: false, dotenv: None, key_credential: Ok(false) }
+    }
+}
+
+/// Everything the checks look at.
+pub struct Inputs {
+    pub studio_exe: Result<PathBuf, String>,
+    /// gate's copies of the Studio app (macOS only: `None` elsewhere).
+    pub app_copies: Option<Result<Vec<AppCopy>, String>>,
+    /// Studio's log folder.
+    pub logs_dir: Option<PathBuf>,
+    /// Studio's local Plugins folder.
+    pub plugins_dir: Result<PathBuf, String>,
+    pub creds: Creds,
+    /// The budget from `~/.gate/budget.json` over the defaults, or why it can't be read.
+    pub budget: Result<Budget, String>,
+    pub free_ram_mb: Result<u64, String>,
+    pub port: u16,
+    /// `GET /gate/status` on `port`: the answer's status and body, or why nothing answered.
+    pub serve: Result<(u16, Value), String>,
+}
+
+/// Every check, in the order `gate doctor` prints them.
+pub fn checks(i: &Inputs) -> Vec<Check> {
+    let serve = serve_status(i);
+    vec![
+        check_studio(&i.studio_exe, i.app_copies.as_ref()),
+        check_studio_sign_in(i.logs_dir.as_deref()),
+        check_gate_plugin(&i.plugins_dir),
+        check_credentials(&i.creds),
+        check_budget(&i.budget, &i.free_ram_mb, serve.as_ref().and_then(|v| v.get("budget")).filter(|b| !b.is_null())),
+        check_serve(i.port, &i.serve),
+        check_plugins(&i.plugins_dir),
+    ]
+}
+
+/// The whole answer: `{ok, checks, exitCode}`; exit 1 when any check failed.
+pub fn report(checks: &[Check]) -> (i32, Value) {
+    let ok = checks.iter().all(|c| c.ok);
+    let code = if ok { 0 } else { 1 };
+    (code, json!({"ok": ok, "checks": checks, "exitCode": code}))
+}
+
+/// The checks as text, one line each, with the fix under it.
+pub fn text(checks: &[Check]) -> String {
+    let mut out = String::new();
+    for c in checks {
+        let tag = match c.level {
+            Level::Ok => "ok  ",
+            Level::Warn => "warn",
+            Level::Fail => "FAIL",
+        };
+        out += &format!("{tag}  {:<13} {}\n", c.name, c.detail);
+        if let Some(f) = &c.fix {
+            out += &format!("      {:<13} fix: {f}\n", "");
+        }
+    }
+    out
+}
+
+fn serve_status(i: &Inputs) -> Option<&Value> {
+    match &i.serve {
+        Ok((200, v)) if v.get("gate").is_some() => Some(v),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The checks
+
+/// One of gate's own copies of the Studio app on a Mac (`~/.gate/studio-apps/<version>`, made
+/// by `gate-mac`'s `app_copy`), as its `copy.json` notes say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppCopy {
+    pub version: String,
+    /// The copy's folder.
+    pub dir: PathBuf,
+    /// Why the guard refused it for good (it became the default app for places), if it did.
+    pub refused: Option<String>,
+}
+
+/// gate's copies of the Studio app in `root` (`~/.gate/studio-apps`), from their notes only:
+/// none when the folder isn't there (gate makes a copy at the first launch). A refusal by gate
+/// 1.3.0 (notes without `after`) isn't one: that copy is made again. Pure over the folder.
+pub fn app_copies(root: &Path) -> Result<Vec<AppCopy>, String> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(format!("can't read {}: {e}", root.display())),
+    };
+    let mut out = vec![];
+    for e in entries.flatten() {
+        let dir = e.path();
+        if e.file_name().to_string_lossy().starts_with(".new-") {
+            continue; // a copy being made
+        }
+        let notes = dir.join("copy.json");
+        let Ok(bytes) = std::fs::read(&notes) else { continue };
+        let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{} is damaged ({e}): delete {} to have gate make the copy again", notes.display(), dir.display()))?;
+        let version = v.get("version").and_then(Value::as_str).unwrap_or_default().to_string();
+        let after = v.get("after").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        let refused = v.pointer("/guard/refused/why").and_then(Value::as_str).filter(|_| after).map(str::to_string);
+        out.push(AppCopy { version, dir, refused });
+    }
+    out.sort_by(|a, b| a.version.cmp(&b.version));
+    Ok(out)
+}
+
+/// The Studio gate would start. On a Mac (`copies` given) a real Studio starts only from gate's
+/// own copy of that app: the copies are listed, and one the guard refused warns, since gate
+/// starts nothing from it while its version is the installed one. The installed version isn't
+/// read here, so a missing or older copy is fine: gate makes the copy at the next launch.
+pub fn check_studio(exe: &Result<PathBuf, String>, copies: Option<&Result<Vec<AppCopy>, String>>) -> Check {
+    const NAME: &str = "studio";
+    let p = match exe {
+        Ok(p) if p.is_file() => p,
+        Ok(p) => {
+            return check(
+                NAME,
+                Level::Fail,
+                format!("{} doesn't exist", p.display()),
+                Some(format!("install Roblox Studio and open it once, or unset {} if it points somewhere old", crate::studios::STUDIO_EXE_ENV)),
+            )
+        }
+        Err(e) => return check(NAME, Level::Fail, e.clone(), Some("install Roblox Studio and open it once".into())),
+    };
+    let Some(copies) = copies else {
+        return check(NAME, Level::Ok, p.display().to_string(), None);
+    };
+    match copies {
+        Err(e) => check(NAME, Level::Warn, format!("{}; gate's copies of the app: {e}", p.display()), Some("delete the damaged copy's folder; gate makes it again at the next launch".into())),
+        Ok(list) => {
+            let data = json!({"appCopies": list});
+            let refused: Vec<&AppCopy> = list.iter().filter(|c| c.refused.is_some()).collect();
+            if let Some(r) = refused.first() {
+                let why = r.refused.as_deref().unwrap_or_default();
+                let said = refused.iter().map(|c| c.version.as_str()).collect::<Vec<_>>().join(", ");
+                return check(
+                    NAME,
+                    Level::Warn,
+                    format!("{}; gate refused its copy of Studio {said} ({why}): no hidden Studio starts from that version", p.display()),
+                    Some(format!("make Roblox Studio in /Applications the app for places again, then delete {} to let gate try again", r.dir.display())),
+                )
+                .with(data);
+            }
+            let have = if list.is_empty() { "none yet, made at the first launch".to_string() } else { list.iter().map(|c| c.version.as_str()).collect::<Vec<_>>().join(", ") };
+            check(NAME, Level::Ok, format!("{}; gate's copies of the app: {have}", p.display()), None).with(data)
+        }
+    }
+}
+
+/// What a Studio log says about its sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignIn {
+    /// The last `Authenticated :` line says YES and no login dialog came after it.
+    Yes,
+    /// The login dialog showed after the last `Authenticated : YES` (or with none).
+    LoginDialog,
+    /// The last `Authenticated :` line says NO: still starting, or signed out.
+    No,
+    /// Neither line.
+    Unknown,
+}
+
+/// Studio's log line for its sign-in (`[FLog::StudioTimingLog] Authenticated : YES`; every
+/// start logs NO first, then YES once signed in).
+const AUTHENTICATED: &str = "Authenticated : ";
+/// Studio's login dialog in its log (as `gate_mac::sign_in::signed_out` reads it).
+const LOGIN_DIALOG: &str = "RBX::Studio::LoginDialog";
+
+/// What `log` (a Studio log's text) says about its sign-in. Pure.
+pub fn sign_in_of(log: &str) -> SignIn {
+    let auth = log.rfind(AUTHENTICATED);
+    let dialog = log.rfind(LOGIN_DIALOG);
+    if dialog.is_some() && dialog > auth {
+        return SignIn::LoginDialog;
+    }
+    match auth {
+        Some(at) if log[at + AUTHENTICATED.len()..].starts_with("YES") => SignIn::Yes,
+        Some(_) => SignIn::No,
+        None => SignIn::Unknown,
+    }
+}
+
+/// The newest Studio log in `dir` (not the player's `_Player_` ones), by modified time.
+pub fn newest_studio_log(dir: &Path) -> Option<(PathBuf, SystemTime)> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("log")))
+        .filter(|e| !e.file_name().to_string_lossy().contains("_Player_"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max_by_key(|(m, _)| *m)
+        .map(|(m, p)| (p, m))
+}
+
+/// Read at most this much of a log: the sign-in lines come in its first few seconds.
+const LOG_READ_MAX: u64 = 32 * 1024 * 1024;
+
+/// Whether the newest Studio log shows a signed-in Studio. Only two markers are looked for in
+/// it; no line of it is printed.
+pub fn check_studio_sign_in(logs: Option<&Path>) -> Check {
+    const NAME: &str = "studioSignIn";
+    let Some(dir) = logs else {
+        return check(NAME, Level::Warn, "can't tell: no Studio log folder (LOCALAPPDATA isn't set)", Some(format!("set {} to Studio's log folder", crate::studios::STUDIO_LOGS_ENV)));
+    };
+    let Some((log, modified)) = newest_studio_log(dir) else {
+        return check(NAME, Level::Warn, format!("can't tell: no Studio log in {}", dir.display()), Some("open Roblox Studio once and sign in".into()));
+    };
+    let text = {
+        use std::io::Read;
+        let mut buf = vec![];
+        match std::fs::File::open(&log).and_then(|f| f.take(LOG_READ_MAX).read_to_end(&mut buf)) {
+            Ok(_) => String::from_utf8_lossy(&buf).into_owned(),
+            Err(e) => return check(NAME, Level::Warn, format!("can't tell: can't read {} ({e})", log.display()), None),
+        }
+    };
+    let age = SystemTime::now().duration_since(modified).unwrap_or(Duration::ZERO).as_secs();
+    let name = log.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let data = json!({"log": log.display().to_string(), "ageSecs": age});
+    let said = format!("the newest Studio log ({name}, written {} ago)", ago(age));
+    let sign_in = "open Roblox Studio yourself and sign in (hidden Studios share that sign-in)".to_string();
+    match sign_in_of(&text) {
+        SignIn::Yes => check(NAME, Level::Ok, format!("{said} shows Studio signed in"), None),
+        SignIn::LoginDialog => check(NAME, Level::Fail, format!("{said} shows the login dialog: Studio is signed out"), Some(sign_in)),
+        SignIn::No => check(NAME, Level::Warn, format!("{said} shows no sign-in yet (a Studio still starting, or signed out)"), Some(sign_in)),
+        SignIn::Unknown => check(NAME, Level::Warn, format!("can't tell: {said} has no sign-in line"), None),
+    }
+    .with(data)
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        0..=119 => format!("{secs} s"),
+        120..=7199 => format!("{} min", secs / 60),
+        _ => format!("{} h", secs / 3600),
+    }
+}
+
+/// The Gate plugin in Studio's Plugins folder is this gate's.
+pub fn check_gate_plugin(dir: &Result<PathBuf, String>) -> Check {
+    const NAME: &str = "gatePlugin";
+    let install = Some("gate plugin install, then restart any open Studio".to_string());
+    let dir = match dir {
+        Ok(d) => d,
+        Err(e) => return check(NAME, Level::Fail, e.clone(), None),
+    };
+    let file = dir.join(crate::PLUGIN_FILE);
+    match std::fs::read(&file) {
+        Ok(b) if b == crate::PLUGIN_SOURCE.as_bytes() => check(NAME, Level::Ok, format!("{} is this gate's ({})", file.display(), env!("CARGO_PKG_VERSION")), None),
+        Ok(_) => check(NAME, Level::Fail, format!("{} is another gate's plugin (older or newer than {})", file.display(), env!("CARGO_PKG_VERSION")), install),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => check(NAME, Level::Fail, format!("no Gate plugin: {} is missing", file.display()), install),
+        Err(e) => check(NAME, Level::Fail, format!("can't read {} ({e})", file.display()), None),
+    }
+}
+
+/// gate can download places: a sign-in or an API key is there. Presence only.
+pub fn check_credentials(c: &Creds) -> Check {
+    const NAME: &str = "signIn";
+    let mut keys: Vec<&str> = vec![];
+    if c.env_key {
+        keys.push("ROBLOX_API_KEY environment variable");
+    }
+    if matches!(c.key_credential, Ok(true)) {
+        keys.push("credential gate-opencloud");
+    }
+    let data = json!({
+        "signedIn": matches!(c.signed_in, Ok(Some(_))),
+        "envKey": c.env_key,
+        "keyCredential": matches!(c.key_credential, Ok(true)),
+        "dotenv": c.dotenv.as_ref().map(|p| p.display().to_string()),
+    });
+    let mut notes: Vec<String> = vec![];
+    if let Err(e) = &c.signed_in {
+        notes.push(format!("the sign-in store couldn't be asked: {e}"));
+    }
+    if let Err(e) = &c.key_credential {
+        notes.push(format!("credential gate-opencloud couldn't be asked: {e}"));
+    }
+    let tail = |s: String| if notes.is_empty() { s } else { format!("{s} ({})", notes.join("; ")) };
+    let out = if let Ok(Some(at)) = &c.signed_in {
+        let also = if keys.is_empty() { String::new() } else { format!("; API key also in the {}", keys.join(" and ")) };
+        check(NAME, Level::Ok, tail(format!("a gate sign-in is stored in {at}{also} (not checked with Roblox: gate whoami does)")), None)
+    } else if !keys.is_empty() {
+        check(NAME, Level::Ok, tail(format!("no gate sign-in; an API key is in the {}", keys.join(" and "))), None)
+    } else if let Some(p) = &c.dotenv {
+        check(
+            NAME,
+            Level::Warn,
+            tail(format!("no gate sign-in and no API key found; {} exists (doctor doesn't read it: it may hold ROBLOX_API_KEY)", p.display())),
+            Some("gate whoami says whether gate has a key there; gate login signs in".into()),
+        )
+    } else {
+        check(NAME, Level::Fail, tail("no gate sign-in and no API key".into()), Some("gate login (signs in with Roblox in the browser), or set ROBLOX_API_KEY".into()))
+    };
+    out.with(data)
+}
+
+/// The hidden-Studio budget is valid and RAM has room for one more Studio. With a serve that
+/// runs copies, its own numbers (held Studios, `ramAlarm`); else this gate's from free RAM.
+pub fn check_budget(budget: &Result<Budget, String>, free: &Result<u64, String>, serve_budget: Option<&Value>) -> Check {
+    const NAME: &str = "budget";
+    let b = match budget {
+        Ok(b) => b,
+        Err(e) => return check(NAME, Level::Fail, e.clone(), Some("fix ~/.gate/budget.json or delete it (the defaults then apply)".into())),
+    };
+    if let Some(sb) = serve_budget {
+        let n = |k: &str| sb[k].as_u64();
+        let free_mb = n("freeRamMb");
+        let detail = format!(
+            "serve: {} of {} copy Studios, {} test Studios, {} MB free RAM, RAM for {} more hidden Studios",
+            n("studios").unwrap_or(0),
+            n("maxStudios").unwrap_or(0),
+            n("testStudios").unwrap_or(0),
+            free_mb.map(|m| m.to_string()).unwrap_or_else(|| "?".into()),
+            n("fitsTests").map(|m| m.to_string()).unwrap_or_else(|| "?".into()),
+        );
+        let level = if !sb["ramAlarm"].is_null() {
+            Level::Fail
+        } else if n("fitsTests") == Some(0) {
+            Level::Warn
+        } else {
+            Level::Ok
+        };
+        let fix = match level {
+            Level::Fail => Some(format!("{}. Stop copies you're done with (gate studio down <id>) or close other programs", sb["ramAlarm"]["message"].as_str().unwrap_or("RAM is low"))),
+            Level::Warn => Some("no RAM for another hidden Studio now: stop a copy you're done with (gate studio down <id>) or close other programs".into()),
+            Level::Ok => None,
+        };
+        return check(NAME, level, detail, fix).with(sb.clone());
+    }
+    let free_mb = match free {
+        Ok(f) => *f,
+        Err(e) => return check(NAME, Level::Warn, format!("can't read free RAM: {e}"), None),
+    };
+    let room = runner::room(b, free_mb, &[]);
+    let data = crate::studios::budget_json(b, 0, 0, Some(room));
+    let detail = format!("{free_mb} MB free RAM, room for {} hidden Studios of about {} MB (maxStudios {})", room.fit_ram, room.per_studio_mb, b.max_studios);
+    match runner::admit_ram(&room) {
+        Ok(()) => check(NAME, Level::Ok, detail, None),
+        Err(r) => check(NAME, Level::Warn, detail, Some(r.error)),
+    }
+    .with(data)
+}
+
+/// A gate serve answers on the port, and is this gate's version.
+pub fn check_serve(port: u16, serve: &Result<(u16, Value), String>) -> Check {
+    const NAME: &str = "serve";
+    let start = "start one in the project folder: gate serve --project default.project.json (push, test, copies and land need it)".to_string();
+    match serve {
+        Err(e) => check(NAME, Level::Warn, format!("no gate serve on 127.0.0.1:{port} ({e})"), Some(start)),
+        Ok((200, v)) if v.get("gate").is_some() => {
+            let theirs = v["gate"].as_str().unwrap_or("?");
+            let mine = env!("CARGO_PKG_VERSION");
+            let data = json!({"gate": theirs, "protocol": v["protocol"], "connected": v["connected"]});
+            let connected = if v["connected"] == json!(true) { "a Studio connected" } else { "no Studio connected" };
+            if theirs != mine || v["protocol"].as_u64() != Some(crate::PROTOCOL) {
+                check(
+                    NAME,
+                    Level::Warn,
+                    format!("gate serve {theirs} (protocol {}) on 127.0.0.1:{port}, {connected}; this gate is {mine} (protocol {})", v["protocol"], crate::PROTOCOL),
+                    Some("restart serve with this gate: gate serve stop --handover, then gate serve".into()),
+                )
+            } else {
+                check(NAME, Level::Ok, format!("gate serve {theirs} on 127.0.0.1:{port}, {connected}"), None)
+            }
+            .with(data)
+        }
+        Ok((code, _)) => check(NAME, Level::Warn, format!("something on 127.0.0.1:{port} answered {code}, not a gate serve"), Some(format!("{start}, or pass --port"))),
+    }
+}
+
+/// What gate knows about a plugin file in Studio's Plugins folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginKind {
+    /// The Gate plugin.
+    Gate,
+    /// Known harmless (Studio MCP's plugin).
+    Harmless,
+    /// Known to get in the way of hidden Studios (Rojo's managed plugin, JestRobloxRunner):
+    /// they poll ports and add boot time.
+    InTheWay,
+    Unknown,
+}
+
+/// Name prefixes (lowercase) of plugins gate knows.
+const KNOWN_PLUGINS: &[(&str, PluginKind)] =
+    &[("gate.lua", PluginKind::Gate), ("mcpstudioplugin", PluginKind::Harmless), ("rojo", PluginKind::InTheWay), ("jestrobloxrunner", PluginKind::InTheWay)];
+
+/// What `name` (a Plugins folder entry) is. Pure.
+pub fn plugin_kind(name: &str) -> PluginKind {
+    let low = name.to_ascii_lowercase();
+    KNOWN_PLUGINS.iter().find(|(p, _)| low.starts_with(p)).map(|(_, k)| *k).unwrap_or(PluginKind::Unknown)
+}
+
+/// Lists Studio's Plugins folder: hidden Studios load every plugin there. Flags the ones known
+/// to get in the way and any gate doesn't know.
+pub fn check_plugins(dir: &Result<PathBuf, String>) -> Check {
+    const NAME: &str = "plugins";
+    let dir = match dir {
+        Ok(d) => d,
+        Err(e) => return check(NAME, Level::Warn, e.clone(), None),
+    };
+    let mut names: Vec<String> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => return check(NAME, Level::Warn, format!("can't list {} ({e})", dir.display()), None),
+    };
+    names.sort();
+    let of = |k: PluginKind| names.iter().filter(|n| plugin_kind(n) == k).cloned().collect::<Vec<_>>();
+    let (in_the_way, unknown) = (of(PluginKind::InTheWay), of(PluginKind::Unknown));
+    let data = json!({"folder": dir.display().to_string(), "plugins": names, "inTheWay": in_the_way, "unknown": unknown});
+    let mut said = vec![];
+    if !in_the_way.is_empty() {
+        said.push(format!("{}: these poll ports and slow every hidden Studio's boot", in_the_way.join(", ")));
+    }
+    if !unknown.is_empty() {
+        said.push(format!("unknown to gate (every hidden Studio loads them too): {}", unknown.join(", ")));
+    }
+    if said.is_empty() {
+        return check(NAME, Level::Ok, format!("{} plugin(s) in {}, none in the way", names.len(), dir.display()), None).with(data);
+    }
+    let fix = if in_the_way.is_empty() {
+        "remove any you don't use from that folder".to_string()
+    } else {
+        format!("if you don't use them, move {} out of {} by hand", in_the_way.join(" and "), dir.display())
+    };
+    check(NAME, Level::Warn, said.join("; "), Some(fix)).with(data)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading this computer
+
+/// Reads an environment variable (`std::env::var_os`, or a fake in tests).
+pub type Env<'a> = &'a dyn Fn(&str) -> Option<std::ffi::OsString>;
+
+/// `k` from `env`, an empty value counting as unset (as serve reads `GATE_STUDIO_EXE`).
+fn set(env: Env, k: &str) -> Option<std::ffi::OsString> {
+    env(k).filter(|v| !v.is_empty())
+}
+
+/// The Studio gate would start: `GATE_STUDIO_EXE` when set, else the newest installed one.
+pub fn studio_exe(env: Env) -> Result<PathBuf, String> {
+    match set(env, crate::studios::STUDIO_EXE_ENV) {
+        Some(p) => Ok(PathBuf::from(p)),
+        None => runner::studio_exe(),
+    }
+}
+
+/// gate's Roblox access in `home` (`~/.gate`), presence only: nothing secret is read (the
+/// environment's key is only tested for being non-blank; `.env` only for existing). The
+/// credential store's answers come in (`auth::sign_in_present`, `auth::key_credential_present`).
+pub fn creds(home: &Path, env: Env, signed_in: Result<Option<String>, String>, key_credential: Result<bool, String>) -> Creds {
+    Creds {
+        signed_in,
+        env_key: env("ROBLOX_API_KEY").is_some_and(|v| !v.to_string_lossy().trim().is_empty()),
+        dotenv: Some(home.join(".env")).filter(|p| p.is_file()),
+        key_credential,
+    }
+}
+
+/// Reads this computer (`home` is `~/.gate`) and asks the serve on `port`.
+pub fn gather(home: &Path, port: u16) -> Inputs {
+    let env = |k: &str| std::env::var_os(k);
+    let serve = crate::http1::request(port, "GET", "/gate/status", b"", crate::patience(Duration::from_secs(10)))
+        .map(|(code, body)| (code, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+        .map_err(|e| e.to_string());
+    Inputs {
+        studio_exe: studio_exe(&env),
+        app_copies: cfg!(target_os = "macos").then(|| app_copies(&home.join("studio-apps"))),
+        logs_dir: crate::studios::studio_logs_dir(),
+        // where `gate plugin install` writes; `GATE_ROBLOX_DIR` is serve's settings folder only
+        plugins_dir: crate::plugins_dir(),
+        creds: creds(home, &env, crate::auth::sign_in_present(home), crate::auth::key_credential_present()),
+        budget: crate::studios::Config::load(home).map(|c| c.budget),
+        free_ram_mb: runner::free_ram_mb(),
+        port,
+        serve,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static N: AtomicU32 = AtomicU32::new(0);
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gate-doctor-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn by<'a>(cs: &'a [Check], name: &str) -> &'a Check {
+        cs.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no check {name}"))
+    }
+
+    /// A ready computer in `root`: a fake Studio exe, a signed-in log, the current plugin.
+    fn ready(root: &Path) -> Inputs {
+        let exe = root.join("RobloxStudioBeta.exe");
+        std::fs::write(&exe, b"fake").unwrap();
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("0.750_20261211T233425Z_Studio_6904F_last.log"), "a\n[FLog::StudioTimingLog] Authenticated : NO\nb\n[FLog::StudioTimingLog] Authenticated : YES\nc\n").unwrap();
+        let plugins = root.join("roblox").join("Plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join(crate::PLUGIN_FILE), crate::PLUGIN_SOURCE).unwrap();
+        Inputs {
+            studio_exe: Ok(exe),
+            app_copies: None,
+            logs_dir: Some(logs),
+            plugins_dir: Ok(plugins),
+            creds: Creds { signed_in: Ok(Some("Windows Credential Manager".into())), key_credential: Ok(false), ..Creds::default() },
+            budget: Ok(Budget::default()),
+            free_ram_mb: Ok(64 * 1024),
+            port: 1,
+            serve: Ok((
+                200,
+                json!({"gate": env!("CARGO_PKG_VERSION"), "protocol": crate::PROTOCOL, "connected": true,
+                    "budget": {"studios": 1, "maxStudios": 3, "testStudios": 0, "freeRamMb": 40000, "fitsTests": 2, "ramAlarm": null}}),
+            )),
+        }
+    }
+
+    #[test]
+    fn doctor_passes_a_ready_computer() {
+        let root = scratch("ready");
+        let cs = checks(&ready(&root));
+        let names: Vec<&str> = cs.iter().map(|c| c.name).collect();
+        assert_eq!(names, ["studio", "studioSignIn", "gatePlugin", "signIn", "budget", "serve", "plugins"]);
+        for c in &cs {
+            assert_eq!(c.level, Level::Ok, "{c:?}");
+            assert!(c.fix.is_none(), "{c:?}");
+        }
+        let (code, v) = report(&cs);
+        assert_eq!(code, 0);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["checks"][0]["name"], "studio");
+        assert_eq!(v["checks"][0]["level"], "ok");
+        // the budget came from serve's numbers
+        assert_eq!(by(&cs, "budget").data["studios"], 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doctor_fails_what_gate_cant_work_without_and_says_what_to_do() {
+        let root = scratch("broken");
+        let mut i = ready(&root);
+        i.studio_exe = Ok(root.join("gone.exe"));
+        let plugins = i.plugins_dir.clone().unwrap();
+        std::fs::write(plugins.join(crate::PLUGIN_FILE), "-- an older gate").unwrap();
+        i.creds = Creds { signed_in: Ok(None), key_credential: Ok(false), ..Creds::default() };
+        i.budget = Err("budget.json isn't valid JSON".into());
+        i.serve = Err("connection refused".into());
+        let cs = checks(&i);
+        for name in ["studio", "gatePlugin", "signIn", "budget"] {
+            let c = by(&cs, name);
+            assert_eq!(c.level, Level::Fail, "{c:?}");
+            assert!(!c.ok && c.fix.is_some(), "{c:?}");
+        }
+        assert!(by(&cs, "gatePlugin").fix.as_deref().unwrap().contains("gate plugin install"));
+        assert!(by(&cs, "signIn").fix.as_deref().unwrap().contains("gate login"));
+        // no serve is worth knowing, never a failure
+        let s = by(&cs, "serve");
+        assert_eq!(s.level, Level::Warn);
+        assert!(s.ok && s.fix.as_deref().unwrap().contains("gate serve"), "{s:?}");
+        assert_eq!(report(&cs).0, 1);
+        // a missing plugin fails the same way
+        std::fs::remove_file(plugins.join(crate::PLUGIN_FILE)).unwrap();
+        let c = check_gate_plugin(&Ok(plugins));
+        assert!(c.level == Level::Fail && c.detail.contains("missing"), "{c:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doctor_reads_studio_sign_in_from_the_last_line_of_the_newest_studio_log() {
+        assert_eq!(sign_in_of("Authenticated : NO\nx\nAuthenticated : YES\n"), SignIn::Yes);
+        assert_eq!(sign_in_of("Authenticated : NO\n"), SignIn::No);
+        assert_eq!(sign_in_of("Authenticated : NO\nRBX::Studio::LoginDialog show\n"), SignIn::LoginDialog);
+        assert_eq!(sign_in_of("Authenticated : YES\nRBX::Studio::LoginDialog show\n"), SignIn::LoginDialog);
+        assert_eq!(sign_in_of("RBX::Studio::LoginDialog\nAuthenticated : YES\n"), SignIn::Yes);
+        assert_eq!(sign_in_of("nothing\n"), SignIn::Unknown);
+
+        let logs = scratch("logs");
+        assert_eq!(check_studio_sign_in(Some(&logs)).level, Level::Warn, "no log: can't tell");
+        let old = logs.join("0.749_20261210T100000Z_Studio_aaaa_last.log");
+        std::fs::write(&old, "Authenticated : YES\n").unwrap();
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() - Duration::from_secs(600)).unwrap();
+        let newer = logs.join("0.750_20261211T100000Z_Studio_bbbb_last.log");
+        std::fs::write(&newer, "Authenticated : NO\nRBX::Studio::LoginDialog\n").unwrap();
+        // the player's log, written last, isn't Studio's
+        let player = logs.join("0.750_20261211T110000Z_Player_cccc_last.log");
+        std::fs::write(&player, "Authenticated : YES\n").unwrap();
+        std::fs::File::options().write(true).open(&player).unwrap().set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+        let c = check_studio_sign_in(Some(&logs));
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(c.detail.contains("bbbb") && c.fix.as_deref().unwrap().contains("sign in"), "{c:?}");
+        assert_eq!(c.data["log"], newer.display().to_string());
+        let _ = std::fs::remove_dir_all(&logs);
+    }
+
+    #[test]
+    fn doctor_lists_plugins_and_flags_the_ones_in_the_way_and_unknown() {
+        assert_eq!(plugin_kind("Gate.lua"), PluginKind::Gate);
+        assert_eq!(plugin_kind("JestRobloxRunner.cli-g2-0.4.12-91ffba10.rbxm"), PluginKind::InTheWay);
+        assert_eq!(plugin_kind("RojoManagedPlugin.rbxm"), PluginKind::InTheWay);
+        assert_eq!(plugin_kind("MCPStudioPlugin.rbxm"), PluginKind::Harmless);
+        assert_eq!(plugin_kind("Mystery.rbxmx"), PluginKind::Unknown);
+
+        let root = scratch("plugins");
+        let dir = root.join("Plugins");
+        // no folder yet: nothing in the way
+        assert_eq!(check_plugins(&Ok(dir.clone())).level, Level::Ok);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["Gate.lua", "MCPStudioPlugin.rbxm"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        assert_eq!(check_plugins(&Ok(dir.clone())).level, Level::Ok);
+        for f in ["JestRobloxRunner.cli-g2-0.4.12-91ffba10.rbxm", "RojoManagedPlugin.rbxm", "Mystery.rbxmx"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let c = check_plugins(&Ok(dir.clone()));
+        assert_eq!(c.level, Level::Warn, "plugins never fail doctor: {c:?}");
+        assert_eq!(c.data["inTheWay"], json!(["JestRobloxRunner.cli-g2-0.4.12-91ffba10.rbxm", "RojoManagedPlugin.rbxm"]));
+        assert_eq!(c.data["unknown"], json!(["Mystery.rbxmx"]));
+        assert_eq!(c.data["plugins"].as_array().unwrap().len(), 5);
+        assert!(c.fix.as_deref().unwrap().contains("by hand"), "{c:?}");
+        // doctor only reads: every file is still there
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doctor_checks_sign_in_and_keys_by_presence_and_never_shows_a_value() {
+        let home = scratch("creds");
+        let dotenv = home.join(".env");
+        std::fs::write(&dotenv, "ROBLOX_API_KEY=SENTINEL-DOTENV-VALUE\n").unwrap();
+        let cases = [
+            (Creds { signed_in: Ok(Some("Windows Credential Manager".into())), env_key: true, dotenv: Some(dotenv.clone()), key_credential: Ok(true) }, Level::Ok),
+            (Creds { signed_in: Ok(None), env_key: true, dotenv: None, key_credential: Ok(false) }, Level::Ok),
+            (Creds { signed_in: Ok(None), env_key: false, dotenv: None, key_credential: Ok(true) }, Level::Ok),
+            (Creds { signed_in: Ok(None), env_key: false, dotenv: Some(dotenv.clone()), key_credential: Ok(false) }, Level::Warn),
+            (Creds { signed_in: Err("store locked".into()), env_key: false, dotenv: None, key_credential: Err("store locked".into()) }, Level::Fail),
+        ];
+        for (c, want) in cases {
+            let got = check_credentials(&c);
+            assert_eq!(got.level, want, "{c:?}: {got:?}");
+            let all = format!("{} {}", text(std::slice::from_ref(&got)), serde_json::to_string(&got).unwrap());
+            assert!(!all.contains("SENTINEL"), "{all}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn doctor_reads_studio_exe_and_keys_from_its_env() {
+        let home = scratch("env");
+        let fake = home.join("fake-studio.exe");
+        std::fs::write(&fake, b"x").unwrap();
+        let f = fake.clone();
+        let env = move |k: &str| match k {
+            "GATE_STUDIO_EXE" => Some(f.clone().into_os_string()),
+            "ROBLOX_API_KEY" => Some("SENTINEL-ENV-VALUE".into()),
+            _ => None,
+        };
+        assert_eq!(studio_exe(&env).unwrap(), fake);
+        assert_eq!(check_studio(&studio_exe(&env), None).level, Level::Ok);
+        // an empty GATE_STUDIO_EXE is unset, as serve reads it; a blank one is a path (serve too)
+        let empty = |_: &str| Some(std::ffi::OsString::new());
+        assert_eq!(set(&empty, crate::studios::STUDIO_EXE_ENV), None);
+        let spaces = |_: &str| Some(std::ffi::OsString::from("  "));
+        assert_eq!(set(&spaces, crate::studios::STUDIO_EXE_ENV), Some("  ".into()));
+        assert_eq!(studio_exe(&spaces).unwrap(), PathBuf::from("  "));
+        // a blank key is no key
+        assert!(!creds(&home, &spaces, Ok(None), Ok(false)).env_key);
+        assert!(!creds(&home, &empty, Ok(None), Ok(false)).env_key);
+        // .env holds a key: seen as a file, never read
+        std::fs::write(home.join(".env"), "ROBLOX_API_KEY=SENTINEL-DOTENV-VALUE\n").unwrap();
+        let c = creds(&home, &env, Ok(None), Ok(false));
+        assert!(c.env_key);
+        assert_eq!(c.dotenv, Some(home.join(".env")));
+        let got = check_credentials(&c);
+        assert_eq!(got.level, Level::Ok, "{got:?}");
+        let all = format!("{c:?} {got:?} {} {}", text(std::slice::from_ref(&got)), serde_json::to_string(&got).unwrap());
+        assert!(!all.contains("SENTINEL"), "{all}");
+        let none = |_: &str| None;
+        let c = creds(&home, &none, Ok(None), Ok(false));
+        let got = check_credentials(&c);
+        assert_eq!(got.level, Level::Warn, "only .env: can't tell: {got:?}");
+        let all = format!("{c:?} {} {}", text(std::slice::from_ref(&got)), serde_json::to_string(&got).unwrap());
+        assert!(!all.contains("SENTINEL"), "{all}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn doctor_lists_mac_app_copies_and_warns_on_a_refused_one() {
+        let home = scratch("appcopies");
+        let exe = home.join("RobloxStudio");
+        std::fs::write(&exe, b"x").unwrap();
+        let root = home.join("studio-apps");
+        // no folder yet: fine, gate makes the copy at the first launch
+        let none = app_copies(&root);
+        assert_eq!(none, Ok(vec![]));
+        let c = check_studio(&Ok(exe.clone()), Some(&none));
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        assert!(c.detail.contains("first launch"), "{c:?}");
+        // without copies (Windows) the check is as before
+        assert_eq!(check_studio(&Ok(exe.clone()), None).data, Value::Null);
+        let note = |v: &str, guard: Value, after: Value| {
+            let d = root.join(v);
+            std::fs::create_dir_all(&d).unwrap();
+            let n = json!({"version": v, "source": "/Applications/RobloxStudio.app", "app": d.join("RobloxStudio.app"), "guard": guard, "before": [], "after": after, "handed": 0});
+            std::fs::write(d.join("copy.json"), serde_json::to_vec(&n).unwrap()).unwrap();
+        };
+        note("0.700", json!("clean"), json!([]));
+        // refused by 1.3.0 (no `after`): no verdict, made again
+        note("0.690", json!({"refused": {"why": "old"}}), json!([]));
+        std::fs::create_dir_all(root.join("probe")).unwrap();
+        let got = app_copies(&root).unwrap();
+        assert_eq!(got.iter().map(|c| (c.version.as_str(), c.refused.is_some())).collect::<Vec<_>>(), [("0.690", false), ("0.700", false)]);
+        let c = check_studio(&Ok(exe.clone()), Some(&Ok(got)));
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        assert_eq!(c.data["appCopies"].as_array().map(Vec::len), Some(2));
+        // refused for good: warns, says which folder to delete
+        note("0.710", json!({"refused": {"why": "became the default app for rbxl"}}), json!([{"kind": "rbxl", "app": "x"}]));
+        let c = check_studio(&Ok(exe.clone()), Some(&app_copies(&root)));
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.ok);
+        assert!(c.detail.contains("0.710") && c.detail.contains("default app for rbxl"), "{c:?}");
+        assert!(c.fix.as_deref().unwrap().contains(&root.join("0.710").display().to_string()), "{c:?}");
+        // damaged notes: warns, never fails
+        std::fs::write(root.join("0.700").join("copy.json"), b"{not json").unwrap();
+        let c = check_studio(&Ok(exe), Some(&app_copies(&root)));
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn doctor_budget_from_free_ram_without_a_serve_and_from_serve_with_one() {
+        let b = Budget::default();
+        // no serve: plenty of RAM, then too little for one more Studio
+        let c = check_budget(&Ok(b), &Ok(64 * 1024), None);
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        assert!(c.data["fitsTests"].as_u64().unwrap() > 0);
+        let c = check_budget(&Ok(b), &Ok(6 * 1024), None);
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.fix.is_some());
+        assert_eq!(check_budget(&Ok(b), &Err("no".into()), None).level, Level::Warn);
+        // serve's RAM alarm fails it
+        let sb = json!({"studios": 3, "maxStudios": 3, "testStudios": 1, "freeRamMb": 2000, "fitsTests": 0,
+            "ramAlarm": {"level": "critical", "message": "RAM CRITICALLY LOW"}});
+        let c = check_budget(&Ok(b), &Ok(64 * 1024), Some(&sb));
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(c.fix.as_deref().unwrap().contains("RAM CRITICALLY LOW"));
+    }
+
+    #[test]
+    fn doctor_serve_check_names_a_version_mismatch_and_a_stranger_on_the_port() {
+        let c = check_serve(9, &Ok((200, json!({"gate": "0.0.1", "protocol": 1, "connected": false}))));
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.detail.contains("0.0.1") && c.fix.as_deref().unwrap().contains("--handover"), "{c:?}");
+        let c = check_serve(9, &Ok((404, Value::Null)));
+        assert!(c.level == Level::Warn && c.detail.contains("not a gate serve"), "{c:?}");
+    }
+}

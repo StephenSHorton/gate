@@ -958,16 +958,68 @@ pub fn find_api_key(l: &KeyLookup) -> Option<(String, KeySource)> {
     (l.credential)().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).map(|k| (k, KeySource::CredentialManager))
 }
 
-/// Reads the `gate-opencloud` generic credential. Its blob may be UTF-16 (cmdkey, the Credential
-/// Manager window, keyring) or UTF-8 (other tools).
-pub fn read_key_credential() -> Option<String> {
-    let entry = if cfg!(windows) {
+fn key_credential_entry() -> Option<keyring::Entry> {
+    if cfg!(windows) {
         keyring::Entry::new_with_target(KEY_CREDENTIAL, KEY_CREDENTIAL, "ROBLOX_API_KEY")
     } else {
         keyring::Entry::new(KEY_CREDENTIAL, "ROBLOX_API_KEY")
     }
-    .ok()?;
+    .ok()
+}
+
+/// Reads the `gate-opencloud` generic credential. Its blob may be UTF-16 (cmdkey, the Credential
+/// Manager window, keyring) or UTF-8 (other tools).
+pub fn read_key_credential() -> Option<String> {
+    let entry = key_credential_entry()?;
     decode_secret(&entry.get_secret().ok()?)
+}
+
+/// Whether a credential store entry exists, asked for its attributes only: on Windows that
+/// never decodes the secret (keyring's macOS store reads it to answer and drops it). For
+/// `gate doctor`, which reports presence and never a value.
+fn entry_present(e: &keyring::Entry) -> Result<bool, String> {
+    presence(e.get_attributes())
+}
+
+/// A credential store answer as presence: no entry is `false`, any other error stays one. Pure.
+fn presence<T>(answer: Result<T, keyring::Error>) -> Result<bool, String> {
+    match answer {
+        Ok(_) => Ok(true),
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(e) => Err(format!("credential store: {e}")),
+    }
+}
+
+/// Whether the `gate-opencloud` credential exists, without reading the key ([`entry_present`]).
+pub fn key_credential_present() -> Result<bool, String> {
+    key_present(key_credential_entry().map(|e| entry_present(&e)))
+}
+
+/// The store's answer for `gate-opencloud`, or `false` when no entry could even be named. Pure.
+fn key_present(asked: Option<Result<bool, String>>) -> Result<bool, String> {
+    asked.unwrap_or(Ok(false))
+}
+
+/// Where a gate sign-in is stored (`dir` is `~/.gate`), if one is: the credential store's head
+/// entry `oauth`, else `token.json`. Presence only: no token is read and none is refreshed, so
+/// it says nothing about whether the sign-in still works (`gate whoami` does).
+pub fn sign_in_present(dir: &Path) -> Result<Option<String>, String> {
+    let store = SystemStore::new(dir);
+    let keyring = store.keyring.entry("oauth").and_then(|e| entry_present(&e));
+    sign_in_where(keyring, store.keyring.location(), store.file.path.is_file().then(|| store.file.location()))
+}
+
+/// Where the sign-in is, from the store's answer for `oauth` and `token_file` (the file's
+/// location when it exists): the store first, then the file; the store's error only when there
+/// is no file either. Pure.
+fn sign_in_where(keyring: Result<bool, String>, keyring_location: String, token_file: Option<String>) -> Result<Option<String>, String> {
+    if let Ok(true) = keyring {
+        return Ok(Some(keyring_location));
+    }
+    if let Some(f) = token_file {
+        return Ok(Some(f));
+    }
+    keyring.map(|_| None)
 }
 
 pub fn decode_secret(b: &[u8]) -> Option<String> {
@@ -1035,6 +1087,28 @@ pub fn resolve(auth: &Auth, keys: &KeyLookup, warn: &dyn Fn(&str)) -> Result<Cre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sign_in_present_prefers_the_store_then_token_json_and_keeps_a_store_error_only_without_one() {
+        let (store, file) = ("store".to_string(), Some("token.json".to_string()));
+        let err = || Err::<bool, String>("credential store: locked".into());
+        assert_eq!(sign_in_where(Ok(true), store.clone(), file.clone()), Ok(Some(store.clone())));
+        assert_eq!(sign_in_where(Ok(true), store.clone(), None), Ok(Some(store.clone())));
+        assert_eq!(sign_in_where(Ok(false), store.clone(), file.clone()), Ok(file.clone()));
+        assert_eq!(sign_in_where(err(), store.clone(), file.clone()), Ok(file.clone()));
+        assert_eq!(sign_in_where(err(), store.clone(), None), Err("credential store: locked".into()));
+        assert_eq!(sign_in_where(Ok(false), store, None), Ok(None));
+    }
+
+    #[test]
+    fn credential_presence_maps_no_entry_to_false_and_keeps_other_errors() {
+        assert_eq!(presence(Ok(())), Ok(true));
+        assert_eq!(presence::<()>(Err(keyring::Error::NoEntry)), Ok(false));
+        assert!(presence::<()>(Err(keyring::Error::Invalid("target".into(), "bad".into()))).is_err());
+        assert_eq!(key_present(None), Ok(false));
+        assert_eq!(key_present(Some(Ok(true))), Ok(true));
+        assert_eq!(key_present(Some(Err("x".into()))), Err("x".into()));
+    }
 
     #[test]
     fn pkce_rfc7636_vector() {
