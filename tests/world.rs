@@ -10,7 +10,7 @@ use gate::runner::Budget;
 use gate::server::{serve, Gate, Served};
 use gate::studios::{Config, Studios};
 use gate::world::value::decode;
-use rbx_dom_weak::types::{Attributes, CFrame, Color3uint8, Enum, Matrix3, Ref, Tags, Variant, Vector3};
+use rbx_dom_weak::types::{Attributes, CFrame, Color3, Color3uint8, Enum, Matrix3, Ref, Tags, Variant, Vector3};
 use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2731,6 +2731,153 @@ fn a_land_never_takes_over_what_it_didnt_put_at_the_path() {
     let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
     assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("alreadyThere")), "{v}");
     assert_eq!(record(&attrs)["world"]["units"]["shelf"]["path"], "Workspace.Shelf");
+}
+
+/// Lighting (a folder here: the fake goes by names) with `child` in it; Lighting itself.
+fn with_lighting(p: &mut Place, child: Option<InstanceBuilder>) -> Ref {
+    let root = p.dom.root_ref();
+    let l = p.dom.insert(root, InstanceBuilder::new("Folder").with_name("Lighting"));
+    if let Some(c) = child {
+        p.dom.insert(l, c);
+    }
+    l
+}
+
+/// An Atmosphere with every property of its own, in the types Studio serializes them as.
+fn atmosphere(density: f32, color: [f32; 3]) -> InstanceBuilder {
+    InstanceBuilder::new("Atmosphere")
+        .with_name("Atmosphere")
+        .with_property("Density", density)
+        .with_property("Offset", 0.25f32)
+        .with_property("Color", Color3::new(color[0], color[1], color[2]))
+        .with_property("Decay", Color3::new(0.42, 0.44, 0.47))
+        .with_property("Glare", 0.0f32)
+        .with_property("Haze", 1.5f32)
+}
+
+/// A repo whose copy `a` holds `child` in Lighting, added at `path` as an owned unit and
+/// committed to main; copy `b` registered (no worktree). The add's answer too.
+fn owned_lighting(home: &Path, child: InstanceBuilder, path: &str) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin, Value) {
+    let (repo, project) = land_repo(home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    register(&c, "b", None);
+    let r = start(home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    with_lighting(&mut copy.lock().unwrap(), Some(child));
+    let pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", path, "--owned"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "lighting"]);
+    (repo, r, copy, pa, v)
+}
+
+fn prop_of(p: &Mutex<Place>, path: &str, prop: &str) -> Variant {
+    let p = p.lock().unwrap();
+    p.dom.get_by_ref(p.at(path)).unwrap().properties.get(&ustr(prop)).cloned().unwrap_or_else(|| panic!("no {path}.{prop}"))
+}
+
+#[test]
+fn world_lighting_atmosphere_unit_pulls_pushes_and_lands() {
+    let home = temp_home("lighting");
+    let (repo, r, copy, _pa, v) = owned_lighting(&home, atmosphere(0.3, [0.78, 0.67, 0.55]), "Lighting.Atmosphere");
+    // a unit right under a service: one instance, the file exactly what the copy wrote
+    assert_eq!((v["unit"]["id"].as_str(), v["unit"]["class"].as_str()), (Some("atmosphere"), Some("Atmosphere")), "{v}");
+    assert_eq!((units(&v)[0]["state"].as_str(), units(&v)[0]["idsSet"].as_u64()), (Some("pulled"), Some(1)), "{v}");
+    let decl = std::fs::read_to_string(repo.join("world/units.json")).unwrap();
+    assert!(decl.contains(r#""path":"Lighting.Atmosphere""#) && decl.contains(r#""owned":true"#), "{decl}");
+    let v1 = git_bytes(&repo, &["cat-file", "-p", "HEAD:world/units/atmosphere.rbxm"]);
+    assert_eq!(v1, copy.lock().unwrap().unit_bytes("atmosphere"), "the file isn't what the copy wrote");
+
+    // a fresh copy whose Lighting has no Atmosphere: the push inserts it, byte-equal
+    let place_b = Arc::new(Mutex::new(Place::new()));
+    with_lighting(&mut place_b.lock().unwrap(), None);
+    let _pb = Plugin::run(&r.base, &connect(&r, "b", &["world"]), place_b.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "push", "--copy", "b"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((units(&v)[0]["state"].as_str(), units(&v)[0]["exact"].as_bool(), units(&v)[0]["applied"].as_u64()), (Some("pushed"), Some(true), Some(1)), "{v}");
+    assert_eq!(place_b.lock().unwrap().unit_bytes("atmosphere"), v1);
+
+    // the shared place's Lighting has no Atmosphere either: the first land inserts it there
+    let shared = Arc::new(Mutex::new(Place::new()));
+    with_lighting(&mut shared.lock().unwrap(), None);
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, v["state"].as_str(), unit_state(&v, "atmosphere")["state"].as_str()), (0, Some("done"), Some("inserted")), "{v}");
+    assert_eq!(shared.lock().unwrap().unit_bytes("atmosphere"), v1, "the landed unit isn't main's file");
+    assert_eq!(record(&attrs)["world"]["units"]["atmosphere"]["path"], "Lighting.Atmosphere");
+
+    // tuning the look changes the unit's root itself: property sets, never a replace
+    {
+        let mut p = copy.lock().unwrap();
+        p.set("Lighting.Atmosphere", "Density", Variant::Float32(0.45));
+        p.set("Lighting.Atmosphere", "Color", Variant::Color3(Color3::new(0.9, 0.5, 0.3)));
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "atmosphere"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    let words = units(&v)[0]["changes"].to_string();
+    assert!(words.contains("Density") && words.contains("Color"), "{words}");
+    git(&repo, &["commit", "-qam", "denser"]);
+    let v2 = git_bytes(&repo, &["cat-file", "-p", "HEAD:world/units/atmosphere.rbxm"]);
+    let (code, v, _) = cli(&r, &repo, &["world", "push", "--copy", "b"]);
+    assert_eq!(code, 0, "{v}");
+    let u = &units(&v)[0];
+    assert_eq!((u["state"].as_str(), u["exact"].as_bool(), u["replacedWhole"].as_bool(), u["applied"].as_u64()), (Some("pushed"), Some(true), Some(false), Some(2)), "{v}");
+    assert_eq!(place_b.lock().unwrap().unit_bytes("atmosphere"), v2);
+
+    // the land merges them in; nothing refuses without --replace
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "atmosphere")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(prop_of(&shared, "Lighting.Atmosphere", "Density"), Variant::Float32(0.45));
+    assert_eq!(prop_of(&shared, "Lighting.Atmosphere", "Color"), Variant::Color3(Color3::new(0.9, 0.5, 0.3)));
+    assert_eq!(shared.lock().unwrap().unit_bytes("atmosphere"), v2);
+
+    // a person's Haze in the shared place stays through the next land
+    shared.lock().unwrap().set("Lighting.Atmosphere", "Haze", Variant::Float32(2.5));
+    copy.lock().unwrap().set("Lighting.Atmosphere", "Density", Variant::Float32(0.5));
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "atmosphere"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    git(&repo, &["commit", "-qam", "denser still"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, unit_state(&v, "atmosphere")["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(unit_state(&v, "atmosphere")["kept"].to_string().contains("Haze"), "{v}");
+    assert_eq!(prop_of(&shared, "Lighting.Atmosphere", "Density"), Variant::Float32(0.5));
+    assert_eq!(prop_of(&shared, "Lighting.Atmosphere", "Haze"), Variant::Float32(2.5), "the person's edit was lost");
+}
+
+#[test]
+fn world_lighting_sky_occupied_by_unmanaged_refuses() {
+    let home = temp_home("lighting-sky");
+    let sky = |stars: i32, back: &str| {
+        InstanceBuilder::new("Sky")
+            .with_name("Sky")
+            .with_property("StarCount", stars)
+            .with_property("CelestialBodiesShown", true)
+            .with_property("SkyboxBackContent", rbx_dom_weak::types::Content::from_uri(back))
+    };
+    let (repo, r, _copy, _pa, v) = owned_lighting(&home, sky(3000, "rbxassetid://1"), "Lighting.Sky");
+    assert_eq!((v["unit"]["id"].as_str(), v["unit"]["class"].as_str()), (Some("sky"), Some("Sky")), "{v}");
+    // the person's own Sky at the path (only one Sky shows, so gate never adds a second)
+    let shared = Arc::new(Mutex::new(Place::new()));
+    with_lighting(&mut shared.lock().unwrap(), Some(sky(500, "rbxassetid://2")));
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    for args in [&["--init"][..], &["--init", "--replace"][..]] {
+        let (code, v, _) = land(&r, &repo, "PC-A", args);
+        assert_eq!((code, unit_state(&v, "sky")["state"].as_str()), (2, Some("refused")), "{args:?}: {v}");
+        let error = unit_state(&v, "sky")["error"].as_str().unwrap();
+        assert!(error.contains("doesn't manage") && error.contains("Lighting.Sky") && error.contains("gate world adopt sky --shared"), "{error}");
+    }
+    // the person's Sky is untouched and unmarked, and nothing was recorded
+    let p = shared.lock().unwrap();
+    let theirs = p.at("Lighting.Sky");
+    assert_eq!(p.dom.get_by_ref(p.at("Lighting")).unwrap().children().len(), 1, "a second Sky went in");
+    let s = p.dom.get_by_ref(theirs).unwrap();
+    assert_eq!(s.properties.get(&ustr("StarCount")), Some(&Variant::Int32(500)));
+    assert!(attr_str(&p.dom, theirs, "GateUnit").is_none() && attr_str(&p.dom, theirs, "GateId").is_none(), "the person's Sky was marked");
+    assert!(attrs.lock().unwrap().keys().all(|k| !k.starts_with("GateLanded_")));
 }
 
 #[test]
