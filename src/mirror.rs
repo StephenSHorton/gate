@@ -5,20 +5,44 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 pub struct Mirror {
     pub dir: PathBuf,
+    /// Whether git config sets `user.name` and `user.email`, read once (one git run) at the
+    /// first commit instead of twice per commit. Read again after a failed commit, so a
+    /// person fixing their config mid-serve is picked up.
+    identity: Mutex<Option<(bool, bool)>>,
+    /// The index may hold a spelling of a `src` path that's gone from disk (a case-only
+    /// rename), so the next commit re-stages `src` from scratch. Set at start, on a branch
+    /// switch and when `write_plan` deletes a file; cleared once a commit has re-staged.
+    restage: AtomicBool,
 }
+
+#[cfg(test)]
+thread_local! {
+    /// git runs this thread started for a mirror (unit tests count them).
+    static SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn spawned() {
+    SPAWNS.with(|n| n.set(n.get() + 1));
+}
+#[cfg(not(test))]
+fn spawned() {}
 
 /// Files gate owns in the mirror. Anything else in the repository is left alone.
 const OWNED: [&str; 4] = ["src", "gate-tree.json", "gate-place.json", ".gitattributes"];
 
 impl Mirror {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self { dir: dir.into(), identity: Mutex::new(None), restage: AtomicBool::new(true) }
     }
 
     fn run(&self, args: &[&str]) -> Result<(bool, String), String> {
+        spawned();
         let t = std::time::Instant::now();
         let out = Command::new("git")
             .arg("-C")
@@ -62,24 +86,60 @@ impl Mirror {
         Ok(())
     }
 
-    /// The OWNED paths that exist on disk or in the index; a pathspec that matches nothing
-    /// makes git add and git commit fail.
-    fn owned_present(&self) -> Result<Vec<&'static str>, String> {
-        let mut out = vec![];
-        for p in OWNED {
-            if self.dir.join(p).exists() || !self.git(&["ls-files", "--", p])?.is_empty() {
-                out.push(p);
-            }
-        }
-        Ok(out)
-    }
-
     fn has_commits(&self) -> bool {
         matches!(self.run(&["rev-parse", "--verify", "-q", "HEAD"]), Ok((true, _)))
     }
 
     pub fn current_branch(&self) -> Result<String, String> {
+        if let Some(head) = self.head_file() {
+            return match head.strip_prefix("ref: refs/heads/") {
+                Some(b) if !b.is_empty() => Ok(b.to_string()),
+                _ => Err(format!("git symbolic-ref --short HEAD: HEAD is not on a branch ({head})")),
+            };
+        }
         self.git(&["symbolic-ref", "--short", "HEAD"])
+    }
+
+    /// The usual `.git` folder, when refs are plain files there (not a worktree's `.git` file,
+    /// not reftable): then HEAD and a branch's tip can be read without starting git.
+    fn files_git_dir(&self) -> Option<PathBuf> {
+        let g = self.dir.join(".git");
+        (g.is_dir() && !g.join("reftable").exists()).then_some(g)
+    }
+
+    /// `.git/HEAD`, trimmed.
+    fn head_file(&self) -> Option<String> {
+        let head = fs::read_to_string(self.files_git_dir()?.join("HEAD")).ok()?;
+        let head = head.trim();
+        (!head.is_empty()).then(|| head.to_string())
+    }
+
+    /// HEAD's commit id from the files git just wrote (a commit always writes the branch's
+    /// loose ref), without a `rev-parse`; None when that can't be read safely.
+    fn head_id_from_files(&self) -> Option<String> {
+        let head = self.head_file()?;
+        let id = match head.strip_prefix("ref: ") {
+            Some(r) if r.starts_with("refs/heads/") && !r.contains("..") => {
+                fs::read_to_string(self.files_git_dir()?.join(r)).ok()?.trim().to_string()
+            }
+            Some(_) => return None,
+            None => head,
+        };
+        ((id.len() == 40 || id.len() == 64) && id.chars().all(|c| c.is_ascii_hexdigit())).then_some(id)
+    }
+
+    /// Whether git config sets `user.name` and `user.email` (one run, then remembered).
+    fn identity(&self) -> (bool, bool) {
+        let mut cached = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = *cached {
+            return v;
+        }
+        // exit 1 = neither is set; a spawn failure isn't remembered
+        let Ok((ok, out)) = self.run(&["config", "--get-regexp", r"^user\.(name|email)$"]) else { return (false, false) };
+        let set = |key: &str| ok && out.lines().any(|l| l.split_once(' ').is_some_and(|(k, v)| k == key && !v.trim().is_empty()));
+        let v = (set("user.name"), set("user.email"));
+        *cached = Some(v);
+        v
     }
 
     /// Puts the mirror on `branch`, creating it if needed. Refuses if gate's own files have
@@ -88,6 +148,7 @@ impl Mirror {
         if self.current_branch().ok().as_deref() == Some(branch) {
             return Ok(());
         }
+        self.restage.store(true, Ordering::Relaxed);
         if !self.has_commits() {
             self.git(&["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])?;
             return Ok(());
@@ -147,6 +208,8 @@ impl Mirror {
         // ends with the new spelling on disk.
         for rel in &existing {
             if !plan.files.contains_key(rel) {
+                // set first: a failed removal may still have changed what's on disk
+                self.restage.store(true, Ordering::Relaxed);
                 fs::remove_file(self.dir.join(rel)).map_err(|e| format!("remove {rel}: {e}"))?;
             }
         }
@@ -169,44 +232,50 @@ impl Mirror {
         Ok(())
     }
 
-    /// Stages gate's files and commits them. Returns the new commit id, or None when nothing changed.
+    /// Stages gate's files and commits them. Returns the new commit id (short), or None when
+    /// nothing changed. Three git runs for a change (add, one diff, commit), four after a file
+    /// was deleted (`rm --cached` first); nothing else starts git (`docs/design/test-speed.md`).
     pub fn commit(&self, message: &str) -> Result<Option<String>, String> {
-        // Someone else's staged work would ride along in gate's commit: refuse instead.
-        let staged = self.git(&["diff", "--cached", "--name-only"])?;
-        let foreign: Vec<&str> = staged
-            .lines()
-            .filter(|p| !OWNED.iter().any(|o| *p == *o || p.starts_with(&format!("{o}/"))))
-            .collect();
-        if !foreign.is_empty() {
-            return Err(format!("the mirror has other staged changes; commit or unstage them: {}", foreign.join(", ")));
-        }
-        let owned = self.owned_present()?;
-        if owned.is_empty() {
-            return Ok(None);
-        }
+        let present: Vec<&str> = OWNED.iter().copied().filter(|p| self.dir.join(p).exists()).collect();
         // Re-stage src from scratch so a case-only rename (Foo -> foo) reaches git on
-        // case-insensitive file systems, where `git add` alone keeps the old spelling.
-        if owned.contains(&"src") {
+        // case-insensitive file systems, where `git add` alone keeps the old spelling. Only
+        // a deletion can leave such a spelling behind (`restage`).
+        if self.restage.load(Ordering::Relaxed) {
             self.git(&["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", "src"])?;
         }
-        let mut add = vec!["add", "-A", "--"];
-        add.extend(owned.iter().filter(|p| self.dir.join(p).exists()));
-        if add.len() > 3 {
+        if !present.is_empty() {
+            let mut add = vec!["add", "-A", "--"];
+            add.extend(&present);
             self.git(&add)?;
         }
-        let (same, _) = self.run(&["diff", "--cached", "--quiet"])?;
-        if same {
+        self.restage.store(false, Ordering::Relaxed);
+        // One diff answers both "anything to commit?" and "anyone else's work staged?".
+        let staged = self.git(&["diff", "--cached", "--name-only"])?;
+        let owned = |p: &str| OWNED.iter().any(|o| p == *o || p.starts_with(&format!("{o}/")));
+        let foreign: Vec<&str> = staged.lines().filter(|p| !owned(p)).collect();
+        if !foreign.is_empty() {
+            // Someone else's staged work would ride along in gate's commit: refuse, and unstage
+            // gate's own files again so the person's next commit doesn't take them along.
+            let mut reset = vec!["reset", "-q", "--"];
+            reset.extend(OWNED);
+            let _ = self.run(&reset);
+            self.restage.store(true, Ordering::Relaxed);
+            return Err(format!("the mirror has other staged changes; commit or unstage them: {}", foreign.join(", ")));
+        }
+        if staged.is_empty() {
             return Ok(None);
         }
         let mut args: Vec<&str> = vec![];
-        let set = |key: &str| self.run(&["config", key]).map(|(ok, v)| ok && !v.is_empty()).unwrap_or(false);
-        if !set("user.name") {
+        let (name, email) = self.identity();
+        if !name {
             args.extend(["-c", "user.name=gate"]);
         }
-        if !set("user.email") {
+        if !email {
             args.extend(["-c", "user.email=gate@localhost"]);
         }
         args.extend(["commit", "-q", "--no-verify", "-F", "-"]);
+        spawned();
+        let t = std::time::Instant::now();
         let mut child = Command::new("git")
             .arg("-C")
             .arg(&self.dir)
@@ -222,10 +291,17 @@ impl Mirror {
             child.stdin.take().unwrap().write_all(message.as_bytes()).map_err(|e| e.to_string())?;
         }
         let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        crate::trace::took(t, || "git(mirror) commit -q --no-verify -F -".to_string());
         if !out.status.success() {
+            // the config may have changed (a person setting or unsetting their name): ask again
+            *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Err(format!("git commit: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
-        Ok(Some(self.git(&["rev-parse", "--short", "HEAD"])?))
+        let id = match self.head_id_from_files() {
+            Some(id) => id[..7].to_string(),
+            None => self.git(&["rev-parse", "--short", "HEAD"])?,
+        };
+        Ok(Some(id))
     }
 }
 
@@ -259,4 +335,82 @@ fn prune_empty(dir: &Path) -> std::io::Result<bool> {
         fs::remove_dir(dir)?;
     }
     Ok(empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn runs() -> usize {
+        SPAWNS.with(|n| n.get())
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gate-mirror-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    fn plan(files: &[(&str, &str)]) -> Plan {
+        Plan { files: files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect::<BTreeMap<_, _>>(), tree: vec![] }
+    }
+
+    /// What serve does per commit: branch, files, commit. Returns (commit, git runs it took).
+    fn step(m: &Mirror, files: &[(&str, &str)]) -> (Option<String>, usize) {
+        let before = runs();
+        m.ensure_branch("studio/1").unwrap();
+        m.write_plan(&plan(files), "{}\n").unwrap();
+        let c = m.commit("change").unwrap();
+        (c, runs() - before)
+    }
+
+    #[test]
+    fn a_commit_costs_three_git_runs_and_identity_is_read_once() {
+        let dir = scratch("count");
+        let m = Mirror::new(&dir);
+        m.ensure_repo().unwrap();
+        // first commit: branch (2), rm --cached (fresh mirror), add, diff, identity, commit
+        let (first, n) = step(&m, &[("src/A.luau", "a")]);
+        assert!(first.is_some());
+        assert_eq!(n, 7, "first commit");
+        // a change: add, diff, commit; branch and commit id are read from files
+        let (second, n) = step(&m, &[("src/A.luau", "a2")]);
+        assert_eq!(n, 3, "a changed commit");
+        let head = m.git(&["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(second.as_deref(), Some(&head[..7]));
+        // nothing changed: add, diff
+        let (none, n) = step(&m, &[("src/A.luau", "a2")]);
+        assert_eq!((none, n), (None, 2), "an unchanged commit");
+        // a deletion re-stages src first
+        let (third, n) = step(&m, &[("src/B.luau", "b")]);
+        assert!(third.is_some());
+        assert_eq!(n, 4, "a commit after a deletion");
+        assert_eq!(m.git(&["ls-files", "src"]).unwrap(), "src/B.luau");
+        assert_eq!(m.git(&["log", "--format=%s"]).unwrap().lines().count(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_case_only_rename_and_foreign_staged_files_with_fewer_runs() {
+        let dir = scratch("case");
+        let m = Mirror::new(&dir);
+        m.ensure_repo().unwrap();
+        step(&m, &[("src/Foo.luau", "f")]);
+        step(&m, &[("src/foo.luau", "f")]);
+        assert_eq!(m.git(&["ls-files", "src"]).unwrap(), "src/foo.luau");
+        // someone else's staged file: refused, and gate's own change isn't left staged
+        fs::write(dir.join("mine.txt"), "x").unwrap();
+        m.git(&["add", "mine.txt"]).unwrap();
+        m.write_plan(&plan(&[("src/foo.luau", "f2")]), "{}\n").unwrap();
+        let e = m.commit("change").unwrap_err();
+        assert!(e.contains("mine.txt"), "{e}");
+        assert_eq!(m.git(&["diff", "--cached", "--name-only"]).unwrap(), "mine.txt");
+        // unstaged, the next commit goes through without it
+        m.git(&["reset", "-q", "--", "mine.txt"]).unwrap();
+        assert!(m.commit("change").unwrap().is_some());
+        assert_eq!(m.git(&["show", "HEAD:src/foo.luau"]).unwrap(), "f2");
+        assert!(!m.git(&["ls-files"]).unwrap().contains("mine.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
