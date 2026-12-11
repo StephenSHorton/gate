@@ -43,8 +43,8 @@ pub struct Ctx {
 const BUSY_WAIT: Duration = Duration::from_secs(120);
 const JOB_WAIT: Duration = Duration::from_secs(180);
 /// Units above these sizes freeze a Studio noticeably when serialized (design 3.2).
-const WARN_INSTANCES: usize = 5000;
-const WARN_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const WARN_INSTANCES: usize = 5000;
+pub(crate) const WARN_BYTES: usize = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // talking to serve
