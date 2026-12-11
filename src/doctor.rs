@@ -431,43 +431,53 @@ pub fn check_plugins(dir: &Result<PathBuf, String>) -> Check {
 // ---------------------------------------------------------------------------------------------
 // Reading this computer
 
+/// Reads an environment variable (`std::env::var_os`, or a fake in tests).
+pub type Env<'a> = &'a dyn Fn(&str) -> Option<std::ffi::OsString>;
+
+fn set(env: Env, k: &str) -> Option<std::ffi::OsString> {
+    env(k).filter(|v| !v.is_empty())
+}
+
 /// Studio's local Plugins folder: `GATE_ROBLOX_DIR\Plugins` when that is set (tests), else
 /// [`crate::plugins_dir`].
-pub fn plugins_dir() -> Result<PathBuf, String> {
-    match std::env::var_os(crate::studios::ROBLOX_DIR_ENV).filter(|v| !v.is_empty()) {
+pub fn plugins_dir(env: Env) -> Result<PathBuf, String> {
+    match set(env, crate::studios::ROBLOX_DIR_ENV) {
         Some(d) => Ok(PathBuf::from(d).join("Plugins")),
         None => crate::plugins_dir(),
     }
 }
 
 /// The Studio gate would start: `GATE_STUDIO_EXE` when set, else the newest installed one.
-pub fn studio_exe() -> Result<PathBuf, String> {
-    match std::env::var_os(crate::studios::STUDIO_EXE_ENV).filter(|v| !v.is_empty()) {
+pub fn studio_exe(env: Env) -> Result<PathBuf, String> {
+    match set(env, crate::studios::STUDIO_EXE_ENV) {
         Some(p) => Ok(PathBuf::from(p)),
         None => runner::studio_exe(),
     }
 }
 
-/// gate's Roblox access in `home` (`~/.gate`), presence only: nothing secret is read.
-pub fn creds(home: &Path) -> Creds {
+/// gate's Roblox access in `home` (`~/.gate`), presence only: nothing secret is read (the
+/// environment's key is only tested for being non-blank; `.env` only for existing). The
+/// credential store's answers come in (`auth::sign_in_present`, `auth::key_credential_present`).
+pub fn creds(home: &Path, env: Env, signed_in: Result<Option<String>, String>, key_credential: Result<bool, String>) -> Creds {
     Creds {
-        signed_in: crate::auth::sign_in_present(home),
-        env_key: std::env::var_os("ROBLOX_API_KEY").is_some_and(|v| !v.to_string_lossy().trim().is_empty()),
+        signed_in,
+        env_key: env("ROBLOX_API_KEY").is_some_and(|v| !v.to_string_lossy().trim().is_empty()),
         dotenv: Some(home.join(".env")).filter(|p| p.is_file()),
-        key_credential: crate::auth::key_credential_present(),
+        key_credential,
     }
 }
 
 /// Reads this computer (`home` is `~/.gate`) and asks the serve on `port`.
 pub fn gather(home: &Path, port: u16) -> Inputs {
+    let env = |k: &str| std::env::var_os(k);
     let serve = crate::http1::request(port, "GET", "/gate/status", b"", crate::patience(Duration::from_secs(10)))
         .map(|(code, body)| (code, serde_json::from_slice(&body).unwrap_or(Value::Null)))
         .map_err(|e| e.to_string());
     Inputs {
-        studio_exe: studio_exe(),
+        studio_exe: studio_exe(&env),
         logs_dir: crate::studios::studio_logs_dir(),
-        plugins_dir: plugins_dir(),
-        creds: creds(home),
+        plugins_dir: plugins_dir(&env),
+        creds: creds(home, &env, crate::auth::sign_in_present(home), crate::auth::key_credential_present()),
         budget: crate::studios::Config::load(home).map(|c| c.budget),
         free_ram_mb: runner::free_ram_mb(),
         port,
@@ -645,6 +655,42 @@ mod tests {
             let all = format!("{} {}", text(std::slice::from_ref(&got)), serde_json::to_string(&got).unwrap());
             assert!(!all.contains("SENTINEL"), "{all}");
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn doctor_reads_gate_roblox_dir_studio_exe_and_keys_from_its_env() {
+        let home = scratch("env");
+        let fake = home.join("fake-studio.exe");
+        std::fs::write(&fake, b"x").unwrap();
+        let (h, f) = (home.clone(), fake.clone());
+        let env = move |k: &str| match k {
+            "GATE_ROBLOX_DIR" => Some(h.clone().into_os_string()),
+            "GATE_STUDIO_EXE" => Some(f.clone().into_os_string()),
+            "ROBLOX_API_KEY" => Some("SENTINEL-ENV-VALUE".into()),
+            _ => None,
+        };
+        assert_eq!(plugins_dir(&env).unwrap(), home.join("Plugins"));
+        assert_eq!(studio_exe(&env).unwrap(), fake);
+        assert_eq!(check_studio(&studio_exe(&env)).level, Level::Ok);
+        // a blank key is no key; an empty GATE_* is unset
+        let blank = |k: &str| (k == "ROBLOX_API_KEY" || k == "GATE_ROBLOX_DIR").then(|| std::ffi::OsString::from("  "));
+        assert!(!creds(&home, &blank, Ok(None), Ok(false)).env_key);
+        // .env holds a key: seen as a file, never read
+        std::fs::write(home.join(".env"), "ROBLOX_API_KEY=SENTINEL-DOTENV-VALUE\n").unwrap();
+        let c = creds(&home, &env, Ok(None), Ok(false));
+        assert!(c.env_key);
+        assert_eq!(c.dotenv, Some(home.join(".env")));
+        let got = check_credentials(&c);
+        assert_eq!(got.level, Level::Ok, "{got:?}");
+        let all = format!("{c:?} {got:?} {} {}", text(std::slice::from_ref(&got)), serde_json::to_string(&got).unwrap());
+        assert!(!all.contains("SENTINEL"), "{all}");
+        let none = |_: &str| None;
+        let c = creds(&home, &none, Ok(None), Ok(false));
+        let got = check_credentials(&c);
+        assert_eq!(got.level, Level::Warn, "only .env: can't tell: {got:?}");
+        let all = format!("{c:?} {} {}", text(std::slice::from_ref(&got)), serde_json::to_string(&got).unwrap());
+        assert!(!all.contains("SENTINEL"), "{all}");
         let _ = std::fs::remove_dir_all(&home);
     }
 
