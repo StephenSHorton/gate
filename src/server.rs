@@ -3026,6 +3026,16 @@ impl Gate {
 
     /// Ends copy `id`'s session (its Studio was stopped, or a new one is starting), so the next
     /// Studio for it can begin without waiting for the old session to go quiet.
+    /// Why copy `id` can't be restarted now: a job (push, world, test) still running in it.
+    pub fn copy_job(&self, id: &str) -> Option<String> {
+        let j = self.jobs.get(&Target::Copy(id.to_string()))?;
+        Some(format!(
+            "copy {id} is in use: {} {} is still running in it. Refreshing restarts its Studio, which would end that. Run gate copy refresh {id} again once it is done",
+            job_noun(j),
+            j.id
+        ))
+    }
+
     pub fn end_copy_session(&mut self, id: &str) {
         self.sessions.remove(&Target::Copy(id.to_string()));
     }
@@ -3434,11 +3444,21 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
             let st = st.clone();
             let gate = gate.clone();
             std::thread::spawn(move || {
-                let (status, value) = st.handle(&method, &path, &body).unwrap_or((404, json!({"error": "no route"})));
+                // A refresh restarts the copy's Studio: never under a job still running there.
+                let busy = if path == "/gate/copy/refresh" {
+                    let id = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["id"].as_str().map(String::from));
+                    id.and_then(|id| gate.lock().unwrap().copy_job(&id))
+                } else {
+                    None
+                };
+                let (status, value) = match busy {
+                    Some(why) => (409, json!({"error": why, "inUse": true})),
+                    None => st.handle(&method, &path, &body).unwrap_or((404, json!({"error": "no route"}))),
+                };
                 // A stopped Studio's session ends now, so the next Studio for that copy (`gate
-                // studio down` then `up`) may begin at once instead of being refused until the
-                // old session goes quiet.
-                let ended = path == "/gate/studio/down" && value["stopped"] == json!(true);
+                // studio down` then `up`, or the one a refresh starts) may begin at once instead
+                // of being refused until the old session goes quiet.
+                let ended = (path == "/gate/studio/down" || path == "/gate/copy/refresh") && value["stopped"] == json!(true);
                 if let (true, Some(id)) = (ended, value["id"].as_str()) {
                     gate.lock().unwrap().end_copy_session(id);
                 }

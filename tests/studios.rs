@@ -1264,3 +1264,116 @@ fn serve_start_clears_locks_a_killed_serve_left() {
     drop(serve);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A small place whose one part is named after the save it stands for, so a copy's file shows
+/// which base it was made from. ServerStorage is there for the copy marker.
+fn save(name: &str) -> Vec<u8> {
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let ws = dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+    dom.insert(ws, InstanceBuilder::new("Part").with_name(name));
+    dom.insert(root, InstanceBuilder::new("ServerStorage").with_name("ServerStorage"));
+    let mut out = vec![];
+    rbx_binary::to_writer(&mut out, &dom, dom.root().children()).unwrap();
+    out
+}
+
+/// What a copy's file holds: the part's name (which save) and its marker.
+fn holds(file: &Path) -> (String, Option<gate::rbxl::Marker>) {
+    let bytes = std::fs::read(file).unwrap();
+    let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+    let ws = dom.root().children().iter().map(|r| dom.get_by_ref(*r).unwrap()).find(|i| i.class == "Workspace").unwrap();
+    let part = dom.get_by_ref(ws.children()[0]).unwrap().name.clone();
+    (part, gate::rbxl::read_marker(&bytes).unwrap())
+}
+
+/// `version` of place `place` put in the base cache the way `gate copy new`/`refresh` do,
+/// from `bytes` instead of a download.
+fn cache_save(c: &Copies, place: u64, bytes: &[u8], version: u64) -> gate::copies::Base {
+    let write = |_: Option<u64>, tmp: &Path| {
+        std::fs::write(tmp, bytes).unwrap();
+        Ok(Some(version))
+    };
+    c.ensure_base(place, None, &|| Some(version), &write).unwrap()
+}
+
+/// `gate copy refresh`, serve's side, on a newer fake base: refused while the copy plays (its
+/// Studio, file and registry untouched); then the Studio is stopped, the file rewritten from
+/// the newer save with the marker kept, and a new Studio started whose plugin gets the first
+/// push again; the same save again changes nothing; a down copy is rewritten and stays down.
+#[test]
+fn copy_refresh_rebuilds_from_a_newer_base_and_restarts_for_the_first_push() {
+    let home = tmp("refresh").join(".gate");
+    let c = Copies::new(&home);
+    let place = 1;
+    let older = cache_save(&c, place, &save("Save7"), 7);
+    let new = |id: &str| gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place, worktree: None, commit: None, project: None };
+    let up_copy = c.create(&new("refresh-up"), &older).unwrap();
+    let down_copy = c.create(&new("refresh-down"), &older).unwrap();
+    assert_eq!(holds(&up_copy.file).0, "Save7");
+    let newer = cache_save(&c, place, &save("Save8"), 8);
+    assert_ne!(newer.sha256, older.sha256);
+
+    let free = Arc::new(AtomicU64::new(64 * 1024));
+    let st = in_process(&home, Budget::default(), free);
+    let (code, v) = st.up("refresh-up");
+    assert_eq!(code, 200, "{v}");
+    let first_pid = v["pid"].as_u64().unwrap();
+    let first = Watch::new(first_pid as u32);
+    assert!(st.copy_began("refresh-up"));
+    assert!(st.take_first_push("refresh-up"), "the first upload pushes the branch");
+    assert!(!st.take_first_push("refresh-up"), "only once per launch");
+
+    // playing: refused, nothing changes
+    let body = json!({"id": "refresh-up", "sha256": newer.sha256, "version": 8}).to_string();
+    assert!(st.playing("refresh-up", gate::studios::PLAY_FROM_TEST_SERVER));
+    let before = std::fs::read(&up_copy.file).unwrap();
+    let (code, v) = st.handle("POST", "/gate/copy/refresh", body.as_bytes()).unwrap();
+    assert_eq!((code, &v["inUse"]), (409, &json!(true)), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("play session"), "{v}");
+    assert!(!first.exited_within(Duration::from_millis(200)), "a refused refresh stopped the Studio");
+    assert_eq!(std::fs::read(&up_copy.file).unwrap(), before, "a refused refresh wrote the file");
+    assert_eq!(c.get("refresh-up").unwrap().unwrap().base, older.sha256);
+    st.play_ended("refresh-up");
+
+    // the refresh: stopped, rewritten, started again
+    let (code, v) = st.handle("POST", "/gate/copy/refresh", body.as_bytes()).unwrap();
+    assert_eq!(code, 200, "{v}");
+    assert_eq!((v["changed"].as_bool(), v["stopped"].as_bool(), v["restarted"].as_bool()), (Some(true), Some(true), Some(true)), "{v}");
+    assert_eq!((v["previousBase"]["version"].as_u64(), v["base"]["version"].as_u64()), (Some(7), Some(8)), "{v}");
+    let second_pid = v["pid"].as_u64().unwrap();
+    assert_ne!(second_pid, first_pid, "{v}");
+    assert!(first.exited_within(Duration::from_secs(10).mul_f64(scale())), "the old Studio still runs");
+    let second = Watch::new(second_pid as u32);
+    assert!(!second.exited_within(Duration::from_millis(200)), "the new Studio didn't stay up");
+    assert_eq!(holds(&up_copy.file), ("Save8".to_string(), Some(gate::rbxl::Marker { id: "refresh-up".into(), source_place: place })));
+    let e = c.get("refresh-up").unwrap().unwrap();
+    assert_eq!((e.base.as_str(), e.version, e.refreshed.is_some()), (newer.sha256.as_str(), Some(8), true), "{e:?}");
+    let listed = st.list().1;
+    let row = listed["copies"].as_array().unwrap().iter().find(|c| c["id"] == "refresh-up").unwrap().clone();
+    assert_eq!((row["state"].as_str(), row["pid"].as_u64(), &row["firstPush"]), (Some("booting"), Some(second_pid), &Value::Null), "{row}");
+    // the new Studio's plugin connects: its first upload pushes the branch again
+    assert!(st.copy_began("refresh-up"));
+    assert!(st.take_first_push("refresh-up"), "no first push after the refresh");
+
+    // the same save again: nothing stopped or written
+    let (code, v) = st.refresh("refresh-up", &newer.sha256, Some(8));
+    assert_eq!((code, v["changed"].as_bool(), v["stopped"].as_bool(), v["up"].as_bool()), (200, Some(false), Some(false), Some(true)), "{v}");
+    assert!(!second.exited_within(Duration::from_millis(200)), "a refresh to the same save restarted the Studio");
+
+    // a down copy: rewritten, stays down
+    let (code, v) = st.refresh("refresh-down", &newer.sha256, Some(8));
+    assert_eq!((code, v["changed"].as_bool(), v["stopped"].as_bool(), v["up"].as_bool()), (200, Some(true), Some(false), Some(false)), "{v}");
+    assert_eq!(holds(&down_copy.file), ("Save8".to_string(), Some(gate::rbxl::Marker { id: "refresh-down".into(), source_place: place })));
+    assert_eq!(st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == "refresh-down").unwrap()["state"], "down");
+
+    // a base not in the cache, and no such copy
+    let (code, v) = st.refresh("refresh-down", &"0".repeat(64), None);
+    assert_eq!(code, 409, "{v}");
+    let (code, v) = st.refresh("nope", &newer.sha256, None);
+    assert_eq!(code, 404, "{v}");
+    drop(st);
+    assert!(second.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}

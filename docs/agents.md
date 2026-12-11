@@ -23,6 +23,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate copy new [--id <id>] [--place <id>] [--project <file>] [--version <n>] [--no-live] [--json]` | Make a local copy of the place for this worktree: `~/.gate/copies/<id>/gate-<id>.rbxl`, marked as a copy. See "Copies". |
 | `gate copy list [--json] [--port]` | Every copy: id, state, pid, RAM, idle seconds, place, version, worktree, file, `stale`; plus the hidden-Studio budget. Asks the running serve; without one every copy is `down`. |
 | `gate copy rm <id> [--json] [--port]` | Stop the copy's Studio (through serve), delete its files and unregister it. Refused while a Studio gate didn't start has it open. |
+| `gate copy refresh <id> [--json] [--port]` | Rebuild the copy from the place's newest save (downloaded, or the cached one when Roblox lists that version): its file is rewritten from it (marker kept) and, when serve runs its Studio, that Studio is stopped and started again, so the first push on connect puts the branch back (`firstPush` in `gate copy list`). World edits made only in the copy are lost: `gate world pull` them first. Refused (exit 1, `inUse` in serve's answer) while the copy plays, runs a multiplayer test or a push or world job into it runs; also for a `gate test` place. The same save again changes nothing (`changed: false`). Without a serve the file is rewritten unless another Studio has it open. See `gate copy refresh --json`. |
 | `gate copy prune [--json] [--port]` | Remove every stale copy: down copies whose worktree is gone, and `gate test` places whose run has ended (known only while serve runs). |
 | `gate studio up <id> [--wait] [--wait-secs 600] [--json] [--port]` | Start the copy's Studio hidden (gate's hidden desktop on Windows, hidden from gate's copy of Studio's app on a Mac), held by the running serve. `--wait` waits for a free slot or enough free memory instead of failing, and says on stderr what it waits for (`waiting for memory: ...` with the numbers, again every 30 s, or `waiting for slot: ...`) (not for the boot: `gate copy list` shows `up` once its plugin connected). |
 | `gate studio down <id> [--json] [--port]` | Stop the copy's Studio: serve kills it at once and saves nothing (a plugin can't close Studio). The copy's file stays. |
@@ -291,6 +292,19 @@ Serve also keeps an event log for the Gate panel in Studio: `GET /gate/events?si
 ```
 
 `kept`: stale copies it couldn't remove, each `{id, error}` (a Studio gate didn't start still has the file open, say); then exit 1.
+
+### `gate copy refresh --json`
+
+```json
+{"id": "boxes-7", "changed": true, "stopped": true, "restarted": true, "up": true, "pid": 5150, "state": "booting",
+ "base": {"sha256": "...", "version": 412}, "previousBase": {"sha256": "...", "version": 398},
+ "file": "...", "studioName": "gate-boxes-7.rbxl", "refreshed": "2026-12-11T10:00:00Z", "cached": false, "auth": "user",
+ "exitCode": 0, "ms": 5321}
+```
+
+- `changed: false`: the copy already has the newest save (the shared place hasn't autosaved since): nothing was stopped or rewritten. Run it again after the next autosave (about every 4 minutes).
+- `stopped`/`restarted`: serve held the copy's Studio, stopped it and started it again on the new file (a new `pid`; pick the new Studio MCP row). `restarted: false` with `stopped: true` comes with a `note` (no room to start it again): `gate studio up <id> --wait`.
+- `serve: false`: no gate serve answered, so the file was rewritten by the CLI (no Studio of gate's ran).
 
 ### `gate studio up --json`
 
