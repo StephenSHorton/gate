@@ -1681,7 +1681,7 @@ fn land(a: &LandArgs) {
 
     // 0. With a remote, what it holds at the landed ref now: the land pushes the ref there at
     // the end with a lease against this value, so a land that raced this one isn't overwritten.
-    let ref_remote = if a.dry_run { None } else { gate::land::ref_remote(&repo.here).unwrap_or_else(|e| finish_err(jm, 1, e)) };
+    let ref_remote = if a.dry_run { None } else { gate::land::ref_remote(&repo).unwrap_or_else(|e| finish_err(jm, 1, e)) };
     let remote_before = ref_remote.as_ref().map(|r| (r.clone(), gate::land::remote_landed(&repo.here, r, place)));
     out["refPush"] = match &remote_before {
         None => Value::Null,
@@ -2153,7 +2153,12 @@ fn land(a: &LandArgs) {
                 gate::land::landed_ref(place),
                 expected.as_deref().map(short).unwrap_or_else(|| "nothing".into())
             )),
-            gate::land::RefPush::Failed(e) => Some(format!("landed, but couldn't push {} to remote {remote} ({e}); the place's record is what counts", gate::land::landed_ref(place))),
+            gate::land::RefPush::Failed(e) => Some(format!(
+                "landed, but couldn't push {r} to remote {remote} ({e}); the place's record is what counts. To share it, once the remote is reachable: git push --force-with-lease={r}:{} {remote} {}:{r}",
+                expected.as_deref().unwrap_or(""),
+                main,
+                r = gate::land::landed_ref(place)
+            )),
         };
         if let Some(w) = w {
             if !jm {
