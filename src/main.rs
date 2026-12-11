@@ -2694,7 +2694,14 @@ fn copy_refresh(id: &str, json_mode: bool, port: u16) {
     let mut v = match http(port, "POST", "/gate/copy/refresh", Some(body)) {
         Ok((200, v)) => v,
         Ok((code, v)) if old_serve(code, &v) => finish_err(json_mode, 1, old_serve_for("gate copy refresh")),
-        Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+        Ok((code, v)) => {
+            let e = v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"));
+            if json_mode && v["inUse"] == true {
+                println!("{}", json!({"error": e, "inUse": true, "exitCode": 1}));
+                std::process::exit(1);
+            }
+            finish_err(json_mode, 1, e)
+        }
         // No serve: no copy Studio of gate's runs, so the file is rewritten here (refused
         // while another Studio has it open).
         Err(_) => {

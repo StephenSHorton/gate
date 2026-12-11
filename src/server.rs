@@ -3028,7 +3028,7 @@ impl Gate {
     /// Studio for it can begin without waiting for the old session to go quiet.
     /// Why copy `id` can't be restarted now: a job (push, world, test) still running in it.
     pub fn copy_job(&self, id: &str) -> Option<String> {
-        let j = self.jobs.get(&Target::Copy(id.to_string()))?;
+        let j = self.jobs.get(&Target::Copy(id.to_string())).filter(|j| matches!(j.state, JobState::Queued | JobState::Sent))?;
         Some(format!(
             "copy {id} is in use: {} {} is still running in it. Refreshing restarts its Studio, which would end that. Run gate copy refresh {id} again once it is done",
             job_noun(j),
@@ -3509,6 +3509,22 @@ mod model_read_tests {
             test: false,
             gone_noted: false,
         }
+    }
+
+    /// `gate copy refresh` restarts a copy's Studio: refused while a job runs in that copy.
+    #[test]
+    fn copy_job_names_a_job_in_flight_in_that_copy_only() {
+        let mut g = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
+        let t = Target::Copy("c".into());
+        g.sessions.insert(t.clone(), session(&t, "s1"));
+        assert_eq!(g.copy_job("c"), None);
+        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new() };
+        let job = g.queue_model_read(&snap, &[vec!["ReplicatedStorage".to_string(), "A".to_string()]]).unwrap();
+        let why = g.copy_job("c").expect("a job in flight in copy c");
+        assert!(why.contains(&format!(" {job} is still running in it")) && why.contains("gate copy refresh c again"), "{why}");
+        assert_eq!(g.copy_job("other"), None, "another copy's job doesn't count");
+        g.jobs.get_mut(&t).unwrap().state = JobState::Failed;
+        assert_eq!(g.copy_job("c"), None, "a finished job doesn't count");
     }
 
     #[test]

@@ -1377,3 +1377,45 @@ fn copy_refresh_rebuilds_from_a_newer_base_and_restarts_for_the_first_push() {
     assert!(second.exited_within(Duration::from_secs(10).mul_f64(scale())));
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
+
+/// Through a real serve: `POST /gate/copy/refresh` restarts the copy's Studio and ends its old
+/// plugin session, so the new Studio's plugin may `begin` at once (else it would be refused as a
+/// second Studio for the copy while the old session still looked live).
+#[test]
+fn a_refreshed_copys_new_studio_may_begin_at_once() {
+    let home = tmp("refresh-serve");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    std::fs::create_dir_all(&dot).unwrap();
+    std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0}"#).unwrap();
+    let older = cache_save(&c, 1, &save("Save7"), 7);
+    let id = "refresh-serve";
+    let e = c.create(&gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None }, &older).unwrap();
+    let newer = cache_save(&c, 1, &save("Save8"), 8);
+    let serve = start_serve(&home);
+    let (code, v) = serve.gate(&["studio", "up", id]);
+    assert_eq!(code, 0, "{v}");
+    let first = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    let begin = |client: &str| {
+        call(serve.port, "POST", "/gate/begin", json!({"protocol": gate::PROTOCOL, "placeId": 0, "placeName": "P", "client": client, "copy": {"id": id, "sourcePlace": 1}}))
+    };
+    let (code, v) = begin("old-studio");
+    assert_eq!((code, v["held"].as_bool()), (200, Some(true)), "{v}");
+    // while the old session is live a second Studio for the copy is refused
+    let (code, v) = begin("intruder");
+    assert_eq!(code, 409, "{v}");
+
+    let (code, v) = call(serve.port, "POST", "/gate/copy/refresh", json!({"id": id, "sha256": newer.sha256, "version": 8}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!((v["stopped"].as_bool(), v["restarted"].as_bool()), (Some(true), Some(true)), "{v}");
+    assert!(first.exited_within(Duration::from_secs(10).mul_f64(scale())), "the old Studio still runs");
+    assert_eq!(holds(&e.file).0, "Save8");
+    let (code, v) = begin("new-studio");
+    assert_eq!((code, v["held"].as_bool()), (200, Some(true)), "the refreshed copy's new Studio was refused: {v}");
+    let (code, v) = serve.gate(&["copy", "list"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((copy(&v, id)["state"].as_str(), copy(&v, id)["version"].as_u64()), (Some("up"), Some(8)), "{v}");
+    assert_eq!(serve.gate(&["studio", "down", id]).0, 0);
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&home);
+}

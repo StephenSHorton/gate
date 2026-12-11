@@ -938,12 +938,19 @@ impl Studios {
             if let Some(why) = inner.held.get(id).and_then(in_use) {
                 return (409, json!({"error": format!("copy {id} is in use: {why}. Refreshing restarts its Studio, which would end that. Run gate copy refresh {id} again once it is done"), "inUse": true}));
             }
+            // the restart is a start: never while another Studio signs in (macOS), as `up`
+            if let Some(pid) = self.signing_in() {
+                let e = format!("another Studio (pid {pid}) is still signing in to Roblox, so gate doesn't restart copy {id}'s Studio now; nothing was changed. Run gate copy refresh {id} again in a moment");
+                return (409, json!({"error": e, "retry": true, "waitingFor": runner::SIGN_IN}));
+            }
             self.stop(&mut inner, id, None);
         }
         let (_, now) = match self.copies.refresh(id, &base, entry.source_place, &marked) {
             Ok(r) => r,
             Err(e) => {
-                let mut v = json!({"error": e.to_string(), "stopped": held});
+                // `id` with `stopped`: serve's route thread ends the old plugin session, so a
+                // `gate studio up` afterwards isn't refused as a second Studio for the copy
+                let mut v = json!({"id": id, "error": e.to_string(), "stopped": held});
                 if held {
                     v["error"] = json!(format!("{e}. Its Studio was stopped; gate studio up {id} starts it again on the old file"));
                 }
