@@ -283,17 +283,42 @@ impl Tree {
     /// derived subtrees (or in packing) have the same fingerprint. It is what a land stamps and
     /// compares, never the bytes.
     pub fn fingerprint(&self) -> String {
-        self.digest(true)
+        self.digest(true, false)
     }
 
     /// Whether two units hold the same: as the fingerprints say, the engine's [`CACHES`] aside.
     /// (Never stored: stamps hold fingerprints.)
     pub fn same_content(&self, other: &Tree) -> bool {
-        self.digest(false) == other.digest(false)
+        self.digest(false, false) == other.digest(false, false)
     }
 
-    /// The hash behind [`fingerprint`](Tree::fingerprint), with or without the [`CACHES`].
-    fn digest(&self, caches: bool) -> String {
+    /// [`same_content`](Tree::same_content) for a compare against what Studio holds (`other`, or
+    /// `self`, is the shared place's serialization, live or read back): an assembly CFrame Studio
+    /// settled a hair away counts as the same ([`same_value_settled`]); everything else exactly.
+    /// Never for git's files against each other.
+    pub fn same_content_settled(&self, other: &Tree) -> bool {
+        if self.digest(false, true) != other.digest(false, true) {
+            return false;
+        }
+        // the same instances (path, class, GateId) with the same keys, in the same order, and
+        // every value but the settled CFrames the same: compare those, which the digest left out
+        fn outside(t: &Tree) -> Vec<&Node> {
+            t.nodes.iter().filter(|n| !n.derived).collect()
+        }
+        let (na, nb) = (outside(self), outside(other));
+        na.len() == nb.len()
+            && na.iter().zip(&nb).all(|(a, b)| {
+                a.props
+                    .iter()
+                    .filter(|(k, _)| SETTLED_CFRAMES.contains(&k.as_str()))
+                    .all(|(k, v)| same_value_settled(k, Some(v), self, b.props.get(k), other))
+            })
+    }
+
+    /// The hash behind [`fingerprint`](Tree::fingerprint), with or without the [`CACHES`]. With
+    /// `settle`, a [`SETTLED_CFRAMES`] property holding a CFrame is in it by its name only, for
+    /// [`same_content_settled`](Tree::same_content_settled) to compare its value with tolerance.
+    fn digest(&self, caches: bool, settle: bool) -> String {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         let mut line = |s: String| {
@@ -310,6 +335,10 @@ impl Tree {
             }
             line(format!("node {:?} {:?} {:?}", self.path(i), n.class, n.gid));
             for (k, v) in n.props.iter().filter(|(k, _)| caches || !is_cache(k)) {
+                if settle && SETTLED_CFRAMES.contains(&k.as_str()) && matches!(v, Variant::CFrame(_) | Variant::OptionalCFrame(Some(_))) {
+                    line(format!("p {k:?} settled"));
+                    continue;
+                }
                 line(format!("p {k:?} {}", value(v)));
             }
             for (k, v) in &n.attrs {
@@ -504,6 +533,44 @@ mod tests {
         let d = crate::world::text::dump(&b);
         assert!(d.contains("Shelf.Generated  [GeneratedFolder]  derived: 6 instances"), "{d}");
         assert!(!d.contains("Board"), "{d}");
+    }
+
+    #[test]
+    fn same_content_settled_takes_a_settled_cframe_only() {
+        let a = Tree::read(&unit(3, 0.0, 6.0)).unwrap();
+        let cf = |x: f32| CFrame::new(Vector3::new(10.0 + x, 2.0, -3.0), Matrix3::identity());
+        let with = |k: &str, v: Variant| {
+            let mut t = a.clone();
+            t.nodes[0].props.insert(k.into(), v);
+            t
+        };
+        let (base, settled, moved) = (with("PivotOffset", Variant::CFrame(cf(0.0))), with("PivotOffset", Variant::CFrame(cf(2.5e-4))), with("PivotOffset", Variant::CFrame(cf(0.01))));
+        assert!(!base.same_content(&settled), "same_content stays exact");
+        assert_ne!(base.fingerprint(), settled.fingerprint(), "fingerprints stay exact");
+        assert!(base.same_content_settled(&settled) && settled.same_content_settled(&base));
+        assert!(!base.same_content_settled(&moved));
+        // the OptionalCFrame WorldPivotData too; none against some is a difference
+        let opt = |x: Option<f32>| with("WorldPivotData", Variant::OptionalCFrame(x.map(cf)));
+        assert!(opt(Some(0.0)).same_content_settled(&opt(Some(2.5e-4))));
+        assert!(!opt(Some(0.0)).same_content_settled(&opt(Some(0.01))));
+        assert!(!opt(None).same_content_settled(&opt(Some(0.0))));
+        assert!(opt(None).same_content_settled(&opt(None)));
+        // a CFrame under another key, a Size, an attribute: exact
+        let cache = |x: f32| with("ModelMeshCFrame", Variant::CFrame(cf(x)));
+        assert!(cache(0.0).same_content_settled(&cache(2.5e-4)), "an engine cache is no change at all, as same_content");
+        let other = |x: f32| with("CustomCFrame", Variant::CFrame(cf(x)));
+        assert!(!other(0.0).same_content_settled(&other(2.5e-4)));
+        let size = |x: f32| with("Size", Variant::Vector3(Vector3::new(4.0 + x, 1.0, 2.0)));
+        assert!(!size(0.0).same_content_settled(&size(2.5e-4)));
+        let mut attr = base.clone();
+        attr.nodes[0].attrs.insert("CFrame".into(), Variant::CFrame(cf(0.0)));
+        let mut attr2 = base.clone();
+        attr2.nodes[0].attrs.insert("CFrame".into(), Variant::CFrame(cf(2.5e-4)));
+        assert!(!attr.same_content_settled(&attr2));
+        // a key one side lacks is a difference; derived subtrees still aren't compared
+        assert!(!base.same_content_settled(&a));
+        let regen = Tree::read(&unit(5, 2.0, 6.0)).unwrap();
+        assert!(a.same_content_settled(&regen));
     }
 
     #[test]

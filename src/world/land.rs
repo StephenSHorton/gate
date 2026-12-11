@@ -624,7 +624,8 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
         return Ok(Decision::Replace { expect_fp, over_edits });
     }
     let Some(stamp) = stamp else {
-        if lt.same_content(ours) {
+        // live against main's file: an assembly CFrame Studio settled a hair away is no difference
+        if lt.same_content_settled(ours) {
             return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![] });
         }
         let list = texts(&changes(&ours.pruned(), &lt.pruned()));
@@ -1241,9 +1242,10 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                     out.warnings.push(format!("{id}: landed, but the shared Studio serializes it differently from main's file ({} change(s) under drift); the stamp records what it holds now", drift.len()));
                     v["drift"] = json!(drift);
                 }
-                // settled differently outside derived subtrees: someone edited it meanwhile
+                // settled differently outside derived subtrees: someone edited it meanwhile (an
+                // assembly CFrame Studio settled a hair away, as a restored joint does, is no edit)
                 if let Some(Ok(at)) = a.after.as_deref().filter(|_| a.now.is_some()).map(Tree::read) {
-                    if !at.same_content(&nt) {
+                    if !at.same_content_settled(&nt) {
                         let mut during = texts(&changes(&nt.pruned(), &at.pruned()));
                         if during.is_empty() {
                             during.push("a property gate can't decode changed (compared by its bytes)".into());
