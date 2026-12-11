@@ -327,6 +327,83 @@ pub fn min_gate_warning(place: u64, min: Option<&str>) -> Option<String> {
     })
 }
 
+/// The first gate that keeps a landed record's fields it doesn't know (`world.terrain` from the
+/// terrain lands, W7b, and anything else a newer gate adds): an older one rebuilds the record
+/// from scratch on every land and drops them, so a place holding terrain stamps wants
+/// `GateMinGate` at least this.
+pub const TERRAIN_GATE: &str = "1.4.0";
+
+/// A land's warning when the place's record holds terrain stamps (`world.terrain`) and its
+/// `GateMinGate` (`min`: the place's, or `--min-gate`'s) still lets a gate from before
+/// [`TERRAIN_GATE`] land there, which would drop them. None when it doesn't, the record has no
+/// terrain, or the place has no `GateMinGate` (the land warns about that already).
+pub fn terrain_gate_warning(place: u64, record: Option<&Value>, min: Option<&str>) -> Option<String> {
+    let has_terrain = record.and_then(|r| r.pointer("/world/terrain")).is_some_and(|t| !t.is_null());
+    if !has_terrain {
+        return None;
+    }
+    let floor = crate::record::parse_version(TERRAIN_GATE)?;
+    let m = min?;
+    let below = crate::record::parse_version(m).is_some_and(|v| v < floor);
+    below.then(|| {
+        format!(
+            "place {place}'s landed record holds terrain stamps (world.terrain) and its GateMinGate is {m}, so a gate older than {TERRAIN_GATE} can still land there: it rewrites the record without them, and the next terrain land finds every box unstamped. Once every PC that lands into it runs gate {TERRAIN_GATE} or later, land once with --min-gate {TERRAIN_GATE}"
+        )
+    })
+}
+
+/// The top-level keys of a landed record a land writes. [`next_record`] sets those it is given
+/// and removes the rest of these; every other key, and every key of `world` but `units`, is
+/// carried over from the record as read (a newer gate's, kept for it).
+pub const LAND_OWNS: &[&str] = &["sha", "prev", "branch", "by", "gate", "landId", "project", "roots", "rootMounts"];
+
+/// The record a land writes: the record as read (`read`; none or not an object: empty), with
+/// the keys of [`LAND_OWNS`] set from `owned` (or removed when `owned` lacks them),
+/// `world.units` set to `stamps` (removed when empty, and `world` with it when nothing else is
+/// left in it), and `at` left for the plugin to stamp. Unknown keys pass through untouched.
+pub fn next_record(read: Option<&Value>, owned: &Value, stamps: &Stamps) -> Value {
+    let mut rec = read.filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+    let o = rec.as_object_mut().expect("an object");
+    o.remove("at");
+    for k in LAND_OWNS {
+        match owned.get(*k) {
+            Some(v) => o.insert((*k).to_string(), v.clone()),
+            None => o.remove(*k),
+        };
+    }
+    if stamps.is_empty() {
+        if let Some(w) = o.get_mut("world").and_then(Value::as_object_mut) {
+            w.remove("units");
+            if w.is_empty() {
+                o.remove("world");
+            }
+        }
+    } else {
+        put_stamps(&mut rec, |u| {
+            *u = json!(stamps);
+        });
+    }
+    rec
+}
+
+/// Sets `world.units.<id>` in a record (`adopt --shared`), making `world` and `units` when they
+/// are missing and keeping everything else.
+pub fn put_stamp(rec: &mut Value, id: &str, stamp: Value) {
+    put_stamps(rec, |u| {
+        u[id] = stamp;
+    });
+}
+
+fn put_stamps(rec: &mut Value, f: impl FnOnce(&mut Value)) {
+    if !rec["world"].is_object() {
+        rec["world"] = json!({});
+    }
+    if !rec["world"]["units"].is_object() {
+        rec["world"]["units"] = json!({});
+    }
+    f(&mut rec["world"]["units"]);
+}
+
 /// A reference clash: `(instance, property, base, ours, live)` (None: empty).
 type RefClash = (String, String, Option<String>, Option<String>, Option<String>);
 
@@ -1397,6 +1474,111 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         assert_eq!(min_gate_warning(1, None), None);
         // this gate is at least the floor, or --min-gate could never set it
         assert!(crate::record::min_gate_refusal(Some(MERGE_GATE), env!("CARGO_PKG_VERSION")).is_none());
+    }
+
+    fn newer_gates_record() -> Value {
+        json!({
+            "sha": "old", "prev": "older", "branch": "main", "by": {"machine": "PC-A", "userId": 7}, "at": 5.0,
+            "gate": "1.4.0", "landId": "L1", "project": "default.project.json",
+            "roots": ["ReplicatedStorage.TS"], "rootMounts": ["ReplicatedStorage.TS"],
+            "world": {
+                "units": {"shelf": {"path": "Workspace.Shelf", "blob": "b", "fp": "f", "sha": "old"}},
+                "terrain": {"boxes": {"spawn": {"blob": "t", "fp": "tf"}}},
+            },
+            "future": {"anything": [1, 2]},
+        })
+    }
+
+    fn owned(prev: Value) -> Value {
+        json!({"sha": "new", "prev": prev, "branch": "main", "by": {"machine": "PC-B"}, "gate": "1.3.7", "landId": "L2", "project": "default.project.json"})
+    }
+
+    #[test]
+    fn a_code_only_land_keeps_the_record_fields_it_does_not_know() {
+        let read = newer_gates_record();
+        // --code-only keeps every stamp (new_stamps = the record's)
+        let stamps = stamps_of(Some(&read.to_string()));
+        let mut o = owned(json!("old"));
+        o["roots"] = json!(["ReplicatedStorage.TS"]);
+        let rec = next_record(Some(&read), &o, &stamps);
+        assert_eq!(rec["future"], read["future"], "a top-level key a newer gate wrote passes through");
+        assert_eq!(rec["world"]["terrain"], read["world"]["terrain"], "world.terrain passes through");
+        assert_eq!(rec["world"]["units"]["shelf"]["blob"], "b");
+        assert_eq!((rec["sha"].as_str(), rec["prev"].as_str(), rec["gate"].as_str(), rec["landId"].as_str()), (Some("new"), Some("old"), Some("1.3.7"), Some("L2")));
+        assert_eq!(rec["by"], json!({"machine": "PC-B"}), "by is the land's, whole: the last lander's userId doesn't linger");
+        assert!(rec.get("at").is_none(), "the plugin stamps at");
+        assert!(rec.get("rootMounts").is_none(), "an owned key the land has none of is removed, not carried");
+        assert_eq!(rec["roots"], json!(["ReplicatedStorage.TS"]));
+    }
+
+    #[test]
+    fn a_units_only_land_keeps_the_record_fields_it_does_not_know() {
+        let read = newer_gates_record();
+        let mut stamps = stamps_of(Some(&read.to_string()));
+        stamps.insert("crate".into(), Stamp { path: "Workspace.Crate".into(), blob: "c".into(), fp: "cf".into(), sha: "new".into(), refs: None });
+        // owned units only: the code didn't move, so the record's prev and roots stay
+        let mut o = owned(read["prev"].clone());
+        o["roots"] = read["roots"].clone();
+        o["rootMounts"] = read["rootMounts"].clone();
+        let rec = next_record(Some(&read), &o, &stamps);
+        assert_eq!(rec["future"], read["future"]);
+        assert_eq!(rec["world"]["terrain"], read["world"]["terrain"]);
+        assert_eq!(rec["world"]["units"]["crate"]["blob"], "c");
+        assert_eq!(rec["world"]["units"]["shelf"]["blob"], "b");
+        assert_eq!(rec["prev"], "older");
+        assert_eq!(rec["rootMounts"], read["rootMounts"]);
+
+        // main no longer declares any unit: units go, terrain stays (and world with it)
+        let rec = next_record(Some(&read), &owned(json!("old")), &Stamps::new());
+        assert!(rec["world"].get("units").is_none(), "{rec}");
+        assert_eq!(rec["world"]["terrain"], read["world"]["terrain"]);
+        assert!(rec.get("roots").is_none() && rec.get("rootMounts").is_none());
+        // nothing else in world: world goes too, as before
+        let mut plain = read.clone();
+        plain["world"].as_object_mut().unwrap().remove("terrain");
+        let rec = next_record(Some(&plain), &owned(json!("old")), &Stamps::new());
+        assert!(rec.get("world").is_none(), "{rec}");
+        assert_eq!(rec["future"], read["future"]);
+        // a first land: nothing read
+        let rec = next_record(None, &owned(Value::Null), &Stamps::new());
+        assert_eq!(rec, owned(Value::Null));
+    }
+
+    #[test]
+    fn adopt_stamps_one_unit_and_keeps_the_rest_of_the_record() {
+        let read = newer_gates_record();
+        let mut rec = read.clone();
+        put_stamp(&mut rec, "crate", json!({"path": "Workspace.Crate", "blob": "c"}));
+        assert_eq!(rec["world"]["units"]["crate"]["blob"], "c");
+        assert_eq!(rec["world"]["units"]["shelf"], read["world"]["units"]["shelf"]);
+        assert_eq!(rec["world"]["terrain"], read["world"]["terrain"]);
+        assert_eq!(rec["future"], read["future"]);
+        let mut bare = json!({"sha": "a"});
+        put_stamp(&mut bare, "crate", json!({"blob": "c"}));
+        assert_eq!(bare, json!({"sha": "a", "world": {"units": {"crate": {"blob": "c"}}}}));
+    }
+
+    #[test]
+    fn a_place_with_terrain_older_gates_can_land_in_is_warned_about() {
+        let read = newer_gates_record();
+        assert!(terrain_gate_warning(1, Some(&read), Some("1.3.7")).unwrap().contains("--min-gate 1.4.0"));
+        assert!(terrain_gate_warning(1, Some(&read), Some("0.6.0")).is_some());
+        assert_eq!(terrain_gate_warning(1, Some(&read), Some("1.4.0")), None);
+        assert_eq!(terrain_gate_warning(1, Some(&read), Some("1.10.0")), None);
+        assert_eq!(terrain_gate_warning(1, Some(&read), None), None, "no GateMinGate: the land warns about that already");
+        let mut plain = read.clone();
+        plain["world"].as_object_mut().unwrap().remove("terrain");
+        assert_eq!(terrain_gate_warning(1, Some(&plain), Some("1.3.7")), None, "no terrain, nothing to lose");
+        assert_eq!(terrain_gate_warning(1, None, Some("1.3.7")), None);
+        assert!(crate::record::parse_version(TERRAIN_GATE) > crate::record::parse_version(MERGE_GATE));
+        // the release that ships this (the first after 1.3.7) is at least the floor, or the
+        // warning's --min-gate could never be set; drop the 1.3.7 clause once it has shipped
+        let mine = env!("CARGO_PKG_VERSION");
+        assert!(
+            crate::record::parse_version(mine) <= crate::record::parse_version("1.3.7")
+                || crate::record::min_gate_refusal(Some(TERRAIN_GATE), mine).is_none(),
+            "gate {mine} is below TERRAIN_GATE {TERRAIN_GATE}: bump to {TERRAIN_GATE} or later"
+        );
     }
 
     #[test]

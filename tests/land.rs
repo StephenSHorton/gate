@@ -894,6 +894,43 @@ fn two_pcs_land_in_turn_through_the_place_record_and_a_stale_land_is_refused() {
     drop(b);
 }
 
+/// A newer gate wrote fields this one doesn't know (`world.terrain`, a top-level key): a
+/// code-only land from another PC starts from the record as read and keeps them, and warns
+/// while the place's `GateMinGate` lets a gate that would drop them land.
+#[test]
+fn a_code_only_land_from_another_pc_keeps_the_records_terrain_stamps() {
+    let world = World::new();
+    let repo_a = project_repo(json!({}));
+    let repo_b = clone_of(&repo_a);
+    let id = repo_id(&repo_a);
+    let a = rig_on(repo_a.clone(), world.clone(), "PC-A", 7);
+    let b = rig_on(repo_b.clone(), world.clone(), "PC-B", 8);
+    assert_eq!(gate_json(&a, &repo_a, &["land", "--init"]).0, 0);
+
+    // a newer gate on PC A left terrain stamps and a key of its own in the record
+    let name = gate::record::landed_attr(&id);
+    let mut rec: Value = serde_json::from_str(&world.attr(&name).unwrap()).unwrap();
+    let terrain = json!({"boxes": {"spawn": {"region": [0, 0, 0, 64, 32, 64], "blob": "t1", "fp": "f1"}}});
+    rec["world"] = json!({"terrain": terrain});
+    rec["future"] = json!({"kept": true});
+    world.set_attr(&name, Some(&rec.to_string()));
+    world.set_attr("GateMinGate", Some("1.3.0"));
+    wait_attr(&b, "GateMinGate", Some("1.3.0"));
+
+    g(&repo_b, &["pull", "-q", "--ff-only", "origin", "main"]);
+    let b_tip = commit(&repo_b, "out/B.luau", "return 'b'\n");
+    let (code, v, _) = gate_json(&b, &repo_b, &["land", "--code-only"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(warned(&v, "world.terrain") && warned(&v, "--min-gate 1.4.0"), "{v}");
+    let after: Value = serde_json::from_str(&world.attr(&name).unwrap()).unwrap();
+    assert_eq!(after["world"]["terrain"], terrain, "{after}");
+    assert_eq!(after["future"], json!({"kept": true}), "{after}");
+    assert!(after["world"].get("units").is_none(), "{after}");
+    assert_eq!((after["sha"].as_str(), after["by"]["machine"].as_str(), after["by"]["userId"].as_u64()), (Some(b_tip.as_str()), Some("PC-B"), Some(8)), "{after}");
+    assert_eq!(src(&b, "ReplicatedStorage.TS.B").as_deref(), Some("return 'b'\n"));
+    drop(a);
+}
+
 /// One PC, one serve delivering clone A's project: a second clone of the same repo lands into
 /// its place from B's own files; an unrelated repo and another project file in B are refused;
 /// and A and B landing at once take turns on the place's lease (their local locks differ).
