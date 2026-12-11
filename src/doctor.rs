@@ -74,6 +74,8 @@ impl Default for Creds {
 /// Everything the checks look at.
 pub struct Inputs {
     pub studio_exe: Result<PathBuf, String>,
+    /// gate's copies of the Studio app (macOS only: `None` elsewhere).
+    pub app_copies: Option<Result<Vec<AppCopy>, String>>,
     /// Studio's log folder.
     pub logs_dir: Option<PathBuf>,
     /// Studio's local Plugins folder.
@@ -91,7 +93,7 @@ pub struct Inputs {
 pub fn checks(i: &Inputs) -> Vec<Check> {
     let serve = serve_status(i);
     vec![
-        check_studio(&i.studio_exe),
+        check_studio(&i.studio_exe, i.app_copies.as_ref()),
         check_studio_sign_in(i.logs_dir.as_deref()),
         check_gate_plugin(&i.plugins_dir),
         check_credentials(&i.creds),
@@ -135,17 +137,85 @@ fn serve_status(i: &Inputs) -> Option<&Value> {
 // ---------------------------------------------------------------------------------------------
 // The checks
 
-/// The Studio gate would start.
-pub fn check_studio(exe: &Result<PathBuf, String>) -> Check {
-    match exe {
-        Ok(p) if p.is_file() => check("studio", Level::Ok, p.display().to_string(), None),
-        Ok(p) => check(
-            "studio",
-            Level::Fail,
-            format!("{} doesn't exist", p.display()),
-            Some(format!("install Roblox Studio and open it once, or unset {} if it points somewhere old", crate::studios::STUDIO_EXE_ENV)),
-        ),
-        Err(e) => check("studio", Level::Fail, e.clone(), Some("install Roblox Studio and open it once".into())),
+/// One of gate's own copies of the Studio app on a Mac (`~/.gate/studio-apps/<version>`, made
+/// by `gate-mac`'s `app_copy`), as its `copy.json` notes say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppCopy {
+    pub version: String,
+    /// The copy's folder.
+    pub dir: PathBuf,
+    /// Why the guard refused it for good (it became the default app for places), if it did.
+    pub refused: Option<String>,
+}
+
+/// gate's copies of the Studio app in `root` (`~/.gate/studio-apps`), from their notes only:
+/// none when the folder isn't there (gate makes a copy at the first launch). A refusal by gate
+/// 1.3.0 (notes without `after`) isn't one: that copy is made again. Pure over the folder.
+pub fn app_copies(root: &Path) -> Result<Vec<AppCopy>, String> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(format!("can't read {}: {e}", root.display())),
+    };
+    let mut out = vec![];
+    for e in entries.flatten() {
+        let dir = e.path();
+        if e.file_name().to_string_lossy().starts_with(".new-") {
+            continue; // a copy being made
+        }
+        let notes = dir.join("copy.json");
+        let Ok(bytes) = std::fs::read(&notes) else { continue };
+        let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{} is damaged ({e}): delete {} to have gate make the copy again", notes.display(), dir.display()))?;
+        let version = v.get("version").and_then(Value::as_str).unwrap_or_default().to_string();
+        let after = v.get("after").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        let refused = v.pointer("/guard/refused/why").and_then(Value::as_str).filter(|_| after).map(str::to_string);
+        out.push(AppCopy { version, dir, refused });
+    }
+    out.sort_by(|a, b| a.version.cmp(&b.version));
+    Ok(out)
+}
+
+/// The Studio gate would start. On a Mac (`copies` given) a real Studio starts only from gate's
+/// own copy of that app: the copies are listed, and one the guard refused warns, since gate
+/// starts nothing from it while its version is the installed one. The installed version isn't
+/// read here, so a missing or older copy is fine: gate makes the copy at the next launch.
+pub fn check_studio(exe: &Result<PathBuf, String>, copies: Option<&Result<Vec<AppCopy>, String>>) -> Check {
+    const NAME: &str = "studio";
+    let p = match exe {
+        Ok(p) if p.is_file() => p,
+        Ok(p) => {
+            return check(
+                NAME,
+                Level::Fail,
+                format!("{} doesn't exist", p.display()),
+                Some(format!("install Roblox Studio and open it once, or unset {} if it points somewhere old", crate::studios::STUDIO_EXE_ENV)),
+            )
+        }
+        Err(e) => return check(NAME, Level::Fail, e.clone(), Some("install Roblox Studio and open it once".into())),
+    };
+    let Some(copies) = copies else {
+        return check(NAME, Level::Ok, p.display().to_string(), None);
+    };
+    match copies {
+        Err(e) => check(NAME, Level::Warn, format!("{}; gate's copies of the app: {e}", p.display()), Some("delete the damaged copy's folder; gate makes it again at the next launch".into())),
+        Ok(list) => {
+            let data = json!({"appCopies": list});
+            let refused: Vec<&AppCopy> = list.iter().filter(|c| c.refused.is_some()).collect();
+            if let Some(r) = refused.first() {
+                let why = r.refused.as_deref().unwrap_or_default();
+                let said = refused.iter().map(|c| c.version.as_str()).collect::<Vec<_>>().join(", ");
+                return check(
+                    NAME,
+                    Level::Warn,
+                    format!("{}; gate refused its copy of Studio {said} ({why}): no hidden Studio starts from that version", p.display()),
+                    Some(format!("make Roblox Studio in /Applications the app for places again, then delete {} to let gate try again", r.dir.display())),
+                )
+                .with(data);
+            }
+            let have = if list.is_empty() { "none yet, made at the first launch".to_string() } else { list.iter().map(|c| c.version.as_str()).collect::<Vec<_>>().join(", ") };
+            check(NAME, Level::Ok, format!("{}; gate's copies of the app: {have}", p.display()), None).with(data)
+        }
     }
 }
 
@@ -434,17 +504,9 @@ pub fn check_plugins(dir: &Result<PathBuf, String>) -> Check {
 /// Reads an environment variable (`std::env::var_os`, or a fake in tests).
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<std::ffi::OsString>;
 
+/// `k` from `env`, an empty value counting as unset (as serve reads `GATE_STUDIO_EXE`).
 fn set(env: Env, k: &str) -> Option<std::ffi::OsString> {
     env(k).filter(|v| !v.is_empty())
-}
-
-/// Studio's local Plugins folder: `GATE_ROBLOX_DIR\Plugins` when that is set (tests), else
-/// [`crate::plugins_dir`].
-pub fn plugins_dir(env: Env) -> Result<PathBuf, String> {
-    match set(env, crate::studios::ROBLOX_DIR_ENV) {
-        Some(d) => Ok(PathBuf::from(d).join("Plugins")),
-        None => crate::plugins_dir(),
-    }
 }
 
 /// The Studio gate would start: `GATE_STUDIO_EXE` when set, else the newest installed one.
@@ -475,8 +537,10 @@ pub fn gather(home: &Path, port: u16) -> Inputs {
         .map_err(|e| e.to_string());
     Inputs {
         studio_exe: studio_exe(&env),
+        app_copies: cfg!(target_os = "macos").then(|| app_copies(&home.join("studio-apps"))),
         logs_dir: crate::studios::studio_logs_dir(),
-        plugins_dir: plugins_dir(&env),
+        // where `gate plugin install` writes; `GATE_ROBLOX_DIR` is serve's settings folder only
+        plugins_dir: crate::plugins_dir(),
         creds: creds(home, &env, crate::auth::sign_in_present(home), crate::auth::key_credential_present()),
         budget: crate::studios::Config::load(home).map(|c| c.budget),
         free_ram_mb: runner::free_ram_mb(),
@@ -515,6 +579,7 @@ mod tests {
         std::fs::write(plugins.join(crate::PLUGIN_FILE), crate::PLUGIN_SOURCE).unwrap();
         Inputs {
             studio_exe: Ok(exe),
+            app_copies: None,
             logs_dir: Some(logs),
             plugins_dir: Ok(plugins),
             creds: Creds { signed_in: Ok(Some("Windows Credential Manager".into())), key_credential: Ok(false), ..Creds::default() },
@@ -659,23 +724,27 @@ mod tests {
     }
 
     #[test]
-    fn doctor_reads_gate_roblox_dir_studio_exe_and_keys_from_its_env() {
+    fn doctor_reads_studio_exe_and_keys_from_its_env() {
         let home = scratch("env");
         let fake = home.join("fake-studio.exe");
         std::fs::write(&fake, b"x").unwrap();
-        let (h, f) = (home.clone(), fake.clone());
+        let f = fake.clone();
         let env = move |k: &str| match k {
-            "GATE_ROBLOX_DIR" => Some(h.clone().into_os_string()),
             "GATE_STUDIO_EXE" => Some(f.clone().into_os_string()),
             "ROBLOX_API_KEY" => Some("SENTINEL-ENV-VALUE".into()),
             _ => None,
         };
-        assert_eq!(plugins_dir(&env).unwrap(), home.join("Plugins"));
         assert_eq!(studio_exe(&env).unwrap(), fake);
-        assert_eq!(check_studio(&studio_exe(&env)).level, Level::Ok);
-        // a blank key is no key; an empty GATE_* is unset
-        let blank = |k: &str| (k == "ROBLOX_API_KEY" || k == "GATE_ROBLOX_DIR").then(|| std::ffi::OsString::from("  "));
-        assert!(!creds(&home, &blank, Ok(None), Ok(false)).env_key);
+        assert_eq!(check_studio(&studio_exe(&env), None).level, Level::Ok);
+        // an empty GATE_STUDIO_EXE is unset, as serve reads it; a blank one is a path (serve too)
+        let empty = |_: &str| Some(std::ffi::OsString::new());
+        assert_eq!(set(&empty, crate::studios::STUDIO_EXE_ENV), None);
+        let spaces = |_: &str| Some(std::ffi::OsString::from("  "));
+        assert_eq!(set(&spaces, crate::studios::STUDIO_EXE_ENV), Some("  ".into()));
+        assert_eq!(studio_exe(&spaces).unwrap(), PathBuf::from("  "));
+        // a blank key is no key
+        assert!(!creds(&home, &spaces, Ok(None), Ok(false)).env_key);
+        assert!(!creds(&home, &empty, Ok(None), Ok(false)).env_key);
         // .env holds a key: seen as a file, never read
         std::fs::write(home.join(".env"), "ROBLOX_API_KEY=SENTINEL-DOTENV-VALUE\n").unwrap();
         let c = creds(&home, &env, Ok(None), Ok(false));
@@ -691,6 +760,49 @@ mod tests {
         assert_eq!(got.level, Level::Warn, "only .env: can't tell: {got:?}");
         let all = format!("{c:?} {} {}", text(std::slice::from_ref(&got)), serde_json::to_string(&got).unwrap());
         assert!(!all.contains("SENTINEL"), "{all}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn doctor_lists_mac_app_copies_and_warns_on_a_refused_one() {
+        let home = scratch("appcopies");
+        let exe = home.join("RobloxStudio");
+        std::fs::write(&exe, b"x").unwrap();
+        let root = home.join("studio-apps");
+        // no folder yet: fine, gate makes the copy at the first launch
+        let none = app_copies(&root);
+        assert_eq!(none, Ok(vec![]));
+        let c = check_studio(&Ok(exe.clone()), Some(&none));
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        assert!(c.detail.contains("first launch"), "{c:?}");
+        // without copies (Windows) the check is as before
+        assert_eq!(check_studio(&Ok(exe.clone()), None).data, Value::Null);
+        let note = |v: &str, guard: Value, after: Value| {
+            let d = root.join(v);
+            std::fs::create_dir_all(&d).unwrap();
+            let n = json!({"version": v, "source": "/Applications/RobloxStudio.app", "app": d.join("RobloxStudio.app"), "guard": guard, "before": [], "after": after, "handed": 0});
+            std::fs::write(d.join("copy.json"), serde_json::to_vec(&n).unwrap()).unwrap();
+        };
+        note("0.700", json!("clean"), json!([]));
+        // refused by 1.3.0 (no `after`): no verdict, made again
+        note("0.690", json!({"refused": {"why": "old"}}), json!([]));
+        std::fs::create_dir_all(root.join("probe")).unwrap();
+        let got = app_copies(&root).unwrap();
+        assert_eq!(got.iter().map(|c| (c.version.as_str(), c.refused.is_some())).collect::<Vec<_>>(), [("0.690", false), ("0.700", false)]);
+        let c = check_studio(&Ok(exe.clone()), Some(&Ok(got)));
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        assert_eq!(c.data["appCopies"].as_array().map(Vec::len), Some(2));
+        // refused for good: warns, says which folder to delete
+        note("0.710", json!({"refused": {"why": "became the default app for rbxl"}}), json!([{"kind": "rbxl", "app": "x"}]));
+        let c = check_studio(&Ok(exe.clone()), Some(&app_copies(&root)));
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.ok);
+        assert!(c.detail.contains("0.710") && c.detail.contains("default app for rbxl"), "{c:?}");
+        assert!(c.fix.as_deref().unwrap().contains(&root.join("0.710").display().to_string()), "{c:?}");
+        // damaged notes: warns, never fails
+        std::fs::write(root.join("0.700").join("copy.json"), b"{not json").unwrap();
+        let c = check_studio(&Ok(exe), Some(&app_copies(&root)));
+        assert_eq!(c.level, Level::Warn, "{c:?}");
         let _ = std::fs::remove_dir_all(&home);
     }
 

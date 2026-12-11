@@ -978,7 +978,12 @@ pub fn read_key_credential() -> Option<String> {
 /// never decodes the secret (keyring's macOS store reads it to answer and drops it). For
 /// `gate doctor`, which reports presence and never a value.
 fn entry_present(e: &keyring::Entry) -> Result<bool, String> {
-    match e.get_attributes() {
+    presence(e.get_attributes())
+}
+
+/// A credential store answer as presence: no entry is `false`, any other error stays one. Pure.
+fn presence<T>(answer: Result<T, keyring::Error>) -> Result<bool, String> {
+    match answer {
         Ok(_) => Ok(true),
         Err(keyring::Error::NoEntry) => Ok(false),
         Err(e) => Err(format!("credential store: {e}")),
@@ -987,10 +992,12 @@ fn entry_present(e: &keyring::Entry) -> Result<bool, String> {
 
 /// Whether the `gate-opencloud` credential exists, without reading the key ([`entry_present`]).
 pub fn key_credential_present() -> Result<bool, String> {
-    match key_credential_entry() {
-        Some(e) => entry_present(&e),
-        None => Ok(false),
-    }
+    key_present(key_credential_entry().map(|e| entry_present(&e)))
+}
+
+/// The store's answer for `gate-opencloud`, or `false` when no entry could even be named. Pure.
+fn key_present(asked: Option<Result<bool, String>>) -> Result<bool, String> {
+    asked.unwrap_or(Ok(false))
 }
 
 /// Where a gate sign-in is stored (`dir` is `~/.gate`), if one is: the credential store's head
@@ -999,11 +1006,18 @@ pub fn key_credential_present() -> Result<bool, String> {
 pub fn sign_in_present(dir: &Path) -> Result<Option<String>, String> {
     let store = SystemStore::new(dir);
     let keyring = store.keyring.entry("oauth").and_then(|e| entry_present(&e));
+    sign_in_where(keyring, store.keyring.location(), store.file.path.is_file().then(|| store.file.location()))
+}
+
+/// Where the sign-in is, from the store's answer for `oauth` and `token_file` (the file's
+/// location when it exists): the store first, then the file; the store's error only when there
+/// is no file either. Pure.
+fn sign_in_where(keyring: Result<bool, String>, keyring_location: String, token_file: Option<String>) -> Result<Option<String>, String> {
     if let Ok(true) = keyring {
-        return Ok(Some(store.keyring.location()));
+        return Ok(Some(keyring_location));
     }
-    if store.file.path.is_file() {
-        return Ok(Some(store.file.location()));
+    if let Some(f) = token_file {
+        return Ok(Some(f));
     }
     keyring.map(|_| None)
 }
@@ -1073,6 +1087,28 @@ pub fn resolve(auth: &Auth, keys: &KeyLookup, warn: &dyn Fn(&str)) -> Result<Cre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sign_in_present_prefers_the_store_then_token_json_and_keeps_a_store_error_only_without_one() {
+        let (store, file) = ("store".to_string(), Some("token.json".to_string()));
+        let err = || Err::<bool, String>("credential store: locked".into());
+        assert_eq!(sign_in_where(Ok(true), store.clone(), file.clone()), Ok(Some(store.clone())));
+        assert_eq!(sign_in_where(Ok(true), store.clone(), None), Ok(Some(store.clone())));
+        assert_eq!(sign_in_where(Ok(false), store.clone(), file.clone()), Ok(file.clone()));
+        assert_eq!(sign_in_where(err(), store.clone(), file.clone()), Ok(file.clone()));
+        assert_eq!(sign_in_where(err(), store.clone(), None), Err("credential store: locked".into()));
+        assert_eq!(sign_in_where(Ok(false), store, None), Ok(None));
+    }
+
+    #[test]
+    fn credential_presence_maps_no_entry_to_false_and_keeps_other_errors() {
+        assert_eq!(presence(Ok(())), Ok(true));
+        assert_eq!(presence::<()>(Err(keyring::Error::NoEntry)), Ok(false));
+        assert!(presence::<()>(Err(keyring::Error::Invalid("target".into(), "bad".into()))).is_err());
+        assert_eq!(key_present(None), Ok(false));
+        assert_eq!(key_present(Some(Ok(true))), Ok(true));
+        assert_eq!(key_present(Some(Err("x".into()))), Err("x".into()));
+    }
 
     #[test]
     fn pkce_rfc7636_vector() {

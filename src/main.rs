@@ -33,6 +33,14 @@ Exit codes:
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
 
+const DOCTOR_EXIT_CODES: &str = "\
+Exit codes:
+  0  every check is ok or only warns (no gate serve running is a warning, not a failure)
+  1  a check failed (each failed check says what to fix), or your home folder can't be found
+
+`--json` prints exactly one JSON object on stdout: {\"ok\", \"checks\", \"exitCode\"}.
+Guide for AI agents: docs/agents.md";
+
 #[derive(Parser)]
 #[command(
     name = "gate",
@@ -259,7 +267,7 @@ enum Cmd {
     /// plugin, gate's sign-in or API key (present or not: no value is read or shown), the
     /// hidden-Studio budget and free RAM, the serve, and the other plugins in Studio's Plugins
     /// folder. Changes nothing. Exit 1 when a check failed; warnings don't fail it.
-    #[command(after_help = EXIT_CODES)]
+    #[command(after_help = DOCTOR_EXIT_CODES)]
     Doctor {
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
