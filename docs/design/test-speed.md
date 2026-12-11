@@ -137,6 +137,40 @@ In the world test, `rev-parse --verify` ran 89 times (57 s), `cat-file -e` 38 ti
    - Arguments after `--` go to every binary.
    - nextest isn't installed, so there is no `.config/nextest.toml`.
 
+6. **Serve's own git** (`src/mirror.rs`, `src/deliver.rs`; no protocol change):
+   - `Mirror::commit` takes 3 git runs for a change (`add`, one `diff --cached --name-only`,
+     `commit`), 2 when nothing changed, 4 after a file was deleted. Before it took 9 (the
+     branch check, two diffs, `ls-files` when `src` was missing, `rm --cached`, `add`, two
+     `config` reads, `commit`, `rev-parse --short`).
+     - The branch and the new commit's id are read from `.git/HEAD` and the branch's loose ref
+       (git asked instead for a worktree's `.git` file or reftable).
+     - `user.name`/`user.email` are read once per mirror (one `config --get-regexp`), and again
+       after a failed commit.
+     - `rm --cached src` (for case-only renames) runs only when the index may hold a spelling
+       that's gone: at serve start, after a branch switch, or when `write_plan` deleted a file.
+     - The one diff runs after staging and answers both "anything to commit?" and "anyone
+       else's work staged?". On that refusal gate unstages its own files again, so the
+       person's next commit doesn't take them along.
+     - The commit's git run is now traced and counted; before, it wasn't in the trace.
+   - `deliver::union_bases` reads both bases refs and which ids git has in one
+     `cat-file --batch-check`. What a bases commit lists, and "is this commit in that one's
+     history", come from a process-wide memo keyed by full commit ids, seeded with each commit
+     gate makes. `Objects::for_project` remembers a folder's repo (successes only). Refs are
+     read fresh on every try, and `update-ref` still swaps against the value read. A push
+     with nothing new costs 1 git run (was 4: `show-toplevel`, two `rev-parse`, `ls-tree`);
+     one that adds bases costs 4 (was 7), plus one `hash-object` per base git lacks.
+   - Unit tests count git runs per thread: `mirror::tests::a_commit_costs_three_git_runs_and_identity_is_read_once`
+     and `deliver::tests::keeping_bases_costs_one_git_run_when_nothing_is_new`.
+     `deliver::tests::a_ref_moved_during_a_keep_is_compared_and_swapped_not_overwritten`
+     moves the ref between the read and the swap.
+     `mirror::tests::a_case_only_rename_and_foreign_staged_files_with_fewer_runs` counts the
+     rename, the refusal and the commit after it. Under `cfg(test)` the bases memo is per
+     thread, so other tests filling and clearing it can't change a count.
+   - The identity is read with one `config --get-regexp`, which lists every level; gate takes
+     the last value per key, as git does, so an empty `user.name` in the repo's own config
+     still gets `-c user.name=gate`
+     (`mirror::tests::an_empty_name_in_the_repos_own_config_wins_over_an_earlier_one`).
+
 ### Isolation across test binaries (checked)
 
 - Ports are `127.0.0.1:0` everywhere. CLI tests that must not reach a serve pass a dead port.
@@ -185,17 +219,35 @@ named tests and a smoke test of `scripts/test-all.sh` on two small files (`-j 2 
 both ok, 9 s and 10 s). How much running the files side by side saves (land, world and mirror
 were about 4, 4 and 2 min one after another) is for the next release's full run to show.
 
+### Serve's git (change 6)
+
+Measured on a quiet PC (wall times 3-11 s), so only the spawn counts compare. This table's
+"before" matches the "after" of the table above exactly. The before mirror commits weren't
+fully traced (their `commit` run was missing), so the mirrored
+test's real before is 2 higher (59).
+
+| test                                                                        | before spawns | after spawns |
+|-----------------------------------------------------------------------------|---------------|--------------|
+| land `fast_forward_lands_then_moved_main_is_refused_unless_forced`          | 87            | 77           |
+| land `two_pcs_land_in_turn_through_the_place_record_and_a_stale_land_is_refused` | 110      | 102          |
+| land `an_unchanged_main_is_already_landed`                                  | 86            | 78           |
+| world `a_second_pc_lands_on_top_of_the_first_ones_stamp`                    | 74            | 70           |
+| land `first_land_needs_init_then_lands_and_records_main` (mirrored)         | 57 (59)       | 46           |
+
+The four named tests run serve without a mirror, so their drop is the bases path alone. The
+mirrored test shows the commit cut: its two serve commits took 12 + 9 runs (the untraced `commit` counted) and now take 7 + 3.
+
 ## Still open
 
 - **Mirror coverage in land tests.** 20 of 22 land tests now run serve without a mirror. Two keep
   it (`rig_mirrored`). Is that enough coverage of mirror commits running under the Gate lock
-  while lands wait? Turning it back on everywhere costs about 20 git runs per test.
+  while lands wait? Turning it back on everywhere costs about 20 git runs per test. A commit now takes 3 runs
+  (change 6), so one or two more mirrored tests (lock interleaving) cost little.
 
 - **The 0.5 s spawn steps.** Whether they come from Defender's process scanning or from CPU
   contention wasn't isolated, and no system setting was touched. Measure with the other load
   stopped, or with a Defender exclusion for the target and temp folders if Stephen chooses one.
 - **The CLI binary itself** is a spawn per command: 5-25 per test.
-- **Serve's mirror commit** (about 8 git runs under the Gate lock per commit) and the bases
-  refs in `deliver` (about 8 runs per push) are now the largest per-land costs that remain in
-  serve. Both could be cut further (for example, read `user.name` once, batch the ref reads), and
-  that would help the live serve too.
+- **Serve's mirror commit and bases refs** are cut (change 6): 3 runs per commit, 1 per push
+  with nothing new. Left: one `hash-object` per base git lacks (an uncommitted `gate push`;
+  could be one `--stdin-paths` run), and the commit's `rm --cached` after a deletion.

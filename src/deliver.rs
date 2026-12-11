@@ -559,8 +559,16 @@ pub struct Objects {
     last_fetch: Mutex<Option<Instant>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// git runs this thread started here (unit tests count them).
+    static SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use std::io::Write;
+    #[cfg(test)]
+    SPAWNS.with(|n| n.set(n.get() + 1));
     let t = Instant::now();
     let mut child = Command::new("git")
         .arg("-C")
@@ -573,11 +581,20 @@ fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Stri
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("git: {e}"))?;
-    if let Some(bytes) = input {
-        let mut stdin = child.stdin.take().ok_or("git: no stdin")?;
-        stdin.write_all(bytes).map_err(|e| format!("git: {e}"))?;
-    }
-    let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+    // Write stdin on its own thread while stdout is read: `cat-file --batch-check` answers as
+    // it reads, and a big question would fill both pipes and hang with one thread.
+    let out = std::thread::scope(|s| {
+        let writer = input.map(|bytes| {
+            let stdin = child.stdin.take();
+            s.spawn(move || stdin.ok_or("git: no stdin".to_string())?.write_all(bytes).map_err(|e| format!("git: {e}")))
+        });
+        let out = child.wait_with_output().map_err(|e| format!("git: {e}"));
+        match writer.map(|w| w.join()) {
+            Some(Ok(Err(e))) if out.as_ref().is_ok_and(|o| o.status.success()) => Err(e),
+            Some(Err(_)) => Err("git: stdin writer panicked".to_string()),
+            _ => out,
+        }
+    })?;
     crate::trace::took(t, || format!("git {}", args.join(" ")));
     if out.status.success() {
         Ok(out.stdout)
@@ -628,6 +645,7 @@ fn is_blob_id(h: &str) -> bool {
 }
 
 /// The commit a ref points at, if it exists.
+#[cfg(test)]
 fn tip(repo: &Path, r: &str) -> Option<String> {
     git(repo, &["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")], None)
         .ok()
@@ -635,11 +653,113 @@ fn tip(repo: &Path, r: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// The base ids a bases commit lists.
-fn listed(repo: &Path, commit: Option<&str>) -> Result<BTreeSet<String>, String> {
-    let Some(c) = commit else { return Ok(BTreeSet::new()) };
+/// Answers about bases commits, which never change because each is named by its full id: what
+/// a commit lists, and "is this commit an ancestor of that one" (only yes is kept, though no
+/// could be too). Never a ref. Process-wide, since `Objects` is made anew for every push;
+/// cleared past `MEMO_MAX` entries.
+#[derive(Default)]
+struct Memo {
+    listed: HashMap<String, std::sync::Arc<BTreeSet<String>>>,
+    ancestors: HashSet<(String, String)>,
+    toplevel: HashMap<PathBuf, PathBuf>,
+}
+
+#[cfg(not(test))]
+static MEMO: std::sync::LazyLock<Mutex<Memo>> = std::sync::LazyLock::new(Default::default);
+const MEMO_MAX: usize = 64;
+
+#[cfg(not(test))]
+fn memo() -> std::sync::MutexGuard<'static, Memo> {
+    MEMO.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Unit tests count git runs per thread, so each test thread gets its own memo: another test
+// filling it past `MEMO_MAX` (and clearing it) can't add runs to the one being counted. The
+// memo only saves runs, so sharing it or not never changes an answer. One small leak per thread.
+#[cfg(test)]
+thread_local! {
+    static MEMO: &'static Mutex<Memo> = Box::leak(Box::default());
+}
+
+#[cfg(test)]
+fn memo() -> std::sync::MutexGuard<'static, Memo> {
+    MEMO.with(|m| *m).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The base ids a bases commit (a full id) lists.
+fn listed(repo: &Path, commit: Option<&str>) -> Result<std::sync::Arc<BTreeSet<String>>, String> {
+    let Some(c) = commit else { return Ok(Default::default()) };
+    if let Some(hit) = memo().listed.get(c) {
+        return Ok(hit.clone());
+    }
     let out = git(repo, &["ls-tree", "--name-only", c], None)?;
-    Ok(String::from_utf8_lossy(&out).lines().map(String::from).collect())
+    let names: BTreeSet<String> = String::from_utf8_lossy(&out).lines().map(String::from).collect();
+    Ok(remember_listed(c, names))
+}
+
+fn remember_listed(commit: &str, names: BTreeSet<String>) -> std::sync::Arc<BTreeSet<String>> {
+    let names = std::sync::Arc::new(names);
+    if is_blob_id(commit) {
+        let mut m = memo();
+        if m.listed.len() >= MEMO_MAX {
+            m.listed.clear();
+        }
+        m.listed.insert(commit.to_string(), names.clone());
+    }
+    names
+}
+
+/// Whether commit `a` is in `b`'s history (full ids).
+fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
+    let key = (a.to_string(), b.to_string());
+    if memo().ancestors.contains(&key) {
+        return true;
+    }
+    let yes = git(repo, &["merge-base", "--is-ancestor", a, b], None).is_ok();
+    if yes && is_blob_id(a) && is_blob_id(b) {
+        let mut m = memo();
+        if m.ancestors.len() >= MEMO_MAX {
+            m.ancestors.clear();
+        }
+        m.ancestors.insert(key);
+    }
+    yes
+}
+
+/// The git repo a folder is in (a success is kept: a folder doesn't move between repos while
+/// serve runs; a failure is asked again, since `git init` may come later).
+fn toplevel(folder: &Path) -> Option<PathBuf> {
+    if let Some(hit) = memo().toplevel.get(folder) {
+        return Some(hit.clone());
+    }
+    let repo = git(folder, &["rev-parse", "--show-toplevel"], None).ok().map(|o| PathBuf::from(String::from_utf8_lossy(&o).trim()))?;
+    let mut m = memo();
+    if m.toplevel.len() >= MEMO_MAX {
+        m.toplevel.clear();
+    }
+    m.toplevel.insert(folder.to_path_buf(), repo.clone());
+    Some(repo)
+}
+
+/// (`BASES_REF`'s commit, `REMOTE_REF`'s commit, the ids git has)
+type BasesNow = (Option<String>, Option<String>, HashSet<String>);
+
+/// One git run: the commits `BASES_REF` and `REMOTE_REF` point at now (None: no ref, or not a
+/// commit) and which of `ids` git already has. Read fresh on every try: refs are never kept.
+fn read_bases(repo: &Path, ids: &[&str]) -> Result<BasesNow, String> {
+    let query: String = [BASES_REF, REMOTE_REF].iter().chain(ids).map(|q| format!("{q}\n")).collect();
+    let answer = git(repo, &["cat-file", "--batch-check=%(objectname) %(objecttype)"], Some(query.as_bytes()))?;
+    let answer = String::from_utf8_lossy(&answer);
+    let lines: Vec<&str> = answer.lines().collect();
+    if lines.len() != ids.len() + 2 {
+        return Err(format!("git cat-file --batch-check: {} answers for {} questions", lines.len(), ids.len() + 2));
+    }
+    let commit = |l: &str| match l.split_once(' ') {
+        Some((id, "commit")) if is_blob_id(id) => Some(id.to_string()),
+        _ => None,
+    };
+    let have = ids.iter().zip(&lines[2..]).filter(|(_, l)| !l.ends_with(" missing")).map(|(h, _)| h.to_string()).collect();
+    Ok((commit(lines[0]), commit(lines[1]), have))
 }
 
 /// Fetches origin's bases into `REMOTE_REF`. Origin not having any yet is not an error.
@@ -655,29 +775,25 @@ fn fetch_bases(repo: &Path, limit: Duration) -> Result<(), String> {
 /// `refs/gate/bases-remote` lists, and each id in `ids` this repo has or `get` can supply.
 /// Never drops an id. Leaves the ref alone when that adds nothing (and the remote tip is
 /// already in its history). Compare-and-swap: retried when someone else moved the ref.
+/// Steady state (nothing new) is one git run; the lists of bases commits come from `Memo`.
 fn union_bases(repo: &Path, ids: &[&str], get: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    let ids: Vec<&str> = ids.iter().copied().filter(|h| is_blob_id(h)).collect();
     for _ in 0..TRIES {
-        let local = tip(repo, BASES_REF);
-        let remote = tip(repo, REMOTE_REF);
+        // One git process reads both refs and answers which ids git already has.
+        let (local, remote, have) = read_bases(repo, &ids)?;
         let had = listed(repo, local.as_deref())?;
-        let mut names = had.clone();
-        names.extend(listed(repo, remote.as_deref())?);
+        let mut names: BTreeSet<String> = (*had).clone();
+        if remote != local {
+            names.extend(listed(repo, remote.as_deref())?.iter().cloned());
+        }
         // the remote tip needs to be a parent unless the local tip already has it in its history
         let remote_parent = match (&remote, &local) {
             (Some(r), Some(l)) if r == l => None,
-            (Some(r), Some(l)) => {
-                let merged = git(repo, &["merge-base", "--is-ancestor", r, l], None).is_ok();
-                (!merged).then(|| r.clone())
-            }
+            (Some(r), Some(l)) => (!is_ancestor(repo, r, l)).then(|| r.clone()),
             (r, _) => r.clone(),
         };
-        let new: Vec<&str> = ids.iter().copied().filter(|h| is_blob_id(h) && !names.contains(*h)).collect();
+        let new: Vec<&str> = ids.iter().copied().filter(|h| !names.contains(*h)).collect();
         if !new.is_empty() {
-            // One git process answers which of them git already has.
-            let query: String = new.iter().map(|h| format!("{h}\n")).collect();
-            let answer = git(repo, &["cat-file", "--batch-check=%(objectname)"], Some(query.as_bytes()))?;
-            let have: HashSet<String> =
-                String::from_utf8_lossy(&answer).lines().filter(|l| !l.ends_with("missing")).map(String::from).collect();
             for h in new {
                 if !have.contains(h) {
                     // Not in git and not in the cache: another machine's base this one never saw.
@@ -691,7 +807,7 @@ fn union_bases(repo: &Path, ids: &[&str], get: &dyn Fn(&str) -> Option<String>) 
                 names.insert(h.to_string());
             }
         }
-        if (names == had && remote_parent.is_none()) || names.is_empty() {
+        if (names == *had && remote_parent.is_none()) || names.is_empty() {
             return Ok(());
         }
         let tree: String = names.iter().map(|h| format!("100644 blob {h}\t{h}\n")).collect();
@@ -705,6 +821,15 @@ fn union_bases(repo: &Path, ids: &[&str], get: &dyn Fn(&str) -> Option<String>) 
         let commit = git(repo, &args, None)?;
         let commit = String::from_utf8_lossy(&commit).trim().to_string();
         if git(repo, &["update-ref", BASES_REF, &commit, local.as_deref().unwrap_or(NO_REF)], None).is_ok() {
+            remember_listed(&commit, names);
+            if let Some(r) = &remote {
+                // the remote tip is now in the new commit's history: the next push needn't ask
+                let mut m = memo();
+                if m.ancestors.len() >= MEMO_MAX {
+                    m.ancestors.clear();
+                }
+                m.ancestors.insert((r.clone(), commit.clone()));
+            }
             return Ok(());
         }
         // someone else moved the ref meanwhile: union again on top of theirs
@@ -719,7 +844,7 @@ fn share_bases(repo: &Path, limit: Duration) -> Result<(), String> {
     for _ in 0..TRIES {
         fetch_bases(repo, limit)?;
         union_bases(repo, &[], &|_| None)?;
-        if tip(repo, BASES_REF).is_none() {
+        if read_bases(repo, &[])?.0.is_none() {
             return Ok(());
         }
         match git_net(repo, &["push", "--quiet", "origin", &format!("{BASES_REF}:{BASES_REF}")], limit) {
@@ -734,9 +859,7 @@ impl Objects {
     /// The store for a project file: its folder's `.gate/objects`, plus the git repo it's in.
     pub fn for_project(project_file: &Path, share: bool) -> Self {
         let folder = project_file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let repo = git(folder, &["rev-parse", "--show-toplevel"], None)
-            .ok()
-            .map(|o| PathBuf::from(String::from_utf8_lossy(&o).trim()));
+        let repo = toplevel(folder);
         Self::new(folder.join(".gate").join("objects"), repo, share)
     }
 
@@ -3413,7 +3536,9 @@ mod tests {
     }
 
     fn bases(repo: &Path, r: &str) -> BTreeSet<String> {
-        listed(repo, tip(repo, r).as_deref()).unwrap()
+        // asked of git, never the memo: the tests check what git holds
+        let Some(c) = tip(repo, r) else { return BTreeSet::new() };
+        String::from_utf8_lossy(&git(repo, &["ls-tree", "--name-only", &c], None).unwrap()).lines().map(String::from).collect()
     }
 
     fn set(ids: &[&String]) -> BTreeSet<String> {
@@ -3438,6 +3563,84 @@ mod tests {
         assert_eq!(tip(&repo, BASES_REF).unwrap(), first);
         // and the history is kept: the second commit has the first as parent
         assert_eq!(run(&repo, &["rev-list", "--count", BASES_REF]), "2");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn runs() -> usize {
+        SPAWNS.with(|n| n.get())
+    }
+
+    #[test]
+    fn keeping_bases_costs_one_git_run_when_nothing_is_new() {
+        let root = scratch("count");
+        let o = machine(&root, "a", &root.join("none"), false);
+        let repo = o.repo.clone().unwrap();
+        let h1 = o.put("one\n").unwrap();
+        // h1 is only in the cache: read refs + ids, hash-object, mktree, commit-tree, update-ref
+        let n = runs();
+        o.keep(&set(&[&h1])).unwrap();
+        assert_eq!(runs() - n, 5, "first keep");
+        // nothing new: the one read, and the ref stays
+        let first = tip(&repo, BASES_REF).unwrap();
+        let n = runs();
+        o.keep(&set(&[&h1])).unwrap();
+        o.keep(&BTreeSet::new()).unwrap();
+        assert_eq!(runs() - n, 2, "two keeps with nothing new");
+        assert_eq!(tip(&repo, BASES_REF).unwrap(), first);
+        // a new id git already has (a committed file): no hash-object
+        let h2 = String::from_utf8(git(&repo, &["hash-object", "-w", "--stdin"], Some(b"two\n")).unwrap()).unwrap().trim().to_string();
+        let n = runs();
+        o.keep(&set(&[&h1, &h2])).unwrap();
+        assert_eq!(runs() - n, 4, "keep of a base git has");
+        assert_eq!(bases(&repo, BASES_REF), set(&[&h1, &h2]));
+        // a ref moved behind serve's back (another worktree's gate) is read again, never cached
+        let other = Objects::new(o.dir.clone(), Some(repo.clone()), false);
+        let h3 = other.put("three\n").unwrap();
+        other.keep(&set(&[&h3])).unwrap();
+        o.keep(&set(&[&h1])).unwrap();
+        assert_eq!(bases(&repo, BASES_REF), set(&[&h1, &h2, &h3]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reading_bases_for_many_ids_does_not_hang_on_full_pipes() {
+        let root = scratch("many");
+        run(&root, &["init", "-q"]);
+        let ids: Vec<String> = (0..20_000u32).map(|i| format!("{i:040x}")).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repo = root.clone();
+        std::thread::spawn(move || {
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let _ = tx.send(read_bases(&repo, &refs).map(|(l, r, have)| (l, r, have.len())));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(120)).expect("read_bases hung");
+        assert_eq!(got, Ok((None, None, 0)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_ref_moved_during_a_keep_is_compared_and_swapped_not_overwritten() {
+        let root = scratch("cas-mid");
+        let o = machine(&root, "a", &root.join("none"), false);
+        let repo = o.repo.clone().unwrap();
+        let h0 = o.put("zero\n").unwrap();
+        o.keep(&set(&[&h0])).unwrap();
+        let hx = hash("x\n");
+        let hy = o.put("y\n").unwrap();
+        // while this keep fetches hx's text (after it read the ref), another keep moves the ref
+        let moved = std::cell::Cell::new(false);
+        let get = |h: &str| {
+            if !moved.replace(true) {
+                let other = Objects::new(o.dir.clone(), Some(repo.clone()), false);
+                other.keep(&set(&[&hy])).unwrap();
+            }
+            (h == hx).then(|| "x\n".to_string())
+        };
+        union_bases(&repo, &[hx.as_str()], &get).unwrap();
+        assert!(moved.get());
+        assert_eq!(bases(&repo, BASES_REF), set(&[&h0, &hx, &hy]));
+        // three commits, each on the one before: nothing was overwritten
+        assert_eq!(run(&repo, &["rev-list", "--count", BASES_REF]), "3");
         let _ = fs::remove_dir_all(&root);
     }
 
