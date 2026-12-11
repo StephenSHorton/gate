@@ -17,6 +17,8 @@ Throughout this skill:
 - "you" is your session name
 - "the person" is whoever owns the place (Stephen on his PC)
 
+**Without Hearth** (you work alone, or a person runs their agents by hand): "your card" is a short task id you pick (`fix-door`), and blockers, questions and the hand-in go straight to the person. The Hearth steps (card threads, `hand_in`, `take_resource`, `p_machine`/`p_held`, the play lock) don't apply: finish by landing and `gate copy rm`, and don't play the shared place. Coord claims matter only for live edits in a shared place that has `ServerStorage.AgentTools`. "For the lead" applies when you start several agents yourself.
+
 This is the only Roblox skill. A place without gate (no project file with `servePlaceIds`) gets gate set up first ("Setting up a new place for gate"): ask the lead, and don't work in its Studio until then.
 
 `gate <command> -h` lists every flag (never `--help` on Windows: it opens a browser). `--json` prints exactly one JSON object; exit codes are 0 ok, 1 error (the message says what to do next), 2 refused or not applied.
@@ -286,7 +288,7 @@ local _, waitingForMe = Coord.release("boxes#7") -- finishing
 
 ## Playing in the shared place (rare)
 
-Playtests belong in your copy. Play the shared place only when the check needs it (a real DataStore write, say). A play there takes over the whole Studio and blocks every live edit, so it goes under a per-computer lock that Hearth keeps. `<COMPUTER>` is this machine's name as Hearth shows it (`$COMPUTERNAME` on Windows, for example `PlayLock.DESKTOP-STEPHEN`).
+Playtests belong in your copy. Play the shared place only when the check needs it (a real DataStore write, say). A play there takes over the whole Studio and blocks every live edit, so it goes under a per-computer lock that Hearth keeps (without Hearth, don't play it: ask the person). `<COMPUTER>` is this machine's name as Hearth shows it (`$COMPUTERNAME` on Windows, for example `PlayLock.DESKTOP-STEPHEN`).
 
 - **Before Play:** Hearth's `take_resource` with `name: "PlayLock.<COMPUTER>"`, `wait: true` and `minutes` for the play (30 if left out). Free: you hold it. In line: end your turn at once. Don't call it again, sleep, `Monitor` or check Coord; Hearth wakes this session when the hold is yours. Hearth's Play guard refuses `start_stop_play` on the shared place without this hold. Never use `Coord.lockPlaytest` or the `Studio.Play` queue.
 - **Keep it short:** a few minutes, ten at most while others wait. A play that may outlast `minutes`: call `take_resource` again before they run out, or the hold passes to the next card under you.
@@ -310,7 +312,6 @@ Lint only what you built, and fix everything it reports before you finish.
 - **Text on a SurfaceGui stays inside its part.** SurfaceGuis don't clip, and a Top face's canvas x follows the part's local Z.
 - **Vehicles and other jointed assemblies:** wheels rest flush on the ground; the lint doesn't follow hinges, so tag the parts carried by joints `IntentionalFloat` and say so in your hand-in.
 - **Real-world size:** measure imported, generated or Store models with `GetExtentsSize()` against a player (5 studs per player, 3.6 studs per metre: a door is 7.5, a car 16). Say the final size in your hand-in.
-- **Extraction Ops (Brennen's rules):** no flat crossed-card ("X") grass (never place `Grass.Card` or `CoastFlora.DryCard`, never re-run the tall-grass builders; `TallGrass` folders stay empty); cover in open fields about every 50-100 studs in loose clusters, no solid fields of objects, no pale pink or salmon rocks; every building reads as American (made-up American-style English names, no other scripts or real brands).
 
 Lint, where the place has `LintGeometry` (in the copy for things you're trying, in the shared place for what you built there):
 
@@ -321,6 +322,12 @@ return res -- res.counts: overlap, zfight, gap, floating, neon all 0; res.exampl
 ```
 
 To lint or screenshot a template stored in ServerStorage, do it **in your copy**: place it anywhere in Workspace there, lint, look, done. The copy is thrown away, so no cleanup dance.
+
+### One game's own rules
+
+These apply only in the game named; skip the rest. A game can keep more rules in its own repo (`AGENTS.md` or `CLAUDE.md`): read them too.
+
+- **Extraction Ops (Brennen's rules):** no flat crossed-card ("X") grass (never place `Grass.Card` or `CoastFlora.DryCard`, never re-run the tall-grass builders; `TallGrass` folders stay empty); cover in open fields about every 50-100 studs in loose clusters, no solid fields of objects, no pale pink or salmon rocks; every building reads as American (made-up American-style English names, no other scripts or real brands).
 
 ## Assets and images
 

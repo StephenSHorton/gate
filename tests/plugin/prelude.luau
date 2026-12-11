@@ -23,6 +23,8 @@ local CLASS_PROPS = {
 	Configuration = {},
 	StringValue = { Value = "" },
 	BoolValue = { Value = false },
+	-- Studio sets TextWrapped when TextScaled is set; a test plays that with ON_SET
+	TextLabel = { TextScaled = false, TextWrapped = false },
 	-- CFrame and Size are strings here: equal values print the same, as in Studio
 	Part = { Anchored = false, Transparency = 0, CFrame = "0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1", Size = "4, 1, 2" },
 	-- Generator's default is nil in Studio; false stands in (a nil default can't be listed)
@@ -61,6 +63,15 @@ function methods:GetAttribute(name)
 end
 function methods:SetAttribute(name, v)
 	self._attrs[name] = v
+	-- Studio puts back, at its default, an attribute a ProceduralModel's generator declares
+	-- (GENERATOR_DECLARES: module -> {name = default}; nil in most tests)
+	if v == nil and GENERATOR_DECLARES and rawget(self, "ClassName") == "ProceduralModel" then
+		local g = self._props.Generator
+		local declared = g and GENERATOR_DECLARES[g]
+		if declared and declared[name] ~= nil then
+			self._attrs[name] = declared[name]
+		end
+	end
 end
 function methods:GetAttributes()
 	return table.clone(self._attrs)
@@ -93,6 +104,27 @@ function methods:GetDescendants()
 		end
 	end
 	walk(self)
+	return out
+end
+-- (BasePart:GetJoints) the joints and constraints in the whole tree that hold this part or an
+-- attachment of it, on or off
+function methods:GetJoints()
+	local top = self
+	while rawget(top, "_parent") do
+		top = rawget(top, "_parent")
+	end
+	local out = {}
+	for _, d in top:GetDescendants() do
+		if d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint") then
+			for _, k in { "Part0", "Part1", "Attachment0", "Attachment1" } do
+				local v = d._props[k]
+				if v ~= nil and (v == self or (type(v) == "table" and rawget(v, "_parent") == self)) then
+					table.insert(out, d)
+					break
+				end
+			end
+		end
+	end
 	return out
 end
 function methods:FindFirstChild(name)
@@ -653,6 +685,7 @@ end
 BLOBS, UPLOADS, UPLOAD_FAIL, POSTS, OUTBOX = {}, {}, {}, {}, {}
 ON_PARENT = nil
 UPLOAD_ANSWER = nil
+GENERATOR_DECLARES = nil
 SERIALIZED = 0
 SET_ENTRIES_FAIL, GET_ENTRIES_FAIL = false, false
 -- the plugin's log lines (say) carry a time

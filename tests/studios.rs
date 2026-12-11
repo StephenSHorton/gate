@@ -102,12 +102,28 @@ impl Serve {
 fn start_serve(home: &Path) -> Serve {
     let project = home.join("default.project.json");
     std::fs::write(&project, r#"{"name": "g", "servePlaceIds": [1], "tree": {"$className": "DataModel"}}"#).unwrap();
-    start_serve_with(home, free_port(), &["--project", project.to_str().unwrap()])
+    // Tests run at once and `free_port` can hand two of them the same port: the one whose serve
+    // can't listen tries another.
+    let mut last = String::new();
+    for _ in 0..5 {
+        match try_start_serve(home, free_port(), &["--project", project.to_str().unwrap()]) {
+            Ok(s) => return s,
+            Err(e) => last = e,
+        }
+    }
+    panic!("gate serve didn't start: {last}")
 }
 
 /// `gate serve <args>` on `port` with the test's home, fake Studio and desktop.
 fn start_serve_with(home: &Path, port: u16, args: &[&str]) -> Serve {
-    let child = Command::new(env!("CARGO_BIN_EXE_gate"))
+    try_start_serve(home, port, args).unwrap_or_else(|e| panic!("gate serve didn't start: {e}"))
+}
+
+/// Starts serve and waits for its own "listening" line, not just any answer on the port: another
+/// test's serve on the same port would answer for a home without this test's copies.
+fn try_start_serve(home: &Path, port: u16, args: &[&str]) -> Result<Serve, String> {
+    use std::io::BufRead;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gate"))
         .arg("serve")
         .args(args)
         .args(["--port", &port.to_string()])
@@ -121,18 +137,44 @@ fn start_serve_with(home: &Path, port: u16, args: &[&str]) -> Serve {
         .env("GATE_ROBLOX_DIR", home.join("roblox"))
         .env_remove("ROBLOX_API_KEY")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let s = Serve { child, port, home: home.to_path_buf() };
+    // serve prints "gate <version> on 127.0.0.1:<port>" once it listens; the rest is drained
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out = child.stdout.take().unwrap();
+    let want = format!(" on 127.0.0.1:{port}");
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            if line.starts_with("gate ") && line.ends_with(&want) {
+                let _ = tx.send(());
+            }
+        }
+    });
     let start = Instant::now();
+    loop {
+        if rx.try_recv().is_ok() {
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("serve on port {port} exited ({status}) before it listened"));
+        }
+        if start.elapsed() > Duration::from_secs(20).mul_f64(scale()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("serve on port {port} never said it listens"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let s = Serve { child, port, home: home.to_path_buf() };
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(start.elapsed() < Duration::from_secs(20).mul_f64(scale()), "gate serve didn't start");
         std::thread::sleep(Duration::from_millis(50));
     }
-    s
+    Ok(s)
 }
+
 
 fn copy<'a>(list: &'a Value, id: &str) -> &'a Value {
     list["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("no {id} in {list}"))
@@ -741,7 +783,7 @@ fn studio_up_wait_says_it_waits_for_memory() {
     let out = gate(&["studio", "up", "m", "--wait", "--wait-secs", "3"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
-    assert!(t.elapsed() >= Duration::from_secs(3), "gave up before --wait-secs");
+    assert!(t.elapsed() >= Duration::from_secs(3), "gave up before --wait-secs: {err}");
     assert_eq!(err.matches("waiting for memory: not enough free RAM").count(), 1, "said once: {err}");
     assert!(err.contains("1000000000 MB free"), "{err}");
     let out = gate(&["copy", "list"]);
@@ -1134,5 +1176,91 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     assert!(gc_w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the copy's child outlived its new serve");
     drop(second);
     drop(first);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A Studio lock file as Studio writes it, naming `pid` on this computer.
+#[cfg(windows)]
+fn studio_lock(file: &Path, pid: u32) -> PathBuf {
+    let lock = gate::copies::lock_file(file);
+    let host = gate::runner::computer_names().into_iter().next().unwrap();
+    std::fs::write(&lock, format!("{pid}\nRobloxStudioBeta\n{host}\nd7bf6215-0000-4000-8000-000000000000\n\n")).unwrap();
+    lock
+}
+
+/// The fake started outside gate naming no file (a Studio opened through File > Open).
+#[cfg(windows)]
+fn studio_naming_nothing(sleep_ms: &str) -> Child {
+    use std::os::windows::process::CommandExt;
+    Command::new(fake_studio())
+        .args(["--sleep-ms", sleep_ms])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn up_clears_a_dead_studios_lock_but_refuses_a_live_one() {
+    let home = tmp("uplock");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    std::fs::create_dir_all(&dot).unwrap();
+    std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0}"#).unwrap();
+    let e = register(&c, "lk", Some(&home));
+    let serve = start_serve(&home);
+    // a live Studio whose pid the lock names, written after it started
+    let mut other = studio_naming_nothing("60000");
+    let other_w = Watch::new(other.id());
+    let lock = studio_lock(&e.file, other.id());
+    let (code, v) = serve.gate(&["studio", "up", "lk"]);
+    assert_eq!(code, 1, "{v}");
+    let err = v["error"].as_str().unwrap();
+    assert!(err.contains("another Studio") && err.contains(&format!("pid {}", other.id())), "{v}");
+    assert!(lock.exists(), "a live Studio's lock stays");
+    // it dies without deleting its lock (killed): up clears the lock and starts the copy
+    other.kill().unwrap();
+    assert!(other_w.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    let _ = other.wait();
+    drop(other);
+    let (code, v) = serve.gate(&["studio", "up", "lk"]);
+    assert_eq!(code, 0, "a dead Studio's lock blocked the copy: {v}");
+    assert!(!lock.exists(), "the stale lock is gone");
+    assert_eq!(serve.gate(&["studio", "down", "lk"]).0, 0);
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(windows)]
+#[test]
+fn serve_start_clears_locks_a_killed_serve_left() {
+    let home = tmp("startlock");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    // ids no other test uses: tests run at once, and a fake Studio of theirs naming gate-dead.rbxl
+    // would rightly keep this lock
+    let dead = register(&c, "killed-dead", Some(&home));
+    let live = register(&c, "killed-live", Some(&home));
+    // a Studio that died without a clean exit: its pid is gone
+    let mut gone = studio_naming_nothing("0");
+    let gone_pid = gone.id();
+    gone.wait().unwrap();
+    drop(gone);
+    let dead_lock = studio_lock(&dead.file, gone_pid);
+    // a live Studio (another serve's, or the person's) wrote this one
+    let mut other = studio_naming_nothing("60000");
+    let live_lock = studio_lock(&live.file, other.id());
+    let serve = start_serve(&home);
+    // serve answers requests only once its start (and so the pass) is done
+    let (code, v) = serve.gate(&["copy", "list"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!dead_lock.exists(), "the lock of a dead Studio stayed");
+    assert!(live_lock.exists(), "the lock of a live Studio was deleted");
+    let _ = other.kill();
+    let _ = other.wait();
+    drop(serve);
     let _ = std::fs::remove_dir_all(&home);
 }

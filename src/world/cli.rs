@@ -280,6 +280,19 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         // the same bytes, or the same unit outside what Studio makes itself (derived subtrees,
         // references into them, a model's mesh caches): the file stays as it is, so a pull of an untouched unit is quiet
         let same = old.as_ref().is_some_and(|(b, t)| *b == bytes || t.same_content(&tree));
+        // a copy that only holds some children in another order than the file (a land's replace
+        // or insert put them last in the place the copy came from): the file keeps its order,
+        // which gate world push puts back. Only from a copy: an adopt writes what the place holds.
+        let order_only = !same && old.is_some() && target["kind"] == "pull" && !changed.is_empty() && changed.iter().all(|c| c["kind"] == "order");
+        if order_only {
+            let parents: Vec<&str> = changed.iter().filter_map(|c| c["path"].as_str()).collect();
+            warnings.push(format!(
+                "{}: the copy holds {}'s children in another order than the file; the file keeps its order (gate world push puts it back)",
+                u.id,
+                parents.join(", ")
+            ));
+        }
+        let same = same || order_only;
         // references to outside the unit came out nil in the bytes: the plugin listed them
         let refs: Vec<OutRef> = match r.get("refs") {
             Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's references for {} didn't read ({e}); run gate plugin install", u.id))?,
@@ -341,7 +354,8 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
 /// What a pull writes for one unit once every unit has read.
 struct PullWrite {
     id: String,
-    /// `None`: the file stays (same bytes, or the same unit outside what Studio regenerates).
+    /// `None`: the file stays (same bytes, the same unit outside what Studio regenerates, or only
+    /// children in another order).
     bytes: Option<Vec<u8>>,
     refs: Vec<OutRef>,
     joints: Vec<super::files::Joint>,
@@ -720,6 +734,12 @@ pub(crate) struct Applied {
     /// Shared place: references a land meant to point that a person re-pointed meanwhile, left
     /// as they are (`{instance, property, path, ours, now}`).
     pub ref_contended: Vec<Value>,
+    /// Shared place: attribute removals the plugin ran after the references (`afterRefs` ops,
+    /// result `late`) and applied, as `(gid, name)`: `now` was taken before them.
+    pub late: Vec<(String, String)>,
+    /// Ops the plugin counted as done by leaving things as they are on purpose (an `order` op
+    /// over welded unanchored parts), in words naming the parent.
+    pub skipped: Vec<String>,
 }
 
 fn apply(port: u16, copy: &str, work: &[Work]) -> Result<BTreeMap<String, Applied>, String> {
@@ -754,9 +774,23 @@ pub(crate) fn apply_job(port: u16, target: &Value, kind: &str, work: &[Work]) ->
         let ops = w.spec["ops"].as_array().cloned().unwrap_or_default();
         let mut failed = vec![];
         let mut applied = 0;
+        let mut late = vec![];
+        let mut skipped = vec![];
         for (i, x) in r["results"].as_array().into_iter().flatten().enumerate() {
             if x["ok"] == true {
                 applied += 1;
+                let op = ops.get(i).unwrap_or(&Value::Null);
+                if let Some(why) = x["skipped"].as_str() {
+                    let path = op["path"].as_str().or(op["gid"].as_str()).unwrap_or("?");
+                    skipped.push(if op["op"] == "order" {
+                        format!("main's child order under {path} wasn't put back ({why}): taking those parts out and back in would let Studio move them a little. Put the order right in Studio if it matters")
+                    } else {
+                        format!("{} left as it is ({why})", op_words(op))
+                    });
+                }
+                if x["late"] == true && op["op"] == "attr" && op["afterRefs"] == true {
+                    late.push((op["gid"].as_str().unwrap_or("").to_string(), op["name"].as_str().unwrap_or("").to_string()));
+                }
             } else {
                 let op = ops.get(i).cloned().unwrap_or(Value::Null);
                 failed.push(json!({"op": op["op"], "path": op["path"].as_str().or(op["gid"].as_str()), "prop": op["prop"], "reason": x["reason"]}));
@@ -781,7 +815,7 @@ pub(crate) fn apply_job(port: u16, target: &Value, kind: &str, work: &[Work]) ->
         let refs = r.get("refs").filter(|v| v.is_array()).and_then(|v| serde_json::from_value(v.clone()).ok());
         let ref_warnings = r["refWarnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
         let ref_contended = r["refsContended"].as_array().cloned().unwrap_or_default();
-        out.insert(id, Applied { applied, failed, after, fp: r["fp"].as_str().map(String::from), error, written, ref_warnings, now, refs, ref_contended });
+        out.insert(id, Applied { applied, failed, after, fp: r["fp"].as_str().map(String::from), error, written, ref_warnings, now, refs, ref_contended, late, skipped });
     }
     Ok(out)
 }
@@ -800,6 +834,7 @@ pub(crate) fn op_words(o: &Value) -> String {
         "pivot" => format!("move {path} (its pivot, and what it generated with it)"),
         "tags" => format!("set tags of {gid} to {}", o["value"]),
         "pair" => format!("give {path} (added by hand in the shared place too) main's id {gid}"),
+        "order" => format!("put {path}'s children back in order"),
         other => format!("{other} {path}"),
     }
 }

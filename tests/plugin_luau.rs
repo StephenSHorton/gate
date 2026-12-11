@@ -62,7 +62,66 @@ fn plugin_many_replaces_look_through_the_place_once() {
 }
 
 #[test]
+fn plugin_world_order_op_restores_mains_order() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/world_order.luau")).unwrap();
+    run(&body, "world-order");
+}
+
+#[test]
 fn plugin_moves_a_procedural_model_with_what_it_generated() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/pivot.luau")).unwrap();
     run(&body, "pivot");
+}
+
+#[test]
+fn plugin_engine_side_effects_are_not_clashes() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/coupled.luau")).unwrap();
+    run(&body, "coupled");
+}
+
+/// `tests/plugin/joints.luau` with `CASE` set to one of its cases.
+fn joints(case: &str) {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/joints.luau")).unwrap();
+    run(&format!("CASE = \"{case}\"\n{body}"), &format!("joints-{case}"));
+}
+
+#[test]
+fn plugin_replace_with_rigid_constraint_keeps_partner_expect() {
+    joints("rigid");
+}
+
+#[test]
+fn plugin_outside_weld_joining_unit_parts_is_off_during_replace() {
+    joints("outside");
+}
+
+#[test]
+fn plugin_set_enabled_on_joint_checks_original_value() {
+    joints("enabled");
+}
+
+#[test]
+fn plugin_inserted_joint_is_off_until_the_end() {
+    joints("inserted");
+}
+
+#[test]
+fn plugin_land_without_drag_risk_toggles_no_joints() {
+    joints("untouched");
+}
+
+/// `tests/plugin/generator_switch.luau` with `CASE` set to one of its cases.
+fn generator_switch(case: &str) {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/generator_switch.luau")).unwrap();
+    run(&format!("CASE = \"{case}\"\n{body}"), &format!("generator-{case}"));
+}
+
+#[test]
+fn plugin_removes_an_old_generators_attribute_after_the_generator_moves() {
+    generator_switch("switch");
+}
+
+#[test]
+fn plugin_waits_the_settle_again_before_reading_back_late_removals() {
+    generator_switch("settle");
 }

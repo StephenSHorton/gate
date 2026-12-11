@@ -2196,6 +2196,9 @@ end
 --          then the ops (plus pair: a hand-added instance takes main's id), the ~written upload,
 --          the settle wait, then joints (u.joints: Weld/Motor6D to outside parts, which
 --          serialization drops) and references. A replace re-points inbound references.
+--          An attr op marked afterRefs (a removal on a model whose Generator the land
+--          re-points) runs after the references, and the settle is waited again before the
+--          read-back; its result says late = true.
 --   adopt: `gate world adopt --shared`: marks and gives ids like a pull in a copy.
 -- Derived subtrees (DERIVED: a GeneratedFolder under a ProceduralModel, which Studio regenerates)
 -- are never scanned, given ids or merged; they stay in the bytes.
@@ -2208,6 +2211,8 @@ local ASSEMBLY = { CFrame = true, C0 = true, C1 = true, PivotOffset = true, Worl
 -- Reference properties re-pointed after inserts and replaces (from the file's instances, or
 -- from a replaced instance, to the copy's instance with the same GateId).
 local REF_PROPS = { "Part0", "Part1", "PrimaryPart", "Attachment0", "Attachment1", "Adornee", "Value", "Generator" }
+-- The references by which a joint holds its parts.
+local JOINT_REFS = { Part0 = true, Part1 = true, Attachment0 = true, Attachment1 = true }
 -- parent class -> child class whose subtree is derived (src/world/tree.rs DERIVED)
 local DERIVED = { ProceduralModel = { GeneratedFolder = true } }
 
@@ -2613,33 +2618,276 @@ local function pivotWrites(model: any, to: CFrame): { any }
 	return writes
 end
 
--- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes;
--- the assembly sets together with the joints off). Returns one result per op. No yield.
+local function isJoint(d: Instance): boolean
+	return d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint")
+end
+
+-- Whether `j` (a joint or constraint) is on and holds an unanchored part at either end. Unsure
+-- (a property that doesn't read) is yes.
+local function holdsLoosePart(j: Instance): boolean
+	local okE, enabled = pcall(function()
+		return (j :: any).Enabled
+	end)
+	if okE and enabled == false then
+		return false
+	end
+	for prop in JOINT_REFS do
+		local ok, v = pcall(function()
+			return (j :: any)[prop]
+		end)
+		if ok and typeof(v) == "Instance" then
+			local p = if v:IsA("Attachment") then v.Parent else v
+			if p and p:IsA("BasePart") then
+				local okA, anchored = pcall(function()
+					return (p :: any).Anchored
+				end)
+				if not okA or anchored ~= true then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- Whether taking `c` out of the DataModel and back could make Studio settle a part: an enabled
+-- joint in it, or one anywhere that joins a part in it, that holds an unanchored part (the moved
+-- one or the one it is joined to). Studio re-activates such a joint when it comes back and may
+-- put the part up to about 2.5e-4 studs away, which gate's exact compares read as a person's
+-- edit. Unsure is yes.
+local function weldedLoose(c: Instance): boolean
+	local all = c:GetDescendants()
+	table.insert(all, c)
+	for _, d in all do
+		if isJoint(d) then
+			if holdsLoosePart(d) then
+				return true
+			end
+		elseif d:IsA("BasePart") then
+			local ok, joints = pcall(function()
+				return (d :: any):GetJoints()
+			end)
+			if not ok or type(joints) ~= "table" then
+				return true
+			end
+			for _, j in joints do
+				if holdsLoosePart(j) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+-- An `order` op: `parent`'s children named in `op.expect` (by GateId, in the order they are now)
+-- put in the order of `op.children` (the same ids), in the slots those ids hold now. The rest (a
+-- person's instance without an id, what a generator made) stay where they are. Returns why not
+-- (nothing moves then), else nil and, when it left the order as it is on purpose, why (the op
+-- counts as done). gate plans it three-way (src/world/merge.rs plan_order), so it never undoes a
+-- person's reorder: anything else that moved the children since fails it.
+local function orderChildren(parent: Instance, op: any): (string?, string?)
+	local want, expect = op.children, op.expect
+	if type(want) ~= "table" or type(expect) ~= "table" or #want ~= #expect then
+		return "the order op lists no children"
+	end
+	local named = {}
+	for _, g in expect do
+		named[tostring(g)] = true
+	end
+	for _, g in want do
+		if not named[tostring(g)] then
+			return "the order op lists " .. tostring(g) .. " in one list only"
+		end
+	end
+	-- (a generated subtree is the generator's: never moved)
+	local kids, at, now = {}, {}, {}
+	for _, c in parent:GetChildren() do
+		if derivedRoot(c) then
+			continue
+		end
+		table.insert(kids, c)
+		local g = gidOf(c)
+		if g and named[g] then
+			if at[g] then
+				return "two of its children hold GateId " .. g
+			end
+			at[g] = c
+			table.insert(now, g)
+		end
+	end
+	if table.concat(now, "\0") ~= table.concat(expect, "\0") then
+		return "its children were added, taken away or reordered meanwhile"
+	end
+	local final, k = {}, 0
+	for _, c in kids do
+		local g = gidOf(c)
+		if g and named[g] then
+			k += 1
+			table.insert(final, at[tostring(want[k])])
+		else
+			table.insert(final, c)
+		end
+	end
+	-- A re-parent puts a child last, so the children that stay are the longest start of `final`
+	-- already in that order among `kids`; the rest go out and back in, in order.
+	local kept = 0
+	for _, c in kids do
+		if final[kept + 1] == c then
+			kept += 1
+		end
+	end
+	if kept == #final then
+		return nil
+	end
+	-- out of the DataModel and back re-activates a joint: with an unanchored part in it, Studio
+	-- may settle that part a little away, which reads as a person's edit. Then the order stays.
+	for n = kept + 1, #final do
+		if weldedLoose(final[n]) then
+			return nil, "welded unanchored parts; child order left as is"
+		end
+	end
+	-- a Model's PrimaryPart is cleared when its part leaves the model, even for a moment
+	local primaries = {}
+	local a: Instance? = parent
+	while a and a ~= game do
+		local here = a :: Instance
+		local ok, pp = pcall(function()
+			return (here :: any).PrimaryPart
+		end)
+		if ok and typeof(pp) == "Instance" then
+			table.insert(primaries, { here, pp })
+		end
+		a = here.Parent
+	end
+	for n = kept + 1, #final do
+		local c = final[n]
+		c.Parent = nil
+		c.Parent = parent
+	end
+	for _, x in primaries do
+		pcall(function()
+			if x[1].PrimaryPart ~= x[2] and x[2]:IsDescendantOf(x[1]) then
+				x[1].PrimaryPart = x[2]
+			end
+		end)
+	end
+	return nil
+end
+
+-- Applies a unit's ops (in the order gate planned them: inserts, moves, replaces, sets, deletes,
+-- then `order`; the sets' expects all checked before any is written; the assembly sets written
+-- together; the joints the ops can drag off throughout). Returns one result per op. No yield.
 -- `walk` (a land whose ops replace): a replace points what points at the old instance at the new.
 local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shared: boolean?, walk: any?): { any }
 	local here = if shared then "the place" else "the copy"
 	local live = byGid(root)
 	local file = if ours then byGid(ours) else {}
 	local results = {}
+	-- The joints the ops can drag are off from before the first op until the references are
+	-- pointed again at the end: one whose part or attachment is (or is under) what a replace,
+	-- move or assembly op changes, or that such an op changes itself. On, one pulls its other part
+	-- while a replace carries its attachments to the new instance, or once a replace points an
+	-- outside weld at the new part, and that part's assembly expect then fails. Only those: each
+	-- toggle can make Studio settle an unanchored part a few ulps away.
+	local drag: { [Instance]: boolean } = {}
+	for _, op in ops do
+		local k = op.op
+		local inst = if k == "replace" or k == "move" or k == "pivot" or (k == "set" and ASSEMBLY[op.prop]) then live[op.gid] else nil
+		if inst and not drag[inst] then
+			drag[inst] = true
+			for _, d in inst:GetDescendants() do
+				drag[d] = true
+			end
+		end
+	end
+	-- joint -> it was on (it is off now); `final`: an Enabled set's value, written at the end
+	local wasOn: { [Instance]: boolean } = {}
+	local final: { [Instance]: any } = {}
+	local off: { Instance } = {}
+	local function turnOff(d: Instance)
+		if wasOn[d] then
+			return
+		end
+		local ok, enabled = pcall(function()
+			return (d :: any).Enabled
+		end)
+		if ok and enabled == true and pcall(function()
+			(d :: any).Enabled = false
+		end) then
+			wasOn[d] = true
+			table.insert(off, d)
+		end
+	end
+	local function drags(d: Instance): boolean
+		if drag[d] then
+			return true
+		end
+		local okP, props = pcall(RefWalk.propsOf, d)
+		for _, prop in if okP then props else {} do
+			if JOINT_REFS[prop] then
+				local ok, v = pcall(RefWalk.read, d, prop)
+				if ok and v ~= nil and drag[v] then
+					return true
+				end
+			end
+		end
+		return false
+	end
+	-- the joints go back on (an Enabled set's value instead), still in the same step
+	local function turnOn()
+		for _, d in off do
+			pcall(function()
+				if d:IsDescendantOf(game) then
+					local v = final[d];
+					(d :: any).Enabled = if v == nil then true else v
+				end
+			end)
+		end
+	end
 	-- old instance -> the references to it. Read here, with no yield before the ops, so one
-	-- pointed at it or away while the job yielded counts as it is now.
+	-- pointed at it or away while the job yielded counts as it is now. The same look finds the
+	-- outside joints the ops can drag (without a walk, those stay as they are).
 	local inbound: { [Instance]: { any } } = {}
-	if walk then
+	local okPre, errPre = pcall(function()
+		if next(drag) then
+			for _, d in root:GetDescendants() do
+				if isJoint(d) and drags(d) then
+					turnOff(d)
+				end
+			end
+		end
+		if not walk then
+			return
+		end
+		local targets: { [Instance]: boolean } = {}
 		for _, op in ops do
 			local old = if op.op == "replace" then live[op.gid] else nil
 			if old then
 				inbound[old] = {}
+				targets[old] = true
 			end
 		end
-		for _, x in if next(inbound) then RefWalk.find(walk, inbound) else {} do
+		for d in drag do
+			targets[d] = true
+		end
+		for _, x in if next(targets) then RefWalk.find(walk, targets) else {} do
 			-- the unit's own joints wait for the loop at the end: pointed at a moved replacement
 			-- before the assembly sets, an enabled one drags its other part there
 			local d = x.holder
-			local joint = d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint")
-			if not (joint and d:IsDescendantOf(root)) then
+			local inUnit = d == root or d:IsDescendantOf(root)
+			local joint = isJoint(d)
+			if joint and not inUnit and JOINT_REFS[x.prop] and drag[x.target] and d:IsDescendantOf(game) then
+				turnOff(d)
+			end
+			if inbound[x.target] and not (joint and inUnit) then
 				table.insert(inbound[x.target], x)
 			end
 		end
+	end)
+	if not okPre then
+		turnOn()
+		error(errPre, 0)
 	end
 	local function track(i: Instance)
 		eachOwnInstance(i, function(d)
@@ -2649,14 +2897,19 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			end
 		end)
 	end
+	-- a joint turned off above reads as it was
+	local function read(inst: Instance, prop: string): any
+		if prop == "Enabled" and wasOn[inst] then
+			return true
+		end
+		return (inst :: any)[prop]
+	end
 	local function setOne(op: any): string?
 		local inst = live[op.gid]
 		if not inst then
 			return "not in " .. here .. "'s unit"
 		end
-		local okRead, cur = pcall(function()
-			return (inst :: any)[op.prop]
-		end)
+		local okRead, cur = pcall(read, inst, op.prop)
 		if not okRead then
 			return "can't read " .. op.prop
 		end
@@ -2666,7 +2919,50 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		end
 		return nil
 	end
-	local function one(op: any): string?
+	-- A plain set's, attr's or tags' compare-and-swap. "skip" (plain set and attr only): the
+	-- place doesn't hold what the plan read, but already holds what the op writes.
+	local function checkOne(op: any): (string?, boolean?)
+		local inst = live[op.gid]
+		if not inst then
+			return "not in " .. here .. "'s unit"
+		end
+		local cur, why
+		if op.op == "set" then
+			why = setOne(op)
+			if why then
+				cur = read(inst, op.prop)
+			end
+		elseif op.op == "attr" then
+			cur = inst:GetAttribute(op.name)
+			if op.expect == nil then
+				if cur ~= nil then
+					why = "attribute " .. op.name .. " was added in " .. here .. " meanwhile"
+				end
+			elseif not sameAs(cur, op.expect, decodeValue(op.expect, live)) then
+				why = "attribute " .. op.name .. " changed in " .. here .. " meanwhile"
+			end
+		else
+			local tags = inst:GetTags()
+			table.sort(tags)
+			if table.concat(tags, "\0") ~= table.concat(op.expect or {}, "\0") then
+				return "tags changed in " .. here .. " meanwhile"
+			end
+			return nil
+		end
+		if why and why ~= "can't read " .. tostring(op.prop) then
+			local there
+			if op.value == nil then
+				there = cur == nil
+			else
+				there = sameAs(cur, op.value, decodeValue(op.value, live))
+			end
+			if there then
+				return nil, true
+			end
+		end
+		return why
+	end
+	local function one(op: any): (string?, string?)
 		local kind = op.op
 		local inst = live[op.gid]
 		if kind == "pair" then
@@ -2703,6 +2999,14 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			if not c then
 				return "can't clone it (not Archivable)"
 			end
+			-- off until the end, like the place's own (its references are the file's until then)
+			local all = c:GetDescendants()
+			table.insert(all, c)
+			for _, d in all do
+				if isJoint(d) then
+					turnOff(d)
+				end
+			end
 			c.Parent = parent
 			track(c)
 		elseif not inst then
@@ -2728,6 +3032,9 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			for _, c in new:GetChildren() do
 				c:Destroy()
 			end
+			if isJoint(new) then
+				turnOff(new)
+			end
 			new.Parent = inst.Parent
 			for _, c in inst:GetChildren() do
 				c.Parent = new
@@ -2743,29 +3050,22 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 			inst:Destroy()
 			live[op.gid] = new
 		elseif kind == "set" then
-			local why = setOne(op)
-			if why then
-				return why
-			end
-			local v = decodeValue(op.value, live);
-			(inst :: any)[op.prop] = v
-		elseif kind == "attr" then
-			local cur = inst:GetAttribute(op.name)
-			if op.expect == nil then
-				if cur ~= nil then
-					return "attribute " .. op.name .. " was added in " .. here .. " meanwhile"
+			-- set, attr, tags: checkOne checked the expect before any of them was written
+			local v = decodeValue(op.value, live)
+			if op.prop == "Enabled" and (wasOn[inst] or (v == true and isJoint(inst))) then
+				-- written when the joints go back on: turned on now, a joint main turns on would
+				-- drag its parts through the writes that follow
+				if not wasOn[inst] and final[inst] == nil then
+					table.insert(off, inst)
 				end
-			elseif not sameAs(cur, op.expect, decodeValue(op.expect, live)) then
-				return "attribute " .. op.name .. " changed in " .. here .. " meanwhile"
+				final[inst] = v
+			else
+				(inst :: any)[op.prop] = v
 			end
+		elseif kind == "attr" then
 			inst:SetAttribute(op.name, decodeValue(op.value, live))
 		elseif kind == "tags" then
 			local cur = inst:GetTags()
-			table.sort(cur)
-			local want = op.expect or {}
-			if table.concat(cur, "\0") ~= table.concat(want, "\0") then
-				return "tags changed in " .. here .. " meanwhile"
-			end
 			local keep = {}
 			for _, t in op.value do
 				keep[t] = true
@@ -2780,6 +3080,8 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 					inst:AddTag(t)
 				end
 			end
+		elseif kind == "order" then
+			return orderChildren(inst, op)
 		elseif kind == "delete" then
 			if inst.ClassName ~= op.class or inst.Name ~= op.name or gidOf(inst.Parent) ~= op.parent then
 				return "changed in " .. here .. " meanwhile"
@@ -2805,29 +3107,68 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 		end
 		return nil
 	end
+	-- `skipped`: done by leaving things as they are on purpose (an order op), and why
 	local function run(i: number, op: any)
-		local ok, why = pcall(one, op)
+		local ok, why, skipped = pcall(one, op)
 		if not ok then
 			why = "error: " .. cleanMessage(why)
 		end
-		results[i] = if why then { ok = false, reason = why } else { ok = true }
+		results[i] = if why then { ok = false, reason = why } else { ok = true, skipped = skipped }
 	end
-	local assembly, deletes = {}, {}
+	local assembly, deletes, plain, orders = {}, {}, {}, {}
 	for i, op in ops do
 		if op.op == "pivot" or (op.op == "set" and ASSEMBLY[op.prop]) then
 			table.insert(assembly, i)
 		elseif op.op == "delete" then
 			table.insert(deletes, i)
+		elseif op.op == "order" then
+			table.insert(orders, i)
+		elseif op.op == "set" or op.op == "attr" or op.op == "tags" then
+			table.insert(plain, i)
 		else
 			run(i, op)
 		end
 	end
+	-- Every set, attr, tags and assembly expect is checked before any of them is written, with no
+	-- yield until the writes are done. A value one of these writes changes as Studio's own side
+	-- effect (TextScaled = true sets TextWrapped) isn't taken for a person's edit, and a person's
+	-- edit is still caught: the checks read the state the plan judged against.
+	local failed: { [number]: string } = {}
+	local skip: { [number]: boolean } = {}
+	for _, i in plain do
+		local ok, why, there = pcall(checkOne, ops[i])
+		if not ok then
+			failed[i] = "error: " .. cleanMessage(why)
+		elseif why then
+			failed[i] = why
+		elseif there then
+			skip[i] = true
+		end
+	end
+	-- an assembly op never skips: a pivot also moves what was generated, and a pivot already at
+	-- its target doesn't mean those are
+	for _, i in assembly do
+		local ok, why = pcall(setOne, ops[i])
+		if not ok then
+			failed[i] = "error: " .. cleanMessage(why)
+		elseif why then
+			failed[i] = why
+		end
+	end
+	for _, i in plain do
+		if failed[i] then
+			results[i] = { ok = false, reason = failed[i] }
+		elseif skip[i] then
+			results[i] = { ok = true }
+		else
+			run(i, ops[i])
+		end
+	end
 	if #assembly > 0 then
-		-- check every expect first; write all or none, with the unit's joints off meanwhile
+		-- write all or none (the joints they can drag are off)
 		local why = nil
 		for _, i in assembly do
-			local ok, w = pcall(setOne, ops[i])
-			why = why or (if ok then w else "error: " .. cleanMessage(w))
+			why = why or failed[i]
 		end
 		local writes: { [number]: { any } } = {}
 		for _, i in if why then {} else assembly do
@@ -2843,18 +3184,6 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 				results[i] = { ok = false, reason = "assembly group not written: " .. why }
 			end
 		else
-			local off = {}
-			for _, d in root:GetDescendants() do
-				if d:IsA("JointInstance") or d:IsA("WeldConstraint") or d:IsA("RigidConstraint") then
-					local okE, enabled = pcall(function()
-						return (d :: any).Enabled
-					end)
-					if okE and enabled then
-						(d :: any).Enabled = false
-						table.insert(off, d)
-					end
-				end
-			end
 			for _, i in assembly do
 				local ok, err = pcall(function()
 					for _, w in writes[i] do
@@ -2863,29 +3192,37 @@ local function applyWorldOps(root: Instance, ops: { any }, ours: Instance?, shar
 				end)
 				results[i] = if ok then { ok = true } else { ok = false, reason = "error: " .. cleanMessage(err) }
 			end
-			for _, d in off do
-				(d :: any).Enabled = true
-			end
 		end
 	end
 	for _, i in deletes do
 		run(i, ops[i])
 	end
+	-- main's child order, after everything that moves children (a replace or insert puts its
+	-- instance last)
+	for _, i in orders do
+		run(i, ops[i])
+	end
 	-- references still pointing at the file's instances or at replaced ones
-	local all = root:GetDescendants()
-	table.insert(all, root)
-	for _, d in all do
-		for _, prop in REF_PROPS do
-			pcall(function()
-				local v = (d :: any)[prop]
-				if typeof(v) == "Instance" and not v:IsDescendantOf(game) then
-					local target = live[gidOf(v) or ""]
-					if target then
-						(d :: any)[prop] = target
+	local okRefs, errRefs = pcall(function()
+		local all = root:GetDescendants()
+		table.insert(all, root)
+		for _, d in all do
+			for _, prop in REF_PROPS do
+				pcall(function()
+					local v = (d :: any)[prop]
+					if typeof(v) == "Instance" and not v:IsDescendantOf(game) then
+						local target = live[gidOf(v) or ""]
+						if target then
+							(d :: any)[prop] = target
+						end
 					end
-				end
-			end)
+				end)
+			end
 		end
+	end)
+	turnOn()
+	if not okRefs then
+		error(errRefs, 0)
 	end
 	return results
 end
@@ -3232,7 +3569,37 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 			error("unit " .. u.id .. " changed in " .. where .. " since gate read it; run the command again", 0)
 		end
 		st.written = true
-		r.results = applyWorldOps(root :: Instance, u.ops or {}, ours, shared, st.refs and st.refs.walk)
+		-- `afterRefs`: an attribute removal on a model whose Generator this land re-points. Run
+		-- now, the old generator would put the attribute back, so it waits for pointUnit. Its
+		-- result slot says so until then (results stay one per op, in the plan's order).
+		local all = u.ops or {}
+		local first, late = {}, {}
+		for i, op in all do
+			if type(op) == "table" and op.afterRefs == true then
+				table.insert(late, i)
+			else
+				table.insert(first, i)
+			end
+		end
+		if #late == 0 then
+			r.results = applyWorldOps(root :: Instance, all, ours, shared, st.refs and st.refs.walk)
+		else
+			local ops = {}
+			for _, i in first do
+				table.insert(ops, all[i])
+			end
+			local res = applyWorldOps(root :: Instance, ops, ours, shared, st.refs and st.refs.walk)
+			-- (filled in order, so it encodes as a JSON array)
+			local at = {}
+			for n, i in first do
+				at[i] = res[n]
+			end
+			r.results = {}
+			for i = 1, #all do
+				table.insert(r.results, at[i] or { ok = false, late = true, reason = "held until the references were pointed, and not run" })
+			end
+			st.late = late
+		end
 		if ours then
 			ours:Destroy()
 		end
@@ -3250,22 +3617,57 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 	return r
 end
 
--- The second half: references pointed again (apply), the unit serialized and uploaded, stamped
--- (copies).
-local function finishUnit(forSession: string, job: number, kind: string, u: any, shared: boolean, st: any, r: { [string]: any })
+-- The second half of an apply, part one: joints and references pointed again, then the removals
+-- held for after them (`st.late`, see worldUnit), each through the same compare-and-swap. A held
+-- removal runs only on a model whose Generator now points where the land meant it to (a person
+-- re-pointed it, or the module is missing: left, and reported failed).
+local function pointUnit(u: any, shared: boolean, st: any, r: { [string]: any })
 	local root = st.root :: Instance
-	if kind == "apply" then
-		-- joints first: an inserted instance comes without its joints across the unit's edge
-		local warnings = if st.refsOnly then {} else restoreJoints(root, u.joints)
-		local pointWarnings, contended = pointRefs(root, u.refs, st.refsOnly)
-		for _, w in pointWarnings do
-			table.insert(warnings, w)
+	-- joints first: an inserted instance comes without its joints across the unit's edge
+	local warnings = if st.refsOnly then {} else restoreJoints(root, u.joints)
+	local pointWarnings, contended = pointRefs(root, u.refs, st.refsOnly)
+	for _, w in pointWarnings do
+		table.insert(warnings, w)
+	end
+	r.refWarnings = warnings
+	if #contended > 0 then
+		r.refsContended = contended
+	end
+	if not st.late then
+		return
+	end
+	local live = byGid(root)
+	local run, runAt = {}, {}
+	for _, i in st.late do
+		local op = u.ops[i]
+		local target, holder = nil, live[tostring(op.gid)]
+		for _, x in if type(u.refs) == "table" then u.refs else {} do
+			if x.instance == op.gid and x.property == "Generator" and x.target ~= nil then
+				target = resolveUnitPath(tostring(x.target))
+			end
 		end
-		r.refWarnings = warnings
-		if #contended > 0 then
-			r.refsContended = contended
+		local okRead, cur = pcall(function()
+			return (holder :: any).Generator
+		end)
+		if holder and target and okRead and cur == target then
+			table.insert(run, op)
+			table.insert(runAt, i)
+		else
+			r.results[i] = { ok = false, late = true, reason = "its Generator isn't where this land pointed it, so attribute " .. tostring(op.name) .. " was left" }
 		end
 	end
+	if #run > 0 then
+		local res = applyWorldOps(root, run, nil, shared, nil)
+		for n, i in runAt do
+			local x = res[n] or { ok = false, reason = "no result" }
+			r.results[i] = { ok = x.ok, reason = x.reason, late = true }
+		end
+	end
+end
+
+-- The second half, part two: the unit serialized and uploaded, stamped (copies).
+local function finishUnit(forSession: string, job: number, kind: string, u: any, shared: boolean, st: any, r: { [string]: any })
+	local root = st.root :: Instance
 	if st.refsOnly then
 		return
 	end
@@ -3275,7 +3677,7 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 	end
 	if shared then
 		-- what this plugin can do that an older one can't (src/world/land.rs PIVOT_FEATURE)
-		r.features = { "pivot" }
+		r.features = { "pivot", "order" }
 		-- the outside references the place holds now: a land stamps them, and the next one
 		-- compares (they serialize as nil, so the fingerprint can't see a person re-point one)
 		local _, insts = scan(root)
@@ -3489,8 +3891,8 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 		end
 		-- a land waits the settle time before reading back what it wrote (design 5.6: a value
 		-- someone else's write replaced meanwhile is `contended`)
+		local settle = 0
 		if shared and kind == "apply" then
-			local settle = 0
 			for _, u in units do
 				if type(u.settle) == "number" then
 					settle = math.max(settle, math.min(u.settle, 10))
@@ -3500,7 +3902,27 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 				task.wait(settle)
 			end
 		end
-		-- ... then references (into units written above too) and serializations
+		-- ... then references (into units written above too) and the removals held for after them
+		if kind == "apply" then
+			local late = false
+			for k, u in units do
+				local st = states[k]
+				if st.root then
+					local ok, err = pcall(pointUnit, u, shared, st, results[k])
+					if not ok then
+						results[k] = failed(u, st, err)
+						st.root = nil
+					end
+					late = late or st.late ~= nil
+				end
+			end
+			-- removals held for after the references: the settle again, so a value put back
+			-- meanwhile reads back as `contended`, not stamped as gone
+			if late and settle > 0 then
+				task.wait(settle)
+			end
+		end
+		-- ... then serializations
 		for k, u in units do
 			local st = states[k]
 			if st.root then
