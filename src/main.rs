@@ -2144,18 +2144,34 @@ fn land(a: &LandArgs) {
     // The shared remote's copy of the ref (a `git log` of lands): pushed with a lease against
     // what it held before this land, so a racing update there is refused, not overwritten.
     if let Some((remote, Ok(expected))) = &remote_before {
-        let pushed = gate::land::push_landed(&repo.here, remote, place, &main, expected.as_deref());
+        let mut pushed = gate::land::push_landed(&repo.here, remote, place, &main, expected.as_deref());
+        // Refused because a land this one waited for (on the place's lease) pushed its own
+        // commit meanwhile: when the remote now holds just the commit this land was recorded on
+        // top of, that's no race. Push once more, with the lease against that commit.
+        let mut now_holds: Option<String> = None;
+        let mut lease_used = expected.clone();
+        if let (gate::land::RefPush::Refused(_), Some(p)) = (&pushed, previous.as_ref()) {
+            if let Ok(Some(now)) = gate::land::remote_landed(&repo.here, remote, place) {
+                if now == p.sha {
+                    merged["refPush"]["retriedAgainst"] = json!(now);
+                    pushed = gate::land::push_landed(&repo.here, remote, place, &main, Some(&now));
+                    lease_used = Some(now.clone());
+                }
+                now_holds = Some(now);
+            }
+        }
         merged["refPush"]["state"] = json!(pushed.word());
         let w = match &pushed {
             gate::land::RefPush::Pushed => None,
             gate::land::RefPush::Refused(_) => Some(format!(
-                "landed, but {} on remote {remote} changed during this land (it held {} before), so gate left it as it is: another land or a person moved it. The place's record is what counts; check who landed with gate status",
+                "landed, but {} on remote {remote} changed during this land (it held {} before{}), so gate left it as it is: another land or a person moved it. The place's record is what counts; check who landed with gate status",
                 gate::land::landed_ref(place),
-                expected.as_deref().map(short).unwrap_or_else(|| "nothing".into())
+                expected.as_deref().map(short).unwrap_or_else(|| "nothing".into()),
+                now_holds.as_deref().map(|n| format!(", {} now", short(n))).unwrap_or_default()
             )),
             gate::land::RefPush::Failed(e) => Some(format!(
                 "landed, but couldn't push {r} to remote {remote} ({e}); the place's record is what counts. To share it, once the remote is reachable: git push --force-with-lease={r}:{} {remote} {}:{r}",
-                expected.as_deref().unwrap_or(""),
+                lease_used.as_deref().unwrap_or(""),
                 main,
                 r = gate::land::landed_ref(place)
             )),

@@ -418,23 +418,11 @@ pub fn fetch_remotes(dir: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Whether a git config file may define a remote: a `[remote` section, or an `[include`
-/// (`[includeIf`) that could bring one. False lets `ref_remote` skip its git run.
-fn config_may_have_remote(config: &str) -> bool {
-    config.lines().any(|l| {
-        let l = l.trim_start().to_ascii_lowercase();
-        l.starts_with("[remote") || l.starts_with("[include")
-    })
-}
-
 /// The remote a land shares `landed_ref` with: `origin`, else the repo's only remote. None when
 /// the repo has no remote (or several and none is `origin`): then a land stays off the network.
-/// A repo config with no remote section answers without running git.
+/// Always asks `git remote`: a remote may come from the global, system or worktree config, not
+/// only the repo's own `config`.
 pub fn ref_remote(repo: &Repo) -> Result<Option<String>, String> {
-    let config = std::fs::read_to_string(repo.common.join("config")).unwrap_or_default();
-    if !config.is_empty() && !config_may_have_remote(&config) {
-        return Ok(None);
-    }
     let list = git(&repo.here, &["remote"])?;
     let names: Vec<&str> = list.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     Ok(match names.as_slice() {
@@ -733,14 +721,6 @@ mod tests {
         assert!(!pure(&["rev-parse", "--is-shallow-repository"]));
         // blobs (world units, up to MBs) are read about once per land: not kept
         assert!(!pure(&["cat-file", "blob", c]));
-    }
-
-    #[test]
-    fn only_a_config_with_a_remote_or_include_section_asks_git_for_remotes() {
-        assert!(!config_may_have_remote("[core]\n\tbare = false\n[user]\n\tname = t\n"));
-        assert!(config_may_have_remote("[core]\n[remote \"origin\"]\n\turl = x\n"));
-        assert!(config_may_have_remote("  [Remote \"x\"]\n"));
-        assert!(config_may_have_remote("[includeIf \"gitdir:x\"]\n\tpath = y\n"));
     }
 
     #[test]
