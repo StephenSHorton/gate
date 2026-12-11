@@ -2793,7 +2793,7 @@ fn world_lighting_sky_occupied_by_unmanaged_refuses() {
             .with_name("Sky")
             .with_property("StarCount", stars)
             .with_property("CelestialBodiesShown", true)
-            .with_property("SkyboxBk", rbx_dom_weak::types::ContentId::from(back))
+            .with_property("SkyboxBackContent", rbx_dom_weak::types::Content::from_uri(back))
     };
     let (repo, r, _copy, _pa, v) = owned_lighting(&home, sky(3000, "rbxassetid://1"), "Lighting.Sky");
     assert_eq!((v["unit"]["id"].as_str(), v["unit"]["class"].as_str()), (Some("sky"), Some("Sky")), "{v}");

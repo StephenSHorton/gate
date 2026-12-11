@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn lighting_children_properties_are_settable_and_encode() {
         let classes = ["Atmosphere", "Sky", "ColorCorrectionEffect", "BloomEffect", "SunRaysEffect", "BlurEffect", "DepthOfFieldEffect"];
-        let mut missing = vec![];
+        let (mut missing, mut checked) = (vec![], vec![]);
         for class in classes {
             let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
             let root = dom.root_ref();
@@ -290,11 +290,13 @@ mod tests {
             rbx_binary::to_writer(&mut bytes, &dom, &[r]).unwrap();
             let tree = Tree::read(&bytes).unwrap();
             assert!(tree.opaque.is_empty(), "{class}: undecoded chunks {:?}", tree.opaque);
-            let props = &tree.nodes[0].props;
-            assert!(props.len() > 2, "{class}: only {props:?}");
             // Instance's own (UniqueId, HistoryId, ...) are every class's, Parts' too
             let base = &d.classes["Instance"].properties;
-            for (k, v) in props.iter().filter(|(k, _)| !base.contains_key(k.as_str())) {
+            let own: Vec<(&String, &Variant)> = tree.nodes[0].props.iter().filter(|(k, _)| !base.contains_key(k.as_str())).collect();
+            let known = ["Density", "SkyboxBackContent", "TintColor", "Threshold", "Spread", "Size", "FocusDistance"];
+            assert!(own.iter().any(|(k, _)| known.contains(&k.as_str())), "{class}: none of its own read back: {own:?}");
+            for (k, v) in own {
+                checked.push(format!("{class}.{k}"));
                 match settable(class, k) {
                     None => missing.push(format!("{class}.{k}: not settable")),
                     Some(e) => {
@@ -307,5 +309,6 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "{missing:#?}");
+        assert!(checked.len() >= 30, "{checked:?}");
     }
 }
