@@ -259,3 +259,53 @@ pub fn decode(tv: &Value, like: Option<&Variant>, resolve: &dyn Fn(&str) -> Opti
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    /// Every property of their own the lighting look's classes serialize with is one a plugin
+    /// can set, and encodes: else a change to it, on a unit's root,
+    /// falls to `replace`, which a land refuses without `--replace` (W6 lighting units).
+    #[test]
+    fn lighting_children_properties_are_settable_and_encode() {
+        let classes = ["Atmosphere", "Sky", "ColorCorrectionEffect", "BloomEffect", "SunRaysEffect", "BlurEffect", "DepthOfFieldEffect"];
+        let mut missing = vec![];
+        for class in classes {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let root = dom.root_ref();
+            // as Studio writes it: every serialized property, here at its default
+            let d = db();
+            let mut b = InstanceBuilder::new(class).with_name(class);
+            for cls in d.superclasses_iter(&d.classes[class]) {
+                for (k, v) in &cls.default_properties {
+                    if !b.has_property(&**k as &str) {
+                        b = b.with_property(&**k as &str, v.clone());
+                    }
+                }
+            }
+            let r = dom.insert(root, b);
+            let mut bytes = vec![];
+            rbx_binary::to_writer(&mut bytes, &dom, &[r]).unwrap();
+            let tree = Tree::read(&bytes).unwrap();
+            assert!(tree.opaque.is_empty(), "{class}: undecoded chunks {:?}", tree.opaque);
+            let props = &tree.nodes[0].props;
+            assert!(props.len() > 2, "{class}: only {props:?}");
+            // Instance's own (UniqueId, HistoryId, ...) are every class's, Parts' too
+            let base = &d.classes["Instance"].properties;
+            for (k, v) in props.iter().filter(|(k, _)| !base.contains_key(k.as_str())) {
+                match settable(class, k) {
+                    None => missing.push(format!("{class}.{k}: not settable")),
+                    Some(e) => {
+                        let e = e.or_else(|| crate::world::text::enum_of(class, k));
+                        if encode(v, &tree, e).is_none() {
+                            missing.push(format!("{class}.{k}: {v:?} doesn't encode"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+}
