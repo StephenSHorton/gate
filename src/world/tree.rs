@@ -16,7 +16,7 @@
 
 use super::rbxm::{self, PropChunk};
 use super::{GATE_ID, GATE_UNIT};
-use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::types::{CFrame, Ref, Variant, Vector3};
 use rbx_reflection::{PropertyKind, PropertySerialization, ReflectionDatabase};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -283,17 +283,42 @@ impl Tree {
     /// derived subtrees (or in packing) have the same fingerprint. It is what a land stamps and
     /// compares, never the bytes.
     pub fn fingerprint(&self) -> String {
-        self.digest(true)
+        self.digest(true, false)
     }
 
     /// Whether two units hold the same: as the fingerprints say, the engine's [`CACHES`] aside.
     /// (Never stored: stamps hold fingerprints.)
     pub fn same_content(&self, other: &Tree) -> bool {
-        self.digest(false) == other.digest(false)
+        self.digest(false, false) == other.digest(false, false)
     }
 
-    /// The hash behind [`fingerprint`](Tree::fingerprint), with or without the [`CACHES`].
-    fn digest(&self, caches: bool) -> String {
+    /// [`same_content`](Tree::same_content) for a compare against what Studio holds (`other`, or
+    /// `self`, is the shared place's serialization, live or read back): an assembly CFrame Studio
+    /// settled a hair away counts as the same ([`same_value_settled`]); everything else exactly.
+    /// Never for git's files against each other.
+    pub fn same_content_settled(&self, other: &Tree) -> bool {
+        if self.digest(false, true) != other.digest(false, true) {
+            return false;
+        }
+        // the same instances (path, class, GateId) with the same keys, in the same order, and
+        // every value but the settled CFrames the same: compare those, which the digest left out
+        fn outside(t: &Tree) -> Vec<&Node> {
+            t.nodes.iter().filter(|n| !n.derived).collect()
+        }
+        let (na, nb) = (outside(self), outside(other));
+        na.len() == nb.len()
+            && na.iter().zip(&nb).all(|(a, b)| {
+                a.props
+                    .iter()
+                    .filter(|(k, _)| SETTLED_CFRAMES.contains(&k.as_str()))
+                    .all(|(k, v)| same_value_settled(k, Some(v), self, b.props.get(k), other))
+            })
+    }
+
+    /// The hash behind [`fingerprint`](Tree::fingerprint), with or without the [`CACHES`]. With
+    /// `settle`, a [`SETTLED_CFRAMES`] property holding a CFrame is in it by its name only, for
+    /// [`same_content_settled`](Tree::same_content_settled) to compare its value with tolerance.
+    fn digest(&self, caches: bool, settle: bool) -> String {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         let mut line = |s: String| {
@@ -310,6 +335,10 @@ impl Tree {
             }
             line(format!("node {:?} {:?} {:?}", self.path(i), n.class, n.gid));
             for (k, v) in n.props.iter().filter(|(k, _)| caches || !is_cache(k)) {
+                if settle && SETTLED_CFRAMES.contains(&k.as_str()) && matches!(v, Variant::CFrame(_) | Variant::OptionalCFrame(Some(_))) {
+                    line(format!("p {k:?} settled"));
+                    continue;
+                }
                 line(format!("p {k:?} {}", value(v)));
             }
             for (k, v) in &n.attrs {
@@ -347,6 +376,8 @@ impl Tree {
 }
 
 /// Whether two values (of `ta` and `tb`) are the same: exactly, references by their target.
+/// Every compare of git's files with each other (diffs, base against main) uses this; only
+/// compares against what Studio holds use [`same_value_settled`].
 pub fn same_value(a: Option<&Variant>, ta: &Tree, b: Option<&Variant>, tb: &Tree) -> bool {
     match (a, b) {
         (Some(Variant::Ref(x)), Some(Variant::Ref(y))) => ta.ref_key(x) == tb.ref_key(y),
@@ -356,11 +387,49 @@ pub fn same_value(a: Option<&Variant>, ta: &Tree, b: Option<&Variant>, tb: &Tree
     }
 }
 
+/// Assembly properties whose CFrame Studio may settle a hair away by itself: the engine re-solves
+/// an unanchored part when a `WeldConstraint` is toggled (up to ~2.5e-4 studs, live-121) and
+/// `PivotTo` leaves ulps (W-S1). `WorldPivotData` is how `WorldPivot` serializes, `CFrame0` and
+/// `CFrame1` a `WeldConstraint`'s own.
+pub const SETTLED_CFRAMES: &[&str] = &["CFrame", "C0", "C1", "PivotOffset", "WorldPivotData", "CFrame0", "CFrame1"];
+
+/// How far a settled CFrame may sit from the value it was given and still count as that value:
+/// studs per position component, and per rotation-matrix entry.
+pub const SETTLE_POSITION: f32 = 1e-3;
+pub const SETTLE_ROTATION: f32 = 1e-5;
+
+/// Whether two CFrames are within the settle tolerance of each other (NaN never is).
+pub fn cframes_settled(a: &CFrame, b: &CFrame) -> bool {
+    let near = |x: &Vector3, y: &Vector3, tol: f32| (x.x - y.x).abs() <= tol && (x.y - y.y).abs() <= tol && (x.z - y.z).abs() <= tol;
+    let (oa, ob) = (&a.orientation, &b.orientation);
+    near(&a.position, &b.position, SETTLE_POSITION) && near(&oa.x, &ob.x, SETTLE_ROTATION) && near(&oa.y, &ob.y, SETTLE_ROTATION) && near(&oa.z, &ob.z, SETTLE_ROTATION)
+}
+
+/// [`same_value`], or, for one of the [`SETTLED_CFRAMES`] (`key` is the merge's key: a property
+/// by its canonical name, `@name` for an attribute, which never matches), two CFrames within the
+/// settle tolerance. Only for compares against what Studio holds (the shared place's values in a
+/// land's merge, and its read-back): there engine noise must not read as a person's edit. Never
+/// for git's files against each other: a deliberate small edit in main still lands. Hashes and
+/// fingerprints stay exact.
+pub fn same_value_settled(key: &str, a: Option<&Variant>, ta: &Tree, b: Option<&Variant>, tb: &Tree) -> bool {
+    if same_value(a, ta, b, tb) {
+        return true;
+    }
+    if !SETTLED_CFRAMES.contains(&key) {
+        return false;
+    }
+    match (a, b) {
+        (Some(Variant::CFrame(x)), Some(Variant::CFrame(y))) => cframes_settled(x, y),
+        (Some(Variant::OptionalCFrame(Some(x))), Some(Variant::OptionalCFrame(Some(y)))) => cframes_settled(x, y),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::world::diff::changes;
-    use rbx_dom_weak::types::{Attributes, CFrame, Matrix3, Vector3};
+    use rbx_dom_weak::types::{Attributes, Matrix3};
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
     /// A ProceduralModel unit: a generator ref to a module outside it, a GeneratedFolder holding
@@ -464,5 +533,83 @@ mod tests {
         let d = crate::world::text::dump(&b);
         assert!(d.contains("Shelf.Generated  [GeneratedFolder]  derived: 6 instances"), "{d}");
         assert!(!d.contains("Board"), "{d}");
+    }
+
+    #[test]
+    fn same_content_settled_takes_a_settled_cframe_only() {
+        let a = Tree::read(&unit(3, 0.0, 6.0)).unwrap();
+        let cf = |x: f32| CFrame::new(Vector3::new(10.0 + x, 2.0, -3.0), Matrix3::identity());
+        let with = |k: &str, v: Variant| {
+            let mut t = a.clone();
+            t.nodes[0].props.insert(k.into(), v);
+            t
+        };
+        let (base, settled, moved) = (with("PivotOffset", Variant::CFrame(cf(0.0))), with("PivotOffset", Variant::CFrame(cf(2.5e-4))), with("PivotOffset", Variant::CFrame(cf(0.01))));
+        assert!(!base.same_content(&settled), "same_content stays exact");
+        assert_ne!(base.fingerprint(), settled.fingerprint(), "fingerprints stay exact");
+        assert!(base.same_content_settled(&settled) && settled.same_content_settled(&base));
+        assert!(!base.same_content_settled(&moved));
+        // the OptionalCFrame WorldPivotData too; none against some is a difference
+        let opt = |x: Option<f32>| with("WorldPivotData", Variant::OptionalCFrame(x.map(cf)));
+        assert!(opt(Some(0.0)).same_content_settled(&opt(Some(2.5e-4))));
+        assert!(!opt(Some(0.0)).same_content_settled(&opt(Some(0.01))));
+        assert!(!opt(None).same_content_settled(&opt(Some(0.0))));
+        assert!(opt(None).same_content_settled(&opt(None)));
+        // a CFrame under another key, a Size, an attribute: exact
+        let cache = |x: f32| with("ModelMeshCFrame", Variant::CFrame(cf(x)));
+        assert!(cache(0.0).same_content_settled(&cache(2.5e-4)), "an engine cache is no change at all, as same_content");
+        let other = |x: f32| with("CustomCFrame", Variant::CFrame(cf(x)));
+        assert!(!other(0.0).same_content_settled(&other(2.5e-4)));
+        let size = |x: f32| with("Size", Variant::Vector3(Vector3::new(4.0 + x, 1.0, 2.0)));
+        assert!(!size(0.0).same_content_settled(&size(2.5e-4)));
+        let mut attr = base.clone();
+        attr.nodes[0].attrs.insert("CFrame".into(), Variant::CFrame(cf(0.0)));
+        let mut attr2 = base.clone();
+        attr2.nodes[0].attrs.insert("CFrame".into(), Variant::CFrame(cf(2.5e-4)));
+        assert!(!attr.same_content_settled(&attr2));
+        // a key one side lacks is a difference; derived subtrees still aren't compared
+        assert!(!base.same_content_settled(&a));
+        let regen = Tree::read(&unit(5, 2.0, 6.0)).unwrap();
+        assert!(a.same_content_settled(&regen));
+    }
+
+    #[test]
+    fn same_value_settled_cframe_within_tolerance() {
+        let t = Tree::read(&unit(0, 0.0, 6.0)).unwrap();
+        let at = |x: f32, r: f32| {
+            let mut m = Matrix3::identity();
+            m.x.y = r;
+            CFrame::new(Vector3::new(10.0 + x, 2.0, -3.0), m)
+        };
+        let cf = |x: f32, r: f32| Variant::CFrame(at(x, r));
+        let opt = |x: f32, r: f32| Variant::OptionalCFrame(Some(at(x, r)));
+        let settled = |k: &str, a: &Variant, b: &Variant| same_value_settled(k, Some(a), &t, Some(b), &t);
+        // a weld's re-solve (2.5e-4 studs) and a rotation ulp: the same, for every assembly prop
+        for k in ["CFrame", "C0", "C1", "PivotOffset", "CFrame0", "CFrame1"] {
+            assert!(settled(k, &cf(0.0, 0.0), &cf(2.5e-4, 1e-6)), "{k}");
+            assert!(!same_value(Some(&cf(0.0, 0.0)), &t, Some(&cf(2.5e-4, 1e-6)), &t), "{k}: exact stays exact");
+            // a 0.01 stud move, or a real turn, is an edit
+            assert!(!settled(k, &cf(0.0, 0.0), &cf(0.01, 0.0)), "{k}");
+            assert!(!settled(k, &cf(0.0, 0.0), &cf(0.0, 1e-3)), "{k}");
+        }
+        // WorldPivotData: an OptionalCFrame; none against some is an edit
+        assert!(settled("WorldPivotData", &opt(0.0, 0.0), &opt(2.5e-4, 1e-6)));
+        assert!(!settled("WorldPivotData", &opt(0.0, 0.0), &opt(0.01, 0.0)));
+        assert!(!settled("WorldPivotData", &Variant::OptionalCFrame(None), &opt(0.0, 0.0)));
+        assert!(settled("WorldPivotData", &Variant::OptionalCFrame(None), &Variant::OptionalCFrame(None)));
+        // any other key stays exact: a Size, a CFrame attribute, a CFrame-typed cache
+        let v = |x: f32| Variant::Vector3(Vector3::new(4.0 + x, 1.0, 2.0));
+        assert!(!settled("Size", &v(0.0), &v(2.5e-4)));
+        assert!(settled("Size", &v(0.0), &v(0.0)));
+        assert!(!settled("@CFrame", &cf(0.0, 0.0), &cf(2.5e-4, 0.0)));
+        assert!(!settled("ModelMeshCFrame", &cf(0.0, 0.0), &cf(2.5e-4, 0.0)));
+        // NaN never settles
+        assert!(!settled("CFrame", &cf(f32::NAN, 0.0), &cf(0.0, 0.0)));
+        // the names are the ones the reflection database serializes, as CFrames
+        // (WorldPivotData: decoded as an OptionalCFrame, `a_models_engine_caches_are_no_change`)
+        for prop in ["CFrame", "C0", "C1", "PivotOffset", "CFrame0", "CFrame1", "WorldPivotData"] {
+            let found: Vec<String> = db().classes.values().filter_map(|c| c.properties.get(prop).map(|p| format!("{}.{prop} {:?}", c.name, p.data_type))).collect();
+            assert!(!found.is_empty() && found.iter().all(|f| f.contains("CFrame")), "{prop}: {found:?}");
+        }
     }
 }

@@ -8,6 +8,13 @@
 //! (or attribute, the tag set, the name, the parent) that both changed to different values is a
 //! **conflict**: the land refuses it with three values, before anything is written.
 //!
+//! - **Engine settle noise:** every compare that reads live (base against live, ours against
+//!   live, a replace's or delete's look for live edits, the read-back) takes an assembly CFrame
+//!   (`tree::SETTLED_CFRAMES`) within `tree::SETTLE_POSITION` studs and `tree::SETTLE_ROTATION`
+//!   per rotation entry as the same value: Studio re-solves a welded unanchored part when a joint
+//!   is toggled, and `PivotTo` leaves ulps, and neither is a person's edit. Base against ours
+//!   stays exact (a small edit in main still lands), and so do fingerprints. The cost: a person's
+//!   live edit under that tolerance, on a part this land moves, is overwritten without a clash.
 //! - **New in ours, new in live** (a person's hand-added part that reached the copy): an
 //!   instance new in ours and one without a `GateId` in live, under the same parent, with the
 //!   same `Name` and `ClassName`, unique on both sides, are the same instance added twice
@@ -42,7 +49,7 @@
 //! deleted live.
 
 use super::text::{enum_of, words};
-use super::tree::{is_cache, same_value, Tree, DERIVED};
+use super::tree::{is_cache, same_value, same_value_settled, Tree, DERIVED};
 use super::value::{encode, settable};
 use rbx_dom_weak::types::Variant;
 use serde::Serialize;
@@ -133,12 +140,24 @@ fn key_val<'a>(t: &'a Tree, i: usize, key: &str) -> KeyVal<'a> {
     }
 }
 
+/// Whether key `key` of node `ai` of `a` and node `bi` of `b` hold the same, exactly. For git's
+/// files against each other (base against ours).
 fn same_key(a: &Tree, ai: usize, b: &Tree, bi: usize, key: &str) -> bool {
     match (key_val(a, ai, key), key_val(b, bi, key)) {
         (KeyVal::Prop(x), KeyVal::Prop(y)) => same_value(x, a, y, b),
         (KeyVal::Text(x), KeyVal::Text(y)) => x == y,
         (KeyVal::Tags(x), KeyVal::Tags(y)) => x == y,
         _ => false,
+    }
+}
+
+/// [`same_key`] for a compare against what Studio holds (`b` is the shared place's tree, live or
+/// read back): an assembly CFrame Studio settled a hair away counts as the same
+/// ([`same_value_settled`]). Everything else exactly.
+fn same_key_live(a: &Tree, ai: usize, b: &Tree, bi: usize, key: &str) -> bool {
+    match (key_val(a, ai, key), key_val(b, bi, key)) {
+        (KeyVal::Prop(x), KeyVal::Prop(y)) => same_value_settled(key, x, a, y, b),
+        _ => same_key(a, ai, b, bi, key),
     }
 }
 
@@ -167,8 +186,8 @@ fn keys(a: &Tree, ai: usize, b: &Tree, bi: usize, c: Option<(&Tree, usize)>) -> 
 }
 
 /// What differs between node `ai` of `a` and node `bi` of `b` (parents by `GateId`), in words.
-/// `skip`: keys that don't count.
-fn node_diff(a: &Tree, ai: usize, b: &Tree, bi: usize, opaque: &HashSet<String>, skip: &dyn Fn(&str) -> bool) -> Vec<String> {
+/// `skip`: keys that don't count. `live`: `b` is the shared place's tree ([`same_key_live`]).
+fn node_diff(a: &Tree, ai: usize, b: &Tree, bi: usize, live: bool, opaque: &HashSet<String>, skip: &dyn Fn(&str) -> bool) -> Vec<String> {
     let (x, y) = (&a.nodes[ai], &b.nodes[bi]);
     let path = b.path(bi);
     let mut out = vec![];
@@ -181,7 +200,8 @@ fn node_diff(a: &Tree, ai: usize, b: &Tree, bi: usize, opaque: &HashSet<String>,
         out.push(format!("{path}: moved from {}", x.parent.map(|p| a.path(p)).unwrap_or_default()));
     }
     for k in keys(a, ai, b, bi, None) {
-        if !same_key(a, ai, b, bi, &k) && !skip(&k) {
+        let same = if live { same_key_live(a, ai, b, bi, &k) } else { same_key(a, ai, b, bi, &k) };
+        if !same && !skip(&k) {
             out.push(format!("{path}: {k} {} -> {}", key_words(a, ai, &k), key_words(b, bi, &k)));
         }
     }
@@ -294,12 +314,18 @@ impl Cx<'_> {
         let mut ops: Vec<Value> = vec![];
         let mut written: Vec<(String, String)> = vec![];
         for k in keys(ours, i, live, l, b.map(|b| (base, b))) {
-            let ours_live = same_key(ours, i, live, l, &k);
+            // against live, an assembly CFrame Studio settled a hair away is no one's edit
+            // (same_key_live); base against ours stays exact, so a small edit in main still lands
+            let ours_live_near = same_key_live(ours, i, live, l, &k);
             let (ours_ch, live_ch) = match b {
                 // what the generator added or dropped live is no one's edit: main's value goes
-                Some(b) => (!same_key(base, b, ours, i, &k), !same_key(base, b, live, l, &k) && !self.made_by_generator(b, l, &k)),
-                None => (!ours_live, !ours_live),
+                Some(b) => (!same_key(base, b, ours, i, &k), !same_key_live(base, b, live, l, &k) && !self.made_by_generator(b, l, &k)),
+                None => (!ours_live_near, !ours_live_near),
             };
+            // live holds ours: exactly, or near it after live changed (an earlier land wrote it
+            // and Studio settled it). Near it with live as base left it is main's small edit:
+            // it lands
+            let ours_live = ours_live_near && (live_ch || same_key(ours, i, live, l, &k));
             if !ours_ch {
                 if live_ch {
                     let bw = b.map(|b| key_words(base, b, &k)).unwrap_or_default();
@@ -375,7 +401,7 @@ impl Cx<'_> {
             out.push(format!("{path}: moved from {}", bn.parent.map(|p| base.path(p)).unwrap_or_default()));
         }
         for k in keys(base, b, live, l, Some((ours, i))) {
-            if !same_key(base, b, live, l, &k) && !same_key(ours, i, live, l, &k) && !self.made_by_generator(b, l, &k) {
+            if !same_key_live(base, b, live, l, &k) && !same_key_live(ours, i, live, l, &k) && !self.made_by_generator(b, l, &k) {
                 out.push(format!("{path}: {k} {} -> {}", key_words(base, b, &k), key_words(live, l, &k)));
             }
         }
@@ -542,7 +568,7 @@ pub fn merge_made<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take
             }
             (Some(b), None) => {
                 // deleted live: fine unless ours changed it
-                let changed = node_diff(base, b, ours, i, &cx.opaque_ours, &|_| false);
+                let changed = node_diff(base, b, ours, i, false, &cx.opaque_ours, &|_| false);
                 if !changed.is_empty() {
                     cx.conflict(
                         &mut m,
@@ -585,7 +611,7 @@ pub fn merge_made<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take
                 }
                 Some(xg) => match cx.bb.get(xg) {
                     None => edits.push(format!("{}: added in the shared place", live.path(x))),
-                    Some(&xb) => edits.extend(node_diff(base, xb, live, x, &cx.opaque_live, &|k| cx.made_by_generator(xb, x, k))),
+                    Some(&xb) => edits.extend(node_diff(base, xb, live, x, true, &cx.opaque_live, &|k| cx.made_by_generator(xb, x, k))),
                 },
             }
             stack.extend(live.nodes[x].children.iter().copied());
@@ -902,14 +928,15 @@ fn plan_order_simple(cx: &Cx, m: &mut Merge) -> Vec<Value> {
 }
 
 /// Values a land wrote that read back otherwise after the settle wait (someone else's write
-/// won): `(gid, key, path, ours, now)`. `now` is the settled serialization.
+/// won): `(gid, key, path, ours, now)`. `now` is the settled serialization; an assembly CFrame
+/// Studio settled a hair away from what was written reads back as written ([`same_key_live`]).
 pub fn read_back(ours: &Tree, now: &Tree, written: &[(String, String)]) -> Vec<(String, String, String, String, String)> {
     let (ob, nb) = (ours.by_gid(), now.by_gid());
     let mut out = vec![];
     for (g, k) in written {
         let Some(&i) = ob.get(g.as_str()) else { continue };
         match nb.get(g.as_str()) {
-            Some(&j) if same_key(ours, i, now, j, k) => {}
+            Some(&j) if same_key_live(ours, i, now, j, k) => {}
             Some(&j) => out.push((g.clone(), k.clone(), now.path(j), key_words(ours, i, k), key_words(now, j, k))),
             None => out.push((g.clone(), k.clone(), ours.path(i), key_words(ours, i, k), "(the instance is gone)".into())),
         }
@@ -1586,6 +1613,92 @@ mod tests {
         let m = merge(&base, &ours, &base, &none);
         assert_eq!(orders(&m), vec![("m".to_string(), json!(["b", "a", "c", "d"]), json!(["a", "b", "c", "d"]))]);
         // ... and live already in main's order: none
+        assert!(merge(&base, &ours, &ours, &none).ops.is_empty());
+    }
+
+    /// `t` with part `g`'s CFrame moved `dx` studs along x (and its first rotation row's y entry
+    /// set to `r`).
+    fn moved(t: &Tree, g: &str, dx: f32, r: f32) -> Tree {
+        let mut t = t.clone();
+        let i = t.by_gid()[g];
+        let Some(Variant::CFrame(c)) = t.nodes[i].props.get("CFrame").cloned() else { panic!("{g} has no CFrame") };
+        let mut m = c.orientation;
+        m.x.y = r;
+        t.nodes[i].props.insert("CFrame".into(), Variant::CFrame(CFrame::new(Vector3::new(c.position.x + dx, c.position.y, c.position.z), m)));
+        t
+    }
+
+    fn sets_of(m: &Merge) -> Vec<(String, String)> {
+        m.ops.iter().filter(|o| o["op"] == "set").map(|o| (o["gid"].as_str().unwrap_or("").to_string(), o["prop"].as_str().unwrap_or("").to_string())).collect()
+    }
+
+    #[test]
+    fn read_back_ignores_weld_drift() {
+        let ours = unit(&[("A", "a", 1), ("B", "b", 2)]);
+        let written = vec![("a".to_string(), "CFrame".to_string())];
+        // Studio settled the written CFrame 2.5e-4 studs (and a rotation ulp) away: as written
+        let now = moved(&ours, "a", 2.5e-4, 1e-6);
+        assert!(read_back(&ours, &now, &written).is_empty(), "{:?}", read_back(&ours, &now, &written));
+        // someone else's write (0.01 studs) is still contended
+        let now = moved(&ours, "a", 0.01, 0.0);
+        let lost = read_back(&ours, &now, &written);
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert_eq!((lost[0].0.as_str(), lost[0].1.as_str()), ("a", "CFrame"));
+        // other keys read back exactly
+        let mut now = ours.clone();
+        let j = now.by_gid()["b"];
+        now.nodes[j].props.insert("Color".into(), Variant::Color3uint8(Color3uint8::new(3, 0, 0)));
+        assert_eq!(read_back(&ours, &now, &[("b".to_string(), "Color".to_string())]).len(), 1);
+    }
+
+    #[test]
+    fn merge_drifted_live_is_not_kept_or_clash() {
+        let base = unit(&[("A", "a", 1), ("B", "b", 2)]);
+        let live = moved(&base, "a", 2.5e-4, 1e-6);
+        // main left A alone: nothing to write, and the drift isn't a person's edit to keep
+        let m = merge(&base, &base, &live, &none);
+        assert!(m.ops.is_empty() && m.kept.is_empty() && m.conflicts.is_empty(), "{:?} {:?} {:?}", m.ops, m.kept, m.conflicts);
+        // main moved A 5 studs: one set, expecting live's drifted value, no clash
+        let ours = moved(&base, "a", 5.0, 0.0);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty() && m.kept.is_empty(), "{:?} {:?}", m.conflicts, m.kept);
+        assert_eq!(sets_of(&m), vec![("a".to_string(), "CFrame".to_string())], "{:?}", m.ops);
+        assert_eq!(m.written, vec![("a".to_string(), "CFrame".to_string())]);
+        let la = live.by_gid()["a"];
+        assert_eq!(m.ops[0]["expect"], encode(&live.nodes[la].props["CFrame"], &live, None).unwrap());
+        // an earlier land wrote main's move and Studio settled it (its old stamp kept): live
+        // holds main's value, no op and no clash
+        let live = moved(&ours, "a", 2.5e-4, 1e-6);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.ops.is_empty() && m.conflicts.is_empty(), "{:?} {:?}", m.ops, m.conflicts);
+        // a person's real move (0.01 studs) is still kept, and clashes with main's
+        let live = moved(&base, "a", 0.01, 0.0);
+        assert_eq!(merge(&base, &base, &live, &none).kept.len(), 1);
+        let m = merge(&base, &ours, &live, &none);
+        assert_eq!(m.conflicts.len(), 1, "{:?}", m.conflicts);
+        assert_eq!(m.conflicts[0].prop.as_deref(), Some("CFrame"));
+        // main deletes a drifted part: deleted, not refused as edited live
+        let ours = unit(&[("B", "b", 2)]);
+        let live = moved(&base, "a", 2.5e-4, 1e-6);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert!(m.ops.iter().any(|o| o["op"] == "delete" && o["gid"] == "a"), "{:?}", m.ops);
+    }
+
+    #[test]
+    fn merge_tiny_ours_edit_still_lands() {
+        let base = unit(&[("A", "a", 1)]);
+        // main nudged A 5e-4 studs (under the settle tolerance): base against main is exact
+        let ours = moved(&base, "a", 5e-4, 0.0);
+        let m = merge(&base, &ours, &base, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(sets_of(&m), vec![("a".to_string(), "CFrame".to_string())], "{:?}", m.ops);
+        // ... also over a live that drifted toward it
+        let live = moved(&base, "a", 2.5e-4, 0.0);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(sets_of(&m), vec![("a".to_string(), "CFrame".to_string())], "{:?}", m.ops);
+        // ... but not when live holds it exactly
         assert!(merge(&base, &ours, &ours, &none).ops.is_empty());
     }
 }

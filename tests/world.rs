@@ -2758,6 +2758,44 @@ fn edits_racing_a_land_are_never_stamped_as_gates() {
 }
 
 #[test]
+fn a_cframe_studio_settled_is_no_edit_in_a_whole_land() {
+    let home = temp_home("land-settled");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    // the Sign's CFrame, `dx` studs along x from main's [0, 4, 0]
+    let sign_at = |dx: f32| Variant::CFrame(CFrame::new(Vector3::new(dx, 4.0, 0.0), Matrix3::identity()));
+    // main's file, pasted by hand (no stamp), with the Sign 0.01 studs away: it differs
+    {
+        let mut p = shared.lock().unwrap();
+        paste(&mut p, &repo, "shelf", "Workspace");
+        p.set("Workspace.Shelf.Sign", "CFrame", sign_at(0.01));
+    }
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(unit_state(&v, "shelf")["error"].as_str().unwrap().contains("no land of this repo"), "{v}");
+    // ... settled 2.5e-4 studs away: already there, not "differs from main's file"
+    shared.lock().unwrap().set("Workspace.Shelf.Sign", "CFrame", sign_at(2.5e-4));
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("alreadyThere")), "{v}");
+
+    // a whole-unit replace whose read-back finds the Sign settled 2.5e-4 studs away (a joint
+    // restored after the write): replaced, not a person's edit
+    shared.lock().unwrap().after_write.push(Box::new(move |p: &mut Place| p.set("Workspace.Shelf.Sign", "CFrame", sign_at(2.5e-4))));
+    sign_change(&r, &repo, &copy, [7, 7, 7]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("replaced")), "{v}");
+    // ... and moved 0.01 studs meanwhile: changedDuringLand
+    shared.lock().unwrap().after_write.push(Box::new(move |p: &mut Place| p.set("Workspace.Shelf.Sign", "CFrame", sign_at(0.01))));
+    sign_change(&r, &repo, &copy, [8, 8, 8]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("changedDuringLand")), "{v}");
+    assert!(unit_state(&v, "shelf")["changes"].to_string().contains("CFrame"), "{v}");
+}
+
+#[test]
 fn a_land_whose_world_write_is_never_reported_says_unknown() {
     let home = temp_home("land-lost");
     let (repo, r, copy, _pa) = owned_shelf(&home);
