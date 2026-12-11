@@ -40,6 +40,10 @@ local CLASS_PROPS = {
 	WeldConstraint = { Part0 = NONE, Part1 = NONE, Enabled = true },
 	WorldModel = { PrimaryPart = NONE },
 	Weld = { Part0 = NONE, Part1 = NONE, Enabled = true },
+	-- Lighting's children (world units right under a service)
+	Atmosphere = { Density = 0.395, Haze = 0 },
+	Sky = { StarCount = 3000 },
+	BloomEffect = { Intensity = 1 },
 }
 local IS_A = {
 	Script = { BaseScript = true, LuaSourceContainer = true },
@@ -86,10 +90,19 @@ end
 function methods:HasTag(t)
 	return self._tags[t] == true
 end
-function methods:AddTag(t)
+-- also CollectionService:AddTag(instance, tag) / RemoveTag(instance, tag), as Studio has them
+function methods:AddTag(t, tag)
+	if rawget(self, "ClassName") == "CollectionService" and tag ~= nil then
+		t._tags[tag] = true
+		return
+	end
 	self._tags[t] = true
 end
-function methods:RemoveTag(t)
+function methods:RemoveTag(t, tag)
+	if rawget(self, "ClassName") == "CollectionService" and tag ~= nil then
+		t._tags[tag] = nil
+		return
+	end
 	self._tags[t] = nil
 end
 function methods:GetChildren()
