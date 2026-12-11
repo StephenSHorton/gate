@@ -1419,3 +1419,84 @@ fn a_refreshed_copys_new_studio_may_begin_at_once() {
     drop(serve);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Through a real serve: a refresh is refused (409 `inUse`) while a world job waits in the
+/// copy, with its Studio, file and registry untouched; the route thread checks it before the
+/// supervisor stops anything.
+#[test]
+fn a_copy_refresh_is_refused_while_a_job_runs_in_the_copy() {
+    let home = tmp("refresh-busy");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    std::fs::create_dir_all(&dot).unwrap();
+    std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0}"#).unwrap();
+    let older = cache_save(&c, 1, &save("Save7"), 7);
+    let id = "refresh-busy";
+    let e = c.create(&gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None }, &older).unwrap();
+    let newer = cache_save(&c, 1, &save("Save8"), 8);
+    let serve = start_serve(&home);
+    let (code, v) = serve.gate(&["studio", "up", id]);
+    assert_eq!(code, 0, "{v}");
+    let pid = v["pid"].as_u64().unwrap();
+    let first = Watch::new(pid as u32);
+    let begin = json!({"protocol": gate::PROTOCOL, "placeId": 0, "placeName": "P", "client": "studio", "copy": {"id": id, "sourcePlace": 1}, "features": ["world"]});
+    let (code, v) = call(serve.port, "POST", "/gate/begin", begin);
+    assert_eq!(code, 200, "{v}");
+    let session = v["session"].as_str().unwrap().to_string();
+    let (code, v) = call(serve.port, "POST", "/gate/scripts", json!({"session": session, "scripts": [], "initialDone": true}));
+    assert_eq!(code, 200, "{v}");
+    // a world job the plugin hasn't taken yet
+    let (code, v) = call(serve.port, "POST", "/gate/world", json!({"copy": id, "kind": "read", "units": []}));
+    assert_eq!(code, 200, "{v}");
+    let job = v["job"].as_u64().unwrap_or_else(|| panic!("no job id: {v}"));
+
+    let before = std::fs::read(&e.file).unwrap();
+    let (code, v) = call(serve.port, "POST", "/gate/copy/refresh", json!({"id": id, "sha256": newer.sha256, "version": 8}));
+    assert_eq!((code, &v["inUse"]), (409, &json!(true)), "{v}");
+    let why = v["error"].as_str().unwrap();
+    assert!(why.contains(&format!(" {job} is still running in it")) && why.contains(&format!("gate copy refresh {id} again")), "{v}");
+    assert!(!first.exited_within(Duration::from_millis(300)), "a refused refresh stopped the Studio");
+    assert_eq!(std::fs::read(&e.file).unwrap(), before, "a refused refresh wrote the file");
+    let (code, v) = serve.gate(&["copy", "list"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((copy(&v, id)["pid"].as_u64(), copy(&v, id)["version"].as_u64()), (Some(pid), Some(7)), "{v}");
+    assert_eq!(serve.gate(&["studio", "down", id]).0, 0);
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A refresh is refused (409 `inUse`) while a multiplayer test runs in the copy (more Studio
+/// processes in its job), and nothing changes. Windows only: on a Mac gate doesn't track a
+/// multiplayer test's Studios.
+#[cfg(windows)]
+#[test]
+fn a_copy_refresh_is_refused_while_a_multiplayer_test_runs() {
+    let home = tmp("refresh-mp").join(".gate");
+    let c = Copies::new(&home);
+    let older = cache_save(&c, 1, &save("Save7"), 7);
+    let id = "refresh-mp";
+    let e = c.create(&gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None }, &older).unwrap();
+    let newer = cache_save(&c, 1, &save("Save8"), 8);
+    let gc_report = home.join("gc.txt");
+    std::fs::write(PathBuf::from(format!("{}.fake-args", e.file.display())), format!("--grandchild\n{}\n", gc_report.display())).unwrap();
+    let st = in_process(&home, Budget::default(), Arc::new(AtomicU64::new(64 * 1024)));
+    let (code, v) = st.up(id);
+    assert_eq!(code, 200, "{v}");
+    let studio = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    assert!(st.copy_began(id));
+    let start = Instant::now();
+    while !gc_report.exists() {
+        assert!(start.elapsed() < Duration::from_secs(20).mul_f64(scale()), "the copy's test process never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let before = std::fs::read(&e.file).unwrap();
+    let (code, v) = st.refresh(id, &newer.sha256, Some(8));
+    assert_eq!((code, &v["inUse"]), (409, &json!(true)), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("a multiplayer test runs in it"), "{v}");
+    assert!(!studio.exited_within(Duration::from_millis(300)), "a refused refresh stopped the Studio");
+    assert_eq!(std::fs::read(&e.file).unwrap(), before, "a refused refresh wrote the file");
+    assert_eq!(c.get(id).unwrap().unwrap().base, older.sha256);
+    drop(st);
+    assert!(studio.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
