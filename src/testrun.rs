@@ -641,6 +641,7 @@ pub fn create_copy(copies: &Copies, project: &Path, from: u64) -> Result<CopyEnt
             commit: None,
             project: Some(project.to_path_buf()),
             created: crate::auth::iso(crate::auth::now()),
+            refreshed: None,
             state: CopyState::Down,
             pid: None,
             extra,

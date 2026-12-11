@@ -68,6 +68,9 @@ pub struct CopyEntry {
     pub project: Option<PathBuf>,
     /// ISO time it was made.
     pub created: String,
+    /// ISO time `gate copy refresh` last rewrote it from a newer base (absent: never).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshed: Option<String>,
     #[serde(default)]
     pub state: CopyState,
     #[serde(default)]
@@ -369,6 +372,7 @@ impl Copies {
                 commit: req.commit.clone(),
                 project: req.project.clone(),
                 created: crate::auth::iso(crate::auth::now()),
+                refreshed: None,
                 state: CopyState::Down,
                 pid: None,
                 extra: Map::new(),
@@ -423,6 +427,77 @@ impl Copies {
             }
             reg.remove(id);
             Ok(Ok(entry))
+        });
+        match r {
+            Ok(inner) => inner,
+            Err(e) => Err(RemoveError::Failed(e)),
+        }
+    }
+}
+
+impl Copies {
+    /// The cached base `<sha256>.rbxl` of `place`, checked against its hash (what `gate copy
+    /// refresh` hands serve: an id in the cache, never a path).
+    pub fn base_by_sha(&self, place: u64, sha256: &str, version: Option<u64>) -> Result<Base, String> {
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err(format!("{sha256:?} isn't a base's sha256"));
+        }
+        let file = self.bases(place).join(format!("{sha256}.rbxl"));
+        let bytes = std::fs::read(&file).map_err(|e| format!("read {}: {e}. Run gate copy refresh again (it downloads the base)", file.display()))?;
+        if sha256_hex(&bytes) != sha256 {
+            return Err(format!("{} doesn't hash to its name. Delete it and run gate copy refresh again", file.display()));
+        }
+        Ok(Base { file, sha256: sha256.to_string(), version, cached: true })
+    }
+
+    /// `base` marked as copy `id` of `place`: the bytes [`Copies::refresh`] writes (made before
+    /// any lock is taken; a place file can be tens of MB).
+    pub fn marked_base(id: &str, place: u64, base: &Base) -> Result<Vec<u8>, String> {
+        let bytes = std::fs::read(&base.file).map_err(|e| format!("read {}: {e}", base.file.display()))?;
+        crate::rbxl::set_marker(&bytes, &crate::rbxl::Marker { id: id.to_string(), source_place: place })
+            .map_err(|e| format!("can't mark the base of place {place}: {e}"))
+    }
+
+    /// Rewrites copy `id`'s file with `marked` (from [`Copies::marked_base`] of `base`) and
+    /// records `base` as its base. Refused, with nothing changed, while a Studio holds the file
+    /// (serve stops its own first), for a `gate test` place, and for a copy of another place.
+    /// Returns the entry before and after.
+    pub fn refresh(&self, id: &str, base: &Base, place: u64, marked: &[u8]) -> Result<(CopyEntry, CopyEntry), RemoveError> {
+        let r = self.update(|reg| {
+            let Some(entry) = reg.get(id).cloned() else {
+                return Ok(Err(RemoveError::NotFound(format!("no copy {id}. gate copy list shows the copies there are"))));
+            };
+            if crate::testrun::is_test(&entry) {
+                return Ok(Err(RemoveError::Failed(format!("{id} is a gate test place, made and removed by its run: there is nothing to refresh"))));
+            }
+            if entry.source_place != place {
+                return Ok(Err(RemoveError::Failed(format!("copy {id} is of place {}, not {place}", entry.source_place))));
+            }
+            let held = if cfg!(windows) {
+                match lock_state(&self.home, &entry.file) {
+                    LockState::Held(why) => Some(why),
+                    _ => None,
+                }
+            } else {
+                (entry.lock_file().exists() && studio_has_file(&self.home, &entry.file)).then(|| "a Studio names it".to_string())
+            };
+            if let Some(why) = held {
+                return Ok(Err(RemoveError::InUse(format!(
+                    "a Studio has {} open ({} exists: {why}), not one gate serve holds. Close that Studio (or run gate copy refresh with the --port of the gate serve that runs copies), then run gate copy refresh {id} again",
+                    entry.file.display(),
+                    entry.lock_file().display()
+                ))));
+            }
+            // a lock no running Studio explains is left over from a killed Studio
+            let _ = std::fs::remove_file(entry.lock_file());
+            if let Err(e) = write_atomic(&entry.file, marked) {
+                return Ok(Err(RemoveError::Failed(format!("{e}. The copy keeps its old file; run gate copy refresh {id} again"))));
+            }
+            let c = reg.get_mut(id).expect("checked above");
+            c.base = base.sha256.clone();
+            c.version = base.version;
+            c.refreshed = Some(crate::auth::iso(crate::auth::now()));
+            Ok(Ok((entry, c.clone())))
         });
         match r {
             Ok(inner) => inner,

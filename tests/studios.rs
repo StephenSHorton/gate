@@ -1264,3 +1264,239 @@ fn serve_start_clears_locks_a_killed_serve_left() {
     drop(serve);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A small place whose one part is named after the save it stands for, so a copy's file shows
+/// which base it was made from. ServerStorage is there for the copy marker.
+fn save(name: &str) -> Vec<u8> {
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let ws = dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+    dom.insert(ws, InstanceBuilder::new("Part").with_name(name));
+    dom.insert(root, InstanceBuilder::new("ServerStorage").with_name("ServerStorage"));
+    let mut out = vec![];
+    rbx_binary::to_writer(&mut out, &dom, dom.root().children()).unwrap();
+    out
+}
+
+/// What a copy's file holds: the part's name (which save) and its marker.
+fn holds(file: &Path) -> (String, Option<gate::rbxl::Marker>) {
+    let bytes = std::fs::read(file).unwrap();
+    let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+    let ws = dom.root().children().iter().map(|r| dom.get_by_ref(*r).unwrap()).find(|i| i.class == "Workspace").unwrap();
+    let part = dom.get_by_ref(ws.children()[0]).unwrap().name.clone();
+    (part, gate::rbxl::read_marker(&bytes).unwrap())
+}
+
+/// `version` of place `place` put in the base cache the way `gate copy new`/`refresh` do,
+/// from `bytes` instead of a download.
+fn cache_save(c: &Copies, place: u64, bytes: &[u8], version: u64) -> gate::copies::Base {
+    let write = |_: Option<u64>, tmp: &Path| {
+        std::fs::write(tmp, bytes).unwrap();
+        Ok(Some(version))
+    };
+    c.ensure_base(place, None, &|| Some(version), &write).unwrap()
+}
+
+/// `gate copy refresh`, serve's side, on a newer fake base: refused while the copy plays (its
+/// Studio, file and registry untouched); then the Studio is stopped, the file rewritten from
+/// the newer save with the marker kept, and a new Studio started whose plugin gets the first
+/// push again; the same save again changes nothing; a down copy is rewritten and stays down.
+#[test]
+fn copy_refresh_rebuilds_from_a_newer_base_and_restarts_for_the_first_push() {
+    let home = tmp("refresh").join(".gate");
+    let c = Copies::new(&home);
+    let place = 1;
+    let older = cache_save(&c, place, &save("Save7"), 7);
+    let new = |id: &str| gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place, worktree: None, commit: None, project: None };
+    let up_copy = c.create(&new("refresh-up"), &older).unwrap();
+    let down_copy = c.create(&new("refresh-down"), &older).unwrap();
+    assert_eq!(holds(&up_copy.file).0, "Save7");
+    let newer = cache_save(&c, place, &save("Save8"), 8);
+    assert_ne!(newer.sha256, older.sha256);
+
+    let free = Arc::new(AtomicU64::new(64 * 1024));
+    let st = in_process(&home, Budget::default(), free);
+    let (code, v) = st.up("refresh-up");
+    assert_eq!(code, 200, "{v}");
+    let first_pid = v["pid"].as_u64().unwrap();
+    let first = Watch::new(first_pid as u32);
+    assert!(st.copy_began("refresh-up"));
+    assert!(st.take_first_push("refresh-up"), "the first upload pushes the branch");
+    assert!(!st.take_first_push("refresh-up"), "only once per launch");
+
+    // playing: refused, nothing changes
+    let body = json!({"id": "refresh-up", "sha256": newer.sha256, "version": 8}).to_string();
+    assert!(st.playing("refresh-up", gate::studios::PLAY_FROM_TEST_SERVER));
+    let before = std::fs::read(&up_copy.file).unwrap();
+    let (code, v) = st.handle("POST", "/gate/copy/refresh", body.as_bytes()).unwrap();
+    assert_eq!((code, &v["inUse"]), (409, &json!(true)), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("play session"), "{v}");
+    assert!(!first.exited_within(Duration::from_millis(200)), "a refused refresh stopped the Studio");
+    assert_eq!(std::fs::read(&up_copy.file).unwrap(), before, "a refused refresh wrote the file");
+    assert_eq!(c.get("refresh-up").unwrap().unwrap().base, older.sha256);
+    st.play_ended("refresh-up");
+
+    // the refresh: stopped, rewritten, started again
+    let (code, v) = st.handle("POST", "/gate/copy/refresh", body.as_bytes()).unwrap();
+    assert_eq!(code, 200, "{v}");
+    assert_eq!((v["changed"].as_bool(), v["stopped"].as_bool(), v["restarted"].as_bool()), (Some(true), Some(true), Some(true)), "{v}");
+    assert_eq!((v["previousBase"]["version"].as_u64(), v["base"]["version"].as_u64()), (Some(7), Some(8)), "{v}");
+    let second_pid = v["pid"].as_u64().unwrap();
+    assert_ne!(second_pid, first_pid, "{v}");
+    assert!(first.exited_within(Duration::from_secs(10).mul_f64(scale())), "the old Studio still runs");
+    let second = Watch::new(second_pid as u32);
+    assert!(!second.exited_within(Duration::from_millis(200)), "the new Studio didn't stay up");
+    assert_eq!(holds(&up_copy.file), ("Save8".to_string(), Some(gate::rbxl::Marker { id: "refresh-up".into(), source_place: place })));
+    let e = c.get("refresh-up").unwrap().unwrap();
+    assert_eq!((e.base.as_str(), e.version, e.refreshed.is_some()), (newer.sha256.as_str(), Some(8), true), "{e:?}");
+    let listed = st.list().1;
+    let row = listed["copies"].as_array().unwrap().iter().find(|c| c["id"] == "refresh-up").unwrap().clone();
+    assert_eq!((row["state"].as_str(), row["pid"].as_u64(), &row["firstPush"]), (Some("booting"), Some(second_pid), &Value::Null), "{row}");
+    // the new Studio's plugin connects: its first upload pushes the branch again
+    assert!(st.copy_began("refresh-up"));
+    assert!(st.take_first_push("refresh-up"), "no first push after the refresh");
+
+    // the same save again: nothing stopped or written
+    let (code, v) = st.refresh("refresh-up", &newer.sha256, Some(8));
+    assert_eq!((code, v["changed"].as_bool(), v["stopped"].as_bool(), v["up"].as_bool()), (200, Some(false), Some(false), Some(true)), "{v}");
+    assert!(!second.exited_within(Duration::from_millis(200)), "a refresh to the same save restarted the Studio");
+
+    // a down copy: rewritten, stays down
+    let (code, v) = st.refresh("refresh-down", &newer.sha256, Some(8));
+    assert_eq!((code, v["changed"].as_bool(), v["stopped"].as_bool(), v["up"].as_bool()), (200, Some(true), Some(false), Some(false)), "{v}");
+    assert_eq!(holds(&down_copy.file), ("Save8".to_string(), Some(gate::rbxl::Marker { id: "refresh-down".into(), source_place: place })));
+    assert_eq!(st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == "refresh-down").unwrap()["state"], "down");
+
+    // a base not in the cache, and no such copy
+    let (code, v) = st.refresh("refresh-down", &"0".repeat(64), None);
+    assert_eq!(code, 409, "{v}");
+    let (code, v) = st.refresh("nope", &newer.sha256, None);
+    assert_eq!(code, 404, "{v}");
+    drop(st);
+    assert!(second.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// Through a real serve: `POST /gate/copy/refresh` restarts the copy's Studio and ends its old
+/// plugin session, so the new Studio's plugin may `begin` at once (else it would be refused as a
+/// second Studio for the copy while the old session still looked live).
+#[test]
+fn a_refreshed_copys_new_studio_may_begin_at_once() {
+    let home = tmp("refresh-serve");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    std::fs::create_dir_all(&dot).unwrap();
+    std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0}"#).unwrap();
+    let older = cache_save(&c, 1, &save("Save7"), 7);
+    let id = "refresh-serve";
+    let e = c.create(&gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None }, &older).unwrap();
+    let newer = cache_save(&c, 1, &save("Save8"), 8);
+    let serve = start_serve(&home);
+    let (code, v) = serve.gate(&["studio", "up", id]);
+    assert_eq!(code, 0, "{v}");
+    let first = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    let begin = |client: &str| {
+        call(serve.port, "POST", "/gate/begin", json!({"protocol": gate::PROTOCOL, "placeId": 0, "placeName": "P", "client": client, "copy": {"id": id, "sourcePlace": 1}}))
+    };
+    let (code, v) = begin("old-studio");
+    assert_eq!((code, v["held"].as_bool()), (200, Some(true)), "{v}");
+    // while the old session is live a second Studio for the copy is refused
+    let (code, v) = begin("intruder");
+    assert_eq!(code, 409, "{v}");
+
+    let (code, v) = call(serve.port, "POST", "/gate/copy/refresh", json!({"id": id, "sha256": newer.sha256, "version": 8}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!((v["stopped"].as_bool(), v["restarted"].as_bool()), (Some(true), Some(true)), "{v}");
+    assert!(first.exited_within(Duration::from_secs(10).mul_f64(scale())), "the old Studio still runs");
+    assert_eq!(holds(&e.file).0, "Save8");
+    let (code, v) = begin("new-studio");
+    assert_eq!((code, v["held"].as_bool()), (200, Some(true)), "the refreshed copy's new Studio was refused: {v}");
+    let (code, v) = serve.gate(&["copy", "list"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((copy(&v, id)["state"].as_str(), copy(&v, id)["version"].as_u64()), (Some("up"), Some(8)), "{v}");
+    assert_eq!(serve.gate(&["studio", "down", id]).0, 0);
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Through a real serve: a refresh is refused (409 `inUse`) while a world job waits in the
+/// copy, with its Studio, file and registry untouched; the route thread checks it before the
+/// supervisor stops anything.
+#[test]
+fn a_copy_refresh_is_refused_while_a_job_runs_in_the_copy() {
+    let home = tmp("refresh-busy");
+    let dot = home.join(".gate");
+    let c = Copies::new(&dot);
+    std::fs::create_dir_all(&dot).unwrap();
+    std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0}"#).unwrap();
+    let older = cache_save(&c, 1, &save("Save7"), 7);
+    let id = "refresh-busy";
+    let e = c.create(&gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None }, &older).unwrap();
+    let newer = cache_save(&c, 1, &save("Save8"), 8);
+    let serve = start_serve(&home);
+    let (code, v) = serve.gate(&["studio", "up", id]);
+    assert_eq!(code, 0, "{v}");
+    let pid = v["pid"].as_u64().unwrap();
+    let first = Watch::new(pid as u32);
+    let begin = json!({"protocol": gate::PROTOCOL, "placeId": 0, "placeName": "P", "client": "studio", "copy": {"id": id, "sourcePlace": 1}, "features": ["world"]});
+    let (code, v) = call(serve.port, "POST", "/gate/begin", begin);
+    assert_eq!(code, 200, "{v}");
+    let session = v["session"].as_str().unwrap().to_string();
+    let (code, v) = call(serve.port, "POST", "/gate/scripts", json!({"session": session, "scripts": [], "initialDone": true}));
+    assert_eq!(code, 200, "{v}");
+    // a world job the plugin hasn't taken yet
+    let (code, v) = call(serve.port, "POST", "/gate/world", json!({"copy": id, "kind": "read", "units": []}));
+    assert_eq!(code, 200, "{v}");
+    let job = v["job"].as_u64().unwrap_or_else(|| panic!("no job id: {v}"));
+
+    let before = std::fs::read(&e.file).unwrap();
+    let (code, v) = call(serve.port, "POST", "/gate/copy/refresh", json!({"id": id, "sha256": newer.sha256, "version": 8}));
+    assert_eq!((code, &v["inUse"]), (409, &json!(true)), "{v}");
+    let why = v["error"].as_str().unwrap();
+    assert!(why.contains(&format!(" {job} is still running in it")) && why.contains(&format!("gate copy refresh {id} again")), "{v}");
+    assert!(!first.exited_within(Duration::from_millis(300)), "a refused refresh stopped the Studio");
+    assert_eq!(std::fs::read(&e.file).unwrap(), before, "a refused refresh wrote the file");
+    let (code, v) = serve.gate(&["copy", "list"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((copy(&v, id)["pid"].as_u64(), copy(&v, id)["version"].as_u64()), (Some(pid), Some(7)), "{v}");
+    assert_eq!(serve.gate(&["studio", "down", id]).0, 0);
+    drop(serve);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A refresh is refused (409 `inUse`) while a multiplayer test runs in the copy (more Studio
+/// processes in its job), and nothing changes. Windows only: on a Mac gate doesn't track a
+/// multiplayer test's Studios.
+#[cfg(windows)]
+#[test]
+fn a_copy_refresh_is_refused_while_a_multiplayer_test_runs() {
+    let home = tmp("refresh-mp").join(".gate");
+    let c = Copies::new(&home);
+    let older = cache_save(&c, 1, &save("Save7"), 7);
+    let id = "refresh-mp";
+    let e = c.create(&gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None }, &older).unwrap();
+    let newer = cache_save(&c, 1, &save("Save8"), 8);
+    let gc_report = home.join("gc.txt");
+    std::fs::write(PathBuf::from(format!("{}.fake-args", e.file.display())), format!("--grandchild\n{}\n", gc_report.display())).unwrap();
+    let st = in_process(&home, Budget::default(), Arc::new(AtomicU64::new(64 * 1024)));
+    let (code, v) = st.up(id);
+    assert_eq!(code, 200, "{v}");
+    let studio = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    assert!(st.copy_began(id));
+    let start = Instant::now();
+    while !gc_report.exists() {
+        assert!(start.elapsed() < Duration::from_secs(20).mul_f64(scale()), "the copy's test process never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let before = std::fs::read(&e.file).unwrap();
+    let (code, v) = st.refresh(id, &newer.sha256, Some(8));
+    assert_eq!((code, &v["inUse"]), (409, &json!(true)), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("a multiplayer test runs in it"), "{v}");
+    assert!(!studio.exited_within(Duration::from_millis(300)), "a refused refresh stopped the Studio");
+    assert_eq!(std::fs::read(&e.file).unwrap(), before, "a refused refresh wrote the file");
+    assert_eq!(c.get(id).unwrap().unwrap().base, older.sha256);
+    drop(st);
+    assert!(studio.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}

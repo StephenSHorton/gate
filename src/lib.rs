@@ -191,10 +191,10 @@ mod skill_tests {
     fn skill_uses_only_commands_gate_has() {
         let skill = SKILL_FILES[0].1;
         // design-only commands and flags, and Coord's own playtest lock (Hearth's PlayLock hold replaced it)
-        for gone in ["copy new --up", "copy refresh", "doctor --fix", "gate auth", "test --copy", "world merge", "pull --from shared", "--set-min-gate", "lockPlaytest("] {
+        for gone in ["copy new --up", "copy refresh --paths", "doctor --fix", "gate auth", "test --copy", "world merge", "pull --from shared", "--set-min-gate", "lockPlaytest("] {
             assert!(!skill.contains(gone), "SKILL.md mentions {gone:?}");
         }
-        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "--take-ours", "PlayLock.<COMPUTER>", "gate view world/units/<unit>.rbxm --shots", "gate doctor"] {
+        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "gate copy refresh <card>", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "--take-ours", "PlayLock.<COMPUTER>", "gate view world/units/<unit>.rbxm --shots", "gate doctor"] {
             assert!(skill.contains(cmd), "SKILL.md lacks {cmd:?}");
         }
     }

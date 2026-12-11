@@ -216,6 +216,7 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 | `down` | no Studio | `gate studio up <card>` |
 | `orphan` | its worktree is gone (`stale: true`) | `gate copy rm <id>` if it's yours, or `gate copy prune` |
 | `stale: true` | left over: worktree gone, or a `gate test` place whose run ended | `gate copy prune` |
+| world in the copy behind the shared place | a person changed it there since your copy's save | after the next autosave, `gate copy refresh <card>` (pull your own world edits first) |
 | `lastKill: boot timeout: ...` | plugin didn't connect within 45 s; serve starts Studio once more by itself (a copy still `booting` or `up` after that is fine), and only a second timeout leaves it `down`; the Studio log tail follows | usually Studio isn't signed in or a dialog is up: run `gate doctor` (Studio's sign-in, the Gate plugin, RAM) and tell the person what it fails or warns about |
 | `lastKill: boot timeout: ... connected ... but gate serve refused it: plugin speaks protocol ...` | the Gate plugin installed in Studio is older (or newer) than this gate | tell the person: `gate plugin install` (copy Studios load it at their next start) |
 | `lastKill: Studio exited by itself (exit code 0x80000003)` | Studio crashed (often out of graphics memory) | `gate studio up` again; if it repeats, fewer copies |
@@ -236,7 +237,7 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 **Outside units, the shared place's world still goes live**: make the change **live in the shared place** (its `studio_id`) under Coord claims, as before. Keep those edits as small and as few as you can:
 
 - **Generated content stays code:** builder code in git (`tools/*.luau`). Run it in your copy to try it and lint it, then in the shared place under a claim to land it. It checks `Coord.mayEdit` at the top, rebuilds only paths you hold, and is safe to re-run.
-- **A world change shows up in a copy** only after the shared place's next autosave (about 4 minutes) and a new copy: `gate copy rm <card>` then `gate copy new --id <card>` and `gate studio up <card>`.
+- **A world change shows up in a copy** only after the shared place's next autosave (about 4 minutes): then `gate copy refresh <card>` rebuilds your copy from that save and restarts its Studio, and the first push on connect puts your branch back (pick the new `studio_id`). World edits made only in your copy are lost: `gate world pull` them first. It refuses while the copy plays, runs a multiplayer test or a push into it runs; "already has the newest save" means the autosave hasn't happened yet.
 - **Short scripts and no undo** (rule 8) matter most here: a long call freezes the person's Studio, maybe while they're in it.
 - **Never rebuild, move or delete anything outside your claim,** even to tidy. **Never run a generator** that rebuilds shared content (on Boxes Inc, `ServerStorage.PlotTools.BuildPlots`); placing into your own claimed folder is fine.
 - **Shared parent folders** (`Workspace.Gym.Exhibits` and the like) are nobody's: find-or-create in one `execute_luau` call (`FindFirstChild`, create only if missing; one call can't be interrupted, so two agents can't both create it). Never delete, rename or rebuild one; only your own child of it is yours.

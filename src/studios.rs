@@ -12,6 +12,15 @@
 //! - `POST /gate/studio/down {id}` -> `{id, stopped}` (stopped false: it wasn't running). Serve
 //!   kills the job at once: a plugin can't close Studio (`game:Shutdown()` lacks the
 //!   capability, S3), so there is nothing to wait for. The copy's file stays.
+//! - `POST /gate/copy/refresh {id, sha256, version}` (`gate copy refresh`, after it put the
+//!   newer base in `~/.gate/bases/<placeId>/<sha256>.rbxl`) -> `{id, changed, stopped,
+//!   restarted, up, base, previousBase, pid, state, note}`: rewrites the copy's file from that
+//!   base (marker kept) and, if serve held its Studio, stops it and starts it again in one lock
+//!   hold, so the first push on connect re-applies the branch. 409 `inUse: true` while the
+//!   copy plays, runs a multiplayer test or (serve's route thread, `Gate::begin_refresh`) a
+//!   push or world job, which also can't start in it until the refresh is over; 409 with
+//!   nothing changed while a Studio can't be started again (sign-in, handover, can't hide);
+//!   409 for a `gate test` place or a base not cached.
 //! - `GET  /gate/copies` -> `{copies:[...], budget:{studios, testStudios, maxStudios, freeRamMb,
 //!   perStudioMb, measuredMb, reserveMb, fits, fitsTests, ...}}`;
 //!   each copy has `stale` (`gate copy prune` removes those).
@@ -399,6 +408,25 @@ fn first_line(why: &str) -> String {
     if line.chars().count() > 300 { line.chars().take(300).collect::<String>() + "..." } else { line.to_string() }
 }
 
+/// A saved version as people read it.
+fn ver(v: Option<u64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "?".into())
+}
+
+/// Why a held copy Studio is in use, so that restarting it (`gate copy refresh`) would end
+/// someone's work: a play session its plugin reports, or a multiplayer test (more Studio
+/// processes in its job, as of the last count). A recent push or edit doesn't count: the agent
+/// that refreshes has usually just pushed, and the branch is pushed again on connect.
+fn in_use(h: &Held) -> Option<String> {
+    if h.play_seen.is_some_and(|t| t.elapsed() < PLAYING_FRESH) {
+        return Some(format!("its plugin reports a play session ({})", h.activity.unwrap_or("play")));
+    }
+    if h.test_processes > 0 {
+        return Some(format!("a multiplayer test runs in it ({} more Studio processes)", h.test_processes));
+    }
+    None
+}
+
 /// An HTTP status and JSON body.
 pub type Reply = (u16, Value);
 
@@ -418,6 +446,19 @@ fn cant_hide(inner: &Inner) -> Option<Reply> {
             format!("gate can't keep Studio hidden on this Mac: {} Studios were stopped because their window wouldn't stay hidden. It starts no more until gate serve is restarted", inner.show_kills),
         )
     })
+}
+
+/// Why serve starts no Studio for `id` now, whatever the copy: it is stopping for a handover,
+/// or Studios won't stay hidden ([`cant_hide`]). [`Studios::launch`] refuses with it, and
+/// `gate copy refresh` checks it before it stops the Studio it would start again.
+fn cant_start(inner: &Inner, id: &str) -> Option<Reply> {
+    if inner.stopping {
+        return Some((
+            409,
+            json!({"error": format!("gate serve is stopping for an upgrade (gate serve stop --handover), so it starts no Studio for {id}. Run this again once the new gate serve is up"), "retry": true, "waitingFor": "serve"}),
+        ));
+    }
+    cant_hide(inner)
 }
 
 /// Dead, and not by gate's own supervision: only such a Studio may have written settings as it
@@ -791,13 +832,7 @@ impl Studios {
     /// launch's start, on that retry.
     fn launch(&self, inner: &mut Inner, entry: &CopyEntry, retry_of: Option<SystemTime>) -> Reply {
         let id = entry.id.as_str();
-        if inner.stopping {
-            return (
-                409,
-                json!({"error": format!("gate serve is stopping for an upgrade (gate serve stop --handover), so it starts no Studio for {id}. Run this again once the new gate serve is up"), "retry": true, "waitingFor": "serve"}),
-            );
-        }
-        if let Some(no) = cant_hide(inner) {
+        if let Some(no) = cant_start(inner, id) {
             return no;
         }
         let exe = match self.studio_exe() {
@@ -880,6 +915,93 @@ impl Studios {
     pub fn down(&self, id: &str) -> Reply {
         let stopped = self.stop(&mut self.inner(), id, None);
         (200, json!({"id": id, "stopped": stopped}))
+    }
+
+    /// `gate copy refresh <id>`: rewrites copy `id` from the cached base `sha256` (the newer
+    /// save the CLI just downloaded) and, when serve held its Studio, restarts it, so the first
+    /// push on connect puts the worktree's branch back. Stop, rewrite and start happen in one
+    /// hold of the Studios lock (the restart takes the slot the old Studio had, like the boot
+    /// retry). Refused while the copy is in use ([`in_use`]) and for `gate test` places; the
+    /// same base again changes nothing.
+    pub fn refresh(&self, id: &str, sha256: &str, version: Option<u64>) -> Reply {
+        let entry = match self.copies.get(id) {
+            Ok(Some(e)) => e,
+            Ok(None) => return err(404, format!("no copy {id}. gate copy list shows the copies there are; gate copy new makes one")),
+            Err(e) => return err(500, e),
+        };
+        if crate::testrun::is_test(&entry) {
+            return err(409, format!("{id} is a gate test place, made and removed by its run: there is nothing to refresh"));
+        }
+        let base = match self.copies.base_by_sha(entry.source_place, sha256, version) {
+            Ok(b) => b,
+            Err(e) => return err(409, e),
+        };
+        let old = json!({"sha256": entry.base, "version": entry.version});
+        if base.sha256 == entry.base {
+            let held = self.inner().held.contains_key(id);
+            return (200, json!({"id": id, "changed": false, "stopped": false, "restarted": false, "up": held, "base": old, "previousBase": old, "studioName": entry.studio_name()}));
+        }
+        // the marked file is made before the lock: a place can be tens of MB
+        let marked = match Copies::marked_base(id, entry.source_place, &base) {
+            Ok(m) => m,
+            Err(e) => return err(500, e),
+        };
+        let mut inner = self.inner();
+        self.reap(&mut inner);
+        let held = inner.held.contains_key(id);
+        if held {
+            self.note_test_processes(&mut inner);
+            if let Some(why) = inner.held.get(id).and_then(in_use) {
+                return (409, json!({"error": format!("copy {id} is in use: {why}. Refreshing restarts its Studio, which would end that. Run gate copy refresh {id} again once it is done"), "inUse": true}));
+            }
+            // the restart is a start: never while another Studio signs in (macOS), as `up`
+            if let Some(pid) = self.signing_in() {
+                let e = format!("another Studio (pid {pid}) is still signing in to Roblox, so gate doesn't restart copy {id}'s Studio now; nothing was changed. Run gate copy refresh {id} again in a moment");
+                return (409, json!({"error": e, "retry": true, "waitingFor": runner::SIGN_IN}));
+            }
+            // nor when it couldn't start again: the Studio keeps running, nothing changed
+            if let Some((code, mut no)) = cant_start(&inner, id) {
+                no["error"] = json!(format!("{}. Nothing was changed: copy {id}'s Studio keeps running on the old file", no["error"].as_str().unwrap_or("?")));
+                return (code, no);
+            }
+            if let Err(e) = self.studio_exe() {
+                return err(500, format!("{e}. Nothing was changed: copy {id}'s Studio keeps running on the old file"));
+            }
+            self.stop(&mut inner, id, None);
+        }
+        let (_, now) = match self.copies.refresh(id, &base, entry.source_place, &marked) {
+            Ok(r) => r,
+            Err(e) => {
+                // `id` with `stopped`: serve's route thread ends the old plugin session, so a
+                // `gate studio up` afterwards isn't refused as a second Studio for the copy
+                let mut v = json!({"id": id, "error": e.to_string(), "stopped": held});
+                if held {
+                    v["error"] = json!(format!("{e}. Its Studio was stopped; gate studio up {id} starts it again on the old file"));
+                }
+                return (if matches!(e, crate::copies::RemoveError::NotFound(_)) { 404 } else { 409 }, v);
+            }
+        };
+        let base_json = json!({"sha256": now.base, "version": now.version});
+        self.events.info(format!("{}: refreshed from a newer base (version {} -> {})", noun(id), ver(entry.version), ver(now.version)));
+        let mut v = json!({"id": id, "changed": true, "stopped": held, "restarted": false, "up": false, "base": base_json, "previousBase": old,
+                           "file": crate::copies::display_path(&now.file), "studioName": now.studio_name(), "refreshed": now.refreshed});
+        if held {
+            match self.launch(&mut inner, &now, None) {
+                (200, up) => {
+                    v["restarted"] = json!(true);
+                    v["up"] = json!(true);
+                    v["pid"] = up["pid"].clone();
+                    v["state"] = up["state"].clone();
+                }
+                (_, e) => {
+                    v["note"] = json!(format!(
+                        "the copy was refreshed, but its Studio couldn't start again: {}. gate studio up {id} --wait starts it",
+                        e["error"].as_str().unwrap_or("?")
+                    ));
+                }
+            }
+        }
+        (200, v)
     }
 
     /// Kills and forgets one held Studio; true if there was one.
@@ -1413,6 +1535,16 @@ impl Studios {
                 Ok(id) => self.down(&id),
                 Err(e) => e,
             },
+            ("POST", "/gate/copy/refresh") => {
+                let v: Value = match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => return Some(err(400, format!("bad request: {e}"))),
+                };
+                match (v["id"].as_str(), v["sha256"].as_str()) {
+                    (Some(id), Some(sha)) => self.refresh(id, sha, v["version"].as_u64()),
+                    _ => err(400, "the request names no copy id or base sha256"),
+                }
+            }
             // The plugin in a copy's Play server DataModel: the copy is playing.
             ("POST", "/gate/activity") => match id() {
                 Ok(id) => {
@@ -1435,12 +1567,12 @@ impl Drop for Studios {
     }
 }
 
-/// The supervisor's routes (`GET /gate/copies`, `POST /gate/studio/up|down`, and the
-/// plugin's `POST /gate/activity`).
+/// The supervisor's routes (`GET /gate/copies`, `POST /gate/studio/up|down`,
+/// `POST /gate/copy/refresh`, and the plugin's `POST /gate/activity`).
 pub fn is_route(method: &str, path: &str) -> bool {
     matches!(
         (method, path),
-        ("GET", "/gate/copies") | ("POST", "/gate/studio/up") | ("POST", "/gate/studio/down") | ("POST", "/gate/activity")
+        ("GET", "/gate/copies") | ("POST", "/gate/studio/up") | ("POST", "/gate/studio/down") | ("POST", "/gate/copy/refresh") | ("POST", "/gate/activity")
     )
 }
 
@@ -1567,6 +1699,71 @@ fn up_reply(c: &CopyEntry, h: &Held, already: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `gate copy refresh` on a copy whose Studio couldn't start again (serve stopping for a
+    /// handover, or Studios that won't stay hidden): refused before anything is stopped or
+    /// written, so the copy keeps its running Studio and its old file. Uses the fake Studio the
+    /// examples build, on a private desktop; never Studio.
+    #[cfg(windows)]
+    #[test]
+    fn a_refresh_that_couldnt_restart_the_studio_changes_nothing() {
+        let fake = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples").join("gate-fake-studio.exe");
+        assert!(fake.is_file(), "{} is missing: build the examples (cargo test builds them)", fake.display());
+        let home = std::env::temp_dir().join(format!("gate-refresh-cant-start-{}", std::process::id())).join(".gate");
+        let copies = Copies::new(&home);
+        let save = |name: &str| {
+            use rbx_dom_weak::{InstanceBuilder, WeakDom};
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let root = dom.root_ref();
+            let ws = dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+            dom.insert(ws, InstanceBuilder::new("Part").with_name(name));
+            dom.insert(root, InstanceBuilder::new("ServerStorage").with_name("ServerStorage"));
+            let mut out = vec![];
+            rbx_binary::to_writer(&mut out, &dom, dom.root().children()).unwrap();
+            out
+        };
+        let cache = |bytes: Vec<u8>, version: u64| {
+            let write = move |_: Option<u64>, tmp: &Path| {
+                std::fs::write(tmp, &bytes).unwrap();
+                Ok(Some(version))
+            };
+            copies.ensure_base(1, None, &|| Some(version), &write).unwrap()
+        };
+        let older = cache(save("Save7"), 7);
+        let req = crate::copies::NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None };
+        let entry = copies.create(&req, &older).unwrap();
+        let newer = cache(save("Save8"), 8);
+        let before = std::fs::read(&entry.file).unwrap();
+        let mut cfg = Config::new(Budget::default(), Arc::new(|| Ok(64 * 1024)));
+        cfg.exe = Some(fake);
+        cfg.desktop = "gate-studios-unit-test".into();
+        let st = Studios::new(Copies::new(&home), cfg);
+        let (code, v) = st.up("c");
+        assert_eq!(code, 200, "{v}");
+        let pid = v["pid"].as_u64().unwrap() as u32;
+        let alive = || st.inner().held.get("c").is_some_and(|h| h.job.pid() == pid && h.job.is_alive());
+        let unchanged = |why: &str| {
+            assert!(alive(), "{why}: the Studio was stopped");
+            assert_eq!(std::fs::read(&entry.file).unwrap(), before, "{why}: the file was written");
+            assert_eq!(copies.get("c").unwrap().unwrap().base, older.sha256, "{why}: the registry moved");
+        };
+        st.inner().show_kills = MAX_SHOW_KILLS;
+        let (code, v) = st.refresh("c", &newer.sha256, Some(8));
+        assert_eq!(code, 409, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("can't keep Studio hidden") && v["error"].as_str().unwrap().contains("Nothing was changed"), "{v}");
+        unchanged("can't hide");
+        st.inner().show_kills = 0;
+        st.inner().stopping = true;
+        let (code, v) = st.refresh("c", &newer.sha256, Some(8));
+        assert_eq!((code, &v["retry"], &v["waitingFor"]), (409, &json!(true), &json!("serve")), "{v}");
+        unchanged("stopping");
+        st.inner().stopping = false;
+        // with both cleared the refresh goes through
+        let (code, v) = st.refresh("c", &newer.sha256, Some(8));
+        assert_eq!((code, v["restarted"].as_bool()), (200, Some(true)), "{v}");
+        drop(st);
+        let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
 
     #[test]
     fn studios_log_is_found_on_a_mac_and_the_players_is_not_taken_for_it() {

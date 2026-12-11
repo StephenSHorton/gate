@@ -13,7 +13,7 @@ Exit codes:
   0  ok
   1  error: no gate serve, no Studio connected, a bad project, Studio never applied the push,
      not signed in and no API key, a failed sign-in or download, no such copy, a copy still
-     open in Studio, no slot or RAM for a hidden Studio, a Studio that failed to start
+     open in Studio or in use (copy refresh), no slot or RAM for a hidden Studio, a Studio that failed to start
   2  refused: push scripts refused (clash with a Studio edit) or not applied; place download
      or copy new denied for this sign-in or key (401/403/409); land refused (main moved since
      the last land, the place's record names a commit this clone lacks, another land holds
@@ -554,6 +554,19 @@ enum CopyCmd {
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
         port: u16,
     },
+    /// Rebuild the copy from the place's newest save: download it (or reuse the cached one),
+    /// rewrite the copy's file from it (marker kept) and, when its Studio runs, restart it, so
+    /// the first push on connect puts this worktree's branch back. World edits made only in the
+    /// copy are lost (pull them first). Refused while the copy plays, runs a multiplayer test or
+    /// a push into it runs.
+    #[command(after_help = EXIT_CODES)]
+    Refresh {
+        id: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
     /// Remove every stale copy (`stale: true` in gate copy list): down copies whose worktree is
     /// gone, and gate test places whose run has ended (known only while gate serve runs; serve
     /// start removes the ones a dead serve left).
@@ -931,6 +944,7 @@ fn main() {
         Cmd::Copy { cmd: CopyCmd::List { json, port } } => copy_list(json, port),
         Cmd::Copy { cmd: CopyCmd::Rm { id, json, port } } => copy_rm(&id, json, port),
         Cmd::Copy { cmd: CopyCmd::Prune { json, port } } => copy_prune(json, port),
+        Cmd::Copy { cmd: CopyCmd::Refresh { id, json, port } } => copy_refresh(&id, json, port),
         Cmd::Studio { cmd: StudioCmd::Up { id, wait, wait_secs, json, port } } => studio_up(&id, wait, Duration::from_secs(wait_secs), json, port),
         Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
         Cmd::View { args } => std::process::exit(gate::view::run(args)),
@@ -2703,6 +2717,93 @@ fn copy_rm(id: &str, json_mode: bool, port: u16) {
     }
 }
 
+fn copy_refresh(id: &str, json_mode: bool, port: u16) {
+    let started = Instant::now();
+    let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let entry = match copies.get(id) {
+        Ok(Some(e)) => e,
+        Ok(None) => finish_err(json_mode, 1, format!("no copy {id}. gate copy list shows the copies there are; gate copy new makes one")),
+        Err(e) => finish_err(json_mode, 1, e),
+    };
+    if gate::testrun::is_test(&entry) {
+        finish_err(json_mode, 1, format!("{id} is a gate test place, made and removed by its run: there is nothing to refresh"));
+    }
+    let place = entry.source_place;
+    // The download first: one that fails leaves the copy and its Studio as they were.
+    let (ep, cred) = credential(json_mode);
+    let latest = || gate::place::latest_version(&ep, &cred, place).map(|v| v.version);
+    let download = |want: Option<u64>, tmp: &Path| gate::place::download(&ep, &cred, place, want, tmp).map(|d| d.latest.map(|l| l.version));
+    let base = copies.ensure_base(place, None, &latest, &download).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
+    let ver = |v: &Value| v.as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+    let body = json!({"id": id, "sha256": base.sha256, "version": base.version});
+    // A held Studio is stopped (up to about 10 s) and the place, tens of MB, written: more time
+    // than other calls get.
+    let sent = gate::http1::request(port, "POST", "/gate/copy/refresh", body.to_string().as_bytes(), gate::patience(Duration::from_secs(180)))
+        .map(|(code, rest)| (code, serde_json::from_slice(&rest).unwrap_or(Value::Null)));
+    let mut v = match sent {
+        Ok((200, v)) => v,
+        Ok((code, v)) if old_serve(code, &v) => finish_err(json_mode, 1, old_serve_for("gate copy refresh")),
+        Ok((code, v)) => {
+            let e = v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"));
+            if json_mode && v["inUse"] == true {
+                println!("{}", json!({"error": e, "inUse": true, "exitCode": 1}));
+                std::process::exit(1);
+            }
+            finish_err(json_mode, 1, e)
+        }
+        // Serve was there but didn't answer (a timeout, a dropped connection): it may have
+        // refreshed the copy, so the file isn't touched here.
+        Err(e) if !no_serve_there(&e) => finish_err(
+            json_mode,
+            1,
+            format!("gate serve on 127.0.0.1:{port} didn't answer the refresh of copy {id} ({e}). It may still have refreshed it: gate copy list shows the copy's version and Studio; running gate copy refresh {id} again changes nothing once it has the newest save"),
+        ),
+        // No serve: no copy Studio of gate's runs, so the file is rewritten here (refused
+        // while another Studio has it open).
+        Err(_) => {
+            let old = json!({"sha256": entry.base, "version": entry.version});
+            if base.sha256 == entry.base {
+                json!({"id": id, "changed": false, "stopped": false, "restarted": false, "up": false, "base": old, "previousBase": old, "studioName": entry.studio_name(), "serve": false})
+            } else {
+                let marked = gate::copies::Copies::marked_base(id, place, &base).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+                let (_, now) = copies.refresh(id, &base, place, &marked).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+                json!({"id": id, "changed": true, "stopped": false, "restarted": false, "up": false,
+                       "base": {"sha256": now.base, "version": now.version}, "previousBase": old,
+                       "file": display_path(&now.file), "studioName": now.studio_name(), "refreshed": now.refreshed, "serve": false})
+            }
+        }
+    };
+    v["cached"] = json!(base.cached);
+    v["auth"] = json!(cred.kind());
+    if json_mode {
+        v["exitCode"] = json!(0);
+        v["ms"] = json!(started.elapsed().as_millis() as u64);
+        println!("{v}");
+        return;
+    }
+    if v["changed"] != true {
+        println!(
+            "Copy {id} already has place {place}'s newest save (version {}). A change in the shared place reaches it after the next autosave (about every 4 minutes): run this again then.",
+            ver(&v["base"]["version"])
+        );
+        return;
+    }
+    println!("Refreshed copy {id} from place {place}'s newest save: version {} -> {}.", ver(&v["previousBase"]["version"]), ver(&v["base"]["version"]));
+    if v["restarted"] == true {
+        println!("  Its Studio restarted (pid {}); the first push on connect puts your branch back. gate copy list shows firstPush.", v["pid"]);
+    } else if let Some(n) = v["note"].as_str() {
+        println!("  {n}");
+    } else {
+        println!("  Its Studio wasn't running: gate studio up {id} starts it, and the first push on connect puts your branch in.");
+    }
+}
+
+/// Whether a failed call to serve means no serve listens (the connection was refused), not one
+/// that took the request and didn't answer: only then may a command do serve's work itself.
+fn no_serve_there(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::ConnectionRefused
+}
+
 fn copy_prune(json_mode: bool, port: u16) {
     let list = copies_now(json_mode, port);
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
@@ -3105,4 +3206,32 @@ fn test_text(r: &Value, code: i32) -> String {
         out += "gate: no test ran (check the paths and -t)\n";
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `gate copy refresh` rewrites the file itself only when no serve listens: a serve that
+    /// took the request and didn't answer in time may have refreshed the copy already.
+    #[test]
+    fn only_a_refused_connection_counts_as_no_serve() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let refused = gate::http1::request(port, "POST", "/gate/copy/refresh", b"{}", Duration::from_secs(5)).unwrap_err();
+        assert!(no_serve_there(&refused), "{refused:?}");
+        // a serve that takes the request and stays quiet
+        let quiet = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = quiet.local_addr().unwrap().port();
+        let held = std::thread::spawn(move || {
+            let (s, _) = quiet.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            drop(s);
+        });
+        let late = gate::http1::request(port, "POST", "/gate/copy/refresh", b"{}", Duration::from_millis(300)).unwrap_err();
+        assert!(!no_serve_there(&late), "{late:?}");
+        held.join().unwrap();
+    }
 }
