@@ -136,7 +136,18 @@ impl Mirror {
         }
         // exit 1 = neither is set; a spawn failure isn't remembered
         let Ok((ok, out)) = self.run(&["config", "--get-regexp", r"^user\.(name|email)$"]) else { return (false, false) };
-        let set = |key: &str| ok && out.lines().any(|l| l.split_once(' ').is_some_and(|(k, v)| k == key && !v.trim().is_empty()));
+        // `--get-regexp` lists every level (system, global, local) in that order and git uses
+        // the last one, so an empty name in the repo's own config wins over a global one.
+        let set = |key: &str| {
+            ok && out
+                .lines()
+                .rev()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(' ').unwrap_or((l, ""));
+                    (k == key).then_some(v)
+                })
+                .is_some_and(|v| !v.trim().is_empty())
+        };
         let v = (set("user.name"), set("user.email"));
         *cached = Some(v);
         v
@@ -392,23 +403,50 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_name_in_the_repos_own_config_wins_over_an_earlier_one() {
+        let dir = scratch("ident");
+        let m = Mirror::new(&dir);
+        m.ensure_repo().unwrap();
+        // two values at one level: git uses the last, which is empty, like a local `name =`
+        // under a global name; gate has to supply its own or the commit fails
+        for key in ["user.name", "user.email"] {
+            m.git(&["config", "--add", key, "Someone"]).unwrap();
+            m.git(&["config", "--add", key, ""]).unwrap();
+        }
+        assert_eq!(m.identity(), (false, false));
+        let (c, _) = step(&m, &[("src/A.luau", "a")]);
+        assert!(c.is_some());
+        assert_eq!(m.git(&["log", "-1", "--format=%an <%ae>"]).unwrap(), "gate <gate@localhost>");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_case_only_rename_and_foreign_staged_files_with_fewer_runs() {
         let dir = scratch("case");
         let m = Mirror::new(&dir);
         m.ensure_repo().unwrap();
         step(&m, &[("src/Foo.luau", "f")]);
-        step(&m, &[("src/foo.luau", "f")]);
+        // the rename deletes Foo first, so src is re-staged: rm --cached, add, diff, commit
+        let (renamed, n) = step(&m, &[("src/foo.luau", "f")]);
+        assert!(renamed.is_some());
+        assert_eq!(n, 4, "a case-only rename");
         assert_eq!(m.git(&["ls-files", "src"]).unwrap(), "src/foo.luau");
         // someone else's staged file: refused, and gate's own change isn't left staged
         fs::write(dir.join("mine.txt"), "x").unwrap();
         m.git(&["add", "mine.txt"]).unwrap();
         m.write_plan(&plan(&[("src/foo.luau", "f2")]), "{}\n").unwrap();
+        let before = runs();
         let e = m.commit("change").unwrap_err();
+        // add, diff, reset of gate's files; no commit
+        assert_eq!(runs() - before, 3, "a refused commit");
         assert!(e.contains("mine.txt"), "{e}");
         assert_eq!(m.git(&["diff", "--cached", "--name-only"]).unwrap(), "mine.txt");
-        // unstaged, the next commit goes through without it
+        // unstaged, the next commit goes through without it; the refusal re-stages src:
+        // rm --cached, add, diff, commit
         m.git(&["reset", "-q", "--", "mine.txt"]).unwrap();
+        let before = runs();
         assert!(m.commit("change").unwrap().is_some());
+        assert_eq!(runs() - before, 4, "the commit after a refusal");
         assert_eq!(m.git(&["show", "HEAD:src/foo.luau"]).unwrap(), "f2");
         assert!(!m.git(&["ls-files"]).unwrap().contains("mine.txt"));
         let _ = fs::remove_dir_all(&dir);

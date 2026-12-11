@@ -163,6 +163,13 @@ In the world test, `rev-parse --verify` ran 89 times (57 s), `cat-file -e` 38 ti
      and `deliver::tests::keeping_bases_costs_one_git_run_when_nothing_is_new`.
      `deliver::tests::a_ref_moved_during_a_keep_is_compared_and_swapped_not_overwritten`
      moves the ref between the read and the swap.
+     `mirror::tests::a_case_only_rename_and_foreign_staged_files_with_fewer_runs` counts the
+     rename, the refusal and the commit after it. Under `cfg(test)` the bases memo is per
+     thread, so other tests filling and clearing it can't change a count.
+   - The identity is read with one `config --get-regexp`, which lists every level; gate takes
+     the last value per key, as git does, so an empty `user.name` in the repo's own config
+     still gets `-c user.name=gate`
+     (`mirror::tests::an_empty_name_in_the_repos_own_config_wins_over_an_earlier_one`).
 
 ### Isolation across test binaries (checked)
 

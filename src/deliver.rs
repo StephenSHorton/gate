@@ -664,11 +664,26 @@ struct Memo {
     toplevel: HashMap<PathBuf, PathBuf>,
 }
 
+#[cfg(not(test))]
 static MEMO: std::sync::LazyLock<Mutex<Memo>> = std::sync::LazyLock::new(Default::default);
 const MEMO_MAX: usize = 64;
 
+#[cfg(not(test))]
 fn memo() -> std::sync::MutexGuard<'static, Memo> {
     MEMO.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Unit tests count git runs per thread, so each test thread gets its own memo: another test
+// filling it past `MEMO_MAX` (and clearing it) can't add runs to the one being counted. The
+// memo only saves runs, so sharing it or not never changes an answer. One small leak per thread.
+#[cfg(test)]
+thread_local! {
+    static MEMO: &'static Mutex<Memo> = Box::leak(Box::default());
+}
+
+#[cfg(test)]
+fn memo() -> std::sync::MutexGuard<'static, Memo> {
+    MEMO.with(|m| *m).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The base ids a bases commit (a full id) lists.
