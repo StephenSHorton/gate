@@ -581,11 +581,20 @@ fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Stri
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("git: {e}"))?;
-    if let Some(bytes) = input {
-        let mut stdin = child.stdin.take().ok_or("git: no stdin")?;
-        stdin.write_all(bytes).map_err(|e| format!("git: {e}"))?;
-    }
-    let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+    // Write stdin on its own thread while stdout is read: `cat-file --batch-check` answers as
+    // it reads, and a big question would fill both pipes and hang with one thread.
+    let out = std::thread::scope(|s| {
+        let writer = input.map(|bytes| {
+            let stdin = child.stdin.take();
+            s.spawn(move || stdin.ok_or("git: no stdin".to_string())?.write_all(bytes).map_err(|e| format!("git: {e}")))
+        });
+        let out = child.wait_with_output().map_err(|e| format!("git: {e}"));
+        match writer.map(|w| w.join()) {
+            Some(Ok(Err(e))) if out.as_ref().is_ok_and(|o| o.status.success()) => Err(e),
+            Some(Err(_)) => Err("git: stdin writer panicked".to_string()),
+            _ => out,
+        }
+    })?;
     crate::trace::took(t, || format!("git {}", args.join(" ")));
     if out.status.success() {
         Ok(out.stdout)
@@ -3575,6 +3584,22 @@ mod tests {
         other.keep(&set(&[&h3])).unwrap();
         o.keep(&set(&[&h1])).unwrap();
         assert_eq!(bases(&repo, BASES_REF), set(&[&h1, &h2, &h3]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reading_bases_for_many_ids_does_not_hang_on_full_pipes() {
+        let root = scratch("many");
+        run(&root, &["init", "-q"]);
+        let ids: Vec<String> = (0..20_000u32).map(|i| format!("{i:040x}")).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repo = root.clone();
+        std::thread::spawn(move || {
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let _ = tx.send(read_bases(&repo, &refs).map(|(l, r, have)| (l, r, have.len())));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(120)).expect("read_bases hung");
+        assert_eq!(got, Ok((None, None, 0)));
         let _ = fs::remove_dir_all(&root);
     }
 

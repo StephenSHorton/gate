@@ -228,7 +228,7 @@ test's real before is 2 higher (59).
 | land `first_land_needs_init_then_lands_and_records_main` (mirrored)         | 57 (59)       | 46           |
 
 The four named tests run serve without a mirror, so their drop is the bases path alone. The
-mirrored test shows the commit cut: its two serve commits took 10 + 9 runs and now take 7 + 3.
+mirrored test shows the commit cut: its two serve commits took 12 + 9 runs (the untraced `commit` counted) and now take 7 + 3.
 
 ## Still open
 
