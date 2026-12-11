@@ -359,7 +359,7 @@ pub fn same_value(a: Option<&Variant>, ta: &Tree, b: Option<&Variant>, tb: &Tree
 }
 
 /// Assembly properties whose CFrame Studio may settle a hair away by itself: the engine re-solves
-/// an unanchored part when a `WeldConstraint` is toggled (up to ~2.5e-4 studs, live 12-10) and
+/// an unanchored part when a `WeldConstraint` is toggled (up to ~2.5e-4 studs, live-121) and
 /// `PivotTo` leaves ulps (W-S1). `WorldPivotData` is how `WorldPivot` serializes, `CFrame0` and
 /// `CFrame1` a `WeldConstraint`'s own.
 pub const SETTLED_CFRAMES: &[&str] = &["CFrame", "C0", "C1", "PivotOffset", "WorldPivotData", "CFrame0", "CFrame1"];
