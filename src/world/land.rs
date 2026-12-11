@@ -44,7 +44,7 @@
 //!   result reaches the stamp, which `~written` was taken before.
 //! - **Derived subtrees** (`GeneratedFolder` under `ProceduralModel`) never count.
 
-use super::cli::{apply_job, fetch_blob, op_words, result_for, results, run_job, Applied, JobError, Work};
+use super::cli::{apply_job, fetch_blob, op_words, result_for, results, run_job, Applied, JobError, Work, WARN_BYTES, WARN_INSTANCES};
 use super::diff::changes;
 use super::files::{parse_joints, parse_refs, parse_units, Joint, OutRef, UnitDecl};
 use super::merge::{merge_made, read_back, Conflict, Merge};
@@ -325,6 +325,42 @@ pub fn min_gate_warning(place: u64, min: Option<&str>) -> Option<String> {
             "place {place}'s GateMinGate is {m}, so a gate older than {MERGE_GATE} can still land world units there: it lands a unit whole over the live edits a merge kept, and drops the other units' stamps. Once every PC that lands into it runs gate {MERGE_GATE} or later, land once with --min-gate {MERGE_GATE}"
         )
     })
+}
+
+/// The plan's warning for a merge that keeps live edits (`kept`) main's file never had: the
+/// place ends up holding a combination nobody ran in a copy (design 9, "Untested merge"). Said
+/// by the plan, so a dry run shows it before anything is written.
+pub(crate) fn untested_merge_warning(id: &str, kept: &[String]) -> Option<String> {
+    (!kept.is_empty()).then(|| {
+        format!(
+            "{id}: lands merged with {} live edit(s) your copy didn't have (under kept): a combination nobody tested in a copy. Once it lands, re-test it in a fresh copy (or land as is)",
+            kept.len()
+        )
+    })
+}
+
+/// The plan's warning for a unit big enough that serializing it (the land's read, its write and
+/// read-back) freezes the shared Studio (the pull's thresholds, design 3.2).
+pub(crate) fn size_warning(id: &str, instances: usize, bytes: usize) -> Option<String> {
+    (instances > WARN_INSTANCES || bytes > WARN_BYTES).then(|| {
+        format!("{id}: unit is {instances} instances, {bytes} bytes: serializing it freezes the shared Studio while the land reads and writes it; split it into smaller units (in a copy) before landing it again")
+    })
+}
+
+/// The plan's warning for `PackageLink`s in main's file of a unit: whether a package survives
+/// a land's serialize and write is unproven (world.md spike W-S7).
+pub(crate) fn package_link_warning(id: &str, tree: &Tree) -> Option<String> {
+    let at: Vec<String> = tree.nodes.iter().enumerate().filter(|(_, n)| n.class == "PackageLink").map(|(i, n)| n.parent.map_or_else(|| tree.path(i), |p| tree.path(p))).collect();
+    if at.is_empty() {
+        return None;
+    }
+    let mut list = at.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+    if at.len() > 10 {
+        list.push_str(&format!(" and {} more", at.len() - 10));
+    }
+    Some(format!(
+        "{id}: holds a package (PackageLink under {list}): the package may not survive a land (unproven, world.md spike W-S7). After the land, check in the shared Studio that it is still a package; if not, keep packages out of units"
+    ))
 }
 
 /// A reference clash: `(instance, property, base, ours, live)` (None: empty).
@@ -843,6 +879,9 @@ pub struct Plan {
     live_found: BTreeMap<String, bool>,
     order: Vec<String>,
     fetched: bool,
+    /// What the land says before writing (a dry run too), unit by unit in `order`: an untested
+    /// merge, a unit big enough to freeze the shared Studio, a package in a unit.
+    pub warnings: Vec<String>,
 }
 
 impl Plan {
@@ -905,7 +944,7 @@ impl Plan {
 /// Reads and plans the `pending` units (see the module doc). Writes nothing. Errors (no serve, a
 /// read that never finished) end the land with exit 1.
 pub fn plan_world(c: &LandCtx, pending: &[&LandUnit], stamps: &Stamps) -> Result<Plan, String> {
-    let mut plan = Plan { units: BTreeMap::new(), decided: BTreeMap::new(), ours: BTreeMap::new(), live_found: BTreeMap::new(), order: vec![], fetched: false };
+    let mut plan = Plan { units: BTreeMap::new(), decided: BTreeMap::new(), ours: BTreeMap::new(), live_found: BTreeMap::new(), order: vec![], fetched: false, warnings: vec![] };
     for o in pending {
         let id = &o.decl.id;
         plan.order.push(id.clone());
@@ -952,6 +991,14 @@ pub fn plan_world(c: &LandCtx, pending: &[&LandUnit], stamps: &Stamps) -> Result
             let id = &o.decl.id;
             let d = decide(c, o, &plan.ours[id].1, &second[id], stamps.get(id).filter(|s| s.path == o.decl.path), &mut plan.fetched)?;
             plan.decided.insert(id.clone(), d);
+        }
+    }
+    for id in &plan.order {
+        let Some((bytes, tree)) = plan.ours.get(id) else { continue };
+        plan.warnings.extend(size_warning(id, tree.nodes.len(), bytes.len()));
+        plan.warnings.extend(package_link_warning(id, tree));
+        if let Some(Decision::Merge(mg)) = plan.decided.get(id) {
+            plan.warnings.extend(untested_merge_warning(id, &mg.m.kept));
         }
     }
     Ok(plan)
@@ -1207,12 +1254,6 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                 let (_, ot) = &plan.ours[id];
                 if let Decision::Merge(mg) = d {
                     v["applied"] = json!(a.applied);
-                    if !mg.m.kept.is_empty() {
-                        out.warnings.push(format!(
-                            "{id}: landed merged with {} live edit(s) your copy didn't have (under kept): a combination nobody tested in a copy. Re-test it in a fresh copy",
-                            mg.m.kept.len()
-                        ));
-                    }
                     // read back after the settle wait: a value gate wrote that reads otherwise
                     // lost to someone else's write
                     let mut lost = match a.after.as_deref().map(Tree::read) {
@@ -1397,6 +1438,34 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         assert_eq!(min_gate_warning(1, None), None);
         // this gate is at least the floor, or --min-gate could never set it
         assert!(crate::record::min_gate_refusal(Some(MERGE_GATE), env!("CARGO_PKG_VERSION")).is_none());
+    }
+
+    #[test]
+    fn plan_warnings_name_untested_merges_big_units_and_packages() {
+        // untested merge: only when the merge keeps live edits, with how many
+        assert_eq!(untested_merge_warning("shelf", &[]), None);
+        let w = untested_merge_warning("shelf", &["a".into(), "b".into()]).unwrap();
+        assert!(w.starts_with("shelf: ") && w.contains("2 live edit(s) your copy didn't have") && w.contains("re-test"), "{w}");
+        // size: the pull's thresholds, either one
+        assert_eq!(size_warning("u", WARN_INSTANCES, WARN_BYTES), None);
+        assert!(size_warning("u", WARN_INSTANCES + 1, 10).unwrap().contains(&format!("{} instances", WARN_INSTANCES + 1)));
+        assert!(size_warning("u", 10, WARN_BYTES + 1).unwrap().contains("split it"));
+        // packages: each PackageLink named by the instance it sits under
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let tree = |with: bool| {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let m = dom.insert(dom.root_ref(), InstanceBuilder::new("Model").with_name("Harbor"));
+            let crate_ = dom.insert(m, InstanceBuilder::new("Model").with_name("Crate"));
+            if with {
+                dom.insert(crate_, InstanceBuilder::new("PackageLink").with_name("PackageLink"));
+            }
+            let mut out = vec![];
+            rbx_binary::to_writer(&mut out, &dom, &[m]).unwrap();
+            Tree::read(&out).unwrap()
+        };
+        assert_eq!(package_link_warning("harbor", &tree(false)), None);
+        let w = package_link_warning("harbor", &tree(true)).unwrap();
+        assert!(w.contains("PackageLink under Harbor.Crate") && w.contains("may not survive a land") && w.contains("W-S7"), "{w}");
     }
 
     #[test]

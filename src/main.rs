@@ -1890,6 +1890,13 @@ fn land(a: &LandArgs) {
     let world_refused = plan.as_ref().map_or(0, |p| p.refused());
     if let Some(p) = &plan {
         out["world"]["units"] = json!(p.units_json());
+        // said before anything is written, so a dry run shows them too
+        for w in &p.warnings {
+            if !jm {
+                eprintln!("gate: WARNING: {w}");
+            }
+            out["warnings"].as_array_mut().unwrap().push(json!(w));
+        }
     }
     if world_refused > 0 && !a.partial && !a.dry_run {
         let why = format!(

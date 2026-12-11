@@ -2306,6 +2306,68 @@ fn owned_units_land_whole_into_the_shared_place_and_a_persons_edit_is_refused() 
 }
 
 #[test]
+fn world_land_dry_run_names_untested_merge_before_writing() {
+    let home = temp_home("land-untested");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
+    assert!(!v["warnings"].to_string().contains("your copy didn't have"), "an insert keeps no live edits: {v}");
+    assert!(!v["warnings"].to_string().contains("PackageLink"), "the shelf holds no package: {v}");
+    let before = sign_color(&shared);
+
+    // a person's edit live, main's change from the copy: the plan says the merge is untested
+    // before anything is written
+    shared.lock().unwrap().set("Workspace.Shelf.Sign", "Anchored", Variant::Bool(false));
+    sign_change(&r, &repo, &copy, [0, 0, 200]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--dry-run"]);
+    assert_eq!((code, v["state"].as_str(), world_units(&v)[0]["action"].as_str()), (0, Some("planned"), Some("merge")), "{v}");
+    assert!(v["warnings"].to_string().contains("shelf: lands merged with 1 live edit(s) your copy didn't have"), "{v}");
+    assert_eq!(sign_color(&shared), before, "a dry run wrote");
+
+    // the real land says it once (the plan's words, not again after the write)
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(v["warnings"].to_string().matches("your copy didn't have").count(), 1, "{v}");
+    assert_eq!(sign_color(&shared), Variant::Color3uint8(Color3uint8::new(0, 0, 200)));
+}
+
+#[test]
+fn world_land_warns_package_link_in_unit() {
+    let home = temp_home("land-package");
+    let (repo, project) = land_repo(&home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let r = start(&home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = copy.lock().unwrap();
+        let g = add_generator(&mut p);
+        build_shelf(&mut p, g);
+        let sign = p.at("Workspace.Shelf.Sign");
+        p.dom.insert(sign, InstanceBuilder::new("PackageLink").with_name("PackageLink"));
+    }
+    let _pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Shelf", "--owned"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "shelf"]);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    // said by the plan: a dry run shows it, nothing written
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init", "--dry-run"]);
+    assert_eq!((code, world_units(&v)[0]["action"].as_str()), (0, Some("insert")), "{v}");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("shelf: holds a package (PackageLink under Shelf.Sign)") && w.contains("may not survive a land"), "{v}");
+    assert!(shared.lock().unwrap().unit_root("shelf").is_empty(), "a dry run wrote");
+}
+
+#[test]
 fn a_second_pc_lands_on_top_of_the_first_ones_stamp() {
     let home = temp_home("land2");
     let (repo, r, copy, _pa) = owned_shelf(&home);
