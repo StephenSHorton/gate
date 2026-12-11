@@ -19,6 +19,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate login [--client-id <id>] [--port 34881] [--json]` | Sign the person in with Roblox in their browser (OAuth + PKCE). Needs the person: they click Allow. Waits up to five minutes. |
 | `gate logout [--json]` | Revoke the sign-in at Roblox and delete the stored tokens. |
 | `gate whoami [--json]` | Who gate acts as: signed-in user, token expiry, any API key found (never the key itself). No network. |
+| `gate doctor [--json] [--port]` | Is this computer ready for gate: Studio, Studio's sign-in, the Gate plugin, gate's sign-in or API key, the hidden-Studio budget and free RAM, the serve, other plugins. Read-only; reports presence of a sign-in or key, never a value (`~/.gate/.env` isn't opened). Exit 1 when a check fails; warnings exit 0. See "`gate doctor --json`". |
 | `gate place download <placeId> [--version <n>] [-o <file>] [--json]` | Download the place file: the latest Team Create save (about every 4 minutes), or a saved version. Default file `<placeId>.rbxl`. |
 | `gate copy new [--id <id>] [--place <id>] [--project <file>] [--version <n>] [--no-live] [--json]` | Make a local copy of the place for this worktree: `~/.gate/copies/<id>/gate-<id>.rbxl`, marked as a copy. See "Copies". |
 | `gate copy list [--json] [--port]` | Every copy: id, state, pid, RAM, idle seconds, place, version, worktree, file, `stale`; plus the hidden-Studio budget. Asks the running serve; without one every copy is `down`. |
@@ -216,6 +217,20 @@ Serve also keeps an event log for the Gate panel in Studio: `GET /gate/events?si
 - `uses`: what a download would use: `oauth`, `apiKey`, or null (then exit 1 with `error`).
 - `apiKey.source`: `env` (`ROBLOX_API_KEY`), `dotenv` (`~/.gate/.env`, with `path`), `credentialManager` (credential `gate-opencloud`), or `apiKey` is null.
 - Not signed in: `{"signedIn": false, "uses": "apiKey", "apiKey": {...}, "exitCode": 0}`.
+
+### `gate doctor --json`
+
+```json
+{"ok": true, "exitCode": 0, "checks": [
+ {"name": "studio", "ok": true, "level": "ok", "detail": "C:\\...\\RobloxStudioBeta.exe", "fix": null},
+ {"name": "plugins", "ok": true, "level": "warn", "detail": "JestRobloxRunner...rbxm: these poll ports and slow every hidden Studio's boot",
+  "fix": "if you don't use them, move ... out of ... by hand",
+  "data": {"folder": "...", "plugins": ["Gate.lua", "JestRobloxRunner...rbxm"], "inTheWay": ["JestRobloxRunner...rbxm"], "unknown": []}}]}
+```
+
+- `level`: `ok`, `warn` (worth knowing, gate still works: `ok` stays true) or `fail` (`ok` false; the command exits 1). `fix` says what to do when the level isn't `ok`; it is usually for the person.
+- Checks, in order: `studio` (the Studio gate would start: `GATE_STUDIO_EXE`, else the newest installed), `studioSignIn` (the newest Studio log's last `Authenticated :` line; the login dialog after it fails; no log or no line yet warns; `data.log`, `data.ageSecs`), `gatePlugin` (Studio's `Plugins\Gate.lua` is this gate's plugin byte for byte, else fail: `gate plugin install`), `signIn` (a stored gate sign-in, `ROBLOX_API_KEY` in the environment or credential `gate-opencloud`, by presence only; not checked with Roblox, `gate whoami` does; with only `~/.gate/.env` present it warns, since doctor never reads that file; `data` has booleans and the `.env` path), `budget` (`~/.gate/budget.json` valid; with a serve, its numbers, failing on `ramAlarm` and warning when RAM fits no more hidden Studio; without, free RAM against `minFreeAfterLaunchMb` and `launchEstimateMb`; `data` is the budget as `gate copy list` shows it), `serve` (a gate serve on `--port`; none, another version or protocol, or something else on the port warns), `plugins` (Studio's Plugins folder: the Rojo managed plugin and JestRobloxRunner are flagged as in the way, anything gate doesn't know as unknown; both warn).
+- `GATE_ROBLOX_DIR` (its `Plugins` folder), `GATE_STUDIO_LOGS` and `GATE_STUDIO_EXE` move what it looks at, as for serve. `--fix` isn't built.
 
 ### `gate place download --json`
 

@@ -248,6 +248,12 @@ fn default_logs(mac: bool, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> 
     env("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Roblox").join("logs"))
 }
 
+/// Studio's log folder as serve would use it: `GATE_STUDIO_LOGS`, else the default
+/// ([`default_logs`]). For `gate doctor`.
+pub fn studio_logs_dir() -> Option<PathBuf> {
+    std::env::var_os(STUDIO_LOGS_ENV).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| default_logs(cfg!(target_os = "macos"), |k| std::env::var_os(k)))
+}
+
 /// The last `n` non-blank lines of the newest `*.log` in `dir` written since `since` (Studio
 /// writes one log per start). The Roblox player logs there too (`..._Player_...`): not its. None when there is none. With several Studios starting at once
 /// the newest log may be another one's; the report says which file it read.

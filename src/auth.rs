@@ -958,16 +958,54 @@ pub fn find_api_key(l: &KeyLookup) -> Option<(String, KeySource)> {
     (l.credential)().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).map(|k| (k, KeySource::CredentialManager))
 }
 
-/// Reads the `gate-opencloud` generic credential. Its blob may be UTF-16 (cmdkey, the Credential
-/// Manager window, keyring) or UTF-8 (other tools).
-pub fn read_key_credential() -> Option<String> {
-    let entry = if cfg!(windows) {
+fn key_credential_entry() -> Option<keyring::Entry> {
+    if cfg!(windows) {
         keyring::Entry::new_with_target(KEY_CREDENTIAL, KEY_CREDENTIAL, "ROBLOX_API_KEY")
     } else {
         keyring::Entry::new(KEY_CREDENTIAL, "ROBLOX_API_KEY")
     }
-    .ok()?;
+    .ok()
+}
+
+/// Reads the `gate-opencloud` generic credential. Its blob may be UTF-16 (cmdkey, the Credential
+/// Manager window, keyring) or UTF-8 (other tools).
+pub fn read_key_credential() -> Option<String> {
+    let entry = key_credential_entry()?;
     decode_secret(&entry.get_secret().ok()?)
+}
+
+/// Whether a credential store entry exists, asked for its attributes only: on Windows that
+/// never decodes the secret (keyring's macOS store reads it to answer and drops it). For
+/// `gate doctor`, which reports presence and never a value.
+fn entry_present(e: &keyring::Entry) -> Result<bool, String> {
+    match e.get_attributes() {
+        Ok(_) => Ok(true),
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(e) => Err(format!("credential store: {e}")),
+    }
+}
+
+/// Whether the `gate-opencloud` credential exists, without reading the key ([`entry_present`]).
+pub fn key_credential_present() -> Result<bool, String> {
+    match key_credential_entry() {
+        Some(e) => entry_present(&e),
+        None => Ok(false),
+    }
+}
+
+/// Where a gate sign-in is stored (`dir` is `~/.gate`), if one is: the credential store's head
+/// entry `oauth`, else `token.json`. Presence only: no token is read and none is refreshed, so
+/// it says nothing about whether the sign-in still works (`gate whoami` does).
+pub fn sign_in_present(dir: &Path) -> Result<Option<String>, String> {
+    let store = SystemStore::new(dir);
+    let keyring = store.keyring.entry("oauth").and_then(|e| entry_present(&e));
+    if let Ok(true) = keyring {
+        return Ok(Some(store.keyring.location()));
+    }
+    if store.file.path.is_file() {
+        return Ok(Some(store.file.location()));
+    }
+    keyring.map(|_| None)
 }
 
 pub fn decode_secret(b: &[u8]) -> Option<String> {
