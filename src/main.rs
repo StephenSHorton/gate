@@ -1006,7 +1006,8 @@ fn world_adopt_shared(ctx: &gate::world::cli::Ctx, id: &str, place: Option<u64>,
     }
     *HELD_LEASE.lock().unwrap() = Some((ctx.port, place, lease_name.clone(), land_id.clone()));
     let raw = res[0]["values"][&landed_name].as_str().map(String::from);
-    if let Some(why) = record::min_gate_refusal(res[0]["values"][record::MIN_GATE_ATTR].as_str(), env!("CARGO_PKG_VERSION")) {
+    let min_gate = res[0]["values"][record::MIN_GATE_ATTR].as_str().map(String::from);
+    if let Some(why) = record::min_gate_refusal(min_gate.as_deref(), env!("CARGO_PKG_VERSION")) {
         finish_err(jm, 1, why);
     }
     let Some(mut rec) = raw.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).filter(Value::is_object) else {
@@ -1034,13 +1035,9 @@ fn world_adopt_shared(ctx: &gate::world::cli::Ctx, id: &str, place: Option<u64>,
     let mut refs: Vec<gate::world::files::OutRef> = serde_json::from_value(u["refs"].clone()).unwrap_or_default();
     refs.sort_by(|a, b| (&a.instance, &a.property).cmp(&(&b.instance, &b.property)));
     let stamp = json!({"path": decl_path, "blob": blob, "fp": u["fp"], "sha": sha, "refs": refs});
-    if !rec["world"].is_object() {
-        rec["world"] = json!({"units": {}});
-    }
-    if !rec["world"]["units"].is_object() {
-        rec["world"]["units"] = json!({});
-    }
-    rec["world"]["units"][id] = stamp.clone();
+    // patched as read: everything but this stamp passes through (a newer gate's fields too)
+    gate::world::land::put_stamp(&mut rec, id, stamp.clone());
+    let terrain_warning = gate::world::land::terrain_gate_warning(place, Some(&rec), min_gate.as_deref());
     let ops = json!([
         {"op": "landRecord", "name": &landed_name, "expect": raw, "value": rec, "lease": &lease_name, "landId": &land_id},
         {"op": "landRelease", "name": &lease_name, "landId": &land_id},
@@ -1053,6 +1050,7 @@ fn world_adopt_shared(ctx: &gate::world::cli::Ctx, id: &str, place: Option<u64>,
         HELD_LEASE.lock().unwrap().take();
     }
     warnings.push(format!("{id}'s file is now what the shared place holds; push it into your copy (gate world push {id} --force) before building on it there"));
+    warnings.extend(terrain_warning);
     let text = format!("adopted {id} from place {place} ({} instances), committed {} and stamped it: the next gate land merges from it\n{}", u["instances"], short(&sha), warnings.iter().map(|w| format!("WARNING: {w}\n")).collect::<String>());
     (Out { code: 0, v: json!({"placeId": place, "unit": u, "stamp": stamp, "commit": sha, "warnings": warnings, "exitCode": 0}), text }, jm)
 }
@@ -1813,6 +1811,15 @@ fn land(a: &LandArgs) {
             warnings.push(w);
         }
     }
+    // any land rewrites the record (code-only and already-landed included): terrain stamps in it
+    // are dropped by the next land of a gate older than TERRAIN_GATE
+    {
+        let read = raw_record.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok());
+        let min = a.min_gate.as_deref().or(min_gate.as_deref());
+        if let Some(w) = gate::world::land::terrain_gate_warning(place, read.as_ref(), min) {
+            warnings.push(w);
+        }
+    }
     out["world"] = json!({
         "declared": units.iter().map(|o| &o.decl.id).collect::<Vec<_>>(),
         "owned": units.iter().filter(|o| o.decl.owned).map(|o| &o.decl.id).collect::<Vec<_>>(),
@@ -2063,13 +2070,12 @@ fn land(a: &LandArgs) {
     } else {
         json!(previous.as_ref().map(|p| &p.sha))
     };
-    let mut value = json!({
+    // the keys this land owns; the record as read gives the rest (a newer gate's fields pass
+    // through: gate::world::land::next_record)
+    let mut owned = json!({
         "sha": main, "prev": prev, "branch": a.branch,
         "by": {"machine": machine}, "gate": env!("CARGO_PKG_VERSION"), "landId": land_id, "project": rel_s,
     });
-    if !new_stamps.is_empty() {
-        value["world"] = json!({"units": new_stamps});
-    }
     let (mut roots, mut root_mounts) = if roots.is_null() { (prev_roots.clone(), prev_root_mounts.clone()) } else { (roots, root_mounts) };
     // previous roots the project dropped that still have something in the place (serve's
     // pendingRoots) stay roots, so a later land finishes deleting them
@@ -2089,11 +2095,12 @@ fn land(a: &LandArgs) {
         }
     }
     if !roots.is_null() {
-        value["roots"] = roots;
+        owned["roots"] = roots;
     }
     if !root_mounts.is_null() {
-        value["rootMounts"] = root_mounts;
+        owned["rootMounts"] = root_mounts;
     }
+    let value = gate::world::land::next_record(prev_rec.as_ref(), &owned, &new_stamps);
     let ops = json!([
         {"op": "landRecord", "name": &landed_name, "expect": raw_record, "value": value, "lease": &lease_name, "landId": &land_id},
         {"op": "landRelease", "name": &lease_name, "landId": &land_id},
