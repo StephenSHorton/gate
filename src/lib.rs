@@ -79,21 +79,41 @@ pub const DEFAULT_PORT: u16 = 34880;
 /// The Studio plugin, built into the binary so `gate plugin install` needs no checkout.
 pub const PLUGIN_SOURCE: &str = include_str!("../plugin/Gate.server.luau");
 
+/// The protocol a Gate plugin's source speaks (its `local PROTOCOL = N` line), or `None` when it
+/// has no such line.
+pub fn plugin_protocol(src: &[u8]) -> Option<u64> {
+    let src = std::str::from_utf8(src).ok()?;
+    src.lines().find_map(|l| l.strip_prefix("local PROTOCOL = ")).and_then(|n| n.trim().parse().ok())
+}
+
 /// File name the plugin gets in Studio's Plugins folder.
 pub const PLUGIN_FILE: &str = "Gate.lua";
 
+/// Moves [`plugins_dir`] (`gate plugin install` and `gate doctor [--fix]`): tests point it at a
+/// scratch folder, and doctor names it when it can't find Studio's Plugins folder. Empty counts as
+/// unset.
+pub const PLUGINS_DIR_ENV: &str = "GATE_PLUGINS_DIR";
+
 /// Studio's local plugins folder: `%LOCALAPPDATA%\Roblox\Plugins` on Windows,
-/// `~/Documents/Roblox/Plugins` on macOS. Other systems have no Studio.
+/// `~/Documents/Roblox/Plugins` on macOS, or `GATE_PLUGINS_DIR` when set. Other systems have no
+/// Studio.
+/// The advice ending every [`plugins_dir`] error (for `gate plugin install`); `gate doctor`, which
+/// has no `--path`, cuts it off and says its own.
+pub const PLUGINS_DIR_PATH_ADVICE: &str = "; pass --path <Studio's Plugins folder>";
+
 pub fn plugins_dir() -> Result<std::path::PathBuf, String> {
     use std::path::PathBuf;
+    if let Some(p) = std::env::var_os(PLUGINS_DIR_ENV).filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
     if cfg!(windows) {
-        let base = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA isn't set; pass --path <Studio's Plugins folder>")?;
+        let base = std::env::var_os("LOCALAPPDATA").ok_or_else(|| format!("LOCALAPPDATA isn't set{PLUGINS_DIR_PATH_ADVICE}"))?;
         Ok(PathBuf::from(base).join("Roblox").join("Plugins"))
     } else if cfg!(target_os = "macos") {
-        let home = std::env::var_os("HOME").ok_or("HOME isn't set; pass --path <Studio's Plugins folder>")?;
+        let home = std::env::var_os("HOME").ok_or_else(|| format!("HOME isn't set{PLUGINS_DIR_PATH_ADVICE}"))?;
         Ok(PathBuf::from(home).join("Documents").join("Roblox").join("Plugins"))
     } else {
-        Err("Roblox Studio runs on Windows and macOS only; pass --path <Studio's Plugins folder>".into())
+        Err(format!("Roblox Studio runs on Windows and macOS only{PLUGINS_DIR_PATH_ADVICE}"))
     }
 }
 
@@ -191,10 +211,10 @@ mod skill_tests {
     fn skill_uses_only_commands_gate_has() {
         let skill = SKILL_FILES[0].1;
         // design-only commands and flags, and Coord's own playtest lock (Hearth's PlayLock hold replaced it)
-        for gone in ["copy new --up", "copy refresh --paths", "doctor --fix", "gate auth", "test --copy", "world merge", "pull --from shared", "--set-min-gate", "lockPlaytest("] {
+        for gone in ["copy new --up", "copy refresh --paths", "gate auth", "test --copy", "world merge", "pull --from shared", "--set-min-gate", "lockPlaytest("] {
             assert!(!skill.contains(gone), "SKILL.md mentions {gone:?}");
         }
-        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "gate copy refresh <card>", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "--take-ours", "PlayLock.<COMPUTER>", "gate view world/units/<unit>.rbxm --shots", "gate doctor"] {
+        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "gate copy refresh <card>", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "--take-ours", "PlayLock.<COMPUTER>", "gate view world/units/<unit>.rbxm --shots", "gate doctor", "gate doctor --fix"] {
             assert!(skill.contains(cmd), "SKILL.md lacks {cmd:?}");
         }
     }
@@ -227,8 +247,7 @@ mod plugin_tests {
     fn the_plugin_speaks_this_gates_protocol() {
         // serve refuses a plugin whose protocol differs; every fake sends gate::PROTOCOL, so
         // only this reads the plugin's own constant
-        let line = PLUGIN_SOURCE.lines().find(|l| l.starts_with("local PROTOCOL = ")).expect("no PROTOCOL line in the plugin");
-        let n: u64 = line.trim_start_matches("local PROTOCOL = ").trim().parse().expect(line);
-        assert_eq!(n, PROTOCOL, "plugin/Gate.server.luau says {line:?}, src/lib.rs PROTOCOL is {PROTOCOL}: bump both");
+        let n = plugin_protocol(PLUGIN_SOURCE.as_bytes()).expect("no `local PROTOCOL = N` line in the plugin");
+        assert_eq!(n, PROTOCOL, "plugin/Gate.server.luau says PROTOCOL {n}, src/lib.rs PROTOCOL is {PROTOCOL}: bump both");
     }
 }

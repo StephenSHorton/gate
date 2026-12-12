@@ -1041,6 +1041,28 @@ fn plugin_install_writes_the_embedded_plugin() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn plugin_install_goes_to_gate_plugins_dir_when_set() {
+    let root = temp_dir();
+    let (seam, local) = (root.join("seam").join("Plugins"), root.join("localappdata"));
+    std::fs::create_dir_all(&local).unwrap();
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    // no --path: GATE_PLUGINS_DIR decides; LOCALAPPDATA and HOME are scratch too, in case it didn't
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .args(["plugin", "install"])
+        .env("GATE_PLUGINS_DIR", &seam)
+        .env("LOCALAPPDATA", &local)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(seam.join("Gate.lua")).unwrap(), gate::PLUGIN_SOURCE);
+    assert_eq!(std::fs::read_dir(&local).unwrap().count(), 0, "nothing under LOCALAPPDATA");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Plays the plugin with folders: a place of scripts and gate-marked folders by dotted path,
 /// with stable ids, reported the way the plugin reports them.
 #[derive(Default)]

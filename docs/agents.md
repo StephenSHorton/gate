@@ -19,7 +19,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate login [--client-id <id>] [--port 34881] [--json]` | Sign the person in with Roblox in their browser (OAuth + PKCE). Needs the person: they click Allow. Waits up to five minutes. |
 | `gate logout [--json]` | Revoke the sign-in at Roblox and delete the stored tokens. |
 | `gate whoami [--json]` | Who gate acts as: signed-in user, token expiry, any API key found (never the key itself). No network. |
-| `gate doctor [--json] [--port]` | Is this computer ready for gate: Studio, Studio's sign-in, the Gate plugin, gate's sign-in or API key, the hidden-Studio budget and free RAM, the serve, other plugins. Read-only; reports presence of a sign-in or key, never a value (`~/.gate/.env` isn't opened). Exit 1 when a check fails; warnings exit 0. See "`gate doctor --json`". |
+| `gate doctor [--fix] [--json] [--port]` | Is this computer ready for gate: Studio, Studio's sign-in, the Gate plugin, gate's sign-in or API key, the hidden-Studio budget and free RAM, the serve, other plugins. Without `--fix` read-only; reports presence of a sign-in or key, never a value (`~/.gate/.env` isn't opened). `--fix` first moves the plugins in the way (Rojo's, JestRobloxRunner) into `~/.gate/plugins-moved/<time>/` (never deletes; prints how to move each back) and installs the Gate plugin when it is missing or stale (a newer gate's plugin, one with a higher protocol, is left alone and the fix fails); agents may run it. Exit 1 when a check or a fix step fails; warnings exit 0. See "`gate doctor --json`". |
 | `gate place download <placeId> [--version <n>] [-o <file>] [--json]` | Download the place file: the latest Team Create save (about every 4 minutes), or a saved version. Default file `<placeId>.rbxl`. |
 | `gate copy new [--id <id>] [--place <id>] [--project <file>] [--version <n>] [--no-live] [--json]` | Make a local copy of the place for this worktree: `~/.gate/copies/<id>/gate-<id>.rbxl`, marked as a copy. See "Copies". |
 | `gate copy list [--json] [--port]` | Every copy: id, state, pid, RAM, idle seconds, place, version, worktree, file, `stale`; plus the hidden-Studio budget. Asks the running serve; without one every copy is `down`. |
@@ -57,7 +57,7 @@ Rules of thumb:
 
 `gate world`: **0** ok, **1** an error (no serve, no copy for this worktree, the copy's Studio not up or the job never finished, a bad project or unit file), **2** refused or not applied (a unit missing in the copy, duplicate ids, a unit edited in the copy since its last pull or push and no `--force`, ops whose compare-and-swap failed, or a push that still serializes differently: `drift`).
 
-`gate doctor`: **0** every check is ok or only warns (no gate serve is a warning, not a failure), **1** a check failed (or your home folder can't be found). It never exits 2.
+`gate doctor`: **0** every check is ok or only warns (no gate serve is a warning, not a failure), **1** a check failed, a `--fix` step failed (or your home folder can't be found). It never exits 2.
 
 `gate copy` and `gate studio` errors (no such copy, an id that is taken or invalid, no place given, a copy still open in a Studio gate didn't start, no gate serve, no free slot or RAM, Studio failed to start) are exit 1.
 
@@ -227,13 +227,23 @@ Serve also keeps an event log for the Gate panel in Studio: `GET /gate/events?si
 {"ok": true, "exitCode": 0, "checks": [
  {"name": "studio", "ok": true, "level": "ok", "detail": "C:\\...\\RobloxStudioBeta.exe", "fix": null},
  {"name": "plugins", "ok": true, "level": "warn", "detail": "JestRobloxRunner...rbxm: these poll ports and slow every hidden Studio's boot",
-  "fix": "if you don't use them, move ... out of ... by hand",
+  "fix": "if you don't use them: gate doctor --fix moves ... out of ... into ~/.gate/plugins-moved (nothing is deleted; ...)",
   "data": {"folder": "...", "plugins": ["Gate.lua", "JestRobloxRunner...rbxm"], "inTheWay": ["JestRobloxRunner...rbxm"], "unknown": []}}]}
 ```
 
 - `level`: `ok`, `warn` (worth knowing, gate still works: `ok` stays true) or `fail` (`ok` false; the command exits 1). `fix` says what to do when the level isn't `ok`; it is usually for the person.
 - Checks, in order: `studio` (the Studio gate would start: `GATE_STUDIO_EXE`, else the newest installed; on a Mac also gate's own copies of the app in `~/.gate/studio-apps` from their notes, `data.appCopies`: none yet is fine, gate makes one at the first launch; a copy the guard refused warns with the folder to delete; the installed version isn't compared, so a stale copy isn't flagged: gate replaces it at the next launch), `studioSignIn` (the newest Studio log's last `Authenticated :` line; the login dialog after it fails; no log or no line yet warns; `data.log`, `data.ageSecs`), `gatePlugin` (Studio's `Plugins\Gate.lua` is this gate's plugin byte for byte, else fail: `gate plugin install`), `signIn` (a stored gate sign-in, `ROBLOX_API_KEY` in the environment or credential `gate-opencloud`, by presence only; not checked with Roblox, `gate whoami` does; with only `~/.gate/.env` present it warns, since doctor never reads that file; `data` has booleans and the `.env` path), `budget` (`~/.gate/budget.json` valid; with a serve, its numbers, failing on `ramAlarm` and warning when RAM fits no more hidden Studio; without, free RAM against `minFreeAfterLaunchMb` and `launchEstimateMb`; `data` is the budget as `gate copy list` shows it), `serve` (a gate serve on `--port`; none, another version or protocol, or something else on the port warns), `plugins` (Studio's Plugins folder: the Rojo managed plugin and JestRobloxRunner are flagged as in the way, anything gate doesn't know as unknown; both warn).
-- `GATE_STUDIO_LOGS` and `GATE_STUDIO_EXE` move what it looks at, as for serve. `gatePlugin` and `plugins` read the folder `gate plugin install` writes to (`%LOCALAPPDATA%\Roblox\Plugins`, on a Mac `~/Documents/Roblox/Plugins`); `GATE_ROBLOX_DIR` doesn't move it (it is serve's settings folder). `--fix` isn't built.
+- `GATE_STUDIO_LOGS` and `GATE_STUDIO_EXE` move what it looks at, as for serve. `gatePlugin` and `plugins` read the folder `gate plugin install` writes to (`%LOCALAPPDATA%\Roblox\Plugins`, on a Mac `~/Documents/Roblox/Plugins`); `GATE_ROBLOX_DIR` doesn't move it (it is serve's settings folder); `GATE_PLUGINS_DIR` does (for tests, or where Studio's Plugins folder can't be found; `gate plugin install` too).
+- `--fix` (roadmap D20 (b)) runs before the checks, so they show the computer after it. It moves every entry of the Plugins folder the `plugins` check lists in `inTheWay` (and nothing else: unknown plugins stay) into a new `~/.gate/plugins-moved/<UTC time>/` (`20261211T233425Z`, `-2` if that exists), with a `moved.json` there listing `{name, from, to, restore}`; nothing is deleted or overwritten, and no folder is made when nothing moves. When `gatePlugin` isn't ok (missing or another gate's) it writes the Gate plugin, as `gate plugin install`. Open Studios keep the plugins they loaded until they restart. The JSON gains `fixed`:
+
+```json
+"fixed": {"moved": [{"name": "RojoManagedPlugin.rbxm", "from": "C:\\...\\Plugins\\RojoManagedPlugin.rbxm",
+  "to": "C:\\Users\\...\\.gate\\plugins-moved\\20261211T233425Z\\RojoManagedPlugin.rbxm",
+  "restore": "Move-Item -LiteralPath '...' -Destination '...'"}],
+ "backup": "C:\\Users\\...\\.gate\\plugins-moved\\20261211T233425Z", "plugin": "updated", "errors": []}
+```
+
+  `restore` is a PowerShell command on Windows, `mv -n` on a Mac. `plugin` is `new`, `updated` (it was stale: an older protocol, or this protocol with other bytes) or null (it already was this gate's, or is a newer gate's: a higher protocol, left alone, with an entry in `errors`). `errors` lists steps that didn't work (a plugin Studio holds open stays where it was: close Studio and run it again); any makes the exit code 1.
 
 ### `gate place download --json`
 

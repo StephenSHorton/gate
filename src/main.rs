@@ -36,9 +36,11 @@ Guide for AI agents: docs/agents.md";
 const DOCTOR_EXIT_CODES: &str = "\
 Exit codes:
   0  every check is ok or only warns (no gate serve running is a warning, not a failure)
-  1  a check failed (each failed check says what to fix), or your home folder can't be found
+  1  a check failed (each failed check says what to fix), a --fix step failed, or your home
+     folder can't be found
 
-`--json` prints exactly one JSON object on stdout: {\"ok\", \"checks\", \"exitCode\"}.
+`--json` prints exactly one JSON object on stdout: {\"ok\", \"checks\", \"exitCode\"}, and
+with --fix also \"fixed\" (what moved where, how to move it back, the Gate plugin written).
 Guide for AI agents: docs/agents.md";
 
 #[derive(Parser)]
@@ -266,12 +268,18 @@ enum Cmd {
     /// Is this computer ready for gate? Checks Studio, Studio's sign-in (its newest log), the Gate
     /// plugin, gate's sign-in or API key (present or not: no value is read or shown), the
     /// hidden-Studio budget and free RAM, the serve, and the other plugins in Studio's Plugins
-    /// folder. Changes nothing. Exit 1 when a check failed; warnings don't fail it.
+    /// folder. Changes nothing without --fix. Exit 1 when a check failed; warnings don't fail it.
     #[command(after_help = DOCTOR_EXIT_CODES)]
     Doctor {
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
+        /// First move the plugins in the way (Rojo's, JestRobloxRunner) out of Studio's Plugins
+        /// folder into ~/.gate/plugins-moved/<time>/ (never deleted; prints how to move each
+        /// back), and install the Gate plugin when it is missing or stale (never over a newer
+        /// gate's). Then check.
+        #[arg(long)]
+        fix: bool,
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
         port: u16,
     },
@@ -929,14 +937,11 @@ fn main() {
         Cmd::Login { client_id, port, json } => login(client_id, port, json),
         Cmd::Logout { json } => logout(json),
         Cmd::Whoami { json } => whoami(json),
-        Cmd::Doctor { json, port } => {
-            let checks = gate::doctor::checks(&gate::doctor::gather(&gate_home(json), port));
-            let (code, v) = gate::doctor::report(&checks);
-            if json {
-                println!("{v}");
-            } else {
-                print!("{}", gate::doctor::text(&checks));
-            }
+        Cmd::Doctor { json, port, fix } => {
+            let home = gate_home(json);
+            let plugins = gate::doctor::doctor_plugins_dir(gate::plugins_dir());
+            let (code, out) = gate::doctor::run(&plugins, &home, gate::auth::now(), fix, json, || gate::doctor::gather(&home, port));
+            print!("{out}");
             std::process::exit(code);
         }
         Cmd::Place { cmd: PlaceCmd::Download { place_id, version, output, json } } => place_download(place_id, version, output, json),
