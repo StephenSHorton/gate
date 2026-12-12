@@ -1088,64 +1088,145 @@ fn remote_ref(remote: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// Whether the bare repo `remote` has object `sha`.
+fn remote_has(remote: &Path, sha: &str) -> bool {
+    std::process::Command::new("git").arg("-C").arg(remote).args(["cat-file", "-e", &format!("{sha}^{{commit}}")]).stderr(std::process::Stdio::null()).status().unwrap().success()
+}
+
+/// Whether any warning names the remote `origin`.
+fn warns_of_origin(v: &Value) -> bool {
+    v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("origin"))
+}
+
 #[test]
-fn the_landed_ref_is_pushed_to_the_remote_with_a_lease_and_a_racing_update_is_refused() {
+fn the_landed_ref_is_pushed_to_the_remote_over_older_lands_and_never_over_a_later_one() {
     let repo = project_repo(json!({}));
+    let base = g(&repo, &["rev-parse", "main"]);
     let first = commit(&repo, "out/B.luau", "return 'b'\n");
-    let base = g(&repo, &["rev-parse", "main~1"]);
     // the shared remote: a bare repo by local path, no network
     let remote = temp_dir();
     g(&repo, &["init", "-q", "--bare", &remote.to_string_lossy()]);
     g(&repo, &["remote", "add", "origin", &remote.to_string_lossy()]);
+    g(&repo, &["push", "-q", "origin", "main"]);
     let r = rig(repo.clone());
 
     // no ref on the remote yet: the lease is "must not exist", and the push makes it
     let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!(v["refPush"], json!({"remote": "origin", "expected": null, "state": "pushed"}), "{v}");
+    assert_eq!(v["refPush"], json!({"remote": "origin", "before": null, "state": "pushed"}), "{v}");
     assert_eq!(remote_ref(&remote).as_deref(), Some(first.as_str()));
 
-    // another PC moves the remote's ref while this land holds the place's lease
+    // the remote's ref went back to an older land (a stale push): the record supersedes it
+    g(&remote, &["update-ref", "refs/gate/landed/3", &base]);
     let second = commit(&repo, "out/C.luau", "return 'c'\n");
-    let lease = gate::record::lease_attr(&repo_id(&repo));
-    let w = r.world.clone();
-    let (rem, theirs) = (remote.clone(), base.clone());
-    let racer = std::thread::spawn(move || {
-        let t = std::time::Instant::now();
-        while t.elapsed() < patience(Duration::from_secs(60)) {
-            if w.attr(&lease).is_some() {
-                let ok = std::process::Command::new("git").arg("-C").arg(&rem).args(["update-ref", "refs/gate/landed/3", &theirs]).status().unwrap().success();
-                assert!(ok);
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("the land never took the lease");
-    });
-    let out = gate_cmd_on(&r, &repo, &["land", "--json", "--port", &r.port]).env("GATE_LAND_SETTLE_MS", settle_ms(1000)).output().unwrap();
-    racer.join().unwrap();
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(out.status.code(), Some(0), "the land itself went in: {v}");
-    assert_eq!(v["refPush"]["expected"], first.as_str(), "{v}");
-    assert_eq!(v["refPush"]["state"], "refused", "{v}");
-    assert!(v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("changed during this land")), "{v}");
-    assert_eq!(remote_ref(&remote).as_deref(), Some(base.as_str()), "the racing update stays, not overwritten");
-    assert_eq!(landed(&repo).as_deref(), Some(second.as_str()), "the local cache still moves");
-    assert_eq!(record_of(&r.world, &repo_id(&repo)).unwrap().sha, second, "the place's record names the land");
-
-    // the next land reads what the remote holds now and pushes over it
-    let third = commit(&repo, "out/D.luau", "return 'd'\n");
+    g(&repo, &["push", "-q", "origin", "main"]);
     let (code, v, _) = gate_json(&r, &repo, &["land"]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!(v["refPush"], json!({"remote": "origin", "expected": base, "state": "pushed"}), "{v}");
-    assert_eq!(remote_ref(&remote).as_deref(), Some(third.as_str()));
+    assert_eq!(v["refPush"], json!({"remote": "origin", "before": base, "state": "pushed"}), "{v}");
+    assert_eq!(remote_ref(&remote).as_deref(), Some(second.as_str()));
+
+    // the remote's ref holds a commit the record doesn't supersede (another line, pushed by
+    // someone else): left as it is, with a note, and the land still goes in
+    g(&repo, &["checkout", "-q", "-b", "side", &first]);
+    let other = commit(&repo, "out/E.luau", "return 'e'\n");
+    g(&repo, &["push", "-q", "origin", "side"]);
+    g(&repo, &["checkout", "-q", "main"]);
+    g(&remote, &["update-ref", "refs/gate/landed/3", &other]);
+    let third = commit(&repo, "out/D.luau", "return 'd'\n");
+    g(&repo, &["push", "-q", "origin", "main"]);
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!(code, 0, "the land itself went in: {v}");
+    assert_eq!(v["refPush"]["before"], other.as_str(), "{v}");
+    assert_eq!(v["refPush"]["state"], "leftAsIs", "{v}");
+    assert!(v["refPush"]["note"].as_str().unwrap().contains("isn't behind"), "{v}");
+    assert!(!warns_of_origin(&v), "a note, not a warning: {v}");
+    assert_eq!(remote_ref(&remote).as_deref(), Some(other.as_str()), "the later update stays, not overwritten");
+    assert_eq!(landed(&repo).as_deref(), Some(third.as_str()), "the local cache still moves");
+    assert_eq!(record_of(&r.world, &repo_id(&repo)).unwrap().sha, third, "the place's record names the land");
+    let _ = std::fs::remove_dir_all(&remote);
+}
+
+/// A landed commit nobody pushed stays off the remote: no landed ref there, and not one of its
+/// objects, though the land itself goes in. No network call either (the check is local).
+#[test]
+fn no_push_when_commit_not_on_remote() {
+    let repo = project_repo(json!({}));
+    let remote = temp_dir();
+    g(&repo, &["init", "-q", "--bare", &remote.to_string_lossy()]);
+    g(&repo, &["remote", "add", "origin", &remote.to_string_lossy()]);
+    g(&repo, &["push", "-q", "origin", "main"]);
+    let local_only = commit(&repo, "out/B.luau", "return 'b'\n");
+    let r = rig(repo.clone());
+
+    let (code, v, err) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["refPush"]["state"], "notOnRemote", "{v}");
+    assert_eq!(v["refPush"]["before"], Value::Null, "nothing read from the remote: {v}");
+    assert!(v["refPush"]["note"].as_str().unwrap().contains("isn't on origin yet"), "{v}");
+    assert!(!warns_of_origin(&v), "{v}");
+    assert!(!err.contains("WARNING"), "{err}");
+    assert_eq!(remote_ref(&remote), None, "no landed ref on the remote");
+    assert!(!remote_has(&remote, &local_only), "the unpushed commit never reached the remote");
+    assert_eq!(record_of(&r.world, &repo_id(&repo)).unwrap().sha, local_only, "the land went in");
+
+    // text mode: one note line on stderr
+    let next = commit(&repo, "out/C.luau", "return 'c'\n");
+    let out = gate_cmd(&repo, &["land", "--port", &r.port]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(err.matches("gate: note:").count(), 1, "{err}");
+    assert!(!remote_has(&remote, &next) && remote_ref(&remote).is_none(), "still nothing on the remote");
+    let _ = std::fs::remove_dir_all(&remote);
+}
+
+/// A land that skipped the ref (its commit wasn't pushed) shares it on the next land, even an
+/// already-landed one, once the branch is pushed. Once the remote is known to be in step, an
+/// already-landed land, like a refused one, makes no network call: a dead remote goes unnoticed.
+#[test]
+fn retry_on_next_land() {
+    let repo = project_repo(json!({}));
+    let remote = temp_dir();
+    let rs = remote.to_string_lossy().to_string();
+    g(&repo, &["init", "-q", "--bare", &rs]);
+    g(&repo, &["remote", "add", "origin", &rs]);
+    g(&repo, &["push", "-q", "origin", "main"]);
+    let tip = commit(&repo, "out/B.luau", "return 'b'\n");
+    let r = rig(repo.clone());
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!((code, v["refPush"]["state"].as_str()), (0, Some("notOnRemote")), "{v}");
+    assert_eq!(remote_ref(&remote), None);
+
+    // the person pushes main: the next land (already landed, nothing to build) shares the ref
+    g(&repo, &["push", "-q", "origin", "main"]);
+    let jobs = r.jobs.load(Ordering::SeqCst);
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+    assert_eq!(v["refPush"], json!({"remote": "origin", "before": null, "state": "pushed"}), "{v}");
+    assert_eq!(remote_ref(&remote).as_deref(), Some(tip.as_str()));
+    assert_eq!(r.jobs.load(Ordering::SeqCst), jobs, "nothing pushed into the place");
+
+    // in step now: with the remote gone, an already-landed land doesn't notice (no network)
+    let gone = remote.join("gone");
+    g(&repo, &["remote", "set-url", "origin", &gone.to_string_lossy()]);
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+    assert_eq!(v["refPush"], json!({"remote": "origin", "before": null, "state": "inStep"}), "{v}");
+    assert!(!warns_of_origin(&v), "{v}");
+
+    // nor does a refused land (main moved off the landed line)
+    g(&repo, &["reset", "-q", "--hard", "main~1"]);
+    commit(&repo, "out/C.luau", "return 'c'\n");
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["refPush"], Value::Null, "{v}");
+    assert!(!warns_of_origin(&v), "{v}");
     let _ = std::fs::remove_dir_all(&remote);
 }
 
 /// Two PCs, two clones of one bare remote (by local path, no network), one place. Each land
-/// pushes the remote's landed ref without touching the other clone's cache; a land that read the
-/// remote, then waited on the place's lease while the other PC landed and pushed, is retried once
-/// against the commit its record replaced and pushes on top, not refused.
+/// pushes the remote's landed ref without touching the other clone's cache; a land that waited on
+/// the place's lease while the other PC landed and pushed reads the remote after it records and
+/// pushes on top.
 #[test]
 fn two_pcs_share_the_remote_landed_ref_and_a_land_that_waited_pushes_on_top() {
     let world = World::new();
@@ -1164,7 +1245,7 @@ fn two_pcs_share_the_remote_landed_ref_and_a_land_that_waited_pushes_on_top() {
     let first = g(&repo_a, &["rev-parse", "main"]);
     let (code, v, _) = gate_json(&a, &repo_a, &["land", "--init"]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!(v["refPush"], json!({"remote": "origin", "expected": null, "state": "pushed"}), "{v}");
+    assert_eq!(v["refPush"], json!({"remote": "origin", "before": null, "state": "pushed"}), "{v}");
     assert_eq!(remote_ref(&remote).as_deref(), Some(first.as_str()));
 
     // B lands on top through the place's record and moves the shared ref; A's cache stays
@@ -1172,16 +1253,17 @@ fn two_pcs_share_the_remote_landed_ref_and_a_land_that_waited_pushes_on_top() {
     g(&repo_b, &["push", "-q", "origin", "main"]);
     let (code, v, _) = gate_json(&b, &repo_b, &["land"]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!(v["refPush"], json!({"remote": "origin", "expected": first, "state": "pushed"}), "{v}");
+    assert_eq!(v["refPush"], json!({"remote": "origin", "before": first, "state": "pushed"}), "{v}");
     assert_eq!(remote_ref(&remote).as_deref(), Some(y.as_str()));
     assert_eq!(landed(&repo_a).as_deref(), Some(first.as_str()), "B's push left A's cache alone");
 
-    // B lands again (a slow build holds the place's lease); A, on top of B's commit, reads the
-    // remote (y) and waits. B records, gives the lease back, then pushes its ref over y
+    // B lands again (a slow build holds the place's lease); A, on top of B's commit, waits. B
+    // records, gives the lease back, then pushes its ref over y; A lands and pushes over y2
     let y2 = commit(&repo_b, "out/C.luau", "return 'c'\n");
     g(&repo_b, &["push", "-q", "origin", "main"]);
     g(&repo_a, &["pull", "-q", "--ff-only", "origin", "main"]);
     let z = commit(&repo_a, "out/D.luau", "return 'd'\n");
+    g(&repo_a, &["push", "-q", "origin", "main"]);
     let build = if cfg!(windows) { "ping -n 6 127.0.0.1 >nul" } else { "sleep 5" };
     let b_land = gate_cmd_on(&b, &repo_b, &["land", "--json", "--build", build, "--port", &b.port])
         .stdout(std::process::Stdio::piped())
@@ -1202,13 +1284,15 @@ fn two_pcs_share_the_remote_landed_ref_and_a_land_that_waited_pushes_on_top() {
     let bo = b_land.wait_with_output().unwrap();
     let vb: Value = serde_json::from_slice(&bo.stdout).unwrap();
     assert_eq!(bo.status.code(), Some(0), "{vb}");
-    assert_eq!(vb["refPush"], json!({"remote": "origin", "expected": y, "state": "pushed"}), "{vb}");
+    assert_eq!(vb["refPush"], json!({"remote": "origin", "before": y, "state": "pushed"}), "{vb}");
     let ao = a_land.wait_with_output().unwrap();
     reader.join().unwrap();
     let va: Value = serde_json::from_slice(&ao.stdout).unwrap();
     assert_eq!(ao.status.code(), Some(0), "{va}");
     assert_eq!(va["previous"], y2.as_str(), "{va}");
-    assert_eq!(va["refPush"], json!({"remote": "origin", "expected": y, "retriedAgainst": y2, "state": "pushed"}), "{va}");
+    assert_eq!(va["refPush"]["state"], "pushed", "{va}");
+    // B's push normally ends before A reads; if not, A read y (an ancestor) and pushed over it
+    assert!(va["refPush"]["before"] == y2.as_str() || va["refPush"]["before"] == y.as_str(), "{va}");
     assert!(va["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().unwrap().contains("remote origin")), "{va}");
     assert_eq!(remote_ref(&remote).as_deref(), Some(z.as_str()), "the remote's ref follows the place's record");
     assert_eq!(record_of(&world, &id).unwrap().sha, z);

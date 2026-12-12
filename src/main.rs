@@ -1717,25 +1717,9 @@ fn land(a: &LandArgs) {
     let mut out = json!({
         "dryRun": a.dry_run, "placeId": place, "branch": a.branch, "main": main, "previous": null, "previousFrom": null,
         "landed": null, "ancestry": null, "worktree": dir, "project": in_land, "warnings": [],
-        "repoId": repo_id, "repoIdFrom": repo_id_from, "record": null, "minGate": null, "regenerated": null,
+        "repoId": repo_id, "repoIdFrom": repo_id_from, "record": null, "minGate": null, "regenerated": null, "refPush": null,
     });
     let mut warnings: Vec<String> = vec![];
-
-    // 0. With a remote, what it holds at the landed ref now: the land pushes the ref there at
-    // the end with a lease against this value, so a land that raced this one isn't overwritten.
-    let ref_remote = if a.dry_run { None } else { gate::land::ref_remote(&repo).unwrap_or_else(|e| finish_err(jm, 1, e)) };
-    let remote_before = ref_remote.as_ref().map(|r| (r.clone(), gate::land::remote_landed(&repo.here, r, place)));
-    out["refPush"] = match &remote_before {
-        None => Value::Null,
-        Some((r, Ok(sha))) => json!({"remote": r, "expected": sha, "state": "notPushed"}),
-        Some((r, Err(e))) => {
-            warnings.push(format!(
-                "couldn't read {} from remote {r} ({e}), so this land won't push it there (only a push against what was read first is safe); the place's record is what counts",
-                gate::land::landed_ref(place)
-            ));
-            json!({"remote": r, "expected": null, "state": "skipped"})
-        }
-    };
 
     // 1. Read the place's record, taking the lease in the same step (a dry run only reads).
     let read = json!({"op": "landRead", "names": [&landed_name, &lease_name, record::MIN_GATE_ATTR]});
@@ -1900,6 +1884,11 @@ fn land(a: &LandArgs) {
             if let Err(e) = repo.set_landed(place, &main, cache.as_deref()) {
                 warnings.push(format!("already landed, but couldn't update the local cache {} ({e}); the place's record is what counts", gate::land::landed_ref(place)));
             }
+        }
+        // the remote's copy of the ref: caught up when this clone last saw it behind the record
+        // (a land skipped it, or its push failed); no network call when it's known in step
+        if !a.dry_run {
+            out["refPush"] = share_ref(&repo, place, &main, None, true, jm, &mut warnings);
         }
         if !jm {
             for w in &warnings {
@@ -2200,42 +2189,12 @@ fn land(a: &LandArgs) {
         }
         merged["warnings"].as_array_mut().unwrap().push(json!(w));
     }
-    // The shared remote's copy of the ref (a `git log` of lands): pushed with a lease against
-    // what it held before this land, so a racing update there is refused, not overwritten.
-    if let Some((remote, Ok(expected))) = &remote_before {
-        let mut pushed = gate::land::push_landed(&repo.here, remote, place, &main, expected.as_deref());
-        // Refused because a land this one waited for (on the place's lease) pushed its own
-        // commit meanwhile: when the remote now holds just the commit this land was recorded on
-        // top of, that's no race. Push once more, with the lease against that commit.
-        let mut now_holds: Option<String> = None;
-        let mut lease_used = expected.clone();
-        if let (gate::land::RefPush::Refused(_), Some(p)) = (&pushed, previous.as_ref()) {
-            if let Ok(Some(now)) = gate::land::remote_landed(&repo.here, remote, place) {
-                if now == p.sha {
-                    merged["refPush"]["retriedAgainst"] = json!(now);
-                    pushed = gate::land::push_landed(&repo.here, remote, place, &main, Some(&now));
-                    lease_used = Some(now.clone());
-                }
-                now_holds = Some(now);
-            }
-        }
-        merged["refPush"]["state"] = json!(pushed.word());
-        let w = match &pushed {
-            gate::land::RefPush::Pushed => None,
-            gate::land::RefPush::Refused(_) => Some(format!(
-                "landed, but {} on remote {remote} changed during this land (it held {} before{}), so gate left it as it is: another land or a person moved it. The place's record is what counts; check who landed with gate status",
-                gate::land::landed_ref(place),
-                expected.as_deref().map(short).unwrap_or_else(|| "nothing".into()),
-                now_holds.as_deref().map(|n| format!(", {} now", short(n))).unwrap_or_default()
-            )),
-            gate::land::RefPush::Failed(e) => Some(format!(
-                "landed, but couldn't push {r} to remote {remote} ({e}); the place's record is what counts. To share it, once the remote is reachable: git push --force-with-lease={r}:{} {remote} {}:{r}",
-                lease_used.as_deref().unwrap_or(""),
-                main,
-                r = gate::land::landed_ref(place)
-            )),
-        };
-        if let Some(w) = w {
+    // The shared remote's copy of the ref (a `git log` of lands): only once the landed commit is
+    // on the remote, never over a later land; a warning at worst, the record is what counts.
+    {
+        let mut ws = vec![];
+        merged["refPush"] = share_ref(&repo, place, &main, previous.as_ref().map(|p| p.sha.as_str()), false, jm, &mut ws);
+        for w in ws {
             if !jm {
                 eprintln!("gate: WARNING: {w}");
             }
@@ -2268,6 +2227,48 @@ fn land(a: &LandArgs) {
         land_end(jm, merged, 2, Some(&why), started);
     }
     land_end(jm, merged, 0, None, started);
+}
+
+/// Shares `refs/gate/landed/<place>` with the repo's remote (`origin`, or the only one) after a
+/// land recorded `record` (or found it already landed: `already`), through `land::share_landed`.
+/// Returns the land JSON's `refPush` (null without a remote); a skip prints a one-line note,
+/// anything that went wrong becomes a warning in `warnings`. Never changes the exit code.
+fn share_ref(repo: &gate::land::Repo, place: u64, record: &str, replaced: Option<&str>, already: bool, jm: bool, warnings: &mut Vec<String>) -> Value {
+    use gate::land::RefPush;
+    let r = gate::land::landed_ref(place);
+    let remote = match gate::land::ref_remote(repo) {
+        Ok(Some(remote)) => remote,
+        Ok(None) => return Value::Null,
+        Err(e) => {
+            warnings.push(format!("couldn't list the repo's remotes ({e}), so {r} wasn't shared; the place's record is what counts"));
+            return Value::Null;
+        }
+    };
+    let s = gate::land::share_landed(repo, &remote, place, record, replaced, already);
+    let mut v = json!({"remote": remote, "before": s.before, "state": s.state.word()});
+    if s.retried {
+        v["retried"] = json!(true);
+    }
+    let note = match &s.state {
+        RefPush::InStep | RefPush::Pushed => None,
+        RefPush::NotOnRemote => Some(format!("{r} not shared: {} isn't on {remote} yet; push the branch and the next land shares it", short(record))),
+        RefPush::LeftAsIs(now) => Some(format!("{r} on {remote} left at {}: it isn't behind {} (a later land, or a commit this clone lacks)", short(now), short(record))),
+        RefPush::Refused(_) => {
+            warnings.push(format!("{r} on {remote} kept changing while gate pushed it, so gate left it as it is; the place's record is what counts, and the next land tries again"));
+            None
+        }
+        RefPush::Failed(e) => {
+            warnings.push(format!("couldn't share {r} with {remote} ({e}); the place's record is what counts, and the next land tries again"));
+            None
+        }
+    };
+    if let Some(n) = note {
+        if !jm {
+            eprintln!("gate: note: {n}");
+        }
+        v["note"] = json!(n);
+    }
+    v
 }
 
 /// Whether a land can stop at once because the place's record already names `main`: only a
