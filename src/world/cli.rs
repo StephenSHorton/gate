@@ -533,7 +533,7 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         // copy-made meshes and images (Object/Opaque content) serialize as nothing another
         // Studio loads: refused before anything is written (the plugin kept the copy's stamp)
         if let Some(list) = r["unuploaded"].as_array().filter(|l| !l.is_empty()) {
-            out.push(json!({"id": u.id, "state": "refused", "unuploaded": list, "error": unuploaded_words(&u.id, list)}));
+            out.push(json!({"id": u.id, "state": "refused", "unuploaded": list, "error": unuploaded_words(&u.id, list, target["shared"] == true)}));
             continue;
         }
         // refused while ids were given (so the plugin left the copy's stamp as it was): ids
@@ -661,11 +661,18 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
     Ok((out, warnings))
 }
 
-/// A pull's refusal of a unit holding copy-made content (the plugin's `unuploaded` list).
-fn unuploaded_words(id: &str, list: &[Value]) -> String {
+/// A pull's refusal of a unit holding content made in that Studio and never uploaded (the
+/// plugin's `unuploaded` list). `shared`: a pull `--from shared`, where gate uploads nothing.
+fn unuploaded_words(id: &str, list: &[Value], shared: bool) -> String {
     let mut what: Vec<String> = list.iter().take(10).map(|x| format!("{} {} at {}", x["kind"].as_str().unwrap_or("?"), x["property"].as_str().unwrap_or("?"), x["path"].as_str().unwrap_or("?"))).collect();
     if list.len() > 10 {
         what.push(format!("and {} more", list.len() - 10));
+    }
+    if shared {
+        return format!(
+            "unit {id} holds meshes or images made in the shared place's Studio that aren't uploaded ({}): a pull would write them empty, and gate world assets uploads only in a copy. Ask who made them to upload them as assets there; nothing was written to your files",
+            what.join(", ")
+        );
     }
     format!(
         "unit {id} holds meshes or images made in the copy that aren't uploaded ({}): a pull would write them empty. Run gate world assets {id} first (it uploads them, swaps in the asset ids and pulls); nothing was written",
@@ -1727,6 +1734,16 @@ pub fn assets(ctx: &Ctx, ids: &[String], creator: Option<super::assets::Creator>
 
 #[cfg(test)]
 mod tests {
+    /// A pull's refusal of content that isn't uploaded names the remedy for where it was made.
+    #[test]
+    fn unuploaded_words_fit_a_copy_and_the_shared_place() {
+        let list = [json!({"path": "Hut.Roof", "class": "MeshPart", "property": "MeshContent", "kind": "Object"})];
+        let copy = unuploaded_words("hut", &list, false);
+        assert!(copy.contains("made in the copy") && copy.contains("Object MeshContent at Hut.Roof") && copy.contains("Run gate world assets hut first"), "{copy}");
+        let shared = unuploaded_words("hut", &list, true);
+        assert!(shared.contains("made in the shared place's Studio") && shared.contains("Object MeshContent at Hut.Roof") && !shared.contains("Run gate world assets"), "{shared}");
+    }
+
     /// `gate world assets`'s creator: the flag, else the project's, else the place's owner from the
     /// lookup (asked only then), else refusal words; a failed lookup says why.
     #[test]
