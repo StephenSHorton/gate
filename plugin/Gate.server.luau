@@ -4097,7 +4097,8 @@ end
 --          CLI writes the files first, then an apply with `stamp`/`slotsStamp` stamps what the
 --          copy still holds (a failed pull leaves the stamps, so a push still refuses edits).
 --   apply: slot ops first (each a compare-and-swap against what the read saw), then per box
---          the region from the job's .rbxm, a check that the box still has `expectFp`,
+--          the region from the job's .rbxm (refused unless it is 32x32x32 cells, TerrainBoxes.badSize),
+--          a check that the box still has `expectFp`,
 --          PasteRegion(region, corner, true), the read-back stamped and uploaded. Between the
 --          check and the stamp nothing yields; the job yields between boxes.
 -- `slots: true` (read, pull) answers the slot table as unit "~slots" (its stamp `terrain:slots`
@@ -4164,6 +4165,22 @@ end
 function TerrainBoxes.cells(b: any): any
 	local x, y, z = TerrainBoxes.corner(b)
 	return Region3int16.new(Vector3int16.new(x, y, z), Vector3int16.new(x + 31, y + 31, z + 31))
+end
+
+-- Why `region` can't be pasted as one box, nil when it can: PasteRegion writes every cell it
+-- holds, so a region of another size would write over the terrain next to the box, where the
+-- read-back (the box alone) never looks. Never yields.
+function TerrainBoxes.badSize(region: any): string?
+	local ok, x, y, z = pcall(function()
+		local size = region.SizeInCells
+		return size.X, size.Y, size.Z
+	end)
+	if not ok or type(x) ~= "number" or type(y) ~= "number" or type(z) ~= "number" then
+		return "holds a region whose size can't be read, so it isn't pasted"
+	elseif x == 32 and y == 32 and z == 32 then
+		return nil
+	end
+	return string.format("holds a region of %dx%dx%d cells, not one box (32x32x32): pasting it would write over the terrain next to the box", x, y, z)
 end
 
 -- Slot n (2-63) as {slot, material, variant, color}, nil when empty.
@@ -4289,6 +4306,10 @@ function TerrainBoxes.box(forSession: string, job: number, kind: string, t: any,
 	if #roots ~= 1 or not region:IsA("TerrainRegion") then
 		error("the box's .rbxm doesn't hold one TerrainRegion: pull the box again, or take its files from main", 0)
 	end
+	local bad = TerrainBoxes.badSize(region)
+	if bad then
+		error("the box's .rbxm " .. bad .. "; nothing was written: pull the box again, or take its files from main", 0)
+	end
 	-- the check, the paste and the read-back in one step (nothing yields)
 	local before = TerrainBoxes.read(t, b)
 	if b.expectFp ~= nil and fingerprint(before) ~= b.expectFp then
@@ -4376,6 +4397,10 @@ function TerrainBoxes.land(forSession: string, job: number, t: any, b: any, spec
 	local region = roots[1]
 	if #roots ~= 1 or not region:IsA("TerrainRegion") then
 		error("main's " .. id .. ".rbxm doesn't hold one TerrainRegion; nothing of the box was written: pull the box again in a copy, commit and land again", 0)
+	end
+	local bad = TerrainBoxes.badSize(region)
+	if bad then
+		error("main's " .. id .. ".rbxm " .. bad .. "; nothing of the box was written: pull the box again in a copy (gate world pull terrain:" .. id .. "), commit and land again", 0)
 	end
 	RefWalk.connected(forSession)
 	local lost = TerrainBoxes.leaseLost(spec.lease)

@@ -80,14 +80,53 @@ pub(crate) fn run_job(port: u16, body: &Value) -> Result<Value, JobError> {
     wait_job(port, body, queued).map_err(|error| JobError { error, may_have_run: true })
 }
 
+/// This run's token on its copy jobs (`hold`): serve keeps the copy in this command from one of
+/// its jobs to the next, so `gate test --copy` can't start in between (see [`release_holds`]).
+fn hold_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        format!("{}-{nanos}", std::process::id())
+    })
+}
+
+/// The copies (with their serve's port) this run's jobs went into, to release at its end.
+static HELD: std::sync::Mutex<Vec<(u16, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// `body` with this run's `hold` when it is a copy's job (the real place is never held).
+pub(crate) fn with_hold(body: &Value) -> Value {
+    let mut b = body.clone();
+    if b.get("place").is_none() && b.get("copy").and_then(Value::as_str).is_some() {
+        b["hold"] = json!(hold_token());
+    }
+    b
+}
+
+/// Ends this run's hold on every copy its jobs went into, so `gate test --copy` may start
+/// there. Call once, as a `gate world` command ends; errors (no serve, a serve older than the
+/// route) change nothing: the mark then lapses by itself.
+pub fn release_holds() {
+    let held = std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()));
+    for (port, copy) in held {
+        let _ = crate::http1::request(port, "POST", "/gate/world/release", json!({"copy": copy, "hold": hold_token()}).to_string().as_bytes(), crate::patience(Duration::from_secs(10)));
+    }
+}
+
 /// Queues a world job (waiting while the place is busy). Returns serve's answer.
 fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
     let refused = |error: String| JobError { error, may_have_run: false };
     let started = Instant::now();
     let mut backoff = Duration::from_millis(250);
+    let body = &with_hold(body);
     loop {
         let (code, v) = http_json(port, "POST", "/gate/world", Some(body)).map_err(|error| JobError { error, may_have_run: true })?;
         if code == 200 {
+            if let (Some(copy), true) = (body["copy"].as_str(), body.get("hold").is_some()) {
+                let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+                if !held.iter().any(|(p, c)| *p == port && c == copy) {
+                    held.push((port, copy.to_string()));
+                }
+            }
             return Ok(v);
         }
         let msg = v["error"].as_str().unwrap_or("the world job was refused").to_string();
@@ -1283,6 +1322,15 @@ mod tests {
     use super::*;
     use crate::project::{DInst, Desired};
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    /// Every copy job of one run carries the same hold; the real place's never do.
+    #[test]
+    fn copy_jobs_carry_this_runs_hold() {
+        let a = with_hold(&json!({"copy": "c", "kind": "read", "units": []}));
+        let b = with_hold(&json!({"copy": "c", "kind": "apply", "units": [], "terrain": {}}));
+        assert!(a["hold"].as_str().is_some_and(|h| !h.is_empty()) && a["hold"] == b["hold"], "{a} {b}");
+        assert!(with_hold(&json!({"place": 7, "shared": true, "kind": "read", "units": []})).get("hold").is_none());
+    }
 
     fn key(p: &str) -> Vec<String> {
         p.split('.').map(String::from).collect()

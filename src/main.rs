@@ -18,7 +18,10 @@ Exit codes:
   2  refused: push scripts refused (clash with a Studio edit) or not applied; place download
      or copy new denied for this sign-in or key (401/403/409); land refused (main moved since
      the last land, the place's record names a commit this clone lacks, another land holds
-     the lease, or the place was never landed: gate land --init)
+     the lease, or the place was never landed: gate land --init), a world unit clash or a
+     terrain box or slot refused (nothing written unless --partial), or after the code and
+     units landed a unit or terrain box or slot refused, not applied or contended, or a shared
+     Studio whose plugin or serve can't land terrain (only the terrain is refused)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -355,7 +358,8 @@ Exit codes:
      both changed, a box using a slot slots.json doesn't define, the unit id `terrain`, ops
      refused by their compare-and-swap, a push that still serializes or reads back differently
      (drift), or a merge with clashes no side was named for, no merge in progress or the unit
-     not in conflict, or a terrain adopt that found nothing to adopt
+     not in conflict, or gate world adopt <unit>|terrain:<range> --shared with nothing to adopt
+     or refused (a range half declared, a branch without the last land, a slot clash)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -1086,6 +1090,8 @@ fn world(cmd: WorldCmd) {
         WorldCmd::Status { units, common } => (cli::status(&ctx(common), units), common.json),
         WorldCmd::Diff { args, common } => (cli::diff(&ctx(common), args), common.json),
     };
+    // the copy is free for gate test --copy again (its jobs kept it between them)
+    cli::release_holds();
     if json_mode {
         println!("{}", out.v);
     } else if out.code == 0 {

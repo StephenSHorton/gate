@@ -125,6 +125,16 @@ do
 	rs = runWorld("s", 6, job({ odd }))
 	check(has(result(A.id), "doesn't paste as its .vox") and result(A.id).written == nil and fpOf(A) == held, "the box is put back: " .. tostring(result(A.id).error))
 
+	-- a region bigger than one box would write over the next box too: refused, nothing written
+	local mainA = BLOBS["0_0_0.rbxm"]
+	local nextB = fpOf(B)
+	BLOBS["0_0_0.rbxm"] = buffer.tostring(game:GetService("SerializationService"):SerializeInstancesAsync({ TERRAIN:CopyRegion(Region3int16.new(Vector3int16.new(0, 0, 0), Vector3int16.new(63, 31, 31))) }))
+	TERRAIN_LOG = {}
+	rs = runWorld("s", 20, job({ a(held) }))
+	check(has(result(A.id), "64x32x32 cells, not one box") and result(A.id).written == nil and #TERRAIN_LOG == 0, "an oversized region isn't pasted: " .. tostring(result(A.id).error))
+	check(fpOf(A) == held and fpOf(B) == nextB, "neither box changed")
+	BLOBS["0_0_0.rbxm"] = mainA
+
 	-- painted during the settle: the read-back differs and is uploaded
 	local waited = task.wait
 	task.wait = function(...)

@@ -217,6 +217,11 @@ Inst.__index = function(i, k)
 	if k == "Parent" then
 		return rawget(i, "_parent")
 	end
+	if k == "SizeInCells" and rawget(i, "ClassName") == "TerrainRegion" then
+		-- read-only in Studio, and not a property the text serialization keeps: the region's own
+		local r = REGIONS[rawget(i, "_props").RegionId]
+		return if r then Vector3.new(r.size[1], r.size[2], r.size[3]) else Vector3.new(0, 0, 0)
+	end
 	local m = methods[k]
 	if m then
 		return m

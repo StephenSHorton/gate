@@ -654,7 +654,8 @@ fn copy_rig(name: &str, features: Value) -> CopyRig {
                 }
             } else if let Some(job) = out["job"].as_u64() {
                 j.lock().unwrap().push(out.clone());
-                let results: Vec<Value> = out["ops"].as_array().unwrap().iter().map(|_| json!({"ok": true})).collect();
+                // a world job (no ops) reports no units
+                let results: Vec<Value> = out["ops"].as_array().map(|o| o.iter().map(|_| json!({"ok": true})).collect()).unwrap_or_default();
                 post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
             }
         }
@@ -816,6 +817,33 @@ fn copy_tests_take_turns_and_a_hung_run_never_stops_the_copy() {
         let (code, v) = rig.test(&["--copy"]);
         assert_eq!(code, 0, "{v}");
     });
+}
+
+/// Between two jobs of one gate world command (its jobs carry `hold`) a run waits instead of
+/// taking the copy, and starts once the command releases it.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn copy_tests_wait_between_the_jobs_of_a_world_command() {
+    let rig = copy_rig("copyworld", json!(["test", "copyTest", "world", "terrain"]));
+    let job = json!({"copy": "a", "kind": "apply", "units": [], "terrain": {"boxes": []}, "hold": "cmd-1"});
+    let (code, v) = post(&rig.r.base, "/gate/world", job);
+    assert_eq!(code, 200, "{v}");
+    let id = v["job"].as_u64().unwrap();
+    let t = Instant::now();
+    while get(&rig.r.base, &format!("/gate/push?id={id}"))["state"] != "done" {
+        assert!(t.elapsed() < Duration::from_secs(30).mul_f64(scale()), "the world job never finished");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let body = json!({"copy": "a", "project": rig.proj.join("test.project.json"), "roots": ["ReplicatedStorage/TS"], "jestPath": "x"});
+    let (code, v) = post(&rig.r.base, "/gate/test/copy", body);
+    assert_eq!((code, &v["retry"]), (409, &json!(true)), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("in the middle of a gate world command"), "{v}");
+    assert!(rig.tests.lock().unwrap().is_empty(), "the run reached the plugin");
+    let (code, v) = post(&rig.r.base, "/gate/world/release", json!({"copy": "a", "hold": "cmd-1"}));
+    assert_eq!((code, &v["released"]), (200, &json!(true)), "{v}");
+    rig.jobs.lock().unwrap().clear();
+    let (code, v) = rig.test(&["--copy"]);
+    assert_eq!(code, 0, "{v}");
 }
 
 #[test]

@@ -6451,6 +6451,45 @@ fn terrain_repurposed_slot_waits_for_refused_paint() {
     assert_eq!((code, &lslots(&v)["refused"], w.live_slot(25)), (2, &json!([25]), ground()), "{v}");
 }
 
+/// A box main stops declaring keeps its voxels in the shared place: a slot that the same land
+/// empties or gives another material still reads it, and its stamp stays until that settles.
+#[test]
+fn terrain_slot_change_reads_the_boxes_main_stops_declaring() {
+    let (slate, snow) = (|| slot_of("Slate", [0.5, 0.5, 0.5]), || slot_of("Snow", [1.0, 1.0, 1.0]));
+    let w = TerrainLand::landed("ts-undeclared", |t| {
+        sculpt(t);
+        t.slots.insert(30, slate());
+        t.slots.insert(31, slate());
+        t.fill([40, 8, 0], [41, 9, 1], 30);
+        t.fill([42, 8, 0], [43, 9, 1], 31);
+    });
+    w.wrote();
+    // main stops declaring box 1_0_0 and, in the same commit, drops slot 30 and gives 31 snow
+    std::fs::write(w.repo.join("world/terrain/terrain.json"), r#"{"ranges":["0_0_0..0_0_0"]}"#).unwrap();
+    w.change("undeclare 1_0_0, slots", |t| {
+        t.slots.remove(&30);
+        t.slots.insert(31, snow());
+    });
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, &lslots(&v)["refused"], w.live_slot(30), w.live_slot(31)), (2, &json!([30, 31]), slate(), slate()), "{v}");
+    assert!(lslots(&v)["error"].as_str().unwrap().contains("terrain box 1_0_0, which main no longer declares"), "{v}");
+    assert!(w.wrote().is_empty());
+    // the rest lands; the slots wait, and so does the box's stamp, so the next land reads it again
+    let (code, v, _) = w.land(&["--partial"]);
+    assert_eq!((code, w.live_slot(30), w.live_slot(31), w.wrote()), (2, slate(), slate(), vec![]), "{v}");
+    assert!(tstamp(&w.attrs, "1_0_0").is_object(), "{v}");
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, &lslots(&v)["refused"], w.wrote()), (2, &json!([30, 31]), vec![]), "{v}");
+    // that paint gone live: 31 takes snow and 30 goes, each with a warning; the stamp goes too
+    w.paint_live(|t| t.fill([40, 8, 0], [43, 9, 1], 2));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, w.live_slot(30), w.live_slot(31), w.wrote()), (0, Value::Null, snow(), vec!["slot 31".to_string(), "reset 30".into()]), "{v}");
+    let warnings = v["warnings"].to_string();
+    assert!(warnings.contains("material slot 31: Slate") && warnings.contains("takes the new look") && warnings.contains("gate doesn't look at terrain outside them"), "{v}");
+    assert!(warnings.contains("material slot 30 (Slate"), "{v}");
+    assert!(tstamp(&w.attrs, "1_0_0").is_null(), "{v}");
+}
+
 #[test]
 fn terrain_unmerged_adopt_lets_main_land() {
     let w = TerrainLand::landed("ta-unmerged", sculpt);

@@ -170,6 +170,13 @@
 //!   upload at `GET /gate/world/blob?job&unit` (no session). World jobs never show as a push.
 //! - The plugin refuses world jobs outside a copy. Every push, record and world job that writes
 //!   runs in its own ChangeHistory recording (W-S10).
+//! - One `gate world` command can be several jobs (push: units, slots, boxes 32 at a time; pull:
+//!   reads, then stamps). Its copy jobs carry `hold` (one token per CLI run): serve keeps the
+//!   copy marked as in a world command from each such job until `POST /gate/world/release
+//!   {copy, hold}` (the CLI, at its end; `{released}`) or [`WORLD_HOLD`] after the last one, and
+//!   `gate test --copy` waits (409 `retry`) while the mark is there, so a run can't take the copy
+//!   between two jobs of one command. A serve older than this ignores `hold`; an older CLI
+//!   sends none.
 //!
 //! Owned units (W4a, additive, no protocol bump):
 //! - `begin` gains `"worldLand"` in `features` (a plugin that lands owned units).
@@ -809,6 +816,10 @@ impl Job {
 
 /// Seconds a sent job may wait for the plugin's report before it's called failed.
 const JOB_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long after its last job a `gate world` command's mark on a copy lasts when the CLI never
+/// releases it (killed): longer than one job (the CLI waits 180 s for one) plus the work between
+/// two, so a live command never loses it.
+pub const WORLD_HOLD: Duration = Duration::from_secs(300);
 
 /// Finished jobs kept for `GET /gate/push?id=`.
 const HISTORY: usize = 32;
@@ -1600,6 +1611,10 @@ pub struct Gate {
     test_ops: BTreeMap<String, Value>,
     /// Copies a `gate test --copy` runs in now, with the run's id: nothing else starts in them.
     copy_tests: BTreeMap<String, String>,
+    /// Copies a `gate world` command is working in (its jobs' `hold`, and when its last job was
+    /// queued): no `gate test --copy` starts in them until it releases them or [`WORLD_HOLD`]
+    /// passes.
+    world_holds: BTreeMap<String, (String, Instant)>,
     /// The event log when no `studios` holds one (see [`Gate::events`]).
     own_events: Arc<crate::events::Events>,
     /// The last refusal logged per place or copy: a plugin retrying every 5 s logs it once.
@@ -1846,6 +1861,7 @@ impl Gate {
             tests: Arc::new(crate::testrun::Runs::default()),
             test_ops: BTreeMap::new(),
             copy_tests: BTreeMap::new(),
+            world_holds: BTreeMap::new(),
             own_events: Arc::default(),
             refusals: BTreeMap::new(),
             any_place,
@@ -2049,6 +2065,7 @@ impl Gate {
             ("POST", "/gate/world") => self.world_job(body),
             ("POST", "/gate/regen") => self.regen_job(body),
             ("POST", "/gate/world/ids") => self.world_ids(body),
+            ("POST", "/gate/world/release") => self.world_release(body),
             ("POST", "/gate/world/blob") => self.world_upload(url, body),
             ("GET", "/gate/outbox") => self.outbox(&query(url, "session").unwrap_or_default()),
             ("POST", "/gate/applied") => match serde_json::from_slice::<Value>(body) {
@@ -2941,8 +2958,33 @@ impl Gate {
             finished_at: None,
         };
         let report = job.report();
+        // one gate world command's jobs keep the copy theirs in between (see `world_release`)
+        if let (Target::Copy(copy), Some(hold)) = (&target, v.get("hold").and_then(Value::as_str).filter(|h| !h.is_empty())) {
+            self.world_holds.insert(copy.clone(), (hold.to_string(), Instant::now()));
+        }
         self.jobs.insert(target, job);
         (200, report)
+    }
+
+    /// `POST /gate/world/release {copy, hold}` (the CLI, when a `gate world` command ends): the
+    /// copy is no longer in that command, so `gate test --copy` may start in it. Another
+    /// command's hold stays. `{released}`.
+    fn world_release(&mut self, body: &[u8]) -> (u16, Value) {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let (Some(copy), Some(hold)) = (v["copy"].as_str(), v["hold"].as_str()) else {
+            return refuse(400, "a world release names the copy and the hold its jobs carried");
+        };
+        let released = self.world_holds.get(copy).is_some_and(|(h, _)| h == hold);
+        if released {
+            self.world_holds.remove(copy);
+        }
+        (200, json!({"released": released}))
+    }
+
+    /// The `gate world` command copy `id` is in the middle of (its hold), if any: a mark older
+    /// than [`WORLD_HOLD`] (a CLI killed before it released) no longer counts.
+    fn world_command(&self, id: &str) -> Option<&str> {
+        self.world_holds.get(id).filter(|(_, at)| at.elapsed() < crate::patience(WORLD_HOLD)).map(|(h, _)| h.as_str())
     }
 
     /// `POST /gate/regen {place, settle?, gate?}` (the CLI's `gate land`, after it wrote): queues
@@ -3236,6 +3278,12 @@ impl Gate {
         if let Some(other) = self.copy_tests.get(id) {
             return Err(refuse(409, format!("copy {id} is already running gate test --copy ({other}); one at a time in a copy. Run it again once that is done, or run gate test without --copy")));
         }
+        if self.world_command(id).is_some() {
+            return Err(retry(format!(
+                "copy {id} is in the middle of a gate world command (its next job comes in a moment); the test starts once that command ends. If none is running, it frees itself within {} s",
+                crate::patience(WORLD_HOLD).as_secs()
+            )));
+        }
         let (hold, refusal) = self.studios.as_ref().map_or((Hold::NotHeld, None), |st| (st.hold(id), st.test_refusal(id)));
         if hold == Hold::Booting {
             return Err(retry(format!("copy {id}'s Studio is still starting")));
@@ -3331,6 +3379,7 @@ impl Gate {
         let t = Target::Copy(id.to_string());
         self.sessions.remove(&t);
         self.test_ops.remove(id);
+        self.world_holds.remove(id);
         let _ = std::fs::remove_dir_all(test_objects(self.serve_no, id));
         if let Some(mut j) = self.jobs.remove(&t) {
             let why = "the test place was stopped";
@@ -3886,6 +3935,53 @@ mod model_read_tests {
         // and a job in flight refuses the next refresh, marking nothing
         assert!(g.begin_refresh("c").unwrap_err().contains("is still running in it"));
         assert!(!g.refreshing.contains("c"));
+    }
+
+    /// One gate world command's jobs keep the copy between them: `gate test --copy` waits (a
+    /// retry, with words) from its first job until the command releases the copy, or until the
+    /// mark lapses after a CLI that never released it; another command's release doesn't count.
+    #[test]
+    fn a_world_command_keeps_its_copy_from_copy_tests_between_its_jobs() {
+        let mut g = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
+        let t = Target::Copy("c".into());
+        let mut s = session(&t, "s1");
+        s.features = vec!["world".into(), "terrain".into()];
+        g.sessions.insert(t.clone(), s);
+        let waits = |g: &mut Gate| {
+            let (code, v) = g.begin_copy_test("c", "run-1").expect_err("a test between two jobs of a world command");
+            assert_eq!((code, &v["retry"]), (409, &json!(true)), "{v}");
+            assert!(v["error"].as_str().unwrap().contains("copy c is in the middle of a gate world command"), "{v}");
+        };
+        // no hold: the run gets past it (and stops at the missing Studio)
+        let (_, v) = g.begin_copy_test("c", "run-1").unwrap_err();
+        assert!(v["error"].as_str().unwrap().contains("has no Studio connected"), "{v}");
+        // the slots job of a push goes in and is done; the box jobs aren't queued yet
+        let job = json!({"copy": "c", "kind": "apply", "units": [], "terrain": {"boxes": []}, "hold": "cmd-1"}).to_string();
+        assert_eq!(g.world_job(job.as_bytes()).0, 200);
+        g.jobs.remove(&t);
+        waits(&mut g);
+        assert_eq!(g.world_release(json!({"copy": "c", "hold": "cmd-2"}).to_string().as_bytes()), (200, json!({"released": false})));
+        waits(&mut g);
+        // the next job of the same command keeps it, then the command ends
+        assert_eq!(g.world_job(job.as_bytes()).0, 200);
+        g.jobs.remove(&t);
+        waits(&mut g);
+        assert_eq!(g.world_release(json!({"copy": "c", "hold": "cmd-1"}).to_string().as_bytes()), (200, json!({"released": true})));
+        let (_, v) = g.begin_copy_test("c", "run-1").unwrap_err();
+        assert!(v["error"].as_str().unwrap().contains("has no Studio connected"), "{v}");
+        // a CLI killed before it released: the mark lapses
+        assert_eq!(g.world_job(job.as_bytes()).0, 200);
+        g.jobs.remove(&t);
+        waits(&mut g);
+        g.world_holds.get_mut("c").unwrap().1 = Instant::now().checked_sub(crate::patience(WORLD_HOLD) + Duration::from_secs(1)).unwrap();
+        let (_, v) = g.begin_copy_test("c", "run-1").unwrap_err();
+        assert!(v["error"].as_str().unwrap().contains("has no Studio connected"), "{v}");
+        // a job without a hold (an older CLI) marks nothing
+        let plain = json!({"copy": "c", "kind": "read", "units": []}).to_string();
+        g.world_holds.clear();
+        assert_eq!(g.world_job(plain.as_bytes()).0, 200);
+        g.jobs.remove(&t);
+        assert!(g.world_holds.is_empty());
     }
 
     #[test]

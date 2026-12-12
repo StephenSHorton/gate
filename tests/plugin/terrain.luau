@@ -100,6 +100,15 @@ do
 	check(stamps()["terrain:1_0_-1"] == SAMPLE_FP and string.find(stamps()["terrain:slots"], "Sand", 1, true) ~= nil, "apply stamps the box and the slots")
 	check(string.find(stamps()["terrain:slots"], "Grass", 1, true) ~= nil and string.find(stamps()["terrain:slots"], "Rock", 1, true) == nil, "a slot not in stampSlots isn't stamped")
 
+	-- a region bigger than one box would write over the next box too: refused, nothing written
+	local before = fingerprint(TerrainBoxes.read(TERRAIN, box))
+	BLOBS["1_0_-1.rbxm"] = buffer.tostring(game:GetService("SerializationService"):SerializeInstancesAsync({ TERRAIN:CopyRegion(Region3int16.new(Vector3int16.new(32, 0, -32), Vector3int16.new(63, 31, 0))) }))
+	TERRAIN_LOG = {}
+	rs = runWorld("s", 14, { kind = "apply", units = {}, terrain = { boxes = { { id = box.id, corner = box.corner, expectFp = before } } } })
+	check(string.find(result("1_0_-1").error or "", "32x32x33 cells, not one box", 1, true) ~= nil and #TERRAIN_LOG == 0, "an oversized region isn't pasted into the copy: " .. tostring(result("1_0_-1").error))
+	check(fingerprint(TerrainBoxes.read(TERRAIN, box)) == before and TERRAIN_VOXELS["64,0,-32"] ~= nil, "nothing changed")
+	BLOBS["1_0_-1.rbxm"] = pulledRegion
+
 	-- the box changed since the read: nothing written
 	put(0, 20, 0, 3, 1, 0)
 	TERRAIN_LOG = {}

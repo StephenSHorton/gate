@@ -547,6 +547,9 @@ struct SlotPlan {
     live: Vec<Slot>,
     /// The stamp moves when this lands.
     pending: bool,
+    /// Slots main empties or gives another material or variant: they reach every voxel that uses
+    /// them, so boxes main no longer declares keep their stamps until these settle.
+    reach: BTreeSet<u8>,
 }
 
 impl SlotPlan {
@@ -713,7 +716,9 @@ fn painted(c: &Ctx, stamps: &Stamps, boxes: &[BoxId], slots: &BTreeSet<u8>) -> R
     let mut out = BTreeMap::new();
     for chunk in boxes.chunks(BOXES_PER_JOB) {
         (c.renew)()?;
-        let names = |b: BoxId| c.tip.vox(b).into_iter().chain(stamps.voxes(b));
+        // a box main no longer declares has no file in main, whatever git still holds
+        let mine = |b: BoxId| c.tip.vox(b).filter(|_| declared(c, b));
+        let names = |b: BoxId| mine(b).into_iter().chain(stamps.voxes(b));
         let held = blobs(c.repo, &chunk.iter().flat_map(|b| names(*b)).map(String::as_str).collect::<Vec<_>>())?;
         let known = |b: BoxId| names(b).filter_map(|s| held.get(s)).map(|v| (fp(v), v)).collect::<Vec<_>>();
         let known: BTreeMap<BoxId, Vec<(String, &Vec<u8>)>> = chunk.iter().map(|b| (*b, known(*b))).collect();
@@ -736,7 +741,7 @@ fn painted(c: &Ctx, stamps: &Stamps, boxes: &[BoxId], slots: &BTreeSet<u8>) -> R
                 Some((_, v)) => Vox::decode(v)?,
                 None => Vox::decode(&fetch_blob(c.port, id, &format!("{name}.vox"))?)?,
             };
-            let ours = c.tip.vox(*b).and_then(|s| held.get(s)).and_then(|v| Vox::decode(v).ok()).unwrap_or_else(Vox::air);
+            let ours = mine(*b).and_then(|s| held.get(s)).and_then(|v| Vox::decode(v).ok()).unwrap_or_else(Vox::air);
             for (l, o) in live.material.iter().zip(&ours.material) {
                 if l != o && slots.contains(l) {
                     out.entry(*l).or_insert(*b);
@@ -747,14 +752,35 @@ fn painted(c: &Ctx, stamps: &Stamps, boxes: &[BoxId], slots: &BTreeSet<u8>) -> R
     Ok(out)
 }
 
-/// Every box gate keeps in this place: main's, and those stamped or marked from a commit main
-/// doesn't contain (an adopt not merged yet).
+/// Every box whose live voxels a slot change must look at: main's, and every box the record
+/// stamps or marks. That is also one main stopped declaring (its stamp goes with this land, but
+/// its voxels stay and use the slots) and one stamped or marked from a commit main doesn't
+/// contain (an adopt not merged yet). Terrain outside these isn't looked at.
 fn owned(c: &Ctx, stamps: &Stamps) -> Vec<BoxId> {
     let mut all: BTreeSet<BoxId> = c.tip.boxes.iter().copied().collect();
-    let stamped = stamps.boxes.iter().filter_map(|(b, s)| Some((*b, &s.as_ref().ok()?.sha)));
-    let marked = stamps.box_tries.iter().filter_map(|(b, t)| Some((*b, &t.as_ref()?.sha)));
-    all.extend(stamped.chain(marked).filter(|(_, sha)| !contains(c.repo, &c.tip.sha, sha)).map(|(b, _)| b));
+    all.extend(stamps.boxes.keys().chain(stamps.box_tries.keys()).copied());
     all.into_iter().collect()
+}
+
+/// Whether main declares box `b`.
+fn declared(c: &Ctx, b: BoxId) -> bool {
+    c.tip.boxes.contains(&b)
+}
+
+/// Keeps the stamps and marks of the boxes main no longer declares, over what
+/// [`forgotten`] drops: while a slot change that reaches their voxels hasn't settled, the next
+/// land must still read them.
+fn keep_undeclared(c: &Ctx, stamps: &Stamps, out: &mut Changes) {
+    for (b, s) in &stamps.boxes {
+        if let (false, Ok(s)) = (declared(c, *b), s) {
+            out.boxes.entry(*b).or_insert_with(|| Some(s.clone()));
+        }
+    }
+    for (b, t) in &stamps.box_tries {
+        if let (false, Some(t)) = (declared(c, *b), t) {
+            out.box_tries.entry(*b).or_insert_with(|| Some(t.clone()));
+        }
+    }
 }
 
 /// The slot table a stamp says the place was left with; None when git lacks it.
@@ -996,12 +1022,17 @@ fn keep_paint(c: &Ctx, stamps: &Stamps, plan: &mut Plan) -> Result<(), String> {
     if reach.is_empty() {
         return Ok(());
     }
+    p.reach = reach.clone();
     let hold = |p: &mut SlotPlan, n: u8, b: BoxId| {
         let what = p.ops().find(|o| o.slot == n).map(SlotOp::words).unwrap_or_default();
         let id = b.name();
         p.sets.retain(|o| o.slot != n);
         p.resets.retain(|o| o.slot != n);
-        p.refused.insert(n, format!("main changes material {what}, but terrain box {id} in the shared place holds voxels painted with that slot that this land leaves there, and they would change with it. Ask who painted them. If theirs is right, with their yes: gate world adopt terrain:{id} --shared takes the box into git, and main's change takes another slot. If main's is right: with their yes, gate land --replace terrain:{id}"));
+        p.refused.insert(n, if declared(c, b) {
+            format!("main changes material {what}, but terrain box {id} in the shared place holds voxels painted with that slot that this land leaves there, and they would change with it. Ask who painted them. If theirs is right, with their yes: gate world adopt terrain:{id} --shared takes the box into git, and main's change takes another slot. If main's is right: with their yes, gate land --replace terrain:{id}")
+        } else {
+            format!("main changes material {what}, but terrain box {id}, which main no longer declares (its voxels stay in the shared place), holds voxels painted with that slot, and they would change with it. Ask who painted them. If theirs is right, with their yes: gate world adopt terrain:{id} --shared takes the box into git again, and main's change takes another slot. If main's is right: declare the box again in main with the voxels it should hold, or with their yes repaint that paint live in the shared Studio, then land again")
+        });
     };
     let over = |p: &mut SlotPlan, n: u8, b: BoxId| {
         let w = format!("--replace terrain:slots gives material slot {n} main's look; voxels painted with it in terrain box {}, which this land leaves as they are, change with it", b.name());
@@ -1186,6 +1217,8 @@ pub fn write(c: &Ctx, plan: Plan, stamps: &Stamps, blocked: Option<String>) -> O
     if unavailable.is_some() {
         out.v = json!({"boxes": items.iter().map(|i| i.v.clone()).collect::<Vec<_>>(), "slots": {"state": "refused", "error": unavailable}});
         out.code = 2;
+        // no slot was looked at: boxes main stopped declaring are read by the next land
+        keep_undeclared(c, stamps, &mut out.changes);
         return out;
     }
     let mut sv = slots.json();
@@ -1230,7 +1263,7 @@ pub fn write(c: &Ctx, plan: Plan, stamps: &Stamps, blocked: Option<String>) -> O
                 }
                 write_slots(c, &go, &mut failed, &mut did, &mut sv, &mut out);
                 for o in go.iter().filter(|o| !failed.contains_key(&o.slot)) {
-                    out.warnings.push(format!("terrain: material slot {} ({}) was emptied in the shared place because main's slots.json dropped it; no declared box in the place used it just before, but gate doesn't look at terrain outside them", o.slot, slot_words(o.expect.as_ref())));
+                    out.warnings.push(format!("terrain: material slot {} ({}) was emptied in the shared place because main's slots.json dropped it; no declared box in the place (nor one main stopped declaring) used it just before, but gate doesn't look at terrain outside them", o.slot, slot_words(o.expect.as_ref())));
                 }
             } else if !clean {
                 failed.extend(slots.resets.iter().map(|o| (o.slot, "not emptied: it waits until every box landed".to_string())));
@@ -1263,6 +1296,11 @@ pub fn write(c: &Ctx, plan: Plan, stamps: &Stamps, blocked: Option<String>) -> O
         for o in slots.ops() {
             out.changes.slot_tries.insert(o.slot, failed.contains_key(&o.slot).then(|| slot_try(c, o)));
         }
+    }
+    // a slot change that reaches every voxel and didn't settle: boxes main stopped declaring
+    // keep their stamps, so the next land still reads them before it empties or repurposes it
+    if slots.reach.iter().any(|n| failed.contains_key(n) || slots.refused.contains_key(n)) {
+        keep_undeclared(c, stamps, &mut out.changes);
     }
     for i in &items {
         match i.v["state"].as_str() {
@@ -1325,6 +1363,12 @@ fn write_looks(c: &Ctx, stamps: &Stamps, items: &[Item], (go, told): (Vec<SlotOp
                 i.b.name(), o.words(), slot_words(o.expect.as_ref())
             ));
         }
+    }
+    for o in go.iter().filter(|o| !failed.contains_key(&o.slot) && !at.contains_key(&o.slot)) {
+        out.warnings.push(format!(
+            "terrain: material {} was set in the shared place, so every voxel painted with that slot takes the new look; no declared box (nor one main stopped declaring) held other paint with it just before, but gate doesn't look at terrain outside them",
+            o.words()
+        ));
     }
     for o in go.iter().filter(|o| forced && !failed.contains_key(&o.slot)) {
         if let Some(b) = at.get(&o.slot).filter(|b| !told.iter().any(|w| w.contains(&format!("slot {} main's look; voxels painted with it in terrain box {},", o.slot, b.name())))) {
