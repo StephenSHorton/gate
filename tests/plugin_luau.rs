@@ -183,6 +183,17 @@ fn plugin_live_read_and_shared_pull_write_only_ids_under_the_lease() {
 
 /// `gate test --copy`: who may run tests, what run mode holds, the edit DataModel unchanged.
 #[test]
+fn plugin_world_mirror_tracks_dirty_units_only_when_on_and_never_serializes_before_asked() {
+    let plugin = include_str!("../plugin/Gate.server.luau");
+    assert!(
+        plugin.lines().any(|l| l.trim_start().starts_with("body.features = {") && l.contains(r#""worldMirror""#)),
+        "the plugin says worldMirror in begin's features"
+    );
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/world_mirror.luau")).unwrap();
+    run(&body, "world_mirror");
+}
+
+#[test]
 fn plugin_copy_test_fills_only_run_mode_and_only_for_its_own_copy() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/copy_test.luau")).unwrap();
     run(&body, "copy-test");
