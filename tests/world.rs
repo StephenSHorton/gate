@@ -1486,7 +1486,10 @@ not a model".to_vec() } else { bytes };
 }
 
 /// As the plugin's `runWorld`: every unit written first, then each finished.
-fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place>) -> Vec<Value> {
+fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place>, attrs: Option<&Attrs>) -> Vec<Value> {
+    if let (true, Some(attrs)) = (w["terrain"].is_object(), attrs) {
+        return shared_terrain_job(base, session, job, w, place, attrs);
+    }
     if w["terrain"].is_object() {
         return terrain_job(base, session, job, w, place);
     }
@@ -1574,6 +1577,18 @@ impl FakeTerrain {
             }
         }
         v.encode()
+    }
+
+    /// PasteRegion(region, corner, true): every voxel of the box, empty ones too.
+    fn paste(&mut self, corner: [i32; 3], region: &gate::world::terrain::Vox) {
+        for z in 0..32 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    let i = gate::world::terrain::index(x, y, z);
+                    self.set([corner[0] + x as i32, corner[1] + y as i32, corner[2] + z as i32], region.material[i], region.solid[i], region.liquid[i]);
+                }
+            }
+        }
     }
 
     fn slot(&self, n: u8) -> Value {
@@ -1739,15 +1754,7 @@ fn terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Pla
                         results.push(json!({"unit": id, "error": "the copy's box changed since gate read it; nothing was written: push again"}));
                         continue;
                     }
-                    // PasteRegion(region, corner, true): every voxel of the box, empty ones too
-                    for z in 0..32 {
-                        for y in 0..32 {
-                            for x in 0..32 {
-                                let i = gate::world::terrain::index(x, y, z);
-                                p.terrain.set([corner[0] + x as i32, corner[1] + y as i32, corner[2] + z as i32], region.material[i], region.solid[i], region.liquid[i]);
-                            }
-                        }
-                    }
+                    p.terrain.paste(corner, &region);
                     p.terrain.log.push(format!("paste {id}"));
                     let after = p.terrain.read(corner);
                     p.stamps.insert(format!("terrain:{id}"), fp(&after));
@@ -1757,6 +1764,94 @@ fn terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Pla
                 results.push(json!({"unit": id, "fp": fp(&after), "written": true, "blob": true}));
             }
         }
+    }
+    results
+}
+
+/// A terrain job in the shared place as the plugin runs it (`TerrainBoxes.landRefusal`,
+/// `TerrainBoxes.landAll`): never a stamp, writes only under the lease it names.
+fn shared_terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place>, attrs: &Attrs) -> Vec<Value> {
+    use gate::world::terrain::{fp, Vox};
+    let kind = w["kind"].as_str().unwrap();
+    let t = &w["terrain"];
+    assert!(w["units"].as_array().is_some_and(Vec::is_empty), "a terrain job the plugin refuses: {w}");
+    assert!(["stamp", "slotsStamp", "stampSlots"].iter().all(|k| t[*k].is_null()), "a land stamps nothing in the place: {w}");
+    let boxes = t["boxes"].as_array().cloned().unwrap_or_default();
+    let hooks = |after: bool| {
+        let h = {
+            let mut p = place.lock().unwrap();
+            std::mem::take(if after { &mut p.after_write } else { &mut p.before_apply })
+        };
+        h.into_iter().for_each(|h| h(&mut place.lock().unwrap()));
+    };
+    let corner = |b: &Value| {
+        let c: Vec<i32> = b["corner"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i32).collect();
+        [c[0], c[1], c[2]]
+    };
+    let lease_lost = || {
+        let a = attrs.lock().unwrap();
+        let held: Value = a.get(t["lease"]["name"].as_str().unwrap_or("")).and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
+        held["landId"].is_null() || held["landId"] != t["lease"]["landId"]
+    };
+    let mut results = vec![];
+    if kind == "apply" {
+        hooks(false);
+    } else if t["slots"] == true {
+        results.push(json!({"unit": "~slots", "slots": place.lock().unwrap().terrain.slot_list()}));
+    }
+    let mut pasted = vec![];
+    for b in &boxes {
+        let id = b["id"].as_str().unwrap().to_string();
+        let at = corner(b);
+        if kind != "apply" {
+            let vox = place.lock().unwrap().terrain.read(at);
+            let f = fp(&vox);
+            let mut r = json!({"unit": id, "fp": f});
+            let has = b["have"].as_str() == Some(&f) || b["have"].as_array().is_some_and(|l| l.contains(&json!(f)));
+            if !has {
+                upload(base, session, job, &format!("{id}.vox"), &vox);
+                r["blob"] = json!(true);
+            }
+            if kind == "adopt" {
+                upload(base, session, job, &format!("{id}.rbxm"), &region_bytes(&vox));
+            }
+            results.push(r);
+            continue;
+        }
+        let region = Vox::decode(&region_vox(&download_raw(base, session, job, &format!("{id}.rbxm")))).unwrap();
+        let mut p = place.lock().unwrap();
+        let expect = |n: &Value| t["expectSlots"].as_array().unwrap().iter().find(|s| s["slot"] == *n).cloned().unwrap_or(Value::Null);
+        let why = if lease_lost() {
+            Some("the land lease isn't this land's any more, so nothing more was written: land again".to_string())
+        } else if let Some(n) = b["uses"].as_array().unwrap().iter().find(|n| !same_slot(&p.terrain.slot(n.as_u64().unwrap() as u8), &expect(n))) {
+            Some(format!("material slot {n}, which the box uses, changed since gate read it; nothing of the box was written: land again"))
+        } else if b["expectFp"] != json!(fp(&p.terrain.read(at))) {
+            Some("the box changed since gate read it (someone painted it while the land ran); nothing of it was written: land again".into())
+        } else if b["oursFp"] != json!(fp(&region.encode())) {
+            Some(format!("main's {id}.rbxm doesn't paste as its .vox (the two come from different commits?), so the box was put back as it was"))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            results.push(json!({"unit": id, "error": why}));
+            continue;
+        }
+        p.terrain.paste(at, &region);
+        p.terrain.log.push(format!("paste {id}"));
+        pasted.push(b.clone());
+    }
+    if kind == "apply" {
+        hooks(true); // (the plugin waits the settle here)
+    }
+    for b in pasted {
+        let id = b["id"].as_str().unwrap();
+        let vox = place.lock().unwrap().terrain.read(corner(&b));
+        let mut r = json!({"unit": id, "fp": fp(&vox), "written": true});
+        if b["oursFp"] != r["fp"] {
+            upload(base, session, job, &format!("{id}.vox"), &vox);
+            r["blob"] = json!(true);
+        }
+        results.push(r);
     }
     results
 }
@@ -1880,11 +1975,11 @@ impl Plugin {
                     for h in hooks {
                         h(&mut place.lock().unwrap());
                     }
-                    session = connect_base(&base, attrs.as_ref().unwrap(), "PC-A", &["test", "world", "worldLand", "regen"]);
+                    session = connect_base(&base, attrs.as_ref().unwrap(), "PC-A", SHARED_FEATURES);
                     continue;
                 }
                 let results: Vec<Value> = match out.get("world") {
-                    Some(w) => world_job(&base, &session, job, w, &place),
+                    Some(w) => world_job(&base, &session, job, w, &place, attrs.as_ref()),
                     None if place.lock().unwrap().report => {
                         let ops = out["ops"].as_array().unwrap().clone();
                         place.lock().unwrap().apply_push(&base, &session, job, &ops)
@@ -2377,9 +2472,11 @@ fn build_shelf(p: &mut Place, generator: Ref) {
     p.dom.insert(model, part("Sign", [0.0, 4.0, 0.0], [200, 0, 0]));
 }
 
+const SHARED_FEATURES: &[&str] = &["test", "world", "worldLand", "regen", "terrain", "terrainLand"];
+
 /// The shared place's Studio on `r`'s serve (place 1, a Roblox user, a plugin that lands).
 fn connect_place(r: &Running, attrs: &Attrs, machine: &str) -> String {
-    connect_place_with(r, attrs, machine, &["test", "world", "worldLand", "regen"])
+    connect_place_with(r, attrs, machine, SHARED_FEATURES)
 }
 
 fn connect_place_with(r: &Running, attrs: &Attrs, machine: &str, features: &[&str]) -> String {
@@ -5300,10 +5397,479 @@ fn terrain_jobs_go_only_into_copies_with_the_terrain_feature() {
     let (code, v) = post(&r.base, "/gate/world", json!({"copy": "a", "kind": "read", "units": [], "terrain": t}));
     assert_eq!(code, 409, "{v}");
     assert!(v["error"].as_str().unwrap().contains("can't read or write terrain boxes"), "{v}");
-    let (code, v) = post(&r.base, "/gate/world", json!({"place": 1, "shared": true, "kind": "read", "units": [], "terrain": t}));
+    // the shared place: only with a plugin that lands terrain, and a write only under a lease
+    let attrs: Attrs = Arc::default();
+    let shared = |kind: &str, t: &Value| post(&r.base, "/gate/world", json!({"place": 1, "shared": true, "kind": kind, "units": [], "terrain": t}));
+    connect_place_with(&r, &attrs, "PC-A", &["world", "worldLand", "terrain"]);
+    let (code, v) = shared("read", &t);
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("can't land terrain boxes"), "{v}");
+    connect_place(&r, &attrs, "PC-A");
+    for kind in ["apply", "adopt"] {
+        let (code, v) = shared(kind, &t);
+        assert_eq!(code, 400, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("names the land lease"), "{v}");
+    }
+    let lease = json!({"name": "GateLandLease_x", "landId": "1"});
+    let (code, v) = shared("apply", &json!({"boxes": [], "lease": lease, "slotsStamp": []}));
     assert_eq!(code, 400, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("only in copies"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("live in the landed record"), "{v}");
+    let (code, v) = shared("pull", &t);
+    assert_eq!(code, 400, "{v}");
     let (code, v) = post(&r.base, "/gate/world", json!({"copy": "a", "kind": "read", "units": [{"id": "x", "path": "Workspace.X"}], "terrain": t}));
     assert_eq!(code, 400, "{v}");
     assert!(v["error"].as_str().unwrap().contains("lists no units"), "{v}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// terrain landed into the shared place (W7-land)
+
+/// A repo whose main declares the boxes 0_0_0..1_0_0 as `paint` made them in copy `a`, and the
+/// shared place (empty terrain) with a plugin that lands terrain.
+struct TerrainLand {
+    /// First, so they stop before the serve they poll.
+    _plugins: Vec<Plugin>,
+    repo: PathBuf,
+    r: Running,
+    copy: Arc<Mutex<Place>>,
+    shared: Arc<Mutex<Place>>,
+    attrs: Attrs,
+}
+
+fn terrain_main(name: &str, paint: impl FnOnce(&mut FakeTerrain)) -> TerrainLand {
+    let home = temp_home(name);
+    let (repo, project) = land_repo(&home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let r = start(&home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    paint(&mut copy.lock().unwrap().terrain);
+    let pa = Plugin::run(&r.base, &connect(&r, "a", &["test", "world", "terrain"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "terrain:0_0_0..1_0_0"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "terrain"]);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    let attrs: Attrs = Arc::default();
+    let ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    TerrainLand { _plugins: vec![pa, ps], repo, r, copy, shared, attrs }
+}
+
+impl TerrainLand {
+    /// `terrain_main`, landed once.
+    fn landed(name: &str, paint: impl FnOnce(&mut FakeTerrain)) -> TerrainLand {
+        let w = terrain_main(name, paint);
+        let (code, v, _) = w.land(&["--init"]);
+        assert_eq!(code, 0, "{v}");
+        w
+    }
+
+    fn land(&self, args: &[&str]) -> (i32, Value, String) {
+        land(&self.r, &self.repo, "PC-A", args)
+    }
+
+    /// Paints in the copy, pulls and commits.
+    fn change(&self, what: &str, paint: impl FnOnce(&mut FakeTerrain)) {
+        paint(&mut self.copy.lock().unwrap().terrain);
+        let (code, v, _) = cli(&self.r, &self.repo, &["world", "pull", "terrain"]);
+        assert_eq!(code, 0, "{v}");
+        git(&self.repo, &["commit", "-qam", what]);
+    }
+
+    fn paint_live(&self, paint: impl FnOnce(&mut FakeTerrain)) {
+        paint(&mut self.shared.lock().unwrap().terrain);
+    }
+
+    fn live(&self, corner: [i32; 3]) -> Vec<u8> {
+        self.shared.lock().unwrap().terrain.read(corner)
+    }
+
+    /// What was written into the shared place since the last call.
+    fn wrote(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.lock().unwrap().terrain.log)
+    }
+
+    fn file(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self.repo.join("world/terrain").join(name)).unwrap()
+    }
+
+    fn code(&self, text: &str) {
+        std::fs::write(self.repo.join("out/A.luau"), text).unwrap();
+        git(&self.repo, &["commit", "-qam", "code"]);
+    }
+
+    fn head(&self, what: &str) -> String {
+        git(&self.repo, &["rev-parse", what]).trim().to_string()
+    }
+}
+
+/// A land's report of one terrain box.
+fn lbox<'a>(v: &'a Value, id: &str) -> &'a Value {
+    tbox(&v["world"], id)
+}
+
+fn lstate(v: &Value, id: &str) -> String {
+    lbox(v, id)["state"].as_str().unwrap().to_string()
+}
+
+fn lerror<'a>(v: &'a Value, id: &str) -> &'a str {
+    lbox(v, id)["error"].as_str().unwrap_or_else(|| panic!("{id} has no error: {v}"))
+}
+
+fn tstamp(attrs: &Attrs, id: &str) -> Value {
+    record(attrs)["world"]["terrain"]["boxes"][id].clone()
+}
+
+/// A tunnel through the floor of box 0_0_0: 64 voxels, studs (80, 0, 40) to (96, 16, 56).
+fn tunnel(t: &mut FakeTerrain) {
+    t.fill([20, 0, 10], [24, 4, 14], 0);
+}
+
+/// Someone's rock in box 0_0_0: 8 voxels, studs (0, 64, 0) to (8, 72, 8).
+fn rock(t: &mut FakeTerrain) {
+    t.fill([0, 16, 0], [2, 18, 2], 3);
+}
+
+#[test]
+fn terrain_box_lands_carved_tunnel() {
+    let w = terrain_main("tl-tunnel", sculpt);
+    // the plan first: nothing written, no record
+    let (code, v, _) = w.land(&["--init", "--dry-run"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (0, "planned", "planned"), "{v}");
+    assert!(w.wrote().is_empty() && w.attrs.lock().unwrap().is_empty(), "a dry run wrote");
+    // an empty live box no land stamped takes main's
+    let (code, v, text) = w.land(&["--init"]);
+    assert_eq!((code, v["state"].as_str(), lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (0, Some("done"), "landed", "landed"), "{v}\n{text}");
+    assert_eq!((w.live([0, 0, 0]), w.live([32, 0, 0])), (w.file("0_0_0.vox"), w.file("1_0_0.vox")));
+    assert_eq!(w.wrote(), ["paste 0_0_0", "paste 1_0_0"]);
+    // the stamp: main's blobs, the commit, the read-back
+    let s = tstamp(&w.attrs, "0_0_0");
+    assert_eq!(s["sha"], w.head("main"));
+    assert_eq!((s["vox"].as_str().unwrap(), s["rbxm"].as_str().unwrap()), (&*w.head("main:world/terrain/0_0_0.vox"), &*w.head("main:world/terrain/0_0_0.rbxm")));
+    assert_eq!(s["live"], gate::world::terrain::fp(&w.file("0_0_0.vox")));
+    assert!(w.shared.lock().unwrap().stamps.is_empty(), "nothing is stamped in the place itself");
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+
+    // a tunnel carved in the copy lands in its one box, code and all
+    w.change("tunnel", tunnel);
+    let (code, v, _) = w.land(&["--dry-run"]);
+    assert_eq!((code, &v["world"]["terrain"]["pending"]), (0, &json!(["0_0_0"])), "{v}");
+    assert!(lbox(&v, "0_0_0")["changes"].to_string().contains("64 voxel(s) changed in studs (80, 0, 40) to (96, 16, 56)"), "{v}");
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (0, "landed"), "{v}");
+    assert_eq!(w.wrote(), ["paste 0_0_0"]);
+    assert_eq!(w.live([0, 0, 0]), w.file("0_0_0.vox"));
+    assert_eq!((tstamp(&w.attrs, "0_0_0")["sha"].as_str(), tstamp(&w.attrs, "1_0_0")["sha"].as_str()), (Some(&*w.head("main")), Some(&*w.head("main~1"))));
+    // --again pushes the code again and leaves the terrain alone
+    let (code, v, _) = w.land(&["--again"]);
+    assert_eq!((code, &v["world"]["terrain"]["pending"]), (0, &json!([])), "{v}");
+    assert!(w.wrote().is_empty());
+}
+
+#[test]
+fn terrain_box_painted_live_refuses_with_bounds() {
+    let w = TerrainLand::landed("tl-painted", sculpt);
+    let was = record(&w.attrs);
+    w.wrote();
+    w.paint_live(rock);
+    // painted live alone is nobody's business: main's box didn't change
+    w.code("return 'b'\n");
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, &v["world"]["terrain"]["pending"]), (0, &json!([])), "{v}");
+    w.change("tunnel", tunnel);
+    let held = w.live([0, 0, 0]);
+    for args in [&["--dry-run"][..], &[]] {
+        let (code, v, text) = w.land(args);
+        assert_eq!((code, lstate(&v, "0_0_0").as_str()), (2, "refused"), "{v}");
+        let b = lbox(&v, "0_0_0");
+        assert_eq!((b["changedVoxels"].as_u64(), &b["bounds"]), (Some(8), &json!({"min": [0, 64, 0], "max": [8, 72, 8]})), "{v}");
+        assert!(lerror(&v, "0_0_0").contains("8 voxel(s), in studs (0, 64, 0) to (8, 72, 8)") && lerror(&v, "0_0_0").contains("--replace terrain:0_0_0"), "{v}");
+        assert!(v["error"].as_str().unwrap().contains("1 terrain box(es)") || !args.is_empty(), "{v} {text}");
+    }
+    assert_eq!(w.live([0, 0, 0]), held);
+    assert!(w.wrote().is_empty());
+    assert_eq!(tstamp(&w.attrs, "0_0_0"), was["world"]["terrain"]["boxes"]["0_0_0"]);
+}
+
+#[test]
+fn terrain_replace_overrides_live_paint() {
+    let w = TerrainLand::landed("tl-replace", sculpt);
+    w.wrote();
+    w.paint_live(rock);
+    w.paint_live(|t| t.fill([40, 8, 0], [41, 9, 1], 3));
+    // names that aren't main's boxes
+    for (arg, why) in [("terrain:5_0_0", "doesn't declare terrain box 5_0_0"), ("terrain:x", "--replace terrain:x")] {
+        let (code, v, _) = w.land(&["--replace", arg]);
+        assert_eq!(code, 1, "{v}");
+        assert!(v["error"].as_str().unwrap().contains(why), "{v}");
+    }
+    let (code, v, _) = w.land(&["--take-ours", "terrain:0_0_0/x.y"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("--replace terrain:<box>"), "{v}");
+    // a bare --replace means units: the person's terrain stays
+    let (code, v, _) = w.land(&["--replace"]);
+    assert_eq!((code, &v["world"]["terrain"]["pending"]), (0, &json!([])), "{v}");
+    // the one named box, though main's file didn't change; the other keeps its paint
+    let (code, v, _) = w.land(&["--replace", "terrain:0_0_0"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["overEdits"].as_bool()), (0, "landed", Some(true)), "{v}");
+    assert_eq!(v["codeAlreadyLanded"], true, "{v}");
+    assert_eq!(w.wrote(), ["paste 0_0_0"]);
+    assert_eq!(w.live([0, 0, 0]), w.file("0_0_0.vox"));
+    assert_ne!(w.live([32, 0, 0]), w.file("1_0_0.vox"));
+    // `terrain` is every box; the one already main's is just stamped
+    let (code, v, _) = w.land(&["--replace", "terrain"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (0, "alreadyThere", "landed"), "{v}");
+    assert_eq!(w.wrote(), ["paste 1_0_0"]);
+}
+
+#[test]
+fn terrain_paint_between_read_and_write_aborts_box() {
+    let w = TerrainLand::landed("tl-race", sculpt);
+    w.change("tunnel and floor", |t| {
+        tunnel(t);
+        t.fill([40, 0, 10], [44, 4, 14], 0);
+    });
+    w.wrote();
+    let stamp = tstamp(&w.attrs, "0_0_0");
+    w.shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| rock(&mut p.terrain)));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (2, "notApplied", "landed"), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("changed since gate read it"), "{v}");
+    assert_eq!(w.wrote(), ["paste 1_0_0"]);
+    assert!(w.shared.lock().unwrap().terrain.voxels.contains_key(&[0, 16, 0]), "the person's rock is gone");
+    assert_eq!(tstamp(&w.attrs, "0_0_0"), stamp);
+    // the next land sees the paint and refuses it
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["changedVoxels"].as_u64()), (2, "refused", Some(8)), "{v}");
+}
+
+#[test]
+fn terrain_readback_differs_is_contended() {
+    let w = TerrainLand::landed("tl-contended", sculpt);
+    w.change("tunnel", tunnel);
+    let stamp = tstamp(&w.attrs, "0_0_0");
+    w.shared.lock().unwrap().after_write.push(Box::new(|p: &mut Place| rock(&mut p.terrain)));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, v["state"].as_str(), lstate(&v, "0_0_0").as_str()), (2, Some("done"), "contended"), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("8 voxel(s), in studs (0, 64, 0) to (8, 72, 8)"), "{v}");
+    assert_eq!(tstamp(&w.attrs, "0_0_0"), stamp, "a contended box keeps its old stamp");
+    // the code landed; the box waits for a person
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, v["codeAlreadyLanded"].as_bool(), lstate(&v, "0_0_0").as_str()), (2, Some(true), "refused"), "{v}");
+    let (code, v, _) = w.land(&["--replace", "terrain:0_0_0"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (0, "landed"), "{v}");
+}
+
+#[test]
+fn terrain_refusal_refuses_code_unless_partial() {
+    let w = TerrainLand::landed("tl-partial", sculpt);
+    w.wrote();
+    let was = record(&w.attrs);
+    w.paint_live(rock);
+    w.change("both boxes", |t| {
+        tunnel(t);
+        t.fill([40, 0, 10], [44, 4, 14], 0);
+    });
+    w.code("return 'partial'\n");
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, v["state"].as_str(), v["applied"].as_u64()), (2, Some("refused"), None), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("nothing written (code included): 1 terrain box(es) refused (under world.terrain"), "{v}");
+    assert!(w.wrote().is_empty());
+    assert_eq!(record(&w.attrs), was);
+    // --code-only leaves terrain and stamps alone
+    let (code, v, _) = w.land(&["--code-only"]);
+    assert_eq!((code, v["world"]["terrain"].is_null()), (0, true), "{v}");
+    assert_eq!(record(&w.attrs)["world"], was["world"]);
+    assert!(w.wrote().is_empty());
+    w.code("return 'partial 2'\n");
+    let (code, v, _) = w.land(&["--partial"]);
+    assert_eq!((code, v["state"].as_str(), lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (2, Some("done"), "refused", "landed"), "{v}");
+    assert_eq!(v["landed"], w.head("main"));
+    assert_eq!(w.wrote(), ["paste 1_0_0"]);
+    assert_eq!(tstamp(&w.attrs, "0_0_0"), was["world"]["terrain"]["boxes"]["0_0_0"]);
+}
+
+#[test]
+fn terrain_stamp_survives_other_pc_code_land() {
+    let w = TerrainLand::landed("tl-pc2", sculpt);
+    let stamps = record(&w.attrs)["world"]["terrain"].clone();
+    let home_b = temp_home("tl-pc2b");
+    git(&home_b, &["clone", "-q", "-c", "core.autocrlf=false", "-b", "main", &w.repo.to_string_lossy(), "repo"]);
+    let repo_b = gate::server::canonical(&home_b.join("repo")).unwrap();
+    let rb = start(&home_b, &repo_b.join("default.project.json"));
+    let _pb = Plugin::shared(&rb.base, &connect_place(&rb, &w.attrs, "PC-B"), w.shared.clone(), w.attrs.clone());
+    w.code("return 'from b'\n");
+    git(&repo_b, &["pull", "-q", "--ff-only"]);
+    w.wrote();
+    let (code, v, _) = land(&rb, &repo_b, "PC-B", &[]);
+    assert_eq!((code, &v["world"]["terrain"]["pending"]), (0, &json!([])), "{v}");
+    assert_eq!(record(&w.attrs)["by"]["machine"], "PC-B");
+    assert_eq!(record(&w.attrs)["world"]["terrain"], stamps);
+    // PC-B lands a box on top of PC-A's stamp: not a person's edit
+    w.change("tunnel", tunnel);
+    git(&repo_b, &["pull", "-q", "--ff-only"]);
+    let (code, v, _) = land(&rb, &repo_b, "PC-B", &[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (0, "landed"), "{v}");
+    assert_eq!(w.wrote(), ["paste 0_0_0"]);
+}
+
+#[test]
+fn terrain_older_record_restamps_without_writing() {
+    let w = TerrainLand::landed("tl-oldrec", sculpt);
+    w.wrote();
+    let edit = |f: &dyn Fn(&mut Value)| {
+        let mut a = w.attrs.lock().unwrap();
+        let k = a.keys().find(|k| k.starts_with("GateLanded_")).unwrap().clone();
+        let mut rec: Value = serde_json::from_str(&a[&k]).unwrap();
+        f(&mut rec);
+        a.insert(k, rec.to_string());
+    };
+    let was = record(&w.attrs)["world"]["terrain"]["boxes"].clone();
+    // a gate from before 1.4.0 landed and dropped the stamps: the boxes hold main's, so they are
+    // stamped again, not pasted, and the land warns while such a gate may land there
+    edit(&|r| {
+        r.as_object_mut().unwrap().remove("world");
+    });
+    w.attrs.lock().unwrap().insert("GateMinGate".into(), "1.3.7".into());
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (0, "alreadyThere", "alreadyThere"), "{v}");
+    assert!(v["warnings"].to_string().contains("--min-gate 1.4.0"), "{v}");
+    assert!(w.wrote().is_empty());
+    assert_eq!(record(&w.attrs)["world"]["terrain"]["boxes"], was);
+    // fields a newer gate put beside the stamps stay; a stamp this gate can't read refuses
+    edit(&|r| {
+        r["world"]["terrain"]["later"] = json!({"x": 1});
+        r["world"]["terrain"]["boxes"]["0_0_0"] = json!({"v": 2});
+    });
+    w.change("tunnel", tunnel);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (2, "refused"), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("doesn't read"), "{v}");
+    let (code, v, _) = w.land(&["--replace", "terrain:0_0_0"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (0, "landed"), "{v}");
+    assert_eq!(record(&w.attrs)["world"]["terrain"]["later"], json!({"x": 1}));
+}
+
+#[test]
+fn terrain_waits_for_a_plugin_that_lands_it() {
+    let w = terrain_main("tl-oldplugin", sculpt);
+    // the 1.5.0 plugin: terrain in copies only. Code lands, the terrain is refused with words
+    let s = connect_place_with(&w.r, &w.attrs, "PC-A", &["test", "world", "worldLand", "regen", "terrain"]);
+    let old = Plugin::shared(&w.r.base, &s, w.shared.clone(), w.attrs.clone());
+    let (code, v, _) = w.land(&["--init"]);
+    assert_eq!((code, v["state"].as_str(), lstate(&v, "0_0_0").as_str()), (2, Some("done"), "refused"), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("can't land terrain boxes") && lerror(&v, "0_0_0").contains("gate plugin install"), "{v}");
+    assert_eq!(v["landed"], w.head("main"));
+    assert!(record(&w.attrs)["world"]["terrain"].is_null() && w.wrote().is_empty());
+    // only the terrain waits now: nothing to land, the record stays as it is
+    let rec = record(&w.attrs);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, v["codeAlreadyLanded"].as_bool()), (2, Some(true)), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("only terrain waits"), "{v}");
+    assert_eq!(record(&w.attrs), rec);
+    assert!(!w.attrs.lock().unwrap().keys().any(|k| k.starts_with("GateLandLease_")), "the lease is given back");
+    let (code, v, _) = w.land(&["--dry-run"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (2, "refused"), "{v}");
+    // the plugin updated
+    drop(old);
+    let _new = Plugin::shared(&w.r.base, &connect_place(&w.r, &w.attrs, "PC-A"), w.shared.clone(), w.attrs.clone());
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (0, "landed"), "{v}");
+}
+
+#[test]
+fn terrain_job_never_reported_says_unknown() {
+    let w = TerrainLand::landed("tl-lost", sculpt);
+    w.change("tunnel", tunnel);
+    let stamp = tstamp(&w.attrs, "0_0_0");
+    {
+        // the plugin pasted, then died before it reported
+        let vox = gate::world::terrain::Vox::decode(&w.file("0_0_0.vox")).unwrap();
+        let mut p = w.shared.lock().unwrap();
+        p.lose_apply = true;
+        p.before_apply.push(Box::new(move |p: &mut Place| p.terrain.paste([0, 0, 0], &vox)));
+    }
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, v["state"].as_str(), lstate(&v, "0_0_0").as_str()), (1, Some("failed"), "unknown"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("under world.terrain"), "{v}");
+    assert_eq!(tstamp(&w.attrs, "0_0_0"), stamp);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (0, "alreadyThere"), "{v}");
+}
+
+#[test]
+fn terrain_box_uses_a_slot_the_place_lacks() {
+    let w = terrain_main("tl-slotless", |t| {
+        sculpt(t);
+        road(t, 8);
+    });
+    let (code, v, _) = w.land(&["--init"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (2, "refused", "planned"), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("uses material slot 12, which is Road (Asphalt)") && lerror(&v, "0_0_0").contains("empty in the shared place"), "{v}");
+    assert!(w.wrote().is_empty());
+}
+
+#[test]
+fn terrain_box_needs_mains_history_and_files() {
+    let w = TerrainLand::landed("tl-history", sculpt);
+    let stamp = tstamp(&w.attrs, "0_0_0");
+    // landed from a branch main lacks (--force): its box isn't main's to undo
+    git(&w.repo, &["checkout", "-q", "-b", "card"]);
+    w.change("tunnel", tunnel);
+    let (code, v, _) = w.land(&["--branch", "card"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (0, "landed"), "{v}");
+    git(&w.repo, &["checkout", "-q", "main"]);
+    w.code("return 'main'\n");
+    let (code, v, _) = w.land(&["--force"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (2, "refused"), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("main doesn't contain"), "{v}");
+    git(&w.repo, &["merge", "-q", "--no-edit", "card"]);
+    // a .rbxm from another commit than its .vox, and one that isn't there
+    git(&w.repo, &["checkout", "-q", &format!("{}~1", w.head("card")), "--", "world/terrain/0_0_0.vox"]);
+    git(&w.repo, &["rm", "-q", "world/terrain/1_0_0.rbxm"]);
+    git(&w.repo, &["commit", "-qm", "half a revert"]);
+    assert_eq!(w.head("main:world/terrain/0_0_0.vox"), stamp["vox"].as_str().unwrap());
+    w.wrote();
+    let was = w.live([0, 0, 0]);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (2, "notApplied"), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("doesn't paste as its .vox"), "{v}");
+    assert!(w.wrote().is_empty() && w.live([0, 0, 0]) == was);
+    let (code, v, _) = w.land(&["--replace", "terrain:1_0_0", "--partial"]);
+    assert_eq!((code, lstate(&v, "1_0_0").as_str()), (2, "refused"), "{v}");
+    assert!(lerror(&v, "1_0_0").contains("doesn't have both"), "{v}");
+}
+
+#[test]
+fn terrain_more_boxes_than_one_land_job() {
+    let w = terrain_main("tl-many", sculpt);
+    w.copy.lock().unwrap().terrain.fill([0, 0, 64], [40 * 32, 1, 65], 2);
+    let (code, v, _) = cli(&w.r, &w.repo, &["world", "add", "terrain:0_0_2..39_0_2"]);
+    assert_eq!(code, 0, "{v}");
+    git(&w.repo, &["add", "-A"]);
+    git(&w.repo, &["commit", "-qm", "many"]);
+    let (code, v, _) = w.land(&["--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(record(&w.attrs)["world"]["terrain"]["boxes"].as_object().unwrap().len(), 42, "{v}");
+    assert_eq!(w.live([39 * 32, 0, 64]), w.file("39_0_2.vox"));
+    // undeclared: its stamp goes with the next land, the voxels stay
+    std::fs::write(w.repo.join("world/terrain/terrain.json"), r#"{"ranges":["0_0_0..1_0_0"]}"#).unwrap();
+    git(&w.repo, &["commit", "-qam", "drop the row"]);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(record(&w.attrs)["world"]["terrain"]["boxes"].as_object().unwrap().len(), 2, "{v}");
+    assert_eq!(w.live([39 * 32, 0, 64]), w.file("39_0_2.vox"));
+}
+
+#[test]
+fn terrain_unstamped_box_with_live_terrain_refuses() {
+    let w = terrain_main("tl-unstamped", sculpt);
+    w.paint_live(rock);
+    let (code, v, _) = w.land(&["--init"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (2, "refused", "planned"), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("no land of this repo put there") && lerror(&v, "0_0_0").contains("8 voxel(s), in studs (0, 64, 0) to (8, 72, 8)"), "{v}");
+    assert!(w.wrote().is_empty() && w.attrs.lock().unwrap().is_empty());
+    let (code, v, _) = w.land(&["--init", "--replace", "terrain:0_0_0"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["overEdits"].as_bool(), lstate(&v, "1_0_0").as_str()), (0, "landed", Some(true), "landed"), "{v}");
 }

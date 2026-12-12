@@ -1056,7 +1056,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -3937,7 +3937,13 @@ end
 -- `slots: true` (read, pull) answers the slot table as unit "~slots" (its stamp `terrain:slots`
 -- is the table as JSON). An apply with slot ops carries `stampSlots`, the table to stamp: each
 -- slot an op wrote goes in as it reads back, so one slot that failed doesn't make the others
--- look edited in the copy. Never in the real place: terrain lands come later.
+-- look edited in the copy.
+--
+-- In the real place only for gate land and `gate world adopt --shared` (`shared`, feature
+-- "terrainLand"): `read` as above without stamps (`have` is a list), `adopt` = pull, and `apply`
+-- = TerrainBoxes.land. Nothing is stamped there (the stamps live in the landed record), and an
+-- apply or adopt names the land lease it holds (`lease` = {name, landId}): without it, or once
+-- it is another land's, nothing is written.
 local TerrainBoxes = {}
 TerrainBoxes.VOXELS = 32 * 32 * 32
 TerrainBoxes.CHANNELS = { "SolidMaterialIndex", "SolidOccupancy", "LiquidOccupancy" }
@@ -4087,13 +4093,13 @@ function TerrainBoxes.box(forSession: string, job: number, kind: string, t: any,
 	if kind == "read" then
 		local vox = TerrainBoxes.read(t, b)
 		local fp = fingerprint(vox)
-		local r = { unit = id, fp = fp, stamp = stamps()["terrain:" .. id] }
-		if fp ~= b.have then
+		local r = { unit = id, fp = fp, stamp = if IS_COPY then stamps()["terrain:" .. id] else nil }
+		if not (fp == b.have or type(b.have) == "table" and table.find(b.have, fp)) then
 			upload(forSession, job, id .. ".vox", vox)
 			r.blob = true
 		end
 		return r
-	elseif kind == "pull" then
+	elseif kind == "pull" or kind == "adopt" then
 		local vox = TerrainBoxes.read(t, b)
 		local region = t:CopyRegion(TerrainBoxes.cells(b))
 		local bytes = SerializationService:SerializeInstancesAsync({ region })
@@ -4165,14 +4171,131 @@ function TerrainBoxes.stamp(t: any, spec: any, results: { any })
 	end
 end
 
+-- Why this land may not write: `lease` ({name, landId}) isn't the land lease the place holds
+-- now. Nil when it is. Never yields.
+function TerrainBoxes.leaseLost(lease: any): string?
+	local name = if type(lease) == "table" then lease.name else nil
+	if type(name) ~= "string" or string.sub(name, 1, 14) ~= "GateLandLease_" or type(lease.landId) ~= "string" or lease.landId == "" then
+		return "terrain in the real place is written only by a gate land that names the land lease it holds"
+	end
+	if leaseHolder(attrText(name), serverNow()) ~= lease.landId then
+		return "the land lease isn't this land's any more, so nothing more was written: land again"
+	end
+	return nil
+end
+
+-- Why a shared terrain job is refused, nil when it isn't.
+function TerrainBoxes.landRefusal(kind: string, spec: any): string?
+	if IS_COPY or game.PlaceId == 0 then
+		return "gate land's terrain jobs run only in the real place, never in a copy"
+	elseif kind ~= "read" and kind ~= "apply" and kind ~= "adopt" then
+		return "gate land only reads, adopts and lands terrain in the real place"
+	elseif spec.stamp ~= nil or spec.slotsStamp ~= nil or spec.stampSlots ~= nil then
+		return "a land's terrain stamps live in the landed record, not in the place"
+	elseif kind ~= "read" then
+		return TerrainBoxes.leaseLost(spec.lease)
+	end
+	return nil
+end
+
+-- One box of a gate land: main's region over the live box. `expectFp` is the fingerprint the
+-- plan read, `oursFp` main's .vox's, `uses` the slots main's .vox uses and `expectSlots` what
+-- the plan says they hold. After the file is here nothing yields: lease, slots and voxels are
+-- checked, the region is pasted and read back in one step, so nobody paints in between. A
+-- region that doesn't hold its .vox (two files from two commits) is taken out again.
+function TerrainBoxes.land(forSession: string, job: number, t: any, b: any, spec: any, st: any)
+	local id = tostring(b.id)
+	local roots = Models.files(forSession, job, id .. ".rbxm")
+	local region = roots[1]
+	if #roots ~= 1 or not region:IsA("TerrainRegion") then
+		error("main's " .. id .. ".rbxm doesn't hold one TerrainRegion; nothing of the box was written: pull the box again in a copy, commit and land again", 0)
+	end
+	RefWalk.connected(forSession)
+	local lost = TerrainBoxes.leaseLost(spec.lease)
+	if lost then
+		error(lost, 0)
+	end
+	if type(b.expectFp) ~= "string" or type(b.oursFp) ~= "string" then
+		error("a land's terrain box comes with expectFp and oursFp; nothing of it was written", 0)
+	end
+	local want: { [number]: any } = {}
+	for _, s in if type(spec.expectSlots) == "table" then spec.expectSlots else {} do
+		want[s.slot] = s
+	end
+	for _, n in if type(b.uses) == "table" then b.uses else {} do
+		if not TerrainBoxes.same(TerrainBoxes.slot(t, n), want[n]) then
+			error(string.format("material slot %d, which the box uses, changed since gate read it; nothing of the box was written: land again", n), 0)
+		end
+	end
+	if fingerprint(TerrainBoxes.read(t, b)) ~= b.expectFp then
+		error("the box changed since gate read it (someone painted it while the land ran); nothing of it was written: land again", 0)
+	end
+	local x, y, z = TerrainBoxes.corner(b)
+	local corner = Vector3int16.new(x, y, z)
+	local old = t:CopyRegion(TerrainBoxes.cells(b))
+	t:PasteRegion(region, corner, true)
+	st.written = true
+	if fingerprint(TerrainBoxes.read(t, b)) ~= b.oursFp then
+		t:PasteRegion(old, corner, true)
+		if fingerprint(TerrainBoxes.read(t, b)) == b.expectFp then
+			st.written = false
+			error("main's " .. id .. ".rbxm doesn't paste as its .vox (the two come from different commits?), so the box was put back as it was: pull the box in a copy (gate world pull terrain:" .. id .. " writes both files), commit and land again", 0)
+		end
+		error("main's " .. id .. ".rbxm doesn't paste as its .vox, and putting the box back left it different: look at it in Studio", 0)
+	end
+	region:Destroy()
+	old:Destroy()
+end
+
+-- Every box of a land's apply job: each pasted (yielding between them), then one settle wait,
+-- then each read back: voxels that aren't main's any more were someone else's write meanwhile
+-- (the .vox is uploaded, the land says `contended`).
+function TerrainBoxes.landAll(forSession: string, job: number, t: any, spec: any, boxes: { any }, results: { any })
+	local pasted = {}
+	for k, b in boxes do
+		if k > 1 then
+			task.wait()
+		end
+		local st = { written = false }
+		local ok, err = pcall(TerrainBoxes.land, forSession, job, t, b, spec, st)
+		if ok then
+			table.insert(pasted, b)
+		else
+			table.insert(results, { unit = b.id, error = cleanMessage(err), written = if st.written then true else nil })
+		end
+	end
+	if #pasted == 0 then
+		return
+	end
+	task.wait(if type(spec.settle) == "number" then math.clamp(spec.settle, 0, 10) else 2)
+	for k, b in pasted do
+		if k > 1 then
+			task.wait()
+		end
+		local ok, r = pcall(function()
+			local vox = TerrainBoxes.read(t, b)
+			local fp = fingerprint(vox)
+			if fp ~= b.oursFp then
+				upload(forSession, job, tostring(b.id) .. ".vox", vox)
+			end
+			return { unit = b.id, fp = fp, written = true, blob = if fp ~= b.oursFp then true else nil }
+		end)
+		table.insert(results, if ok then r else { unit = b.id, error = cleanMessage(r), written = true })
+	end
+end
+
 function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 	local spec = w.terrain
 	local boxes = if type(spec.boxes) == "table" then spec.boxes else {}
 	local kind = tostring(w.kind)
 	local results = {}
 	local refusal = nil
-	if w.shared == true then
-		refusal = "terrain jobs run only in copies; terrain lands into the shared place come with a later gate"
+	local shared = w.shared == true
+	if shared then
+		refusal = TerrainBoxes.landRefusal(kind, spec)
+		if not refusal and type(w.units) == "table" and #w.units > 0 then
+			refusal = "a terrain job carries no units"
+		end
 	elseif not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
 		refusal = "world jobs run only in an agent's copy"
 	elseif kind ~= "read" and kind ~= "pull" and kind ~= "apply" then
@@ -4194,6 +4317,10 @@ function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 		return results
 	end
 	local function body()
+		if shared and kind == "apply" then
+			TerrainBoxes.landAll(forSession, job, t, spec, boxes, results)
+			return
+		end
 		local failedSlots: { [number]: string } = {}
 		if kind == "apply" and type(spec.slots) == "table" then
 			-- slots before any box: a paste writes slot indices whatever the slot holds
@@ -4215,7 +4342,7 @@ function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 			table.insert(results, { unit = TerrainBoxes.SLOTS, results = rs, slots = TerrainBoxes.slots(t) })
 		elseif spec.slots == true then
 			local list = TerrainBoxes.slots(t)
-			table.insert(results, { unit = TerrainBoxes.SLOTS, slots = list, stamp = stamps()["terrain:slots"] })
+			table.insert(results, { unit = TerrainBoxes.SLOTS, slots = list, stamp = if IS_COPY then stamps()["terrain:slots"] else nil })
 		end
 		if kind == "apply" and (type(spec.stamp) == "table" or type(spec.slotsStamp) == "table") then
 			TerrainBoxes.stamp(t, spec, results)
@@ -4229,10 +4356,10 @@ function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 			table.insert(results, if ok then r else { unit = b.id, error = cleanMessage(r), written = if st.written then true else nil })
 		end
 	end
-	if kind == "read" then
+	if kind == "read" or kind == "adopt" then
 		body()
 	else
-		recorded("Gate world terrain " .. kind, body)
+		recorded(if shared then "Gate land terrain" else "Gate world terrain " .. kind, body)
 	end
 	say(string.format("world terrain %s %d: %d box(es)", kind, job, #boxes), true)
 	return results

@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use gate::auth::TokenStore;
 use gate::mirror::Mirror;
 use gate::server::{serve, Gate, Served};
+use gate::world::terrain_land;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -1641,6 +1642,41 @@ fn land_wrote(merged: &Value) -> bool {
     merged["applied"].as_u64().unwrap_or(0) > 0 || merged["world"]["units"].as_array().into_iter().flatten().any(written)
 }
 
+/// A land's refused or unclean world units and terrain boxes, counted, in words.
+fn world_count(units: usize, boxes: usize) -> String {
+    match (units, boxes) {
+        (n, 0) => format!("{n} world unit(s)"),
+        (0, b) => format!("{b} terrain box(es)"),
+        (n, b) => format!("{n} world unit(s) and {b} terrain box(es)"),
+    }
+}
+
+/// `world_count` without the numbers.
+fn world_what(units: usize, boxes: usize) -> &'static str {
+    match (units, boxes) {
+        (_, 0) => "world units",
+        (0, _) => "terrain boxes",
+        _ => "world units and terrain boxes",
+    }
+}
+
+/// Where a land's JSON lists them.
+fn world_where(units: usize, boxes: usize) -> &'static str {
+    match (units, boxes) {
+        (_, 0) => "under world.units",
+        (0, _) => "under world.terrain",
+        _ => "under world.units and world.terrain",
+    }
+}
+
+/// Puts the terrain part's report (`{boxes}`) into a land's `world.terrain`, beside what is
+/// declared and pending.
+fn put_terrain(out: &mut Value, t: Value) {
+    for (k, v) in t.as_object().into_iter().flatten() {
+        out["world"]["terrain"][k] = v.clone();
+    }
+}
+
 /// After a land wrote: waits `regen_wait_ms`, then has the landing Studio repair every
 /// ProceduralModel whose generated parts Team Create doubled (`POST /gate/regen`), and reports
 /// it under `regenerated`. Anything that goes wrong is a warning: the land already went in.
@@ -1911,7 +1947,13 @@ fn land(a: &LandArgs) {
     } else {
         gate::world::land::units_at(&repo, &main, &rel_s).unwrap_or_else(|e| finish_err(jm, 1, format!("{} {}: {e}", a.branch, short(&main))))
     };
-    if let Err(e) = gate::world::land::check_replace(&units, a.replace.as_deref()) {
+    // Terrain boxes (W7-land): what main declares, what the record stamps, which need a land.
+    let tip = if a.code_only { None } else { terrain_land::tip_at(&repo, &main, &rel_s).unwrap_or_else(|e| finish_err(jm, 1, e)) };
+    let replace = match terrain_land::split_replace(a.replace.as_deref(), &units, tip.as_ref()) {
+        Ok(r) => r,
+        Err(e) => land_end(jm, out, 1, Some(&e), started),
+    };
+    if let Err(e) = gate::world::land::check_replace(&units, replace.units.as_deref()) {
         land_end(jm, out, 1, Some(&e), started);
     }
     let take = match gate::world::land::parse_take(&a.take_ours, &units) {
@@ -1919,7 +1961,11 @@ fn land(a: &LandArgs) {
         Err(e) => land_end(jm, out, 1, Some(&e), started),
     };
     let stamps = gate::world::land::stamps_of(raw_record.as_deref());
-    let pending = gate::world::land::pending(&units, &stamps, a.replace.as_deref(), Some(&repo));
+    let pending = gate::world::land::pending(&units, &stamps, replace.units.as_deref(), Some(&repo));
+    let read_rec = raw_record.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok());
+    let terrain_stamps = terrain_land::stamps_of(read_rec.as_ref());
+    let terrain_pending = terrain_land::pending(tip.as_ref(), &terrain_stamps, &replace);
+    let nothing_waits = pending.is_empty() && terrain_pending.is_empty();
     if !pending.is_empty() && a.min_gate.is_none() {
         if let Some(w) = gate::world::land::min_gate_warning(place, min_gate.as_deref()) {
             warnings.push(w);
@@ -1929,9 +1975,8 @@ fn land(a: &LandArgs) {
     // writes no record): the risk is the place's, as the next land of a gate older than
     // TERRAIN_GATE rebuilds the record and drops its terrain stamps
     {
-        let read = raw_record.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok());
         let min = a.min_gate.as_deref().or(min_gate.as_deref());
-        if let Some(w) = gate::world::land::terrain_gate_warning(place, read.as_ref(), min) {
+        if let Some(w) = terrain_land::gate_warning(place, read_rec.as_ref(), !terrain_pending.is_empty(), min) {
             warnings.push(w);
         }
     }
@@ -1942,11 +1987,18 @@ fn land(a: &LandArgs) {
         "codeOnly": a.code_only,
         "units": [],
     });
+    if let Some(t) = &tip {
+        out["world"]["terrain"] = json!({
+            "declared": t.boxes.iter().map(|b| b.name()).collect::<Vec<_>>(),
+            "pending": terrain_pending.boxes.iter().map(|b| b.name()).collect::<Vec<_>>(),
+            "boxes": [],
+        });
+    }
     let code_landed = previous.as_ref().is_some_and(|p| already_landed(p, &main, &verdict, record_project.as_deref(), &rel_s, a));
-    // main's code is in the place already, but owned units wait: land just those.
-    let world_only = code_landed && !pending.is_empty();
+    // main's code is in the place already, but units or terrain wait: land just those.
+    let world_only = code_landed && !nothing_waits;
     out["codeAlreadyLanded"] = json!(world_only);
-    if let Some(p) = previous.as_ref().filter(|_| code_landed && pending.is_empty()) {
+    if let Some(p) = previous.as_ref().filter(|_| code_landed && nothing_waits) {
         // the local ref caches the record: bring it along when another clone landed this main
         // read at step 3; only a land moves it, and this one holds the repo's land lock
         let cache = local.clone();
@@ -2011,7 +2063,7 @@ fn land(a: &LandArgs) {
     // 3b. World units: read and plan every one before anything is written (Stephen's 12-04
     // decision): a planned clash refuses the whole land, code included, unless --partial.
     let settle_ms = std::env::var("GATE_LAND_SETTLE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000u64);
-    let wctx = gate::world::land::LandCtx { port: a.port, place, repo: &repo, tip: &main, landed: previous.as_ref().map(|p| p.sha.as_str()), dry_run: a.dry_run, replace: a.replace.as_deref(), take: &take, settle: settle_ms as f64 / 1000.0 };
+    let wctx = gate::world::land::LandCtx { port: a.port, place, repo: &repo, tip: &main, landed: previous.as_ref().map(|p| p.sha.as_str()), dry_run: a.dry_run, replace: replace.units.as_deref(), take: &take, settle: settle_ms as f64 / 1000.0 };
     let plan = if pending.is_empty() {
         None
     } else {
@@ -2020,7 +2072,53 @@ fn land(a: &LandArgs) {
             Err(e) => land_end(jm, out, 1, Some(&format!("reading the world units in the shared place: {e}. Nothing was written (code included); land again once that is fixed, or --code-only to land just the code")), started),
         }
     };
-    let world_refused = plan.as_ref().map_or(0, |p| p.refused());
+    // keeps the lease ours between terrain jobs
+    let renew = || -> Result<(), String> {
+        if a.dry_run {
+            return Ok(());
+        }
+        let res = record_job(a.port, place, &json!([lease_op(PUSH_LEASE_SECS)])).map_err(|e| format!("couldn't renew the land lease: {e}"))?;
+        if res[0]["ok"] != true {
+            HELD_LEASE.lock().unwrap().take();
+            return Err(format!("the land lease ran out and another land took it ({})", lease_words(res[0]["value"].as_str())));
+        }
+        Ok(())
+    };
+    let tctx = tip.as_ref().map(|tip| terrain_land::Ctx {
+        port: a.port,
+        place,
+        repo: &repo,
+        tip,
+        replace: &replace,
+        settle: settle_ms as f64 / 1000.0,
+        lease: if a.dry_run { Value::Null } else { json!({"name": &lease_name, "landId": &land_id}) },
+        renew: &renew,
+    });
+    // terrain is decided with the units, before the code: a clash refuses the whole land too
+    let terrain_plan = match tctx.as_ref().filter(|_| !terrain_pending.is_empty()) {
+        None => None,
+        Some(t) => match terrain_land::plan(t, &terrain_pending, &terrain_stamps) {
+            Ok(p) => Some(p),
+            Err(e) => land_end(jm, out, 1, Some(&format!("reading the terrain in the shared place: {e}. Nothing was written (code included); land again once that is fixed, or --code-only to land just the code")), started),
+        },
+    };
+    let unit_refused = plan.as_ref().map_or(0, |p| p.refused());
+    let terrain_refused = terrain_plan.as_ref().map_or(0, |p| p.refused());
+    let world_refused = unit_refused + terrain_refused;
+    let terrain_unavailable = terrain_plan.as_ref().is_some_and(|p| p.unavailable.is_some());
+    if let Some(p) = &terrain_plan {
+        put_terrain(&mut out, p.json());
+        if let Some(why) = &p.unavailable {
+            if !jm {
+                eprintln!("gate: WARNING: terrain: {why}");
+            }
+            out["warnings"].as_array_mut().unwrap().push(json!(format!("terrain: {why}")));
+            // nothing else waits: say it and leave the record as it is
+            if world_only && pending.is_empty() && !a.dry_run {
+                land_end(jm, out, 2, Some(&format!("nothing landed: main's code is in the place already and only terrain waits, but {why}")), started);
+            }
+        }
+    }
     if let Some(p) = &plan {
         out["world"]["units"] = json!(p.units_json());
         // said before anything is written, so a dry run shows them too
@@ -2033,7 +2131,9 @@ fn land(a: &LandArgs) {
     }
     if world_refused > 0 && !a.partial && !a.dry_run {
         let why = format!(
-            "not landed, and nothing written (code included): {world_refused} world unit(s) refused (under world.units, each with what clashes and what to do). Resolve them and land again; --partial lands the rest without them (with the person's yes)"
+            "not landed, and nothing written (code included): {} refused ({}, each with what clashes and what to do). Resolve them and land again; --partial lands the rest without them (with the person's yes)",
+            world_count(unit_refused, terrain_refused),
+            world_where(unit_refused, terrain_refused),
         );
         land_end(jm, out, 2, Some(&why), started);
     }
@@ -2130,19 +2230,21 @@ fn land(a: &LandArgs) {
     let mut new_stamps = stamps.clone();
     let mut world_code = 0;
     let mut world_err: Option<String> = None;
-    if let Some(plan) = plan.filter(|_| code == 0 && !a.dry_run) {
-        if !world_only {
-            // the push may have waited long: the lease must still be ours
-            let res = match record_job(a.port, place, &json!([lease_op(PUSH_LEASE_SECS)])) {
-                Ok(r) => r,
-                Err(e) => land_end(jm, merged, 1, Some(&format!("pushed the code, but couldn't renew the land lease: {e}. Land again")), started),
-            };
-            if res[0]["ok"] != true {
-                HELD_LEASE.lock().unwrap().take();
-                let why = format!("pushed the code, but the land lease ran out meanwhile and another land took it ({}); no world unit landed and the record didn't move. Land again", lease_words(res[0]["value"].as_str()));
-                land_end(jm, merged, 2, Some(&why), started);
-            }
+    let mut terrain_changes = if a.code_only { Default::default() } else { terrain_land::forgotten(&repo, &main, tip.as_ref(), &terrain_stamps) };
+    let writes = code == 0 && !a.dry_run;
+    if writes && !world_only && (plan.is_some() || terrain_plan.is_some()) {
+        // the push may have waited long: the lease must still be ours
+        let res = match record_job(a.port, place, &json!([lease_op(PUSH_LEASE_SECS)])) {
+            Ok(r) => r,
+            Err(e) => land_end(jm, merged, 1, Some(&format!("pushed the code, but couldn't renew the land lease: {e}. Land again")), started),
+        };
+        if res[0]["ok"] != true {
+            HELD_LEASE.lock().unwrap().take();
+            let why = format!("pushed the code, but the land lease ran out meanwhile and another land took it ({}); no world unit or terrain landed and the record didn't move. Land again", lease_words(res[0]["value"].as_str()));
+            land_end(jm, merged, 2, Some(&why), started);
         }
+    }
+    if let Some(plan) = plan.filter(|_| writes) {
         let o = gate::world::land::write_world(&wctx, plan, &units, &stamps);
         merged["world"]["units"] = json!(o.units);
         for w in o.warnings {
@@ -2159,17 +2261,34 @@ fn land(a: &LandArgs) {
             world_err = Some(format!("{e} (under world.units: `unknown` units may have been written or not)"));
         }
     }
+    // Terrain last, so a unit that stands on it never waits for a box. One lost job is enough:
+    // after the units' no box is tried.
+    if let (Some(t), Some(plan)) = (&tctx, terrain_plan.filter(|_| writes)) {
+        let blocked = world_err.as_ref().map(|e| format!("not tried: the world units failed before it ({e}). Nothing of this box was written; land again"));
+        let o = terrain_land::write(t, plan, blocked);
+        put_terrain(&mut merged, o.v);
+        terrain_changes.boxes.extend(o.changes.boxes);
+        world_code = world_code.max(o.code);
+        if let Some(e) = o.error {
+            merged["state"] = json!("failed");
+            world_err.get_or_insert(format!("{e} (under world.terrain: `unknown` boxes may have been written or not)"));
+        }
+    }
     new_stamps.retain(|id, _| a.code_only || units.iter().any(|o| &o.decl.id == id));
     if a.dry_run && merged["wholeRefused"] == true {
         land_end(jm, merged, 2, Some("dry run: a land would refuse whole and write nothing because of what is listed under refused (see agents.md \"What to do about a refusal\" and \"Provenance\"); --partial would land the rest"), started);
     }
     if a.dry_run && code == 0 && world_refused > 0 {
+        let (what, at) = (world_what(unit_refused, terrain_refused), world_where(unit_refused, terrain_refused));
         let why = if a.partial {
-            "dry run: the world units marked refused (under world.units) wouldn't land; with --partial the rest would"
+            format!("dry run: the {what} marked refused ({at}) wouldn't land; with --partial the rest would")
         } else {
-            "dry run: a land would refuse whole and write nothing: the world units marked refused (under world.units) clash with the shared place; --partial would land the rest"
+            format!("dry run: a land would refuse whole and write nothing: the {what} marked refused ({at}) clash with the shared place; --partial would land the rest")
         };
-        land_end(jm, merged, 2, Some(why), started);
+        land_end(jm, merged, 2, Some(&why), started);
+    }
+    if a.dry_run && code == 0 && terrain_unavailable {
+        land_end(jm, merged, 2, Some("dry run: code and units would land, the terrain wouldn't (under world.terrain, with why)"), started);
     }
     if a.dry_run || code != 0 {
         let whole = merged["wholeRefused"] == true;
@@ -2233,7 +2352,8 @@ fn land(a: &LandArgs) {
     if !root_mounts.is_null() {
         owned["rootMounts"] = root_mounts;
     }
-    let value = gate::world::land::next_record(prev_rec.as_ref(), &owned, &new_stamps);
+    let mut value = gate::world::land::next_record(prev_rec.as_ref(), &owned, &new_stamps);
+    terrain_land::put(&mut value, &terrain_changes);
     let ops = json!([
         {"op": "landRecord", "name": &landed_name, "expect": raw_record, "value": value, "lease": &lease_name, "landId": &land_id},
         {"op": "landRelease", "name": &lease_name, "landId": &land_id},
@@ -2283,15 +2403,19 @@ fn land(a: &LandArgs) {
     }
     // 9. land_end repairs the ProceduralModels Team Create doubled (`regen_after_land`).
     if let Some(e) = world_err {
-        let why = format!("landed and recorded the code, but not every world unit: {e}. Land again: it reads and merges them again");
+        let why = format!("landed and recorded the code, but not every world unit or terrain box: {e}. Land again: it reads and merges them again");
         land_end(jm, merged, 1, Some(&why), started);
     }
     if world_code != 0 {
         let n = merged["world"]["units"].as_array().into_iter().flatten().filter(|u| matches!(u["state"].as_str(), Some("refused" | "notApplied" | "unstamped" | "changedDuringLand" | "contended"))).count();
+        let t = merged["world"]["terrain"]["boxes"].as_array().into_iter().flatten().filter(|b| terrain_land::unclean(b["state"].as_str())).count();
         let why = format!(
-            "landed {} {}, but {n} world unit(s) didn't land cleanly (listed above, under world.units, each with what to do); the next land merges the ones not stamped again",
+            "landed {} {}, but {} didn't land cleanly (listed above, {}, each with what to do); the next land {} the ones not stamped again",
             a.branch,
-            short(&main)
+            short(&main),
+            world_count(n, t),
+            world_where(n, t),
+            if n > 0 { "merges" } else { "tries" },
         );
         land_end(jm, merged, 2, Some(&why), started);
     }
@@ -2408,6 +2532,10 @@ fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Ins
         if let Some(units) = out["world"]["units"].as_array().filter(|u| !u.is_empty()) {
             println!("World units:");
             print!("{}", gate::world::land::text(units));
+        }
+        if out["world"]["terrain"]["boxes"].as_array().is_some_and(|b| !b.is_empty()) {
+            println!("Terrain:");
+            print!("{}", gate::world::terrain_cli::text(&out["world"]["terrain"]));
         }
         let branch = out["branch"].as_str().unwrap_or("main").to_string();
         let place = out["placeId"].as_u64().unwrap_or(0);

@@ -163,3 +163,11 @@ fn plugin_terrain_packs_in_rusts_order_and_sets_slots_before_boxes() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/terrain.luau")).unwrap();
     run(&format!("SAMPLE_FP = \"220d93c3-294912\"\n{body}"), "terrain");
 }
+
+/// Terrain landed into the real place (W7-land): lease, checks, paste and read-back of a box in
+/// one step that never yields, one settle per job, nothing stamped there.
+#[test]
+fn plugin_terrain_land_checks_and_pastes_in_one_step() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/terrain_land.luau")).unwrap();
+    run(&body, "terrain_land");
+}

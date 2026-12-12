@@ -827,7 +827,7 @@ do
 	ex.GetMaterialSlot = function(_, n)
 		local s = TERRAIN_SLOTS[n]
 		if not s then
-			return Enum.Material.Air, "", Color3.new(0, 0, 0)
+			return -- as Studio: an empty slot answers nothing
 		end
 		return Enum.Material[s.material], s.variant, Color3.new(s.color[1], s.color[2], s.color[3])
 	end

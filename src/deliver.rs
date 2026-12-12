@@ -571,7 +571,7 @@ thread_local! {
     static SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub(crate) fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
     use std::io::Write;
     #[cfg(test)]
     SPAWNS.with(|n| n.set(n.get() + 1));

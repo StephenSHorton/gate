@@ -1,0 +1,143 @@
+-- Terrain in the real place (W7-land): gate land's apply is one step per box from the checks to
+-- the read-back, stamps nothing, and writes only under the lease it names. Run after the prelude
+-- and the plugin (tests/plugin_luau.rs). EVENTS lists what could let someone else in (a wait, a
+-- request) among the terrain calls, in order.
+do
+	session = "s"
+	local lease = { name = "GateLandLease_abc", landId = "land-1" }
+	local function hold(landId, till)
+		game:GetService("ServerStorage"):SetAttribute(lease.name, encodeJson({ holder = "PC-A", landId = landId, ["until"] = till }))
+	end
+	local rs
+	local function result(id)
+		for _, r in rs do
+			if r.unit == id then
+				return r
+			end
+		end
+		return {}
+	end
+	local function has(r, words)
+		return string.find(r.error or "", words, 1, true) ~= nil
+	end
+	local A = { id = "0_0_0", corner = { 0, 0, 0 } }
+	local B = { id = "1_0_0", corner = { 32, 0, 0 } }
+	local function fpOf(box)
+		return fingerprint(TerrainBoxes.read(TERRAIN, box))
+	end
+	local function region(box)
+		return buffer.tostring(game:GetService("SerializationService"):SerializeInstancesAsync({ TERRAIN:CopyRegion(TerrainBoxes.cells(box)) }))
+	end
+
+	-- main's boxes: built here, kept as files, then the place is emptied
+	IS_COPY = false
+	game.PlaceId = 1
+	TERRAIN_SLOTS = { [2] = { material = "Grass", variant = "", color = { 0, 1, 0 } } }
+	TERRAIN_VOXELS = {}
+	TERRAIN_SET(1, 2, 3, 2, 1, 0)
+	TERRAIN_SET(33, 2, 3, 2, 0.5, 0)
+	local oursA, oursB = fpOf(A), fpOf(B)
+	BLOBS["0_0_0.rbxm"], BLOBS["1_0_0.rbxm"] = region(A), region(B)
+	TERRAIN_VOXELS = {}
+	TERRAIN_SET(4, 4, 4, 2, 1, 0)
+	local baseA, baseB = fpOf(A), fpOf(B)
+	local grass = { slot = 2, material = "Grass", variant = "", color = { 0, 1, 0 } }
+	local function job(boxes, l)
+		return { kind = "apply", shared = true, units = {}, terrain = { boxes = boxes, expectSlots = { grass }, settle = 2, lease = l or lease } }
+	end
+	local function a(expect)
+		return { id = A.id, corner = A.corner, expectFp = expect or baseA, oursFp = oursA, uses = { 2 } }
+	end
+	local function b()
+		return { id = B.id, corner = B.corner, expectFp = baseB, oursFp = oursB, uses = { 2 } }
+	end
+
+	-- the event log
+	local EVENTS = {}
+	local function wrap(t, name, word)
+		local f = t[name]
+		t[name] = function(...)
+			table.insert(EVENTS, word)
+			return f(...)
+		end
+	end
+	wrap(TERRAIN._extra, "ReadVoxelChannels", "read")
+	wrap(TERRAIN._extra, "PasteRegion", "paste")
+	wrap(TERRAIN._extra, "CopyRegion", "copy")
+	wrap(task, "wait", "wait")
+	wrap(game:GetService("HttpService")._extra, "RequestAsync", "request")
+
+	-- no lease, another land's, an expired one: nothing is written
+	for _, case in { { nil, "lease isn't this land's" }, { "land-2", "lease isn't this land's" }, { "land-1", "lease isn't this land's", -1 } } do
+		if case[1] then
+			hold(case[1], case[3] or 9e9)
+		end
+		local ok, err = pcall(function()
+			rs = runWorld("s", 1, job({ a() }))
+		end)
+		check(ok and has(result(A.id), case[2]), "a land without its lease is refused: " .. tostring(err or result(A.id).error))
+	end
+	rs = runWorld("s", 1, job({ a() }, { name = "GateLanded_abc", landId = "land-1" }))
+	check(has(result(A.id), "names the land lease"), "only a land lease counts: " .. tostring(result(A.id).error))
+	check(#TERRAIN_LOG == 0, "nothing was written without a lease")
+	hold("land-1", 9e9)
+
+	-- a read takes a list of fingerprints gate has, and needs no lease
+	EVENTS = {}
+	rs = runWorld("s", 2, { kind = "read", shared = true, units = {}, terrain = { boxes = { { id = A.id, corner = A.corner, have = { "x", baseA } }, { id = B.id, corner = B.corner, have = { "x" } } }, slots = true } })
+	check(result(A.id).fp == baseA and result(A.id).blob == nil, "a box gate has isn't uploaded")
+	check(result(B.id).blob == true and result("~slots").slots[1].material == "Grass", "one it lacks is, with the slots")
+
+	-- two boxes: fetch, then check-read, copy, paste, read without anything that yields; the
+	-- settle once after both, then both read again
+	EVENTS = {}
+	TERRAIN_LOG = {}
+	rs = runWorld("s", 3, job({ a(), b() }))
+	local line = table.concat(EVENTS, " ")
+	check(result(A.id).fp == oursA and result(A.id).written == true and result(A.id).blob == nil, "box A landed: " .. tostring(result(A.id).error))
+	check(result(B.id).fp == oursB, "box B landed: " .. tostring(result(B.id).error))
+	check(line == "request read copy paste read wait request read copy paste read wait read wait read", "nothing yields between the check and the read-back: " .. line)
+	check(game:GetService("ServerStorage"):FindFirstChild("GateWorld") == nil, "a land makes no GateWorld in the real place")
+
+	-- painted since the plan; a slot changed since the plan
+	local held = fpOf(A)
+	TERRAIN_LOG = {}
+	rs = runWorld("s", 4, job({ a(baseA) }))
+	check(has(result(A.id), "changed since gate read it") and result(A.id).written == nil and #TERRAIN_LOG == 0, "a box painted meanwhile isn't pasted")
+	TERRAIN_SLOTS[2] = { material = "Mud", variant = "", color = { 0, 1, 0 } }
+	rs = runWorld("s", 5, job({ a(held) }))
+	check(has(result(A.id), "material slot 2") and #TERRAIN_LOG == 0, "a box whose slot changed isn't pasted")
+	TERRAIN_SLOTS[2] = { material = "Grass", variant = "", color = { 0, 1, 0 } }
+
+	-- a region that isn't its .vox is taken out again
+	local odd = a(held)
+	odd.oursFp = "x"
+	rs = runWorld("s", 6, job({ odd }))
+	check(has(result(A.id), "doesn't paste as its .vox") and result(A.id).written == nil and fpOf(A) == held, "the box is put back: " .. tostring(result(A.id).error))
+
+	-- painted during the settle: the read-back differs and is uploaded
+	local waited = task.wait
+	task.wait = function(...)
+		TERRAIN_SET(9, 9, 9, 2, 1, 0)
+		return waited(...)
+	end
+	UPLOADS = {}
+	rs = runWorld("s", 7, job({ a(held) }))
+	task.wait = waited
+	check(result(A.id).written == true and result(A.id).fp ~= oursA and result(A.id).blob == true and UPLOADS["0_0_0.vox"] ~= nil, "a paint during the settle is reported")
+
+	-- adopt reads both files and stamps nothing; a job with stamps, and a pull, are refused
+	UPLOADS = {}
+	rs = runWorld("s", 8, { kind = "adopt", shared = true, units = {}, terrain = { boxes = { A }, slots = true, lease = lease } })
+	check(UPLOADS["0_0_0.vox"] ~= nil and UPLOADS["0_0_0.rbxm"] ~= nil and result("~slots").slots ~= nil, "adopt uploads the box: " .. tostring(result(A.id).error))
+	rs = runWorld("s", 9, { kind = "apply", shared = true, units = {}, terrain = { boxes = { A }, slotsStamp = {}, lease = lease } })
+	check(has(result(A.id), "live in the landed record"), "no stamps in the real place")
+	rs = runWorld("s", 10, { kind = "pull", shared = true, units = {}, terrain = { boxes = { A } } })
+	check(has(result(A.id), "only reads, adopts and lands"), "no pull from the real place")
+	check(game:GetService("ServerStorage"):FindFirstChild("GateWorld") == nil, "still no GateWorld")
+end
+
+if FAILS > 0 then
+	error(FAILS .. " plugin check(s) failed")
+end
+print("all plugin checks passed")

@@ -132,9 +132,9 @@ do
 	rs = runWorld("s", 7, { kind = "apply", units = {}, terrain = { boxes = {}, slots = { slotOp } } })
 	check(result("~slots").results[1].ok == false and #TERRAIN_LOG == 0, "a slot op whose expect fails changes nothing")
 
-	-- never in the real place or as a shared job
+	-- a land's job never runs in a copy, nor a copy's in the real place
 	rs = runWorld("s", 8, { kind = "read", shared = true, units = {}, terrain = { boxes = { box } } })
-	check(string.find(result("1_0_-1").error or "", "only in copies", 1, true) ~= nil, "a shared terrain job is refused")
+	check(string.find(result("1_0_-1").error or "", "only in the real place", 1, true) ~= nil, "a shared terrain job is refused in a copy")
 	IS_COPY = false
 	rs = runWorld("s", 9, { kind = "read", units = {}, terrain = { boxes = { box } } })
 	check(string.find(result("1_0_-1").error or "", "agent's copy", 1, true) ~= nil, "a terrain job outside a copy is refused")

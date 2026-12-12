@@ -115,11 +115,19 @@
 //!   the Play server DataModel also posts `POST /gate/activity {id}` every 5 s (served by
 //!   `studios`, outside the Gate lock). Places ignore `activity`.
 //!
+//! Terrain boxes in the shared place (W7-land, plugin feature `terrainLand`, no protocol bump;
+//! `world::terrain_land`): `POST /gate/world {place, shared: true, gate, kind: "read" | "apply" |
+//! "adopt", units: [], terrain: {boxes: [{id, corner, have?: [fp...], expectFp?, oursFp?, uses?}],
+//! slots?, expectSlots?, settle?, lease?: {name, landId}}, blobs?}`, from `gate land` and
+//! `gate world adopt terrain:<range> --shared` only: an apply or adopt names the land lease it
+//! holds (400 without one; the plugin checks it against the place before every box). 409 for a
+//! plugin without `terrainLand`, and by the place's `GateMinGate`. Nothing is stamped in the place.
+//!
 //! Terrain boxes in copies (design `world.md` W7, no protocol bump; `world::terrain_cli`):
 //! - `begin` gains `"terrain"` in `features`. `POST /gate/world {copy, kind: "read" | "pull" |
 //!   "apply", units: [], terrain: {boxes: [{id, corner, have?, expectFp?, uses?}], slots?,
 //!   stampSlots?: [slot...], stamp?, slotsStamp?}, blobs?}` queues a world job whose `world` carries `terrain`. Refused (400) with
-//!   `place`/`shared`, kind `adopt` or any `units`; 409 for a plugin without `terrain`.
+//!   kind `adopt` or any `units`; 409 for a plugin without `terrain`.
 //! - The plugin answers per box `{unit: <x_y_z>, fp, stamp, blob?, written?, error?}` and for the
 //!   slot table `{unit: "~slots", slots, stamp, results?}`; it uploads `<box>.vox` (on read and
 //!   pull only when it isn't `have`; on pull `<box>.rbxm` too) to `world/blob`, and on apply
@@ -2771,13 +2779,18 @@ impl Gate {
         let copy = v.get("copy").and_then(Value::as_str).filter(|c| !c.is_empty());
         let place = v.get("place").and_then(Value::as_u64).filter(|p| *p != 0);
         let shared = v.get("shared") == Some(&json!(true));
-        // terrain boxes (W7, plugin feature `terrain`): copies only in this gate, never with units
+        // terrain boxes (W7), never with units: in copies (plugin feature `terrain`), and in the
+        // real place for gate land and gate world adopt --shared alone (feature `terrainLand`),
+        // whose writes name the land lease they hold (the plugin checks it against the place)
         let terrain = v.get("terrain").filter(|t| t.is_object()).cloned();
-        if terrain.is_some() {
-            if shared || place.is_some() {
-                return refuse(400, "terrain jobs run only in copies: terrain boxes reach the shared place through a later gate's land; until then terrain there is edited live under Coord claims");
+        if let Some(t) = &terrain {
+            if shared && kind != "read" && !(t["lease"]["name"].is_string() && t["lease"]["landId"].is_string()) {
+                return refuse(400, "only gate land (and gate world adopt terrain:<range> --shared) writes terrain in the shared place: its job names the land lease it holds");
             }
-            if kind == "adopt" {
+            if shared && ["stamp", "slotsStamp", "stampSlots"].iter().any(|k| !t[*k].is_null()) {
+                return refuse(400, "a land's terrain stamps live in the landed record, not in the place's Stamps");
+            }
+            if kind == "adopt" && !shared {
                 return refuse(400, "terrain isn't adopted from a copy: gate world add terrain:<range> declares and pulls it");
             }
             if !units.is_empty() {
@@ -2813,7 +2826,9 @@ impl Gate {
                 _ => refuse(409, format!("{target} isn't connected to this gate serve: {NO_STUDIO}")),
             };
         };
-        let feature = if terrain.is_some() {
+        let feature = if terrain.is_some() && shared {
+            "terrainLand"
+        } else if terrain.is_some() {
             "terrain"
         } else if shared {
             "worldLand"
@@ -2826,6 +2841,7 @@ impl Gate {
                 match &target {
                     Target::Copy(copy) if terrain.is_some() => format!("the Gate plugin in copy {copy} is older than this gate and can't read or write terrain boxes: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
                     Target::Copy(copy) => format!("the Gate plugin in copy {copy} is older than this gate and can't run world jobs: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
+                    _ if terrain.is_some() => format!("the Gate plugin in {target}'s Studio is older than this gate and {}: run `gate plugin install` on that PC and restart its Studio, then land again", crate::world::NO_TERRAIN_LAND),
                     _ => format!("the Gate plugin in {target}'s Studio is older than this gate and can't land world units: run `gate plugin install` on that PC and restart its Studio, then land again (`gate land --code-only` lands just the code meanwhile)"),
                 },
             );
@@ -2884,7 +2900,8 @@ impl Gate {
                 kind: kind.into(),
                 models: false,
                 spec: match (&terrain, shared) {
-                    (Some(t), _) => json!({"kind": kind, "units": units, "terrain": t}),
+                    (Some(t), true) => json!({"kind": kind, "units": units, "terrain": t, "shared": true}),
+                    (Some(t), false) => json!({"kind": kind, "units": units, "terrain": t}),
                     (None, true) => json!({"kind": kind, "units": units, "shared": true}),
                     (None, false) => json!({"kind": kind, "units": units}),
                 },
