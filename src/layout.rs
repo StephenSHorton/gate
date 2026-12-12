@@ -122,6 +122,19 @@ fn yes() -> bool {
     true
 }
 
+/// A service carrying `GateProps` (plugin feature `serviceProps`, no protocol bump): the
+/// project's `$properties`/`$attributes` on the service node, delivered by the per-key `props`
+/// op. Sent in the scripts post's own `services` list (never in `folders`: a service is not a
+/// folder, and older serves refuse one there). `props` None: the stamp went (removed).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ServiceMsg {
+    pub name: String,
+    #[serde(default)]
+    pub class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub props: Option<PropsMsg>,
+}
+
 impl FolderMsg {
     pub fn path(&self) -> Vec<String> {
         self.chain.iter().map(|l| l.name.clone()).collect()
@@ -152,6 +165,8 @@ pub struct Plan {
 pub struct Place {
     pub scripts: BTreeMap<Id, ScriptMsg>,
     pub folders: BTreeMap<Id, FolderMsg>,
+    /// Services carrying `GateProps`, by name (plugin feature `serviceProps`).
+    pub services: BTreeMap<String, ServiceMsg>,
 }
 
 const SCRIPT_CLASSES: [&str; 3] = ["Script", "LocalScript", "ModuleScript"];
@@ -186,6 +201,15 @@ impl Place {
         }
         self.folders.insert(f.id, f);
         Ok(())
+    }
+
+    /// A service's report: its stamp, or (`props` None) that it carries none any more.
+    pub fn upsert_service(&mut self, m: ServiceMsg) {
+        if m.props.is_some() {
+            self.services.insert(m.name.clone(), m);
+        } else {
+            self.services.remove(&m.name);
+        }
     }
 
     /// Forgets a folder. Returns whether it was known.

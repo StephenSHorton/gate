@@ -190,6 +190,12 @@ enum Cmd {
         /// Land only the code: leave every world unit as it is (and its stamp).
         #[arg(long)]
         code_only: bool,
+        /// Take over the service property keys main names that gate never set in this place
+        /// (`$properties` on a service node, Lighting.ClockTime): main's value replaces whatever
+        /// the place holds. Without it such a key refuses the land. Only with the person's yes,
+        /// after checking the place's value.
+        #[arg(long)]
+        take_service_values: bool,
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -934,9 +940,9 @@ fn main() {
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
-        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, json, port } => {
+        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, take_service_values, json, port } => {
             let project = project_or_default(project, json);
-            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, json, port })
+            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, take_service_values, json, port })
         }
         Cmd::Test { paths, test_name_pattern, project, timeout, wait, json, port } => {
             run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, json, port)
@@ -1500,6 +1506,7 @@ struct LandArgs {
     replace: Option<Vec<String>>,
     take_ours: Vec<String>,
     code_only: bool,
+    take_service_values: bool,
     json: bool,
     port: u16,
 }
@@ -2088,7 +2095,7 @@ fn land(a: &LandArgs) {
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
-        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts});
+        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts, "takeServiceValues": a.take_service_values});
         let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
         // the push's own warnings (a model written but not fingerprinted) join the land's
@@ -2470,7 +2477,7 @@ fn push_text(r: &Value, took: Duration) -> String {
     }
     let skipped: Vec<&str> = r["skipped"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !skipped.is_empty() {
-        out += &format!("  not delivered (gate doesn't deliver these yet): {}\n", skipped.join(", "));
+        out += &format!("  not delivered: {}\n", skipped.join(", "));
     }
     if !refused.is_empty() {
         out += "  Refused scripts keep Studio's text, refused instances Studio's values. Take Studio's edit into the project (see the mirror, branch studio/<placeId>), build and push again; --force overwrites Studio and needs the person's yes.\n";

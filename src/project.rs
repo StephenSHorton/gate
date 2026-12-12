@@ -11,8 +11,10 @@
 //! `.txt` (StringValue), `.json` (a ModuleScript returning it) and `.model.json` (its instance
 //! tree). Since protocol 11 (design section 4): `.rbxm`/`.rbxmx` (the file's one root, delivered
 //! whole, `DInst.model`) and `.csv` (a `LocalizationTable`, `DInst.table`; `init.csv` makes its
-//! folder one). Other files (`.toml`, ...) are skipped and listed in `skipped`, and so are
-//! `$properties` on services.
+//! folder one). Other files (`.toml`, ...) are skipped and listed in `skipped`. Since plugin
+//! feature `serviceProps` (world design section 7, W6 path A): `$properties`/`$attributes` on a
+//! service node go into `services` (owned service values, delivered by the same per-key `props`
+//! op on the service itself).
 
 use crate::props::{self, Props};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -57,7 +59,8 @@ pub struct TableFile {
 }
 
 /// Everything the project wants, keyed by instance path from the service down (the service
-/// itself is never in `insts`: services already exist).
+/// itself is never in `insts`: services already exist; values the project gives a service are in
+/// `services`).
 #[derive(Debug, Default)]
 pub struct Desired {
     pub name: String,
@@ -65,9 +68,15 @@ pub struct Desired {
     pub insts: BTreeMap<Vec<String>, DInst>,
     /// Instance paths of `$path` nodes. Gate only ever deletes inside these.
     pub mounts: Vec<Vec<String>>,
-    /// Files skipped because gate doesn't deliver their kind yet, and services whose
-    /// `$properties` aren't delivered (`ServiceName ($properties)`).
+    /// Files skipped because gate doesn't deliver their kind yet.
     pub skipped: Vec<PathBuf>,
+    /// Services the project gives `$properties`/`$attributes`, by name: `class` is the
+    /// service's class, `props` what it owns there (nothing else of the `DInst` is used).
+    pub services: BTreeMap<String, DInst>,
+    /// Every service the project tree names, with values or not: a service gate stamped that
+    /// is still named but gives no values any more has its stamp and gate's attributes taken
+    /// off; one the project doesn't name at all is left alone (listed under `kept`).
+    pub service_nodes: std::collections::BTreeSet<String>,
     /// Instance paths that two things in the project both want, with what they are
     /// (`"src/Foo.luau and src/Foo/"`). `insts` keeps the first; the rest is dropped.
     pub clashes: Vec<(Vec<String>, String)>,
@@ -358,6 +367,9 @@ impl Walker {
     /// A project tree node at `path`; its `$path` is relative to `base`.
     fn node(&mut self, path: Vec<String>, node: &Value, service: bool, base: &Path) -> Result<(), String> {
         let class = node.get("$className").and_then(Value::as_str);
+        if service {
+            self.d.service_nodes.insert(path[0].clone());
+        }
         let fs_path = match node.get("$path") {
             Some(Value::String(p)) => Some((p.clone(), false)),
             Some(Value::Object(o)) => o.get("optional").and_then(Value::as_str).map(|p| (p.to_string(), true)),
@@ -387,8 +399,10 @@ impl Walker {
             }
         }
         if service && (props.is_some() || attrs.is_some()) {
-            // service properties are world (design world.md section 7, W6), not code
-            self.d.skipped.push(PathBuf::from(format!("{} ($properties)", path.join("."))));
+            // owned service values (world design section 7, W6 path A): only the keys named
+            let name = path[0].clone();
+            let entry = self.d.services.entry(name.clone()).or_insert_with(|| DInst { class: class.unwrap_or(&name).to_string(), ..Default::default() });
+            props::collect(&entry.class, props, attrs, &mut entry.props).map_err(|e| format!("project node {name}: {e}"))?;
         } else {
             self.add_props(&path, props, attrs, &format!("project node {}", path.join(".")))?;
         }
@@ -1003,6 +1017,50 @@ mod tests {
     }
 
     #[test]
+    fn project_reads_service_properties() {
+        let d = fixture(
+            "services",
+            &[
+                (
+                    "default.project.json",
+                    r#"{"name":"top","tree":{"$className":"DataModel",
+                        "Lighting":{"$className":"Lighting","$properties":{"ClockTime":14.5,"Ambient":[0.5,0.5,0.5],"GlobalShadows":false},
+                            "$attributes":{"Mood":"dusk"}},
+                        "Workspace":{"$className":"Workspace","$properties":{"Gravity":100}},
+                        "ReplicatedStorage":{"$className":"ReplicatedStorage","Shared":{"$path":"src"}}}}"#,
+                ),
+                ("src/A.luau", "return 1"),
+            ],
+        );
+        let p = load(&d.join("default.project.json")).unwrap();
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+        // services are never instances gate makes: only their owned values
+        assert!(!p.insts.contains_key(&key("Lighting")));
+        let l = &p.services["Lighting"];
+        assert_eq!(l.class, "Lighting");
+        let keys: Vec<&str> = l.props.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["@Mood", "Ambient", "ClockTime", "GlobalShadows"]);
+        let num = crate::world::value::num;
+        assert_eq!(l.props["ClockTime"], serde_json::json!({"t": "num", "v": num(14.5)}));
+        assert_eq!(l.props["GlobalShadows"], serde_json::json!({"t": "bool", "v": false}));
+        assert_eq!(l.props["@Mood"], serde_json::json!({"t": "str", "v": "dusk"}));
+        assert_eq!(p.services["Workspace"].props["Gravity"], serde_json::json!({"t": "num", "v": num(100.0)}));
+        assert_eq!(p.services.len(), 2);
+        // every service the tree names, with values or not ($path ones too)
+        assert_eq!(p.service_nodes.iter().map(String::as_str).collect::<Vec<_>>(), vec!["Lighting", "ReplicatedStorage", "Workspace"]);
+        let _ = fs::remove_dir_all(&d);
+
+        // a key a plugin can't set fails the load, naming it, before anything is planned
+        let d = fixture(
+            "services-bad",
+            &[("default.project.json", r#"{"tree":{"$className":"DataModel","Lighting":{"$className":"Lighting","$properties":{"Technology":"Future"}}}}"#)],
+        );
+        let e = load(&d.join("default.project.json")).unwrap_err();
+        assert_eq!(e, "project node Lighting: Lighting.Technology can't be set by a plugin, so gate can't deliver it");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn properties_meta_files_and_data_files_follow_rojo() {
         let d = fixture(
             "props",
@@ -1054,9 +1112,10 @@ mod tests {
         assert_eq!(get("ReplicatedStorage.Shared.Lamp.Glow").props["Range"]["t"], "num");
         let s = get("ReplicatedStorage.Shared.Lamp.Script");
         assert_eq!((s.class.as_str(), s.source.as_deref()), ("Script", Some("print('lamp')")));
-        // the csv is a LocalizationTable now (protocol 11); only the service's properties aren't delivered
-        let skipped: Vec<String> = p.skipped.iter().map(|f| f.file_name().unwrap().to_string_lossy().to_string()).collect();
-        assert_eq!(skipped, vec!["Lighting ($properties)"]);
+        // the csv is a LocalizationTable now (protocol 11), the service's properties are owned
+        // service values (W6): nothing is skipped
+        assert!(p.skipped.is_empty(), "{:?}", p.skipped);
+        assert_eq!(p.services["Lighting"].props["ClockTime"], serde_json::json!({"t": "num", "v": crate::world::value::num(12.0)}));
         let map = get("ReplicatedStorage.Shared.Map");
         assert_eq!(map.class, "LocalizationTable");
         assert_eq!(map.table.as_ref().unwrap().entries, serde_json::json!([{"Key": "hi", "Source": "", "Context": "", "Example": "", "Values": {"en": "Hello"}}]));

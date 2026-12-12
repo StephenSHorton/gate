@@ -44,7 +44,12 @@ local CLASS_PROPS = {
 	Atmosphere = { Density = 0.395, Haze = 0 },
 	Sky = { StarCount = 3000 },
 	BloomEffect = { Intensity = 1 },
+	-- services with properties (owned service values, feature serviceProps); the place
+	-- template's values, not a fresh instance's: services can't be made (NOT_CREATABLE)
+	Lighting = { ClockTime = 14.5, Brightness = 3 },
 }
+-- Classes Instance.new refuses, as Studio does for services.
+local NOT_CREATABLE = { Lighting = true, Workspace = true }
 local IS_A = {
 	Script = { BaseScript = true, LuaSourceContainer = true },
 	LocalScript = { BaseScript = true, LuaSourceContainer = true },
@@ -288,6 +293,9 @@ end
 
 Instance = {
 	new = function(class: string)
+		if NOT_CREATABLE[class] then
+			error("Unable to create an Instance of type \"" .. class .. "\"")
+		end
 		return newInst(class)
 	end,
 }
