@@ -771,7 +771,8 @@ pub fn add(ctx: &Ctx, world: &World, range: &str) -> Out {
             Err(e) => return Ok(Out::err(2, e)),
         };
         let mut warnings = vec![];
-        let mut t = json!({"range": r.text(), "boxes": [], "declared": new});
+        let (lo, hi) = r.studs();
+        let mut t = json!({"range": r.text(), "studs": {"min": lo, "max": hi}, "boxes": [], "declared": new});
         match copy_for(ctx) {
             Ok(copy) => {
                 let (got, w) = pull(ctx.port, &copy, &files, &r.boxes())?;
@@ -789,7 +790,7 @@ pub fn add(ctx: &Ctx, world: &World, range: &str) -> Out {
         }
         files.save_decl(&decl)?;
         warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
-        let mut words = format!("declared terrain:{} ({} box(es) of 128 studs){}\n", r.text(), r.count(), if new { "" } else { ", already declared" });
+        let mut words = format!("declared terrain:{} ({} box(es) of 128 studs: {}){}\n", r.text(), r.count(), r.studs_words(), if new { "" } else { ", already declared" });
         words.push_str(&text(&t));
         for w in &warnings {
             words.push_str(&format!("WARNING: {w}\n"));

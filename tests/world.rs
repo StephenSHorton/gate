@@ -5479,8 +5479,9 @@ fn terrain_add_declares_range() {
     assert!(slots.contains(r#""slot":2,"material":"Grass""#) && slots.contains(r#""slot":3,"material":"Rock""#), "{slots}");
     let ga = std::fs::read_to_string(wt.join(".gitattributes")).unwrap();
     assert!(ga.contains("world/terrain/*.vox -text diff=gate-world -merge") && ga.contains("world/**/*.rbxm -text diff=gate-world -merge"), "{ga}");
-    // the same range again: declared already, pulled again (unchanged)
+    // the same range again: declared already, pulled again (unchanged), and where it is in studs
     let (code, v, _) = cli(&r, &wt, &["world", "add", "terrain:1_0_0..0_0_0"]);
+    assert_eq!(v["terrain"]["studs"], json!({"min": [0, 0, 0], "max": [256, 128, 128]}), "{v}");
     assert_eq!((code, v["terrain"]["declared"].as_bool(), tbox(&v, "0_0_0")["state"].as_str()), (0, Some(false), Some("unchanged")), "{v}");
     // an overlapping range, and Terrain as a unit: refused, nothing declared
     let (code, v, _) = cli(&r, &wt, &["world", "add", "terrain:1_0_0..2_0_0"]);
