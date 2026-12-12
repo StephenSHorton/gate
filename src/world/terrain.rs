@@ -1,5 +1,5 @@
-//! Terrain boxes in git (design `docs/design/world.md` section 6, build step W7; copies only in
-//! this release: a land into the shared place is R4).
+//! Terrain boxes in git (design `docs/design/world.md` section 6, build step W7): the files
+//! and the voxels, pure. `terrain_cli` moves them in copies, `terrain_land` into the shared place.
 //!
 //! Terrain is one instance holding a voxel grid, so it lives in git as **boxes**: 128-stud cubes
 //! on the 4-stud voxel grid, 32 x 32 x 32 voxels each. A box's id is its corner in box units,
@@ -373,8 +373,19 @@ impl Vox {
             return Err(format!("a .vox is {VOX_LEN} bytes (32^3 voxels x 9), this is {}: pull the box again (gate world pull terrain:<box>) or take the file from main", b.len()));
         }
         let f = |at: usize| f32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
-        let solid = (0..VOXELS).map(|i| f(VOXELS + 4 * i)).collect();
-        let liquid = (0..VOXELS).map(|i| f(5 * VOXELS + 4 * i)).collect();
+        let solid: Vec<f32> = (0..VOXELS).map(|i| f(VOXELS + 4 * i)).collect();
+        let liquid: Vec<f32> = (0..VOXELS).map(|i| f(5 * VOXELS + 4 * i)).collect();
+        // Studio wraps an occupancy outside 0..1 instead of clamping it (W8 spike): a file holding
+        // one wasn't read from Studio, and no write of it would read back as it says
+        for (what, plane) in [("solid", &solid), ("liquid", &liquid)] {
+            if let Some(i) = plane.iter().position(|v| !(0.0..=1.0).contains(v)) {
+                let (x, y, z) = (i % CELLS, i / CELLS % CELLS, i / (CELLS * CELLS));
+                return Err(format!(
+                    "voxel ({x}, {y}, {z}) holds {what} occupancy {}, outside 0..1 (Studio would wrap it), so this .vox wasn't read from Studio: pull the box again (gate world pull terrain:<box>) or take the file from main",
+                    plane[i]
+                ));
+            }
+        }
         Ok(Vox { material: b[..VOXELS].to_vec(), solid, liquid })
     }
 
@@ -842,6 +853,35 @@ mod tests {
         flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut b).unwrap();
         assert_eq!(fp(&b), SAMPLE_FP);
         assert_eq!(Vox::decode(&b).unwrap(), sample());
+    }
+
+    fn studio_capture(name: &str) -> Vec<u8> {
+        use std::io::Read;
+        let gz = std::fs::read(format!("{}/tests/fixtures/world/terrain/{name}.vox.gz", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut b = vec![];
+        flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut b).unwrap();
+        b
+    }
+
+    /// Real Studio captures (W8 spike) decode as they are: every occupancy level, mixed water,
+    /// and `trap`'s solid 1.0 with liquid 1.0 (what Studio reads for solid 255/256 in water; a
+    /// land compares fingerprints of what Studio reads after PasteRegion, which keeps both, so
+    /// it is never normalised).
+    #[test]
+    fn studio_captures_decode_and_wrapped_occupancies_refuse() {
+        let (dense, trap) = (studio_capture("dense"), studio_capture("trap"));
+        let v = Vox::decode(&trap).unwrap();
+        let i = index(3, 30, 3);
+        assert_eq!((v.material[i], v.solid[i], v.liquid[i]), (8, 1.0, 1.0));
+        assert_eq!(v.encode(), trap, "kept bit for bit");
+        assert!(Vox::decode(&dense).unwrap().stats().water > 0);
+        for (plane, bad) in [(1, 1.5f32), (1, -1.0), (5, 1.0001), (5, f32::NAN)] {
+            let mut b = dense.clone();
+            let at = plane * VOXELS + 4 * index(4, 5, 6);
+            b[at..at + 4].copy_from_slice(&bad.to_le_bytes());
+            let e = Vox::decode(&b).unwrap_err();
+            assert!(e.contains("voxel (4, 5, 6) holds") && e.contains("outside 0..1") && e.contains("pull the box again"), "{bad}: {e}");
+        }
     }
 
     #[test]

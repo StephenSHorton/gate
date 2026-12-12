@@ -563,3 +563,367 @@ fn test_places_stay_out_of_push_routing_and_are_swept() {
     assert!(copies.load().unwrap().copies.is_empty() && !copies.dir("test-1").exists());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ---------------------------------------------------------------------------------------------
+// gate test --copy
+
+/// A copy `a` of place 1 for [`project`] (now a git worktree with a default project), its
+/// Studio (the fake) up through serve, and a thread playing its Gate plugin.
+struct CopyRig {
+    r: Running,
+    proj: PathBuf,
+    file: PathBuf,
+    before: Vec<u8>,
+    pid: u64,
+    /// Outbox answers that weren't empty: jobs (writes to the edit DataModel) and test ops.
+    jobs: Arc<Mutex<Vec<Value>>>,
+    tests: Arc<Mutex<Vec<Value>>>,
+    /// What run mode fetched for the last run.
+    files: Arc<Mutex<Value>>,
+    answer: Arc<Mutex<Answer>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for CopyRig {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn copy_rig(name: &str, features: Value) -> CopyRig {
+    let home = temp_home(name);
+    let proj = project(&home, RUNTIME);
+    std::fs::write(
+        proj.join("default.project.json"),
+        r#"{"name":"g","servePlaceIds":[1],"globIgnorePaths":["**/*.spec.luau"],"tree":{"$className":"DataModel","ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out/shared"}}}}"#,
+    )
+    .unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&proj).output().unwrap().status.success());
+    let (top, _) = gate::copies::worktree_of(&proj);
+    let copies = Copies::new(&home.join(".gate"));
+    let file = copies.file("a");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let before = gate::rbxl::set_marker(gate::testrun::TEMPLATE, &gate::rbxl::Marker { id: "a".into(), source_place: 1 }).unwrap();
+    std::fs::write(&file, &before).unwrap();
+    let entry: gate::copies::CopyEntry = serde_json::from_value(json!({
+        "id": "a", "file": file, "sourcePlace": 1, "version": 7, "base": "00", "worktree": top, "commit": null,
+        "created": "2026-12-11T00:00:00Z", "project": proj.join("default.project.json"), "tests": true,
+    }))
+    .unwrap();
+    copies
+        .update(|reg| {
+            reg.copies.push(entry);
+            Ok(())
+        })
+        .unwrap();
+    let r = start(&home, |_| {});
+    let (code, v) = post(&r.base, "/gate/studio/up", json!({"id": "a"}));
+    assert_eq!(code, 200, "{v}");
+    let pid = v["pid"].as_u64().unwrap();
+    let (code, v) = post(
+        &r.base,
+        "/gate/begin",
+        json!({"protocol": gate::PROTOCOL, "placeId": 0, "placeName": "gate-a", "client": "fake", "copy": {"id": "a", "sourcePlace": 1}, "features": features}),
+    );
+    assert_eq!(code, 200, "{v}");
+    let session = v["session"].as_str().unwrap().to_string();
+    post(&r.base, "/gate/scripts", json!({"session": session, "scripts": [], "initialDone": true}));
+    let (jobs, tests, files) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(Value::Null)));
+    let (answer, stop) = (Arc::new(Mutex::new(Answer::Result(passing()))), Arc::new(AtomicBool::new(false)));
+    let (base, j, t, f, a, s) = (r.base.clone(), jobs.clone(), tests.clone(), files.clone(), answer.clone(), stop.clone());
+    let handle = std::thread::spawn(move || {
+        while !s.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(30));
+            let out = get(&base, &format!("/gate/outbox?session={session}"));
+            if let Some(op) = out.get("test").filter(|t| t.is_object()) {
+                t.lock().unwrap().push(op.clone());
+                let (id, nonce) = (op["id"].as_str().unwrap(), op["nonce"].as_str().unwrap());
+                // the run-mode side: only its own nonce gets the files
+                assert!(get(&base, &format!("/gate/test/files?id={id}&nonce=other"))["error"].is_string());
+                *f.lock().unwrap() = get(&base, &format!("/gate/test/files?id={id}&nonce={nonce}"));
+                // run mode's plugin reports play, as in any playtest in a copy
+                post(&base, "/gate/activity", json!({"id": "a"}));
+                if let Answer::Result(res) = a.lock().unwrap().clone() {
+                    for via in ["run", "edit"] {
+                        post(&base, "/gate/test/result", json!({"id": id, "nonce": nonce, "result": res, "via": via}));
+                    }
+                }
+            } else if let Some(job) = out["job"].as_u64() {
+                j.lock().unwrap().push(out.clone());
+                // a world job (no ops) reports no units
+                let results: Vec<Value> = out["ops"].as_array().map(|o| o.iter().map(|_| json!({"ok": true})).collect()).unwrap_or_default();
+                post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
+            }
+        }
+    });
+    let rig = CopyRig { r, proj, file, before, pid, jobs, tests, files, answer, stop, handle: Some(handle) };
+    // the first push on connect goes in as for every copy
+    let t = Instant::now();
+    while rig.row()["firstPush"]["state"] != "pushed" || rig.jobs.lock().unwrap().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(30).mul_f64(scale()), "no first push: {}", rig.row());
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    rig.jobs.lock().unwrap().clear();
+    rig
+}
+
+impl CopyRig {
+    fn row(&self) -> Value {
+        get(&self.r.base, "/gate/copies")["copies"].as_array().unwrap().iter().find(|c| c["id"] == "a").cloned().unwrap()
+    }
+
+    fn test(&self, args: &[&str]) -> (i32, Value) {
+        cli(self.r.port, &self.proj, &self.r.home, args)
+    }
+
+    /// The copy is as it was before the runs: same Studio, up, its session live, no job went
+    /// into its edit DataModel, its file byte for byte the same, and no second Studio.
+    fn untouched(&self) {
+        let row = self.row();
+        assert_eq!((row["state"].as_str(), row["pid"].as_u64(), row["lastKill"].is_null()), (Some("up"), Some(self.pid), true), "{row}");
+        assert!(self.jobs.lock().unwrap().is_empty(), "a job went into the copy: {:?}", self.jobs.lock().unwrap());
+        assert_eq!(std::fs::read(&self.file).unwrap(), self.before, "the copy's file changed");
+        assert_eq!(fakes_for(&self.r.home, "a"), 1, "the copy's one Studio");
+        let list = get(&self.r.base, "/gate/copies");
+        assert_eq!(list["copies"].as_array().unwrap().len(), 1, "no test place: {list}");
+        assert_eq!(std::fs::read_to_string(self.proj.join("include/RuntimeLib.lua")).unwrap(), RUNTIME);
+    }
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn copy_tests_run_in_the_agents_copy_and_leave_it_as_it_was() {
+    let rig = copy_rig("copy", json!(["test", "copyTest"]));
+
+    // passing: exit 0, the output of plain gate test
+    let (code, v) = rig.test(&["src/shared/ecs/spin.spec.ts", "-t", "spin", "--copy", "a"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((v["numPassed"].as_u64(), v["numFailed"].as_u64(), v["numTotal"].as_u64(), v["exitCode"].as_i64()), (Some(2), Some(0), Some(2), Some(0)), "{v}");
+    assert_eq!((v["id"].as_str(), v["copy"].as_str(), v["studioName"].as_str(), v["target"].as_str()), (Some("run-1"), Some("a"), Some("gate-a.rbxl"), Some("copy:a")));
+    assert!(v["bootMs"].is_null() && v["pushMs"].is_null() && v["runMs"].is_u64() && v["error"].is_null(), "{v}");
+    assert_eq!(v["warnings"], json!([]));
+    let op = rig.tests.lock().unwrap()[0].clone();
+    assert_eq!(
+        (&op["copy"], &op["roots"], &op["testPathPattern"], &op["testNamePattern"]),
+        (&json!("a"), &json!(["ReplicatedStorage/TS"]), &json!([r"(^|/)TS/ecs/spin\.spec$"]), &json!("spin"))
+    );
+    // run mode alone gets the specs, Jest, the stubs and the patched RuntimeLib
+    let files = rig.files.lock().unwrap().clone();
+    let source = |path: &str| {
+        let f = files["files"].as_array().unwrap().iter().find(|f| f["path"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect::<Vec<_>>().join("/") == path);
+        f.unwrap_or_else(|| panic!("no {path}"))["source"].as_str().unwrap().to_string()
+    };
+    assert!(source("ReplicatedStorage/rbxts_include/RuntimeLib").contains("if false then -- roblox-ts#3011"));
+    assert!(source("ReplicatedStorage/TS/jest.config").contains("testMatch"));
+    source("ReplicatedStorage/TS/ecs/spin.spec");
+    source("ServerScriptService/TS/data.spec");
+    source("ReplicatedStorage/rbxts_include/node_modules/@rbxts/jest/src");
+    // and what the plugin needs to take out modules the build no longer has
+    assert!(files["mounts"].as_array().unwrap().contains(&json!(["ReplicatedStorage", "TS"])), "{}", files["mounts"]);
+    assert_eq!(files["also"], json!([]));
+    rig.untouched();
+    // the files are gone with the run
+    let (id, nonce) = (op["id"].as_str().unwrap(), op["nonce"].as_str().unwrap());
+    assert!(get(&rig.r.base, &format!("/gate/test/files?id={id}&nonce={nonce}"))["error"].as_str().unwrap().contains("is over"));
+
+    // the text output, and what the copy's world lacks from the test project on stderr
+    std::fs::write(rig.proj.join("out/shared/extra.server.luau"), "print('only the test project maps this')").unwrap();
+    let mut t: Value = serde_json::from_str(&std::fs::read_to_string(rig.proj.join("test.project.json")).unwrap()).unwrap();
+    t["tree"]["ServerScriptService"]["Extra"] = json!({"$path": "out/shared/extra.server.luau"});
+    std::fs::write(rig.proj.join("test.project.json"), t.to_string()).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .env("GATE_TIME_SCALE", scale().to_string())
+        .args(["test", "--port", &rig.r.port.to_string(), "--copy"])
+        .current_dir(&rig.proj)
+        .env("USERPROFILE", &rig.r.home)
+        .env("HOME", &rig.r.home)
+        .output()
+        .unwrap();
+    let (text, err) = (String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string());
+    assert_eq!(out.status.code(), Some(0), "{text}{err}");
+    assert!(text.contains("Tests: 0 failed, 2 passed") && text.contains("Studio boot -, push -, run "), "{text}");
+    assert!(err.contains("testing in your copy gate-a.rbxl") && err.contains("WARNING: ") && err.contains("Extra") && !text.contains("WARNING"), "{err}");
+
+    // failing: exit 2, without naming the copy (this worktree has one)
+    let failing = json!({
+        "numPassed": 1, "numFailed": 1, "numTotal": 2, "numSuites": 1, "numFailedSuites": 1,
+        "tests": [{"file": "TS/ecs/spin.spec", "name": "spin stops", "status": "failed", "failureMessages": ["Expected: 1"]}], "suites": [],
+    });
+    *rig.answer.lock().unwrap() = Answer::Result(failing);
+    let (code, v) = rig.test(&["--copy"]);
+    assert_eq!((code, v["id"].as_str()), (2, Some("run-3")), "{v}");
+    assert_eq!(v["failures"], json!([{"file": "TS/ecs/spin.spec", "test": "spin stops", "message": "Expected: 1"}]));
+
+    // Jest couldn't run, or run mode ended itself at --timeout: exit 1
+    *rig.answer.lock().unwrap() = Answer::Result(json!({"error": "loadstring is off in this copy"}));
+    let (code, v) = rig.test(&["--copy"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("copy a couldn't run Jest: loadstring is off"), "{v}");
+    *rig.answer.lock().unwrap() = Answer::Result(json!({"error": "late", "timedOut": true}));
+    let (code, v) = rig.test(&["--copy", "--timeout", "7"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("didn't finish within 7 s") && v["error"].as_str().unwrap().contains("still up"), "{v}");
+    rig.untouched();
+}
+
+/// While a run goes: a second one and a refresh refuse, a push waits and goes in after it. A
+/// run nobody ever answers ends with exit 1 and leaves the copy up and free.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn copy_tests_take_turns_and_a_hung_run_never_stops_the_copy() {
+    let rig = copy_rig("copybusy", json!(["test", "copyTest"]));
+    *rig.answer.lock().unwrap() = Answer::Silent;
+    std::thread::scope(|s| {
+        let hung = s.spawn(|| rig.test(&["--copy", "--timeout", "1"]));
+        let t = Instant::now();
+        while rig.tests.lock().unwrap().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(30).mul_f64(scale()), "the run never started");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let body = json!({"copy": "a", "project": rig.proj.join("test.project.json"), "roots": ["ReplicatedStorage/TS"], "jestPath": "x"});
+        let (code, v) = post(&rig.r.base, "/gate/test/copy", body);
+        assert_eq!(code, 409, "{v}");
+        assert!(v["retry"].is_null() && v["error"].as_str().unwrap().contains("already running gate test --copy (run-1)"), "{v}");
+        let (code, v) = post(&rig.r.base, "/gate/copy/refresh", json!({"id": "a", "sha256": "0".repeat(64)}));
+        assert_eq!((code, &v["inUse"]), (409, &json!(true)), "{v}");
+        let push = json!({"copy": "a", "project": rig.proj.join("default.project.json")});
+        let (code, v) = post(&rig.r.base, "/gate/push", push.clone());
+        assert_eq!((code, &v["retry"]), (409, &json!(true)), "{v}");
+        let (code, v) = post(&rig.r.base, "/gate/world", json!({"copy": "a", "kind": "read", "units": []}));
+        assert_eq!(code, 409, "{v}");
+        let row = rig.row();
+        // in use, whichever of the run and run mode's own play report came last
+        assert!(["gate test", "play (test server)"].contains(&row["lastActivity"].as_str().unwrap()) && row["idleSecs"].as_u64() < Some(5), "{row}");
+
+        let (code, v) = hung.join().unwrap();
+        assert_eq!(code, 1, "{v}");
+        let e = v["error"].as_str().unwrap();
+        assert!(e.contains("didn't finish within 1 s") && e.contains("left the copy running"), "{e}");
+        rig.untouched();
+        // free again: the push goes in, and so does the next run
+        let (code, v) = post(&rig.r.base, "/gate/push", push);
+        assert_eq!(code, 200, "{v}");
+        *rig.answer.lock().unwrap() = Answer::Result(passing());
+        // run mode never said it ended: the copy counts as playing until its last report is old
+        let t = Instant::now();
+        while rig.row()["playing"] == true {
+            assert!(t.elapsed() < Duration::from_secs(60).mul_f64(scale()), "still playing: {}", rig.row());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let (code, v) = rig.test(&["--copy"]);
+        assert_eq!(code, 0, "{v}");
+    });
+}
+
+/// Between two jobs of one gate world command (its jobs carry `hold`) a run waits instead of
+/// taking the copy, and starts once the command releases it.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn copy_tests_wait_between_the_jobs_of_a_world_command() {
+    let rig = copy_rig("copyworld", json!(["test", "copyTest", "world", "terrain"]));
+    let job = json!({"copy": "a", "kind": "apply", "units": [], "terrain": {"boxes": []}, "hold": "cmd-1"});
+    let (code, v) = post(&rig.r.base, "/gate/world", job);
+    assert_eq!(code, 200, "{v}");
+    let id = v["job"].as_u64().unwrap();
+    let t = Instant::now();
+    while get(&rig.r.base, &format!("/gate/push?id={id}"))["state"] != "done" {
+        assert!(t.elapsed() < Duration::from_secs(30).mul_f64(scale()), "the world job never finished");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let body = json!({"copy": "a", "project": rig.proj.join("test.project.json"), "roots": ["ReplicatedStorage/TS"], "jestPath": "x"});
+    let (code, v) = post(&rig.r.base, "/gate/test/copy", body);
+    assert_eq!((code, &v["retry"]), (409, &json!(true)), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("in the middle of a gate world command"), "{v}");
+    assert!(rig.tests.lock().unwrap().is_empty(), "the run reached the plugin");
+    let (code, v) = post(&rig.r.base, "/gate/world/release", json!({"copy": "a", "hold": "cmd-1"}));
+    assert_eq!((code, &v["released"]), (200, &json!(true)), "{v}");
+    rig.jobs.lock().unwrap().clear();
+    let (code, v) = rig.test(&["--copy"]);
+    assert_eq!(code, 0, "{v}");
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn copy_tests_refuse_a_copy_that_isnt_up_free_and_ours() {
+    let rig = copy_rig("copyno", json!(["test"]));
+    let refused = |args: &[&str], cwd: &Path, want: &str| {
+        let (code, v) = cli(rig.r.port, cwd, &rig.r.home, args);
+        assert_eq!(code, 1, "{v}");
+        assert!(v["error"].as_str().unwrap().contains(want), "{want}: {v}");
+        assert!(rig.tests.lock().unwrap().is_empty(), "a refused run reached the plugin");
+    };
+    // a plugin from before --copy: refused at once, saying how to update it
+    refused(&["--copy"], &rig.proj, "gate plugin install");
+    // an id that isn't a copy (a path given after --copy)
+    refused(&["--copy", "spin"], &rig.proj, "Spec paths go before --copy");
+    // another project of the same worktree
+    let other = rig.proj.join("other");
+    for d in ["out", "include", "node_modules"] {
+        let to = other.join(d);
+        std::fs::create_dir_all(&to).unwrap();
+        copy_dir(&rig.proj.join(d), &to);
+    }
+    std::fs::copy(rig.proj.join("test.project.json"), other.join("test.project.json")).unwrap();
+    refused(&["--copy", "a"], &other, "another project");
+    refused(&["--copy"], &other, "no copy made from a project in");
+    // another worktree
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&other).output().unwrap().status.success());
+    refused(&["--copy", "a"], &other, "belongs to the worktree");
+    rig.untouched();
+    // down
+    assert_eq!(post(&rig.r.base, "/gate/studio/down", json!({"id": "a"})).0, 200);
+    refused(&["--copy"], &rig.proj, "is down: start it with gate studio up a");
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        if e.path().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// A copy someone plays in is refused, and free again once its plugin says play ended.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn copy_tests_refuse_a_playing_copy() {
+    let rig = copy_rig("copyplay", json!(["test", "copyTest"]));
+    assert_eq!(post(&rig.r.base, "/gate/activity", json!({"id": "a"})).0, 200);
+    let (code, v) = rig.test(&["--copy"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("stop that play"), "{v}");
+    rig.untouched();
+}
+
+/// A serve from before `--copy` doesn't know the route: the run must not become a one-shot one.
+#[test]
+fn an_older_serve_refuses_copy_tests_instead_of_starting_a_test_place() {
+    let home = temp_home("copyold");
+    let proj = project(&home, RUNTIME);
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let port = server.server_addr().to_ip().unwrap().port();
+    let asked = Arc::new(Mutex::new(vec![]));
+    let (s2, a2) = (server.clone(), asked.clone());
+    let h = std::thread::spawn(move || {
+        while let Ok(req) = s2.recv() {
+            let what = format!("{} {}", req.method(), req.url());
+            let _ = req.respond(tiny_http::Response::from_string(json!({"error": format!("no route {what}")}).to_string()).with_status_code(404));
+            a2.lock().unwrap().push(what);
+        }
+    });
+    let (code, v) = cli(port, &proj, &home, &["--copy", "a"]);
+    server.unblock();
+    h.join().unwrap();
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("older than gate test --copy"), "{v}");
+    assert_eq!(*asked.lock().unwrap(), vec!["POST /gate/test/copy".to_string()]);
+    let _ = std::fs::remove_dir_all(&home);
+}

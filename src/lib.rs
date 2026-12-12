@@ -11,6 +11,7 @@
 
 pub mod auth;
 pub mod copies;
+pub mod copytest;
 pub mod deliver;
 pub mod doctor;
 pub mod events;
@@ -211,12 +212,25 @@ mod skill_tests {
     fn skill_uses_only_commands_gate_has() {
         let skill = SKILL_FILES[0].1;
         // design-only commands and flags, and Coord's own playtest lock (Hearth's PlayLock hold replaced it)
-        for gone in ["copy new --up", "copy refresh --paths", "gate auth", "test --copy", "pull --from shared", "--set-min-gate", "lockPlaytest("] {
+        for gone in ["copy new --up", "copy refresh --paths", "gate auth", "pull --from shared", "--set-min-gate", "lockPlaytest("] {
             assert!(!skill.contains(gone), "SKILL.md mentions {gone:?}");
         }
-        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "gate copy refresh <card>", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "gate world merge <unit>", "--take-ours", "PlayLock.<COMPUTER>", "gate view world/units/<unit>.rbxm --shots", "gate doctor", "gate doctor --fix"] {
+        for cmd in ["gate copy new --id <card>", "gate copy new --id <card> --tests", "gate test --copy", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "gate copy refresh <card>", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "gate world merge <unit>", "--take-ours", "PlayLock.<COMPUTER>", "gate view world/units/<unit>.rbxm --shots", "gate doctor", "gate doctor --fix"] {
             assert!(skill.contains(cmd), "SKILL.md lacks {cmd:?}");
         }
+    }
+
+    #[test]
+    fn skill_asks_before_adopting_shared_terrain() {
+        // D11: agents propose, the person says yes per range
+        let skill = SKILL_FILES[0].1;
+        let at: Vec<&str> = skill.lines().filter(|l| l.contains("gate world adopt terrain:")).collect();
+        assert!(at.len() >= 4, "{at:?}");
+        for l in &at {
+            assert!(l.contains("yes"), "no word of the person's yes: {l}");
+        }
+        assert!(at.iter().any(|l| l.starts_with("9. ")), "rule 9 doesn't name it");
+        assert!(at.iter().any(|l| l.contains("Merge the adopt commit into `main`")), "{at:?}");
     }
 
     #[test]

@@ -212,3 +212,27 @@ fn push_json_prints_one_object_on_every_path() {
     let _ = handle.join();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Exit 2's terrain reasons are in `gate land --help`, `gate world adopt --help` and the
+/// exit codes in docs/agents.md alike.
+#[test]
+fn exit_two_names_the_terrain_reasons_in_help_and_docs() {
+    let help = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate")).args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).replace('\n', " ").split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let land = help(&["land", "--help"]);
+    for words in ["terrain box or slot refused (nothing written unless --partial)", "refused, not applied or contended", "can't land terrain"] {
+        assert!(land.contains(words), "gate land --help lacks {words:?}: {land}");
+    }
+    let adopt = help(&["world", "adopt", "--help"]);
+    assert!(adopt.contains("gate world adopt <unit>|terrain:<range> --shared with nothing to adopt"), "{adopt}");
+    let docs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/agents.md")).unwrap();
+    let row = docs.lines().find(|l| l.starts_with("| 2 |")).expect("the exit 2 row");
+    for words in ["a terrain box or the material slot table is refused", "`notApplied`, `contended` or `unstamped`", "`can't land terrain boxes`", "`gate world adopt terrain:<range> --shared`): nothing to adopt"] {
+        assert!(row.contains(words), "the exit 2 row lacks {words:?}");
+    }
+    let world = docs.lines().find(|l| l.starts_with("`gate world`: **0**")).expect("the gate world paragraph");
+    assert!(world.contains("`gate world adopt terrain:<range> --shared`: nothing to adopt"), "{world}");
+}
+

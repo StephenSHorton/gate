@@ -47,6 +47,10 @@
 -- and calls EndTest. The edit-mode side posts what ExecuteRunModeAsync returned as well; gate
 -- serve takes the first. The args are under `gate` and never set `test = true`, so other test
 -- runner plugins (jest-roblox's) stand down.
+-- gate test --copy (feature "copyTest", no protocol bump): the same op, carrying copy = <id>,
+-- runs in that agent's own copy. The edit DataModel is only asked to start run mode; the specs,
+-- Jest, the patched RuntimeLib and the jest.config modules come from GET /gate/test/files and go
+-- into the run-mode DataModel alone, which is thrown away when the test ends.
 --
 -- The Gate panel (protocol 7): a dock widget, made only in the real place's edit DataModel
 -- (never in copies, test places or Play), showing the connection, the place's mirror and last
@@ -74,6 +78,12 @@ local ScriptEditorService = game:GetService("ScriptEditorService")
 local ServerStorage = game:GetService("ServerStorage")
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local StudioTestService = game:GetService("StudioTestService")
+
+-- The git blob id of the text gate delivered, on every script it wrote.
+local STAMP = "GateHash"
+-- Studio refuses .Source assignments of this many characters or more; UpdateSourceAsync takes them
+-- (in run mode too, measured).
+local SOURCE_LIMIT = 200000
 
 -- gate test, run-mode side ---------------------------------------------------------------------
 
@@ -110,12 +120,146 @@ local function findPath(path: string): Instance
 	return current :: Instance
 end
 
+-- gate test --copy, run-mode side: the test project's modules, as gate serve sends them.
+local CopyTest = {}
+
+-- Whether a `test` op or run-mode args (`g`) are for this Studio: a gate test place's own, or,
+-- when they name a copy, that very copy. Never a real place, whatever it carries.
+function CopyTest.mine(g: any, copyId: any): boolean
+	if type(g) ~= "table" or type(copyId) ~= "string" or copyId == "" or game.PlaceId ~= 0 then
+		return false
+	end
+	if string.match(copyId, "^test%-") then
+		return g.copy == nil
+	end
+	return g.copy == copyId
+end
+
+function CopyTest.fetch(g: any): any
+	local port = tonumber(plugin:GetSetting("GatePort")) or 34880
+	local res = HttpService:RequestAsync({
+		Url = "http://127.0.0.1:" .. port .. "/gate/test/files?id=" .. g.id .. "&nonce=" .. g.nonce,
+		Method = "GET",
+	})
+	if not res.Success then
+		error("gate serve didn't hand over the test files: " .. tostring(res.Body))
+	end
+	return HttpService:JSONDecode(res.Body)
+end
+
+function CopyTest.write(module: any, source: string)
+	if #source < SOURCE_LIMIT then
+		module.Source = source
+		return
+	end
+	ScriptEditorService:UpdateSourceAsync(module, function(): string
+		return source
+	end)
+	if module.Source ~= source then
+		error("couldn't write the " .. #source .. "-character module " .. module.Name .. " into run mode")
+	end
+end
+
+-- Takes out the modules gate once delivered (stamped) at or under `inst` that `wanted` (path keys)
+-- no longer has, as a push would; one that still holds something becomes a Folder.
+function CopyTest.drop(inst: Instance, key: string, wanted: { [string]: boolean })
+	for _, c in inst:GetChildren() do
+		CopyTest.drop(c, key .. "\0" .. c.Name, wanted)
+	end
+	if wanted[key] or not inst:IsA("ModuleScript") or inst:GetAttribute(STAMP) == nil then
+		return
+	end
+	local children, parent = inst:GetChildren(), inst.Parent
+	inst.Parent = nil
+	if #children > 0 then
+		local folder = Instance.new("Folder")
+		folder.Name = inst.Name
+		for _, c in children do
+			c.Parent = folder
+		end
+		folder.Parent = parent
+	end
+end
+
+-- Makes the modules under this (run-mode) DataModel those of the test project: missing ones
+-- made, different ones rewritten, and taken out: those gate delivered that neither it nor the
+-- copy's project (`also`) has now, and any spec under the test roots it doesn't have.
+function CopyTest.apply(g: any, payload: any)
+	local wanted: { [string]: boolean } = {}
+	for _, f in payload.files do
+		wanted[table.concat(f.path, "\0")] = true
+	end
+	for _, path in payload.also do
+		wanted[table.concat(path, "\0")] = true
+	end
+	for _, path in payload.mounts do
+		local at: Instance? = game:GetService(path[1])
+		for i = 2, #path do
+			at = at and at:FindFirstChild(path[i])
+		end
+		if at then
+			CopyTest.drop(at, table.concat(path, "\0"), wanted)
+		end
+	end
+	local kept: { [Instance]: boolean } = {}
+	for n, f in payload.files do
+		local parent: Instance = game:GetService(f.path[1])
+		for i = 2, #f.path - 1 do
+			local child = parent:FindFirstChild(f.path[i])
+			if not child then
+				child = Instance.new("Folder")
+				child.Name = f.path[i]
+				child.Parent = parent
+			end
+			parent = child
+		end
+		local name = f.path[#f.path]
+		local current: any = parent:FindFirstChild(name)
+		if current and current:IsA("ModuleScript") then
+			if current.Source ~= f.source then
+				CopyTest.write(current, f.source)
+			end
+		else
+			local made: any = Instance.new("ModuleScript")
+			made.Name = name
+			CopyTest.write(made, f.source)
+			if current then
+				for _, c in current:GetChildren() do
+					c.Parent = made
+				end
+				current:Destroy()
+			end
+			made.Parent = parent
+			current = made
+		end
+		kept[current] = true
+		if n % 300 == 0 then
+			task.wait()
+		end
+	end
+	for _, r in g.roots do
+		for _, d in findPath(r):GetDescendants() do
+			if not kept[d] and d:IsA("ModuleScript") and (string.match(d.Name, "%.spec$") or string.match(d.Name, "%.test$")) then
+				d.Parent = nil
+			end
+		end
+	end
+end
+
 -- Runs Jest over the test roots and returns the compact result gate serve reads.
 local function runJest(g: any): { [string]: any }
 	if not pcall(function()
-		loadstring("return true")
+		(loadstring("return true") :: any)()
 	end) then
-		error("loadstring is off in the test place (ServerScriptService.LoadStringEnabled); Jest needs it")
+		error(
+			if g.copy
+				then "loadstring is off in this copy (ServerScriptService.LoadStringEnabled), and Jest needs it. Make the copy with gate copy new --tests, or run gate test without --copy"
+				else "loadstring is off in the test place (ServerScriptService.LoadStringEnabled); Jest needs it",
+			0
+		)
+	end
+	if g.copy then
+		CopyTest.apply(g, CopyTest.fetch(g))
 	end
 	local jestModule = findPath(g.jestPath)
 	local Jest = (require :: any)(jestModule)
@@ -168,12 +312,8 @@ local function runJest(g: any): { [string]: any }
 	}
 end
 
-local function runGateTest(g: any)
+local function sendGateTest(g: any, result: any)
 	local port = tonumber(plugin:GetSetting("GatePort")) or 34880
-	local ok, result = pcall(runJest, g)
-	if not ok then
-		result = { error = tostring(result) }
-	end
 	local okEncode, encoded = pcall(HttpService.JSONEncode, HttpService, { id = g.id, nonce = g.nonce, result = result, via = "run" })
 	if not okEncode then
 		-- a result Jest filled with something JSON can't carry: still report, never hang the run
@@ -194,6 +334,49 @@ local function runGateTest(g: any)
 	end)
 end
 
+local function runGateTest(g: any)
+	local over = false
+	local function finish(result: any)
+		if not over then
+			over = true
+			sendGateTest(g, result)
+		end
+	end
+	if g.copy then
+		-- gate serve never stops an agent's copy, so run mode ends itself at --timeout
+		local spent = (DateTime.now().UnixTimestampMillis - (tonumber(g.startedMs) or 0)) / 1000
+		local left = if g.startedMs then math.max(g.timeoutSecs - spent, 0) else g.timeoutSecs
+		task.delay(left, finish, { error = "the tests didn't finish in time", timedOut = true })
+	end
+	local ok, result = pcall(runJest, g)
+	finish(if ok then result else { error = tostring(result) })
+end
+
+-- Waits for run mode and its args, and runs the tests gate serve asked for here, if any.
+-- In a test place it gives up after a while (serve kills that Studio). In an agent's copy nobody
+-- else ends run mode, so it keeps asking until this DataModel goes away: a run that starts past
+-- its --timeout ends at once. Asking costs nothing in a play session of the person's or the
+-- agent's: it has no such args.
+function CopyTest.run(copyId: string)
+	local patient = string.match(copyId, "^test%-") == nil
+	local runningBy = os.clock() + 10
+	while not RunService:IsRunning() and (patient or os.clock() < runningBy) do
+		task.wait(0.05)
+	end
+	if not (RunService:IsRunning() and RunService:IsServer()) then
+		return
+	end
+	local args = gateTestArgs()
+	local deadline = os.clock() + 5
+	while args == nil and (patient or os.clock() < deadline) do
+		task.wait(if os.clock() < deadline then 0.1 else 1)
+		args = gateTestArgs()
+	end
+	if args and CopyTest.mine(args, copyId) then
+		runGateTest(args)
+	end
+end
+
 if RunService:IsRunning() or not RunService:IsEdit() then
 	-- Playtest Server/Client DataModels: nothing to mirror. In a gate test place's run mode,
 	-- run the tests gate serve asked for. The plugin may load before the run-mode DataModel
@@ -202,22 +385,7 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 	-- DataModel, and this loop with it, goes away when the test stops).
 	local copyId = ServerStorage:GetAttribute("GateCopy")
 	if type(copyId) == "string" and string.match(copyId, "^test%-") then
-		local runningBy = os.clock() + 10
-		while not RunService:IsRunning() and os.clock() < runningBy do
-			task.wait(0.05)
-		end
-		if not (RunService:IsRunning() and RunService:IsServer()) then
-			return
-		end
-		local args = gateTestArgs()
-		local deadline = os.clock() + 5
-		while args == nil and os.clock() < deadline do
-			task.wait(0.1)
-			args = gateTestArgs()
-		end
-		if args then
-			runGateTest(args)
-		end
+		CopyTest.run(copyId)
 	elseif
 		RunService:IsServer()
 		and type(copyId) == "string"
@@ -226,6 +394,7 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 	then
 		local url = "http://127.0.0.1:" .. (tonumber(plugin:GetSetting("GatePort")) or 34880) .. "/gate/activity"
 		local body = HttpService:JSONEncode({ id = copyId })
+		task.spawn(CopyTest.run, copyId)
 		task.spawn(function()
 			while true do
 				pcall(HttpService.RequestAsync, HttpService, {
@@ -242,7 +411,6 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 end
 
 local PROTOCOL = 11
-local STAMP = "GateHash"
 -- `<repoId>:<sha>` of the gate land that last wrote a script (protocol 9, world design Layer 3).
 -- Only lands set it; serve refuses a land over a script another land wrote from history it lacks.
 local LAND_STAMP = "GateLand"
@@ -253,8 +421,6 @@ local PROPS = "GateProps"
 -- On a delivered model's root, and on a LocalizationTable whose entries gate set: {blob, fp}
 -- (protocol 11). Gate's own attributes, like the ones above.
 local MODEL, TABLE = "GateModel", "GateTable"
--- Studio refuses .Source assignments of this many characters or more; UpdateSourceAsync takes them.
-local SOURCE_LIMIT = 200000
 local POLL_SECONDS = 0.5
 local PORT = tonumber(plugin:GetSetting("GatePort")) or 34880
 local BASE = "http://127.0.0.1:" .. PORT .. "/gate/"
@@ -1056,7 +1222,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -3931,13 +4097,21 @@ end
 --          CLI writes the files first, then an apply with `stamp`/`slotsStamp` stamps what the
 --          copy still holds (a failed pull leaves the stamps, so a push still refuses edits).
 --   apply: slot ops first (each a compare-and-swap against what the read saw), then per box
---          the region from the job's .rbxm, a check that the box still has `expectFp`,
+--          the region from the job's .rbxm (refused unless it is 32x32x32 cells, TerrainBoxes.badSize),
+--          a check that the box still has `expectFp`,
 --          PasteRegion(region, corner, true), the read-back stamped and uploaded. Between the
 --          check and the stamp nothing yields; the job yields between boxes.
 -- `slots: true` (read, pull) answers the slot table as unit "~slots" (its stamp `terrain:slots`
 -- is the table as JSON). An apply with slot ops carries `stampSlots`, the table to stamp: each
 -- slot an op wrote goes in as it reads back, so one slot that failed doesn't make the others
--- look edited in the copy. Never in the real place: terrain lands come later.
+-- look edited in the copy.
+--
+-- In the real place only for gate land and `gate world adopt --shared` (`shared`, feature
+-- "terrainLand"): `read` as above without stamps (`have` is a list, or true for the fingerprint
+-- alone), `adopt` = pull, and `apply`
+-- = TerrainBoxes.land. Nothing is stamped there (the stamps live in the landed record), and an
+-- apply or adopt names the land lease it holds (`lease` = {name, landId}): without it, or once
+-- it is another land's, nothing is written.
 local TerrainBoxes = {}
 TerrainBoxes.VOXELS = 32 * 32 * 32
 TerrainBoxes.CHANNELS = { "SolidMaterialIndex", "SolidOccupancy", "LiquidOccupancy" }
@@ -3993,6 +4167,22 @@ function TerrainBoxes.cells(b: any): any
 	return Region3int16.new(Vector3int16.new(x, y, z), Vector3int16.new(x + 31, y + 31, z + 31))
 end
 
+-- Why `region` can't be pasted as one box, nil when it can: PasteRegion writes every cell it
+-- holds, so a region of another size would write over the terrain next to the box, where the
+-- read-back (the box alone) never looks. Never yields.
+function TerrainBoxes.badSize(region: any): string?
+	local ok, x, y, z = pcall(function()
+		local size = region.SizeInCells
+		return size.X, size.Y, size.Z
+	end)
+	if not ok or type(x) ~= "number" or type(y) ~= "number" or type(z) ~= "number" then
+		return "holds a region whose size can't be read, so it isn't pasted"
+	elseif x == 32 and y == 32 and z == 32 then
+		return nil
+	end
+	return string.format("holds a region of %dx%dx%d cells, not one box (32x32x32): pasting it would write over the terrain next to the box", x, y, z)
+end
+
 -- Slot n (2-63) as {slot, material, variant, color}, nil when empty.
 function TerrainBoxes.slot(t: any, n: number): any
 	local ok, m, variant, color = pcall(t.GetMaterialSlot, t, n)
@@ -4040,7 +4230,7 @@ function TerrainBoxes.setSlot(t: any, op: any): (string?, boolean)
 	local want = if type(op.set) == "table" then op.set else nil
 	local expect = if type(op.expect) == "table" then op.expect else nil
 	if not TerrainBoxes.same(TerrainBoxes.slot(t, n), expect) then
-		return "the copy changed it since gate read it", false
+		return "it changed since gate read it", false
 	end
 	local ok, err = pcall(function()
 		if want then
@@ -4087,13 +4277,13 @@ function TerrainBoxes.box(forSession: string, job: number, kind: string, t: any,
 	if kind == "read" then
 		local vox = TerrainBoxes.read(t, b)
 		local fp = fingerprint(vox)
-		local r = { unit = id, fp = fp, stamp = stamps()["terrain:" .. id] }
-		if fp ~= b.have then
+		local r = { unit = id, fp = fp, stamp = if IS_COPY then stamps()["terrain:" .. id] else nil }
+		if not (b.have == true or fp == b.have or type(b.have) == "table" and table.find(b.have, fp)) then
 			upload(forSession, job, id .. ".vox", vox)
 			r.blob = true
 		end
 		return r
-	elseif kind == "pull" then
+	elseif kind == "pull" or kind == "adopt" then
 		local vox = TerrainBoxes.read(t, b)
 		local region = t:CopyRegion(TerrainBoxes.cells(b))
 		local bytes = SerializationService:SerializeInstancesAsync({ region })
@@ -4115,6 +4305,10 @@ function TerrainBoxes.box(forSession: string, job: number, kind: string, t: any,
 	local region = roots[1]
 	if #roots ~= 1 or not region:IsA("TerrainRegion") then
 		error("the box's .rbxm doesn't hold one TerrainRegion: pull the box again, or take its files from main", 0)
+	end
+	local bad = TerrainBoxes.badSize(region)
+	if bad then
+		error("the box's .rbxm " .. bad .. "; nothing was written: pull the box again, or take its files from main", 0)
 	end
 	-- the check, the paste and the read-back in one step (nothing yields)
 	local before = TerrainBoxes.read(t, b)
@@ -4165,14 +4359,180 @@ function TerrainBoxes.stamp(t: any, spec: any, results: { any })
 	end
 end
 
+-- Why this land may not write: `lease` ({name, landId}) isn't the land lease the place holds
+-- now. Nil when it is. Never yields.
+function TerrainBoxes.leaseLost(lease: any): string?
+	local name = if type(lease) == "table" then lease.name else nil
+	if type(name) ~= "string" or string.sub(name, 1, 14) ~= "GateLandLease_" or type(lease.landId) ~= "string" or lease.landId == "" then
+		return "terrain in the real place is written only by a gate land that names the land lease it holds"
+	end
+	if leaseHolder(attrText(name), serverNow()) ~= lease.landId then
+		return "the land lease isn't this land's any more, so nothing more was written: land again"
+	end
+	return nil
+end
+
+-- Why a shared terrain job is refused, nil when it isn't.
+function TerrainBoxes.landRefusal(kind: string, spec: any): string?
+	if IS_COPY or game.PlaceId == 0 then
+		return "gate land's terrain jobs run only in the real place, never in a copy"
+	elseif kind ~= "read" and kind ~= "apply" and kind ~= "adopt" then
+		return "gate land only reads, adopts and lands terrain in the real place"
+	elseif spec.stamp ~= nil or spec.slotsStamp ~= nil or spec.stampSlots ~= nil then
+		return "a land's terrain stamps live in the landed record, not in the place"
+	elseif kind ~= "read" then
+		return TerrainBoxes.leaseLost(spec.lease)
+	end
+	return nil
+end
+
+-- One box of a gate land: main's region over the live box. `expectFp` is the fingerprint the
+-- plan read, `oursFp` main's .vox's, `uses` the slots main's .vox uses and `expectSlots` what
+-- the plan says they hold. After the file is here nothing yields: lease, slots and voxels are
+-- checked, the region is pasted and read back in one step, so nobody paints in between. A
+-- region that doesn't hold its .vox (two files from two commits) is taken out again.
+function TerrainBoxes.land(forSession: string, job: number, t: any, b: any, spec: any, st: any)
+	local id = tostring(b.id)
+	local roots = Models.files(forSession, job, id .. ".rbxm")
+	local region = roots[1]
+	if #roots ~= 1 or not region:IsA("TerrainRegion") then
+		error("main's " .. id .. ".rbxm doesn't hold one TerrainRegion; nothing of the box was written: pull the box again in a copy, commit and land again", 0)
+	end
+	local bad = TerrainBoxes.badSize(region)
+	if bad then
+		error("main's " .. id .. ".rbxm " .. bad .. "; nothing of the box was written: pull the box again in a copy (gate world pull terrain:" .. id .. "), commit and land again", 0)
+	end
+	RefWalk.connected(forSession)
+	local lost = TerrainBoxes.leaseLost(spec.lease)
+	if lost then
+		error(lost, 0)
+	end
+	if type(b.expectFp) ~= "string" or type(b.oursFp) ~= "string" then
+		error("a land's terrain box comes with expectFp and oursFp; nothing of it was written", 0)
+	end
+	local want: { [number]: any } = {}
+	for _, s in if type(spec.expectSlots) == "table" then spec.expectSlots else {} do
+		want[s.slot] = s
+	end
+	for _, n in if type(b.uses) == "table" then b.uses else {} do
+		local now = TerrainBoxes.slot(t, n)
+		if not TerrainBoxes.same(now, want[n]) then
+			error(string.format("material slot %d, which the box uses, changed since gate read it; nothing of the box was written: land again", n), 0)
+		elseif now == nil then
+			-- Studio refuses to write a voxel with an empty slot's index (W8 spike)
+			error(string.format("material slot %d, which the box uses, is empty in this place; nothing of the box was written: land again (gate sets main's slots before the boxes)", n), 0)
+		end
+	end
+	if fingerprint(TerrainBoxes.read(t, b)) ~= b.expectFp then
+		error("the box changed since gate read it (someone painted it while the land ran); nothing of it was written: land again", 0)
+	end
+	local x, y, z = TerrainBoxes.corner(b)
+	local corner = Vector3int16.new(x, y, z)
+	local old = t:CopyRegion(TerrainBoxes.cells(b))
+	t:PasteRegion(region, corner, true)
+	st.written = true
+	if fingerprint(TerrainBoxes.read(t, b)) ~= b.oursFp then
+		t:PasteRegion(old, corner, true)
+		if fingerprint(TerrainBoxes.read(t, b)) == b.expectFp then
+			st.written = false
+			error("main's " .. id .. ".rbxm doesn't paste as its .vox (the two come from different commits?), so the box was put back as it was: pull the box in a copy (gate world pull terrain:" .. id .. " writes both files), commit and land again", 0)
+		end
+		error("main's " .. id .. ".rbxm doesn't paste as its .vox, and putting the box back left it different: look at it in Studio", 0)
+	end
+	region:Destroy()
+	old:Destroy()
+end
+
+-- A slot op that failed and changed the slot all the same (it read back otherwise): the old value
+-- goes back, in the step that set it. Returns `why` with what became of the slot.
+function TerrainBoxes.slotBack(t: any, op: any, why: string): string
+	local old = if type(op.expect) == "table" then op.expect else nil
+	pcall(function()
+		if old then
+			t:SetMaterialSlot(op.slot, Enum.Material[old.material], old.variant or "", Color3.new(old.color[1], old.color[2], old.color[3]))
+		else
+			t:ResetMaterialSlot(op.slot)
+		end
+	end)
+	if TerrainBoxes.same(TerrainBoxes.slot(t, op.slot), old) then
+		return why .. "; the slot was put back as it was"
+	end
+	return why .. "; putting the slot back left it different: look at it in Studio"
+end
+
+-- The slot ops of a land's apply job (a job without boxes, sent before the boxes' ones): each a
+-- compare-and-swap under the lease, then one settle wait, then the table as it is.
+function TerrainBoxes.landSlots(forSession: string, t: any, spec: any, results: { any })
+	local rs = {}
+	for k, op in spec.slots do
+		local why = if session ~= forSession then "Gate was turned off or lost gate serve meanwhile, so this wasn't written" else TerrainBoxes.leaseLost(spec.lease)
+		if not why then
+			local wrote
+			why, wrote = TerrainBoxes.setSlot(t, op)
+			if why and wrote then
+				why = TerrainBoxes.slotBack(t, op, why)
+			end
+		end
+		rs[k] = if why then { ok = false, reason = why } else { ok = true }
+	end
+	task.wait(TerrainBoxes.settle(spec))
+	table.insert(results, { unit = TerrainBoxes.SLOTS, results = rs, slots = TerrainBoxes.slots(t) })
+end
+
+-- Seconds a land's job waits after its writes before it reads them again.
+function TerrainBoxes.settle(spec: any): number
+	return if type(spec.settle) == "number" then math.clamp(spec.settle, 0, 10) else 2
+end
+
+-- Every box of a land's apply job: each pasted (yielding between them), then one settle wait,
+-- then each read back: voxels that aren't main's any more were someone else's write meanwhile
+-- (the .vox is uploaded, the land says `contended`).
+function TerrainBoxes.landAll(forSession: string, job: number, t: any, spec: any, boxes: { any }, results: { any })
+	local pasted = {}
+	for k, b in boxes do
+		if k > 1 then
+			task.wait()
+		end
+		local st = { written = false }
+		local ok, err = pcall(TerrainBoxes.land, forSession, job, t, b, spec, st)
+		if ok then
+			table.insert(pasted, b)
+		else
+			table.insert(results, { unit = b.id, error = cleanMessage(err), written = if st.written then true else nil })
+		end
+	end
+	if #pasted == 0 then
+		return
+	end
+	task.wait(TerrainBoxes.settle(spec))
+	for k, b in pasted do
+		if k > 1 then
+			task.wait()
+		end
+		local ok, r = pcall(function()
+			local vox = TerrainBoxes.read(t, b)
+			local fp = fingerprint(vox)
+			if fp ~= b.oursFp then
+				upload(forSession, job, tostring(b.id) .. ".vox", vox)
+			end
+			return { unit = b.id, fp = fp, written = true, blob = if fp ~= b.oursFp then true else nil }
+		end)
+		table.insert(results, if ok then r else { unit = b.id, error = cleanMessage(r), written = true })
+	end
+end
+
 function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 	local spec = w.terrain
 	local boxes = if type(spec.boxes) == "table" then spec.boxes else {}
 	local kind = tostring(w.kind)
 	local results = {}
 	local refusal = nil
-	if w.shared == true then
-		refusal = "terrain jobs run only in copies; terrain lands into the shared place come with a later gate"
+	local shared = w.shared == true
+	if shared then
+		refusal = TerrainBoxes.landRefusal(kind, spec)
+		if not refusal and type(w.units) == "table" and #w.units > 0 then
+			refusal = "a terrain job carries no units"
+		end
 	elseif not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
 		refusal = "world jobs run only in an agent's copy"
 	elseif kind ~= "read" and kind ~= "pull" and kind ~= "apply" then
@@ -4194,6 +4554,13 @@ function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 		return results
 	end
 	local function body()
+		if shared and kind == "apply" then
+			if type(spec.slots) == "table" then
+				TerrainBoxes.landSlots(forSession, t, spec, results)
+			end
+			TerrainBoxes.landAll(forSession, job, t, spec, boxes, results)
+			return
+		end
 		local failedSlots: { [number]: string } = {}
 		if kind == "apply" and type(spec.slots) == "table" then
 			-- slots before any box: a paste writes slot indices whatever the slot holds
@@ -4215,7 +4582,7 @@ function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 			table.insert(results, { unit = TerrainBoxes.SLOTS, results = rs, slots = TerrainBoxes.slots(t) })
 		elseif spec.slots == true then
 			local list = TerrainBoxes.slots(t)
-			table.insert(results, { unit = TerrainBoxes.SLOTS, slots = list, stamp = stamps()["terrain:slots"] })
+			table.insert(results, { unit = TerrainBoxes.SLOTS, slots = list, stamp = if IS_COPY then stamps()["terrain:slots"] else nil })
 		end
 		if kind == "apply" and (type(spec.stamp) == "table" or type(spec.slotsStamp) == "table") then
 			TerrainBoxes.stamp(t, spec, results)
@@ -4229,10 +4596,10 @@ function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 			table.insert(results, if ok then r else { unit = b.id, error = cleanMessage(r), written = if st.written then true else nil })
 		end
 	end
-	if kind == "read" then
+	if kind == "read" or kind == "adopt" then
 		body()
 	else
-		recorded("Gate world terrain " .. kind, body)
+		recorded(if shared then "Gate land terrain" else "Gate world terrain " .. kind, body)
 	end
 	say(string.format("world terrain %s %d: %d box(es)", kind, job, #boxes), true)
 	return results
@@ -4523,12 +4890,18 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 	end
 	if type(v) == "table" and type(v.test) == "table" then
 		-- gate test: run the tests in run mode, beside the poll loop (it is the heartbeat).
-		-- Only ever in a test place: never run test code in a real place or an agent's copy.
-		if not (IS_COPY and string.match(COPY_ID, "^test%-")) then
-			warn("[Gate] ignored a gate test request: this isn't a gate test place")
+		-- Only ever in a test place, or in an agent's copy when the op names it (serve sends
+		-- that for `gate test --copy` from the copy's own worktree): never in a real place.
+		local args = v.test
+		if not (IS_COPY and CopyTest.mine(args, COPY_ID)) then
+			warn("[Gate] ignored a gate test request: this isn't a gate test place, nor the copy it names")
 			return nil, nil
 		end
-		local args = v.test
+		if args.copy and playingNow() then
+			request("POST", "test/result", { id = args.id, nonce = args.nonce, result = { error = "the copy is playing; stop that first" }, via = "edit" })
+			return nil, nil
+		end
+		args.startedMs = DateTime.now().UnixTimestampMillis
 		task.spawn(function()
 			say("gate test: running Jest in run mode")
 			local okRun, res = pcall(function()
@@ -4539,6 +4912,9 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 				result = { error = "ExecuteRunModeAsync failed: " .. tostring(res) }
 			elseif type(res) == "table" and type(res.gateResult) == "table" then
 				result = res.gateResult
+			elseif args.copy then
+				-- serve waits for this: the copy is back in edit mode
+				result = { error = "run mode ended without a result" }
 			end
 			if result then
 				request("POST", "test/result", { id = args.id, nonce = args.nonce, result = result, via = "edit" })

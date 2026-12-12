@@ -19,7 +19,8 @@
 //! 5. Serve kills the Studio and removes the copy, on every path (pass, fail, timeout, error).
 //!
 //! Routes: `POST /gate/test` (start, returns `{id}`), `GET /gate/test?id=` (the run so far; the
-//! CLI polls it), `POST /gate/test/result` (the plugin).
+//! CLI polls it), `POST /gate/test/result` (the plugin). `gate test --copy` runs in the agent's
+//! own copy instead, with its own start route and thread: see `copytest`.
 
 use crate::copies::{CopyEntry, CopyState, Copies};
 use crate::project::{DInst, Desired};
@@ -504,18 +505,57 @@ pub struct Run {
     pub push: Option<Value>,
     /// While `state` is `waiting`: what for (`memory`, ...) and serve's numbers.
     pub waiting: Option<String>,
+    /// The agent's copy a `gate test --copy` run is in (see `copytest`); None: a test place,
+    /// whose copy id is the run's own.
+    pub copy: Option<String>,
+    /// `--copy` only: the JSON body of `GET /gate/test/files`, dropped when the run ends.
+    pub files: Option<Arc<String>>,
+    /// The edit-mode plugin reported too: run mode has ended.
+    pub edit_back: bool,
+    /// `--copy` only: said with the result.
+    pub warnings: Vec<String>,
 }
 
 impl Run {
+    /// A run about to start, with a fresh nonce.
+    pub fn new(id: &str, project: &Path) -> Run {
+        let mut nonce = [0u8; 12];
+        let _ = getrandom::getrandom(&mut nonce);
+        Run {
+            id: id.to_string(),
+            nonce: nonce.iter().map(|b| format!("{b:02x}")).collect(),
+            state: "starting",
+            started: Instant::now(),
+            boot_ms: None,
+            push_ms: None,
+            run_ms: None,
+            run_started: None,
+            result: None,
+            error: None,
+            project: project.to_path_buf(),
+            push: None,
+            waiting: None,
+            copy: None,
+            files: None,
+            edit_back: false,
+            warnings: vec![],
+        }
+    }
+
     pub fn json(&self) -> Value {
+        let place = self.copy.as_deref().unwrap_or(&self.id);
         let mut v = json!({
-            "id": self.id, "studioName": crate::copies::studio_name(&self.id), "target": format!("copy:{}", self.id),
+            "id": self.id, "studioName": crate::copies::studio_name(place), "target": format!("copy:{place}"),
             "state": self.state, "project": crate::copies::display_path(&self.project),
             "bootMs": self.boot_ms, "pushMs": self.push_ms, "runMs": self.run_ms,
             "ms": self.started.elapsed().as_millis() as u64, "error": self.error,
         });
         if let Some(w) = &self.waiting {
             v["waiting"] = json!(w);
+        }
+        if self.copy.is_some() {
+            v["copy"] = json!(self.copy);
+            v["warnings"] = json!(self.warnings);
         }
         if let Some(p) = &self.push {
             v["push"] = p.clone();
@@ -536,6 +576,8 @@ pub struct Runs {
     /// The next test id number: ids are never reused within a serve, so a finished run stays
     /// readable under its own id.
     next: Mutex<u64>,
+    /// The last `gate test --copy` run's number.
+    copy_runs: std::sync::atomic::AtomicU64,
 }
 
 /// A request to start a run (`POST /gate/test`).
@@ -582,13 +624,72 @@ impl Runs {
         self.lock().get(id).map(Run::json)
     }
 
-    fn update(&self, id: &str, f: impl FnOnce(&mut Run)) {
+    /// Registers a run, dropping the oldest finished ones (their ids are never handed out again).
+    pub(crate) fn insert(&self, run: Run) {
+        let mut all = self.lock();
+        all.insert(run.id.clone(), run);
+        let mut done: Vec<(Instant, String)> = all.values().filter(|r| r.state == "done").map(|r| (r.started, r.id.clone())).collect();
+        if done.len() > KEEP_RUNS {
+            done.sort();
+            for (_, old) in &done[..done.len() - KEEP_RUNS] {
+                all.remove(old);
+            }
+        }
+    }
+
+    /// The id of the next `gate test --copy` run: `run-<n>`. It names the run, never a copy.
+    pub(crate) fn next_copy_run(&self) -> String {
+        format!("run-{}", self.copy_runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+    }
+
+    /// `GET /gate/test/files?id=&nonce=`: the modules of a `--copy` run still waiting for its
+    /// result, for the plugin whose op carried the nonce.
+    pub fn files(&self, id: &str, nonce: &str) -> Result<Arc<String>, (u16, Value)> {
+        match self.lock().get(id) {
+            None => Err((404, json!({"error": format!("no test run {id}")}))),
+            Some(r) if r.nonce != nonce => Err((409, json!({"error": "these files belong to another run"}))),
+            Some(Run { result: None, files: Some(f), .. }) => Ok(f.clone()),
+            Some(_) => Err((409, json!({"error": format!("test run {id} is over")}))),
+        }
+    }
+
+    /// Whether the edit-mode plugin said the run's run mode ended.
+    pub(crate) fn edit_back(&self, id: &str) -> bool {
+        self.lock().get(id).is_some_and(|r| r.edit_back)
+    }
+
+    /// Ends run `id` with what its thread came to; the event line, and whether it is a warning.
+    pub(crate) fn finish(&self, id: &str, outcome: Result<(), String>) -> Option<(bool, String)> {
+        let mut line = None;
+        self.update(id, |r| {
+            if let Err(e) = outcome {
+                r.error.get_or_insert(e);
+            }
+            if r.result.is_none() && r.error.is_none() {
+                r.error = Some("the test run ended without a result".into());
+            }
+            r.state = "done";
+            r.files = None;
+            line = Some(match (&r.error, &r.result) {
+                (Some(e), _) => (true, format!("gate test {id}: {}", e.lines().next().unwrap_or(""))),
+                (None, Some(res)) => {
+                    let n = |k: &str| res[k].as_u64().unwrap_or(0);
+                    let failed = n("numFailed") + n("numFailedSuites");
+                    (failed > 0, format!("gate test {id}: {} passed, {} failed, {} suites", n("numPassed"), n("numFailed"), n("numSuites")))
+                }
+                (None, None) => (true, format!("gate test {id}: no result")),
+            });
+        });
+        line
+    }
+
+    pub(crate) fn update(&self, id: &str, f: impl FnOnce(&mut Run)) {
         if let Some(r) = self.lock().get_mut(id) {
             f(r);
         }
     }
 
-    fn result_of(&self, id: &str) -> Option<Value> {
+    pub(crate) fn result_of(&self, id: &str) -> Option<Value> {
         self.lock().get(id).and_then(|r| r.result.clone())
     }
 
@@ -600,6 +701,9 @@ impl Runs {
         let Some(r) = runs.get_mut(id) else { return (404, json!({"error": format!("no test run {id}")})) };
         if v["nonce"].as_str() != Some(r.nonce.as_str()) {
             return (409, json!({"error": "this result belongs to another run"}));
+        }
+        if v["via"] == "edit" {
+            r.edit_back = true;
         }
         if r.result.is_some() || r.state == "done" {
             return (200, json!({"ok": true, "duplicate": true}));
@@ -727,44 +831,10 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
         }
     };
     let id = entry.id.clone();
-    let mut nonce_bytes = [0u8; 12];
-    let _ = getrandom::getrandom(&mut nonce_bytes);
-    let run = Run {
-        id: id.clone(),
-        nonce: nonce_bytes.iter().map(|b| format!("{b:02x}")).collect(),
-        state: "starting",
-        started: Instant::now(),
-        boot_ms: None,
-        push_ms: None,
-        run_ms: None,
-        run_started: None,
-        result: None,
-        error: None,
-        project: req.project.clone(),
-        push: None,
-        waiting: None,
-    };
+    let run = Run::new(&id, &req.project);
     let reply = run.json();
-    let project_name = {
-        let p = &req.project;
-        match (p.parent().and_then(Path::file_name), p.file_name()) {
-            (Some(d), Some(f)) => format!("{}/{}", d.to_string_lossy(), f.to_string_lossy()),
-            _ => p.display().to_string(),
-        }
-    };
-    st.events.info(format!("gate test {id} started ({project_name})"));
-    {
-        let mut all = runs.lock();
-        all.insert(id.clone(), run);
-        // drop the oldest finished runs (their ids are never handed out again)
-        let mut done: Vec<(Instant, String)> = all.values().filter(|r| r.state == "done").map(|r| (r.started, r.id.clone())).collect();
-        if done.len() > KEEP_RUNS {
-            done.sort();
-            for (_, old) in &done[..done.len() - KEEP_RUNS] {
-                all.remove(old);
-            }
-        }
-    }
+    st.events.info(format!("gate test {id} started ({})", project_name(&req.project)));
+    runs.insert(run);
     let gate = gate.clone();
     std::thread::spawn(move || {
         // A panic in the run still ends it (the Studio killed, the run `done`), never a run
@@ -778,26 +848,7 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
         }
         gate.lock().unwrap_or_else(|e| e.into_inner()).forget_copy(&id);
         st.test_run(&id, false);
-        let mut line = None;
-        runs.update(&id, |r| {
-            if let Err(e) = outcome {
-                r.error.get_or_insert(e);
-            }
-            if r.result.is_none() && r.error.is_none() {
-                r.error = Some("the test run ended without a result".into());
-            }
-            r.state = "done";
-            line = Some(match (&r.error, &r.result) {
-                (Some(e), _) => (true, format!("gate test {id}: {}", e.lines().next().unwrap_or(""))),
-                (None, Some(res)) => {
-                    let n = |k: &str| res[k].as_u64().unwrap_or(0);
-                    let failed = n("numFailed") + n("numFailedSuites");
-                    (failed > 0, format!("gate test {id}: {} passed, {} failed, {} suites", n("numPassed"), n("numFailed"), n("numSuites")))
-                }
-                (None, None) => (true, format!("gate test {id}: no result")),
-            });
-        });
-        match line {
+        match runs.finish(&id, outcome) {
             Some((true, l)) => st.events.warn(l),
             Some((false, l)) => st.events.info(l),
             None => {}
@@ -819,11 +870,32 @@ fn wait_for(timeout: Duration, mut f: impl FnMut() -> Option<Result<(), String>>
     }
 }
 
+/// Why copy `id`'s Studio was last stopped, when serve knows.
+pub(crate) fn last_kill(st: &Studios, id: &str) -> Option<String> {
+    let (_, list) = st.list();
+    list["copies"].as_array().into_iter().flatten().find(|c| c["id"] == id).and_then(|c| c["lastKill"].as_str().map(String::from))
+}
+
+/// `<folder>/<file>` of a project, for the event log.
+pub(crate) fn project_name(p: &Path) -> String {
+    match (p.parent().and_then(Path::file_name), p.file_name()) {
+        (Some(d), Some(f)) => format!("{}/{}", d.to_string_lossy(), f.to_string_lossy()),
+        _ => p.display().to_string(),
+    }
+}
+
+/// The `test` outbox op of a run.
+pub(crate) fn op(req: &Request, run: &Run) -> Value {
+    json!({
+        "id": run.id, "nonce": run.nonce, "roots": req.roots, "jestPath": req.jest_path,
+        "testPathPattern": req.patterns, "testNamePattern": req.name_pattern,
+        "timeoutSecs": req.timeout.as_secs(),
+    })
+}
+
 /// Why a held test Studio went away, for the error.
 fn gone(st: &Studios, id: &str) -> String {
-    let (_, list) = st.list();
-    let kill = list["copies"].as_array().into_iter().flatten().find(|c| c["id"] == id).and_then(|c| c["lastKill"].as_str().map(String::from));
-    match kill {
+    match last_kill(st, id) {
         Some(k) => format!("the test Studio stopped: {k}"),
         None => "the test Studio stopped before the run finished".into(),
     }
@@ -930,12 +1002,7 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
         return Err(format!("{failed} scripts of the project didn't go into the test place (see push.failed / push.refused)"));
     }
     // 4. run
-    let nonce = runs.lock().get(id).map(|r| r.nonce.clone()).unwrap_or_default();
-    let op = json!({
-        "id": id, "nonce": nonce, "roots": req.roots, "jestPath": req.jest_path,
-        "testPathPattern": req.patterns, "testNamePattern": req.name_pattern,
-        "timeoutSecs": req.timeout.as_secs(),
-    });
+    let op = runs.lock().get(id).map(|r| op(req, r)).unwrap_or_default();
     gate.lock().unwrap().queue_test(id, op);
     let ran = Instant::now();
     runs.update(id, |r| {

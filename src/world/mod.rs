@@ -20,6 +20,8 @@
 //! - `terrain`: terrain boxes in git (`world/terrain/`, the `.vox` layout, slots, textconv; W7).
 //! - `terrain_cli`: `gate world add terrain:<range>` and the terrain half of pull, push, status
 //!   (copies only).
+//! - `terrain_land`: terrain boxes landed into the shared place by `gate land`.
+//! - `terrain_adopt`: `gate world adopt terrain:<range> --shared`, the shared place's boxes into git.
 //!
 //! gate never writes an rbxm from Rust: the bytes in git are the bytes Studio serialized.
 
@@ -32,7 +34,9 @@ pub mod land;
 pub mod merge;
 pub mod rbxm;
 pub mod terrain;
+pub mod terrain_adopt;
 pub mod terrain_cli;
+pub mod terrain_land;
 pub mod text;
 pub mod tree;
 pub mod value;
@@ -41,3 +45,6 @@ pub mod value;
 pub const GATE_ID: &str = "GateId";
 /// The attribute (and tag) on a unit's root: its unit id.
 pub const GATE_UNIT: &str = "GateUnit";
+/// What gate serve's refusal of a shared terrain job says when the plugin there lacks
+/// `terrainLand`: the land then lands code and units and leaves the terrain (`terrain_land`).
+pub const NO_TERRAIN_LAND: &str = "can't land terrain boxes";

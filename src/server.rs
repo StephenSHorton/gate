@@ -115,11 +115,19 @@
 //!   the Play server DataModel also posts `POST /gate/activity {id}` every 5 s (served by
 //!   `studios`, outside the Gate lock). Places ignore `activity`.
 //!
+//! Terrain boxes in the shared place (W7-land, plugin feature `terrainLand`, no protocol bump;
+//! `world::terrain_land`): `POST /gate/world {place, shared: true, gate, kind: "read" | "apply" |
+//! "adopt", units: [], terrain: {boxes: [{id, corner, have?: [fp...], expectFp?, oursFp?, uses?}],
+//! slots?, expectSlots?, settle?, lease?: {name, landId}}, blobs?}`, from `gate land` and
+//! `gate world adopt terrain:<range> --shared` only: an apply or adopt names the land lease it
+//! holds (400 without one; the plugin checks it against the place before every box). 409 for a
+//! plugin without `terrainLand`, and by the place's `GateMinGate`. Nothing is stamped in the place.
+//!
 //! Terrain boxes in copies (design `world.md` W7, no protocol bump; `world::terrain_cli`):
 //! - `begin` gains `"terrain"` in `features`. `POST /gate/world {copy, kind: "read" | "pull" |
 //!   "apply", units: [], terrain: {boxes: [{id, corner, have?, expectFp?, uses?}], slots?,
 //!   stampSlots?: [slot...], stamp?, slotsStamp?}, blobs?}` queues a world job whose `world` carries `terrain`. Refused (400) with
-//!   `place`/`shared`, kind `adopt` or any `units`; 409 for a plugin without `terrain`.
+//!   kind `adopt` or any `units`; 409 for a plugin without `terrain`.
 //! - The plugin answers per box `{unit: <x_y_z>, fp, stamp, blob?, written?, error?}` and for the
 //!   slot table `{unit: "~slots", slots, stamp, results?}`; it uploads `<box>.vox` (on read and
 //!   pull only when it isn't `have`; on pull `<box>.rbxm` too) to `world/blob`, and on apply
@@ -162,6 +170,13 @@
 //!   upload at `GET /gate/world/blob?job&unit` (no session). World jobs never show as a push.
 //! - The plugin refuses world jobs outside a copy. Every push, record and world job that writes
 //!   runs in its own ChangeHistory recording (W-S10).
+//! - One `gate world` command can be several jobs (push: units, slots, boxes 32 at a time; pull:
+//!   reads, then stamps). Its copy jobs carry `hold` (one token per CLI run): serve keeps the
+//!   copy marked as in a world command from each such job until `POST /gate/world/release
+//!   {copy, hold}` (the CLI, at its end; `{released}`) or [`WORLD_HOLD`] after the last one, and
+//!   `gate test --copy` waits (409 `retry`) while the mark is there, so a run can't take the copy
+//!   between two jobs of one command. A serve older than this ignores `hold`; an older CLI
+//!   sends none.
 //!
 //! Owned units (W4a, additive, no protocol bump):
 //! - `begin` gains `"worldLand"` in `features` (a plugin that lands owned units).
@@ -187,6 +202,12 @@
 //!   jestPath, testPathPattern, testNamePattern, timeoutSecs}}`; no other session ever gets it.
 //! - `POST /gate/test` (CLI) starts a run, `GET /gate/test?id=` reads it, `POST /gate/test/result
 //!   {id, nonce, result}` (plugin) delivers the result; the first one wins.
+//! - Later, with no protocol bump (see `copytest`): `begin` gains `"copyTest"` in `features` (a
+//!   plugin that can run tests in an agent's own copy). `POST /gate/test/copy` (CLI; the body of
+//!   `POST /gate/test` plus `copy`) starts such a run; that copy's session gets the `test` op with
+//!   `copy: <id>`, its run-mode side reads `GET /gate/test/files?id=&nonce=` -> `{files: [{path,
+//!   source}], also: [path], mounts: [path]}`, and `result` with `via: "edit"` says run mode ended. A plugin without the feature
+//!   gets no such op (refused, 409); an older serve has no such route (404).
 //!
 //! Protocol 7 adds the event log, for the Gate panel in the real place's Studio:
 //! - `GET /gate/events?since=<seq>` -> `{events: [{seq, at, level, text}], next, serve}`: what serve saw
@@ -795,6 +816,10 @@ impl Job {
 
 /// Seconds a sent job may wait for the plugin's report before it's called failed.
 const JOB_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long after its last job a `gate world` command's mark on a copy lasts when the CLI never
+/// releases it (killed): longer than one job (the CLI waits 180 s for one) plus the work between
+/// two, so a live command never loses it.
+pub const WORLD_HOLD: Duration = Duration::from_secs(300);
 
 /// Finished jobs kept for `GET /gate/push?id=`.
 const HISTORY: usize = 32;
@@ -1584,6 +1609,12 @@ pub struct Gate {
     pub tests: Arc<crate::testrun::Runs>,
     /// The `test` op waiting for each test copy's plugin (sent once, by `outbox`).
     test_ops: BTreeMap<String, Value>,
+    /// Copies a `gate test --copy` runs in now, with the run's id: nothing else starts in them.
+    copy_tests: BTreeMap<String, String>,
+    /// Copies a `gate world` command is working in (its jobs' `hold`, and when its last job was
+    /// queued): no `gate test --copy` starts in them until it releases them or [`WORLD_HOLD`]
+    /// passes.
+    world_holds: BTreeMap<String, (String, Instant)>,
     /// The event log when no `studios` holds one (see [`Gate::events`]).
     own_events: Arc<crate::events::Events>,
     /// The last refusal logged per place or copy: a plugin retrying every 5 s logs it once.
@@ -1829,6 +1860,8 @@ impl Gate {
             first_pushes: vec![],
             tests: Arc::new(crate::testrun::Runs::default()),
             test_ops: BTreeMap::new(),
+            copy_tests: BTreeMap::new(),
+            world_holds: BTreeMap::new(),
             own_events: Arc::default(),
             refusals: BTreeMap::new(),
             any_place,
@@ -2032,6 +2065,7 @@ impl Gate {
             ("POST", "/gate/world") => self.world_job(body),
             ("POST", "/gate/regen") => self.regen_job(body),
             ("POST", "/gate/world/ids") => self.world_ids(body),
+            ("POST", "/gate/world/release") => self.world_release(body),
             ("POST", "/gate/world/blob") => self.world_upload(url, body),
             ("GET", "/gate/outbox") => self.outbox(&query(url, "session").unwrap_or_default()),
             ("POST", "/gate/applied") => match serde_json::from_slice::<Value>(body) {
@@ -2754,7 +2788,7 @@ impl Gate {
 
     /// `POST /gate/world {copy | place + shared, kind, units, bases?, blobs?, gate?}` (the CLI's
     /// `gate world`, and `gate land` for owned units): queues a world job in the target's push
-    /// slot. `gate world` works in copies only; `gate land` reads and lands owned units in the
+    /// slot. `gate world` works in copies only; `gate land` reads and lands units and terrain in the
     /// real place (`place`, `shared: true`, kinds `read` and `apply`, W4a).
     fn world_job(&mut self, body: &[u8]) -> (u16, Value) {
         let v: Value = match serde_json::from_slice(body) {
@@ -2771,13 +2805,18 @@ impl Gate {
         let copy = v.get("copy").and_then(Value::as_str).filter(|c| !c.is_empty());
         let place = v.get("place").and_then(Value::as_u64).filter(|p| *p != 0);
         let shared = v.get("shared") == Some(&json!(true));
-        // terrain boxes (W7, plugin feature `terrain`): copies only in this gate, never with units
+        // terrain boxes (W7), never with units: in copies (plugin feature `terrain`), and in the
+        // real place for gate land and gate world adopt --shared alone (feature `terrainLand`),
+        // whose writes name the land lease they hold (the plugin checks it against the place)
         let terrain = v.get("terrain").filter(|t| t.is_object()).cloned();
-        if terrain.is_some() {
-            if shared || place.is_some() {
-                return refuse(400, "terrain jobs run only in copies: terrain boxes reach the shared place through a later gate's land; until then terrain there is edited live under Coord claims");
+        if let Some(t) = &terrain {
+            if shared && kind != "read" && !(t["lease"]["name"].is_string() && t["lease"]["landId"].is_string()) {
+                return refuse(400, "only gate land (and gate world adopt terrain:<range> --shared) writes terrain in the shared place: its job names the land lease it holds");
             }
-            if kind == "adopt" {
+            if shared && ["stamp", "slotsStamp", "stampSlots"].iter().any(|k| !t[*k].is_null()) {
+                return refuse(400, "a land's terrain stamps live in the landed record, not in the place's Stamps");
+            }
+            if kind == "adopt" && !shared {
                 return refuse(400, "terrain isn't adopted from a copy: gate world add terrain:<range> declares and pulls it");
             }
             if !units.is_empty() {
@@ -2813,7 +2852,9 @@ impl Gate {
                 _ => refuse(409, format!("{target} isn't connected to this gate serve: {NO_STUDIO}")),
             };
         };
-        let feature = if terrain.is_some() {
+        let feature = if terrain.is_some() && shared {
+            "terrainLand"
+        } else if terrain.is_some() {
             "terrain"
         } else if shared {
             "worldLand"
@@ -2826,6 +2867,7 @@ impl Gate {
                 match &target {
                     Target::Copy(copy) if terrain.is_some() => format!("the Gate plugin in copy {copy} is older than this gate and can't read or write terrain boxes: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
                     Target::Copy(copy) => format!("the Gate plugin in copy {copy} is older than this gate and can't run world jobs: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
+                    _ if terrain.is_some() => format!("the Gate plugin in {target}'s Studio is older than this gate and {}: run `gate plugin install` on that PC and restart its Studio, then land again", crate::world::NO_TERRAIN_LAND),
                     _ => format!("the Gate plugin in {target}'s Studio is older than this gate and can't land world units: run `gate plugin install` on that PC and restart its Studio, then land again (`gate land --code-only` lands just the code meanwhile)"),
                 },
             );
@@ -2884,7 +2926,8 @@ impl Gate {
                 kind: kind.into(),
                 models: false,
                 spec: match (&terrain, shared) {
-                    (Some(t), _) => json!({"kind": kind, "units": units, "terrain": t}),
+                    (Some(t), true) => json!({"kind": kind, "units": units, "terrain": t, "shared": true}),
+                    (Some(t), false) => json!({"kind": kind, "units": units, "terrain": t}),
                     (None, true) => json!({"kind": kind, "units": units, "shared": true}),
                     (None, false) => json!({"kind": kind, "units": units}),
                 },
@@ -2915,8 +2958,33 @@ impl Gate {
             finished_at: None,
         };
         let report = job.report();
+        // one gate world command's jobs keep the copy theirs in between (see `world_release`)
+        if let (Target::Copy(copy), Some(hold)) = (&target, v.get("hold").and_then(Value::as_str).filter(|h| !h.is_empty())) {
+            self.world_holds.insert(copy.clone(), (hold.to_string(), Instant::now()));
+        }
         self.jobs.insert(target, job);
         (200, report)
+    }
+
+    /// `POST /gate/world/release {copy, hold}` (the CLI, when a `gate world` command ends): the
+    /// copy is no longer in that command, so `gate test --copy` may start in it. Another
+    /// command's hold stays. `{released}`.
+    fn world_release(&mut self, body: &[u8]) -> (u16, Value) {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let (Some(copy), Some(hold)) = (v["copy"].as_str(), v["hold"].as_str()) else {
+            return refuse(400, "a world release names the copy and the hold its jobs carried");
+        };
+        let released = self.world_holds.get(copy).is_some_and(|(h, _)| h == hold);
+        if released {
+            self.world_holds.remove(copy);
+        }
+        (200, json!({"released": released}))
+    }
+
+    /// The `gate world` command copy `id` is in the middle of (its hold), if any: a mark older
+    /// than [`WORLD_HOLD`] (a CLI killed before it released) no longer counts.
+    fn world_command(&self, id: &str) -> Option<&str> {
+        self.world_holds.get(id).filter(|(_, at)| at.elapsed() < crate::patience(WORLD_HOLD)).map(|(h, _)| h.as_str())
     }
 
     /// `POST /gate/regen {place, settle?, gate?}` (the CLI's `gate land`, after it wrote): queues
@@ -3178,8 +3246,8 @@ impl Gate {
                     (200, json!({"job": j.id, "ops": j.record, "record": true}))
                 }
             }
-            None => match target.copy().and_then(|id| self.test_ops.remove(id)) {
-                // only ever for a test copy's session, and only once
+            None => match self.take_test(&target) {
+                // only ever for the session of the copy the run is in, and only once
                 Some(op) => (200, json!({"job": null, "test": op})),
                 None => (200, json!({"job": null})),
             },
@@ -3191,13 +3259,72 @@ impl Gate {
         self.find_job(id).map(Job::report)
     }
 
-    /// Queues the `test` op for test copy `id`'s plugin.
+    /// Queues the `test` op for copy `id`'s plugin.
     pub fn queue_test(&mut self, id: &str, op: Value) {
         self.test_ops.insert(id.to_string(), op);
     }
 
+    /// Takes the `test` op queued for `target`, if any.
+    pub fn take_test(&mut self, target: &Target) -> Option<Value> {
+        self.test_ops.remove(target.copy()?)
+    }
+
+    /// `gate test --copy` run `run` begins in copy `id`: Err when the copy isn't up and free
+    /// (`retry`: it will be in a moment). Until [`Gate::end_copy_test`] no push, world job,
+    /// refresh or second run starts in it; the check and the mark are one hold of the Gate lock.
+    pub fn begin_copy_test(&mut self, id: &str, run: &str) -> Result<(), (u16, Value)> {
+        use crate::studios::Hold;
+        let target = Target::Copy(id.to_string());
+        if let Some(other) = self.copy_tests.get(id) {
+            return Err(refuse(409, format!("copy {id} is already running gate test --copy ({other}); one at a time in a copy. Run it again once that is done, or run gate test without --copy")));
+        }
+        if self.world_command(id).is_some() {
+            return Err(retry(format!(
+                "copy {id} is in the middle of a gate world command (its next job comes in a moment); the test starts once that command ends. If none is running, it frees itself within {} s",
+                crate::patience(WORLD_HOLD).as_secs()
+            )));
+        }
+        let (hold, refusal) = self.studios.as_ref().map_or((Hold::NotHeld, None), |st| (st.hold(id), st.test_refusal(id)));
+        if hold == Hold::Booting {
+            return Err(retry(format!("copy {id}'s Studio is still starting")));
+        }
+        let Some(s) = self.sessions.get(&target).filter(|s| s.live() && hold == Hold::Running) else {
+            return Err(refuse(409, format!("copy {id} has no Studio connected: start it with gate studio up {id} (gate copy list shows its state), or run gate test without --copy")));
+        };
+        if !s.features.iter().any(|f| f == crate::copytest::FEATURE) {
+            return Err(refuse(
+                409,
+                format!("the Gate plugin in copy {id} is older than this gate and can't run tests there: run `gate plugin install`, then `gate studio down {id}` and `gate studio up {id}`; or run gate test without --copy"),
+            ));
+        }
+        if let Some(r) = refusal {
+            return Err(r);
+        }
+        if !s.initial_done {
+            return Err(retry(format!("copy {id}'s Studio is still uploading its scripts")));
+        }
+        if let Some(r) = self.refreshing(&target) {
+            return Err(r);
+        }
+        if let Some(j) = self.jobs.get(&target) {
+            return Err(retry(format!("{} {} to {target} is still being applied", job_noun(j), j.id)));
+        }
+        self.copy_tests.insert(id.to_string(), run.to_string());
+        Ok(())
+    }
+
+    /// The `gate test --copy` run in copy `id` is over.
+    pub fn end_copy_test(&mut self, id: &str) {
+        self.copy_tests.remove(id);
+    }
+
     /// Why copy `id` can't be restarted now: a job (push, world, test) still running in it.
     pub fn copy_job(&self, id: &str) -> Option<String> {
+        if let Some(run) = self.copy_tests.get(id) {
+            return Some(format!(
+                "copy {id} is in use: gate test --copy ({run}) is still running in it. Refreshing restarts its Studio, which would end that. Run gate copy refresh {id} again once it is done"
+            ));
+        }
         let j = self.jobs.get(&Target::Copy(id.to_string())).filter(|j| matches!(j.state, JobState::Queued | JobState::Sent))?;
         Some(format!(
             "copy {id} is in use: {} {} is still running in it. Refreshing restarts its Studio, which would end that. Run gate copy refresh {id} again once it is done",
@@ -3229,10 +3356,13 @@ impl Gate {
         self.refreshing.remove(id);
     }
 
-    /// The refusal of a push or world job into `target` while `gate copy refresh` restarts it
-    /// (`retry`: the CLI and the first push on connect try again).
+    /// The refusal of a push or world job into `target` while `gate copy refresh` restarts it or
+    /// `gate test --copy` runs in it (`retry`: the CLI and the first push on connect try again).
     fn refreshing(&self, target: &Target) -> Option<(u16, Value)> {
         let id = target.copy()?;
+        if let Some(run) = self.copy_tests.get(id) {
+            return Some(retry(format!("gate test --copy ({run}) is running in copy {id}")));
+        }
         self.refreshing
             .contains(id)
             .then(|| retry(format!("copy {id} is being refreshed (gate copy refresh restarts its Studio); push again once it is back up")))
@@ -3249,6 +3379,7 @@ impl Gate {
         let t = Target::Copy(id.to_string());
         self.sessions.remove(&t);
         self.test_ops.remove(id);
+        self.world_holds.remove(id);
         let _ = std::fs::remove_dir_all(test_objects(self.serve_no, id));
         if let Some(mut j) = self.jobs.remove(&t) {
             let why = "the test place was stopped";
@@ -3591,8 +3722,14 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
             respond(req, 403, json!({"error": "gate serve takes this only from the gate CLI on this computer, never from a web page"}));
             continue;
         }
-        if method == "GET" && path == "/gate/world/blob" {
-            let got = gate.lock().unwrap().world_download(&url);
+        if method == "GET" && (path == "/gate/world/blob" || path == "/gate/test/files") {
+            let got = if path == "/gate/test/files" {
+                let runs = gate.lock().unwrap().tests.clone();
+                let q = |k: &str| query(&url, k).unwrap_or_default();
+                runs.files(&q("id"), &q("nonce")).map(|f| f.as_bytes().to_vec())
+            } else {
+                gate.lock().unwrap().world_download(&url)
+            };
             match got {
                 Ok(bytes) => {
                     let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..]).unwrap();
@@ -3631,7 +3768,14 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
             stop.store(true, Ordering::Relaxed);
             break;
         }
-        if path == "/gate/test" || path == "/gate/test/result" {
+        if method == "POST" && path == "/gate/test/copy" {
+            // Its own thread: it runs git and reads the project, and the plugins must keep talking.
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let (status, value) = crate::copytest::start(&gate, &body);
+                respond(req, status, value);
+            });
+        } else if path == "/gate/test" || path == "/gate/test/result" {
             let (status, value) = match (method.as_str(), path.as_str()) {
                 ("POST", "/gate/test") => crate::testrun::start(&gate, &body),
                 ("GET", "/gate/test") => {
@@ -3791,6 +3935,53 @@ mod model_read_tests {
         // and a job in flight refuses the next refresh, marking nothing
         assert!(g.begin_refresh("c").unwrap_err().contains("is still running in it"));
         assert!(!g.refreshing.contains("c"));
+    }
+
+    /// One gate world command's jobs keep the copy between them: `gate test --copy` waits (a
+    /// retry, with words) from its first job until the command releases the copy, or until the
+    /// mark lapses after a CLI that never released it; another command's release doesn't count.
+    #[test]
+    fn a_world_command_keeps_its_copy_from_copy_tests_between_its_jobs() {
+        let mut g = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
+        let t = Target::Copy("c".into());
+        let mut s = session(&t, "s1");
+        s.features = vec!["world".into(), "terrain".into()];
+        g.sessions.insert(t.clone(), s);
+        let waits = |g: &mut Gate| {
+            let (code, v) = g.begin_copy_test("c", "run-1").expect_err("a test between two jobs of a world command");
+            assert_eq!((code, &v["retry"]), (409, &json!(true)), "{v}");
+            assert!(v["error"].as_str().unwrap().contains("copy c is in the middle of a gate world command"), "{v}");
+        };
+        // no hold: the run gets past it (and stops at the missing Studio)
+        let (_, v) = g.begin_copy_test("c", "run-1").unwrap_err();
+        assert!(v["error"].as_str().unwrap().contains("has no Studio connected"), "{v}");
+        // the slots job of a push goes in and is done; the box jobs aren't queued yet
+        let job = json!({"copy": "c", "kind": "apply", "units": [], "terrain": {"boxes": []}, "hold": "cmd-1"}).to_string();
+        assert_eq!(g.world_job(job.as_bytes()).0, 200);
+        g.jobs.remove(&t);
+        waits(&mut g);
+        assert_eq!(g.world_release(json!({"copy": "c", "hold": "cmd-2"}).to_string().as_bytes()), (200, json!({"released": false})));
+        waits(&mut g);
+        // the next job of the same command keeps it, then the command ends
+        assert_eq!(g.world_job(job.as_bytes()).0, 200);
+        g.jobs.remove(&t);
+        waits(&mut g);
+        assert_eq!(g.world_release(json!({"copy": "c", "hold": "cmd-1"}).to_string().as_bytes()), (200, json!({"released": true})));
+        let (_, v) = g.begin_copy_test("c", "run-1").unwrap_err();
+        assert!(v["error"].as_str().unwrap().contains("has no Studio connected"), "{v}");
+        // a CLI killed before it released: the mark lapses
+        assert_eq!(g.world_job(job.as_bytes()).0, 200);
+        g.jobs.remove(&t);
+        waits(&mut g);
+        g.world_holds.get_mut("c").unwrap().1 = Instant::now().checked_sub(crate::patience(WORLD_HOLD) + Duration::from_secs(1)).unwrap();
+        let (_, v) = g.begin_copy_test("c", "run-1").unwrap_err();
+        assert!(v["error"].as_str().unwrap().contains("has no Studio connected"), "{v}");
+        // a job without a hold (an older CLI) marks nothing
+        let plain = json!({"copy": "c", "kind": "read", "units": []}).to_string();
+        g.world_holds.clear();
+        assert_eq!(g.world_job(plain.as_bytes()).0, 200);
+        g.jobs.remove(&t);
+        assert!(g.world_holds.is_empty());
     }
 
     #[test]

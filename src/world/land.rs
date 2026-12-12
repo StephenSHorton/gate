@@ -126,15 +126,21 @@ fn join_rel(base: &str, rel: &str) -> String {
     parts.join("/")
 }
 
+/// The world folder the project file `project_rel` names at `tip` (`gate.world`), relative to
+/// the repo's top; None without one.
+pub(super) fn world_dir_at(repo: &Repo, tip: &str, project_rel: &str) -> Option<String> {
+    let text = git(&repo.here, &["show", &format!("{tip}:{project_rel}")]).ok()?;
+    let v = serde_json::from_str::<Value>(&text).ok()?;
+    let world = v.pointer("/gate/world").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let folder = project_rel.rsplit_once('/').map(|(a, _)| a).unwrap_or("");
+    Some(join_rel(folder, world))
+}
+
 /// The declared units at `tip`, read from git (the project file `project_rel`, its `gate.world`
 /// folder, `units.json`, the unit files and their sidecars). None declared: empty.
 pub fn units_at(repo: &Repo, tip: &str, project_rel: &str) -> Result<Vec<LandUnit>, String> {
     let show = |path: &str| git(&repo.here, &["show", &format!("{tip}:{path}")]).ok();
-    let Some(text) = show(project_rel) else { return Ok(vec![]) };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else { return Ok(vec![]) };
-    let Some(world) = v.pointer("/gate/world").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return Ok(vec![]) };
-    let folder = project_rel.rsplit_once('/').map(|(a, _)| a).unwrap_or("");
-    let dir = join_rel(folder, world);
+    let Some(dir) = world_dir_at(repo, tip, project_rel) else { return Ok(vec![]) };
     let units_path = join_rel(&dir, "units.json");
     let Some(units) = show(&units_path) else { return Ok(vec![]) };
     let label = format!("{units_path} in {}", &tip[..tip.len().min(7)]);
@@ -182,6 +188,9 @@ pub fn check_replace(units: &[LandUnit], replace: Option<&[String]>) -> Result<(
 pub fn parse_take(list: &[String], units: &[LandUnit]) -> Result<Vec<(String, String, String)>, String> {
     let mut out = vec![];
     for t in list {
+        if t.starts_with("terrain:") && !units.iter().any(|u| t.split_once('/').is_some_and(|(id, _)| id == u.decl.id)) {
+            return Err(format!("--take-ours {t:?}: gate doesn't merge terrain voxels; --replace terrain:<box> lands main's whole box (with the person's yes)"));
+        }
         let bad = || format!("--take-ours {t:?}: give <unit>/<GateId>.<property> (or <unit>/<GateId> for every clash of that instance), as the refusal names them");
         let (unit, rest) = t.split_once('/').ok_or_else(bad)?;
         if !units.iter().any(|u| u.decl.id == unit) {

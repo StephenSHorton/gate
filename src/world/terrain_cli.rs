@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 /// The plugin's result id for the slot table.
-const SLOTS: &str = "~slots";
+pub(super) const SLOTS: &str = "~slots";
 
 fn old_serve(port: u16) -> String {
     format!("the gate serve on 127.0.0.1:{port} is older than this gate and dropped the terrain request: stop it and start gate serve again with this gate (then gate plugin install, and restart the copy's Studio)")
