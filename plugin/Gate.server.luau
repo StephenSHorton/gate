@@ -4149,10 +4149,11 @@ function Assets.find(root: Instance): { any }
 end
 
 -- The list a result carries as `unuploaded` (no instances): what the serialization can't keep.
+-- `gid` is for gate world assets --dry-run, which matches earlier uploads as `Assets.known` does.
 function Assets.listed(found: { any }): { any }
 	local out = {}
 	for _, f in found do
-		table.insert(out, { path = f.path, class = f.class, property = f.property, kind = f.kind })
+		table.insert(out, { path = f.path, gid = f.gid, class = f.class, property = f.property, kind = f.kind })
 	end
 	return out
 end
@@ -4345,7 +4346,9 @@ end
 function Assets.unit(u: any, timer: any): { [string]: any }
 	local r: { [string]: any } = { unit = u.id, uploads = {}, left = 0 }
 	local root, why = findUnit(u, false)
-	if not root then
+	if not root and why and string.find(why, "isn't marked as unit", 1, true) then
+		-- declared and never pulled; a unit marked twice, or another unit at the path, stays
+		-- refused (the pull after the uploads would fail, and an upload can't be undone)
 		root, why = resolveUnitPath(u.path)
 	end
 	if not root then

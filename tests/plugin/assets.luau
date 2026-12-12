@@ -150,6 +150,22 @@ do
 	local r = runWorld("s", 1, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = { type = "User", id = 5 } } } })
 	check(r[1].refused and string.find(r[1].refused, "signed in as user 77, not user 5", 1, true) ~= nil and #calls == 0, "a second account can't upload as the first: " .. tostring(r[1].refused))
 
+	-- a unit marked twice (a renamed duplicate), or another unit at the path: nothing is uploaded,
+	-- as the pull afterwards would fail; a unit not marked yet goes by its path
+	local twin = make("Model", "Hut2", WS, nil, { GateUnit = "hut", GateId = "hut" })
+	twin:AddTag("GateUnit")
+	local group = { type = "Group", id = 9 }
+	r = runWorld("s", 11, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = group } } })
+	check(r[1].found == false and string.find(r[1].why or "", "several instances are marked as unit hut", 1, true) ~= nil and #calls == 0, "a unit marked twice uploads nothing: " .. json(r[1]))
+	twin:Destroy()
+	r = runWorld("s", 12, { kind = "assets", units = { { id = "barn", path = "Workspace.Hut", creator = group } } })
+	check(r[1].found == false and string.find(r[1].why or "", "is marked as unit hut, not barn", 1, true) ~= nil and #calls == 0, "another unit at the path uploads nothing: " .. json(r[1]))
+	make("Model", "Shed", WS)
+	r = runWorld("s", 13, { kind = "assets", units = { { id = "shed", path = "Workspace.Shed", creator = group } } })
+	check(r[1].found == true and #r[1].uploads == 0, "a unit not marked yet is found by its path: " .. json(r[1]))
+	local listed = Assets.listed(found)
+	check(listed[1].gid == "roof" and listed[2].gid == nil, "the list names each GateId there is: " .. json(listed))
+
 	-- the group, two uploads per job: roof and door now, the sign left for the next job
 	r = runWorld("s", 2, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = { type = "Group", id = 9 }, max = 2 } } })
 	local u = r[1]

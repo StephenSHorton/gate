@@ -691,7 +691,14 @@ fn model_read_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<
 
 /// As the plugin's `Assets.listed(Assets.find(root))`: the copy-made content under `root`.
 fn copy_made(p: &Place, root: Ref) -> Vec<Value> {
-    subtree(&p.dom, root).into_iter().filter_map(|x| p.editable.get(&x).map(|prop| json!({"path": path_in_unit(&p.dom, root, x), "class": p.dom.get_by_ref(x).unwrap().class.as_str(), "property": prop, "kind": "Object"}))).collect()
+    let one = |x: Ref, prop: &String| {
+        let mut v = json!({"path": path_in_unit(&p.dom, root, x), "class": p.dom.get_by_ref(x).unwrap().class.as_str(), "property": prop, "kind": "Object"});
+        if let Some(gid) = gid_of(&p.dom, x) {
+            v["gid"] = json!(gid);
+        }
+        v
+    };
+    subtree(&p.dom, root).into_iter().filter_map(|x| p.editable.get(&x).map(|prop| one(x, prop))).collect()
 }
 
 /// A `gate view --copy` read (feature `copyRead`), as the plugin answers it: the subtree's
@@ -8377,6 +8384,10 @@ fn world_assets_dry_run_lists_uploads_and_writes_nothing() {
     let home = temp_home("assets-dry");
     let (repo, r, copy, _pa) = many_meshes_hut(&home, 2);
     copy.lock().unwrap().fail_swaps.insert("Hut.M1".into());
+    let (roof_gid, m1) = {
+        let p = copy.lock().unwrap();
+        (gid_of(&p.dom, p.at("Workspace.Hut.Roof")), p.at("Workspace.Hut.M1"))
+    };
     let before = git(&repo, &["status", "--porcelain", "-uall"]);
     let (dom, stamps) = {
         let p = copy.lock().unwrap();
@@ -8386,7 +8397,7 @@ fn world_assets_dry_run_lists_uploads_and_writes_nothing() {
     let (code, v, _) = dry(&["hut"]);
     assert_eq!((code, v["dryRun"].as_bool(), v["creator"].clone(), v["creatorFrom"].as_str(), v["wouldUpload"].as_u64()), (0, Some(true), json!({"group": 5}), Some("project"), Some(3)), "{v}");
     assert_eq!(units(&v)[0]["state"], "planned", "{v}");
-    assert_eq!(units(&v)[0]["uploads"][0], json!({"path": "Hut.Roof", "class": "MeshPart", "property": "MeshContent", "type": "Mesh", "kind": "Object"}), "{v}");
+    assert_eq!(units(&v)[0]["uploads"][0], json!({"path": "Hut.Roof", "gid": roof_gid.unwrap(), "class": "MeshPart", "property": "MeshContent", "type": "Mesh", "kind": "Object"}), "{v}");
     // the flag wins here too
     let (code, v, _) = dry(&["--user", "8"]);
     assert_eq!((code, v["creator"].clone(), v["creatorFrom"].as_str()), (0, json!({"user": 8}), Some("flag")), "{v}");
@@ -8401,6 +8412,23 @@ fn world_assets_dry_run_lists_uploads_and_writes_nothing() {
     let (code, v, _) = dry(&["hut"]);
     let ups = units(&v)[0]["uploads"].as_array().unwrap();
     assert_eq!((code, v["wouldUpload"].as_u64(), ups.len(), ups[0]["path"].as_str(), ups[0]["assetId"].is_u64()), (0, Some(0), 1, Some("Hut.M1"), true), "{v}");
+    // renamed since: still that upload, told by its GateId, and another part now at its old path isn't
+    let rename = |x: Ref, name: &str| copy.lock().unwrap().dom.get_by_ref_mut(x).unwrap().name = name.into();
+    rename(m1, "Wall");
+    let other = {
+        let mut p = copy.lock().unwrap();
+        let hut = p.at("Workspace.Hut");
+        let gid = Attributes::new().with("GateId", Variant::String("other".into()));
+        let m = p.dom.insert(hut, InstanceBuilder::new("MeshPart").with_name("M1").with_property("Attributes", gid));
+        p.editable.insert(m, "MeshContent".into());
+        m
+    };
+    let (_, v, _) = dry(&["hut"]);
+    let got: Vec<_> = units(&v)[0]["uploads"].as_array().unwrap().iter().map(|x| (x["path"].as_str().unwrap(), x["assetId"].is_u64())).collect();
+    assert_eq!((v["wouldUpload"].as_u64(), got), (Some(1), vec![("Hut.Wall", true), ("Hut.M1", false)]), "{v}");
+    copy.lock().unwrap().dom.destroy(other);
+    copy.lock().unwrap().editable.remove(&other);
+    rename(m1, "M1");
     copy.lock().unwrap().fail_swaps.clear();
     assert_eq!(cli(&r, &repo, &["world", "assets", "hut"]).0, 0);
     let (code, v, _) = dry(&["hut"]);

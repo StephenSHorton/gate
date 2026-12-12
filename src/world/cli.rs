@@ -688,7 +688,7 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
 const UNUPLOADED_FEATURE: &str = "unuploaded";
 
 /// The content a world job's result `r` says was made in that Studio and never uploaded
-/// (`unuploaded`: `[{path, class, property, kind}]`): it is empty in the serialization. None
+/// (`unuploaded`: `[{path, gid?, class, property, kind}]`): it is empty in the serialization. None
 /// listed also means an older plugin, which doesn't look.
 pub(crate) fn unuploaded_of(r: &Value) -> Vec<Value> {
     r["unuploaded"].as_array().cloned().unwrap_or_default()
@@ -772,6 +772,26 @@ fn order_warning(units: &[(String, Vec<String>)]) -> Option<String> {
             many.len(),
             many.iter().map(|(id, parents)| format!("{id} ({})", parents_words(parents))).collect::<Vec<_>>().join(", ")
         )),
+    }
+}
+
+/// `gate world status`'s line under a `clean` unit whose children the copy lists in another order
+/// (`order_only`). It can't tell whose order is the newer one, so it says what each command does.
+fn reordered_words(id: &str, parents: &[String]) -> String {
+    format!("  (but for the order of children under {}, which Studio often changes by itself: a pull keeps the file's order, gate world push {id} puts it in the copy)\n", parents_words(parents))
+}
+
+/// What a unit's status means, in words. Commands name the unit: a bare one takes every unit.
+fn status_words(id: &str, state: &str) -> String {
+    match state {
+        "clean" => "clean: the copy holds what the file holds".into(),
+        "ahead" => format!("the file changed (merge, checkout) and the copy didn't: gate world push {id}"),
+        "editedInCopy" => format!("edited in the copy since the last pull or push: gate world pull {id}"),
+        "differs" => "the copy and the file differ: pull what you built, or push the file".into(),
+        "notPulled" => format!("in the copy, no file yet: gate world pull {id}"),
+        "missingInCopy" => format!("file only, not in the copy: gate world push {id}"),
+        "nowhere" => "declared, but in neither the copy nor a file".into(),
+        _ => "no copy (gate copy new)".into(),
     }
 }
 
@@ -1479,25 +1499,16 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
             v["state"] = json!(state);
             units.push(v);
         }
-        let words = |s: &str| match s {
-            "clean" => "clean: the copy holds what the file holds",
-            "ahead" => "the file changed (merge, checkout) and the copy didn't: gate world push",
-            "editedInCopy" => "edited in the copy since the last pull or push: gate world pull",
-            "differs" => "the copy and the file differ: pull what you built, or push the file",
-            "notPulled" => "in the copy, no file yet: gate world pull",
-            "missingInCopy" => "file only, not in the copy: gate world push",
-            "nowhere" => "declared, but in neither the copy nor a file",
-            _ => "no copy (gate copy new)",
-        };
         let mut text = String::new();
         for u in &units {
             let owned = if u["owned"] == true { ", owned" } else { "" };
-            text.push_str(&format!("{} ({}{owned}): {}\n", u["id"].as_str().unwrap_or("?"), u["path"].as_str().unwrap_or("?"), words(u["state"].as_str().unwrap_or(""))));
+            let id = u["id"].as_str().unwrap_or("?");
+            text.push_str(&format!("{id} ({}{owned}): {}\n", u["path"].as_str().unwrap_or("?"), status_words(id, u["state"].as_str().unwrap_or(""))));
             for r in u["refs"].as_array().into_iter().flatten() {
                 text.push_str(&format!("  ref {}.{} -> {}\n", r["instance"].as_str().unwrap_or("?"), r["property"].as_str().unwrap_or("?"), r["target"].as_str().unwrap_or("?")));
             }
             if let Ok(parents) = serde_json::from_value::<Vec<String>>(u["reordered"].clone()) {
-                text.push_str(&format!("  (but for the order of children under {}: Studio changes that by itself, nothing to do)\n", parents_words(&parents)));
+                text.push_str(&reordered_words(id, &parents));
             }
             if let Some(e) = u["error"].as_str() {
                 text.push_str(&format!("  {e}\n"));
@@ -1650,7 +1661,13 @@ fn assets_dry_run(port: u16, copy: &str, picked: &[UnitDecl], creator: super::as
                 let (path, prop) = (x["path"].as_str().unwrap_or("?").to_string(), x["property"].as_str().unwrap_or("?").to_string());
                 let t = super::assets::upload_type(&prop);
                 x["type"] = json!(t);
-                let again = file.assets.iter().find(|e| e.unit == u.id && e.unswapped && e.creator == creator && !e.source.is_empty() && e.source != "unread" && e.path == path && e.property == prop);
+                // the same instance as the plugin's `Assets.known` tells it: by GateId when both have
+                // one (a renamed part keeps it), else by path
+                let same = |e: &super::assets::Entry| match (&e.gid, x["gid"].as_str()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => e.path == path,
+                };
+                let again = file.assets.iter().find(|e| e.unit == u.id && e.unswapped && e.creator == creator && !e.source.is_empty() && e.source != "unread" && same(e) && e.property == prop);
                 match again {
                     Some(e) => {
                         x["assetId"] = json!(e.asset_id);
@@ -1933,6 +1950,19 @@ mod tests {
         assert!(one.starts_with("hut: the copy holds Hut's children in another order than the file; the file keeps its order"), "{one}");
         let many = order_warning(&[unit("hut", &["Hut"]), unit("barn", &["Barn", "Barn.A", "Barn.B", "Barn.C", "Barn.D"])]).unwrap();
         assert!(many.contains("in 2 units, under: hut (Hut), barn (Barn, Barn.A, Barn.B and 2 more); the files keep their order") && !many.contains('\n'), "{many}");
+    }
+
+    /// Status names the unit in the commands it gives (a bare pull takes everyone's units), and
+    /// doesn't call another child order nothing to do: the file's may be the newer one.
+    #[test]
+    fn status_commands_name_the_unit() {
+        for (state, cmd) in [("ahead", "gate world push hut"), ("editedInCopy", "gate world pull hut"), ("notPulled", "gate world pull hut"), ("missingInCopy", "gate world push hut")] {
+            assert!(status_words("hut", state).ends_with(cmd), "{state}");
+        }
+        let t = crate::world::terrain_cli::status_text(&json!({"boxes": [{"id": "0_0_0", "state": "editedInCopy"}], "slots": {"state": "notPulled"}}));
+        assert!(t.contains("gate world pull terrain:0_0_0\n") && t.contains("gate world pull terrain\n"), "{t}");
+        let w = reordered_words("hut", &["Hut".into()]);
+        assert!(w.contains("children under Hut,") && w.contains("gate world push hut puts it in the copy") && !w.contains("nothing to do"), "{w}");
     }
 
     /// `gate world assets`'s creator: the flag, else the project's, else the place's owner from the

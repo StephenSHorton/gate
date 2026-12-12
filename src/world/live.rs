@@ -123,7 +123,7 @@ pub struct LiveFound {
     pub refs: Vec<OutRef>,
     /// Joints to parts outside the unit (`units/<id>.joints.json`): serialization drops them.
     pub joints: Vec<Joint>,
-    /// Content made in that Studio and never uploaded (`[{path, class, property, kind}]`): it is
+    /// Content made in that Studio and never uploaded (`[{path, gid?, class, property, kind}]`): it is
     /// empty in `bytes`, so nobody may take them for what the place holds without a word.
     pub unuploaded: Vec<Value>,
     /// The plugin's answer as it came (for fields a caller wants that this type doesn't name).

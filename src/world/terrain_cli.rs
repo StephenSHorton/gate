@@ -499,23 +499,25 @@ pub fn status(port: u16, copy: Option<&str>, files: &Files, boxes: &[BoxId]) -> 
     Ok(json!({"boxes": out, "slots": slots}))
 }
 
-/// What a terrain status means, in words.
-pub fn status_words(s: &str) -> &'static str {
+/// What a terrain status means, in words; `sel` is what its commands take (`terrain:<box>`, or
+/// `terrain` for the slots): a bare one takes every unit too.
+fn status_words(sel: &str, s: &str) -> String {
     match s {
-        "clean" => "clean: the copy holds the file's voxels",
-        "ahead" => "the file changed (merge, checkout) and the copy didn't: gate world push",
-        "editedInCopy" => "edited in the copy since the last pull or push: gate world pull",
-        "differs" => "the copy and the file differ: pull what you built, or push the file",
-        "copyOnly" => "the copy has slots that slots.json doesn't (a push leaves them): gate world pull takes them",
-        "notPulled" => "no file yet: gate world pull",
-        _ => "no copy (gate copy new)",
+        "clean" => "clean: the copy holds the file's voxels".into(),
+        "ahead" => format!("the file changed (merge, checkout) and the copy didn't: gate world push {sel}"),
+        "editedInCopy" => format!("edited in the copy since the last pull or push: gate world pull {sel}"),
+        "differs" => "the copy and the file differ: pull what you built, or push the file".into(),
+        "copyOnly" => format!("the copy has slots that slots.json doesn't (a push leaves them): gate world pull {sel} takes them"),
+        "notPulled" => format!("no file yet: gate world pull {sel}"),
+        _ => "no copy (gate copy new)".into(),
     }
 }
 
 pub fn status_text(t: &Value) -> String {
     let mut out = String::new();
     for b in t["boxes"].as_array().into_iter().flatten() {
-        out.push_str(&format!("terrain {}: {}\n", b["id"].as_str().unwrap_or("?"), status_words(b["state"].as_str().unwrap_or(""))));
+        let id = b["id"].as_str().unwrap_or("?");
+        out.push_str(&format!("terrain {id}: {}\n", status_words(&format!("terrain:{id}"), b["state"].as_str().unwrap_or(""))));
         for c in b["changes"].as_array().into_iter().flatten().take(20) {
             out.push_str(&format!("  {}\n", c.as_str().unwrap_or("")));
         }
@@ -524,7 +526,7 @@ pub fn status_text(t: &Value) -> String {
         out.push_str(&format!("terrain: {e}\n"));
     }
     if let Some(s) = t["slots"]["state"].as_str() {
-        out.push_str(&format!("terrain slots: {}\n", status_words(s)));
+        out.push_str(&format!("terrain slots: {}\n", status_words("terrain", s)));
         for c in t["slots"]["changes"].as_array().into_iter().flatten() {
             out.push_str(&format!("  {}\n", c.as_str().unwrap_or("")));
         }
