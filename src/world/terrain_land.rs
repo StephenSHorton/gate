@@ -1296,7 +1296,7 @@ fn merge_box(c: &Ctx, mut it: Item, (base, ours, live): (&Vox, &Vox, &Vox), live
                 k => format!("; {k} of them are empty in main where the place only repainted them (paint over main's cut)"),
             };
             let painted = if used.is_empty() { String::new() } else { format!(", painted with {}", used.join(", ")) };
-            it.v["written"] = json!(m.write.len());
+            it.v["toWrite"] = json!(m.write.len());
             it.v["state"] = json!("refused");
             it.v["error"] = json!(format!(
                 "terrain box {id}: {n} voxel(s) were changed both in main and in the shared place since it last landed ({from}), in studs ({}, {}, {}) to ({}, {}, {}) (voxels ({}, {}, {}) to ({}, {}, {}) of the box){painted}{repainted}. The other {} voxel(s) live changed and the {} main changed would merge. Ask who painted it. If theirs is right, with their yes: gate world adopt terrain:{id} --shared takes the place's box into git, then redo main's change on top of it in a copy and land. If main's is right in those voxels, with their yes: gate land --take-ours terrain:{id} (main's voxels there, the place's other paint kept), or gate land --replace terrain:{id} (main's whole box)",
@@ -1310,8 +1310,12 @@ fn merge_box(c: &Ctx, mut it: Item, (base, ours, live): (&Vox, &Vox, &Vox), live
         write.sort_unstable();
     }
     it.uses = merge::slots_in(ours, &write).into_iter().collect();
-    it.kept_uses = merge::slots_in(live, &m.kept).into_iter().collect();
-    it.v["written"] = json!(write.len());
+    // only kept paint main's file doesn't have holds a slot's look: a kept voxel live changed
+    // only in occupancy (a sculpt) is main's slot too, so main's slot change is meant for it, as
+    // `painted` counts boxes outside the plan
+    let unknown: Vec<usize> = m.kept.iter().copied().filter(|&i| live.material[i] != ours.material[i]).collect();
+    it.kept_uses = merge::slots_in(live, &unknown).into_iter().collect();
+    it.v["toWrite"] = json!(write.len());
     if let Some(why) = it.uses.iter().find_map(|n| slots.refuses_box(c, &id, *n)) {
         it.v["state"] = json!("refused");
         it.v["error"] = json!(why);
@@ -1346,6 +1350,14 @@ pub fn unclean(state: Option<&str>) -> bool {
     matches!(state, Some("refused" | "notApplied" | "unstamped" | "contended" | "unknown"))
 }
 
+/// A merge's planned count (`toWrite`) becomes `written` once the shared place was written.
+/// Boxes refused, planned, not applied or of unknown fate keep `toWrite`.
+fn wrote(v: &mut Value) {
+    if let Some(n) = v.as_object_mut().unwrap().remove("toWrite") {
+        v["written"] = n;
+    }
+}
+
 /// A planned box that wasn't written, or may not have been.
 fn fail(v: &mut Value, state: &str, why: String) {
     v["state"] = json!(state);
@@ -1374,6 +1386,7 @@ pub fn write(c: &Ctx, plan: Plan, stamps: &Stamps, blocked: Option<String>) -> O
                 i.v["state"] = json!("landed");
                 i.v["merged"] = json!(true);
                 i.v.as_object_mut().unwrap().remove("action");
+                wrote(&mut i.v);
             }
         }
     }
@@ -1656,6 +1669,7 @@ fn paste_all(c: &Ctx, items: &mut [Item], slots: &[Slot], out: &mut Outcome) {
             let r = result_for(&rs, &id).cloned().unwrap_or(Value::Null);
             if let Some(e) = r["error"].as_str() {
                 if r["written"] == true {
+                    wrote(&mut i.v);
                     fail(&mut i.v, "unstamped", format!("{e}. The box was written but isn't stamped (its old stamp stays); land again: if it holds main's voxels it is just stamped"));
                 } else {
                     fail(&mut i.v, "notApplied", e.to_string());
@@ -1673,6 +1687,7 @@ fn paste_all(c: &Ctx, items: &mut [Item], slots: &[Slot], out: &mut Outcome) {
                     i.v["merged"] = json!(true);
                 }
                 i.v.as_object_mut().unwrap().remove("action");
+                wrote(&mut i.v);
                 // the stamp's `.vox` is main's (the next land's base), its `live` the read-back:
                 // live paint the merge kept stays live paint main didn't change
                 let s = stamp(c, i, after);
@@ -1690,6 +1705,7 @@ fn paste_all(c: &Ctx, items: &mut [Item], slots: &[Slot], out: &mut Outcome) {
                 _ => "what changed didn't arrive".into(),
             };
             let did = if merged.is_some() { "merged" } else { "pasted" };
+            wrote(&mut i.v);
             fail(&mut i.v, "contended", format!(
                 "terrain box {id} was {did}, then changed in the shared place before gate read it back ({words}): someone painted it while the land ran. It isn't stamped, so the next land merges it again (or refuses voxels both changed, with their bounds). Ask who painted it, then with their yes: gate world adopt terrain:{id} --shared keeps what is there, gate land --replace terrain:{id} puts main's back"
             ));

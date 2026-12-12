@@ -6710,7 +6710,9 @@ fn terrain_road_in_copy_and_live_grass_both_survive() {
     w.paint_live(grass_hill);
     let (code, v, _) = w.land(&["--dry-run"]);
     let b = lbox(&v, "0_0_0");
-    assert_eq!((code, b["state"].as_str(), b["action"].as_str(), b["written"].as_u64(), b["kept"].as_u64()), (0, Some("planned"), Some("merge"), Some(32), Some(64)), "{v}");
+    assert_eq!((code, b["state"].as_str(), b["action"].as_str(), b["toWrite"].as_u64(), b["written"].as_u64(), b["kept"].as_u64()), (0, Some("planned"), Some("merge"), Some(32), None, Some(64)), "{v}");
+    let (code, out, err) = w.land_text(&["--dry-run"]);
+    assert!(code == 0 && out.contains("terrain 0_0_0: planned (merge: 32 voxel(s) of main's to write, 64 painted live kept)"), "{out} {err}");
     assert!(w.wrote().is_empty());
     let (code, v, text) = w.land(&[]);
     let b = lbox(&v, "0_0_0");
@@ -6759,7 +6761,8 @@ fn terrain_same_voxel_both_changed_refuses_with_bounds() {
         assert_eq!((c["count"].as_u64(), c["oursEmptyLiveRepainted"].as_u64()), (Some(64), Some(64)), "{v}");
         assert_eq!((&c["bounds"], &c["voxels"]), (&json!({"min": [80, 0, 40], "max": [96, 16, 56]}), &json!({"min": [20, 0, 10], "max": [23, 3, 13]})), "{v}");
         assert!(c["slots"].to_string().contains("slot 3 Rock"), "{v}");
-        assert_eq!((b["kept"].as_u64(), b["written"].as_u64()), (Some(8), Some(0)), "{v}");
+        // nothing was written: the count is only the plan's
+        assert_eq!((b["kept"].as_u64(), b["toWrite"].as_u64(), b["written"].as_u64()), (Some(8), Some(0), None), "{v}");
         let e = lerror(&v, "0_0_0");
         assert!(e.contains("64 voxel(s) were changed both in main and in the shared place") && e.contains("in studs (80, 0, 40) to (96, 16, 56)"), "{e}");
         assert!(e.contains("64 of them are empty in main where the place only repainted them") && e.contains("--take-ours terrain:0_0_0"), "{e}");
@@ -6773,6 +6776,49 @@ fn terrain_same_voxel_both_changed_refuses_with_bounds() {
     let (code, v, _) = w.land(&["--partial"]);
     assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (2, "refused", "landed"), "{v}");
     assert_eq!((w.live([0, 0, 0]), w.wrote()), (held, vec!["paste 1_0_0".to_string()]));
+}
+
+#[test]
+fn terrain_refused_merge_text_says_nothing_written() {
+    let w = TerrainLand::landed("tm-clash-text", sculpt);
+    w.wrote();
+    // main carves its tunnel and a pit; live painted the tunnel's voxels rock
+    w.change("tunnel and pit", |t| {
+        tunnel(t);
+        pit(t);
+    });
+    w.paint_live(|t| t.fill([20, 0, 10], [24, 4, 14], 3));
+    let (code, out, err) = w.land_text(&[]);
+    assert_eq!(code, 2, "{out} {err}");
+    assert!(out.contains("terrain 0_0_0: refused (merge: 16 voxel(s) of main's to write, none written, 0 painted live kept, 64 changed on both sides)"), "{out} {err}");
+    assert!(!out.contains("of main's written") && w.wrote().is_empty(), "{out} {err}");
+}
+
+#[test]
+fn terrain_sculpted_kept_paint_takes_mains_slot_change() {
+    let w = TerrainLand::landed("tm-sculpt-slot", sculpt);
+    w.wrote();
+    // the person smooths the rock hill: its voxels stay slot 3, only their occupancy changes
+    w.paint_live(|t| {
+        for x in 8..12 {
+            for y in 4..8 {
+                for z in 8..12 {
+                    t.set([x, y, z], 3, 0.5, 0.0);
+                }
+            }
+        }
+    });
+    // main makes the rock slot mud and carves its tunnel in the same box
+    w.change("mud and tunnel", |t| {
+        t.slots.insert(3, slot_of("Mud", [0.4, 0.4, 0.4]));
+        tunnel(t);
+    });
+    let (code, v, _) = w.land(&[]);
+    let b = lbox(&v, "0_0_0");
+    assert_eq!((code, b["state"].as_str(), b["kept"].as_u64(), b["written"].as_u64(), lslots(&v)["state"].as_str()), (0, Some("landed"), Some(64), Some(64), Some("landed")), "{v}");
+    // a repurpose is set after the boxes that keep paint landed
+    assert_eq!(w.wrote(), ["merge 0_0_0 64", "slot 3"]);
+    assert_eq!(w.live_slot(3)["material"], "Mud");
 }
 
 #[test]
@@ -6851,6 +6897,7 @@ fn terrain_live_paint_after_plan_aborts_box() {
     let (code, v, _) = w.land(&[]);
     assert_eq!((code, lstate(&v, "0_0_0").as_str()), (2, "notApplied"), "{v}");
     assert!(lerror(&v, "0_0_0").contains("put back as it was"), "{v}");
+    assert_eq!((lbox(&v, "0_0_0")["toWrite"].as_u64(), lbox(&v, "0_0_0")["written"].as_u64()), (Some(64), None), "{v}");
     assert_eq!(w.live([0, 0, 0]), held);
     assert_eq!(tstamp(&w.attrs, "0_0_0"), stamp);
     // the next land merges the person's 9 voxels with main's tunnel
