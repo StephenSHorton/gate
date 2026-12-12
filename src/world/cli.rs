@@ -1745,7 +1745,10 @@ pub fn assets(ctx: &Ctx, ids: &[String], creator: Option<super::assets::Creator>
                     if !p.iter().any(|u| u["state"] == "failed") {
                         world.save_units(&decls)?;
                     }
-                    for u in &touched {
+                    // (a refused or failed pull left the file as it was: there the copy's paths may
+                    // name other instances, so those entries wait for the next pull)
+                    let written = |id: &str| p.iter().any(|x| x["id"] == id && matches!(x["state"].as_str(), Some("pulled" | "unchanged")));
+                    for u in touched.iter().filter(|u| written(&u.id)) {
                         if let Some((_, t)) = read_tree(&world.unit_file(&u.id))? {
                             file.fill_gids(&u.id, &t);
                         }

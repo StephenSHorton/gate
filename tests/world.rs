@@ -8448,6 +8448,47 @@ fn world_assets_tells_same_named_meshes_apart() {
     assert_eq!(copy.lock().unwrap().asset_calls.len(), 4, "nothing uploaded twice");
 }
 
+/// A pull refused after the uploads (one failed) leaves the unit's old file, where the copy's
+/// paths name other instances: no entry takes a GateId from it, and none loses its own.
+#[test]
+fn world_assets_fills_gate_ids_only_from_a_file_the_pull_wrote() {
+    use rbx_dom_weak::types::Content;
+    let home = temp_home("assets-stale");
+    let (repo, r, copy, _pa) = many_meshes_hut_named(&home, 2, |_| "Rock".into());
+    let entries = || -> Vec<Value> {
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+        file["assets"].as_array().unwrap().clone()
+    };
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, v["pulled"][0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    let second = entries().into_iter().find(|a| a["path"] == "Hut.Rock[2]").unwrap();
+    assert!(second["gid"].is_string(), "{second}");
+    // the first rock goes, a new one comes last (so it is Rock[2] now), and another mesh fails
+    {
+        let mut p = copy.lock().unwrap();
+        let hut = p.at("Workspace.Hut");
+        let first = p.dom.get_by_ref(hut).unwrap().children().iter().copied().find(|c| p.dom.get_by_ref(*c).unwrap().name == "Rock").unwrap();
+        p.dom.destroy(first);
+        for name in ["Rock", "Bad"] {
+            let m = p.dom.insert(hut, InstanceBuilder::new("MeshPart").with_name(name).with_property("Anchored", true).with_property("MeshContent", Content::none()));
+            p.editable.insert(m, "MeshContent".into());
+        }
+        p.fail_uploads.insert("Hut.Bad".into());
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, v["pulled"][0]["state"].as_str()), (2, Some("refused")), "{v}");
+    let list = entries();
+    assert!(list.contains(&second), "the second rock's entry is gone: {list:?}");
+    assert!(list.iter().any(|a| a["path"] == "Hut.Rock[2]" && a["gid"].is_null()), "the new rock has another's GateId: {list:?}");
+    // the rest uploaded and pulled: each its own
+    copy.lock().unwrap().fail_uploads.clear();
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, v["pulled"][0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    let list = entries();
+    assert!(list.contains(&second) && list.iter().all(|a| a["gid"].is_string()), "{list:?}");
+    assert_eq!(list.iter().map(|a| a["gid"].to_string()).collect::<BTreeSet<_>>().len(), list.len(), "{list:?}");
+}
+
 /// A copy whose plugin can't upload: the first job's refusal is the command's error (exit 1),
 /// not a unit list.
 #[test]
