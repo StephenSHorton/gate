@@ -12,7 +12,8 @@
 //!    its file are never written.
 //! 3. In the run-mode DataModel (a throwaway clone) the plugin reads the test project's modules
 //!    from `GET /gate/test/files` ([`modules`]: specs, Jest, the RuntimeLib#3011 patch and the
-//!    `jest.config` stubs), puts what differs there, runs Jest and posts the result.
+//!    `jest.config` stubs), puts what differs there, takes out modules gate delivered that the
+//!    build no longer has, runs Jest and posts the result.
 //! 4. The run is `done` once the edit plugin says run mode ended. Serve never stops or kills
 //!    the copy, whatever happened: at `--timeout` the run-mode side ends itself.
 //!
@@ -25,6 +26,7 @@ use crate::server::{same_file, Gate, Target};
 use crate::studios::{Hold, Studios};
 use crate::testrun::{self, Request, Run, Runs};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,14 +42,24 @@ const BACK_WAIT: Duration = Duration::from_secs(30);
 
 /// What the run-mode DataModel must hold for the tests: every ModuleScript of the prepared test
 /// project (`testrun::prepare`), parents first. Scripts are left out: the copy's own run already.
-pub fn modules(d: &Desired) -> Value {
+/// And what it must not: under `mounts` (the `$path`s of both projects) the plugin takes out every
+/// module gate delivered (stamped) that is neither in `files` nor in `also`, the modules only the
+/// copy's project has. So code deleted on disk but not pushed yet fails as in plain `gate test`.
+pub fn modules(d: &Desired, copy: Option<&Desired>) -> Value {
     let list: Vec<Value> = d
         .insts
         .iter()
         .filter(|(_, i)| i.class == "ModuleScript")
         .filter_map(|(p, i)| Some(json!({"path": p, "source": i.source.as_ref()?})))
         .collect();
-    json!({"files": list})
+    let also: Vec<&Vec<String>> = copy
+        .iter()
+        .flat_map(|c| &c.insts)
+        .filter(|(p, i)| i.class == "ModuleScript" && !d.insts.contains_key(*p))
+        .map(|(p, _)| p)
+        .collect();
+    let mounts: BTreeSet<&Vec<String>> = d.mounts.iter().chain(copy.iter().flat_map(|c| &c.mounts)).collect();
+    json!({"files": list, "also": also, "mounts": mounts})
 }
 
 /// What the test project delivers besides ModuleScripts that the copy's project doesn't: those
@@ -154,13 +166,14 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
         Ok(d) => d,
         Err(e) => return no(400, e),
     };
-    let warnings: Vec<String> = entry.project.as_deref().and_then(|p| crate::project::load(p).ok()).and_then(|c| left_out(&desired, &c)).into_iter().collect();
+    let copys = entry.project.as_deref().and_then(|p| crate::project::load(p).ok());
+    let warnings: Vec<String> = copys.as_ref().and_then(|c| left_out(&desired, c)).into_iter().collect();
 
     let id = runs.next_copy_run();
     let mut run = Run::new(&id, &req.project);
     run.copy = Some(copy.clone());
     run.warnings = warnings;
-    run.files = Some(Arc::new(modules(&desired).to_string()));
+    run.files = Some(Arc::new(modules(&desired, copys.as_ref()).to_string()));
     run.state = "running";
     let mut op = testrun::op(&req, &run);
     op["copy"] = json!(copy);
@@ -300,10 +313,16 @@ mod tests {
         assert_eq!(left_out(&t, &c), None);
         put(&mut t, "ReplicatedStorage/TS/a.spec", "ModuleScript", Some("spec"));
         put(&mut t, "ReplicatedStorage/TS/sample", "StringValue", None);
-        assert_eq!(
-            modules(&t),
-            json!({"files": [{"path": ["ReplicatedStorage", "TS", "a"], "source": "return 1"}, {"path": ["ReplicatedStorage", "TS", "a.spec"], "source": "spec"}]})
-        );
+        // a module only the copy's project maps stays; one that is something else in the test
+        // project now doesn't
+        put(&mut c, "ServerStorage/Tools/t", "ModuleScript", Some("t"));
+        put(&mut c, "ReplicatedStorage/TS/split", "ModuleScript", Some("old"));
+        put(&mut t, "ReplicatedStorage/TS/split", "Folder", None);
+        t.mounts = vec![vec!["ReplicatedStorage".into(), "TS".into()]];
+        c.mounts = vec![vec!["ReplicatedStorage".into(), "TS".into()], vec!["ServerStorage".into(), "Tools".into()]];
+        let files = json!([{"path": ["ReplicatedStorage", "TS", "a"], "source": "return 1"}, {"path": ["ReplicatedStorage", "TS", "a.spec"], "source": "spec"}]);
+        assert_eq!(modules(&t, Some(&c)), json!({"files": files, "also": [["ServerStorage", "Tools", "t"]], "mounts": [["ReplicatedStorage", "TS"], ["ServerStorage", "Tools"]]}));
+        assert_eq!(modules(&t, None), json!({"files": files, "also": [], "mounts": [["ReplicatedStorage", "TS"]]}));
         assert!(left_out(&t, &c).unwrap().contains("ReplicatedStorage/TS/sample"));
     }
 }

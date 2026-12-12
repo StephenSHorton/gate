@@ -721,6 +721,9 @@ fn copy_tests_run_in_the_agents_copy_and_leave_it_as_it_was() {
     source("ReplicatedStorage/TS/ecs/spin.spec");
     source("ServerScriptService/TS/data.spec");
     source("ReplicatedStorage/rbxts_include/node_modules/@rbxts/jest/src");
+    // and what the plugin needs to take out modules the build no longer has
+    assert!(files["mounts"].as_array().unwrap().contains(&json!(["ReplicatedStorage", "TS"])), "{}", files["mounts"]);
+    assert_eq!(files["also"], json!([]));
     rig.untouched();
     // the files are gone with the run
     let (id, nonce) = (op["id"].as_str().unwrap(), op["nonce"].as_str().unwrap());

@@ -7,6 +7,9 @@ local FILES = {
 	{ path = { "ReplicatedStorage", "TS", "a.spec" }, source = "return 'spec'" }, -- the copy has none
 	{ path = { "ReplicatedStorage", "TS", "jest.config" }, source = "return {}" },
 	{ path = { "ReplicatedStorage", "TS", "was_folder" }, source = "return 'mod'" },
+	{ path = { "ReplicatedStorage", "TS", "split", "part" }, source = "return 'part'" }, -- split.luau became split/
+	{ path = { "ReplicatedStorage", "TS", "big" }, source = "big new " .. string.rep("x", 200000) },
+	{ path = { "ReplicatedStorage", "TS", "bigger" }, source = "big made " .. string.rep("y", 200000) }, -- the copy has none
 	{ path = { "ReplicatedStorage", "inc", "RuntimeLib" }, source = "patched" },
 	{ path = { "ReplicatedStorage", "inc", "node_modules", "@rbxts", "jest", "src" }, source = "jest" },
 }
@@ -15,6 +18,18 @@ local ts = make("Folder", "TS", RS)
 make("ModuleScript", "a", ts, { Source = "return 'old'" })
 make("ModuleScript", "gone.spec", ts, { Source = "a spec the project no longer has" })
 make("ModuleScript", "kept", ts, { Source = "not in the project, not a spec" })
+make("ModuleScript", "big", ts, { Source = "old big" })
+-- modules gate delivered (stamped) that the build no longer has, pushed or not
+local function delivered(name, parent, source)
+	local m = make("ModuleScript", name, parent, { Source = source })
+	m:SetAttribute("GateHash", "h")
+	return m
+end
+delivered("deleted", ts, "stale deleted")
+delivered("also", ts, "only the copy's project has it")
+delivered("inside", delivered("split", ts, "stale split"), "stale inside")
+make("ModuleScript", "theirs", delivered("emptied", ts, "stale emptied"), { Source = "a person's, under it" })
+delivered("elsewhere", RS, "stamped, outside the project's mounts")
 make("ModuleScript", "child", make("Folder", "was_folder", ts), { Source = "c" })
 make("ModuleScript", "RuntimeLib", make("Folder", "inc", RS), { Source = "original" })
 game:GetService("ServerStorage"):SetAttribute("GateCopy", "a")
@@ -29,12 +44,21 @@ http._extra.RequestAsync = function(_, req)
 		return { Success = true, StatusCode = 200, Body = http:JSONEncode({ test = table.remove(OPS, 1) }) }
 	elseif string.match(path, "^test/files") then
 		table.insert(FETCHED, path)
-		return { Success = true, StatusCode = 200, Body = http:JSONEncode({ files = FILES }) }
+		return { Success = true, StatusCode = 200, Body = http:JSONEncode({ files = FILES, also = { { "ReplicatedStorage", "TS", "also" } }, mounts = { { "ReplicatedStorage", "TS" }, { "ReplicatedStorage", "not", "there" } } }) }
 	elseif path == "test/result" then
 		table.insert(RESULTS, http:JSONDecode(req.Body))
 		return { Success = true, StatusCode = 200, Body = '{"ok":true}' }
 	end
 	error("unexpected request " .. path)
+end
+-- as Studio: .Source takes less than 200000 characters, UpdateSourceAsync any number
+ON_SET = function(_, k, v)
+	if k == "Source" and #v >= 200000 then
+		error("Unable to assign property Source. Provided string length (" .. #v .. ") is greater than or equal to max length (200000)")
+	end
+end
+game:GetService("ScriptEditorService")._extra.UpdateSourceAsync = function(_, s, f)
+	s._props.Source = f(s.Source)
 end
 task.spawn = function(f, ...)
 	f(...)
@@ -54,7 +78,9 @@ require = function(m)
 	return {
 		runCLI = function(_, argv, projects)
 			RAN += 1
-			SEEN = { tree = SERIALIZE_TEXT(projects), runtime = RS.FindFirstChild(RS:FindFirstChild("inc"), "RuntimeLib").Source, argv = argv }
+			SEEN = { tree = SERIALIZE_TEXT(projects), runtime = RS:FindFirstChild("inc"):FindFirstChild("RuntimeLib").Source, argv = argv }
+			local split = RS:FindFirstChild("TS"):FindFirstChild("split")
+			SEEN.split, SEEN.elsewhere = split and split.ClassName, RS:FindFirstChild("elsewhere") ~= nil
 			return {
 				expect = function()
 					return { results = { numPassedTests = 3, numFailedTests = 0, numPendingTests = 0, numTodoTests = 0, numTotalTests = 3, numTotalTestSuites = 1, numFailedTestSuites = 0, testResults = {} } }
@@ -141,12 +167,13 @@ do
 	check(FETCHED[1] == "test/files?id=run-1&nonce=n", "run mode asks for its own run's files " .. tostring(FETCHED[1]))
 	check(REQUIRED == "jest" and SEEN ~= nil and SEEN.runtime == "patched", "Jest and the patched RuntimeLib are in run mode")
 	local tree = SEEN.tree
-	for _, want in { "return 'built'", "return 'spec'", "jest.config", "not in the project, not a spec", "return 'mod'" } do
+	for _, want in { "return 'built'", "return 'spec'", "jest.config", "not in the project, not a spec", "return 'mod'", "return 'part'", "big new ", "big made ", "only the copy's project has it", "a person's, under it" } do
 		check(string.find(tree, want, 1, true) ~= nil, "run mode holds " .. want)
 	end
-	for _, gone in { "return 'old'", "gone.spec" } do
+	for _, gone in { "return 'old'", "old big", "gone.spec", "stale " } do
 		check(string.find(tree, gone, 1, true) == nil, "run mode doesn't hold " .. gone)
 	end
+	check(SEEN.split == "Folder" and SEEN.elsewhere, "a module that became a folder is one; outside the mounts nothing goes")
 	check(string.find(tree, '"child"', 1, true) ~= nil, "a folder that became a module keeps its children")
 	check(SERIALIZE_TEXT({ RS }) == before, "the edit DataModel is unchanged")
 	check(#RESULTS == 2 and RESULTS[1].via == "run" and RESULTS[1].result.numPassed == 3 and RESULTS[2].via == "edit" and RESULTS[2].nonce == "n", "both sides report, run mode first")
@@ -177,22 +204,60 @@ do
 	check(RAN == ran and #FETCHED == 0 and string.find(RESULTS[1].result.error, "gate copy new --tests", 1, true) ~= nil, "loadstring off: the error names gate copy new --tests")
 end
 
--- 5. A play session that isn't a gate test: no tests.
+-- 5. A play session that isn't a gate test: no tests, however long it goes. Run mode whose state
+-- and args come late (past 10 s and 5 s): the run still starts, its time is up, and it ends.
 do
-	local ran = RAN
-	ARGS = nil
-	PLAYING = true
-	local clock, t = os.clock, 0
+	local ran, realWait, realOs, t = RAN, task.wait, os, 0
+	local onWait
 	os = setmetatable({ clock = function()
-		t += 1
 		return t
 	end }, { __index = os })
-	CopyTest.run("a")
+	task.wait = function(s)
+		t += s or 0
+		onWait()
+		return s or 0
+	end
+	ARGS, PLAYING = nil, true
+	onWait = function()
+		if t > 600 then
+			error("the play ended")
+		end
+	end
+	local ok, err = pcall(CopyTest.run, "a")
+	check(not ok and string.find(err, "the play ended", 1, true) ~= nil, "asks until the play ends " .. tostring(err))
 	ARGS = { gate = op("b") }
 	CopyTest.run("a")
-	PLAYING = false
 	check(RAN == ran, "an ordinary play, or another copy's args, runs nothing")
-	_ = clock
+
+	ARGS, PLAYING, ENDED, t = nil, false, nil, 0
+	table.clear(RESULTS)
+	onWait = function()
+		PLAYING = t > 12
+		if t > 30 then
+			ARGS = { gate = op("a") }
+			ARGS.gate.startedMs = -1000000 -- long ago (the fake clock says 0)
+		end
+		if t > 100 then
+			error("never took the args")
+		end
+	end
+	local realDelay, left = task.delay, nil
+	task.delay = function(s, f, ...)
+		left = s
+		f(...)
+	end
+	local before = {}
+	for _, c in RS:GetChildren() do
+		before[c] = c:Clone()
+	end
+	ok, err = pcall(CopyTest.run, "a")
+	for c, clone in before do -- this run wrote here: put the edit tree back
+		c.Parent = nil
+		clone.Parent = RS
+	end
+	task.delay = realDelay
+	check(ok and left == 0 and ENDED ~= nil and RESULTS[1] ~= nil and RESULTS[1].result.timedOut == true, "a run that starts late ends run mode at once " .. tostring(err))
+	ARGS, PLAYING, os, task.wait = nil, false, realOs, realWait
 end
 
 -- 6. A gate test place (plain gate test) runs as before: its own op, nothing fetched, no

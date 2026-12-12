@@ -191,7 +191,7 @@
 //!   plugin that can run tests in an agent's own copy). `POST /gate/test/copy` (CLI; the body of
 //!   `POST /gate/test` plus `copy`) starts such a run; that copy's session gets the `test` op with
 //!   `copy: <id>`, its run-mode side reads `GET /gate/test/files?id=&nonce=` -> `{files: [{path,
-//!   source}]}`, and `result` with `via: "edit"` says run mode ended. A plugin without the feature
+//!   source}], also: [path], mounts: [path]}`, and `result` with `via: "edit"` says run mode ended. A plugin without the feature
 //!   gets no such op (refused, 409); an older serve has no such route (404).
 //!
 //! Protocol 7 adds the event log, for the Gate panel in the real place's Studio:

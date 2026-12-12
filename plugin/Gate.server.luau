@@ -79,6 +79,12 @@ local ServerStorage = game:GetService("ServerStorage")
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local StudioTestService = game:GetService("StudioTestService")
 
+-- The git blob id of the text gate delivered, on every script it wrote.
+local STAMP = "GateHash"
+-- Studio refuses .Source assignments of this many characters or more; UpdateSourceAsync takes them
+-- (in run mode too, measured).
+local SOURCE_LIMIT = 200000
+
 -- gate test, run-mode side ---------------------------------------------------------------------
 
 local function gateTestArgs(): any
@@ -129,7 +135,7 @@ function CopyTest.mine(g: any, copyId: any): boolean
 	return g.copy == copyId
 end
 
-function CopyTest.fetch(g: any): { any }
+function CopyTest.fetch(g: any): any
 	local port = tonumber(plugin:GetSetting("GatePort")) or 34880
 	local res = HttpService:RequestAsync({
 		Url = "http://127.0.0.1:" .. port .. "/gate/test/files?id=" .. g.id .. "&nonce=" .. g.nonce,
@@ -138,14 +144,65 @@ function CopyTest.fetch(g: any): { any }
 	if not res.Success then
 		error("gate serve didn't hand over the test files: " .. tostring(res.Body))
 	end
-	return HttpService:JSONDecode(res.Body).files
+	return HttpService:JSONDecode(res.Body)
+end
+
+function CopyTest.write(module: any, source: string)
+	if #source < SOURCE_LIMIT then
+		module.Source = source
+		return
+	end
+	ScriptEditorService:UpdateSourceAsync(module, function(): string
+		return source
+	end)
+	if module.Source ~= source then
+		error("couldn't write the " .. #source .. "-character module " .. module.Name .. " into run mode")
+	end
+end
+
+-- Takes out the modules gate once delivered (stamped) at or under `inst` that `wanted` (path keys)
+-- no longer has, as a push would; one that still holds something becomes a Folder.
+function CopyTest.drop(inst: Instance, key: string, wanted: { [string]: boolean })
+	for _, c in inst:GetChildren() do
+		CopyTest.drop(c, key .. "\0" .. c.Name, wanted)
+	end
+	if wanted[key] or not inst:IsA("ModuleScript") or inst:GetAttribute(STAMP) == nil then
+		return
+	end
+	local children, parent = inst:GetChildren(), inst.Parent
+	inst.Parent = nil
+	if #children > 0 then
+		local folder = Instance.new("Folder")
+		folder.Name = inst.Name
+		for _, c in children do
+			c.Parent = folder
+		end
+		folder.Parent = parent
+	end
 end
 
 -- Makes the modules under this (run-mode) DataModel those of the test project: missing ones
--- made, different ones rewritten, and specs under the test roots it doesn't have taken out.
-function CopyTest.apply(g: any, files: { any })
+-- made, different ones rewritten, and taken out: those gate delivered that neither it nor the
+-- copy's project (`also`) has now, and any spec under the test roots it doesn't have.
+function CopyTest.apply(g: any, payload: any)
+	local wanted: { [string]: boolean } = {}
+	for _, f in payload.files do
+		wanted[table.concat(f.path, "\0")] = true
+	end
+	for _, path in payload.also do
+		wanted[table.concat(path, "\0")] = true
+	end
+	for _, path in payload.mounts do
+		local at: Instance? = game:GetService(path[1])
+		for i = 2, #path do
+			at = at and at:FindFirstChild(path[i])
+		end
+		if at then
+			CopyTest.drop(at, table.concat(path, "\0"), wanted)
+		end
+	end
 	local kept: { [Instance]: boolean } = {}
-	for n, f in files do
+	for n, f in payload.files do
 		local parent: Instance = game:GetService(f.path[1])
 		for i = 2, #f.path - 1 do
 			local child = parent:FindFirstChild(f.path[i])
@@ -160,12 +217,12 @@ function CopyTest.apply(g: any, files: { any })
 		local current: any = parent:FindFirstChild(name)
 		if current and current:IsA("ModuleScript") then
 			if current.Source ~= f.source then
-				current.Source = f.source
+				CopyTest.write(current, f.source)
 			end
 		else
 			local made: any = Instance.new("ModuleScript")
 			made.Name = name
-			made.Source = f.source
+			CopyTest.write(made, f.source)
 			if current then
 				for _, c in current:GetChildren() do
 					c.Parent = made
@@ -296,10 +353,14 @@ local function runGateTest(g: any)
 end
 
 -- Waits for run mode and its args, and runs the tests gate serve asked for here, if any.
--- Asking costs nothing in a play session of the person's or the agent's: it has no such args.
+-- In a test place it gives up after a while (serve kills that Studio). In an agent's copy nobody
+-- else ends run mode, so it keeps asking until this DataModel goes away: a run that starts past
+-- its --timeout ends at once. Asking costs nothing in a play session of the person's or the
+-- agent's: it has no such args.
 function CopyTest.run(copyId: string)
+	local patient = string.match(copyId, "^test%-") == nil
 	local runningBy = os.clock() + 10
-	while not RunService:IsRunning() and os.clock() < runningBy do
+	while not RunService:IsRunning() and (patient or os.clock() < runningBy) do
 		task.wait(0.05)
 	end
 	if not (RunService:IsRunning() and RunService:IsServer()) then
@@ -307,8 +368,8 @@ function CopyTest.run(copyId: string)
 	end
 	local args = gateTestArgs()
 	local deadline = os.clock() + 5
-	while args == nil and os.clock() < deadline do
-		task.wait(0.1)
+	while args == nil and (patient or os.clock() < deadline) do
+		task.wait(if os.clock() < deadline then 0.1 else 1)
 		args = gateTestArgs()
 	end
 	if args and CopyTest.mine(args, copyId) then
@@ -350,7 +411,6 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 end
 
 local PROTOCOL = 11
-local STAMP = "GateHash"
 -- `<repoId>:<sha>` of the gate land that last wrote a script (protocol 9, world design Layer 3).
 -- Only lands set it; serve refuses a land over a script another land wrote from history it lacks.
 local LAND_STAMP = "GateLand"
@@ -361,8 +421,6 @@ local PROPS = "GateProps"
 -- On a delivered model's root, and on a LocalizationTable whose entries gate set: {blob, fp}
 -- (protocol 11). Gate's own attributes, like the ones above.
 local MODEL, TABLE = "GateModel", "GateTable"
--- Studio refuses .Source assignments of this many characters or more; UpdateSourceAsync takes them.
-local SOURCE_LIMIT = 200000
 local POLL_SECONDS = 0.5
 local PORT = tonumber(plugin:GetSetting("GatePort")) or 34880
 local BASE = "http://127.0.0.1:" .. PORT .. "/gate/"
