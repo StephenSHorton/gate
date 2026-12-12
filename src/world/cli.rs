@@ -9,7 +9,7 @@
 //! `gate world pull <unit> --from shared` ([`pull_shared`], ids for hand-added parts only).
 
 use super::diff::{changes, plan};
-use super::files::{id_from_path, overlapping, split_path, valid_unit_id, OutRef, UnitDecl, World};
+use super::files::{coord_retired, id_from_path, overlapping, split_path, valid_unit_id, OutRef, UnitDecl, World};
 use super::ids::base_nodes;
 use super::text::dump;
 use super::tree::Tree;
@@ -223,7 +223,7 @@ pub fn copy_for(ctx: &Ctx) -> Result<String, String> {
     if let Some(c) = &ctx.copy {
         return Ok(c.clone());
     }
-    let none = "this worktree has no copy. World commands work in your copy: `gate copy new --id <card>` and `gate studio up <card>` first (or pass --copy <id>). The shared place takes world edits through gate land once it carries world (W4); until then through Coord in the shared Studio";
+    let none = "this worktree has no copy. World commands work in your copy: `gate copy new --id <card>` and `gate studio up <card>` first (or pass --copy <id>). The shared place takes world edits through gate land once it carries world (W4); until then through Coord in the shared Studio, unless the place retired Coord (`gate world coord`)";
     let (Some(top), _) = crate::copies::worktree_of(&ctx.cwd) else { return Err(none.into()) };
     let reg = crate::copies::Copies::open()?.load()?;
     let norm = |p: &Path| crate::server::canonical(p).unwrap_or(p.to_path_buf()).to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
@@ -1257,6 +1257,32 @@ pub(crate) fn op_words(o: &Value) -> String {
 // status, diff, textconv
 
 /// `gate world status [unit...]`: per unit, the worktree file against the copy.
+/// What `coord_retired` says about `project` (the project file must exist); Ok((retired, warning)).
+fn coord_of(project: &Path) -> Result<(bool, Option<String>), String> {
+    let text = std::fs::read_to_string(project).map_err(|e| format!("project file {}: {e}. Run in the project folder or pass --project <file>", project.display()))?;
+    coord_retired(&text, &project.display().to_string())
+}
+
+/// `gate world coord`: whether this place has retired Coord for world edits (`"gate":
+/// {"coordRetired": true}` in the project file). Reads only the project file: no copy, no serve.
+pub fn coord(ctx: &Ctx) -> Out {
+    let (retired, warning) = match coord_of(&ctx.project) {
+        Ok(r) => r,
+        Err(e) => return Out::err(1, e),
+    };
+    let mut text = if retired {
+        "Coord is retired for world edits in this place: build in your copy as units, terrain boxes or service values and land them, with no Coord claims. What gate doesn't carry yet (terrain outside declared boxes, service values the project doesn't name) still goes live under Coord claims, with the person's yes, and so does a hot-fix they say yes to\n".to_string()
+    } else {
+        "Coord still guards live world edits in this place: world outside units, terrain boxes and service values is edited live in the shared place under Coord claims\n".to_string()
+    };
+    let mut v = json!({"project": ctx.project.display().to_string(), "coordRetired": retired, "exitCode": 0});
+    if let Some(w) = warning {
+        text.push_str(&format!("WARNING: {w}\n"));
+        v["warnings"] = json!([w]);
+    }
+    Out { code: 0, v, text }
+}
+
 pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
     let run = || -> Result<Out, String> {
         let (world, decls) = world_of(ctx)?;
@@ -1326,7 +1352,13 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
                 text.push_str(&format!("  {}\n", c.as_str().unwrap_or("")));
             }
         }
-        let mut v = json!({"copy": copy, "units": units, "exitCode": 0});
+        let mut warnings = p.warnings.clone();
+        let (retired, coord_warning) = coord_of(&world.project)?;
+        warnings.extend(coord_warning);
+        if retired {
+            text.push_str("Coord retired here (gate.coordRetired): world edits land through gate, no Coord claims (except what gate doesn't carry yet and hot-fixes: gate world coord)\n");
+        }
+        let mut v = json!({"copy": copy, "units": units, "coordRetired": retired, "exitCode": 0});
         let mut code = 0;
         if !p.boxes.is_empty() {
             let (t, _) = terrain_half(!picked.is_empty(), super::terrain_cli::status(ctx.port, copy.as_deref(), &p.terrain, &p.boxes).map(|t| (t, vec![])))?;
@@ -1337,9 +1369,9 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
             text.push_str(&super::terrain_cli::status_text(&t));
             v["terrain"] = t;
         }
-        if !p.warnings.is_empty() {
-            text.push_str(&p.warnings.iter().map(|w| format!("WARNING: {w}\n")).collect::<String>());
-            v["warnings"] = json!(p.warnings);
+        if !warnings.is_empty() {
+            text.push_str(&warnings.iter().map(|w| format!("WARNING: {w}\n")).collect::<String>());
+            v["warnings"] = json!(warnings);
         }
         Ok(Out { code, v, text })
     };

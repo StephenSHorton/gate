@@ -1,6 +1,6 @@
 ---
 name: roblox-gate
-description: The one skill for Roblox Studio work (any card or task that uses Studio MCP or edits a Roblox place, alone or alongside other agents). Code is edited in git, pushed and playtested in your own hidden copy of the place through gate, and reaches the shared Team Create place only through `gate land`; live world edits in the shared place go under Coord claims. Use before the first gate command or Studio MCP call of any such card, and as the lead before starting several. A place without gate gets gate set up first (ask the lead).
+description: The one skill for Roblox Studio work (any card or task that uses Studio MCP or edits a Roblox place, alone or alongside other agents). Code is edited in git, pushed and playtested in your own hidden copy of the place through gate, and reaches the shared Team Create place only through `gate land`; live world edits in the shared place go under Coord claims, unless the place retired Coord (`gate world coord`). Use before the first gate command or Studio MCP call of any such card, and as the lead before starting several. A place without gate gets gate set up first (ask the lead).
 ---
 
 # Working on a gate place
@@ -10,14 +10,14 @@ One Team Create place, the **shared place**, is where everything merges. You don
 - **your branch**, in its own git worktree: all code, edited as files.
 - **your copy**: a local `.rbxl` of the shared place (`gate-<card>.rbxl`), opened by a hidden Studio that `gate serve` starts on its own desktop. You push into it, playtest in it and break it freely. Nobody else sees it, and nothing in it reaches the shared place.
 
-Code reaches the shared place only through `main` and `gate land`. So do **world units** (models and buildings built in your copy and kept in git) and **terrain boxes** (see "World"). Service values the project names (`"Lighting": {"$properties": {"ClockTime": 14.5}}`) land with the code too (see "World"). Other world edits (terrain outside declared boxes, lighting the project doesn't name, anything not in a unit) are still made live in the shared place under Coord claims (see "World edits").
+Code reaches the shared place only through `main` and `gate land`. So do **world units** (models and buildings built in your copy and kept in git) and **terrain boxes** (see "World"). Service values the project names (`"Lighting": {"$properties": {"ClockTime": 14.5}}`) land with the code too (see "World"). Other world edits (terrain outside declared boxes, lighting the project doesn't name, anything not in a unit) are still made live in the shared place under Coord claims (see "World edits"), unless the place retired Coord: run `gate world coord` once per card before any live world edit (see "Places that retired Coord").
 
 Throughout this skill:
 - "your card" is your Hearth card ref (for example `boxes#7`); `<card>` is its id form for gate (`boxes-7`: lowercase letters, digits and `-`)
 - "you" is your session name
 - "the person" is whoever owns the place (Stephen on his PC)
 
-**Without Hearth** (you work alone, or a person runs their agents by hand): "your card" is a short task id you pick (`fix-door`), and blockers, questions and the hand-in go straight to the person. The Hearth steps (card threads, `hand_in`, `take_resource`, `p_machine`/`p_held`, the play lock) don't apply: finish by landing and `gate copy rm`, and don't play the shared place. Coord claims matter only for live edits in a shared place that has `ServerStorage.AgentTools`. "For the lead" applies when you start several agents yourself.
+**Without Hearth** (you work alone, or a person runs their agents by hand): "your card" is a short task id you pick (`fix-door`), and blockers, questions and the hand-in go straight to the person. The Hearth steps (card threads, `hand_in`, `take_resource`, `p_machine`/`p_held`, the play lock) don't apply: finish by landing and `gate copy rm`, and don't play the shared place. Coord claims matter only for live edits in a shared place that has `ServerStorage.AgentTools` and hasn't retired Coord (`gate world coord`). "For the lead" applies when you start several agents yourself.
 
 This is the only Roblox skill. A place without gate (no project file with `servePlaceIds`) gets gate set up first ("Setting up a new place for gate"): ask the lead, and don't work in its Studio until then.
 
@@ -200,7 +200,7 @@ git worktree remove ../<repo>-<card>     # when the card's work is merged and la
 
 `gate copy list` marks left-over copies `stale` (down with their worktree gone, or a `gate test` place whose run ended, which only a running serve can tell); `gate copy prune` removes all of them. Prune only removes stale ones, so it never touches a copy in use.
 
-- Release any Coord claims you took in the shared place (`Coord.release(card)` returns the cards waiting; name them in your hand-in), and the play lock if you hold it.
+- Release any Coord claims you took in the shared place (none in a place that retired Coord; `Coord.release(card)` returns the cards waiting; name them in your hand-in), and the play lock if you hold it.
 - Follow-up cards you create are pinned to the PC that runs `gate serve` (`p_machine`) and held (`p_held`) unless the lead said to start them: the board starts cards on its own.
 - Hand in the commit with `hand_in`:
   - `what_changed`: files and systems changed, every **Interface** you added (below), and any world paths you changed live
@@ -256,7 +256,9 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 
 **Terrain inside a declared box is not a live edit:** sculpt it in your copy and land it. Painted live, the next land of that box keeps the paint beside your change; where both changed the same voxels it refuses until the person says whose is right (with their yes, `gate world adopt terrain:<box> --shared` takes it into git).
 
-**Outside units, the shared place's world still goes live**: make the change **live in the shared place** (its `studio_id`) under Coord claims, as before. Keep those edits as small and as few as you can:
+**Check first: `gate world coord`** (or `coordRetired` in `gate world status --json`). It reads only the project file. When it says Coord is retired, follow "Places that retired Coord" below instead of this section's live edits and Coord claims.
+
+**Outside units, the shared place's world still goes live** (in a place that hasn't retired Coord): make the change **live in the shared place** (its `studio_id`) under Coord claims, as before. Keep those edits as small and as few as you can:
 
 - **Generated content stays code:** builder code in git (`tools/*.luau`). Run it in your copy to try it and lint it, then in the shared place under a claim to land it. It checks `Coord.mayEdit` at the top, rebuilds only paths you hold, and is safe to re-run.
 - **A world change shows up in a copy** only after the shared place's next autosave (about 4 minutes): then `gate copy refresh <card>` rebuilds your copy from that save and restarts its Studio, and the first push on connect puts your branch back (pick the new `studio_id`). World edits made only in your copy are lost: `gate world pull` them first. It refuses while the copy plays, runs a multiplayer test or a push into it runs; "already has the newest save" means the autosave hasn't happened yet.
@@ -265,6 +267,16 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 - **Never rebuild, move or delete anything outside your claim,** even to tidy. **Never run a generator** that rebuilds shared content (on Boxes Inc, `ServerStorage.PlotTools.BuildPlots`); placing into your own claimed folder is fine.
 - **Shared parent folders** (`Workspace.Gym.Exhibits` and the like) are nobody's: find-or-create in one `execute_luau` call (`FindFirstChild`, create only if missing; one call can't be interrupted, so two agents can't both create it). Never delete, rename or rebuild one; only your own child of it is yours.
 - **While someone plays the shared place, its Edit datamodel is unreachable**, Coord included. An edit or Coord call failing with "not available in Play mode" wrote nothing: wait until `get_studio_state` shows Edit, re-read what you were changing, and redo it. If play keeps cutting off your edit, ask the lock holder in their card thread for a gap before their next play. (`Coord.editWindow` binds only Coord's own lock, which nobody takes now.) If nothing else is left to do while you wait for Edit or for a held path, end your turn with Hearth's wait (on the holder's card, or a date a few minutes ahead); never sleep or poll.
+
+### Places that retired Coord
+
+A place retires Coord for world edits with `"gate": {"world": "world", "coordRetired": true}` in its project file (one place at a time, Test Gate first, each with the person's yes). The switch is the project's: a project serving several places (`servePlaceIds`) retires Coord in all of them. `gate world coord` says whether the place you work in has (exit 0 either way; `coordRetired` in `--json`). In a retired place:
+
+- **Take no Coord claims and make no live world edits** for anything gate carries. Every such world change is a unit, a terrain box or a service value: build it in your copy, `gate world pull`, commit, merge to `main`, `gate land`. Something not yet in a unit (an exhibit, a building) gets one: `gate world add <path>` in your copy, or, for what already stands in the shared place, `gate world adopt <unit> --shared` (with the person's yes).
+- **What gate doesn't carry yet stays live under Coord** (partial retirement): terrain outside declared boxes, service values the project doesn't name. Ask the person before such an edit, and take Coord claims for it as below.
+- **Coord stays in the place for hot-fixes:** a live fix only when the person says yes, under a Coord claim, released at once. Inside a unit or a declared terrain box, the next land merges with it (it is a person's live edit to gate).
+
+To retire Coord in a place (the lead, with the person's yes): `Coord.summary()` shows no open claims; every exhibit and building is a unit (`gate world add` in a copy, or `gate world adopt <unit> --shared`), landed; then set `coordRetired` in the project file, commit it to `main`, and tell the agents on that place's cards. `AgentTools.Coord` is not deleted.
 
 ### Coord claims (shared place only)
 
@@ -397,12 +409,12 @@ Cards running together depend on each other's names: an attribute, a world hook,
 - **Budget:** at most 3 copy Studios on the PC (`gate test` Studios come on top, limited by RAM only). Run no more Studio cards at once than fit (`gate copy list` shows the budget); the rest wait with `gate studio up --wait` or stay held. After a run, `gate copy prune` clears left-over copies.
 - **Pin every card to the computer that runs `gate serve`** (the one with Studio, Windows or a Mac), and hold it (`p_held`) until you start it on purpose. On a Mac a hidden Studio's window flashes briefly as it starts, and a crash shows macOS's "quit unexpectedly" dialog for that copy.
 - **Landing order:** cards land themselves, one at a time per repo. When two cards change the same shared file, the second merges `main` and re-tests before it lands; that's the whole protocol.
-- **While they run:** quote `gate copy list`, `gate status` and `Coord.summary()`; don't state from memory. Re-read the board before saying it's clear.
+- **While they run:** quote `gate copy list`, `gate status` and `Coord.summary()` (where Coord isn't retired); don't state from memory. Re-read the board before saying it's clear.
 - **Saving the shared place:** Team Create autosaves; don't save by hand.
 
 ## Setting up a new place for gate
 
 - The project file lists the place in `servePlaceIds`; with `gate serve` already running, `gate serve add <file>` serves it at once (no restart; copies keep running). Otherwise `gate serve --project <file>` runs on the PC with the shared place open in the person's Studio and the Gate plugin installed (`gate plugin install`, then they restart Studio).
 - First land: `gate land --init`, as soon as something works. Don't ask if the person gave this project the place and it's empty (only Roblox's defaults); ask if it holds someone's work.
-- If `ServerStorage.AgentTools` is missing (needed only for live world edits), create `Coord` and `LintGeometry` from this skill's `scripts/AgentCoord.luau` and `scripts/LintGeometry.luau` as ModuleScripts in the shared place (paste the sources; HTTP to localhost is blocked). Set the `SharedPaths` attribute on `AgentTools` if the place's shared world paths differ from Coord's defaults.
+- If `ServerStorage.AgentTools` is missing (needed only for live world edits; not in a place that retires Coord from the start: set `"coordRetired": true` beside `"world"` in its project file instead and build every world change as units), create `Coord` and `LintGeometry` from this skill's `scripts/AgentCoord.luau` and `scripts/LintGeometry.luau` as ModuleScripts in the shared place (paste the sources; HTTP to localhost is blocked). Set the `SharedPaths` attribute on `AgentTools` if the place's shared world paths differ from Coord's defaults.
 - **Updating Coord while agents run:** create the new version beside it as `AgentTools.CoordNext`, test it, then in one `execute_luau` destroy `Coord` and rename `CoordNext` to `Coord`. Claims live in `AgentTools.Claims`, so they survive the swap.

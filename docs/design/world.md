@@ -131,7 +131,7 @@ All commands take `--json` and `--port` and keep gate's exit codes: 0 ok, 1 erro
 
 This extends place-copies section 5.
 
-1. **Branch and copy:** `git worktree add`, `gate copy new --id <card> --up`. The copy holds the latest Team Create save plus the live overlay, and the worktree's world files are pushed into it on connect.
+1. **Branch and copy:** `git worktree add`, `gate copy new --id <card>`, then `gate studio up <card> --wait` (there is no `--up`). The copy holds the latest Team Create save plus the live overlay, and the worktree's world files are pushed into it on connect.
 2. **Declare:** `gate world claim <units>`. If the card makes something new, `gate world add Workspace.Map.Harbor` first.
 3. **Build** in the copy through Studio MCP (`execute_luau`, `multi_edit` on instances, `insert_asset`), or by running the card's own `tools/*.luau` builder scripts. Builder scripts stay the preferred way for generated content, because they merge as text.
 4. **Test** freely in the copy: playtests, multiplayer tests, lint, screenshots. No lock and no queue.
@@ -430,6 +430,7 @@ All are warnings except the guard. They show in `warnings` and on stderr.
 **What remains of Coord:**
 - Coord itself (`ServerStorage.AgentTools.Coord`) remains for live-only work: an agent asked to hot-fix live under a person's yes, and places not yet using `gate world`. The mirror keeps reading its claims.
 - It is retired per place once every card on it lands world through gate.
+- **Built (W10-coord-retire, decisions D16 and D3):** the switch is `"gate": {"coordRetired": true}` in the place's project file, beside `"world"` (it counts only with a world folder). A git file, not a place attribute: soft claims were dropped (D3), so nothing needs a store in the place, and older gates ignore the key. Not in `world/units.json`, which is a bare list every gate parses (an object there breaks older gates and lands). `gate world coord` reads it (no copy, no serve) and `gate world status --json` carries `coordRetired`; the skill, one static file for every place, tells agents to check it before any live world edit, and in a retired place to take no Coord claims and land every world change. Partial retirement (D16): terrain outside declared boxes and service values the project doesn't name stay live under Coord; Coord stays for hot-fixes with the person's yes. Not built: `gate world claim/release` and the `C_<unitId>` attributes (D3 dropped them), and a land or status warning about live edits outside units. One place at a time, Test Gate first; switching a place on is the person's yes.
 - The gate skill (place-copies section 8) gets a "World" section with 4.3, 5.5 and 4.5.
 
 ## 13. Evidence (read-only spikes, Test Gate, Studio 0.749.0.7491426)

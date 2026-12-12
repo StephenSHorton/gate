@@ -236,3 +236,46 @@ fn exit_two_names_the_terrain_reasons_in_help_and_docs() {
     assert!(world.contains("`gate world adopt terrain:<range> --shared`: nothing to adopt"), "{world}");
 }
 
+
+/// W10-coord-retire: `"gate": {"coordRetired": true}` in the project file is the per-place switch;
+/// `gate world coord` and `gate world status` both say it, from the project file alone (no copy,
+/// no serve).
+#[test]
+fn world_coord_reports_the_places_coord_switch() {
+    let home = temp_home("coord");
+    let dir = home.join("place");
+    std::fs::create_dir_all(dir.join("world")).unwrap();
+    std::fs::write(dir.join("world/units.json"), r#"[{"id":"x","path":"Workspace.X","class":"Model"}]"#).unwrap();
+    let port = dead_port().to_string();
+    let write = |gate: &str| std::fs::write(dir.join("default.project.json"), format!(r#"{{"name":"p","tree":{{"$className":"DataModel"}},"gate":{gate}}}"#)).unwrap();
+
+    // not set: Coord still guards live world edits
+    write(r#"{"world":"world"}"#);
+    let (code, v, _) = run(&home, &dir, &["world", "coord", "--json", "--port", &port], &[]);
+    assert_eq!((code, &v["coordRetired"]), (0, &json!(false)), "{v}");
+    let (code, v, _) = run(&home, &dir, &["world", "status", "--json", "--port", &port], &[]);
+    assert_eq!((code, &v["coordRetired"]), (0, &json!(false)), "{v}");
+
+    // set: retired, in both
+    write(r#"{"world":"world","coordRetired":true}"#);
+    let (code, v, _) = run(&home, &dir, &["world", "coord", "--json", "--port", &port], &[]);
+    assert_eq!((code, &v["coordRetired"]), (0, &json!(true)), "{v}");
+    let (code, v, _) = run(&home, &dir, &["world", "status", "--json", "--port", &port], &[]);
+    assert_eq!((code, &v["coordRetired"]), (0, &json!(true)), "{v}");
+    assert_eq!(v["units"][0]["state"], "noCopy", "{v}");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate")).args(["world", "coord", "--port", &port]).current_dir(&dir).env("USERPROFILE", &home).env("HOME", &home).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Coord is retired for world edits in this place"), "{out:?}");
+
+    // set without a world folder: not retired, with a warning
+    write(r#"{"coordRetired":true}"#);
+    let (code, v, _) = run(&home, &dir, &["world", "coord", "--json", "--port", &port], &[]);
+    assert_eq!((code, &v["coordRetired"]), (0, &json!(false)), "{v}");
+    assert!(v["warnings"][0].as_str().unwrap().contains("no world folder"), "{v}");
+
+    // not a bool: exit 1 naming the key
+    write(r#"{"world":"world","coordRetired":"yes"}"#);
+    let (code, v, _) = run(&home, &dir, &["world", "coord", "--json", "--port", &port], &[]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate.coordRetired must be true or false"), "{v}");
+    let _ = std::fs::remove_dir_all(&home);
+}

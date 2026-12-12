@@ -347,7 +347,8 @@ enum Cmd {
     /// The place's world in git: units (parts, models) as world/units/<id>.rbxm and terrain
     /// boxes as world/terrain/<box>.vox + .rbxm, pulled from and pushed into your copy.
     /// `gate land` merges units and terrain boxes (per voxel) into the shared place; other world
-    /// is edited live there under Coord claims.
+    /// is edited live there under Coord claims, unless the place retired Coord (`gate world
+    /// coord`).
     World {
         #[command(subcommand)]
         cmd: WorldCmd,
@@ -507,6 +508,16 @@ enum WorldCmd {
         /// its Studio version against the shared Studio's. Reads only; takes no unit ids.
         #[arg(long)]
         shared: bool,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Whether this place has retired Coord for world edits: "gate": {"coordRetired": true} in
+    /// its project file (beside "world"). Retired: build world as units, terrain boxes or
+    /// service values and land them; no Coord claims (Coord stays for a live hot-fix the person
+    /// said yes to). Not retired: live world edits in the shared place go under Coord claims.
+    /// Reads only the project file.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Coord {
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -1134,6 +1145,7 @@ fn world(cmd: WorldCmd) {
         }
         WorldCmd::Status { units, shared: false, common } => (cli::status(&ctx(common), units), common.json),
         WorldCmd::Diff { args, common } => (cli::diff(&ctx(common), args), common.json),
+        WorldCmd::Coord { common } => (cli::coord(&ctx(common)), common.json),
     };
     // the copy is free for gate test --copy again (its jobs kept it between them)
     cli::release_holds();
