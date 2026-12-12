@@ -383,6 +383,10 @@ pub fn merge(ctx: &Ctx, id: &str, all: Option<Side>, takes: &[String], dry_run: 
         };
         let world = World::find(&ctx.project)?;
         let decls = world.load_units().map_err(|e| format!("{e}. If world/units.json is in conflict, resolve it as text first (keep both branches' units), git add it, then run gate world merge again"))?;
+        // the terrain selectors pull, push and status take (a unit may be called `terrain`)
+        if id.starts_with("terrain:") || (id == super::terrain::PREFIX && !decls.iter().any(|d| d.id == id)) {
+            return Ok(Out::err(2, "gate world merge resolves unit files, not terrain boxes: a box is taken whole. For each box in conflict pick one side for both its files (git checkout --ours or --theirs on world/terrain/<box>.vox and <box>.rbxm), resolve slots.json and terrain.json as text, git add them, then gate world push terrain and redo the other side's change"));
+        }
         let decl = pick(&decls, &[id.to_string()])?.remove(0);
         let dir = &world.dir;
         let (rbxm, refs_rel, joints_rel) = (format!("units/{id}.rbxm"), format!("units/{id}.refs.json"), format!("units/{id}.joints.json"));

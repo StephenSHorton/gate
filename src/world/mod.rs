@@ -17,6 +17,9 @@
 //!   (design 4.4), with `merge`'s exact mode.
 //! - `merge`: the three-way merge a land plans per unit (base, ours, live; W4).
 //! - `land`: units landed into the shared place by `gate land` (W4a whole, W4 merged).
+//! - `terrain`: terrain boxes in git (`world/terrain/`, the `.vox` layout, slots, textconv; W7).
+//! - `terrain_cli`: `gate world add terrain:<range>` and the terrain half of pull, push, status
+//!   (copies only).
 //!
 //! gate never writes an rbxm from Rust: the bytes in git are the bytes Studio serialized.
 
@@ -28,6 +31,8 @@ pub mod ids;
 pub mod land;
 pub mod merge;
 pub mod rbxm;
+pub mod terrain;
+pub mod terrain_cli;
 pub mod text;
 pub mod tree;
 pub mod value;

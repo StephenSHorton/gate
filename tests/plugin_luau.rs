@@ -154,3 +154,12 @@ fn plugin_service_props_set_owned_keys_and_report_the_service() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/services.luau")).unwrap();
     run(&body, "services");
 }
+
+/// The plugin's terrain boxes in a copy: the `.vox` pack order (the sample's fingerprint is
+/// `world::terrain::tests::SAMPLE_FP`, the same voxels packed by Rust), pull, read, slots set
+/// before boxes, compare-and-swaps, refusals outside copies.
+#[test]
+fn plugin_terrain_packs_in_rusts_order_and_sets_slots_before_boxes() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/terrain.luau")).unwrap();
+    run(&format!("SAMPLE_FP = \"220d93c3-294912\"\n{body}"), "terrain");
+}

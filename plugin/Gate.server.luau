@@ -1056,7 +1056,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -3921,10 +3921,330 @@ function Models.read(forSession: string, job: number, kind: string, units: { any
 	return results
 end
 
+-- Terrain boxes in copies (design world.md section 6, W7; feature "terrain", no protocol bump;
+-- `src/world/terrain.rs` has the files and the .vox layout). A world job whose `terrain` is set
+-- (and `units` empty) reads or writes boxes of 32x32x32 voxels (128 studs) instead of units:
+--   read:  per box its packed channels' fingerprint and the copy's stamp (`terrain:<box>` in
+--          GateWorld's Stamps); the .vox is uploaded only when the fingerprint isn't `have`.
+--   pull:  per box CopyRegion's serialization (.rbxm) uploaded, and the .vox unless its
+--          fingerprint is `have`. Stamps nothing: the
+--          CLI writes the files first, then an apply with `stamp`/`slotsStamp` stamps what the
+--          copy still holds (a failed pull leaves the stamps, so a push still refuses edits).
+--   apply: slot ops first (each a compare-and-swap against what the read saw), then per box
+--          the region from the job's .rbxm, a check that the box still has `expectFp`,
+--          PasteRegion(region, corner, true), the read-back stamped and uploaded. Between the
+--          check and the stamp nothing yields; the job yields between boxes.
+-- `slots: true` (read, pull) answers the slot table as unit "~slots" (its stamp `terrain:slots`
+-- is the table as JSON). An apply with slot ops carries `stampSlots`, the table to stamp: each
+-- slot an op wrote goes in as it reads back, so one slot that failed doesn't make the others
+-- look edited in the copy. Never in the real place: terrain lands come later.
+local TerrainBoxes = {}
+TerrainBoxes.VOXELS = 32 * 32 * 32
+TerrainBoxes.CHANNELS = { "SolidMaterialIndex", "SolidOccupancy", "LiquidOccupancy" }
+TerrainBoxes.SLOTS = "~slots"
+
+function TerrainBoxes.terrain(): any
+	local t = game:GetService("Workspace"):FindFirstChildOfClass("Terrain")
+	if not t then
+		error("this place has no Workspace.Terrain", 0)
+	end
+	return t
+end
+
+-- The box's first voxel.
+function TerrainBoxes.corner(b: any): (number, number, number)
+	local c = if type(b.corner) == "table" then b.corner else error("a terrain box without a corner", 0)
+	return c[1], c[2], c[3]
+end
+
+-- ReadVoxelChannels' answer packed as a .vox: three planes (SolidMaterialIndex u8,
+-- SolidOccupancy f32, LiquidOccupancy f32, little-endian), voxel (x, y, z) of the box (0-31,
+-- world X, Y, Z) at entry x + 32*y + 1024*z of each.
+function TerrainBoxes.pack(ch: any): buffer
+	local V = TerrainBoxes.VOXELS
+	local out = buffer.create(V * 9)
+	local mats, solid, liquid = ch.SolidMaterialIndex, ch.SolidOccupancy, ch.LiquidOccupancy
+	for x = 1, 32 do
+		local mx, sx, lx = mats[x], solid[x], liquid[x]
+		for y = 1, 32 do
+			local my, sy, ly = mx[y], sx[y], lx[y]
+			local row = (x - 1) + 32 * (y - 1)
+			for z = 1, 32 do
+				local i = row + 1024 * (z - 1)
+				buffer.writeu8(out, i, my[z])
+				buffer.writef32(out, V + 4 * i, sy[z])
+				buffer.writef32(out, 5 * V + 4 * i, ly[z])
+			end
+		end
+	end
+	return out
+end
+
+-- The box's channels now, packed.
+function TerrainBoxes.read(t: any, b: any): buffer
+	local x, y, z = TerrainBoxes.corner(b)
+	local region = Region3.new(Vector3.new(x * 4, y * 4, z * 4), Vector3.new((x + 32) * 4, (y + 32) * 4, (z + 32) * 4))
+	return TerrainBoxes.pack(t:ReadVoxelChannels(region, 4, TerrainBoxes.CHANNELS))
+end
+
+-- The box in cells, for CopyRegion (both corners inclusive).
+function TerrainBoxes.cells(b: any): any
+	local x, y, z = TerrainBoxes.corner(b)
+	return Region3int16.new(Vector3int16.new(x, y, z), Vector3int16.new(x + 31, y + 31, z + 31))
+end
+
+-- Slot n (2-63) as {slot, material, variant, color}, nil when empty.
+function TerrainBoxes.slot(t: any, n: number): any
+	local ok, m, variant, color = pcall(t.GetMaterialSlot, t, n)
+	if not ok or m == nil or m == Enum.Material.Air or color == nil then
+		return nil
+	end
+	return { slot = n, material = m.Name, variant = if type(variant) == "string" then variant else "", color = { color.R, color.G, color.B } }
+end
+
+function TerrainBoxes.slots(t: any): { any }
+	local list = {}
+	for n = 2, 63 do
+		local s = TerrainBoxes.slot(t, n)
+		if s then
+			table.insert(list, s)
+		end
+	end
+	return list
+end
+
+-- Same material, variant and colour (colours within 1e-6), or both empty.
+function TerrainBoxes.same(a: any, b: any): boolean
+	if a == nil or b == nil then
+		return a == nil and b == nil
+	end
+	if a.material ~= b.material or (a.variant or "") ~= (b.variant or "") then
+		return false
+	end
+	for k = 1, 3 do
+		if math.abs(a.color[k] - b.color[k]) > 1e-6 then
+			return false
+		end
+	end
+	return true
+end
+
+-- A slot op as a compare-and-swap: `expect` (nil: empty) must still hold; then `set` (nil:
+-- ResetMaterialSlot). Returns nil when done, else why not, and whether the slot is now what
+-- this op made of it.
+function TerrainBoxes.setSlot(t: any, op: any): (string?, boolean)
+	local n = op.slot
+	if type(n) ~= "number" or n < 2 or n > 63 then
+		return "gate sets only slots 2-63", false
+	end
+	local want = if type(op.set) == "table" then op.set else nil
+	local expect = if type(op.expect) == "table" then op.expect else nil
+	if not TerrainBoxes.same(TerrainBoxes.slot(t, n), expect) then
+		return "the copy changed it since gate read it", false
+	end
+	local ok, err = pcall(function()
+		if want then
+			local c = want.color
+			t:SetMaterialSlot(n, Enum.Material[want.material], want.variant or "", Color3.new(c[1], c[2], c[3]))
+		else
+			t:ResetMaterialSlot(n)
+		end
+	end)
+	local now = TerrainBoxes.slot(t, n)
+	local wrote = not TerrainBoxes.same(now, expect)
+	if not ok then
+		return cleanMessage(err), wrote
+	end
+	if not TerrainBoxes.same(now, want) then
+		return "set, but it reads back otherwise (a MaterialVariant missing in this place?)", wrote
+	end
+	return nil, true
+end
+
+-- Stamps the slot table: `base` (a list of slots), with the slots in `wrote` as they are now.
+function TerrainBoxes.stampSlots(t: any, base: { any }, wrote: { [number]: boolean })
+	local list = {}
+	for _, s in base do
+		if not wrote[s.slot] then
+			table.insert(list, s)
+		end
+	end
+	for n in wrote do
+		local s = TerrainBoxes.slot(t, n)
+		if s then
+			table.insert(list, s)
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.slot < b.slot
+	end)
+	setStamp("terrain:slots", HttpService:JSONEncode(list))
+end
+
+-- One box of a terrain job. `st.written` once the box was pasted.
+function TerrainBoxes.box(forSession: string, job: number, kind: string, t: any, b: any, failedSlots: { [number]: string }, st: any): any
+	local id = tostring(b.id)
+	if kind == "read" then
+		local vox = TerrainBoxes.read(t, b)
+		local fp = fingerprint(vox)
+		local r = { unit = id, fp = fp, stamp = stamps()["terrain:" .. id] }
+		if fp ~= b.have then
+			upload(forSession, job, id .. ".vox", vox)
+			r.blob = true
+		end
+		return r
+	elseif kind == "pull" then
+		local vox = TerrainBoxes.read(t, b)
+		local region = t:CopyRegion(TerrainBoxes.cells(b))
+		local bytes = SerializationService:SerializeInstancesAsync({ region })
+		region:Destroy()
+		local fp = fingerprint(vox)
+		local differs = fp ~= b.have
+		if differs then
+			upload(forSession, job, id .. ".vox", vox)
+		end
+		upload(forSession, job, id .. ".rbxm", bytes)
+		return { unit = id, fp = fp, blob = if differs then true else nil }
+	end
+	for _, n in if type(b.uses) == "table" then b.uses else {} do
+		if failedSlots[n] then
+			error(string.format("not written: the box uses slot %d, which wasn't set (%s)", n, failedSlots[n]), 0)
+		end
+	end
+	local roots = Models.files(forSession, job, id .. ".rbxm")
+	local region = roots[1]
+	if #roots ~= 1 or not region:IsA("TerrainRegion") then
+		error("the box's .rbxm doesn't hold one TerrainRegion: pull the box again, or take its files from main", 0)
+	end
+	-- the check, the paste and the read-back in one step (nothing yields)
+	local before = TerrainBoxes.read(t, b)
+	if b.expectFp ~= nil and fingerprint(before) ~= b.expectFp then
+		error("the copy's box changed since gate read it; nothing was written: push again", 0)
+	end
+	local x, y, z = TerrainBoxes.corner(b)
+	t:PasteRegion(region, Vector3int16.new(x, y, z), true)
+	st.written = true
+	local after = TerrainBoxes.read(t, b)
+	local fp = fingerprint(after)
+	setStamp("terrain:" .. id, fp)
+	region:Destroy()
+	upload(forSession, job, id .. ".vox", after)
+	return { unit = id, fp = fp, written = true, blob = true }
+end
+
+-- After a pull wrote its files: stamps each box in `spec.stamp` ({id, corner, fp}) that still
+-- holds `fp`, and the slot table when it still is `spec.slotsStamp`. A copy changed meanwhile
+-- keeps its old stamp, so its edits still read as made in the copy.
+function TerrainBoxes.stamp(t: any, spec: any, results: { any })
+	for k, b in if type(spec.stamp) == "table" then spec.stamp else {} do
+		if k > 1 then
+			task.wait()
+		end
+		local ok, same = pcall(function()
+			return fingerprint(TerrainBoxes.read(t, b)) == b.fp
+		end)
+		if ok and same then
+			setStamp("terrain:" .. tostring(b.id), b.fp)
+		end
+		table.insert(results, { unit = b.id, stamped = ok and same, error = if ok then nil else cleanMessage(same) })
+	end
+	if type(spec.slotsStamp) == "table" then
+		local now = TerrainBoxes.slots(t)
+		local want = {}
+		for _, s in spec.slotsStamp do
+			want[s.slot] = s
+		end
+		local same = #now == #spec.slotsStamp
+		for _, s in now do
+			same = same and TerrainBoxes.same(s, want[s.slot])
+		end
+		if same then
+			setStamp("terrain:slots", HttpService:JSONEncode(now))
+		end
+		table.insert(results, { unit = TerrainBoxes.SLOTS, stamped = same })
+	end
+end
+
+function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
+	local spec = w.terrain
+	local boxes = if type(spec.boxes) == "table" then spec.boxes else {}
+	local kind = tostring(w.kind)
+	local results = {}
+	local refusal = nil
+	if w.shared == true then
+		refusal = "terrain jobs run only in copies; terrain lands into the shared place come with a later gate"
+	elseif not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
+		refusal = "world jobs run only in an agent's copy"
+	elseif kind ~= "read" and kind ~= "pull" and kind ~= "apply" then
+		refusal = "unknown terrain job " .. kind
+	elseif type(w.units) == "table" and #w.units > 0 then
+		refusal = "a terrain job carries no units"
+	end
+	local okT, t = pcall(TerrainBoxes.terrain)
+	if not refusal and not okT then
+		refusal = cleanMessage(t)
+	end
+	if refusal then
+		for _, b in boxes do
+			table.insert(results, { unit = b.id, error = refusal })
+		end
+		if spec.slots ~= nil then
+			table.insert(results, { unit = TerrainBoxes.SLOTS, error = refusal })
+		end
+		return results
+	end
+	local function body()
+		local failedSlots: { [number]: string } = {}
+		if kind == "apply" and type(spec.slots) == "table" then
+			-- slots before any box: a paste writes slot indices whatever the slot holds
+			local rs = {}
+			local wrote: { [number]: boolean } = {}
+			for k, op in spec.slots do
+				local why, changed = TerrainBoxes.setSlot(t, op)
+				if changed then
+					wrote[op.slot] = true
+				end
+				rs[k] = if why then { ok = false, reason = why } else { ok = true }
+				if why and type(op.slot) == "number" then
+					failedSlots[op.slot] = why
+				end
+			end
+			if type(spec.stampSlots) == "table" then
+				TerrainBoxes.stampSlots(t, spec.stampSlots, wrote)
+			end
+			table.insert(results, { unit = TerrainBoxes.SLOTS, results = rs, slots = TerrainBoxes.slots(t) })
+		elseif spec.slots == true then
+			local list = TerrainBoxes.slots(t)
+			table.insert(results, { unit = TerrainBoxes.SLOTS, slots = list, stamp = stamps()["terrain:slots"] })
+		end
+		if kind == "apply" and (type(spec.stamp) == "table" or type(spec.slotsStamp) == "table") then
+			TerrainBoxes.stamp(t, spec, results)
+		end
+		for k, b in boxes do
+			if k > 1 then
+				task.wait()
+			end
+			local st = { written = false }
+			local ok, r = pcall(TerrainBoxes.box, forSession, job, kind, t, b, failedSlots, st)
+			table.insert(results, if ok then r else { unit = b.id, error = cleanMessage(r), written = if st.written then true else nil })
+		end
+	end
+	if kind == "read" then
+		body()
+	else
+		recorded("Gate world terrain " .. kind, body)
+	end
+	say(string.format("world terrain %s %d: %d box(es)", kind, job, #boxes), true)
+	return results
+end
+
 local function runWorld(forSession: string, job: number, w: any): { any }
 	local results = {}
 	local units = if type(w.units) == "table" then w.units else {}
 	local shared = w.shared == true
+	if type(w.terrain) == "table" then
+		return TerrainBoxes.run(forSession, job, w)
+	end
 	if w.models == true then
 		return Models.read(forSession, job, tostring(w.kind), units)
 	end

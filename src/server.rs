@@ -115,6 +115,16 @@
 //!   the Play server DataModel also posts `POST /gate/activity {id}` every 5 s (served by
 //!   `studios`, outside the Gate lock). Places ignore `activity`.
 //!
+//! Terrain boxes in copies (design `world.md` W7, no protocol bump; `world::terrain_cli`):
+//! - `begin` gains `"terrain"` in `features`. `POST /gate/world {copy, kind: "read" | "pull" |
+//!   "apply", units: [], terrain: {boxes: [{id, corner, have?, expectFp?, uses?}], slots?,
+//!   stampSlots?: [slot...], stamp?, slotsStamp?}, blobs?}` queues a world job whose `world` carries `terrain`. Refused (400) with
+//!   `place`/`shared`, kind `adopt` or any `units`; 409 for a plugin without `terrain`.
+//! - The plugin answers per box `{unit: <x_y_z>, fp, stamp, blob?, written?, error?}` and for the
+//!   slot table `{unit: "~slots", slots, stamp, results?}`; it uploads `<box>.vox` (on read and
+//!   pull only when it isn't `have`; on pull `<box>.rbxm` too) to `world/blob`, and on apply
+//!   downloads `<box>.rbxm` from `blobs`. The CLI's GET of a terrain upload takes it out of serve.
+//!
 //! Protocol 6 adds the shared landed record (`record`, design `world.md` W1):
 //! - `begin` and `scripts` gain `gateAttrs: {name: text}`: a real place's `ServerStorage`
 //!   attributes `GateLanded_<repoId>`, `GateLandLease_<repoId>` and `GateMinGate` (a copy sends
@@ -2750,6 +2760,19 @@ impl Gate {
         let copy = v.get("copy").and_then(Value::as_str).filter(|c| !c.is_empty());
         let place = v.get("place").and_then(Value::as_u64).filter(|p| *p != 0);
         let shared = v.get("shared") == Some(&json!(true));
+        // terrain boxes (W7, plugin feature `terrain`): copies only in this gate, never with units
+        let terrain = v.get("terrain").filter(|t| t.is_object()).cloned();
+        if terrain.is_some() {
+            if shared || place.is_some() {
+                return refuse(400, "terrain jobs run only in copies: terrain boxes reach the shared place through a later gate's land; until then terrain there is edited live under Coord claims");
+            }
+            if kind == "adopt" {
+                return refuse(400, "terrain isn't adopted from a copy: gate world add terrain:<range> declares and pulls it");
+            }
+            if !units.is_empty() {
+                return refuse(400, "a terrain job lists no units (`units: []`): run units and terrain as separate world jobs");
+            }
+        }
         let target = match (copy, place, shared) {
             (Some(_), Some(_), _) | (Some(_), None, true) => {
                 return refuse(400, "a world request names a copy or (gate land, shared: true) the real place, never both: gate world works in copies, gate land in the shared place");
@@ -2779,11 +2802,18 @@ impl Gate {
                 _ => refuse(409, format!("{target} isn't connected to this gate serve: {NO_STUDIO}")),
             };
         };
-        let feature = if shared { "worldLand" } else { "world" };
+        let feature = if terrain.is_some() {
+            "terrain"
+        } else if shared {
+            "worldLand"
+        } else {
+            "world"
+        };
         if !s.features.iter().any(|f| f == feature) {
             return refuse(
                 409,
                 match &target {
+                    Target::Copy(copy) if terrain.is_some() => format!("the Gate plugin in copy {copy} is older than this gate and can't read or write terrain boxes: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
                     Target::Copy(copy) => format!("the Gate plugin in copy {copy} is older than this gate and can't run world jobs: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
                     _ => format!("the Gate plugin in {target}'s Studio is older than this gate and can't land world units: run `gate plugin install` on that PC and restart its Studio, then land again (`gate land --code-only` lands just the code meanwhile)"),
                 },
@@ -2842,7 +2872,11 @@ impl Gate {
             world: Some(Box::new(WorldWork {
                 kind: kind.into(),
                 models: false,
-                spec: if shared { json!({"kind": kind, "units": units, "shared": true}) } else { json!({"kind": kind, "units": units}) },
+                spec: match (&terrain, shared) {
+                    (Some(t), _) => json!({"kind": kind, "units": units, "terrain": t}),
+                    (None, true) => json!({"kind": kind, "units": units, "shared": true}),
+                    (None, false) => json!({"kind": kind, "units": units}),
+                },
                 bases,
                 code,
                 outgoing,
@@ -3085,7 +3119,10 @@ impl Gate {
     /// `GET /gate/world/blob?job=&unit=[&session=]`: with `session` (the plugin, during the job)
     /// ours' rbxm the job carries; without (the CLI, after it) the serialization the plugin
     /// uploaded. Raw bytes.
-    pub fn world_download(&self, url: &str) -> Result<Vec<u8>, (u16, Value)> {
+    ///
+    /// A terrain job's blob is handed out once, then dropped: every `.vox` is 295 KB and the
+    /// last `HISTORY` jobs stay (a box a pull wrote is in the worktree by then).
+    pub fn world_download(&mut self, url: &str) -> Result<Vec<u8>, (u16, Value)> {
         let unit = query(url, "unit").unwrap_or_default();
         let job = query(url, "job").and_then(|j| j.parse::<u64>().ok()).unwrap_or(0);
         let missing = || refuse(404, format!("job {job} holds no unit file for {unit}"));
@@ -3095,6 +3132,9 @@ impl Gate {
                 j.world.as_ref().or(j.files.as_ref()).and_then(|w| w.outgoing.get(&unit)).cloned().ok_or_else(missing)
             }
             None => {
+                if let Some(w) = self.history.get_mut(&job).and_then(|j| j.world.as_mut()).filter(|w| w.spec["terrain"].is_object()) {
+                    return w.incoming.remove(&unit).ok_or_else(missing);
+                }
                 let j = self.find_job(job).ok_or_else(missing)?;
                 j.world.as_ref().or(j.files.as_ref()).and_then(|w| w.incoming.get(&unit)).cloned().ok_or_else(missing)
             }

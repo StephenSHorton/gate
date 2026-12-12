@@ -9,6 +9,8 @@
 //!   units/<id>.joints.json  [{class, name, parent, part0, part1, c0, c1, enabled}]: Weld and
 //!                         Motor6D joints to a part outside the unit, which serialization drops
 //!                         whole (design 5.4); recorded at pull, made again after a land writes
+//!   terrain/              terrain boxes (`world::terrain`: terrain.json, slots.json, <box>.rbxm,
+//!                         <box>.vox)
 //! ```
 //!
 //! `gate land` lands every declared unit into the shared place, merged per property with what
@@ -296,18 +298,24 @@ impl World {
         let top = crate::server::canonical(&top).unwrap_or(top);
         let dir = crate::server::canonical(&self.dir).unwrap_or(self.dir.clone());
         let rel = dir.strip_prefix(&top).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| "world".into());
-        let line = format!("{}/**/*.rbxm -text diff={ATTR_DRIVER} -merge", if rel.is_empty() { "." } else { &rel });
+        let rel = if rel.is_empty() { "." } else { &rel };
+        // units and terrain regions, and terrain voxels (design 6). terrain.json and slots.json
+        // stay plain text, so git merges them by line: two branches that each add a range (or a
+        // slot) at the same place conflict there, with markers a person or agent can resolve
+        let lines = [format!("{rel}/**/*.rbxm -text diff={ATTR_DRIVER} -merge"), format!("{rel}/terrain/*.vox -text diff={ATTR_DRIVER} -merge")];
         let ga = top.join(".gitattributes");
-        let old = std::fs::read_to_string(&ga).unwrap_or_default();
-        if !old.lines().any(|l| l.trim() == line) {
-            let mut text = old.clone();
-            if !text.is_empty() && !text.ends_with('\n') {
+        for line in lines {
+            let old = std::fs::read_to_string(&ga).unwrap_or_default();
+            if !old.lines().any(|l| l.trim() == line) {
+                let mut text = old.clone();
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&line);
                 text.push('\n');
+                std::fs::write(&ga, text).map_err(|e| format!("write {}: {e}", ga.display()))?;
+                done.push(format!("added `{line}` to {}", ga.display()));
             }
-            text.push_str(&line);
-            text.push('\n');
-            std::fs::write(&ga, text).map_err(|e| format!("write {}: {e}", ga.display()))?;
-            done.push(format!("added `{line}` to {}", ga.display()));
         }
         let cmd = textconv_command();
         let key = format!("diff.{ATTR_DRIVER}.textconv");
