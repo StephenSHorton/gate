@@ -9,13 +9,13 @@
 //! `gate doctor --fix` ([`fix`], roadmap D20 (b)) changes two things and deletes nothing: it
 //! moves the plugins [`check_plugins`] flags as in the way (Rojo's, JestRobloxRunner) out of
 //! Studio's Plugins folder into `~/.gate/plugins-moved/<UTC time>/` (with a `moved.json` naming
-//! where each came from), and writes the Gate plugin (`gate plugin install`) when it isn't this
-//! gate's. Anything gate doesn't know stays where it is. Every move is printed with how to move
-//! it back, so agents may run it.
+//! where each came from), and writes the Gate plugin (`gate plugin install`) when it is missing
+//! or stale ([`PluginState`]); a newer gate's plugin is left alone. Anything gate doesn't know
+//! stays where it is. Every move is printed with how to move it back, so agents may run it.
 //!
 //! [`gather`] reads the computer into [`Inputs`]; [`checks`] is pure over them, so tests feed
-//! scratch folders and fake answers. [`fix`] takes its folders as arguments: only `main` names
-//! the real ones.
+//! scratch folders and fake answers. [`fix`] and [`run`] take their folders as arguments: only
+//! `main` names the real ones.
 
 use crate::runner::{self, Budget};
 use serde::Serialize;
@@ -325,6 +325,41 @@ fn ago(secs: u64) -> String {
     }
 }
 
+/// What the Gate plugin in Studio's Plugins folder is to this gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginState {
+    /// Byte for byte this gate's.
+    Current,
+    Missing,
+    /// Another gate's that speaks this gate's protocol or an older one (or names none): this gate
+    /// may replace it. A newer gate's plugin with the same protocol can't be told apart from an
+    /// older one, and is replaced too; serve speaks with either.
+    Stale,
+    /// A newer gate's: it speaks this protocol (a higher one). Never replaced by `--fix`.
+    Newer(u64),
+}
+
+/// Reads `dir`'s Gate plugin into a [`PluginState`] (one place, so the check and `--fix` agree).
+pub fn plugin_state(dir: &Path) -> Result<PluginState, std::io::Error> {
+    match std::fs::read(dir.join(crate::PLUGIN_FILE)) {
+        Ok(b) if b == crate::PLUGIN_SOURCE.as_bytes() => Ok(PluginState::Current),
+        Ok(b) => Ok(match crate::plugin_protocol(&b) {
+            Some(p) if p > crate::PROTOCOL => PluginState::Newer(p),
+            _ => PluginState::Stale,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PluginState::Missing),
+        Err(e) => Err(e),
+    }
+}
+
+/// What to do about a newer gate's plugin, for the check and `--fix`.
+fn newer_plugin_fix() -> String {
+    format!(
+        "run the newer gate (this one is {}): update this gate, or run gate plugin install only if you mean to go back to this gate's older plugin",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 /// The Gate plugin in Studio's Plugins folder is this gate's.
 pub fn check_gate_plugin(dir: &Result<PathBuf, String>) -> Check {
     const NAME: &str = "gatePlugin";
@@ -334,10 +369,17 @@ pub fn check_gate_plugin(dir: &Result<PathBuf, String>) -> Check {
         Err(e) => return check(NAME, Level::Fail, e.clone(), None),
     };
     let file = dir.join(crate::PLUGIN_FILE);
-    match std::fs::read(&file) {
-        Ok(b) if b == crate::PLUGIN_SOURCE.as_bytes() => check(NAME, Level::Ok, format!("{} is this gate's ({})", file.display(), env!("CARGO_PKG_VERSION")), None),
-        Ok(_) => check(NAME, Level::Fail, format!("{} is another gate's plugin (older or newer than {})", file.display(), env!("CARGO_PKG_VERSION")), install),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => check(NAME, Level::Fail, format!("no Gate plugin: {} is missing", file.display()), install),
+    let (version, protocol) = (env!("CARGO_PKG_VERSION"), crate::PROTOCOL);
+    match plugin_state(dir) {
+        Ok(PluginState::Current) => check(NAME, Level::Ok, format!("{} is this gate's ({version})", file.display()), None),
+        Ok(PluginState::Stale) => check(NAME, Level::Fail, format!("{} is another gate's plugin (not {version}'s; protocol {protocol} or older)", file.display()), install),
+        Ok(PluginState::Newer(p)) => check(
+            NAME,
+            Level::Fail,
+            format!("{} is a newer gate's plugin (protocol {p}; gate {version} speaks {protocol})", file.display()),
+            Some(newer_plugin_fix()),
+        ),
+        Ok(PluginState::Missing) => check(NAME, Level::Fail, format!("no Gate plugin: {} is missing", file.display()), install),
         Err(e) => check(NAME, Level::Fail, format!("can't read {} ({e})", file.display()), None),
     }
 }
@@ -558,7 +600,8 @@ pub struct Fixed {
     pub moved: Vec<Moved>,
     /// The folder they went to, when anything moved.
     pub backup: Option<PathBuf>,
-    /// The Gate plugin written: `new` or `updated` (it wasn't this gate's); null when it already was.
+    /// The Gate plugin written: `new` or `updated` (it was stale); null when it already was this
+    /// gate's, or was a newer gate's (left alone, with an entry in `errors`).
     pub plugin: Option<&'static str>,
     /// Steps that didn't work, each saying what to do; any makes `gate doctor` exit 1.
     pub errors: Vec<String>,
@@ -566,7 +609,7 @@ pub struct Fixed {
 
 /// `gate doctor --fix`: moves every plugin [`plugin_kind`] calls in the way out of `plugins`
 /// (Studio's Plugins folder) into a new `home/plugins-moved/<UTC time of now>/`, and writes the
-/// Gate plugin there when it isn't this gate's (missing or another version). Deletes nothing,
+/// Gate plugin there when it is missing or stale (never over a newer gate's). Deletes nothing,
 /// overwrites nothing in the backup, makes no backup folder when nothing moves, and leaves every
 /// other plugin alone. A move that fails leaves that plugin where it was and says why.
 pub fn fix(plugins: &Result<PathBuf, String>, home: &Path, now: u64) -> Fixed {
@@ -587,13 +630,21 @@ pub fn fix(plugins: &Result<PathBuf, String>, home: &Path, now: u64) -> Fixed {
             }
         }
     }
-    if check_gate_plugin(plugins).level != Level::Ok {
-        match crate::install_plugin(dir) {
+    match plugin_state(dir) {
+        Ok(PluginState::Current) => {}
+        Ok(PluginState::Newer(p)) => out.errors.push(format!(
+            "left {} alone: it is a newer gate's plugin (protocol {p}, this gate speaks {}); {}",
+            dir.join(crate::PLUGIN_FILE).display(),
+            crate::PROTOCOL,
+            newer_plugin_fix()
+        )),
+        // missing, stale, or unreadable (the write then says why it can't)
+        Ok(PluginState::Missing | PluginState::Stale) | Err(_) => match crate::install_plugin(dir) {
             Ok((_, crate::Installed::New)) => out.plugin = Some("new"),
             Ok((_, crate::Installed::Updated)) => out.plugin = Some("updated"),
             Ok((_, crate::Installed::AlreadyCurrent)) => {}
             Err(e) => out.errors.push(format!("couldn't write the Gate plugin ({e}): close Studio and run gate plugin install")),
-        }
+        },
     }
     out
 }
@@ -689,7 +740,7 @@ pub fn fixed_text(f: &Fixed) -> String {
     }
     match f.plugin {
         Some("new") => out += "installed the Gate plugin; restart any open Studio\n",
-        Some(_) => out += "updated the Gate plugin to this gate's; restart any open Studio\n",
+        Some(_) => out += "updated the stale Gate plugin to this gate's; restart any open Studio\n",
         None => {}
     }
     if f.moved.is_empty() && f.plugin.is_none() && f.errors.is_empty() {
@@ -699,6 +750,38 @@ pub fn fixed_text(f: &Fixed) -> String {
         out += &format!("FIX FAILED: {e}\n");
     }
     out + "\n"
+}
+
+/// `gate::plugins_dir()` as doctor says it: its reason without `--path` advice (doctor has no
+/// `--path`), and what to do instead.
+pub fn doctor_plugins_dir(dir: Result<PathBuf, String>) -> Result<PathBuf, String> {
+    dir.map_err(|e| {
+        let reason = e.split("; pass --path").next().unwrap_or(&e).trim_end_matches(['.', ';', ' ']).to_string();
+        if reason.contains("isn't set") {
+            format!("{reason}: set it, or set GATE_PLUGINS_DIR to Studio's Plugins folder, and run gate doctor again")
+        } else {
+            format!("{reason}: run gate doctor on the Windows or macOS computer that has Studio, or set GATE_PLUGINS_DIR to Studio's Plugins folder")
+        }
+    })
+}
+
+/// `gate doctor [--fix] [--json]` without the printing: with `fix`, fixes `plugins` (Studio's
+/// Plugins folder) first and only then calls `gather`, so the checks show the computer as it is
+/// after the fix. Returns the exit code and what to print on stdout: the JSON answer (with
+/// `fixed` only after `--fix`), or the text of the fix followed by the checks.
+pub fn run(plugins: &Result<PathBuf, String>, home: &Path, now: u64, fix_first: bool, json: bool, gather: impl FnOnce() -> Inputs) -> (i32, String) {
+    let fixed = fix_first.then(|| fix(plugins, home, now));
+    let checks = checks(&gather());
+    let (code, v) = match &fixed {
+        Some(f) => report_fixed(&checks, f),
+        None => report(&checks),
+    };
+    if json {
+        return (code, format!("{v}\n"));
+    }
+    let mut out = fixed.as_ref().map(fixed_text).unwrap_or_default();
+    out += &text(&checks);
+    (code, out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -743,7 +826,7 @@ pub fn gather(home: &Path, port: u16) -> Inputs {
         app_copies: cfg!(target_os = "macos").then(|| app_copies(&home.join("studio-apps"))),
         logs_dir: crate::studios::studio_logs_dir(),
         // where `gate plugin install` writes; `GATE_ROBLOX_DIR` is serve's settings folder only
-        plugins_dir: crate::plugins_dir(),
+        plugins_dir: doctor_plugins_dir(crate::plugins_dir()),
         creds: creds(home, &env, crate::auth::sign_in_present(home), crate::auth::key_credential_present()),
         budget: crate::studios::Config::load(home).map(|c| c.budget),
         free_ram_mb: runner::free_ram_mb(),
@@ -1128,7 +1211,7 @@ mod tests {
         assert_eq!(fixed.backup.as_deref(), Some(second.as_path()));
         assert_eq!(std::fs::read(earlier.join("RojoManagedPlugin.rbxm")).unwrap(), b"old rojo");
         assert_eq!(std::fs::read(second.join("RojoManagedPlugin.rbxm")).unwrap(), b"new rojo");
-        assert!(fixed_text(&fixed).contains("updated the Gate plugin"));
+        assert!(fixed_text(&fixed).contains("updated the stale Gate plugin"));
         // a missing plugin is written; nothing in the way makes no backup folder
         std::fs::remove_file(dir.join(crate::PLUGIN_FILE)).unwrap();
         let fixed = fix(&Ok(dir.clone()), &home, NOW + 5);
@@ -1139,6 +1222,116 @@ mod tests {
         assert!(fixed.errors[0].contains("LOCALAPPDATA"), "{fixed:?}");
         assert_eq!(report_fixed(&[], &fixed).0, 1);
         assert!(fixed_text(&fixed).contains("FIX FAILED"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `PLUGIN_SOURCE` with its `PROTOCOL` line saying `p`.
+    fn plugin_speaking(p: u64) -> String {
+        let line = format!("local PROTOCOL = {}", crate::PROTOCOL);
+        assert!(crate::PLUGIN_SOURCE.contains(&line));
+        crate::PLUGIN_SOURCE.replacen(&line, &format!("local PROTOCOL = {p}"), 1)
+    }
+
+    #[test]
+    fn doctor_fix_leaves_a_newer_gates_plugin_alone_and_updates_an_older_one() {
+        let root = scratch("fixnewer");
+        let home = root.join(".gate");
+        let newer = plugin_speaking(crate::PROTOCOL + 1);
+        let dir = plugins_with(&root, &[(crate::PLUGIN_FILE, newer.as_bytes())]);
+        assert_eq!(plugin_state(&dir).unwrap(), PluginState::Newer(crate::PROTOCOL + 1));
+        // the check names it and never tells anyone to downgrade it with --fix
+        let c = check_gate_plugin(&Ok(dir.clone()));
+        assert!(c.level == Level::Fail && c.detail.contains("newer gate's plugin"), "{c:?}");
+        let f = c.fix.as_deref().unwrap();
+        assert!(f.contains("update this gate") && !f.contains("doctor --fix"), "{c:?}");
+        // --fix leaves its bytes, writes nothing, and says why (exit 1)
+        let fixed = fix(&Ok(dir.clone()), &home, NOW);
+        assert_eq!(fixed.plugin, None, "{fixed:?}");
+        assert_eq!(std::fs::read(dir.join(crate::PLUGIN_FILE)).unwrap(), newer.as_bytes());
+        assert_eq!(fixed.errors.len(), 1, "{fixed:?}");
+        assert!(fixed.errors[0].contains("left") && fixed.errors[0].contains("newer gate's plugin"), "{fixed:?}");
+        let t = fixed_text(&fixed);
+        assert!(!t.contains("updated") && !t.contains("installed") && t.contains("FIX FAILED"), "{t}");
+        assert_eq!(report_fixed(&[], &fixed).0, 1);
+        // an older protocol, and this protocol with other bytes, are stale: updated
+        for (what, src) in [("older protocol", plugin_speaking(crate::PROTOCOL - 1)), ("same protocol", format!("{}\n-- another build\n", crate::PLUGIN_SOURCE))] {
+            std::fs::write(dir.join(crate::PLUGIN_FILE), &src).unwrap();
+            assert_eq!(plugin_state(&dir).unwrap(), PluginState::Stale, "{what}");
+            let fixed = fix(&Ok(dir.clone()), &home, NOW);
+            assert!(fixed.errors.is_empty() && fixed.plugin == Some("updated"), "{what}: {fixed:?}");
+            assert_eq!(plugin_state(&dir).unwrap(), PluginState::Current, "{what}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doctor_plugins_dir_errors_say_what_doctor_can_do_not_pass_path() {
+        for (e, wants) in [
+            ("LOCALAPPDATA isn't set; pass --path <Studio's Plugins folder>", "LOCALAPPDATA isn't set: set it, or set GATE_PLUGINS_DIR"),
+            ("HOME isn't set; pass --path <Studio's Plugins folder>", "HOME isn't set: set it"),
+            ("Roblox Studio runs on Windows and macOS only; pass --path <Studio's Plugins folder>", "on the Windows or macOS computer that has Studio"),
+        ] {
+            let said = doctor_plugins_dir(Err(e.to_string())).unwrap_err();
+            assert!(!said.contains("--path") && said.contains(wants) && said.contains("GATE_PLUGINS_DIR"), "{said}");
+            let c = check_gate_plugin(&Err(said.clone()));
+            assert!(c.level == Level::Fail && !c.detail.contains("--path"), "{c:?}");
+            assert!(!fixed_text(&fix(&Err(said), Path::new("unused"), NOW)).contains("--path"));
+        }
+        // what plugins_dir really says on this computer, whatever it is, never reaches doctor with --path
+        if let Err(e) = doctor_plugins_dir(crate::plugins_dir()) {
+            assert!(!e.contains("--path"), "{e}");
+        }
+        assert_eq!(doctor_plugins_dir(Ok(PathBuf::from("p"))), Ok(PathBuf::from("p")));
+    }
+
+    #[test]
+    fn doctor_run_fixes_before_it_checks_and_reports_what_it_fixed() {
+        let root = scratch("run");
+        let home = root.join(".gate");
+        let dir = plugins_with(&root, &[(crate::PLUGIN_FILE, b"-- an older gate"), ("RojoManagedPlugin.rbxm", b"rojo")]);
+        // the rest of a ready computer, with the Plugins folder under test
+        let inputs = |dir: &Path| {
+            let computer = root.join("computer");
+            std::fs::create_dir_all(&computer).unwrap();
+            let mut i = ready(&computer);
+            i.plugins_dir = Ok(dir.to_path_buf());
+            i
+        };
+        // without --fix: read only, no `fixed`, the stale plugin fails it
+        let (code, out) = run(&Ok(dir.clone()), &home, NOW, false, true, || inputs(&dir));
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((code, v["exitCode"].as_i64(), v.get("fixed").is_none()), (1, Some(1), true), "{v}");
+        assert!(dir.join("RojoManagedPlugin.rbxm").exists() && !home.join(MOVED_DIR).exists());
+        // --fix: the fix runs before gather, so the checks see the fixed folder and pass
+        let gathered_after_fix = std::cell::Cell::new(false);
+        let (code, out) = run(&Ok(dir.clone()), &home, NOW, true, true, || {
+            gathered_after_fix.set(!dir.join("RojoManagedPlugin.rbxm").exists() && plugin_state(&dir).unwrap() == PluginState::Current);
+            inputs(&dir)
+        });
+        assert!(gathered_after_fix.get(), "gather ran before the fix");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["fixed"]["moved"][0]["name"], "RojoManagedPlugin.rbxm");
+        assert_eq!(v["fixed"]["plugin"], "updated");
+        let level = |name: &str| v["checks"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap()["level"].clone();
+        assert_eq!((level("plugins"), level("gatePlugin")), (json!("ok"), json!("ok")), "{v}");
+        // text: what moved first, then the checks
+        std::fs::write(dir.join("RojoManagedPlugin.rbxm"), b"rojo again").unwrap();
+        let (code, out) = run(&Ok(dir.clone()), &home, NOW + 1, true, false, || inputs(&dir));
+        assert_eq!(code, 0, "{out}");
+        let (moved, check) = (out.find("moved RojoManagedPlugin.rbxm").unwrap(), out.find("plugins").unwrap());
+        assert!(moved < out.find("move it back").unwrap() && out.find("move it back").unwrap() < out.find("ok    studio").unwrap(), "{out}");
+        assert!(moved < check, "{out}");
+        // a fix step that fails exits 1 even when every check passes after it
+        std::fs::write(dir.join("RojoManagedPlugin.rbxm"), b"rojo once more").unwrap();
+        let not_a_folder = root.join("home-is-a-file");
+        std::fs::write(&not_a_folder, b"").unwrap();
+        let (code, out) = run(&Ok(dir.clone()), &not_a_folder, NOW + 2, true, true, || inputs(&dir));
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert!(v["checks"].as_array().unwrap().iter().all(|c| c["ok"] == true), "{v}");
+        assert_eq!((code, v["exitCode"].as_i64(), v["ok"].as_bool()), (1, Some(1), Some(false)), "{v}");
+        assert!(v["fixed"]["errors"][0].as_str().unwrap().contains("moved nothing"), "{v}");
+        assert!(dir.join("RojoManagedPlugin.rbxm").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

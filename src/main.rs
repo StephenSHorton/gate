@@ -276,7 +276,8 @@ enum Cmd {
         json: bool,
         /// First move the plugins in the way (Rojo's, JestRobloxRunner) out of Studio's Plugins
         /// folder into ~/.gate/plugins-moved/<time>/ (never deleted; prints how to move each
-        /// back), and install the Gate plugin when it isn't this gate's. Then check.
+        /// back), and install the Gate plugin when it is missing or stale (never over a newer
+        /// gate's). Then check.
         #[arg(long)]
         fix: bool,
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
@@ -938,21 +939,9 @@ fn main() {
         Cmd::Whoami { json } => whoami(json),
         Cmd::Doctor { json, port, fix } => {
             let home = gate_home(json);
-            // the fix first, so the checks show the computer as it is after it
-            let fixed = fix.then(|| gate::doctor::fix(&gate::plugins_dir(), &home, gate::auth::now()));
-            let checks = gate::doctor::checks(&gate::doctor::gather(&home, port));
-            let (code, v) = match &fixed {
-                Some(f) => gate::doctor::report_fixed(&checks, f),
-                None => gate::doctor::report(&checks),
-            };
-            if json {
-                println!("{v}");
-            } else {
-                if let Some(f) = &fixed {
-                    print!("{}", gate::doctor::fixed_text(f));
-                }
-                print!("{}", gate::doctor::text(&checks));
-            }
+            let plugins = gate::doctor::doctor_plugins_dir(gate::plugins_dir());
+            let (code, out) = gate::doctor::run(&plugins, &home, gate::auth::now(), fix, json, || gate::doctor::gather(&home, port));
+            print!("{out}");
             std::process::exit(code);
         }
         Cmd::Place { cmd: PlaceCmd::Download { place_id, version, output, json } } => place_download(place_id, version, output, json),

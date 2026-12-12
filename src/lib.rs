@@ -79,6 +79,13 @@ pub const DEFAULT_PORT: u16 = 34880;
 /// The Studio plugin, built into the binary so `gate plugin install` needs no checkout.
 pub const PLUGIN_SOURCE: &str = include_str!("../plugin/Gate.server.luau");
 
+/// The protocol a Gate plugin's source speaks (its `local PROTOCOL = N` line), or `None` when it
+/// has no such line.
+pub fn plugin_protocol(src: &[u8]) -> Option<u64> {
+    let src = std::str::from_utf8(src).ok()?;
+    src.lines().find_map(|l| l.strip_prefix("local PROTOCOL = ")).and_then(|n| n.trim().parse().ok())
+}
+
 /// File name the plugin gets in Studio's Plugins folder.
 pub const PLUGIN_FILE: &str = "Gate.lua";
 
@@ -235,8 +242,7 @@ mod plugin_tests {
     fn the_plugin_speaks_this_gates_protocol() {
         // serve refuses a plugin whose protocol differs; every fake sends gate::PROTOCOL, so
         // only this reads the plugin's own constant
-        let line = PLUGIN_SOURCE.lines().find(|l| l.starts_with("local PROTOCOL = ")).expect("no PROTOCOL line in the plugin");
-        let n: u64 = line.trim_start_matches("local PROTOCOL = ").trim().parse().expect(line);
-        assert_eq!(n, PROTOCOL, "plugin/Gate.server.luau says {line:?}, src/lib.rs PROTOCOL is {PROTOCOL}: bump both");
+        let n = plugin_protocol(PLUGIN_SOURCE.as_bytes()).expect("no `local PROTOCOL = N` line in the plugin");
+        assert_eq!(n, PROTOCOL, "plugin/Gate.server.luau says PROTOCOL {n}, src/lib.rs PROTOCOL is {PROTOCOL}: bump both");
     }
 }
