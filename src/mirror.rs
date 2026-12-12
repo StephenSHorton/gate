@@ -21,9 +21,15 @@ pub struct Mirror {
     /// The textconv driver is set in the repo's config (once per serve, at the first world write).
     textconv_set: AtomicBool,
     /// World unit files written since the last commit (repo paths): the next commit stages
-    /// exactly these under `world/`.
+    /// exactly these under `world/`. Kept in [`WRITTEN`] too, for a serve stopped before it.
     world_written: Mutex<BTreeSet<String>>,
+    /// Whether what an earlier serve left in [`WRITTEN`] was put back ([`Mirror::put_back`]).
+    checked_written: AtomicBool,
 }
+
+/// The file in the mirror's git folder that lists `world_written` (one path per line; none when
+/// it is empty).
+const WRITTEN: &str = "gate-world-written";
 
 #[cfg(test)]
 thread_local! {
@@ -49,7 +55,7 @@ const WORLD_ATTRIBUTES: &str = "world/**/*.rbxm -text diff=gate-world -merge";
 
 impl Mirror {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), identity: Mutex::new(None), restage: AtomicBool::new(true), textconv_set: AtomicBool::new(false), world_written: Mutex::default() }
+        Self { dir: dir.into(), identity: Mutex::new(None), restage: AtomicBool::new(true), textconv_set: AtomicBool::new(false), world_written: Mutex::default(), checked_written: AtomicBool::new(false) }
     }
 
     fn run(&self, args: &[&str]) -> Result<(bool, String), String> {
@@ -118,6 +124,68 @@ impl Mirror {
         (g.is_dir() && !g.join("reftable").exists()).then_some(g)
     }
 
+    /// [`WRITTEN`]'s path (in the folder a worktree's `.git` file names, when it is one).
+    fn written_file(&self) -> Option<PathBuf> {
+        let g = self.dir.join(".git");
+        if g.is_dir() {
+            return Some(g.join(WRITTEN));
+        }
+        let text = fs::read_to_string(&g).ok()?;
+        Some(self.dir.join(text.trim().strip_prefix("gitdir:")?.trim()).join(WRITTEN))
+    }
+
+    /// Changes `world_written` and its file with it.
+    fn set_written(&self, f: impl FnOnce(&mut BTreeSet<String>)) -> Result<(), String> {
+        let mut set = self.world_written.lock().unwrap_or_else(|e| e.into_inner());
+        let before = set.len();
+        f(&mut set);
+        let Some(file) = self.written_file().filter(|_| set.len() != before) else { return Ok(()) };
+        let done = if set.is_empty() { fs::remove_file(&file) } else { fs::write(&file, set.iter().map(|p| format!("{p}
+")).collect::<String>()) };
+        done.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|e| format!("write {}: {e}", file.display()))
+    }
+
+    /// Once per serve: the unit files an earlier one wrote and never committed (it was stopped in
+    /// between) go back to what the checked-out branch has, on disk and in the index. Left there,
+    /// a staged one would refuse every commit and a changed one every branch switch, and the
+    /// unit's next read would find its bytes on disk and commit nothing. Serve reads every unit
+    /// once per session, so the edit is committed then.
+    fn put_back(&self) -> Result<(), String> {
+        if self.checked_written.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let list = match self.written_file().map(fs::read_to_string) {
+            Some(Ok(t)) => t,
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("read the mirror's {WRITTEN}: {e}")),
+            _ => String::new(),
+        };
+        let ours = |p: &&str| *p == ".gitattributes" || (p.starts_with("world/units/") && p.ends_with(".rbxm") && !p.contains(".."));
+        let paths: Vec<&str> = list.lines().filter(ours).collect();
+        if !paths.is_empty() {
+            let (has_head, _) = self.run(&["rev-parse", "--verify", "-q", "HEAD"])?;
+            let held = if has_head { self.git(&[&["ls-tree", "-r", "--name-only", "HEAD", "--"], &paths[..]].concat())? } else { String::new() };
+            let (held, new): (Vec<&str>, Vec<&str>) = paths.iter().partition(|p| held.lines().any(|h| h == **p));
+            if !new.is_empty() {
+                self.git(&[&["rm", "-q", "--cached", "--ignore-unmatch", "--"], &new[..]].concat())?;
+            }
+            for p in new {
+                if let Err(e) = fs::remove_file(self.dir.join(p)) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(format!("remove {p}: {e}"));
+                    }
+                }
+            }
+            if !held.is_empty() {
+                self.git(&[&["checkout", "-q", "HEAD", "--"], &held[..]].concat())?;
+            }
+        }
+        if let Some(f) = self.written_file().filter(|f| f.exists()) {
+            fs::remove_file(&f).map_err(|e| format!("remove {}: {e}", f.display()))?;
+        }
+        self.checked_written.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// `.git/HEAD`, trimmed.
     fn head_file(&self) -> Option<String> {
         let head = fs::read_to_string(self.files_git_dir()?.join("HEAD")).ok()?;
@@ -167,6 +235,7 @@ impl Mirror {
     /// Puts the mirror on `branch`, creating it if needed. Refuses if gate's own files have
     /// uncommitted changes, because switching would carry or lose them.
     pub fn ensure_branch(&self, branch: &str) -> Result<(), String> {
+        self.put_back()?;
         if self.current_branch().ok().as_deref() == Some(branch) {
             return Ok(());
         }
@@ -242,7 +311,13 @@ impl Mirror {
         self.ensure_attributes()?;
         let attrs = self.dir.join(".gitattributes");
         let now = fs::read_to_string(&attrs).unwrap_or_default();
-        if !now.lines().any(|l| l.trim() == WORLD_ATTRIBUTES) {
+        let line = !now.lines().any(|l| l.trim() == WORLD_ATTRIBUTES);
+        // listed before anything is written, for a serve stopped before the commit
+        self.set_written(|w| {
+            w.extend(units.iter().map(|(id, _)| crate::world::mirror::unit_file(id)));
+            w.extend(line.then(|| ".gitattributes".to_string()));
+        })?;
+        if line {
             let sep = if now.is_empty() || now.ends_with('\n') { "" } else { "\n" };
             fs::write(&attrs, format!("{now}{sep}{WORLD_ATTRIBUTES}\n")).map_err(|e| format!("write .gitattributes: {e}"))?;
         }
@@ -257,7 +332,6 @@ impl Mirror {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
             }
-            self.world_written.lock().unwrap_or_else(|e| e.into_inner()).insert(rel.clone());
             fs::write(&path, bytes).map_err(|e| format!("write {rel}: {e}"))?;
         }
         Ok(())
@@ -345,7 +419,7 @@ impl Mirror {
             return Err(format!("the mirror has other staged changes; commit or unstage them: {}", foreign.join(", ")));
         }
         if staged.is_empty() {
-            self.world_written.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.set_written(BTreeSet::clear)?;
             return Ok(None);
         }
         let mut args: Vec<&str> = vec![];
@@ -380,7 +454,8 @@ impl Mirror {
             *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Err(format!("git commit: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
-        self.world_written.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (a list that can't be removed only lists files the branch holds now)
+        let _ = self.set_written(BTreeSet::clear);
         let id = match self.head_id_from_files() {
             Some(id) => id[..7].to_string(),
             None => self.git(&["rev-parse", "--short", "HEAD"])?,
@@ -543,6 +618,57 @@ mod tests {
         let attrs = fs::read_to_string(dir.join(".gitattributes")).unwrap();
         assert!(attrs.contains(WORLD_ATTRIBUTES) && attrs.contains("* -text"), "{attrs}");
         assert!(m.git(&["config", "--get", "diff.gate-world.textconv"]).unwrap().contains("world textconv"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Serve stopped between writing a unit file and its commit (staged or not): the next serve
+    /// puts back what the branch has, so commits, branch switches and the unit's next read work.
+    #[test]
+    fn a_unit_file_a_stopped_serve_never_committed_is_put_back() {
+        let dir = scratch("world-stopped");
+        let m = Mirror::new(&dir);
+        m.ensure_repo().unwrap();
+        step(&m, &[("src/A.luau", "a")]);
+        fs::create_dir_all(dir.join("world/units")).unwrap();
+        fs::write(dir.join("world/units/mine.rbxm"), "x").unwrap();
+        let has = |m: &Mirror, id: &str, want: Option<&[u8]>| assert_eq!(m.world_file(id).as_deref(), want, "{id}");
+        // (the first write adds the attributes line too)
+        m.write_world(&[("crane".into(), b"new".to_vec())]).unwrap();
+        drop(m);
+        let m = Mirror::new(&dir);
+        m.ensure_branch("studio/2").unwrap();
+        m.write_plan(&plan(&[("src/B.luau", "b")]), "{}
+").unwrap();
+        assert!(m.commit("two").unwrap().is_some());
+        m.ensure_branch("studio/1").unwrap();
+        m.write_world(&[("shelf".into(), b"one".to_vec())]).unwrap();
+        assert!(m.commit("world").unwrap().is_some());
+        drop(m);
+        for staged in [false, true] {
+            let m = Mirror::new(&dir);
+            m.ensure_branch("studio/1").unwrap();
+            m.write_world(&[("shelf".into(), b"two".to_vec()), ("crane".into(), b"new".to_vec())]).unwrap();
+            if staged {
+                m.git(&["add", "--", "world/units/shelf.rbxm", "world/units/crane.rbxm"]).unwrap();
+            }
+            let m = Mirror::new(&dir);
+            m.ensure_branch("studio/1").unwrap();
+            has(&m, "shelf", Some(b"one"));
+            has(&m, "crane", None);
+            assert!(step(&m, &[("src/A.luau", if staged { "a3" } else { "a2" })]).0.is_some(), "a scripts commit after it");
+            m.ensure_branch("studio/2").unwrap();
+            m.ensure_branch("studio/1").unwrap();
+        }
+        // what was committed stays, and a person's own file was never touched
+        let m = Mirror::new(&dir);
+        m.ensure_branch("studio/1").unwrap();
+        m.write_world(&[("shelf".into(), b"two".to_vec())]).unwrap();
+        assert!(m.commit("world").unwrap().is_some());
+        let m = Mirror::new(&dir);
+        m.ensure_branch("studio/1").unwrap();
+        has(&m, "shelf", Some(b"two"));
+        has(&m, "mine", Some(b"x"));
+        assert_eq!(m.git(&["ls-files", "world"]).unwrap(), "world/units/shelf.rbxm");
         let _ = fs::remove_dir_all(&dir);
     }
 
