@@ -21,6 +21,15 @@
 //! places share its working tree, so they run one at a time (under the serve's lock), each
 //! switching to its place's branch first.
 //!
+//! The world mirror (W9, `crate::world::mirror`; plugin feature `worldMirror`, protocol stays 11),
+//! only for a real place a served project switches on (`gate.worldMirror`):
+//! - a `scripts` answer carries `worldMirror: {units: [{id, path}], budget: {instances}}`, the
+//!   landed units to watch (absent: watch none); the next `scripts` posts carry `worldDirty:
+//!   [id]`, the units the plugin saw change;
+//! - serve queues its own shared `read` job (`live: {budget, mirror: true}`) for units quiet for
+//!   `world_quiet`, outside any land lease; the plugin answers `{unit, found: false, leased: true}`
+//!   while a lease holds; serve commits the bytes as `world/units/<id>.rbxm` on `studio/<placeId>`.
+//!
 //! Protocol 2 adds delivery (`gate push`):
 //! - `POST /gate/push` `{project, adopt, force, dryRun?, place?}` -> `{job, state, placeId,
 //!   project, ops, refused, unchanged, merged, ...}`: plans a push of the caller's project file
