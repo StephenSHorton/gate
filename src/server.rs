@@ -318,10 +318,15 @@
 //! - `$properties`/`$attributes` on a service node of the project (`Lighting.ClockTime`) are
 //!   delivered by the same per-key `props` op, on the service itself (`path: ["Lighting"]`),
 //!   in pushes and lands alike. A property key with no base yet goes with `expect {"t":"any"}`
-//!   (a service's properties always hold something; the project names the key, so it takes it
-//!   over); attributes and tags keep `new`.
+//!   (a service's properties always hold something, and the plugin can't make a fresh service
+//!   for a default) only in a copy, or in a real place with `adopt` or the land's
+//!   `takeServiceValues`; otherwise the service is refused at plan, naming the keys. Attributes
+//!   and tags keep `new`. A service reported with `GateProps` that the project still names but
+//!   gives no values gets a props op taking gate's attributes and the stamp off; one it doesn't
+//!   name is left and listed under `kept`.
 //! - `begin` gains `"serviceProps"` in `features`. A target whose plugin lacks it gets no
-//!   service op: each such service is listed in `skipped` as `Name ($properties: <what to do>)`.
+//!   service op: each such service is listed in `skipped` as `Name ($properties: <what to do>)`
+//!   (in a land, `gate land --again`: the land records main without them).
 //! - Scripts posts gain `services: [{name, class, props?}]`: every service carrying `GateProps`
 //!   (its report as on a folder), and once with no `props` when the stamp went. Never in
 //!   `folders` (older serves refuse a one-link folder chain); older serves ignore the field.
@@ -927,6 +932,9 @@ struct LandPush {
     prev_roots: Vec<Vec<String>>,
     /// Which of them were `$path` mounts (`prevRootMounts`).
     prev_mounts: Vec<Vec<String>>,
+    /// `gate land --take-service-values`: take over service property keys gate has no base for
+    /// (`takeServiceValues`).
+    take_service_values: bool,
 }
 
 /// A copy as push routing sees it.
@@ -990,6 +998,7 @@ fn push_request(body: &[u8]) -> Result<PushRequest, (u16, Value)> {
     let opts = PushOpts {
         adopt: v.get("adopt").and_then(Value::as_bool).unwrap_or(false),
         force: v.get("force").and_then(Value::as_bool).unwrap_or(false),
+        ..Default::default()
     };
     Ok(PushRequest {
         project: PathBuf::from(project),
@@ -1017,6 +1026,7 @@ fn land_push(v: Option<&Value>) -> Result<Option<LandPush>, (u16, Value)> {
         partial: l.get("partial").and_then(Value::as_bool).unwrap_or(false),
         prev_roots: l.get("prevRoots").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default(),
         prev_mounts: l.get("prevRootMounts").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default(),
+        take_service_values: l.get("takeServiceValues").and_then(Value::as_bool).unwrap_or(false),
     }))
 }
 
@@ -1202,6 +1212,8 @@ struct Loaded {
     desired: crate::project::Desired,
     objects: Objects,
     prov: Option<deliver::Provenance>,
+    /// Take over service property keys with no base (a copy, or `gate land --take-service-values`).
+    take_service_keys: bool,
 }
 
 /// Plugin feature for owned service values (`$properties`/`$attributes` on a service node).
@@ -1209,14 +1221,20 @@ pub const SERVICE_PROPS_FEATURE: &str = "serviceProps";
 
 /// A plugin without [`SERVICE_PROPS_FEATURE`] neither reports a service's `GateProps` nor keeps
 /// it out of its folders, so its service values aren't planned: each such service is listed in
-/// `skipped` with what to do, and the rest of the push goes on.
-fn hold_service_props(desired: &mut crate::project::Desired, features: &[String]) {
+/// `skipped` with what to do, and the rest of the push goes on. A land still records main, so
+/// the next land of the same main is `alreadyLanded`: its words name `gate land --again`.
+fn hold_service_props(desired: &mut crate::project::Desired, features: &[String], land: bool) {
     if features.iter().any(|f| f == SERVICE_PROPS_FEATURE) {
         return;
     }
+    let again = if land {
+        "land again with gate land --again (this land records main without them, so a plain gate land of the same main pushes nothing)"
+    } else {
+        "push again"
+    };
     for name in std::mem::take(&mut desired.services).into_keys() {
         desired.skipped.push(PathBuf::from(format!(
-            "{name} ($properties: the Gate plugin in this Studio is older than this gate; run gate plugin install and restart that Studio, then push again)"
+            "{name} ($properties: the Gate plugin in this Studio is older than this gate; run gate plugin install and restart that Studio, then {again})"
         )));
     }
 }
@@ -1228,7 +1246,7 @@ fn load_push(snap: &PushSnapshot, target: &Route, land: Option<&LandPush>) -> Re
         return Err(refuse(400, "a land goes into the real place, never a copy"));
     }
     let mut desired = crate::project::load(&target.project).map_err(|e| refuse(400, e))?;
-    hold_service_props(&mut desired, &snap.features);
+    hold_service_props(&mut desired, &snap.features, land.is_some());
     if target.test {
         crate::testrun::prepare(&mut desired).map_err(|e| refuse(400, e))?;
     }
@@ -1239,12 +1257,16 @@ fn load_push(snap: &PushSnapshot, target: &Route, land: Option<&LandPush>) -> Re
         _ => Objects::for_project(&target.project, snap.share),
     };
     let prov = land.map(|l| land_provenance(snap, target, l));
-    Ok(Loaded { desired, objects, prov })
+    // a service property key gate has no base for is taken over in a copy (the agent's own),
+    // and in a real place only when asked (push --adopt below, land --take-service-values)
+    let take_service_keys = target.target.place().is_none() || land.is_some_and(|l| l.take_service_values);
+    Ok(Loaded { desired, objects, prov, take_service_keys })
 }
 
 /// Plans a loaded push with the models serve read for it. Runs git (possibly a network fetch
 /// for a missing base), so never call it with the Gate lock held.
 fn plan_loaded(l: &Loaded, snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool, reads: &deliver::ModelReads) -> deliver::PlanOut {
+    let opts = PushOpts { take_service_keys: opts.take_service_keys || opts.adopt || l.take_service_keys, ..opts };
     let plan = deliver::plan_with(&l.desired, &snap.place, &l.objects, opts, l.prov.as_ref(), reads);
     // A one-shot test place leaves no merge bases in the project's repo.
     if !dry_run && !target.test {

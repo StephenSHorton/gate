@@ -58,10 +58,18 @@ check(Lighting.Brightness == 3, "first: Brightness, which the project doesn't na
 check(Lighting:GetAttribute("GateProps") == stamp1, "first: GateProps stamped on the service")
 check(folders[Lighting] == nil, "first: the service isn't a folder")
 
--- 2. The sweep reports it in `services` (never in folders), once.
+-- 2. The sweep reports it in `services` (never in folders), once; a child of game a plugin
+-- can't read (a RobloxLocked service) is passed over, not the whole sweep.
+local locked = setmetatable({}, {
+	__index = function(_, k)
+		error("The current security context cannot access '" .. tostring(k) .. "'")
+	end,
+})
+table.insert(game._children, locked)
 from = #POSTS
-sweep(generation, false)
+local swept = sweep(generation, false)
 local list, folderNames = posted(from)
+check(swept ~= false and #POSTS > from, "locked: the sweep posts past a child it can't read")
 check(#list == 1 and list[1].name == "Lighting" and list[1].class == "Lighting", "report: one services entry for Lighting")
 check(list[1] and list[1].props and list[1].props.stamp == stamp1 and #list[1].props.edited == 0, "report: its stamp, nothing edited")
 check(table.find(folderNames, "Lighting") == nil, "report: not in folders")
@@ -106,6 +114,8 @@ check(Lighting:GetAttribute("Fog") == "thick", "attribute: and stays")
 -- 6. The wrong class refuses (Workspace is not Lighting).
 why = applyOp(op({ op = "props", path = { "Lighting" }, class = "Workspace", set = {}, unset = {}, stamp = "{}" }))
 check(has(why, "is a Lighting in Studio, not a Workspace"), "class: refused (" .. tostring(why) .. ")")
+
+table.remove(game._children, table.find(game._children, locked))
 
 -- 7. The stamp goes (the project dropped every key): reported once with no props.
 why = applyOp(op({

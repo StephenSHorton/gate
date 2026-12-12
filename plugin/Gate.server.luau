@@ -1315,15 +1315,24 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 		end
 	end
 	-- Services: reported while they carry GateProps, and once more when it goes (props nil).
+	-- Each child read in its own pcall (as Regen.find): one a plugin can't read is passed over,
+	-- never the whole sweep.
 	for _, svc in game:GetChildren() do
-		if svc:GetAttribute(PROPS) ~= nil or sentServiceKey[svc] ~= nil then
-			local props, propsKey = propsReport(svc)
-			local skey = if props then "p:" .. propsKey else ""
-			if skey ~= sentServiceKey[svc] then
-				table.insert(serviceBatch, { name = svc.Name, class = svc.ClassName, props = props })
-				table.insert(serviceInsts, svc)
-				table.insert(serviceKeys, skey)
+		local okRead, entry, skey = pcall(function()
+			if svc:GetAttribute(PROPS) == nil and sentServiceKey[svc] == nil then
+				return nil, nil
 			end
+			local props, propsKey = propsReport(svc)
+			local key = if props then "p:" .. propsKey else ""
+			if key == sentServiceKey[svc] then
+				return nil, nil
+			end
+			return { name = svc.Name, class = svc.ClassName, props = props }, key
+		end)
+		if okRead and entry then
+			table.insert(serviceBatch, entry)
+			table.insert(serviceInsts, svc)
+			table.insert(serviceKeys, skey)
 		end
 	end
 	-- Forget ids of instances no longer on any script's or reported folder's chain.

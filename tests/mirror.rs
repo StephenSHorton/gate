@@ -1617,12 +1617,19 @@ fn services_live_brightness_untouched() {
     let s = connected_with(&r, &["serviceProps"]);
     let mut place = template_lighting();
     let plan = dry_plan(&r, &pf);
-    let props = plan.as_array().unwrap().iter().find(|o| o["op"] == "props").unwrap();
-    assert_eq!((props["path"].as_str(), &props["keys"]), (Some("Lighting"), &json!(["ClockTime"])), "{plan}");
+    assert!(plan.as_array().unwrap().iter().all(|o| o["op"] != "props"), "{plan}");
+    // a real place: gate never set ClockTime there, so Lighting is refused, naming it; the code goes
     let (code, v) = post(&r, "/gate/push", json!({"project": pf}));
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["skipped"], json!([]), "{v}");
-    assert_eq!(place.apply(&r, &s), 3); // dir TS, create A, props Lighting
+    assert_eq!(v["refused"][0]["path"], "Lighting", "{v}");
+    assert!(v["refused"][0]["reason"].as_str().unwrap().starts_with("ClockTime isn't gate's yet") && v["refused"][0]["reason"].as_str().unwrap().contains("gate push --adopt"), "{v}");
+    assert_eq!(place.apply(&r, &s), 2); // dir TS, create A
+    assert_eq!(place.live["Lighting"]["ClockTime"], lit("ClockTime", json!(14.5)));
+    // --adopt (the person's yes) takes it over
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf, "adopt": true}));
+    assert_eq!((code, &v["refused"]), (200, &json!([])), "{v}");
+    assert_eq!(place.apply(&r, &s), 1); // props Lighting
     assert_eq!(place.live["Lighting"]["ClockTime"], lit("ClockTime", json!(12)));
     assert_eq!(place.live["Lighting"]["Brightness"], lit("Brightness", json!(3)), "a key the project doesn't name is untouched");
     assert!(place.stamps["Lighting"].contains("ClockTime") && !place.stamps["Lighting"].contains("Brightness"));
@@ -1643,7 +1650,7 @@ fn services_live_clocktime_change_refuses() {
     let r = start_with(None, 100, Some(repo.join("default.project.json")));
     let s = connected_with(&r, &["serviceProps"]);
     let mut place = template_lighting();
-    post(&r, "/gate/push", json!({"project": pf}));
+    post(&r, "/gate/push", json!({"project": pf, "adopt": true}));
     assert_eq!(place.apply(&r, &s), 3);
     wait_for(|| dry_plan(&r, &pf) == json!([]));
 

@@ -1566,8 +1566,16 @@ fn services_clocktime_lands() {
     world.services.lock().unwrap().insert("Lighting".into(), (None, [("ClockTime".to_string(), tagged("ClockTime", json!(14.5))), ("Brightness".to_string(), tagged("Brightness", json!(3)))].into()));
     let r = rig_with(repo.clone(), world, "PC-A", 7, &["regen", "serviceProps"]);
 
-    // the first land takes ClockTime over and leaves Brightness, which the project doesn't name
+    // gate never set ClockTime here: the land refuses whole, naming the key and the flag
     let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    let refused = v["refused"].as_array().unwrap();
+    assert!(refused.iter().any(|x| x["path"] == "Lighting" && x["reason"].as_str().unwrap().starts_with("ClockTime isn't gate's yet") && x["reason"].as_str().unwrap().contains("gate land --take-service-values")), "{v}");
+    assert_eq!(lighting(&r, "ClockTime"), Some(tagged("ClockTime", json!(14.5))), "the place's value stays");
+    assert_eq!(src(&r, "ReplicatedStorage.TS.A"), None, "refused whole: the code waits too");
+
+    // with the person's yes it takes ClockTime over and leaves Brightness, which the project doesn't name
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init", "--take-service-values"]);
     assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
     assert_eq!(lighting(&r, "ClockTime"), Some(tagged("ClockTime", json!(12))));
     assert_eq!(lighting(&r, "Brightness"), Some(tagged("Brightness", json!(3))));
@@ -1587,4 +1595,28 @@ fn services_clocktime_lands() {
     assert!(refused.iter().any(|x| x["path"] == "Lighting" && x["reason"].as_str().unwrap().contains("ClockTime edited in Studio and changed in the project")), "{v}");
     assert_eq!(lighting(&r, "ClockTime"), Some(tagged("ClockTime", json!(9))), "the person's value stays");
     assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "refused whole: the code waits too");
+}
+
+#[test]
+fn services_land_through_an_older_plugin_names_again() {
+    let repo = project_repo(lighting_tree(json!({"ClockTime": 12})));
+    let world = World::new();
+    world.services.lock().unwrap().insert("Lighting".into(), (None, [("ClockTime".to_string(), tagged("ClockTime", json!(14.5)))].into()));
+    // the shared place's Studio runs a Gate plugin from before serviceProps
+    let old = rig_with(repo.clone(), world.clone(), "PC-A", 7, &["regen"]);
+    let (code, v, _) = gate_json(&old, &repo, &["land", "--init", "--take-service-values"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    let skipped = v["skipped"].as_array().unwrap();
+    assert!(skipped.iter().any(|x| x.as_str().unwrap().starts_with("Lighting ($properties: the Gate plugin in this Studio is older than this gate; run gate plugin install") && x.as_str().unwrap().contains("gate land --again")), "{v}");
+    assert_eq!(lighting(&old, "ClockTime"), Some(tagged("ClockTime", json!(14.5))), "nothing on the service");
+    assert_eq!(src(&old, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "the code landed");
+
+    // the plugin updated (a serve whose Studio has serviceProps): a plain land of the same main
+    // pushes nothing, which is why the words say --again; --again delivers ClockTime
+    let new = rig_with(repo.clone(), world.clone(), "PC-A", 7, &["regen", "serviceProps"]);
+    let (code, v, _) = gate_json(&new, &repo, &["land"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+    let (code, v, _) = gate_json(&new, &repo, &["land", "--again", "--take-service-values"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    assert_eq!(lighting(&new, "ClockTime"), Some(tagged("ClockTime", json!(12))));
 }

@@ -73,6 +73,10 @@ pub struct Desired {
     /// Services the project gives `$properties`/`$attributes`, by name: `class` is the
     /// service's class, `props` what it owns there (nothing else of the `DInst` is used).
     pub services: BTreeMap<String, DInst>,
+    /// Every service the project tree names, with values or not: a service gate stamped that
+    /// is still named but gives no values any more has its stamp and gate's attributes taken
+    /// off; one the project doesn't name at all is left alone (listed under `kept`).
+    pub service_nodes: std::collections::BTreeSet<String>,
     /// Instance paths that two things in the project both want, with what they are
     /// (`"src/Foo.luau and src/Foo/"`). `insts` keeps the first; the rest is dropped.
     pub clashes: Vec<(Vec<String>, String)>,
@@ -363,6 +367,9 @@ impl Walker {
     /// A project tree node at `path`; its `$path` is relative to `base`.
     fn node(&mut self, path: Vec<String>, node: &Value, service: bool, base: &Path) -> Result<(), String> {
         let class = node.get("$className").and_then(Value::as_str);
+        if service {
+            self.d.service_nodes.insert(path[0].clone());
+        }
         let fs_path = match node.get("$path") {
             Some(Value::String(p)) => Some((p.clone(), false)),
             Some(Value::Object(o)) => o.get("optional").and_then(Value::as_str).map(|p| (p.to_string(), true)),
