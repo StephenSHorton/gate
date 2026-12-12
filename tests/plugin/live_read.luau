@@ -139,6 +139,19 @@ do
 	check(r.error == nil and r.unuploaded == nil and r.idsSet == 3 and hand:GetAttribute("GateUnit") == "hand" and hand:HasTag("GateUnit") and UPLOADS.hand ~= nil, "adopt: uploaded content adopts " .. encodeJson(r))
 	check(table.find(r.features, "unuploaded") ~= nil, "adopt: says it checks")
 	hand:Destroy()
+	-- another instance took the path while serve gave the ids: refused, and neither is marked
+	local stall, thief = make("Folder", "Stall", WS), nil
+	local hands = WORLD_IDS
+	WORLD_IDS = function(req)
+		stall.Name = "Old"
+		thief = make("Folder", "Stall", WS)
+		return hands(req)
+	end
+	r = runWorld("s", 1, { kind = "adopt", shared = true, units = { { id = "stall", path = "Workspace.Stall", adopt = true } } })[1]
+	check(string.find(r.error or "", "moved while gate read it", 1, true) ~= nil, "adopt: refused when the unit moved " .. encodeJson(r))
+	check(thief:GetAttribute("GateUnit") == nil and not thief:HasTag("GateUnit") and stall:GetAttribute("GateUnit") == nil and stall:GetAttribute("GateId") == nil, "adopt: no mark on what took its path")
+	stall:Destroy()
+	thief:Destroy()
 	made:Destroy()
 	WORLD_IDS = ids
 	pull({ shelf }, lease)

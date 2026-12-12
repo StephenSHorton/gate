@@ -4586,10 +4586,15 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 			end
 		end
 		if kind == "adopt" then
-			local at, whyNot = findUnit(u, true)
+			-- marked only when it is still the instance read above (no yield in between)
+			local at, whyNot = findUnit(u, false)
+			if not at and whyNot and string.find(whyNot, "isn't marked as unit", 1, true) then
+				at, whyNot = resolveUnitPath(tostring(u.path))
+			end
 			if at ~= root then
 				error(whyNot or ("unit " .. u.id .. " moved while gate read it; run the command again"), 0)
 			end
+			findUnit(u, true)
 		end
 		local sharedPull = shared and kind == "pull"
 		if sharedPull and #(v.set or {}) > 0 then
