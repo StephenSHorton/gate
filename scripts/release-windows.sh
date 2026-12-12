@@ -32,7 +32,7 @@ usage() { echo "usage: scripts/release-windows.sh <tag-or-commit> [--upload] [--
 append_font_notices() {
   local manifest dir f
   manifest="$(cd "$1" && cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc \
-    | grep -o '"manifest_path":"[^"]*epaint_default_fonts-[^"]*Cargo.toml"' | head -n1 \
+    | { grep -o '"manifest_path":"[^"]*epaint_default_fonts-[^"]*Cargo.toml"' || true; } | head -n1 \
     | sed -e 's/^"manifest_path":"//' -e 's/"$//' -e 's/\\\\/\//g')"
   [[ -n "$manifest" ]] || { echo "error: epaint_default_fonts isn't in the build graph; check egui's default_fonts and this script's font notices" >&2; exit 1; }
   dir="$(dirname "$(cygpath -u "$manifest")")/fonts"
