@@ -1141,4 +1141,37 @@ mod tests {
         assert!(fixed_text(&fixed).contains("FIX FAILED"));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// A plugin Studio holds open stays where it was, with its bytes; the rest still move.
+    #[cfg(windows)]
+    #[test]
+    fn doctor_fix_leaves_a_plugin_held_open_where_it_was_and_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("fixheld");
+        let home = root.join(".gate");
+        let jest = "JestRobloxRunner.rbxm";
+        let dir = plugins_with(&root, &[(crate::PLUGIN_FILE, crate::PLUGIN_SOURCE.as_bytes()), (jest, b"jest bytes"), ("RojoManagedPlugin.rbxm", b"rojo bytes")]);
+        let hold = |n: &str| std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join(n)).unwrap();
+        let held = hold(jest);
+        let fixed = fix(&Ok(dir.clone()), &home, NOW);
+        assert_eq!(fixed.moved.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["RojoManagedPlugin.rbxm"]);
+        assert_eq!(fixed.errors.len(), 1, "{fixed:?}");
+        assert!(fixed.errors[0].contains(jest) && fixed.errors[0].contains("Close Studio"), "{fixed:?}");
+        let backup = fixed.backup.clone().unwrap();
+        assert!(!backup.join(jest).exists(), "no partial copy left in the backup");
+        let note: Value = serde_json::from_slice(&std::fs::read(backup.join(MOVED_NOTE)).unwrap()).unwrap();
+        assert_eq!(note["moved"].as_array().unwrap().len(), 1);
+        assert_eq!(report_fixed(&[], &fixed).0, 1);
+        drop(held);
+        assert_eq!(std::fs::read(dir.join(jest)).unwrap(), b"jest bytes");
+        // every one held: nothing moved, no backup folder left behind
+        std::fs::write(dir.join("RojoManagedPlugin.rbxm"), b"rojo again").unwrap();
+        let (a, b) = (hold(jest), hold("RojoManagedPlugin.rbxm"));
+        let fixed = fix(&Ok(dir.clone()), &home, NOW + 60);
+        assert!(fixed.moved.is_empty() && fixed.backup.is_none() && fixed.errors.len() == 2, "{fixed:?}");
+        assert_eq!(listing(&home.join(MOVED_DIR)), ["20261211T233425Z"]);
+        drop((a, b));
+        assert_eq!(listing(&dir), [crate::PLUGIN_FILE, jest, "RojoManagedPlugin.rbxm"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
