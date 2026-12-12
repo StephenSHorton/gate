@@ -1808,6 +1808,11 @@ fn next_job(r: &Running, s: &str) -> Value {
 /// As the shared plugin answers a mirror read: each unit's bytes uploaded (two parts) and
 /// `{unit, found, fp, path, refs, joints, blob}`; units not in `answers` aren't there.
 fn answer_read(r: &Running, s: &str, out: &Value, answers: &[(&str, &[u8], &str)]) {
+    answer_read_with(r, s, out, answers, &Value::Null);
+}
+
+/// [`answer_read`] with more fields per unit (`extra`: `{<unit>: {...}}`).
+fn answer_read_with(r: &Running, s: &str, out: &Value, answers: &[(&str, &[u8], &str)], extra: &Value) {
     let job = out["job"].as_u64().unwrap();
     let w = &out["world"];
     assert_eq!((w["kind"].as_str(), w["shared"].as_bool(), w["live"]["mirror"].as_bool()), (Some("read"), Some(true), Some(true)), "{out}");
@@ -1823,6 +1828,9 @@ fn answer_read(r: &Running, s: &str, out: &Value, answers: &[(&str, &[u8], &str)
                     ureq::post(&url).send_bytes(part).unwrap();
                 }
                 results.push(json!({"unit": id, "found": true, "blob": true, "fp": fp, "path": u["path"], "refs": [], "joints": []}));
+                if let Some(x) = extra[id].as_object() {
+                    results.last_mut().unwrap().as_object_mut().unwrap().extend(x.clone());
+                }
             }
             None => results.push(json!({"unit": id, "found": false, "why": "nothing there"})),
         }
@@ -1891,6 +1899,41 @@ fn world_mirror_commits_a_dirty_units_exact_bytes_and_tags_a_lands_own() {
     post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "Config", "return 2")], "gateAttrs": attrs}));
     wait_for(|| count(&r) == "4");
     assert_eq!(blob_at(&r, "studio/9", "world/units/shelf.rbxm"), edited, "a scripts commit lost the world file");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A unit holding content made in the shared Studio and never uploaded reads as if that were
+/// empty: the mirror holds it (the branch keeps its file), says so once, and reads it again when
+/// the unit changes.
+#[test]
+fn world_mirror_holds_a_unit_whose_content_isnt_uploaded() {
+    let (dir, served) = world_project(9, true);
+    let r = start_served(None, 100, vec![served]);
+    let landed = unit_bytes("Shelf", "Sign");
+    let attrs = json!({"GateLanded_repoa": landed_record("sha1", &[("shelf", "Workspace.Shelf", &stamp_fp(&landed)), ("dock", "Workspace.Dock", "old")])});
+    let (s, _) = begin_world(&r, 9, MIRROR_FEATURES, &attrs);
+    let out = next_job(&r, &s);
+    answer_read(&r, &s, &out, &[("shelf", &landed, "f"), ("dock", &landed, "f")]);
+    wait_for(|| count(&r) == "3");
+    // a person builds a mesh in the shelf, and changes the dock: only the dock is committed
+    post(&r, "/gate/scripts", json!({"session": s, "worldDirty": ["dock", "shelf"], "gateAttrs": attrs}));
+    let (made, dock) = (unit_bytes("Shelf", "Bowl"), unit_bytes("Dock", "Crane"));
+    let out = next_job(&r, &s);
+    let list = json!([{"path": "Shelf.Bowl", "class": "MeshPart", "property": "MeshContent", "kind": "Object"}]);
+    answer_read_with(&r, &s, &out, &[("shelf", &made, "f"), ("dock", &dock, "f")], &json!({"shelf": {"unuploaded": list}}));
+    wait_for(|| count(&r) == "4");
+    assert_eq!(blob_at(&r, "studio/9", "world/units/dock.rbxm"), dock);
+    assert_eq!(blob_at(&r, "studio/9", "world/units/shelf.rbxm"), landed, "a unit with lost content was committed");
+    let st = get(&r, "/gate/status");
+    let unit = &st["places"][0]["worldMirror"]["units"]["shelf"];
+    assert!(unit["state"] == "held" && unit["why"].as_str().unwrap().contains("Object MeshContent at Shelf.Bowl"), "{st}");
+    assert!(get(&r, "/gate/events?since=0").to_string().contains("world mirror: unit shelf holds meshes or images"), "not in the event log");
+    // uploaded and swapped in (a change): read again and committed
+    post(&r, "/gate/scripts", json!({"session": s, "worldDirty": ["shelf"], "gateAttrs": attrs}));
+    let out = next_job(&r, &s);
+    answer_read(&r, &s, &out, &[("shelf", &made, "f")]);
+    wait_for(|| count(&r) == "5");
+    assert_eq!(blob_at(&r, "studio/9", "world/units/shelf.rbxm"), made);
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -55,6 +55,11 @@ do
 	local got = runWorld("s", 1, { kind = "read", units = { { id = "bare", path = "Workspace.Bare", byPath = true }, { id = "shelf", path = "Workspace.Shelf", byPath = true }, { id = "gone", path = "Workspace.Gone", byPath = true } } })
 	check(got[1].found == true and got[1].unmarked == true and got[1].fp ~= nil and bare:GetAttribute("GateUnit") == nil, "refresh: an unmarked unit is read, never marked")
 	check(got[2].found == true and got[2].unmarked == nil and got[3].found == false, "refresh: a marked unit and a missing one read as before")
+	-- content made in the copy and never uploaded: the swap would lose it, so the read names it
+	local made = make("MeshPart", "Made", unit, { MeshContent = { SourceType = { Name = "Object" } } })
+	got = runWorld("s", 1, { kind = "read", units = { { id = "shelf", path = "Workspace.Shelf", byPath = true } } })
+	check(type(got[1].unuploaded) == "table" and got[1].unuploaded[1].path == "Shelf.Made", "refresh: the copy's read names content that isn't uploaded")
+	made:Destroy()
 	-- another unit at the path, and a unit marked twice: not read by path, the reason said
 	bare:SetAttribute("GateUnit", "other")
 	local twice = make("Folder", "Shelf2", WS, nil, { GateUnit = "shelf" })

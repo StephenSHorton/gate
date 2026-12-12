@@ -92,6 +92,56 @@ do
 	r = rs[1]
 	check(r.error == nil and r.idsSet == 1 and lamp:GetAttribute("GateId") == "lamp1" and r.found == true and UPLOADS.shelf ~= nil, "shared pull: ids under the lease, then serialized " .. tostring(r.error))
 	check(type(r.joints) == "table" and type(r.refs) == "table", "shared pull: sidecars")
+
+	-- content made in the shared Studio and never uploaded (it serializes as None): a live read
+	-- lists it; a pull gives no id and serializes nothing, an adopt doesn't mark the unit either
+	local made = make("MeshPart", "Made", unit, { MeshContent = { SourceType = { Name = "Object" } } })
+	lamp:SetAttribute("GateId", nil)
+	local function lists(x, path)
+		return type(x.unuploaded) == "table" and #x.unuploaded == 1 and x.unuploaded[1].path == path and x.unuploaded[1].property == "MeshContent" and x.unuploaded[1].kind == "Object"
+	end
+	r = read({ shelf }, {})[1]
+	check(r.found == true and lists(r, "Shelf.Made") and UPLOADS.shelf ~= nil, "live read: lists content that isn't uploaded " .. encodeJson(r))
+	r = read({ { id = "x", path = "Workspace.Shelf", byPath = true } }, {})[1]
+	check(lists(r, "Shelf.Made"), "live read: byPath lists it too " .. encodeJson(r))
+	r = pull({ shelf }, lease)[1]
+	check(lists(r, "Shelf.Made") and string.find(r.error or "", "Object MeshContent at Shelf.Made", 1, true) ~= nil and UPLOADS.shelf == nil, "shared pull: refused " .. encodeJson(r))
+	check(lamp:GetAttribute("GateId") == nil and made:GetAttribute("GateId") == nil, "shared pull: no id set in a unit it refuses for content")
+	-- content that appears while serve gives the ids counts too
+	made.MeshContent = { SourceType = { Name = "None" } }
+	local ids = WORLD_IDS
+	WORLD_IDS = function(req)
+		made.MeshContent = { SourceType = { Name = "Object" } }
+		return ids(req)
+	end
+	r = pull({ shelf }, lease)[1]
+	check(lists(r, "Shelf.Made") and lamp:GetAttribute("GateId") == nil, "shared pull: checked right before the ids " .. encodeJson(r))
+	WORLD_IDS = ids
+	local hand = make("Folder", "Hand", WS)
+	local brick = make("Part", "Brick", hand)
+	local roof = make("MeshPart", "Roof", hand, { MeshContent = { SourceType = { Name = "Object" } } })
+	WORLD_IDS = function(req)
+		local set = {}
+		for k in req.nodes do
+			table.insert(set, { k - 1, "h" .. k })
+		end
+		return { set = set, refused = {} }
+	end
+	local function adopt()
+		UPLOADS = {}
+		return runWorld("s", 1, { kind = "adopt", shared = true, units = { { id = "hand", path = "Workspace.Hand", adopt = true } } })[1]
+	end
+	r = adopt()
+	check(lists(r, "Hand.Roof") and UPLOADS.hand == nil, "adopt: refused " .. encodeJson(r))
+	check(hand:GetAttribute("GateUnit") == nil and not hand:HasTag("GateUnit") and hand:GetAttribute("GateId") == nil and brick:GetAttribute("GateId") == nil, "adopt: no mark and no id in a unit it refuses")
+	roof.MeshContent = { SourceType = { Name = "Uri" } }
+	r = adopt()
+	check(r.error == nil and r.unuploaded == nil and r.idsSet == 3 and hand:GetAttribute("GateUnit") == "hand" and hand:HasTag("GateUnit") and UPLOADS.hand ~= nil, "adopt: uploaded content adopts " .. encodeJson(r))
+	check(table.find(r.features, "unuploaded") ~= nil, "adopt: says it checks")
+	hand:Destroy()
+	made:Destroy()
+	WORLD_IDS = ids
+	pull({ shelf }, lease)
 	-- a recorded reference whose target the shared place lacks is kept; a live read says what it
 	-- can't record (two instances at the target's path)
 	local link = make("ObjectValue", "Link", unit, nil, { GateId = "link" })

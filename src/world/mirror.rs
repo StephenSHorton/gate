@@ -26,6 +26,11 @@
 //! most `server::MIRROR_BATCH` units per job): an edit made while serve or that Studio was down
 //! fired no signal here. A unit that reads as the branch has it ([`same`]) makes no commit.
 //!
+//! **Content that isn't uploaded** (a mesh or image made in that Studio; the read lists it as
+//! `unuploaded`) is empty in the bytes, so such a unit is held, never committed: the branch keeps
+//! the file it has, the event log and `gate status` name the parts, and the unit is read again
+//! once it changes (uploading it swaps the asset id in).
+//!
 //! **Lands:** a read that is what a record stamped for that unit (as written, or as Studio settled
 //! it) is gate's own write ([`landed_as`]): committed with a `Gate-Land:` trailer, no live-changed
 //! event. Anything else is a person's edit: committed with `Gate-Live-Changed:` and a

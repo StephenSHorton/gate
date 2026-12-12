@@ -15,8 +15,9 @@
 //! path of the worktree's copy (`--copy-id <id>` names another), `POST /gate/world/subtree`. The
 //! copy's plugin serializes it and writes nothing to the copy. gate writes the bytes to
 //! `<temp>/gate-view-copy/<copy>-<path>.rbxm` (kept: a window reads it after gate returns), says
-//! so on stderr, and runs gate-view on that file with the other arguments, as above. Never the
-//! shared place: serve and the plugin each refuse anything but an agent's own copy.
+//! so on stderr, and runs gate-view on that file with the other arguments, as above. Meshes and
+//! images made in the copy and never uploaded serialize as None: a warning on stderr names the
+//! parts the picture shows empty (the exit code stays gate-view's). Never the shared place: serve and the plugin each refuse anything but an agent's own copy.
 //!
 //! Which gate-view: `GATE_VIEW_EXE` when set (tests point it at a fake; it wins over the
 //! copy next to gate so a test never opens the real window), else the one next to gate's own
@@ -133,8 +134,8 @@ pub fn copy_file(temp: &Path, copy: &str, path: &str) -> PathBuf {
 }
 
 /// Reads the subtree from the copy through serve and writes it to its temp file. Returns the
-/// file and a line for stderr.
-fn read_copy(c: &CopyArgs) -> Result<(PathBuf, String), String> {
+/// file and lines for stderr.
+fn read_copy(c: &CopyArgs) -> Result<(PathBuf, Vec<String>), String> {
     use crate::world::cli;
     let cwd = std::env::current_dir().unwrap_or_default();
     let copy = match &c.copy {
@@ -194,7 +195,13 @@ fn read_copy(c: &CopyArgs) -> Result<(PathBuf, String), String> {
     }
     let n = r["instances"].as_u64().map(|n| format!(", {n} instance(s)")).unwrap_or_default();
     let line = format!("read {} from copy {copy} into {} ({} bytes{n}); nothing in the copy changed", c.path, file.display(), bytes.len());
-    Ok((file, line))
+    let mut lines = vec![line];
+    // Studio serializes these as None: a picture is still worth having, but not a silent gap
+    let made = cli::unuploaded_of(&r);
+    if !made.is_empty() {
+        lines.push(format!("WARNING: {} holds meshes or images made in the copy that aren't uploaded, so the picture shows them empty: {}. In a unit, gate world assets <unit> uploads them", c.path, cli::unuploaded_list(&made)));
+    }
+    Ok((file, lines))
 }
 
 /// How to run gate-view for these arguments.
@@ -300,8 +307,10 @@ pub fn run(args: Vec<OsString>) -> i32 {
     let args = match split_copy(&args) {
         Ok(None) => args,
         Ok(Some(c)) => match read_copy(&c) {
-            Ok((file, line)) => {
-                eprintln!("gate: {line}");
+            Ok((file, lines)) => {
+                for line in lines {
+                    eprintln!("gate: {line}");
+                }
                 std::iter::once(file.into_os_string()).chain(c.rest).collect()
             }
             Err(e) => return error_out(json, 1, &e),

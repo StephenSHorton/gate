@@ -521,19 +521,29 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             out.push(json!({"id": u.id, "state": "failed", "error": "the plugin didn't report this unit"}));
             continue;
         };
+        // copy-made meshes and images (Object/Opaque content) serialize as nothing another
+        // Studio loads: refused before anything is written. From a copy the plugin kept the
+        // copy's stamp; in the shared place it wrote no id or mark (it says so in `error` too,
+        // for a gate that doesn't know the list, so this is looked at first)
+        let made = unuploaded_of(r);
+        if !made.is_empty() {
+            let words = unuploaded_words(&u.id, &made, target["shared"] == true, target["kind"] == "adopt");
+            out.push(json!({"id": u.id, "state": "refused", "unuploaded": made, "error": words}));
+            continue;
+        }
         if let Some(e) = r["error"].as_str() {
             out.push(json!({"id": u.id, "state": "failed", "error": e}));
             continue;
         }
+        if target["kind"] == "adopt" && r["found"] == true && !r["features"].as_array().is_some_and(|f| f.iter().any(|x| x == UNUPLOADED_FEATURE)) {
+            warnings.push(format!(
+                "{}: the Gate plugin in {label}'s Studio is older than this gate and can't tell whether the unit holds meshes or images made in that Studio and never uploaded (they would be empty in the file): run gate plugin install on that PC, restart its Studio, and look at the unit's MeshParts and images",
+                u.id
+            ));
+        }
         if r["found"] != true {
             let why = r["why"].as_str().map(String::from).unwrap_or_else(|| format!("{label} has no unit {} (no instance with GateUnit = {:?}) and nothing at {}", u.id, u.id, u.path));
             out.push(json!({"id": u.id, "state": "missing", "error": why}));
-            continue;
-        }
-        // copy-made meshes and images (Object/Opaque content) serialize as nothing another
-        // Studio loads: refused before anything is written (the plugin kept the copy's stamp)
-        if let Some(list) = r["unuploaded"].as_array().filter(|l| !l.is_empty()) {
-            out.push(json!({"id": u.id, "state": "refused", "unuploaded": list, "error": unuploaded_words(&u.id, list, target["shared"] == true)}));
             continue;
         }
         // refused while ids were given (so the plugin left the copy's stamp as it was): ids
@@ -675,22 +685,39 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
     Ok((out, warnings))
 }
 
-/// A pull's refusal of a unit holding content made in that Studio and never uploaded (the
-/// plugin's `unuploaded` list). `shared`: a pull `--from shared`, where gate uploads nothing.
-fn unuploaded_words(id: &str, list: &[Value], shared: bool) -> String {
+/// What a plugin whose adopts, pulls and live reads list content that isn't uploaded says in a
+/// shared result's `features`.
+const UNUPLOADED_FEATURE: &str = "unuploaded";
+
+/// The content a world job's result `r` says was made in that Studio and never uploaded
+/// (`unuploaded`: `[{path, class, property, kind}]`): it is empty in the serialization. None
+/// listed also means an older plugin, which doesn't look.
+pub(crate) fn unuploaded_of(r: &Value) -> Vec<Value> {
+    r["unuploaded"].as_array().cloned().unwrap_or_default()
+}
+
+/// [`unuploaded_of`] in words: `Object MeshContent at Hut.Roof, ...`.
+pub(crate) fn unuploaded_list(list: &[Value]) -> String {
     let mut what: Vec<String> = list.iter().take(10).map(|x| format!("{} {} at {}", x["kind"].as_str().unwrap_or("?"), x["property"].as_str().unwrap_or("?"), x["path"].as_str().unwrap_or("?"))).collect();
     if list.len() > 10 {
         what.push(format!("and {} more", list.len() - 10));
     }
+    what.join(", ")
+}
+
+/// A pull's refusal of a unit holding content made in that Studio and never uploaded (the
+/// plugin's `unuploaded` list). `shared`: a pull `--from shared` or an adopt (`adopt`), where
+/// gate uploads nothing.
+fn unuploaded_words(id: &str, list: &[Value], shared: bool, adopt: bool) -> String {
+    let what = unuploaded_list(list);
     if shared {
+        let (verb, nothing) = if adopt { ("an adopt", "nothing was committed or stamped") } else { ("a pull", "nothing was written to your files") };
         return format!(
-            "unit {id} holds meshes or images made in the shared place's Studio that aren't uploaded ({}): a pull would write them empty, and gate world assets uploads only in a copy. Ask who made them to upload them as assets there; nothing was written to your files",
-            what.join(", ")
+            "unit {id} holds meshes or images made in the shared place's Studio that aren't uploaded ({what}): {verb} would write them empty, and gate world assets uploads only in a copy. Ask who made them to upload them as assets there; {nothing}"
         );
     }
     format!(
-        "unit {id} holds meshes or images made in the copy that aren't uploaded ({}): a pull would write them empty. Run gate world assets {id} first (it uploads them, swaps in the asset ids and pulls); nothing was written",
-        what.join(", ")
+        "unit {id} holds meshes or images made in the copy that aren't uploaded ({what}): a pull would write them empty. Run gate world assets {id} first (it uploads them, swaps in the asset ids and pulls); nothing was written"
     )
 }
 
@@ -1778,10 +1805,12 @@ mod tests {
     #[test]
     fn unuploaded_words_fit_a_copy_and_the_shared_place() {
         let list = [json!({"path": "Hut.Roof", "class": "MeshPart", "property": "MeshContent", "kind": "Object"})];
-        let copy = unuploaded_words("hut", &list, false);
+        let copy = unuploaded_words("hut", &list, false, false);
         assert!(copy.contains("made in the copy") && copy.contains("Object MeshContent at Hut.Roof") && copy.contains("Run gate world assets hut first"), "{copy}");
-        let shared = unuploaded_words("hut", &list, true);
+        let shared = unuploaded_words("hut", &list, true, false);
         assert!(shared.contains("made in the shared place's Studio") && shared.contains("Object MeshContent at Hut.Roof") && !shared.contains("Run gate world assets"), "{shared}");
+        let adopt = unuploaded_words("hut", &list, true, true);
+        assert!(adopt.contains("an adopt would write them empty") && adopt.contains("nothing was committed or stamped"), "{adopt}");
     }
 
     /// `gate world assets`'s creator: the flag, else the project's, else the place's owner from the

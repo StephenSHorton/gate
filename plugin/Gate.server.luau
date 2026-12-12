@@ -4104,13 +4104,26 @@ function Assets.find(root: Instance): { any }
 	return out
 end
 
--- The list a pull's result carries (no instances): what the pull can't keep.
+-- The list a result carries as `unuploaded` (no instances): what the serialization can't keep.
 function Assets.listed(found: { any }): { any }
 	local out = {}
 	for _, f in found do
 		table.insert(out, { path = f.path, class = f.class, property = f.property, kind = f.kind })
 	end
 	return out
+end
+
+-- `found` in words, for a gate that doesn't know `unuploaded` (it prints the result's `error`).
+function Assets.words(found: { any }): string
+	local out = {}
+	for k = 1, math.min(#found, 10) do
+		local f = found[k]
+		table.insert(out, f.kind .. " " .. f.property .. " at " .. f.path)
+	end
+	if #found > 10 then
+		table.insert(out, "and " .. (#found - 10) .. " more")
+	end
+	return table.concat(out, ", ")
 end
 
 -- The editable object behind a content value: Object's own, or one read from an Opaque handle.
@@ -4401,7 +4414,11 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		-- a live read of a subtree that needn't be a unit (copy refresh --paths): never marked
 		root, why = resolveUnitPath(tostring(u.path))
 	else
-		root, why = findUnit(u, kind == "adopt" or (kind == "pull" and not shared))
+		root, why = findUnit(u, kind == "pull" and not shared)
+		if kind == "adopt" and not root and why and string.find(why, "isn't marked as unit", 1, true) then
+			-- marked below, once nothing refuses the unit
+			root, why = resolveUnitPath(tostring(u.path))
+		end
 		if kind == "read" and not shared and u.byPath == true and not root and why and string.find(why, "isn't marked as unit", 1, true) then
 			-- copy refresh --paths reads a unit this copy never marked too (its edits count); one
 			-- marked twice, or another unit at the path, stays refused
@@ -4512,6 +4529,24 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		local ok, code, v = request("POST", "world/ids", { session = forSession, job = job, unit = u.id, nodes = nodes, path = pathOf(root :: Instance) })
 		if not ok or type(v) ~= "table" then
 			error("gate serve didn't give ids (" .. tostring(code) .. "): " .. tostring(if type(v) == "table" then v.error else v), 0)
+		end
+		if shared then
+			-- content made in this Studio and never uploaded serializes as None: the pull or adopt
+			-- is refused, checked with no yield before its first write into everyone's place
+			local made = Assets.find(root :: Instance)
+			if #made > 0 then
+				r.found = true
+				r.path = pathOf(root :: Instance)
+				r.unuploaded = Assets.listed(made)
+				r.error = "unit " .. u.id .. " holds meshes or images made in the shared place's Studio that aren't uploaded (" .. Assets.words(made) .. "); nothing was written in the place"
+				return r
+			end
+		end
+		if kind == "adopt" then
+			local at, whyNot = findUnit(u, true)
+			if at ~= root then
+				error(whyNot or ("unit " .. u.id .. " moved while gate read it; run the command again"), 0)
+			end
 		end
 		local sharedPull = shared and kind == "pull"
 		if sharedPull and #(v.set or {}) > 0 then
@@ -4681,7 +4716,8 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 	local budget = if type(st.live) == "table" and type(st.live.budget) == "table" then st.live.budget else nil
 	if shared then
 		-- what this plugin can do that an older one can't (src/world/land.rs PIVOT_FEATURE)
-		r.features = { "pivot", "order" }
+		-- (`unuploaded`: its adopts, pulls and live reads list content that isn't uploaded)
+		r.features = { "pivot", "order", "unuploaded" }
 		-- the outside references the place holds now: a land stamps them, and the next one
 		-- compares (they serialize as nil, so the fingerprint can't see a person re-point one)
 		if budget and type(budget.instances) == "number" then
@@ -4705,6 +4741,11 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 			r.warnings = warnings
 		end
 	end
+	-- copy-made meshes and images serialize as None, so a result names them (`unuploaded`): the
+	-- CLI refuses the unit (pull, adopt, copy refresh --paths) and the mirror holds it. Looked for
+	-- before the serialization and after it: content uploaded meanwhile is still None in the bytes.
+	local names = kind == "pull" or kind == "adopt" or (kind == "read" and (st.live ~= nil or u.byPath == true))
+	local made = if names then Assets.find(root) else {}
 	local b = serializeSettled(root)
 	if budget and type(budget.bytes) == "number" and buffer.len(b) > budget.bytes then
 		r.found = true
@@ -4723,14 +4764,13 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 	-- blessed for the next push. (An apply's ops can't race an edit: the unit check above runs
 	-- with no yield before them, so a failed op is gate's own and the copy holds what it wrote.)
 	local clean = not (r.refused and #r.refused > 0)
-	-- a pull can't keep copy-made meshes and images (they serialize as None): listed, so the
-	-- CLI refuses the unit (gate world assets first), and the copy's stamp stays as it was
-	if kind == "pull" then
-		local loc = Assets.find(root)
-		if #loc > 0 then
-			r.unuploaded = Assets.listed(loc)
-			clean = false
-		end
+	if names and #made == 0 then
+		made = Assets.find(root)
+	end
+	if #made > 0 then
+		-- (a pull in a copy: gate world assets first, and the copy's stamp stays as it was)
+		r.unuploaded = Assets.listed(made)
+		clean = false
 	end
 	if shared then
 		return
@@ -4887,6 +4927,11 @@ function Models.copyRead(forSession: string, job: number, w: any): { any }
 			roots[k] = root
 		end
 	end
+	-- what comes out empty in the picture (content made here and never uploaded), named
+	local made = {}
+	for k, root in roots do
+		made[k] = Assets.find(root)
+	end
 	local settled = Models.settleAll(roots)
 	for k, root in roots do
 		local u = units[k]
@@ -4896,7 +4941,7 @@ function Models.copyRead(forSession: string, job: number, w: any): { any }
 				error(bytes, 0)
 			end
 			upload(forSession, job, tostring(u.id), bytes)
-			return { unit = u.id, found = true, path = pathOf(root), class = root.ClassName, instances = 1 + #root:GetDescendants(), bytes = buffer.len(bytes), blob = true }
+			return { unuploaded = if #made[k] > 0 then Assets.listed(made[k]) else nil, unit = u.id, found = true, path = pathOf(root), class = root.ClassName, instances = 1 + #root:GetDescendants(), bytes = buffer.len(bytes), blob = true }
 		end)
 		results[k] = if ok then r else { unit = u.id, error = cleanMessage(r) }
 	end

@@ -2343,6 +2343,14 @@ impl Gate {
             let got = crate::world::live::decode_with(r, &u.id, || blob.ok_or_else(|| format!("the plugin uploaded no bytes for {}", u.id)));
             use crate::world::live::LiveUnit;
             match got {
+                // the bytes lack a mesh or image made there and never uploaded: the branch keeps
+                // its file until the unit changes again (the upload's swap is such a change)
+                LiveUnit::Found(f) if !f.unuploaded.is_empty() => {
+                    let why = format!("holds meshes or images made in that Studio that aren't uploaded ({}): the file would have them empty", crate::world::cli::unuploaded_list(&f.unuploaded));
+                    s.world_held.insert(u.id.clone(), (why.clone(), false));
+                    warn.push(format!("world mirror: unit {} {why}; left as the branch has it until it changes again", u.id));
+                    st_updates.push((u.id.clone(), WorldStats { state: "held".into(), why: Some(why), ..Default::default() }));
+                }
                 LiveUnit::Found(f) => {
                     let by = crate::world::mirror::landed_as(u, &f.tree);
                     let kept = by.iter().flat_map(|b| b.live.iter().cloned()).collect();

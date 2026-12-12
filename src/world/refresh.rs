@@ -13,7 +13,8 @@
 //!    does) reads the declared units: a unit edited in the copy since its last pull or push
 //!    (its fingerprint isn't its stamp) is refused unless `--force`, as `gate world push`
 //!    refuses; one with no stamp (never pulled or pushed in this copy) counts as edited when it
-//!    isn't the worktree's file. A unit this copy holds unmarked (made before the shared place
+//!    isn't the worktree's file. One holding meshes or images made in the copy and never uploaded
+//!    counts as edited too. A unit this copy holds unmarked (made before the shared place
 //!    adopted it) is read by its path (`byPath`) and counts as edited when it is neither the
 //!    worktree's file nor what the shared place holds, gate's marks aside. A subtree that isn't a
 //!    unit has no file to compare with: hand edits there are replaced. Serve must echo `refresh`
@@ -26,7 +27,9 @@
 //!    already takes the whole newest save. An item the shared place doesn't hold is refused,
 //!    never deleted from the copy; one over the budget is refused. Items are read by path, so a
 //!    unit the shared place moved or renamed reads as missing there. `Workspace.Terrain` is
-//!    refused up front (one instance that would serialize whole).
+//!    refused up front (one instance that would serialize whole). An item holding meshes or
+//!    images made in the shared Studio and never uploaded (`unuploaded`: they serialize as None)
+//!    is refused before the copy is touched, whatever `--force`.
 //! 4. **The swap.** One copy `apply` job: per item `{refresh, byPath?, expectFp?, refs, joints}`
 //!    plus the shared bytes. The plugin replaces the marked unit (or, `byPath`, the instance at
 //!    the path, marked or not) whole, or inserts it at the path, points its joints and outside
@@ -38,7 +41,7 @@
 //! The worktree's files aren't touched: after a refreshed unit the copy is ahead of its file
 //! (`gate world pull <unit>` takes it into the worktree; a `gate world push` puts the file back).
 
-use super::cli::{apply_job, exit_of, fetch_blob, result_for, results, run_job_marked, same_unit, texts, units_text, Out, Work, SCRIPT_CLASSES};
+use super::cli::{apply_job, exit_of, fetch_blob, result_for, results, run_job_marked, same_unit, texts, units_text, unuploaded_list, unuploaded_of, Out, Work, SCRIPT_CLASSES};
 use super::diff::changes;
 use super::files::{overlapping, split_path, UnitDecl, World};
 use super::live::{read_shared, LiveSpec, LiveUnit, BUDGET};
@@ -135,6 +138,8 @@ struct InCopy {
     why: Option<String>,
     /// At the unit's path, but this copy never marked it.
     unmarked: bool,
+    /// Content made in the copy and never uploaded (its fingerprint can't show it).
+    unuploaded: Vec<Value>,
 }
 
 /// The copy read: the declared units (none: only the feature and play checks run).
@@ -152,7 +157,7 @@ fn read_copy(port: u16, copy: &str, units: &[&Item]) -> Result<Vec<InCopy>, Stri
         }
         let found = r["found"] == true;
         let bytes = if found { Some(fetch_blob(port, job, &u.key)?) } else { None };
-        out.push(InCopy { found, bytes, fp: r["fp"].as_str().map(String::from), stamp: r["stamp"].as_str().map(String::from), why: r["why"].as_str().map(String::from), unmarked: r["unmarked"] == true });
+        out.push(InCopy { found, bytes, fp: r["fp"].as_str().map(String::from), stamp: r["stamp"].as_str().map(String::from), why: r["why"].as_str().map(String::from), unmarked: r["unmarked"] == true, unuploaded: unuploaded_of(&r) });
     }
     Ok(out)
 }
@@ -236,6 +241,16 @@ pub fn refresh_paths(a: &Ask) -> Out {
             for w in found.raw["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 warnings.push(format!("{label}: {w}"));
             }
+            if !found.unuploaded.is_empty() {
+                u["state"] = json!("refused");
+                u["error"] = json!(format!(
+                    "{label} holds meshes or images made in the shared place's Studio that aren't uploaded ({}): they would reach the copy empty. Ask who made them to upload them as assets there, then refresh again; the copy was left as it is",
+                    unuploaded_list(&found.unuploaded)
+                ));
+                u["unuploaded"] = json!(found.unuploaded);
+                units.push(u);
+                continue;
+            }
             let mut spec = json!({"id": item.key, "path": item.path, "refresh": true, "refs": found.refs, "joints": found.joints});
             if item.unit {
                 let k = declared.iter().position(|d| d.key == item.key).unwrap_or(0);
@@ -244,6 +259,17 @@ pub fn refresh_paths(a: &Ask) -> Out {
                     let now = c.bytes.clone().unwrap_or_default();
                     if same_unit(&now, &found.bytes) {
                         u["state"] = json!("unchanged");
+                        units.push(u);
+                        continue;
+                    }
+                    if !c.unuploaded.is_empty() && !a.force {
+                        u["state"] = json!("refused");
+                        u["error"] = json!(format!(
+                            "{label} in copy {} holds meshes or images made there that aren't uploaded ({}); the refresh would replace them. Keep them first (gate world assets {label} uploads them and pulls the unit), or --force to replace them",
+                            a.copy,
+                            unuploaded_list(&c.unuploaded)
+                        ));
+                        u["unuploaded"] = json!(c.unuploaded);
                         units.push(u);
                         continue;
                     }

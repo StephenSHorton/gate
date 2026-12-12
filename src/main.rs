@@ -336,7 +336,8 @@ enum Cmd {
     /// --register makes double-click open models in it. Every flag goes to gate-view unchanged:
     /// `gate view --help` lists them. `--copy <path> [--copy-id <id>] [--port <n>]` instead of a
     /// file: serve reads that subtree of your copy (dotted, Workspace.Foo.Bar) into a temp .rbxm
-    /// first, writing nothing to the copy; never the shared place.
+    /// first, writing nothing to the copy; never the shared place. A warning names meshes and
+    /// images made there and never uploaded (the picture shows them empty).
     #[command(disable_help_flag = true, disable_version_flag = true)]
     View {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
@@ -372,8 +373,8 @@ Exit codes:
      not in conflict, or gate world adopt <unit>|terrain:<range> --shared with nothing to adopt
      or refused (a range half declared, a branch without the last land, a slot clash), or
      gate world pull --from shared refused (uncommitted world files, a land holding the lease
-     past --wait, a unit no land stamped, a GateId held twice live), or a pull of a unit
-     holding meshes or images made in the copy and not uploaded, or gate world assets with a
+     past --wait, a unit no land stamped, a GateId held twice live), or a pull or adopt of a
+     unit holding meshes or images made in that Studio and not uploaded, or gate world assets with a
      failed upload or swap, or no creator it can tell
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
@@ -458,7 +459,8 @@ enum WorldCmd {
     /// landed record (land the code first) and the land lease. `terrain:<range>` takes the
     /// terrain the place holds there into git the same way (a landed box painted live since too).
     /// Only with the person's yes, per unit or range; merge the commit into main before the next
-    /// land.
+    /// land. A unit holding meshes or images made in that Studio and never uploaded is refused
+    /// (they would be empty in the file), before anything is written there.
     #[command(after_help = WORLD_EXIT_CODES)]
     Adopt {
         /// A unit id, `terrain:<range>` (undeclared boxes are declared) or `terrain` (every
@@ -703,7 +705,8 @@ enum CopyCmd {
         /// into the running copy from the shared place as its connected Studio holds it now.
         /// The rest of the copy is left as it is. Refused per item: a unit edited in the copy
         /// since its last pull or push (unless --force), one the shared place doesn't hold, one
-        /// over the freeze budget; and for the whole command: a path inside or above a declared
+        /// over the freeze budget, one holding meshes or images that aren't uploaded (made in the
+        /// copy: --force replaces them); and for the whole command: a path inside or above a declared
         /// unit, overlapping items, project code, no shared Studio connected.
         #[arg(long, value_delimiter = ',')]
         paths: Vec<String>,

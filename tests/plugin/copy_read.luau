@@ -45,6 +45,13 @@ do
 	check(recordings == 0, "no ChangeHistory recording")
 	check(bar:GetAttribute("GateId") == nil and bar:GetAttribute(GATE_UNIT) == nil and bar:GetAttribute("Kind") == "crate", "the root keeps exactly its own attributes")
 
+	check(r.unuploaded == nil, "nothing made in the copy to name")
+	-- a mesh made in the copy serializes as None: read all the same, and named
+	local made = make("MeshPart", "Roof", bar, { MeshContent = { SourceType = { Name = "Object" } } })
+	r = result(runWorld("s", 1, { kind = "read", copyRead = true, units = { { id = "view", path = "Workspace.Foo.Bar" } } }), "view")
+	check(r.error == nil and r.blob == true and type(r.unuploaded) == "table" and #r.unuploaded == 1 and r.unuploaded[1].path == "Bar.Roof" and r.unuploaded[1].property == "MeshContent", "content that isn't uploaded is named")
+	made:Destroy()
+
 	-- nothing there, or two instances with one name: no upload
 	UPLOADS = {}
 	rs = runWorld("s", 2, { kind = "read", copyRead = true, units = { { id = "view", path = "Workspace.Nope" } } })

@@ -19,6 +19,9 @@
 //! serializes it settled, in place and parented (serialize until two passes agree), and answers
 //! `{unit, found, fp, path, refs, joints, blob}`; `{unit, found: false, why}` when it isn't
 //! there; `{unit, found: true, overBudget: {instances | bytes, limit}}` when it is too big.
+//! `unuploaded` lists meshes and images made in that Studio and never uploaded: Studio
+//! serializes them as None, so the bytes lack them ([`LiveFound::unuploaded`]; copy refresh
+//! refuses such a unit, the mirror holds it).
 //!
 //! **The budget** is [`BUDGET`], one constant for every serialization gate asks of a person's
 //! Studio unprompted (the mirror). A command a person or agent runs on purpose (land, adopt,
@@ -120,6 +123,9 @@ pub struct LiveFound {
     pub refs: Vec<OutRef>,
     /// Joints to parts outside the unit (`units/<id>.joints.json`): serialization drops them.
     pub joints: Vec<Joint>,
+    /// Content made in that Studio and never uploaded (`[{path, class, property, kind}]`): it is
+    /// empty in `bytes`, so nobody may take them for what the place holds without a word.
+    pub unuploaded: Vec<Value>,
     /// The plugin's answer as it came (for fields a caller wants that this type doesn't name).
     pub raw: Value,
 }
@@ -221,6 +227,7 @@ pub fn decode_with(r: Option<&Value>, id: &str, blob: impl FnOnce() -> Result<Ve
         tree,
         refs,
         joints,
+        unuploaded: super::cli::unuploaded_of(r),
         raw: r.clone(),
     }))
 }
