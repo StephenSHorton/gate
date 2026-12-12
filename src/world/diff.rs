@@ -5,7 +5,7 @@
 //! bytes, and when it differs every instance of that class counts as changed on it (4.1).
 
 use super::text::{change_words, enum_of};
-use super::tree::{is_cache, same_value, Node, Tree};
+use super::tree::{is_cache, same_value, same_value_settled, Node, Tree};
 use super::value::{encode, settable};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -83,6 +83,35 @@ pub fn changes(old: &Tree, new: &Tree) -> Vec<Value> {
         }
     }
     out
+}
+
+/// The changes from `old` to `new` as short keys (`<GateId>.<property>`, `<GateId>.@<attribute>`,
+/// `<GateId>.added`, `noId:<path>`, ...), an assembly CFrame Studio settled a hair away left out
+/// ([`same_value_settled`]), as is an instance without a `GateId` `old` has at that path too: what
+/// a land's stamp and the world mirror compare to tell a person's edit from a land's.
+pub fn change_keys(old: &Tree, new: &Tree) -> BTreeSet<String> {
+    let (old, new) = (old.pruned(), new.pruned());
+    let (ob, nb) = (old.by_gid(), new.by_gid());
+    let bare: HashSet<String> = old.without_gid().into_iter().map(|i| old.path(i)).collect();
+    changes(&old, &new)
+        .iter()
+        .filter_map(|c| {
+            let (kind, gid, path) = (c["kind"].as_str()?, c["gid"].as_str()?, c["path"].as_str()?);
+            let prop = c["prop"].as_str();
+            if let ("prop", Some(k), Some(&a), Some(&b)) = (kind, prop, ob.get(gid), nb.get(gid)) {
+                if k != "ClassName" && k != "Name" && same_value_settled(k, old.nodes[a].props.get(k), &old, new.nodes[b].props.get(k), &new) {
+                    return None;
+                }
+            }
+            match (kind, prop) {
+                ("noId", _) => (!bare.contains(path)).then(|| format!("noId:{path}")),
+                ("attr", Some(k)) => Some(format!("{gid}.@{k}")),
+                ("opaque", Some(_)) => Some(c["text"].as_str()?.split(':').next()?.to_string()),
+                (_, Some(k)) => Some(format!("{gid}.{k}")),
+                (kind, None) => Some(format!("{gid}.{kind}")),
+            }
+        })
+        .collect()
 }
 
 /// What `gate world push` sends the plugin for one unit already in the copy.

@@ -220,15 +220,6 @@ impl Mirror {
             .map(String::from)
     }
 
-    /// The world unit ids whose files `branch` holds (`world/units/<id>.rbxm`); none when the
-    /// branch doesn't exist yet. One git run.
-    pub fn world_units_on(&self, branch: &str) -> BTreeSet<String> {
-        match self.run(&["ls-tree", "--name-only", &format!("refs/heads/{branch}"), "world/units/"]) {
-            Ok((true, out)) => out.lines().filter_map(|l| l.strip_prefix("world/units/")?.strip_suffix(".rbxm")).map(String::from).collect(),
-            _ => BTreeSet::new(),
-        }
-    }
-
     /// What the checked-out branch holds for unit `id` (the working tree's file).
     pub fn world_file(&self, id: &str) -> Option<Vec<u8>> {
         fs::read(self.dir.join(crate::world::mirror::unit_file(id))).ok()
@@ -543,8 +534,7 @@ mod tests {
         let bytes: Vec<u8> = vec![0x3c, 0x72, 0x6f, 0x62, 0x6c, 0x6f, 0x78, 0x21, 0x0d, 0x0a, 0x00, 0xff];
         m.write_world(&[("shelf".into(), bytes.clone())]).unwrap();
         assert!(m.commit("world").unwrap().is_some());
-        assert_eq!(m.world_units_on("studio/1"), BTreeSet::from(["shelf".to_string()]));
-        assert!(m.world_units_on("studio/2").is_empty());
+        assert_eq!(m.git(&["ls-tree", "--name-only", "studio/1", "world/units/"]).unwrap(), "world/units/shelf.rbxm");
         // a scripts commit rewrites src and the index files, never world/
         let (c, _) = step(&m, &[("src/A.luau", "a2")]);
         assert!(c.is_some());

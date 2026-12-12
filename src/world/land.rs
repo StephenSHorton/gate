@@ -45,7 +45,7 @@
 //! - **Derived subtrees** (`GeneratedFolder` under `ProceduralModel`) never count.
 
 use super::cli::{apply_job, fetch_blob, freeze_words, op_words, result_for, results, run_job, Applied, JobError, Work, WARN_BYTES, WARN_INSTANCES};
-use super::diff::changes;
+use super::diff::{change_keys, changes};
 use super::files::{parse_joints, parse_refs, parse_units, Joint, OutRef, UnitDecl};
 use super::merge::{merge_made, read_back, Conflict, Merge};
 use super::tree::Tree;
@@ -71,6 +71,32 @@ pub struct Stamp {
     /// from before they were kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs: Option<Vec<OutRef>>,
+    /// The unit's [`Tree::content_fp`] once Studio had settled what the land wrote (`fp` is from
+    /// before that wait): what the world mirror reads later when nobody touched it. None when
+    /// someone changed it meanwhile, and in an older gate's stamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<String>,
+    /// The live edits of people the unit held right after the land that main's file doesn't have
+    /// (the ones a merge kept), as [`change_keys`]; `["*"]` when there are more than
+    /// [`LIVE_KEYS`]. The world mirror reports the ones its branch didn't have yet as a person's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<String>,
+}
+
+/// How many kept live edits a stamp names (the record is one attribute).
+const LIVE_KEYS: usize = 40;
+
+/// [`Stamp::live`]: the edits `by` people made since the last land (keys) that `landed` still
+/// holds and main's file `ours` doesn't.
+fn live_in(by: &BTreeSet<String>, ours: &Tree, landed: &Tree) -> Vec<String> {
+    if by.is_empty() {
+        return vec![];
+    }
+    let keys: Vec<String> = change_keys(ours, landed).intersection(by).cloned().collect();
+    if keys.len() > LIVE_KEYS {
+        return vec!["*".into()];
+    }
+    keys
 }
 
 /// What a plugin that takes `pivot` ops (a moved `ProceduralModel`, with what it generated) says
@@ -288,7 +314,8 @@ enum Decision {
     Insert,
     Replace { expect_fp: String, over_edits: bool },
     /// Live already holds what main wants: stamp it, write nothing.
-    AlreadyThere { fp: String, refs: Option<Vec<OutRef>>, kept: Vec<String> },
+    /// `settled` and `live`: as the stamp's ([`Stamp`]).
+    AlreadyThere { fp: String, refs: Option<Vec<OutRef>>, kept: Vec<String>, settled: String, live: Vec<String> },
     Merge(Box<Merged>),
     Refuse { error: String, changes: Vec<String>, conflicts: Vec<Conflict> },
 }
@@ -301,6 +328,8 @@ struct Merged {
     refs: Vec<Value>,
     /// Joints to make again (their parent is inserted).
     joints: Vec<Joint>,
+    /// What people changed live since the last land ([`change_keys`]).
+    live: BTreeSet<String>,
     /// What the land says about this unit, written or not (a dry run too).
     warnings: Vec<String>,
 }
@@ -812,14 +841,14 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
         let over_edits = stamp.is_none_or(|s| s.fp != live_fp) || !refs_moved.is_empty();
         let refs_same = live.refs.as_ref().is_some_and(|l| sorted(l.clone()) == sorted(o.refs.clone()));
         if lt.same_content(ours) && refs_moved.is_empty() && !over_edits && refs_same {
-            return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![] });
+            return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![], settled: lt.content_fp(), live: vec![] });
         }
         return Ok(Decision::Replace { expect_fp, over_edits });
     }
     let Some(stamp) = stamp else {
         // live against main's file: an assembly CFrame Studio settled a hair away is no difference
         if lt.same_content_settled(ours) {
-            return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![] });
+            return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![], settled: lt.content_fp(), live: vec![] });
         }
         let list = texts(&changes(&ours.pruned(), &lt.pruned()));
         return Ok(Decision::Refuse {
@@ -870,6 +899,12 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
             let [was, is] = known.entry(target).or_insert_with_key(|t| [stamp.sha.as_str(), landed].map(|sha| module_source(c.repo, sha, t)));
             generator_did([was, is], attr, now)
         }
+    };
+    // (an attribute the unit's own generator gave it is nobody's edit)
+    let by_people: BTreeSet<String> = {
+        let ids = lt.by_gid();
+        let generated = |k: &str| k.split_once(".@").is_some_and(|(g, a)| made(g, a, ids.get(g).and_then(|&i| lt.nodes[i].attrs.get(a))));
+        change_keys(&bt, &lt).into_iter().filter(|k| !generated(k)).collect()
     };
     let mut m = merge_made(&bt.pruned(), &ours.pruned(), &lt.pruned(), &take, &made);
     // references out of the unit, three ways
@@ -1004,10 +1039,10 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
         }
     }
     if m.ops.is_empty() && point.is_empty() && joints.is_empty() {
-        return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: std::mem::take(&mut m.kept) });
+        return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: std::mem::take(&mut m.kept), settled: lt.content_fp(), live: live_in(&by_people, ours, &lt) });
     }
     hold_removals(&mut m.ops, &point, &live_refs);
-    Ok(Decision::Merge(Box::new(Merged { m, expect_fp, refs: point, joints, warnings })))
+    Ok(Decision::Merge(Box::new(Merged { m, expect_fp, refs: point, joints, live: by_people, warnings })))
 }
 
 /// Marks `afterRefs` on each attribute removal whose model's `Generator` this land points at
@@ -1351,7 +1386,7 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
         };
         let o = unit(id);
         let blob = o.blob.clone().unwrap_or_default();
-        let stamp = |fp: String, refs: Option<Vec<OutRef>>| Stamp { path: o.decl.path.clone(), blob: blob.clone(), fp, sha: c.tip.to_string(), refs: refs.map(sorted) };
+        let stamp = |fp: String, refs: Option<Vec<OutRef>>, settled: Option<String>, live: Vec<String>| Stamp { path: o.decl.path.clone(), blob: blob.clone(), fp, sha: c.tip.to_string(), refs: refs.map(sorted), settled, live };
         let unstamped = |v: &mut Value, why: String| {
             v["state"] = json!("unstamped");
             v["error"] = json!(format!(
@@ -1363,9 +1398,9 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
         }
         match d {
             Decision::Refuse { .. } => {}
-            Decision::AlreadyThere { fp, refs, .. } => {
+            Decision::AlreadyThere { fp, refs, settled, live, .. } => {
                 if !c.dry_run {
-                    out.stamps.insert(id.clone(), stamp(fp.clone(), refs.clone()));
+                    out.stamps.insert(id.clone(), stamp(fp.clone(), refs.clone(), Some(settled.clone()), live.clone()));
                 }
             }
             _ if c.dry_run => {}
@@ -1444,6 +1479,8 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                 v["state"] = json!(action);
                 v["fp"] = json!(fp);
                 let (_, ot) = &plan.ours[id];
+                // read back after the settle wait: the same unit, so what it holds from now on
+                let settled = a.after.as_deref().and_then(|b| Tree::read(b).ok()).filter(|at| at.same_content_settled(&nt)).map(|at| at.content_fp());
                 if let Decision::Merge(mg) = d {
                     v["applied"] = json!(a.applied);
                     out.warnings.extend(rewarn.remove(id));
@@ -1467,7 +1504,7 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                         out.units.push(v);
                         continue;
                     }
-                    out.stamps.insert(id.clone(), stamp(fp, a.refs.clone()));
+                    out.stamps.insert(id.clone(), stamp(fp, a.refs.clone(), settled, live_in(&mg.live, ot, &nt)));
                     out.units.push(v);
                     continue;
                 }
@@ -1493,7 +1530,7 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                         v["changes"] = json!(during);
                     }
                 }
-                out.stamps.insert(id.clone(), stamp(fp, a.refs.clone()));
+                out.stamps.insert(id.clone(), stamp(fp, a.refs.clone(), settled, vec![]));
             }
         }
         out.units.push(v);
@@ -1672,7 +1709,7 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
     fn a_units_only_land_keeps_the_record_fields_it_does_not_know() {
         let read = newer_gates_record();
         let mut stamps = stamps_of(Some(&read.to_string()));
-        stamps.insert("crate".into(), Stamp { path: "Workspace.Crate".into(), blob: "c".into(), fp: "cf".into(), sha: "new".into(), refs: None });
+        stamps.insert("crate".into(), Stamp { path: "Workspace.Crate".into(), blob: "c".into(), fp: "cf".into(), sha: "new".into(), refs: None, settled: None, live: vec![] });
         // owned units only: the code didn't move, so the record's prev and roots stay
         let mut o = owned(read["prev"].clone());
         o["roots"] = read["roots"].clone();
@@ -1831,7 +1868,7 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         let lu = |id: &str, blob: &str| LandUnit { decl: decl(id), file: format!("world/units/{id}.rbxm"), refs_file: String::new(), joints_file: String::new(), blob: Some(blob.into()), refs: vec![], joints: vec![] };
         let units = vec![lu("a", "b1"), lu("b", "b2")];
         let mut stamps = Stamps::new();
-        stamps.insert("a".into(), Stamp { path: "Workspace.a".into(), blob: "b1".into(), fp: "f".into(), sha: "s".into(), refs: None });
+        stamps.insert("a".into(), Stamp { path: "Workspace.a".into(), blob: "b1".into(), fp: "f".into(), sha: "s".into(), refs: None, settled: None, live: vec![] });
         let ids = |v: Vec<&LandUnit>| v.iter().map(|o| o.decl.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(pending(&units, &stamps, None, None)), vec!["b"]);
         assert_eq!(ids(pending(&units, &stamps, Some(&[]), None)), vec!["a", "b"]);

@@ -1386,7 +1386,7 @@ fn world_adopt_shared(ctx: &gate::world::cli::Ctx, id: &str, place: Option<u64>,
     let decl_path = u["unitPath"].as_str().map(String::from).unwrap_or_default();
     let mut refs: Vec<gate::world::files::OutRef> = serde_json::from_value(u["refs"].clone()).unwrap_or_default();
     refs.sort_by(|a, b| (&a.instance, &a.property).cmp(&(&b.instance, &b.property)));
-    let stamp = json!({"path": decl_path, "blob": blob, "fp": u["fp"], "sha": sha, "refs": refs});
+    let stamp = json!({"path": decl_path, "blob": blob, "fp": u["fp"], "settled": u["settled"], "sha": sha, "refs": refs});
     // patched as read: everything but this stamp passes through (a newer gate's fields too)
     gate::world::land::put_stamp(&mut rec, id, stamp.clone());
     let terrain_warning = gate::world::land::terrain_gate_warning(place, Some(&rec), a.min_gate.as_deref());

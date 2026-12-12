@@ -1894,6 +1894,49 @@ fn world_mirror_commits_a_dirty_units_exact_bytes_and_tags_a_lands_own() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Every unit is read once per session, at most `MIRROR_BATCH` per job, whatever the plugin
+/// reported: an edit made while nobody watched is found when the place connects again.
+#[test]
+fn world_mirror_reads_every_unit_once_per_session_in_batches() {
+    let (dir, served) = world_project(9, true);
+    let r = start_served(None, 100, vec![served]);
+    let n = gate::server::MIRROR_BATCH * 2 + 1;
+    let ids: Vec<String> = (0..n).map(|i| format!("u{i:02}")).collect();
+    let bytes = unit_bytes("Unit", "Sign");
+    let fp = stamp_fp(&bytes);
+    let paths: Vec<String> = ids.iter().map(|i| format!("Workspace.{i}")).collect();
+    let units: Vec<(&str, &str, &str)> = ids.iter().zip(&paths).map(|(i, p)| (i.as_str(), p.as_str(), fp.as_str())).collect();
+    let attrs = json!({"GateLanded_repoa": landed_record("sha1", &units)});
+    let edited = unit_bytes("Unit", "Lamp");
+    let read_all = |s: &str, changed: &str| {
+        let mut seen = vec![];
+        while seen.len() < n {
+            let out = next_job(&r, s);
+            let got: Vec<String> = out["world"]["units"].as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap().to_string()).collect();
+            assert!(got.len() <= gate::server::MIRROR_BATCH, "{} units in one read", got.len());
+            let answers: Vec<(&str, &[u8], &str)> = got.iter().map(|i| (i.as_str(), if i == changed { &edited[..] } else { &bytes[..] }, "f")).collect();
+            answer_read(&r, s, &out, &answers);
+            seen.extend(got);
+        }
+        seen.sort();
+        assert_eq!(seen, ids, "each unit once");
+    };
+    let (s, _) = begin_world(&r, 9, MIRROR_FEATURES, &attrs);
+    read_all(&s, "");
+    wait_for(|| git(&r, &["ls-tree", "--name-only", "studio/9", "world/units/"]).lines().count() == n);
+    let before = count(&r);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(get(&r, &format!("/gate/outbox?session={s}"))["job"], Value::Null, "read again without a change");
+    // the place connects again: one unit was edited meanwhile and nobody reported it
+    let (s, _) = begin_world(&r, 9, MIRROR_FEATURES, &attrs);
+    read_all(&s, "u03");
+    wait_for(|| count(&r) != before);
+    assert_eq!(blob_at(&r, "studio/9", "world/units/u03.rbxm"), edited);
+    let msg = git(&r, &["log", "-1", "--format=%B", "studio/9"]);
+    assert!(msg.contains("Gate-Live-Changed: u03\n"), "{msg}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn world_mirror_two_repos_in_one_place_both_mirror() {
     let (dir, served) = world_project(9, true);

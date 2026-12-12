@@ -22,11 +22,18 @@
 //! session). The plugin refuses a mirror read itself while a lease is live (`leased`), and serve
 //! drops an answer when the place's record or leases changed while the read ran.
 //!
-//! **Lands:** a read whose fingerprint is the one a record stamped for that unit is gate's own
-//! write ([`landed_as`]): committed with a `Gate-Land:` trailer, no live-changed event. Anything
-//! else is a person's edit: committed with `Gate-Live-Changed:` and a `live-changed` line in
-//! serve's event log (gate stays Hearth-free: whoever wants a card watches the branch).
+//! **Each session** reads every unit once, whatever the plugin reports (after the quiet spell, at
+//! most `server::MIRROR_BATCH` units per job): an edit made while serve or that Studio was down
+//! fired no signal here. A unit that reads as the branch has it ([`same`]) makes no commit.
+//!
+//! **Lands:** a read that is what a record stamped for that unit (as written, or as Studio settled
+//! it) is gate's own write ([`landed_as`]): committed with a `Gate-Land:` trailer, no live-changed
+//! event. Anything else is a person's edit: committed with `Gate-Live-Changed:` and a
+//! `live-changed` line in serve's event log (gate stays Hearth-free: whoever wants a card watches
+//! the branch). A land that merged over a person's edit this branch doesn't have yet
+//! ([`kept_edit`]) gets both.
 
+use super::tree::Tree;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -54,6 +61,10 @@ pub struct MirrorUnit {
 pub struct LandStamp {
     pub repo: String,
     pub fp: String,
+    /// What the unit reads as once settled, and the kept live edits in it
+    /// ([`super::land::Stamp`]).
+    pub settled: Option<String>,
+    pub live: Vec<String>,
     pub sha: String,
 }
 
@@ -67,7 +78,7 @@ pub fn units_of(attrs: &BTreeMap<String, String>) -> (Vec<MirrorUnit>, Vec<Strin
             if !super::files::valid_unit_id(&id) || super::files::split_path(&st.path).is_err() {
                 continue;
             }
-            let stamp = LandStamp { repo: repo.to_string(), fp: st.fp.clone(), sha: st.sha.clone() };
+            let stamp = LandStamp { repo: repo.to_string(), fp: st.fp.clone(), settled: st.settled.clone(), live: st.live.clone(), sha: st.sha.clone() };
             match by_id.get_mut(&id) {
                 Some(u) if u.path == st.path => u.stamps.push(stamp),
                 Some(u) => clash.entry(id.clone()).or_insert_with(|| vec![format!("{} at {}", u.stamps[0].repo, u.path)]).push(format!("{repo} at {}", st.path)),
@@ -96,10 +107,31 @@ pub fn lease_held(attrs: &BTreeMap<String, String>, now: f64) -> bool {
     })
 }
 
-/// The stamps that say `fp` (the read's `Tree::fingerprint`, as `land::Stamp::fp` holds it) is
-/// what a land wrote for `unit`: gate's own write, not a person's.
-pub fn landed_as<'a>(unit: &'a MirrorUnit, fp: &str) -> Vec<&'a LandStamp> {
-    unit.stamps.iter().filter(|s| !fp.is_empty() && s.fp == fp).collect()
+/// The stamps that say `read` is what a land left in the place for `unit`: as it wrote it
+/// (`Stamp::fp`), or as Studio settled that a moment later (`Stamp::settled`: an assembly CFrame
+/// moves a hair, a cache is filled in). Gate's own write, but for the live edits a merge kept
+/// ([`kept_edit`]).
+pub fn landed_as<'a>(unit: &'a MirrorUnit, read: &Tree) -> Vec<&'a LandStamp> {
+    let (fp, content) = (read.fingerprint(), read.content_fp());
+    unit.stamps.iter().filter(|s| s.fp == fp || s.settled.as_ref() == Some(&content)).collect()
+}
+
+/// Whether going from the branch's file (`old`; none yet) to `new`, which a land wrote, brings in
+/// a person's live edit the land's merge kept (`live`: its stamp's keys). One the branch already
+/// has isn't brought in again.
+pub fn kept_edit(live: &[String], old: Option<&[u8]>, new: &[u8]) -> bool {
+    if live.is_empty() {
+        return false;
+    }
+    let (Some(Ok(ot)), Ok(nt)) = (old.map(Tree::read), Tree::read(new)) else { return true };
+    let keys = super::diff::change_keys(&ot, &nt);
+    live.iter().any(|k| if k == "*" { !keys.is_empty() } else { keys.contains(k) })
+}
+
+/// Whether the branch's file `old` already holds the unit `new` reads as: the same bytes, or only
+/// what Studio itself moved (a settled CFrame, its caches) differs, which is nobody's edit.
+pub fn same(old: &[u8], new: &[u8]) -> bool {
+    old == new || matches!((Tree::read(old), Tree::read(new)), (Ok(a), Ok(b)) if a.same_content_settled(&b))
 }
 
 /// The unit's file in the mirror repo.
@@ -111,7 +143,7 @@ pub fn unit_file(id: &str) -> String {
 /// the bytes read), at most `max` lines of them.
 pub fn change_lines(id: &str, old: Option<&[u8]>, new: &[u8], max: usize) -> Vec<String> {
     let file = unit_file(id);
-    let new_tree = super::tree::Tree::read(new);
+    let new_tree = Tree::read(new);
     let head = match (&old, &new_tree) {
         (None, Ok(t)) => format!("A {file} ({} instances)", t.nodes.len()),
         (None, Err(_)) => format!("A {file}"),
@@ -120,7 +152,7 @@ pub fn change_lines(id: &str, old: Option<&[u8]>, new: &[u8], max: usize) -> Vec
     };
     let mut out = vec![head];
     if let (Some(old), Ok(nt)) = (old, &new_tree) {
-        if let Ok(ot) = super::tree::Tree::read(old) {
+        if let Ok(ot) = Tree::read(old) {
             let all = super::diff::changes(&ot.pruned(), &nt.pruned());
             for c in all.iter().take(max) {
                 if let Some(t) = c["text"].as_str() {
@@ -136,8 +168,9 @@ pub fn change_lines(id: &str, old: Option<&[u8]>, new: &[u8], max: usize) -> Vec
 }
 
 /// A mirror commit's message: a person's edits (`land` empty), or what a land wrote (`land`: the
-/// stamps that match, `<repoId> <sha>` each).
-pub fn message(place_label: &str, place_id: u64, units: &[String], land: &[String], lines: &[String]) -> String {
+/// stamps that match, `<repoId> <sha>` each). `edited`: the units of it that bring in a person's
+/// edit (all of them without a land).
+pub fn message(place_label: &str, place_id: u64, units: &[String], edited: &[String], land: &[String], lines: &[String]) -> String {
     let n = units.len();
     let s = if n == 1 { "" } else { "s" };
     let mut msg = if land.is_empty() { format!("World: {n} unit{s} changed live in {place_label}\n\n") } else { format!("World: {n} unit{s} as gate land wrote them in {place_label}\n\n") };
@@ -146,8 +179,8 @@ pub fn message(place_label: &str, place_id: u64, units: &[String], land: &[Strin
         msg.push('\n');
     }
     msg.push('\n');
-    if land.is_empty() {
-        msg.push_str(&format!("Gate-Live-Changed: {}\n", units.join(" ")));
+    if !edited.is_empty() {
+        msg.push_str(&format!("Gate-Live-Changed: {}\n", edited.join(" ")));
     }
     for l in land {
         msg.push_str(&format!("Gate-Land: {l}\n"));
@@ -180,8 +213,36 @@ mod tests {
         assert_eq!(units[1].stamps.len(), 2, "one path in two records is one unit with both stamps");
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("dock") && notes[0].contains("one at Workspace.Dock") && notes[0].contains("two at Workspace.Harbor.Dock"), "{notes:?}");
-        assert_eq!(landed_as(&units[1], "f5").len(), 1);
-        assert!(landed_as(&units[1], "other").is_empty() && landed_as(&units[1], "").is_empty());
+    }
+
+    /// A Model with one Part, `x` studs along, coloured `c`.
+    fn model(x: f32, c: u8) -> Vec<u8> {
+        use rbx_dom_weak::types::{Attributes, CFrame, Color3uint8, Matrix3, Variant, Vector3};
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let id = |g: &str| Variant::Attributes(Attributes::new().with("GateId", Variant::String(g.into())));
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.insert(dom.root_ref(), InstanceBuilder::new("Model").with_name("Shelf").with_property("Attributes", id("r")));
+        let at = CFrame::new(Vector3::new(x, 0.0, 0.0), Matrix3::identity());
+        dom.insert(root, InstanceBuilder::new("Part").with_name("Sign").with_property("Attributes", id("s")).with_property("CFrame", at).with_property("Color", Color3uint8::new(c, c, c)));
+        let mut out = vec![];
+        rbx_binary::to_writer(&mut out, &dom, &[root]).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_settled_land_is_the_lands_and_a_kept_edit_counts_once() {
+        let t = |b: &[u8]| Tree::read(b).unwrap();
+        let (wrote, settled, moved) = (model(1.0, 1), model(1.0002, 1), model(1.5, 1));
+        let unit = |fp: String, settled: Option<String>| MirrorUnit { id: "shelf".into(), path: "Workspace.Shelf".into(), stamps: vec![LandStamp { repo: "one".into(), fp, settled, live: vec![], sha: "s".into() }] };
+        let u = unit(t(&wrote).fingerprint(), Some(t(&settled).content_fp()));
+        assert_eq!((landed_as(&u, &t(&wrote)).len(), landed_as(&u, &t(&settled)).len(), landed_as(&u, &t(&moved)).len()), (1, 1, 0));
+        assert!(landed_as(&unit(String::new(), None), &t(&wrote)).is_empty());
+        assert!(same(&wrote, &settled) && !same(&wrote, &moved));
+        // a person's colour a land kept: new to the branch once, then no more
+        let live = vec!["s.Color".to_string()];
+        let (before, kept, later) = (model(1.0, 1), model(1.5, 9), model(2.5, 9));
+        assert!(kept_edit(&live, Some(&before), &kept) && kept_edit(&live, None, &kept) && kept_edit(&["*".into()], Some(&before), &kept));
+        assert!(!kept_edit(&live, Some(&kept), &later) && !kept_edit(&[], Some(&before), &kept));
     }
 
     #[test]
@@ -209,9 +270,9 @@ mod tests {
 
     #[test]
     fn messages_say_live_or_land() {
-        let m = message("Shared (1)", 1, &["shelf".into()], &[], &["M world/units/shelf.rbxm".into()]);
+        let m = message("Shared (1)", 1, &["shelf".into()], &["shelf".into()], &[], &["M world/units/shelf.rbxm".into()]);
         assert!(m.starts_with("World: 1 unit changed live in Shared (1)") && m.contains("Gate-Live-Changed: shelf") && !m.contains("Gate-Land"), "{m}");
-        let m = message("Shared (1)", 1, &["a".into(), "b".into()], &["one s1".into()], &[]);
+        let m = message("Shared (1)", 1, &["a".into(), "b".into()], &[], &["one s1".into()], &[]);
         assert!(m.starts_with("World: 2 units as gate land wrote them") && m.contains("Gate-Land: one s1") && !m.contains("Live-Changed"), "{m}");
     }
 }

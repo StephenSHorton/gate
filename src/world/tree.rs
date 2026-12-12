@@ -336,8 +336,13 @@ impl Tree {
         self.digest(true, false)
     }
 
+    /// The [`fingerprint`](Tree::fingerprint) without the engine's [`CACHES`]: what a land's stamp
+    /// keeps of the settled unit (`Stamp::settled`), so the world mirror knows it again.
+    pub fn content_fp(&self) -> String {
+        self.digest(false, false)
+    }
+
     /// Whether two units hold the same: as the fingerprints say, the engine's [`CACHES`] aside.
-    /// (Never stored: stamps hold fingerprints.)
     pub fn same_content(&self, other: &Tree) -> bool {
         self.digest(false, false) == other.digest(false, false)
     }

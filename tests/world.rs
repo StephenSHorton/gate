@@ -7485,6 +7485,9 @@ fn world_mirror_tags_a_lands_write_and_commits_a_persons_edit_byte_equal() {
     features.push("worldMirror");
     let session = connect_place_with(&r, &attrs, "PC-A", &features);
     let _ps = Plugin::shared(&r.base, &session, shared.clone(), attrs.clone());
+    // Studio settles the sign a hair away after the land wrote it (and after the stamp's bytes)
+    let settled = CFrame::new(Vector3::new(2.5e-4, 4.0, 0.0), Matrix3::identity());
+    shared.lock().unwrap().after_write.push(Box::new(move |p: &mut Place| p.set("Workspace.Shelf.Sign", "CFrame", Variant::CFrame(settled))));
     let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
     assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
     let sha = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
@@ -7526,6 +7529,44 @@ fn world_mirror_tags_a_lands_write_and_commits_a_persons_edit_byte_equal() {
     assert!(get(&r.base, "/gate/events?since=0").to_string().contains("live-changed Shared (1): shelf"));
     // the record never moved: the mirror only reads
     assert_eq!(record(&attrs), rec);
+    // a person fades the sign, and before the mirror reads it a land merges main's change over it:
+    // the commit is the land's and the person's
+    shared.lock().unwrap().set("Workspace.Shelf.Sign", "Transparency", Variant::Float32(0.5));
+    {
+        let mut p = copy.lock().unwrap();
+        let sign = p.at("Workspace.Shelf.Sign");
+        set_attr(&mut p.dom, sign, "Text", Some(Variant::String("Open".into())));
+    }
+    pull_and_commit(&r, &repo, "text");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("merged")), "{v}");
+    let live = record(&attrs)["world"]["units"]["shelf"]["live"].to_string();
+    assert!(live.contains(".Transparency") && live.contains(".Color") && !live.contains("@Text"), "{live}");
+    dirty(&r);
+    let t = std::time::Instant::now();
+    while !commits("3") {
+        assert!(t.elapsed() < Duration::from_secs(6).mul_f64(scale()), "the merged land never reached the mirror");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let msg = mgit(&["log", "-1", "--format=%B", "studio/1", "--", "world"]);
+    assert!(msg.contains("as gate land wrote them") && msg.contains("Gate-Land: ") && msg.contains("Gate-Live-Changed: shelf"), "{msg}");
+    // main changes again: the edits it keeps are on the branch already, so it is the land's alone
+    {
+        let mut p = copy.lock().unwrap();
+        let sign = p.at("Workspace.Shelf.Sign");
+        set_attr(&mut p.dom, sign, "Text", Some(Variant::String("Shut".into())));
+    }
+    pull_and_commit(&r, &repo, "text again");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("merged")), "{v}");
+    dirty(&r);
+    let t = std::time::Instant::now();
+    while !commits("4") {
+        assert!(t.elapsed() < Duration::from_secs(6).mul_f64(scale()), "the second land never reached the mirror");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let msg = mgit(&["log", "-1", "--format=%B", "studio/1", "--", "world"]);
+    assert!(msg.contains("Gate-Land: ") && !msg.contains("Gate-Live-Changed"), "an edit already mirrored was reported again: {msg}");
 }
 
 // ---------------------------------------------------------------------------------------------

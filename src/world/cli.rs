@@ -873,7 +873,9 @@ pub fn adopt_shared(ctx: &Ctx, place: u64, id: &str) -> Result<(Value, Vec<Strin
     if u["state"] == "pulled" || u["state"] == "unchanged" {
         let file = world.unit_file(id);
         let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        u["fp"] = json!(Tree::read(&bytes)?.fingerprint());
+        let t = Tree::read(&bytes)?;
+        u["fp"] = json!(t.fingerprint());
+        u["settled"] = json!(t.content_fp());
         world.save_units(&decls)?;
         warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
     }
