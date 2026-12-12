@@ -532,7 +532,7 @@ struct SlotPlan {
     /// Why no slot can be decided (the stamp's commit isn't main's, ...).
     blocked: Option<String>,
     /// `blocked` only because a commit main lacks stamped the table (an adopt not merged yet), and
-    /// main's own table is the one the last land had: the slots are left alone, and only the
+    /// main's own table hasn't changed since the last landed commit: the slots are left alone, and only the
     /// boxes that need one refuse.
     waits: bool,
     /// Slots an earlier land left marked.
@@ -611,7 +611,14 @@ fn plan_slots(c: &Ctx, pending: bool, stamps: &Stamps, live: Vec<Slot>, fetched:
                 p.waits = !slots_moved(c);
                 p.blocked = Some(format!("the material slots were {e}"));
                 if p.waits && pending {
-                    p.warnings.push(format!("the material slots were left as they are (main's slots.json is the one the last land had): they were {e}"));
+                    // an earlier --code-only or --partial land may have left some of main's out
+                    let out: Vec<String> = ours
+                        .iter()
+                        .filter(|o| !slot_agrees(Some(o), slot_in(&p.live, o.slot)))
+                        .map(|o| format!("slot {} ({} there, {} in main)", o.slot, slot_words(slot_in(&p.live, o.slot)), o.words()))
+                        .collect();
+                    let out = if out.is_empty() { String::new() } else { format!(". Not main's in the place until then: {}", out.join(", ")) };
+                    p.warnings.push(format!("the material slots were left as they are: they were {e}{out}"));
                 }
             }
             // --replace puts main's table there, but that commit's own slots aren't main's to empty
@@ -654,7 +661,7 @@ fn plan_slots(c: &Ctx, pending: bool, stamps: &Stamps, live: Vec<Slot>, fetched:
         } else if let (Some(t), Some(_)) = (tried, o) {
             let what = t.as_ref().map_or(String::new(), |t| format!(" (to {}, from {})", slot_words(t.value.as_ref()), short(&t.sha)));
             p.refused.insert(n, format!(
-                "slot {n}: a land set out to set it{what} and didn't finish cleanly, and the shared place holds {} now, main {}. Ask who changed it; if main's is right, with their yes: gate land --replace terrain:slots",
+                "slot {n}: a land set out to set it{what} and didn't finish cleanly, and the shared place holds {} now, main {}. Ask who changed it. If theirs is right, set the slot so in a copy, gate world pull terrain, commit and land again; if main's is right, with their yes: gate land --replace terrain:slots",
                 slot_words(l), slot_words(o)
             ));
         } else if !stamped || slot_agrees(b, o) || o.is_none() {

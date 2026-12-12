@@ -6481,6 +6481,12 @@ fn terrain_unmerged_adopt_lets_main_land() {
     w.change("bluer", |t| drop(t.slots.insert(2, slot_of("Grass", [0.0, 0.0, 0.5]))));
     let (code, v, _) = w.land(&[]);
     assert_eq!((code, lslots(&v)["state"].as_str()), (2, Some("refused")), "{v}");
+    // landed past with --code-only, the slot main still waits for is named
+    let (code, v, _) = w.land(&["--code-only"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lslots(&v)["state"].as_str()), (0, Some("waits")), "{v}");
+    assert!(v["warnings"].to_string().contains("slot 2 (Grass RGB(51, 128, 26) there, Grass RGB(0, 0, 128) in main)"), "{v}");
     // main's table over the place's doesn't empty the adopted box's slot
     let (code, v, _) = w.land(&["--replace", "terrain:slots"]);
     assert_eq!((code, w.live_slot(40), w.wrote()), (0, mud(), vec!["slot 2".to_string()]), "{v}");
