@@ -14,7 +14,7 @@
 //! [`Tree::pruned`] (which every diff, plan and compare-and-swap reads) and of the textconv
 //! dump's lines (one collapsed line instead).
 
-use super::rbxm::{self, PropChunk};
+use super::rbxm::{self, LocalContent, PropChunk};
 use super::{GATE_ID, GATE_UNIT};
 use rbx_dom_weak::types::{CFrame, Ref, Variant, Vector3};
 use rbx_reflection::{PropertyKind, PropertySerialization, ReflectionDatabase};
@@ -80,11 +80,42 @@ pub struct Tree {
     /// The unit hash (`rbxm` module doc).
     pub hash: String,
     pub bytes: usize,
+    /// `Content` values that aren't uploaded assets (kind Object or Opaque: an `EditableMesh`,
+    /// an `EditableImage`, a `CreateDataModelContentAsync` handle), read from the raw chunks.
+    /// Another Studio can't load them: `gate land` refuses a unit holding any (design world.md 9,
+    /// 10; `gate world assets` uploads them in the copy first).
+    pub local_content: Vec<LocalContent>,
     refs: HashMap<Ref, usize>,
 }
 
 pub fn db() -> &'static ReflectionDatabase<'static> {
     rbx_reflection_database::get().expect("the built-in reflection database loads")
+}
+
+/// `Opaque MeshContent at Harbor.Crane, Object TextureContent at ...` (ten at most).
+pub fn local_words(list: &[LocalContent]) -> String {
+    let mut words: Vec<String> = list.iter().take(10).map(|c| format!("{} {} at {}", rbxm::content_kind_name(c.kind), c.prop, c.path)).collect();
+    if list.len() > 10 {
+        words.push(format!("and {} more", list.len() - 10));
+    }
+    words.join(", ")
+}
+
+/// The asset id in a content string: `rbxassetid://123`, `https://www.roblox.com/asset/?id=123`
+/// (any host, `id=` query). Local files (`rbxasset://`) and anything else: none.
+pub fn asset_id_of(s: &str) -> Option<u64> {
+    let t = s.trim();
+    let lower = t.to_ascii_lowercase();
+    let digits = if let Some(rest) = lower.strip_prefix("rbxassetid://") {
+        rest
+    } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        let q = lower.split_once('?')?.1;
+        q.split('&').find_map(|kv| kv.strip_prefix("id="))?
+    } else {
+        return None;
+    };
+    let d: String = digits.chars().take_while(|c| c.is_ascii_digit()).collect();
+    d.parse().ok().filter(|n| *n != 0)
 }
 
 /// The canonical names a serialized property name `prop` of `class` may be decoded under.
@@ -119,7 +150,15 @@ impl Tree {
         let chunks = rbxm::read(b)?;
         let hash = chunks.hash();
         let prop_chunks = chunks.props()?;
-        let dom = rbx_binary::from_reader(b).map_err(|e| format!("the rbxm didn't decode: {e}"))?;
+        let local_content = chunks.local_content()?;
+        // Object/Opaque content (rbx_binary refuses Opaque and panics on an Object it has no
+        // entry for): decoded from a copy that holds None there, and those properties compared
+        // by their chunk's bytes instead (`hidden`, below)
+        let dom = match chunks.decodable() {
+            Some(d) => rbx_binary::from_reader(&d[..]).map_err(|e| format!("the rbxm didn't decode: {e} (it holds content that isn't uploaded: {})", local_words(&local_content)))?,
+            None => rbx_binary::from_reader(b).map_err(|e| format!("the rbxm didn't decode: {e}"))?,
+        };
+        let hidden: BTreeSet<(String, String)> = local_content.iter().map(|c| (c.class.clone(), c.prop.clone())).collect();
         let tops = dom.root().children().to_vec();
         if tops.len() != 1 {
             return Err(format!("a unit file holds exactly one instance at the top (its root); this one holds {}", tops.len()));
@@ -138,6 +177,9 @@ impl Tree {
             let derived = parent.is_some_and(|p| nodes[p].derived || derived_root(&nodes[p].class, &class));
             let mut node = Node { gid: None, name: inst.name.clone(), class, parent, children: vec![], props: BTreeMap::new(), attrs: BTreeMap::new(), tags: vec![], derived };
             for (key, v) in &inst.properties {
+                if hidden.iter().any(|(c, p)| *c == node.class && canonical_names(c, p).iter().any(|n| n == key.as_str())) {
+                    continue;
+                }
                 k.insert(key.to_string());
                 match (key.as_str(), v) {
                     ("Attributes", Variant::Attributes(a)) => {
@@ -182,7 +224,7 @@ impl Tree {
             })
             .map(|c| Opaque { class: c.class, prop: c.prop, ty: c.ty, sha: c.sha })
             .collect();
-        Ok(Tree { nodes, opaque, hash, bytes: b.len(), refs })
+        Ok(Tree { nodes, opaque, hash, bytes: b.len(), local_content, refs })
     }
 
     /// The node a decoded `Ref` value points at, if it is in this unit.
@@ -274,7 +316,7 @@ impl Tree {
         let outside: BTreeSet<&str> = self.nodes.iter().filter(|n| !n.derived).map(|n| n.class.as_str()).collect();
         let opaque = self.opaque.iter().filter(|o| outside.contains(o.class.as_str())).cloned().collect();
         let refs = self.refs.iter().filter_map(|(r, i)| map.get(i).map(|j| (*r, *j))).collect();
-        Tree { nodes, opaque, hash: self.fingerprint(), bytes: self.bytes, refs }
+        Tree { nodes, opaque, hash: self.fingerprint(), bytes: self.bytes, local_content: self.local_content.clone(), refs }
     }
 
     /// The unit's fingerprint: sha256 over every instance outside derived subtrees (path, class,
@@ -365,6 +407,25 @@ impl Tree {
         parts.join(".")
     }
 
+    /// Every asset id the unit's properties name (`Content` URIs and `ContentId`/string values
+    /// such as `MeshId`, `TextureID`), derived subtrees left out: what a land checks against the
+    /// live unit, the last land's file and `assets.json` (design world.md 9).
+    pub fn asset_ids(&self) -> BTreeSet<u64> {
+        let mut out = BTreeSet::new();
+        for n in self.nodes.iter().filter(|n| !n.derived) {
+            for v in n.props.values() {
+                let s = match v {
+                    Variant::Content(c) => c.as_uri(),
+                    Variant::ContentId(c) => Some(c.as_str()),
+                    Variant::String(s) => Some(s.as_str()),
+                    _ => None,
+                };
+                out.extend(s.and_then(asset_id_of));
+            }
+        }
+        out
+    }
+
     /// The root's `GateUnit` attribute.
     pub fn unit_id(&self) -> Option<String> {
         match self.nodes.first()?.attrs.get(GATE_UNIT)? {
@@ -426,7 +487,7 @@ pub fn same_value_settled(key: &str, a: Option<&Variant>, ta: &Tree, b: Option<&
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::world::diff::changes;
     use rbx_dom_weak::types::{Attributes, Matrix3};
@@ -611,5 +672,53 @@ mod tests {
             let found: Vec<String> = db().classes.values().filter_map(|c| c.properties.get(prop).map(|p| format!("{}.{prop} {:?}", c.name, p.data_type))).collect();
             assert!(!found.is_empty() && found.iter().all(|f| f.contains("CFrame")), "{prop}: {found:?}");
         }
+    }
+
+    /// A hut unit: a MeshPart `Roof` whose MeshContent is None (where Studio's file would hold an
+    /// EditableMesh's Object or a handle's Opaque kind) and a MeshPart `Door` with an asset id.
+    pub(crate) fn mesh_unit() -> Vec<u8> {
+        use rbx_dom_weak::types::Content;
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let hut = dom.insert(root, InstanceBuilder::new("Model").with_name("Hut").with_property("Attributes", Attributes::new().with(GATE_ID, "hut").with(GATE_UNIT, "hut")));
+        dom.insert(hut, InstanceBuilder::new("MeshPart").with_name("Roof").with_property("Attributes", Attributes::new().with(GATE_ID, "roof")).with_property("MeshContent", Content::none()));
+        dom.insert(hut, InstanceBuilder::new("MeshPart").with_name("Door").with_property("Attributes", Attributes::new().with(GATE_ID, "door")).with_property("MeshContent", Content::from_uri("rbxassetid://4242")));
+        let mut out = vec![];
+        rbx_binary::to_writer(&mut out, &dom, &[hut]).unwrap();
+        out
+    }
+
+    /// [`mesh_unit`] with the Roof's MeshContent of `kind` (2 Object, 3 Opaque).
+    pub(crate) fn mesh_unit_with(kind: i32) -> Vec<u8> {
+        let b = mesh_unit();
+        let c = rbxm::read(&b).unwrap();
+        // the Roof's place among the file's MeshParts: the one whose None becomes `kind`
+        (0..2).map(|i| c.with_content_kind_for_tests("MeshPart", "MeshContent", i, kind)).find(|x| rbxm::read(x).unwrap().local_content().unwrap().iter().any(|l| l.path == "Hut.Roof")).expect("the Roof is one of two MeshParts")
+    }
+
+    #[test]
+    fn local_mesh_content_is_found_and_the_unit_still_reads() {
+        let plain = Tree::read(&mesh_unit()).unwrap();
+        assert!(plain.local_content.is_empty());
+        assert_eq!(plain.asset_ids(), [4242].into_iter().collect());
+        for (kind, name) in [(3, "Opaque"), (2, "Object"), (7, "Opaque")] {
+            let b = mesh_unit_with(kind);
+            let t = Tree::read(&b).unwrap_or_else(|e| panic!("kind {kind}: {e}"));
+            assert_eq!(t.local_content.len(), 1, "kind {kind}: {:?}", t.local_content);
+            let l = &t.local_content[0];
+            assert_eq!((l.path.as_str(), l.class.as_str(), l.prop.as_str(), rbxm::content_kind_name(l.kind)), ("Hut.Roof", "MeshPart", "MeshContent", name));
+            assert_eq!(local_words(&t.local_content), format!("{name} MeshContent at Hut.Roof"));
+            // the hash is over the real bytes; the Door's asset id still reads when Opaque hides
+            // MeshContent from the decoded values (then the chunk is compared by its bytes)
+            assert_ne!(t.hash, plain.hash);
+            {
+                assert!(t.opaque.iter().any(|o| o.class == "MeshPart" && o.prop == "MeshContent"), "{:?}", t.opaque);
+                assert!(t.asset_ids().is_empty(), "MeshContent isn't decoded for Opaque units");
+            }
+        }
+        assert_eq!(asset_id_of("rbxassetid://12"), Some(12));
+        assert_eq!(asset_id_of("https://www.roblox.com/asset/?id=34&x=1"), Some(34));
+        assert_eq!(asset_id_of("rbxasset://textures/a.png"), None);
+        assert_eq!(asset_id_of("rbxassetid://0"), None);
     }
 }

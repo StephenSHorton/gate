@@ -249,6 +249,9 @@ pub struct LandCtx<'a> {
     pub take: &'a [(String, String, String)],
     /// Seconds the plugin waits after writing before it reads the land back (Layer 2's settle).
     pub settle: f64,
+    /// `gate land --force`: units holding content that isn't uploaded (Object/Opaque) land
+    /// anyway, with a warning (the person's yes), instead of being refused.
+    pub force: bool,
 }
 
 /// What the world part did: one JSON object per unit, the stamps to record (all of them, the
@@ -459,6 +462,52 @@ pub(crate) fn package_link_warning(id: &str, tree: &Tree) -> Option<String> {
     }
     Some(format!(
         "{id}: holds a package (PackageLink under {list}): the package may not survive a land (unproven, world.md spike W-S7). After the land, check in the shared Studio that it is still a package; if not, keep packages out of units"
+    ))
+}
+
+/// The land's check for content that isn't an uploaded asset (design world.md 9 and 10): a unit
+/// holding Object or Opaque `Content` (an `EditableMesh`, an `EditableImage`, a
+/// `CreateDataModelContentAsync` handle) would land empty in every other Studio. Refused
+/// (`Err`, the words) unless `force`, which lands it with a warning (`Ok(Some)`).
+pub fn local_content_check(id: &str, tree: &Tree, force: bool) -> Result<Option<String>, String> {
+    if tree.local_content.is_empty() {
+        return Ok(None);
+    }
+    let what = super::tree::local_words(&tree.local_content);
+    if force {
+        return Ok(Some(format!(
+            "{id}: --force lands content that isn't uploaded ({what}): no other Studio can load it, so the shared place shows those meshes or images empty until someone uploads them (gate world assets in a copy, pull, commit, land)"
+        )));
+    }
+    Err(format!(
+        "unit {id} holds content that isn't uploaded ({what}): no other Studio can load it, so it would land empty. Upload it first: gate world assets {id} in a copy (it uploads, swaps in the asset ids and pulls), commit, fast-forward main and land again; --force lands it as it is (the person's yes)"
+    ))
+}
+
+fn local_json(tree: &Tree) -> Vec<Value> {
+    tree.local_content.iter().map(|c| json!({"path": c.path, "class": c.class, "property": c.prop, "kind": super::rbxm::content_kind_name(c.kind)})).collect()
+}
+
+/// `world/assets.json`'s asset ids at `tip` (the world folder is the unit file's grandparent);
+/// none when it has none or it doesn't read.
+fn assets_at(repo: &Repo, tip: &str, unit_file: &str) -> BTreeSet<u64> {
+    let Some((dir, _)) = unit_file.rsplit_once("/units/") else { return BTreeSet::new() };
+    let path = format!("{dir}/assets.json");
+    git(&repo.here, &["show", &format!("{tip}:{path}")]).ok().and_then(|t| super::assets::AssetsFile::parse(&t, &path).ok()).map(|f| f.ids()).unwrap_or_default()
+}
+
+/// The warning for asset ids in `mine` that none of `known` holds.
+pub(crate) fn new_asset_warning(id: &str, mine: &BTreeSet<u64>, known: &[&BTreeSet<u64>]) -> Option<String> {
+    let new: Vec<String> = mine.iter().filter(|a| !known.iter().any(|k| k.contains(a))).map(u64::to_string).collect();
+    if new.is_empty() {
+        return None;
+    }
+    let mut list = new.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+    if new.len() > 10 {
+        list.push_str(&format!(" and {} more", new.len() - 10));
+    }
+    Some(format!(
+        "{id}: new asset ids: {list} (in neither the shared place's unit, the last land's file nor world/assets.json). gate can't check who may load them: make sure the experience's owner can (its own or a group upload, or a public Creator Store asset), or the shared place shows them empty"
     ))
 }
 
@@ -1056,9 +1105,17 @@ pub fn plan_world(c: &LandCtx, pending: &[&LandUnit], stamps: &Stamps) -> Result
             Some(blob) => {
                 let bytes = git_bytes(&c.repo.here, &["cat-file", "blob", blob])?;
                 match Tree::read(&bytes) {
-                    Ok(t) => {
-                        plan.ours.insert(id.clone(), (bytes, t));
-                    }
+                    Ok(t) => match local_content_check(id, &t, c.force) {
+                        Err(why) => {
+                            v["state"] = json!("refused");
+                            v["error"] = json!(why);
+                            v["localContent"] = json!(local_json(&t));
+                        }
+                        Ok(warning) => {
+                            plan.warnings.extend(warning);
+                            plan.ours.insert(id.clone(), (bytes, t));
+                        }
+                    },
                     Err(e) => {
                         v["state"] = json!("refused");
                         v["error"] = json!(format!("main's {} isn't a unit gate can read ({e}); pull it again in a copy and commit it", o.file));
@@ -1071,9 +1128,12 @@ pub fn plan_world(c: &LandCtx, pending: &[&LandUnit], stamps: &Stamps) -> Result
     let readable: Vec<&&LandUnit> = pending.iter().filter(|o| plan.ours.contains_key(&o.decl.id)).collect();
     let first = read_units(c, &readable.iter().map(|o| (**o, vec![])).collect::<Vec<_>>())?;
     let mut again: Vec<(&LandUnit, Vec<String>)> = vec![];
+    // asset ids the shared place's unit holds now (new asset ids are checked against them)
+    let mut live_ids: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     for o in &readable {
         let id = &o.decl.id;
         let live = &first[id];
+        live_ids.insert(id.clone(), live.bytes.as_deref().and_then(|b| Tree::read(b).ok()).map(|t| t.asset_ids()).unwrap_or_default());
         plan.live_found.insert(id.clone(), live.r["found"] == true);
         let d = decide(c, o, &plan.ours[id].1, live, stamps.get(id).filter(|s| s.path == o.decl.path), &mut plan.fetched)?;
         // instances it takes away: read once more, with the place scanned for references into them
@@ -1091,6 +1151,21 @@ pub fn plan_world(c: &LandCtx, pending: &[&LandUnit], stamps: &Stamps) -> Result
             let d = decide(c, o, &plan.ours[id].1, &second[id], stamps.get(id).filter(|s| s.path == o.decl.path), &mut plan.fetched)?;
             plan.decided.insert(id.clone(), d);
         }
+    }
+    // asset ids main's units name that neither the shared place's unit, nor the file the last
+    // land delivered, nor world/assets.json know (design world.md 9; per unit: gate reads no
+    // whole base place here)
+    let known = pending.first().map(|o| assets_at(c.repo, c.tip, &o.file)).unwrap_or_default();
+    for id in plan.order.clone() {
+        let Some((_, tree)) = plan.ours.get(&id) else { continue };
+        let mine = tree.asset_ids();
+        if mine.is_empty() {
+            continue;
+        }
+        let base = stamps.get(&id).and_then(|s| blob_bytes(c.repo, &s.blob, &mut plan.fetched)).and_then(|b| Tree::read(&b).ok()).map(|t| t.asset_ids()).unwrap_or_default();
+        let empty = BTreeSet::new();
+        let live = live_ids.get(&id).unwrap_or(&empty);
+        plan.warnings.extend(new_asset_warning(&id, &mine, &[live, &base, &known]));
     }
     for id in &plan.order {
         let Some((bytes, tree)) = plan.ours.get(id) else { continue };
@@ -1756,5 +1831,24 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         assert_eq!(t[2].2, "@label");
         assert!(parse_take(&["zz/x.Color".into()], &units).is_err());
         assert!(parse_take(&["a".into()], &units).is_err());
+    }
+
+    /// The land's assets check over a Tree holding Opaque MeshContent: refused, and with
+    /// `--force` a warning instead (design world.md 9, 10).
+    #[test]
+    fn opaque_mesh_content_refuses_the_unit_and_force_lands_it_with_a_warning() {
+        let opaque = Tree::read(&crate::world::tree::tests::mesh_unit_with(3)).unwrap();
+        let why = local_content_check("hut", &opaque, false).unwrap_err();
+        assert!(why.contains("unit hut holds content that isn't uploaded (Opaque MeshContent at Hut.Roof)") && why.contains("gate world assets hut") && why.contains("--force"), "{why}");
+        let w = local_content_check("hut", &opaque, true).unwrap().expect("a warning");
+        assert!(w.starts_with("hut: --force lands content that isn't uploaded"), "{w}");
+        let object = Tree::read(&crate::world::tree::tests::mesh_unit_with(2)).unwrap();
+        assert!(local_content_check("hut", &object, false).unwrap_err().contains("Object MeshContent at Hut.Roof"));
+        let plain = Tree::read(&crate::world::tree::tests::mesh_unit()).unwrap();
+        assert_eq!(local_content_check("hut", &plain, false), Ok(None));
+        // new asset ids: those no known set holds
+        let mine = plain.asset_ids();
+        assert!(new_asset_warning("hut", &mine, &[&BTreeSet::new()]).unwrap().contains("hut: new asset ids: 4242"));
+        assert_eq!(new_asset_warning("hut", &mine, &[&BTreeSet::new(), &[4242].into_iter().collect()]), None);
     }
 }
