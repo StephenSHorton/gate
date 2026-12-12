@@ -220,7 +220,8 @@ enum Cmd {
     /// serve starts and stops (replaces jest-roblox). Build first. Needs gate serve.
     #[command(after_help = TEST_EXIT_CODES)]
     Test {
-        /// Spec files or folders (src/ or out/), or Jest path regexes. Default: every spec.
+        /// Spec files or folders (src/ or out/), or Jest path regexes. Default: every spec (with
+        /// paths or -t the tested commit is recorded as partial: only some specs ran).
         paths: Vec<String>,
         /// Only tests whose full name matches this regex (Jest's testNamePattern).
         #[arg(short = 't', long = "test-name-pattern")]
