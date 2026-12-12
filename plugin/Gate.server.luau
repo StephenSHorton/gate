@@ -3732,14 +3732,26 @@ Assets.PROPS = {
 	ImageLabel = { { "ImageContent", "Image" } },
 	ImageButton = { { "ImageContent", "Image" } },
 }
--- Seconds one upload may take before the job moves on (the call's thread is left to end).
+-- Seconds one upload may take before the job moves on (the call's thread is left to end: it
+-- may still create an asset nobody records, which shows on the Creator Dashboard).
 Assets.TIMEOUT = 30
+-- Seconds of uploads one job starts at most; the rest count in `left` for the next job. With
+-- TIMEOUT that keeps a job inside serve's 120 s for a sent job.
+Assets.BUDGET = 50
 -- Uploads per job by default (the CLI asks again for the rest): keeps a job well inside serve's
 -- and the CLI's job waits.
 Assets.MAX = 40
 -- Stand-ins in plugin tests; else the services.
 Assets.service = nil :: any
 Assets.studio = nil :: any
+
+-- Keeps the session alive while a job uploads (the poll loop waits for the job, as RefWalk's).
+function Assets.beat(t: { [string]: any })
+	if t.session and os.clock() - t.beat > HEARTBEAT_SECONDS then
+		pcall(post, t.session, {}, {}, {}, false, {}, {}, {})
+		t.beat = os.clock()
+	end
+end
 
 local function assetService(): any
 	return Assets.service or game:GetService("AssetService")
@@ -3832,7 +3844,7 @@ function Assets.source(obj: any, t: string): string
 end
 
 -- One upload, waited on for at most TIMEOUT seconds: the asset id, or why not.
-function Assets.upload(obj: any, t: string, params: any): (number?, string?)
+function Assets.upload(obj: any, t: string, params: any, timer: any?): (number?, string?)
 	local svc = assetService()
 	local done, okCall, a, b = false, false, nil, nil
 	task.spawn(function()
@@ -3844,6 +3856,9 @@ function Assets.upload(obj: any, t: string, params: any): (number?, string?)
 	local t0 = os.clock()
 	while not done and os.clock() - t0 < Assets.TIMEOUT do
 		task.wait(0.1)
+		if timer then
+			Assets.beat(timer)
+		end
 	end
 	if not done then
 		return nil, string.format("CreateAssetAsync timed out after %d s", Assets.TIMEOUT)
@@ -3906,7 +3921,7 @@ function Assets.creatorProblem(creator: any): string?
 end
 
 -- One unit of an assets job.
-function Assets.unit(u: any): { [string]: any }
+function Assets.unit(u: any, timer: any): { [string]: any }
 	local r: { [string]: any } = { unit = u.id, uploads = {}, left = 0 }
 	local root, why = findUnit(u, false)
 	if not root then
@@ -3921,14 +3936,14 @@ function Assets.unit(u: any): { [string]: any }
 	r.path = pathOf(root)
 	local problem = Assets.creatorProblem(u.creator)
 	if problem then
-		r.error = problem
+		r.refused = problem
 		return r
 	end
 	local found = Assets.find(root)
 	local max = if type(u.max) == "number" and u.max > 0 then u.max else Assets.MAX
 	local creatorType = (Enum :: any).AssetCreatorType[u.creator.type]
 	for n, f in found do
-		if n > max then
+		if n > max or os.clock() - timer.started > Assets.BUDGET then
 			r.left += 1
 			continue
 		end
@@ -3945,7 +3960,7 @@ function Assets.unit(u: any): { [string]: any }
 			Description = "gate world assets: unit " .. tostring(u.id) .. ", " .. f.path .. "." .. f.property,
 			CreatorId = u.creator.id,
 			CreatorType = creatorType,
-		})
+		}, timer)
 		if not id then
 			up.error = err
 		else
@@ -3958,18 +3973,21 @@ function Assets.unit(u: any): { [string]: any }
 				up.error = "uploaded as asset " .. id .. ", but the swap failed: " .. cleanMessage(how)
 			end
 		end
-		-- a yield between uploads: the poll loop (the heartbeat) keeps running
+		-- a yield between uploads, and a heartbeat now and then (the poll loop waits for the job)
 		task.wait()
+		Assets.beat(timer)
 	end
 	return r
 end
 
 -- An assets job: one result per unit, every swap in one "Gate world assets" recording.
-function Assets.run(units: { any }): { any }
+function Assets.run(forSession: string, units: { any }): { any }
 	local results = {}
+	local now = os.clock()
+	local timer = { session = forSession, started = now, beat = now }
 	recorded("Gate world assets", function()
 		for k, u in units do
-			local ok, r = pcall(Assets.unit, u)
+			local ok, r = pcall(Assets.unit, u, timer)
 			results[k] = if ok then r else { unit = u.id, error = cleanMessage(r) }
 		end
 	end)
@@ -5015,7 +5033,7 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	end
 	local kind = tostring(w.kind)
 	if kind == "assets" then
-		return Assets.run(units)
+		return Assets.run(forSession, units)
 	end
 	local function failed(u: any, st: any, err: any): { [string]: any }
 		return { unit = u.id, error = cleanMessage(err), written = if st.written then true else nil }

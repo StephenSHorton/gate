@@ -7022,17 +7022,23 @@ fn owned_hut(home: &Path, door_asset: Option<u64>) -> (PathBuf, Running, Arc<Mut
 #[test]
 fn world_assets_uploads_and_writes_assets_json() {
     let home = temp_home("assets");
-    let (repo, r, copy, _pa, roof) = owned_hut(&home, None);
+    let (repo, project) = land_repo(&home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let r = start(&home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
     // the agent builds the roof from an EditableMesh: Studio would serialize it as None
+    let roof = build_hut(&mut copy.lock().unwrap(), None);
     copy.lock().unwrap().editable.insert(roof, "MeshContent".into());
-    let (code, v, _) = cli(&r, &repo, &["world", "pull", "hut"]);
+    let _pa = Plugin::run(&r.base, &connect(&r, "a", &["world", "assets"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Hut", "--owned"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "a pull can't keep copy-made meshes: {v}");
     let e = units(&v)[0]["error"].as_str().unwrap();
     assert!(e.contains("Object MeshContent at Hut.Roof") && e.contains("gate world assets hut first"), "{e}");
-    assert!(!repo.join("world/assets.json").exists());
+    assert!(std::fs::read_to_string(repo.join("world/units.json")).unwrap().contains(r#""id":"hut""#), "declared, so gate world assets can take it");
+    assert!(!repo.join("world/units/hut.rbxm").exists() && !repo.join("world/assets.json").exists());
 
     // no creator anywhere: the project names one (the copy can't tell the owner)
-    let project = repo.join("default.project.json");
     let text = std::fs::read_to_string(&project).unwrap().replace(r#""gate":{"world":"world"}"#, r#""gate":{"world":"world","assetCreator":{"group":5}}"#);
     std::fs::write(&project, text).unwrap();
     let (code, v, _) = cli(&r, &repo, &["world", "assets"]);

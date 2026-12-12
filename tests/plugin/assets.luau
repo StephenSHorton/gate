@@ -118,7 +118,7 @@ do
 
 	-- a user creator that isn't this Studio's user is refused before any upload
 	local r = runWorld("s", 1, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = { type = "User", id = 5 } } } })
-	check(r[1].error and string.find(r[1].error, "signed in as user 77, not user 5", 1, true) ~= nil and #calls == 0, "a second account can't upload as the first: " .. tostring(r[1].error))
+	check(r[1].refused and string.find(r[1].refused, "signed in as user 77, not user 5", 1, true) ~= nil and #calls == 0, "a second account can't upload as the first: " .. tostring(r[1].refused))
 
 	-- the group, two uploads per job: roof and door now, the sign left for the next job
 	r = runWorld("s", 2, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = { type = "Group", id = 9 }, max = 2 } } })
@@ -149,6 +149,12 @@ do
 	r = runWorld("s", 5, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = { type = "Group", id = 9 } } } })
 	check(string.find(r[1].uploads[1].error or "", "timed out", 1, true) ~= nil, "a stuck upload times out: " .. json(r[1]))
 	check(Assets.kind(slow.MeshContent) == "Object", "and swaps nothing")
+
+	-- past the job's time budget nothing more starts: counted in `left` for the next job
+	Assets.BUDGET = -1
+	r = runWorld("s", 51, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = { type = "Group", id = 9 } } } })
+	check(#r[1].uploads == 0 and r[1].left == 1, "over the budget the rest waits for the next job: " .. json(r[1]))
+	Assets.BUDGET = 50
 
 	-- a pull lists what it can't keep, and the copy's stamp stays as it was
 	setStamp("hut", "before")
