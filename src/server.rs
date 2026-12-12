@@ -2388,6 +2388,8 @@ impl Gate {
                 }
             }
         }
+        // (one line and one update per unit above; nothing to say of one that is read again)
+        let (st_updates, warn): (Vec<_>, Vec<_>) = st_updates.into_iter().zip(warn).filter(|((id, _), _)| s.world_held.contains_key(id)).unzip();
         let place_id = s.place_id;
         for line in warn {
             self.events().warn_once(line);

@@ -3929,8 +3929,9 @@ end
 -- Adds to `refs` and `joints` the recorded ones (`u.oldRefs`, `u.oldJoints`: the unit's refs.json
 -- and joints.json) this place can't hold: the holder is there and empty (no joint of that name and
 -- class), and the target (the outside part) isn't in the place, so a push or land left it out. One
--- whose holder is gone, or that was cleared, deleted or re-pointed, isn't added.
-local function keepRecorded(root: Instance, u: any, refs: { any }, joints: { any }, warnings: { string }, where: string)
+-- whose holder is gone, or that was cleared, deleted or re-pointed, isn't added. (In a table: the
+-- chunk is near Luau's 200 locals.)
+function RefWalk.keepRecorded(root: Instance, u: any, refs: { any }, joints: { any }, warnings: { string }, where: string)
 	local live = byGid(root)
 	for _, j in (if type(u.oldJoints) == "table" then u.oldJoints else {}) do
 		local parent = live[tostring(j.parent)]
@@ -4623,7 +4624,7 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		r.joints = outsideJoints(root :: Instance, after, warnings)
 		-- (an adopt takes what the place holds: finishUnit reads it)
 		if kind == "pull" then
-			keepRecorded(root :: Instance, u, refs, r.joints, warnings, if shared then "the shared place" else "this copy")
+			RefWalk.keepRecorded(root :: Instance, u, refs, r.joints, warnings, if shared then "the shared place" else "this copy")
 		end
 		r.refs = refs
 		r.warnings = warnings
@@ -4782,7 +4783,7 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		r.joints = outsideJoints(root, insts, {})
 		-- (apart: gate counts one as held only where the shared place holds it)
 		r.keptRefs, r.keptJoints = {}, {}
-		keepRecorded(root, u, r.keptRefs, r.keptJoints, {}, "this copy")
+		RefWalk.keepRecorded(root, u, r.keptRefs, r.keptJoints, {}, "this copy")
 	end
 	-- copy-made meshes and images serialize as None, so a result names them (`unuploaded`): the
 	-- CLI refuses the unit (pull, adopt, copy refresh --paths) and the mirror holds it. Looked for
