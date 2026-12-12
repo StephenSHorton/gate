@@ -1741,3 +1741,206 @@ fn services_wait_for_a_plugin_with_service_props() {
     assert_eq!(place.live["Lighting"]["ClockTime"], lit("ClockTime", json!(14.5)));
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+// ---------------------------------------------------------------------------------------------
+// the world mirror (W9, src/world/mirror.rs): landed units' live edits on studio/<placeId>
+
+/// A unit as Studio would serialize it: a Model `Shelf` holding one Part named `part`.
+fn unit_bytes(name: &str, part: &str) -> Vec<u8> {
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.insert(dom.root_ref(), InstanceBuilder::new("Model").with_name(name));
+    dom.insert(root, InstanceBuilder::new("Part").with_name(part));
+    let mut out = vec![];
+    rbx_binary::to_writer(&mut out, &dom, &[root]).unwrap();
+    out
+}
+
+/// A `GateLanded_<repo>` record's text stamping `units` as `(id, path, fp)`.
+fn landed_record(sha: &str, units: &[(&str, &str, &str)]) -> String {
+    let mut u = serde_json::Map::new();
+    for (id, path, fp) in units {
+        u.insert(id.to_string(), json!({"path": path, "blob": "0000000000000000000000000000000000000000", "fp": fp, "sha": sha}));
+    }
+    json!({"sha": sha, "world": {"units": u}}).to_string()
+}
+
+/// A project bound to `place`, with the world mirror switched on or not.
+fn world_project(place: u64, on: bool) -> (PathBuf, Served) {
+    let dir = temp_dir();
+    let pf = PathBuf::from(write_project(&dir, &[place], &[("A.luau", "return 1\n")]));
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&pf).unwrap()).unwrap();
+    if on {
+        v["gate"] = json!({"world": "world", "worldMirror": true});
+    }
+    std::fs::write(&pf, v.to_string()).unwrap();
+    (dir, Served { project: pf, places: vec![place] })
+}
+
+const MIRROR_FEATURES: &[&str] = &["world", "worldLand", "liveRead", "pullShared", "worldMirror"];
+
+/// Begins place `place` with `features` and the record attributes `attrs`, finishes the first
+/// upload; returns the session and that post's answer.
+fn begin_world(r: &Running, place: u64, features: &[&str], attrs: &Value) -> (String, Value) {
+    let (code, v) = post(r, "/gate/begin", json!({"protocol": gate::PROTOCOL, "placeId": place, "placeName": "Shared", "userId": 7, "client": "studio-a", "features": features, "gateAttrs": attrs}));
+    assert_eq!(code, 200, "{v}");
+    let s = v["session"].as_str().unwrap().to_string();
+    let (code, v) = post(r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "Config", "return 1")], "initialDone": true, "gateAttrs": attrs}));
+    assert_eq!(code, 200, "{v}");
+    (s, v)
+}
+
+/// The fake plugin's next job (waits for one).
+fn next_job(r: &Running, s: &str) -> Value {
+    let mut out = Value::Null;
+    wait_for(|| {
+        out = get(r, &format!("/gate/outbox?session={s}"));
+        out["job"].is_u64()
+    });
+    out
+}
+
+/// As the shared plugin answers a mirror read: each unit's bytes uploaded (two parts) and
+/// `{unit, found, fp, path, refs, joints, blob}`; units not in `answers` aren't there.
+fn answer_read(r: &Running, s: &str, out: &Value, answers: &[(&str, &[u8], &str)]) {
+    let job = out["job"].as_u64().unwrap();
+    let w = &out["world"];
+    assert_eq!((w["kind"].as_str(), w["shared"].as_bool(), w["live"]["mirror"].as_bool()), (Some("read"), Some(true), Some(true)), "{out}");
+    assert_eq!(w["live"]["budget"]["instances"], gate::world::live::BUDGET.instances, "a mirror read always carries the freeze budget: {out}");
+    let mut results = vec![];
+    for u in w["units"].as_array().unwrap() {
+        let id = u["id"].as_str().unwrap();
+        match answers.iter().find(|(a, _, _)| *a == id) {
+            Some((_, bytes, fp)) => {
+                let mid = bytes.len() / 2;
+                for (k, part) in [&bytes[..mid], &bytes[mid..]].iter().enumerate() {
+                    let url = format!("{}/gate/world/blob?session={s}&job={job}&unit={id}&part={k}&parts=2", r.base);
+                    ureq::post(&url).send_bytes(part).unwrap();
+                }
+                results.push(json!({"unit": id, "found": true, "blob": true, "fp": fp, "path": u["path"], "refs": [], "joints": []}));
+            }
+            None => results.push(json!({"unit": id, "found": false, "why": "nothing there"})),
+        }
+    }
+    let (code, v) = post(r, "/gate/applied", json!({"session": s, "job": job, "results": results}));
+    assert_eq!(code, 200, "{v}");
+}
+
+/// The bytes of `path` at `rev` in the mirror, exactly (no trimming, no decoding).
+fn blob_at(r: &Running, rev: &str, path: &str) -> Vec<u8> {
+    let out = std::process::Command::new("git").arg("-C").arg(&r.dir).args(["cat-file", "blob", &format!("{rev}:{path}")]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+
+fn count(r: &Running) -> String {
+    git(r, &["rev-list", "--count", "studio/9"])
+}
+
+#[test]
+fn world_mirror_commits_a_dirty_units_exact_bytes_and_tags_a_lands_own() {
+    let (dir, served) = world_project(9, true);
+    let r = start_served(None, 100, vec![served]);
+    let attrs = json!({"GateLanded_repoa": landed_record("sha1", &[("shelf", "Workspace.Shelf", "fpland")])});
+    let (s, answer) = begin_world(&r, 9, MIRROR_FEATURES, &attrs);
+    assert_eq!(answer["worldMirror"]["units"], json!([{"id": "shelf", "path": "Workspace.Shelf"}]), "the plugin is told what to watch: {answer}");
+    assert_eq!(count(&r), "1");
+    // the branch has no file for the landed unit yet: read once after a quiet spell; its bytes
+    // are what the land stamped, so the commit is the land's, not a person's
+    let landed = unit_bytes("Shelf", "Sign");
+    let out = next_job(&r, &s);
+    assert_eq!(out["world"]["units"], json!([{"id": "shelf", "path": "Workspace.Shelf"}]), "{out}");
+    answer_read(&r, &s, &out, &[("shelf", &landed, "fpland")]);
+    wait_for(|| count(&r) == "2");
+    assert_eq!(blob_at(&r, "studio/9", "world/units/shelf.rbxm"), landed, "not Studio's bytes");
+    let msg = git(&r, &["log", "-1", "--format=%B", "studio/9"]);
+    assert!(msg.contains("as gate land wrote them") && msg.contains("Gate-Land: repoa sha1") && !msg.contains("Gate-Live-Changed"), "{msg}");
+    // a person edits it: the plugin reports it dirty, serve reads it after the quiet time
+    let (c, _) = post(&r, "/gate/scripts", json!({"session": s, "worldDirty": ["shelf"], "gateAttrs": attrs}));
+    assert_eq!(c, 200);
+    let edited = unit_bytes("Shelf", "Lamp");
+    let out = next_job(&r, &s);
+    answer_read(&r, &s, &out, &[("shelf", &edited, "fpperson")]);
+    wait_for(|| count(&r) == "3");
+    assert_eq!(blob_at(&r, "studio/9", "world/units/shelf.rbxm"), edited);
+    let msg = git(&r, &["log", "-1", "--format=%B", "studio/9"]);
+    assert!(msg.starts_with("World: 1 unit changed live in Shared (9)") && msg.contains("M world/units/shelf.rbxm") && msg.contains("Gate-Live-Changed: shelf"), "{msg}");
+    let ev = get(&r, "/gate/events?since=0").to_string();
+    assert!(ev.contains("live-changed Shared (9): shelf"), "{ev}");
+    // git reads the unit in words (the textconv driver and the attributes line are set)
+    assert!(std::fs::read_to_string(r.dir.join(".gitattributes")).unwrap().contains("world/**/*.rbxm -text diff=gate-world -merge"));
+    let st = get(&r, "/gate/status");
+    let unit = &st["places"][0]["worldMirror"]["units"]["shelf"];
+    assert_eq!((unit["state"].as_str(), unit["commits"].as_u64(), unit["fp"].as_str()), (Some("mirrored"), Some(2), Some("fpperson")), "{st}");
+    // a land lease held: no read at all, however long the unit has been quiet
+    let lease = json!({"GateLanded_repoa": attrs["GateLanded_repoa"], "GateLandLease_repoa": json!({"holder": "PC-B", "landId": "l1", "until": 9.0e9}).to_string()});
+    post(&r, "/gate/scripts", json!({"session": s, "worldDirty": ["shelf"], "gateAttrs": lease}));
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(get(&r, &format!("/gate/outbox?session={s}"))["job"], Value::Null, "a mirror read was queued under a land lease");
+    // the lease given back: the read comes; a scripts commit after it leaves world/ as it is
+    post(&r, "/gate/scripts", json!({"session": s, "gateAttrs": attrs}));
+    let out = next_job(&r, &s);
+    answer_read(&r, &s, &out, &[("shelf", &edited, "fpperson")]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(count(&r), "3", "the same bytes again made a commit");
+    post(&r, "/gate/scripts", json!({"session": s, "scripts": [module(10, 2, "Config", "return 2")], "gateAttrs": attrs}));
+    wait_for(|| count(&r) == "4");
+    assert_eq!(blob_at(&r, "studio/9", "world/units/shelf.rbxm"), edited, "a scripts commit lost the world file");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn world_mirror_two_repos_in_one_place_both_mirror() {
+    let (dir, served) = world_project(9, true);
+    let r = start_served(None, 100, vec![served]);
+    let attrs = json!({
+        "GateLanded_repoa": landed_record("a1", &[("shelf", "Workspace.Shelf", "fa")]),
+        "GateLanded_repob": landed_record("b1", &[("dock", "Workspace.Harbor.Dock", "fb")]),
+    });
+    let (s, answer) = begin_world(&r, 9, MIRROR_FEATURES, &attrs);
+    assert_eq!(answer["worldMirror"]["units"].as_array().unwrap().len(), 2, "{answer}");
+    let (shelf, dock) = (unit_bytes("Shelf", "Sign"), unit_bytes("Dock", "Bollard"));
+    let out = next_job(&r, &s);
+    assert_eq!(out["world"]["units"].as_array().unwrap().len(), 2, "one read for both repos' units: {out}");
+    // a person changed the dock since its land; the shelf is as landed
+    answer_read(&r, &s, &out, &[("shelf", &shelf, "fa"), ("dock", &dock, "fperson")]);
+    wait_for(|| count(&r) == "3");
+    assert_eq!(blob_at(&r, "studio/9", "world/units/shelf.rbxm"), shelf);
+    assert_eq!(blob_at(&r, "studio/9", "world/units/dock.rbxm"), dock);
+    let log = git(&r, &["log", "-2", "--format=%B%x00", "studio/9"]);
+    assert!(log.contains("Gate-Land: repoa a1") && log.contains("Gate-Live-Changed: dock") && !log.contains("Gate-Land: repob"), "{log}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn world_mirror_off_or_an_older_plugin_serializes_nothing() {
+    let attrs = json!({"GateLanded_repoa": landed_record("sha1", &[("shelf", "Workspace.Shelf", "f")])});
+    // off (the project doesn't switch it on): the plugin is handed nothing to watch, a dirty
+    // report is dropped, and no read is ever queued
+    let (dir, served) = world_project(9, false);
+    let r = start_served(None, 100, vec![served]);
+    let (s, answer) = begin_world(&r, 9, MIRROR_FEATURES, &attrs);
+    assert!(answer.get("worldMirror").is_none(), "{answer}");
+    let (_, answer) = post(&r, "/gate/scripts", json!({"session": s, "worldDirty": ["shelf"], "gateAttrs": attrs}));
+    assert!(answer.get("worldMirror").is_none(), "{answer}");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(get(&r, &format!("/gate/outbox?session={s}"))["job"], Value::Null, "a read was queued with the mirror off");
+    assert!(git(&r, &["ls-tree", "-r", "--name-only", "studio/9"]).lines().all(|f| !f.starts_with("world/")));
+    assert!(get(&r, "/gate/status")["places"][0].get("worldMirror").is_none());
+    drop(r);
+    let _ = std::fs::remove_dir_all(dir);
+    // on, but the plugin is older (no worldMirror feature): nothing handed, nothing queued, and
+    // status and the event log say what to do
+    let (dir, served) = world_project(9, true);
+    let r = start_served(None, 100, vec![served]);
+    let (s, answer) = begin_world(&r, 9, &["world", "worldLand", "liveRead"], &attrs);
+    assert!(answer.get("worldMirror").is_none(), "{answer}");
+    post(&r, "/gate/scripts", json!({"session": s, "worldDirty": ["shelf"], "gateAttrs": attrs}));
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(get(&r, &format!("/gate/outbox?session={s}"))["job"], Value::Null, "a read was queued in an older plugin");
+    let st = get(&r, "/gate/status");
+    let notes = st["places"][0]["worldMirror"]["notes"].to_string();
+    assert!(notes.contains("older than this gate") && notes.contains("worldMirror") && notes.contains("gate plugin install"), "{st}");
+    assert!(get(&r, "/gate/events?since=0").to_string().contains("gate plugin install"));
+    let _ = std::fs::remove_dir_all(dir);
+}
