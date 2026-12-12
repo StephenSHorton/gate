@@ -2858,7 +2858,8 @@ local function gidOf(i: Instance?): string?
 	return if type(g) == "string" then g else nil
 end
 
--- What in the place may hold a reference: one look through the whole place, shared by everything
+-- What in the place may hold a reference: one look through the place's own services (RefWalk.IN:
+-- what a saved place holds), shared by everything
 -- in a world job that asks who points at an instance (the inbound scan of a read, the replaces of
 -- a land). Never one look per instance: 193 replaces once froze Studio that way.
 -- `open` yields every few ms and keeps the instances whose class has a reference property;
@@ -2868,7 +2869,36 @@ local RefWalk: { [string]: any } = {
 	BEAT = HEARTBEAT_SECONDS,
 	LIMIT = 60, -- seconds before it gives up (serve gives a job 120)
 	props = {} :: { [string]: { string } },
+	-- The services looked through, by class: those a saved place holds instances in. Never the
+	-- rest of `game` (W-S9): Studio's dragger outline, CoreGui.DraggerUI.Outline, holds an Adornee
+	-- into the part a person hovers or selects, which made a land refuse that part's delete. A list
+	-- of what counts, as Studio has hundreds of services of its own and new ones come.
+	IN = { TestService = true, JointsService = true } :: { [string]: boolean },
 }
+for _, name in ROOT_NAMES do
+	RefWalk.IN[name] = true
+end
+
+-- The place's own services in `game` now. One whose class can't be read is Studio's.
+function RefWalk.services(): { Instance }
+	local out = {}
+	for _, svc in game:GetChildren() do
+		local ok, class = pcall(RefWalk.read, svc, "ClassName")
+		if ok and RefWalk.IN[class] then
+			table.insert(out, svc)
+		end
+	end
+	return out
+end
+
+-- Whether `d` is one of those services or under one.
+function RefWalk.inPlace(d: Instance): boolean
+	local at: Instance? = d
+	while at and at.Parent ~= game do
+		at = at.Parent
+	end
+	return at ~= nil and RefWalk.IN[at.ClassName] == true
+end
 
 function RefWalk.read(d: any, prop: string): any
 	return d[prop]
@@ -2950,12 +2980,31 @@ function RefWalk.open(forSession: string): any
 			table.insert(holders, d)
 		end
 	end
-	walk.conn = game.DescendantAdded:Connect(add)
+	walk.conn = game.DescendantAdded:Connect(function(d)
+		local okIn, here = pcall(RefWalk.inPlace, d)
+		if okIn and here then
+			add(d)
+		end
+	end)
 	local ok, err = pcall(function()
 		local t = RefWalk.timer(forSession)
-		for _, d in game:GetDescendants() do
-			add(d)
-			RefWalk.breathe(t)
+		-- every list before the first yield: a holder moved between services meanwhile is in one
+		local lists = {}
+		for _, svc in RefWalk.services() do
+			-- (Workspace holds a PrimaryPart itself)
+			table.insert(lists, { svc })
+			local okList, list = pcall(svc.GetDescendants, svc)
+			if not okList then
+				-- it may hold a reference: never passed over
+				error("couldn't look through " .. svc.Name .. " for references (" .. cleanMessage(list) .. "); nothing was written", 0)
+			end
+			table.insert(lists, list)
+		end
+		for _, list in lists do
+			for _, d in list do
+				add(d)
+				RefWalk.breathe(t)
+			end
 		end
 	end)
 	if not ok then
@@ -2988,7 +3037,7 @@ function RefWalk.find(walk: any, targets: { [Instance]: any }, t: any?): { any }
 	return out
 end
 
--- References from instances outside the unit (anywhere in the place) to the instances with
+-- References from instances outside the unit (anywhere in the place's own services) to the instances with
 -- GateIds `gids` or anything under them: {holder, property, target = gid, targetPath}. Yields
 -- (a read job); only asked for when a land deletes or replaces.
 local function inboundRefs(root: Instance, gids: { string }, walk: any, forSession: string): { any }

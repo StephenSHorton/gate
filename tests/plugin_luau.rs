@@ -90,6 +90,12 @@ fn plugin_many_replaces_look_through_the_place_once() {
 }
 
 #[test]
+fn plugin_inbound_scan_leaves_out_studios_own_ui() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/ref_scope.luau")).unwrap();
+    run(&body, "ref_scope");
+}
+
+#[test]
 fn plugin_world_order_op_restores_mains_order() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/world_order.luau")).unwrap();
     run(&body, "world-order");
