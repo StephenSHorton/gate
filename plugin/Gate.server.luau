@@ -3552,7 +3552,9 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		return r
 	elseif pulls then
 		local nodes, insts = scan(root :: Instance)
-		local ok, code, v = request("POST", "world/ids", { session = forSession, job = job, unit = u.id, nodes = nodes })
+		-- path: serve refuses a script the project delivers at its path (code belongs to the
+		-- project), and a refused pull leaves the stamp as it was
+		local ok, code, v = request("POST", "world/ids", { session = forSession, job = job, unit = u.id, nodes = nodes, path = pathOf(root :: Instance) })
 		if not ok or type(v) ~= "table" then
 			error("gate serve didn't give ids (" .. tostring(code) .. "): " .. tostring(if type(v) == "table" then v.error else v), 0)
 		end

@@ -1370,8 +1370,9 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
                 json!({"name": i.name, "class": i.class.as_str(), "gid": gid_of(&p.dom, *r), "parent": index.get(&i.parent()).copied().unwrap_or(-1)})
             })
             .collect();
+        let root_path = path_of(&p.dom, root);
         drop(p);
-        let (code, v) = post(base, "/gate/world/ids", json!({"session": session, "job": job, "unit": id, "nodes": nodes}));
+        let (code, v) = post(base, "/gate/world/ids", json!({"session": session, "job": job, "unit": id, "nodes": nodes, "path": root_path}));
         assert_eq!(code, 200, "{v}");
         p = place.lock().unwrap();
         for pair in v["set"].as_array().unwrap() {
@@ -1911,6 +1912,78 @@ fn a_refused_pull_leaves_the_stamp_so_the_next_push_still_refuses() {
     let (code, v, _) = cli(&r, &wt, &["world", "push"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
     assert!(!place.lock().unwrap().unit_root("plinth").is_empty());
+}
+
+/// Scripts inside a unit (design world.md section 9, roadmap D4 (a)): one the project also
+/// delivers as code at the same path is refused at add and pull, nothing of the unit written and
+/// the copy's stamp left as it was (so a push after it still refuses the copy's edits); one the
+/// project doesn't deliver is warned about (it would land without code provenance).
+#[test]
+fn world_pull_refuses_script_the_project_maps() {
+    let home = temp_home("unit-scripts");
+    let (wt, project) = worktree(&home, "wt");
+    // the project delivers plinthcode/ at `code_at` (inside the unit Workspace.Plinth, or not)
+    let map = |code_at: &str| {
+        let tree = match code_at {
+            "unit" => r#""ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}},"Workspace":{"$className":"Workspace","Plinth":{"$className":"Model","Code":{"$path":"plinthcode"}}}"#,
+            _ => r#""ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"},"PlinthCode":{"$path":"plinthcode"}}"#,
+        };
+        std::fs::write(&project, format!(r#"{{"name":"t","servePlaceIds":[1],"gate":{{"world":"world"}},"tree":{{"$className":"DataModel",{tree}}}}}"#)).unwrap();
+        git(&wt, &["add", "-A"]);
+        git(&wt, &["commit", "-q", "-m", code_at]);
+    };
+    std::fs::create_dir_all(wt.join("plinthcode")).unwrap();
+    std::fs::write(wt.join("plinthcode/Door.server.luau"), "print('door')\n").unwrap();
+    map("unit");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt));
+    let r = start(&home, &project);
+    let place = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = place.lock().unwrap();
+        build_plinth(&mut p);
+        let model = p.at("Workspace.Plinth");
+        let code = p.dom.insert(model, InstanceBuilder::new("Folder").with_name("Code"));
+        p.dom.insert(code, InstanceBuilder::new("Script").with_name("Door").with_property("Source", "print('door')\n"));
+        // a script of the unit's own, which the project doesn't deliver
+        let base = p.at("Workspace.Plinth.Base");
+        p.dom.insert(base, InstanceBuilder::new("Script").with_name("Glow").with_property("Source", "print('glow')"));
+    }
+    let _p = Plugin::run(&r.base, &connect(&r, "a", &["world"]), place.clone());
+
+    // add: refused, nothing declared or written; the remedy is to part mapping and unit
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    let refused = units(&v)[0]["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 1, "{v}");
+    assert_eq!((refused[0]["path"].as_str(), refused[0]["file"].as_str(), refused[0]["class"].as_str()), (Some("Workspace.Plinth.Code.Door"), Some("plinthcode/Door.server.luau"), Some("Script")), "{v}");
+    assert!(refused[0]["why"].as_str().unwrap().contains("code belongs to the project"), "{v}");
+    let error = units(&v)[0]["error"].as_str().unwrap();
+    assert!(error.contains("move the project's mapping out of the unit's path") && !error.contains("delete them from the unit"), "{v}");
+    assert!(!wt.join("world/units.json").exists() && !wt.join("world/units/plinth.rbxm").exists(), "{v}");
+
+    // the mapping moved out of the unit: declared and pulled, Door and Glow both warned about
+    map("elsewhere");
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!(code, 0, "{v}");
+    let warned: Vec<&str> = v["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.starts_with("plinth: 2 script(s)")).collect();
+    assert_eq!(warned.len(), 1, "{v}");
+    assert!(warned[0].contains("Workspace.Plinth.Code.Door [Script]") && warned[0].contains("Workspace.Plinth.Base.Glow [Script]") && warned[0].contains("without code provenance"), "{v}");
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "plinth"]);
+
+    // mapped into the unit again, and an edit in the copy: pull refuses and writes nothing ...
+    map("unit");
+    place.lock().unwrap().set("Workspace.Plinth.Base", "Anchored", Variant::Bool(false));
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    assert_eq!((units(&v)[0]["refused"][0]["path"].as_str(), units(&v)[0]["refused"][0]["class"].as_str()), (Some("Workspace.Plinth.Code.Door"), Some("Script")), "{v}");
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "", "{v}");
+    // ... and leaves the copy's stamp: the edit isn't blessed, so a push still refuses to drop it
+    let (code, v, _) = cli(&r, &wt, &["world", "push"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    let p = place.lock().unwrap();
+    assert_eq!(p.dom.get_by_ref(p.at("Workspace.Plinth.Base")).unwrap().properties.get(&ustr("Anchored")), Some(&Variant::Bool(false)), "the push dropped the copy's edit");
 }
 
 #[test]

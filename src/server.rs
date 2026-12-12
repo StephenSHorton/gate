@@ -139,10 +139,12 @@
 //!   a `test-*` copy or a plugin without `world` (409), 409 `retry` while the copy boots,
 //!   uploads or runs another job. `kind` is `read`, `pull` or `apply`; `units` are `{id, path}`
 //!   (plus `ops`, `whole`, `insertUnit`, `expectFp`, `blob` for apply); `bases` the unit files'
-//!   ids before a pull (`world::ids::BaseNode`); `blobs` the unit files, base64, for apply.
+//!   ids before a pull (`world::ids::BaseNode`); `blobs` the unit files, base64, for apply;
+//!   `code` (pull) the project's scripts, `{dotted path: source file}`.
 //! - The outbox sends `{job, world: {kind, units}}`. During the job the plugin calls
-//!   `POST /gate/world/ids {session, job, unit, nodes}` (pull: the scan, parent first) for
-//!   `{set: [[i, id]], refused: [[i, why]]}`, `GET /gate/world/blob?session&job&unit` for the
+//!   `POST /gate/world/ids {session, job, unit, nodes, path?}` (pull: the scan, parent first;
+//!   `path` the unit root's path) for `{set: [[i, id]], refused: [[i, why]]}` (a script at a
+//!   path in `code` is refused, why "code belongs to the project: ...", so it isn't stamped), `GET /gate/world/blob?session&job&unit` for the
 //!   unit file (raw bytes) and `POST /gate/world/blob?session&job&unit&part&parts` to upload its
 //!   settled serialization in raw parts of up to 1 MB. It reports `/gate/applied` with one
 //!   result per unit: `{unit, found, why?, fp, stamp?, path, idsSet?, refused?, results?,
@@ -631,11 +633,34 @@ pub struct WorldWork {
     pub spec: Value,
     /// Per unit, base's ids (the worktree's file) for a pull's id assignment.
     pub bases: BTreeMap<String, Vec<crate::world::ids::BaseNode>>,
+    /// A pull's project scripts, dotted path -> source file: a script in a unit at one of these
+    /// paths is refused while ids are given, so the plugin doesn't stamp the copy.
+    pub code: BTreeMap<String, String>,
     /// Per unit, ours' rbxm for the plugin to take instances from.
     pub outgoing: BTreeMap<String, Vec<u8>>,
     /// Per unit, the serialization the plugin uploaded.
     pub incoming: BTreeMap<String, Vec<u8>>,
     parts: BTreeMap<String, BTreeMap<u64, Vec<u8>>>,
+}
+
+/// The scripts in a pull's scan (root at `root`, parents first) that `code` (dotted path ->
+/// source file) delivers: `(index, why)`.
+fn code_refusals(nodes: &[crate::world::ids::ScanNode], root: &str, code: &BTreeMap<String, String>) -> Vec<(usize, String)> {
+    let mut paths: Vec<String> = Vec::with_capacity(nodes.len());
+    let mut out = vec![];
+    for (i, n) in nodes.iter().enumerate() {
+        let path = match usize::try_from(n.parent).ok().filter(|p| *p < i) {
+            Some(p) => format!("{}.{}", paths[p], n.name),
+            None => root.to_string(),
+        };
+        if crate::world::cli::SCRIPT_CLASSES.contains(&n.class.as_str()) {
+            if let Some(file) = code.get(&path) {
+                out.push((i, crate::world::cli::code_why(file, &path)));
+            }
+        }
+        paths.push(path);
+    }
+    out
 }
 
 fn op_path(op: &Op) -> String {
@@ -2514,6 +2539,7 @@ impl Gate {
                 models: false,
                 spec: Value::Null,
                 bases: BTreeMap::new(),
+                code: BTreeMap::new(),
                 outgoing: plan.files,
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
@@ -2726,6 +2752,7 @@ impl Gate {
                 }
             }
         }
+        let code: BTreeMap<String, String> = v.get("code").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, f)| Some((k.clone(), f.as_str()?.to_string()))).collect()).unwrap_or_default();
         let mut outgoing = BTreeMap::new();
         if let Some(b) = v.get("blobs").and_then(Value::as_object) {
             use base64::Engine;
@@ -2750,6 +2777,7 @@ impl Gate {
                 models: false,
                 spec: if shared { json!({"kind": kind, "units": units, "shared": true}) } else { json!({"kind": kind, "units": units}) },
                 bases,
+                code,
                 outgoing,
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
@@ -2894,6 +2922,7 @@ impl Gate {
                 models: true,
                 spec: json!({"kind": "read", "models": true, "units": units}),
                 bases: BTreeMap::new(),
+                code: BTreeMap::new(),
                 outgoing: BTreeMap::new(),
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
@@ -2923,9 +2952,11 @@ impl Gate {
         Ok(id)
     }
 
-    /// `POST /gate/world/ids {session, job, unit, nodes}` (plugin, during a pull): which
+    /// `POST /gate/world/ids {session, job, unit, nodes, path?}` (plugin, during a pull): which
     /// `GateId` each instance gets (see `world::ids`). Answers `{set: [[index, id]],
-    /// refused: [[index, why]]}`, indexes into `nodes` from 0.
+    /// refused: [[index, why]]}`, indexes into `nodes` from 0. A script at a path the job's
+    /// `code` delivers is refused too (design world.md 9, "code belongs to the project"), placed
+    /// from `path`, the unit root's path in the copy (else the path the job asked for).
     fn world_ids(&mut self, body: &[u8]) -> (u16, Value) {
         let v: Value = match serde_json::from_slice(body) {
             Ok(v) => v,
@@ -2941,7 +2972,14 @@ impl Gate {
             return refuse(404, "no such world job in flight for this session");
         };
         let base = w.bases.get(&unit).cloned().unwrap_or_default();
-        let a = crate::world::ids::assign(&nodes, &base, &mut crate::world::ids::fresh_id);
+        let mut a = crate::world::ids::assign(&nodes, &base, &mut crate::world::ids::fresh_id);
+        if !w.code.is_empty() {
+            let asked = w.spec["units"].as_array().into_iter().flatten().find(|u| u["id"] == unit.as_str()).and_then(|u| u["path"].as_str());
+            if let Some(root) = v["path"].as_str().or(asked) {
+                let more: Vec<(usize, String)> = code_refusals(&nodes, root, &w.code).into_iter().filter(|(i, _)| !a.refused.iter().any(|(k, _)| k == i)).collect();
+                a.refused.extend(more);
+            }
+        }
         (200, json!({"set": a.set, "refused": a.refused}))
     }
 
@@ -3772,5 +3810,21 @@ mod tests {
         assert_eq!(repo_key(&file).unwrap_err(), e, "the same failure, said the same way");
         assert_eq!(linked_clones(&file, &file).unwrap_err(), e);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pull's ids refuse a script at a path the project delivers (placed from the unit root's
+    /// path), never a non-script there or a script elsewhere.
+    #[test]
+    fn code_refusals_refuse_scripts_at_the_projects_paths_from_the_root() {
+        let n = |name: &str, class: &str, parent: i64| crate::world::ids::ScanNode { name: name.into(), class: class.into(), gid: None, parent };
+        // Plinth > Code > (Script Door, Folder Lib), Base > Script Glow
+        let nodes = [n("Plinth", "Model", -1), n("Code", "Folder", 0), n("Door", "Script", 1), n("Lib", "Folder", 1), n("Base", "Part", 0), n("Glow", "Script", 4)];
+        let code: BTreeMap<String, String> = [("Workspace.Plinth.Code.Door", "src/Door.server.luau"), ("Workspace.Plinth.Code.Lib", "src/Lib.luau")].into_iter().map(|(k, f)| (k.to_string(), f.to_string())).collect();
+        let r = code_refusals(&nodes, "Workspace.Plinth", &code);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].0, 2);
+        assert!(r[0].1.starts_with(crate::world::cli::CODE_WHY) && r[0].1.contains("src/Door.server.luau delivers Workspace.Plinth.Code.Door"), "{r:?}");
+        // the same unit moved in the copy: nothing at the project's paths
+        assert!(code_refusals(&nodes, "Workspace.Moved.Plinth", &code).is_empty());
     }
 }
