@@ -137,3 +137,12 @@ fn plugin_removes_an_old_generators_attribute_after_the_generator_moves() {
 fn plugin_waits_the_settle_again_before_reading_back_late_removals() {
     generator_switch("settle");
 }
+
+/// The plugin's terrain boxes in a copy: the `.vox` pack order (the sample's fingerprint is
+/// `world::terrain::tests::SAMPLE_FP`, the same voxels packed by Rust), pull, read, slots set
+/// before boxes, compare-and-swaps, refusals outside copies.
+#[test]
+fn plugin_terrain_packs_in_rusts_order_and_sets_slots_before_boxes() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/terrain.luau")).unwrap();
+    run(&format!("SAMPLE_FP = \"220d93c3-294912\"\n{body}"), "terrain");
+}
