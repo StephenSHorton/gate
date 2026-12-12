@@ -1402,6 +1402,8 @@ pub fn assets(ctx: &Ctx, ids: &[String], creator: Option<super::assets::Creator>
         // there, keeping what earlier jobs uploaded and pulling the units they swapped
         let mut stopped: Option<String> = None;
         let mut unit_errors = false;
+        // some job of this run reported
+        let mut ran = false;
         for u in &picked {
             if stopped.is_some() {
                 unit_errors = true;
@@ -1416,17 +1418,20 @@ pub fn assets(ctx: &Ctx, ids: &[String], creator: Option<super::assets::Creator>
             // a job at a time, until the plugin has none left (or a round makes no progress)
             let mut last_left = u64::MAX;
             loop {
-                // what this repo already uploaded for the unit: the plugin swaps that id in again
-                // instead of uploading the same source twice (a swap that failed last run)
+                // uploads of the unit whose swap failed: the plugin swaps that id in again instead
+                // of uploading the same source twice (never a swapped one: the fingerprint leaves
+                // out UVs, normals and colours, so an edit of those would get the old asset)
                 let known: Vec<Value> = file
                     .assets
                     .iter()
-                    .filter(|e| e.unit == u.id && e.creator == creator && !e.source.is_empty() && e.source != "unread")
+                    .filter(|e| e.unit == u.id && e.unswapped && e.creator == creator && !e.source.is_empty() && e.source != "unread")
                     .map(|e| json!({"path": e.path, "gid": e.gid, "property": e.property, "source": e.source, "assetId": e.asset_id}))
                     .collect();
                 let body = json!({"copy": copy, "kind": "assets", "units": [{"id": u.id, "path": u.path, "creator": creator.spec(), "max": ASSETS_PER_JOB, "known": known, "skip": skip}]});
                 let report = match run_job(ctx.port, &body) {
                     Ok(r) => r,
+                    // the first job refused (an older plugin, the copy down): nothing to keep
+                    Err(e) if !ran => return Err(e.into()),
                     Err(e) => {
                         let e = String::from(e);
                         error = Some(e.clone());
@@ -1434,6 +1439,7 @@ pub fn assets(ctx: &Ctx, ids: &[String], creator: Option<super::assets::Creator>
                         break;
                     }
                 };
+                ran = true;
                 let rs = results(&report);
                 let Some(r) = result_for(&rs, &u.id) else {
                     error = Some("the plugin didn't report this unit".into());
@@ -1469,6 +1475,7 @@ pub fn assets(ctx: &Ctx, ids: &[String], creator: Option<super::assets::Creator>
                             asset_id: id,
                             creator,
                             source: x["source"].as_str().unwrap_or("").to_string(),
+                            unswapped: x["swapped"] != true,
                         });
                         new_ids = true;
                         if x["reused"] != true {

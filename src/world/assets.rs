@@ -79,6 +79,10 @@ pub struct Entry {
     pub creator: Creator,
     /// The plugin's fingerprint of the source (FNV-1a and length; see the module doc).
     pub source: String,
+    /// Uploaded, but the swap failed: the next `gate world assets` swaps this id in again when
+    /// the source matches, instead of uploading twice. Cleared once it swaps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unswapped: bool,
 }
 
 /// `world/assets.json`.
@@ -205,7 +209,7 @@ mod tests {
 
     #[test]
     fn assets_file_round_trips_sorted_and_put_replaces_the_same_instance() {
-        let e = |unit: &str, gid: Option<&str>, path: &str, id: u64| Entry { unit: unit.into(), gid: gid.map(String::from), path: path.into(), property: "MeshContent".into(), kind: "Mesh".into(), asset_id: id, creator: Creator::Group(1), source: "00-1".into() };
+        let e = |unit: &str, gid: Option<&str>, path: &str, id: u64| Entry { unit: unit.into(), gid: gid.map(String::from), path: path.into(), property: "MeshContent".into(), kind: "Mesh".into(), asset_id: id, creator: Creator::Group(1), source: "00-1".into(), unswapped: false };
         let mut f = AssetsFile::default();
         f.put(e("hut", None, "Hut.Roof", 1));
         f.put(e("hut", Some("g1"), "Hut.Roof", 2));

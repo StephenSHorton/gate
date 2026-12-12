@@ -186,14 +186,18 @@
 //!
 //! Assets (world W9-assets route A, additive, no protocol bump; `world::assets`):
 //! - `begin` gains `"assets"` in `features` (a plugin that uploads copy-made meshes and images).
-//! - `POST /gate/world {copy, kind: "assets", units: [{id, path, creator: {type, id}, max}]}`
+//! - `POST /gate/world {copy, kind: "assets", units: [{id, path, creator: {type, id}, max,
+//!   known: [{path, gid?, property, source, assetId}], skip: [{path, property}]}]}`
 //!   (the CLI's `gate world assets`) queues a world job in the copy's slot like any copy job;
 //!   refused for the shared place (400) and for a plugin without `assets` (409, words).
 //! - The plugin uploads each `EditableMesh`/`EditableImage` it finds under the unit
 //!   (`MeshContent`/`TextureContent`/... of kind Object or Opaque) with
 //!   `AssetService:CreateAssetAsync` as `creator`, at most `max` per job, swaps in the asset id
 //!   and reports per unit `{unit, found, uploads: [{path, gid?, class, property, type, source,
-//!   assetId?, swapped?, how?, error?}], left}`. The CLI writes `world/assets.json` and pulls.
+//!   assetId?, reused?, swapped?, how?, error?}], left}`. `known`: recorded uploads whose swap
+//!   failed; one with the same source is swapped in again by its id (`reused`), not uploaded.
+//!   `skip`: what failed earlier in this run, not tried (nor counted in `left`). The CLI writes
+//!   `world/assets.json` after each job and pulls.
 //!
 //! Owned units (W4a, additive, no protocol bump):
 //! - `begin` gains `"worldLand"` in `features` (a plugin that lands owned units).

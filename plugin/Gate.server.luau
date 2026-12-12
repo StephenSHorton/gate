@@ -3930,8 +3930,8 @@ function Assets.skipped(skip: any, f: any): boolean
 	return false
 end
 
--- The asset id gate already recorded for this content with the same source (`known`: its
--- assets.json entries for the unit), or nil: that id is swapped in again, nothing uploaded twice.
+-- The asset id gate recorded for this content with the same source (`known`: the unit's
+-- uploads whose swap failed), or nil: that id is swapped in again, nothing uploaded twice.
 function Assets.known(known: any, f: any, source: string): number?
 	if source == "unread" then
 		return nil
