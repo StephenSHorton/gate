@@ -142,6 +142,30 @@ do
 	check(r[1].uploads[1].assetId == 1003 and r[1].uploads[1].how == "set" and sign.ColorMapContent.Uri == "rbxassetid://1003", "then the sign uploads and is set")
 	check(#Assets.find(hut) == 0, "nothing copy-made is left")
 
+	-- a swap that fails after the upload: recorded by gate, skipped for the rest of the run, and
+	-- the next run swaps the recorded id in again (same source) instead of uploading twice
+	local bad = make("MeshPart", "Bad", hut, { MeshContent = content("Object", { Object = editableMesh(5) }) }, { GateId = "bad" })
+	local realSwap = Assets.swap
+	Assets.swap = function()
+		error("ApplyMesh refused", 0)
+	end
+	local before = #calls
+	r = runWorld("s", 41, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = { type = "Group", id = 9 } } } })
+	local first = r[1].uploads[1]
+	check(#calls == before + 1 and first.assetId == 1004 and string.find(first.error or "", "swap failed: ApplyMesh refused", 1, true) ~= nil and Assets.kind(bad.MeshContent) == "Object", "a failed swap keeps the asset id and the content: " .. json(r[1]))
+	r = runWorld("s", 42, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = { type = "Group", id = 9 }, skip = { { path = "Hut.Bad", property = "MeshContent" } } } } })
+	check(#calls == before + 1 and #r[1].uploads == 0 and r[1].left == 0, "what failed earlier in the run isn't tried again: " .. json(r[1]))
+	r = runWorld("s", 43, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = { type = "Group", id = 9 }, known = { { gid = "bad", path = "Hut.Bad", property = "MeshContent", source = first.source, assetId = 1004 } } } } })
+	check(#calls == before + 1 and r[1].uploads[1].reused == true and r[1].uploads[1].assetId == 1004 and string.find(r[1].uploads[1].error or "", "asset 1004 (uploaded before)", 1, true) ~= nil, "a recorded upload isn't uploaded again: " .. json(r[1]))
+	Assets.swap = realSwap
+	-- another source under the same path is a new mesh: uploaded
+	r = runWorld("s", 44, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = { type = "Group", id = 9 }, known = { { gid = "bad", path = "Hut.Bad", property = "MeshContent", source = "other", assetId = 1004 } } } } })
+	check(#calls == before + 2 and r[1].uploads[1].reused == nil and r[1].uploads[1].assetId == 1005, "an edited mesh uploads anew: " .. json(r[1]))
+	-- the recorded id with the same source: swapped in, no upload
+	bad.MeshContent = content("Object", { Object = editableMesh(5) })
+	r = runWorld("s", 45, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = { type = "Group", id = 9 }, known = { { gid = "bad", path = "Hut.Bad", property = "MeshContent", source = first.source, assetId = 1004 } } } } })
+	check(#calls == before + 2 and r[1].uploads[1].reused == true and r[1].uploads[1].swapped == true and bad.MeshContent.Uri == "rbxassetid://1004", "the recorded id swapped in: " .. json(r[1]))
+
 	-- an upload that never answers times out and the job goes on
 	Assets.TIMEOUT = 0
 	local slow = make("MeshPart", "Slow", hut, { MeshContent = content("Object", { Object = editableMesh(3) }) })

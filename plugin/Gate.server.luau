@@ -3920,6 +3920,34 @@ function Assets.creatorProblem(creator: any): string?
 	return nil
 end
 
+-- Whether the job's `skip` list (what failed earlier in this run) names this content.
+function Assets.skipped(skip: any, f: any): boolean
+	for _, k in (if type(skip) == "table" then skip else {}) do
+		if type(k) == "table" and k.path == f.path and k.property == f.property then
+			return true
+		end
+	end
+	return false
+end
+
+-- The asset id gate already recorded for this content with the same source (`known`: its
+-- assets.json entries for the unit), or nil: that id is swapped in again, nothing uploaded twice.
+function Assets.known(known: any, f: any, source: string): number?
+	if source == "unread" then
+		return nil
+	end
+	for _, k in (if type(known) == "table" then known else {}) do
+		if type(k) ~= "table" then
+			continue
+		end
+		local same = if type(k.gid) == "string" and f.gid then k.gid == f.gid else k.path == f.path
+		if same and k.property == f.property and k.source == source and type(k.assetId) == "number" and k.assetId > 0 then
+			return k.assetId
+		end
+	end
+	return nil
+end
+
 -- One unit of an assets job.
 function Assets.unit(u: any, timer: any): { [string]: any }
 	local r: { [string]: any } = { unit = u.id, uploads = {}, left = 0 }
@@ -3942,8 +3970,13 @@ function Assets.unit(u: any, timer: any): { [string]: any }
 	local found = Assets.find(root)
 	local max = if type(u.max) == "number" and u.max > 0 then u.max else Assets.MAX
 	local creatorType = (Enum :: any).AssetCreatorType[u.creator.type]
-	for n, f in found do
-		if n > max or os.clock() - timer.started > Assets.BUDGET then
+	local tried = 0
+	for _, f in found do
+		if Assets.skipped(u.skip, f) then
+			continue
+		end
+		tried += 1
+		if tried > max or os.clock() - timer.started > Assets.BUDGET then
 			r.left += 1
 			continue
 		end
@@ -3955,12 +3988,18 @@ function Assets.unit(u: any, timer: any): { [string]: any }
 			continue
 		end
 		up.source = Assets.source(obj, f.type)
-		local id, err = Assets.upload(obj, f.type, {
-			Name = string.sub((f.inst :: Instance).Name, 1, 50),
-			Description = "gate world assets: unit " .. tostring(u.id) .. ", " .. f.path .. "." .. f.property,
-			CreatorId = u.creator.id,
-			CreatorType = creatorType,
-		}, timer)
+		local known = Assets.known(u.known, f, up.source)
+		local id, err = known, nil
+		if known then
+			up.reused = true
+		else
+			id, err = Assets.upload(obj, f.type, {
+				Name = string.sub((f.inst :: Instance).Name, 1, 50),
+				Description = "gate world assets: unit " .. tostring(u.id) .. ", " .. f.path .. "." .. f.property,
+				CreatorId = u.creator.id,
+				CreatorType = creatorType,
+			}, timer)
+		end
 		if not id then
 			up.error = err
 		else
@@ -3970,7 +4009,7 @@ function Assets.unit(u: any, timer: any): { [string]: any }
 				up.swapped = true
 				up.how = how
 			else
-				up.error = "uploaded as asset " .. id .. ", but the swap failed: " .. cleanMessage(how)
+				up.error = (if known then "asset " .. id .. " (uploaded before)" else "uploaded as asset " .. id) .. ", but the swap failed: " .. cleanMessage(how) .. " (recorded: the next gate world assets swaps it in again, nothing uploaded twice)"
 			end
 		end
 		-- a yield between uploads, and a heartbeat now and then (the poll loop waits for the job)
