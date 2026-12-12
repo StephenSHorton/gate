@@ -107,6 +107,9 @@ pub struct Tested {
     /// `copy` (`gate test --copy`, in this copy) or `place` (a one-shot test place).
     #[serde(rename = "in")]
     pub ran_in: String,
+    /// Only some specs ran (`gate test <path>` or `-t`): `passed` says nothing about the rest.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 /// When the base a copy was made (or refreshed) from was saved. `base` is the sha256 it was
@@ -404,11 +407,15 @@ impl Copies {
     }
 
     /// Records `tested` on copies `ids` (the ones `gate test` ran for). Ids no longer
-    /// registered are skipped. Returns the ids it recorded on.
+    /// registered are skipped, as is a partial pass over a whole run's record of the same commit
+    /// (it says less). Returns the ids it recorded on.
     pub fn record_tested(&self, ids: &[String], tested: &Tested) -> Result<Vec<String>, String> {
         self.update(|reg| {
             let mut done = vec![];
             for c in reg.copies.iter_mut().filter(|c| ids.contains(&c.id)) {
+                if tested.partial && tested.passed && c.tested.as_ref().is_some_and(|t| !t.partial && t.commit == tested.commit) {
+                    continue;
+                }
                 c.tested = Some(tested.clone());
                 done.push(c.id.clone());
             }
@@ -1229,9 +1236,20 @@ mod tests {
         for k in ["tested", "baseSaved", "studio"] {
             assert!(raw["copies"][0].get(k).is_none(), "{k} written for an entry that has none");
         }
-        let t = Tested { commit: "c1".into(), dirty: false, passed: false, at: "2026-12-02T00:00:00Z".into(), ran_in: "place".into() };
+        let t = Tested { commit: "c1".into(), dirty: false, passed: false, at: "2026-12-02T00:00:00Z".into(), ran_in: "place".into(), partial: false };
         assert_eq!(c.record_tested(&["a".into(), "gone".into()], &t).unwrap(), vec!["a".to_string()]);
-        assert_eq!(c.get("a").unwrap().unwrap().tested, Some(t));
+        assert_eq!(c.get("a").unwrap().unwrap().tested, Some(t.clone()));
+        // a partial pass at the same commit says less than the whole run: kept as it is; at
+        // another commit, or failed, it is the news
+        let part = Tested { passed: true, partial: true, ..t.clone() };
+        assert!(c.record_tested(&["a".into()], &part).unwrap().is_empty());
+        assert_eq!(c.get("a").unwrap().unwrap().tested, Some(t.clone()));
+        for news in [Tested { passed: false, ..part.clone() }, Tested { commit: "c2".into(), ..part }] {
+            c.record_tested(&["a".into()], &t).unwrap();
+            assert_eq!(c.record_tested(&["a".into()], &news).unwrap(), vec!["a".to_string()]);
+            assert_eq!(c.get("a").unwrap().unwrap().tested, Some(news));
+        }
+        c.record_tested(&["a".into()], &t).unwrap();
         assert!(c.set_studio_version("a", "0.700.0.1").unwrap());
         assert!(!c.set_studio_version("a", "0.700.0.1").unwrap(), "the same version again writes nothing");
         assert!(c.set_studio_version("a", "0.701.0.2").unwrap());

@@ -3832,6 +3832,7 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
     let copy = copy.map(|id| id.map_or_else(|| test_copy(&project), Ok).unwrap_or_else(|e| finish_err(json_mode, 1, e)));
     // the commit this run tests, recorded on the worktree's copies when specs ran
     let head = gate::testrun::head_of(&project);
+    let partial = !paths.is_empty() || name.is_some();
     let mut body = json!({
         "project": project.to_string_lossy(),
         "roots": filter.roots.iter().map(|r| r.join("/")).collect::<Vec<_>>(),
@@ -3908,7 +3909,7 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         }
     };
     let code = gate::testrun::exit_code(&run);
-    let tested = gate::copies::Copies::open().ok().and_then(|c| gate::testrun::record_tested(&c, &project, copy.as_deref(), head, &run));
+    let tested = gate::copies::Copies::open().ok().and_then(|c| gate::testrun::record_tested(&c, &project, copy.as_deref(), head, partial, &run));
     if let Some(e) = tested.as_ref().and_then(|t| t["error"].as_str()) {
         eprintln!("gate: WARNING: {e}");
     }

@@ -806,7 +806,7 @@ fn world_status_shared_shows_tested_commit_lag_and_studio_versions_per_copy() {
     let c = Copies::new(&home.join(".gate"));
     register(&c, "a", Some(&wt), Some(&project));
     register(&c, "b", Some(&wt), Some(&project));
-    let tested = gate::copies::Tested { commit: first.clone(), dirty: false, passed: true, at: "2026-12-12T00:00:00Z".into(), ran_in: "copy".into() };
+    let tested = gate::copies::Tested { commit: first.clone(), dirty: false, passed: true, at: "2026-12-12T00:00:00Z".into(), ran_in: "copy".into(), partial: false };
     c.record_tested(&["a".into()], &tested).unwrap();
     let r = start(&home, Some(&project), true, |_| {});
 

@@ -711,9 +711,9 @@ fn copy_tests_run_in_the_agents_copy_and_leave_it_as_it_was() {
     let (code, v) = rig.test(&["src/shared/ecs/spin.spec.ts", "-t", "spin", "--copy", "a"]);
     assert_eq!(code, 0, "{v}");
     // W5-stale-copy: the tested commit is recorded on the copy (dirty: the files are untracked)
-    assert_eq!(v["tested"], json!({"commit": head, "dirty": true, "copies": ["a"]}), "{v}");
+    assert_eq!(v["tested"], json!({"commit": head, "dirty": true, "partial": true, "copies": ["a"]}), "{v}");
     let t = Copies::new(&rig.r.home.join(".gate")).get("a").unwrap().unwrap().tested.unwrap();
-    assert_eq!((t.commit.as_str(), t.passed, t.dirty, t.ran_in.as_str()), (head.as_str(), true, true, "copy"));
+    assert_eq!((t.commit.as_str(), t.passed, t.partial, t.dirty, t.ran_in.as_str()), (head.as_str(), true, true, true, "copy"));
     assert_eq!((v["numPassed"].as_u64(), v["numFailed"].as_u64(), v["numTotal"].as_u64(), v["exitCode"].as_i64()), (Some(2), Some(0), Some(2), Some(0)), "{v}");
     assert_eq!((v["id"].as_str(), v["copy"].as_str(), v["studioName"].as_str(), v["target"].as_str()), (Some("run-1"), Some("a"), Some("gate-a.rbxl"), Some("copy:a")));
     assert!(v["bootMs"].is_null() && v["pushMs"].is_null() && v["runMs"].is_u64() && v["error"].is_null(), "{v}");

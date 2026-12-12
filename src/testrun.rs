@@ -455,9 +455,10 @@ pub fn head_of(project: &Path) -> Option<(String, bool)> {
 /// After a run that ran specs (exit 0 or 2): records the commit it tested ([`head_of`], taken at
 /// the start) on the copies it ran for, as `tested` in `copies.json`: `copy` (`gate test
 /// --copy`), else every copy of this worktree made from a project in the project's folder
-/// (`copytest::candidates`; none is fine). Returns what `gate test --json` shows as `tested`;
+/// (`copytest::candidates`; none is fine). `partial`: only some specs ran (paths or `-t` given), so
+/// the record says so and never takes a whole run's place for the same commit. Returns what `gate test --json` shows as `tested`;
 /// None when nothing is recorded (no specs ran, or not in git).
-pub fn record_tested(copies: &Copies, project: &Path, copy: Option<&str>, head: Option<(String, bool)>, run: &Value) -> Option<Value> {
+pub fn record_tested(copies: &Copies, project: &Path, copy: Option<&str>, head: Option<(String, bool)>, partial: bool, run: &Value) -> Option<Value> {
     let code = exit_code(run);
     let (commit, dirty) = head.filter(|_| code != 1)?;
     let tested = crate::copies::Tested {
@@ -466,12 +467,16 @@ pub fn record_tested(copies: &Copies, project: &Path, copy: Option<&str>, head: 
         passed: code == 0,
         at: crate::auth::iso(crate::auth::now()),
         ran_in: if copy.is_some() { "copy" } else { "place" }.into(),
+        partial,
     };
     let ids = match copy {
         Some(c) => Ok(vec![c.to_string()]),
         None => copies.load().map(|reg| crate::copytest::candidates(&reg.copies, project, crate::copytest::worktree(project).as_deref())),
     };
     let mut v = json!({"commit": commit, "dirty": dirty, "copies": []});
+    if partial {
+        v["partial"] = json!(true);
+    }
     match ids.and_then(|ids| if ids.is_empty() { Ok(ids) } else { copies.record_tested(&ids, &tested) }) {
         Ok(done) => v["copies"] = json!(done),
         Err(e) => v["error"] = json!(format!("couldn't record the tested commit in copies.json: {e}")),
@@ -1306,24 +1311,29 @@ mod tests {
         let failed = json!({"numTotal": 2, "numPassed": 1, "numFailed": 1});
 
         assert_eq!(head_of(&project), Some((head.clone(), false)));
-        let v = record_tested(&copies, &project, None, head_of(&project), &passed).unwrap();
+        let v = record_tested(&copies, &project, None, head_of(&project), false, &passed).unwrap();
         assert_eq!(v, json!({"commit": head, "dirty": false, "copies": ["mine"]}));
         let t = copies.get("mine").unwrap().unwrap().tested.unwrap();
         assert_eq!((t.commit.as_str(), t.passed, t.dirty, t.ran_in.as_str()), (head.as_str(), true, false, "place"));
         assert!(copies.get("other").unwrap().unwrap().tested.is_none(), "another worktree's copy is left alone");
 
+        // only some specs: the whole run's record for this commit stays
+        let v = record_tested(&copies, &project, None, head_of(&project), true, &passed).unwrap();
+        assert_eq!(v, json!({"commit": head, "dirty": false, "partial": true, "copies": []}));
+        assert!(!copies.get("mine").unwrap().unwrap().tested.unwrap().partial);
+
         // a dirty worktree and a failing run in the copy itself
         std::fs::write(wt.join("new.luau"), "return 1").unwrap();
         assert_eq!(head_of(&project), Some((head.clone(), true)));
-        let v = record_tested(&copies, &project, Some("mine"), head_of(&project), &failed).unwrap();
+        let v = record_tested(&copies, &project, Some("mine"), head_of(&project), false, &failed).unwrap();
         assert_eq!((v["dirty"].as_bool(), &v["copies"]), (Some(true), &json!(["mine"])));
         let t = copies.get("mine").unwrap().unwrap().tested.unwrap();
         assert_eq!((t.passed, t.dirty, t.ran_in.as_str()), (false, true, "copy"));
 
         // no spec ran, or Jest couldn't run: nothing recorded
-        assert_eq!(record_tested(&copies, &project, None, head_of(&project), &json!({"numTotal": 0})), None);
-        assert_eq!(record_tested(&copies, &project, None, head_of(&project), &json!({"error": "boot"})), None);
-        assert_eq!(record_tested(&copies, &project, None, None, &passed), None, "outside git");
+        assert_eq!(record_tested(&copies, &project, None, head_of(&project), false, &json!({"numTotal": 0})), None);
+        assert_eq!(record_tested(&copies, &project, None, head_of(&project), false, &json!({"error": "boot"})), None);
+        assert_eq!(record_tested(&copies, &project, None, None, false, &passed), None, "outside git");
         assert!(!copies.get("mine").unwrap().unwrap().tested.unwrap().passed);
         let _ = std::fs::remove_dir_all(&root);
     }

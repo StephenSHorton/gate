@@ -146,7 +146,12 @@ pub fn report(place: u64, copies: &[CopyEntry], repo: Option<&dyn Repo>, shared:
         let tested_text = match tested {
             None => "never tested".to_string(),
             Some(t) => {
-                let mut s = format!("tested {} ({}{}, {})", short(&t.commit), if t.passed { "passed" } else { "failed" }, if t.dirty { ", worktree dirty" } else { "" }, t.at);
+                let mut s = format!("tested {} ({}{}, {})", short(&t.commit), match (t.passed, t.partial) {
+                    (true, false) => "passed",
+                    (true, true) => "only some specs ran, passed",
+                    (false, false) => "failed",
+                    (false, true) => "only some specs ran, failed",
+                }, if t.dirty { ", worktree dirty" } else { "" }, t.at);
                 let dist = |v: &Value, what: &str| match (v["behind"].as_u64(), v["ahead"].as_u64()) {
                     (Some(0), Some(0)) => format!(", is {what}"),
                     (Some(b), Some(a)) => format!(", {b} behind {what}{}", if a > 0 { format!(" and {a} ahead") } else { String::new() }),
@@ -262,7 +267,7 @@ mod tests {
             copy(json!({"id": "stale", "tested": {"commit": "old", "dirty": true, "passed": false, "at": "2026-11-30T00:00:00Z", "in": "place"},
                 "studio": {"version": "0.699", "at": "2026-11-30T00:00:00Z"}})),
             copy(json!({"id": "never"})),
-            copy(json!({"id": "gone", "tested": {"commit": "lost", "dirty": false, "passed": true, "at": "2026-11-30T00:00:00Z", "in": "copy"}})),
+            copy(json!({"id": "gone", "tested": {"commit": "lost", "dirty": false, "passed": true, "partial": true, "at": "2026-11-30T00:00:00Z", "in": "copy"}})),
             copy(json!({"id": "other-place", "sourcePlace": 6})),
             copy(json!({"id": "test-1", "kind": "test"})),
         ];
@@ -294,6 +299,7 @@ mod tests {
         let notes = s["notes"].to_string();
         assert!(notes.contains("base age unknown") && notes.contains("merge path"), "{notes}");
 
+        assert!(out.text.contains("gone: tested lost (only some specs ran, passed") && row("gone")["tested"]["partial"] == true, "{}", out.text);
         let n = row("never");
         assert!(n["tested"].is_null() && n["main"].is_null() && n["studioVersion"].is_null() && n["studioDiffers"].is_null());
         let notes = n["notes"].to_string();
