@@ -4046,7 +4046,7 @@ function TerrainBoxes.setSlot(t: any, op: any): (string?, boolean)
 	local want = if type(op.set) == "table" then op.set else nil
 	local expect = if type(op.expect) == "table" then op.expect else nil
 	if not TerrainBoxes.same(TerrainBoxes.slot(t, n), expect) then
-		return "the copy changed it since gate read it", false
+		return "it changed since gate read it", false
 	end
 	local ok, err = pcall(function()
 		if want then
@@ -4247,6 +4247,26 @@ function TerrainBoxes.land(forSession: string, job: number, t: any, b: any, spec
 	old:Destroy()
 end
 
+-- The slot ops of a land's apply job (a job without boxes, sent before the boxes' ones): each a
+-- compare-and-swap under the lease, then one settle wait, then the table as it is.
+function TerrainBoxes.landSlots(forSession: string, t: any, spec: any, results: { any })
+	local rs = {}
+	for k, op in spec.slots do
+		local why = if session ~= forSession then "Gate was turned off or lost gate serve meanwhile, so this wasn't written" else TerrainBoxes.leaseLost(spec.lease)
+		if not why then
+			why = TerrainBoxes.setSlot(t, op)
+		end
+		rs[k] = if why then { ok = false, reason = why } else { ok = true }
+	end
+	task.wait(TerrainBoxes.settle(spec))
+	table.insert(results, { unit = TerrainBoxes.SLOTS, results = rs, slots = TerrainBoxes.slots(t) })
+end
+
+-- Seconds a land's job waits after its writes before it reads them again.
+function TerrainBoxes.settle(spec: any): number
+	return if type(spec.settle) == "number" then math.clamp(spec.settle, 0, 10) else 2
+end
+
 -- Every box of a land's apply job: each pasted (yielding between them), then one settle wait,
 -- then each read back: voxels that aren't main's any more were someone else's write meanwhile
 -- (the .vox is uploaded, the land says `contended`).
@@ -4267,7 +4287,7 @@ function TerrainBoxes.landAll(forSession: string, job: number, t: any, spec: any
 	if #pasted == 0 then
 		return
 	end
-	task.wait(if type(spec.settle) == "number" then math.clamp(spec.settle, 0, 10) else 2)
+	task.wait(TerrainBoxes.settle(spec))
 	for k, b in pasted do
 		if k > 1 then
 			task.wait()
@@ -4318,6 +4338,9 @@ function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 	end
 	local function body()
 		if shared and kind == "apply" then
+			if type(spec.slots) == "table" then
+				TerrainBoxes.landSlots(forSession, t, spec, results)
+			end
 			TerrainBoxes.landAll(forSession, job, t, spec, boxes, results)
 			return
 		end

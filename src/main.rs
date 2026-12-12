@@ -1642,34 +1642,43 @@ fn land_wrote(merged: &Value) -> bool {
     merged["applied"].as_u64().unwrap_or(0) > 0 || merged["world"]["units"].as_array().into_iter().flatten().any(written)
 }
 
-/// A land's refused or unclean world units and terrain boxes, counted, in words.
-fn world_count(units: usize, boxes: usize) -> String {
-    match (units, boxes) {
-        (n, 0) => format!("{n} world unit(s)"),
-        (0, b) => format!("{b} terrain box(es)"),
-        (n, b) => format!("{n} world unit(s) and {b} terrain box(es)"),
+/// A land's world units and terrain that were refused or didn't land cleanly.
+struct WorldCount {
+    units: usize,
+    boxes: usize,
+    slots: bool,
+}
+
+impl WorldCount {
+    fn any(&self) -> bool {
+        self.units > 0 || self.boxes > 0 || self.slots
+    }
+
+    /// Those there are, of (units, boxes, slots) in words.
+    fn join(&self, units: String, boxes: String, slots: &str) -> String {
+        let l = [(self.units > 0, units), (self.boxes > 0, boxes), (self.slots, slots.to_string())];
+        l.into_iter().filter(|(some, _)| *some).map(|(_, w)| w).collect::<Vec<_>>().join(" and ")
+    }
+
+    fn counted(&self) -> String {
+        self.join(format!("{} world unit(s)", self.units), format!("{} terrain box(es)", self.boxes), "material slots")
+    }
+
+    fn what(&self) -> String {
+        self.join("world units".into(), "terrain boxes".into(), "material slots")
+    }
+
+    /// Where a land's JSON lists them.
+    fn listed(&self) -> &'static str {
+        match (self.units > 0, self.boxes > 0 || self.slots) {
+            (_, false) => "under world.units",
+            (false, true) => "under world.terrain",
+            _ => "under world.units and world.terrain",
+        }
     }
 }
 
-/// `world_count` without the numbers.
-fn world_what(units: usize, boxes: usize) -> &'static str {
-    match (units, boxes) {
-        (_, 0) => "world units",
-        (0, _) => "terrain boxes",
-        _ => "world units and terrain boxes",
-    }
-}
-
-/// Where a land's JSON lists them.
-fn world_where(units: usize, boxes: usize) -> &'static str {
-    match (units, boxes) {
-        (_, 0) => "under world.units",
-        (0, _) => "under world.terrain",
-        _ => "under world.units and world.terrain",
-    }
-}
-
-/// Puts the terrain part's report (`{boxes}`) into a land's `world.terrain`, beside what is
+/// Puts the terrain part's report (`{boxes, slots}`) into a land's `world.terrain`, beside what is
 /// declared and pending.
 fn put_terrain(out: &mut Value, t: Value) {
     for (k, v) in t.as_object().into_iter().flatten() {
@@ -1991,6 +2000,7 @@ fn land(a: &LandArgs) {
         out["world"]["terrain"] = json!({
             "declared": t.boxes.iter().map(|b| b.name()).collect::<Vec<_>>(),
             "pending": terrain_pending.boxes.iter().map(|b| b.name()).collect::<Vec<_>>(),
+            "slotsPending": terrain_pending.slots,
             "boxes": [],
         });
     }
@@ -2102,9 +2112,11 @@ fn land(a: &LandArgs) {
             Err(e) => land_end(jm, out, 1, Some(&format!("reading the terrain in the shared place: {e}. Nothing was written (code included); land again once that is fixed, or --code-only to land just the code")), started),
         },
     };
-    let unit_refused = plan.as_ref().map_or(0, |p| p.refused());
-    let terrain_refused = terrain_plan.as_ref().map_or(0, |p| p.refused());
-    let world_refused = unit_refused + terrain_refused;
+    let refused = WorldCount {
+        units: plan.as_ref().map_or(0, |p| p.refused()),
+        boxes: terrain_plan.as_ref().map_or(0, |p| p.refused()),
+        slots: terrain_plan.as_ref().is_some_and(|p| p.slots_refused()),
+    };
     let terrain_unavailable = terrain_plan.as_ref().is_some_and(|p| p.unavailable.is_some());
     if let Some(p) = &terrain_plan {
         put_terrain(&mut out, p.json());
@@ -2129,11 +2141,11 @@ fn land(a: &LandArgs) {
             out["warnings"].as_array_mut().unwrap().push(json!(w));
         }
     }
-    if world_refused > 0 && !a.partial && !a.dry_run {
+    if refused.any() && !a.partial && !a.dry_run {
         let why = format!(
             "not landed, and nothing written (code included): {} refused ({}, each with what clashes and what to do). Resolve them and land again; --partial lands the rest without them (with the person's yes)",
-            world_count(unit_refused, terrain_refused),
-            world_where(unit_refused, terrain_refused),
+            refused.counted(),
+            refused.listed(),
         );
         land_end(jm, out, 2, Some(&why), started);
     }
@@ -2267,7 +2279,14 @@ fn land(a: &LandArgs) {
         let blocked = world_err.as_ref().map(|e| format!("not tried: the world units failed before it ({e}). Nothing of this box was written; land again"));
         let o = terrain_land::write(t, plan, blocked);
         put_terrain(&mut merged, o.v);
+        for w in o.warnings {
+            if !jm {
+                eprintln!("gate: WARNING: {w}");
+            }
+            merged["warnings"].as_array_mut().unwrap().push(json!(w));
+        }
         terrain_changes.boxes.extend(o.changes.boxes);
+        terrain_changes.slots = o.changes.slots;
         world_code = world_code.max(o.code);
         if let Some(e) = o.error {
             merged["state"] = json!("failed");
@@ -2278,8 +2297,8 @@ fn land(a: &LandArgs) {
     if a.dry_run && merged["wholeRefused"] == true {
         land_end(jm, merged, 2, Some("dry run: a land would refuse whole and write nothing because of what is listed under refused (see agents.md \"What to do about a refusal\" and \"Provenance\"); --partial would land the rest"), started);
     }
-    if a.dry_run && code == 0 && world_refused > 0 {
-        let (what, at) = (world_what(unit_refused, terrain_refused), world_where(unit_refused, terrain_refused));
+    if a.dry_run && code == 0 && refused.any() {
+        let (what, at) = (refused.what(), refused.listed());
         let why = if a.partial {
             format!("dry run: the {what} marked refused ({at}) wouldn't land; with --partial the rest would")
         } else {
@@ -2408,13 +2427,15 @@ fn land(a: &LandArgs) {
     }
     if world_code != 0 {
         let n = merged["world"]["units"].as_array().into_iter().flatten().filter(|u| matches!(u["state"].as_str(), Some("refused" | "notApplied" | "unstamped" | "changedDuringLand" | "contended"))).count();
-        let t = merged["world"]["terrain"]["boxes"].as_array().into_iter().flatten().filter(|b| terrain_land::unclean(b["state"].as_str())).count();
+        let t = &merged["world"]["terrain"];
+        let boxes = t["boxes"].as_array().into_iter().flatten().filter(|b| terrain_land::unclean(b["state"].as_str())).count();
+        let left = WorldCount { units: n, boxes, slots: terrain_land::unclean(t["slots"]["state"].as_str()) };
         let why = format!(
             "landed {} {}, but {} didn't land cleanly (listed above, {}, each with what to do); the next land {} the ones not stamped again",
             a.branch,
             short(&main),
-            world_count(n, t),
-            world_where(n, t),
+            left.counted(),
+            left.listed(),
             if n > 0 { "merges" } else { "tries" },
         );
         land_end(jm, merged, 2, Some(&why), started);

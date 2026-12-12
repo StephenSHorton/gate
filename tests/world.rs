@@ -1595,6 +1595,24 @@ impl FakeTerrain {
         self.slots.get(&n).cloned().unwrap_or(Value::Null)
     }
 
+    /// `TerrainBoxes.setSlot`: why not, None when done.
+    fn slot_op(&mut self, op: &Value) -> Option<String> {
+        let n = op["slot"].as_u64().unwrap() as u8;
+        if !same_slot(&self.slot(n), &op["expect"]) {
+            return Some("it changed since gate read it".to_string());
+        }
+        if op["set"].is_null() {
+            self.slots.remove(&n);
+            self.log.push(format!("reset {n}"));
+        } else if op["set"]["variant"].as_str().is_some_and(|v| !v.is_empty() && !self.variants.contains(v)) {
+            return Some(format!("MaterialVariant {} was not found", op["set"]["variant"]));
+        } else {
+            self.slots.insert(n, op["set"].clone());
+            self.log.push(format!("slot {n}"));
+        }
+        None
+    }
+
     fn slot_list(&self) -> Value {
         json!(self.slots.iter().map(|(n, s)| json!({"slot": n, "material": s["material"], "variant": s["variant"], "color": s["color"]})).collect::<Vec<_>>())
     }
@@ -1651,19 +1669,7 @@ fn terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Pla
         let mut p = place.lock().unwrap();
         for op in t["slots"].as_array().unwrap() {
             let n = op["slot"].as_u64().unwrap() as u8;
-            let why = if !same_slot(&p.terrain.slot(n), &op["expect"]) {
-                Some("the copy changed it since gate read it".to_string())
-            } else if op["set"].is_null() {
-                p.terrain.slots.remove(&n);
-                p.terrain.log.push(format!("reset {n}"));
-                None
-            } else if op["set"]["variant"].as_str().is_some_and(|v| !v.is_empty() && !p.terrain.variants.contains(v)) {
-                Some(format!("MaterialVariant {} was not found", op["set"]["variant"]))
-            } else {
-                p.terrain.slots.insert(n, op["set"].clone());
-                p.terrain.log.push(format!("slot {n}"));
-                None
-            };
+            let why = p.terrain.slot_op(op);
             rs.push(match &why {
                 Some(w) => json!({"ok": false, "reason": w}),
                 None => json!({"ok": true}),
@@ -1798,6 +1804,18 @@ fn shared_terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mu
         hooks(false);
     } else if t["slots"] == true {
         results.push(json!({"unit": "~slots", "slots": place.lock().unwrap().terrain.slot_list()}));
+    }
+    if let (true, Some(ops)) = (kind == "apply", t["slots"].as_array()) {
+        assert!(boxes.is_empty(), "a land's slots come in their own job: {w}");
+        let rs: Vec<Value> = ops
+            .iter()
+            .map(|op| match if lease_lost() { Some("the land lease isn't this land's any more".to_string()) } else { place.lock().unwrap().terrain.slot_op(op) } {
+                Some(why) => json!({"ok": false, "reason": why}),
+                None => json!({"ok": true}),
+            })
+            .collect();
+        hooks(true);
+        return vec![json!({"unit": "~slots", "results": rs, "slots": place.lock().unwrap().terrain.slot_list()})];
     }
     let mut pasted = vec![];
     for b in &boxes {
@@ -5798,16 +5816,161 @@ fn terrain_job_never_reported_says_unknown() {
     assert_eq!((code, lstate(&v, "0_0_0").as_str()), (0, "alreadyThere"), "{v}");
 }
 
+fn slot_stamp(w: &TerrainLand) -> Value {
+    record(&w.attrs)["world"]["terrain"]["slots"].clone()
+}
+
+fn lslots(v: &Value) -> &Value {
+    &v["world"]["terrain"]["slots"]
+}
+
 #[test]
-fn terrain_box_uses_a_slot_the_place_lacks() {
-    let w = terrain_main("tl-slotless", |t| {
+fn terrain_slot_lands_before_the_boxes_that_use_it() {
+    let w = terrain_main("ts-set", |t| {
         sculpt(t);
         road(t, 8);
     });
+    // the place lacks the variant: the slot isn't set, so the box that uses it isn't pasted
     let (code, v, _) = w.land(&["--init"]);
+    assert_eq!((code, lslots(&v)["state"].as_str(), lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (2, Some("notApplied"), "notApplied", "landed"), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("uses material slot 12, which wasn't set") && lerror(&v, "0_0_0").contains("was not found"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("1 terrain box(es) and material slots didn't land cleanly"), "{v}");
+    assert_eq!(slot_stamp(&w)["held"], json!({"12": null}), "the slot that failed keeps its base");
+    assert_eq!(w.wrote(), ["paste 1_0_0"]);
+    // it has the variant now: only what is left lands, the slot first
+    w.paint_live(|t| {
+        t.variants.insert("Road".into());
+    });
+    let (code, v, _) = w.land(&["--dry-run"]);
+    assert_eq!((code, lslots(&v)["state"].as_str()), (0, Some("planned")), "{v}");
+    assert!(lslots(&v)["plan"].to_string().contains("slot 12: empty -> Road (Asphalt) RGB(26, 26, 26)"), "{v}");
+    let (code, v, text) = w.land(&[]);
+    assert_eq!((code, lslots(&v)["state"].as_str(), lstate(&v, "0_0_0").as_str()), (0, Some("landed"), "landed"), "{v} {text}");
+    assert_eq!(w.wrote(), ["slot 12", "paste 0_0_0"]);
+    assert_eq!(slot_stamp(&w), json!({"blob": w.head("main:world/terrain/slots.json"), "sha": w.head("main")}));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+}
+
+#[test]
+fn terrain_live_repurposed_slot_refuses_boxes_using_it() {
+    let w = TerrainLand::landed("ts-repurposed", sculpt);
+    w.wrote();
+    // someone made slot 3 (the hill's rock) mud, and changed slot 20, which main never had
+    w.paint_live(|t| {
+        t.slots.insert(3, json!({"material": "Mud", "variant": "", "color": [0.3, 0.2, 0.1]}));
+        t.slots.insert(20, json!({"material": "Sand", "variant": "", "color": [0.9, 0.8, 0.5]}));
+    });
+    w.change("both boxes", |t| {
+        tunnel(t);
+        t.fill([40, 0, 10], [44, 4, 14], 0);
+    });
+    let (code, v, _) = w.land(&[]);
     assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (2, "refused", "planned"), "{v}");
-    assert!(lerror(&v, "0_0_0").contains("uses material slot 12, which is Road (Asphalt)") && lerror(&v, "0_0_0").contains("empty in the shared place"), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("uses material slot 3, which was repurposed in the shared place: Rock RGB(102, 102, 102) in main's slots.json, Mud"), "{v}");
     assert!(w.wrote().is_empty());
+    let (code, v, _) = w.land(&["--partial"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (2, "refused", "landed"), "{v}");
+    assert_eq!(w.shared.lock().unwrap().terrain.slots[&3]["material"], "Mud");
+    // main's table over it, with the person's yes; slot 20 is nobody's of gate's
+    let (code, v, _) = w.land(&["--replace", "terrain:slots"]);
+    assert_eq!((code, lslots(&v)["state"].as_str(), lstate(&v, "0_0_0").as_str()), (0, Some("landed"), "landed"), "{v}");
+    assert_eq!(w.wrote(), ["paste 1_0_0", "slot 3", "paste 0_0_0"]);
+    assert_eq!(w.shared.lock().unwrap().terrain.slots[&20]["material"], "Sand");
+}
+
+#[test]
+fn terrain_live_colour_change_untouched_when_ours_unchanged() {
+    let w = TerrainLand::landed("ts-colour", sculpt);
+    w.wrote();
+    w.paint_live(|t| {
+        t.slots.insert(2, json!({"material": "Grass", "variant": "", "color": [0.0, 1.0, 0.0]}));
+    });
+    // a box that uses the slot, and another slot, land round it
+    w.change("tunnel and slate", |t| {
+        tunnel(t);
+        t.slots.insert(30, json!({"material": "Slate", "variant": "", "color": [0.5, 0.5, 0.5]}));
+    });
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lslots(&v)["state"].as_str(), lstate(&v, "0_0_0").as_str()), (0, Some("landed"), "landed"), "{v}");
+    assert!(lslots(&v)["kept"].to_string().contains("slot 2: the place's Grass RGB(0, 255, 0) stays"), "{v}");
+    assert_eq!(w.wrote(), ["slot 30", "paste 0_0_0"]);
+    assert_eq!(w.shared.lock().unwrap().terrain.slots[&2]["color"], json!([0.0, 1.0, 0.0]));
+}
+
+#[test]
+fn terrain_slot_changed_on_both_sides_refuses_the_land() {
+    let w = TerrainLand::landed("ts-clash", sculpt);
+    w.wrote();
+    let grass = |c: [f64; 3]| json!({"material": "Grass", "variant": "", "color": c});
+    w.paint_live(|t| {
+        t.slots.insert(2, grass([0.0, 1.0, 0.0]));
+    });
+    w.change("greener, and slate", |t| {
+        t.slots.insert(2, grass([0.0, 0.0, 1.0]));
+        t.slots.insert(30, json!({"material": "Slate", "variant": "", "color": [0.5, 0.5, 0.5]}));
+    });
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, v["state"].as_str(), &lslots(&v)["refused"]), (2, Some("refused"), &json!([2])), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("material slots refused (under world.terrain"), "{v}");
+    assert!(lslots(&v)["error"].as_str().unwrap().contains("changed both in main"), "{v}");
+    assert!(w.wrote().is_empty());
+    // the rest with --partial: slot 2 keeps its base, so a later land still sees the clash, not
+    // a change only main made
+    let (code, v, _) = w.land(&["--partial"]);
+    assert_eq!((code, lslots(&v)["state"].as_str()), (2, Some("refused")), "{v}");
+    assert_eq!(w.wrote(), ["slot 30"]);
+    assert_eq!(slot_stamp(&w)["held"]["2"]["color"], json!([0.2, 0.5, 0.1]), "{v}");
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, &lslots(&v)["refused"]), (2, &json!([2])), "{v}");
+    // the person takes theirs back: main's goes in
+    w.paint_live(|t| {
+        t.slots.insert(2, grass([0.2, 0.5, 0.1]));
+    });
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lslots(&v)["state"].as_str()), (0, Some("landed")), "{v}");
+    assert_eq!(w.wrote(), ["slot 2"]);
+    assert!(slot_stamp(&w)["held"].is_null());
+    // set, then changed while the land waited: contended, its base stays
+    w.change("bluer", |t| {
+        t.slots.insert(2, grass([0.0, 0.0, 0.5]));
+    });
+    w.shared.lock().unwrap().after_write.push(Box::new(move |p: &mut Place| {
+        p.terrain.slots.insert(2, grass([1.0, 0.0, 0.0]));
+    }));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lslots(&v)["state"].as_str()), (2, Some("contended")), "{v}");
+    assert_eq!(slot_stamp(&w)["held"]["2"]["color"], json!([0.0, 0.0, 1.0]));
+}
+
+#[test]
+fn terrain_slot_main_drops_is_emptied_last() {
+    let w = TerrainLand::landed("ts-drop", |t| {
+        sculpt(t);
+        t.slots.insert(30, json!({"material": "Slate", "variant": "", "color": [0.5, 0.5, 0.5]}));
+        t.fill([0, 8, 0], [1, 9, 1], 30);
+    });
+    w.wrote();
+    // dropped while a box still uses it: the slot and the box that can't be pasted refuse
+    let drop30 = |t: &mut FakeTerrain| {
+        t.slots.remove(&30);
+    };
+    let slots = w.repo.join("world/terrain/slots.json");
+    let was = std::fs::read_to_string(&slots).unwrap();
+    let kept: Vec<&str> = was.lines().filter(|l| !l.contains("\"slot\":30")).collect();
+    std::fs::write(&slots, kept.join("\n").replace("},\n  ]", "}\n  ]")).unwrap();
+    git(&w.repo, &["commit", "-qam", "drop slot 30"]);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, &lslots(&v)["refused"]), (2, &json!([30])), "{v}");
+    assert!(lslots(&v)["error"].as_str().unwrap().contains("terrain box 0_0_0 still uses it"), "{v}");
+    assert!(w.wrote().is_empty());
+    // the box repainted: it lands, then the slot goes, with a warning
+    w.copy.lock().unwrap().terrain.fill([0, 8, 0], [1, 9, 1], 0);
+    w.change("no slate", drop30);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lslots(&v)["state"].as_str(), lstate(&v, "0_0_0").as_str()), (0, Some("landed"), "landed"), "{v}");
+    assert_eq!(w.wrote(), ["paste 0_0_0", "reset 30"]);
+    assert!(v["warnings"].to_string().contains("material slot 30 (Slate"), "{v}");
 }
 
 #[test]

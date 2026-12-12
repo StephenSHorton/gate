@@ -126,6 +126,21 @@ do
 	task.wait = waited
 	check(result(A.id).written == true and result(A.id).fp ~= oursA and result(A.id).blob == true and UPLOADS["0_0_0.vox"] ~= nil, "a paint during the settle is reported")
 
+	-- slots: a job of their own, each op a compare-and-swap under the lease, one settle, the table
+	local sand = { material = "Sand", variant = "", color = { 1, 1, 0 } }
+	local function slotJob(l)
+		return { kind = "apply", shared = true, units = {}, terrain = { boxes = {}, settle = 2, lease = l or lease, slots = { { slot = 9, set = sand }, { slot = 2, set = sand } } } }
+	end
+	EVENTS, TERRAIN_LOG = {}, {}
+	rs = runWorld("s", 11, slotJob({ name = lease.name, landId = "land-2" }))
+	check(has(result("~slots"), "lease isn't this land's") and #TERRAIN_LOG == 0, "no slot without the lease")
+	rs = runWorld("s", 12, slotJob())
+	local sr = result("~slots")
+	check(sr.results and sr.results[1].ok == true and sr.results[2].ok == false, "the empty slot is set, the one that isn't empty isn't")
+	check(table.concat(TERRAIN_LOG, " ") == "slot 9" and table.concat(EVENTS, " ") == "wait", "one settle: " .. table.concat(EVENTS, " "))
+	check(sr.slots and sr.slots[2].slot == 9 and sr.slots[2].material == "Sand", "the table comes back")
+	TERRAIN_SLOTS[9] = nil
+
 	-- adopt reads both files and stamps nothing; a job with stamps, and a pull, are refused
 	UPLOADS = {}
 	rs = runWorld("s", 8, { kind = "adopt", shared = true, units = {}, terrain = { boxes = { A }, slots = true, lease = lease } })
