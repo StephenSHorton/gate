@@ -120,7 +120,7 @@ pub fn report(place: u64, copies: &[CopyEntry], repo: Option<&dyn Repo>, shared:
         let vs_main = against(&main, MAIN, &mut notes);
         let vs_landed = against(&landed, "the landed commit", &mut notes);
         if tested.is_none() {
-            notes.push("never tested here: gate test records the commit it ran at (gate 1.8 and later)".into());
+            notes.push("never tested here: gate test records the commit it ran at".into());
         }
         if repo.is_none() {
             notes.push("not in a git repo: can't compare with main or the landed commit".into());

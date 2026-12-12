@@ -278,7 +278,7 @@ Serve also keeps an event log for the Gate panel in Studio: `GET /gate/events?si
 - `worktree`/`commit`: the git toplevel and HEAD where the command ran; null outside git.
 - `tests`: true for a copy made with `--tests` (ready for `gate test --copy`); else the field is missing.
 - `baseSaved`: `{base, at}`, when Roblox says the base version was saved (`createTime`), for `behindSecs`; recorded only when the base is the newest version Roblox listed (an older `--version` has none), and refreshed by `gate copy refresh`. `behindSecs` (every copy JSON): seconds since then, computed when asked; null when unknown or when `baseSaved.base` isn't the copy's `base` (an older gate refreshed it).
-- Two more registry fields appear once known (gate 1.8): `tested` `{commit, dirty, passed, at, in}`, what `gate test` last recorded for the copy's worktree (see `gate test --json`), and `studio` `{version, at}`, the Studio version its plugin last reported. An older gate rewriting `copies.json` keeps all three.
+- Two more registry fields appear once known (this gate and later): `tested` `{commit, dirty, passed, at, in}`, what `gate test` last recorded for the copy's worktree (see `gate test --json`), and `studio` `{version, at}`, the Studio version its plugin last reported. An older gate rewriting `copies.json` keeps all three.
 
 ### `gate copy list --json`
 

@@ -23,7 +23,8 @@
 //!   409 for a `gate test` place or a base not cached.
 //! - `GET  /gate/copies` -> `{copies:[...], budget:{studios, testStudios, maxStudios, freeRamMb,
 //!   perStudioMb, measuredMb, reserveMb, fits, fitsTests, ...}}`;
-//!   each copy has `stale` (`gate copy prune` removes those).
+//!   each copy has `stale` (`gate copy prune` removes those) and `behindSecs` (seconds since its
+//!   base was saved, from `baseSaved`; null when unknown).
 //! - `POST /gate/activity {id}` (the Gate plugin in Play's server DataModel of copy `id`, every
 //!   5 s while Play runs) -> `{id, held}`: the copy is playing, so it isn't idle.
 //!
@@ -944,6 +945,12 @@ impl Studios {
         };
         let old = json!({"sha256": entry.base, "version": entry.version});
         if base.sha256 == entry.base {
+            // already on the newest save: only its save time may be new (a copy made before it was recorded)
+            if let Some(at) = &base.saved {
+                if let Err(e) = self.copies.note_base_saved(id, &base.sha256, at) {
+                    eprintln!("gate: copy {id}: couldn't record its base's save time: {e}");
+                }
+            }
             let held = self.inner().held.contains_key(id);
             return (200, json!({"id": id, "changed": false, "stopped": false, "restarted": false, "up": held, "base": old, "previousBase": old, "studioName": entry.studio_name()}));
         }
@@ -1777,8 +1784,10 @@ mod tests {
         unchanged("stopping");
         st.inner().stopping = false;
         // with both cleared the refresh goes through
-        let (code, v) = st.refresh("c", &newer.sha256, Some(8));
+        let (code, v) = st.refresh_saved("c", &newer.sha256, Some(8), Some("2026-12-01T00:00:00Z".into()));
         assert_eq!((code, v["restarted"].as_bool()), (200, Some(true)), "{v}");
+        let saved = copies.get("c").unwrap().unwrap().base_saved.unwrap();
+        assert_eq!((saved.base, saved.at.as_str()), (newer.sha256.clone(), "2026-12-01T00:00:00Z"), "the refresh records the base's save time");
         drop(st);
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
     }

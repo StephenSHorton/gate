@@ -214,6 +214,12 @@
 //!   `copy: <id>`, its run-mode side reads `GET /gate/test/files?id=&nonce=` -> `{files: [{path,
 //!   source}], also: [path], mounts: [path]}`, and `result` with `via: "edit"` says run mode ended. A plugin without the feature
 //!   gets no such op (refused, 409); an older serve has no such route (404).
+//! - Later, with no protocol bump (W5-stale-copy): `begin` gains `"studioVersion"` in `features`
+//!   and `studioVersion` (Studio's `version()`) in its body. Serve keeps it on the session
+//!   (`studioVersion` in `gate status`, per place and per copy session) and writes a copy's into
+//!   its `copies.json` entry (`studio`, off the Gate lock, only when it changed) for `gate world
+//!   status --shared`. A body version without the feature is ignored; an older plugin sends
+//!   neither, and its Studio version is unknown (said in words where it is shown).
 //!
 //! Protocol 7 adds the event log, for the Gate panel in the real place's Studio:
 //! - `GET /gate/events?since=<seq>` -> `{events: [{seq, at, level, text}], next, serve}`: what serve saw

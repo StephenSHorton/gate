@@ -3278,6 +3278,9 @@ fn copy_refresh(id: &str, json_mode: bool, port: u16) {
         Err(_) => {
             let old = json!({"sha256": entry.base, "version": entry.version});
             if base.sha256 == entry.base {
+                if let Some(at) = &base.saved {
+                    let _ = copies.note_base_saved(id, &base.sha256, at);
+                }
                 json!({"id": id, "changed": false, "stopped": false, "restarted": false, "up": false, "base": old, "previousBase": old, "studioName": entry.studio_name(), "serve": false})
             } else {
                 let marked = gate::copies::Copies::marked_base(id, place, &base, gate::copies::for_tests(&entry)).unwrap_or_else(|e| finish_err(json_mode, 1, e));

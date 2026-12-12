@@ -75,11 +75,11 @@ pub struct CopyEntry {
     pub state: CopyState,
     #[serde(default)]
     pub pid: Option<u32>,
-    /// The last `gate test` that ran specs for this copy's worktree (gate 1.8: absent before,
+    /// The last `gate test` that ran specs for this copy's worktree (absent from older gates,
     /// and kept by an older gate through `extra`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tested: Option<Tested>,
-    /// When the copy's base version was saved, for `behindSecs` (gate 1.8; absent: unknown).
+    /// When the copy's base version was saved, for `behindSecs` (absent: unknown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_saved: Option<BaseSaved>,
     /// The Studio version the copy's Studio last reported (plugin feature `studioVersion`).
@@ -91,13 +91,14 @@ pub struct CopyEntry {
 }
 
 /// What `gate test` records on the copies of the worktree it ran in ([`Copies::record_tested`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Every field defaults, so a newer gate's change to the shape never makes `copies.json`
+/// unreadable here (the same for [`BaseSaved`] and [`StudioSeen`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Tested {
     /// HEAD of the worktree when the run started.
     pub commit: String,
     /// The worktree had changes git doesn't have yet (so `commit` alone isn't what ran).
-    #[serde(default)]
     pub dirty: bool,
     /// Every spec passed.
     pub passed: bool,
@@ -111,8 +112,8 @@ pub struct Tested {
 /// When the base a copy was made (or refreshed) from was saved. `base` is the sha256 it was
 /// recorded for: an older gate's refresh changes `CopyEntry::base` but carries this field over
 /// as it is, and a save time for another base is never used.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct BaseSaved {
     pub base: String,
     /// ISO time Roblox says that version was saved (`createTime`).
@@ -120,8 +121,8 @@ pub struct BaseSaved {
 }
 
 /// A Studio version as the copy's plugin reported it in `begin` (`version()`), and when.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct StudioSeen {
     pub version: String,
     /// ISO time of that `begin`.
@@ -425,6 +426,21 @@ impl Copies {
         self.update(|reg| {
             let Some(c) = reg.get_mut(id) else { return Ok(false) };
             c.studio = Some(StudioSeen { version: version.to_string(), at: crate::auth::iso(crate::auth::now()) });
+            Ok(true)
+        })
+    }
+
+    /// Records `at` as when copy `id`'s base was saved, if its base is still `sha256` and it
+    /// has no save time for it yet (a `gate copy refresh` that found the copy already on the
+    /// newest save). Ok(true) when it wrote.
+    pub fn note_base_saved(&self, id: &str, sha256: &str, at: &str) -> Result<bool, String> {
+        let wanted = |c: &CopyEntry| c.base == sha256 && c.base_saved.as_ref().is_none_or(|b| b.base != sha256);
+        if !self.get(id)?.is_some_and(|c| wanted(&c)) {
+            return Ok(false);
+        }
+        self.update(|reg| {
+            let Some(c) = reg.get_mut(id).filter(|c| wanted(c)) else { return Ok(false) };
+            c.base_saved = Some(BaseSaved { base: sha256.to_string(), at: at.to_string() });
             Ok(true)
         })
     }
@@ -1224,6 +1240,33 @@ mod tests {
         let raw: Value = serde_json::from_slice(&std::fs::read(c.registry_file()).unwrap()).unwrap();
         assert_eq!(raw["copies"][0]["tested"]["in"], "place");
         assert_eq!(raw["copies"][0]["studio"]["version"], "0.701.0.2");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn create_and_refresh_record_the_bases_save_time() {
+        let home = tmp("base-saved");
+        let c = Copies::new(&home);
+        let base = |name: &str, saved: Option<&str>| {
+            let file = home.join(name);
+            std::fs::write(&file, crate::testrun::TEMPLATE).unwrap();
+            Base { file, sha256: name.repeat(64)[..64].to_string(), version: Some(3), cached: false, saved: saved.map(String::from) }
+        };
+        let old = base("a", Some("2026-12-01T00:00:00Z"));
+        let req = NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None };
+        let e = c.create(&req, &old).unwrap();
+        assert_eq!(e.base_saved, Some(BaseSaved { base: old.sha256.clone(), at: "2026-12-01T00:00:00Z".into() }));
+        assert_eq!(e.behind_secs(crate::auth::parse_iso("2026-12-01T00:10:00Z").unwrap()), Some(600));
+        // a refresh to a base with no known save time drops the old one rather than keep it wrong
+        let unknown = base("b", None);
+        let marked = Copies::marked_base("c", 1, &unknown, false).unwrap();
+        let (_, after) = c.refresh("c", &unknown, 1, &marked).unwrap();
+        assert_eq!((&after.base_saved, after.behind_secs(crate::auth::now())), (&None, None));
+        // a later refresh that finds the copy already on that save records its time once
+        assert!(c.note_base_saved("c", &unknown.sha256, "2026-12-02T00:00:00Z").unwrap());
+        assert!(!c.note_base_saved("c", &unknown.sha256, "2026-12-03T00:00:00Z").unwrap(), "already known");
+        assert!(!c.note_base_saved("c", &old.sha256, "2026-12-03T00:00:00Z").unwrap(), "not the copy's base");
+        assert_eq!(c.get("c").unwrap().unwrap().base_saved.unwrap().at, "2026-12-02T00:00:00Z");
         let _ = std::fs::remove_dir_all(&home);
     }
 
