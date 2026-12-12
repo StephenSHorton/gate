@@ -183,15 +183,19 @@ struct Planned {
     warnings: Vec<String>,
 }
 
-/// The merge of one unit's three sides (`take`s and `all` applied).
-#[allow(clippy::too_many_arguments)]
-fn plan(base: &Tree, ours: &Tree, theirs: &Tree, refs: [&[OutRef]; 3], joints: [&[Joint]; 3], takes: &[TakeEntry], all: Option<Side>) -> Planned {
+/// One pass of the merge with `take` (true: theirs' value): theirs' ops over ours, the clashes
+/// (references' too), the references to point, and the instances the ops make fresh.
+struct Pass {
+    m: super::merge::Merge,
+    point: Vec<Value>,
+    inserted: HashSet<String>,
+    replaced: HashSet<String>,
+}
+
+fn pass(bp: &Tree, op: &Tree, tp: &Tree, refs: [&[OutRef]; 3], take: &dyn Fn(&str, &str) -> bool) -> Pass {
     let [base_refs, ours_refs, theirs_refs] = refs;
-    let [base_joints, _, theirs_joints] = joints;
-    let take_theirs = |g: &str, k: &str| side_for(takes, all, g, (k != "*").then_some(k)) == Some(Side::Theirs);
-    let (bp, op, tp) = (base.pruned(), ours.pruned(), theirs.pruned());
     // theirs writes over ours (the copy holds ours)
-    let mut m = merge_exact(&bp, &tp, &op, &take_theirs);
+    let mut m = merge_exact(bp, tp, op, take);
     let tg = tp.by_gid();
     let mut inserted: HashSet<String> = HashSet::new();
     let mut replaced: HashSet<String> = HashSet::new();
@@ -210,20 +214,47 @@ fn plan(base: &Tree, ours: &Tree, theirs: &Tree, refs: [&[OutRef]; 3], joints: [
             replaced.insert(o["gid"].as_str().unwrap_or("").to_string());
         }
     }
-    let (point, clashes) = merge_refs(base_refs, theirs_refs, ours_refs, &inserted, &replaced, &take_theirs);
+    let (point, clashes) = merge_refs(base_refs, theirs_refs, ours_refs, &inserted, &replaced, take);
     for (inst, prop, b, t, o) in clashes {
         let w = |x: &Option<String>| x.clone().unwrap_or_else(|| "(empty)".into());
         let path = tg.get(inst.as_str()).map(|i| tp.path(*i)).unwrap_or_else(|| inst.clone());
         let text = format!("{path} ({inst}) {prop}: a reference out of the unit");
         m.conflicts.push(Conflict { gid: inst, path, prop: Some(prop), base: w(&b), ours: w(&t), live: w(&o), text, needs_replace: false });
     }
+    Pass { m, point, inserted, replaced }
+}
+
+/// A clash about structure no side settles per property: theirs moved an instance into one new
+/// on theirs (the insert of the new one brings it along, so keeping ours' would put it in the
+/// copy twice). Take one side's files instead.
+fn structural(c: &Conflict) -> bool {
+    c.prop.as_deref() == Some("Parent") && c.ours.contains("(new in main: ")
+}
+
+const TAKE_FILES: &str = "take one side's files with git (git checkout --ours or --theirs on world/units/<unit>.rbxm and its sidecars, git add them, gate world push <unit>), then redo the other side's change";
+
+/// The merge of one unit's three sides (`take`s and `all` applied).
+fn plan(base: &Tree, ours: &Tree, theirs: &Tree, refs: [&[OutRef]; 3], joints: [&[Joint]; 3], takes: &[TakeEntry], all: Option<Side>) -> Planned {
+    let [_, ours_refs, _] = refs;
+    let [base_joints, _, theirs_joints] = joints;
+    let (bp, op, tp) = (base.pruned(), ours.pruned(), theirs.pruned());
+    let same = |a: &Conflict, b: &Conflict| a.gid == b.gid && a.prop == b.prop;
+    // every clash, with no side taken: what the takes are checked against
+    let raw = pass(&bp, &op, &tp, refs, &|_, _| false);
+    let take_theirs = |g: &str, k: &str| side_for(takes, all, g, (k != "*").then_some(k)) == Some(Side::Theirs);
+    let Pass { mut m, point, inserted, replaced } = pass(&bp, &op, &tp, refs, &take_theirs);
     // what a side settles: ours = leave what the copy holds (no op was planned for it); theirs
-    // was taken in the plan already, so one still here is one theirs can't settle
+    // was taken in the plan, so one still here is one theirs can't settle
     let mut conflicts = vec![];
     let mut resolved = vec![];
     for c in &m.conflicts {
         let side = if whole_unit(c) { None } else { side_for(takes, all, &c.gid, c.prop.as_deref()) };
         let mut v = conflict_json(c);
+        if structural(c) {
+            v["error"] = json!(format!("theirs moved this into an instance new on theirs, which a merge can't settle per property: {TAKE_FILES}"));
+            conflicts.push(v);
+            continue;
+        }
         match side {
             Some(Side::Ours) => {
                 v["took"] = json!("ours");
@@ -240,12 +271,25 @@ fn plan(base: &Tree, ours: &Tree, theirs: &Tree, refs: [&[OutRef]; 3], joints: [
             None => conflicts.push(v),
         }
     }
+    for c in raw.m.conflicts.iter().filter(|c| !whole_unit(c) && !m.conflicts.iter().any(|f| same(c, f))) {
+        let mut v = conflict_json(c);
+        v["took"] = json!("theirs");
+        resolved.push(v);
+    }
     let mut warnings = vec![];
     for (g, k, s) in takes {
-        let used = m.conflicts.iter().any(|c| c.gid == *g && (k == "*" || c.prop.as_deref() == Some(k.as_str())));
+        let used = raw.m.conflicts.iter().any(|c| c.gid == *g && (k == "*" || c.prop.as_deref() == Some(k.as_str())));
         if !used {
             warnings.push(format!("--take {g}{}={}: no clash there (the merge didn't need it)", if k == "*" { String::new() } else { format!(".{k}") }, s.word()));
         }
+    }
+    // never an insert that brings along an instance ours already has (it would be there twice)
+    let og = op.by_gid();
+    let twice: Vec<&String> = inserted.iter().filter(|g| og.contains_key(g.as_str())).collect();
+    if !twice.is_empty() && conflicts.is_empty() {
+        let mut list: Vec<String> = twice.iter().map(|g| format!("{} ({g})", op.path(og[g.as_str()]))).collect();
+        list.sort();
+        conflicts.push(json!({"gid": "", "path": op.path(0), "text": format!("theirs inserts instances that hold {}, which ours has elsewhere: {TAKE_FILES}", list.join(", "))}));
     }
     // joints: a fresh instance's, and the ones theirs added since base (made only where missing)
     let fresh = |g: &str| inserted.contains(g) || replaced.contains(g);
@@ -488,6 +532,57 @@ mod tests {
         for bad in ["a1.Color", "a1.Color=mine", "=ours", "a1.=ours"] {
             assert!(parse_takes(&[bad.into()]).is_err(), "{bad}");
         }
+    }
+
+    /// A model `M` (gid `m`) with instances `(name, gid, class, parent index or None for M,
+    /// color)`; parents before children.
+    fn nested(parts: &[(&str, &str, &str, Option<usize>, u8)]) -> Tree {
+        use rbx_dom_weak::types::{Attributes, CFrame, Color3uint8, Matrix3, Vector3};
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let m = dom.insert(root, InstanceBuilder::new("Model").with_name("M").with_property("Attributes", Attributes::new().with(crate::world::GATE_ID, "m")));
+        let mut refs = vec![];
+        for (name, g, class, parent, c) in parts {
+            let b = InstanceBuilder::new(*class)
+                .with_name(*name)
+                .with_property("Color", Color3uint8::new(*c, 0, 0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()))
+                .with_property("Attributes", Attributes::new().with(crate::world::GATE_ID, *g));
+            refs.push(dom.insert(parent.map(|p| refs[p]).unwrap_or(m), b));
+        }
+        let mut out = vec![];
+        rbx_binary::to_writer(&mut out, &dom, &[m]).unwrap();
+        Tree::read(&out).unwrap()
+    }
+
+    #[test]
+    fn grouping_into_a_new_model_on_theirs_no_side_settles() {
+        // theirs put part P under a new instance F (grouping); ours recoloured P
+        let base = nested(&[("P", "p", "Part", None, 1)]);
+        let ours = nested(&[("P", "p", "Part", None, 2)]);
+        let theirs = nested(&[("F", "f", "Part", None, 0), ("P", "p", "Part", Some(0), 1)]);
+        for all in [None, Some(Side::Ours), Some(Side::Theirs)] {
+            let p = plan(&base, &ours, &theirs, [&[], &[], &[]], [&[], &[], &[]], &[], all);
+            assert!(!p.conflicts.is_empty(), "{all:?}: {:?}", p.ops);
+            assert!(p.conflicts.iter().any(|c| c["error"].as_str().is_some_and(|e| e.contains("one side's files"))), "{all:?}: {:?}", p.conflicts);
+        }
+    }
+
+    #[test]
+    fn a_take_of_theirs_is_listed_as_resolved_and_not_warned() {
+        let base = nested(&[("P", "p", "Part", None, 1)]);
+        let ours = nested(&[("P", "p", "Part", None, 2)]);
+        let theirs = nested(&[("P", "p", "Part", None, 3)]);
+        let p = plan(&base, &ours, &theirs, [&[], &[], &[]], [&[], &[], &[]], &parse_takes(&["p.Color=theirs".into()]).unwrap(), None);
+        assert!(p.conflicts.is_empty() && p.warnings.is_empty(), "{:?} {:?}", p.conflicts, p.warnings);
+        assert_eq!((p.resolved.len(), p.resolved[0]["took"].as_str()), (1, Some("theirs")), "{:?}", p.resolved);
+        assert_eq!(p.ops.len(), 1, "{:?}", p.ops);
+        // --ours: no op, resolved as ours; an unused take warns
+        let p = plan(&base, &ours, &theirs, [&[], &[], &[]], [&[], &[], &[]], &parse_takes(&["q.Color=ours".into()]).unwrap(), Some(Side::Ours));
+        assert!(p.conflicts.is_empty() && p.ops.is_empty(), "{:?} {:?}", p.conflicts, p.ops);
+        assert_eq!(p.resolved[0]["took"].as_str(), Some("ours"));
+        assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
     }
 
     #[test]

@@ -4403,6 +4403,8 @@ fn world_merge_take_theirs_resolves_one_clash() {
     let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth", "--take", &format!("{gid}.Color=theirs")]);
     assert_eq!((code, v["state"].as_str()), (0, Some("merged")), "{v}");
     assert!(v["conflicts"].is_null(), "{v}");
+    assert_eq!(v["warnings"].as_array().map(Vec::len), Some(0), "{v}");
+    assert_eq!((v["resolved"][0]["took"].as_str(), v["resolved"][0]["prop"].as_str()), (Some("theirs"), Some("Color")), "{v}");
     // theirs' colour (the one named) and theirs' move (no clash) both in
     assert_eq!(prop_at(&place, "Workspace.Plinth.Base", "Color"), Some(Variant::Color3uint8(Color3uint8::new(200, 0, 0))));
     let dump = gate::world::cli::textconv(&wt.join("world/units/plinth.rbxm")).unwrap();
