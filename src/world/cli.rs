@@ -137,6 +137,9 @@ fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
         if code == 400 && msg.contains("works in copies only") && body.get("place").is_some() {
             return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't land world units: stop it and start gate serve again with this gate")));
         }
+        if code == 400 && msg.contains("nothing pulls from the shared place") {
+            return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't pull from the shared place: stop it and start gate serve again with this gate (then gate plugin install, and restart Studio)")));
+        }
         if code == 400 && msg.contains("terrain jobs run only in copies") && body.get("place").is_some() {
             return Err(refused(format!(
                 "the gate serve on 127.0.0.1:{port} is older than this gate and {}: stop it and start gate serve again with this gate (then gate plugin install, and restart Studio)",

@@ -361,7 +361,9 @@ Exit codes:
      refused by their compare-and-swap, a push that still serializes or reads back differently
      (drift), or a merge with clashes no side was named for, no merge in progress or the unit
      not in conflict, or gate world adopt <unit>|terrain:<range> --shared with nothing to adopt
-     or refused (a range half declared, a branch without the last land, a slot clash)
+     or refused (a range half declared, a branch without the last land, a slot clash), or
+     gate world pull --from shared refused (uncommitted world files, a land holding the lease
+     past --wait, a unit no land stamped, a GateId held twice live)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";

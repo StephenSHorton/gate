@@ -899,7 +899,7 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
         let replace = if replace.is_empty() { replace } else { format!(". Besides, {replace}") };
         return Ok(Decision::Refuse {
             error: format!(
-                "{id} ({}) clashes with the shared place in {n} place(s) (under conflicts, each with base, main and live): main changed what someone changed live since the last land (from {}). If live's value is right: `gate world pull --from shared` isn't built yet, so build that value into the unit in a copy, commit, and land again. If main's is right: with the person's yes, `gate land --take-ours {id}/<GateId>.<property>`{replace}",
+                "{id} ({}) clashes with the shared place in {n} place(s) (under conflicts, each with base, main and live): main changed what someone changed live since the last land (from {}). If live's value is right: `gate world pull {id} --from shared` (on a branch with the world folder clean) takes it into the file, then merge that into main and land again. If main's is right: with the person's yes, `gate land --take-ours {id}/<GateId>.<property>`{replace}",
                 o.decl.path,
                 short(&stamp.sha)
             ),
