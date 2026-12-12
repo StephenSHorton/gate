@@ -1528,28 +1528,37 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         }
         r["idsSet"] = json!(v["set"].as_array().unwrap().len());
         r["refused"] = json!(v["refused"].as_array().unwrap().iter().map(|x| json!({"path": path_of(&p.dom, all[x[0].as_u64().unwrap() as usize]), "why": x[1]})).collect::<Vec<_>>());
-        let mut refs = outside_refs(&p.dom, root);
-        let mut warnings = vec![];
-        // as the plugin: a recorded reference whose target this copy lacks is kept
-        let ids = by_gid(&p.dom, root);
-        for x in u["oldRefs"].as_array().filter(|_| kind == "pull").into_iter().flatten() {
-            let (inst, prop, target) = (x["instance"].as_str().unwrap(), x["property"].as_str().unwrap(), x["target"].as_str().unwrap());
-            let Some(h) = ids.get(inst).copied() else { continue };
-            let empty = match p.dom.get_by_ref(h).unwrap().properties.get(&ustr(prop)) {
-                Some(Variant::Ref(t)) => t.is_none() || p.dom.get_by_ref(*t).is_none(),
-                _ => true,
-            };
-            if empty && resolve_path(&p.dom, target).is_none() {
-                refs.push(x.clone());
-                warnings.push(format!("{}.{prop}: kept the recorded reference to {target}, which isn't in {}", path_of(&p.dom, h), if shared { "the shared place" } else { "this copy" }));
-            }
-        }
+        let (refs, joints, warnings) = sidecars(&p, root, u, shared, kind == "adopt");
         r["refs"] = json!(refs);
-        r["joints"] = json!(outside_joints(&p.dom, root));
+        r["joints"] = json!(joints);
         r["warnings"] = json!(warnings);
     }
     st.root = Some(root);
     r
+}
+
+/// As the plugin: the references and joints to outside the unit, with the recorded ones
+/// (`keepRecorded`; not for an `adopt`) whose other end this place lacks. Returns warnings too.
+fn sidecars(p: &Place, root: Ref, u: &Value, shared: bool, adopt: bool) -> (Vec<Value>, Vec<Value>, Vec<String>) {
+    let (mut refs, joints, mut warnings) = (outside_refs(&p.dom, root), outside_joints(&p.dom, root), vec![]);
+    if adopt {
+        return (refs, joints, warnings);
+    }
+    let place = if shared { "the shared place" } else { "this copy" };
+    let ids = by_gid(&p.dom, root);
+    for x in u["oldRefs"].as_array().into_iter().flatten() {
+        let (inst, prop, target) = (x["instance"].as_str().unwrap(), x["property"].as_str().unwrap(), x["target"].as_str().unwrap());
+        let Some(h) = ids.get(inst).copied() else { continue };
+        let empty = match p.dom.get_by_ref(h).unwrap().properties.get(&ustr(prop)) {
+            Some(Variant::Ref(t)) => t.is_none() || p.dom.get_by_ref(*t).is_none(),
+            _ => true,
+        };
+        if empty && resolve_path(&p.dom, target).is_none() {
+            refs.push(x.clone());
+            warnings.push(format!("{}.{prop}: kept the recorded reference to {target}, which isn't in {place}", path_of(&p.dom, h)));
+        }
+    }
+    (refs, joints, warnings)
 }
 
 /// As the plugin's `pointUnit`: joints and references, then the removals held for after them
@@ -1622,6 +1631,11 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
         if cx.live.is_some() {
             r["joints"] = json!(outside_joints(&p.dom, root));
         }
+    } else if kind == "read" && u["byPath"] == true {
+        let (all, _, _) = sidecars(&p, root, u, false, false);
+        let refs = outside_refs(&p.dom, root);
+        r["keptRefs"] = json!(all.iter().filter(|x| !refs.contains(x)).collect::<Vec<_>>());
+        (r["refs"], r["joints"]) = (json!(refs), json!(outside_joints(&p.dom, root)));
     }
     let bytes = serialize(&p.dom, root);
     let fp = fingerprint(&bytes);
@@ -7934,6 +7948,87 @@ fn copy_refresh_paths_refuses_content_that_isnt_uploaded() {
     assert!(snapshot(&l.copy) == before, "a refused refresh changed the copy");
     let (code, v, _) = l.refresh(&["--paths", "shelf", "--force"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("refreshed")), "{v}");
+}
+
+/// A named unit that isn't swapped (unchanged) still has its references into a path swapped in
+/// the same command pointed again.
+#[test]
+fn copy_refresh_paths_points_an_unchanged_named_unit_at_what_was_swapped() {
+    let l = landed_shelf_with("refresh-paths-unchanged-refs", SHARED_FEATURES, REFRESH_COPY);
+    {
+        let mut p = l.shared.lock().unwrap();
+        let gens = p.at("ReplicatedStorage.Generators");
+        p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name("Extra"));
+    }
+    let (code, v, _) = l.refresh(&["--paths", "ReplicatedStorage.Generators,shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), units(&v)[1]["state"].as_str()), (0, Some("refreshed"), Some("unchanged")), "{v}");
+    let p = l.copy.lock().unwrap();
+    assert_eq!(ref_prop(&p, "Workspace.Shelf", "Generator"), p.at("ReplicatedStorage.Generators.Shelf"), "the shelf still points at the module the swap took away");
+}
+
+/// References and joints to outside the unit aren't in its bytes: one that differs is a
+/// difference, and the copy's own is never replaced without --force.
+#[test]
+fn copy_refresh_paths_sees_references_and_joints_to_outside_the_unit() {
+    let l = landed_shelf_with("refresh-paths-side", SHARED_FEATURES, REFRESH_COPY);
+    for p in [&l.copy, &l.shared] {
+        add_loose(p, [1, 1, 1]);
+        let mut p = p.lock().unwrap();
+        let gens = p.at("ReplicatedStorage.Generators");
+        for name in ["Oak", "Elm"] {
+            p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name(name));
+        }
+    }
+    let point = |p: &Mutex<Place>, to: &str| {
+        let mut p = p.lock().unwrap();
+        let to = p.at(&format!("ReplicatedStorage.Generators.{to}"));
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(to));
+    };
+    let generator = || {
+        let p = l.copy.lock().unwrap();
+        let r = ref_prop(&p, "Workspace.Shelf", "Generator");
+        path_of(&p.dom, r)
+    };
+    let run = |args: &[&str], want: (i32, &str)| {
+        let (code, v, _) = l.refresh(&[&["--paths", "shelf"], args].concat());
+        assert_eq!((code, units(&v)[0]["state"].as_str()), (want.0, Some(want.1)), "{v}");
+        v
+    };
+    let bytes = |p: &Mutex<Place>| p.lock().unwrap().unit_bytes("shelf");
+    point(&l.shared, "Oak");
+    assert_eq!(bytes(&l.copy), bytes(&l.shared), "the bytes can't tell");
+    run(&[], (0, "refreshed"));
+    assert_eq!(generator(), "ReplicatedStorage.Generators.Oak");
+    run(&[], (0, "unchanged"));
+    // a weld from the sign to something outside
+    {
+        let mut p = l.shared.lock().unwrap();
+        let (sign, loose) = (p.at("Workspace.Shelf.Sign"), p.at("Workspace.Loose"));
+        p.dom.insert(sign, InstanceBuilder::new("Weld").with_name("ToLoose").with_property("Part0", sign).with_property("Part1", loose));
+    }
+    assert_eq!(bytes(&l.copy), bytes(&l.shared), "the bytes can't tell");
+    run(&[], (0, "refreshed"));
+    assert_eq!(children_named(&l.copy, "Workspace.Shelf.Sign", "ToLoose").len(), 1);
+    run(&[], (0, "unchanged"));
+    // re-pointed in the copy too, and never pulled
+    point(&l.copy, "Elm");
+    let v = run(&[], (2, "refused"));
+    assert!(units(&v)[0]["changes"].to_string().contains("Generators.Oak -> ReplicatedStorage.Generators.Elm") && units(&v)[0]["error"].as_str().unwrap().contains("--force"), "{v}");
+    assert_eq!(generator(), "ReplicatedStorage.Generators.Elm", "the copy's own reference was replaced");
+    run(&["--force"], (0, "refreshed"));
+    assert_eq!(generator(), "ReplicatedStorage.Generators.Oak");
+    // the recorded target isn't in the copy: it can't hold more than it does; nor in either place
+    let lose = |p: &Mutex<Place>| {
+        let mut p = p.lock().unwrap();
+        let shelf = p.at("ReplicatedStorage.Generators.Shelf");
+        p.dom.destroy(shelf);
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(Ref::none()));
+    };
+    point(&l.shared, "Shelf");
+    lose(&l.copy);
+    run(&[], (0, "unchanged"));
+    lose(&l.shared);
+    run(&[], (0, "unchanged"));
 }
 
 #[test]

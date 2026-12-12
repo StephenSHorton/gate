@@ -722,7 +722,7 @@ fn unuploaded_words(id: &str, list: &[Value], shared: bool, adopt: bool) -> Stri
 }
 
 /// What changed between two sets of sidecars (references, joints), in words.
-fn sidecar_changes(old: (&[OutRef], &[super::files::Joint]), new: (&[OutRef], &[super::files::Joint])) -> Vec<String> {
+pub(super) fn sidecar_changes(old: (&[OutRef], &[super::files::Joint]), new: (&[OutRef], &[super::files::Joint])) -> Vec<String> {
     let mut out = vec![];
     let to = |list: &[OutRef], r: &OutRef| list.iter().find(|x| x.instance == r.instance && x.property == r.property).map(|x| x.target.clone());
     let keys: std::collections::BTreeSet<&OutRef> = old.0.iter().chain(new.0).collect();

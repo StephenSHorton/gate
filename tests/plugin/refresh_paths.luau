@@ -55,6 +55,16 @@ do
 	local got = runWorld("s", 1, { kind = "read", units = { { id = "bare", path = "Workspace.Bare", byPath = true }, { id = "shelf", path = "Workspace.Shelf", byPath = true }, { id = "gone", path = "Workspace.Gone", byPath = true } } })
 	check(got[1].found == true and got[1].unmarked == true and got[1].fp ~= nil and bare:GetAttribute("GateUnit") == nil, "refresh: an unmarked unit is read, never marked")
 	check(got[2].found == true and got[2].unmarked == nil and got[3].found == false, "refresh: a marked unit and a missing one read as before")
+	-- what the bytes don't hold: references and joints to outside the unit, and (apart) a recorded
+	-- reference whose target isn't in this copy
+	local link = make("ObjectValue", "Link", unit, { Value = other }, { GateId = "link" })
+	make("ObjectValue", "Lost", unit, nil, { GateId = "lost" })
+	local old = { { instance = "lost", property = "Value", target = "Workspace.Gone" }, { instance = "link", property = "Value", target = "Workspace.Loose" } }
+	got = runWorld("s", 1, { kind = "read", units = { { id = "shelf", path = "Workspace.Shelf", byPath = true, oldRefs = old } } })
+	check(#got[1].refs == 1 and got[1].refs[1].target == "Workspace.Other" and type(got[1].joints) == "table", "refresh: the copy's read lists its outside references " .. encodeJson(got[1]))
+	check(#got[1].keptRefs == 1 and got[1].keptRefs[1].instance == "lost", "refresh: and the recorded one it can't hold")
+	link:Destroy()
+	unit:FindFirstChild("Lost"):Destroy()
 	-- content made in the copy and never uploaded: the swap would lose it, so the read names it
 	local made = make("MeshPart", "Made", unit, { MeshContent = { SourceType = { Name = "Object" } } })
 	got = runWorld("s", 1, { kind = "read", units = { { id = "shelf", path = "Workspace.Shelf", byPath = true } } })

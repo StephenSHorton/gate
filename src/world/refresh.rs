@@ -14,7 +14,8 @@
 //!    (its fingerprint isn't its stamp) is refused unless `--force`, as `gate world push`
 //!    refuses; one with no stamp (never pulled or pushed in this copy) counts as edited when it
 //!    isn't the worktree's file. One holding meshes or images made in the copy and never uploaded
-//!    counts as edited too. A unit this copy holds unmarked (made before the shared place
+//!    counts as edited too, and one whose reference or joint to outside it is neither the shared
+//!    place's nor the worktree's (the bytes hold neither). A unit this copy holds unmarked (made before the shared place
 //!    adopted it) is read by its path (`byPath`) and counts as edited when it is neither the
 //!    worktree's file nor what the shared place holds, gate's marks aside. A subtree that isn't a
 //!    unit has no file to compare with: hand edits there are replaced. Serve must echo `refresh`
@@ -41,9 +42,9 @@
 //! The worktree's files aren't touched: after a refreshed unit the copy is ahead of its file
 //! (`gate world pull <unit>` takes it into the worktree; a `gate world push` puts the file back).
 
-use super::cli::{apply_job, exit_of, fetch_blob, result_for, results, run_job_marked, same_unit, texts, units_text, unuploaded_list, unuploaded_of, Out, Work, SCRIPT_CLASSES};
+use super::cli::{apply_job, exit_of, fetch_blob, result_for, results, run_job_marked, same_unit, sidecar_changes, texts, units_text, unuploaded_list, unuploaded_of, Out, Work, SCRIPT_CLASSES};
 use super::diff::changes;
-use super::files::{overlapping, split_path, UnitDecl, World};
+use super::files::{overlapping, split_path, Joint, OutRef, UnitDecl, World};
 use super::live::{read_shared, LiveSpec, LiveUnit, BUDGET};
 use super::tree::Tree;
 use serde_json::{json, Value};
@@ -140,11 +141,23 @@ struct InCopy {
     unmarked: bool,
     /// Content made in the copy and never uploaded (its fingerprint can't show it).
     unuploaded: Vec<Value>,
+    /// Its references and joints to outside it (None: the plugin didn't say).
+    side: Option<(Vec<OutRef>, Vec<Joint>)>,
+    /// The recorded references that are empty in the copy because their target isn't in it.
+    kept: Vec<OutRef>,
 }
 
-/// The copy read: the declared units (none: only the feature and play checks run).
-fn read_copy(port: u16, copy: &str, units: &[&Item]) -> Result<Vec<InCopy>, String> {
-    let spec: Vec<Value> = units.iter().map(|u| json!({"id": u.key, "path": u.path, "byPath": true})).collect();
+/// Whether the copy holds a reference or joint of its own: one that is neither the shared place's
+/// nor the worktree's (`file`). An empty one isn't: its target may just not be in the copy.
+fn own_sidecars(copy: (&[OutRef], &[Joint]), shared: (&[OutRef], &[Joint]), file: (&[OutRef], &[Joint])) -> bool {
+    copy.0.iter().any(|r| !shared.0.contains(r) && !file.0.contains(r)) || copy.1.iter().any(|j| !shared.1.contains(j) && !file.1.contains(j))
+}
+
+/// The copy read: the declared units (none: only the feature and play checks run), with the
+/// sidecars the worktree records for each (`recorded`: the plugin lists what of them this copy
+/// can't hold).
+fn read_copy(port: u16, copy: &str, units: &[&Item], recorded: &[(Vec<OutRef>, Vec<Joint>)]) -> Result<Vec<InCopy>, String> {
+    let spec: Vec<Value> = units.iter().zip(recorded).map(|(u, (refs, _))| json!({"id": u.key, "path": u.path, "byPath": true, "oldRefs": refs})).collect();
     let older = format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't refresh copies by path: stop it and start gate serve again with this gate (then gate plugin install, and restart the copy's Studio); nothing was changed");
     let report = run_job_marked(port, &json!({"copy": copy, "refresh": true, "kind": "read", "units": spec}), "refresh", &older)?;
     let job = report["job"].as_u64().unwrap_or(0);
@@ -157,14 +170,21 @@ fn read_copy(port: u16, copy: &str, units: &[&Item]) -> Result<Vec<InCopy>, Stri
         }
         let found = r["found"] == true;
         let bytes = if found { Some(fetch_blob(port, job, &u.key)?) } else { None };
-        out.push(InCopy { found, bytes, fp: r["fp"].as_str().map(String::from), stamp: r["stamp"].as_str().map(String::from), why: r["why"].as_str().map(String::from), unmarked: r["unmarked"] == true, unuploaded: unuploaded_of(&r) });
+        let list = |k: &str| r.get(k).cloned();
+        let side = match (list("refs").map(serde_json::from_value), list("joints").map(serde_json::from_value)) {
+            (Some(Ok(refs)), Some(Ok(joints))) => Some((refs, joints)),
+            _ => None,
+        };
+        let kept = list("keptRefs").and_then(|l| serde_json::from_value(l).ok()).unwrap_or_default();
+        out.push(InCopy { side, kept, found, bytes, fp: r["fp"].as_str().map(String::from), stamp: r["stamp"].as_str().map(String::from), why: r["why"].as_str().map(String::from), unmarked: r["unmarked"] == true, unuploaded: unuploaded_of(&r) });
     }
     Ok(out)
 }
 
 /// `gate copy refresh <copy> --paths ...`. The JSON: `{id, paths: true, placeId, from:
 /// "shared", units: [{id, path, unit, state, error?, changes?}], warnings, exitCode}`; states
-/// `refreshed`, `unchanged` (the copy already holds what the shared place has), `refused`,
+/// `refreshed`, `unchanged` (the copy already holds what the shared place has, references and
+/// joints to outside the unit too), `refused`,
 /// `missing` (not in the shared place), `drift` (swapped, but the copy serializes otherwise),
 /// `failed`.
 pub fn refresh_paths(a: &Ask) -> Out {
@@ -191,7 +211,14 @@ pub fn refresh_paths(a: &Ask) -> Out {
 
         // the copy first: the plugin can take it, nobody plays in it, its units' own edits
         let declared: Vec<&Item> = items.iter().filter(|i| i.unit).collect();
-        let in_copy = read_copy(a.port, a.copy, &declared).map_err(|e| (1, e))?;
+        let mut recorded = vec![];
+        for i in &declared {
+            recorded.push(match &world {
+                Some(Ok(w)) => (w.load_refs(&i.key).map_err(|e| (1, e))?, w.load_joints(&i.key).map_err(|e| (1, e))?),
+                _ => (vec![], vec![]),
+            });
+        }
+        let in_copy = read_copy(a.port, a.copy, &declared, &recorded).map_err(|e| (1, e))?;
 
         // the shared place as its Studio holds it now
         let specs: Vec<LiveSpec> = items.iter().map(|i| LiveSpec { id: i.key.clone(), path: i.path.clone(), by_path: true }).collect();
@@ -257,7 +284,16 @@ pub fn refresh_paths(a: &Ask) -> Out {
                 let c = &in_copy[k];
                 if c.found {
                     let now = c.bytes.clone().unwrap_or_default();
-                    if same_unit(&now, &found.bytes) {
+                    let theirs = (&found.refs[..], &found.joints[..]);
+                    // (one the copy never marked has no ids to compare them by; the bytes differ)
+                    // and what this copy can't hold of the shared place's is no difference
+                    let mine = c.side.clone().filter(|_| !c.unmarked).map(|(mut refs, joints)| {
+                        refs.extend(c.kept.iter().filter(|r| found.refs.contains(r)).cloned());
+                        (refs, joints)
+                    });
+                    let side = mine.as_ref().map(|(r, j)| (&r[..], &j[..]));
+                    let same_bytes = same_unit(&now, &found.bytes);
+                    if same_bytes && side.is_none_or(|mine| sidecar_changes(theirs, mine).is_empty()) {
                         u["state"] = json!("unchanged");
                         units.push(u);
                         continue;
@@ -276,6 +312,7 @@ pub fn refresh_paths(a: &Ask) -> Out {
                     // edited in the copy: its fingerprint isn't its stamp, or (never pulled or pushed
                     // in this copy, so no stamp) it isn't the worktree's file
                     let edited = match (&c.fp, &c.stamp) {
+                        _ if same_bytes => false,
                         _ if c.unmarked => {
                             let file = match &world {
                                 Some(Ok(w)) => std::fs::read(w.unit_file(&item.key)).ok(),
@@ -298,6 +335,18 @@ pub fn refresh_paths(a: &Ask) -> Out {
                         u["state"] = json!("refused");
                         u["error"] = json!(format!(
                             "{label} was edited in copy {} since its last pull or push (or, never pulled there, isn't your worktree's file); the refresh would replace those edits. Pull them first (gate world pull {label}), or --force to replace them",
+                            a.copy
+                        ));
+                        units.push(u);
+                        continue;
+                    }
+                    let file = (&recorded[k].0[..], &recorded[k].1[..]);
+                    let has_file = matches!(&world, Some(Ok(w)) if w.unit_file(&item.key).exists());
+                    if let Some(mine) = side.filter(|mine| has_file && !a.force && own_sidecars(*mine, theirs, file)) {
+                        u["changes"] = json!(sidecar_changes(theirs, mine));
+                        u["state"] = json!("refused");
+                        u["error"] = json!(format!(
+                            "{label} in copy {} has a reference or joint to outside it that is neither the shared place's nor your worktree's (under changes: one changed in the copy, or by an earlier refresh and not pulled yet); the refresh would replace it. Pull it first (gate world pull {label}), or --force to replace it",
                             a.copy
                         ));
                         units.push(u);
@@ -335,8 +384,17 @@ pub fn refresh_paths(a: &Ask) -> Out {
             let swapped: Vec<String> = work.iter().filter_map(|w| w.spec["path"].as_str().map(String::from)).collect();
             let mut others: Vec<Work> = vec![];
             if let Some(Ok(w)) = &world {
-                for d in decls.iter().filter(|d| !items.iter().any(|i| i.unit && i.key == d.id)) {
-                    let refs: Vec<_> = w.load_refs(&d.id).map_err(|e| (1, e))?.into_iter().filter(|r| swapped.iter().any(|p| under(&r.target, p))).collect();
+                // (a named unit that isn't swapped, unchanged or refused, is one of them)
+                for d in decls.iter().filter(|d| !work.iter().any(|w| w.spec["id"] == d.id.as_str())) {
+                    let held = declared.iter().position(|i| i.key == d.id).and_then(|k| in_copy[k].side.as_ref()).map(|(refs, _)| refs.clone());
+                    // where the copy points them now, else (empty, or not read) where the file says
+                    let mut refs: Vec<OutRef> = held.unwrap_or_default();
+                    for r in w.load_refs(&d.id).map_err(|e| (1, e))? {
+                        if !refs.iter().any(|h| h.instance == r.instance && h.property == r.property) {
+                            refs.push(r);
+                        }
+                    }
+                    let refs: Vec<_> = refs.into_iter().filter(|r| swapped.iter().any(|p| under(&r.target, p))).collect();
                     if !refs.is_empty() {
                         others.push(Work { spec: json!({"id": d.id, "path": d.path, "refsOnly": true, "refs": refs}), blob: false, ours: vec![] });
                     }

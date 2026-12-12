@@ -3926,6 +3926,26 @@ local function refHolder(root: Instance, live: { [string]: Instance }, x: any): 
 	return live[tostring(x.instance)], nil
 end
 
+-- Adds to `refs` the recorded references (`u.oldRefs`, the unit's refs.json) this place can't hold:
+-- the holder is there and empty, and the target isn't in the place (it stayed empty when pushed or
+-- landed). One whose holder is gone, or that was cleared or re-pointed, isn't added.
+local function keepRecorded(root: Instance, u: any, refs: { any }, warnings: { string }, where: string)
+	local live = byGid(root)
+	for _, x in (if type(u.oldRefs) == "table" then u.oldRefs else {}) do
+		local holder = refHolder(root, live, x)
+		if holder then
+			local okRead, cur = pcall(function()
+				return (holder :: any)[x.property]
+			end)
+			local empty = okRead and (cur == nil or (typeof(cur) == "Instance" and not cur:IsDescendantOf(game)))
+			if empty and not resolveUnitPath(tostring(x.target)) then
+				table.insert(refs, { instance = x.instance, property = x.property, target = x.target })
+				table.insert(warnings, pathOf(holder) .. "." .. tostring(x.property) .. ": kept the recorded reference to " .. tostring(x.target) .. ", which isn't in " .. where)
+			end
+		end
+	end
+end
+
 -- Points the unit's outside references again after an insert or replace (with `onlyBroken`, just
 -- the ones left pointing at an instance a replace destroyed: a unit that refers into a replaced
 -- one). A land's merge also sends ones to clear (no `target`) and compare-and-swaps (`check`:
@@ -4573,22 +4593,9 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		local warnings = {}
 		local refs = outsideRefs(root :: Instance, after, warnings)
 		r.joints = outsideJoints(root :: Instance, after, warnings)
-		-- a recorded reference whose target this copy (or the shared place) lacks (it stayed empty
-		-- when pushed or landed) is kept: the pull drops one only when its holder is gone or it was
-		-- cleared or re-pointed. An adopt takes what the place holds: finishUnit reads it.
-		local live = byGid(root :: Instance)
-		for _, x in (if type(u.oldRefs) == "table" and kind == "pull" then u.oldRefs else {}) do
-			local holder = refHolder(root :: Instance, live, x)
-			if holder then
-				local okRead, cur = pcall(function()
-					return (holder :: any)[x.property]
-				end)
-				local empty = okRead and (cur == nil or (typeof(cur) == "Instance" and not cur:IsDescendantOf(game)))
-				if empty and not resolveUnitPath(tostring(x.target)) then
-					table.insert(refs, { instance = x.instance, property = x.property, target = x.target })
-					table.insert(warnings, pathOf(holder) .. "." .. tostring(x.property) .. ": kept the recorded reference to " .. tostring(x.target) .. ", which isn't in " .. (if shared then "the shared place" else "this copy"))
-				end
-			end
+		-- (an adopt takes what the place holds: finishUnit reads it)
+		if kind == "pull" then
+			keepRecorded(root :: Instance, u, refs, warnings, if shared then "the shared place" else "this copy")
 		end
 		r.refs = refs
 		r.warnings = warnings
@@ -4740,6 +4747,14 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 			r.joints = outsideJoints(root, insts, warnings)
 			r.warnings = warnings
 		end
+	elseif kind == "read" and u.byPath == true then
+		-- copy refresh --paths compares the sidecars too: the bytes hold neither
+		local _, insts = scan(root)
+		r.refs = outsideRefs(root, insts)
+		r.joints = outsideJoints(root, insts, {})
+		-- (apart: gate counts one as held only where the shared place holds it)
+		r.keptRefs = {}
+		keepRecorded(root, u, r.keptRefs, {}, "this copy")
 	end
 	-- copy-made meshes and images serialize as None, so a result names them (`unuploaded`): the
 	-- CLI refuses the unit (pull, adopt, copy refresh --paths) and the mirror holds it. Looked for
