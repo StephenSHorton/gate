@@ -396,11 +396,17 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             unit_scripts(&tree, &at, code)
         });
         let mut refused = scripts.as_deref().map(mapped_script_refusals).unwrap_or_default();
+        let stamped = !refused.is_empty() && code_refused.is_empty();
         if refused.is_empty() {
             refused = code_refused;
         }
         if !refused.is_empty() {
-            out.push(json!({"id": u.id, "state": "refused", "refused": refused, "error": script_refusal_error(&u.id, refused.len())}));
+            let mut error = script_refusal_error(&u.id, refused.len());
+            if stamped {
+                // serve didn't refuse them (an older serve still running): the plugin stamped
+                error.push_str(". The copy was stamped anyway (the running gate serve is older and didn't check scripts): restart gate serve, and don't `gate world push` this unit before it pulls, or the push drops the copy's edits to it");
+            }
+            out.push(json!({"id": u.id, "state": "refused", "refused": refused, "error": error}));
             continue;
         }
         if let Some(scripts) = &scripts {
