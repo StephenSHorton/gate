@@ -306,6 +306,10 @@ pub fn unique_id(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
 pub struct Copies {
     /// `~/.gate`.
     pub home: PathBuf,
+    /// Studio's auto-recovery folder, where a removed copy's files are deleted
+    /// (`crate::recovery`). None: off (`Copies::new`, so tests never touch the real one);
+    /// [`Copies::open`] sets it.
+    pub autosaves: Option<PathBuf>,
 }
 
 /// Writes `data` to `path` through a temp file and a rename, so readers see old or new, never half.
@@ -324,12 +328,12 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
 
 impl Copies {
     pub fn new(home: &Path) -> Copies {
-        Copies { home: home.to_path_buf() }
+        Copies { home: home.to_path_buf(), autosaves: None }
     }
 
-    /// The registry under `~/.gate`.
+    /// The registry under `~/.gate`, with Studio's auto-recovery folder.
     pub fn open() -> Result<Copies, String> {
-        crate::auth::gate_dir().map(|h| Copies::new(&h)).ok_or_else(|| "can't find your home folder (USERPROFILE/HOME isn't set)".to_string())
+        crate::auth::gate_dir().map(|h| Copies { autosaves: crate::recovery::autosaves_here(&h), ..Copies::new(&h) }).ok_or_else(|| "can't find your home folder (USERPROFILE/HOME isn't set)".to_string())
     }
 
     pub fn registry_file(&self) -> PathBuf {
@@ -513,8 +517,8 @@ impl Copies {
         })
     }
 
-    /// Deletes a copy's files and its registry entry. Refused while Studio holds the file
-    /// (`<file>.lock` exists).
+    /// Deletes a copy's files, its registry entry and the auto-recovery files its Studio left.
+    /// Refused while Studio holds the file (`<file>.lock` exists).
     pub fn remove(&self, id: &str) -> Result<CopyEntry, RemoveError> {
         let r = self.update(|reg| {
             let Some(entry) = reg.get(id).cloned() else {
@@ -559,6 +563,10 @@ impl Copies {
             reg.remove(id);
             Ok(Ok(entry))
         });
+        if let (Ok(Ok(entry)), Some(dir)) = (&r, &self.autosaves) {
+            // The copy is gone either way: what stays is in `gate doctor`.
+            let _ = crate::recovery::clear(dir, &entry.id, &entry.file, None);
+        }
         match r {
             Ok(inner) => inner,
             Err(e) => Err(RemoveError::Failed(e)),

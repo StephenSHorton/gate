@@ -6,17 +6,20 @@
 //! presence only (`~/.gate/.env` is never opened, no token is loaded or refreshed, credential
 //! store entries are asked for their attributes), and no value is ever printed.
 //!
-//! `gate doctor --fix` ([`fix`], roadmap D20 (b)) changes two things and deletes nothing: it
+//! `gate doctor --fix` ([`fix`], roadmap D20 (b)) changes three things and deletes nothing: it
 //! moves the plugins [`check_plugins`] flags as in the way (Rojo's, JestRobloxRunner) out of
 //! Studio's Plugins folder into `~/.gate/plugins-moved/<UTC time>/` (with a `moved.json` naming
 //! where each came from), and writes the Gate plugin (`gate plugin install`) when it is missing
-//! or stale ([`PluginState`]); a newer gate's plugin is left alone. Anything gate doesn't know
-//! stays where it is. Every move is printed with how to move it back, so agents may run it.
+//! or stale ([`PluginState`]); a newer gate's plugin is left alone; and it moves the
+//! auto-recovery files ended copies left in Studio's AutoSaves folder ([`check_recovery`]) into
+//! `~/.gate/recovery-moved/<UTC time>/` ([`fix_recovery`]). Anything gate doesn't know stays where
+//! it is. Every move is printed with how to move it back, so agents may run it.
 //!
 //! [`gather`] reads the computer into [`Inputs`]; [`checks`] is pure over them, so tests feed
-//! scratch folders and fake answers. [`fix`] and [`run`] take their folders as arguments: only
+//! scratch folders and fake answers. [`fix`], [`fix_recovery`] and [`run`] take their folders as arguments: only
 //! `main` names the real ones.
 
+use crate::recovery::{self, Leftovers};
 use crate::runner::{self, Budget};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -78,6 +81,31 @@ impl Default for Creds {
     }
 }
 
+/// Where Studio's auto-recovery files are, and the Studios running now.
+#[derive(Debug, Clone)]
+pub struct AutoSaves {
+    /// None when gate knows no such folder here.
+    pub dir: Option<PathBuf>,
+    /// [`recovery::studio_lines`].
+    pub studios: Result<Vec<String>, String>,
+}
+
+impl AutoSaves {
+    /// This computer's, for the gate home `home`.
+    pub fn here(home: &Path) -> AutoSaves {
+        AutoSaves { dir: recovery::autosaves_here(home), studios: recovery::studio_lines(None) }
+    }
+
+    /// The copies' files in the folder: None when there is no folder to look in.
+    fn leftovers(&self) -> Option<Result<Leftovers, String>> {
+        let dir = self.dir.as_ref()?;
+        Some(match &self.studios {
+            Ok(lines) => recovery::leftovers(dir, lines),
+            Err(e) => Err(format!("can't tell which Studios run ({e})")),
+        })
+    }
+}
+
 /// Everything the checks look at.
 pub struct Inputs {
     pub studio_exe: Result<PathBuf, String>,
@@ -87,6 +115,7 @@ pub struct Inputs {
     pub logs_dir: Option<PathBuf>,
     /// Studio's local Plugins folder.
     pub plugins_dir: Result<PathBuf, String>,
+    pub autosaves: AutoSaves,
     pub creds: Creds,
     /// The budget from `~/.gate/budget.json` over the defaults, or why it can't be read.
     pub budget: Result<Budget, String>,
@@ -107,6 +136,7 @@ pub fn checks(i: &Inputs) -> Vec<Check> {
         check_budget(&i.budget, &i.free_ram_mb, serve.as_ref().and_then(|v| v.get("budget")).filter(|b| !b.is_null())),
         check_serve(i.port, &i.serve),
         check_plugins(&i.plugins_dir),
+        check_recovery(&i.autosaves),
     ]
 }
 
@@ -576,6 +606,32 @@ pub fn check_plugins(dir: &Result<PathBuf, String>) -> Check {
     check(NAME, Level::Warn, said.join("; "), Some(fix)).with(data)
 }
 
+/// The auto-recovery files copies left in Studio's AutoSaves folder: gate deletes a copy's when its
+/// Studio ends, so these are from an older gate, or from Studios that ended with their serve. The
+/// person's own Studio may offer to recover them.
+pub fn check_recovery(a: &AutoSaves) -> Check {
+    const NAME: &str = "recoveryFiles";
+    let (Some(found), Some(dir)) = (a.leftovers(), &a.dir) else {
+        return check(NAME, Level::Ok, "no folder of Studio's auto-recovery files is known here", None);
+    };
+    let l = match found {
+        Ok(l) => l,
+        Err(e) => return check(NAME, Level::Warn, e, None),
+    };
+    let names = |f: &[recovery::Found]| f.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    let data = json!({"folder": dir.display().to_string(), "left": names(&l.left), "inUse": names(&l.held), "notGates": names(&l.other)});
+    let not_gates = match l.other.len() {
+        0 => String::new(),
+        n => format!("; {n} named like a copy's without its mark, left alone"),
+    };
+    if l.left.is_empty() {
+        return check(NAME, Level::Ok, format!("no auto-recovery files of ended copies in {}{not_gates}", dir.display()), None).with(data);
+    }
+    let detail = format!("{} auto-recovery files of ended copies in {} (Studio may offer to recover them){not_gates}", l.left.len(), dir.display());
+    let fix = format!("gate doctor --fix moves them into {RECOVERY_DIR_SAID} (nothing is deleted; it prints how to move them back)");
+    check(NAME, Level::Warn, detail, Some(fix)).with(data)
+}
+
 /// The entries of Studio's Plugins folder `dir`, sorted; none when it isn't there.
 fn plugin_names(dir: &Path) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = match std::fs::read_dir(dir) {
@@ -597,7 +653,12 @@ pub const MOVED_DIR: &str = "plugins-moved";
 /// The note `--fix` leaves in each backup folder: what came from where.
 pub const MOVED_NOTE: &str = "moved.json";
 
-/// One plugin `--fix` moved out of the Plugins folder.
+/// `~/.gate/recovery-moved`, where `--fix` moves copies' auto-recovery files to, as messages name it.
+const RECOVERY_DIR_SAID: &str = "~/.gate/recovery-moved";
+/// Its folder under `~/.gate`.
+pub const RECOVERY_DIR: &str = "recovery-moved";
+
+/// One file `--fix` moved: a plugin out of the Plugins folder, or a copy's auto-recovery file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Moved {
@@ -612,9 +673,14 @@ pub struct Moved {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Fixed {
+    /// Plugins.
     pub moved: Vec<Moved>,
     /// The folder they went to, when anything moved.
     pub backup: Option<PathBuf>,
+    /// Auto-recovery files of ended copies.
+    pub recovery: Vec<Moved>,
+    /// The folder those went to, when anything moved.
+    pub recovery_backup: Option<PathBuf>,
     /// The Gate plugin written: `new` or `updated` (it was stale); null when it already was this
     /// gate's, or was a newer gate's (left alone, with an entry in `errors`).
     pub plugin: Option<&'static str>,
@@ -641,7 +707,7 @@ pub fn fix(plugins: &Result<PathBuf, String>, home: &Path, now: u64) -> Fixed {
         Ok(names) => {
             let in_the_way: Vec<String> = names.into_iter().filter(|n| plugin_kind(n) == PluginKind::InTheWay).collect();
             if !in_the_way.is_empty() {
-                move_out(dir, &in_the_way, home, now, &mut out);
+                (out.moved, out.backup) = move_out(dir, &in_the_way, &home.join(MOVED_DIR), now, &mut out.errors);
             }
         }
     }
@@ -664,11 +730,24 @@ pub fn fix(plugins: &Result<PathBuf, String>, home: &Path, now: u64) -> Fixed {
     out
 }
 
-/// A new backup folder under `home/plugins-moved` named for `now`, made here (a second run in
-/// the same second gets `-2`, `-3`...).
-fn new_backup(home: &Path, now: u64) -> Result<PathBuf, String> {
-    let root = home.join(MOVED_DIR);
-    std::fs::create_dir_all(&root).map_err(|e| format!("can't make {} ({e})", root.display()))?;
+/// `gate doctor --fix`: moves the auto-recovery files ended copies left ([`check_recovery`]'s
+/// `left`, and nothing else) into a new `home/recovery-moved/<UTC time of now>/`. Deletes nothing.
+pub fn fix_recovery(a: &AutoSaves, home: &Path, now: u64, out: &mut Fixed) {
+    let (Some(found), Some(dir)) = (a.leftovers(), &a.dir) else { return };
+    match found {
+        Ok(l) if l.left.is_empty() => {}
+        Ok(l) => {
+            let names: Vec<String> = l.left.into_iter().map(|f| f.name).collect();
+            (out.recovery, out.recovery_backup) = move_out(dir, &names, &home.join(RECOVERY_DIR), now, &mut out.errors);
+        }
+        Err(e) => out.errors.push(format!("left the auto-recovery files in {}: {e}", dir.display())),
+    }
+}
+
+/// A new backup folder under `root` named for `now`, made here (a second run in the same second
+/// gets `-2`, `-3`...).
+fn new_backup(root: &Path, now: u64) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(root).map_err(|e| format!("can't make {} ({e})", root.display()))?;
     let stamp = crate::auth::iso(now).replace(['-', ':'], "");
     for n in 1..1000 {
         let d = if n == 1 { root.join(&stamp) } else { root.join(format!("{stamp}-{n}")) };
@@ -681,30 +760,33 @@ fn new_backup(home: &Path, now: u64) -> Result<PathBuf, String> {
     Err(format!("too many backup folders named {stamp} in {}", root.display()))
 }
 
-fn move_out(dir: &Path, names: &[String], home: &Path, now: u64, out: &mut Fixed) {
-    let backup = match new_backup(home, now) {
+/// Moves `names` out of `dir` into a new folder under `root`, with a [`MOVED_NOTE`] there. Returns
+/// what moved and that folder (none when nothing moved); what didn't is in `errors`.
+fn move_out(dir: &Path, names: &[String], root: &Path, now: u64, errors: &mut Vec<String>) -> (Vec<Moved>, Option<PathBuf>) {
+    let backup = match new_backup(root, now) {
         Ok(b) => b,
         Err(e) => {
-            out.errors.push(format!("moved nothing: {e}"));
-            return;
+            errors.push(format!("moved nothing out of {}: {e}", dir.display()));
+            return (vec![], None);
         }
     };
+    let mut moved = vec![];
     for name in names {
         let (from, to) = (dir.join(name), backup.join(name));
         match move_entry(&from, &to) {
-            Ok(()) => out.moved.push(Moved { name: name.clone(), restore: restore_command(&to, &from), from, to }),
-            Err(e) => out.errors.push(format!("{name} stays in {}: {e}. Close Studio and run gate doctor --fix again", dir.display())),
+            Ok(()) => moved.push(Moved { name: name.clone(), restore: restore_command(&to, &from), from, to }),
+            Err(e) => errors.push(format!("{name} stays in {}: {e}. Close Studio and run gate doctor --fix again", dir.display())),
         }
     }
-    if out.moved.is_empty() {
+    if moved.is_empty() {
         let _ = std::fs::remove_dir(&backup);
-        return;
+        return (moved, None);
     }
-    let note = json!({"movedAt": crate::auth::iso(now), "by": format!("gate {} doctor --fix", env!("CARGO_PKG_VERSION")), "moved": out.moved});
+    let note = json!({"movedAt": crate::auth::iso(now), "by": format!("gate {} doctor --fix", env!("CARGO_PKG_VERSION")), "moved": moved});
     if let Err(e) = std::fs::write(backup.join(MOVED_NOTE), serde_json::to_vec_pretty(&note).unwrap_or_default()) {
-        out.errors.push(format!("moved the plugins but couldn't write {} ({e}); the list above says where each came from", backup.join(MOVED_NOTE).display()));
+        errors.push(format!("moved files out of {} but couldn't write {} ({e}); they keep their names", dir.display(), backup.join(MOVED_NOTE).display()));
     }
-    out.backup = Some(backup);
+    (moved, Some(backup))
 }
 
 /// Moves `from` to `to` (which doesn't exist). A rename; across drives a file is copied, checked
@@ -744,6 +826,17 @@ pub fn restore_command(to: &Path, from: &Path) -> String {
     }
 }
 
+/// A command that moves every place file in `from` back to `to`.
+fn restore_all_command(from: &Path, to: &Path) -> String {
+    if cfg!(windows) {
+        let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
+        format!("Get-ChildItem -LiteralPath {} -Filter *.rbxl | Move-Item -Destination {}", q(from), q(to))
+    } else {
+        let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+        format!("mv -n {}/*.rbxl {}", q(from), q(to))
+    }
+}
+
 /// What `--fix` did as text, before the checks.
 pub fn fixed_text(f: &Fixed) -> String {
     let mut out = String::new();
@@ -758,8 +851,17 @@ pub fn fixed_text(f: &Fixed) -> String {
         Some(_) => out += "updated the stale Gate plugin to this gate's; restart any open Studio\n",
         None => {}
     }
-    if f.moved.is_empty() && f.plugin.is_none() && f.errors.is_empty() {
-        out += "nothing to fix: no plugin in the way and the Gate plugin is this gate's\n";
+    if let (Some(b), Some(dir)) = (&f.recovery_backup, f.recovery.first().and_then(|m| m.from.parent())) {
+        out += &format!(
+            "moved {} auto-recovery files of ended copies\n  from {}\n  to   {}\n  move them back: {}\n  delete that folder once you don't want them\n",
+            f.recovery.len(),
+            dir.display(),
+            b.display(),
+            restore_all_command(b, dir)
+        );
+    }
+    if f.moved.is_empty() && f.plugin.is_none() && f.recovery.is_empty() && f.errors.is_empty() {
+        out += "nothing to fix: no plugin in the way, the Gate plugin is this gate's, and no ended copy left auto-recovery files\n";
     }
     for e in &f.errors {
         out += &format!("FIX FAILED: {e}\n");
@@ -781,11 +883,15 @@ pub fn doctor_plugins_dir(dir: Result<PathBuf, String>) -> Result<PathBuf, Strin
 }
 
 /// `gate doctor [--fix] [--json]` without the printing: with `fix`, fixes `plugins` (Studio's
-/// Plugins folder) first and only then calls `gather`, so the checks show the computer as it is
+/// Plugins folder) and `autosaves` first and only then calls `gather`, so the checks show the computer as it is
 /// after the fix. Returns the exit code and what to print on stdout: the JSON answer (with
 /// `fixed` only after `--fix`), or the text of the fix followed by the checks.
-pub fn run(plugins: &Result<PathBuf, String>, home: &Path, now: u64, fix_first: bool, json: bool, gather: impl FnOnce() -> Inputs) -> (i32, String) {
-    let fixed = fix_first.then(|| fix(plugins, home, now));
+pub fn run(plugins: &Result<PathBuf, String>, autosaves: &AutoSaves, home: &Path, now: u64, fix_first: bool, json: bool, gather: impl FnOnce() -> Inputs) -> (i32, String) {
+    let fixed = fix_first.then(|| {
+        let mut f = fix(plugins, home, now);
+        fix_recovery(autosaves, home, now, &mut f);
+        f
+    });
     let checks = checks(&gather());
     let (code, v) = match &fixed {
         Some(f) => report_fixed(&checks, f),
@@ -842,6 +948,7 @@ pub fn gather(home: &Path, port: u16) -> Inputs {
         logs_dir: crate::studios::studio_logs_dir(),
         // where `gate plugin install` writes; `GATE_ROBLOX_DIR` is serve's settings folder only
         plugins_dir: doctor_plugins_dir(crate::plugins_dir()),
+        autosaves: AutoSaves::here(home),
         creds: creds(home, &env, crate::auth::sign_in_present(home), crate::auth::key_credential_present()),
         budget: crate::studios::Config::load(home).map(|c| c.budget),
         free_ram_mb: runner::free_ram_mb(),
@@ -868,6 +975,11 @@ mod tests {
         cs.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no check {name}"))
     }
 
+    /// Scratch AutoSaves in `root` (not made), with no Studio running.
+    fn autosaves(root: &Path) -> AutoSaves {
+        AutoSaves { dir: Some(root.join("AutoSaves")), studios: Ok(vec![]) }
+    }
+
     /// A ready computer in `root`: a fake Studio exe, a signed-in log, the current plugin.
     fn ready(root: &Path) -> Inputs {
         let exe = root.join("RobloxStudioBeta.exe");
@@ -883,6 +995,7 @@ mod tests {
             app_copies: None,
             logs_dir: Some(logs),
             plugins_dir: Ok(plugins),
+            autosaves: autosaves(root),
             creds: Creds { signed_in: Ok(Some("Windows Credential Manager".into())), key_credential: Ok(false), ..Creds::default() },
             budget: Ok(Budget::default()),
             free_ram_mb: Ok(64 * 1024),
@@ -900,7 +1013,7 @@ mod tests {
         let root = scratch("ready");
         let cs = checks(&ready(&root));
         let names: Vec<&str> = cs.iter().map(|c| c.name).collect();
-        assert_eq!(names, ["studio", "studioSignIn", "gatePlugin", "signIn", "budget", "serve", "plugins"]);
+        assert_eq!(names, ["studio", "studioSignIn", "gatePlugin", "signIn", "budget", "serve", "plugins", "recoveryFiles"]);
         for c in &cs {
             assert_eq!(c.level, Level::Ok, "{c:?}");
             assert!(c.fix.is_none(), "{c:?}");
@@ -1345,13 +1458,13 @@ mod tests {
             i
         };
         // without --fix: read only, no `fixed`, the stale plugin fails it
-        let (code, out) = run(&Ok(dir.clone()), &home, NOW, false, true, || inputs(&dir));
+        let (code, out) = run(&Ok(dir.clone()), &autosaves(&root), &home, NOW, false, true, || inputs(&dir));
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!((code, v["exitCode"].as_i64(), v.get("fixed").is_none()), (1, Some(1), true), "{v}");
         assert!(dir.join("RojoManagedPlugin.rbxm").exists() && !home.join(MOVED_DIR).exists());
         // --fix: the fix runs before gather, so the checks see the fixed folder and pass
         let gathered_after_fix = std::cell::Cell::new(false);
-        let (code, out) = run(&Ok(dir.clone()), &home, NOW, true, true, || {
+        let (code, out) = run(&Ok(dir.clone()), &autosaves(&root), &home, NOW, true, true, || {
             gathered_after_fix.set(!dir.join("RojoManagedPlugin.rbxm").exists() && plugin_state(&dir).unwrap() == PluginState::Current);
             inputs(&dir)
         });
@@ -1364,7 +1477,7 @@ mod tests {
         assert_eq!((level("plugins"), level("gatePlugin")), (json!("ok"), json!("ok")), "{v}");
         // text: what moved first, then the checks
         std::fs::write(dir.join("RojoManagedPlugin.rbxm"), b"rojo again").unwrap();
-        let (code, out) = run(&Ok(dir.clone()), &home, NOW + 1, true, false, || inputs(&dir));
+        let (code, out) = run(&Ok(dir.clone()), &autosaves(&root), &home, NOW + 1, true, false, || inputs(&dir));
         assert_eq!(code, 0, "{out}");
         let (moved, check) = (out.find("moved RojoManagedPlugin.rbxm").unwrap(), out.find("plugins").unwrap());
         assert!(moved < out.find("move it back").unwrap() && out.find("move it back").unwrap() < out.find("ok    studio").unwrap(), "{out}");
@@ -1373,7 +1486,7 @@ mod tests {
         std::fs::write(dir.join("RojoManagedPlugin.rbxm"), b"rojo once more").unwrap();
         let not_a_folder = root.join("home-is-a-file");
         std::fs::write(&not_a_folder, b"").unwrap();
-        let (code, out) = run(&Ok(dir.clone()), &not_a_folder, NOW + 2, true, true, || inputs(&dir));
+        let (code, out) = run(&Ok(dir.clone()), &autosaves(&root), &not_a_folder, NOW + 2, true, true, || inputs(&dir));
         let v: Value = serde_json::from_str(&out).unwrap();
         assert!(v["checks"].as_array().unwrap().iter().all(|c| c["ok"] == true), "{v}");
         assert_eq!((code, v["exitCode"].as_i64(), v["ok"].as_bool()), (1, Some(1), Some(false)), "{v}");
@@ -1412,6 +1525,88 @@ mod tests {
         assert_eq!(listing(&home.join(MOVED_DIR)), ["20261211T233425Z"]);
         drop((a, b));
         assert_eq!(listing(&dir), [crate::PLUGIN_FILE, jest, "RojoManagedPlugin.rbxm"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Only the files ended copies left move, each with its bytes, into a new folder with a note;
+    /// a running copy's, a person's and an unmarked file stay.
+    #[test]
+    fn doctor_fix_moves_the_recovery_files_ended_copies_left() {
+        let root = scratch("recovery");
+        let home = root.join(".gate");
+        let mut a = autosaves(&root);
+        let dir = a.dir.clone().unwrap();
+        let quiet = check_recovery(&a);
+        assert_eq!((quiet.level, quiet.fix.is_none()), (Level::Ok, true), "no folder yet: {quiet:?}");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [
+            ("gate-gym_AutoRecovery_0.rbxl", recovery::marked("gym")),
+            ("gate-test-3_AutoRecovery_0.rbxl", b"cut off by the kill".to_vec()),
+            ("gate-gym-2_AutoRecovery_0.rbxl", recovery::marked("gym-2")), // its Studio runs
+            ("gate-house_AutoRecovery_0.rbxl", recovery::PLACE.to_vec()),  // a person's place
+            ("96587548194166_AutoRecovery_0.rbxl", recovery::marked("gym")),
+            ("gate-gym_AutoRecovery_0_AutoRecovery_0.rbxl", recovery::marked("gym")),
+        ];
+        for (name, bytes) in &files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        a.studios = Ok(vec![r"studio.exe d:\elsewhere\gate-gym-2.rbxl".into()]);
+        let c = check_recovery(&a);
+        assert_eq!((c.level, c.ok), (Level::Warn, true), "{c:?}");
+        assert_eq!(c.data["left"], json!(["gate-gym_AutoRecovery_0.rbxl", "gate-test-3_AutoRecovery_0.rbxl"]), "{c:?}");
+        assert_eq!((&c.data["inUse"], &c.data["notGates"]), (&json!(["gate-gym-2_AutoRecovery_0.rbxl"]), &json!(["gate-house_AutoRecovery_0.rbxl"])), "{c:?}");
+        assert!(c.fix.as_deref().unwrap().contains("gate doctor --fix"), "{c:?}");
+
+        // gate can't list the Studios: nothing moves
+        let blind = AutoSaves { studios: Err("no process list".into()), ..a.clone() };
+        let mut fixed = Fixed::default();
+        fix_recovery(&blind, &home, NOW, &mut fixed);
+        assert!(fixed.recovery.is_empty() && fixed.errors[0].contains("no process list") && !home.join(RECOVERY_DIR).exists(), "{fixed:?}");
+
+        let mut fixed = Fixed::default();
+        fix_recovery(&a, &home, NOW, &mut fixed);
+        assert!(fixed.errors.is_empty() && fixed.moved.is_empty() && fixed.backup.is_none(), "{fixed:?}");
+        let backup = fixed.recovery_backup.clone().unwrap();
+        assert_eq!(backup.parent().unwrap(), home.join(RECOVERY_DIR));
+        for (i, (name, bytes)) in files.iter().enumerate() {
+            let at = if i < 2 { backup.join(name) } else { dir.join(name) };
+            assert_eq!(&std::fs::read(&at).unwrap(), bytes, "{name}");
+            assert_eq!(dir.join(name).exists(), i >= 2, "{name}");
+        }
+        let note: Value = serde_json::from_slice(&std::fs::read(backup.join(MOVED_NOTE)).unwrap()).unwrap();
+        assert_eq!(note["moved"].as_array().unwrap().len(), 2, "{note}");
+        let t = fixed_text(&fixed);
+        assert!(t.contains("moved 2 auto-recovery files") && t.contains(&backup.display().to_string()) && t.contains("move them back"), "{t}");
+        assert_eq!(check_recovery(&a).level, Level::Ok);
+
+        // again: nothing to move, no new folder
+        let mut again = Fixed::default();
+        fix_recovery(&a, &home, NOW + 1, &mut again);
+        assert_eq!(again, Fixed::default());
+        assert!(fixed_text(&again).contains("nothing to fix"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The printed command really moves them back.
+    #[cfg(windows)]
+    #[test]
+    fn the_command_that_moves_recovery_files_back_works() {
+        let root = scratch("it's back");
+        let a = autosaves(&root);
+        let dir = a.dir.clone().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gate-gym_AutoRecovery_0.rbxl"), recovery::marked("gym")).unwrap();
+        let mut fixed = Fixed::default();
+        fix_recovery(&a, &root.join(".gate"), NOW, &mut fixed);
+        assert!(!dir.join("gate-gym_AutoRecovery_0.rbxl").exists());
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &restore_all_command(fixed.recovery_backup.as_deref().unwrap(), &dir)])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(dir.join("gate-gym_AutoRecovery_0.rbxl").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

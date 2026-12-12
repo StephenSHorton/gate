@@ -943,6 +943,83 @@ fn a_boot_timeout_retries_the_boot_once() {
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
+/// Studio's auto-recovery files of a copy go when its Studio ends, however it ends, and only
+/// then; nobody else's do, nor does a copy's while any Studio has a copy of that name open.
+#[test]
+fn a_copys_auto_recovery_files_go_when_its_studio_ends() {
+    let root = tmp("recovery");
+    let home = root.join(".gate");
+    let saves = root.join("AutoSaves");
+    std::fs::create_dir_all(&saves).unwrap();
+    // ids of this run alone: the Studios of the whole computer are asked
+    let id = format!("ar{}", std::process::id());
+    let next = format!("{id}-2");
+    let c = Copies::new(&home);
+    let entry = register(&c, &id, None);
+    register(&c, &next, None);
+    let mut cfg = Config::new(Budget::default(), Arc::new(|| Ok(64 * 1024)));
+    cfg.exe = Some(supervised_fake());
+    cfg.desktop = TEST_DESKTOP.into();
+    let mut copies = Copies::new(&home);
+    copies.autosaves = Some(saves.clone());
+    let st = Studios::new(copies, cfg);
+    let template = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/test-template.rbxl")).unwrap();
+    let recovery = |id: &str, n: u32| saves.join(format!("gate-{id}_AutoRecovery_{n}.rbxl"));
+    let save = |id: &str, n: u32| {
+        let marker = gate::rbxl::Marker { id: id.into(), source_place: 1 };
+        std::fs::write(recovery(id, n), gate::rbxl::set_marker(&template, &marker).unwrap()).unwrap();
+    };
+    let persons = saves.join("96587548194166_AutoRecovery_0.rbxl");
+    std::fs::write(&persons, &template).unwrap();
+    let up = |id: &str| {
+        let (code, v) = st.up(id);
+        assert_eq!(code, 200, "{v}");
+        Watch::new(v["pid"].as_u64().unwrap() as u32)
+    };
+
+    // stopped: its files go; those of the copy whose id starts the same, which runs, stay
+    let next_w = up(&next);
+    up(&id);
+    save(&id, 0);
+    save(&id, 1);
+    save(&next, 0);
+    st.tick();
+    assert!(recovery(&id, 0).exists(), "its Studio still runs");
+    assert_eq!(st.down(&id).1["stopped"], true);
+    assert!(!recovery(&id, 0).exists() && !recovery(&id, 1).exists());
+    assert!(recovery(&next, 0).exists() && persons.exists());
+    let (events, _) = st.events.since(0);
+    assert!(events.iter().any(|e| e.text.contains(&format!("copy {id}: deleted the auto-recovery files"))), "{events:?}");
+
+    // another gate home's copy of the same id is open in a Studio: they may be its files
+    let elsewhere = root.join("other").join(entry.studio_name());
+    let mut other = stray(&elsewhere);
+    up(&id);
+    save(&id, 0);
+    assert_eq!(st.down(&id).1["stopped"], true, "what can't go never fails the stop");
+    assert!(recovery(&id, 0).exists());
+    other.kill().unwrap();
+    other.wait().unwrap();
+
+    // it ends by itself: the next look sees it
+    let w = up(&id);
+    common::kill(st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id.as_str()).unwrap()["pid"].as_u64().unwrap() as u32);
+    assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    st.tick();
+    assert!(!recovery(&id, 0).exists());
+
+    // a copy removed without a Studio run: its leftovers go with it
+    save(&id, 4);
+    st.copies.remove(&id).unwrap();
+    assert!(!recovery(&id, 4).exists());
+
+    // serve stops
+    assert!(!next_w.exited_within(Duration::ZERO) && recovery(&next, 0).exists());
+    drop(st);
+    assert!(!recovery(&next, 0).exists() && persons.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A raw request to serve, as a plugin makes it.
 fn call(port: u16, method: &str, path: &str, body: Value) -> (u16, Value) {
     let (code, bytes) = gate::http1::request(port, method, path, body.to_string().as_bytes(), Duration::from_secs(10).mul_f64(scale())).unwrap();

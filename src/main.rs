@@ -295,8 +295,8 @@ enum Cmd {
     },
     /// Is this computer ready for gate? Checks Studio, Studio's sign-in (its newest log), the Gate
     /// plugin, gate's sign-in or API key (present or not: no value is read or shown), the
-    /// hidden-Studio budget and free RAM, the serve, and the other plugins in Studio's Plugins
-    /// folder. Changes nothing without --fix. Exit 1 when a check failed; warnings don't fail it.
+    /// hidden-Studio budget and free RAM, the serve, the other plugins in Studio's Plugins
+    /// folder, and auto-recovery files ended copies left. Changes nothing without --fix. Exit 1 when a check failed; warnings don't fail it.
     #[command(after_help = DOCTOR_EXIT_CODES)]
     Doctor {
         /// Print one JSON object on stdout instead of text.
@@ -304,8 +304,9 @@ enum Cmd {
         json: bool,
         /// First move the plugins in the way (Rojo's, JestRobloxRunner) out of Studio's Plugins
         /// folder into ~/.gate/plugins-moved/<time>/ (never deleted; prints how to move each
-        /// back), and install the Gate plugin when it is missing or stale (never over a newer
-        /// gate's). Then check.
+        /// back), install the Gate plugin when it is missing or stale (never over a newer
+        /// gate's), and move the auto-recovery files ended copies left in Studio's AutoSaves folder
+        /// into ~/.gate/recovery-moved/<time>/. Then check.
         #[arg(long)]
         fix: bool,
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
@@ -1089,7 +1090,8 @@ fn main() {
         Cmd::Doctor { json, port, fix } => {
             let home = gate_home(json);
             let plugins = gate::doctor::doctor_plugins_dir(gate::plugins_dir());
-            let (code, out) = gate::doctor::run(&plugins, &home, gate::auth::now(), fix, json, || gate::doctor::gather(&home, port));
+            let autosaves = gate::doctor::AutoSaves::here(&home);
+            let (code, out) = gate::doctor::run(&plugins, &autosaves, &home, gate::auth::now(), fix, json, || gate::doctor::gather(&home, port));
             print!("{out}");
             std::process::exit(code);
         }

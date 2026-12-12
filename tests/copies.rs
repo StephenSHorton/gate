@@ -100,6 +100,8 @@ fn gate(home: &Path, cwd: &Path, args: &[&str]) -> (i32, Value) {
         .env("HOME", home)
         .env_remove("ROBLOX_API_KEY")
         .env("GATE_STUDIO_EXE", fake_studio())
+        // never Studio's own folder
+        .env("GATE_AUTOSAVES_DIR", home.join("AutoSaves"))
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -340,5 +342,40 @@ fn prune_removes_stale_copies_only() {
     // nothing left to prune
     let (code, v) = gate(&home, &home, &["copy", "prune", "--json"]);
     assert_eq!((code, v["removed"].as_array().unwrap().len()), (0, 0), "{v}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `gate copy rm` and `gate copy prune` take the copy's auto-recovery files along, and nothing
+/// else in that folder; a file that can't go never fails them.
+#[test]
+fn rm_and_prune_delete_the_copys_auto_recovery_files() {
+    let home = tmp("recovery");
+    let c = Copies::new(&home.join(".gate"));
+    let saves = home.join("AutoSaves");
+    std::fs::create_dir_all(&saves).unwrap();
+    let base = base_of(&c, 5, &fixture());
+    // ids of this run alone: the Studios of the whole computer are asked
+    let id = format!("rm{}", std::process::id());
+    let ids = [id.clone(), format!("{id}-2"), format!("{id}-3")];
+    let gone_wt = home.join("wt-gone");
+    std::fs::create_dir_all(&gone_wt).unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        let wt = if i == 1 { &gone_wt } else { &home };
+        let req = NewCopy { id: Some(id.clone()), default_id: "x".into(), place: 5, worktree: Some(wt.clone()), commit: None, project: None };
+        let e = c.create(&req, &base).unwrap();
+        std::fs::copy(&e.file, saves.join(format!("gate-{id}_AutoRecovery_0.rbxl"))).unwrap();
+    }
+    std::fs::remove_dir_all(&gone_wt).unwrap();
+    let persons = saves.join(format!("gate-{id}_AutoRecovery_9.rbxl"));
+    std::fs::write(&persons, fixture()).unwrap(); // no copy's mark in it
+    let there = || ids.iter().map(|id| saves.join(format!("gate-{id}_AutoRecovery_0.rbxl")).exists()).collect::<Vec<_>>();
+
+    let (code, v) = gate(&home, &home, &["copy", "rm", &id, "--json"]);
+    assert_eq!((code, &v["removed"]), (0, &Value::Bool(true)), "{v}");
+    assert_eq!(there(), [false, true, true]);
+    let (code, v) = gate(&home, &home, &["copy", "prune", "--json"]);
+    assert_eq!((code, &v["removed"]), (0, &serde_json::json!([ids[1]])), "{v}");
+    assert_eq!(there(), [false, false, true]);
+    assert!(persons.exists());
     let _ = std::fs::remove_dir_all(&home);
 }

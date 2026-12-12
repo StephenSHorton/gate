@@ -1035,8 +1035,9 @@ impl Studios {
         if by_itself {
             exits.push(h.job.exit_time().unwrap_or_else(SystemTime::now));
         }
+        let dead = !h.job.is_alive();
         #[cfg(target_os = "macos")]
-        let (dead, key) = (!h.job.is_alive(), h.job.key().to_string());
+        let key = h.job.key().to_string();
         // Closes the job handle (the stub off Windows has nothing to close).
         #[cfg_attr(not(windows), allow(dropping_copy_types, clippy::drop_non_drop))]
         drop(h);
@@ -1046,6 +1047,9 @@ impl Studios {
         #[cfg(target_os = "macos")]
         if dead {
             gate_mac::file_lock::clear(&runner::record_dir(&self.copies.home), Some(&key), &self.copies.file(id));
+        }
+        if dead {
+            self.clear_recovery(id);
         }
         match why {
             Some(w) => {
@@ -1060,6 +1064,17 @@ impl Studios {
             eprintln!("gate: copy {id}'s Studio exited: Studio setting file {} {}", d["file"].as_str().unwrap_or("?"), d["action"].as_str().unwrap_or("?"));
         }
         true
+    }
+
+    /// Deletes the auto-recovery files copy `id`'s Studio left, now that it has ended
+    /// (`crate::recovery`). What stays is only noted.
+    fn clear_recovery(&self, id: &str) {
+        let Some(dir) = &self.copies.autosaves else { return };
+        match crate::recovery::clear(dir, id, &self.copies.file(id), Some(&self.exe_name())) {
+            Ok(gone) if gone.is_empty() => {}
+            Ok(gone) => self.events.info(format!("{}: deleted the auto-recovery files its Studio left ({})", noun(id), gone.len())),
+            Err(why) => eprintln!("gate: {}: auto-recovery files stay in {}: {why}", noun(id), dir.display()),
+        }
     }
 
     /// Forgets Studios that died: closed, crashed or killed from outside, or ended by gate's own
