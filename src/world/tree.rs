@@ -418,6 +418,8 @@ impl Tree {
         let n = &self.nodes[i];
         let value = |v: &Variant| match v {
             Variant::Ref(r) => format!("ref {:?}", self.ref_key(r)),
+            // a font's cached face is the engine's too (as in `same_value`): filled in once it loads
+            Variant::Font(f) if !caches => format!("font {:?} {:?} {:?}", f.family, f.weight, f.style),
             other => format!("{other:?}"),
         };
         let mut out = format!("node {:?} {:?} {:?}\n", self.path(i), n.class, n.gid);
@@ -636,6 +638,28 @@ pub(crate) mod tests {
         assert!(file.same_content(&copy) && file.same_content_any_order(&copy) && file.content_fp() == copy.content_fp());
         assert_eq!(crate::world::diff::plan(&copy.pruned(), &file.pruned()), Default::default());
         assert_eq!(changes(&file.pruned(), &unit(false, true).pruned()).len(), 1, "a real change still shows");
+    }
+
+    /// Every Gym exhibit with a label read as changed in a fresh copy (live, 2026-12-12): the
+    /// change list left the font's cached face out, the content compare didn't.
+    #[test]
+    fn a_fonts_cached_face_is_no_change() {
+        let label = |face: Option<&str>, family: &str| {
+            let font = rbx_types::Font { family: family.into(), weight: rbx_types::FontWeight::Bold, style: rbx_types::FontStyle::Normal, cached_face_id: face.map(String::from) };
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let gid = Variant::Attributes(Attributes::new().with("GateId", Variant::String("t".into())));
+            let l = dom.insert(dom.root_ref(), InstanceBuilder::new("TextLabel").with_name("Title").with_property("Attributes", gid).with_property("FontFace", Variant::Font(font)));
+            let mut b = vec![];
+            rbx_binary::to_writer(&mut b, &dom, &[l]).unwrap();
+            Tree::read(&b).unwrap()
+        };
+        let sans = "rbxasset://fonts/families/BuilderSans.json";
+        let (file, copy) = (label(None, sans), label(Some("rbxasset://fonts/BuilderSans-Bold.otf"), sans));
+        assert_ne!(file.fingerprint(), copy.fingerprint(), "what older gates stamped still matches");
+        assert!(changes(&file.pruned(), &copy.pruned()).is_empty());
+        assert!(file.same_content(&copy) && file.same_content_settled(&copy) && file.same_content_any_order(&copy) && file.content_fp() == copy.content_fp());
+        let other = label(None, "rbxasset://fonts/families/Arial.json");
+        assert!(!file.same_content(&other) && file.content_fp() != other.content_fp());
     }
 
     #[test]
