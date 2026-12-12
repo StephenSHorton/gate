@@ -67,6 +67,17 @@ fn plugin_model_replace_and_delete_refuse_open_scripts() {
 }
 
 #[test]
+fn plugin_copy_read_serializes_a_copy_subtree_and_writes_nothing() {
+    let plugin = include_str!("../plugin/Gate.server.luau");
+    assert!(
+        plugin.lines().any(|l| l.trim_start().starts_with("body.features = {") && l.contains(r#""copyRead""#)),
+        "the plugin says copyRead in begin's features"
+    );
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/copy_read.luau")).unwrap();
+    run(&body, "copy_read");
+}
+
+#[test]
 fn plugin_many_replaces_look_through_the_place_once() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/world.luau")).unwrap();
     run(&body, "world");

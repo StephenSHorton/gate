@@ -51,6 +51,10 @@
 -- runs in that agent's own copy. The edit DataModel is only asked to start run mode; the specs,
 -- Jest, the patched RuntimeLib and the jest.config modules come from GET /gate/test/files and go
 -- into the run-mode DataModel alone, which is thrown away when the test ends.
+-- gate view --copy (feature "copyRead", no protocol bump): a world job {kind = read, copyRead =
+-- true, units = {{id, path}}} serializes the subtree at a dotted path of an agent's own copy and
+-- uploads it as the unit (Models.copyRead). It only reads: no GateId, mark, stamp, attribute or
+-- recording, and it runs in an agent's copy alone (never a test place or a real place).
 --
 -- The Gate panel (protocol 7): a dock widget, made only in the real place's edit DataModel
 -- (never in copies, test places or Play), showing the connection, the place's mirror and last
@@ -1222,7 +1226,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "copyRead" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -4087,6 +4091,58 @@ function Models.read(forSession: string, job: number, kind: string, units: { any
 	return results
 end
 
+-- gate view --copy (feature "copyRead", no protocol bump): per unit {id, path}, the settled
+-- serialization of the instance at the dotted `path` of this copy, uploaded as the unit. Reads
+-- only (no ids, marks, stamps, attributes or recording), and only in an agent's own copy: a test
+-- place or a real place answers every unit with an error and uploads nothing.
+function Models.copyRead(forSession: string, job: number, w: any): { any }
+	local results = {}
+	local units = if type(w.units) == "table" then w.units else {}
+	local refusal = nil
+	if w.shared == true or not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
+		refusal = "gate view --copy reads only an agent's own copy, never a test place or the shared place"
+	elseif w.kind ~= "read" then
+		refusal = "gate view --copy only reads"
+	end
+	if refusal then
+		for k, u in units do
+			results[k] = { unit = u.id, error = refusal }
+		end
+		return results
+	end
+	local roots: { [number]: Instance } = {}
+	for k, u in units do
+		local path = u.path
+		if type(path) ~= "string" or path == "" then
+			results[k] = { unit = u.id, error = "the unit came without a path" }
+			continue
+		end
+		local root, why = resolveUnitPath(path)
+		if why then
+			results[k] = { unit = u.id, error = why }
+		elseif not root then
+			results[k] = { unit = u.id, found = false }
+		else
+			roots[k] = root
+		end
+	end
+	local settled = Models.settleAll(roots)
+	for k, root in roots do
+		local u = units[k]
+		local ok, r = pcall(function()
+			local bytes = settled[k]
+			if type(bytes) == "string" then
+				error(bytes, 0)
+			end
+			upload(forSession, job, tostring(u.id), bytes)
+			return { unit = u.id, found = true, path = pathOf(root), class = root.ClassName, instances = 1 + #root:GetDescendants(), bytes = buffer.len(bytes), blob = true }
+		end)
+		results[k] = if ok then r else { unit = u.id, error = cleanMessage(r) }
+	end
+	say(string.format("copy read %d: %d subtree(s)", job, #units), true)
+	return results
+end
+
 -- Terrain boxes in copies (design world.md section 6, W7; feature "terrain", no protocol bump;
 -- `src/world/terrain.rs` has the files and the .vox layout). A world job whose `terrain` is set
 -- (and `units` empty) reads or writes boxes of 32x32x32 voxels (128 studs) instead of units:
@@ -4709,6 +4765,9 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	local results = {}
 	local units = if type(w.units) == "table" then w.units else {}
 	local shared = w.shared == true
+	if w.copyRead == true then
+		return Models.copyRead(forSession, job, w)
+	end
 	if type(w.terrain) == "table" then
 		return TerrainBoxes.run(forSession, job, w)
 	end
