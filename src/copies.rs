@@ -169,6 +169,11 @@ pub fn copy_json(c: &CopyEntry) -> Value {
     v
 }
 
+/// What a plugin that reports Studio's `version()` in `begin` (`studioVersion`) says in
+/// `features`. No protocol bump: an older plugin sends neither, and its copy's Studio version
+/// stays unknown.
+pub const STUDIO_VERSION_FEATURE: &str = "studioVersion";
+
 /// The registry key of a copy made for `gate test --copy` (`gate copy new --tests`).
 pub const TESTS: &str = "tests";
 

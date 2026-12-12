@@ -1222,7 +1222,15 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "studioVersion" }
+	-- feature "studioVersion" (no protocol bump): Studio's version(), which serve records per copy
+	-- for gate world status --shared and shows in gate status for a place.
+	pcall(function()
+		local v = version()
+		if type(v) == "string" and v ~= "" then
+			body.studioVersion = v
+		end
+	end)
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
