@@ -496,6 +496,19 @@ pub struct Session {
     pub test: bool,
     /// Its going quiet is in the event log already.
     gone_noted: bool,
+    /// The world mirror (W9, `crate::world::mirror`) is on for this real place: serve has a mirror
+    /// repo and a served project bound to the place says `gate.worldMirror` (read at begin, and
+    /// again when projects are added or removed).
+    pub world_mirror: bool,
+    /// Per landed unit, when the plugin last reported it changed (`worldDirty`), or when serve
+    /// found the mirror branch lacking its file.
+    world_dirty: BTreeMap<String, Instant>,
+    /// Units the place's mirror branch holds a file for (read once per session, then kept up).
+    world_known: Option<BTreeSet<String>>,
+    /// Units the mirror leaves alone, with why: `true` for the rest of the session (over the
+    /// byte budget: serializing it again would only freeze Studio again), `false` until the
+    /// plugin reports it changed again (missing, over the instance count, failed).
+    world_held: BTreeMap<String, (String, bool)>,
 }
 
 impl Session {
@@ -541,6 +554,31 @@ struct PlaceStats {
     commits: u64,
     last_commit: Option<String>,
     last_error: Option<String>,
+    /// The world mirror's units (W9), by id.
+    world: BTreeMap<String, WorldStats>,
+    /// Why the world mirror leaves something out or can't run (an older plugin, a unit id two
+    /// repos stamp at different paths).
+    world_notes: Vec<String>,
+}
+
+/// One unit in the world mirror, as `gate status` shows it.
+#[derive(Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorldStats {
+    /// `mirrored` (a person's edit committed), `landed` (what a land wrote, committed), `same`
+    /// (read, the branch already had it), `held` (left alone: `why`), `failed` (`why`).
+    state: String,
+    commits: u64,
+    last_commit: Option<String>,
+    fp: Option<String>,
+    why: Option<String>,
+}
+
+/// A world mirror read serve queued itself (W9): the units it reads and the place's record
+/// attributes when it was queued (an answer from beside a land is dropped).
+pub struct MirrorRead {
+    units: Vec<crate::world::mirror::MirrorUnit>,
+    attrs: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -701,6 +739,8 @@ pub struct WorldWork {
     /// Per unit, the serialization the plugin uploaded.
     pub incoming: BTreeMap<String, Vec<u8>>,
     parts: BTreeMap<String, BTreeMap<u64, Vec<u8>>>,
+    /// Set on the world mirror's own reads (serve queued them, nobody waits on their report).
+    pub mirror: Option<Box<MirrorRead>>,
 }
 
 /// The scripts in a pull's scan (root at `root`, parents first) that `code` (dotted path ->
@@ -745,6 +785,41 @@ fn op_kind(op: &Op) -> &'static str {
 }
 
 impl Job {
+    /// A job carrying only `work` (serve's own world mirror reads).
+    fn world_only(id: u64, target: Target, work: WorldWork) -> Job {
+        Job {
+            id,
+            target,
+            ops: vec![],
+            record: vec![],
+            world: Some(Box::new(work)),
+            regen: None,
+            refused: vec![],
+            kept: vec![],
+            pending_roots: vec![],
+            unchanged: 0,
+            merged: vec![],
+            skipped: vec![],
+            state: JobState::Queued,
+            sent_at: None,
+            sent_session: None,
+            results: vec![],
+            error: None,
+            project: PathBuf::new(),
+            late_ok: false,
+            late: false,
+            queued_at: SystemTime::now(),
+            finished_at: None,
+            files: None,
+            model_reads: 0,
+        }
+    }
+
+    /// One of the world mirror's own reads (nobody waits on its report; it isn't kept).
+    fn is_mirror(&self) -> bool {
+        self.world.as_ref().is_some_and(|w| w.mirror.is_some())
+    }
+
     /// A push (`POST /gate/push`), not a record, world or regen job.
     fn is_push(&self) -> bool {
         self.record.is_empty() && self.world.is_none() && self.regen.is_none()
@@ -1593,6 +1668,9 @@ pub struct Gate {
     pub places: Vec<u64>,
     pub quiet: Duration,
     pub max_wait: Duration,
+    /// The world mirror (W9) serializes a unit only after it has been quiet this long (twice
+    /// `quiet`: serializing freezes the person's Studio briefly, D13 (a)).
+    pub world_quiet: Duration,
     pub push: bool,
     /// Mirror branches committed since the last `git push`.
     push_owed: BTreeSet<String>,
@@ -1768,6 +1846,10 @@ struct Scripts {
     /// What the plugin saw happen in Studio since its last post (copies; optional).
     #[serde(default)]
     activity: Option<Activity>,
+    /// The world mirror's units the plugin saw change since its last post (plugin feature
+    /// `worldMirror`; only while serve hands it the units, the mirror being on).
+    #[serde(default)]
+    world_dirty: Vec<String>,
 }
 
 /// The record attributes a plugin reported, as text; anything else is dropped.
@@ -1854,6 +1936,7 @@ impl Gate {
             places,
             quiet,
             max_wait: (quiet * 4).max(Duration::from_secs(1)),
+            world_quiet: quiet * 2,
             push,
             push_owed: BTreeSet::new(),
             sessions: BTreeMap::new(),
@@ -1937,6 +2020,7 @@ impl Gate {
         }
         self.recompute_places();
         self.end_unserved_sessions(&dropped);
+        self.refresh_world_mirror();
         let what = if again.is_some() { "places updated" } else { "added" };
         self.events().info(format!("project {} {what}: places {:?}", s.project.display(), s.places));
         let mut v = self.projects_json();
@@ -1988,6 +2072,7 @@ impl Gate {
         self.transient.retain(|t| !same_file(t, &gone.project));
         self.recompute_places();
         self.end_unserved_sessions(&gone.places);
+        self.refresh_world_mirror();
         self.events().info(format!("project {} removed: places {:?} no longer served", gone.project.display(), gone.places));
         let mut v = self.projects_json();
         v["removed"] = json!(gone);
@@ -2006,6 +2091,271 @@ impl Gate {
         for p in places {
             if !self.places.contains(p) {
                 self.sessions.remove(&Target::Place(*p));
+            }
+        }
+    }
+
+    /// Whether the world mirror is on for `place`: serve has a mirror repo and a served project
+    /// bound to the place switches it on (`gate.worldMirror`, `crate::world::mirror::switched_on`).
+    fn world_mirror_on(&self, place: u64) -> bool {
+        self.mirror.is_some() && self.projects.iter().filter(|p| p.places.contains(&place)).any(|p| crate::world::mirror::switched_on(&p.project))
+    }
+
+    /// Reads every connected place's world mirror switch again (projects were added or removed).
+    fn refresh_world_mirror(&mut self) {
+        let targets: Vec<Target> = self.sessions.keys().filter(|t| t.place().is_some()).cloned().collect();
+        for t in targets {
+            let on = self.world_mirror_on(t.place().unwrap());
+            let s = self.sessions.get_mut(&t).unwrap();
+            if s.world_mirror != on {
+                s.world_mirror = on;
+                if !on {
+                    s.world_dirty.clear();
+                }
+                self.note_world_mirror(&t);
+            }
+        }
+    }
+
+    /// The world mirror is on for `target` but its plugin can't take part: one warning, and the
+    /// note `gate status` shows. Nothing is queued in that Studio.
+    fn note_world_mirror(&mut self, target: &Target) {
+        let Some(s) = self.sessions.get(target) else { return };
+        let Some(place) = target.place() else { return };
+        let old = world_mirror_lacks(s);
+        let what = label(s);
+        let st = self.stats.entry(place).or_default();
+        st.world_notes.retain(|n| !n.contains(WORLD_MIRROR_OLD));
+        if let Some(f) = old {
+            let note = format!("the world mirror is on for {what}, but {WORLD_MIRROR_OLD} (it lacks the plugin feature {f}), so nothing of the world is mirrored there: run `gate plugin install` on that PC and restart its Studio");
+            st.world_notes.push(note.clone());
+            self.events().warn_once(note);
+        }
+    }
+
+    /// The world mirror's turn in `tick` (W9): for each place it is on for, queues one read of
+    /// the landed units that have been quiet for `world_quiet`, while the place's push slot is
+    /// free and no land lease is held. Units the mirror branch has no file for yet are read once
+    /// too (after a quiet spell), so the first person's edit diffs against something.
+    fn mirror_tick(&mut self) {
+        let Some(mirror) = &self.mirror else { return };
+        let now_unix = unix(SystemTime::now());
+        let targets: Vec<Target> = self
+            .sessions
+            .values()
+            .filter(|s| s.world_mirror && s.initial_done && s.live() && s.target.place().is_some() && world_mirror_lacks(s).is_none())
+            .map(|s| s.target.clone())
+            .collect();
+        let mut queue = vec![];
+        for target in targets {
+            let place = target.place().unwrap();
+            let s = self.sessions.get_mut(&target).unwrap();
+            let (units, notes) = crate::world::mirror::units_of(&s.gate_attrs);
+            let st = self.stats.entry(place).or_default();
+            st.world_notes.retain(|n| n.contains(WORLD_MIRROR_OLD));
+            st.world_notes.extend(notes);
+            if self.jobs.contains_key(&target) || crate::world::mirror::lease_held(&s.gate_attrs, now_unix) {
+                continue;
+            }
+            let known = s.world_known.get_or_insert_with(|| mirror.world_units_on(&format!("studio/{place}")));
+            for u in &units {
+                if !known.contains(&u.id) && !s.world_held.contains_key(&u.id) {
+                    s.world_dirty.entry(u.id.clone()).or_insert_with(Instant::now);
+                }
+            }
+            let due: Vec<crate::world::mirror::MirrorUnit> = units
+                .into_iter()
+                .filter(|u| !s.world_held.contains_key(&u.id) && s.world_dirty.get(&u.id).is_some_and(|t| t.elapsed() >= self.world_quiet))
+                .collect();
+            if due.is_empty() {
+                continue;
+            }
+            for u in &due {
+                s.world_dirty.remove(&u.id);
+            }
+            queue.push((target, due, s.gate_attrs.clone()));
+        }
+        for (target, units, attrs) in queue {
+            let spec_units: Vec<Value> = units.iter().map(|u| json!({"id": u.id, "path": u.path})).collect();
+            let live = json!({"budget": crate::world::live::BUDGET.json(), "mirror": true});
+            let spec = json!({"kind": "read", "units": spec_units, "shared": true, "live": live});
+            self.next_job += 1;
+            let work = WorldWork {
+                kind: "read".into(),
+                models: false,
+                spec,
+                bases: BTreeMap::new(),
+                code: BTreeMap::new(),
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                parts: BTreeMap::new(),
+                mirror: Some(Box::new(MirrorRead { units, attrs })),
+            };
+            let job = Job::world_only(self.next_job, target.clone(), work);
+            self.jobs.insert(target, job);
+        }
+    }
+
+    /// A world mirror read went wrong as a whole (Studio gone, timed out): its units wait for the
+    /// next quiet spell again.
+    fn mirror_lost(&mut self, j: &Job, why: &str) {
+        let Some(mr) = j.world.as_ref().and_then(|w| w.mirror.as_ref()) else { return };
+        if let Some(s) = self.sessions.get_mut(&j.target) {
+            for u in &mr.units {
+                s.world_dirty.entry(u.id.clone()).or_insert_with(Instant::now);
+            }
+        }
+        self.events().warn_once(format!("world mirror read in {} didn't finish ({why}); it is tried again after the next quiet spell", j.target));
+    }
+
+    /// The plugin answered a world mirror read: commit what a land wrote (tagged) and what people
+    /// changed, each unit's bytes verbatim in `world/units/<id>.rbxm` on `studio/<placeId>`.
+    fn mirror_done(&mut self, mut j: Job) {
+        let Target::Place(place) = j.target.clone() else { return };
+        let Some(mut w) = j.world.take() else { return };
+        let Some(mr) = w.mirror.take() else { return };
+        let Some(s) = self.sessions.get_mut(&j.target) else { return };
+        let label = label(s);
+        let redirty = |s: &mut Session, ids: &mut dyn Iterator<Item = &String>| {
+            for id in ids {
+                s.world_dirty.entry(id.clone()).or_insert_with(Instant::now);
+            }
+        };
+        // a land ran beside the read (its record or lease moved meanwhile): the bytes may be half
+        // of its writes, so they wait for the next quiet spell
+        if s.gate_attrs != mr.attrs || crate::world::mirror::lease_held(&s.gate_attrs, unix(SystemTime::now())) {
+            redirty(s, &mut mr.units.iter().map(|u| &u.id));
+            return;
+        }
+        let mut land: Vec<(String, Vec<u8>, String)> = vec![];
+        let mut live: Vec<(String, Vec<u8>, String)> = vec![];
+        let mut land_by: BTreeSet<String> = BTreeSet::new();
+        let mut warn = vec![];
+        let mut st_updates: Vec<(String, WorldStats)> = vec![];
+        for u in &mr.units {
+            let r = j.results.iter().find(|r| r["unit"] == u.id.as_str());
+            if r.is_some_and(|r| r["leased"] == true) {
+                redirty(s, &mut std::iter::once(&u.id));
+                continue;
+            }
+            let blob = w.incoming.remove(&u.id);
+            let got = crate::world::live::decode_with(r, &u.id, || blob.ok_or_else(|| format!("the plugin uploaded no bytes for {}", u.id)));
+            use crate::world::live::LiveUnit;
+            match got {
+                LiveUnit::Found(f) => {
+                    let by = crate::world::mirror::landed_as(u, &f.fp);
+                    if by.is_empty() {
+                        live.push((u.id.clone(), f.bytes, f.fp));
+                    } else {
+                        land_by.extend(by.iter().map(|b| format!("{} {}", b.repo, b.sha)));
+                        land.push((u.id.clone(), f.bytes, f.fp));
+                    }
+                }
+                LiveUnit::Missing { why, .. } => {
+                    let why = format!("not in the place at {}{}", u.path, why.map(|w| format!(" ({w})")).unwrap_or_default());
+                    s.world_held.insert(u.id.clone(), (why.clone(), false));
+                    warn.push(format!("world mirror: unit {} is {why}; left as the branch has it", u.id));
+                    st_updates.push((u.id.clone(), WorldStats { state: "held".into(), why: Some(why), ..Default::default() }));
+                }
+                LiveUnit::OverBudget { what, count, limit, .. } => {
+                    let sticky = what == "bytes";
+                    let why = format!("over the freeze budget ({count} {what}, limit {limit}){}", if sticky { ": not read again until its Studio reconnects" } else { "" });
+                    s.world_held.insert(u.id.clone(), (why.clone(), sticky));
+                    warn.push(format!("world mirror: unit {} is {why}; the mirror leaves it out", u.id));
+                    st_updates.push((u.id.clone(), WorldStats { state: "held".into(), why: Some(why), ..Default::default() }));
+                }
+                LiveUnit::Failed { error, .. } => {
+                    s.world_held.insert(u.id.clone(), (error.clone(), false));
+                    warn.push(format!("world mirror: reading unit {} failed: {error}", u.id));
+                    st_updates.push((u.id.clone(), WorldStats { state: "failed".into(), why: Some(error), ..Default::default() }));
+                }
+            }
+        }
+        let place_id = s.place_id;
+        for line in warn {
+            self.events().warn_once(line);
+        }
+        let st = self.stats.entry(place).or_default();
+        for (id, upd) in st_updates {
+            let e = st.world.entry(id).or_default();
+            e.state = upd.state;
+            e.why = upd.why;
+        }
+        let land_by: Vec<String> = land_by.into_iter().collect();
+        for (group, by) in [(land, land_by), (live, vec![])] {
+            if group.is_empty() {
+                continue;
+            }
+            self.mirror_commit(place, place_id, &label, group, by);
+        }
+    }
+
+    /// Writes one group of units (all land-written, or all live edits) and commits them.
+    fn mirror_commit(&mut self, place: u64, place_id: u64, label: &str, group: Vec<(String, Vec<u8>, String)>, land_by: Vec<String>) {
+        let Some(mirror) = &self.mirror else { return };
+        let branch = format!("studio/{place}");
+        let mut lines = vec![];
+        let mut changed = vec![];
+        let result = mirror.ensure_branch(&branch).and_then(|_| {
+            for (id, bytes, _) in &group {
+                let old = mirror.world_file(id);
+                if old.as_deref() == Some(&bytes[..]) {
+                    continue;
+                }
+                lines.extend(crate::world::mirror::change_lines(id, old.as_deref(), bytes, 40));
+                changed.push(id.clone());
+            }
+            if changed.is_empty() {
+                return Ok(None);
+            }
+            let files: Vec<(String, Vec<u8>)> = group.iter().filter(|(id, _, _)| changed.contains(id)).map(|(id, b, _)| (id.clone(), b.clone())).collect();
+            mirror.write_world(&files)?;
+            mirror.commit(&crate::world::mirror::message(label, place_id, &changed, &land_by, &lines))
+        });
+        let land = !land_by.is_empty();
+        match result {
+            Ok(done) => {
+                if let Some(s) = self.sessions.get_mut(&Target::Place(place)) {
+                    if let Some(k) = s.world_known.as_mut() {
+                        k.extend(group.iter().map(|(id, _, _)| id.clone()));
+                    }
+                }
+                let st = self.stats.entry(place).or_default();
+                st.last_error = None;
+                for (id, _, fp) in &group {
+                    let e = st.world.entry(id.clone()).or_default();
+                    e.fp = Some(fp.clone());
+                    e.why = None;
+                    e.state = if !changed.contains(id) { "same" } else if land { "landed" } else { "mirrored" }.into();
+                    if let (Some(sha), true) = (&done, changed.contains(id)) {
+                        e.commits += 1;
+                        e.last_commit = Some(sha.clone());
+                    }
+                }
+                if let Some(sha) = done {
+                    self.commits += 1;
+                    st.commits += 1;
+                    st.last_commit = Some(sha.clone());
+                    let short: String = sha.chars().take(7).collect();
+                    // D13 (b), Hearth-free: a person's edit to a landed unit is one event line
+                    // (and the commit's Gate-Live-Changed trailer); whoever wants a card watches
+                    let line = if land { format!("mirror {short}: world units as gate land wrote them in {label}: {}", changed.join(", ")) } else { format!("live-changed {label}: {} (mirror {short})", changed.join(", ")) };
+                    self.events().info(line);
+                    if self.push {
+                        self.push_owed.insert(branch);
+                    }
+                }
+                self.last_error = None;
+            }
+            Err(e) => {
+                if let Some(s) = self.sessions.get_mut(&Target::Place(place)) {
+                    for (id, _, _) in &group {
+                        s.world_dirty.entry(id.clone()).or_insert_with(Instant::now);
+                    }
+                }
+                self.stats.entry(place).or_default().last_error = Some(e.clone());
+                self.events().warn_once(format!("world mirror commit for place {place} failed: {e}"));
+                self.last_error = Some(e);
             }
         }
     }
@@ -2261,6 +2611,10 @@ impl Gate {
         }
         // A job sent to the old session may never be reported: close it (a late report from
         // that session is still taken, see `applied`).
+        if self.jobs.get(&target).is_some_and(Job::is_mirror) {
+            let j = self.jobs.remove(&target).unwrap();
+            self.mirror_lost(&j, "Studio reconnected");
+        }
         if let Some(mut j) = self.jobs.remove(&target) {
             let why = "Studio reconnected before the push was applied; push again";
             j.give_up(why);
@@ -2271,6 +2625,9 @@ impl Gate {
             (Target::Copy(id), Some(st)) => st.copy_began(id),
             _ => false,
         };
+        // the world mirror: what the old session had seen change still waits
+        let world_dirty = self.sessions.get(&target).map(|s| s.world_dirty.clone()).unwrap_or_default();
+        let world_mirror = target.place().is_some_and(|p| self.world_mirror_on(p));
         self.sessions_started += 1;
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let id = format!("{:x}-{}", nanos, self.sessions_started);
@@ -2298,8 +2655,13 @@ impl Gate {
                 features: b.features,
                 test,
                 gone_noted: false,
+                world_mirror,
+                world_dirty,
+                world_known: None,
+                world_held: BTreeMap::new(),
             },
         );
+        self.note_world_mirror(&target);
         let mut v = json!({"ok": true, "session": id, "target": target.to_string()});
         if target.copy().is_some() {
             v["held"] = json!(held);
@@ -2321,6 +2683,16 @@ impl Gate {
         }
         if m.gate_attrs.is_some() && s.target.place().is_some() {
             s.gate_attrs = record_attrs(m.gate_attrs);
+        }
+        // the world mirror: units the plugin saw change (dropped while the mirror is off)
+        if s.world_mirror {
+            let now = Instant::now();
+            for id in m.world_dirty {
+                if s.world_held.get(&id).is_some_and(|(_, sticky)| !sticky) {
+                    s.world_held.remove(&id);
+                }
+                s.world_dirty.insert(id, now);
+            }
         }
         let mut errors = vec![];
         let mut touched = false;
@@ -2414,11 +2786,12 @@ impl Gate {
             self.events().info(format!("{what} back"));
         }
         let st = target.place().and_then(|p| self.stats.get(&p));
-        (
-            200,
-            json!({"ok": errors.is_empty(), "scripts": count, "errors": errors,
-                   "lastCommit": st.and_then(|s| s.last_commit.clone()), "lastError": st.and_then(|s| s.last_error.clone())}),
-        )
+        let mut answer = json!({"ok": errors.is_empty(), "scripts": count, "errors": errors,
+                   "lastCommit": st.and_then(|s| s.last_commit.clone()), "lastError": st.and_then(|s| s.last_error.clone())});
+        if let Some(w) = self.sessions.get(&target).and_then(world_mirror_answer) {
+            answer["worldMirror"] = w;
+        }
+        (200, answer)
     }
 
     /// The plugin in copy `id` finished its first upload: once per launch of a Studio serve
@@ -2465,6 +2838,10 @@ impl Gate {
         }
         for (target, why) in expired {
             let mut j = self.jobs.remove(&target).unwrap();
+            if j.is_mirror() {
+                self.mirror_lost(&j, why);
+                continue;
+            }
             j.give_up(why);
             self.events().warn(format!("{} {} to {target} failed: {why}", job_noun(&j), j.id));
             self.archive(j);
@@ -2489,6 +2866,7 @@ impl Gate {
         for (target, msg) in due {
             self.commit_now(&target, msg);
         }
+        self.mirror_tick();
     }
 
     /// Writes one place to the mirror on its own branch and commits it. Runs under the
@@ -2671,6 +3049,7 @@ impl Gate {
                 outgoing: plan.files,
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
+                mirror: None,
             })
         });
         let model_reads = plan.model_reads;
@@ -2980,6 +3359,7 @@ impl Gate {
                 outgoing,
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
+                mirror: None,
             })),
             regen: None,
             refused: vec![],
@@ -3150,6 +3530,7 @@ impl Gate {
                 outgoing: BTreeMap::new(),
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
+                mirror: None,
             })),
             regen: None,
             refused: vec![],
@@ -3462,6 +3843,10 @@ impl Gate {
             let mut j = self.jobs.remove(&target).unwrap();
             j.results = results;
             j.state = JobState::Done;
+            if j.is_mirror() {
+                self.mirror_done(j);
+                return (200, json!({"ok": true}));
+            }
             self.note_done(&j);
             self.archive(j);
             return (200, json!({"ok": true}));
@@ -3515,6 +3900,25 @@ impl Gate {
                     }
                     v["claims"] = json!(s.claims.len());
                 }
+                // the world mirror (W9): only for a place it is on for, or has run in
+                let on = self.sessions.get(&t).is_some_and(|s| s.world_mirror);
+                if on || st.is_some_and(|s| !s.world.is_empty()) {
+                    let mut units = json!({});
+                    if let Some(st) = st {
+                        for (id, u) in &st.world {
+                            units[id] = json!(u);
+                        }
+                    }
+                    if let Some(s) = self.sessions.get(&t) {
+                        for (id, at) in &s.world_dirty {
+                            if units.get(id).is_none() {
+                                units[id] = json!({"state": "waiting"});
+                            }
+                            units[id]["dirtySecs"] = json!(at.elapsed().as_secs());
+                        }
+                    }
+                    v["worldMirror"] = json!({"on": on, "units": units, "notes": st.map(|s| s.world_notes.clone()).unwrap_or_default()});
+                }
                 v
             })
             .collect();
@@ -3557,6 +3961,26 @@ fn session_json(s: &Session) -> Value {
         // The landed record attributes (`GateLanded_*`, `GateLandLease_*`, `GateMinGate`).
         "gateAttrs": s.gate_attrs,
     })
+}
+
+/// Words for a plugin too old for the world mirror (in the note `gate status` shows).
+const WORLD_MIRROR_OLD: &str = "the Gate plugin in its Studio is older than this gate";
+
+/// The plugin feature the world mirror needs that `s`'s plugin lacks, if any.
+fn world_mirror_lacks(s: &Session) -> Option<&'static str> {
+    [crate::world::live::MIRROR_FEATURE, crate::world::live::LIVE_READ_FEATURE].into_iter().find(|f| !s.features.iter().any(|x| x == f))
+}
+
+/// What a `scripts` answer tells the plugin about the world mirror: the landed units to watch
+/// (and the instance budget, so it doesn't hang signals on units the mirror never reads). None
+/// while the mirror is off, or for a plugin that can't take part: the plugin then tracks nothing.
+fn world_mirror_answer(s: &Session) -> Option<Value> {
+    if !s.world_mirror || world_mirror_lacks(s).is_some() {
+        return None;
+    }
+    let (units, _) = crate::world::mirror::units_of(&s.gate_attrs);
+    let list: Vec<Value> = units.iter().map(|u| json!({"id": u.id, "path": u.path})).collect();
+    Some(json!({"units": list, "budget": {"instances": crate::world::live::BUDGET.instances}}))
 }
 
 /// A session's place or copy, as the event log names it.
@@ -3929,6 +4353,10 @@ mod model_read_tests {
             features: vec![],
             test: false,
             gone_noted: false,
+            world_mirror: false,
+            world_dirty: BTreeMap::new(),
+            world_known: None,
+            world_held: BTreeMap::new(),
         }
     }
 

@@ -36,6 +36,7 @@ pub mod ids;
 pub mod land;
 pub mod live;
 pub mod merge;
+pub mod mirror;
 pub mod rbxm;
 pub mod terrain;
 pub mod terrain_adopt;

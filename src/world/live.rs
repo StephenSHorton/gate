@@ -37,6 +37,12 @@ pub const LIVE_READ_FEATURE: &str = "liveRead";
 /// under the land lease) says in `begin`'s features.
 pub const PULL_SHARED_FEATURE: &str = "pullShared";
 
+/// What a plugin that takes part in the world mirror (W9) says in `begin`'s features: it tracks
+/// which landed units changed (only when serve hands it the mirror's units, the switch being
+/// on), reports them in its `scripts` posts (`worldDirty`), and refuses a mirror read (`live:
+/// {mirror: true}`) while a land lease is held. See `super::mirror`.
+pub const MIRROR_FEATURE: &str = "worldMirror";
+
 /// How big a unit may be before serializing it would freeze a person's Studio noticeably.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
@@ -156,6 +162,12 @@ pub fn read_shared(port: u16, place: u64, units: &[LiveSpec], budget: Option<Bud
 
 /// One unit's answer from a shared read job (`job` on serve `port`), its blob fetched.
 pub fn decode(port: u16, job: u64, r: Option<&Value>, id: &str) -> LiveUnit {
+    decode_with(r, id, || fetch_blob(port, job, id))
+}
+
+/// One unit's answer, its blob from `blob` (asked only when the answer says it was uploaded):
+/// [`decode`] fetches it from serve; serve's own mirror takes it from the job it holds.
+pub fn decode_with(r: Option<&Value>, id: &str, blob: impl FnOnce() -> Result<Vec<u8>, String>) -> LiveUnit {
     let Some(r) = r else {
         return LiveUnit::Failed { id: id.into(), error: "the plugin didn't report this unit".into() };
     };
@@ -170,7 +182,7 @@ pub fn decode(port: u16, job: u64, r: Option<&Value>, id: &str) -> LiveUnit {
         let (what, count) = o.iter().find(|(k, _)| *k != "limit").map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0))).unwrap_or(("instances".into(), 0));
         return LiveUnit::OverBudget { id: id.into(), what, count, limit: o.get("limit").and_then(Value::as_u64).unwrap_or(0) };
     }
-    let bytes = match fetch_blob(port, job, id) {
+    let bytes = match blob() {
         Ok(b) => b,
         Err(e) => return failed(e),
     };

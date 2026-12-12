@@ -18,6 +18,8 @@ pub struct Mirror {
     /// rename), so the next commit re-stages `src` from scratch. Set at start, on a branch
     /// switch and when `write_plan` deletes a file; cleared once a commit has re-staged.
     restage: AtomicBool,
+    /// The textconv driver is set in the repo's config (once per serve, at the first world write).
+    textconv_set: AtomicBool,
 }
 
 #[cfg(test)]
@@ -33,12 +35,17 @@ fn spawned() {
 #[cfg(not(test))]
 fn spawned() {}
 
-/// Files gate owns in the mirror. Anything else in the repository is left alone.
-const OWNED: [&str; 4] = ["src", "gate-tree.json", "gate-place.json", ".gitattributes"];
+/// Files gate owns in the mirror. Anything else in the repository is left alone. `world/` holds
+/// the world mirror's unit files (`crate::world::mirror`); `write_plan` never touches it.
+const OWNED: [&str; 5] = ["src", "gate-tree.json", "gate-place.json", ".gitattributes", "world"];
+
+/// The `.gitattributes` line that diffs the world mirror's unit files in words (as a project's
+/// own `world/` does, `crate::world::files::World::ensure_git`).
+const WORLD_ATTRIBUTES: &str = "world/**/*.rbxm -text diff=gate-world -merge";
 
 impl Mirror {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), identity: Mutex::new(None), restage: AtomicBool::new(true) }
+        Self { dir: dir.into(), identity: Mutex::new(None), restage: AtomicBool::new(true), textconv_set: AtomicBool::new(false) }
     }
 
     fn run(&self, args: &[&str]) -> Result<(bool, String), String> {
@@ -203,7 +210,49 @@ impl Mirror {
             .map(String::from)
     }
 
-    /// Makes `src/` match the plan exactly and writes the two index files.
+    /// The world unit ids whose files `branch` holds (`world/units/<id>.rbxm`); none when the
+    /// branch doesn't exist yet. One git run.
+    pub fn world_units_on(&self, branch: &str) -> BTreeSet<String> {
+        match self.run(&["ls-tree", "--name-only", &format!("refs/heads/{branch}"), "world/units/"]) {
+            Ok((true, out)) => out.lines().filter_map(|l| l.strip_prefix("world/units/")?.strip_suffix(".rbxm")).map(String::from).collect(),
+            _ => BTreeSet::new(),
+        }
+    }
+
+    /// What the checked-out branch holds for unit `id` (the working tree's file).
+    pub fn world_file(&self, id: &str) -> Option<Vec<u8>> {
+        fs::read(self.dir.join(crate::world::mirror::unit_file(id))).ok()
+    }
+
+    /// Writes world unit files exactly as given (`world/units/<id>.rbxm`), after the
+    /// `.gitattributes` line and textconv driver that make `git log -p` read them in words.
+    /// Run on the place's branch, then [`Mirror::commit`].
+    pub fn write_world(&self, units: &[(String, Vec<u8>)]) -> Result<(), String> {
+        self.ensure_attributes()?;
+        let attrs = self.dir.join(".gitattributes");
+        let now = fs::read_to_string(&attrs).unwrap_or_default();
+        if !now.lines().any(|l| l.trim() == WORLD_ATTRIBUTES) {
+            let sep = if now.is_empty() || now.ends_with('\n') { "" } else { "\n" };
+            fs::write(&attrs, format!("{now}{sep}{WORLD_ATTRIBUTES}\n")).map_err(|e| format!("write .gitattributes: {e}"))?;
+        }
+        if !self.textconv_set.load(Ordering::Relaxed) {
+            let key = format!("diff.{}.textconv", crate::world::files::ATTR_DRIVER);
+            self.git(&["config", &key, &crate::world::files::textconv_command()])?;
+            self.textconv_set.store(true, Ordering::Relaxed);
+        }
+        for (id, bytes) in units {
+            let rel = crate::world::mirror::unit_file(id);
+            let path = self.dir.join(&rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+            fs::write(&path, bytes).map_err(|e| format!("write {rel}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Makes `src/` match the plan exactly and writes the two index files. `world/` is left as
+    /// it is: the world mirror writes it (`write_world`).
     pub fn write_plan(&self, plan: &Plan, place_json: &str) -> Result<(), String> {
         self.ensure_attributes()?;
         let src = self.dir.join("src");
@@ -449,6 +498,28 @@ mod tests {
         assert_eq!(runs() - before, 4, "the commit after a refusal");
         assert_eq!(m.git(&["show", "HEAD:src/foo.luau"]).unwrap(), "f2");
         assert!(!m.git(&["ls-files"]).unwrap().contains("mine.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_plan_leaves_world_alone_and_a_commit_takes_it() {
+        let dir = scratch("world");
+        let m = Mirror::new(&dir);
+        m.ensure_repo().unwrap();
+        step(&m, &[("src/A.luau", "a")]);
+        let bytes: Vec<u8> = vec![0x3c, 0x72, 0x6f, 0x62, 0x6c, 0x6f, 0x78, 0x21, 0x0d, 0x0a, 0x00, 0xff];
+        m.write_world(&[("shelf".into(), bytes.clone())]).unwrap();
+        assert!(m.commit("world").unwrap().is_some());
+        assert_eq!(m.world_units_on("studio/1"), BTreeSet::from(["shelf".to_string()]));
+        assert!(m.world_units_on("studio/2").is_empty());
+        // a scripts commit rewrites src and the index files, never world/
+        let (c, _) = step(&m, &[("src/A.luau", "a2")]);
+        assert!(c.is_some());
+        assert_eq!(m.world_file("shelf").as_deref(), Some(&bytes[..]));
+        assert_eq!(m.git(&["ls-files", "world"]).unwrap(), "world/units/shelf.rbxm");
+        let attrs = fs::read_to_string(dir.join(".gitattributes")).unwrap();
+        assert!(attrs.contains(WORLD_ATTRIBUTES) && attrs.contains("* -text"), "{attrs}");
+        assert!(m.git(&["config", "--get", "diff.gate-world.textconv"]).unwrap().contains("world textconv"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

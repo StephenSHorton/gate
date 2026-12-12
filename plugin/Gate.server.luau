@@ -1069,6 +1069,9 @@ local function claimsNow(): { any }
 	return list
 end
 
+-- The world mirror (src/world/mirror.rs, feature "worldMirror"): filled in below, next to findUnit.
+local WorldMirror: { [string]: any } = { units = {}, dirty = {}, key = nil }
+
 local session: string? = nil
 local running = false
 local generation = 0
@@ -1222,7 +1225,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared", "worldMirror" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -1285,7 +1288,15 @@ local function post(
 	if IS_COPY then
 		body.activity = { playing = playing, edits = edits }
 	end
+	-- the world mirror's dirty units go with the post; back in the set if it fails
+	local dirtyUnits = WorldMirror.take()
+	if #dirtyUnits > 0 then
+		body.worldDirty = dirtyUnits
+	end
 	local ok, code, v = request("POST", "scripts", body)
+	if not ok or session ~= forSession then
+		WorldMirror.restore(dirtyUnits)
+	end
 	if session ~= forSession then
 		return false -- stopped or restarted while the request was out
 	end
@@ -1317,6 +1328,8 @@ local function post(
 	for i, inst in serviceInsts or {} do
 		sentServiceKey[inst] = (serviceKeys :: { string })[i]
 	end
+	-- serve says which landed units to watch while the world mirror is on; nothing: watch none
+	WorldMirror.set(if type(v) == "table" then v.worldMirror else nil)
 	if type(v) == "table" and v.errors and #v.errors > 0 then
 		problem("gate serve skipped scripts: " .. table.concat(v.errors, "; "))
 	elseif lastProblem then
@@ -1515,6 +1528,7 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 		or next(pendingRemoved) ~= nil
 		or os.clock() - lastSent > HEARTBEAT_SECONDS
 		or (IS_COPY and (editCount > 0 or playingNow() ~= reportedPlaying))
+		or next(WorldMirror.dirty) ~= nil
 	then
 		if not flush(true) then
 			return false
@@ -2601,6 +2615,149 @@ local function findUnit(u: any, adopt: boolean): (Instance?, string?)
 	at:SetAttribute(GATE_UNIT, u.id)
 	CollectionService:AddTag(at, GATE_UNIT)
 	return at, nil
+end
+
+-- The world mirror (src/world/mirror.rs, plugin feature "worldMirror"). Only in the real place's
+-- edit DataModel, and only while serve hands this plugin the landed units to watch (the mirror is
+-- switched on for the place: `gate.worldMirror` in its project): otherwise nothing is connected
+-- and nothing tracked. A unit is marked dirty from signals on its own instances (Changed and
+-- AttributeChanged on each, DescendantAdded/Removing on its root): Team Create edits from other
+-- Studios replicate in without undo recordings, so ChangeHistoryService can't see them. The
+-- handlers only set a flag; nothing is serialized here. Dirty ids go out with the next scripts
+-- post (`worldDirty`), and serve asks for a read (a live read with `live.mirror`) once the unit
+-- has been quiet. A unit with more instances than the budget gets only its root's signals: serve
+-- never serializes it anyway.
+function WorldMirror.mark(id: string)
+	WorldMirror.dirty[id] = true
+end
+
+-- The dirty ids, cleared (the post that carries them puts them back if it fails).
+function WorldMirror.take(): { string }
+	local list = {}
+	for id in WorldMirror.dirty do
+		table.insert(list, id)
+	end
+	table.sort(list)
+	table.clear(WorldMirror.dirty)
+	return list
+end
+
+function WorldMirror.restore(list: { string })
+	for _, id in list do
+		WorldMirror.dirty[id] = true
+	end
+end
+
+function WorldMirror.unwatch(id: string)
+	local w = WorldMirror.units[id]
+	if not w then
+		return
+	end
+	for _, c in w.conns do
+		c:Disconnect()
+	end
+	for _, list in w.inst do
+		for _, c in list do
+			c:Disconnect()
+		end
+	end
+	WorldMirror.units[id] = nil
+end
+
+-- Signals on one landed unit; its root found as a land finds it (the GateUnit mark), never marked.
+function WorldMirror.watch(u: any, limit: number)
+	local id = tostring(u.id)
+	local w = { path = tostring(u.path), conns = {}, inst = {}, root = nil, count = 0 }
+	WorldMirror.units[id] = w
+	local ok, root = pcall(findUnit, u, false)
+	if not ok or not root then
+		return
+	end
+	w.root = root
+	local function mark()
+		WorldMirror.dirty[id] = true
+	end
+	local function hook(i: Instance)
+		if w.count >= limit or w.inst[i] then
+			return
+		end
+		w.count += 1
+		w.inst[i] = { i.Changed:Connect(mark), i.AttributeChanged:Connect(mark) }
+	end
+	local all = root:GetDescendants()
+	if #all + 1 <= limit then
+		hook(root)
+		for _, d in all do
+			hook(d)
+		end
+	else
+		-- over the budget: the mirror never reads it, so no signal per instance (its root's moves only)
+		w.inst[root] = { root.Changed:Connect(mark) }
+		w.count = limit
+	end
+	table.insert(w.conns, root.DescendantAdded:Connect(function(d)
+		WorldMirror.dirty[id] = true
+		hook(d)
+	end))
+	table.insert(w.conns, root.DescendantRemoving:Connect(function(d)
+		WorldMirror.dirty[id] = true
+		local list = w.inst[d]
+		if list then
+			w.inst[d] = nil
+			w.count -= 1
+			for _, c in list do
+				c:Disconnect()
+			end
+		end
+	end))
+end
+
+-- What serve said in its last scripts answer: `{units = {{id, path}}, budget = {instances}}`, or
+-- nil (the mirror is off, or serve is older): then everything is let go. A unit whose root
+-- wasn't there, or has left the place, is looked for again.
+function WorldMirror.set(spec: any)
+	if IS_COPY or game.PlaceId == 0 or type(spec) ~= "table" or type(spec.units) ~= "table" then
+		for id in WorldMirror.units do
+			WorldMirror.unwatch(id)
+		end
+		table.clear(WorldMirror.dirty)
+		WorldMirror.key = nil
+		return
+	end
+	local limit = if type(spec.budget) == "table" and type(spec.budget.instances) == "number" then spec.budget.instances else 5000
+	local want = {}
+	for _, u in spec.units do
+		if type(u) == "table" and type(u.id) == "string" and type(u.path) == "string" then
+			want[u.id] = u
+		end
+	end
+	for id, w in WorldMirror.units do
+		local u = want[id]
+		if not u or u.path ~= w.path or (w.root and not w.root:IsDescendantOf(game)) then
+			WorldMirror.unwatch(id)
+		end
+	end
+	for id, u in want do
+		local w = WorldMirror.units[id]
+		if not w then
+			WorldMirror.watch(u, limit)
+		elseif not w.root then
+			WorldMirror.unwatch(id)
+			WorldMirror.watch(u, limit)
+		end
+	end
+end
+
+-- Whether a land lease holds in the place now: a mirror read then serializes nothing (serve reads
+-- again after the next quiet spell). Never yields.
+function WorldMirror.leaseHeld(): boolean
+	local now = serverNow()
+	for name, value in ServerStorage:GetAttributes() do
+		if string.sub(name, 1, 14) == "GateLandLease_" and leaseHolder(if type(value) == "string" then value else nil, now) ~= nil then
+			return true
+		end
+	end
+	return false
 end
 
 -- The unit as the worktree's file has it, deserialized (not parented).
@@ -4814,6 +4971,14 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 		return results
 	end
 	local kind = tostring(w.kind)
+	-- a world mirror read (serve's own, src/world/mirror.rs) never runs beside a land
+	local mirrorRead = shared and kind == "read" and type(w.live) == "table" and w.live.mirror == true
+	if mirrorRead and WorldMirror.leaseHeld() then
+		for _, u in units do
+			table.insert(results, { unit = u.id, found = false, leased = true, why = "a land holds the lease" })
+		end
+		return results
+	end
 	local function failed(u: any, st: any, err: any): { [string]: any }
 		return { unit = u.id, error = cleanMessage(err), written = if st.written then true else nil }
 	end
@@ -4900,7 +5065,10 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 		-- ... then serializations
 		for k, u in units do
 			local st = states[k]
-			if st.root then
+			if st.root and mirrorRead and WorldMirror.leaseHeld() then
+				-- a land took the lease while this read ran: nothing more is serialized
+				results[k] = { unit = u.id, found = false, leased = true, why = "a land holds the lease" }
+			elseif st.root then
 				local ok, err = pcall(finishUnit, forSession, job, kind, u, shared, st, results[k])
 				if not ok then
 					results[k] = failed(u, st, err)
@@ -5269,6 +5437,7 @@ local function stop()
 	table.clear(connections)
 	table.clear(tracked)
 	table.clear(folders)
+	WorldMirror.set(nil)
 end
 
 -- Gate on or off for this place (remembered).
