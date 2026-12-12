@@ -39,6 +39,7 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate world textconv <file>` | A unit file or a terrain `.vox` as text: git's diff driver for `world/**/*.rbxm` and `world/terrain/*.vox` (set up by `add`/`pull`). |
 | `gate skill install [--path <dir>] [--json]` | Write the `roblox-gate` agent skill (`SKILL.md` and `scripts/`) into `~/.claude/skills/roblox-gate` (or `--path`). Files already current are left alone; other files in the folder are kept. |
 | `gate view <file> --shots <dir> \| --shot <out.png> \| --info [--json]` | Render a model or place file to PNGs without a window, or just count it; read-only, no serve. See "Seeing what you built". (`gate view <file>` opens a window for a person; `--register`/`--unregister`/`--status` are the person's file association, never an agent's.) |
+| `gate view --copy <path> [--copy-id <id>] [--port <n>] --shots <dir> \| --shot <out.png> \| --info [--json]` | The same for anything in your copy, units or not: serve reads the subtree at `<path>` (dotted, `Workspace.Foo.Bar`) from your copy's Studio into a temp `.rbxm` and gate-view renders that. Writes nothing to the copy; never the shared place. See "Seeing what you built". |
 
 Rules of thumb:
 
@@ -515,7 +516,7 @@ After the guard, `gate land` reads every declared unit whose file, path or refer
 
 ## Seeing what you built
 
-`gate view` renders a model or place file to PNGs without a window (design `docs/design/viewer.md`), so you can look at what you built. Needs `gate-view` next to `gate` (it is in the release zip). It only reads the file: it never talks to serve, Studio or a place.
+`gate view` renders a model or place file to PNGs without a window (design `docs/design/viewer.md`), so you can look at what you built. Needs `gate-view` next to `gate` (it is in the release zip). It only reads the file: it never talks to serve, Studio or a place (except `--copy`, below, which reads your copy through serve).
 
 The usual loop, for a world unit you built in your copy:
 
@@ -524,6 +525,17 @@ gate world pull harbor && gate view world/units/harbor.rbxm --shots out --json
 ```
 
 Then read `out/iso.png`, `out/front.png` and `out/top.png`. `gate place download` output (`<placeId>.rbxl`) works the same way.
+
+**Anything in your copy, unit or not:** `gate view --copy <path>` takes the file from your copy's Studio instead:
+
+```
+gate view --copy Workspace.Harbor.Crane --shots out --json
+```
+
+- gate serve must run and your copy be up (`gate studio up <card>`). `<path>` is the instance's path dotted from its service (names are case-sensitive; a name with a dot in it can't be reached this way). `--copy-id <id>` names another copy than the worktree's one; `--port` the serve's port. Everything else goes to gate-view as with a file, and `--copy` takes no file of its own.
+- The copy's plugin serializes the subtree and **writes nothing to the copy**: no `GateId`, no unit mark, no stamp, no undo step. The world folder in git is not touched either.
+- The bytes go to `<temp>/gate-view-copy/<copy>-<path>.rbxm` (overwritten by the next read of the same path, kept for the window to read). gate says where on stderr, so with `--json` stdout is still gate-view's one object.
+- Errors, exit 1 (`{"error", "exitCode"}` with `--json`; gate-view isn't started): nothing at the path (`has nothing at`), two siblings with one name on the path (`rename all but one`), no serve, the copy down, a copy whose plugin predates it (`can't read a subtree`: `gate plugin install`, then `gate studio down <card>` and `gate studio up <card>`), a serve older than it (restart serve with this gate), a test place or the shared place (refused: it reads only your own copy). A busy copy is waited for (up to 2 minutes). Exit 2: `--copy` with a file, `--copy-id` without `--copy`, `--copy` with `--register`/`--unregister`/`--status`.
 
 | Command | What it does |
 |---|---|
