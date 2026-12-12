@@ -13,6 +13,45 @@ function Signal:Connect()
 end
 function Signal:Wait() end
 
+-- A signal that fires: an ordinary (non-service) instance's Changed, AttributeChanged,
+-- DescendantAdded and DescendantRemoving (the world mirror's dirty tracking). `connected` counts
+-- live connections, so a test can see what the plugin hangs on a unit and lets go.
+LiveSignal = {}
+LiveSignal.__index = LiveSignal
+LIVE_CONNECTIONS = 0
+function LiveSignal.new()
+	return setmetatable({ fns = {} }, LiveSignal)
+end
+function LiveSignal:Connect(fn)
+	local key = {}
+	self.fns[key] = fn
+	LIVE_CONNECTIONS += 1
+	local c = { Connected = true }
+	c.Disconnect = function()
+		if c.Connected then
+			c.Connected = false
+			self.fns[key] = nil
+			LIVE_CONNECTIONS -= 1
+		end
+	end
+	return c
+end
+function LiveSignal:Wait() end
+function LiveSignal:Fire(...)
+	for _, fn in table.clone(self.fns) do
+		fn(...)
+	end
+end
+LIVE_SIGNALS = { Changed = true, AttributeChanged = true, DescendantAdded = true, DescendantRemoving = true }
+-- Fires `name` on `i` if anything ever read that signal there. (Globals, not locals: the test
+-- chunk is near Luau's 200 locals.)
+function fireLive(i, name, ...)
+	local sig = rawget(i, "_extra") and rawget(i, "_extra")[name]
+	if type(sig) == "table" and getmetatable(sig) == LiveSignal then
+		sig:Fire(...)
+	end
+end
+
 -- A property whose default is nil (a nil can't be listed).
 NONE = {}
 
@@ -76,6 +115,7 @@ function methods:GetAttribute(name)
 end
 function methods:SetAttribute(name, v)
 	self._attrs[name] = v
+	fireLive(self, "AttributeChanged", name)
 	-- Studio puts back, at its default, an attribute a ProceduralModel's generator declares
 	-- (GENERATOR_DECLARES: module -> {name = default}; nil in most tests)
 	if v == nil and GENERATOR_DECLARES and rawget(self, "ClassName") == "ProceduralModel" then
@@ -201,6 +241,22 @@ end
 
 local function setParent(i, p)
 	local old = rawget(i, "_parent")
+	-- `i` and everything under it, `i` first (for the Descendant signals)
+	local moving = {}
+	local function walk(x)
+		table.insert(moving, x)
+		for _, c in x._children do
+			walk(c)
+		end
+	end
+	walk(i)
+	local a = old
+	while a do
+		for _, d in moving do
+			fireLive(a, "DescendantRemoving", d)
+		end
+		a = rawget(a, "_parent")
+	end
 	if old then
 		local idx = table.find(old._children, i)
 		if idx then
@@ -210,6 +266,14 @@ local function setParent(i, p)
 	rawset(i, "_parent", p)
 	if p then
 		table.insert(p._children, i)
+	end
+	fireLive(i, "Changed", "Parent")
+	a = p
+	while a do
+		for _, d in moving do
+			fireLive(a, "DescendantAdded", d)
+		end
+		a = rawget(a, "_parent")
 	end
 end
 
@@ -243,6 +307,11 @@ Inst.__index = function(i, k)
 		rawset(extra, k, s)
 		return s
 	end
+	if LIVE_SIGNALS[k] then
+		local s = LiveSignal.new()
+		rawset(extra, k, s)
+		return s
+	end
 	error(tostring(k) .. " is not a valid member of " .. tostring(rawget(i, "ClassName")), 2)
 end
 Inst.__newindex = function(i, k, v)
@@ -262,6 +331,7 @@ Inst.__newindex = function(i, k, v)
 		if ON_SET then
 			ON_SET(i, k, v) -- a test's stand-in for what Studio does on a write
 		end
+		fireLive(i, "Changed", k)
 		return
 	end
 	error(tostring(k) .. " is not a valid member of " .. tostring(rawget(i, "ClassName")), 2)
@@ -710,12 +780,17 @@ do
 			return { Success = true, StatusCode = 200, Body = encodeJson(WORLD_IDS(decodeJson(req.Body))) }
 		elseif route == "scripts" and req.Method == "POST" then
 			table.insert(POSTS, decodeJson(req.Body))
-			return { Success = true, StatusCode = 200, Body = '{"ok":true}' }
+			if SCRIPTS_FAIL then
+				return { Success = false, StatusCode = 500, Body = '{"error":"refused (test)"}' }
+			end
+			-- SCRIPTS_ANSWER: serve's answer text, from the test (the world mirror's units)
+			return { Success = true, StatusCode = 200, Body = SCRIPTS_ANSWER or '{"ok":true}' }
 		end
 		error("no network in plugin tests")
 	end
 end
 BLOBS, UPLOADS, UPLOAD_FAIL, POSTS, OUTBOX = {}, {}, {}, {}, {}
+SCRIPTS_ANSWER, SCRIPTS_FAIL = nil, false
 ON_PARENT = nil
 UPLOAD_ANSWER = nil
 WORLD_IDS = nil

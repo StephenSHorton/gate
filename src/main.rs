@@ -75,7 +75,8 @@ enum Cmd {
         /// when it exists. Added to the projects the last serve saved.
         #[arg(long)]
         project: Vec<PathBuf>,
-        /// Also commit everything Studio holds to this repo, branch studio/<placeId> per place.
+        /// Also commit everything Studio holds to this repo, branch studio/<placeId> per place
+        /// (scripts; landed world units too where the project says "gate": {"worldMirror": true}).
         #[arg(long)]
         mirror: Option<PathBuf>,
         /// A place to serve (repeatable). With one --project it is added to that project's

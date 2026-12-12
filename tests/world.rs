@@ -110,9 +110,14 @@ impl Drop for Running {
 }
 
 fn start(home: &Path, project: &Path) -> Running {
+    start_with(home, project, None)
+}
+
+/// `start`, committing what the shared place holds to `mirror` (`gate serve --mirror`).
+fn start_with(home: &Path, project: &Path, mirror: Option<gate::mirror::Mirror>) -> Running {
     gate::set_time_scale(scale());
     let served = vec![Served { project: project.to_path_buf(), places: vec![1] }];
-    let mut g = Gate::new(None, served, vec![1], Duration::from_millis(100), false);
+    let mut g = Gate::new(mirror, served, vec![1], Duration::from_millis(100), false);
     // the copy supervisor (it starts no Studio here: the fake plugins connect by themselves)
     let budget = Budget { min_free_after_launch_mb: 0, launch_estimate_mb: 0, ..Budget::default() };
     let mut cfg = Config::new(budget, Arc::new(|| Ok(64 * 1024)));
@@ -7205,4 +7210,84 @@ fn world_live_read_shared_gives_bytes_sidecars_and_budget() {
     // it read only: no ids, no marks, nothing in the record
     assert!(l.shared.lock().unwrap().unit_root("gens").is_empty());
     assert_eq!(l.record_text(), (rec, false));
+}
+
+/// The world mirror (W9, src/world/mirror.rs) with the fake shared plugin: a land's own write
+/// reaches `studio/1` tagged as the land's (no live-changed event), and a person's edit after it
+/// as Studio's exact bytes with a live-changed event.
+#[test]
+fn world_mirror_tags_a_lands_write_and_commits_a_persons_edit_byte_equal() {
+    let home = temp_home("world-mirror");
+    let (repo, project) = land_repo(&home, "repo");
+    // switched on in the project serve binds to the place (read when the shared Studio connects)
+    let text = std::fs::read_to_string(&project).unwrap().replace(r#""gate":{"world":"world"}"#, r#""gate":{"world":"world","worldMirror":true}"#);
+    assert!(text.contains("worldMirror"));
+    std::fs::write(&project, text).unwrap();
+    git(&repo, &["commit", "-qam", "mirror on"]);
+    let mdir = home.join("mirror");
+    let mirror = gate::mirror::Mirror::new(&mdir);
+    mirror.ensure_repo().unwrap();
+    set_test_config(&mdir, "false");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let r = start_with(&home, &project, Some(mirror));
+    let copy = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = copy.lock().unwrap();
+        let g = add_generator(&mut p);
+        build_shelf(&mut p, g);
+    }
+    let _pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Shelf", "--owned"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "shelf"]);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let mut features = SHARED_FEATURES.to_vec();
+    features.push("worldMirror");
+    let session = connect_place_with(&r, &attrs, "PC-A", &features);
+    let _ps = Plugin::shared(&r.base, &session, shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
+    let sha = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    let rec = record(&attrs);
+    let repo_id = attrs.lock().unwrap().keys().find_map(|k| k.strip_prefix("GateLanded_").map(String::from)).unwrap();
+    // the plugin saw the land write the unit (as the real one would, from its signals)
+    let ga = json!(attrs.lock().unwrap().clone());
+    let dirty = |r: &Running| {
+        let ga = json!(attrs.lock().unwrap().clone());
+        let (code, v) = post(&r.base, "/gate/scripts", json!({"session": session, "worldDirty": ["shelf"], "gateAttrs": ga}));
+        assert_eq!(code, 200, "{v}");
+        v
+    };
+    let answer = dirty(&r);
+    assert_eq!(answer["worldMirror"]["units"], json!([{"id": "shelf", "path": "Workspace.Shelf"}]), "{answer} {ga}");
+    let mgit = |args: &[&str]| git(&mdir, args);
+    let has_unit = || mgit(&["ls-tree", "-r", "--name-only", "studio/1"]).contains("world/units/shelf.rbxm");
+    let t = std::time::Instant::now();
+    while !has_unit() {
+        assert!(t.elapsed() < Duration::from_secs(6).mul_f64(scale()), "the land's write never reached the mirror");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let msg = mgit(&["log", "-1", "--format=%B", "studio/1", "--", "world"]);
+    assert!(msg.contains(&format!("Gate-Land: {repo_id} {sha}")) && !msg.contains("Gate-Live-Changed"), "a land's own write was mirrored as a person's edit: {msg} (record {rec})");
+    assert_eq!(git_bytes(&mdir, &["cat-file", "blob", "studio/1:world/units/shelf.rbxm"]), shared.lock().unwrap().unit_bytes("shelf"));
+    assert!(!get(&r.base, "/gate/events?since=0").to_string().contains("live-changed"));
+    // a person recolours the sign in the shared Studio
+    let commits = |n: &str| mgit(&["rev-list", "--count", "studio/1", "--", "world"]).trim() == n;
+    shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    dirty(&r);
+    let t = std::time::Instant::now();
+    while !commits("2") {
+        assert!(t.elapsed() < Duration::from_secs(6).mul_f64(scale()), "the person's edit never reached the mirror");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(git_bytes(&mdir, &["cat-file", "blob", "studio/1:world/units/shelf.rbxm"]), shared.lock().unwrap().unit_bytes("shelf"), "not the shared place's bytes");
+    let msg = mgit(&["log", "-1", "--format=%B", "studio/1", "--", "world"]);
+    assert!(msg.contains("changed live") && msg.contains("Gate-Live-Changed: shelf") && msg.contains("Color"), "{msg}");
+    assert!(get(&r.base, "/gate/events?since=0").to_string().contains("live-changed Shared (1): shelf"));
+    // the record never moved: the mirror only reads
+    assert_eq!(record(&attrs), rec);
 }
