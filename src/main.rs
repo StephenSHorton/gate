@@ -17,7 +17,8 @@ Exit codes:
      open in Studio or in use (copy refresh), no slot or RAM for a hidden Studio, a Studio that failed to start
   2  refused: push scripts refused (clash with a Studio edit) or not applied; copy refresh
      --paths items refused (edited in the copy without --force, not in the shared place, over
-     the freeze budget, inside or above a unit, project code) or not exact; place download
+     the freeze budget, holding meshes or images that aren't uploaded, inside or above a
+     unit, project code) or not exact; place download
      or copy new denied for this sign-in or key (401/403/409); land refused (main moved since
      the last land, the place's record names a commit this clone lacks, another land holds
      the lease, or the place was never landed: gate land --init), a world unit clash or a
