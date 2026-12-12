@@ -845,13 +845,14 @@ fn two_pcs_land_in_turn_through_the_place_record_and_a_stale_land_is_refused() {
 
     // PC B has no local ref, but the place's record is there: no --init, a fast-forward on it
     g(&repo_b, &["pull", "-q", "--ff-only", "origin", "main"]);
-    // B's origin is A's own repo: with it, B's land would push its landed ref (and so B's
-    // commit) into A. Off, so A stays a clone that never got B's land
-    g(&repo_b, &["remote", "remove", "origin"]);
+    // B's origin is A's own repo, and B never pushes its commit there: B's land shares nothing
+    // (`notOnRemote`), so A stays a clone that never got B's land
     let b_tip = commit(&repo_b, "out/B.luau", "return 'b'\n");
     assert_eq!(landed(&repo_b), None);
     let (code, v, _) = gate_json(&b, &repo_b, &["land"]);
     assert_eq!(code, 0, "{v}");
+    assert_eq!(v["refPush"]["state"], "notOnRemote", "{v}");
+    assert!(!remote_has(&repo_a, &b_tip), "B's commit never reached A");
     assert_eq!(v["previous"], first.as_str());
     assert_eq!(v["previousFrom"], "place");
     assert_eq!(v["ancestry"], "fastForward");
@@ -1242,6 +1243,103 @@ fn retry_on_next_land() {
     assert_eq!(code, 2, "{v}");
     assert_eq!(v["refPush"], Value::Null, "{v}");
     assert!(!warns_of_origin(&v), "{v}");
+    let _ = std::fs::remove_dir_all(&remote);
+}
+
+/// A remote-tracking ref can be stale: the branch it names was force-pushed away upstream and
+/// the remote dropped the commit. The land reads that branch in the same `ls-remote` as the
+/// landed ref, sees it no longer holds the commit, and shares nothing: no ref, no object.
+#[test]
+fn no_push_when_the_tracking_ref_is_stale() {
+    let repo = project_repo(json!({}));
+    let remote = temp_dir();
+    let rs = remote.to_string_lossy().to_string();
+    g(&repo, &["init", "-q", "--bare", &rs]);
+    g(&repo, &["remote", "add", "origin", &rs]);
+    let base = g(&repo, &["rev-parse", "main"]);
+    let tip = commit(&repo, "out/B.luau", "return 'b'\n");
+    g(&repo, &["push", "-q", "origin", "main"]);
+    // upstream: main forced back to base and the commit gc'd; this clone hasn't fetched
+    g(&remote, &["update-ref", "refs/heads/main", &base]);
+    g(&remote, &["reflog", "expire", "--expire=now", "--all"]);
+    g(&remote, &["prune", "--expire=now"]);
+    assert!(!remote_has(&remote, &tip), "the remote dropped the commit");
+    assert_eq!(g(&repo, &["rev-parse", "origin/main"]), tip, "the tracking ref still says it's there");
+    let r = rig(repo.clone());
+
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["refPush"]["state"], "notOnRemote", "{v}");
+    assert!(v["refPush"]["note"].as_str().unwrap().contains("moved since this clone last fetched"), "{v}");
+    assert!(!warns_of_origin(&v), "{v}");
+    assert_eq!(remote_ref(&remote), None, "no landed ref on the remote");
+    assert!(!remote_has(&remote, &tip), "the commit never went back up");
+    assert_eq!(record_of(&r.world, &repo_id(&repo)).unwrap().sha, tip, "the land went in");
+    let _ = std::fs::remove_dir_all(&remote);
+}
+
+/// The ref is shared last, after `--min-gate` is set; a dead remote is one warning and changes
+/// neither the exit code nor what the land set.
+#[test]
+fn a_dead_remote_warns_after_the_land_sets_min_gate() {
+    let repo = project_repo(json!({}));
+    let remote = temp_dir();
+    let rs = remote.to_string_lossy().to_string();
+    g(&repo, &["init", "-q", "--bare", &rs]);
+    g(&repo, &["remote", "add", "origin", &rs]);
+    commit(&repo, "out/B.luau", "return 'b'\n");
+    g(&repo, &["push", "-q", "origin", "main"]);
+    g(&repo, &["remote", "set-url", "origin", &remote.join("gone").to_string_lossy()]);
+    let r = rig(repo.clone());
+    let mine = env!("CARGO_PKG_VERSION");
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init", "--min-gate", mine]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["minGate"], mine, "{v}");
+    assert_eq!(r.world.attr("GateMinGate").as_deref(), Some(mine));
+    assert_eq!(v["refPush"]["state"], "failed", "{v}");
+    assert!(warns_of_origin(&v), "{v}");
+    let _ = std::fs::remove_dir_all(&remote);
+}
+
+/// A `--force` land whose commit wasn't pushed leaves the remote's ref at the commit it
+/// replaced (no ancestor of the record). Once the branch is pushed, the next (already-landed)
+/// land counts the record's `prev` as replaced and catches the ref up; after that it's in step.
+#[test]
+fn retry_on_next_land_after_a_force_land() {
+    let repo = project_repo(json!({}));
+    let remote = temp_dir();
+    let rs = remote.to_string_lossy().to_string();
+    g(&repo, &["init", "-q", "--bare", &rs]);
+    g(&repo, &["remote", "add", "origin", &rs]);
+    let base = g(&repo, &["rev-parse", "main"]);
+    let first = commit(&repo, "out/B.luau", "return 'b'\n");
+    g(&repo, &["push", "-q", "origin", "main"]);
+    let r = rig(repo.clone());
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!((code, v["refPush"]["state"].as_str()), (0, Some("pushed")), "{v}");
+    assert_eq!(remote_ref(&remote).as_deref(), Some(first.as_str()));
+
+    // main rewound to a sibling of the landed commit, not pushed: --force lands it, ref skipped
+    g(&repo, &["reset", "-q", "--hard", &base]);
+    let sibling = commit(&repo, "out/C.luau", "return 'c'\n");
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--force"]);
+    assert_eq!((code, v["ancestry"].as_str(), v["refPush"]["state"].as_str()), (0, Some("forced"), Some("notOnRemote")), "{v}");
+    assert_eq!(remote_ref(&remote).as_deref(), Some(first.as_str()), "the remote's ref still holds the replaced commit");
+    assert_eq!(record_of(&r.world, &repo_id(&repo)).unwrap().prev.as_deref(), Some(first.as_str()));
+
+    // the sibling is pushed: the next land is already landed and moves the ref over `prev`
+    g(&repo, &["push", "-q", "origin", "main:sibling"]);
+    let jobs = r.jobs.load(Ordering::SeqCst);
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+    assert_eq!(v["refPush"], json!({"remote": "origin", "before": first, "state": "pushed"}), "{v}");
+    assert_eq!(remote_ref(&remote).as_deref(), Some(sibling.as_str()));
+    assert_eq!(r.jobs.load(Ordering::SeqCst), jobs, "nothing pushed into the place");
+
+    // in step now: the next one stays off the network
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!((code, v["refPush"]["state"].as_str()), (0, Some("inStep")), "{v}");
+    assert_eq!(v["refPush"]["before"], Value::Null, "{v}");
     let _ = std::fs::remove_dir_all(&remote);
 }
 
