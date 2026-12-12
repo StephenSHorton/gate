@@ -55,6 +55,14 @@ do
 	local got = runWorld("s", 1, { kind = "read", units = { { id = "bare", path = "Workspace.Bare", byPath = true }, { id = "shelf", path = "Workspace.Shelf", byPath = true }, { id = "gone", path = "Workspace.Gone", byPath = true } } })
 	check(got[1].found == true and got[1].unmarked == true and got[1].fp ~= nil and bare:GetAttribute("GateUnit") == nil, "refresh: an unmarked unit is read, never marked")
 	check(got[2].found == true and got[2].unmarked == nil and got[3].found == false, "refresh: a marked unit and a missing one read as before")
+	-- another unit at the path, and a unit marked twice: not read by path, the reason said
+	bare:SetAttribute("GateUnit", "other")
+	local twice = make("Folder", "Shelf2", WS, nil, { GateUnit = "shelf" })
+	twice:AddTag("GateUnit")
+	got = runWorld("s", 1, { kind = "read", units = { { id = "bare", path = "Workspace.Bare", byPath = true }, { id = "shelf", path = "Workspace.Shelf", byPath = true } } })
+	check(got[1].found == false and got[1].unmarked == nil and string.find(got[1].why or "", "marked as unit other", 1, true) ~= nil, "refresh: another unit at the path isn't read " .. tostring(got[1].why))
+	check(got[2].found == false and got[2].unmarked == nil and string.find(got[2].why or "", "several instances are marked", 1, true) ~= nil, "refresh: a unit marked twice isn't read " .. tostring(got[2].why))
+	twice:Destroy()
 	bare:Destroy()
 
 	-- a copy edit since gate's read: refused, nothing changed

@@ -4402,11 +4402,11 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		root, why = resolveUnitPath(tostring(u.path))
 	else
 		root, why = findUnit(u, kind == "adopt" or (kind == "pull" and not shared))
-		if kind == "read" and not shared and u.byPath == true and not root then
-			-- copy refresh --paths reads a unit this copy never marked too (its edits count)
-			local at, whyPath = resolveUnitPath(tostring(u.path))
-			root, why = at, if at then nil else (whyPath or why)
-			r.unmarked = if at then true else nil
+		if kind == "read" and not shared and u.byPath == true and not root and why and string.find(why, "isn't marked as unit", 1, true) then
+			-- copy refresh --paths reads a unit this copy never marked too (its edits count); one
+			-- marked twice, or another unit at the path, stays refused
+			root, why = resolveUnitPath(tostring(u.path))
+			r.unmarked = if root then true else nil
 		end
 	end
 	if shared and kind == "pull" and not root and why and string.find(why, "isn't marked as unit", 1, true) then

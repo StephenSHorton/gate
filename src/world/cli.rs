@@ -621,9 +621,9 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's joints for {} didn't read ({e}); run gate plugin install", u.id))?,
             None => world.load_joints(&u.id)?,
         };
-        // the sidecars are the unit's too: one that changed is a pulled unit, the bytes the same
-        // or not
-        let side = sidecar_changes((&was, &world.load_joints(&u.id)?), (&refs, &joints));
+        // from the shared place the sidecars count too: one that changed is a pulled unit, the
+        // bytes the same or not (a copy's pull goes by the file alone, as docs/agents.md says)
+        let side = if target["shared"] == true && target["kind"] == "pull" { sidecar_changes((&was, &world.load_joints(&u.id)?), (&refs, &joints)) } else { vec![] };
         writes.push(PullWrite { id: u.id.clone(), bytes: (!same).then(|| bytes.clone()), refs: refs.clone(), joints: joints.clone() });
         for j in &joints {
             warnings.push(format!("{}: {} {} joins {} and {} across the unit's edge: it travels in units/{}.joints.json, not in the rbxm", u.id, j.class, j.name, j.part0, j.part1, u.id));

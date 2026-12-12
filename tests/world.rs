@@ -1355,6 +1355,9 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
     if !shared && kind == "read" && u["byPath"] == true && root.is_none() {
         // as the plugin (copy refresh --paths): a unit this copy never marked reads by its path
         root = resolve_path(&p.dom, path);
+        if let Some(other) = root.and_then(|x| attr_str(&p.dom, x, "GateUnit")) {
+            return json!({"unit": id, "found": false, "why": format!("{path} is marked as unit {other}, not {id}")});
+        }
         if root.is_some() {
             r["unmarked"] = json!(true);
         }
@@ -7800,6 +7803,16 @@ fn copy_refresh_paths_refuses_edits_in_a_unit_the_copy_never_marked() {
     let (code, v, _) = l.refresh(&["--paths", "shelf", "--force"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("refreshed")), "{v}");
     assert_eq!(l.copy.lock().unwrap().unit_root("shelf").len(), 1, "the swapped unit takes the marks");
+    // another unit's mark at the path: refused, also with --force
+    unmark();
+    {
+        let mut p = l.copy.lock().unwrap();
+        let root = p.at("Workspace.Shelf");
+        set_attr(&mut p.dom, root, "GateUnit", Some(Variant::String("other".into())));
+    }
+    let (code, v, _) = l.refresh(&["--paths", "shelf", "--force"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(units(&v)[0]["error"].as_str().unwrap().contains("marked as unit other"), "{v}");
     // unmarked and as the worktree's file has it: nothing to lose, swapped without --force
     unmark();
     l.copy.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(200, 0, 0)));
