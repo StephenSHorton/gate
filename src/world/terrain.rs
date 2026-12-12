@@ -302,6 +302,20 @@ impl Files {
     pub fn read_rbxm(&self, b: BoxId) -> Result<Option<Vec<u8>>, String> {
         read_opt(&self.rbxm_file(b))
     }
+
+    /// The slots (2-63) the `.vox` files of `boxes` use, each with the first box that does.
+    /// Boxes without a readable file are skipped.
+    pub fn slots_used(&self, boxes: &[BoxId]) -> BTreeMap<u8, BoxId> {
+        let mut out = BTreeMap::new();
+        for b in boxes {
+            if let Some(v) = self.read_vox(*b).ok().flatten().and_then(|v| Vox::decode(&v).ok()) {
+                for n in v.slots_used() {
+                    out.entry(n).or_insert(*b);
+                }
+            }
+        }
+        out
+    }
 }
 
 fn read_opt(f: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -325,8 +339,8 @@ pub fn write_if_changed(f: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// The plugin's fingerprint of a buffer (FNV-1a 32 over the bytes, then the length), the same
 /// function as `fingerprint` in `plugin/Gate.server.luau`. The copy's stamps hold it. It guards
-/// writes (compare-and-swap) and tells edits in the copy apart; a pull still decides "changed"
-/// on the bytes.
+/// writes (compare-and-swap), tells edits in the copy apart, and saves uploads: a read or pull
+/// sends the file's as `have`, and the plugin uploads a `.vox` only when its own differs.
 pub fn fp(b: &[u8]) -> String {
     let mut h: u32 = 2166136261;
     for &x in b {
@@ -497,7 +511,7 @@ impl Slot {
 
 /// Parses `slots.json` (or a list the plugin sent: a bare array works too). Checks slot numbers.
 pub fn parse_slots(text: &str) -> Result<Vec<Slot>, String> {
-    let v: Value = serde_json::from_str(text).map_err(|e| format!("isn't JSON ({e}); pull terrain again or take the file from main"))?;
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("isn't JSON ({e}); fix it by hand (merge markers: keep the slots of both sides) or take it from main, or have gate world pull terrain rewrite it from the copy's slot table"))?;
     slots_of(if v.is_array() { &v } else { &v["slots"] })
 }
 
@@ -545,6 +559,66 @@ pub fn slot_changes(a: &[Slot], b: &[Slot]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Slot `n` is the same in both tables (empty in both counts).
+pub fn slot_agrees(a: Option<&Slot>, b: Option<&Slot>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.same(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// A slot in words, `empty` for none.
+pub fn slot_words(s: Option<&Slot>) -> String {
+    s.map_or("empty".into(), Slot::words)
+}
+
+/// What a pull makes of `slots.json`: the table is place-wide, so it is merged per slot and a
+/// pull of one box never undoes a slot that came from `main`.
+#[derive(Clone, Debug, Default)]
+pub struct SlotMerge {
+    /// The new `slots.json`.
+    pub table: Vec<Slot>,
+    /// Slots where the file's value stays although the copy holds another: the file is ahead
+    /// of the copy, or (no stamp) nothing tells which side changed.
+    pub kept: Vec<u8>,
+    /// Slots both the file and the copy changed since the last pull or push, to different values.
+    pub conflicts: Vec<u8>,
+}
+
+/// Merges the copy's table `live` into `file`; `stamp` is the table as the last pull or push
+/// left it in the copy. Per slot: the copy's value when only the copy changed it, the file's
+/// when only the file did, a conflict when both did. Without a stamp the copy's value is taken
+/// only for slots the file doesn't have.
+pub fn merge_slots(file: &[Slot], stamp: Option<&[Slot]>, live: &[Slot]) -> SlotMerge {
+    let mut m = SlotMerge::default();
+    for n in 2..=63u8 {
+        let (f, l) = (slot_in(file, n), slot_in(live, n));
+        let take = if slot_agrees(f, l) {
+            f
+        } else {
+            match stamp {
+                None if f.is_none() => l,
+                Some(s) if slot_agrees(slot_in(s, n), l) => {
+                    m.kept.push(n);
+                    f
+                }
+                Some(s) if slot_agrees(slot_in(s, n), f) => l,
+                Some(_) => {
+                    m.conflicts.push(n);
+                    f
+                }
+                None => {
+                    m.kept.push(n);
+                    f
+                }
+            }
+        };
+        m.table.extend(take.cloned());
+    }
+    m
 }
 
 /// A material index's name: air, water, else the slot's from `slots` (`slot N` when unknown).
@@ -820,6 +894,26 @@ mod tests {
         world("places/arena");
         assert_eq!(material_name(&slots_here(&d), 5), "slot 5");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The file moves only by what the copy changed since its stamp.
+    #[test]
+    fn slots_merge_per_slot() {
+        let s = |slot: u8, m: &str| Slot { slot, material: m.into(), variant: String::new(), color: [0.5, 0.5, 0.5] };
+        let names = |t: &[Slot]| t.iter().map(|s| format!("{}{}", s.slot, s.material)).collect::<Vec<_>>().join(" ");
+        // main added 12, recoloured 3 and dropped 5; the copy added 9, changed 4 and emptied 6
+        let stamp = [s(2, "Grass"), s(3, "Rock"), s(4, "Sand"), s(5, "Mud"), s(6, "Ice")];
+        let file = [s(2, "Grass"), s(3, "Slate"), s(4, "Sand"), s(6, "Ice"), s(12, "Asphalt")];
+        let live = [s(2, "Grass"), s(3, "Rock"), s(4, "Brick"), s(5, "Mud"), s(9, "Snow")];
+        let m = merge_slots(&file, Some(&stamp), &live);
+        assert_eq!((names(&m.table).as_str(), &m.kept[..], m.conflicts.len()), ("2Grass 3Slate 4Brick 9Snow 12Asphalt", &[3, 5, 12][..], 0));
+        // both changed slot 3, differently (a conflict) or alike (nothing to do)
+        let m = merge_slots(&[s(3, "Slate")], Some(&[s(3, "Rock")]), &[s(3, "Brick")]);
+        assert_eq!((names(&m.table).as_str(), &m.conflicts[..]), ("3Slate", &[3][..]));
+        assert!(merge_slots(&[s(3, "Slate")], Some(&[s(3, "Rock")]), &[s(3, "Slate")]).conflicts.is_empty());
+        // no stamp: only slots the file lacks come from the copy
+        let m = merge_slots(&[s(3, "Slate"), s(12, "Asphalt")], None, &[s(3, "Rock"), s(9, "Snow")]);
+        assert_eq!((names(&m.table).as_str(), &m.kept[..], m.conflicts.len()), ("3Slate 9Snow 12Asphalt", &[3, 12][..], 0));
     }
 
     #[test]

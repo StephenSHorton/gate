@@ -1624,6 +1624,12 @@ fn terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Pla
     assert!(w["shared"] != true && w["units"].as_array().is_some_and(Vec::is_empty), "a terrain job the plugin refuses: {w}");
     let mut results = vec![];
     let mut failed_slots: HashMap<u64, String> = HashMap::new();
+    if kind == "apply" {
+        let hooks = std::mem::take(&mut place.lock().unwrap().before_apply);
+        for h in hooks {
+            h(&mut place.lock().unwrap());
+        }
+    }
     if kind == "apply" && t["slots"].is_array() {
         let mut rs = vec![];
         let mut p = place.lock().unwrap();
@@ -1651,8 +1657,11 @@ fn terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Pla
             }
         }
         let after = p.terrain.slot_list();
-        if t["stampSlots"] == true && failed_slots.is_empty() {
-            p.stamps.insert("terrain:slots".into(), after.to_string());
+        if let Some(base) = t["stampSlots"].as_array() {
+            // the slots an op wrote as they are now, the others as the CLI says
+            let wrote = |s: &&Value| rs.iter().zip(t["slots"].as_array().unwrap()).any(|(r, op)| r["ok"] == true && op["slot"] == s["slot"]);
+            let list: Vec<&Value> = base.iter().filter(|s| !wrote(s)).chain(after.as_array().unwrap().iter().filter(wrote)).collect();
+            p.stamps.insert("terrain:slots".into(), json!(list).to_string());
         }
         results.push(json!({"unit": "~slots", "results": rs, "slots": after}));
     } else if t["slots"] == true {
@@ -1705,9 +1714,13 @@ fn terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Pla
                     (p.terrain.read(corner), p.garble.contains(&id))
                 };
                 let f = fp(&vox);
-                upload(base, session, job, &format!("{id}.vox"), if garbled { b"not a .vox at all" } else { &vox });
+                let mut r = json!({"unit": id, "fp": f});
+                if b["have"].as_str() != Some(f.as_str()) {
+                    upload(base, session, job, &format!("{id}.vox"), if garbled { b"not a .vox at all" } else { &vox });
+                    r["blob"] = json!(true);
+                }
                 upload(base, session, job, &format!("{id}.rbxm"), &region_bytes(&vox));
-                results.push(json!({"unit": id, "fp": f}));
+                results.push(r);
             }
             _ => {
                 if let Some(n) = b["uses"].as_array().into_iter().flatten().filter_map(Value::as_u64).find(|n| failed_slots.contains_key(n)) {
@@ -4554,6 +4567,11 @@ fn terrain_add_declares_range() {
         assert_eq!(vox, place.lock().unwrap().terrain.read(corner), "{id}.vox isn't what the copy holds");
         assert!(std::fs::read(dir.join(format!("{id}.rbxm"))).unwrap().starts_with(b"<roblox!"), "{id}.rbxm");
     }
+    // serve dropped the uploads once the CLI had them
+    for job in 1..10 {
+        let got = AGENT.get(&format!("{}/gate/world/blob?job={job}&unit=0_0_0.vox", r.base)).call();
+        assert!(matches!(got, Err(ureq::Error::Status(404, _))), "job {job} still holds its .vox");
+    }
     let slots = std::fs::read_to_string(dir.join("slots.json")).unwrap();
     assert!(slots.contains(r#""slot":2,"material":"Grass""#) && slots.contains(r#""slot":3,"material":"Rock""#), "{slots}");
     let ga = std::fs::read_to_string(wt.join(".gitattributes")).unwrap();
@@ -4677,6 +4695,243 @@ fn terrain_push_into_copy_reads_back_equal() {
     let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b", "--force"]);
     assert_eq!((code, tbox(&v, "0_0_0")["state"].as_str()), (0, Some("pushed")), "{v}");
     assert_eq!(place_b.lock().unwrap().terrain.read([0, 0, 0]), std::fs::read(wt.join("world/terrain/0_0_0.vox")).unwrap());
+}
+
+type SlotTo = Option<(&'static str, &'static str, f64)>;
+
+/// Rewrites `slots.json`: each slot set to `(material, variant, grey)`, or dropped (`None`).
+fn edit_slots(wt: &Path, edits: &[(u8, SlotTo)]) {
+    use gate::world::terrain::{parse_slots, slots_text, Slot};
+    let f = wt.join("world/terrain/slots.json");
+    let mut list = parse_slots(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    for (n, to) in edits {
+        list.retain(|s| s.slot != *n);
+        if let Some((m, v, c)) = to {
+            list.push(Slot { slot: *n, material: m.to_string(), variant: v.to_string(), color: [*c; 3] });
+        }
+    }
+    std::fs::write(f, slots_text(&list)).unwrap();
+}
+
+fn slots_state(v: &Value) -> &str {
+    v["terrain"]["slots"]["state"].as_str().unwrap_or_else(|| panic!("no slot state in {v}"))
+}
+
+/// slots.json is the whole place's: a pull of one box takes what the copy changed and keeps what
+/// main added, refuses a slot both changed, and repairs a file that doesn't read. A push never
+/// resets a slot a box still uses.
+#[test]
+fn terrain_pull_merges_the_slot_table() {
+    let (wt, r, place, _p) = terrain_setup("t-merge", sculpt);
+    let file = wt.join("world/terrain/slots.json");
+    let text = || std::fs::read_to_string(&file).unwrap();
+    // main added slot 12 (merged here, not pushed yet); the copy recoloured slot 2
+    edit_slots(&wt, &[(12, Some(("Asphalt", "Road", 0.1)))]);
+    place.lock().unwrap().terrain.slots.insert(2, json!({"material": "Grass", "variant": "", "color": [0.9, 0.9, 0.9]}));
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "terrain:1_0_0"]);
+    assert_eq!((code, slots_state(&v)), (0, "pulled"), "{v}");
+    assert!(text().contains(r#""slot":12,"material":"Asphalt""#) && text().contains(r#""slot":2,"material":"Grass","variant":"","color":[0.9,0.9,0.9]"#), "{}", text());
+    assert!(v["terrain"]["slots"]["kept"][0].as_str().unwrap().contains("slot 12") && v["warnings"].to_string().contains("ahead of copy a for slot(s) 12"), "{v}");
+    let was = text();
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "terrain:5_0_0"]);
+    assert_eq!((code, text() == was), (0, true), "{v}");
+    let (_, v, _) = cli(&r, &wt, &["world", "status", "terrain"]);
+    assert_eq!(slots_state(&v), "ahead", "{v}");
+
+    // both sides changed slot 3: nothing is written, not the box either
+    edit_slots(&wt, &[(3, Some(("Slate", "", 0.5)))]);
+    {
+        let mut p = place.lock().unwrap();
+        p.terrain.slots.insert(3, json!({"material": "Brick", "variant": "", "color": [0.5, 0.2, 0.1]}));
+        p.terrain.fill([40, 4, 0], [42, 6, 2], 2);
+    }
+    let was = (text(), std::fs::read(wt.join("world/terrain/1_0_0.vox")).unwrap());
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "terrain"]);
+    assert_eq!((code, slots_state(&v), tbox(&v, "1_0_0")["state"].as_str()), (2, "refused", Some("notWritten")), "{v}");
+    assert!(v["terrain"]["slots"]["error"].as_str().unwrap().contains("both changed slot(s) 3"), "{v}");
+    assert_eq!((text(), std::fs::read(wt.join("world/terrain/1_0_0.vox")).unwrap()), was);
+    // the way out it names: the copy's value in the file
+    let line = r#"{"slot":3,"material":"Brick","variant":"","color":[0.5,0.2,0.1]}"#;
+    assert!(v["terrain"]["slots"]["error"].as_str().unwrap().contains(line), "{v}");
+    let t = text();
+    std::fs::write(&file, t.replace(t.lines().find(|l| l.contains("\"slot\":3,")).unwrap().trim().trim_end_matches(','), line)).unwrap();
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "terrain"]);
+    assert_eq!((code, tbox(&v, "1_0_0")["state"].as_str()), (0, Some("pulled")), "{v}");
+
+    // slots.json lost slot 3, which box 0_0_0 uses: neither reset nor pasted, --force or not
+    edit_slots(&wt, &[(3, None), (12, None)]);
+    place.lock().unwrap().terrain.log.clear();
+    for args in [&["world", "push"][..], &["world", "push", "--force"]] {
+        let (code, v, _) = cli(&r, &wt, args);
+        assert_eq!((code, slots_state(&v), tbox(&v, "0_0_0")["state"].as_str()), (2, "refused", Some("refused")), "{v}");
+        assert!(tbox(&v, "0_0_0")["error"].as_str().unwrap().contains("uses slot 3, which world/terrain/slots.json doesn't define"), "{v}");
+    }
+    assert!(place.lock().unwrap().terrain.log.is_empty(), "{:?}", place.lock().unwrap().terrain.log);
+
+    // merge markers: status and push say what to do, and the pull they name works
+    std::fs::write(&file, format!("<<<<<<< HEAD\n{}=======\n>>>>>>> main\n", text())).unwrap();
+    let (code, v, _) = cli(&r, &wt, &["world", "status", "terrain"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate world pull terrain"), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "terrain"]);
+    assert_eq!((code, slots_state(&v)), (0, "pulled"), "{v}");
+    assert!(v["warnings"].to_string().contains("rewrote it from copy a's slot table"), "{v}");
+    let (_, v, _) = cli(&r, &wt, &["world", "status", "terrain"]);
+    assert_eq!(slots_state(&v), "clean", "{v}");
+}
+
+/// The slots a push set are stamped though another one failed: they don't read as the copy's
+/// edits, and the repo's next change of one goes in without --force.
+#[test]
+fn terrain_failed_slot_leaves_the_others_stamped() {
+    let (wt, r, _a, _pa) = terrain_setup("t-slotfail", sculpt);
+    let place_b = Arc::new(Mutex::new(Place::new()));
+    let _pb = Plugin::run(&r.base, &connect(&r, "b", &["world", "terrain"]), place_b.clone());
+    let push = || cli(&r, &wt, &["world", "push", "--copy", "b"]);
+    let (code, v, _) = push();
+    assert_eq!(code, 0, "{v}");
+    edit_slots(&wt, &[(3, Some(("Rock", "", 0.7))), (12, Some(("Asphalt", "Road", 0.1)))]);
+    let (code, v, _) = push();
+    assert_eq!((code, slots_state(&v)), (2, "notApplied"), "{v}");
+    assert!(v["terrain"]["slots"]["error"].as_str().unwrap().contains("slot 12"), "{v}");
+    let (_, v, _) = cli(&r, &wt, &["world", "status", "--copy", "b"]);
+    assert_eq!(slots_state(&v), "ahead", "{v}");
+    edit_slots(&wt, &[(3, Some(("Rock", "", 0.8)))]);
+    place_b.lock().unwrap().terrain.variants.insert("Road".into());
+    let (code, v, _) = push();
+    assert_eq!((code, slots_state(&v)), (0, "pushed"), "{v}");
+    assert_eq!(place_b.lock().unwrap().terrain.slots[&3]["color"], json!([0.8, 0.8, 0.8]));
+}
+
+/// D9 (a): a slot only the copy has isn't the repo's to reset, on no push; one the repo dropped is.
+#[test]
+fn terrain_push_leaves_slots_only_the_copy_has() {
+    let (wt, r, _a, _pa) = terrain_setup("t-foreign", sculpt);
+    let place_b = Arc::new(Mutex::new(Place::new()));
+    place_b.lock().unwrap().terrain.slots.insert(40, json!({"material": "Brick", "variant": "", "color": [0.5, 0.2, 0.1]}));
+    let _pb = Plugin::run(&r.base, &connect(&r, "b", &["world", "terrain"]), place_b.clone());
+    edit_slots(&wt, &[(9, Some(("Sand", "", 0.9)))]);
+    for args in [&["world", "push", "--copy", "b"][..], &["world", "push", "--copy", "b"], &["world", "push", "--copy", "b", "--force"]] {
+        let (code, v, _) = cli(&r, &wt, args);
+        assert_eq!(code, 0, "{v}");
+        assert!(v["terrain"]["slots"]["kept"][0].as_str().unwrap().contains("slot 40"), "{v}");
+    }
+    let (_, v, _) = cli(&r, &wt, &["world", "status", "--copy", "b"]);
+    assert_eq!(slots_state(&v), "copyOnly", "{v}");
+    edit_slots(&wt, &[(9, None)]);
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b"]);
+    assert_eq!((code, slots_state(&v)), (0, "pushed"), "{v}");
+    assert_eq!(place_b.lock().unwrap().terrain.log, ["slot 9", "paste 0_0_0", "paste 1_0_0", "reset 9"]);
+    assert!(place_b.lock().unwrap().terrain.slots.contains_key(&40));
+}
+
+/// Units and terrain in one command: a terrain half that fails leaves the units' report; the
+/// word `terrain` is never a new unit's id; a bad terrain.json stops no unit.
+#[test]
+fn terrain_error_keeps_the_units_report() {
+    let (wt, r, place_a, _pa) = terrain_setup("t-both", |_| {});
+    build_plinth(&mut place_a.lock().unwrap());
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!((code, state_of(&v, "plinth").as_str(), tbox(&v, "0_0_0")["state"].as_str()), (0, "unchanged", Some("unchanged")), "{v}");
+    let place_b = Arc::new(Mutex::new(Place::new()));
+    let _pb = Plugin::run(&r.base, &connect(&r, "b", &["world"]), place_b.clone());
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b"]);
+    assert_eq!((code, v["exitCode"].as_i64(), state_of(&v, "plinth").as_str()), (1, Some(1), "pushed"), "{v}");
+    assert!(v["terrain"]["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
+    for cmd in ["pull", "status"] {
+        let (code, v, _) = cli(&r, &wt, &["world", cmd, "--copy", "b"]);
+        assert_eq!((code, v["units"].as_array().map(Vec::len)), (1, Some(1)), "{v}");
+        assert!(v["terrain"]["error"].is_string(), "{v}");
+    }
+    for args in [&["world", "add", "Workspace.Map.Terrain"][..], &["world", "add", "Workspace.Plinth", "--id", "terrain"]] {
+        let (code, v, _) = cli(&r, &wt, args);
+        assert_eq!(code, 2, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("--id"), "{v}");
+    }
+    let decl = wt.join("world/terrain/terrain.json");
+    std::fs::write(&decl, "<<<<<<< HEAD\n").unwrap();
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "plinth"]);
+    assert_eq!((code, state_of(&v, "plinth").as_str()), (0, "unchanged"), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "terrain"]);
+    assert_eq!(code, 1, "{v}");
+    // a unit an older gate let be called `terrain` keeps the word
+    let units_file = wt.join("world/units.json");
+    let t = std::fs::read_to_string(&units_file).unwrap();
+    std::fs::write(&units_file, t.replace(r#""id":"plinth""#, r#""id":"terrain""#)).unwrap();
+    let (code, v, _) = cli(&r, &wt, &["world", "status", "terrain"]);
+    assert_eq!((code, units(&v)[0]["id"].as_str(), v["terrain"].is_null()), (0, Some("terrain"), true), "{v}");
+    assert!(v["warnings"][0].as_str().unwrap().contains("terrain:<range>"), "{v}");
+}
+
+/// More boxes than one job carries: every job's boxes are written, stamped and pushed, the
+/// slots only once; a box without its files is `missing`, the others still go.
+#[test]
+fn terrain_more_boxes_than_one_job() {
+    let (wt, r, place, _p) = terrain_setup("t-many", sculpt);
+    place.lock().unwrap().terrain.fill([35 * 32, 0, 0], [35 * 32 + 2, 2, 2], 3);
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "terrain:2_0_0..35_0_0"]);
+    assert_eq!((code, v["terrain"]["boxes"].as_array().map(Vec::len), v["warnings"].as_array().map(Vec::len)), (0, Some(34), Some(0)), "{v}");
+    // 36 boxes are declared now. The last is in the second job: its stamp tells the edit apart
+    place.lock().unwrap().terrain.fill([35 * 32, 4, 0], [35 * 32 + 1, 5, 1], 3);
+    let (_, v, _) = cli(&r, &wt, &["world", "status"]);
+    assert_eq!((tbox(&v, "34_0_0")["state"].as_str(), tbox(&v, "35_0_0")["state"].as_str()), (Some("clean"), Some("editedInCopy")), "{v}");
+    std::fs::remove_file(wt.join("world/terrain/34_0_0.rbxm")).unwrap();
+    let place_b = Arc::new(Mutex::new(Place::new()));
+    {
+        // every box of copy b holds something, so every box is pasted; slot 3 differs
+        let mut p = place_b.lock().unwrap();
+        for x in 0..36 {
+            p.terrain.fill([x * 32 + 9, 9, 9], [x * 32 + 10, 10, 10], 2);
+        }
+        p.terrain.slots.remove(&3);
+    }
+    let _pb = Plugin::run(&r.base, &connect(&r, "b", &["world", "terrain"]), place_b.clone());
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b"]);
+    assert_eq!((code, tbox(&v, "34_0_0")["state"].as_str()), (2, Some("missing")), "{v}");
+    let pushed = v["terrain"]["boxes"].as_array().unwrap().iter().filter(|b| b["state"] == "pushed" && b["exact"] == true).count();
+    assert_eq!(pushed, 35, "{v}");
+    let log = place_b.lock().unwrap().terrain.log.clone();
+    assert_eq!((log.len(), log[0].as_str(), log.iter().filter(|l| l.starts_with("slot")).count()), (36, "slot 3", 1), "{log:?}");
+    assert_eq!(place_b.lock().unwrap().terrain.read([35 * 32, 0, 0]), std::fs::read(wt.join("world/terrain/35_0_0.vox")).unwrap());
+}
+
+/// A `.rbxm` that doesn't hold its `.vox`'s voxels (a merge that took each from another side):
+/// the push's read-back says `drift`, and a pull from a copy that holds the `.vox` repairs it.
+/// A box or slot changed while a pull runs isn't stamped, with a warning.
+#[test]
+fn terrain_mismatched_region_drifts_until_a_pull_repairs_it() {
+    let (wt, r, place, _p) = terrain_setup("t-drift", sculpt);
+    let dir = wt.join("world/terrain");
+    let good = std::fs::read(dir.join("0_0_0.rbxm")).unwrap();
+    std::fs::copy(dir.join("1_0_0.rbxm"), dir.join("0_0_0.rbxm")).unwrap();
+    let place_b = Arc::new(Mutex::new(Place::new()));
+    let _pb = Plugin::run(&r.base, &connect(&r, "b", &["world", "terrain"]), place_b.clone());
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b"]);
+    let b = tbox(&v, "0_0_0");
+    assert_eq!((code, b["state"].as_str(), b["exact"].as_bool(), tbox(&v, "1_0_0")["state"].as_str()), (2, Some("drift"), Some(false), Some("pushed")), "{v}");
+    assert!(b["changes"].to_string().contains("slot 3 Rock: 64 -> 0 voxels"), "{v}");
+    let vox = std::fs::read(dir.join("0_0_0.vox")).unwrap();
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "terrain"]);
+    assert_eq!((code, tbox(&v, "0_0_0")["state"].as_str(), tbox(&v, "1_0_0")["state"].as_str()), (0, Some("pulled"), Some("unchanged")), "{v}");
+    assert!(tbox(&v, "0_0_0")["changes"].to_string().contains("didn't match the .vox"), "{v}");
+    assert_eq!((std::fs::read(dir.join("0_0_0.rbxm")).unwrap(), std::fs::read(dir.join("0_0_0.vox")).unwrap()), (good, vox));
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "--copy", "b"]);
+    assert_eq!((code, tbox(&v, "0_0_0")["state"].as_str()), (0, Some("pushed")), "{v}");
+
+    // a person sculpts and changes a slot between the pull's read and its stamps
+    place.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| {
+        p.terrain.fill([40, 4, 0], [42, 6, 2], 2);
+        p.terrain.slots.remove(&2);
+    }));
+    place.lock().unwrap().terrain.fill([50, 4, 0], [52, 6, 2], 2);
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!(code, 0, "{v}");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("terrain box(es) 1_0_0 changed in copy a during the pull") && w.contains("the material slots changed in copy a during the pull"), "{v}");
+    let (_, v, _) = cli(&r, &wt, &["world", "status"]);
+    assert_eq!((tbox(&v, "0_0_0")["state"].as_str(), tbox(&v, "1_0_0")["state"].as_str(), slots_state(&v)), (Some("clean"), Some("editedInCopy"), "editedInCopy"), "{v}");
 }
 
 /// W7-slots, copy side (D9 (a): gate sets the slots the repo changed, each a compare-and-swap):

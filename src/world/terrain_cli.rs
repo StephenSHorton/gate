@@ -2,16 +2,18 @@
 //! for the files). Terrain jobs are world jobs with `units: []` and a `terrain` object, which
 //! serve hands only to a copy's plugin with the feature `terrain` (no protocol bump):
 //!
-//! - `pull`: per box `CopyRegion` serialized (`<box>.rbxm`) and the packed channels
-//!   (`<box>.vox`), both uploaded; with `slots: true` the slot table too (result unit `~slots`).
+//! - `pull`: per box `CopyRegion` serialized (`<box>.rbxm`) and, unless the fingerprint is
+//!   `have` (the file's), the packed channels (`<box>.vox`); with `slots: true` the slot table
+//!   and its stamp too (result unit `~slots`).
 //!   It stamps nothing: once the files are written, an `apply` with `stamp: [{id, corner, fp}]`
 //!   and `slotsStamp` sets the copy's stamps (`terrain:<box>` = the `.vox`'s fingerprint,
 //!   `terrain:slots` = the table as JSON) where the copy still holds them.
 //! - `read`: per box the fingerprint and stamp; the `.vox` is uploaded only when the fingerprint
 //!   isn't `have` (the file's).
 //! - `apply`: slot ops (`{slot, set, expect}`, each a compare-and-swap against what the read saw;
-//!   `set` null resets the slot), which the CLI sends as a job of their own before any box; then
-//!   per box: the region from `<box>.rbxm`, a check that the box still has `expectFp`,
+//!   `set` null resets the slot), which the CLI sends as a job of their own before any box, with
+//!   `stampSlots`: the table to stamp, in which the plugin replaces each slot it wrote by what
+//!   reads back. Then per box: the region from `<box>.rbxm`, a check that the box still has `expectFp`,
 //!   `PasteRegion(region, corner, true)`, the read-back uploaded as `<box>.vox` and stamped. A
 //!   box that uses a slot that failed is never sent (nor written, should one be in the same job).
 //!
@@ -19,7 +21,7 @@
 
 use super::cli::{copy_for, fetch_blob, result_for, results, run_job, Ctx, Out};
 use super::files::World;
-use super::terrain::{box_changes, fp, slot_changes, slot_in, slots_of, slots_text, write_if_changed, BoxId, Files, Range, Slot, Vox, BOXES_PER_JOB};
+use super::terrain::{box_changes, fp, merge_slots, slot_agrees, slot_changes, slot_in, slot_words, slots_of, slots_text, write_if_changed, BoxId, Files, Range, Slot, SlotMerge, Vox, BOXES_PER_JOB};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -61,6 +63,9 @@ fn specs(boxes: &[BoxId], extra: impl Fn(BoxId) -> Value) -> Vec<Value> {
 
 /// Exit code of a terrain report (`{boxes, slots}`), as `cli::exit_of` for units.
 pub fn exit_of(t: &Value) -> i32 {
+    if t["error"].is_string() {
+        return 1;
+    }
     let states: Vec<&str> = t["boxes"].as_array().into_iter().flatten().chain(std::iter::once(&t["slots"])).filter_map(|b| b["state"].as_str()).collect();
     if states.contains(&"failed") {
         1
@@ -88,12 +93,15 @@ pub fn text(t: &Value) -> String {
         }
     }
     let s = &t["slots"];
+    if let Some(e) = t["error"].as_str() {
+        out.push_str(&format!("terrain: {e}\n"));
+    }
     if let Some(state) = s["state"].as_str() {
         out.push_str(&format!("terrain slots: {state}\n"));
         if let Some(e) = s["error"].as_str() {
             out.push_str(&format!("  {e}\n"));
         }
-        for c in s["changes"].as_array().into_iter().flatten().chain(s["plan"].as_array().into_iter().flatten()) {
+        for c in ["changes", "plan", "kept"].iter().flat_map(|k| s[k].as_array().into_iter().flatten()) {
             out.push_str(&format!("  {}\n", c.as_str().unwrap_or("")));
         }
     }
@@ -103,23 +111,63 @@ pub fn text(t: &Value) -> String {
 // ---------------------------------------------------------------------------------------------
 // pull
 
+/// A `.vox`: its bytes, and decoded.
+type VoxFile = (Vec<u8>, Vox);
+
 /// Pulls `boxes` (and the slot table) from `copy` into `files`. Writes only boxes whose `.vox`
-/// changed (and a region `.rbxm` that is missing), and nothing at all when any box failed.
+/// changed and regions (`.rbxm`) that differ from the copy's, and nothing at all when any box
+/// failed or a slot changed on both sides. `slots.json` is merged per slot
+/// ([`merge_slots`]): the copy's changes go in, what only the file changed stays.
 /// Returns `{boxes, slots}` and warnings.
 pub fn pull(port: u16, copy: &str, files: &Files, boxes: &[BoxId]) -> Result<(Value, Vec<String>), String> {
+    /// A box that read: its fingerprint, the slots it uses and the files to write.
     struct Got {
         b: BoxId,
-        vox: Vec<u8>,
-        rbxm: Vec<u8>,
+        fp: String,
+        uses: Vec<u8>,
+        writes: Vec<(std::path::PathBuf, Vec<u8>)>,
     }
+    let mut warnings = vec![];
+    let file_slots = match files.load_slots() {
+        Ok(f) => f,
+        Err(e) => {
+            warnings.push(format!("{e}. This pull rewrote it from copy {copy}'s slot table: a slot only another branch added is not in it, so compare with git diff before you commit"));
+            None
+        }
+    };
+    let unreadable = !warnings.is_empty();
     let mut got: Vec<Got> = vec![];
     let mut out: Vec<Value> = vec![];
-    let mut live_slots: Option<Vec<Slot>> = None;
+    let mut live_slots: Vec<Slot> = vec![];
+    let mut stamped = false;
+    let mut merged = SlotMerge::default();
     let chunks: Vec<&[BoxId]> = if boxes.is_empty() { vec![&[]] } else { boxes.chunks(BOXES_PER_JOB).collect() };
     for (k, chunk) in chunks.into_iter().enumerate() {
         let first = k == 0;
-        let body = json!({"copy": copy, "kind": "pull", "units": [], "terrain": {"boxes": specs(chunk, |_| json!({})), "slots": first}});
+        let mut old: BTreeMap<BoxId, VoxFile> = BTreeMap::new();
+        for b in chunk {
+            // a .vox that doesn't decode counts as none: the pull writes it again
+            if let Some(v) = files.read_vox(*b)? {
+                if let Ok(d) = Vox::decode(&v) {
+                    old.insert(*b, (v, d));
+                }
+            }
+        }
+        let body = json!({"copy": copy, "kind": "pull", "units": [], "terrain": {"boxes": specs(chunk, |b| json!({"have": old.get(&b).map(|(v, _)| fp(v))})), "slots": first}});
         let (job_id, rs) = job(port, &body, chunk, first)?;
+        if first {
+            let r = result_for(&rs, SLOTS).cloned().unwrap_or(Value::Null);
+            if let Some(e) = r["error"].as_str() {
+                return Err(format!("reading copy {copy}'s material slots: {e}"));
+            }
+            live_slots = slots_of(&r["slots"]).map_err(|e| format!("the copy's material slots: {e}; run gate plugin install"))?;
+            let stamp = stamp_of(&r);
+            stamped = stamp.is_some();
+            merged = match &file_slots {
+                Some(f) => merge_slots(f, stamp.as_deref(), &live_slots),
+                None => SlotMerge { table: live_slots.clone(), ..SlotMerge::default() },
+            };
+        }
         for b in chunk {
             let id = b.name();
             let r = result_for(&rs, &id).cloned().unwrap_or(Value::Null);
@@ -127,70 +175,118 @@ pub fn pull(port: u16, copy: &str, files: &Files, boxes: &[BoxId]) -> Result<(Va
                 out.push(json!({"id": id, "state": "failed", "error": e}));
                 continue;
             }
-            let read = fetch_blob(port, job_id, &format!("{id}.vox")).and_then(|v| Vox::decode(&v).map(|_| v)).and_then(|v| {
+            let read = || -> Result<(Option<VoxFile>, Vec<u8>), String> {
+                let vox = if r["blob"] == true {
+                    let v = fetch_blob(port, job_id, &format!("{id}.vox"))?;
+                    let d = Vox::decode(&v)?;
+                    Some((v, d))
+                } else if old.contains_key(b) {
+                    None
+                } else {
+                    return Err("its voxels didn't arrive; pull again".into());
+                };
                 let rbxm = fetch_blob(port, job_id, &format!("{id}.rbxm"))?;
                 if !rbxm.starts_with(b"<roblox") {
-                    return Err(format!("the copy's region for box {id} isn't an rbxm; pull again"));
+                    return Err("its region isn't an rbxm; pull again".into());
                 }
-                Ok((v, rbxm))
-            });
-            match read {
-                Ok((vox, rbxm)) => got.push(Got { b: *b, vox, rbxm }),
-                Err(e) => out.push(json!({"id": id, "state": "failed", "error": format!("box {id} from copy {copy}: {e}")})),
+                Ok((vox, rbxm))
+            };
+            let (vox, rbxm) = match read() {
+                Ok(x) => x,
+                Err(e) => {
+                    out.push(json!({"id": id, "state": "failed", "error": format!("box {id} from copy {copy}: {e}")}));
+                    continue;
+                }
+            };
+            let before = old.get(b);
+            // uploaded only when the fingerprint differs; the bytes decide all the same
+            let vox = vox.filter(|(v, _)| before.is_none_or(|(o, _)| o != v));
+            let (bytes, now) = vox.as_ref().or(before).map(|(v, d)| (v, d)).unwrap();
+            let mut changes = if vox.is_some() { box_changes(*b, before.map(|(_, d)| d), now, &merged.table) } else { vec![] };
+            let (s, new_fp, uses) = (now.stats(), fp(bytes), now.slots_used());
+            let mut writes = vec![];
+            // CopyRegion's bytes are deterministic (W-S4): other bytes hold other voxels, so a
+            // region that came from another commit than its .vox is put right here
+            let old_rbxm = files.read_rbxm(*b)?;
+            let region = old_rbxm.as_deref() != Some(&rbxm[..]);
+            if region && vox.is_none() {
+                changes.push(format!("the region file ({id}.rbxm) {}: written again", if old_rbxm.is_some() { "didn't match the .vox" } else { "was missing" }));
             }
-        }
-        if first {
-            let r = result_for(&rs, super::terrain_cli::SLOTS).cloned().unwrap_or(Value::Null);
-            match r["error"].as_str() {
-                Some(e) => return Err(format!("reading copy {copy}'s material slots: {e}")),
-                None => live_slots = Some(slots_of(&r["slots"]).map_err(|e| format!("the copy's material slots: {e}; run gate plugin install"))?),
+            if region {
+                writes.push((files.rbxm_file(*b), rbxm));
             }
+            if let Some((v, _)) = vox {
+                writes.push((files.vox_file(*b), v));
+            }
+            out.push(json!({
+                "id": id, "state": if writes.is_empty() { "unchanged" } else { "pulled" }, "fp": new_fp, "solid": s.solid, "water": s.water, "changes": changes,
+            }));
+            got.push(Got { b: *b, fp: new_fp, uses, writes });
         }
     }
-    let file_slots = files.load_slots()?;
-    let live_slots = live_slots.unwrap_or_default();
-    let mut writes: Vec<(std::path::PathBuf, Vec<u8>)> = vec![];
-    for g in &got {
-        let old = files.read_vox(g.b)?;
-        let changed = old.as_deref() != Some(&g.vox[..]);
-        let new = Vox::decode(&g.vox)?;
-        let old_v = old.as_deref().and_then(|o| Vox::decode(o).ok());
-        if changed {
-            writes.push((files.vox_file(g.b), g.vox.clone()));
-            writes.push((files.rbxm_file(g.b), g.rbxm.clone()));
-        } else if files.read_rbxm(g.b)?.is_none() {
-            writes.push((files.rbxm_file(g.b), g.rbxm.clone()));
-        }
-        let s = new.stats();
-        out.push(json!({
-            "id": g.b.name(), "state": if changed { "pulled" } else { "unchanged" }, "fp": fp(&g.vox), "solid": s.solid, "water": s.water,
-            "changes": box_changes(g.b, old_v.as_ref(), &new, &live_slots),
-        }));
-    }
-    let slot_words = match &file_slots {
-        Some(f) => slot_changes(f, &live_slots),
-        None => vec![format!("new: {} slot(s)", live_slots.len())],
+    let table_words = match &file_slots {
+        Some(f) => slot_changes(f, &merged.table),
+        None => vec![format!("{}: {} slot(s)", if unreadable { "rewritten" } else { "new" }, merged.table.len())],
     };
-    let slots_changed = file_slots.is_none() || !slot_words.is_empty();
-    let mut slots = json!({"state": if slots_changed { "pulled" } else { "unchanged" }, "count": live_slots.len(), "changes": slot_words});
-    if out.iter().any(|b| b["state"] == "failed") {
+    let slots_changed = file_slots.is_none() || !table_words.is_empty();
+    let old_table = file_slots.clone().unwrap_or_default();
+    let sides = |n: u8| format!("slot {n}: slots.json has {}, copy {copy} has {}", slot_words(slot_in(&old_table, n)), slot_words(slot_in(&live_slots, n)));
+    let mut slots = json!({
+        "state": if slots_changed { "pulled" } else { "unchanged" }, "count": merged.table.len(), "changes": table_words,
+        "kept": merged.kept.iter().map(|n| sides(*n)).collect::<Vec<_>>(),
+    });
+    let failed = out.iter().any(|b| b["state"] == "failed");
+    if failed || !merged.conflicts.is_empty() {
+        let why = if failed { "another box failed" } else { "a material slot changed on both sides" };
         for b in out.iter_mut().filter(|b| b["state"] != "failed") {
             b["state"] = json!("notWritten");
-            b["error"] = json!("read fine, but another box failed, so the pull wrote nothing; fix that and pull again");
+            b["error"] = json!(format!("read fine, but {why}, so the pull wrote nothing; fix that and pull again"));
         }
         slots["state"] = json!("notWritten");
+        if !merged.conflicts.is_empty() {
+            slots["state"] = json!("refused");
+            slots["changes"] = json!(merged.conflicts.iter().map(|n| sides(*n)).collect::<Vec<_>>());
+            slots["error"] = json!(format!(
+                "slots.json and copy {copy} both changed slot(s) {} since the last pull or push. Make the two sides agree, then pull again: {}; or keep the file's by setting it in the copy (Terrain:SetMaterialSlot, ResetMaterialSlot)",
+                numbers(&merged.conflicts),
+                take_copys(&merged.conflicts, &live_slots)
+            ));
+        }
         return Ok((json!({"boxes": out, "slots": slots}), vec![]));
     }
-    for (f, b) in writes {
-        write_if_changed(&f, &b)?;
+    for (f, b) in got.iter().flat_map(|g| &g.writes) {
+        write_if_changed(f, b)?;
     }
     if slots_changed {
-        write_if_changed(&files.slots_file(), slots_text(&live_slots).as_bytes())?;
+        write_if_changed(&files.slots_file(), slots_text(&merged.table).as_bytes())?;
+    }
+    if !merged.kept.is_empty() {
+        let n = numbers(&merged.kept);
+        warnings.push(if stamped {
+            format!("slots.json is ahead of copy {copy} for slot(s) {n} (a merge or checkout), so the pull kept the file's: gate world push sets them in the copy")
+        } else {
+            format!(
+                "copy {copy} was never pulled from or pushed to, so nothing tells which side changed slot(s) {n}; the pull kept slots.json's and gate world push sets them in the copy. If the copy is right instead, {}",
+                take_copys(&merged.kept, &live_slots)
+            )
+        });
+    }
+    // a box that uses a slot slots.json doesn't define can't be pushed anywhere
+    let mut uses: BTreeMap<u8, BoxId> = BTreeMap::new();
+    if unreadable || old_table.iter().any(|s| slot_in(&merged.table, s.slot).is_none()) {
+        uses = files.slots_used(&files.load_decl().map(|d| d.boxes()).unwrap_or_default());
+    }
+    for g in &got {
+        for n in &g.uses {
+            uses.entry(*n).or_insert(g.b);
+        }
+    }
+    for (n, b) in uses.iter().filter(|(n, _)| slot_in(&merged.table, **n).is_none()) {
+        warnings.push(undefined(*n, *b));
     }
     // the files are written: only now does the copy's stamp move, and only where the copy still
     // holds what was pulled (a pull that failed leaves every stamp, so a push still refuses)
-    let mut warnings = vec![];
-    let entries: Vec<Value> = got.iter().map(|g| json!({"id": g.b.name(), "corner": g.b.corner(), "fp": fp(&g.vox)})).collect();
+    let entries: Vec<Value> = got.iter().map(|g| json!({"id": g.b.name(), "corner": g.b.corner(), "fp": g.fp})).collect();
     let chunks: Vec<&[Value]> = if entries.is_empty() { vec![&[]] } else { entries.chunks(BOXES_PER_JOB).collect() };
     for (k, chunk) in chunks.into_iter().enumerate() {
         let mut t = json!({"boxes": [], "stamp": chunk});
@@ -213,6 +309,29 @@ pub fn pull(port: u16, copy: &str, files: &Files, boxes: &[BoxId]) -> Result<(Va
         }
     }
     Ok((json!({"boxes": out, "slots": slots}), warnings))
+}
+
+fn numbers(list: &[u8]) -> String {
+    list.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")
+}
+
+/// How to make `slots.json` hold the copy's value for `list`.
+fn take_copys(list: &[u8], live: &[Slot]) -> String {
+    let each: Vec<String> = list
+        .iter()
+        .map(|n| match slot_in(live, *n) {
+            Some(s) => format!("make slot {n}'s line in slots.json {}", serde_json::to_string(s).unwrap()),
+            None => format!("delete slot {n}'s line from slots.json"),
+        })
+        .collect();
+    each.join(", ")
+}
+
+fn undefined(n: u8, b: BoxId) -> String {
+    format!(
+        "box {} uses slot {n}, which world/terrain/slots.json doesn't define: take slots.json from the commit that has slot {n} (main?), or set the slot in the copy and run gate world pull terrain; until then gate world push refuses the box",
+        b.name()
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -265,30 +384,31 @@ fn read(port: u16, copy: &str, files: &Files, boxes: &[BoxId]) -> Result<(BTreeM
             if let Some(e) = r["error"].as_str() {
                 return Err(format!("reading copy {copy}'s material slots: {e}"));
             }
-            let stamp = r["stamp"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()).and_then(|v| slots_of(&v).ok());
-            slots = Some(LiveSlots { slots: slots_of(&r["slots"]).map_err(|e| format!("the copy's material slots: {e}"))?, stamp });
+            slots = Some(LiveSlots { slots: slots_of(&r["slots"]).map_err(|e| format!("the copy's material slots: {e}"))?, stamp: stamp_of(&r) });
         }
     }
     Ok((lives, slots.unwrap_or(LiveSlots { slots: vec![], stamp: None })))
 }
 
-/// Slot `n` was changed in the copy since the last pull or push (its stamp says otherwise).
-fn slot_edited(l: &LiveSlots, n: u8) -> bool {
-    match &l.stamp {
-        None => false,
-        Some(st) => match (slot_in(st, n), slot_in(&l.slots, n)) {
-            (Some(a), Some(b)) => !a.same(b),
-            (None, None) => false,
-            _ => true,
-        },
-    }
+/// The copy's `terrain:slots` stamp in a `~slots` result.
+fn stamp_of(r: &Value) -> Option<Vec<Slot>> {
+    r["stamp"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()).and_then(|v| slots_of(&v).ok())
 }
 
-fn same_slot(a: Option<&Slot>, b: Option<&Slot>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a.same(b),
-        (None, None) => true,
-        _ => false,
+impl LiveSlots {
+    fn stamped(&self, n: u8) -> Option<&Slot> {
+        self.stamp.as_deref().and_then(|s| slot_in(s, n))
+    }
+
+    /// Slot `n` was changed in the copy since the last pull or push (its stamp says otherwise).
+    fn edited(&self, n: u8) -> bool {
+        self.stamp.is_some() && !slot_agrees(self.stamped(n), slot_in(&self.slots, n))
+    }
+
+    /// Slot `n` is the copy's alone: not in `file`, nor was it at the last pull or push. The
+    /// repo never had it, so a push leaves it (D9 (a)).
+    fn copys_own(&self, file: &[Slot], n: u8) -> bool {
+        slot_in(file, n).is_none() && self.stamped(n).is_none() && slot_in(&self.slots, n).is_some()
     }
 }
 
@@ -343,12 +463,14 @@ pub fn status(port: u16, copy: Option<&str>, files: &Files, boxes: &[BoxId]) -> 
         (None, Some(_)) => json!({"state": "notPulled"}),
         (Some(f), Some(l)) => {
             let changes = slot_changes(f, &l.slots);
-            let edited = (2..=63u8).any(|n| slot_edited(l, n));
-            let state = if changes.is_empty() {
+            let differ: Vec<u8> = (2..=63u8).filter(|n| !slot_agrees(slot_in(f, *n), slot_in(&l.slots, *n))).collect();
+            let state = if differ.is_empty() {
                 "clean"
+            } else if differ.iter().all(|n| l.copys_own(f, *n)) {
+                "copyOnly"
             } else if l.stamp.is_none() {
                 "differs"
-            } else if edited {
+            } else if differ.iter().any(|n| l.edited(*n) && !l.copys_own(f, *n)) {
                 "editedInCopy"
             } else {
                 "ahead"
@@ -366,6 +488,7 @@ pub fn status_words(s: &str) -> &'static str {
         "ahead" => "the file changed (merge, checkout) and the copy didn't: gate world push",
         "editedInCopy" => "edited in the copy since the last pull or push: gate world pull",
         "differs" => "the copy and the file differ: pull what you built, or push the file",
+        "copyOnly" => "the copy has slots that slots.json doesn't (a push leaves them): gate world pull takes them",
         "notPulled" => "no file yet: gate world pull",
         _ => "no copy (gate copy new)",
     }
@@ -378,6 +501,9 @@ pub fn status_text(t: &Value) -> String {
         for c in b["changes"].as_array().into_iter().flatten().take(20) {
             out.push_str(&format!("  {}\n", c.as_str().unwrap_or("")));
         }
+    }
+    if let Some(e) = t["error"].as_str() {
+        out.push_str(&format!("terrain: {e}\n"));
     }
     if let Some(s) = t["slots"]["state"].as_str() {
         out.push_str(&format!("terrain slots: {}\n", status_words(s)));
@@ -400,9 +526,12 @@ struct BoxWork {
     vox: Vec<u8>,
 }
 
-/// Makes `copy`'s boxes and slot table match the files: slots first (each a compare-and-swap),
-/// then each box pasted from its region and read back. A box or slot edited in the copy since
-/// the last pull or push is refused unless `force`; so is a box that uses a slot refused so.
+/// Puts the files' boxes and slots into `copy`: slots first (each a compare-and-swap), then each
+/// box pasted from its region and read back. A box or slot edited in the copy since the last pull
+/// or push is refused unless `force`; so is a box that uses a slot refused so. A slot neither
+/// `slots.json` nor the copy's stamp has is the copy's own and stays (D9 (a)); one that
+/// `slots.json` lacks but a box's `.vox` uses is never reset, and such a box is refused, with
+/// `force` too.
 pub fn push(port: u16, copy: &str, files: &Files, boxes: &[BoxId], dry_run: bool, force: bool) -> Result<(Value, Vec<String>), String> {
     let mut warnings = vec![];
     let ours_slots = files.load_slots()?;
@@ -410,36 +539,69 @@ pub fn push(port: u16, copy: &str, files: &Files, boxes: &[BoxId], dry_run: bool
     // slots
     let mut slot_ops: Vec<Value> = vec![];
     let mut slot_plan: Vec<String> = vec![];
+    let mut kept: Vec<String> = vec![];
     let mut refused_slots: Vec<u8> = vec![];
+    let mut undefined_slots: Vec<(u8, String)> = vec![];
+    // the copy's slot stamp after this push, but for the slots it sets (the plugin puts those in
+    // as they read back): a slot both sides agree on, else what the stamp held, so a refused or
+    // failed slot isn't mistaken for an edit later, nor a set one
+    let mut stamp: Vec<Slot> = vec![];
     match &ours_slots {
         None => warnings.push("world/terrain/slots.json is missing, so the copy's material slots aren't checked: gate world pull terrain first".into()),
         Some(ours) => {
+            let mut used: Option<BTreeMap<u8, BoxId>> = None;
+            let mut blind: Vec<u8> = vec![];
             for n in 2..=63u8 {
                 let (o, l) = (slot_in(ours, n), slot_in(&live_slots.slots, n));
-                if same_slot(o, l) {
+                if slot_agrees(o, l) {
+                    stamp.extend(o.cloned());
                     continue;
                 }
-                let words = slot_changes(&l.cloned().into_iter().collect::<Vec<_>>(), &o.cloned().into_iter().collect::<Vec<_>>());
-                let words = words.first().cloned().unwrap_or_else(|| format!("slot {n}"));
-                if slot_edited(&live_slots, n) && !force {
+                if live_slots.copys_own(ours, n) {
+                    kept.push(format!("slot {n}: {} is only in copy {copy}, left as it is (gate world pull takes it)", slot_words(l)));
+                    continue;
+                }
+                let before = if live_slots.stamp.is_some() { live_slots.stamped(n) } else { l };
+                stamp.extend(before.cloned());
+                let words = format!("slot {n}: {} -> {}", slot_words(l), slot_words(o));
+                if o.is_none() {
+                    if used.is_none() {
+                        used = Some(files.slots_used(&files.load_decl()?.boxes()));
+                    }
+                    if let Some(b) = used.as_ref().and_then(|u| u.get(&n)) {
+                        refused_slots.push(n);
+                        undefined_slots.push((n, undefined(n, *b)));
+                        slot_plan.push(format!("refused {words}: box {} uses it", b.name()));
+                        continue;
+                    }
+                }
+                if live_slots.edited(n) && !force {
                     refused_slots.push(n);
                     slot_plan.push(format!("refused {words}: the copy changed slot {n} since the last pull or push"));
                     continue;
                 }
+                if live_slots.stamp.is_none() && l.is_some() {
+                    blind.push(n);
+                }
                 slot_plan.push(format!("set {words}"));
                 slot_ops.push(json!({"slot": n, "set": slot_value(o), "expect": slot_value(l)}));
+            }
+            if !blind.is_empty() {
+                warnings.push(format!("copy {copy} was never pulled from or pushed to, so gate can't tell whether slot(s) {} were changed there by hand; slots.json wins (the old values are in the plan)", numbers(&blind)));
             }
         }
     }
     let mut slots = json!({
         "state": if !refused_slots.is_empty() { "refused" } else if slot_ops.is_empty() { "unchanged" } else { "planned" },
-        "plan": slot_plan,
+        "plan": slot_plan, "kept": kept,
     });
     if !refused_slots.is_empty() {
-        slots["error"] = json!(format!(
-            "the copy changed slot(s) {} since the last pull or push; pushing would undo that. Pull them first (gate world pull terrain), or --force",
-            refused_slots.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")
-        ));
+        let edited: Vec<u8> = refused_slots.iter().copied().filter(|n| !undefined_slots.iter().any(|(u, _)| u == n)).collect();
+        let mut why: Vec<String> = undefined_slots.into_iter().map(|(_, w)| w).collect();
+        if !edited.is_empty() {
+            why.push(format!("the copy changed slot(s) {} since the last pull or push; pushing would undo that. Pull them first (gate world pull terrain), or --force", numbers(&edited)));
+        }
+        slots["error"] = json!(why.join("; "));
     }
     let names = ours_slots.clone().unwrap_or_default();
     // boxes
@@ -452,6 +614,11 @@ pub fn push(port: u16, copy: &str, files: &Files, boxes: &[BoxId], dry_run: bool
             continue;
         };
         let ours = Vox::decode(&vox).map_err(|e| format!("{}: {e}", files.vox_file(*b).display()))?;
+        let uses = ours.slots_used();
+        if let Some(n) = uses.iter().find(|n| ours_slots.as_ref().is_some_and(|t| slot_in(t, **n).is_none())) {
+            out.push(json!({"id": id, "state": "refused", "error": undefined(*n, *b)}));
+            continue;
+        }
         let l = &lives[b];
         if l.fp == fp(&vox) {
             out.push(json!({"id": id, "state": "unchanged"}));
@@ -465,7 +632,6 @@ pub fn push(port: u16, copy: &str, files: &Files, boxes: &[BoxId], dry_run: bool
                 "box {id} was edited in copy {copy} since its last pull or push; pushing would replace those edits. Pull them first (gate world pull terrain:{id}), or --force")}));
             continue;
         }
-        let uses = ours.slots_used();
         if let Some(n) = uses.iter().find(|n| refused_slots.contains(n)) {
             out.push(json!({"id": id, "state": "refused", "error": format!("box {id} uses slot {n}, which the copy changed since the last pull or push: pull terrain first, or --force")}));
             continue;
@@ -473,14 +639,17 @@ pub fn push(port: u16, copy: &str, files: &Files, boxes: &[BoxId], dry_run: bool
         out.push(json!({"id": id, "state": "planned", "changes": changes}));
         work.push(BoxWork { b: *b, expect_fp: l.fp.clone(), uses, rbxm, vox });
     }
-    if dry_run || (work.is_empty() && slot_ops.is_empty()) {
+    // agreeing slots are stamped too: without that, the next change of one by the repo would read
+    // as the copy's
+    let restamp = ours_slots.is_some() && live_slots.stamp.as_ref().is_none_or(|s| !slot_changes(s, &stamp).is_empty());
+    if dry_run || (work.is_empty() && slot_ops.is_empty() && !restamp) {
         return Ok((json!({"boxes": out, "slots": slots}), warnings));
     }
     // slots first, in their own job, before any box is pasted: a paste writes slot indices
     // whatever the slot holds
     let mut failed_slots: BTreeMap<u8, String> = BTreeMap::new();
-    if !slot_ops.is_empty() {
-        let body = json!({"copy": copy, "kind": "apply", "units": [], "terrain": {"boxes": [], "slots": slot_ops, "stampSlots": refused_slots.is_empty()}});
+    if !slot_ops.is_empty() || restamp {
+        let body = json!({"copy": copy, "kind": "apply", "units": [], "terrain": {"boxes": [], "slots": slot_ops, "stampSlots": stamp}});
         let (_, rs) = job(port, &body, &[], true).map_err(|e| format!("setting the copy's material slots: {e} (no box was written)"))?;
         let r = result_for(&rs, SLOTS).cloned().unwrap_or(Value::Null);
         let results = r["results"].as_array().cloned().unwrap_or_default();
@@ -562,7 +731,7 @@ pub fn push(port: u16, copy: &str, files: &Files, boxes: &[BoxId], dry_run: bool
                 if let (Ok(a), Ok(o)) = (Vox::decode(&after), Vox::decode(vox)) {
                     u["changes"] = json!(box_changes(*b, Some(&o), &a, &names));
                 }
-                u["error"] = json!("after the paste the copy's voxels differ from the .vox (shown under changes): the .rbxm and .vox disagree, or the copy changed meanwhile; pull the box, or take both files from one commit");
+                u["error"] = json!("after the paste the copy's voxels differ from the .vox (shown under changes): the .rbxm and .vox disagree, or the copy changed meanwhile; take both files from one commit, or pull the box from a copy that holds it right (a pull writes both)");
             }
         }
     }

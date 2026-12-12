@@ -42,7 +42,7 @@ do
 	check(buffer.readf32(b, 5 * V + 4 * idx(1, 2, 30)) == 1 and buffer.readf32(b, 5 * V + 4 * idx(1, 2, 29)) == 0, "liquid occupancy plane last, z slowest")
 	check(fingerprint(b) == SAMPLE_FP, "the sample packs to the bytes Rust pins: " .. fingerprint(b))
 
-	-- pull: both blobs uploaded, the stamp set, the slots answered and stamped
+	-- pull: both blobs uploaded and the slots answered; nothing stamped
 	TERRAIN_SLOTS = { [2] = { material = "Grass", variant = "", color = { 0.2, 0.5, 0.1 } }, [7] = { material = "Rock", variant = "", color = { 0.4, 0.4, 0.4 } } }
 	local rs = runWorld("s", 1, { kind = "pull", units = {}, terrain = { boxes = { box }, slots = true } })
 	local function result(id)
@@ -68,6 +68,11 @@ do
 
 	local pulledRegion = UPLOADS["1_0_-1.rbxm"]
 
+	-- a pull of a box the file holds already uploads only the region
+	UPLOADS = {}
+	rs = runWorld("s", 2, { kind = "pull", units = {}, terrain = { boxes = { { id = box.id, corner = box.corner, have = SAMPLE_FP } } } })
+	check(result("1_0_-1").blob == nil and UPLOADS["1_0_-1.vox"] == nil and UPLOADS["1_0_-1.rbxm"] ~= nil, "a pull of a clean box uploads no .vox")
+
 	-- read: no upload when the copy holds the file's fingerprint
 	UPLOADS = {}
 	rs = runWorld("s", 2, { kind = "read", units = {}, terrain = { boxes = { { id = box.id, corner = box.corner, have = SAMPLE_FP } }, slots = true } })
@@ -86,13 +91,14 @@ do
 	TERRAIN_LOG = {}
 	UPLOADS = {}
 	local slotOp = { slot = 9, set = { material = "Sand", variant = "", color = { 0.9, 0.8, 0.5 } }, expect = nil }
-	rs = runWorld("s", 4, { kind = "apply", units = {}, terrain = { boxes = { { id = box.id, corner = box.corner, expectFp = live, uses = { 2, 7, 9 } } }, slots = { slotOp }, stampSlots = true } })
+	rs = runWorld("s", 4, { kind = "apply", units = {}, terrain = { boxes = { { id = box.id, corner = box.corner, expectFp = live, uses = { 2, 7, 9 } } }, slots = { slotOp }, stampSlots = { sl[1] } } })
 	check(result("~slots").results and result("~slots").results[1].ok == true, "the slot is set")
 	check(TERRAIN_LOG[1] == "slot 9" and TERRAIN_LOG[2] == "paste 32,0,-32", "slots before boxes: " .. table.concat(TERRAIN_LOG, "; "))
 	check(result("1_0_-1").written == true and result("1_0_-1").fp == SAMPLE_FP and UPLOADS["1_0_-1.vox"] == buffer.tostring(b), "the paste reads back as the sample " .. tostring(result("1_0_-1").error))
 	check(TERRAIN_VOXELS["42,10,-22"] == nil, "pasteEmptyCells carves what the copy had")
 	check(TERRAIN_VOXELS["64,0,-32"] ~= nil, "a voxel outside the box stays")
 	check(stamps()["terrain:1_0_-1"] == SAMPLE_FP and string.find(stamps()["terrain:slots"], "Sand", 1, true) ~= nil, "apply stamps the box and the slots")
+	check(string.find(stamps()["terrain:slots"], "Grass", 1, true) ~= nil and string.find(stamps()["terrain:slots"], "Rock", 1, true) == nil, "a slot not in stampSlots isn't stamped")
 
 	-- the box changed since the read: nothing written
 	put(0, 20, 0, 3, 1, 0)
@@ -107,12 +113,19 @@ do
 		units = {},
 		terrain = {
 			boxes = { { id = box.id, corner = box.corner, expectFp = now, uses = { 2, 12 } } },
-			slots = { { slot = 12, set = { material = "Asphalt", variant = "Road", color = { 0.1, 0.1, 0.1 } } } },
-			stampSlots = true,
+			slots = {
+				{ slot = 12, set = { material = "Asphalt", variant = "Road", color = { 0.1, 0.1, 0.1 } } },
+				{ slot = 7, set = { material = "Slate", variant = "", color = { 0.5, 0.5, 0.5 } }, expect = TERRAIN_SLOTS[7] },
+			},
+			stampSlots = { sl[1], sl[2] },
 		},
 	})
+	local stamped = stamps()["terrain:slots"]
+	check(result("~slots").results[2].ok == true and string.find(stamped, "Slate", 1, true) ~= nil and string.find(stamped, "Rock", 1, true) == nil, "the slot that was set is stamped though another failed")
+	check(string.find(stamped, "Asphalt", 1, true) == nil and string.find(stamped, "Grass", 1, true) ~= nil, "the failed slot's stamp stays")
+	TERRAIN_LOG = {}
 	check(result("~slots").results[1].ok == false and string.find(result("~slots").results[1].reason, "Road", 1, true) ~= nil, "a missing variant fails the slot")
-	check(string.find(result("1_0_-1").error or "", "uses slot 12", 1, true) ~= nil and #TERRAIN_LOG == 0, "a box using a failed slot isn't pasted")
+	check(string.find(result("1_0_-1").error or "", "uses slot 12", 1, true) ~= nil and fingerprint(TerrainBoxes.read(TERRAIN, box)) == now, "a box using a failed slot isn't pasted")
 	-- a slot changed since the read isn't set
 	TERRAIN_SLOTS[9] = { material = "Mud", variant = "", color = { 0.3, 0.2, 0.1 } }
 	TERRAIN_LOG = {}

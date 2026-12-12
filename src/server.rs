@@ -118,11 +118,12 @@
 //! Terrain boxes in copies (design `world.md` W7, no protocol bump; `world::terrain_cli`):
 //! - `begin` gains `"terrain"` in `features`. `POST /gate/world {copy, kind: "read" | "pull" |
 //!   "apply", units: [], terrain: {boxes: [{id, corner, have?, expectFp?, uses?}], slots?,
-//!   stampSlots?}, blobs?}` queues a world job whose `world` carries `terrain`. Refused (400) with
+//!   stampSlots?: [slot...], stamp?, slotsStamp?}, blobs?}` queues a world job whose `world` carries `terrain`. Refused (400) with
 //!   `place`/`shared`, kind `adopt` or any `units`; 409 for a plugin without `terrain`.
 //! - The plugin answers per box `{unit: <x_y_z>, fp, stamp, blob?, written?, error?}` and for the
-//!   slot table `{unit: "~slots", slots, stamp, results?}`; it uploads `<box>.vox` (and on pull
-//!   `<box>.rbxm`) to `world/blob`, and on apply downloads `<box>.rbxm` from `blobs`.
+//!   slot table `{unit: "~slots", slots, stamp, results?}`; it uploads `<box>.vox` (on read and
+//!   pull only when it isn't `have`; on pull `<box>.rbxm` too) to `world/blob`, and on apply
+//!   downloads `<box>.rbxm` from `blobs`. The CLI's GET of a terrain upload takes it out of serve.
 //!
 //! Protocol 6 adds the shared landed record (`record`, design `world.md` W1):
 //! - `begin` and `scripts` gain `gateAttrs: {name: text}`: a real place's `ServerStorage`
@@ -3013,7 +3014,10 @@ impl Gate {
     /// `GET /gate/world/blob?job=&unit=[&session=]`: with `session` (the plugin, during the job)
     /// ours' rbxm the job carries; without (the CLI, after it) the serialization the plugin
     /// uploaded. Raw bytes.
-    pub fn world_download(&self, url: &str) -> Result<Vec<u8>, (u16, Value)> {
+    ///
+    /// A terrain job's blob is handed out once, then dropped: every `.vox` is 295 KB and the
+    /// last `HISTORY` jobs stay (a box a pull wrote is in the worktree by then).
+    pub fn world_download(&mut self, url: &str) -> Result<Vec<u8>, (u16, Value)> {
         let unit = query(url, "unit").unwrap_or_default();
         let job = query(url, "job").and_then(|j| j.parse::<u64>().ok()).unwrap_or(0);
         let missing = || refuse(404, format!("job {job} holds no unit file for {unit}"));
@@ -3023,6 +3027,9 @@ impl Gate {
                 j.world.as_ref().or(j.files.as_ref()).and_then(|w| w.outgoing.get(&unit)).cloned().ok_or_else(missing)
             }
             None => {
+                if let Some(w) = self.history.get_mut(&job).and_then(|j| j.world.as_mut()).filter(|w| w.spec["terrain"].is_object()) {
+                    return w.incoming.remove(&unit).ok_or_else(missing);
+                }
                 let j = self.find_job(job).ok_or_else(missing)?;
                 j.world.as_ref().or(j.files.as_ref()).and_then(|w| w.incoming.get(&unit)).cloned().ok_or_else(missing)
             }

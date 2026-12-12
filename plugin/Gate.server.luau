@@ -3850,7 +3850,8 @@ end
 -- (and `units` empty) reads or writes boxes of 32x32x32 voxels (128 studs) instead of units:
 --   read:  per box its packed channels' fingerprint and the copy's stamp (`terrain:<box>` in
 --          GateWorld's Stamps); the .vox is uploaded only when the fingerprint isn't `have`.
---   pull:  per box the .vox and CopyRegion's serialization (.rbxm) uploaded. Stamps nothing: the
+--   pull:  per box CopyRegion's serialization (.rbxm) uploaded, and the .vox unless its
+--          fingerprint is `have`. Stamps nothing: the
 --          CLI writes the files first, then an apply with `stamp`/`slotsStamp` stamps what the
 --          copy still holds (a failed pull leaves the stamps, so a push still refuses edits).
 --   apply: slot ops first (each a compare-and-swap against what the read saw), then per box
@@ -3858,7 +3859,9 @@ end
 --          PasteRegion(region, corner, true), the read-back stamped and uploaded. Between the
 --          check and the stamp nothing yields; the job yields between boxes.
 -- `slots: true` (read, pull) answers the slot table as unit "~slots" (its stamp `terrain:slots`
--- is the table as JSON). Never in the real place: terrain lands come later.
+-- is the table as JSON). An apply with slot ops carries `stampSlots`, the table to stamp: each
+-- slot an op wrote goes in as it reads back, so one slot that failed doesn't make the others
+-- look edited in the copy. Never in the real place: terrain lands come later.
 local TerrainBoxes = {}
 TerrainBoxes.VOXELS = 32 * 32 * 32
 TerrainBoxes.CHANNELS = { "SolidMaterialIndex", "SolidOccupancy", "LiquidOccupancy" }
@@ -3951,15 +3954,17 @@ function TerrainBoxes.same(a: any, b: any): boolean
 end
 
 -- A slot op as a compare-and-swap: `expect` (nil: empty) must still hold; then `set` (nil:
--- ResetMaterialSlot). Returns nil when done, else why not.
-function TerrainBoxes.setSlot(t: any, op: any): string?
+-- ResetMaterialSlot). Returns nil when done, else why not, and whether the slot is now what
+-- this op made of it.
+function TerrainBoxes.setSlot(t: any, op: any): (string?, boolean)
 	local n = op.slot
 	if type(n) ~= "number" or n < 2 or n > 63 then
-		return "gate sets only slots 2-63"
+		return "gate sets only slots 2-63", false
 	end
 	local want = if type(op.set) == "table" then op.set else nil
-	if not TerrainBoxes.same(TerrainBoxes.slot(t, n), if type(op.expect) == "table" then op.expect else nil) then
-		return "the copy changed it since gate read it"
+	local expect = if type(op.expect) == "table" then op.expect else nil
+	if not TerrainBoxes.same(TerrainBoxes.slot(t, n), expect) then
+		return "the copy changed it since gate read it", false
 	end
 	local ok, err = pcall(function()
 		if want then
@@ -3969,13 +3974,35 @@ function TerrainBoxes.setSlot(t: any, op: any): string?
 			t:ResetMaterialSlot(n)
 		end
 	end)
+	local now = TerrainBoxes.slot(t, n)
+	local wrote = not TerrainBoxes.same(now, expect)
 	if not ok then
-		return cleanMessage(err)
+		return cleanMessage(err), wrote
 	end
-	if not TerrainBoxes.same(TerrainBoxes.slot(t, n), want) then
-		return "set, but it reads back otherwise (a MaterialVariant missing in this place?)"
+	if not TerrainBoxes.same(now, want) then
+		return "set, but it reads back otherwise (a MaterialVariant missing in this place?)", wrote
 	end
-	return nil
+	return nil, true
+end
+
+-- Stamps the slot table: `base` (a list of slots), with the slots in `wrote` as they are now.
+function TerrainBoxes.stampSlots(t: any, base: { any }, wrote: { [number]: boolean })
+	local list = {}
+	for _, s in base do
+		if not wrote[s.slot] then
+			table.insert(list, s)
+		end
+	end
+	for n in wrote do
+		local s = TerrainBoxes.slot(t, n)
+		if s then
+			table.insert(list, s)
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.slot < b.slot
+	end)
+	setStamp("terrain:slots", HttpService:JSONEncode(list))
 end
 
 -- One box of a terrain job. `st.written` once the box was pasted.
@@ -3996,9 +4023,12 @@ function TerrainBoxes.box(forSession: string, job: number, kind: string, t: any,
 		local bytes = SerializationService:SerializeInstancesAsync({ region })
 		region:Destroy()
 		local fp = fingerprint(vox)
-		upload(forSession, job, id .. ".vox", vox)
+		local differs = fp ~= b.have
+		if differs then
+			upload(forSession, job, id .. ".vox", vox)
+		end
 		upload(forSession, job, id .. ".rbxm", bytes)
-		return { unit = id, fp = fp }
+		return { unit = id, fp = fp, blob = if differs then true else nil }
 	end
 	for _, n in if type(b.uses) == "table" then b.uses else {} do
 		if failedSlots[n] then
@@ -4092,18 +4122,21 @@ function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 		if kind == "apply" and type(spec.slots) == "table" then
 			-- slots before any box: a paste writes slot indices whatever the slot holds
 			local rs = {}
+			local wrote: { [number]: boolean } = {}
 			for k, op in spec.slots do
-				local why = TerrainBoxes.setSlot(t, op)
+				local why, changed = TerrainBoxes.setSlot(t, op)
+				if changed then
+					wrote[op.slot] = true
+				end
 				rs[k] = if why then { ok = false, reason = why } else { ok = true }
 				if why and type(op.slot) == "number" then
 					failedSlots[op.slot] = why
 				end
 			end
-			local after = TerrainBoxes.slots(t)
-			if spec.stampSlots == true and next(failedSlots) == nil then
-				setStamp("terrain:slots", HttpService:JSONEncode(after))
+			if type(spec.stampSlots) == "table" then
+				TerrainBoxes.stampSlots(t, spec.stampSlots, wrote)
 			end
-			table.insert(results, { unit = TerrainBoxes.SLOTS, results = rs, slots = after })
+			table.insert(results, { unit = TerrainBoxes.SLOTS, results = rs, slots = TerrainBoxes.slots(t) })
 		elseif spec.slots == true then
 			local list = TerrainBoxes.slots(t)
 			table.insert(results, { unit = TerrainBoxes.SLOTS, slots = list, stamp = stamps()["terrain:slots"] })

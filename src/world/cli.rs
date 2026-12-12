@@ -184,21 +184,30 @@ struct Picked {
     units: Vec<UnitDecl>,
     boxes: Vec<super::terrain::BoxId>,
     terrain: super::terrain::Files,
+    warnings: Vec<String>,
 }
 
 fn pick_both(world: &World, decls: &[UnitDecl], ids: &[String]) -> Result<Picked, String> {
     let terrain = super::terrain::Files::of(&world.dir);
-    let declared = terrain.load_decl()?.boxes();
+    // the word `terrain` is a unit when one is called that (an older gate could declare it)
+    let unit_named = decls.iter().any(|d| d.id == super::terrain::PREFIX);
+    let select = |id: &String| if unit_named && id == super::terrain::PREFIX { None } else { super::terrain::selector(id) };
+    // read only when the command is about terrain: a bad terrain.json doesn't stop a unit
+    let declared = if ids.is_empty() || ids.iter().any(|id| select(id).is_some()) { terrain.load_decl()?.boxes() } else { vec![] };
+    let mut warnings = vec![];
+    if ids.iter().any(|id| id == super::terrain::PREFIX) && unit_named && terrain.decl_file().is_file() {
+        warnings.push("`terrain` is the unit of that name here: name terrain boxes as terrain:<range> (the ranges are in world/terrain/terrain.json), or name nothing for everything".to_string());
+    }
     if ids.is_empty() {
         if decls.is_empty() && declared.is_empty() {
             return Err("the world declares no units or terrain yet: `gate world add <path>` (e.g. Workspace.Map.Harbor) or `gate world add terrain:<x0_y0_z0>..<x1_y1_z1>` first".into());
         }
-        return Ok(Picked { units: decls.to_vec(), boxes: declared, terrain });
+        return Ok(Picked { units: decls.to_vec(), boxes: declared, terrain, warnings });
     }
     let mut unit_ids = vec![];
     let mut boxes = vec![];
     for id in ids {
-        match super::terrain::selector(id) {
+        match select(id) {
             None => unit_ids.push(id.clone()),
             Some(sel) => match sel? {
                 None if declared.is_empty() => return Err("the world declares no terrain yet: gate world add terrain:<x0_y0_z0>..<x1_y1_z1> first".into()),
@@ -217,7 +226,7 @@ fn pick_both(world: &World, decls: &[UnitDecl], ids: &[String]) -> Result<Picked
     boxes.sort();
     boxes.dedup();
     let units = if unit_ids.is_empty() { vec![] } else { pick(decls, &unit_ids)? };
-    Ok(Picked { units, boxes, terrain })
+    Ok(Picked { units, boxes, terrain, warnings })
 }
 
 /// The exit code of two halves (units, terrain): an error wins, then a refusal.
@@ -226,6 +235,16 @@ fn combine(a: i32, b: i32) -> i32 {
         1
     } else {
         a.max(b)
+    }
+}
+
+/// A terrain half that failed after the units half ran: its error goes beside the units' report
+/// (which says what was already written) instead of replacing it. With no units picked the
+/// command's only answer is the error.
+fn terrain_half(units: bool, r: Result<(Value, Vec<String>), String>) -> Result<(Value, Vec<String>), String> {
+    match r {
+        Err(e) if units => Ok((json!({"error": e, "boxes": [], "slots": {}}), vec![])),
+        r => r,
     }
 }
 
@@ -489,8 +508,9 @@ pub fn pull(ctx: &Ctx, ids: &[String], from_shared: bool) -> Out {
         let mut code = exit_of(&units);
         let mut v = json!({"copy": copy, "units": units});
         let mut ttext = String::new();
+        warnings.extend(p.warnings);
         if !p.boxes.is_empty() {
-            let (t, w) = super::terrain_cli::pull(ctx.port, &copy, &p.terrain, &p.boxes)?;
+            let (t, w) = terrain_half(!p.units.is_empty(), super::terrain_cli::pull(ctx.port, &copy, &p.terrain, &p.boxes))?;
             warnings.extend(w);
             code = combine(code, super::terrain_cli::exit_of(&t));
             ttext = super::terrain_cli::text(&t);
@@ -555,6 +575,9 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>, owned: 
         let id = id.map(String::from).unwrap_or_else(|| id_from_path(path));
         if !valid_unit_id(&id) {
             return Ok(Out::err(1, format!("{id:?} can't be a unit id: 1-40 of a-z, 0-9, _ and -, starting with a letter or digit (--id)")));
+        }
+        if id == super::terrain::PREFIX && !decls.iter().any(|d| d.id == id && d.path == path) {
+            return Ok(Out::err(2, format!("a unit can't be called {id}: gate world commands take that word for the terrain boxes. Pick another with --id (e.g. --id terrain-rocks); nothing was declared")));
         }
         if let Some(d) = decls.iter().find(|d| d.id == id) {
             if d.path != path {
@@ -666,18 +689,20 @@ pub fn push(ctx: &Ctx, ids: &[String], dry_run: bool, force: bool) -> Out {
         } else {
             push_units(ctx, &world, &p.units, &copy, dry_run, force)?
         };
+        let mut warnings = p.warnings;
         if !p.boxes.is_empty() {
-            let (t, w) = super::terrain_cli::push(ctx.port, &copy, &p.terrain, &p.boxes, dry_run, force)?;
+            let (t, w) = terrain_half(!p.units.is_empty(), super::terrain_cli::push(ctx.port, &copy, &p.terrain, &p.boxes, dry_run, force))?;
             out.code = combine(out.code, super::terrain_cli::exit_of(&t));
             out.text.push_str(&super::terrain_cli::text(&t));
-            for x in &w {
-                out.text.push_str(&format!("WARNING: {x}\n"));
-            }
-            if let Some(list) = out.v["warnings"].as_array_mut() {
-                list.extend(w.into_iter().map(Value::from));
-            }
+            warnings.extend(w);
             out.v["terrain"] = t;
             out.v["exitCode"] = json!(out.code);
+        }
+        for x in &warnings {
+            out.text.push_str(&format!("WARNING: {x}\n"));
+        }
+        if let Some(list) = out.v["warnings"].as_array_mut() {
+            list.extend(warnings.into_iter().map(Value::from));
         }
         Ok(out)
     };
@@ -1012,12 +1037,21 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
             }
         }
         let mut v = json!({"copy": copy, "units": units, "exitCode": 0});
+        let mut code = 0;
         if !p.boxes.is_empty() {
-            let t = super::terrain_cli::status(ctx.port, copy.as_deref(), &p.terrain, &p.boxes)?;
+            let (t, _) = terrain_half(!picked.is_empty(), super::terrain_cli::status(ctx.port, copy.as_deref(), &p.terrain, &p.boxes).map(|t| (t, vec![])))?;
+            if t["error"].is_string() {
+                code = 1;
+                v["exitCode"] = json!(1);
+            }
             text.push_str(&super::terrain_cli::status_text(&t));
             v["terrain"] = t;
         }
-        Ok(Out { code: 0, v, text })
+        if !p.warnings.is_empty() {
+            text.push_str(&p.warnings.iter().map(|w| format!("WARNING: {w}\n")).collect::<String>());
+            v["warnings"] = json!(p.warnings);
+        }
+        Ok(Out { code, v, text })
     };
     run().unwrap_or_else(|e| Out::err(1, e))
 }
