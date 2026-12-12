@@ -181,6 +181,14 @@ fn plugin_live_read_and_shared_pull_write_only_ids_under_the_lease() {
     run(&body, "live_read");
 }
 
+/// `gate copy refresh --paths` in a copy (feature refreshPaths): units replaced whole or by
+/// path, subtrees inserted, only units stamped, a copy edit since the read refused.
+#[test]
+fn plugin_refresh_paths_swaps_whole_and_stamps_only_units() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/refresh_paths.luau")).unwrap();
+    run(&body, "refresh_paths");
+}
+
 /// `gate test --copy`: who may run tests, what run mode holds, the edit DataModel unchanged.
 #[test]
 fn plugin_copy_test_fills_only_run_mode_and_only_for_its_own_copy() {

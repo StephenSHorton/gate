@@ -1,0 +1,87 @@
+-- Runs after the plugin (see prelude.luau): gate copy refresh --paths (feature refreshPaths) in
+-- an agent's copy. A refresh apply replaces the marked unit whole, or (byPath) the instance at
+-- the path marked or not, or inserts it at the path; a subtree that isn't a unit (noStamp) is
+-- never stamped; a copy edit since gate's read (expectFp) refuses with nothing changed.
+
+do
+	local WS = game:GetService("Workspace")
+	rawset(game, "PlaceId", 0)
+	IS_COPY, COPY_ID, session = true, "a", "s"
+	game:GetService("CollectionService")._extra.GetTagged = function(_, tag)
+		local out = {}
+		for _, d in game:GetDescendants() do
+			if d:HasTag(tag) then
+				table.insert(out, d)
+			end
+		end
+		return out
+	end
+
+	local unit = make("Folder", "Shelf", WS, nil, { GateUnit = "shelf", GateId = "root" })
+	unit:AddTag("GateUnit")
+	make("Part", "Sign", unit, nil, { GateId = "sign" })
+	local loose = make("Folder", "Loose", WS)
+	make("Part", "Brick", loose)
+	local other = make("Part", "Other", WS)
+
+	-- what the shared place holds: the shelf with a lamp, a loose folder with a stone, a dock
+	local function blob(class, name, attrs, kids)
+		local root = make(class, name, nil, nil, attrs)
+		for _, k in kids do
+			make("Part", k, root)
+		end
+		local text = SERIALIZE_TEXT({ root })
+		root:Destroy()
+		return text
+	end
+	BLOBS.shelf = blob("Folder", "Shelf", { GateUnit = "shelf", GateId = "root" }, { "Sign", "Lamp" })
+	BLOBS["path~2"] = blob("Folder", "Loose", {}, { "Stone" })
+	BLOBS["path~3"] = blob("Folder", "Dock", {}, { "Crate" })
+
+	local function apply(units)
+		UPLOADS = {}
+		return runWorld("s", 1, { kind = "apply", units = units })
+	end
+	local function spec(id, path, extra)
+		local u = { id = id, path = path, refresh = true, blob = true, refs = {}, joints = {} }
+		for k, v in extra or {} do
+			u[k] = v
+		end
+		return u
+	end
+
+	-- a copy edit since gate's read: refused, nothing changed
+	local rs = apply({ spec("shelf", "Workspace.Shelf", { expectFp = "not-it" }) })
+	check(rs[1].error ~= nil and unit.Parent == WS and WS:FindFirstChild("Shelf") == unit, "refresh: expectFp refuses and leaves the unit " .. tostring(rs[1].error))
+
+	rs = apply({
+		spec("shelf", "Workspace.Shelf"),
+		spec("path~2", "Workspace.Loose", { byPath = true, noStamp = true }),
+		spec("path~3", "Workspace.Yard.Dock", { byPath = true, noStamp = true }),
+	})
+	for k = 1, 3 do
+		check(rs[k].error == nil and rs[k].found == true and rs[k].blob == true, "refresh: unit " .. k .. " swapped and serialized " .. tostring(rs[k].error))
+	end
+	local shelf = WS:FindFirstChild("Shelf")
+	check(shelf ~= unit and unit.Parent == nil and shelf and shelf:FindFirstChild("Lamp") ~= nil, "refresh: the marked unit replaced whole")
+	local stamped = stamps()
+	check(stamped.shelf == rs[1].fp, "refresh: the unit is stamped")
+	check(stamped["path~2"] == nil and stamped["path~3"] == nil, "refresh: subtrees that aren't units aren't stamped")
+	local newLoose = WS:FindFirstChild("Loose")
+	check(loose.Parent == nil and newLoose and newLoose:FindFirstChild("Stone") ~= nil and newLoose:GetAttribute("GateUnit") == nil, "refresh: byPath replaced the unmarked subtree, unmarked")
+	local yard = WS:FindFirstChild("Yard")
+	local dock = yard and yard:FindFirstChild("Dock")
+	check(dock ~= nil and dock:FindFirstChild("Crate") ~= nil and yard:GetAttribute("GateFolder") == true, "refresh: inserted at the path, its folder made")
+	check(other.Parent == WS, "refresh: the rest of the copy untouched")
+
+	-- never in the real place
+	IS_COPY, COPY_ID = false, ""
+	rawset(game, "PlaceId", 1)
+	rs = apply({ spec("shelf", "Workspace.Shelf") })
+	check(rs[1].error ~= nil and WS:FindFirstChild("Shelf") == shelf, "refresh: refused outside a copy")
+end
+
+if FAILS > 0 then
+	error(FAILS .. " plugin check(s) failed")
+end
+print("all plugin checks passed")
