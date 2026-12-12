@@ -210,7 +210,31 @@ fn texts(list: &[Value]) -> Vec<String> {
 // scripts inside units (design world.md section 9, roadmap D4 (a))
 
 /// The classes a project delivers as code.
-const SCRIPT_CLASSES: [&str; 3] = ["Script", "LocalScript", "ModuleScript"];
+pub(crate) const SCRIPT_CLASSES: [&str; 3] = ["Script", "LocalScript", "ModuleScript"];
+
+/// How every refusal of a script the project delivers starts (serve's ids answer and the CLI's
+/// own check), so the CLI tells those from refused `GateId`s.
+pub(crate) const CODE_WHY: &str = "code belongs to the project";
+
+/// The `why` of a refused script at `path` that the project delivers from `file`.
+pub(crate) fn code_why(file: &str, path: &str) -> String {
+    format!("{CODE_WHY}: {file} delivers {path} as code, so the unit can't hold it too")
+}
+
+/// The project file that delivers `d`, relative to the project's root.
+fn source_name(code: &crate::project::Desired, d: &crate::project::DInst) -> String {
+    match &d.file {
+        Some(f) => f.strip_prefix(&code.root).unwrap_or(f).to_string_lossy().replace('\\', "/"),
+        None => "the project file".to_string(),
+    }
+}
+
+/// The scripts the project delivers, `{dotted path: source file}`: a pull job carries them, so
+/// serve refuses such a script while it gives ids, before the plugin stamps the copy (a stamp
+/// after a refused pull would bless the copy's edits, and the next push would drop them).
+pub(crate) fn code_paths(code: &crate::project::Desired) -> serde_json::Map<String, Value> {
+    code.insts.iter().filter(|(_, d)| SCRIPT_CLASSES.contains(&d.class.as_str())).map(|(k, d)| (k.join("."), json!(source_name(code, d)))).collect()
+}
 
 /// A script found inside a unit: its full instance path from the service down, its class, and
 /// the project file that also delivers it as code (`None`: the project doesn't).
@@ -240,10 +264,7 @@ pub(crate) fn unit_scripts(tree: &Tree, unit_path: &[String], code: &crate::proj
         }
         names.reverse();
         let path: Vec<String> = prefix.iter().cloned().chain(names).collect();
-        let from = code.insts.get(&path).filter(|d| SCRIPT_CLASSES.contains(&d.class.as_str())).map(|d| match &d.file {
-            Some(f) => f.strip_prefix(&code.root).unwrap_or(f).to_string_lossy().replace('\\', "/"),
-            None => "the project file".to_string(),
-        });
+        let from = code.insts.get(&path).filter(|d| SCRIPT_CLASSES.contains(&d.class.as_str())).map(|d| source_name(code, d));
         out.push(UnitScript { path, class: n.class.clone(), from });
     }
     out
@@ -256,11 +277,18 @@ pub(crate) fn mapped_script_refusals(scripts: &[UnitScript]) -> Vec<Value> {
         .filter_map(|s| {
             let from = s.from.as_deref()?;
             let path = s.path.join(".");
-            Some(json!({"path": path, "class": s.class, "file": from, "why": format!(
-                "code belongs to the project: {from} delivers {path} as code, so the unit can't hold it too"
-            )}))
+            Some(json!({"path": path, "class": s.class, "file": from, "why": code_why(from, &path)}))
         })
         .collect()
+}
+
+/// A unit's error when the project delivers `n` of its scripts. Deleting them from the copy
+/// doesn't last (`gate push` delivers them there again), so the remedy is to part the mapping
+/// and the unit.
+pub(crate) fn script_refusal_error(id: &str, n: usize) -> String {
+    format!(
+        "{n} script(s) in unit {id} are code the project also delivers at the same path; nothing of the unit was written. Code belongs to the project, and gate push puts it back at that path, so deleting it from the copy doesn't last: move the project's mapping out of the unit's path (or the unit away from it), then pull again"
+    )
 }
 
 /// The warning for scripts in unit `id` that the project doesn't deliver (`None`: there are none).
@@ -313,6 +341,9 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
     let mut body = target.clone();
     body["units"] = json!(spec);
     body["bases"] = json!(bases);
+    if let Some(code) = code {
+        body["code"] = Value::Object(code_paths(code));
+    }
     let report = run_job(port, &body)?;
     let job = report["job"].as_u64().unwrap_or(0);
     let rs = results(&report);
@@ -335,8 +366,12 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             out.push(json!({"id": u.id, "state": "missing", "error": why}));
             continue;
         }
-        if let Some(list) = r["refused"].as_array().filter(|l| !l.is_empty()) {
-            out.push(json!({"id": u.id, "state": "refused", "refused": list, "error": format!("{} instance(s) hold an id another instance holds too; nothing was written", list.len())}));
+        // refused while ids were given (so the plugin left the copy's stamp as it was): ids
+        // another instance holds too, or scripts the project delivers (serve's check, below)
+        let plugin_refused = r["refused"].as_array().cloned().unwrap_or_default();
+        let (code_refused, id_refused): (Vec<Value>, Vec<Value>) = plugin_refused.iter().cloned().partition(|e| e["why"].as_str().is_some_and(|w| w.starts_with(CODE_WHY)));
+        if !id_refused.is_empty() {
+            out.push(json!({"id": u.id, "state": "refused", "refused": plugin_refused, "error": format!("{} instance(s) hold an id another instance holds too; nothing was written", id_refused.len())}));
             continue;
         }
         let bytes = match fetch_blob(port, job, &u.id).and_then(|b| Tree::read(&b).map(|t| (b, t)).map_err(|e| format!("{label}'s serialization of {} didn't read: {e}", u.id))) {
@@ -353,18 +388,23 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
                 u.id, tree.without_gid().len(), tree.duplicate_gids().len())}));
             continue;
         }
-        // scripts inside the unit (design 9, D4 (a)): code the project delivers belongs to it
-        if let Some(code) = code {
+        // scripts inside the unit (design 9, D4 (a)): code the project delivers belongs to it.
+        // The entries come from the serialization (class, file); serve's refusal stands even
+        // if this check finds nothing (the plugin didn't stamp, so nothing may be written).
+        let scripts = code.map(|code| {
             let at = r["path"].as_str().and_then(|p| split_path(p).ok()).unwrap_or_else(|| split_path(&u.path).unwrap_or_default());
-            let scripts = unit_scripts(&tree, &at, code);
-            let refused = mapped_script_refusals(&scripts);
-            if !refused.is_empty() {
-                out.push(json!({"id": u.id, "state": "refused", "refused": refused, "error": format!(
-                    "{} script(s) in unit {} are code the project also delivers at the same path; nothing of the unit was written. Code belongs to the project: delete them from the unit in the copy (gate push delivers the project's own), or move them out of the unit's path in the project (or the unit away from them), then pull again",
-                    refused.len(), u.id)}));
-                continue;
-            }
-            warnings.extend(unmapped_scripts_warning(&u.id, &scripts));
+            unit_scripts(&tree, &at, code)
+        });
+        let mut refused = scripts.as_deref().map(mapped_script_refusals).unwrap_or_default();
+        if refused.is_empty() {
+            refused = code_refused;
+        }
+        if !refused.is_empty() {
+            out.push(json!({"id": u.id, "state": "refused", "refused": refused, "error": script_refusal_error(&u.id, refused.len())}));
+            continue;
+        }
+        if let Some(scripts) = &scripts {
+            warnings.extend(unmapped_scripts_warning(&u.id, scripts));
         }
         let old = read_tree(&file)?;
         let changed: Vec<Value> = match &old {
