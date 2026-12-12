@@ -192,6 +192,11 @@
 //!   `gate test --copy` waits (409 `retry`) while the mark is there, so a run can't take the copy
 //!   between two jobs of one command. A serve older than this ignores `hold`; an older CLI
 //!   sends none.
+//! - `gate copy refresh --paths` (no protocol bump, plugin feature `refreshPaths`): its copy
+//!   jobs carry `refresh: true`. Serve refuses one (409) when the copy's plugin lacks the
+//!   feature or the copy plays or runs a multiplayer test (`inUse`), and answers the queued job
+//!   with `refresh: true` (the CLI refuses a serve that doesn't). Apply units carry `refresh`,
+//!   `byPath`, `noStamp`, `expectFp`, `refs`, `joints` (src/world/refresh.rs).
 //!
 //! Owned units (W4a, additive, no protocol bump):
 //! - `begin` gains `"worldLand"` in `features` (a plugin that lands owned units).
@@ -3196,7 +3201,9 @@ impl Gate {
     /// reads and lands units and terrain (kinds `read` and `apply`, W4a), `gate world adopt
     /// --shared` adopts, `gate world pull --from shared` pulls (kind `pull`, with the land
     /// `lease` it holds, plugin feature `pullShared`), and `world::live::read_shared` reads
-    /// (kind `read` with `live: {budget}`, plugin feature `liveRead`).
+    /// (kind `read` with `live: {budget}`, plugin feature `liveRead`). A copy job with
+    /// `refresh: true` is `gate copy refresh --paths`'s (plugin feature `refreshPaths`, never
+    /// while the copy plays; the answer echoes `refresh`).
     fn world_job(&mut self, body: &[u8]) -> (u16, Value) {
         let v: Value = match serde_json::from_slice(body) {
             Ok(v) => v,
@@ -3261,6 +3268,11 @@ impl Gate {
                 return refuse(400, "gate world works in copies only (`copy`): owned units reach the shared place through gate land; other world edits there are made in the shared Studio under Coord claims");
             }
         };
+        // gate copy refresh --paths: its copy jobs say `refresh`, and the plugin must take them
+        let refresh = v.get("refresh") == Some(&json!(true));
+        if refresh && target.copy().is_none() {
+            return refuse(400, "`refresh` goes only with a copy's job (gate copy refresh --paths); the shared place is only read");
+        }
         let Some(s) = self.sessions.get(&target).filter(|s| s.live()) else {
             return match &target {
                 Target::Copy(copy) => retry(format!("copy {copy} has no live Gate plugin: it is booting, or down (gate studio up {copy})")),
@@ -3285,6 +3297,18 @@ impl Gate {
         } else {
             None
         };
+        if let (true, Target::Copy(copy)) = (refresh, &target) {
+            if !s.features.iter().any(|x| x == crate::world::refresh::REFRESH_PATHS_FEATURE) {
+                return refuse(
+                    409,
+                    format!("the Gate plugin in copy {copy} is older than this gate and can't take units from the shared place (gate copy refresh --paths): run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`, and run it again (plain gate copy refresh {copy} works with it)"),
+                );
+            }
+            // as plain refresh: never into a copy someone plays in
+            if let Some(why) = self.studios.as_ref().and_then(|st| st.in_use(copy)) {
+                return (409, json!({"error": format!("copy {copy} is in use: {why}. gate copy refresh --paths changes its edit DataModel, which that play wouldn't see: stop it (EndTest, or start_stop_play), then run it again"), "inUse": true}));
+            }
+        }
         if let Some((f, what)) = newer {
             if !s.features.iter().any(|x| x == f) {
                 return refuse(409, format!("the Gate plugin in {target}'s Studio is older than this gate and {what}: run `gate plugin install` on that PC and restart its Studio, then run it again"));
@@ -3400,7 +3424,11 @@ impl Gate {
             queued_at: SystemTime::now(),
             finished_at: None,
         };
-        let report = job.report();
+        let mut report = job.report();
+        // the CLI of copy refresh --paths checks this serve took `refresh` (an older one ignores it)
+        if refresh {
+            report["refresh"] = json!(true);
+        }
         // one gate world command's jobs keep the copy theirs in between (see `world_release`)
         if let (Target::Copy(copy), Some(hold)) = (&target, v.get("hold").and_then(Value::as_str).filter(|h| !h.is_empty())) {
             self.world_holds.insert(copy.clone(), (hold.to_string(), Instant::now()));

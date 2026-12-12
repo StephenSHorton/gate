@@ -1300,7 +1300,31 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         }
         return r;
     }
-    if kind == "apply" && (u["insertUnit"] == true || u["whole"] == true) {
+    if kind == "apply" && u["refresh"] == true && !shared {
+        // as the plugin (gate copy refresh --paths): the marked unit, or byPath the instance at
+        // the path, replaced whole; nothing there: inserted at the path
+        let file = download(base, session, job, id);
+        let src = file.get_by_ref(file.root_ref()).unwrap().children()[0];
+        let target = if u["byPath"] == true { resolve_path(&p.dom, path) } else { root };
+        let parent = match target {
+            Some(old) => {
+                if let Some(fp) = u["expectFp"].as_str() {
+                    if fingerprint(&serialize(&p.dom, old)) != fp {
+                        return json!({"unit": id, "error": format!("{path} changed in the copy since gate read it; run the command again")});
+                    }
+                }
+                let parent = p.dom.get_by_ref(old).unwrap().parent();
+                p.dom.destroy(old);
+                parent
+            }
+            None => resolve_path(&p.dom, path.rsplit_once('.').unwrap().0).unwrap(),
+        };
+        let new = copy_in(&file, src, &mut p.dom, parent);
+        p.repoint(new, Some(&file));
+        st.written = true;
+        root = Some(new);
+        r["results"] = json!([]);
+    } else if kind == "apply" && (u["insertUnit"] == true || u["whole"] == true) {
         let file = download(base, session, job, id);
         let src = file.get_by_ref(file.root_ref()).unwrap().children()[0];
         let parent = if u["insertUnit"] == true {
@@ -1519,7 +1543,7 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     if shared {
     } else if kind == "read" {
         r["stamp"] = json!(p.stamps.get(id));
-    } else if clean {
+    } else if clean && u["noStamp"] != true {
         p.stamps.insert(id.to_string(), fp);
     }
     let bytes = if p.garble.contains(id) { b"1a
@@ -2655,6 +2679,11 @@ fn sign_color(p: &Mutex<Place>) -> Variant {
 
 /// The shelf built in a copy, added as an owned unit and committed to main.
 fn owned_shelf(home: &Path) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
+    owned_shelf_with(home, &["world"])
+}
+
+/// [`owned_shelf`], the copy's plugin saying `features`.
+fn owned_shelf_with(home: &Path, features: &[&str]) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
     let (repo, project) = land_repo(home, "repo");
     let c = Copies::new(&home.join(".gate"));
     register(&c, "a", Some(&repo));
@@ -2665,7 +2694,7 @@ fn owned_shelf(home: &Path) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
         let g = add_generator(&mut p);
         build_shelf(&mut p, g);
     }
-    let pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    let pa = Plugin::run(&r.base, &connect(&r, "a", features), copy.clone());
     let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Shelf", "--owned"]);
     assert_eq!(code, 0, "{v}");
     git(&repo, &["add", "-A"]);
@@ -6999,19 +7028,24 @@ struct Landed {
     r: Running,
     shared: Arc<Mutex<Place>>,
     attrs: Attrs,
-    _copy: Arc<Mutex<Place>>,
+    copy: Arc<Mutex<Place>>,
 }
 
 fn landed_shelf(name: &str, features: &[&str]) -> Landed {
+    landed_shelf_with(name, features, &["world"])
+}
+
+/// [`landed_shelf`], the copy's plugin saying `copy_features`.
+fn landed_shelf_with(name: &str, features: &[&str], copy_features: &[&str]) -> Landed {
     let home = temp_home(name);
-    let (repo, r, copy, pa) = owned_shelf(&home);
+    let (repo, r, copy, pa) = owned_shelf_with(&home, copy_features);
     let shared = Arc::new(Mutex::new(Place::new()));
     add_generator(&mut shared.lock().unwrap());
     let attrs: Attrs = Arc::default();
     let ps = Plugin::shared(&r.base, &connect_place_with(&r, &attrs, "PC-A", features), shared.clone(), attrs.clone());
     let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
     assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
-    Landed { repo, r, shared, attrs, _copy: copy, _pa: pa, _ps: ps }
+    Landed { repo, r, shared, attrs, copy, _pa: pa, _ps: ps }
 }
 
 impl Landed {
@@ -7290,4 +7324,143 @@ fn world_mirror_tags_a_lands_write_and_commits_a_persons_edit_byte_equal() {
     assert!(get(&r.base, "/gate/events?since=0").to_string().contains("live-changed Shared (1): shelf"));
     // the record never moved: the mirror only reads
     assert_eq!(record(&attrs), rec);
+}
+
+// ---------------------------------------------------------------------------------------------
+// gate copy refresh --paths (roadmap copy-refresh, D18: the live shared place is the source)
+
+const REFRESH_COPY: &[&str] = &["world", "refreshPaths"];
+
+impl Landed {
+    fn refresh(&self, args: &[&str]) -> (i32, Value, String) {
+        let mut a = vec!["copy", "refresh", "a"];
+        a.extend(args);
+        cli(&self.r, &self.repo, &a)
+    }
+
+    /// The copy's serialization of the subtree at `path`.
+    fn copy_bytes(&self, path: &str) -> Vec<u8> {
+        let p = self.copy.lock().unwrap();
+        serialize(&p.dom, p.at(path))
+    }
+}
+
+/// The copy and the shared place each hold a loose part next to the shelf.
+fn add_loose(p: &Mutex<Place>, color: [u8; 3]) {
+    let mut p = p.lock().unwrap();
+    let ws = p.at("Workspace");
+    p.dom.insert(ws, part("Loose", [9.0, 0.0, 0.0], color));
+}
+
+#[test]
+fn copy_refresh_paths_swaps_one_unit_rest_untouched() {
+    let l = landed_shelf_with("refresh-paths-swap", SHARED_FEATURES, REFRESH_COPY);
+    add_loose(&l.copy, [1, 1, 1]);
+    add_loose(&l.shared, [2, 2, 2]);
+    // a person recolours the shelf's sign in the shared Studio, and changes the generator folder
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    {
+        let mut p = l.shared.lock().unwrap();
+        let gens = p.at("ReplicatedStorage.Generators");
+        p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name("Extra"));
+    }
+    let file = l.file();
+    let (loose, gens) = (l.copy_bytes("Workspace.Loose"), l.copy_bytes("ReplicatedStorage.Generators"));
+    let (code, v, text) = l.refresh(&["--paths", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("refreshed")), "{v} {text}");
+    assert_eq!((v["paths"].as_bool(), v["from"].as_str(), units(&v).len()), (Some(true), Some("shared"), 1), "{v}");
+    // the copy's shelf is the shared place's, byte for byte, and stamped as gate's own
+    let shelf = l.copy.lock().unwrap().unit_bytes("shelf");
+    assert_eq!(shelf, l.shared.lock().unwrap().unit_bytes("shelf"), "the copy's shelf isn't the shared one");
+    assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    assert_eq!(l.copy.lock().unwrap().stamps.get("shelf"), Some(&fingerprint(&shelf)), "the refreshed unit isn't stamped");
+    // the rest of the copy is untouched: its own loose part, its generators (not the shared ones)
+    assert_eq!((l.copy_bytes("Workspace.Loose"), l.copy_bytes("ReplicatedStorage.Generators")), (loose, gens), "something besides the shelf changed");
+    // the generator reference still points into the copy
+    let p = l.copy.lock().unwrap();
+    assert_eq!(ref_prop(&p, "Workspace.Shelf", "Generator"), p.at("ReplicatedStorage.Generators.Shelf"));
+    drop(p);
+    // the worktree's file isn't touched, and the warning says how to take it in
+    assert_eq!(l.file(), file);
+    assert!(v["warnings"].to_string().contains("gate world pull shelf"), "{v}");
+    // again: nothing new
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+}
+
+#[test]
+fn copy_refresh_paths_refuses_a_unit_edited_in_the_copy_unless_force() {
+    let l = landed_shelf_with("refresh-paths-dirty", SHARED_FEATURES, REFRESH_COPY);
+    l.copy.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(7, 7, 7)));
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    let u = &units(&v)[0];
+    assert_eq!((code, u["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(u["error"].as_str().unwrap().contains("gate world pull shelf") && u["changes"].to_string().contains("Color"), "{v}");
+    assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(7, 7, 7)), "a refused refresh changed the copy");
+    let (code, v, _) = l.refresh(&["--paths", "shelf", "--force"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("refreshed")), "{v}");
+    assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    // never pulled or pushed in the copy (no stamp): an edit is what differs from the worktree's file
+    l.copy.lock().unwrap().stamps.clear();
+    l.copy.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(8, 8, 8)));
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(40, 50, 60)));
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "an unstamped copy edit was replaced: {v}");
+    assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(8, 8, 8)));
+}
+
+#[test]
+fn copy_refresh_paths_swaps_a_subtree_unstamped_and_never_deletes() {
+    let l = landed_shelf_with("refresh-paths-subtree", SHARED_FEATURES, REFRESH_COPY);
+    {
+        let mut p = l.shared.lock().unwrap();
+        let gens = p.at("ReplicatedStorage.Generators");
+        p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name("Extra"));
+    }
+    add_loose(&l.shared, [2, 2, 2]);
+    let shelf = l.copy.lock().unwrap().unit_bytes("shelf");
+    // a subtree that isn't a unit, and one only the shared place has (inserted)
+    let (code, v, text) = l.refresh(&["--paths", "ReplicatedStorage.Generators,Workspace.Loose"]);
+    assert_eq!(code, 0, "{v} {text}");
+    assert!(units(&v).iter().all(|u| u["state"] == "refreshed" && u["unit"] == false), "{v}");
+    assert!(resolve_path(&l.copy.lock().unwrap().dom, "ReplicatedStorage.Generators.Extra").is_some());
+    assert!(resolve_path(&l.copy.lock().unwrap().dom, "Workspace.Loose").is_some());
+    // never stamped under its key; the shelf's reference into the swapped folder points again
+    assert!(l.copy.lock().unwrap().stamps.keys().all(|k| k == "shelf"), "{:?}", l.copy.lock().unwrap().stamps);
+    let p = l.copy.lock().unwrap();
+    assert_eq!(ref_prop(&p, "Workspace.Shelf", "Generator"), p.at("ReplicatedStorage.Generators.Shelf"), "the shelf's Generator wasn't pointed at the new module");
+    assert_eq!(serialize(&p.dom, p.unit_root("shelf")[0]), shelf);
+    drop(p);
+    // not in the shared place: left in the copy
+    {
+        let mut p = l.copy.lock().unwrap();
+        let ws = p.at("Workspace");
+        p.dom.insert(ws, part("Mine", [0.0, 0.0, 9.0], [3, 3, 3]));
+    }
+    let (code, v, _) = l.refresh(&["--paths", "Workspace.Mine"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("missing")), "{v}");
+    assert!(resolve_path(&l.copy.lock().unwrap().dom, "Workspace.Mine").is_some(), "a refresh deleted from the copy");
+    // inside a unit, and project code: refused before anything runs
+    let (code, v, _) = l.refresh(&["--paths", "Workspace.Shelf.Sign"]);
+    assert!(code == 2 && v["error"].as_str().unwrap().contains("inside unit shelf"), "{v}");
+    let (code, v, _) = l.refresh(&["--paths", "ReplicatedStorage.TS"]);
+    assert!(code == 2 && v["error"].as_str().unwrap().contains("delivers code"), "{v}");
+}
+
+#[test]
+fn copy_refresh_paths_refuses_an_older_copy_plugin_and_no_shared_studio() {
+    // the copy's plugin lacks refreshPaths: refused before the shared place is read
+    let l = landed_shelf("refresh-paths-old-plugin", SHARED_FEATURES);
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
+    drop(l);
+    // no shared Studio connected: refused with words, the copy left as it is
+    let home = temp_home("refresh-paths-no-shared");
+    let (repo, r, copy, _pa) = owned_shelf_with(&home, REFRESH_COPY);
+    let before = copy.lock().unwrap().unit_bytes("shelf");
+    let (code, v, _) = cli(&r, &repo, &["copy", "refresh", "a", "--paths", "shelf"]);
+    let e = v["error"].as_str().unwrap_or("");
+    assert!(code == 1 && e.contains("can't read place 1 live") && e.contains("no cloud fallback"), "{v}");
+    assert_eq!(copy.lock().unwrap().unit_bytes("shelf"), before);
 }

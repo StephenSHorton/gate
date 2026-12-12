@@ -83,6 +83,18 @@ pub(crate) fn run_job(port: u16, body: &Value) -> Result<Value, JobError> {
     wait_job(port, body, queued).map_err(|error| JobError { error, may_have_run: true })
 }
 
+/// [`run_job`] for a job whose serve must say `mark: true` when it queues it (a field an older
+/// serve would ignore); `older` is the refusal when it doesn't, and nothing was run then only if
+/// the job was refused, so callers send such a job first and harmlessly (a read).
+pub(crate) fn run_job_marked(port: u16, body: &Value, mark: &str, older: &str) -> Result<Value, JobError> {
+    let queued = queue_job(port, body)?;
+    if queued[mark] != true {
+        let _ = wait_job(port, body, queued);
+        return Err(JobError { error: older.to_string(), may_have_run: true });
+    }
+    wait_job(port, body, queued).map_err(|error| JobError { error, may_have_run: true })
+}
+
 /// This run's token on its copy jobs (`hold`): serve keeps the copy in this command from one of
 /// its jobs to the next, so `gate test --copy` can't start in between (see [`release_holds`]).
 fn hold_token() -> &'static str {
@@ -348,7 +360,7 @@ pub(crate) fn code_why(file: &str, path: &str) -> String {
 }
 
 /// The project file that delivers `d`, relative to the project's root.
-fn source_name(code: &crate::project::Desired, d: &crate::project::DInst) -> String {
+pub(crate) fn source_name(code: &crate::project::Desired, d: &crate::project::DInst) -> String {
     match &d.file {
         Some(f) => f.strip_prefix(&code.root).unwrap_or(f).to_string_lossy().replace('\\', "/"),
         None => "the project file".to_string(),
@@ -640,7 +652,7 @@ struct PullWrite {
     joints: Vec<super::files::Joint>,
 }
 
-fn exit_of(units: &[Value]) -> i32 {
+pub(crate) fn exit_of(units: &[Value]) -> i32 {
     if units.iter().any(|u| u["state"] == "failed") {
         1
     } else if units.iter().any(|u| matches!(u["state"].as_str(), Some("missing" | "refused" | "drift" | "notApplied"))) {
@@ -650,7 +662,7 @@ fn exit_of(units: &[Value]) -> i32 {
     }
 }
 
-fn units_text(verb: &str, units: &[Value], warnings: &[String]) -> String {
+pub(crate) fn units_text(verb: &str, units: &[Value], warnings: &[String]) -> String {
     let mut t = String::new();
     for u in units {
         let id = u["id"].as_str().unwrap_or("?");
