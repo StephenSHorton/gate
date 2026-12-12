@@ -129,7 +129,7 @@ pub fn bar_text(file_name: &str, scene: &Scene) -> (String, Option<String>) {
     let other = scene.approximations.len() - boxes;
     let mut parts = vec![];
     if boxes > 0 {
-        parts.push(format!("{boxes} part{} drawn as boxes until meshes are supported", if boxes == 1 { "" } else { "s" }));
+        parts.push(format!("{boxes} part{} until meshes are supported", if boxes == 1 { " drawn as a box" } else { "s drawn as boxes" }));
     }
     if other > 0 {
         parts.push(format!("{other} other approximation{}", if other == 1 { "" } else { "s" }));
@@ -1090,10 +1090,13 @@ mod tests {
         let s = scene();
         let (summary, approx) = bar_text("harbor.rbxm", &s);
         assert_eq!(summary, "harbor.rbxm   model, 5 instances, 3 parts, 3 drawn");
-        assert_eq!(approx.as_deref(), Some("1 part drawn as boxes until meshes are supported; 1 other approximation"));
+        assert_eq!(approx.as_deref(), Some("1 part drawn as a box until meshes are supported; 1 other approximation"));
         let mut exact = s.clone();
         exact.approximations.clear();
         assert_eq!(bar_text("a.rbxm", &exact).1, None);
+        let mut two = s.clone();
+        two.approximations = vec![s.approximations[0].clone(); 2];
+        assert_eq!(bar_text("a.rbxm", &two).1.as_deref(), Some("2 parts drawn as boxes until meshes are supported"));
     }
 
     #[test]
@@ -1218,6 +1221,8 @@ mod tests {
         st: UiState,
         held: HashSet<KeyCode>,
         texts: Vec<(String, egui::Rect)>,
+        /// What the frames asked egui-winit to put on the clipboard (nothing does, here).
+        copied: Vec<String>,
     }
 
     impl Panels {
@@ -1225,7 +1230,7 @@ mod tests {
             let ctx = egui::Context::default();
             style(&ctx);
             let app = App::new(content, AdapterPref::Software, None);
-            let mut p = Panels { ctx, content: app.content, st: app.ui, held: HashSet::new(), texts: vec![] };
+            let mut p = Panels { ctx, content: app.content, st: app.ui, held: HashSet::new(), texts: vec![], copied: vec![] };
             p.frame(vec![]);
             p.frame(vec![]);
             p
@@ -1241,13 +1246,30 @@ mod tests {
             }
             let mut full = ui(&self.ctx, input((1280, 800), events), &self.content, &mut self.st);
             full.textures_delta.clear();
+            self.copied.extend(full.platform_output.commands.iter().filter_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            }));
             share_keys(&self.ctx, &mut self.held);
             self.texts.clear();
             full.shapes.iter().for_each(|c| texts(&c.shape, c.clip_rect, &mut self.texts));
         }
 
         fn click_at(&mut self, pos: egui::Pos2) {
-            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.press_at(pos, egui::PointerButton::Primary);
+        }
+
+        /// Right-clicks `text`, then the menu's `item`; what that copied.
+        fn copy(&mut self, text: &str, item: &str) -> Vec<String> {
+            let pos = self.at(text).unwrap_or_else(|| panic!("no {text:?} in {:?}", self.texts));
+            self.press_at(pos, egui::PointerButton::Secondary);
+            self.click(item);
+            assert!(self.at(item).is_none(), "the menu closes");
+            std::mem::take(&mut self.copied)
+        }
+
+        fn press_at(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
+            let button = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
             self.frame(vec![egui::Event::PointerMoved(pos)]);
             self.frame(vec![button(true)]);
             self.frame(vec![button(false)]);
@@ -1334,7 +1356,7 @@ mod tests {
     #[test]
     fn window_approximations_open_from_the_bar_and_select() {
         let mut p = Panels::new(crane());
-        let count = "1 part drawn as boxes until meshes are supported";
+        let count = "1 part drawn as a box until meshes are supported";
         assert!(p.at("Approximations").is_none());
         p.click(count);
         assert!(p.at("Approximations").is_some());
@@ -1342,6 +1364,27 @@ mod tests {
         assert_eq!(p.selected(), Some("Harbor.Hook"));
         p.click(count);
         assert!(p.at("Approximations").is_none());
+    }
+
+    /// Read from egui's output: the PC's clipboard isn't touched.
+    #[test]
+    fn window_right_click_copies_the_whole_value() {
+        let mut p = Panels::new(crane());
+        assert_eq!(p.copy("Dock", "Copy path"), ["Harbor.Dock"]);
+        assert_eq!(p.selected(), None, "a right-click selects nothing");
+        p.click("Hook");
+        assert_eq!(p.copy("CFrame", "Copy value"), ["305, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1"], "on the name");
+        assert_eq!(p.copy("200, 60, 40", "Copy value"), ["200, 60, 40"], "on the value");
+        assert_eq!(p.copy("Weight", "Copy value"), ["5.5"]);
+        assert_eq!(p.copy("Solid", "Copy value"), ["Solid"]);
+        assert_eq!(p.copy("Harbor.Hook", "Copy value"), ["Harbor.Hook"]);
+        assert_eq!(p.selected(), Some("Harbor.Hook"));
+        // Paste, as egui-winit hands it over.
+        p.click("Search");
+        p.frame(vec![egui::Event::Paste("plank 12".into())]);
+        p.frame(vec![]);
+        assert_eq!(p.st.explorer.query, "plank 12");
+        assert!(p.row("Plank 12"));
     }
 
     #[test]

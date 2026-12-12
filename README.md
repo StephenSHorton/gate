@@ -198,7 +198,7 @@ gate view place.rbxl --select Workspace.Map.Harbor       # select and frame one 
 
 The camera moves as in Studio: hold the right button to look around, WASD and Q/E to fly (Shift: slower), the middle button to pan, the wheel to move in and out, click a part and press `F` to go to it. Dragging with the left button orbits.
 
-On the left is the file's tree, with a search by name or class; on the right, the selected instance's properties, attributes and tags (a click on a reference goes to it). Selecting in the tree and in the picture is the same thing. `Explorer` and `Properties` in the top bar hide and show them, and a click on the line that counts what is drawn approximately lists those parts.
+On the left is the file's tree, with a search by name or class; on the right, the selected instance's properties, attributes and tags (a click on a reference goes to it). Selecting in the tree and in the picture is the same thing. Right-click a value to copy it, or a row of the tree to copy its path. `Explorer` and `Properties` in the top bar hide and show them, and a click on the line that counts what is drawn approximately lists those parts.
 
 **Double-click** needs one step, once per user (no admin):
 

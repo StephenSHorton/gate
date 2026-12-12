@@ -13,6 +13,8 @@ const MAX_LINES: usize = 6;
 pub struct Prop {
     pub name: String,
     pub value: String,
+    /// All of the value, to copy; None for an empty or a binary one.
+    pub copy: Option<String>,
     /// A colour's sample.
     pub color: Option<[u8; 3]>,
     /// The instance a reference points at.
@@ -38,7 +40,7 @@ pub fn details(dom: &WeakDom, id: Ref) -> Option<Details> {
     for (name, v) in &inst.properties {
         match v {
             Variant::Attributes(a) => d.attributes.extend(attributes(dom, a)),
-            Variant::Tags(t) => d.tags.extend(t.iter().map(one_line)),
+            Variant::Tags(t) => d.tags.extend(t.iter().map(str::to_string)),
             _ => d.props.push(prop(dom, class, name.as_str(), v)),
         }
     }
@@ -67,11 +69,12 @@ fn prop(dom: &WeakDom, class: &str, name: &str, v: &Variant) -> Prop {
         Variant::Content(c) => c.as_object(),
         _ => None,
     };
-    let value = match v {
+    let text = |exact| match v {
         Variant::Enum(e) => enum_name(enum_of(class, name), e.to_u32()),
-        _ => format(dom, v),
+        _ => format(dom, v, exact),
     };
-    Prop { name: one_line(name), value: shorten(&value), color, target: target.filter(|r| dom.get_by_ref(*r).is_some()) }
+    let copy = (!is_binary(v)).then(|| text(true)).filter(|t| !t.is_empty());
+    Prop { name: one_line(name), value: shorten(&text(false)), copy, color, target: target.filter(|r| dom.get_by_ref(*r).is_some()) }
 }
 
 /// An instance's dot path from the file's root, as [`crate::scene::Draw::path`].
@@ -124,8 +127,17 @@ fn enum_name(ty: Option<&str>, value: u32) -> String {
     name.map_or_else(|| value.to_string(), str::to_string)
 }
 
+/// A number as it is shown, or exactly, to copy.
+fn num(x: f32, exact: bool) -> String {
+    if exact {
+        x.to_string()
+    } else {
+        short_num(x.into())
+    }
+}
+
 /// Three decimals, as Studio shows; more for what that would round to 0.
-fn num(x: f64) -> String {
+fn short_num(x: f64) -> String {
     if x.is_nan() {
         return "nan".into();
     }
@@ -140,20 +152,20 @@ fn num(x: f64) -> String {
     if s == "-0" { "0" } else { s }.into()
 }
 
-fn nums(v: impl IntoIterator<Item = f32>) -> String {
-    v.into_iter().map(|x| num(x.into())).collect::<Vec<_>>().join(", ")
+fn nums(v: impl IntoIterator<Item = f32>, exact: bool) -> String {
+    v.into_iter().map(|x| num(x, exact)).collect::<Vec<_>>().join(", ")
 }
 
-fn v2(v: &Vector2) -> String {
-    nums([v.x, v.y])
+fn v2(v: &Vector2, exact: bool) -> String {
+    nums([v.x, v.y], exact)
 }
 
-fn v3(v: &Vector3) -> String {
-    nums([v.x, v.y, v.z])
+fn v3(v: &Vector3, exact: bool) -> String {
+    nums([v.x, v.y, v.z], exact)
 }
 
-fn udim(u: &UDim) -> String {
-    format!("{{{}, {}}}", num(u.scale.into()), u.offset)
+fn udim(u: &UDim, exact: bool) -> String {
+    format!("{{{}, {}}}", num(u.scale, exact), u.offset)
 }
 
 fn rgb(c: &Color3) -> [u8; 3] {
@@ -176,8 +188,13 @@ fn orientation(cf: &CFrame) -> [f32; 3] {
     [x, y, z].map(f32::to_degrees)
 }
 
-fn cframe(cf: &CFrame) -> String {
-    format!("{}\nturned {}", v3(&cf.position), nums(orientation(cf)))
+fn cframe(cf: &CFrame, exact: bool) -> String {
+    let o = &cf.orientation;
+    if exact {
+        // What `CFrame.new` takes: the position, then the rotation's rows.
+        return [&cf.position, &o.x, &o.y, &o.z].map(|v| v3(v, true)).join(", ");
+    }
+    format!("{}\nturned {}", v3(&cf.position, false), nums(orientation(cf), false))
 }
 
 fn set(items: &[(bool, &str)]) -> String {
@@ -196,7 +213,22 @@ fn reference(dom: &WeakDom, r: Ref) -> String {
     path_of(dom, r).unwrap_or_else(|| "not in this file".into())
 }
 
-fn format(dom: &WeakDom, v: &Variant) -> String {
+/// Bytes that are text.
+fn readable(b: &[u8]) -> Option<&str> {
+    std::str::from_utf8(b).ok().filter(|s| !s.chars().any(|c| c.is_control() && !c.is_whitespace()))
+}
+
+/// Values shown only as a size.
+fn is_binary(v: &Variant) -> bool {
+    match v {
+        Variant::BinaryString(b) => readable(b.as_ref()).is_none(),
+        Variant::SharedString(_) | Variant::NetAssetRef(_) | Variant::MaterialColors(_) => true,
+        _ => false,
+    }
+}
+
+/// A value as text: rounded as Studio shows it, or exactly.
+fn format(dom: &WeakDom, v: &Variant, exact: bool) -> String {
     match v {
         Variant::Axes(a) => set(&[(a.contains(Axes::X), "X"), (a.contains(Axes::Y), "Y"), (a.contains(Axes::Z), "Z")]),
         Variant::Faces(f) => set(&[
@@ -208,17 +240,14 @@ fn format(dom: &WeakDom, v: &Variant) -> String {
             (f.contains(Faces::BACK), "Back"),
         ]),
         Variant::Bool(b) => b.to_string(),
-        Variant::Float32(x) => num((*x).into()),
-        Variant::Float64(x) => num(*x),
+        Variant::Float32(x) => num(*x, exact),
+        Variant::Float64(x) => if exact { x.to_string() } else { short_num(*x) },
         Variant::Int32(x) => x.to_string(),
         Variant::Int64(x) => x.to_string(),
         Variant::String(s) => s.clone(),
         Variant::BinaryString(b) => {
             let b: &[u8] = b.as_ref();
-            match std::str::from_utf8(b) {
-                Ok(s) if !s.chars().any(|c| c.is_control() && !c.is_whitespace()) => s.into(),
-                _ => bytes("data", b.len()),
-            }
+            readable(b).map_or_else(|| bytes("data", b.len()), str::to_string)
         }
         Variant::SharedString(s) => bytes("data", s.data().len()),
         Variant::NetAssetRef(s) => bytes("data", s.data().len()),
@@ -228,27 +257,27 @@ fn format(dom: &WeakDom, v: &Variant) -> String {
         Variant::BrickColor(b) => b.to_string(),
         Variant::Color3(c) => rgb(c).map(|x| x.to_string()).join(", "),
         Variant::Color3uint8(c) => [c.r, c.g, c.b].map(|x| x.to_string()).join(", "),
-        Variant::Vector2(v) => v2(v),
+        Variant::Vector2(v) => v2(v, exact),
         Variant::Vector2int16(v) => format!("{}, {}", v.x, v.y),
-        Variant::Vector3(v) => v3(v),
+        Variant::Vector3(v) => v3(v, exact),
         Variant::Vector3int16(v) => format!("{}, {}, {}", v.x, v.y, v.z),
-        Variant::CFrame(c) | Variant::OptionalCFrame(Some(c)) => cframe(c),
+        Variant::CFrame(c) | Variant::OptionalCFrame(Some(c)) => cframe(c, exact),
         Variant::OptionalCFrame(None) => "none".into(),
-        Variant::UDim(u) => udim(u),
-        Variant::UDim2(u) => format!("{}, {}", udim(&u.x), udim(&u.y)),
-        Variant::Rect(r) => format!("{} to {}", v2(&r.min), v2(&r.max)),
-        Variant::Ray(r) => format!("{} toward {}", v3(&r.origin), v3(&r.direction)),
-        Variant::Region3(r) => format!("{} to {}", v3(&r.min), v3(&r.max)),
+        Variant::UDim(u) => udim(u, exact),
+        Variant::UDim2(u) => format!("{}, {}", udim(&u.x, exact), udim(&u.y, exact)),
+        Variant::Rect(r) => format!("{} to {}", v2(&r.min, exact), v2(&r.max, exact)),
+        Variant::Ray(r) => format!("{} toward {}", v3(&r.origin, exact), v3(&r.direction, exact)),
+        Variant::Region3(r) => format!("{} to {}", v3(&r.min, exact), v3(&r.max, exact)),
         Variant::Region3int16(r) => format!("{}, {}, {} to {}, {}, {}", r.min.x, r.min.y, r.min.z, r.max.x, r.max.y, r.max.z),
-        Variant::NumberRange(r) => format!("{} to {}", num(r.min.into()), num(r.max.into())),
+        Variant::NumberRange(r) => format!("{} to {}", num(r.min, exact), num(r.max, exact)),
         Variant::NumberSequence(s) => {
             let at = |k: &rbx_dom_weak::types::NumberSequenceKeypoint| {
-                let spread = if k.envelope == 0.0 { String::new() } else { format!(" ± {}", num(k.envelope.into())) };
-                format!("{}: {}{spread}", num(k.time.into()), num(k.value.into()))
+                let spread = if k.envelope == 0.0 { String::new() } else { format!(" ± {}", num(k.envelope, exact)) };
+                format!("{}: {}{spread}", num(k.time, exact), num(k.value, exact))
             };
             s.keypoints.iter().map(at).collect::<Vec<_>>().join("\n")
         }
-        Variant::ColorSequence(s) => s.keypoints.iter().map(|k| format!("{}: {}", num(k.time.into()), rgb(&k.color).map(|x| x.to_string()).join(", "))).collect::<Vec<_>>().join("\n"),
+        Variant::ColorSequence(s) => s.keypoints.iter().map(|k| format!("{}: {}", num(k.time, exact), rgb(&k.color).map(|x| x.to_string()).join(", "))).collect::<Vec<_>>().join("\n"),
         Variant::PhysicalProperties(PhysicalProperties::Default) => "default".into(),
         Variant::PhysicalProperties(PhysicalProperties::Custom(p)) => [
             ("density", p.density()),
@@ -258,7 +287,7 @@ fn format(dom: &WeakDom, v: &Variant) -> String {
             ("elasticity weight", p.elasticity_weight()),
             ("acoustic absorption", p.acoustic_absorption()),
         ]
-        .map(|(k, x)| format!("{k} {}", num(x.into())))
+        .map(|(k, x)| format!("{k} {}", num(x, exact)))
         .join("\n"),
         Variant::Font(f) => format!("{}, {:?}, {:?}", f.family, f.weight, f.style),
         Variant::ContentId(c) => c.as_str().into(),
@@ -287,7 +316,26 @@ mod tests {
     use rbx_dom_weak::InstanceBuilder;
 
     fn text(v: impl Into<Variant>) -> String {
-        shorten(&format(&WeakDom::new(InstanceBuilder::new("DataModel")), &v.into()))
+        shorten(&format(&WeakDom::new(InstanceBuilder::new("DataModel")), &v.into(), false))
+    }
+
+    #[test]
+    fn props_copy_is_the_whole_value() {
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let copy = |v: Variant| prop(&dom, "Part", "Any", &v).copy;
+        let is = |v: Variant, want: &str| assert_eq!(copy(v).as_deref(), Some(want));
+        is(0.1f32.into(), "0.1");
+        is(1.234567f32.into(), "1.234567");
+        is(0.00001f32.into(), "0.00001");
+        is(1.23456789012f64.into(), "1.23456789012");
+        is(Vector3::new(1.23456, 2.0, -3.5).into(), "1.23456, 2, -3.5");
+        is(CFrame::new(Vector3::new(1.23456, 2.0, 3.0), Matrix3::identity()).into(), "1.23456, 2, 3, 1, 0, 0, 0, 1, 0, 0, 0, 1");
+        let long = "é\n".repeat(5000);
+        is(long.as_str().into(), &long);
+        is(BinaryString::from(b"plain".to_vec()).into(), "plain");
+        assert_eq!(copy(BinaryString::from(vec![0u8, 1]).into()), None);
+        assert_eq!(copy(SharedString::new(vec![7; 9]).into()), None);
+        assert_eq!(copy("".into()), None);
     }
 
     #[test]

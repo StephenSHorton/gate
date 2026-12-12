@@ -14,7 +14,7 @@ use rbx_dom_weak::types::Ref;
 use rbx_dom_weak::{Instance, WeakDom};
 
 use crate::load::Loaded;
-use crate::props::{details, one_line, Details, Prop};
+use crate::props::{details, one_line, path_of, Details, Prop};
 use crate::scene::{Approximation, Bounds, Scene, SceneRefs};
 
 /// `Node::parent` of the file's roots.
@@ -419,9 +419,10 @@ pub fn tree(ui: &mut egui::Ui, o: &Objects, scene: &Scene, ex: &mut Explorer) {
             let selected = ex.selected.as_ref().is_some_and(|s| s.node == *node);
             if selected {
                 ui.painter().rect_filled(rect, 2.0, v.selection.bg_fill);
-            } else if r.hovered() {
+            } else if r.hovered() || r.context_menu_opened() {
                 ui.painter().rect_filled(rect, 2.0, v.widgets.hovered.weak_bg_fill);
             }
+            r.context_menu(|ui| copy_item(ui, "Copy path", || path_of(&o.dom, inst.referent())));
             let (strong, weak) = (v.strong_text_color(), if selected { v.text_color() } else { DIM });
             let leaf = o.is_leaf(*node);
             if !leaf {
@@ -455,12 +456,22 @@ fn sample(ui: &mut egui::Ui, c: [u8; 3]) {
     ui.painter().rect(rect, 2.0, Color32::from_rgb(c[0], c[1], c[2]), egui::Stroke::new(1.0, Color32::from_gray(140)), egui::StrokeKind::Inside);
 }
 
+/// A right-click menu's one item: copies `text`.
+fn copy_item(ui: &mut egui::Ui, name: &str, text: impl FnOnce() -> Option<String>) {
+    if ui.button(name).clicked() {
+        if let Some(t) = text() {
+            ui.ctx().copy_text(t);
+        }
+        ui.close();
+    }
+}
+
 /// Rows of name and value; the reference that was clicked.
 fn prop_rows(ui: &mut egui::Ui, props: &[Prop]) -> Option<Ref> {
     let mut go = None;
     let names = (ui.available_width() * 0.42).floor();
     for p in props {
-        ui.horizontal_top(|ui| {
+        let row = ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(vec2(names, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_min_width(names);
                 ui.add(egui::Label::new(RichText::new(&p.name).color(DIM)).truncate());
@@ -479,6 +490,9 @@ fn prop_rows(ui: &mut egui::Ui, props: &[Prop]) -> Option<Ref> {
                 }
             }
         });
+        if p.copy.is_some() {
+            row.response.container_context_menu(|ui| copy_item(ui, "Copy value", || p.copy.clone()));
+        }
     }
     go
 }
@@ -492,7 +506,8 @@ pub fn properties(ui: &mut egui::Ui, o: &Objects, scene: &Scene, ex: &mut Explor
         ui.add_space(4.0);
         ui.add(egui::Label::new(RichText::new(&d.name).strong()).truncate());
         ui.label(&d.class);
-        ui.add(egui::Label::new(RichText::new(one_line(&d.path)).color(DIM)).wrap());
+        let path = ui.add(egui::Label::new(RichText::new(one_line(&d.path)).color(DIM)).wrap());
+        path.container_context_menu(|ui| copy_item(ui, "Copy value", || Some(d.path.clone())));
         ui.separator();
         egui::ScrollArea::vertical().id_salt(("properties", &d.path)).auto_shrink(false).show(ui, |ui| {
             go = prop_rows(ui, &d.props);
@@ -505,7 +520,8 @@ pub fn properties(ui: &mut egui::Ui, o: &Objects, scene: &Scene, ex: &mut Explor
                 ui.separator();
                 ui.label(RichText::new("Tags").strong());
                 for t in &d.tags {
-                    ui.add(egui::Label::new(t).wrap());
+                    let tag = ui.add(egui::Label::new(one_line(t)).wrap());
+                    tag.container_context_menu(|ui| copy_item(ui, "Copy value", || Some(t.clone())));
                 }
             }
         });

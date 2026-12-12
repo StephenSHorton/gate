@@ -133,7 +133,8 @@ Built on `viewer-1b` (on top of `viewer-core`): `--shot`, `--shots`, `--info` in
 - **Keys:** only the search field ever keeps the keyboard. While it has it nothing flies; a click anywhere else gives the keys back to the camera.
 - **The picture is still the whole window**, with the panels over it. Framing uses the width that is clear of them.
 - **100k instances** (release build, no GPU, 100 models of 1000 parts): index 8 ms, a frame with every row open under 1 ms, a keystroke in the search 16 ms, selecting `Workspace` 2 ms.
-- **Not there:** copy and paste with the system clipboard (egui-winit's `clipboard` feature would bring in `arboard`), an outline for an instance that isn't drawn.
+- **Copy:** a right-click offers "Copy value" on a property, attribute, tag or the path, and "Copy path" on a row of the tree. What is copied is the whole text and exact numbers, not what is shown; a `CFrame` is the twelve numbers `CFrame.new` takes. An empty or binary value has no menu. The system clipboard is egui-winit's `clipboard` feature (`arboard`); tests read egui's output and never touch it.
+- **Not there:** an outline for an instance that isn't drawn.
 
 ### Phase 1 integrated: what the live check showed (12-06)
 
