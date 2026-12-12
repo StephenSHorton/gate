@@ -410,6 +410,48 @@ fn pushes_go_to_the_worktrees_copy_and_shared_only_when_asked() {
 }
 
 #[test]
+fn copy_pushes_take_service_keys_over_and_the_shared_place_refuses_them() {
+    let home = temp_home("svc");
+    let (wt, project) = worktree(&home);
+    std::fs::write(
+        &project,
+        r#"{"name":"t","servePlaceIds":[1],"tree":{"$className":"DataModel","Lighting":{"$className":"Lighting","$properties":{"ClockTime":12}},"ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}}}}"#,
+    )
+    .unwrap();
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), None);
+    let r = start(&home, Some(&project), true, |_| {});
+    let pf = project.to_string_lossy().to_string();
+    let features = json!(["serviceProps"]);
+    let session = |copy: Option<Value>, client: &str| {
+        let mut b = json!({"protocol": gate::PROTOCOL, "placeId": if copy.is_some() { 0 } else { 1 }, "placeName": "P", "client": client, "features": features});
+        if let Some(c) = copy {
+            b["copy"] = c;
+        }
+        let (code, v) = post(&r.base, "/gate/begin", b);
+        assert_eq!(code, 200, "{v}");
+        let s = v["session"].as_str().unwrap().to_string();
+        post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+        s
+    };
+    let _shared = session(None, "shared");
+    let _copy = session(Some(json!({"id": "a", "sourcePlace": 1})), "copy");
+    let props = |v: &Value| v["plan"].as_array().unwrap().iter().any(|o| o["op"] == "props" && o["path"] == "Lighting");
+
+    // the agent's own copy: gate takes ClockTime over, whatever the copy held
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "a", "dryRun": true}));
+    assert_eq!((code, &v["refused"]), (200, &json!([])), "{v}");
+    assert!(props(&v), "{v}");
+    // the shared place: refused, naming the key, until --adopt
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "dryRun": true}));
+    assert_eq!(code, 200, "{v}");
+    assert!(!props(&v) && v["refused"][0]["path"] == "Lighting" && v["refused"][0]["reason"].as_str().unwrap().starts_with("ClockTime isn't gate's yet"), "{v}");
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "dryRun": true, "adopt": true}));
+    assert_eq!((code, &v["refused"]), (200, &json!([])), "{v}");
+    assert!(props(&v), "{v}");
+}
+
+#[test]
 #[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
 fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     let home = temp_home("life");

@@ -1191,6 +1191,8 @@ struct PropPlace {
     classes: std::collections::BTreeMap<String, String>,
     stamps: std::collections::BTreeMap<String, String>,
     live: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Value>>,
+    /// Services whose stamp went since the last report (reported once with no props).
+    unstamped_services: Vec<String>,
 }
 
 impl PropPlace {
@@ -1228,7 +1230,16 @@ impl PropPlace {
         for u in op["unset"].as_array().unwrap() {
             live.remove(u["key"].as_str().unwrap());
         }
-        self.stamps.insert(path.to_string(), op["stamp"].as_str().unwrap().to_string());
+        // as the plugin: an empty stamp takes GateProps off
+        match op["stamp"].as_str().unwrap() {
+            "{}" => {
+                if !path.contains('.') {
+                    self.unstamped_services.push(path.to_string());
+                }
+                self.stamps.remove(path)
+            }
+            st => self.stamps.insert(path.to_string(), st.to_string()),
+        };
         json!({"ok": true})
     }
 
@@ -1303,7 +1314,8 @@ impl PropPlace {
             out_folders.push(m);
         }
         // a service (a one-name path) goes in `services`, never in folders
-        let services: Vec<Value> = msgs.iter().filter(|(k, _)| !k.contains('.')).map(|(k, m)| json!({"name": k, "class": k, "props": m})).collect();
+        let mut services: Vec<Value> = msgs.iter().filter(|(k, _)| !k.contains('.')).map(|(k, m)| json!({"name": k, "class": k, "props": m})).collect();
+        services.extend(std::mem::take(&mut self.unstamped_services).into_iter().map(|k| json!({"name": k, "class": k})));
         let removed = std::mem::take(&mut p.removed);
         let (code, v) = post(r, "/gate/scripts", json!({"session": s, "scripts": out_scripts, "folders": out_folders, "removed": removed, "services": services}));
         assert_eq!(code, 200, "{v}");
@@ -1640,6 +1652,19 @@ fn services_live_brightness_untouched() {
     assert_eq!(dry_plan(&r, &pf), json!([]));
     let st = get(&r, "/gate/status");
     assert_eq!(st["places"][0]["folders"], 1, "Lighting isn't a folder (only TS is): {st}");
+    // the project drops Lighting's values but still names it: gate takes its stamp off (the
+    // property keeps its value), then has nothing more to do there
+    let mut json: Value = serde_json::from_str(&std::fs::read_to_string(&pf).unwrap()).unwrap();
+    json["tree"]["Lighting"] = json!({"$className": "Lighting"});
+    std::fs::write(&pf, json.to_string()).unwrap();
+    let plan = dry_plan(&r, &pf);
+    assert_eq!(plan.as_array().unwrap().iter().filter(|o| o["op"] == "props" && o["path"] == "Lighting").count(), 1, "{plan}");
+    post(&r, "/gate/push", json!({"project": pf}));
+    assert_eq!(place.apply(&r, &s), 1);
+    assert!(!place.stamps.contains_key("Lighting"));
+    assert_eq!(place.live["Lighting"]["ClockTime"], lit("ClockTime", json!(12)));
+    place.report(&r, &s);
+    wait_for(|| dry_plan(&r, &pf) == json!([]));
     let _ = std::fs::remove_dir_all(&repo);
 }
 

@@ -1046,6 +1046,8 @@ mod tests {
         assert_eq!(l.props["@Mood"], serde_json::json!({"t": "str", "v": "dusk"}));
         assert_eq!(p.services["Workspace"].props["Gravity"], serde_json::json!({"t": "num", "v": num(100.0)}));
         assert_eq!(p.services.len(), 2);
+        // every service the tree names, with values or not ($path ones too)
+        assert_eq!(p.service_nodes.iter().map(String::as_str).collect::<Vec<_>>(), vec!["Lighting", "ReplicatedStorage", "Workspace"]);
         let _ = fs::remove_dir_all(&d);
 
         // a key a plugin can't set fails the load, naming it, before anything is planned
