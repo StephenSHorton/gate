@@ -122,15 +122,20 @@ pub fn landed_as<'a>(unit: &'a MirrorUnit, read: &Tree) -> Vec<&'a LandStamp> {
 }
 
 /// Whether going from the branch's file (`old`; none yet) to `new`, which a land wrote, brings in
-/// a person's live edit the land's merge kept (`live`: its stamp's keys). One the branch already
-/// has isn't brought in again.
+/// a person's live edit the land's merge kept (`live`: its stamp's keys), or a later change to an
+/// instance they added. One the branch already has isn't brought in again.
 pub fn kept_edit(live: &[String], old: Option<&[u8]>, new: &[u8]) -> bool {
     if live.is_empty() {
         return false;
     }
     let (Some(Ok(ot)), Ok(nt)) = (old.map(Tree::read), Tree::read(new)) else { return true };
     let keys = super::diff::change_keys(&ot, &nt);
-    live.iter().any(|k| if k == "*" { !keys.is_empty() } else { keys.contains(k) })
+    live.iter().any(|k| match k.strip_suffix(".added") {
+        _ if k == "*" => !keys.is_empty(),
+        // an instance a person added: main's file has none of it, so any change to it is theirs
+        Some(gid) => keys.iter().any(|c| c.strip_prefix(gid).is_some_and(|c| c.starts_with('.'))),
+        None => keys.contains(k),
+    })
 }
 
 /// Whether the branch's file `old` already holds the unit `new` reads as: the same bytes, or only
@@ -248,6 +253,43 @@ mod tests {
         let (before, kept, later) = (model(1.0, 1), model(1.5, 9), model(2.5, 9));
         assert!(kept_edit(&live, Some(&before), &kept) && kept_edit(&live, None, &kept) && kept_edit(&["*".into()], Some(&before), &kept));
         assert!(!kept_edit(&live, Some(&kept), &later) && !kept_edit(&[], Some(&before), &kept));
+    }
+
+    /// A part a person added by hand (no GateId, or one a pull gave it) and a land kept: their
+    /// later edits to it are theirs, though the stamp only names the part itself.
+    #[test]
+    fn a_later_edit_to_an_instance_a_person_added_is_theirs() {
+        use rbx_dom_weak::types::{Attributes, CFrame, Color3uint8, Matrix3, Variant, Vector3};
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        // a Model with main's Sign (coloured `sign`) and the person's Lamps, `(x, colour)` each
+        let shelf = |lamp: Option<&str>, sign: u8, lamps: &[(f32, u8)]| {
+            let id = |g: &str| Variant::Attributes(Attributes::new().with("GateId", Variant::String(g.into())));
+            let part = |name: &str, c: u8, x: f32| InstanceBuilder::new("Part").with_name(name).with_property("Color", Color3uint8::new(c, c, c)).with_property("CFrame", CFrame::new(Vector3::new(x, 0.0, 0.0), Matrix3::identity()));
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let root = dom.insert(dom.root_ref(), InstanceBuilder::new("Model").with_name("Shelf").with_property("Attributes", id("r")));
+            dom.insert(root, part("Sign", sign, 0.0).with_property("Attributes", id("s")));
+            for (x, c) in lamps {
+                let l = part("Lamp", *c, *x);
+                dom.insert(root, if let Some(g) = lamp { l.with_property("Attributes", id(g)) } else { l });
+            }
+            let mut out = vec![];
+            rbx_binary::to_writer(&mut out, &dom, &[root]).unwrap();
+            out
+        };
+        for (gid, live) in [(None, "noId:Shelf.Lamp"), (Some("l"), "l.added")] {
+            let live = vec![live.to_string()];
+            let was = shelf(gid, 1, &[(1.0, 1)]);
+            assert_eq!(super::super::diff::change_keys(&Tree::read(&shelf(gid, 1, &[])).unwrap(), &Tree::read(&was).unwrap()).into_iter().collect::<Vec<_>>(), live);
+            for (lamp, theirs) in [((1.0, 9), true), ((4.0, 1), true), ((1.0, 1), false), ((1.0002, 1), false)] {
+                // (the land's own change to the Sign in each)
+                assert_eq!(kept_edit(&live, Some(&was), &shelf(gid, 9, &[lamp])), theirs, "{gid:?} {lamp:?}");
+            }
+        }
+        // same-named ones: the same two in another order are no edit, one of them changed is
+        let (live, two) = (vec!["noId:Shelf.Lamp".to_string()], shelf(None, 1, &[(1.0, 1), (2.0, 2)]));
+        assert!(!kept_edit(&live, Some(&two), &shelf(None, 9, &[(2.0, 2), (1.0, 1)])));
+        assert!(kept_edit(&live, Some(&two), &shelf(None, 9, &[(1.0, 1), (2.0, 3)])) && kept_edit(&live, Some(&two), &shelf(None, 9, &[(1.0, 1)])));
+        assert!(kept_edit(&["*".into()], Some(&two), &shelf(None, 1, &[(1.0, 1), (2.0, 3)])));
     }
 
     #[test]
