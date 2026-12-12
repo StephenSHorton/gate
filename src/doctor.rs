@@ -88,20 +88,22 @@ pub struct AutoSaves {
     pub dir: Option<PathBuf>,
     /// [`recovery::studio_lines`].
     pub studios: Result<Vec<String>, String>,
+    /// This gate home's copies whose lock says a Studio has them open ([`recovery::open_copies`]).
+    pub open: Result<Vec<String>, String>,
 }
 
 impl AutoSaves {
     /// This computer's, for the gate home `home`.
     pub fn here(home: &Path) -> AutoSaves {
-        AutoSaves { dir: recovery::autosaves_here(home), studios: recovery::studio_lines(None) }
+        AutoSaves { dir: recovery::autosaves_here(home), studios: recovery::studio_lines(None), open: recovery::open_copies(home) }
     }
 
     /// The copies' files in the folder: None when there is no folder to look in.
     fn leftovers(&self) -> Option<Result<Leftovers, String>> {
         let dir = self.dir.as_ref()?;
-        Some(match &self.studios {
-            Ok(lines) => recovery::leftovers(dir, lines),
-            Err(e) => Err(format!("can't tell which Studios run ({e})")),
+        Some(match (&self.studios, &self.open) {
+            (Ok(lines), Ok(open)) => recovery::leftovers(dir, lines, open),
+            (Err(e), _) | (_, Err(e)) => Err(format!("can't tell which copies a Studio has open ({e})")),
         })
     }
 }
@@ -977,7 +979,7 @@ mod tests {
 
     /// Scratch AutoSaves in `root` (not made), with no Studio running.
     fn autosaves(root: &Path) -> AutoSaves {
-        AutoSaves { dir: Some(root.join("AutoSaves")), studios: Ok(vec![]) }
+        AutoSaves { dir: Some(root.join("AutoSaves")), studios: Ok(vec![]), open: Ok(vec![]) }
     }
 
     /// A ready computer in `root`: a fake Studio exe, a signed-in log, the current plugin.
@@ -1544,17 +1546,32 @@ mod tests {
             ("gate-test-3_AutoRecovery_0.rbxl", b"cut off by the kill".to_vec()),
             ("gate-gym-2_AutoRecovery_0.rbxl", recovery::marked("gym-2")), // its Studio runs
             ("gate-house_AutoRecovery_0.rbxl", recovery::PLACE.to_vec()),  // a person's place
+            ("gate-hand_AutoRecovery_0.rbxl", recovery::marked("hand")), // open by hand: its lock is held
             ("96587548194166_AutoRecovery_0.rbxl", recovery::marked("gym")),
             ("gate-gym_AutoRecovery_0_AutoRecovery_0.rbxl", recovery::marked("gym")),
         ];
         for (name, bytes) in &files {
             std::fs::write(dir.join(name), bytes).unwrap();
         }
+        // a lock gate can't read counts as held
+        let copies = crate::copies::Copies::new(&home);
+        for (id, lock) in [("hand", Some(&b"?"[..])), ("gym", None)] {
+            let place = copies.file(id);
+            std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+            if let Some(b) = lock {
+                std::fs::write(crate::copies::lock_file(&place), b).unwrap();
+            }
+            let e: crate::copies::CopyEntry = serde_json::from_value(json!({"id": id, "file": place, "sourcePlace": 5, "version": null, "base": "00",
+                "worktree": null, "commit": null, "created": "2026-12-12T00:00:00Z"})).unwrap();
+            copies.update(|reg| { reg.copies.push(e); Ok(()) }).unwrap();
+        }
+        a.open = recovery::open_copies(&home);
+        assert_eq!(a.open, Ok(vec!["hand".to_string()]));
         a.studios = Ok(vec![r"studio.exe d:\elsewhere\gate-gym-2.rbxl".into()]);
         let c = check_recovery(&a);
         assert_eq!((c.level, c.ok), (Level::Warn, true), "{c:?}");
         assert_eq!(c.data["left"], json!(["gate-gym_AutoRecovery_0.rbxl", "gate-test-3_AutoRecovery_0.rbxl"]), "{c:?}");
-        assert_eq!((&c.data["inUse"], &c.data["notGates"]), (&json!(["gate-gym-2_AutoRecovery_0.rbxl"]), &json!(["gate-house_AutoRecovery_0.rbxl"])), "{c:?}");
+        assert_eq!((&c.data["inUse"], &c.data["notGates"]), (&json!(["gate-gym-2_AutoRecovery_0.rbxl", "gate-hand_AutoRecovery_0.rbxl"]), &json!(["gate-house_AutoRecovery_0.rbxl"])), "{c:?}");
         assert!(c.fix.as_deref().unwrap().contains("gate doctor --fix"), "{c:?}");
 
         // gate can't list the Studios: nothing moves

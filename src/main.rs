@@ -296,7 +296,8 @@ enum Cmd {
     /// Is this computer ready for gate? Checks Studio, Studio's sign-in (its newest log), the Gate
     /// plugin, gate's sign-in or API key (present or not: no value is read or shown), the
     /// hidden-Studio budget and free RAM, the serve, the other plugins in Studio's Plugins
-    /// folder, and auto-recovery files ended copies left. Changes nothing without --fix. Exit 1 when a check failed; warnings don't fail it.
+    /// folder, and auto-recovery files ended copies left. Changes nothing without --fix. Exit 1
+    /// when a check failed; warnings don't fail it.
     #[command(after_help = DOCTOR_EXIT_CODES)]
     Doctor {
         /// Print one JSON object on stdout instead of text.

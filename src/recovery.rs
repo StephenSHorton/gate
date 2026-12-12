@@ -171,11 +171,20 @@ pub struct Leftovers {
     pub other: Vec<Found>,
 }
 
-/// Sorts the files in `dir`; `lines`: [`studio_lines`].
-pub fn leftovers(dir: &Path, lines: &[String]) -> Result<Leftovers, String> {
+/// The copies of the gate home `home` that a Studio has, or may have, open going by their lock
+/// ([`crate::copies::lock_state`]): one opened through File > Open is in no command line.
+pub fn open_copies(home: &Path) -> Result<Vec<String>, String> {
+    use crate::copies::{lock_state, Copies, LockState};
+    let reg = Copies::new(home).load()?;
+    let open = |c: &&crate::copies::CopyEntry| matches!(lock_state(home, &c.file), LockState::Held(_) | LockState::Unsure(_));
+    Ok(reg.copies.iter().filter(open).map(|c| c.id.clone()).collect())
+}
+
+/// Sorts the files in `dir`; `lines`: [`studio_lines`], `open`: [`open_copies`].
+pub fn leftovers(dir: &Path, lines: &[String], open: &[String]) -> Result<Leftovers, String> {
     let mut out = Leftovers::default();
     for f in list(dir)? {
-        if held(&f, lines) {
+        if open.contains(&f.id) || held(&f, lines) {
             out.held.push(f);
         } else if mark(&f) == Mark::Other {
             out.other.push(f);
