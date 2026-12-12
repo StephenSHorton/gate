@@ -179,3 +179,17 @@ fn plugin_copy_test_fills_only_run_mode_and_only_for_its_own_copy() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/copy_test.luau")).unwrap();
     run(&body, "copy-test");
 }
+
+/// W5-stale-copy: the plugin says `studioVersion` in begin's features and sends Studio's
+/// `version()` (guarded, so a host without it still begins); serve records it per copy.
+#[test]
+fn plugin_reports_studio_version_in_begin() {
+    let plugin = include_str!("../plugin/Gate.server.luau");
+    assert!(
+        plugin.lines().any(|l| l.trim_start().starts_with("body.features = {") && l.contains(r#""studioVersion""#)),
+        "the plugin says studioVersion in begin's features"
+    );
+    let begin = &plugin[plugin.find("local function begin()").unwrap()..];
+    let begin = &begin[..begin.find("request(\"POST\", \"begin\"").unwrap()];
+    assert!(begin.contains("pcall(function()") && begin.contains("local v = version()") && begin.contains("body.studioVersion = v"), "{begin}");
+}
