@@ -2747,7 +2747,7 @@ function WorldMirror.set(spec: any)
 		WorldMirror.key = nil
 		return
 	end
-	local limit = if type(spec.budget) == "table" and type(spec.budget.instances) == "number" then spec.budget.instances else 5000
+	local limit = if type(spec.budget) == "table" and type(spec.budget.instances) == "number" then spec.budget.instances else 10000
 	local want = {}
 	for _, u in spec.units do
 		if type(u) == "table" and type(u.id) == "string" and type(u.path) == "string" then

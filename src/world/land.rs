@@ -44,7 +44,7 @@
 //!   result reaches the stamp, which `~written` was taken before.
 //! - **Derived subtrees** (`GeneratedFolder` under `ProceduralModel`) never count.
 
-use super::cli::{apply_job, fetch_blob, op_words, result_for, results, run_job, Applied, JobError, Work, WARN_BYTES, WARN_INSTANCES};
+use super::cli::{apply_job, fetch_blob, freeze_words, op_words, result_for, results, run_job, Applied, JobError, Work, WARN_BYTES, WARN_INSTANCES};
 use super::diff::changes;
 use super::files::{parse_joints, parse_refs, parse_units, Joint, OutRef, UnitDecl};
 use super::merge::{merge_made, read_back, Conflict, Merge};
@@ -442,7 +442,8 @@ pub(crate) fn retried_merge_warning(id: &str, planned: &[String], kept: &[String
 /// read-back) freezes the shared Studio (the pull's thresholds, design 3.2).
 pub(crate) fn size_warning(id: &str, instances: usize, bytes: usize) -> Option<String> {
     (instances > WARN_INSTANCES || bytes > WARN_BYTES).then(|| {
-        format!("{id}: unit is {instances} instances, {bytes} bytes: serializing it freezes the shared Studio while the land reads and writes it; split it into smaller units (in a copy) before landing it again")
+        let freeze = freeze_words(instances).replace("a Studio", "the shared Studio");
+        format!("{id}: unit is {instances} instances, {bytes} bytes: {freeze} while the land reads and writes it; split it into smaller units (in a copy) before landing it again")
     })
 }
 
@@ -1672,6 +1673,10 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         assert_eq!(size_warning("u", WARN_INSTANCES, WARN_BYTES), None);
         assert!(size_warning("u", WARN_INSTANCES + 1, 10).unwrap().contains(&format!("{} instances", WARN_INSTANCES + 1)));
         assert!(size_warning("u", 10, WARN_BYTES + 1).unwrap().contains("split it"));
+        // W-S6: 10,000 instances warn; above 15,000 the words say a write passes 100 ms
+        assert_eq!((WARN_INSTANCES, WARN_BYTES), (10_000, 4 * 1024 * 1024));
+        assert!(size_warning("u", WARN_INSTANCES + 1, 10).unwrap().contains("serializing it freezes the shared Studio"));
+        assert!(size_warning("u", super::super::live::STRONG_WARN_INSTANCES + 1, 10).unwrap().contains("each write of it freezes the shared Studio for over 100 ms"));
         // packages: each PackageLink named by the instance it sits under
         use rbx_dom_weak::{InstanceBuilder, WeakDom};
         let tree = |with: bool| {

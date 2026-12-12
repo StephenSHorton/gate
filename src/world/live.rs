@@ -22,7 +22,10 @@
 //!
 //! **The budget** is [`BUDGET`], one constant for every serialization gate asks of a person's
 //! Studio unprompted (the mirror). A command a person or agent runs on purpose (land, adopt,
-//! pull) only warns above it (`super::land::size_warning`). W-S6 sets the real numbers.
+//! pull) only warns above it (`super::land::size_warning`). The numbers are W-S6's (design 13):
+//! the instance count drives the freeze, about 3.5 ms per 1,000 instances to serialize and twice
+//! that to deserialize, so 10,000 keeps each step under about 100 ms; bytes are cheap to
+//! serialize (about 3 ms per MB) and the byte limit is for the upload and git.
 
 use super::cli::{fetch_blob, result_for, results, run_job};
 use super::files::{Joint, OutRef};
@@ -53,8 +56,15 @@ pub struct Budget {
     pub bytes: usize,
 }
 
-/// The freeze budget (design 3.2 and 5.4b; a guess until W-S6 measures the biggest real place).
-pub const BUDGET: Budget = Budget { instances: 5000, bytes: 4 * 1024 * 1024 };
+/// The freeze budget (design 3.2 and 5.4b; set by W-S6 on the biggest place gate serves, 10,422
+/// instances in its whole map: a serialize of 10,000 instances took about 35 ms, a deserialize
+/// about 65 ms).
+pub const BUDGET: Budget = Budget { instances: 10_000, bytes: 4 * 1024 * 1024 };
+
+/// Above this many instances one whole-unit write freezes a Studio for more than 100 ms (W-S6:
+/// the deserialize alone passes 100 ms at about 15,000 instances, a serialize at about 25,000).
+/// Commands only warn, in stronger words, above it.
+pub const STRONG_WARN_INSTANCES: usize = 15_000;
 
 impl Budget {
     /// The job's `live.budget`.
@@ -224,7 +234,7 @@ mod tests {
         let units = [LiveSpec::unit("shelf", "Workspace.Shelf"), LiveSpec { id: "dock".into(), path: "Workspace.Dock".into(), by_path: true }];
         let b = read_body(7, &units, Some(BUDGET));
         assert_eq!((b["place"].as_u64(), b["shared"].as_bool(), b["kind"].as_str()), (Some(7), Some(true), Some("read")));
-        assert_eq!(b["live"]["budget"], json!({"instances": 5000, "bytes": 4 * 1024 * 1024}));
+        assert_eq!(b["live"]["budget"], json!({"instances": 10_000, "bytes": 4 * 1024 * 1024}));
         assert!(b["units"][0].get("byPath").is_none());
         assert_eq!(b["units"][1]["byPath"], true);
         // no budget: still a live read (the feature check keys on `live`), with no limit

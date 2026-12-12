@@ -45,9 +45,19 @@ pub struct Ctx {
 const BUSY_WAIT: Duration = Duration::from_secs(120);
 const JOB_WAIT: Duration = Duration::from_secs(180);
 /// Units above these sizes freeze a Studio noticeably when serialized (design 3.2): the one
-/// freeze budget, [`super::live::BUDGET`].
+/// freeze budget, [`super::live::BUDGET`] (W-S6's numbers).
 pub(crate) const WARN_INSTANCES: usize = super::live::BUDGET.instances;
 pub(crate) const WARN_BYTES: usize = super::live::BUDGET.bytes;
+
+/// The size warning's words for a unit of `instances` instances: above
+/// [`super::live::STRONG_WARN_INSTANCES`] a single write freezes a Studio for over 100 ms.
+pub(crate) fn freeze_words(instances: usize) -> &'static str {
+    if instances > super::live::STRONG_WARN_INSTANCES {
+        "each write of it freezes a Studio for over 100 ms"
+    } else {
+        "serializing it freezes a Studio"
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // talking to serve
@@ -607,7 +617,7 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             warnings.push(format!("{}: {} {} joins {} and {} across the unit's edge: it travels in units/{}.joints.json, not in the rbxm", u.id, j.class, j.name, j.part0, j.part1, u.id));
         }
         if tree.nodes.len() > WARN_INSTANCES || bytes.len() > WARN_BYTES {
-            warnings.push(format!("unit {} is {} instances, {} bytes: serializing it freezes a Studio for the land; split it into smaller units", u.id, tree.nodes.len(), bytes.len()));
+            warnings.push(format!("unit {} is {} instances, {} bytes: {} for the land; split it into smaller units", u.id, tree.nodes.len(), bytes.len(), freeze_words(tree.nodes.len())));
         }
         for w in r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             warnings.push(format!("{}: {w}", u.id));
