@@ -42,7 +42,8 @@ winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 egui = { version = "0.38.0", features = ["default_fonts"] }
 # Its defaults turn every wgpu backend back on (plus webgl).
 egui-wgpu = { version = "0.38.0", default-features = false, features = ["winit"] }
-egui-winit = { version = "0.38.0", default-features = false }
+# clipboard: copy in the side panels, paste in the search field.
+egui-winit = { version = "0.38.0", default-features = false, features = ["clipboard"] }
 
 # File association (assoc.rs: registry, SHChangeNotify) and the window's last-resort error box.
 # 0.61 is already in the lock through other crates.

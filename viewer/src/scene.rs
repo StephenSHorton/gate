@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use glam::{Mat3, Mat4, Vec3};
-use rbx_dom_weak::types::{Color3uint8, Variant};
+use rbx_dom_weak::types::{Color3uint8, Ref, Variant};
 use rbx_dom_weak::{Instance, WeakDom};
 use rbx_reflection::ReflectionDatabase;
 use serde::Serialize;
@@ -394,15 +394,33 @@ fn child_approximation(dom: &WeakDom, inst: &Instance) -> Option<(Why, Option<St
 /// The scene of a loaded file, the decoder's warnings first in `warnings` (so they survive
 /// dropping the `Loaded`). What the modes call.
 pub fn scene_of(loaded: &crate::load::Loaded, opts: &SceneOptions) -> Scene {
-    let mut s = build_scene(&loaded.dom, loaded.kind, opts);
+    scene_with_refs(loaded, opts).0
+}
+
+/// Which instance each of a scene's `draws` and `approximations` is, in their order: paths
+/// can repeat. For the window's explorer.
+#[derive(Debug, Default)]
+pub struct SceneRefs {
+    pub draws: Vec<Ref>,
+    pub approximations: Vec<Ref>,
+}
+
+/// [`scene_of`], and which instances it drew.
+pub fn scene_with_refs(loaded: &crate::load::Loaded, opts: &SceneOptions) -> (Scene, SceneRefs) {
+    let mut refs = SceneRefs::default();
+    let mut s = build(&loaded.dom, loaded.kind, opts, &mut refs);
     let mut w = loaded.warnings.clone();
     w.append(&mut s.warnings);
     s.warnings = w;
-    s
+    (s, refs)
 }
 
 /// Builds the scene of a decoded file.
 pub fn build_scene(dom: &WeakDom, kind: Kind, opts: &SceneOptions) -> Scene {
+    build(dom, kind, opts, &mut SceneRefs::default())
+}
+
+fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -> Scene {
     let mut s = Scene {
         kind,
         draws: vec![],
@@ -414,7 +432,7 @@ pub fn build_scene(dom: &WeakDom, kind: Kind, opts: &SceneOptions) -> Scene {
     };
     let mut hide_hit = vec![false; opts.hide.len()];
     // (ref, path, in drawing scope, hidden)
-    let mut stack: Vec<(rbx_dom_weak::types::Ref, String, bool, bool)> = dom
+    let mut stack: Vec<(Ref, String, bool, bool)> = dom
         .root()
         .children()
         .iter()
@@ -471,6 +489,8 @@ pub fn build_scene(dom: &WeakDom, kind: Kind, opts: &SceneOptions) -> Scene {
                 drew = true;
             }
         }
+        refs.draws.resize(s.draws.len(), r);
+        refs.approximations.resize(s.approximations.len(), r);
         if !drew {
             s.counts.not_drawn += 1;
             *s.not_drawn_totals.entry(class.to_string()).or_insert(0) += 1;
@@ -494,7 +514,7 @@ pub fn build_scene(dom: &WeakDom, kind: Kind, opts: &SceneOptions) -> Scene {
 mod tests {
     use super::*;
     use crate::load::{load_bytes, Format};
-    use rbx_dom_weak::types::{CFrame, Color3uint8, Enum, Matrix3, Ref, Vector3};
+    use rbx_dom_weak::types::{CFrame, Color3uint8, Enum, Matrix3, Vector3};
     use rbx_dom_weak::InstanceBuilder;
 
     fn shape_value(name: &str) -> u32 {
@@ -544,6 +564,16 @@ mod tests {
         let u = dom.insert(m, part("UnionOperation", "Union", (0.0, -20.0, 0.0), (3.0, 3.0, 3.0)));
         dom.insert(u, InstanceBuilder::new("Script").with_name("Spin"));
         write(&dom, &[m])
+    }
+
+    #[test]
+    fn scene_refs_name_the_instance_of_each_draw_and_approximation() {
+        let l = load_bytes(&fixture()).unwrap();
+        let (s, refs) = scene_with_refs(&l, &SceneOptions::default());
+        let name = |r: &Ref| l.dom.get_by_ref(*r).unwrap().name.as_str();
+        let last = |p: &str| p.rsplit('.').next().unwrap().to_string();
+        assert_eq!(refs.draws.iter().map(name).collect::<Vec<_>>(), s.draws.iter().map(|d| last(&d.path)).collect::<Vec<_>>());
+        assert_eq!(refs.approximations.iter().map(name).collect::<Vec<_>>(), s.approximations.iter().map(|a| last(&a.path)).collect::<Vec<_>>());
     }
 
     #[test]

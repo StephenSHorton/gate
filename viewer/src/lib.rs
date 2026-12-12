@@ -7,6 +7,7 @@
 //! - [`mesh`]: every part-shape geometry (unit meshes, how `Size` scales them).
 //! - [`camera`]: named views, explicit cameras, orbit math. No GPU.
 //! - [`render`]: wgpu device, renderer (shared by the window and shots), offscreen + PNG.
+//! - [`explorer`]: the window's instance tree and its panels; [`props`] formats properties.
 //! - [`cli`]: the flags, the modes, exit codes; `dispatch` hands each mode to its module:
 //!   [`window`] (phase 1a), [`shots`] (`--shot`/`--shots`/`--info`, phase 1b), [`assoc`]
 //!   (`--register`/`--unregister`/`--status`, phase 1a; [`assoc_mac`] on a Mac).
@@ -16,10 +17,12 @@ pub mod assoc;
 pub mod assoc_mac;
 pub mod camera;
 pub mod cli;
+pub mod explorer;
 pub mod load;
 #[cfg(target_os = "macos")]
 pub mod mac_open;
 pub mod mesh;
+pub mod props;
 pub mod render;
 pub mod scene;
 pub mod shots;
