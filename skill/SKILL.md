@@ -141,7 +141,7 @@ You land your own card:
    ```sh
    git merge main -m "Merge main into <card>" -m "Co-Authored-By: <your model> <noreply@anthropic.com>"
    ```
-   (the same trailer line your other commits end with). Then build, `gate push` (into the copy), `gate test`, and playtest whatever the merge touched.
+   (the same trailer line your other commits end with). If a unit file conflicts (`CONFLICT ... world/units/<unit>.rbxm`), run `gate world merge <unit> --json` (see "Unit file conflicts"), then `git commit` to finish the merge. Then build, `gate push` (into the copy), `gate world push`, `gate test`, and playtest whatever the merge touched.
 2. Fast-forward `main` to your branch where `main` is checked out (the main worktree):
    ```sh
    git -C <main worktree> merge --ff-only <card>
@@ -162,6 +162,7 @@ The shared place has to be open in the person's Studio with the Gate plugin conn
 |---|---|---|
 | `main moved since the last land: main <sha> doesn't contain <sha>, the commit last landed ...` (exit 2) | Someone landed a `main` yours doesn't contain; landing would revert their change. | Step 1 again (fetch first if `main` comes from elsewhere), fast-forward, land. Never `--force` without the person's yes. |
 | `... was landed into place <id>, and this clone doesn't have that commit` (exit 2) | Someone landed from another clone or PC (gate already fetched your remotes once). | Get it from where they push (`git fetch <their remote>`, or pull `main` from there), merge their `main` into your branch, re-test, fast-forward `main`, land again. |
+| `CONFLICT (content): Merge conflict in world/units/<unit>.rbxm` (from `git merge main`) | `main` and your branch both changed the unit. | `gate world merge <unit> --json` (see "Unit file conflicts"), then `git commit`. |
 | `another land into place <id> holds the lease ...` (exit 2) | Another PC is landing right now. | Land again in a few minutes, or with a longer `--wait`. A lease from a land that died runs out by itself. |
 | `... took the lease at the same moment` / `the land lease ran out during the build` (exit 1 or 2; nothing was pushed) | Two lands raced. | `gate land` again. |
 | `this place needs gate <v> or newer` / `update gate` (exit 1) | The place's `GateMinGate` is newer than this gate. | Tell the person: gate needs updating on this PC (`gate serve stop --handover`, install the new gate, `gate plugin install`, `gate serve`; copy Studios survive and reconnect, but keep the old plugin until they restart, and stay `stuck` across a protocol change; the person restarts their own Studio). Hand in without landing. |
@@ -231,6 +232,11 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 - **Generators are deterministic and built around the centre of `Size`:** a `ProceduralModel`'s output (its `GeneratedFolder`) depends only on its properties and the generator, and is laid out around the model's centre, so it lands the same wherever the unit stands. gate keeps that folder in the bytes, and a land never counts a change there as an edit (Studio regenerates it); `git diff` shows it as `derived: N instances`. In your copy a regeneration still reads as an edit: `gate world pull` after changing a generator. The `Generator` module stays code in git; the reference to it is re-pointed after each land and copy push (a missing module is a warning).
 - **Never hand-place or hand-edit a unit in the shared place**, not even to fix it: change it in your copy, pull, commit, merge to `main`, land. A builder script may destroy and rebuild its model in your copy: the pull keeps the ids, and the land sends only the properties that changed.
 - **Welds to another unit** travel beside the file (`units/<id>.joints.json`; the pull warns) and are made again after every land: commit that file too.
+
+**Unit file conflicts.** git can't merge a unit's bytes, so when `main` and your branch both changed one unit, `git merge main` leaves `world/units/<unit>.rbxm` in conflict. Never pick a side with `git checkout --ours/--theirs` by habit: run `gate world merge <unit> --json` in the worktree. It takes base, yours and `main`'s from git, puts yours into your copy, applies what `main` changed property by property, pulls the result and `git add`s the unit's files; you `git commit`. It refuses (exit 2, nothing written):
+- `editedInCopy`: your copy holds edits you haven't pulled. Yours: `git merge --abort`, `gate world pull <unit>`, commit, merge again. Not needed: `gate world push --force <unit>`, then merge.
+- `conflicts` (each with `base`, `ours` = your branch, `theirs` = `main`, and `take`): both changed the same property differently. Decide per clash which is right (ask the card's lead or the person when it's someone else's work), then `--take <take>=ours` or `=theirs` (repeat it), or `--ours`/`--theirs` for all of them; or rebuild that bit on your branch. `--dry-run` shows the plan without touching the copy.
+- A unit added on both branches, or deleted on one: take one side's files with git, `gate world push <unit>`, and redo the other side's change.
 
 ## World edits
 

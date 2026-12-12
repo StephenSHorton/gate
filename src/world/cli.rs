@@ -179,7 +179,7 @@ fn world_of(ctx: &Ctx) -> Result<(World, Vec<UnitDecl>), String> {
 }
 
 /// The declared units named (all when none are).
-fn pick(units: &[UnitDecl], ids: &[String]) -> Result<Vec<UnitDecl>, String> {
+pub(super) fn pick(units: &[UnitDecl], ids: &[String]) -> Result<Vec<UnitDecl>, String> {
     if ids.is_empty() {
         if units.is_empty() {
             return Err("the world declares no units yet: `gate world add <path>` (e.g. Workspace.Map.Harbor) first".into());
@@ -202,7 +202,7 @@ fn read_tree(path: &Path) -> Result<Option<(Vec<u8>, Tree)>, String> {
     }
 }
 
-fn texts(list: &[Value]) -> Vec<String> {
+pub(super) fn texts(list: &[Value]) -> Vec<String> {
     list.iter().filter_map(|c| c["text"].as_str().map(String::from)).collect()
 }
 
@@ -211,7 +211,7 @@ fn texts(list: &[Value]) -> Vec<String> {
 
 /// Pulls `picked` from the copy into the worktree (with `adopt`, a unit not yet marked in the
 /// copy is found by its path and marked). Returns per unit a JSON summary, and warnings.
-fn pull_units(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool) -> Result<(Vec<Value>, Vec<String>), String> {
+pub(super) fn pull_units(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool) -> Result<(Vec<Value>, Vec<String>), String> {
     pull_from(port, &json!({"copy": copy, "kind": "pull"}), &format!("copy {copy}"), world, decls, picked, adopt)
 }
 
@@ -543,15 +543,15 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>, owned: 
 // ---------------------------------------------------------------------------------------------
 // reading the copy
 
-struct Live {
-    found: bool,
-    bytes: Option<Vec<u8>>,
-    fp: Option<String>,
-    stamp: Option<String>,
-    why: Option<String>,
+pub(super) struct Live {
+    pub found: bool,
+    pub bytes: Option<Vec<u8>>,
+    pub fp: Option<String>,
+    pub stamp: Option<String>,
+    pub why: Option<String>,
 }
 
-fn read_live(port: u16, copy: &str, picked: &[UnitDecl]) -> Result<Vec<(UnitDecl, Live)>, String> {
+pub(super) fn read_live(port: u16, copy: &str, picked: &[UnitDecl]) -> Result<Vec<(UnitDecl, Live)>, String> {
     let spec: Vec<Value> = picked.iter().map(|u| json!({"id": u.id, "path": u.path})).collect();
     let report = run_job(port, &json!({"copy": copy, "kind": "read", "units": spec}))?;
     let job = report["job"].as_u64().unwrap_or(0);

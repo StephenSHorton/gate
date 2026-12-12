@@ -325,8 +325,9 @@ Exit codes:
   1  error: no gate serve, no copy for this worktree, the copy's Studio isn't up or never
      finished the job, a bad project or unit file
   2  refused or not applied: a unit missing in the copy, duplicate ids, a unit edited in the
-     copy since its last pull or push (push without --force), ops refused by their
-     compare-and-swap, or a push that still serializes differently (drift)
+     copy since its last pull or push (push without --force, merge), ops refused by their
+     compare-and-swap, a push that still serializes differently (drift), or a merge with
+     clashes no side was named for, no merge in progress or the unit not in conflict
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -405,6 +406,31 @@ enum WorldCmd {
         /// The place to adopt from (default: the project's one servePlaceId).
         #[arg(long)]
         place: Option<u64>,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Resolve a git conflict on a unit file (`git merge` left world/units/<id>.rbxm unmerged):
+    /// takes base, ours and theirs from git, puts ours into your copy, applies what theirs
+    /// changed per property (each a compare-and-swap), pulls Studio's bytes and git-adds the
+    /// unit's files. A property both branches changed differently refuses until named. Refuses
+    /// when the copy holds unpulled edits of the unit. You commit.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Merge {
+        unit: String,
+        /// Every clash keeps ours (the branch you merge into).
+        #[arg(long, conflicts_with = "theirs")]
+        ours: bool,
+        /// Every clash takes theirs (the branch you merge in).
+        #[arg(long)]
+        theirs: bool,
+        /// One clash's side: <GateId>.<property>=ours|theirs (<GateId>=ours|theirs for every clash
+        /// of that instance), as the refusal names it under `take`. Beats --ours/--theirs.
+        /// Repeatable.
+        #[arg(long = "take")]
+        take: Vec<String>,
+        /// Plan from git only: change neither the copy nor the worktree.
+        #[arg(long)]
+        dry_run: bool,
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -997,6 +1023,17 @@ fn world(cmd: WorldCmd) {
                 finish_err(common.json, 1, "gate world adopt takes --shared (it adopts a unit in the shared place); in your copy, gate world add <path> adopts what is there");
             }
             world_adopt_shared(&ctx(common), unit, *place, common.json)
+        }
+        WorldCmd::Merge { unit, ours, theirs, take, dry_run, common } => {
+            use gate::world::gitmerge::{merge, Side};
+            let all = if *ours {
+                Some(Side::Ours)
+            } else if *theirs {
+                Some(Side::Theirs)
+            } else {
+                None
+            };
+            (merge(&ctx(common), unit, all, take, *dry_run), common.json)
         }
         WorldCmd::Status { units, common } => (cli::status(&ctx(common), units), common.json),
         WorldCmd::Diff { args, common } => (cli::diff(&ctx(common), args), common.json),
