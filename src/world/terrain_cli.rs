@@ -84,6 +84,14 @@ pub fn text(t: &Value) -> String {
         if let (Some(s), Some(w)) = (b["solid"].as_u64(), b["water"].as_u64()) {
             out.push_str(&format!(" ({s} solid, {w} water voxels)"));
         }
+        // a land's merge (W8): main's voxels written, live paint kept, voxels both changed
+        if let (Some(w), Some(k)) = (b["written"].as_u64(), b["kept"].as_u64()) {
+            out.push_str(&format!(" (merge: {w} voxel(s) of main's written, {k} painted live kept"));
+            if let Some(n) = b["conflicts"]["count"].as_u64() {
+                out.push_str(&format!(", {n} changed on both sides"));
+            }
+            out.push(')');
+        }
         out.push('\n');
         if let Some(e) = b["error"].as_str() {
             out.push_str(&format!("  {e}\n"));
