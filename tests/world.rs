@@ -6490,6 +6490,38 @@ fn terrain_slot_change_reads_the_boxes_main_stops_declaring() {
     assert!(tstamp(&w.attrs, "1_0_0").is_null(), "{v}");
 }
 
+/// A dropped slot refused because a declared box still uses it (with --partial the rest lands)
+/// keeps the stamp of a box main stopped declaring meanwhile: once the declared box is
+/// repainted, the land that would empty the slot still reads the undeclared one.
+#[test]
+fn terrain_refused_slot_keeps_the_stamps_of_undeclared_boxes() {
+    let slate = || slot_of("Slate", [0.5, 0.5, 0.5]);
+    let w = TerrainLand::landed("ts-undeclared2", |t| {
+        sculpt(t);
+        t.slots.insert(30, slate());
+        t.fill([0, 8, 0], [1, 9, 1], 30);
+        t.fill([40, 8, 0], [41, 9, 1], 30);
+    });
+    w.wrote();
+    std::fs::write(w.repo.join("world/terrain/terrain.json"), r#"{"ranges":["0_0_0..0_0_0"]}"#).unwrap();
+    let slots = w.repo.join("world/terrain/slots.json");
+    let was = std::fs::read_to_string(&slots).unwrap();
+    let kept: Vec<&str> = was.lines().filter(|l| !l.contains("\"slot\":30")).collect();
+    std::fs::write(&slots, kept.join("\n").replace("},\n  ]", "}\n  ]")).unwrap();
+    git(&w.repo, &["commit", "-qam", "undeclare 1_0_0, drop slot 30"]);
+    let (code, v, _) = w.land(&["--partial"]);
+    assert_eq!((code, &lslots(&v)["refused"], w.live_slot(30)), (2, &json!([30]), slate()), "{v}");
+    assert!(lslots(&v)["error"].as_str().unwrap().contains("terrain box 0_0_0 still uses it"), "{v}");
+    assert!(tstamp(&w.attrs, "1_0_0").is_object(), "the undeclared box's stamp went while slot 30 waits: {v}");
+    // box 0_0_0 repainted in main: it lands, but slot 30 stays for box 1_0_0's live voxels
+    w.copy.lock().unwrap().terrain.fill([0, 8, 0], [1, 9, 1], 0);
+    w.change("no slate", |t| drop(t.slots.remove(&30)));
+    let (code, v, _) = w.land(&["--partial"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), &lslots(&v)["refused"], w.live_slot(30)), (2, "landed", &json!([30]), slate()), "{v}");
+    assert!(lslots(&v)["error"].as_str().unwrap().contains("terrain box 1_0_0, which main no longer declares"), "{v}");
+    assert_eq!(w.wrote(), ["paste 0_0_0"]);
+}
+
 #[test]
 fn terrain_unmerged_adopt_lets_main_land() {
     let w = TerrainLand::landed("ta-unmerged", sculpt);

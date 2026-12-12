@@ -547,9 +547,6 @@ struct SlotPlan {
     live: Vec<Slot>,
     /// The stamp moves when this lands.
     pending: bool,
-    /// Slots main empties or gives another material or variant: they reach every voxel that uses
-    /// them, so boxes main no longer declares keep their stamps until these settle.
-    reach: BTreeSet<u8>,
 }
 
 impl SlotPlan {
@@ -768,8 +765,8 @@ fn declared(c: &Ctx, b: BoxId) -> bool {
 }
 
 /// Keeps the stamps and marks of the boxes main no longer declares, over what
-/// [`forgotten`] drops: while a slot change that reaches their voxels hasn't settled, the next
-/// land must still read them.
+/// [`forgotten`] drops: while main's slot table hasn't settled, the land that empties or
+/// repurposes a slot later must still read them.
 fn keep_undeclared(c: &Ctx, stamps: &Stamps, out: &mut Changes) {
     for (b, s) in &stamps.boxes {
         if let (false, Ok(s)) = (declared(c, *b), s) {
@@ -1022,7 +1019,6 @@ fn keep_paint(c: &Ctx, stamps: &Stamps, plan: &mut Plan) -> Result<(), String> {
     if reach.is_empty() {
         return Ok(());
     }
-    p.reach = reach.clone();
     let hold = |p: &mut SlotPlan, n: u8, b: BoxId| {
         let what = p.ops().find(|o| o.slot == n).map(SlotOp::words).unwrap_or_default();
         let id = b.name();
@@ -1297,9 +1293,10 @@ pub fn write(c: &Ctx, plan: Plan, stamps: &Stamps, blocked: Option<String>) -> O
             out.changes.slot_tries.insert(o.slot, failed.contains_key(&o.slot).then(|| slot_try(c, o)));
         }
     }
-    // a slot change that reaches every voxel and didn't settle: boxes main stopped declaring
-    // keep their stamps, so the next land still reads them before it empties or repurposes it
-    if slots.reach.iter().any(|n| failed.contains_key(n) || slots.refused.contains_key(n)) {
+    // main's slot table didn't settle (a slot held back, refused or not written, or no slot
+    // could be decided): boxes main stopped declaring keep their stamps, so the land that
+    // empties or repurposes such a slot later still reads them first
+    if slots.pending && (slots.blocked.is_some() || !slots.refused.is_empty() || !failed.is_empty()) {
         keep_undeclared(c, stamps, &mut out.changes);
     }
     for i in &items {
