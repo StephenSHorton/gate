@@ -184,6 +184,17 @@
 //!   between two jobs of one command. A serve older than this ignores `hold`; an older CLI
 //!   sends none.
 //!
+//! Assets (world W9-assets route A, additive, no protocol bump; `world::assets`):
+//! - `begin` gains `"assets"` in `features` (a plugin that uploads copy-made meshes and images).
+//! - `POST /gate/world {copy, kind: "assets", units: [{id, path, creator: {type, id}, max}]}`
+//!   (the CLI's `gate world assets`) queues a world job in the copy's slot like any copy job;
+//!   refused for the shared place (400) and for a plugin without `assets` (409, words).
+//! - The plugin uploads each `EditableMesh`/`EditableImage` it finds under the unit
+//!   (`MeshContent`/`TextureContent`/... of kind Object or Opaque) with
+//!   `AssetService:CreateAssetAsync` as `creator`, at most `max` per job, swaps in the asset id
+//!   and reports per unit `{unit, found, uploads: [{path, gid?, class, property, type, source,
+//!   assetId?, swapped?, how?, error?}], left}`. The CLI writes `world/assets.json` and pulls.
+//!
 //! Owned units (W4a, additive, no protocol bump):
 //! - `begin` gains `"worldLand"` in `features` (a plugin that lands owned units).
 //! - `POST /gate/world {place, shared: true, gate, kind: "read" | "apply", units, blobs?}` (the
@@ -2802,7 +2813,7 @@ impl Gate {
             Err(e) => return refuse(400, format!("bad world request: {e}")),
         };
         let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
-        if !["read", "pull", "apply", "adopt"].contains(&kind) {
+        if !["read", "pull", "apply", "adopt", "assets"].contains(&kind) {
             return refuse(400, format!("unknown world job kind {kind:?}"));
         }
         let Some(units) = v.get("units").and_then(Value::as_array).cloned() else {
@@ -2833,6 +2844,9 @@ impl Gate {
             (Some(_), Some(_), _) | (Some(_), None, true) => {
                 return refuse(400, "a world request names a copy or (gate land, shared: true) the real place, never both: gate world works in copies, gate land in the shared place");
             }
+            (_, _, true) | (None, Some(_), _) if kind == "assets" => {
+                return refuse(400, "gate world assets uploads in your copy only (`copy`): the shared place gets the uploaded asset ids through gate land");
+            }
             (Some(_), None, false) if kind == "adopt" => {
                 return refuse(400, "adopt marks a unit in the shared place (gate world adopt <unit> --shared); in a copy, gate world add adopts");
             }
@@ -2858,7 +2872,9 @@ impl Gate {
                 _ => refuse(409, format!("{target} isn't connected to this gate serve: {NO_STUDIO}")),
             };
         };
-        let feature = if terrain.is_some() && shared {
+        let feature = if kind == "assets" {
+            "assets"
+        } else if terrain.is_some() && shared {
             "terrainLand"
         } else if terrain.is_some() {
             "terrain"
@@ -2871,6 +2887,7 @@ impl Gate {
             return refuse(
                 409,
                 match &target {
+                    Target::Copy(copy) if kind == "assets" => format!("the Gate plugin in copy {copy} is older than this gate and can't upload meshes or images (gate world assets): run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
                     Target::Copy(copy) if terrain.is_some() => format!("the Gate plugin in copy {copy} is older than this gate and can't read or write terrain boxes: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
                     Target::Copy(copy) => format!("the Gate plugin in copy {copy} is older than this gate and can't run world jobs: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
                     _ if terrain.is_some() => format!("the Gate plugin in {target}'s Studio is older than this gate and {}: run `gate plugin install` on that PC and restart its Studio, then land again", crate::world::NO_TERRAIN_LAND),
@@ -3946,6 +3963,29 @@ mod model_read_tests {
         // and a job in flight refuses the next refresh, marking nothing
         assert!(g.begin_refresh("c").unwrap_err().contains("is still running in it"));
         assert!(!g.refreshing.contains("c"));
+    }
+
+    /// `gate world assets` jobs (W9-assets): copies only, and only into a plugin with `assets`
+    /// (an older one is refused with words, never sent the job).
+    #[test]
+    fn assets_jobs_go_only_into_copies_whose_plugin_uploads() {
+        let mut g = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
+        let t = Target::Copy("c".into());
+        let mut s = session(&t, "s1");
+        s.features = vec!["world".into()];
+        g.sessions.insert(t.clone(), s);
+        let job = json!({"copy": "c", "kind": "assets", "units": [{"id": "hut", "path": "Workspace.Hut", "creator": {"type": "Group", "id": 5}, "max": 40}]}).to_string();
+        let (code, v) = g.world_job(job.as_bytes());
+        assert_eq!(code, 409, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("can't upload meshes or images (gate world assets): run `gate plugin install`"), "{v}");
+        let shared = json!({"place": 1, "shared": true, "kind": "assets", "units": []}).to_string();
+        let (code, v) = g.world_job(shared.as_bytes());
+        assert_eq!(code, 400, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("uploads in your copy only"), "{v}");
+        g.sessions.get_mut(&t).unwrap().features.push("assets".into());
+        let (code, v) = g.world_job(job.as_bytes());
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(g.jobs[&t].world.as_ref().unwrap().spec["kind"], "assets");
     }
 
     /// One gate world command's jobs keep the copy between them: `gate test --copy` waits (a
