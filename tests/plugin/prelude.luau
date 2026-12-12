@@ -780,6 +780,9 @@ do
 			return { Success = true, StatusCode = 200, Body = encodeJson(WORLD_IDS(decodeJson(req.Body))) }
 		elseif route == "scripts" and req.Method == "POST" then
 			table.insert(POSTS, decodeJson(req.Body))
+			if SCRIPTS_FAIL then
+				return { Success = false, StatusCode = 500, Body = '{"error":"refused (test)"}' }
+			end
 			-- SCRIPTS_ANSWER: serve's answer text, from the test (the world mirror's units)
 			return { Success = true, StatusCode = 200, Body = SCRIPTS_ANSWER or '{"ok":true}' }
 		end
@@ -787,7 +790,7 @@ do
 	end
 end
 BLOBS, UPLOADS, UPLOAD_FAIL, POSTS, OUTBOX = {}, {}, {}, {}, {}
-SCRIPTS_ANSWER = nil
+SCRIPTS_ANSWER, SCRIPTS_FAIL = nil, false
 ON_PARENT = nil
 UPLOAD_ANSWER = nil
 WORLD_IDS = nil

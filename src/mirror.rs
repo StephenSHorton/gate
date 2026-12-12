@@ -224,6 +224,16 @@ impl Mirror {
         fs::read(self.dir.join(crate::world::mirror::unit_file(id))).ok()
     }
 
+    /// Puts unit `id`'s file back as it was (`None`: there was none) after a failed commit. Best
+    /// effort: the next commit stages whatever is there.
+    pub fn restore_world_file(&self, id: &str, old: Option<&[u8]>) {
+        let path = self.dir.join(crate::world::mirror::unit_file(id));
+        let _ = match old {
+            Some(b) => fs::write(&path, b),
+            None => fs::remove_file(&path),
+        };
+    }
+
     /// Writes world unit files exactly as given (`world/units/<id>.rbxm`), after the
     /// `.gitattributes` line and textconv driver that make `git log -p` read them in words.
     /// Run on the place's branch, then [`Mirror::commit`].

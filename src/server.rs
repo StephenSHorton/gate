@@ -2131,7 +2131,7 @@ impl Gate {
     fn note_world_mirror(&mut self, target: &Target) {
         let Some(s) = self.sessions.get(target) else { return };
         let Some(place) = target.place() else { return };
-        let old = world_mirror_lacks(s);
+        let old = world_mirror_lacks(s).filter(|_| s.world_mirror);
         let what = label(s);
         let st = self.stats.entry(place).or_default();
         st.world_notes.retain(|n| !n.contains(WORLD_MIRROR_OLD));
@@ -2223,7 +2223,8 @@ impl Gate {
         let Target::Place(place) = j.target.clone() else { return };
         let Some(mut w) = j.world.take() else { return };
         let Some(mr) = w.mirror.take() else { return };
-        let Some(s) = self.sessions.get_mut(&j.target) else { return };
+        // the session that asked is gone, or the mirror was switched off meanwhile: nothing is kept
+        let Some(s) = self.sessions.get_mut(&j.target).filter(|s| s.world_mirror) else { return };
         let label = label(s);
         let redirty = |s: &mut Session, ids: &mut dyn Iterator<Item = &String>| {
             for id in ids {
@@ -2307,6 +2308,9 @@ impl Gate {
         let branch = format!("studio/{place}");
         let mut lines = vec![];
         let mut changed = vec![];
+        // what the branch held for each unit written, put back if the commit fails (else the retry
+        // would find the file already there and never commit the edit)
+        let mut before: Vec<(String, Option<Vec<u8>>)> = vec![];
         let result = mirror.ensure_branch(&branch).and_then(|_| {
             for (id, bytes, _) in &group {
                 let old = mirror.world_file(id);
@@ -2320,6 +2324,7 @@ impl Gate {
                 return Ok(None);
             }
             let files: Vec<(String, Vec<u8>)> = group.iter().filter(|(id, _, _)| changed.contains(id)).map(|(id, b, _)| (id.clone(), b.clone())).collect();
+            before = files.iter().map(|(id, _)| (id.clone(), mirror.world_file(id))).collect();
             mirror.write_world(&files)?;
             mirror.commit(&crate::world::mirror::message(label, place_id, &changed, &land_by, &lines))
         });
@@ -2359,6 +2364,9 @@ impl Gate {
                 self.last_error = None;
             }
             Err(e) => {
+                for (id, old) in &before {
+                    mirror.restore_world_file(id, old.as_deref());
+                }
                 if let Some(s) = self.sessions.get_mut(&Target::Place(place)) {
                     for (id, _, _) in &group {
                         s.world_dirty.entry(id.clone()).or_insert_with(Instant::now);

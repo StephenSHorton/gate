@@ -2682,7 +2682,14 @@ function WorldMirror.watch(u: any, limit: number)
 			return
 		end
 		w.count += 1
-		w.inst[i] = { i.Changed:Connect(mark), i.AttributeChanged:Connect(mark) }
+		local list = { i.Changed:Connect(mark), i.AttributeChanged:Connect(mark) }
+		if i:IsA("ValueBase") then
+			-- a value object's Changed fires for Value only: its name is a change too
+			pcall(function()
+				table.insert(list, i:GetPropertyChangedSignal("Name"):Connect(mark))
+			end)
+		end
+		w.inst[i] = list
 	end
 	local all = root:GetDescendants()
 	if #all + 1 <= limit then

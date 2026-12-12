@@ -1921,9 +1921,11 @@ fn world_mirror_two_repos_in_one_place_both_mirror() {
 fn world_mirror_off_or_an_older_plugin_serializes_nothing() {
     let attrs = json!({"GateLanded_repoa": landed_record("sha1", &[("shelf", "Workspace.Shelf", "f")])});
     // off (the project doesn't switch it on): the plugin is handed nothing to watch, a dirty
-    // report is dropped, and no read is ever queued
+    // report is dropped, and no read is ever queued; an older plugin there gets no warning
     let (dir, served) = world_project(9, false);
     let r = start_served(None, 100, vec![served]);
+    begin_world(&r, 9, &["world", "worldLand"], &attrs);
+    assert!(!get(&r, "/gate/events?since=0").to_string().contains("gate plugin install"), "a world mirror warning with the mirror off");
     let (s, answer) = begin_world(&r, 9, MIRROR_FEATURES, &attrs);
     assert!(answer.get("worldMirror").is_none(), "{answer}");
     let (_, answer) = post(&r, "/gate/scripts", json!({"session": s, "worldDirty": ["shelf"], "gateAttrs": attrs}));

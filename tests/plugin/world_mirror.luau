@@ -61,9 +61,11 @@ do
 	local conns = LIVE_CONNECTIONS
 	lamp:Destroy()
 	check(WorldMirror.dirty.shelf == true and LIVE_CONNECTIONS < conns, "a removed instance marks it and its signals go")
-	-- a post that fails puts the dirty units back for the next one
-	local okSend = post("other-session", {}, {}, {}, false, {}, {}, {})
-	check(not okSend and WorldMirror.dirty.shelf == true, "a post that didn't go keeps the unit dirty")
+	-- a post serve refuses puts the dirty units back for the next one
+	SCRIPTS_FAIL = true
+	local okSend = postNow()
+	SCRIPTS_FAIL = false
+	check(not okSend and POSTS[#POSTS].worldDirty[1] == "shelf" and WorldMirror.dirty.shelf == true, "a post that didn't go keeps the unit dirty")
 	WorldMirror.take()
 	check(SERIALIZED == serialized, "dirty tracking never serialized")
 
