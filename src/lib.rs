@@ -82,10 +82,18 @@ pub const PLUGIN_SOURCE: &str = include_str!("../plugin/Gate.server.luau");
 /// File name the plugin gets in Studio's Plugins folder.
 pub const PLUGIN_FILE: &str = "Gate.lua";
 
+/// Moves [`plugins_dir`] (for tests: `gate plugin install` and `gate doctor [--fix]` then use a
+/// scratch folder). Empty counts as unset.
+pub const PLUGINS_DIR_ENV: &str = "GATE_PLUGINS_DIR";
+
 /// Studio's local plugins folder: `%LOCALAPPDATA%\Roblox\Plugins` on Windows,
-/// `~/Documents/Roblox/Plugins` on macOS. Other systems have no Studio.
+/// `~/Documents/Roblox/Plugins` on macOS, or `GATE_PLUGINS_DIR` when set. Other systems have no
+/// Studio.
 pub fn plugins_dir() -> Result<std::path::PathBuf, String> {
     use std::path::PathBuf;
+    if let Some(p) = std::env::var_os(PLUGINS_DIR_ENV).filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
     if cfg!(windows) {
         let base = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA isn't set; pass --path <Studio's Plugins folder>")?;
         Ok(PathBuf::from(base).join("Roblox").join("Plugins"))
@@ -191,10 +199,10 @@ mod skill_tests {
     fn skill_uses_only_commands_gate_has() {
         let skill = SKILL_FILES[0].1;
         // design-only commands and flags, and Coord's own playtest lock (Hearth's PlayLock hold replaced it)
-        for gone in ["copy new --up", "copy refresh --paths", "doctor --fix", "gate auth", "test --copy", "world merge", "pull --from shared", "--set-min-gate", "lockPlaytest("] {
+        for gone in ["copy new --up", "copy refresh --paths", "gate auth", "test --copy", "world merge", "pull --from shared", "--set-min-gate", "lockPlaytest("] {
             assert!(!skill.contains(gone), "SKILL.md mentions {gone:?}");
         }
-        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "gate copy refresh <card>", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "--take-ours", "PlayLock.<COMPUTER>", "gate view world/units/<unit>.rbxm --shots", "gate doctor"] {
+        for cmd in ["gate copy new --id <card>", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "gate copy refresh <card>", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "--take-ours", "PlayLock.<COMPUTER>", "gate view world/units/<unit>.rbxm --shots", "gate doctor", "gate doctor --fix"] {
             assert!(skill.contains(cmd), "SKILL.md lacks {cmd:?}");
         }
     }
