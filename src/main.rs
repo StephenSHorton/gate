@@ -327,7 +327,8 @@ Exit codes:
      finished the job, a bad project or unit file
   2  refused or not applied: a unit missing in the copy, duplicate ids, a unit or terrain box
      or slot edited in the copy since its last pull or push (push without --force), a terrain
-     range overlapping a declared one, ops refused by their compare-and-swap, or a push that
+     range overlapping a declared one, a pull of a slot that slots.json and the copy both
+     changed, a box using a slot slots.json doesn't define, the unit id `terrain`, ops refused by their compare-and-swap, or a push that
      still serializes or reads back differently (drift)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
