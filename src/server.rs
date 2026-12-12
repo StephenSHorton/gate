@@ -2762,7 +2762,7 @@ impl Gate {
 
     /// `POST /gate/world {copy | place + shared, kind, units, bases?, blobs?, gate?}` (the CLI's
     /// `gate world`, and `gate land` for owned units): queues a world job in the target's push
-    /// slot. `gate world` works in copies only; `gate land` reads and lands owned units in the
+    /// slot. `gate world` works in copies only; `gate land` reads and lands units and terrain in the
     /// real place (`place`, `shared: true`, kinds `read` and `apply`, W4a).
     fn world_job(&mut self, body: &[u8]) -> (u16, Value) {
         let v: Value = match serde_json::from_slice(body) {

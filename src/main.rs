@@ -180,6 +180,9 @@ enum Cmd {
         /// the live unit, instead of merging per property: even though someone changed or deleted
         /// them in Studio since the last land, or even though their file didn't change. Throws
         /// those Studio edits away: only with the person's yes.
+        ///
+        /// Terrain only when named: `terrain:<range>` (those boxes), `terrain:slots` (the
+        /// material slot table), `terrain` (all of it).
         #[arg(long, value_delimiter = ',', num_args = 0.., value_name = "UNITS")]
         replace: Option<Vec<String>>,
         /// Settle one world clash main's way: <unit>/<GateId>.<property> (`.@<attr>` for an
@@ -188,7 +191,7 @@ enum Cmd {
         /// yes. Repeat it or separate with commas.
         #[arg(long, value_delimiter = ',', value_name = "UNIT/GID.PROP")]
         take_ours: Vec<String>,
-        /// Land only the code: leave every world unit as it is (and its stamp).
+        /// Land only the code: leave every world unit and terrain box as it is (and its stamp).
         #[arg(long)]
         code_only: bool,
         /// Take over the service property keys main names that gate never set in this place
@@ -327,8 +330,8 @@ enum Cmd {
     },
     /// The place's world in git: units (parts, models) as world/units/<id>.rbxm and terrain
     /// boxes as world/terrain/<box>.vox + .rbxm, pulled from and pushed into your copy.
-    /// `gate land` merges units into the shared place (terrain stays in copies for now); world
-    /// outside units is edited live there under Coord claims.
+    /// `gate land` merges units into the shared place and lands terrain boxes whole; other world
+    /// is edited live there under Coord claims.
     World {
         #[command(subcommand)]
         cmd: WorldCmd,
@@ -346,7 +349,7 @@ Exit codes:
      both changed, a box using a slot slots.json doesn't define, the unit id `terrain`, ops
      refused by their compare-and-swap, a push that still serializes or reads back differently
      (drift), or a merge with clashes no side was named for, no merge in progress or the unit
-     not in conflict
+     not in conflict, or a terrain adopt that found nothing to adopt
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -419,7 +422,8 @@ enum WorldCmd {
     /// marks it there (at the path world/units.json declares), gives its instances ids, writes
     /// what the place holds into world/units/<id>.rbxm, commits that on the current branch and
     /// stamps it in the place's landed record, so the next gate land merges from it. Needs a
-    /// landed record (land the code first) and the land lease.
+    /// landed record (land the code first) and the land lease. `terrain:<range>` takes the
+    /// terrain the place holds there into git the same way (a landed box painted live since too).
     #[command(after_help = WORLD_EXIT_CODES)]
     Adopt {
         /// A unit id, `terrain:<range>` (undeclared boxes are declared) or `terrain` (every

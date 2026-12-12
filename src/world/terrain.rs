@@ -1,5 +1,5 @@
-//! Terrain boxes in git (design `docs/design/world.md` section 6, build step W7; copies only in
-//! this release: a land into the shared place is R4).
+//! Terrain boxes in git (design `docs/design/world.md` section 6, build step W7): the files
+//! and the voxels, pure. `terrain_cli` moves them in copies, `terrain_land` into the shared place.
 //!
 //! Terrain is one instance holding a voxel grid, so it lives in git as **boxes**: 128-stud cubes
 //! on the 4-stud voxel grid, 32 x 32 x 32 voxels each. A box's id is its corner in box units,

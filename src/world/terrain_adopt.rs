@@ -120,7 +120,7 @@ pub fn capture(c: &Ctx, sel: Option<Range>, landed: &Stamps) -> Result<Captured,
             let file = files.read_vox(*b).map_err(io)?;
             if matches!(landed.boxes.get(b), Some(Ok(s)) if s.live == live) {
                 report.insert(*b, json!({"id": b.name(), "state": "unchanged", "error": "the place holds what the last land or adopt left there: nothing to adopt"}));
-            } else if live == air && file.is_some() && landed.boxes.get(b).is_none() {
+            } else if live == air && file.is_some() && !landed.boxes.contains_key(b) {
                 report.insert(*b, json!({"id": b.name(), "state": "empty", "error": "the place holds no terrain there, and this branch has a file for it: gate land puts it there"}));
             } else {
                 take.push(*b);
