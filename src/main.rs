@@ -496,11 +496,17 @@ enum WorldCmd {
         #[command(flatten)]
         common: WorldCommon,
     },
-    /// Per unit and terrain box: the worktree's file against your copy.
+    /// Per unit and terrain box: the worktree's file against your copy. --shared: per copy of
+    /// the place, its tested commit, how far behind main and landed, base age and Studio version.
     #[command(after_help = WORLD_EXIT_CODES)]
     Status {
         /// Unit ids, `terrain` (every declared box) or `terrain:<range>`; none: everything.
         units: Vec<String>,
+        /// Per copy of the project's place instead: the commit gate test last tested there, how
+        /// far it is behind main and the landed commit, how old its base is (behindSecs), and
+        /// its Studio version against the shared Studio's. Reads only; takes no unit ids.
+        #[arg(long)]
+        shared: bool,
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -1120,7 +1126,13 @@ fn world(cmd: WorldCmd) {
             };
             (merge(&ctx(common), unit, all, take, *dry_run), common.json)
         }
-        WorldCmd::Status { units, common } => (cli::status(&ctx(common), units), common.json),
+        WorldCmd::Status { units, shared: true, common } => {
+            if !units.is_empty() {
+                finish_err(common.json, 1, "gate world status --shared lists your copies of the place and takes no unit ids; run gate world status <unit> for a unit in your copy");
+            }
+            (gate::world::copies_status::status_shared(&ctx(common)), common.json)
+        }
+        WorldCmd::Status { units, shared: false, common } => (cli::status(&ctx(common), units), common.json),
         WorldCmd::Diff { args, common } => (cli::diff(&ctx(common), args), common.json),
     };
     // the copy is free for gate test --copy again (its jobs kept it between them)
@@ -3155,6 +3167,34 @@ fn copy_place(place: Option<u64>, project: Option<&Path>) -> Result<u64, String>
 
 use gate::copies::{copy_json, display_path};
 
+/// [`gate::copies::Copies::ensure_base`] against Roblox, with the base's save time (`saved`, for
+/// `behindSecs`) when it is the newest version Roblox listed. An older `--version` has none.
+fn base_for(
+    copies: &gate::copies::Copies,
+    ep: &gate::auth::Endpoints,
+    cred: &gate::auth::Credential,
+    place: u64,
+    want: Option<u64>,
+) -> Result<gate::copies::Base, gate::place::DownloadError> {
+    let seen: std::cell::RefCell<Option<gate::place::VersionInfo>> = Default::default();
+    let latest = || {
+        let v = gate::place::latest_version(ep, cred, place);
+        seen.replace(v.clone());
+        v.map(|v| v.version)
+    };
+    let download = |want: Option<u64>, tmp: &Path| {
+        gate::place::download(ep, cred, place, want, tmp).map(|d| {
+            if d.latest.is_some() {
+                seen.replace(d.latest.clone());
+            }
+            d.latest.map(|l| l.version)
+        })
+    };
+    let mut base = copies.ensure_base(place, want, &latest, &download)?;
+    base.saved = seen.into_inner().filter(|i| Some(i.version) == base.version).and_then(|i| i.create_time);
+    Ok(base)
+}
+
 fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, version: Option<u64>, tests: bool, json_mode: bool) {
     let started = Instant::now();
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
@@ -3171,9 +3211,7 @@ fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, ve
     let folder = worktree.as_deref().unwrap_or(&cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
     let (ep, cred) = credential(json_mode);
-    let latest = || gate::place::latest_version(&ep, &cred, place).map(|v| v.version);
-    let download = |want: Option<u64>, tmp: &Path| gate::place::download(&ep, &cred, place, want, tmp).map(|d| d.latest.map(|l| l.version));
-    let base = copies.ensure_base(place, version, &latest, &download).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
+    let base = base_for(&copies, &ep, &cred, place, version).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
     // The project serve pushes into the copy when its Studio first connects.
     let first_project = project.clone().or_else(|| Some(PathBuf::from("default.project.json"))).filter(|p| p.is_file()).and_then(|p| gate::server::canonical(&p).ok());
     let req = gate::copies::NewCopy { id, default_id: gate::copies::sanitize_id(&folder), place, worktree, commit, project: first_project };
@@ -3325,11 +3363,9 @@ fn copy_refresh(id: &str, paths: &[String], force: bool, json_mode: bool, port: 
     let place = entry.source_place;
     // The download first: one that fails leaves the copy and its Studio as they were.
     let (ep, cred) = credential(json_mode);
-    let latest = || gate::place::latest_version(&ep, &cred, place).map(|v| v.version);
-    let download = |want: Option<u64>, tmp: &Path| gate::place::download(&ep, &cred, place, want, tmp).map(|d| d.latest.map(|l| l.version));
-    let base = copies.ensure_base(place, None, &latest, &download).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
+    let base = base_for(&copies, &ep, &cred, place, None).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
     let ver = |v: &Value| v.as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
-    let body = json!({"id": id, "sha256": base.sha256, "version": base.version});
+    let body = json!({"id": id, "sha256": base.sha256, "version": base.version, "saved": base.saved});
     // A held Studio is stopped (up to about 10 s) and the place, tens of MB, written: more time
     // than other calls get.
     let sent = gate::http1::request(port, "POST", "/gate/copy/refresh", body.to_string().as_bytes(), gate::patience(Duration::from_secs(180)))
@@ -3357,6 +3393,9 @@ fn copy_refresh(id: &str, paths: &[String], force: bool, json_mode: bool, port: 
         Err(_) => {
             let old = json!({"sha256": entry.base, "version": entry.version});
             if base.sha256 == entry.base {
+                if let Some(at) = &base.saved {
+                    let _ = copies.note_base_saved(id, &base.sha256, at);
+                }
                 json!({"id": id, "changed": false, "stopped": false, "restarted": false, "up": false, "base": old, "previousBase": old, "studioName": entry.studio_name(), "serve": false})
             } else {
                 let marked = gate::copies::Copies::marked_base(id, place, &base, gate::copies::for_tests(&entry)).unwrap_or_else(|e| finish_err(json_mode, 1, e));
@@ -3719,6 +3758,8 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         )
     };
     let copy = copy.map(|id| id.map_or_else(|| test_copy(&project), Ok).unwrap_or_else(|e| finish_err(json_mode, 1, e)));
+    // the commit this run tests, recorded on the worktree's copies when specs ran
+    let head = gate::testrun::head_of(&project);
     let mut body = json!({
         "project": project.to_string_lossy(),
         "roots": filter.roots.iter().map(|r| r.join("/")).collect::<Vec<_>>(),
@@ -3795,8 +3836,13 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         }
     };
     let code = gate::testrun::exit_code(&run);
+    let tested = gate::copies::Copies::open().ok().and_then(|c| gate::testrun::record_tested(&c, &project, copy.as_deref(), head, &run));
+    if let Some(e) = tested.as_ref().and_then(|t| t["error"].as_str()) {
+        eprintln!("gate: WARNING: {e}");
+    }
     if json_mode {
         let mut run = run;
+        run["tested"] = tested.unwrap_or(Value::Null);
         run["exitCode"] = json!(code);
         run["ms"] = json!(started.elapsed().as_millis() as u64);
         println!("{run}");

@@ -204,7 +204,7 @@ git worktree remove ../<repo>-<card>     # when the card's work is merged and la
 - Follow-up cards you create are pinned to the PC that runs `gate serve` (`p_machine`) and held (`p_held`) unless the lead said to start them: the board starts cards on its own.
 - Hand in the commit with `hand_in`:
   - `what_changed`: files and systems changed, every **Interface** you added (below), and any world paths you changed live
-  - `how_checked`: `gate test` JSON counts, lint counts, what the playtest showed, and the land (`main` sha, `landed`)
+  - `how_checked`: `gate test` JSON counts and the commit it tested (`tested.commit`; say so when `tested.dirty` is true), lint counts, what the playtest showed, and the land (`main` sha, `landed`). `gate world status --shared --json` shows per copy the commit last tested there, how far it is behind `main` and the landed commit, how old the copy's base is (`behindSecs`) and whether its Studio version differs from the shared Studio's: re-test when your commit is behind `main`
   - `not_proven`: a one-line reason for each done-when point with no proof (data paths in a copy, an interface another card hasn't landed yet, a land you couldn't do)
 
 ## Resources: share the PC

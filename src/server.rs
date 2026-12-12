@@ -228,6 +228,12 @@
 //!   `copy: <id>`, its run-mode side reads `GET /gate/test/files?id=&nonce=` -> `{files: [{path,
 //!   source}], also: [path], mounts: [path]}`, and `result` with `via: "edit"` says run mode ended. A plugin without the feature
 //!   gets no such op (refused, 409); an older serve has no such route (404).
+//! - Later, with no protocol bump (W5-stale-copy): `begin` gains `"studioVersion"` in `features`
+//!   and `studioVersion` (Studio's `version()`) in its body. Serve keeps it on the session
+//!   (`studioVersion` in `gate status`, per place and per copy session) and writes a copy's into
+//!   its `copies.json` entry (`studio`, off the Gate lock, only when it changed) for `gate world
+//!   status --shared`. A body version without the feature is ignored; an older plugin sends
+//!   neither, and its Studio version is unknown (said in words where it is shown).
 //!
 //! `gate view --copy` (no protocol bump; see `view`): `begin` gains `"copyRead"` in `features`
 //! (a plugin that reads a copy's subtree). `POST /gate/world/subtree {copy, path}` (the CLI)
@@ -518,6 +524,9 @@ pub struct Session {
     pub features: Vec<String>,
     /// A one-shot `gate test` place (copy kind `test`): its pushes get the test changes.
     pub test: bool,
+    /// The Studio version its plugin reported in `begin` (feature `studioVersion`); None from
+    /// an older plugin.
+    pub studio_version: Option<String>,
     /// Its going quiet is in the event log already.
     gone_noted: bool,
     /// The world mirror (W9, `crate::world::mirror`) is on for this real place: serve has a mirror
@@ -1845,6 +1854,9 @@ struct Begin {
     gate_attrs: Option<Value>,
     #[serde(default)]
     features: Vec<String>,
+    /// Studio's `version()` (plugin feature `studioVersion`; an older plugin sends none).
+    #[serde(default)]
+    studio_version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2663,6 +2675,23 @@ impl Gate {
         // the world mirror: what the old session had seen change still waits
         let world_dirty = self.sessions.get(&target).map(|s| s.world_dirty.clone()).unwrap_or_default();
         let world_mirror = target.place().is_some_and(|p| self.world_mirror_on(p));
+        let studio_version = b
+            .studio_version
+            .filter(|_| b.features.iter().any(|f| f == crate::copies::STUDIO_VERSION_FEATURE))
+            .map(|v| v.chars().take(64).collect::<String>())
+            .filter(|v| !v.is_empty());
+        // A copy's Studio version goes into its registry entry (`gate world status --shared`),
+        // off the Gate lock: a registry write takes its own file lock.
+        if let (Target::Copy(id), Some(st), Some(v)) = (&target, &self.studios, &studio_version) {
+            if !test {
+                let (copies, id, v) = (crate::copies::Copies::new(&st.copies.home), id.clone(), v.clone());
+                std::thread::spawn(move || {
+                    if let Err(e) = copies.set_studio_version(&id, &v) {
+                        eprintln!("gate: copy {id}: couldn't record its Studio version: {e}");
+                    }
+                });
+            }
+        }
         self.sessions_started += 1;
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let id = format!("{:x}-{}", nanos, self.sessions_started);
@@ -2689,6 +2718,7 @@ impl Gate {
                 gate_attrs: if source_place.is_none() { record_attrs(b.gate_attrs) } else { BTreeMap::new() },
                 features: b.features,
                 test,
+                studio_version,
                 gone_noted: false,
                 world_mirror,
                 world_dirty,
@@ -4103,6 +4133,8 @@ fn session_json(s: &Session) -> Value {
         "pending": s.pending.len(),
         // The landed record attributes (`GateLanded_*`, `GateLandLease_*`, `GateMinGate`).
         "gateAttrs": s.gate_attrs,
+        // Studio's version() (plugin feature `studioVersion`; null from an older plugin).
+        "studioVersion": s.studio_version,
     })
 }
 
@@ -4495,6 +4527,7 @@ mod model_read_tests {
             gate_attrs: BTreeMap::new(),
             features: vec![],
             test: false,
+            studio_version: None,
             gone_noted: false,
             world_mirror: false,
             world_dirty: BTreeMap::new(),
