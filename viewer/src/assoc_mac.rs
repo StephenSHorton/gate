@@ -2,8 +2,9 @@
 //! `--unregister`, `--status`.
 //!
 //! macOS sends documents only to app bundles, so `--register` puts a copy of the
-//! `Gate Viewer.app` this gate-view runs from into `~/Applications` and registers it with
-//! Launch Services. The app's `Info.plist` (`viewer/macos/Info.plist`) says what it opens, and
+//! `Gate Viewer.app` beside this gate-view into `~/Applications` and registers it with
+//! Launch Services. `gate view` itself runs the bare gate-view next to the app: running an app's
+//! own binary registers that app, and only `--register` may do that. The app's `Info.plist` (`viewer/macos/Info.plist`) says what it opens, and
 //! that is enough: with nobody else claiming models, macOS makes it their default by itself.
 //! The default is set by a call only when nobody holds it and macOS didn't pick the app, or
 //! with `--take`.
@@ -89,6 +90,18 @@ pub fn app_of(exe: &Path) -> Option<PathBuf> {
     (exe.parent()?.ends_with("Contents/MacOS") && app.extension()? == "app").then(|| app.to_path_buf())
 }
 
+/// The app `--register` installs: the one `exe` runs from, else the one beside it, else the
+/// installed copy at `dest` (to register again).
+fn source_app(mac: &dyn Mac, exe: &Path, dest: &Path) -> Result<PathBuf, String> {
+    let beside = exe.with_file_name(APP_NAME);
+    for app in app_of(exe).into_iter().chain([beside.clone(), dest.to_path_buf()]) {
+        if ours_at(mac, &app)? {
+            return Ok(app);
+        }
+    }
+    Err(format!("there is no {}, and macOS opens files only in apps; unzip the whole release zip into one folder and run gate view --register from there", beside.display()))
+}
+
 fn exe_in(app: &str) -> String {
     format!("{app}/Contents/MacOS/gate-view")
 }
@@ -109,7 +122,7 @@ fn ours_at(mac: &dyn Mac, app: &Path) -> Result<bool, String> {
     }
 }
 
-/// `--register`: `source` is the app this gate-view runs from, `dest` the copy to install.
+/// `--register`: `source` is the app to copy ([`source_app`]), `dest` the copy to install.
 /// `save` keeps the book: once the app is in place and before each default is changed, so a run
 /// stopped half way (a person not answering macOS) can still be undone. An `Err` before the first
 /// `save` means nothing was changed; after it, what goes wrong is in the report (`error`).
@@ -300,9 +313,7 @@ pub fn run_with(mode: &Mode, mac: &mut dyn Mac, home: &Path, exe: &Path, version
     let dest = resolve(resolve(home.to_path_buf()).join("Applications")).join(APP_NAME);
     match mode {
         Mode::Register { places, take } => {
-            let source = app_of(exe).ok_or_else(|| {
-                format!("{} isn't inside {APP_NAME}, and macOS opens files only in apps; unzip the whole release zip into one folder and run gate view --register from there", exe.display())
-            })?;
+            let source = source_app(mac, exe, &dest)?;
             register(mac, book, &source, &dest, *places, *take, &mut |b| save_book(&book_file, b))
         }
         Mode::Unregister => {
@@ -621,6 +632,8 @@ mod tests {
     use super::*;
 
     const SOURCE: &str = "/tools/gate/Gate Viewer.app";
+    /// The bare program beside it, which `gate view` runs.
+    const EXE: &str = "/tools/gate/gate-view";
     const HELD: &str = "/Applications/Other.app";
     const STUDIO: &str = "/Applications/RobloxStudio.app";
 
@@ -649,7 +662,7 @@ mod tests {
             text(&home.join("Applications").join(APP_NAME))
         }
         fn run(&mut self, mode: Mode) -> Value {
-            run_with(&mode, &mut self.mac, &self.home, Path::new(&exe_in(SOURCE)), "1.9.0").unwrap()
+            run_with(&mode, &mut self.mac, &self.home, Path::new(EXE), "1.9.0").unwrap()
         }
         fn register(&mut self, places: bool, take: bool) -> Value {
             self.run(Mode::Register { places, take })
@@ -745,9 +758,12 @@ mod tests {
         assert!(r.unwrap_err().contains("another app (someone.else)"));
         assert_eq!((&t.mac.apps, t.mac.known.len()), (&before.apps, 0));
         assert_eq!(t.book(), None);
-        let r = run_with(&Mode::Register { places: false, take: false }, &mut t.mac, &t.home, Path::new("/tools/gate/gate-view"), "1.9.0");
-        assert!(r.unwrap_err().contains("isn't inside Gate Viewer.app"));
-        // Registered from the installed copy itself (the unzipped one is gone): no copy onto itself.
+        t.mac.apps.remove(&dest);
+        let r = run_with(&Mode::Register { places: false, take: false }, &mut t.mac, &t.home, Path::new("/elsewhere/gate-view"), "1.9.0");
+        assert!(r.unwrap_err().contains("there is no /elsewhere/Gate Viewer.app"));
+        // The app's own binary works too.
+        assert_eq!(source_app(&t.mac, Path::new(&exe_in(SOURCE)), Path::new(&dest)).unwrap(), Path::new(SOURCE));
+        // Only the installed copy is left (the unzipped one is gone): no copy onto itself.
         t.mac.apps.insert(dest.clone(), (BUNDLE_ID.into(), "1.9.0".into()));
         t.mac.apps.remove(SOURCE);
         let v = run_with(&Mode::Register { places: false, take: false }, &mut t.mac, &t.home, Path::new(&exe_in(&dest)), "1.9.0").unwrap();

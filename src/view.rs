@@ -21,7 +21,9 @@
 //!
 //! Which gate-view: `GATE_VIEW_EXE` when set (tests point it at a fake; it wins over the
 //! copy next to gate so a test never opens the real window), else the one next to gate's own
-//! exe (on Mac also inside `Gate Viewer.app` there or in `~/Applications`).
+//! exe, else (Mac) the one in an app `--register` installed in `~/Applications`. Never the one
+//! in a `Gate Viewer.app` beside gate: running an app's binary registers that app with macOS,
+//! which can make it open models; only `gate view --register` may do that.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -270,7 +272,6 @@ pub fn find_viewer(env_exe: Option<&OsStr>, gate_exe: &Path, home: Option<&Path>
     let dir = gate_exe.parent().unwrap_or(Path::new("."));
     let mut candidates = vec![dir.join(VIEWER_EXE)];
     if cfg!(target_os = "macos") {
-        candidates.push(dir.join("Gate Viewer.app/Contents/MacOS/gate-view"));
         if let Some(h) = home {
             candidates.push(h.join("Applications/Gate Viewer.app/Contents/MacOS/gate-view"));
         }
@@ -523,6 +524,18 @@ mod tests {
         let gate = dir.join("gate.exe");
         let e = find_viewer(None, &gate, None).unwrap_err();
         assert!(e.contains("unzip the whole release zip into one folder"), "{e}");
+        if cfg!(target_os = "macos") {
+            let in_app = |d: &Path| {
+                let macos = d.join("Gate Viewer.app/Contents/MacOS");
+                std::fs::create_dir_all(&macos).unwrap();
+                std::fs::write(macos.join("gate-view"), b"").unwrap();
+                macos.join("gate-view")
+            };
+            in_app(&dir);
+            assert!(find_viewer(None, &gate, None).is_err(), "running the app beside gate would register it with macOS");
+            let installed = in_app(&dir.join("home/Applications"));
+            assert_eq!(find_viewer(None, &gate, Some(&dir.join("home"))).unwrap(), installed);
+        }
         std::fs::write(dir.join(VIEWER_EXE), b"").unwrap();
         assert_eq!(find_viewer(None, &gate, None).unwrap(), dir.join(VIEWER_EXE));
         let fake = dir.join("fake.exe");

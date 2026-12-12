@@ -7,9 +7,10 @@
 # Builds aarch64-apple-darwin and x86_64-apple-darwin from the ref itself (a
 # detached git worktree of it, never the current checkout):
 # `cargo build --release --locked -p gate -p gate-view`. Each zip,
-# gate-<ver>-macos-<arch>.zip, holds `gate`, `Gate Viewer.app` (gate-view, the
-# model viewer: macOS opens files only in apps), `LICENSE`, `README.md` and
-# `THIRD-PARTY-LICENSES` (cargo-about, installed if missing, under the licence
+# gate-<ver>-macos-<arch>.zip, holds `gate`, `gate-view` (the model viewer, what
+# `gate view` runs), `Gate Viewer.app` (the same gate-view as an app, only for
+# `gate view --register`: macOS opens files only in apps), `LICENSE`,
+# `README.md` and `THIRD-PARTY-LICENSES` (cargo-about, installed if missing, under the licence
 # policy in about.toml, plus egui's font notices). The app is signed ad hoc.
 # A zip the release already has is left alone (so a re-run changes nothing)
 # unless --force, which rebuilds and replaces it. Other assets (the Windows
@@ -145,11 +146,11 @@ for t in "${targets[@]}"; do
     -c about.toml about.hbs -o "$stage/THIRD-PARTY-LICENSES")
   append_font_notices "$wt" "$stage/THIRD-PARTY-LICENSES" "$t"
   check_font_notices "$stage/THIRD-PARTY-LICENSES"
-  cp "$target_dir/$t/release/gate" "$wt/LICENSE" "$wt/README.md" "$stage/"
+  cp "$target_dir/$t/release/gate" "$target_dir/$t/release/gate-view" "$wt/LICENSE" "$wt/README.md" "$stage/"
   make_app "$stage" "$wt" "$target_dir/$t/release/gate-view" "$ver"
   rm -f "$dist/$name"
   # -y: links stay links, as an app's signature expects.
-  (cd "$stage" && zip -q -r -y -X "$dist/$name" gate "$app" LICENSE README.md THIRD-PARTY-LICENSES)
+  (cd "$stage" && zip -q -r -y -X "$dist/$name" gate gate-view "$app" LICENSE README.md THIRD-PARTY-LICENSES)
   echo "$tag: $name $(shasum -a 256 "$dist/$name" | cut -d' ' -f1)"
   if (( upload )); then
     gh release upload "$tag" "$dist/$name" --clobber

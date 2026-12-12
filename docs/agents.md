@@ -575,7 +575,7 @@ With `gate serve --mirror <repo>`, people's live edits to **landed** units can b
 
 ## Seeing what you built
 
-`gate view` renders a model or place file to PNGs without a window (design `docs/design/viewer.md`), so you can look at what you built. Needs `gate-view` next to `gate` (it is in the release zip; on a Mac inside `Gate Viewer.app`). It only reads the file: it never talks to serve, Studio or a place (except `--copy`, below, which reads your copy through serve).
+`gate view` renders a model or place file to PNGs without a window (design `docs/design/viewer.md`), so you can look at what you built. Needs `gate-view` next to `gate` (it is in the release zip). It only reads the file: it never talks to serve, Studio or a place (except `--copy`, below, which reads your copy through serve).
 
 The usual loop, for a world unit you built in your copy:
 
