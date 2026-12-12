@@ -1146,6 +1146,28 @@ fn the_landed_ref_is_pushed_to_the_remote_over_older_lands_and_never_over_a_late
     let _ = std::fs::remove_dir_all(&remote);
 }
 
+/// The push of the landed ref is leased: against a value the remote no longer holds (or "must
+/// not exist" when it does), it is refused and the remote's ref stays.
+#[test]
+fn the_landed_ref_push_is_refused_against_a_stale_lease() {
+    let repo = project_repo(json!({}));
+    let base = g(&repo, &["rev-parse", "main"]);
+    let tip = commit(&repo, "out/B.luau", "return 'b'\n");
+    let remote = temp_dir();
+    g(&repo, &["init", "-q", "--bare", &remote.to_string_lossy()]);
+    g(&repo, &["remote", "add", "origin", &remote.to_string_lossy()]);
+    g(&repo, &["push", "-q", "origin", "main"]);
+    g(&remote, &["update-ref", "refs/gate/landed/3", &base]);
+    let stale = gate::land::push_landed(&repo, "origin", 3, &tip, Some(&tip));
+    assert!(matches!(stale, gate::land::RefPush::Refused(_)), "{stale:?}");
+    let absent = gate::land::push_landed(&repo, "origin", 3, &tip, None);
+    assert!(matches!(absent, gate::land::RefPush::Refused(_)), "{absent:?}");
+    assert_eq!(remote_ref(&remote).as_deref(), Some(base.as_str()), "the remote's ref stays");
+    assert_eq!(gate::land::push_landed(&repo, "origin", 3, &tip, Some(&base)), gate::land::RefPush::Pushed);
+    assert_eq!(remote_ref(&remote).as_deref(), Some(tip.as_str()));
+    let _ = std::fs::remove_dir_all(&remote);
+}
+
 /// A landed commit nobody pushed stays off the remote: no landed ref there, and not one of its
 /// objects, though the land itself goes in. No network call either (the check is local).
 #[test]

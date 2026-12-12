@@ -1888,6 +1888,8 @@ fn land(a: &LandArgs) {
         // the remote's copy of the ref: caught up when this clone last saw it behind the record
         // (a land skipped it, or its push failed); no network call when it's known in step
         if !a.dry_run {
+            // the lease first: other PCs' lands needn't wait on this remote
+            release_held_lease();
             out["refPush"] = share_ref(&repo, place, &main, None, true, jm, &mut warnings);
         }
         if !jm {
