@@ -643,6 +643,8 @@ struct MirrorRow {
     fp: String,
     /// The live edits its land's stamp says it kept (`land::Stamp::live`).
     kept: Vec<String>,
+    /// The stamps it matches (`<repoId> <sha>`): the lands that wrote it.
+    by: Vec<String>,
 }
 
 /// A world mirror read serve queued itself (W9): the units it reads and the place's record
@@ -2285,13 +2287,15 @@ impl Gate {
         let Some(mr) = j.world.as_ref().and_then(|w| w.mirror.as_ref()) else { return };
         let mut held = None;
         if let Some(s) = self.sessions.get_mut(&j.target) {
+            // (changed while the read ran: it is tried again, held or not)
+            let changed = mr.units.iter().any(|u| s.world_dirty.contains_key(&u.id));
             for u in &mr.units {
                 s.world_dirty.entry(u.id.clone()).or_insert_with(Instant::now);
             }
             s.world_next = Instant::now() + self.world_quiet.min(MIRROR_PAUSE);
             if slow {
                 s.world_batch = (mr.units.len() / 2).max(1);
-                if let ([u], Some(place)) = (&mr.units[..], j.target.place()) {
+                if let ([u], Some(place), false) = (&mr.units[..], j.target.place(), changed) {
                     let why = "its read didn't finish in time".to_string();
                     s.world_dirty.remove(&u.id);
                     s.world_held.insert(u.id.clone(), (why.clone(), false));
@@ -2322,6 +2326,14 @@ impl Gate {
                 s.world_dirty.entry(id.clone()).or_insert_with(Instant::now);
             }
         };
+        // holds a unit until the plugin reports it changed; one it reported while this read ran
+        // (the mark is back already) has changed since the plugin looked, so it is read again
+        // instead. `sticky`: for the session, whatever changes
+        let hold = |s: &mut Session, id: &String, why: &str, sticky: bool| {
+            if sticky || !s.world_dirty.contains_key(id) {
+                s.world_held.insert(id.clone(), (why.to_string(), sticky));
+            }
+        };
         // a land ran beside the read (its record or lease moved meanwhile): the bytes may be half
         // of its writes, so they wait for the next quiet spell
         if s.gate_attrs != mr.attrs || crate::world::mirror::lease_held(&s.gate_attrs, unix(SystemTime::now())) {
@@ -2330,7 +2342,6 @@ impl Gate {
         }
         let mut land: Vec<MirrorRow> = vec![];
         let mut live: Vec<MirrorRow> = vec![];
-        let mut land_by: BTreeSet<String> = BTreeSet::new();
         let mut warn = vec![];
         let mut st_updates: Vec<(String, WorldStats)> = vec![];
         for u in &mr.units {
@@ -2347,36 +2358,31 @@ impl Gate {
                 // its file until the unit changes again (the upload's swap is such a change)
                 LiveUnit::Found(f) if !f.unuploaded.is_empty() => {
                     let why = format!("holds meshes or images made in that Studio that aren't uploaded ({}): the file would have them empty", crate::world::cli::unuploaded_list(&f.unuploaded));
-                    s.world_held.insert(u.id.clone(), (why.clone(), false));
+                    hold(s, &u.id, &why, false);
                     warn.push(format!("world mirror: unit {} {why}; left as the branch has it until it changes again", u.id));
                     st_updates.push((u.id.clone(), WorldStats { state: "held".into(), why: Some(why), ..Default::default() }));
                 }
                 LiveUnit::Found(f) => {
                     let by = crate::world::mirror::landed_as(u, &f.tree);
                     let kept = by.iter().flat_map(|b| b.live.iter().cloned()).collect();
-                    let row = MirrorRow { id: u.id.clone(), bytes: f.bytes, fp: f.tree.fingerprint(), kept };
-                    if by.is_empty() {
-                        live.push(row);
-                    } else {
-                        land_by.extend(by.iter().map(|b| format!("{} {}", b.repo, b.sha)));
-                        land.push(row);
-                    }
+                    let row = MirrorRow { id: u.id.clone(), bytes: f.bytes, fp: f.tree.fingerprint(), kept, by: by.iter().map(|b| format!("{} {}", b.repo, b.sha)).collect() };
+                    if by.is_empty() { &mut live } else { &mut land }.push(row);
                 }
                 LiveUnit::Missing { why, .. } => {
                     let why = format!("not in the place at {}{}", u.path, why.map(|w| format!(" ({w})")).unwrap_or_default());
-                    s.world_held.insert(u.id.clone(), (why.clone(), false));
+                    hold(s, &u.id, &why, false);
                     warn.push(format!("world mirror: unit {} is {why}; left as the branch has it", u.id));
                     st_updates.push((u.id.clone(), WorldStats { state: "held".into(), why: Some(why), ..Default::default() }));
                 }
                 LiveUnit::OverBudget { what, count, limit, .. } => {
                     let sticky = what == "bytes";
                     let why = format!("over the freeze budget ({count} {what}, limit {limit}){}", if sticky { ": not read again until its Studio reconnects" } else { "" });
-                    s.world_held.insert(u.id.clone(), (why.clone(), sticky));
+                    hold(s, &u.id, &why, sticky);
                     warn.push(format!("world mirror: unit {} is {why}; the mirror leaves it out", u.id));
                     st_updates.push((u.id.clone(), WorldStats { state: "held".into(), why: Some(why), ..Default::default() }));
                 }
                 LiveUnit::Failed { error, .. } => {
-                    s.world_held.insert(u.id.clone(), (error.clone(), false));
+                    hold(s, &u.id, &error, false);
                     warn.push(format!("world mirror: reading unit {} failed: {error}", u.id));
                     st_updates.push((u.id.clone(), WorldStats { state: "failed".into(), why: Some(error), ..Default::default() }));
                 }
@@ -2392,29 +2398,28 @@ impl Gate {
             e.state = upd.state;
             e.why = upd.why;
         }
-        let land_by: Vec<String> = land_by.into_iter().collect();
-        for (group, by) in [(land, land_by), (live, vec![])] {
-            if group.is_empty() {
-                continue;
+        for (group, land) in [(land, true), (live, false)] {
+            if !group.is_empty() {
+                self.mirror_commit(place, place_id, &label, group, land);
             }
-            self.mirror_commit(place, place_id, &label, group, by);
         }
     }
 
-    /// Writes one group of units (all land-written, or all live edits) and commits them.
-    fn mirror_commit(&mut self, place: u64, place_id: u64, label: &str, group: Vec<MirrorRow>, land_by: Vec<String>) {
+    /// Writes one group of units (all land-written: `land`, or all live edits) and commits the
+    /// ones the branch doesn't have yet, with the lands that wrote those.
+    fn mirror_commit(&mut self, place: u64, place_id: u64, label: &str, group: Vec<MirrorRow>, land: bool) {
         let Some(mirror) = &self.mirror else { return };
         let branch = format!("studio/{place}");
         let mut lines = vec![];
         let mut changed: Vec<String> = vec![];
         // the changed units that bring in a person's edit (all of them, but in a land's write)
         let mut edited: Vec<String> = vec![];
-        let land = !land_by.is_empty();
+        let mut land_by: BTreeSet<String> = BTreeSet::new();
         // what the branch held for each unit written, put back if the commit fails (else the retry
         // would find the file already there and never commit the edit)
         let mut before: Vec<(String, Option<Vec<u8>>)> = vec![];
         let result = mirror.ensure_branch(&branch).and_then(|_| {
-            for MirrorRow { id, bytes, kept, .. } in &group {
+            for MirrorRow { id, bytes, kept, by, .. } in &group {
                 let old = mirror.world_file(id);
                 if old.as_deref().is_some_and(|o| crate::world::mirror::same(o, bytes)) {
                     continue;
@@ -2424,11 +2429,13 @@ impl Gate {
                 }
                 lines.extend(crate::world::mirror::change_lines(id, old.as_deref(), bytes, 40));
                 changed.push(id.clone());
+                land_by.extend(by.iter().cloned());
             }
             if changed.is_empty() {
                 return Ok(None);
             }
             let files: Vec<(String, Vec<u8>)> = group.iter().filter(|g| changed.contains(&g.id)).map(|g| (g.id.clone(), g.bytes.clone())).collect();
+            let land_by: Vec<String> = land_by.into_iter().collect();
             before = files.iter().map(|(id, _)| (id.clone(), mirror.world_file(id))).collect();
             mirror.write_world(&files)?;
             mirror.commit(&crate::world::mirror::message(label, place_id, &changed, &edited, &land_by, &lines))

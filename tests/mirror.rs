@@ -1937,6 +1937,67 @@ fn world_mirror_holds_a_unit_whose_content_isnt_uploaded() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The unit changed while the read that ends in a hold ran (the plugin posts that before its
+/// answer): it is read again without another change, whatever the hold was for.
+#[test]
+fn world_mirror_reads_again_a_unit_that_changed_during_a_read_that_held_it() {
+    let (dir, served) = world_project(9, true);
+    let r = start_served(None, 100, vec![served]);
+    let landed = unit_bytes("Shelf", "Sign");
+    let attrs = json!({"GateLanded_repoa": landed_record("sha1", &[("shelf", "Workspace.Shelf", &stamp_fp(&landed))])});
+    let (s, _) = begin_world(&r, 9, MIRROR_FEATURES, &attrs);
+    let dirty = || post(&r, "/gate/scripts", json!({"session": s, "worldDirty": ["shelf"], "gateAttrs": attrs}));
+    let made = unit_bytes("Shelf", "Bowl");
+    let list = json!([{"path": "Shelf.Bowl", "class": "MeshPart", "property": "MeshContent", "kind": "Object"}]);
+    // the plugin lists the mesh; the person's upload swaps the asset id in before the job ends
+    let out = next_job(&r, &s);
+    dirty();
+    answer_read_with(&r, &s, &out, &[("shelf", &made, "f")], &json!({"shelf": {"unuploaded": list}}));
+    assert_eq!(count(&r), "1", "a unit with lost content was committed");
+    // gone while the read ran, then back (an undo)
+    let out = next_job(&r, &s);
+    dirty();
+    answer_read(&r, &s, &out, &[]);
+    // it failed to read, and changed meanwhile
+    let out = next_job(&r, &s);
+    dirty();
+    answer_read_with(&r, &s, &out, &[("shelf", &made, "f")], &json!({"shelf": {"error": "busy"}}));
+    let out = next_job(&r, &s);
+    answer_read(&r, &s, &out, &[("shelf", &made, "f")]);
+    wait_for(|| count(&r) == "2");
+    assert_eq!(blob_at(&r, "studio/9", "world/units/shelf.rbxm"), made);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A commit's `Gate-Land` trailers are the lands of the units in it, not of every unit read.
+#[test]
+fn world_mirror_names_only_the_lands_of_units_it_commits() {
+    let (dir, served) = world_project(9, true);
+    let r = start_served(None, 100, vec![served]);
+    let (shelf, dock, dock2) = (unit_bytes("Shelf", "Sign"), unit_bytes("Dock", "Bollard"), unit_bytes("Dock", "Crane"));
+    let record = |sha: &str, dock: &[u8]| {
+        json!({
+            "GateLanded_repoa": landed_record("a1", &[("shelf", "Workspace.Shelf", &stamp_fp(&shelf))]),
+            "GateLanded_repob": landed_record(sha, &[("dock", "Workspace.Dock", &stamp_fp(dock))]),
+        })
+    };
+    let (s, _) = begin_world(&r, 9, MIRROR_FEATURES, &record("b1", &dock));
+    let out = next_job(&r, &s);
+    answer_read(&r, &s, &out, &[("shelf", &shelf, "f"), ("dock", &dock, "f")]);
+    wait_for(|| count(&r) == "2");
+    let msg = git(&r, &["log", "-1", "--format=%B", "studio/9"]);
+    assert!(msg.contains("Gate-Land: repoa a1") && msg.contains("Gate-Land: repob b1"), "{msg}");
+    // the dock lands again; one read brings both
+    post(&r, "/gate/scripts", json!({"session": s, "worldDirty": ["dock", "shelf"], "gateAttrs": record("b2", &dock2)}));
+    let out = next_job(&r, &s);
+    assert_eq!(out["world"]["units"].as_array().unwrap().len(), 2, "{out}");
+    answer_read(&r, &s, &out, &[("shelf", &shelf, "f"), ("dock", &dock2, "f")]);
+    wait_for(|| count(&r) == "3");
+    let msg = git(&r, &["log", "-1", "--format=%B", "studio/9"]);
+    assert!(msg.contains("World: 1 unit as gate land wrote them") && msg.contains("Gate-Land: repob b2") && !msg.contains("repoa"), "{msg}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Every unit is read once per session, at most `MIRROR_BATCH` per job, whatever the plugin
 /// reported: an edit made while nobody watched is found when the place connects again.
 #[test]
