@@ -5,10 +5,13 @@
 //!   camera: right drag looks around, WASD and Q/E fly (Shift: slower), arrows move and turn,
 //!   middle drag pans, the wheel moves toward the cursor, a click selects a part, `F` goes to it
 //!   (else frames everything). Left drag orbits what is in the middle of the picture.
-//! - A top bar: buttons (reset, named views, focus, reload, shadows, speed), file name, kind, counts, how many parts are drawn as boxes until meshes are
-//!   supported (phase 4), warnings. A file that doesn't load still opens the window, with the
-//!   error in it (a double-clicked gate-view has no console). Only "no GPU at all" falls
-//!   back to a message box.
+//! - A top bar: buttons (reset, named views, focus, reload, shadows, speed, the side panels),
+//!   file name, kind, counts, how many parts are drawn as boxes until meshes are supported
+//!   (phase 4; a click lists them), warnings. A file that doesn't load still opens the window,
+//!   with the error in it (a double-clicked gate-view has no console). Only "no GPU at all"
+//!   falls back to a message box.
+//! - Side panels ([`crate::explorer`]): the instance tree, and the selection's properties. The
+//!   picture goes on under them; framing keeps to the part between them.
 //!
 //! On a Mac, files double-clicked in Finder arrive while the app runs (`mac_open.rs`), so
 //! one process can hold several windows ([`Windows`]): each [`App`] is one, with its own file,
@@ -38,6 +41,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::camera::{frame_centred, Orbit, View, DEFAULT_FOV};
 use crate::cli::{Args, Failure, Mode, EXIT_ERROR, EXIT_OK};
+use crate::explorer::{self, Explorer, Objects};
 use crate::render::{background, pick_sample_count, request_gpu, AdapterPref, GpuScene, Renderer, DEPTH_FORMAT};
 use crate::scene::{Bounds, Draw, Scene, SceneOptions, Why};
 
@@ -59,6 +63,7 @@ pub fn run_without_file() -> i32 {
         title: "Gate Viewer".into(),
         file_name: String::new(),
         scene: None,
+        objects: None,
         error: Some("No file to show. Open a .rbxm or .rbxmx: run `gate view --register` once, then double-click the file; or `gate view <file>`.".into()),
         select: None,
         notes: vec![],
@@ -70,11 +75,13 @@ pub fn run_without_file() -> i32 {
 }
 
 /// What the window shows.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Content {
     pub title: String,
     pub file_name: String,
     pub scene: Option<Scene>,
+    /// The file's instances, for the side panels.
+    pub objects: Option<Objects>,
     /// The file couldn't be shown: said in the window.
     pub error: Option<String>,
     /// `--select`'s bounds, framed on load and by `F`.
@@ -86,11 +93,11 @@ pub struct Content {
 /// Loads `file` into what the window shows; errors become content, never a failure.
 pub fn load_content(file: &Path, select: Option<&str>) -> Content {
     let file_name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
-    let mut c = Content { title: format!("{file_name} - Gate Viewer"), file_name, scene: None, error: None, select: None, notes: vec![] };
+    let mut c = Content { title: format!("{file_name} - Gate Viewer"), file_name, scene: None, objects: None, error: None, select: None, notes: vec![] };
     match crate::load::load_path(file) {
         Ok(loaded) => {
-            let scene = crate::scene::scene_of(&loaded, &SceneOptions::default());
-            drop(loaded);
+            let (scene, refs) = crate::scene::scene_with_refs(&loaded, &SceneOptions::default());
+            c.objects = Some(Objects::new(loaded, &refs));
             if let Some(path) = select {
                 match select_bounds(&scene, path) {
                     Ok(b) => c.select = Some(b),
@@ -172,12 +179,12 @@ pub fn pick(draws: &[Draw], from: Vec3, dir: Vec3) -> Option<(usize, f32)> {
     draws.iter().enumerate().filter_map(|(i, d)| hit(d).map(|t| (i, t))).min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-/// The edges of a part's box on a picture of `size`, cut off at the camera.
-pub fn outline(d: &Draw, orbit: &Orbit, size: (f32, f32)) -> Vec<[(f32, f32); 2]> {
+/// The edges of a box on a picture of `size`, cut off at the camera.
+pub fn outline(corners: [Vec3; 8], orbit: &Orbit, size: (f32, f32)) -> Vec<[(f32, f32); 2]> {
     let aspect = size.0 / size.1.max(1.0);
     let cam = orbit.camera();
     let vp = cam.projection(aspect, 0.05, 1.0e5) * cam.view();
-    let c = d.corners().map(|p| vp * p.extend(1.0));
+    let c = corners.map(|p| vp * p.extend(1.0));
     let mut out = vec![];
     for i in 0..8usize {
         for bit in [1, 2, 4] {
@@ -221,9 +228,14 @@ pub struct UiState {
     /// The speed slider: times [`fly_speed`].
     pub speed: f32,
     pub shadows: bool,
-    /// The selected part's path.
-    pub selected: Option<String>,
-    /// Its outline, in egui points.
+    /// The tree and the selection.
+    pub explorer: Explorer,
+    pub show_explorer: bool,
+    pub show_properties: bool,
+    pub show_approximations: bool,
+    /// How wide the side panels are, in points: left, right.
+    pub sides: [f32; 2],
+    /// The selection's outline, in egui points.
     pub outline: Vec<[(f32, f32); 2]>,
     /// Whether there is a file to reload.
     pub can_reload: bool,
@@ -232,7 +244,52 @@ pub struct UiState {
 
 impl Default for UiState {
     fn default() -> UiState {
-        UiState { speed: 1.0, shadows: true, selected: None, outline: vec![], can_reload: false, action: None }
+        UiState {
+            speed: 1.0,
+            shadows: true,
+            explorer: Explorer::default(),
+            show_explorer: true,
+            show_properties: true,
+            show_approximations: false,
+            sides: SIDES,
+            outline: vec![],
+            can_reload: false,
+            action: None,
+        }
+    }
+}
+
+impl UiState {
+    /// The aspect ratio to frame things in, in a window of this many points: what fits it
+    /// around the picture's middle is clear of the side panels.
+    pub fn clear_aspect(&self, width: f32, height: f32) -> f32 {
+        let side = |on: bool, w: f32| if on { w.min(width * MAX_SIDE) } else { 0.0 };
+        let covered = side(self.show_explorer, self.sides[0]).max(side(self.show_properties, self.sides[1]));
+        (width - 2.0 * covered) / height.max(1.0)
+    }
+}
+
+/// How wide the side panels open, in points, and the most of the window one takes.
+const SIDES: [f32; 2] = [270.0, 300.0];
+const MAX_SIDE: f32 = 0.35;
+
+/// egui's look and manners here: light, a still text cursor (frames are drawn only when
+/// something changes), labels that a drag doesn't select.
+fn style(ctx: &egui::Context) {
+    ctx.set_visuals(egui::Visuals::light());
+    ctx.all_styles_mut(|s| {
+        s.visuals.text_cursor.blink = false;
+        s.interaction.selectable_labels = false;
+    });
+}
+
+/// Only a text field keeps the keyboard, so the keys fly after a click on anything else; while
+/// one has it, nothing flies.
+fn share_keys(ctx: &egui::Context, held: &mut HashSet<KeyCode>) {
+    if ctx.text_edit_focused() {
+        held.clear();
+    } else {
+        ctx.memory_mut(|m| m.stop_text_input());
     }
 }
 
@@ -261,6 +318,8 @@ fn buttons(ui: &mut egui::Ui, st: &mut UiState, has_scene: bool) {
             ui.checkbox(&mut st.shadows, "Shadows");
             ui.label("Speed");
             ui.add(egui::Slider::new(&mut st.speed, 0.1..=10.0).logarithmic(true).show_value(false)).on_hover_text("How fast the keys fly");
+            ui.toggle_value(&mut st.show_explorer, "Explorer");
+            ui.toggle_value(&mut st.show_properties, "Properties");
         }
     });
 }
@@ -281,7 +340,8 @@ pub fn initial_orbit(content: &Content, aspect: f32) -> Orbit {
     Orbit::from_camera(&frame_centred(View::Iso, bounds.as_ref(), aspect, DEFAULT_FOV))
 }
 
-/// The egui part of a frame: the top bar and, for a file that didn't open, the error.
+/// The egui part of a frame: the top bar, the side panels and, for a file that didn't open,
+/// the error.
 pub fn ui(ctx: &egui::Context, input: egui::RawInput, content: &Content, st: &mut UiState) -> egui::FullOutput {
     ctx.run_ui(input, |ui| {
         let painter = ui.ctx().layer_painter(egui::LayerId::background());
@@ -295,10 +355,12 @@ pub fn ui(ctx: &egui::Context, input: egui::RawInput, content: &Content, st: &mu
                     let (summary, approx) = bar_text(&content.file_name, scene);
                     ui.label(egui::RichText::new(summary).strong());
                     if let Some(a) = approx {
-                        ui.label(a);
+                        if ui.link(a).clicked() {
+                            st.show_approximations = !st.show_approximations;
+                        }
                     }
-                    if let Some(s) = &st.selected {
-                        ui.label(format!("Selected: {s}"));
+                    if let Some(d) = st.explorer.details().filter(|_| !st.show_properties) {
+                        ui.label(format!("Selected: {}", d.path));
                     }
                 }
                 None => {
@@ -312,6 +374,20 @@ pub fn ui(ctx: &egui::Context, input: egui::RawInput, content: &Content, st: &mu
                 ui.label(format!("and {} more warnings (gate view <file> --info --json lists them)", content.notes.len() - 5));
             }
         });
+        if let (Some(o), Some(scene)) = (&content.objects, &content.scene) {
+            let most = ui.ctx().content_rect().width() * MAX_SIDE;
+            let side = |p: egui::Panel, size: f32| p.default_size(size.min(most)).min_size(120f32.min(most)).max_size(most);
+            let ex = &mut st.explorer;
+            if st.show_explorer {
+                st.sides[0] = side(egui::Panel::left("explorer"), SIDES[0]).show(ui, |ui| explorer::tree(ui, o, scene, ex)).response.rect.width();
+            }
+            if st.show_properties {
+                st.sides[1] = side(egui::Panel::right("properties"), SIDES[1]).show(ui, |ui| explorer::properties(ui, o, scene, ex)).response.rect.width();
+            }
+            if st.show_approximations && !scene.approximations.is_empty() {
+                explorer::approximations(ui.ctx(), o, scene, ex, &mut st.show_approximations);
+            }
+        }
         if let Some(e) = &content.error {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 ui.centered_and_justified(|ui| {
@@ -475,7 +551,6 @@ struct App {
     orbit: Option<Orbit>,
     input: Input,
     ui: UiState,
-    selected: Option<usize>,
     /// The file and `--select`, to reload.
     source: Option<(PathBuf, Option<String>)>,
 }
@@ -535,8 +610,13 @@ fn take_opened() -> Vec<PathBuf> {
 
 impl App {
     fn new(content: Content, adapter: AdapterPref, source: Option<(PathBuf, Option<String>)>) -> App {
-        let ui = UiState { can_reload: source.is_some(), ..Default::default() };
-        App { content, adapter, live: None, orbit: None, input: Input::default(), ui, selected: None, source }
+        let mut ui = UiState { can_reload: source.is_some(), ..Default::default() };
+        if let (Some(o), Some(scene)) = (&content.objects, &content.scene) {
+            ui.explorer = Explorer::new(o);
+            let select = source.as_ref().and_then(|s| s.1.as_deref());
+            ui.explorer.go_to(o, scene, select.and_then(|p| o.find(p)));
+        }
+        App { content, adapter, live: None, orbit: None, input: Input::default(), ui, source }
     }
 
     /// Opens the window; `nth` others are open already (it steps aside from them).
@@ -578,12 +658,12 @@ impl App {
         let renderer = Renderer::new(&gpu.device, view_format, samples);
         let gs = self.content.scene.as_ref().map(|s| renderer.upload(&gpu.device, s));
         let egui_ctx = egui::Context::default();
-        egui_ctx.set_visuals(egui::Visuals::light());
+        style(&egui_ctx);
         let max_side = gpu.device.limits().max_texture_dimension_2d as usize;
         let egui_state = egui_winit::State::new(egui_ctx.clone(), egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), None, Some(max_side));
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, view_format, egui_wgpu::RendererOptions::default());
-        let aspect = config.width as f32 / config.height as f32;
-        self.orbit = Some(initial_orbit(&self.content, aspect));
+        let scale = window.scale_factor() as f32;
+        self.orbit = Some(initial_orbit(&self.content, self.ui.clear_aspect(config.width as f32 / scale, config.height as f32 / scale)));
         let (msaa, depth) = attachments(&gpu.device, view_format, (config.width, config.height), samples);
         window.request_redraw();
         self.live = Some(Live { window, surface, config, view_format, device: gpu.device, queue: gpu.queue, renderer, gs, msaa, depth, egui_ctx, egui_state, egui_renderer });
@@ -596,10 +676,8 @@ impl App {
         if let Some(gs) = l.gs.as_mut() {
             gs.shadows = self.ui.shadows;
         }
-        let part = self.selected.and_then(|i| self.content.scene.as_ref()?.draws.get(i));
-        self.ui.selected = part.map(|d| d.path.clone());
         let ppp = l.egui_ctx.pixels_per_point();
-        self.ui.outline = part.map(|d| outline(d, &orbit, (l.config.width as f32 / ppp, l.config.height as f32 / ppp))).unwrap_or_default();
+        self.ui.outline = self.ui.explorer.corners().map(|c| outline(c, &orbit, (l.config.width as f32 / ppp, l.config.height as f32 / ppp))).unwrap_or_default();
         let frame = match l.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -612,8 +690,7 @@ impl App {
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(l.view_format), ..Default::default() });
         let input = l.egui_state.take_egui_input(&l.window);
         let full = ui(&l.egui_ctx, input, &self.content, &mut self.ui);
-        // The bar has nothing to type in: keep the keys flying after a click on it.
-        l.egui_ctx.memory_mut(|m| m.stop_text_input());
+        share_keys(&l.egui_ctx, &mut self.input.held);
         let platform = full.platform_output.clone();
         // egui asks for another frame at once (an animation, a hover change): give it one.
         let again = full.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero());
@@ -654,6 +731,14 @@ impl App {
         self.live.as_ref().map_or(1.0, |l| l.config.width as f32 / l.config.height.max(1) as f32)
     }
 
+    /// What to frame in: the part of the window between the side panels.
+    fn clear_aspect(&self) -> f32 {
+        self.live.as_ref().map_or(1.0, |l| {
+            let ppp = l.egui_ctx.pixels_per_point();
+            self.ui.clear_aspect(l.config.width as f32 / ppp, l.config.height as f32 / ppp)
+        })
+    }
+
     /// The direction through the cursor (or the middle of the picture) and the part there.
     fn under(&self, cursor: bool) -> Option<(Vec3, Option<(usize, f32)>)> {
         let (l, o) = (self.live.as_ref()?, self.orbit?);
@@ -674,7 +759,7 @@ impl App {
     }
 
     fn act(&mut self, a: Action) {
-        let aspect = self.aspect();
+        let aspect = self.clear_aspect();
         let all = self.content.scene.as_ref().and_then(|s| s.bounds);
         match a {
             Action::Reset => self.orbit = Some(initial_orbit(&self.content, aspect)),
@@ -685,17 +770,19 @@ impl App {
                 }
             }
             Action::Focus => {
-                let part = self.selected.and_then(|i| Bounds::from_points(self.content.scene.as_ref()?.draws.get(i)?.corners()));
-                if let (Some(o), Some(b)) = (self.orbit.as_mut(), part.or(self.content.select).or(all)) {
+                let selected = self.ui.explorer.corners().and_then(Bounds::from_points);
+                if let (Some(o), Some(b)) = (self.orbit.as_mut(), selected.or(self.content.select).or(all)) {
                     o.frame(&b, aspect);
                 }
             }
             Action::Reload => {
                 if let Some((file, select)) = &self.source {
                     let had = self.content.scene.is_some();
-                    let path = self.ui.selected.take();
-                    self.content = load_content(file, select.as_deref());
-                    self.selected = path.and_then(|p| self.content.scene.as_ref()?.draws.iter().position(|d| d.path == p));
+                    let old = std::mem::replace(&mut self.content, load_content(file, select.as_deref()));
+                    let before = std::mem::take(&mut self.ui.explorer);
+                    if let (Some(o), Some(scene)) = (&self.content.objects, &self.content.scene) {
+                        self.ui.explorer = old.objects.as_ref().map_or_else(|| Explorer::new(o), |was| before.reloaded(was, o, scene));
+                    }
                     if let Some(l) = self.live.as_mut() {
                         l.gs = self.content.scene.as_ref().map(|s| l.renderer.upload(&l.device, s));
                     }
@@ -737,13 +824,21 @@ impl App {
                 self.end_drag();
             }
             if button == MouseButton::Left && self.input.click.take().is_some() {
-                self.selected = self.under(true).and_then(|(_, h)| h).map(|h| h.0);
+                let hit = self.under(true).and_then(|(_, h)| h).map(|h| h.0);
+                if let (Some(o), Some(scene)) = (&self.content.objects, &self.content.scene) {
+                    self.ui.explorer.go_to(o, scene, hit.and_then(|i| o.of_draw(i)));
+                }
                 self.request_redraw();
             }
             return;
         }
         if on_egui || self.input.drag.is_some() {
             return;
+        }
+        // Back to flying, when a text field had the keys.
+        if let Some(l) = &self.live {
+            l.egui_ctx.memory_mut(|m| m.stop_text_input());
+            l.window.request_redraw();
         }
         let mode = match button {
             MouseButton::Right => DragMode::Look,
@@ -954,6 +1049,7 @@ impl ApplicationHandler for Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::explorer::tests::{opened, part};
     use crate::load::Kind;
     use crate::mesh::Shape;
     use crate::scene::{Approximation, Counts, Draw};
@@ -1007,7 +1103,7 @@ mod tests {
         assert!(select_bounds(&s, "M.Nope").unwrap_err().contains("--select M.Nope"));
         assert!(select_bounds(&s, "M.Su").is_err(), "a prefix of a name isn't a path");
 
-        let c = Content { title: String::new(), file_name: "m.rbxm".into(), scene: Some(s.clone()), error: None, select: Some(b), notes: vec![] };
+        let c = Content { title: String::new(), file_name: "m.rbxm".into(), scene: Some(s.clone()), objects: None, error: None, select: Some(b), notes: vec![] };
         let o = initial_orbit(&c, 1.5);
         assert!((o.target - b.center()).length() < 1e-3, "frames the selection: {:?}", o.target);
         let all = initial_orbit(&Content { select: None, ..c }, 1.5);
@@ -1034,18 +1130,18 @@ mod tests {
         assert_eq!(pick(&s.draws, Vec3::new(50.0, 0.0, 0.0), Vec3::X), None);
         let mut o = all;
         o.frame(&Bounds::from_points(s.draws[0].corners()).unwrap(), 1.5);
-        let lines = outline(&s.draws[0], &o, (300.0, 200.0));
+        let lines = outline(s.draws[0].corners(), &o, (300.0, 200.0));
         assert_eq!(lines.len(), 12);
         assert!(lines.iter().flatten().all(|p| p.0 > 0.0 && p.0 < 300.0 && p.1 > 0.0 && p.1 < 200.0), "{lines:?}");
         o.fly(Vec3::new(0.0, 0.0, o.distance));
-        assert!(outline(&s.draws[0], &o, (300.0, 200.0)).iter().flatten().all(|p| p.0.is_finite() && p.1.is_finite()), "from inside it");
+        assert!(outline(s.draws[0].corners(), &o, (300.0, 200.0)).iter().flatten().all(|p| p.0.is_finite() && p.1.is_finite()), "from inside it");
     }
 
     /// Finder's files become windows (nothing is shown here: no window is started).
     #[test]
     fn window_files_from_finder_replace_the_no_file_window() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/world");
-        let empty = || App::new(Content { title: String::new(), file_name: String::new(), scene: None, error: Some("No file".into()), select: None, notes: vec![] }, AdapterPref::Auto, None);
+        let empty = || App::new(Content { title: String::new(), file_name: String::new(), scene: None, objects: None, error: Some("No file".into()), select: None, notes: vec![] }, AdapterPref::Auto, None);
         let mut w = Windows { open: vec![empty()], adapter: AdapterPref::Software, failed: None };
         w.open_files(vec![]);
         assert_eq!(w.open.len(), 1, "no file asked for: the window that says how to open one stays");
@@ -1055,6 +1151,19 @@ mod tests {
         assert!(w.open.iter().all(|a| a.ui.can_reload && a.adapter == AdapterPref::Software));
         w.open_files(vec![dir.join("b1.rbxm")]);
         assert_eq!(names(&w), ["b1.rbxm", "b2.rbxm", "b1.rbxm"], "a later file gets its own window");
+    }
+
+    #[test]
+    fn window_select_and_reload_keep_the_selection() {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/world/b1.rbxm");
+        let all = load_content(&file, None);
+        let path = all.scene.as_ref().unwrap().draws.last().unwrap().path.clone();
+        let mut a = App::new(load_content(&file, Some(&path)), AdapterPref::Software, Some((file, Some(path.clone()))));
+        let selected = |a: &App| a.ui.explorer.details().map(|d| d.path.clone());
+        assert_eq!(selected(&a), Some(path.clone()));
+        a.act(Action::Reload);
+        assert_eq!(selected(&a), Some(path));
+        assert!(a.ui.explorer.corners().is_some());
     }
 
     #[test]
@@ -1080,10 +1189,244 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Renders one whole frame (scene pass + egui pass) offscreen on the software adapter:
+    /// A crane with 60 planks, a script and one part drawn as a box.
+    fn crane() -> Content {
+        use rbx_dom_weak::types::{Attributes, Color3uint8, Tags};
+        use rbx_dom_weak::InstanceBuilder;
+        let mut tags = Tags::new();
+        tags.push("Solid");
+        let planks = (0..60).map(|i| part("Part", &format!("Plank {i}"), i as f32 * 5.0).with_property("Color", Color3uint8::new(170, 120, 60)));
+        let hook = part("MeshPart", "Hook", 305.0)
+            .with_property("Color", Color3uint8::new(200, 60, 40))
+            .with_property("Anchored", true)
+            .with_property("Tags", tags)
+            .with_property("Attributes", Attributes::new().with("Weight", 5.5f64));
+        let dock = InstanceBuilder::new("Model").with_name("Dock").with_children(planks);
+        let (objects, scene) = opened(vec![InstanceBuilder::new("Model").with_name("Harbor").with_children([dock, hook, InstanceBuilder::new("Script").with_name("Spin")])]);
+        Content { title: String::new(), file_name: "harbor.rbxm".into(), scene: Some(scene), objects: Some(objects), error: None, select: None, notes: vec![] }
+    }
+
+    fn input(size: (u32, u32), events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0 as f32, size.1 as f32))), events, ..Default::default() }
+    }
+
+    /// The window without a window: frames of egui, and what they wrote where.
+    struct Panels {
+        ctx: egui::Context,
+        content: Content,
+        st: UiState,
+        held: HashSet<KeyCode>,
+        texts: Vec<(String, egui::Rect)>,
+    }
+
+    impl Panels {
+        fn new(content: Content) -> Panels {
+            let ctx = egui::Context::default();
+            style(&ctx);
+            let app = App::new(content, AdapterPref::Software, None);
+            let mut p = Panels { ctx, content: app.content, st: app.ui, held: HashSet::new(), texts: vec![] };
+            p.frame(vec![]);
+            p.frame(vec![]);
+            p
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            fn texts(s: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Rect)>) {
+                match s {
+                    egui::Shape::Text(t) if clip.intersects(t.visual_bounding_rect()) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, clip, out)),
+                    _ => {}
+                }
+            }
+            let mut full = ui(&self.ctx, input((1280, 800), events), &self.content, &mut self.st);
+            full.textures_delta.clear();
+            share_keys(&self.ctx, &mut self.held);
+            self.texts.clear();
+            full.shapes.iter().for_each(|c| texts(&c.shape, c.clip_rect, &mut self.texts));
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) {
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            // What was clicked shows, and scrolls, in the next.
+            self.frame(vec![]);
+            self.frame(vec![]);
+        }
+
+        fn at(&self, text: &str) -> Option<egui::Pos2> {
+            self.texts.iter().find(|t| t.0 == text).map(|t| t.1.center())
+        }
+
+        /// Whether the tree has a row of this name on screen.
+        fn row(&self, text: &str) -> bool {
+            self.texts.iter().any(|t| t.0 == text && t.1.left() < 260.0)
+        }
+
+        fn click(&mut self, text: &str) {
+            let pos = self.at(text).unwrap_or_else(|| panic!("no {text:?} in {:?}", self.texts));
+            self.click_at(pos);
+        }
+
+        fn selected(&self) -> Option<&str> {
+            self.st.explorer.details().map(|d| d.path.as_str())
+        }
+    }
+
+    #[test]
+    fn window_panels_select_search_and_reveal() {
+        let mut p = Panels::new(crane());
+        assert!(p.row("Dock") && !p.row("Plank 0"));
+        p.click("Hook");
+        assert_eq!(p.selected(), Some("Harbor.Hook"));
+        let name = p.texts.iter().find(|t| t.0 == "Anchored").unwrap().1;
+        assert!(name.left() < 1000.0, "the panel was empty first, and kept its width: {name:?}");
+        for t in ["Anchored", "true", "200, 60, 40", "Attributes", "Weight", "5.5", "Solid"] {
+            assert!(p.at(t).is_some(), "{t} isn't in the properties: {:?}", p.texts);
+        }
+        assert!(p.st.explorer.corners().is_some());
+        // The arrow beside a name opens it.
+        let dock = p.texts.iter().find(|t| t.0 == "Dock").unwrap().1;
+        p.click_at(egui::pos2(dock.left() - 9.0, dock.center().y));
+        assert!(p.row("Plank 0") && !p.row("Plank 59"), "only the rows on screen are drawn");
+        assert_eq!(p.selected(), Some("Harbor.Hook"), "opening isn't selecting");
+        // A part picked in the picture: its row comes into view.
+        let (o, scene) = (p.content.objects.as_ref().unwrap(), p.content.scene.as_ref().unwrap());
+        p.st.explorer.go_to(o, scene, o.of_draw(59));
+        p.frame(vec![]);
+        p.frame(vec![]);
+        assert!(p.row("Plank 59") && !p.row("Plank 0"), "{:?}", p.texts);
+        // The search, then a match.
+        p.click("Search");
+        p.frame(vec![egui::Event::Text("plank 7".into())]);
+        p.frame(vec![]);
+        assert!(p.row("Plank 7") && !p.row("Plank 59") && !p.row("Spin"));
+        let wide = p.st.sides;
+        (0..5).for_each(|_| p.frame(vec![]));
+        assert_eq!(p.st.sides, wide, "the panels keep their width");
+        p.click("Plank 7");
+        assert_eq!(p.selected(), Some("Harbor.Dock.Plank 7"));
+        // Hidden, the panels are gone and the bar says what is selected.
+        p.click("Explorer");
+        p.click("Properties");
+        assert!(!p.row("Plank 7") && p.at("CFrame").is_none());
+        assert!(p.at("Selected: Harbor.Dock.Plank 7").is_some());
+    }
+
+    #[test]
+    fn window_tree_scrolls_to_a_row_deep_in_a_closed_tree() {
+        use rbx_dom_weak::InstanceBuilder;
+        let deep = (0..40).rev().fold(part("Part", "Bottom", 0.0), |b, i| InstanceBuilder::new("Model").with_name(format!("Level {i}")).with_child(b));
+        let rest = (0..200).map(|i| InstanceBuilder::new("Folder").with_name(format!("Folder {i}")));
+        let (objects, scene) = opened(vec![InstanceBuilder::new("Model").with_name("Top").with_children(rest.chain([deep]))]);
+        let mut p = Panels::new(Content { title: String::new(), file_name: "deep.rbxm".into(), scene: Some(scene), objects: Some(objects), error: None, select: None, notes: vec![] });
+        assert!(p.row("Folder 0"));
+        let (o, scene) = (p.content.objects.as_ref().unwrap(), p.content.scene.as_ref().unwrap());
+        p.st.explorer.go_to(o, scene, o.of_draw(0));
+        p.frame(vec![]);
+        p.frame(vec![]);
+        assert!(p.row("Bottom") && !p.row("Folder 0"), "{:?}", p.texts);
+        assert_eq!(p.selected().map(|s| s.len() > 300), Some(true));
+    }
+
+    #[test]
+    fn window_approximations_open_from_the_bar_and_select() {
+        let mut p = Panels::new(crane());
+        let count = "1 part drawn as boxes until meshes are supported";
+        assert!(p.at("Approximations").is_none());
+        p.click(count);
+        assert!(p.at("Approximations").is_some());
+        p.click("Harbor.Hook  (MeshPart)");
+        assert_eq!(p.selected(), Some("Harbor.Hook"));
+        p.click(count);
+        assert!(p.at("Approximations").is_none());
+    }
+
+    #[test]
+    fn window_typing_in_the_search_never_flies_the_camera() {
+        let mut p = Panels::new(crane());
+        let keys = |p: &Panels| p.ctx.egui_wants_keyboard_input();
+        assert!(!keys(&p), "nothing has the keys at first");
+        for t in ["Hook", "Shadows", "Properties", "Properties"] {
+            p.click(t);
+            assert!(!keys(&p), "a click on {t} keeps the keys");
+        }
+        p.held.insert(KeyCode::KeyW);
+        p.frame(vec![]);
+        assert_eq!(p.held.len(), 1, "flying goes on");
+        p.click("Search");
+        assert!(keys(&p) && p.held.is_empty(), "the search has the keys, and flying stops");
+        p.frame(vec![egui::Event::Text("a".into())]);
+        assert!(keys(&p));
+        assert_eq!(p.st.explorer.query, "a");
+        p.click("Harbor");
+        assert!(!keys(&p), "back to flying");
+        // The panels take the pointer, what is between them doesn't.
+        for (x, over) in [(50.0, true), (640.0, false), (1200.0, true)] {
+            p.frame(vec![egui::Event::PointerMoved(egui::pos2(x, 500.0))]);
+            assert_eq!(p.ctx.egui_wants_pointer_input(), over, "at {x}");
+        }
+    }
+
+    #[test]
+    fn window_frames_clear_of_the_side_panels() {
+        let mut st = UiState::default();
+        assert_eq!(st.clear_aspect(1200.0, 600.0), 1.0, "the wider panel's width off both sides");
+        st.show_properties = false;
+        assert_eq!(st.clear_aspect(1140.0, 600.0), 1.0);
+        st.show_explorer = false;
+        assert_eq!(st.clear_aspect(1200.0, 600.0), 2.0);
+        assert!(UiState::default().clear_aspect(200.0, 600.0) > 0.0, "a narrow window");
+    }
+
+    /// A place of 100k instances: run with --nocapture for the times.
+    #[test]
+    fn window_panels_stay_quick_with_100k_instances() {
+        use rbx_dom_weak::InstanceBuilder;
+        let models = (0..100).map(|m| InstanceBuilder::new("Model").with_name(format!("Model {m}")).with_children((0..1000).map(|i| part("Part", &format!("Part {i}"), (m * 1000 + i) as f32 * 5.0))));
+        let dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel").with_child(InstanceBuilder::new("Workspace").with_name("Workspace").with_children(models)));
+        let loaded = crate::load::Loaded { dom, format: crate::load::Format::Binary, kind: Kind::Place, warnings: vec![] };
+        let (scene, refs) = crate::scene::scene_with_refs(&loaded, &SceneOptions::default());
+        let t = Instant::now();
+        let objects = Objects::new(loaded, &refs);
+        println!("index {} instances: {:?}", objects.len(), t.elapsed());
+        assert_eq!(objects.len(), 100_101);
+        let mut p = Panels::new(Content { title: String::new(), file_name: "big.rbxl".into(), scene: Some(scene), objects: Some(objects), error: None, select: None, notes: vec![] });
+        let timed = |what: &str, p: &mut Panels, events: Vec<egui::Event>| {
+            let t = Instant::now();
+            p.frame(events);
+            println!("{what}: {:?}", t.elapsed());
+            assert!(p.texts.len() < 400, "{what}: {} texts drawn", p.texts.len());
+        };
+        let open_all = |p: &mut Panels, what: &str| {
+            let (o, scene) = (p.content.objects.as_ref().unwrap(), p.content.scene.as_ref().unwrap());
+            let t = Instant::now();
+            for m in 0..100 {
+                p.st.explorer.go_to(o, scene, o.of_draw(m * 1000 + 999));
+            }
+            println!("{what}: {:?}", t.elapsed());
+        };
+        open_all(&mut p, "select a part and open its model, 100 times");
+        timed("frame that makes the row list again, every model open", &mut p, vec![]);
+        timed("next frame", &mut p, vec![]);
+        timed("next frame", &mut p, vec![]);
+        assert!(p.row("Part 999"));
+        p.click("Search");
+        timed("frame after typing \"9\"", &mut p, vec![egui::Event::Text("9".into())]);
+        timed("next frame", &mut p, vec![]);
+        timed("frame after typing \"99\"", &mut p, vec![egui::Event::Text("9".into())]);
+        let (o, scene) = (p.content.objects.as_ref().unwrap(), p.content.scene.as_ref().unwrap());
+        let t = Instant::now();
+        p.st.explorer.go_to(o, scene, o.find("Workspace"));
+        println!("select Workspace: {:?}", t.elapsed());
+        assert!(p.st.explorer.corners().is_some());
+    }
+
+    /// Renders a whole frame (scene pass + egui pass) offscreen on the software adapter:
     /// RGBA rows, and any wgpu validation errors.
     #[cfg(windows)]
-    fn render_test_frame(content: &Content, size: (u32, u32)) -> (Vec<u8>, Vec<String>) {
+    fn render_test_frame(content: &Content, size: (u32, u32), st: &mut UiState) -> (Vec<u8>, Vec<String>) {
         let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
         let gpu = request_gpu(&crate::render::new_instance(), AdapterPref::Software, None, wgpu::MemoryHints::MemoryUsage).unwrap();
         assert!(gpu.info.software);
@@ -1093,11 +1436,12 @@ mod tests {
         let samples = pick_sample_count(&gpu.adapter, fmt);
         let renderer = Renderer::new(&gpu.device, fmt, samples);
         let gs = content.scene.as_ref().map(|s| renderer.upload(&gpu.device, s));
-        let orbit = initial_orbit(content, size.0 as f32 / size.1 as f32);
+        let points = (size.0 as f32, size.1 as f32);
+        let orbit = initial_orbit(content, if content.objects.is_some() { st.clear_aspect(points.0, points.1) } else { points.0 / points.1 });
+        st.outline = st.explorer.corners().map(|c| outline(c, &orbit, points)).unwrap_or_default();
         let ctx = egui::Context::default();
-        ctx.set_visuals(egui::Visuals::light());
+        style(&ctx);
         let mut er = egui_wgpu::Renderer::new(&gpu.device, fmt, egui_wgpu::RendererOptions::default());
-        let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size.0 as f32, size.1 as f32))), ..Default::default() };
         let out = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -1111,12 +1455,14 @@ mod tests {
         let target = out.create_view(&Default::default());
         let (msaa, depth) = attachments(&gpu.device, fmt, size, samples);
         let t = Targets { color: msaa.as_ref().unwrap_or(&target), target: &target, depth: &depth, size };
-        let mut st = UiState::default();
-        // Two frames, as the window does: egui sizes its panels from the frame before.
-        let full = ui(&ctx, input(), content, &mut st);
-        let first = record_frame(&gpu.device, &gpu.queue, &renderer, gs.as_ref(), &orbit, &mut er, &ctx, full, &t);
-        gpu.queue.submit([first.finish()]);
-        let full = ui(&ctx, input(), content, &mut st);
+        // More than one frame, as the window does: egui sizes its panels from the frame
+        // before, and scrolls to a row in the next.
+        for _ in 0..3 {
+            let full = ui(&ctx, input(size, vec![]), content, st);
+            let enc = record_frame(&gpu.device, &gpu.queue, &renderer, gs.as_ref(), &orbit, &mut er, &ctx, full, &t);
+            gpu.queue.submit([enc.finish()]);
+        }
+        let full = ui(&ctx, input(size, vec![]), content, st);
         let mut enc = record_frame(&gpu.device, &gpu.queue, &renderer, gs.as_ref(), &orbit, &mut er, &ctx, full, &t);
         let padded = (size.0 * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (padded * size.1) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
@@ -1138,6 +1484,30 @@ mod tests {
         (px, errs)
     }
 
+    /// Both panels and the list over the picture, offscreen. `GATE_VIEW_PANELS_PNG=<file>`
+    /// keeps the picture.
+    #[cfg(windows)]
+    #[test]
+    fn window_panels_render_offscreen_on_software_adapter() {
+        let content = crane();
+        let app = App::new(content, AdapterPref::Software, None);
+        let (content, mut st) = (app.content, app.ui);
+        let (o, scene) = (content.objects.as_ref().unwrap(), content.scene.as_ref().unwrap());
+        st.explorer.go_to(o, scene, o.find("Harbor.Hook"));
+        let size = (1280u32, 800u32);
+        let (data, errors) = render_test_frame(&content, size, &mut st);
+        assert_eq!(errors, Vec::<String>::new());
+        if let Some(to) = std::env::var_os("GATE_VIEW_PANELS_PNG") {
+            std::fs::write(to, crate::render::encode_png(&data, size.0, size.1)).unwrap();
+        }
+        let dark = |x: std::ops::Range<u32>| (64..size.1).flat_map(|y| x.clone().map(move |x| (x, y))).filter(|(x, y)| data[((y * size.0 + x) * 4) as usize..][..3].iter().all(|c| *c < 110)).count();
+        assert!(dark(0..260) > 100, "no text in the tree");
+        assert!(dark(1000..1270) > 100, "no text in the properties");
+        let bg = crate::render::BACKGROUND_SRGB;
+        let at = ((size.1 - 4) * size.0 + size.0 / 2) as usize * 4;
+        assert!(data[at..at + 3].iter().zip(bg).all(|(a, b)| a.abs_diff(b) <= 3), "the picture shows between them");
+    }
+
     /// The whole frame offscreen on the software adapter: no validation error, the bar (and
     /// its text) drawn over the top, the part in the middle; a load error draws its message.
     #[cfg(windows)]
@@ -1146,9 +1516,9 @@ mod tests {
         let mut s = scene();
         s.draws.truncate(1);
         s.bounds = Bounds::from_points(s.draws[0].corners());
-        let content = Content { title: String::new(), file_name: "m.rbxm".into(), scene: Some(s), error: None, select: None, notes: vec![] };
+        let content = Content { title: String::new(), file_name: "m.rbxm".into(), scene: Some(s), objects: None, error: None, select: None, notes: vec![] };
         let size = (400u32, 300u32);
-        let (data, errors) = render_test_frame(&content, size);
+        let (data, errors) = render_test_frame(&content, size, &mut UiState::default());
         assert_eq!(errors, Vec::<String>::new());
         let px = |x: u32, y: u32| -> [u8; 3] {
             let i = ((y * size.0 + x) * 4) as usize;
@@ -1166,8 +1536,8 @@ mod tests {
         assert!(dark(&data, size.0, 0..20) > 10, "no text in the bar");
 
         // A file that didn't open: background plus the error text in the middle.
-        let err = Content { title: String::new(), file_name: "bad.rbxm".into(), scene: None, error: Some("Couldn't open bad.rbxm: not a Roblox file".into()), select: None, notes: vec![] };
-        let (data, errors) = render_test_frame(&err, size);
+        let err = Content { title: String::new(), file_name: "bad.rbxm".into(), scene: None, objects: None, error: Some("Couldn't open bad.rbxm: not a Roblox file".into()), select: None, notes: vec![] };
+        let (data, errors) = render_test_frame(&err, size, &mut UiState::default());
         assert_eq!(errors, Vec::<String>::new());
         let reddish = (size.1 / 3..size.1 * 2 / 3).flat_map(|y| (0..size.0).map(move |x| (x, y))).filter(|(x, y)| {
             let i = ((y * size.0 + x) * 4) as usize;
