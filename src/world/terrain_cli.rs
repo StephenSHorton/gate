@@ -364,6 +364,15 @@ pub fn status_text(t: &Value) -> String {
 // ---------------------------------------------------------------------------------------------
 // push
 
+/// One box a push pastes: what the read saw (`expect_fp`), the slots its `.vox` uses, its files.
+struct BoxWork {
+    b: BoxId,
+    expect_fp: String,
+    uses: Vec<u8>,
+    rbxm: Vec<u8>,
+    vox: Vec<u8>,
+}
+
 /// Makes `copy`'s boxes and slot table match the files: slots first (each a compare-and-swap),
 /// then each box pasted from its region and read back. A box or slot edited in the copy since
 /// the last pull or push is refused unless `force`; so is a box that uses a slot refused so.
@@ -408,7 +417,7 @@ pub fn push(port: u16, copy: &str, files: &Files, boxes: &[BoxId], dry_run: bool
     let names = ours_slots.clone().unwrap_or_default();
     // boxes
     let mut out: Vec<Value> = vec![];
-    let mut work: Vec<(BoxId, Value, Vec<u8>, Vec<u8>)> = vec![];
+    let mut work: Vec<BoxWork> = vec![];
     for b in boxes {
         let id = b.name();
         let (Some(vox), Some(rbxm)) = (files.read_vox(*b)?, files.read_rbxm(*b)?) else {
@@ -435,26 +444,26 @@ pub fn push(port: u16, copy: &str, files: &Files, boxes: &[BoxId], dry_run: bool
             continue;
         }
         out.push(json!({"id": id, "state": "planned", "changes": changes}));
-        work.push((*b, json!({"expectFp": l.fp, "uses": uses}), rbxm, vox));
+        work.push(BoxWork { b: *b, expect_fp: l.fp.clone(), uses, rbxm, vox });
     }
     if dry_run || (work.is_empty() && slot_ops.is_empty()) {
         return Ok((json!({"boxes": out, "slots": slots}), warnings));
     }
     use base64::Engine;
-    let groups: Vec<&[(BoxId, Value, Vec<u8>, Vec<u8>)]> = if work.is_empty() { vec![&[]] } else { work.chunks(BOXES_PER_JOB).collect() };
+    let groups: Vec<&[BoxWork]> = if work.is_empty() { vec![&[]] } else { work.chunks(BOXES_PER_JOB).collect() };
     for (k, group) in groups.into_iter().enumerate() {
         let first = k == 0;
-        let ids: Vec<BoxId> = group.iter().map(|w| w.0).collect();
+        let ids: Vec<BoxId> = group.iter().map(|w| w.b).collect();
         let mut blobs = serde_json::Map::new();
-        for (b, _, rbxm, _) in group {
-            blobs.insert(format!("{}.rbxm", b.name()), json!(base64::engine::general_purpose::STANDARD.encode(rbxm)));
+        for w in group {
+            blobs.insert(format!("{}.rbxm", w.b.name()), json!(base64::engine::general_purpose::STANDARD.encode(&w.rbxm)));
         }
         let spec: Vec<Value> = group
             .iter()
-            .map(|(b, extra, _, _)| {
-                let mut s = b.spec();
-                s["expectFp"] = extra["expectFp"].clone();
-                s["uses"] = extra["uses"].clone();
+            .map(|w| {
+                let mut s = w.b.spec();
+                s["expectFp"] = json!(w.expect_fp);
+                s["uses"] = json!(w.uses);
                 s
             })
             .collect();
@@ -485,7 +494,7 @@ pub fn push(port: u16, copy: &str, files: &Files, boxes: &[BoxId], dry_run: bool
                 slots["state"] = json!("pushed");
             }
         }
-        for (b, _, _, vox) in group {
+        for BoxWork { b, vox, .. } in group {
             let id = b.name();
             let r = result_for(&rs, &id).cloned().unwrap_or(Value::Null);
             let u = out.iter_mut().find(|u| u["id"] == id.as_str()).unwrap();

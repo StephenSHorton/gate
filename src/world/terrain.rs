@@ -752,6 +752,18 @@ mod tests {
     }
     const SAMPLE_FP: &str = "220d93c3-294912";
 
+    /// `tests/fixtures/world/terrain/sample.vox.gz` is [`sample`] packed (synthetic: see the
+    /// README there).
+    #[test]
+    fn fixture_is_the_sample_packed() {
+        use std::io::Read;
+        let gz = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/world/terrain/sample.vox.gz")).unwrap();
+        let mut b = vec![];
+        flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut b).unwrap();
+        assert_eq!(fp(&b), SAMPLE_FP);
+        assert_eq!(Vox::decode(&b).unwrap(), sample());
+    }
+
     #[test]
     fn changes_and_dump_read_in_words() {
         let a = sample();

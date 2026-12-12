@@ -310,9 +310,10 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SkillCmd,
     },
-    /// The place's world (parts, models, terrain-free units) in git: world/units/<id>.rbxm,
-    /// pulled from and pushed into your copy. `gate land` merges units into the shared place;
-    /// world outside units is edited live there under Coord claims.
+    /// The place's world in git: units (parts, models) as world/units/<id>.rbxm and terrain
+    /// boxes as world/terrain/<box>.vox + .rbxm, pulled from and pushed into your copy.
+    /// `gate land` merges units into the shared place (terrain stays in copies for now); world
+    /// outside units is edited live there under Coord claims.
     World {
         #[command(subcommand)]
         cmd: WorldCmd,
@@ -324,9 +325,10 @@ Exit codes:
   0  ok
   1  error: no gate serve, no copy for this worktree, the copy's Studio isn't up or never
      finished the job, a bad project or unit file
-  2  refused or not applied: a unit missing in the copy, duplicate ids, a unit edited in the
-     copy since its last pull or push (push without --force), ops refused by their
-     compare-and-swap, or a push that still serializes differently (drift)
+  2  refused or not applied: a unit missing in the copy, duplicate ids, a unit or terrain box
+     or slot edited in the copy since its last pull or push (push without --force), a terrain
+     range overlapping a declared one, ops refused by their compare-and-swap, or a push that
+     still serializes or reads back differently (drift)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -349,7 +351,8 @@ struct WorldCommon {
 #[derive(Subcommand)]
 enum WorldCmd {
     /// Declare a unit at a path (e.g. Workspace.Map.Harbor) and, when your copy has it, give its
-    /// instances ids and pull it into world/units/<id>.rbxm.
+    /// instances ids and pull it into world/units/<id>.rbxm. `terrain:<x0_y0_z0>..<x1_y1_z1>`
+    /// declares terrain boxes (128 studs, corners in box units) and pulls them.
     #[command(after_help = WORLD_EXIT_CODES)]
     Add {
         path: String,
@@ -367,9 +370,10 @@ enum WorldCmd {
         common: WorldCommon,
     },
     /// Serialize units in your copy into the worktree (ids for new instances; bytes as Studio
-    /// wrote them).
+    /// wrote them), and capture terrain boxes (only changed ones are written).
     #[command(after_help = WORLD_EXIT_CODES)]
     Pull {
+        /// Unit ids, `terrain` (every declared box) or `terrain:<range>`; none: everything.
         units: Vec<String>,
         /// Pull from the shared place (not built yet: refuses, saying what to do instead).
         #[arg(long)]
@@ -378,14 +382,16 @@ enum WorldCmd {
         common: WorldCommon,
     },
     /// Make your copy's units match the worktree's files: per-instance ops, each a
-    /// compare-and-swap, whole units where ops can't. Copies only.
+    /// compare-and-swap, whole units where ops can't; then terrain slots and boxes (pasted,
+    /// read back). Copies only.
     #[command(after_help = WORLD_EXIT_CODES)]
     Push {
+        /// Unit ids, `terrain` (every declared box) or `terrain:<range>`; none: everything.
         units: Vec<String>,
         /// Show the plan; change nothing.
         #[arg(long)]
         dry_run: bool,
-        /// Replace units edited in the copy since their last pull or push.
+        /// Replace units, terrain boxes and slots edited in the copy since their last pull or push.
         #[arg(long)]
         force: bool,
         #[command(flatten)]
@@ -408,9 +414,10 @@ enum WorldCmd {
         #[command(flatten)]
         common: WorldCommon,
     },
-    /// Per unit: the worktree's file against your copy.
+    /// Per unit and terrain box: the worktree's file against your copy.
     #[command(after_help = WORLD_EXIT_CODES)]
     Status {
+        /// Unit ids, `terrain` (every declared box) or `terrain:<range>`; none: everything.
         units: Vec<String>,
         #[command(flatten)]
         common: WorldCommon,
