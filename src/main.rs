@@ -1407,6 +1407,10 @@ fn world_pull_shared(ctx: &gate::world::cli::Ctx, ids: &[String], place: Option<
     }
     let a = SharedAdopt::start(ctx, place, wait, jm, "pull");
     let place = a.place;
+    // again: the wait for another land's lease may have been long, and the folder edited meanwhile
+    if let Err((code, why)) = cli::pull_shared_check(ctx, ids) {
+        finish_err(jm, code, why);
+    }
     for id in ids {
         if a.rec["world"]["units"][id].is_null() {
             finish_err(jm, 2, format!("{id} isn't stamped in place {place}'s landed record: no land of this repo put it there, so there is nothing of it to pull. Land it, or (with the person's yes) gate world adopt {id} --shared takes over what the place holds"));
@@ -1419,10 +1423,21 @@ fn world_pull_shared(ctx: &gate::world::cli::Ctx, ids: &[String], place: Option<
         let file = world.unit_file(id);
         let blob = gate::land::git(&a.repo.here, &["hash-object", "--", &file.to_string_lossy()]).map(|b| b.trim().to_string()).unwrap_or_default();
         let stamp = &a.rec["world"]["units"][id];
-        if stamp["blob"].as_str() != Some(blob.as_str()) {
-            let sha = stamp["sha"].as_str().unwrap_or("");
+        let sha = stamp["sha"].as_str().unwrap_or("");
+        // the sidecars too: what the branch holds against what landed (none of either is the same)
+        let sidecar_moved = || {
+            let g = |args: &[&str]| gate::land::git(&world.dir, args).map(|s| s.trim().to_string()).ok();
+            let commit = format!("{sha}^{{commit}}");
+            !sha.is_empty()
+                && g(&["cat-file", "-e", &commit]).is_some()
+                && ["refs", "joints"].iter().any(|k| {
+                    let at = |c: &str| g(&["rev-parse", "--verify", "--quiet", &format!("{c}:./units/{id}.{k}.json")]);
+                    at(sha) != at("HEAD")
+                })
+        };
+        if stamp["blob"].as_str() != Some(blob.as_str()) || sidecar_moved() {
             ahead.push(format!(
-                "{id}: the worktree's file wasn't what last landed (from {}), so its changes since are now replaced by what the shared place holds: if you meant to keep them, restore the file (git checkout -- world/units/{id}.rbxm) and pull on a branch from {} instead, then merge (gate world merge {id} on a git conflict)",
+                "{id}: the worktree's files for it weren't what last landed (from {}), so their changes since are now replaced by what the shared place holds: if you meant to keep them, restore the files (git checkout -- \"world/units/{id}.*\"; delete a sidecar the pull made) and pull on a branch from {} instead, then merge (gate world merge {id} on a git conflict)",
                 short(sha),
                 short(sha)
             ));

@@ -92,6 +92,17 @@ do
 	r = rs[1]
 	check(r.error == nil and r.idsSet == 1 and lamp:GetAttribute("GateId") == "lamp1" and r.found == true and UPLOADS.shelf ~= nil, "shared pull: ids under the lease, then serialized " .. tostring(r.error))
 	check(type(r.joints) == "table" and type(r.refs) == "table", "shared pull: sidecars")
+	-- a recorded reference whose target the shared place lacks is kept; a live read says what it
+	-- can't record (two instances at the target's path)
+	local link = make("ObjectValue", "Link", unit, nil, { GateId = "link" })
+	local withRefs = { id = "shelf", path = "Workspace.Shelf", oldRefs = { { instance = "link", property = "Value", target = "ReplicatedStorage.Gone" } } }
+	rs = pull({ withRefs }, lease)
+	r = rs[1]
+	check(#r.refs == 1 and r.refs[1].target == "ReplicatedStorage.Gone" and string.find(table.concat(r.warnings, " "), "isn't in the shared place", 1, true) ~= nil, "shared pull: a reference to a target the place lacks is kept " .. tostring(r.error))
+	make("Folder", "Twin", WS)
+	link.Value = make("Folder", "Twin", WS)
+	rs = read({ shelf }, {})
+	check(#rs[1].refs == 0 and string.find(table.concat(rs[1].warnings or {}, " "), "isn't recorded: 2 instances are at Workspace.Twin", 1, true) ~= nil, "live read: a reference no path names is a warning")
 	-- an unmarked instance at the path is adopt's, never marked by a pull
 	rs = pull({ { id = "loose", path = "Workspace.Loose" } }, lease)
 	check(rs[1].found == false and string.find(rs[1].why or "", "gate world adopt loose --shared", 1, true) ~= nil and loose:GetAttribute("GateUnit") == nil, "shared pull: an unmarked instance stays unmarked " .. tostring(rs[1].why))

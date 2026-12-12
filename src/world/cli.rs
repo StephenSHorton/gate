@@ -612,7 +612,7 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         let dropped: Vec<&OutRef> = was.iter().filter(|w| !refs.iter().any(|n| n.instance == w.instance && n.property == w.property)).collect();
         for d in &dropped {
             warnings.push(format!(
-                "{}: the copy's {} {} is empty, so the pull drops its recorded reference to {} (units/{}.refs.json). If the copy shouldn't have cleared it, set it again in the copy and pull, or keep main's refs file",
+                "{}: {label}'s {} {} is empty, so the pull drops its recorded reference to {} (units/{}.refs.json). If it shouldn't have been cleared there, set it again in {label} and pull, or keep main's refs file",
                 u.id, d.instance, d.property, d.target, u.id
             ));
         }
@@ -621,6 +621,9 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's joints for {} didn't read ({e}); run gate plugin install", u.id))?,
             None => world.load_joints(&u.id)?,
         };
+        // the sidecars are the unit's too: one that changed is a pulled unit, the bytes the same
+        // or not
+        let side = sidecar_changes((&was, &world.load_joints(&u.id)?), (&refs, &joints));
         writes.push(PullWrite { id: u.id.clone(), bytes: (!same).then(|| bytes.clone()), refs: refs.clone(), joints: joints.clone() });
         for j in &joints {
             warnings.push(format!("{}: {} {} joins {} and {} across the unit's edge: it travels in units/{}.joints.json, not in the rbxm", u.id, j.class, j.name, j.part0, j.part1, u.id));
@@ -640,8 +643,8 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             d.class = tree.nodes[0].class.clone();
         }
         out.push(json!({
-            "id": u.id, "state": if same { "unchanged" } else { "pulled" }, "file": file, "bytes": bytes.len(), "hash": tree.hash,
-            "instances": tree.nodes.len(), "idsSet": r["idsSet"], "changes": texts(&changed), "refs": refs, "joints": joints, "derived": tree.derived_count(),
+            "id": u.id, "state": if same && side.is_empty() { "unchanged" } else { "pulled" }, "file": file, "bytes": bytes.len(), "hash": tree.hash,
+            "instances": tree.nodes.len(), "idsSet": r["idsSet"], "changes": texts(&changed).into_iter().chain(side).collect::<Vec<_>>(), "refs": refs, "joints": joints, "derived": tree.derived_count(),
         }));
     }
     if out.iter().any(|u| u["state"] == "failed") {
@@ -650,6 +653,17 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             u["error"] = json!("read fine, but another unit failed, so the pull wrote nothing; fix that and pull again");
         }
         return Ok((out, warnings));
+    }
+    // a pull from the shared place waited for the lease and the read: what was edited in the world
+    // folder meanwhile is kept, and nothing written over it
+    if target["shared"] == true && target["kind"] == "pull" && !writes.is_empty() {
+        if let Some(d) = world_dirty(world)? {
+            for u in out.iter_mut().filter(|u| matches!(u["state"].as_str(), Some("pulled" | "unchanged"))) {
+                u["state"] = json!("refused");
+                u["error"] = json!(dirty_words(world, &d));
+            }
+            return Ok((out, warnings));
+        }
     }
     for w in &writes {
         if let Some(b) = &w.bytes {
@@ -678,6 +692,26 @@ fn unuploaded_words(id: &str, list: &[Value], shared: bool) -> String {
         "unit {id} holds meshes or images made in the copy that aren't uploaded ({}): a pull would write them empty. Run gate world assets {id} first (it uploads them, swaps in the asset ids and pulls); nothing was written",
         what.join(", ")
     )
+}
+
+/// What changed between two sets of sidecars (references, joints), in words.
+fn sidecar_changes(old: (&[OutRef], &[super::files::Joint]), new: (&[OutRef], &[super::files::Joint])) -> Vec<String> {
+    let mut out = vec![];
+    let to = |list: &[OutRef], r: &OutRef| list.iter().find(|x| x.instance == r.instance && x.property == r.property).map(|x| x.target.clone());
+    let keys: std::collections::BTreeSet<&OutRef> = old.0.iter().chain(new.0).collect();
+    for r in keys {
+        let (was, now) = (to(old.0, r), to(new.0, r));
+        let line = format!("ref {}.{}: {} -> {}", r.instance, r.property, was.as_deref().unwrap_or("(none)"), now.as_deref().unwrap_or("(none)"));
+        if was != now && !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    for (list, other, what) in [(old.1, new.1, "gone or changed"), (new.1, old.1, "new or changed")] {
+        for j in list.iter().filter(|j| !other.contains(j)) {
+            out.push(format!("joint {} {} ({} and {}): {what}", j.class, j.name, j.part0, j.part1));
+        }
+    }
+    out
 }
 
 /// What a pull writes for one unit once every unit has read.
@@ -794,10 +828,13 @@ pub fn pull_shared_check(ctx: &Ctx, ids: &[String]) -> Result<(), (i32, String)>
     }
     let (world, decls) = world_of(ctx).map_err(|e| (1, e))?;
     pick(&decls, ids).map_err(|e| (1, e))?;
-    world_dirty(&world).map_err(|e| (1, e))?.map_or(Ok(()), |d| {
-        Err((2, format!("{} has uncommitted changes, and the pull would mix the shared place's bytes into them: commit or stash them first, then pull again
-{d}", world.dir.display())))
-    })
+    world_dirty(&world).map_err(|e| (1, e))?.map_or(Ok(()), |d| Err((2, dirty_words(&world, &d))))
+}
+
+/// The refusal of a pull from the shared place into a world folder with the changes `d`.
+fn dirty_words(world: &World, d: &str) -> String {
+    format!("{} has uncommitted changes, and the pull would mix the shared place's bytes into them: commit or stash them first, then pull again
+{d}", world.dir.display())
 }
 
 /// What `git status` lists under the world folder, `None` when it is clean.
@@ -825,19 +862,23 @@ pub fn pull_shared(ctx: &Ctx, place: u64, ids: &[String], lease: Value) -> Resul
     // keep_order false: the file takes live's child order too, so it equals live byte for byte
     let (mut units, w) = pull_from(ctx.port, &target, &format!("place {place}"), &world, &mut decls, &picked, false, false, code.as_ref())?;
     warnings.extend(w);
+    let mut settled = false;
     for u in units.iter_mut() {
         let id = u["id"].as_str().unwrap_or("").to_string();
         let declared = picked.iter().find(|d| d.id == id).map(|d| d.path.clone()).unwrap_or_default();
         if let Some(now) = decls.iter().find(|d| d.id == id).map(|d| d.path.clone()).filter(|p| *p != declared) {
             // units.json keeps the landed path: the land's stamp is for that one
-            warnings.push(format!("{id}: the shared place holds it at {now}, not at {declared} as units.json says; units.json keeps {declared} (a land puts it back there unless you change units.json)"));
+            warnings.push(format!("{id}: the shared place holds it at {now}, not at {declared} as units.json says, so every gate land refuses it (a land never moves a unit). Either set its path in world/units.json to {now} and commit that with the pulled files (the next land then finds it already there), or, with the person's yes, move it back to {declared} in the shared Studio"));
+        } else if u["state"] == "pulled" {
+            settled = true;
         }
         if u["state"] == "pulled" {
             warnings.push(format!("{id}'s file is now what the shared place holds; push it into your copy (gate world push {id} --force) before building on it there"));
         }
     }
     if units.iter().any(|u| u["state"] == "pulled") {
-        warnings.push("nothing was committed: review the pulled files (git diff -- world) and commit them; the next gate land from main then finds nothing to do for these units".into());
+        let then = if settled { "; the next gate land from main then finds nothing to do for the units that are where units.json says" } else { "" };
+        warnings.push(format!("nothing was committed: review the pulled files (git diff -- world) and commit them{then}"));
     }
     warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
     Ok((units, warnings))

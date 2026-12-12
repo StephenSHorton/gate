@@ -1352,6 +1352,13 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
             return json!({"unit": id, "found": false});
         }
     }
+    if !shared && kind == "read" && u["byPath"] == true && root.is_none() {
+        // as the plugin (copy refresh --paths): a unit this copy never marked reads by its path
+        root = resolve_path(&p.dom, path);
+        if root.is_some() {
+            r["unmarked"] = json!(true);
+        }
+    }
     if kind == "apply" && u["refsOnly"] == true {
         match root {
             Some(at) => {
@@ -1506,7 +1513,7 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         let mut warnings = vec![];
         // as the plugin: a recorded reference whose target this copy lacks is kept
         let ids = by_gid(&p.dom, root);
-        for x in u["oldRefs"].as_array().into_iter().flatten() {
+        for x in u["oldRefs"].as_array().filter(|_| kind == "pull").into_iter().flatten() {
             let (inst, prop, target) = (x["instance"].as_str().unwrap(), x["property"].as_str().unwrap(), x["target"].as_str().unwrap());
             let Some(h) = ids.get(inst).copied() else { continue };
             let empty = match p.dom.get_by_ref(h).unwrap().properties.get(&ustr(prop)) {
@@ -1515,7 +1522,7 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
             };
             if empty && resolve_path(&p.dom, target).is_none() {
                 refs.push(x.clone());
-                warnings.push(format!("{}.{prop}: kept the recorded reference to {target}, which isn't in this copy", path_of(&p.dom, h)));
+                warnings.push(format!("{}.{prop}: kept the recorded reference to {target}, which isn't in {}", path_of(&p.dom, h), if shared { "the shared place" } else { "this copy" }));
             }
         }
         r["refs"] = json!(refs);
@@ -1590,7 +1597,9 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
             r["overBudget"] = json!({"instances": n, "limit": limit});
             return;
         }
-        r["refs"] = json!(outside_refs(&p.dom, root));
+        if kind != "pull" || r["refs"].is_null() {
+            r["refs"] = json!(outside_refs(&p.dom, root));
+        }
         if cx.live.is_some() {
             r["joints"] = json!(outside_joints(&p.dom, root));
         }
@@ -7307,12 +7316,112 @@ fn world_pull_shared_live_edit_byte_equal() {
     git(&l.repo, &["commit", "-qam", "pulled"]);
     let (code, v, _) = l.pull(&["shelf"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
-    assert!(!v["warnings"].to_string().contains("wasn't what last landed"), "{v}");
+    assert!(!v["warnings"].to_string().contains("weren't what last landed"), "{v}");
     // the file is now ahead of the landed stamp: a pull over it says it replaced those changes
     l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(40, 50, 60)));
     let (code, v, _) = l.pull(&["shelf"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
-    assert!(v["warnings"].to_string().contains("shelf: the worktree's file wasn't what last landed"), "{v}");
+    assert!(v["warnings"].to_string().contains("shelf: the worktree's files for it weren't what last landed"), "{v}");
+}
+
+/// The sidecars are the unit's too: a reference a person re-pointed is a pulled unit although the
+/// bytes are the same, one whose target the shared place lacks stays recorded, and a branch whose
+/// only change is a sidecar is told it was replaced.
+#[test]
+fn world_pull_shared_reports_and_keeps_references() {
+    let l = landed_shelf("pull-shared-refs", SHARED_FEATURES);
+    let refs_file = l.repo.join("world/units/shelf.refs.json");
+    let landed = std::fs::read_to_string(&refs_file).unwrap();
+    let (gens, oak) = {
+        let mut p = l.shared.lock().unwrap();
+        let gens = p.at("ReplicatedStorage.Generators");
+        let oak = p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name("Oak"));
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(oak));
+        (gens, oak)
+    };
+    let before = l.file();
+    let (code, v, _) = l.pull(&["shelf"]);
+    let u = &units(&v)[0];
+    assert_eq!((code, u["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert!(u["changes"].to_string().contains("Generator: ReplicatedStorage.Generators.Shelf -> ReplicatedStorage.Generators.Oak"), "{v}");
+    assert_eq!(l.file(), before, "only the reference changed");
+    assert!(std::fs::read_to_string(&refs_file).unwrap().contains("Generators.Oak"));
+    assert!(!v["warnings"].to_string().contains("weren't what last landed"), "{v}");
+    // committed, the branch's sidecar is ahead of the landed one: a pull over it says so
+    git(&l.repo, &["commit", "-qam", "oak"]);
+    {
+        let mut p = l.shared.lock().unwrap();
+        let shelf = p.at("ReplicatedStorage.Generators.Shelf");
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(shelf));
+    }
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert_eq!(std::fs::read_to_string(&refs_file).unwrap(), landed);
+    assert!(v["warnings"].to_string().contains("shelf: the worktree's files for it weren't what last landed"), "{v}");
+    git(&l.repo, &["commit", "-qam", "shelf"]);
+    // the generator is gone from the shared place, the reference empty with it: still recorded
+    {
+        let mut p = l.shared.lock().unwrap();
+        p.dom.destroy(oak);
+        p.dom.destroy(gens);
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(Ref::none()));
+    }
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+    assert_eq!(std::fs::read_to_string(&refs_file).unwrap(), landed, "the recorded reference was dropped: {v}");
+    assert!(v["warnings"].to_string().contains("isn't in the shared place"), "{v}");
+}
+
+/// A unit a person moved: the pull says the next land refuses it, and with units.json's path
+/// changed the land finds it already there.
+#[test]
+fn world_pull_shared_of_a_moved_unit_says_what_the_next_land_needs() {
+    let l = landed_shelf("pull-shared-moved", SHARED_FEATURES);
+    {
+        let mut p = l.shared.lock().unwrap();
+        let (ws, shelf) = (p.at("Workspace"), p.at("Workspace.Shelf"));
+        let map = p.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Map"));
+        p.dom.transfer_within(shelf, map);
+        p.set("Workspace.Map.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    }
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("at Workspace.Map.Shelf, not at Workspace.Shelf") && w.contains("every gate land refuses it") && !w.contains("finds nothing to do"), "{v}");
+    git(&l.repo, &["commit", "-qam", "pulled"]);
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    let f = l.repo.join("world/units.json");
+    std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace("Workspace.Shelf", "Workspace.Map.Shelf")).unwrap();
+    git(&l.repo, &["commit", "-qam", "moved"]);
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("alreadyThere")), "{v}");
+}
+
+/// The world folder is checked again after the wait for another land's lease.
+#[test]
+fn world_pull_shared_refuses_a_folder_edited_during_the_wait() {
+    let l = landed_shelf("pull-shared-wait-dirty", SHARED_FEATURES);
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let lease = {
+        let mut a = l.attrs.lock().unwrap();
+        let name = a.keys().find(|k| k.starts_with("GateLanded_")).unwrap().replace("GateLanded_", "GateLandLease_");
+        a.insert(name.clone(), json!({"holder": "PC-B", "landId": "other", "until": 9.0e9}).to_string());
+        name
+    };
+    let (attrs, file) = (l.attrs.clone(), l.repo.join("world/units/shelf.rbxm"));
+    let edit = std::thread::spawn(move || {
+        // long enough for the pull to have passed its first check and wait
+        std::thread::sleep(Duration::from_secs(3).mul_f64(scale()));
+        std::fs::write(&file, b"mine").unwrap();
+        attrs.lock().unwrap().remove(&lease);
+    });
+    let (code, v, _) = l.pull(&["shelf", "--wait", "60"]);
+    edit.join().unwrap();
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("uncommitted"), "{v}");
+    assert_eq!(l.file(), b"mine", "the pull wrote over an edit made while it waited");
+    assert!(!l.record_text().1, "the lease wasn't given back");
 }
 
 #[test]
@@ -7664,6 +7773,38 @@ fn copy_refresh_paths_refuses_a_unit_edited_in_the_copy_unless_force() {
     let (code, v, _) = l.refresh(&["--paths", "shelf"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "an unstamped copy edit was replaced: {v}");
     assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(8, 8, 8)));
+}
+
+/// A unit the copy holds unmarked (made before the shared place adopted it) is compared with the
+/// worktree's file before it is replaced.
+#[test]
+fn copy_refresh_paths_refuses_edits_in_a_unit_the_copy_never_marked() {
+    let l = landed_shelf_with("refresh-paths-unmarked", SHARED_FEATURES, REFRESH_COPY);
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let unmark = || {
+        let mut p = l.copy.lock().unwrap();
+        p.stamps.clear();
+        let root = p.at("Workspace.Shelf");
+        for x in subtree(&p.dom, root) {
+            set_attr(&mut p.dom, x, "GateId", None);
+            set_attr(&mut p.dom, x, "GateUnit", None);
+            p.dom.get_by_ref_mut(x).unwrap().properties.remove(&ustr("Tags"));
+        }
+        assert!(p.unit_root("shelf").is_empty());
+    };
+    unmark();
+    l.copy.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(7, 7, 7)));
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(7, 7, 7)), "an edit in an unmarked unit was replaced");
+    let (code, v, _) = l.refresh(&["--paths", "shelf", "--force"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("refreshed")), "{v}");
+    assert_eq!(l.copy.lock().unwrap().unit_root("shelf").len(), 1, "the swapped unit takes the marks");
+    // unmarked and as the worktree's file has it: nothing to lose, swapped without --force
+    unmark();
+    l.copy.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(200, 0, 0)));
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("refreshed")), "{v}");
 }
 
 #[test]

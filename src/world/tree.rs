@@ -342,6 +342,19 @@ impl Tree {
         self.digest(false, false)
     }
 
+    /// The same unit without gate's marks (`GateUnit`, `GateId`s): to compare one gate never
+    /// marked with one it did.
+    pub fn unmarked(&self) -> Tree {
+        let mut t = self.clone();
+        for n in t.nodes.iter_mut() {
+            n.gid = None;
+            n.attrs.remove(GATE_ID);
+            n.attrs.remove(GATE_UNIT);
+            n.tags.retain(|x| x != GATE_UNIT);
+        }
+        t
+    }
+
     /// Whether two units hold the same: as the fingerprints say, the engine's [`CACHES`] aside.
     pub fn same_content(&self, other: &Tree) -> bool {
         self.digest(false, false) == other.digest(false, false)

@@ -4402,6 +4402,12 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		root, why = resolveUnitPath(tostring(u.path))
 	else
 		root, why = findUnit(u, kind == "adopt" or (kind == "pull" and not shared))
+		if kind == "read" and not shared and u.byPath == true and not root then
+			-- copy refresh --paths reads a unit this copy never marked too (its edits count)
+			local at, whyPath = resolveUnitPath(tostring(u.path))
+			root, why = at, if at then nil else (whyPath or why)
+			r.unmarked = if at then true else nil
+		end
 	end
 	if shared and kind == "pull" and not root and why and string.find(why, "isn't marked as unit", 1, true) then
 		why = "the instance at " .. tostring(u.path) .. " isn't marked as unit " .. tostring(u.id) .. " in the shared place: no land put it there. With the person's yes, gate world adopt " .. tostring(u.id) .. " --shared takes it over"
@@ -4532,10 +4538,11 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		local warnings = {}
 		local refs = outsideRefs(root :: Instance, after, warnings)
 		r.joints = outsideJoints(root :: Instance, after, warnings)
-		-- a recorded reference whose target this copy lacks (it stayed empty when pushed) is
-		-- kept: the pull drops one only when its holder is gone or it was cleared or re-pointed
+		-- a recorded reference whose target this copy (or the shared place) lacks (it stayed empty
+		-- when pushed or landed) is kept: the pull drops one only when its holder is gone or it was
+		-- cleared or re-pointed. An adopt takes what the place holds: finishUnit reads it.
 		local live = byGid(root :: Instance)
-		for _, x in (if type(u.oldRefs) == "table" then u.oldRefs else {}) do
+		for _, x in (if type(u.oldRefs) == "table" and kind == "pull" then u.oldRefs else {}) do
 			local holder = refHolder(root :: Instance, live, x)
 			if holder then
 				local okRead, cur = pcall(function()
@@ -4544,7 +4551,7 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 				local empty = okRead and (cur == nil or (typeof(cur) == "Instance" and not cur:IsDescendantOf(game)))
 				if empty and not resolveUnitPath(tostring(x.target)) then
 					table.insert(refs, { instance = x.instance, property = x.property, target = x.target })
-					table.insert(warnings, pathOf(holder) .. "." .. tostring(x.property) .. ": kept the recorded reference to " .. tostring(x.target) .. ", which isn't in this copy")
+					table.insert(warnings, pathOf(holder) .. "." .. tostring(x.property) .. ": kept the recorded reference to " .. tostring(x.target) .. ", which isn't in " .. (if shared then "the shared place" else "this copy"))
 				end
 			end
 		end
@@ -4687,10 +4694,13 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 			end
 		end
 		local _, insts = scan(root)
-		r.refs = outsideRefs(root, insts)
+		local warnings = if type(r.warnings) == "table" then r.warnings else {}
+		-- (a pull's first half listed them, with the recorded ones it keeps)
+		if kind ~= "pull" or r.refs == nil then
+			r.refs = outsideRefs(root, insts, if st.live then warnings else nil)
+		end
 		if st.live then
 			-- the joints sidecar too (a pull's first half reads them already)
-			local warnings = if type(r.warnings) == "table" then r.warnings else {}
 			r.joints = outsideJoints(root, insts, warnings)
 			r.warnings = warnings
 		end

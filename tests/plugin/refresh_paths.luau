@@ -50,6 +50,13 @@ do
 		return u
 	end
 
+	-- gate's read of the copy: a unit it never marked reads by its path, and says so
+	local bare = make("Folder", "Bare", WS)
+	local got = runWorld("s", 1, { kind = "read", units = { { id = "bare", path = "Workspace.Bare", byPath = true }, { id = "shelf", path = "Workspace.Shelf", byPath = true }, { id = "gone", path = "Workspace.Gone", byPath = true } } })
+	check(got[1].found == true and got[1].unmarked == true and got[1].fp ~= nil and bare:GetAttribute("GateUnit") == nil, "refresh: an unmarked unit is read, never marked")
+	check(got[2].found == true and got[2].unmarked == nil and got[3].found == false, "refresh: a marked unit and a missing one read as before")
+	bare:Destroy()
+
 	-- a copy edit since gate's read: refused, nothing changed
 	local rs = apply({ spec("shelf", "Workspace.Shelf", { expectFp = "not-it" }) })
 	check(rs[1].error ~= nil and unit.Parent == WS and WS:FindFirstChild("Shelf") == unit, "refresh: expectFp refuses and leaves the unit " .. tostring(rs[1].error))

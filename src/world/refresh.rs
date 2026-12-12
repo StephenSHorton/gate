@@ -13,8 +13,10 @@
 //!    does) reads the declared units: a unit edited in the copy since its last pull or push
 //!    (its fingerprint isn't its stamp) is refused unless `--force`, as `gate world push`
 //!    refuses; one with no stamp (never pulled or pushed in this copy) counts as edited when it
-//!    isn't the worktree's file. A subtree that isn't a unit, or a unit this copy holds unmarked,
-//!    has no stamp: hand edits there can't be told and are replaced. Serve must echo `refresh`
+//!    isn't the worktree's file. A unit this copy holds unmarked (made before the shared place
+//!    adopted it) is read by its path (`byPath`) and counts as edited when it is neither the
+//!    worktree's file nor what the shared place holds, gate's marks aside. A subtree that isn't a
+//!    unit has no file to compare with: hand edits there are replaced. Serve must echo `refresh`
 //!    on this first job (an older serve ignores it): else refused before the shared read.
 //! 3. **The source** is the shared place as its Studio holds it now ([`super::live::read_shared`],
 //!    one small read per item, every item `byPath`, under [`super::live::BUDGET`]: the person's
@@ -131,11 +133,13 @@ struct InCopy {
     fp: Option<String>,
     stamp: Option<String>,
     why: Option<String>,
+    /// At the unit's path, but this copy never marked it.
+    unmarked: bool,
 }
 
 /// The copy read: the declared units (none: only the feature and play checks run).
 fn read_copy(port: u16, copy: &str, units: &[&Item]) -> Result<Vec<InCopy>, String> {
-    let spec: Vec<Value> = units.iter().map(|u| json!({"id": u.key, "path": u.path})).collect();
+    let spec: Vec<Value> = units.iter().map(|u| json!({"id": u.key, "path": u.path, "byPath": true})).collect();
     let older = format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't refresh copies by path: stop it and start gate serve again with this gate (then gate plugin install, and restart the copy's Studio); nothing was changed");
     let report = run_job_marked(port, &json!({"copy": copy, "refresh": true, "kind": "read", "units": spec}), "refresh", &older)?;
     let job = report["job"].as_u64().unwrap_or(0);
@@ -148,7 +152,7 @@ fn read_copy(port: u16, copy: &str, units: &[&Item]) -> Result<Vec<InCopy>, Stri
         }
         let found = r["found"] == true;
         let bytes = if found { Some(fetch_blob(port, job, &u.key)?) } else { None };
-        out.push(InCopy { found, bytes, fp: r["fp"].as_str().map(String::from), stamp: r["stamp"].as_str().map(String::from), why: r["why"].as_str().map(String::from) });
+        out.push(InCopy { found, bytes, fp: r["fp"].as_str().map(String::from), stamp: r["stamp"].as_str().map(String::from), why: r["why"].as_str().map(String::from), unmarked: r["unmarked"] == true });
     }
     Ok(out)
 }
@@ -229,6 +233,9 @@ pub fn refresh_paths(a: &Ask) -> Out {
                     continue;
                 }
             };
+            for w in found.raw["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                warnings.push(format!("{label}: {w}"));
+            }
             let mut spec = json!({"id": item.key, "path": item.path, "refresh": true, "refs": found.refs, "joints": found.joints});
             if item.unit {
                 let k = declared.iter().position(|d| d.key == item.key).unwrap_or(0);
@@ -243,6 +250,15 @@ pub fn refresh_paths(a: &Ask) -> Out {
                     // edited in the copy: its fingerprint isn't its stamp, or (never pulled or pushed
                     // in this copy, so no stamp) it isn't the worktree's file
                     let edited = match (&c.fp, &c.stamp) {
+                        _ if c.unmarked => {
+                            let file = match &world {
+                                Some(Ok(w)) => std::fs::read(w.unit_file(&item.key)).ok(),
+                                _ => None,
+                            };
+                            let bare = |b: &[u8]| Tree::read(b).ok().map(|t| t.unmarked());
+                            let same = |b: &[u8]| matches!((bare(&now), bare(b)), (Some(x), Some(y)) if x.same_content(&y));
+                            !same(&found.bytes) && !file.is_some_and(|f| same(&f))
+                        }
                         (Some(fp), Some(stamp)) => fp != stamp,
                         _ => match &world {
                             Some(Ok(w)) => std::fs::read(w.unit_file(&item.key)).is_ok_and(|file| !same_unit(&now, &file)),
@@ -262,11 +278,12 @@ pub fn refresh_paths(a: &Ask) -> Out {
                         continue;
                     }
                     spec["expectFp"] = json!(c.fp);
+                    if c.unmarked {
+                        // the instance at its path takes the shared one's marks and ids
+                        spec["byPath"] = json!(true);
+                    }
                 } else {
                     match c.why.as_deref() {
-                        // a unit this copy never marked (made before the shared place adopted
-                        // it): the instance at its path takes the shared one's marks and ids
-                        Some(w) if w.contains("isn't marked as unit") => spec["byPath"] = json!(true),
                         Some(w) => {
                             u["state"] = json!("refused");
                             u["error"] = json!(format!("{label} in copy {}: {w}", a.copy));
