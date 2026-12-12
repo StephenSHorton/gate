@@ -1275,6 +1275,19 @@ fn no_push_when_the_tracking_ref_is_stale() {
     assert_eq!(remote_ref(&remote), None, "no landed ref on the remote");
     assert!(!remote_has(&remote, &tip), "the commit never went back up");
     assert_eq!(record_of(&r.world, &repo_id(&repo)).unwrap().sha, tip, "the land went in");
+
+    // upstream rewrites main to a commit this clone lacks (a rebase): the land fetches that
+    // branch, finds it doesn't hold the commit, and still shares nothing
+    let tree = g(&remote, &["rev-parse", &format!("{base}^{{tree}}")]);
+    let rebased = g(&remote, &["commit-tree", &tree, "-p", &base, "-m", "rebased"]);
+    g(&remote, &["update-ref", "refs/heads/main", &rebased]);
+    assert!(!g(&repo, &["for-each-ref", "--format=%(objectname)"]).contains(&rebased));
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+    assert_eq!(v["refPush"]["state"], "notOnRemote", "{v}");
+    assert!(v["refPush"]["note"].as_str().unwrap().contains("moved since this clone last fetched"), "{v}");
+    assert_eq!(remote_ref(&remote), None, "no landed ref on the remote");
+    assert!(!remote_has(&remote, &tip), "the commit never went back up");
     let _ = std::fs::remove_dir_all(&remote);
 }
 
