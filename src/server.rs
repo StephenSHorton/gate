@@ -122,6 +122,12 @@
 //! `gate world adopt terrain:<range> --shared` only: an apply or adopt names the land lease it
 //! holds (400 without one; the plugin checks it against the place before every box). 409 for a
 //! plugin without `terrainLand`, and by the place's `GateMinGate`. Nothing is stamped in the place.
+//! Merged voxels (W8, plugin feature `terrainMerge` in `begin`, and in `features` of a read's
+//! `~slots` answer, which the CLI plans by): an apply's box with `merge: true` carries
+//! `expectFp`, `mergedFp`, `oursFp`, `uses` and its write set as `<box>.runs` in `blobs`
+//! (`world::terrain_merge::runs`); the plugin writes those voxels only, in one step without a
+//! yield, and answers as for a paste (`fp` of the read-back after the settle). 409 for a plugin
+//! without `terrainMerge`.
 //!
 //! Terrain boxes in copies (design `world.md` W7, no protocol bump; `world::terrain_cli`):
 //! - `begin` gains `"terrain"` in `features`. `POST /gate/world {copy, kind: "read" | "pull" |
@@ -2871,6 +2877,11 @@ impl Gate {
                     _ => format!("the Gate plugin in {target}'s Studio is older than this gate and can't land world units: run `gate plugin install` on that PC and restart its Studio, then land again (`gate land --code-only` lands just the code meanwhile)"),
                 },
             );
+        }
+        // merged voxels (W8): a plugin that can only paste whole boxes gets no merge to write
+        let merges = terrain.as_ref().is_some_and(|t| t["boxes"].as_array().is_some_and(|l| l.iter().any(|b| b["merge"] == true)));
+        if merges && !s.features.iter().any(|f| f == crate::world::terrain_land::MERGE_FEATURE) {
+            return refuse(409, format!("the Gate plugin in {target}'s Studio is older than this gate and can't merge terrain voxels: run `gate plugin install` on that PC and restart its Studio, then land again"));
         }
         if !s.initial_done {
             return retry(format!("{target}'s Studio is still uploading its scripts"));

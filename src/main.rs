@@ -190,8 +190,10 @@ enum Cmd {
         replace: Option<Vec<String>>,
         /// Settle one world clash main's way: <unit>/<GateId>.<property> (`.@<attr>` for an
         /// attribute, `.Tags`, `.Name`, `.Parent`), or <unit>/<GateId> for every clash of that
-        /// instance, as the refusal names them. Overwrites a person's live edit: only with their
-        /// yes. Repeat it or separate with commas.
+        /// instance, as the refusal names them; terrain:<box> (or a range) puts main's voxels
+        /// where main and the shared place changed the same voxel, the place's other paint
+        /// kept. Overwrites a person's live edit: only with their yes. Repeat it or separate
+        /// with commas.
         #[arg(long, value_delimiter = ',', value_name = "UNIT/GID.PROP")]
         take_ours: Vec<String>,
         /// Land only the code: leave every world unit and terrain box as it is (and its stamp).
@@ -2102,14 +2104,22 @@ fn land(a: &LandArgs) {
     };
     // Terrain boxes (W7-land): what main declares, what the record stamps, which need a land.
     let tip = if a.code_only { None } else { terrain_land::tip_at(&repo, &main, &rel_s).unwrap_or_else(|e| finish_err(jm, 1, e)) };
-    let replace = match terrain_land::split_replace(a.replace.as_deref(), &units, tip.as_ref()) {
+    let mut replace = match terrain_land::split_replace(a.replace.as_deref(), &units, tip.as_ref()) {
         Ok(r) => r,
+        Err(e) => land_end(jm, out, 1, Some(&e), started),
+    };
+    // `--take-ours terrain:<range>`: main's voxels where both sides changed the same one (W8)
+    let take_units = match terrain_land::split_take(&a.take_ours, &units, tip.as_ref()) {
+        Ok((rest, boxes)) => {
+            replace.take = boxes;
+            rest
+        }
         Err(e) => land_end(jm, out, 1, Some(&e), started),
     };
     if let Err(e) = gate::world::land::check_replace(&units, replace.units.as_deref()) {
         land_end(jm, out, 1, Some(&e), started);
     }
-    let take = match gate::world::land::parse_take(&a.take_ours, &units) {
+    let take = match gate::world::land::parse_take(&take_units, &units) {
         Ok(t) => t,
         Err(e) => land_end(jm, out, 1, Some(&e), started),
     };

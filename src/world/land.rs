@@ -189,7 +189,7 @@ pub fn parse_take(list: &[String], units: &[LandUnit]) -> Result<Vec<(String, St
     let mut out = vec![];
     for t in list {
         if t.starts_with("terrain:") && !units.iter().any(|u| t.split_once('/').is_some_and(|(id, _)| id == u.decl.id)) {
-            return Err(format!("--take-ours {t:?}: gate doesn't merge terrain voxels; --replace terrain:<box> lands main's whole box (with the person's yes)"));
+            return Err(format!("--take-ours {t:?}: for terrain give terrain:<box> (main's voxels where both sides changed the same voxel, with the person's yes), or --replace terrain:<box> to land main's whole box"));
         }
         let bad = || format!("--take-ours {t:?}: give <unit>/<GateId>.<property> (or <unit>/<GateId> for every clash of that instance), as the refusal names them");
         let (unit, rest) = t.split_once('/').ok_or_else(bad)?;

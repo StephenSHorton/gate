@@ -13,7 +13,7 @@ use gate::world::value::decode;
 use rbx_dom_weak::types::{Attributes, CFrame, Color3, Color3uint8, Enum, Matrix3, Ref, Tags, Variant, Vector3};
 use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -205,6 +205,8 @@ struct Place {
     no_pivot: bool,
     /// A plugin from before `order` ops (it knows `pivot`).
     no_order: bool,
+    /// A plugin from before merged terrain voxels (W8): its shared read lists no `terrainMerge`.
+    no_terrain_merge: bool,
     /// Units whose uploads arrive as bytes that aren't an rbxm (a reply gate can't read).
     garble: HashSet<String>,
     /// Models and tables (protocol 11): push ops are applied to the dom, and after every job
@@ -708,6 +710,7 @@ impl Place {
             fail_finish: false,
             no_pivot: false,
             no_order: false,
+            no_terrain_merge: false,
             garble: HashSet::new(),
             report: false,
             ids: HashMap::new(),
@@ -1533,8 +1536,12 @@ struct FakeTerrain {
     slots: BTreeMap<u8, Value>,
     /// MaterialVariants the place has (a slot naming another can't be set).
     variants: HashSet<String>,
-    /// `slot <n>`, `reset <n>`, `paste <x_y_z>` in the order they happened.
+    /// `slot <n>`, `reset <n>`, `paste <x_y_z>`, `merge <x_y_z> <voxels>` in the order they
+    /// happened.
     log: Vec<String>,
+    /// The next merge's `WriteVoxelChannels` throws after this many runs (W8: many writes aren't
+    /// one atomic write).
+    throw_after_runs: Option<usize>,
 }
 
 impl Default for FakeTerrain {
@@ -1542,7 +1549,7 @@ impl Default for FakeTerrain {
         let mut slots = BTreeMap::new();
         slots.insert(2, json!({"material": "Grass", "variant": "", "color": [0.2, 0.5, 0.1]}));
         slots.insert(3, json!({"material": "Rock", "variant": "", "color": [0.4, 0.4, 0.4]}));
-        FakeTerrain { voxels: HashMap::new(), slots, variants: HashSet::new(), log: vec![] }
+        FakeTerrain { voxels: HashMap::new(), slots, variants: HashSet::new(), log: vec![], throw_after_runs: None }
     }
 }
 
@@ -1804,7 +1811,9 @@ fn shared_terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mu
     if kind == "apply" {
         hooks(false);
     } else if t["slots"] == true {
-        results.push(json!({"unit": "~slots", "slots": place.lock().unwrap().terrain.slot_list()}));
+        let p = place.lock().unwrap();
+        let features = if p.no_terrain_merge { json!([]) } else { json!(["terrainMerge"]) };
+        results.push(json!({"unit": "~slots", "slots": p.terrain.slot_list(), "features": features}));
     }
     if let (true, Some(ops)) = (kind == "apply", t["slots"].as_array()) {
         assert!(boxes.is_empty(), "a land's slots come in their own job: {w}");
@@ -1837,6 +1846,52 @@ fn shared_terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mu
             results.push(r);
             continue;
         }
+        if b["merge"] == true {
+            // `TerrainBoxes.merge`: the write set's runs into the live box, restored when a run
+            // throws or the read-back isn't `mergedFp`
+            let runs = gate::world::terrain_merge::decode_runs(&download_raw(base, session, job, &format!("{id}.runs"))).unwrap();
+            let mut p = place.lock().unwrap();
+            let expect = |n: &Value| t["expectSlots"].as_array().unwrap().iter().find(|s| s["slot"] == *n).cloned().unwrap_or(Value::Null);
+            let used: BTreeSet<u8> = runs.iter().flat_map(|(_, vs)| vs.iter().map(|v| v.0)).filter(|m| *m >= 2).collect();
+            let why = if lease_lost() {
+                Some("the land lease isn't this land's any more, so nothing more was written: land again".to_string())
+            } else if let Some(n) = b["uses"].as_array().unwrap().iter().find(|n| !same_slot(&p.terrain.slot(n.as_u64().unwrap() as u8), &expect(n))) {
+                Some(format!("material slot {n}, which the box uses, changed since gate read it; nothing of the box was written: land again"))
+            } else if let Some(n) = used.iter().find(|n| p.terrain.slot(**n).is_null()) {
+                Some(format!("material slot {n}, which main's voxels in the box use, is empty in this place; nothing of the box was written: land again"))
+            } else if b["expectFp"] != json!(fp(&p.terrain.read(at))) {
+                Some("the box changed since gate read it (someone painted it while the land ran); nothing of it was written: land again".into())
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                results.push(json!({"unit": id, "error": why}));
+                continue;
+            }
+            let old = Vox::decode(&p.terrain.read(at)).unwrap();
+            let throw = p.terrain.throw_after_runs.take();
+            let mut threw = false;
+            for (k, (i, vs)) in runs.iter().enumerate() {
+                if throw == Some(k) {
+                    threw = true;
+                    break;
+                }
+                for (n, v) in vs.iter().enumerate() {
+                    let [x, y, z] = gate::world::terrain_merge::at(*i);
+                    let (m, so, lo) = gate::world::terrain_merge::norm(v.0, v.1, v.2);
+                    p.terrain.set([at[0] + x as i32, at[1] + y as i32, at[2] + (z + n) as i32], m, so, lo);
+                }
+            }
+            if threw || b["mergedFp"] != json!(fp(&p.terrain.read(at))) {
+                p.terrain.paste(at, &old);
+                results.push(json!({"unit": id, "error": "main's voxels didn't read back as written, so the box was put back as it was: land again"}));
+                continue;
+            }
+            let n: usize = runs.iter().map(|(_, vs)| vs.len()).sum();
+            p.terrain.log.push(format!("merge {id} {n}"));
+            pasted.push(b.clone());
+            continue;
+        }
         let region = Vox::decode(&region_vox(&download_raw(base, session, job, &format!("{id}.rbxm")))).unwrap();
         let mut p = place.lock().unwrap();
         let expect = |n: &Value| t["expectSlots"].as_array().unwrap().iter().find(|s| s["slot"] == *n).cloned().unwrap_or(Value::Null);
@@ -1866,7 +1921,8 @@ fn shared_terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mu
         let id = b["id"].as_str().unwrap();
         let vox = place.lock().unwrap().terrain.read(corner(&b));
         let mut r = json!({"unit": id, "fp": fp(&vox), "written": true});
-        if b["oursFp"] != r["fp"] {
+        let want = if b["merge"] == true { &b["mergedFp"] } else { &b["oursFp"] };
+        if *want != r["fp"] {
             upload(base, session, job, &format!("{id}.vox"), &vox);
             r["blob"] = json!(true);
         }
@@ -2491,7 +2547,7 @@ fn build_shelf(p: &mut Place, generator: Ref) {
     p.dom.insert(model, part("Sign", [0.0, 4.0, 0.0], [200, 0, 0]));
 }
 
-const SHARED_FEATURES: &[&str] = &["test", "world", "worldLand", "regen", "terrain", "terrainLand"];
+const SHARED_FEATURES: &[&str] = &["test", "world", "worldLand", "regen", "terrain", "terrainLand", "terrainMerge"];
 
 /// The shared place's Studio on `r`'s serve (place 1, a Roblox user, a plugin that lands).
 fn connect_place(r: &Running, attrs: &Attrs, machine: &str) -> String {
@@ -5586,11 +5642,13 @@ fn terrain_box_lands_carved_tunnel() {
     assert!(w.wrote().is_empty());
 }
 
+/// With a plugin that can't merge voxels (before W8), a box painted live refuses whole.
 #[test]
 fn terrain_box_painted_live_refuses_with_bounds() {
     let w = TerrainLand::landed("tl-painted", sculpt);
     let was = record(&w.attrs);
     w.wrote();
+    w.shared.lock().unwrap().no_terrain_merge = true;
     w.paint_live(rock);
     // painted live alone is nobody's business: main's box didn't change
     w.code("return 'b'\n");
@@ -5604,6 +5662,7 @@ fn terrain_box_painted_live_refuses_with_bounds() {
         let b = lbox(&v, "0_0_0");
         assert_eq!((b["changedVoxels"].as_u64(), &b["bounds"]), (Some(8), &json!({"min": [0, 64, 0], "max": [8, 72, 8]})), "{v}");
         assert!(lerror(&v, "0_0_0").contains("8 voxel(s), in studs (0, 64, 0) to (8, 72, 8)") && lerror(&v, "0_0_0").contains("--replace terrain:0_0_0"), "{v}");
+        assert!(lerror(&v, "0_0_0").contains("can't merge voxels") && lerror(&v, "0_0_0").contains("gate plugin install"), "{v}");
         assert!(v["error"].as_str().unwrap().contains("1 terrain box(es)") || !args.is_empty(), "{v} {text}");
     }
     assert_eq!(w.live([0, 0, 0]), held);
@@ -5625,7 +5684,7 @@ fn terrain_replace_overrides_live_paint() {
     }
     let (code, v, _) = w.land(&["--take-ours", "terrain:0_0_0/x.y"]);
     assert_eq!(code, 1, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("--replace terrain:<box>"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("give terrain:<box>") && v["error"].as_str().unwrap().contains("--replace terrain:<box>"), "{v}");
     // a bare --replace means units: the person's terrain stays
     let (code, v, _) = w.land(&["--replace"]);
     assert_eq!((code, &v["world"]["terrain"]["pending"]), (0, &json!([])), "{v}");
@@ -5658,9 +5717,9 @@ fn terrain_paint_between_read_and_write_aborts_box() {
     assert_eq!(w.wrote(), ["paste 1_0_0"]);
     assert!(w.shared.lock().unwrap().terrain.voxels.contains_key(&[0, 16, 0]), "the person's rock is gone");
     assert_eq!(tstamp(&w.attrs, "0_0_0"), stamp);
-    // the next land sees the paint and refuses it
+    // the next land sees the paint and keeps it beside main's tunnel (W8)
     let (code, v, _) = w.land(&[]);
-    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["changedVoxels"].as_u64()), (2, "refused", Some(8)), "{v}");
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["kept"].as_u64(), lbox(&v, "0_0_0")["written"].as_u64()), (0, "landed", Some(8), Some(64)), "{v}");
 }
 
 #[test]
@@ -5674,9 +5733,12 @@ fn terrain_readback_differs_is_contended() {
     assert!(lerror(&v, "0_0_0").contains("8 voxel(s), in studs (0, 64, 0) to (8, 72, 8)"), "{v}");
     assert_eq!(tstamp(&w.attrs, "0_0_0"), stamp, "a contended box keeps its old stamp");
     assert_eq!(unsettled(&w)["boxes"]["0_0_0"]["vox"].as_str(), Some(&*w.head("main:world/terrain/0_0_0.vox")), "and stays marked, so it stays pending: {v}");
-    // the code landed; the box waits for a person
+    // the code landed; the box is main's tunnel and the person's rock: a merge with nothing to
+    // write (W8), stamped with what is there
+    w.wrote();
     let (code, v, _) = w.land(&[]);
-    assert_eq!((code, v["codeAlreadyLanded"].as_bool(), lstate(&v, "0_0_0").as_str()), (2, Some(true), "refused"), "{v}");
+    assert_eq!((code, v["codeAlreadyLanded"].as_bool(), lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["written"].as_u64()), (0, Some(true), "landed", Some(0)), "{v}");
+    assert_eq!((w.wrote(), tstamp(&w.attrs, "0_0_0")["live"].as_str()), (vec![], Some(&*gate::world::terrain::fp(&w.live([0, 0, 0])))));
     let (code, v, _) = w.land(&["--replace", "terrain:0_0_0"]);
     assert_eq!((code, lstate(&v, "0_0_0").as_str()), (0, "landed"), "{v}");
 }
@@ -5686,7 +5748,8 @@ fn terrain_refusal_refuses_code_unless_partial() {
     let w = TerrainLand::landed("tl-partial", sculpt);
     w.wrote();
     let was = record(&w.attrs);
-    w.paint_live(rock);
+    // rock painted live where main carves its tunnel: the same voxels, changed both ways
+    w.paint_live(|t| t.fill([20, 0, 10], [24, 4, 14], 3));
     w.change("both boxes", |t| {
         tunnel(t);
         t.fill([40, 0, 10], [44, 4, 14], 0);
@@ -6317,15 +6380,31 @@ fn terrain_write_nobody_reported_is_read_again() {
     let (code, v, _) = w.land(&[]);
     assert_eq!((code, lstate(&v, "0_0_0").as_str()), (1, "unknown"), "{v}");
     w.paint_live(rock);
+    w.wrote();
+    // the wall gate pasted is gate's own, the rock the person's: kept, nothing to write (W8)
     let (code, v, _) = w.land(&[]);
-    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["changedVoxels"].as_u64()), (2, "refused", Some(8)), "{v}");
-    assert!(lerror(&v, "0_0_0").contains("didn't finish there cleanly"), "{v}");
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["kept"].as_u64(), lbox(&v, "0_0_0")["written"].as_u64()), (0, "landed", Some(8), Some(0)), "{v}");
+    assert!(unsettled(&w).is_null() && w.wrote().is_empty(), "{v}");
+
+    // a merge that never reported, then main takes its change back: the voxels gate merged go
+    // back too, and the person's rock stays
+    let before = w.head("main");
+    w.change("a pillar", |t| t.fill([30, 4, 28], [31, 8, 29], 3));
+    {
+        let mut p = w.shared.lock().unwrap();
+        p.lose_apply = true;
+        p.before_apply.push(Box::new(|p: &mut Place| p.terrain.fill([30, 4, 28], [31, 8, 29], 3)));
+    }
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (1, "unknown"), "{v}");
     assert!(!unsettled(&w).is_null());
-    // adopted, the box is settled
-    let (code, v, _) = w.adopt(&["terrain:0_0_0"]);
-    assert_eq!(code, 0, "{v}");
+    w.revert_to(&before);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["written"].as_u64(), lbox(&v, "0_0_0")["kept"].as_u64()), (0, "landed", Some(4), Some(8)), "{v}");
+    let p = w.shared.lock().unwrap();
+    assert!(!p.terrain.voxels.contains_key(&[30, 5, 28]) && p.terrain.voxels.contains_key(&[0, 16, 0]), "the pillar went, the rock stayed");
+    drop(p);
     assert!(unsettled(&w).is_null(), "{v}");
-    assert!(v["warnings"].to_string().contains("into main before the next land"), "{v}");
 }
 
 #[test]
@@ -6336,8 +6415,9 @@ fn terrain_failed_replace_stays_reported() {
     w.shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| p.terrain.fill([0, 20, 0], [1, 21, 1], 3)));
     let (code, v, _) = w.land(&["--replace", "terrain:0_0_0"]);
     assert_eq!((code, lstate(&v, "0_0_0").as_str()), (2, "notApplied"), "{v}");
+    // main's box didn't change: a merge keeps all 9 painted voxels and writes nothing (W8)
     let (code, v, _) = w.land(&[]);
-    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["changedVoxels"].as_u64()), (2, "refused", Some(9)), "{v}");
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["kept"].as_u64(), lbox(&v, "0_0_0")["written"].as_u64()), (0, "landed", Some(9), Some(0)), "{v}");
     let (code, v, _) = w.land(&["--replace", "terrain:0_0_0"]);
     assert_eq!((code, lstate(&v, "0_0_0").as_str()), (0, "landed"), "{v}");
     // the same for a slot only the place changed
@@ -6417,8 +6497,12 @@ fn terrain_repurposed_slot_waits_for_refused_paint() {
         t.fill([0, 8, 0], [1, 9, 1], 25);
         t.fill([40, 8, 0], [41, 9, 1], 24);
     });
-    // a person's paint with slot 24 in box 0_0_0: the box stays, and so does the slot's look
-    w.paint_live(|t| t.fill([0, 16, 0], [2, 18, 2], 24));
+    // a person's paint with slot 24 in box 0_0_0, and they dug out the voxel main repaints: the
+    // box stays, and so does the slot's look
+    w.paint_live(|t| {
+        t.fill([0, 16, 0], [2, 18, 2], 24);
+        t.fill([0, 8, 0], [1, 9, 1], 0);
+    });
     let (code, v, _) = w.land(&["--partial"]);
     assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str(), &lslots(&v)["refused"]), (2, "refused", "refused", &json!([24])), "{v}");
     assert_eq!((w.live_slot(24), w.wrote()), (ground(), vec!["slot 25".to_string()]), "{v}");
@@ -6429,7 +6513,10 @@ fn terrain_repurposed_slot_waits_for_refused_paint() {
 
     // the paint taken back, and painted again between the plan and the write: the box isn't
     // pasted, and the slot, set only after the boxes, keeps its look for that paint
-    w.paint_live(|t| t.fill([0, 16, 0], [2, 18, 2], 0));
+    w.paint_live(|t| {
+        t.fill([0, 16, 0], [2, 18, 2], 0);
+        t.fill([0, 8, 0], [1, 9, 1], 24);
+    });
     w.wrote();
     w.shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| p.terrain.fill([0, 16, 0], [2, 18, 2], 24)));
     let (code, v, _) = w.land(&[]);
@@ -6585,4 +6672,211 @@ fn terrain_slots_alone_show_in_text() {
     let (code, out, err) = w.land_text(&["--replace", "terrain:slots"]);
     assert_eq!(code, 0, "{out} {err}");
     assert!(out.contains("terrain slots: landed") && out.contains("slot 2: Grass RGB(0, 255, 0) -> Grass RGB(0, 0, 255)"), "{out} {err}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// terrain voxels merged in a land (W8)
+
+/// Someone's grass over the hill in box 0_0_0: 64 voxels, none main's tunnel or road touch.
+fn grass_hill(t: &mut FakeTerrain) {
+    t.fill([8, 4, 8], [12, 8, 12], 2);
+}
+
+/// A pit beside the tunnel in box 0_0_0: 16 voxels.
+fn pit(t: &mut FakeTerrain) {
+    t.fill([2, 0, 2], [4, 4, 4], 0);
+}
+
+#[test]
+fn terrain_road_in_copy_and_live_grass_both_survive() {
+    let w = TerrainLand::landed("tm-road", sculpt);
+    w.wrote();
+    w.paint_live(|t| {
+        t.variants.insert("Road".into());
+    });
+    // a road in the copy, grass over the hill live
+    w.change("road", |t| road(t, 16));
+    w.paint_live(grass_hill);
+    let (code, v, _) = w.land(&["--dry-run"]);
+    let b = lbox(&v, "0_0_0");
+    assert_eq!((code, b["state"].as_str(), b["action"].as_str(), b["written"].as_u64(), b["kept"].as_u64()), (0, Some("planned"), Some("merge"), Some(32), Some(64)), "{v}");
+    assert!(w.wrote().is_empty());
+    let (code, v, text) = w.land(&[]);
+    let b = lbox(&v, "0_0_0");
+    assert_eq!((code, b["state"].as_str(), b["merged"].as_bool(), b["written"].as_u64(), b["kept"].as_u64()), (0, Some("landed"), Some(true), Some(32), Some(64)), "{v}\n{text}");
+    // the slot first, then only the road's voxels: the grass is still there
+    assert_eq!(w.wrote(), ["slot 12", "merge 0_0_0 32"]);
+    let mut want = gate::world::terrain::Vox::decode(&w.file("0_0_0.vox")).unwrap();
+    let live = gate::world::terrain::Vox::decode(&w.live([0, 0, 0])).unwrap();
+    for x in 8..12 {
+        for y in 4..8 {
+            for z in 8..12 {
+                let i = gate::world::terrain::index(x, y, z);
+                assert_eq!(live.material[i], 2, "the person's grass at ({x}, {y}, {z})");
+                want.material[i] = 2;
+            }
+        }
+    }
+    assert_eq!(live, want, "main's road and the person's grass, nothing else");
+    // stamped with main's blob as the base and what the place read back
+    let s = tstamp(&w.attrs, "0_0_0");
+    assert_eq!((s["vox"].as_str(), s["live"].as_str()), (Some(&*w.head("main:world/terrain/0_0_0.vox")), Some(&*gate::world::terrain::fp(&w.live([0, 0, 0])))));
+    assert!(unsettled(&w).is_null());
+}
+
+#[test]
+fn terrain_same_voxel_both_changed_refuses_with_bounds() {
+    let w = TerrainLand::landed("tm-clash", sculpt);
+    w.wrote();
+    let was = record(&w.attrs);
+    // main carves its tunnel; live painted those voxels rock, and a rock elsewhere
+    w.change("tunnel and a pit in 1_0_0", |t| {
+        tunnel(t);
+        t.fill([40, 0, 10], [42, 4, 12], 0);
+    });
+    w.paint_live(|t| {
+        t.fill([20, 0, 10], [24, 4, 14], 3);
+        rock(t);
+    });
+    w.code("return 'clash'\n");
+    let held = w.live([0, 0, 0]);
+    for args in [&["--dry-run"][..], &[]] {
+        let (code, v, _) = w.land(args);
+        let b = lbox(&v, "0_0_0");
+        assert_eq!((code, b["state"].as_str(), lstate(&v, "1_0_0").as_str()), (2, Some("refused"), "planned"), "{args:?} {v}");
+        let c = &b["conflicts"];
+        assert_eq!((c["count"].as_u64(), c["oursEmptyLiveRepainted"].as_u64()), (Some(64), Some(64)), "{v}");
+        assert_eq!((&c["bounds"], &c["voxels"]), (&json!({"min": [80, 0, 40], "max": [96, 16, 56]}), &json!({"min": [20, 0, 10], "max": [23, 3, 13]})), "{v}");
+        assert!(c["slots"].to_string().contains("slot 3 Rock"), "{v}");
+        assert_eq!((b["kept"].as_u64(), b["written"].as_u64()), (Some(8), Some(0)), "{v}");
+        let e = lerror(&v, "0_0_0");
+        assert!(e.contains("64 voxel(s) were changed both in main and in the shared place") && e.contains("in studs (80, 0, 40) to (96, 16, 56)"), "{e}");
+        assert!(e.contains("64 of them are empty in main where the place only repainted them") && e.contains("--take-ours terrain:0_0_0"), "{e}");
+    }
+    // one conflicted box refuses the whole land, code included
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("nothing written (code included): 1 terrain box(es) refused"), "{v}");
+    assert_eq!((w.live([0, 0, 0]), w.wrote(), record(&w.attrs)), (held.clone(), vec![], was));
+    // --partial lands the rest
+    let (code, v, _) = w.land(&["--partial"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str()), (2, "refused", "landed"), "{v}");
+    assert_eq!((w.live([0, 0, 0]), w.wrote()), (held, vec!["paste 1_0_0".to_string()]));
+}
+
+#[test]
+fn terrain_identical_change_both_sides_is_clean() {
+    let w = TerrainLand::landed("tm-same", sculpt);
+    w.wrote();
+    // both carved the same tunnel; main also a pit, live also a rock
+    w.change("tunnel and pit", |t| {
+        tunnel(t);
+        pit(t);
+    });
+    w.paint_live(|t| {
+        tunnel(t);
+        rock(t);
+    });
+    let (code, v, _) = w.land(&[]);
+    let b = lbox(&v, "0_0_0");
+    assert_eq!((code, b["state"].as_str(), b["written"].as_u64(), b["kept"].as_u64(), b["conflicts"].is_null()), (0, Some("landed"), Some(16), Some(8), true), "{v}");
+    assert_eq!(w.wrote(), ["merge 0_0_0 16"]);
+    let p = w.shared.lock().unwrap();
+    assert!(!p.terrain.voxels.contains_key(&[21, 1, 11]) && !p.terrain.voxels.contains_key(&[3, 1, 3]) && p.terrain.voxels.contains_key(&[0, 16, 0]));
+    drop(p);
+    // the same change alone on both sides: live is main's, stamped without a write
+    w.change("a hole", |t| t.fill([30, 0, 30], [31, 1, 31], 0));
+    w.paint_live(|t| t.fill([30, 0, 30], [31, 1, 31], 0));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["written"].as_u64()), (0, "landed", Some(0)), "{v}");
+    assert!(w.wrote().is_empty());
+}
+
+#[test]
+fn terrain_take_ours_writes_conflicting_voxels() {
+    let w = TerrainLand::landed("tm-take", sculpt);
+    w.wrote();
+    w.change("tunnel", tunnel);
+    w.paint_live(|t| {
+        t.fill([20, 0, 10], [24, 4, 14], 3);
+        rock(t);
+    });
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (2, "refused"), "{v}");
+    // names that aren't a declared box
+    for (arg, why) in [("terrain:5_0_0", "doesn't declare terrain box 5_0_0"), ("terrain:x", "give terrain:<box>")] {
+        let (code, v, _) = w.land(&["--take-ours", arg]);
+        assert_eq!(code, 1, "{v}");
+        assert!(v["error"].as_str().unwrap().contains(why), "{v}");
+    }
+    // with the person's yes: main's voxels where both changed, the person's rock kept
+    let (code, v, _) = w.land(&["--take-ours", "terrain:0_0_0"]);
+    let b = lbox(&v, "0_0_0");
+    assert_eq!((code, b["state"].as_str(), b["tookOurs"].as_u64(), b["overEdits"].as_bool(), b["written"].as_u64(), b["kept"].as_u64()), (0, Some("landed"), Some(64), Some(true), Some(64), Some(8)), "{v}");
+    assert_eq!(w.wrote(), ["merge 0_0_0 64"]);
+    let p = w.shared.lock().unwrap();
+    assert!(!p.terrain.voxels.contains_key(&[21, 1, 11]) && p.terrain.voxels.contains_key(&[0, 16, 0]), "the tunnel is main's, the rock the person's");
+    drop(p);
+    assert_eq!(tstamp(&w.attrs, "0_0_0")["vox"].as_str(), Some(&*w.head("main:world/terrain/0_0_0.vox")));
+}
+
+#[test]
+fn terrain_live_paint_after_plan_aborts_box() {
+    let w = TerrainLand::landed("tm-race", sculpt);
+    w.wrote();
+    w.change("tunnel", tunnel);
+    w.paint_live(rock);
+    let stamp = tstamp(&w.attrs, "0_0_0");
+    // painted between the plan and the write: nothing of the box is written
+    w.shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| p.terrain.fill([0, 20, 0], [1, 21, 1], 3)));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (2, "notApplied"), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("changed since gate read it"), "{v}");
+    assert!(w.wrote().is_empty() && w.shared.lock().unwrap().terrain.voxels.contains_key(&[21, 1, 11]), "nothing written");
+    assert_eq!(tstamp(&w.attrs, "0_0_0"), stamp);
+    // a write that throws partway: the box is put back whole, never half written
+    let held = w.live([0, 0, 0]);
+    w.shared.lock().unwrap().terrain.throw_after_runs = Some(3);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (2, "notApplied"), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("put back as it was"), "{v}");
+    assert_eq!(w.live([0, 0, 0]), held);
+    assert_eq!(tstamp(&w.attrs, "0_0_0"), stamp);
+    // the next land merges the person's 9 voxels with main's tunnel
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["kept"].as_u64(), lbox(&v, "0_0_0")["written"].as_u64()), (0, "landed", Some(9), Some(64)), "{v}");
+}
+
+#[test]
+fn terrain_next_land_leaves_kept_live_voxels() {
+    let w = TerrainLand::landed("tm-next", sculpt);
+    w.wrote();
+    w.change("tunnel", tunnel);
+    w.paint_live(rock);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["kept"].as_u64()), (0, "landed", Some(8)), "{v}");
+    w.wrote();
+    // main changes only the other box: the merged one isn't even read
+    w.change("a pit in 1_0_0", |t| t.fill([40, 0, 10], [42, 4, 12], 0));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, &v["world"]["terrain"]["pending"]), (0, &json!(["1_0_0"])), "{v}");
+    assert_eq!(w.wrote(), ["paste 1_0_0"]);
+    // main changes the merged box again: the rock is still the person's, kept again
+    w.change("pit", pit);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["written"].as_u64(), lbox(&v, "0_0_0")["kept"].as_u64()), (0, "landed", Some(16), Some(8)), "{v}");
+    assert_eq!(w.wrote(), ["merge 0_0_0 16"]);
+    let p = w.shared.lock().unwrap();
+    assert!(p.terrain.voxels.contains_key(&[0, 16, 0]) && !p.terrain.voxels.contains_key(&[3, 1, 3]) && !p.terrain.voxels.contains_key(&[21, 1, 11]));
+    drop(p);
+    // main makes the rock slot mud: the person's kept rock would change look with it, so the
+    // slot waits (and with it the land)
+    w.change("mud", |t| {
+        t.slots.insert(3, slot_of("Mud", [0.4, 0.4, 0.4]));
+        t.fill([6, 0, 6], [7, 1, 7], 0);
+    });
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), &lslots(&v)["refused"]), (2, "planned", &json!([3])), "{v}");
+    assert!(lslots(&v)["error"].as_str().unwrap().contains("terrain box 0_0_0 in the shared place holds voxels painted with that slot that this land leaves there"), "{v}");
+    assert!(w.wrote().is_empty() && w.live_slot(3)["material"] == "Rock");
 }

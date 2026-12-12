@@ -50,8 +50,8 @@ fn empty(x: Voxel) -> bool {
 pub struct Merge {
     /// Voxels ours changed and live didn't, ascending.
     pub write: Vec<usize>,
-    /// Voxels live changed and ours didn't: the people's paint the merge keeps.
-    pub kept: usize,
+    /// Voxels live changed and ours didn't, ascending: the people's paint the merge keeps.
+    pub kept: Vec<usize>,
     /// Voxels both changed, to different values, ascending.
     pub conflicts: Vec<usize>,
     /// Of `conflicts`, those where ours is empty and live changed only the material (painted
@@ -66,7 +66,7 @@ pub fn three_way(base: &Vox, ours: &Vox, live: &Vox) -> Merge {
         let (b, o, l) = (voxel(base, i), voxel(ours, i), voxel(live, i));
         if o == b {
             if l != b {
-                m.kept += 1;
+                m.kept.push(i);
             }
         } else if l == b {
             m.write.push(i);
@@ -78,6 +78,19 @@ pub fn three_way(base: &Vox, ours: &Vox, live: &Vox) -> Merge {
         }
     }
     m
+}
+
+/// The base when an earlier land set out to write `marked` (main's `.vox` then) and never said
+/// whether it did: a voxel live holds as `marked` does is gate's own write, so that is its base;
+/// every other voxel keeps `base`'s.
+pub fn with_marked(base: &Vox, marked: &Vox, live: &Vox) -> Vox {
+    let mut out = base.clone();
+    for i in 0..VOXELS {
+        if voxel(live, i) == voxel(marked, i) {
+            (out.material[i], out.solid[i], out.liquid[i]) = (marked.material[i], marked.solid[i], marked.liquid[i]);
+        }
+    }
+    out
 }
 
 /// Voxel `i`'s place in the box.
@@ -196,7 +209,7 @@ mod tests {
         let (base, ours, live) = (w8("base"), w8("ours"), w8("live"));
         let m = three_way(&base, &ours, &live);
         assert_eq!((m.write.len(), m.conflicts.len()), (786, 0));
-        assert!(m.kept > 0);
+        assert!(!m.kept.is_empty());
         let got = expected(&live, &ours, &m.write);
         assert_eq!(fp(&got.encode()), fp(&w8("merged").encode()), "the merged box, byte for byte");
         // the runs carry exactly the write set
@@ -242,7 +255,7 @@ mod tests {
         let j = index(4, 5, 6);
         (o.material[j], o.solid[j]) = (6, 0.5);
         let m = three_way(&base, &o, &l);
-        assert_eq!((m.write, m.conflicts.len(), m.kept), (vec![j], 0, 0));
+        assert_eq!((m.write, m.conflicts.len(), m.kept.len()), (vec![j], 0, 0));
     }
 
     /// Solid 1.0 with water (Studio's solid 255/256 in water) is solid 1.0 without it: such a
@@ -267,6 +280,23 @@ mod tests {
         assert_eq!((e.solid[i], e.liquid[i]), (1.0, 1.0));
         assert_eq!(norm(0, 0.4, 0.5), (0, 0.0, 0.5));
         assert_eq!(norm(3, 0.0, 0.0), (0, 0.0, 0.0));
+    }
+
+    /// A merge that never reported, then main takes its change back: the voxels gate wrote are
+    /// gate's, so they go back too, and a person's paint since stays.
+    #[test]
+    fn marked_voxels_live_holds_are_gates_own() {
+        let (base, ours, live) = (w8("base"), w8("ours"), w8("live"));
+        let m = three_way(&base, &ours, &live);
+        let mut now = expected(&live, &ours, &m.write);
+        let p = index(30, 30, 30);
+        (now.material[p], now.solid[p]) = (3, 1.0);
+        // main back at base: against the stamp alone the road would look like live paint
+        assert!(three_way(&base, &base, &now).write.is_empty());
+        let b = with_marked(&base, &ours, &now);
+        let back = three_way(&b, &base, &now);
+        assert!(back.conflicts.is_empty() && m.write.iter().all(|i| back.write.contains(i)), "{} of {}", back.write.len(), m.write.len());
+        assert!(back.kept.contains(&p));
     }
 
     #[test]
