@@ -4248,6 +4248,23 @@ function TerrainBoxes.land(forSession: string, job: number, t: any, b: any, spec
 	old:Destroy()
 end
 
+-- A slot op that failed and changed the slot all the same (it read back otherwise): the old value
+-- goes back, in the step that set it. Returns `why` with what became of the slot.
+function TerrainBoxes.slotBack(t: any, op: any, why: string): string
+	local old = if type(op.expect) == "table" then op.expect else nil
+	pcall(function()
+		if old then
+			t:SetMaterialSlot(op.slot, Enum.Material[old.material], old.variant or "", Color3.new(old.color[1], old.color[2], old.color[3]))
+		else
+			t:ResetMaterialSlot(op.slot)
+		end
+	end)
+	if TerrainBoxes.same(TerrainBoxes.slot(t, op.slot), old) then
+		return why .. "; the slot was put back as it was"
+	end
+	return why .. "; putting the slot back left it different: look at it in Studio"
+end
+
 -- The slot ops of a land's apply job (a job without boxes, sent before the boxes' ones): each a
 -- compare-and-swap under the lease, then one settle wait, then the table as it is.
 function TerrainBoxes.landSlots(forSession: string, t: any, spec: any, results: { any })
@@ -4255,7 +4272,11 @@ function TerrainBoxes.landSlots(forSession: string, t: any, spec: any, results: 
 	for k, op in spec.slots do
 		local why = if session ~= forSession then "Gate was turned off or lost gate serve meanwhile, so this wasn't written" else TerrainBoxes.leaseLost(spec.lease)
 		if not why then
-			why = TerrainBoxes.setSlot(t, op)
+			local wrote
+			why, wrote = TerrainBoxes.setSlot(t, op)
+			if why and wrote then
+				why = TerrainBoxes.slotBack(t, op, why)
+			end
 		end
 		rs[k] = if why then { ok = false, reason = why } else { ok = true }
 	end

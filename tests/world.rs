@@ -6150,7 +6150,7 @@ fn terrain_adopt_takes_the_slots_its_boxes_use() {
     // on a branch main lacks: main can't land over it, the stamp stays
     git(&w.repo, &["checkout", "-q", "main"]);
     let (code, v, _) = w.land(&[]);
-    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lslots(&v)["state"].as_str()), (2, "refused", Some("refused")), "{v}");
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lslots(&v)["state"].as_str()), (2, "refused", Some("waits")), "{v}");
     assert!(lerror(&v, "0_0_0").contains("main doesn't contain"), "{v}");
     // nor can a branch without it adopt the box again over it
     w.paint_live(|t| t.fill([10, 20, 10], [11, 21, 11], 2));
@@ -6216,4 +6216,288 @@ fn terrain_adopt_under_held_lease_waits() {
     assert_eq!((out.status.code(), tbox(&v, "0_0_0")["state"].as_str()), (Some(0), Some("adopted")), "{v} {}", rest.join().unwrap());
     assert_ne!(w.head("main"), head);
     assert_eq!(tstamp(&w.attrs, "0_0_0")["sha"], w.head("main"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// terrain an earlier land didn't settle, and paint that slot changes must not touch
+
+fn slot_of(material: &str, color: [f64; 3]) -> Value {
+    json!({"material": material, "variant": "", "color": color})
+}
+
+fn unsettled(w: &TerrainLand) -> Value {
+    record(&w.attrs)["world"]["terrain"]["unsettled"].clone()
+}
+
+impl TerrainLand {
+    /// Main's terrain files back to what they were at `sha`, committed.
+    fn revert_to(&self, sha: &str) {
+        git(&self.repo, &["checkout", "-q", sha, "--", "world/terrain"]);
+        git(&self.repo, &["commit", "-qam", "revert"]);
+    }
+
+    fn live_slot(&self, n: u8) -> Value {
+        self.shared.lock().unwrap().terrain.slot(n)
+    }
+
+    /// A land without --json: exit code, stdout, stderr.
+    fn land_text(&self, args: &[&str]) -> (i32, String, String) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+            .arg("land")
+            .args(args)
+            .args(["--port", &self.r.port.to_string()])
+            .current_dir(&self.repo)
+            .env("USERPROFILE", &self.r.home)
+            .env("HOME", &self.r.home)
+            .env("GATE_TIME_SCALE", scale().to_string())
+            .env("GATE_LAND_SETTLE_MS", "0")
+            .env("GATE_LAND_REGEN_WAIT_MS", "0")
+            .env("GATE_MACHINE", "PC-A")
+            .output()
+            .unwrap();
+        (out.status.code().unwrap(), String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
+    }
+}
+
+#[test]
+fn terrain_write_nobody_reported_is_read_again() {
+    let w = TerrainLand::landed("tu-lost", sculpt);
+    let v1 = w.head("main");
+    let (floor, stamp) = (w.live([0, 0, 0]), tstamp(&w.attrs, "0_0_0"));
+    w.change("tunnel", tunnel);
+    // the plugin pastes main's box, then dies before it reports
+    let lose = || {
+        let vox = gate::world::terrain::Vox::decode(&w.file("0_0_0.vox")).unwrap();
+        let mut p = w.shared.lock().unwrap();
+        p.lose_apply = true;
+        p.before_apply.push(Box::new(move |p: &mut Place| p.terrain.paste([0, 0, 0], &vox)));
+    };
+    lose();
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (1, "unknown"), "{v}");
+    assert_eq!(tstamp(&w.attrs, "0_0_0"), stamp);
+    let mark = json!({"boxes": {"0_0_0": {"vox": w.head("main:world/terrain/0_0_0.vox"), "rbxm": w.head("main:world/terrain/0_0_0.rbxm"), "sha": w.head("main")}}});
+    assert_eq!(unsettled(&w), mark);
+    // a land that leaves terrain alone keeps the mark
+    w.code("return 'code only'\n");
+    let (code, v, _) = w.land(&["--code-only"]);
+    assert_eq!((code, unsettled(&w)), (0, mark), "{v}");
+    // main takes the box back to the stamped one: the tunnel is gate's own, so the floor returns
+    w.revert_to(&v1);
+    assert_eq!(w.head("main:world/terrain/0_0_0.vox"), stamp["vox"].as_str().unwrap());
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (0, "landed"), "{v}");
+    assert!(w.live([0, 0, 0]) == floor && unsettled(&w).is_null(), "{v}");
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+
+    // written, and then the lease is gone, so the land can't even record what it did
+    w.change("tunnel again", tunnel);
+    let attrs = w.attrs.clone();
+    let lease = attrs.lock().unwrap().keys().find(|k| k.starts_with("GateLanded_")).unwrap().replace("GateLanded_", "GateLandLease_");
+    let name = lease.clone();
+    w.shared.lock().unwrap().after_write.push(Box::new(move |_: &mut Place| {
+        attrs.lock().unwrap().insert(name, json!({"holder": "PC-B", "landId": "other", "until": 1_764_806_400.0 + 600.0}).to_string());
+    }));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (1, "landed"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("couldn't record the land"), "{v}");
+    w.attrs.lock().unwrap().remove(&lease);
+    // a later version of the box goes over it: nobody painted there
+    w.change("and a pit", |t| t.fill([2, 0, 2], [4, 4, 4], 0));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), &lbox(&v, "0_0_0")["overEdits"]), (0, "landed", &Value::Null), "{v}");
+    assert!(unsettled(&w).is_null());
+
+    // lost again, then someone paints on top: refused, counted from what gate pasted
+    w.change("a wall", |t| t.fill([0, 4, 30], [32, 6, 31], 3));
+    lose();
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (1, "unknown"), "{v}");
+    w.paint_live(rock);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["changedVoxels"].as_u64()), (2, "refused", Some(8)), "{v}");
+    assert!(lerror(&v, "0_0_0").contains("didn't finish there cleanly"), "{v}");
+    assert!(!unsettled(&w).is_null());
+    // adopted, the box is settled
+    let (code, v, _) = w.adopt(&["terrain:0_0_0"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(unsettled(&w).is_null(), "{v}");
+    assert!(v["warnings"].to_string().contains("into main before the next land"), "{v}");
+}
+
+#[test]
+fn terrain_failed_replace_stays_reported() {
+    let w = TerrainLand::landed("tu-replace", sculpt);
+    w.paint_live(rock);
+    // main's box didn't change; the person paints again while the replace runs
+    w.shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| p.terrain.fill([0, 20, 0], [1, 21, 1], 3)));
+    let (code, v, _) = w.land(&["--replace", "terrain:0_0_0"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (2, "notApplied"), "{v}");
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lbox(&v, "0_0_0")["changedVoxels"].as_u64()), (2, "refused", Some(9)), "{v}");
+    let (code, v, _) = w.land(&["--replace", "terrain:0_0_0"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (0, "landed"), "{v}");
+    // the same for a slot only the place changed
+    w.paint_live(|t| drop(t.slots.insert(2, slot_of("Grass", [0.0, 1.0, 0.0]))));
+    w.shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| drop(p.terrain.slots.insert(2, slot_of("Grass", [1.0, 0.0, 0.0])))));
+    let (code, v, _) = w.land(&["--replace", "terrain:slots"]);
+    assert_eq!((code, lslots(&v)["state"].as_str()), (2, Some("notApplied")), "{v}");
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, &lslots(&v)["refused"]), (2, &json!([2])), "{v}");
+    assert!(lslots(&v)["error"].as_str().unwrap().contains("didn't finish cleanly"), "{v}");
+    let (code, v, _) = w.land(&["--replace", "terrain:slots"]);
+    assert_eq!((code, lslots(&v)["state"].as_str(), w.live_slot(2)), (0, Some("landed"), slot_of("Grass", [0.2, 0.5, 0.1])), "{v}");
+    assert!(unsettled(&w).is_null());
+
+    // a slot set in a job that never reported, which main then takes back
+    let v1 = w.head("main");
+    w.change("blue", |t| drop(t.slots.insert(2, slot_of("Grass", [0.0, 0.0, 1.0]))));
+    {
+        let mut p = w.shared.lock().unwrap();
+        p.lose_apply = true;
+        p.before_apply.push(Box::new(|p: &mut Place| drop(p.terrain.slots.insert(2, slot_of("Grass", [0.0, 0.0, 1.0])))));
+    }
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lslots(&v)["state"].as_str()), (1, Some("unknown")), "{v}");
+    w.revert_to(&v1);
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lslots(&v)["state"].as_str(), w.live_slot(2)), (0, Some("landed"), slot_of("Grass", [0.2, 0.5, 0.1])), "{v}");
+    assert!(unsettled(&w).is_null() && slot_stamp(&w)["held"].is_null());
+}
+
+#[test]
+fn terrain_dropped_slot_stays_under_live_paint() {
+    let slate = || slot_of("Slate", [0.5, 0.5, 0.5]);
+    let w = TerrainLand::landed("ts-droplive", |t| {
+        sculpt(t);
+        t.slots.insert(30, slate());
+        t.slots.insert(31, slate());
+    });
+    w.wrote();
+    // someone paints with slot 30 in a box main didn't change; main drops the slot
+    w.paint_live(|t| t.fill([0, 16, 0], [2, 18, 2], 30));
+    w.change("drop slot 30", |t| drop(t.slots.remove(&30)));
+    for args in [&[][..], &["--partial"], &["--replace", "terrain:slots"], &["--partial", "--replace", "terrain:slots"]] {
+        let (code, v, _) = w.land(args);
+        assert_eq!((code, &lslots(&v)["refused"], w.live_slot(30)), (2, &json!([30]), slate()), "{args:?} {v}");
+        assert!(lslots(&v)["error"].as_str().unwrap().contains("terrain box 0_0_0 in the shared place holds voxels painted with that slot"), "{v}");
+    }
+    assert!(w.wrote().is_empty());
+    // main's box over the paint, with the person's yes: then the slot goes
+    let (code, v, _) = w.land(&["--replace", "terrain:0_0_0"]);
+    assert_eq!((code, w.live_slot(30), w.wrote()), (0, Value::Null, vec!["paste 0_0_0".to_string(), "reset 30".into()]), "{v}");
+    // painted with the slot after the plan, in a box that isn't landing
+    w.change("drop slot 31, tunnel", |t| {
+        t.slots.remove(&31);
+        tunnel(t);
+    });
+    w.shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| p.terrain.fill([40, 16, 0], [41, 17, 1], 31)));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lslots(&v)["state"].as_str(), w.live_slot(31)), (2, "landed", Some("notApplied"), slate()), "{v}");
+    assert!(lslots(&v)["error"].as_str().unwrap().contains("painted with it in terrain box 1_0_0"), "{v}");
+}
+
+#[test]
+fn terrain_repurposed_slot_waits_for_refused_paint() {
+    let (ground, snow) = (|| slot_of("Ground", [1.0, 0.0, 0.0]), || slot_of("Snow", [1.0, 1.0, 1.0]));
+    let w = TerrainLand::landed("ts-repurpose", |t| {
+        sculpt(t);
+        t.slots.insert(24, ground());
+        t.fill([0, 8, 0], [1, 9, 1], 24);
+    });
+    w.wrote();
+    // main gives slot 24 another material and paints box 0_0_0 with 25 instead; box 1_0_0 gets
+    // some of the new look
+    w.change("snow", |t| {
+        t.slots.insert(24, snow());
+        t.slots.insert(25, ground());
+        t.fill([0, 8, 0], [1, 9, 1], 25);
+        t.fill([40, 8, 0], [41, 9, 1], 24);
+    });
+    // a person's paint with slot 24 in box 0_0_0: the box stays, and so does the slot's look
+    w.paint_live(|t| t.fill([0, 16, 0], [2, 18, 2], 24));
+    let (code, v, _) = w.land(&["--partial"]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str(), &lslots(&v)["refused"]), (2, "refused", "refused", &json!([24])), "{v}");
+    assert_eq!((w.live_slot(24), w.wrote()), (ground(), vec!["slot 25".to_string()]), "{v}");
+    // main's table with the person's yes: it goes in, and the land says what it changes
+    let (code, v, _) = w.land(&["--dry-run", "--replace", "terrain:slots"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["warnings"].to_string().contains("voxels painted with it in terrain box 0_0_0"), "{v}");
+
+    // the paint taken back, and painted again between the plan and the write: a warning
+    w.paint_live(|t| t.fill([0, 16, 0], [2, 18, 2], 0));
+    w.shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| p.terrain.fill([0, 16, 0], [2, 18, 2], 24)));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str(), w.live_slot(24)), (2, "notApplied", "landed", snow()), "{v}");
+    assert!(v["warnings"].to_string().contains("slot 24: Ground") && v["warnings"].to_string().contains("terrain box 0_0_0 didn't land after it"), "{v}");
+
+    // paint in a box that isn't landing at all holds the slot too
+    let (code, v, _) = w.land(&["--replace", "terrain:0_0_0"]);
+    assert_eq!(code, 0, "{v}");
+    w.paint_live(|t| t.fill([0, 16, 0], [2, 18, 2], 25));
+    w.change("25 is mud", |t| {
+        t.slots.insert(25, slot_of("Mud", [0.3, 0.2, 0.1]));
+    });
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, &lslots(&v)["refused"], w.live_slot(25)), (2, &json!([25]), ground()), "{v}");
+}
+
+#[test]
+fn terrain_unmerged_adopt_lets_main_land() {
+    let w = TerrainLand::landed("ta-unmerged", sculpt);
+    let home_b = temp_home("ta-unmergedb");
+    git(&home_b, &["clone", "-q", "-c", "core.autocrlf=false", "-b", "main", &w.repo.to_string_lossy(), "repo"]);
+    let repo_b = gate::server::canonical(&home_b.join("repo")).unwrap();
+    // a box main doesn't declare, painted with a slot of its own, adopted on a branch
+    let mud = || slot_of("Mud", [0.3, 0.2, 0.1]);
+    w.paint_live(|t| {
+        t.slots.insert(40, mud());
+        t.fill([96, 0, 0], [98, 1, 2], 40);
+    });
+    git(&w.repo, &["checkout", "-q", "-b", "card"]);
+    let (code, v, _) = w.adopt(&["terrain:3_0_0"]);
+    assert_eq!((code, v["terrain"]["slots"]["state"].as_str()), (0, Some("adopted")), "{v}");
+    let stamp = slot_stamp(&w);
+    git(&w.repo, &["checkout", "-q", "main"]);
+    w.wrote();
+    // code lands; the slots are left alone with a warning
+    w.code("return 'b'\n");
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lslots(&v)["state"].as_str(), v["landed"].as_str()), (0, Some("waits"), Some(&*w.head("main"))), "{v}");
+    assert!(v["warnings"].to_string().contains("main doesn't contain"), "{v}");
+    // from a PC that can't get the adopt commit too
+    git(&repo_b, &["pull", "-q", "--ff-only"]);
+    git(&repo_b, &["remote", "remove", "origin"]);
+    std::fs::write(repo_b.join("out/A.luau"), "return 'c'\n").unwrap();
+    git(&repo_b, &["commit", "-qam", "code from b"]);
+    let rb = start(&home_b, &repo_b.join("default.project.json"));
+    let _pb = Plugin::shared(&rb.base, &connect_place(&rb, &w.attrs, "PC-B"), w.shared.clone(), w.attrs.clone());
+    let (code, v, _) = land(&rb, &repo_b, "PC-B", &[]);
+    assert_eq!((code, lslots(&v)["state"].as_str()), (0, Some("waits")), "{v}");
+    git(&w.repo, &["pull", "-q", "--ff-only", &repo_b.to_string_lossy(), "main"]);
+    assert_eq!((slot_stamp(&w), w.live_slot(40), w.wrote()), (stamp, mud(), vec![]));
+    // a slot main itself changed can't land before the merge: that refuses
+    w.change("bluer", |t| drop(t.slots.insert(2, slot_of("Grass", [0.0, 0.0, 0.5]))));
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lslots(&v)["state"].as_str()), (2, Some("refused")), "{v}");
+    // main's table over the place's doesn't empty the adopted box's slot
+    let (code, v, _) = w.land(&["--replace", "terrain:slots"]);
+    assert_eq!((code, w.live_slot(40), w.wrote()), (0, mud(), vec!["slot 2".to_string()]), "{v}");
+}
+
+#[test]
+fn terrain_slots_alone_show_in_text() {
+    let w = TerrainLand::landed("ts-text", sculpt);
+    let grass = |c: [f64; 3]| slot_of("Grass", c);
+    w.paint_live(|t| drop(t.slots.insert(2, grass([0.0, 1.0, 0.0]))));
+    w.change("blue grass", |t| drop(t.slots.insert(2, grass([0.0, 0.0, 1.0]))));
+    for args in [&[][..], &["--dry-run"]] {
+        let (code, out, err) = w.land_text(args);
+        assert_eq!(code, 2, "{out} {err}");
+        assert!(out.contains("terrain slots: refused") && out.contains("slot 2 was changed both in main") && out.contains("RGB(0, 255, 0)") && out.contains("--replace terrain:slots"), "{args:?}: {out} {err}");
+    }
+    let (code, out, err) = w.land_text(&["--replace", "terrain:slots"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("terrain slots: landed") && out.contains("slot 2: Grass RGB(0, 255, 0) -> Grass RGB(0, 0, 255)"), "{out} {err}");
 }

@@ -279,6 +279,7 @@ pub fn stamps(c: &Ctx, got: &Captured, sha: &str, project_rel: &str) -> Result<C
                 return Err(format!("commit {} holds another {}.vox than the one captured (changed by git or by something else meanwhile)", short(sha), b.name()));
             }
             out.boxes.insert(b, Some(s));
+            out.box_tries.insert(b, None); // whatever a land left unsettled there is in git now
         }
     }
     if let (Some(held), Some(blob)) = (&got.slots, tip.slots_blob()) {

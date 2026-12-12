@@ -424,6 +424,8 @@ enum WorldCmd {
     /// stamps it in the place's landed record, so the next gate land merges from it. Needs a
     /// landed record (land the code first) and the land lease. `terrain:<range>` takes the
     /// terrain the place holds there into git the same way (a landed box painted live since too).
+    /// Only with the person's yes, per unit or range; merge the commit into main before the next
+    /// land.
     #[command(after_help = WORLD_EXIT_CODES)]
     Adopt {
         /// A unit id, `terrain:<range>` (undeclared boxes are declared) or `terrain` (every
@@ -1231,11 +1233,12 @@ fn world_adopt_terrain(ctx: &gate::world::cli::Ctx, range: Option<gate::world::t
     let mut rec = a.rec.clone();
     terrain_land::put(&mut rec, &changes);
     a.record(ctx.port, &rec, &name, &sha, jm);
+    warnings.push(format!("merge {} into main before the next land: until then a land whose main declares these boxes with another .vox, or needs a slot the adopt brought, is refused whole", short(&sha)));
     warnings.push(format!("{name}'s files are now what the shared place holds: push them into your copy (gate world push {name} --force) before you sculpt on them there"));
     warnings.extend(terrain_land::gate_warning(a.place, Some(&rec), true, a.min_gate.as_deref()));
     let n = got.boxes.len();
     let text = format!(
-        "{}adopted {n} terrain box(es) from place {}, committed {} and stamped them: the next gate land starts from them\n{}",
+        "{}adopted {n} terrain box(es) from place {}, committed {} and stamped them: once that commit is in main, gate land starts from them\n{}",
         gate::world::terrain_cli::text(&got.v),
         a.place,
         short(&sha),
@@ -2224,6 +2227,7 @@ fn land(a: &LandArgs) {
         place,
         repo: &repo,
         tip,
+        landed: previous.as_ref().map(|p| p.sha.as_str()),
         replace: &replace,
         settle: settle_ms as f64 / 1000.0,
         lease: if a.dry_run { Value::Null } else { json!({"name": &lease_name, "landId": &land_id}) },
@@ -2245,6 +2249,12 @@ fn land(a: &LandArgs) {
     let terrain_unavailable = terrain_plan.as_ref().is_some_and(|p| p.unavailable.is_some());
     if let Some(p) = &terrain_plan {
         put_terrain(&mut out, p.json());
+        for w in p.warnings() {
+            if !jm {
+                eprintln!("gate: WARNING: terrain: {w}");
+            }
+            out["warnings"].as_array_mut().unwrap().push(json!(format!("terrain: {w}")));
+        }
         if let Some(why) = &p.unavailable {
             if !jm {
                 eprintln!("gate: WARNING: terrain: {why}");
@@ -2381,6 +2391,29 @@ fn land(a: &LandArgs) {
             land_end(jm, merged, 2, Some(&why), started);
         }
     }
+    // Terrain about to be written is marked in the record first: if this land never gets to report
+    // on it (killed, a lost job or lease), the next one knows to look. A first land has no record
+    // to mark, but its boxes have no stamp either, so they wait anyway.
+    let ahead = match (&tctx, &terrain_plan) {
+        (Some(t), Some(p)) if writes => p.ahead(t, &terrain_stamps),
+        _ => Default::default(),
+    };
+    // what the place's record holds from here on
+    let (mut raw_record, mut prev_rec) = (raw_record, prev_rec);
+    if let (false, Some(mut rec)) = (ahead.is_empty(), prev_rec.clone()) {
+        terrain_land::put(&mut rec, &ahead);
+        let ops = json!([lease_op(PUSH_LEASE_SECS), {"op": "landRecord", "name": &landed_name, "expect": raw_record, "value": rec, "lease": &lease_name, "landId": &land_id}]);
+        let before = if world_only { "nothing landed" } else { "pushed the code, but no world unit or terrain landed and the record didn't move" };
+        let res = record_job(a.port, place, &ops)
+            .unwrap_or_else(|e| land_end(jm, merged.clone(), 1, Some(&format!("{before}: couldn't note in the place's record which terrain is about to be written: {e}. Land again")), started));
+        if let Some(no) = [&res[0], &res[1]].into_iter().find(|r| r["ok"] != true) {
+            HELD_LEASE.lock().unwrap().take();
+            let why = format!("{before}: another land got in meanwhile ({}). Land again: it re-checks against that land", no["reason"].as_str().unwrap_or("the land lease ran out"));
+            land_end(jm, merged, 2, Some(&why), started);
+        }
+        raw_record = res[1]["value"].as_str().map(String::from);
+        prev_rec = raw_record.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok());
+    }
     if let Some(plan) = plan.filter(|_| writes) {
         let o = gate::world::land::write_world(&wctx, plan, &units, &stamps);
         merged["world"]["units"] = json!(o.units);
@@ -2402,7 +2435,7 @@ fn land(a: &LandArgs) {
     // after the units' no box is tried.
     if let (Some(t), Some(plan)) = (&tctx, terrain_plan.filter(|_| writes)) {
         let blocked = world_err.as_ref().map(|e| format!("not tried: the world units failed before it ({e}). Nothing of this box was written; land again"));
-        let o = terrain_land::write(t, plan, blocked);
+        let o = terrain_land::write(t, plan, &terrain_stamps, blocked);
         put_terrain(&mut merged, o.v);
         for w in o.warnings {
             if !jm {
@@ -2410,8 +2443,7 @@ fn land(a: &LandArgs) {
             }
             merged["warnings"].as_array_mut().unwrap().push(json!(w));
         }
-        terrain_changes.boxes.extend(o.changes.boxes);
-        terrain_changes.slots = o.changes.slots;
+        terrain_changes.extend(o.changes);
         world_code = world_code.max(o.code);
         if let Some(e) = o.error {
             merged["state"] = json!("failed");
@@ -2679,7 +2711,10 @@ fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Ins
             println!("World units:");
             print!("{}", gate::world::land::text(units));
         }
-        if out["world"]["terrain"]["boxes"].as_array().is_some_and(|b| !b.is_empty()) {
+        // the slots alone can be what a land changed or refused
+        let t = &out["world"]["terrain"];
+        let slots = t["slots"]["state"].as_str().is_some_and(|s| s != "unchanged") || t["slots"]["kept"].as_array().is_some_and(|k| !k.is_empty());
+        if slots || t["boxes"].as_array().is_some_and(|b| !b.is_empty()) {
             println!("Terrain:");
             print!("{}", gate::world::terrain_cli::text(&out["world"]["terrain"]));
         }

@@ -22,6 +22,10 @@
 //! - **Stamps** live in the landed record, `world.terrain.boxes.<x_y_z>` = [`BoxStamp`] and
 //!   `world.terrain.slots` = [`SlotsStamp`], patched in place ([`put`]): whatever else
 //!   `world.terrain` holds passes through.
+//! - **Unsettled:** before the first write the land marks in the record what it is about to write
+//!   (`world.terrain.unsettled`, [`Plan::ahead`]) and takes a mark off once that landed. A box or
+//!   slot still marked waits for the next land whatever its stamp says, and voxels that are the
+//!   marked ones are gate's own write, not a person's.
 //! - **An older plugin or serve** refuses only the terrain ([`Plan::unavailable`]): code and
 //!   units land, the land exits 2.
 
@@ -32,7 +36,7 @@ use super::terrain_cli::SLOTS;
 use crate::land::{git, Repo};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One box's stamp in the landed record (`world.terrain.boxes.<x_y_z>`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -59,12 +63,32 @@ pub struct SlotsStamp {
     pub held: BTreeMap<u8, Option<Slot>>,
 }
 
+/// A box a land set out to paste and hasn't settled (`world.terrain.unsettled.boxes.<x_y_z>`): the
+/// place holds what it held before, these files' voxels, or someone's paint since.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoxTry {
+    pub vox: String,
+    pub rbxm: String,
+    pub sha: String,
+}
+
+/// A slot a land set out to write and hasn't settled (`world.terrain.unsettled.slots.<n>`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SlotTry {
+    /// What it was to hold (null: empty).
+    pub value: Option<Slot>,
+    pub sha: String,
+}
+
 /// The record's terrain stamps. A box whose stamp doesn't read is `Err` (why), never taken for
 /// one no land touched.
 #[derive(Clone, Debug, Default)]
 pub struct Stamps {
     pub boxes: BTreeMap<BoxId, Result<BoxStamp, String>>,
     pub slots: Option<Result<SlotsStamp, String>>,
+    /// What an earlier land didn't settle. None: a mark that doesn't read (it still waits).
+    pub box_tries: BTreeMap<BoxId, Option<BoxTry>>,
+    pub slot_tries: BTreeMap<u8, Option<SlotTry>>,
     /// `world.terrain` or its `boxes` isn't an object: no box's stamp can be told.
     pub unreadable: Option<String>,
 }
@@ -76,13 +100,24 @@ impl Stamps {
         }
         self.boxes.get(&b).map(|r| r.as_ref().map_err(Clone::clone))
     }
+
+    fn tried(&self, b: BoxId) -> Option<&BoxTry> {
+        self.box_tries.get(&b)?.as_ref()
+    }
+
+    /// The `.vox` blobs the record names for a box: its stamp's and its mark's.
+    fn voxes(&self, b: BoxId) -> impl Iterator<Item = &String> {
+        self.boxes.get(&b).and_then(|s| s.as_ref().ok()).map(|s| &s.vox).into_iter().chain(self.tried(b).map(|t| &t.vox))
+    }
 }
 
 /// The terrain stamps in a landed record.
 pub fn stamps_of(record: Option<&Value>) -> Stamps {
     let mut out = Stamps::default();
     let Some(t) = record.and_then(|r| r.pointer("/world/terrain")).filter(|t| !t.is_null()) else { return out };
-    if !t.is_object() || !(t["boxes"].is_null() || t["boxes"].is_object()) {
+    let map = |v: &Value| v.is_null() || v.is_object();
+    let tries = &t["unsettled"];
+    if !t.is_object() || ![&t["boxes"], tries, &tries["boxes"], &tries["slots"]].into_iter().all(map) {
         let why = "the landed record's world.terrain isn't one this gate can read".to_string();
         out.slots = Some(Err(why.clone()));
         out.unreadable = Some(why);
@@ -97,6 +132,16 @@ pub fn stamps_of(record: Option<&Value>) -> Stamps {
             out.boxes.insert(b, s);
         }
     }
+    for (k, v) in tries["boxes"].as_object().into_iter().flatten() {
+        if let Ok(b) = BoxId::parse(k) {
+            out.box_tries.insert(b, serde_json::from_value(v.clone()).ok());
+        }
+    }
+    for (k, v) in tries["slots"].as_object().into_iter().flatten() {
+        if let Ok(n) = k.parse::<u8>() {
+            out.slot_tries.insert(n, serde_json::from_value(v.clone()).ok());
+        }
+    }
     out
 }
 
@@ -107,11 +152,28 @@ pub struct Changes {
     pub boxes: BTreeMap<BoxId, Option<BoxStamp>>,
     /// The slot table's new stamp.
     pub slots: Option<SlotsStamp>,
+    /// Marks to put on, or to take off (None).
+    pub box_tries: BTreeMap<BoxId, Option<BoxTry>>,
+    pub slot_tries: BTreeMap<u8, Option<SlotTry>>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.boxes.is_empty() && self.slots.is_none() && self.box_tries.is_empty() && self.slot_tries.is_empty()
+    }
+
+    /// `later`'s over these.
+    pub fn extend(&mut self, later: Changes) {
+        self.boxes.extend(later.boxes);
+        self.slots = later.slots.or(self.slots.take());
+        self.box_tries.extend(later.box_tries);
+        self.slot_tries.extend(later.slot_tries);
+    }
 }
 
 /// Patches `world.terrain` of a record: only what `c` names moves, the rest stays as read.
 pub fn put(rec: &mut Value, c: &Changes) {
-    if c.boxes.is_empty() && c.slots.is_none() {
+    if c.is_empty() {
         return;
     }
     fn object(v: &mut Value) -> &mut Value {
@@ -125,17 +187,24 @@ pub fn put(rec: &mut Value, c: &Changes) {
     if let Some(s) = &c.slots {
         terrain["slots"] = json!(s);
     }
-    let boxes = object(&mut terrain["boxes"]);
-    for (b, s) in &c.boxes {
-        match s {
-            Some(s) => boxes[b.name()] = json!(s),
-            None => {
-                boxes.as_object_mut().unwrap().remove(&b.name());
+    fn patch<'a, T: Serialize + 'a>(at: &mut Value, all: impl Iterator<Item = (String, &'a Option<T>)>) {
+        let at = object(at);
+        for (k, v) in all {
+            match v {
+                Some(v) => at[k] = json!(v),
+                None => {
+                    at.as_object_mut().unwrap().remove(&k);
+                }
             }
         }
     }
+    patch(&mut terrain["boxes"], c.boxes.iter().map(|(b, s)| (b.name(), s)));
+    let tries = object(&mut terrain["unsettled"]);
+    patch(&mut tries["boxes"], c.box_tries.iter().map(|(b, t)| (b.name(), t)));
+    patch(&mut tries["slots"], c.slot_tries.iter().map(|(n, t)| (n.to_string(), t)));
     // nothing left: no empty objects in the record
-    for (parent, key) in [("/world/terrain", "boxes"), ("/world", "terrain"), ("", "world")] {
+    const UNSETTLED: &str = "/world/terrain/unsettled";
+    for (parent, key) in [(UNSETTLED, "boxes"), (UNSETTLED, "slots"), ("/world/terrain", "unsettled"), ("/world/terrain", "boxes"), ("/world", "terrain"), ("", "world")] {
         if let Some(o) = rec.pointer_mut(parent).and_then(Value::as_object_mut) {
             if o.get(key).and_then(Value::as_object).is_some_and(|v| v.is_empty()) {
                 o.remove(key);
@@ -270,12 +339,12 @@ impl Pending {
 }
 
 /// Declared boxes never landed, with another `.vox` in main since, whose stamp doesn't read, or
-/// named by `--replace`; and the slot table likewise (or with slots an earlier land didn't
-/// settle). No Studio asked.
+/// marked unsettled, or named by `--replace`; and the slot table likewise (or with slots an
+/// earlier land didn't settle). No Studio asked.
 pub fn pending(tip: Option<&Tip>, stamps: &Stamps, replace: &Replace) -> Pending {
     let Some(tip) = tip else { return Pending::default() };
-    let landed = |b: &BoxId| matches!(stamps.get(*b), Some(Ok(s)) if tip.vox(*b) == Some(&s.vox));
-    let slots = tip.slots_blob().is_some_and(|blob| replace.slots || !matches!(&stamps.slots, Some(Ok(s)) if s.blob == *blob && s.held.is_empty()));
+    let landed = |b: &BoxId| !stamps.box_tries.contains_key(b) && matches!(stamps.get(*b), Some(Ok(s)) if tip.vox(*b) == Some(&s.vox));
+    let slots = tip.slots_blob().is_some_and(|blob| replace.slots || !stamps.slot_tries.is_empty() || !matches!(&stamps.slots, Some(Ok(s)) if s.blob == *blob && s.held.is_empty()));
     Pending { boxes: tip.boxes.iter().copied().filter(|b| replace.boxes.contains(b) || !landed(b)).collect(), slots: slots && !tip.boxes.is_empty() }
 }
 
@@ -284,15 +353,25 @@ pub fn pending(tip: Option<&Tip>, stamps: &Stamps, replace: &Replace) -> Pending
 /// yet) is kept.
 pub fn forgotten(repo: &Repo, main: &str, tip: Option<&Tip>, stamps: &Stamps) -> Changes {
     let mut c = Changes::default();
+    let undeclared = |b: &BoxId| !tip.is_some_and(|t| t.boxes.contains(b));
     for (b, s) in &stamps.boxes {
-        let declared = tip.is_some_and(|t| t.boxes.contains(b));
-        if let (false, Ok(s)) = (declared, s) {
-            if repo.has_commit(&s.sha) && repo.descends(&s.sha, main).unwrap_or(false) {
+        if let (true, Ok(s)) = (undeclared(b), s) {
+            if contains(repo, main, &s.sha) {
                 c.boxes.insert(*b, None);
             }
         }
     }
+    for (b, t) in &stamps.box_tries {
+        if undeclared(b) && t.as_ref().is_some_and(|t| contains(repo, main, &t.sha)) {
+            c.box_tries.insert(*b, None);
+        }
+    }
     c
+}
+
+/// Whether `sha` is in `main`'s history, as far as this clone knows.
+fn contains(repo: &Repo, main: &str, sha: &str) -> bool {
+    repo.has_commit(sha) && repo.descends(sha, main).unwrap_or(false)
 }
 
 /// Where a land's terrain part runs.
@@ -301,6 +380,8 @@ pub struct Ctx<'a> {
     pub place: u64,
     pub repo: &'a Repo,
     pub tip: &'a Tip,
+    /// The commit the record says landed last.
+    pub landed: Option<&'a str>,
     pub replace: &'a Replace,
     /// Seconds the plugin waits after a job's pastes before it reads them again.
     pub settle: f64,
@@ -409,11 +490,16 @@ struct Item {
     fp: String,
     /// The slots (2-63) main's `.vox` uses.
     uses: Vec<u8>,
+    /// The slots the voxels in the shared place use.
+    live_uses: Vec<u8>,
+    /// The place holds what an unsettled land pasted: that becomes the box's base.
+    from: Option<BoxStamp>,
     d: Decision,
     v: Value,
 }
 
 /// One slot written: what main says and what the place held when it was read (None: empty).
+#[derive(Clone)]
 struct SlotOp {
     slot: u8,
     set: Option<Slot>,
@@ -421,6 +507,11 @@ struct SlotOp {
 }
 
 impl SlotOp {
+    /// Whether voxels painted with the slot take another look (a colour alone is not one).
+    fn repurposes(&self) -> bool {
+        matches!((&self.set, &self.expect), (Some(a), Some(b)) if (&a.material, &a.variant) != (&b.material, &b.variant))
+    }
+
     fn words(&self) -> String {
         format!("slot {}: {} -> {}", self.slot, slot_words(self.expect.as_ref()), slot_words(self.set.as_ref()))
     }
@@ -440,6 +531,15 @@ struct SlotPlan {
     kept: Vec<String>,
     /// Why no slot can be decided (the stamp's commit isn't main's, ...).
     blocked: Option<String>,
+    /// `blocked` only because a commit main lacks stamped the table (an adopt not merged yet), and
+    /// main's own table is the one the last land had: the slots are left alone, and only the
+    /// boxes that need one refuse.
+    waits: bool,
+    /// Slots an earlier land left marked.
+    marked: Vec<u8>,
+    /// Slots that hold what such a land set (None: it emptied them): that is their base.
+    moved: BTreeMap<u8, Option<Slot>>,
+    warnings: Vec<String>,
     base: Vec<Slot>,
     /// What the place holds.
     live: Vec<Slot>,
@@ -449,15 +549,22 @@ struct SlotPlan {
 
 impl SlotPlan {
     fn refuses(&self) -> bool {
-        self.pending && (self.blocked.is_some() || !self.refused.is_empty())
+        self.pending && ((self.blocked.is_some() && !self.waits) || !self.refused.is_empty())
+    }
+
+    fn ops(&self) -> impl Iterator<Item = &SlotOp> {
+        self.sets.iter().chain(&self.resets)
     }
 
     fn json(&self) -> Value {
-        let ops: Vec<String> = self.sets.iter().chain(&self.resets).map(SlotOp::words).collect();
-        let mut v = json!({"state": if self.refuses() { "refused" } else if ops.is_empty() { "unchanged" } else { "planned" }, "plan": ops, "kept": self.kept});
+        let ops: Vec<String> = self.ops().map(SlotOp::words).collect();
+        let waits = self.waits && self.pending;
+        let mut v = json!({"state": if self.refuses() { "refused" } else if waits { "waits" } else if ops.is_empty() { "unchanged" } else { "planned" }, "plan": ops, "kept": self.kept});
         if self.refuses() {
             v["refused"] = json!(self.refused.keys().collect::<Vec<_>>());
             v["error"] = json!(self.blocked.clone().unwrap_or_else(|| self.refused.values().cloned().collect::<Vec<_>>().join("; ")));
+        } else if waits {
+            v["error"] = json!(self.blocked);
         }
         v
     }
@@ -488,7 +595,7 @@ impl SlotPlan {
 
 /// Decides every slot main's table or the last landed one has (`live`: the place's table).
 fn plan_slots(c: &Ctx, pending: bool, stamps: &Stamps, live: Vec<Slot>, fetched: &mut bool) -> Result<SlotPlan, String> {
-    let mut p = SlotPlan { live, pending, ..SlotPlan::default() };
+    let mut p = SlotPlan { live, pending, marked: stamps.slot_tries.keys().copied().collect(), ..SlotPlan::default() };
     let Some(ours) = &c.tip.slots else { return Ok(p) };
     let forced = c.replace.slots;
     let hint = "gate land --replace terrain:slots puts main's table there (with the person's yes)";
@@ -497,16 +604,26 @@ fn plan_slots(c: &Ctx, pending: bool, stamps: &Stamps, live: Vec<Slot>, fetched:
         None => {}
         Some(Err(e)) if !forced => p.blocked = Some(format!("{e}, so gate can't tell which slots the place changed. {hint}")),
         Some(Err(_)) => {}
-        Some(Ok(s)) => match base_of(c.repo, s, fetched)? {
-            Some(b) => {
-                p.base = b;
-                stamped = true;
-                if let (false, Err(e)) = (forced, provenance(c.repo, &c.tip.sha, &s.sha, fetched)) {
-                    p.blocked = Some(format!("the material slots were {e}"));
+        // asked before the base is read: a commit this clone can't get is one to merge, not a
+        // lost base
+        Some(Ok(s)) => match (provenance(c.repo, &c.tip.sha, &s.sha, fetched), forced) {
+            (Err(e), false) => {
+                p.waits = !slots_moved(c);
+                p.blocked = Some(format!("the material slots were {e}"));
+                if p.waits && pending {
+                    p.warnings.push(format!("the material slots were left as they are (main's slots.json is the one the last land had): they were {e}"));
                 }
             }
-            None if forced => {}
-            None => p.blocked = Some(format!("{}. Fetch that commit, or {hint}", lost_base(s))),
+            // --replace puts main's table there, but that commit's own slots aren't main's to empty
+            (Err(_), true) => {}
+            (Ok(()), _) => match base_of(c.repo, s, fetched)? {
+                Some(b) => {
+                    p.base = b;
+                    stamped = true;
+                }
+                None if forced => {}
+                None => p.blocked = Some(format!("{}. Fetch that commit, or {hint}", lost_base(s))),
+            },
         },
     }
     if p.blocked.is_some() {
@@ -514,15 +631,32 @@ fn plan_slots(c: &Ctx, pending: bool, stamps: &Stamps, live: Vec<Slot>, fetched:
     }
     for n in 2..=63u8 {
         let (b, o, l) = (slot_in(&p.base, n).cloned(), slot_in(ours, n).cloned(), slot_in(&p.live, n).cloned());
-        let (b, o, l) = (b.as_ref(), o.as_ref(), l.as_ref());
-        if slot_agrees(o, l) || (o.is_none() && b.is_none()) {
+        let (mut b, o, l) = (b.as_ref(), o.as_ref(), l.as_ref());
+        // a land that didn't finish set out to write it: what it wrote is gate's, not a person's
+        let tried = stamps.slot_tries.get(&n);
+        let wrote = tried.and_then(Option::as_ref).filter(|t| slot_agrees(t.value.as_ref(), l) && !slot_agrees(b, l));
+        if slot_agrees(o, l) || (o.is_none() && b.is_none() && wrote.is_none()) {
             continue; // main's already, or the place's own
+        }
+        if let Some(t) = wrote {
+            if let (false, Err(e)) = (forced, provenance(c.repo, &c.tip.sha, &t.sha, fetched)) {
+                p.refused.insert(n, format!("slot {n} was {e}"));
+                continue;
+            }
+            p.moved.insert(n, l.cloned());
+            b = l;
         }
         let op = || SlotOp { slot: n, set: o.cloned(), expect: l.cloned() };
         // never landed: an empty slot takes main's, anything else there counts as the place's
-        let held = stamped || l.is_none();
+        let held = stamped || l.is_none() || wrote.is_some();
         if forced || (held && slot_agrees(b, l)) {
             if o.is_some() { &mut p.sets } else { &mut p.resets }.push(op());
+        } else if let (Some(t), Some(_)) = (tried, o) {
+            let what = t.as_ref().map_or(String::new(), |t| format!(" (to {}, from {})", slot_words(t.value.as_ref()), short(&t.sha)));
+            p.refused.insert(n, format!(
+                "slot {n}: a land set out to set it{what} and didn't finish cleanly, and the shared place holds {} now, main {}. Ask who changed it; if main's is right, with their yes: gate land --replace terrain:slots",
+                slot_words(l), slot_words(o)
+            ));
         } else if !stamped || slot_agrees(b, o) || o.is_none() {
             p.kept.push(format!("slot {n}: the place's {} stays (main's: {})", slot_words(l), slot_words(o)));
             let look = |s: &Slot| (s.material.clone(), s.variant.clone());
@@ -535,6 +669,10 @@ fn plan_slots(c: &Ctx, pending: bool, stamps: &Stamps, live: Vec<Slot>, fetched:
                 slot_words(b), slot_words(o), slot_words(l)
             ));
         }
+    }
+    for (n, v) in &p.moved {
+        p.base.retain(|s| s.slot != *n);
+        p.base.extend(v.clone());
     }
     if !p.pending {
         // the table didn't change in main: nothing of it is written
@@ -550,6 +688,64 @@ fn plan_slots(c: &Ctx, pending: bool, stamps: &Stamps, live: Vec<Slot>, fetched:
         }
     }
     Ok(p)
+}
+
+/// Whether main's `slots.json` changed since the commit the record says landed last (true when
+/// that can't be told).
+fn slots_moved(c: &Ctx) -> bool {
+    let then = c.landed.and_then(|sha| git(&c.repo.here, &["rev-parse", &format!("{sha}:{}/slots.json", c.tip.dir)]).ok());
+    then.as_deref().map(str::trim) != c.tip.slots_blob().map(String::as_str)
+}
+
+/// Of `boxes`, those whose voxels in the shared place are painted with one of `slots` where the
+/// box's file in main isn't, by slot (one box each): what changing the slot would do to paint
+/// main doesn't know.
+fn painted(c: &Ctx, stamps: &Stamps, boxes: &[BoxId], slots: &BTreeSet<u8>) -> Result<BTreeMap<u8, BoxId>, String> {
+    let mut out = BTreeMap::new();
+    for chunk in boxes.chunks(BOXES_PER_JOB) {
+        (c.renew)()?;
+        let names = |b: BoxId| c.tip.vox(b).into_iter().chain(stamps.voxes(b));
+        let held = blobs(c.repo, &chunk.iter().flat_map(|b| names(*b)).map(String::as_str).collect::<Vec<_>>())?;
+        let known = |b: BoxId| names(b).filter_map(|s| held.get(s)).map(|v| (fp(v), v)).collect::<Vec<_>>();
+        let known: BTreeMap<BoxId, Vec<(String, &Vec<u8>)>> = chunk.iter().map(|b| (*b, known(*b))).collect();
+        let specs: Vec<Value> = chunk
+            .iter()
+            .map(|b| {
+                let mut s = b.spec();
+                s["have"] = json!(known[b].iter().map(|(f, _)| f).collect::<Vec<_>>());
+                s
+            })
+            .collect();
+        let (id, rs) = job(c.port, c.place, "read", json!({"boxes": specs}), Value::Null, chunk, false).map_err(|e| e.parts().0)?;
+        for b in chunk {
+            let name = b.name();
+            let r = result_for(&rs, &name).cloned().unwrap_or(Value::Null);
+            if let Some(e) = r["error"].as_str() {
+                return Err(format!("reading terrain box {name} in the shared place: {e}"));
+            }
+            let live = match known[b].iter().find(|(f, _)| r["fp"] == **f) {
+                Some((_, v)) => Vox::decode(v)?,
+                None => Vox::decode(&fetch_blob(c.port, id, &format!("{name}.vox"))?)?,
+            };
+            let ours = c.tip.vox(*b).and_then(|s| held.get(s)).and_then(|v| Vox::decode(v).ok()).unwrap_or_else(Vox::air);
+            for (l, o) in live.material.iter().zip(&ours.material) {
+                if l != o && slots.contains(l) {
+                    out.entry(*l).or_insert(*b);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every box gate keeps in this place: main's, and those stamped or marked from a commit main
+/// doesn't contain (an adopt not merged yet).
+fn owned(c: &Ctx, stamps: &Stamps) -> Vec<BoxId> {
+    let mut all: BTreeSet<BoxId> = c.tip.boxes.iter().copied().collect();
+    let stamped = stamps.boxes.iter().filter_map(|(b, s)| Some((*b, &s.as_ref().ok()?.sha)));
+    let marked = stamps.box_tries.iter().filter_map(|(b, t)| Some((*b, &t.as_ref()?.sha)));
+    all.extend(stamped.chain(marked).filter(|(_, sha)| !contains(c.repo, &c.tip.sha, sha)).map(|(b, _)| b));
+    all.into_iter().collect()
 }
 
 /// The slot table a stamp says the place was left with; None when git lacks it.
@@ -612,6 +808,36 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// What the record must say before this plan's first write, so a write nobody can report on
+    /// (a lost job, a lost lease, a killed land) isn't forgotten: every box and slot about to be
+    /// written marked unsettled, and what an earlier land wrote there taken as its base.
+    pub fn ahead(&self, c: &Ctx, stamps: &Stamps) -> Changes {
+        let mut out = Changes::default();
+        if self.unavailable.is_some() {
+            return out;
+        }
+        for i in self.items.iter().filter(|i| matches!(i.d, Decision::Paste { .. })) {
+            out.box_tries.insert(i.b, Some(box_try(c, i)));
+            if let Some(s) = &i.from {
+                out.boxes.insert(i.b, Some(s.clone()));
+            }
+        }
+        for o in self.slots.ops() {
+            out.slot_tries.insert(o.slot, Some(slot_try(c, o)));
+        }
+        let moved: Vec<u8> = self.slots.ops().map(|o| o.slot).filter(|n| self.slots.moved.contains_key(n)).collect();
+        if let (false, Some(Ok(s))) = (moved.is_empty(), &stamps.slots) {
+            let mut s = s.clone();
+            s.held.extend(moved.into_iter().map(|n| (n, self.slots.moved[&n].clone())));
+            out.slots = Some(s);
+        }
+        out
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.slots.warnings
+    }
+
     /// Boxes that refuse the whole land (unless `--partial`).
     pub fn refused(&self) -> usize {
         if self.unavailable.is_some() {
@@ -690,7 +916,7 @@ pub fn plan(c: &Ctx, pending: &Pending, stamps: &Stamps) -> Result<Plan, String>
         }
         // main's and the bases' voxels, one git run per chunk
         let ours = chunk.iter().filter_map(|b| c.tip.vox(*b).cloned());
-        let bases = chunk.iter().filter_map(|b| stamps.get(*b)?.ok().map(|s| s.vox.clone()));
+        let bases = chunk.iter().flat_map(|b| stamps.voxes(*b).cloned());
         let ids: Vec<String> = ours.chain(bases).collect();
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let mut held = blobs(c.repo, &refs)?;
@@ -704,7 +930,7 @@ pub fn plan(c: &Ctx, pending: &Pending, stamps: &Stamps) -> Result<Plan, String>
             .map(|b| {
                 let mut have = vec![air.clone()];
                 have.extend(c.tip.vox(*b).and_then(|s| held.get(s)).map(|v| fp(v)));
-                have.extend(stamps.get(*b).and_then(Result::ok).and_then(|s| held.get(&s.vox)).map(|v| fp(v)));
+                have.extend(stamps.voxes(*b).filter_map(|s| held.get(s)).map(|v| fp(v)));
                 let mut s = b.spec();
                 s["have"] = json!(have);
                 s
@@ -718,7 +944,7 @@ pub fn plan(c: &Ctx, pending: &Pending, stamps: &Stamps) -> Result<Plan, String>
             Ok(x) => x,
             Err(JobFail::Unavailable(why)) => {
                 let why = format!("{why}. Only the terrain is refused: code and units land without it");
-                let refused = |b: &BoxId| Item { b: *b, vox: String::new(), rbxm: String::new(), fp: String::new(), uses: vec![], d: Decision::Refuse, v: json!({"id": b.name(), "state": "refused", "error": why}) };
+                let refused = |b: &BoxId| Item { b: *b, vox: String::new(), rbxm: String::new(), fp: String::new(), uses: vec![], live_uses: vec![], from: None, d: Decision::Refuse, v: json!({"id": b.name(), "state": "refused", "error": why}) };
                 plan.items = pending.boxes.iter().map(refused).collect();
                 plan.unavailable = Some(why);
                 return Ok(plan);
@@ -745,7 +971,67 @@ pub fn plan(c: &Ctx, pending: &Pending, stamps: &Stamps) -> Result<Plan, String>
             plan.items.push(item);
         }
     }
+    keep_paint(c, stamps, &mut plan)?;
     Ok(plan)
+}
+
+/// Takes out of the plan the slot changes that would change or lose paint this land doesn't own.
+/// Emptying a slot, or giving it another material or variant, reaches every voxel that uses it:
+/// also those of a refused box, and those someone painted live in a box that isn't landing. With
+/// `--replace terrain:slots` another look goes in anyway, with a warning; a slot is never emptied
+/// under paint.
+fn keep_paint(c: &Ctx, stamps: &Stamps, plan: &mut Plan) -> Result<(), String> {
+    let Plan { items, slots: p, .. } = plan;
+    let forced = c.replace.slots;
+    let reach: BTreeSet<u8> = p.resets.iter().chain(p.sets.iter().filter(|o| o.repurposes())).map(|o| o.slot).collect();
+    if reach.is_empty() {
+        return Ok(());
+    }
+    let hold = |p: &mut SlotPlan, n: u8, b: BoxId| {
+        let what = p.ops().find(|o| o.slot == n).map(SlotOp::words).unwrap_or_default();
+        let id = b.name();
+        p.sets.retain(|o| o.slot != n);
+        p.resets.retain(|o| o.slot != n);
+        p.refused.insert(n, format!("main changes material {what}, but terrain box {id} in the shared place holds voxels painted with that slot that this land leaves there, and they would change with it. Ask who painted them. If theirs is right, with their yes: gate world adopt terrain:{id} --shared takes the box into git, and main's change takes another slot. If main's is right: with their yes, gate land --replace terrain:{id}"));
+    };
+    let over = |p: &mut SlotPlan, n: u8, b: BoxId| {
+        let w = format!("--replace terrain:slots gives material slot {n} main's look; voxels painted with it in terrain box {}, which this land leaves as they are, change with it", b.name());
+        if !p.warnings.contains(&w) {
+            p.warnings.push(w);
+        }
+    };
+    let others: Vec<BoxId> = owned(c, stamps).into_iter().filter(|b| !items.iter().any(|i| i.b == *b)).collect();
+    for (n, b) in painted(c, stamps, &others, &reach)? {
+        if forced && p.sets.iter().any(|o| o.slot == n) {
+            over(p, n, b);
+        } else {
+            hold(p, n, b);
+        }
+    }
+    // a refused box keeps its voxels, so the slots they use keep their look; a box that needed
+    // the change refuses in turn. (Emptying waits until every box landed anyway.)
+    loop {
+        let refused = |n: u8| items.iter().find(|i| i.d == Decision::Refuse && i.live_uses.contains(&n)).map(|i| i.b);
+        let hit: Vec<(u8, BoxId)> = p.sets.iter().filter(|o| o.repurposes()).filter_map(|o| Some((o.slot, refused(o.slot)?))).collect();
+        for (n, b) in hit {
+            if forced {
+                over(p, n, b);
+            } else {
+                hold(p, n, b);
+            }
+        }
+        let mut more = false;
+        for i in items.iter_mut().filter(|i| matches!(i.d, Decision::Paste { .. })) {
+            if let Some(why) = i.uses.iter().find_map(|n| p.refuses_box(c, &i.b.name(), *n)) {
+                fail(&mut i.v, "refused", why);
+                i.d = Decision::Refuse;
+                more = true;
+            }
+        }
+        if !more {
+            return Ok(());
+        }
+    }
 }
 
 /// Decides one box from main's files, its stamp and what the shared place holds (`live`: its
@@ -754,19 +1040,31 @@ fn decide(c: &Ctx, b: BoxId, live: (&str, Option<&[u8]>), stamps: &Stamps, held:
     let (live_fp, up) = live;
     let id = b.name();
     let stamp = stamps.get(b);
+    let tried = stamps.tried(b);
     let forced = c.replace.boxes.contains(&b);
-    let mut it = Item { b, vox: String::new(), rbxm: String::new(), fp: String::new(), uses: vec![], d: Decision::Refuse, v: json!({"id": id}) };
+    let mut it = Item { b, vox: String::new(), rbxm: String::new(), fp: String::new(), uses: vec![], live_uses: vec![], from: None, d: Decision::Refuse, v: json!({"id": id}) };
     let refuse = |mut it: Item, why: String| {
         it.v["state"] = json!("refused");
         it.v["error"] = json!(why);
         Ok(it)
     };
+    let ours_bytes = c.tip.vox(b).and_then(|s| held.get(s));
+    let base_bytes = stamp.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| held.get(&s.vox));
+    let tried_bytes = tried.and_then(|t| held.get(&t.vox));
+    let is_live = |v: &Option<&Vec<u8>>| v.is_some_and(|v| fp(v) == live_fp);
+    let live = match (up, [ours_bytes, base_bytes, tried_bytes].iter().find(|v| is_live(v)).copied().flatten()) {
+        (Some(v), _) => Vox::decode(v).map_err(|e| format!("what the shared place sent: {e}"))?,
+        // no upload: it is one gate has, or air (the read was told so)
+        (None, Some(v)) => Vox::decode(v)?,
+        (None, None) => Vox::air(),
+    };
+    it.live_uses = live.slots_used();
     let (Some(vox), Some(rbxm)) = (c.tip.vox(b), c.tip.rbxm(b)) else {
         return refuse(it, format!("main declares terrain box {id} but doesn't have both {id}.vox and {id}.rbxm in {}: pull it in a copy (gate world pull terrain:{id}), commit, fast-forward main and land again", c.tip.dir));
     };
     (it.vox, it.rbxm) = (vox.clone(), rbxm.clone());
     it.v["vox"] = json!(vox);
-    let ours_bytes = held.get(vox).ok_or_else(|| format!("git lacks main's {id}.vox ({})", short(vox)))?;
+    let ours_bytes = ours_bytes.ok_or_else(|| format!("git lacks main's {id}.vox ({})", short(vox)))?;
     let ours = match Vox::decode(ours_bytes) {
         Ok(v) => v,
         Err(e) => return refuse(it, format!("main's {id}.vox: {e}")),
@@ -779,42 +1077,57 @@ fn decide(c: &Ctx, b: BoxId, live: (&str, Option<&[u8]>), stamps: &Stamps, held:
         return Ok(it);
     }
     let names = c.tip.slots.clone().unwrap_or_default();
-    let base_bytes = stamp.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| held.get(&s.vox));
-    // no upload: it is the base or air (the read was told gate has those)
-    let live = match (up, base_bytes) {
-        (Some(v), _) => Vox::decode(v).map_err(|e| format!("what the shared place sent: {e}"))?,
-        (None, Some(v)) if fp(v) == live_fp => Vox::decode(v)?,
-        _ => Vox::air(),
+    let landed = is_live(&base_bytes);
+    // what an earlier land pasted and didn't settle is gate's own write: that is the base now
+    let wrote = tried.filter(|_| !landed && is_live(&tried_bytes));
+    if let Some(t) = wrote {
+        if let (false, Err(e)) = (forced, provenance(c.repo, &c.tip.sha, &t.sha, fetched)) {
+            return refuse(it, format!("terrain box {id} was {e}"));
+        }
+        it.from = Some(BoxStamp { vox: t.vox.clone(), rbxm: t.rbxm.clone(), sha: t.sha.clone(), live: live_fp.to_string() });
+    }
+    // paint on top of an unsettled paste is told from that paste, when that is the nearer one
+    let near = |base: Vox| match tried_bytes.and_then(|v| Vox::decode(v).ok()) {
+        Some(t) if t.diff(&live).changed < base.diff(&live).changed => t,
+        _ => base,
     };
+    let unsettled = tried.map_or(String::new(), |t| format!("; a land from {} didn't finish there cleanly", short(&t.sha)));
     match (&stamp, forced) {
         (_, true) => {}
         (Some(Err(e)), _) => {
-            return refuse(it, format!("terrain box {id}: {e}, so gate can't tell what the last land put there. gate world adopt terrain:{id} --shared takes the place's box into git, or gate land --replace terrain:{id} lands main's over it (with the person's yes)"));
+            return refuse(it, format!("terrain box {id}: {e}, so gate can't tell what the last land put there. With the person's yes to one of them: gate world adopt terrain:{id} --shared takes the place's box into git, or gate land --replace terrain:{id} lands main's over it"));
         }
         (Some(Ok(s)), _) => {
             if let Err(e) = provenance(c.repo, &c.tip.sha, &s.sha, fetched) {
                 return refuse(it, format!("terrain box {id} was {e}"));
             }
-            let Some(bytes) = base_bytes else {
-                return refuse(it, format!(
-                    "the .vox terrain box {id} last landed from {} (blob {}) isn't in this clone, even after fetching the remotes, so gate can't tell whether someone painted there since. Fetch the commit that landed it, then land again",
-                    short(&s.sha), short(&s.vox)
-                ));
-            };
-            if fp(bytes) != live_fp {
+            if !landed && wrote.is_none() {
+                let Some(bytes) = base_bytes else {
+                    return refuse(it, format!(
+                        "the .vox terrain box {id} last landed from {} (blob {}) isn't in this clone, even after fetching the remotes, so gate can't tell whether someone painted there since. Fetch the commit that landed it, then land again",
+                        short(&s.sha), short(&s.vox)
+                    ));
+                };
                 let base = Vox::decode(bytes).map_err(|e| format!("the .vox it last landed (blob {}): {e}", short(&s.vox)))?;
-                let words = put_diff(&mut it.v, b, &base, &live, &names);
+                let words = put_diff(&mut it.v, b, &near(base), &live, &names);
                 return refuse(it, format!(
-                    "terrain box {id} was changed in the shared place since it last landed (from {}): {words}. gate doesn't merge voxels, so ask who painted it. If theirs is right: gate world adopt terrain:{id} --shared takes the place's box into git, then redo main's change on top of it in a copy and land. If main's is right: with their yes, gate land --replace terrain:{id}",
+                    "terrain box {id} was changed in the shared place since it last landed (from {}{unsettled}): {words}. gate doesn't merge voxels, so ask who painted it. If theirs is right, with their yes: gate world adopt terrain:{id} --shared takes the place's box into git, then redo main's change on top of it in a copy and land. If main's is right: with their yes, gate land --replace terrain:{id}",
                     short(&s.sha)
                 ));
             }
+        }
+        (None, _) if wrote.is_some() => {}
+        (None, _) if tried.is_some() && !is_air(&live) => {
+            let words = put_diff(&mut it.v, b, &near(Vox::air()), &live, &names);
+            return refuse(it, format!(
+                "terrain box {id} was changed in the shared place since its first land began{unsettled}: {words}. Ask who painted it. If theirs is right, with their yes: gate world adopt terrain:{id} --shared takes the place's box into git. If main's is right: with their yes, gate land --replace terrain:{id}"
+            ));
         }
         // no land of this repo put anything here
         (None, _) if !is_air(&live) => {
             let words = put_diff(&mut it.v, b, &Vox::air(), &live, &names);
             return refuse(it, format!(
-                "terrain box {id} already holds terrain in the shared place that no land of this repo put there (no stamp in the place's landed record), and it isn't main's: {words}. gate world adopt terrain:{id} --shared takes it into git as the box's base, or gate land --replace terrain:{id} puts main's over it (with the person's yes)"
+                "terrain box {id} already holds terrain in the shared place that no land of this repo put there (no stamp in the place's landed record), and it isn't main's: {words}. With the person's yes to one of them: gate world adopt terrain:{id} --shared takes it into git as the box's base, or gate land --replace terrain:{id} puts main's over it"
             ));
         }
         (None, _) => {}
@@ -825,8 +1138,7 @@ fn decide(c: &Ctx, b: BoxId, live: (&str, Option<&[u8]>), stamps: &Stamps, held:
     it.v["state"] = json!("planned");
     it.v["action"] = json!("paste");
     it.v["changes"] = json!(box_changes(b, Some(&live), &ours, &names));
-    let landed = base_bytes.is_some_and(|v| fp(v) == live_fp);
-    if forced && !landed && !is_air(&live) {
+    if forced && !landed && wrote.is_none() && !is_air(&live) {
         it.v["overEdits"] = json!(true);
     }
     it.d = Decision::Paste { expect_fp: live_fp.to_string() };
@@ -859,7 +1171,7 @@ fn fail(v: &mut Value, state: &str, why: String) {
 
 /// Writes what `plan` decided; refused boxes are left alone (the caller gets here with none, or
 /// with `--partial`). `blocked`: why nothing may be written (an earlier part of the land failed).
-pub fn write(c: &Ctx, plan: Plan, blocked: Option<String>) -> Outcome {
+pub fn write(c: &Ctx, plan: Plan, stamps: &Stamps, blocked: Option<String>) -> Outcome {
     let mut out = Outcome { v: Value::Null, changes: Changes::default(), warnings: vec![], code: 0, error: None };
     let Plan { mut items, slots, unavailable } = plan;
     if unavailable.is_some() {
@@ -876,7 +1188,7 @@ pub fn write(c: &Ctx, plan: Plan, blocked: Option<String>) -> Outcome {
     let mut did = vec![];
     match blocked {
         Some(why) => {
-            failed.extend(slots.sets.iter().chain(&slots.resets).map(|o| (o.slot, why.clone())));
+            failed.extend(slots.ops().map(|o| (o.slot, why.clone())));
             items.iter_mut().filter(|i| matches!(i.d, Decision::Paste { .. })).for_each(|i| fail(&mut i.v, "notApplied", why.clone()));
         }
         None => {
@@ -891,13 +1203,24 @@ pub fn write(c: &Ctx, plan: Plan, blocked: Option<String>) -> Outcome {
                 }
             }
             paste_all(c, &mut items, &table.into_values().collect::<Vec<_>>(), &mut out);
-            // a slot main dropped goes last: until every box landed, live voxels may still use it
-            if out.error.is_none() && !items.iter().any(|i| unclean(i.v["state"].as_str())) {
-                write_slots(c, &slots.resets, &mut failed, &mut did, &mut sv, &mut out);
-                for o in slots.resets.iter().filter(|o| !failed.contains_key(&o.slot)) {
-                    out.warnings.push(format!("terrain: material slot {} ({}) was emptied in the shared place because main's slots.json dropped it; no declared box uses it, but gate doesn't look at terrain outside them", o.slot, slot_words(o.expect.as_ref())));
+            late_looks(c, stamps, &items, &slots, &failed, &mut out);
+            // a slot main dropped goes last: until every box landed, live voxels may still use it.
+            // Every box is read again right before, for paint since the plan
+            let clean = out.error.is_none() && !items.iter().any(|i| unclean(i.v["state"].as_str()));
+            if clean && !slots.resets.is_empty() {
+                let mut go = slots.resets.clone();
+                match painted(c, stamps, &owned(c, stamps), &go.iter().map(|o| o.slot).collect()) {
+                    Ok(at) => {
+                        go.retain(|o| !at.contains_key(&o.slot));
+                        failed.extend(at.iter().map(|(n, b)| (*n, format!("not emptied: someone painted with it in terrain box {} while the land ran. Ask who, then land again", b.name()))));
+                    }
+                    Err(e) => failed.extend(go.drain(..).map(|o| (o.slot, format!("not emptied, whether a box still uses it couldn't be read: {e}. Land again")))),
                 }
-            } else {
+                write_slots(c, &go, &mut failed, &mut did, &mut sv, &mut out);
+                for o in go.iter().filter(|o| !failed.contains_key(&o.slot)) {
+                    out.warnings.push(format!("terrain: material slot {} ({}) was emptied in the shared place because main's slots.json dropped it; no declared box in the place used it just before, but gate doesn't look at terrain outside them", o.slot, slot_words(o.expect.as_ref())));
+                }
+            } else if !clean {
                 failed.extend(slots.resets.iter().map(|o| (o.slot, "not emptied: it waits until every box landed".to_string())));
             }
         }
@@ -921,6 +1244,20 @@ pub fn write(c: &Ctx, plan: Plan, blocked: Option<String>) -> Outcome {
         let held = failed.keys().chain(slots.refused.keys()).filter(|n| !slot_agrees(slot_in(&slots.base, **n), slot_in(ours, **n)));
         let held = held.map(|n| (*n, slot_in(&slots.base, *n).cloned())).collect();
         out.changes.slots = Some(SlotsStamp { blob: blob.clone(), sha: c.tip.sha.clone(), held });
+        // marks: off what settled, on what didn't; a refused slot keeps the one it has
+        for n in slots.marked.iter().filter(|n| !slots.refused.contains_key(n)) {
+            out.changes.slot_tries.insert(*n, None);
+        }
+        for o in slots.ops() {
+            out.changes.slot_tries.insert(o.slot, failed.contains_key(&o.slot).then(|| slot_try(c, o)));
+        }
+    }
+    for i in &items {
+        match i.v["state"].as_str() {
+            Some("landed" | "alreadyThere") => drop(out.changes.box_tries.insert(i.b, None)),
+            Some("refused") => {} // nothing of it was tried: an earlier land's mark stays
+            _ => drop(out.changes.box_tries.insert(i.b, Some(box_try(c, i)))),
+        }
     }
     out.v = json!({"boxes": items.iter().map(|i| i.v.clone()).collect::<Vec<_>>(), "slots": sv});
     if out.error.is_some() {
@@ -929,6 +1266,26 @@ pub fn write(c: &Ctx, plan: Plan, blocked: Option<String>) -> Outcome {
         out.code = 2;
     }
     out
+}
+
+/// Warns about slots that took another look before a box that then didn't land (someone painted it
+/// after the plan): its voxels that use them changed look with the slot.
+fn late_looks(c: &Ctx, stamps: &Stamps, items: &[Item], slots: &SlotPlan, failed: &BTreeMap<u8, String>, out: &mut Outcome) {
+    let late: Vec<BoxId> = items.iter().filter(|i| i.v["state"] != "refused" && unclean(i.v["state"].as_str())).map(|i| i.b).collect();
+    let looks: BTreeMap<u8, &SlotOp> = slots.sets.iter().filter(|o| o.repurposes() && !failed.contains_key(&o.slot)).map(|o| (o.slot, o)).collect();
+    if late.is_empty() || looks.is_empty() {
+        return;
+    }
+    match painted(c, stamps, &late, &looks.keys().copied().collect()) {
+        Ok(at) => out.warnings.extend(at.iter().map(|(n, b)| {
+            format!("terrain: material {} went in, but terrain box {} didn't land after it: its voxels painted with that slot look different now. Ask who painted there, then settle the box (see its error)", looks[n].words(), b.name())
+        })),
+        Err(e) => out.warnings.push(format!(
+            "terrain: material {} went in, but not every box landed after it, and whether voxels there use the slot couldn't be read ({e}): look at terrain box(es) {} in Studio",
+            looks.values().map(|o| o.words()).collect::<Vec<_>>().join(", "),
+            late.iter().map(BoxId::name).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 /// Runs slot ops as one job; those that didn't take go into `failed`, the others into `did`.
@@ -969,6 +1326,14 @@ fn write_slots(c: &Ctx, ops: &[SlotOp], failed: &mut BTreeMap<u8, String>, did: 
 
 fn stamp(c: &Ctx, i: &Item, live: &str) -> BoxStamp {
     BoxStamp { vox: i.vox.clone(), rbxm: i.rbxm.clone(), sha: c.tip.sha.clone(), live: live.to_string() }
+}
+
+fn box_try(c: &Ctx, i: &Item) -> BoxTry {
+    BoxTry { vox: i.vox.clone(), rbxm: i.rbxm.clone(), sha: c.tip.sha.clone() }
+}
+
+fn slot_try(c: &Ctx, o: &SlotOp) -> SlotTry {
+    SlotTry { value: o.set.clone(), sha: c.tip.sha.clone() }
 }
 
 /// Pastes every box the plan wants pasted, a job per [`BOXES_PER_JOB`].
@@ -1057,7 +1422,7 @@ fn paste_all(c: &Ctx, items: &mut [Item], slots: &[Slot], out: &mut Outcome) {
                 _ => "what changed didn't arrive".into(),
             };
             fail(&mut i.v, "contended", format!(
-                "terrain box {id} was pasted, then changed in the shared place before gate read it back ({words}): someone painted it while the land ran. It isn't stamped, so the next land refuses it with its voxels and bounds. Ask who painted it: gate world adopt terrain:{id} --shared keeps what is there, gate land --replace terrain:{id} puts main's back (with their yes)"
+                "terrain box {id} was pasted, then changed in the shared place before gate read it back ({words}): someone painted it while the land ran. It isn't stamped, so the next land refuses it with its voxels and bounds. Ask who painted it, then with their yes: gate world adopt terrain:{id} --shared keeps what is there, gate land --replace terrain:{id} puts main's back"
             ));
         }
     }

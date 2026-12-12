@@ -220,6 +220,19 @@ mod skill_tests {
     }
 
     #[test]
+    fn skill_asks_before_adopting_shared_terrain() {
+        // D11: agents propose, the person says yes per range
+        let skill = SKILL_FILES[0].1;
+        let at: Vec<&str> = skill.lines().filter(|l| l.contains("gate world adopt terrain:")).collect();
+        assert!(at.len() >= 4, "{at:?}");
+        for l in &at {
+            assert!(l.contains("yes"), "no word of the person's yes: {l}");
+        }
+        assert!(at.iter().any(|l| l.starts_with("9. ")), "rule 9 doesn't name it");
+        assert!(at.iter().any(|l| l.contains("Merge the adopt commit into `main`")), "{at:?}");
+    }
+
+    #[test]
     fn install_skill_writes_updates_and_keeps_current() {
         let dir = std::env::temp_dir().join(format!("gate-skill-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

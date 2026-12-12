@@ -143,6 +143,22 @@ do
 	check(sr.results and sr.results[1].ok == true and sr.results[2].ok == false, "the empty slot is set, the one that isn't empty isn't")
 	check(table.concat(TERRAIN_LOG, " ") == "slot 9" and table.concat(EVENTS, " ") == "wait", "one settle: " .. table.concat(EVENTS, " "))
 	check(sr.slots and sr.slots[2].slot == 9 and sr.slots[2].material == "Sand", "the table comes back")
+	-- a set that took and reads back as something else is put back in the same step
+	local set = TERRAIN._extra.SetMaterialSlot
+	local brick = { material = "Brick", variant = "Gone", color = { 1, 0, 0 } }
+	TERRAIN._extra.SetMaterialSlot = function(self, n, m, variant, c)
+		return set(self, n, m, if variant == "Gone" then "" else variant, c)
+	end
+	for n, old in { [9] = "Sand", [10] = "empty" } do
+		local now = TERRAIN_SLOTS[n]
+		EVENTS = {}
+		rs = runWorld("s", 13, { kind = "apply", shared = true, units = {}, terrain = { boxes = {}, settle = 2, lease = lease, slots = { { slot = n, set = brick, expect = if now then sand else nil } } } })
+		local why = result("~slots").results[1].reason or ""
+		check(string.find(why, "put back as it was", 1, true) ~= nil, "it says the slot was put back: " .. why)
+		check((if TERRAIN_SLOTS[n] then TERRAIN_SLOTS[n].material else "empty") == old, "slot " .. n .. " holds " .. old .. " again")
+		check(table.concat(EVENTS, " ") == "wait", "before anything yields: " .. table.concat(EVENTS, " "))
+	end
+	TERRAIN._extra.SetMaterialSlot = set
 	TERRAIN_SLOTS[9] = nil
 
 	-- adopt reads both files and stamps nothing; a job with stamps, and a pull, are refused
