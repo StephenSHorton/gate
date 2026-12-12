@@ -2849,7 +2849,7 @@ impl Gate {
                 Target::Place(place)
             }
             _ => {
-                return refuse(400, "gate world works in copies only (`copy`): owned units reach the shared place through gate land; other world edits there are made in the shared Studio under Coord claims");
+                return refuse(400, "gate world works in copies only (`copy`): owned units reach the shared place through gate land; other world edits there are made in the shared Studio under Coord claims (in a place that retired Coord, see `gate world coord`, only what gate doesn't carry yet and hot-fixes)");
             }
         };
         let Some(s) = self.sessions.get(&target).filter(|s| s.live()) else {

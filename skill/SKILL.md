@@ -269,11 +269,11 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 
 ### Places that retired Coord
 
-A place retires Coord for world edits with `"gate": {"world": "world", "coordRetired": true}` in its project file (one place at a time, Test Gate first, each with the person's yes). `gate world coord` says whether the place you work in has (exit 0 either way; `coordRetired` in `--json`). In a retired place:
+A place retires Coord for world edits with `"gate": {"world": "world", "coordRetired": true}` in its project file (one place at a time, Test Gate first, each with the person's yes). The switch is the project's: a project serving several places (`servePlaceIds`) retires Coord in all of them. `gate world coord` says whether the place you work in has (exit 0 either way; `coordRetired` in `--json`). In a retired place:
 
-- **Take no Coord claims and make no live world edits.** Every world change is a unit, a terrain box or a service value: build it in your copy, `gate world pull`, commit, merge to `main`, `gate land`. Something not yet in a unit (an exhibit, a building) gets one: `gate world add <path>` in your copy, or, for what already stands in the shared place, `gate world adopt <unit> --shared` (with the person's yes).
+- **Take no Coord claims and make no live world edits** for anything gate carries. Every such world change is a unit, a terrain box or a service value: build it in your copy, `gate world pull`, commit, merge to `main`, `gate land`. Something not yet in a unit (an exhibit, a building) gets one: `gate world add <path>` in your copy, or, for what already stands in the shared place, `gate world adopt <unit> --shared` (with the person's yes).
 - **What gate doesn't carry yet stays live under Coord** (partial retirement): terrain outside declared boxes, service values the project doesn't name. Ask the person before such an edit, and take Coord claims for it as below.
-- **Coord stays in the place for hot-fixes:** a live fix only when the person says yes, under a Coord claim, released at once. It shows up as `live-changed`, and the next land merges with it.
+- **Coord stays in the place for hot-fixes:** a live fix only when the person says yes, under a Coord claim, released at once. Inside a unit or a declared terrain box, the next land merges with it (it is a person's live edit to gate).
 
 To retire Coord in a place (the lead, with the person's yes): `Coord.summary()` shows no open claims; every exhibit and building is a unit (`gate world add` in a copy, or `gate world adopt <unit> --shared`), landed; then set `coordRetired` in the project file, commit it to `main`, and tell the agents on that place's cards. `AgentTools.Coord` is not deleted.
 

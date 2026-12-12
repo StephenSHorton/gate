@@ -205,7 +205,7 @@ pub fn copy_for(ctx: &Ctx) -> Result<String, String> {
     if let Some(c) = &ctx.copy {
         return Ok(c.clone());
     }
-    let none = "this worktree has no copy. World commands work in your copy: `gate copy new --id <card>` and `gate studio up <card>` first (or pass --copy <id>). The shared place takes world edits through gate land once it carries world (W4); until then through Coord in the shared Studio";
+    let none = "this worktree has no copy. World commands work in your copy: `gate copy new --id <card>` and `gate studio up <card>` first (or pass --copy <id>). The shared place takes world edits through gate land once it carries world (W4); until then through Coord in the shared Studio, unless the place retired Coord (`gate world coord`)";
     let (Some(top), _) = crate::copies::worktree_of(&ctx.cwd) else { return Err(none.into()) };
     let reg = crate::copies::Copies::open()?.load()?;
     let norm = |p: &Path| crate::server::canonical(p).unwrap_or(p.to_path_buf()).to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
@@ -1184,7 +1184,7 @@ pub fn coord(ctx: &Ctx) -> Out {
         Err(e) => return Out::err(1, e),
     };
     let mut text = if retired {
-        "Coord is retired for world edits in this place: build in your copy as units, terrain boxes or service values and land them; take no Coord claims (Coord is only for a live hot-fix the person said yes to)\n".to_string()
+        "Coord is retired for world edits in this place: build in your copy as units, terrain boxes or service values and land them, with no Coord claims. What gate doesn't carry yet (terrain outside declared boxes, service values the project doesn't name) still goes live under Coord claims, with the person's yes, and so does a hot-fix they say yes to\n".to_string()
     } else {
         "Coord still guards live world edits in this place: world outside units, terrain boxes and service values is edited live in the shared place under Coord claims\n".to_string()
     };
@@ -1269,7 +1269,7 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
         let (retired, coord_warning) = coord_of(&world.project)?;
         warnings.extend(coord_warning);
         if retired {
-            text.push_str("Coord retired here (gate.coordRetired): world edits land through gate; no Coord claims\n");
+            text.push_str("Coord retired here (gate.coordRetired): world edits land through gate, no Coord claims (except what gate doesn't carry yet and hot-fixes: gate world coord)\n");
         }
         let mut v = json!({"copy": copy, "units": units, "coordRetired": retired, "exitCode": 0});
         let mut code = 0;
