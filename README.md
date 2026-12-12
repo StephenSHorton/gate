@@ -127,6 +127,7 @@ gate studio up boxes-7 --wait   # its Studio, on a hidden desktop, held by gate 
 gate copy list                  # wait for state "up"
 gate push                       # from this worktree, goes into the copy
 gate test                       # Jest specs in a fresh hidden test place (replaces jest-roblox)
+gate test --copy                # the same in your running copy (make it with gate copy new --tests)
 gate studio down boxes-7        # when you stop for a while
 gate copy rm boxes-7            # when the work is done
 ```

@@ -187,6 +187,12 @@
 //!   jestPath, testPathPattern, testNamePattern, timeoutSecs}}`; no other session ever gets it.
 //! - `POST /gate/test` (CLI) starts a run, `GET /gate/test?id=` reads it, `POST /gate/test/result
 //!   {id, nonce, result}` (plugin) delivers the result; the first one wins.
+//! - Later, with no protocol bump (see `copytest`): `begin` gains `"copyTest"` in `features` (a
+//!   plugin that can run tests in an agent's own copy). `POST /gate/test/copy` (CLI; the body of
+//!   `POST /gate/test` plus `copy`) starts such a run; that copy's session gets the `test` op with
+//!   `copy: <id>`, its run-mode side reads `GET /gate/test/files?id=&nonce=` -> `{files: [{path,
+//!   source}]}`, and `result` with `via: "edit"` says run mode ended. A plugin without the feature
+//!   gets no such op (refused, 409); an older serve has no such route (404).
 //!
 //! Protocol 7 adds the event log, for the Gate panel in the real place's Studio:
 //! - `GET /gate/events?since=<seq>` -> `{events: [{seq, at, level, text}], next, serve}`: what serve saw
@@ -1584,6 +1590,8 @@ pub struct Gate {
     pub tests: Arc<crate::testrun::Runs>,
     /// The `test` op waiting for each test copy's plugin (sent once, by `outbox`).
     test_ops: BTreeMap<String, Value>,
+    /// Copies a `gate test --copy` runs in now, with the run's id: nothing else starts in them.
+    copy_tests: BTreeMap<String, String>,
     /// The event log when no `studios` holds one (see [`Gate::events`]).
     own_events: Arc<crate::events::Events>,
     /// The last refusal logged per place or copy: a plugin retrying every 5 s logs it once.
@@ -1829,6 +1837,7 @@ impl Gate {
             first_pushes: vec![],
             tests: Arc::new(crate::testrun::Runs::default()),
             test_ops: BTreeMap::new(),
+            copy_tests: BTreeMap::new(),
             own_events: Arc::default(),
             refusals: BTreeMap::new(),
             any_place,
@@ -3178,8 +3187,8 @@ impl Gate {
                     (200, json!({"job": j.id, "ops": j.record, "record": true}))
                 }
             }
-            None => match target.copy().and_then(|id| self.test_ops.remove(id)) {
-                // only ever for a test copy's session, and only once
+            None => match self.take_test(&target) {
+                // only ever for the session of the copy the run is in, and only once
                 Some(op) => (200, json!({"job": null, "test": op})),
                 None => (200, json!({"job": null})),
             },
@@ -3191,13 +3200,66 @@ impl Gate {
         self.find_job(id).map(Job::report)
     }
 
-    /// Queues the `test` op for test copy `id`'s plugin.
+    /// Queues the `test` op for copy `id`'s plugin.
     pub fn queue_test(&mut self, id: &str, op: Value) {
         self.test_ops.insert(id.to_string(), op);
     }
 
+    /// Takes the `test` op queued for `target`, if any.
+    pub fn take_test(&mut self, target: &Target) -> Option<Value> {
+        self.test_ops.remove(target.copy()?)
+    }
+
+    /// `gate test --copy` run `run` begins in copy `id`: Err when the copy isn't up and free
+    /// (`retry`: it will be in a moment). Until [`Gate::end_copy_test`] no push, world job,
+    /// refresh or second run starts in it; the check and the mark are one hold of the Gate lock.
+    pub fn begin_copy_test(&mut self, id: &str, run: &str) -> Result<(), (u16, Value)> {
+        use crate::studios::Hold;
+        let target = Target::Copy(id.to_string());
+        if let Some(other) = self.copy_tests.get(id) {
+            return Err(refuse(409, format!("copy {id} is already running gate test --copy ({other}); one at a time in a copy. Run it again once that is done, or run gate test without --copy")));
+        }
+        let (hold, refusal) = self.studios.as_ref().map_or((Hold::NotHeld, None), |st| (st.hold(id), st.test_refusal(id)));
+        if hold == Hold::Booting {
+            return Err(retry(format!("copy {id}'s Studio is still starting")));
+        }
+        let Some(s) = self.sessions.get(&target).filter(|s| s.live() && hold == Hold::Running) else {
+            return Err(refuse(409, format!("copy {id} has no Studio connected: start it with gate studio up {id} (gate copy list shows its state), or run gate test without --copy")));
+        };
+        if !s.features.iter().any(|f| f == crate::copytest::FEATURE) {
+            return Err(refuse(
+                409,
+                format!("the Gate plugin in copy {id} is older than this gate and can't run tests there: run `gate plugin install`, then `gate studio down {id}` and `gate studio up {id}`; or run gate test without --copy"),
+            ));
+        }
+        if let Some(r) = refusal {
+            return Err(r);
+        }
+        if !s.initial_done {
+            return Err(retry(format!("copy {id}'s Studio is still uploading its scripts")));
+        }
+        if let Some(r) = self.refreshing(&target) {
+            return Err(r);
+        }
+        if let Some(j) = self.jobs.get(&target) {
+            return Err(retry(format!("{} {} to {target} is still being applied", job_noun(j), j.id)));
+        }
+        self.copy_tests.insert(id.to_string(), run.to_string());
+        Ok(())
+    }
+
+    /// The `gate test --copy` run in copy `id` is over.
+    pub fn end_copy_test(&mut self, id: &str) {
+        self.copy_tests.remove(id);
+    }
+
     /// Why copy `id` can't be restarted now: a job (push, world, test) still running in it.
     pub fn copy_job(&self, id: &str) -> Option<String> {
+        if let Some(run) = self.copy_tests.get(id) {
+            return Some(format!(
+                "copy {id} is in use: gate test --copy ({run}) is still running in it. Refreshing restarts its Studio, which would end that. Run gate copy refresh {id} again once it is done"
+            ));
+        }
         let j = self.jobs.get(&Target::Copy(id.to_string())).filter(|j| matches!(j.state, JobState::Queued | JobState::Sent))?;
         Some(format!(
             "copy {id} is in use: {} {} is still running in it. Refreshing restarts its Studio, which would end that. Run gate copy refresh {id} again once it is done",
@@ -3229,10 +3291,13 @@ impl Gate {
         self.refreshing.remove(id);
     }
 
-    /// The refusal of a push or world job into `target` while `gate copy refresh` restarts it
-    /// (`retry`: the CLI and the first push on connect try again).
+    /// The refusal of a push or world job into `target` while `gate copy refresh` restarts it or
+    /// `gate test --copy` runs in it (`retry`: the CLI and the first push on connect try again).
     fn refreshing(&self, target: &Target) -> Option<(u16, Value)> {
         let id = target.copy()?;
+        if let Some(run) = self.copy_tests.get(id) {
+            return Some(retry(format!("gate test --copy ({run}) is running in copy {id}")));
+        }
         self.refreshing
             .contains(id)
             .then(|| retry(format!("copy {id} is being refreshed (gate copy refresh restarts its Studio); push again once it is back up")))
@@ -3591,8 +3656,14 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
             respond(req, 403, json!({"error": "gate serve takes this only from the gate CLI on this computer, never from a web page"}));
             continue;
         }
-        if method == "GET" && path == "/gate/world/blob" {
-            let got = gate.lock().unwrap().world_download(&url);
+        if method == "GET" && (path == "/gate/world/blob" || path == "/gate/test/files") {
+            let got = if path == "/gate/test/files" {
+                let runs = gate.lock().unwrap().tests.clone();
+                let q = |k: &str| query(&url, k).unwrap_or_default();
+                runs.files(&q("id"), &q("nonce")).map(|f| f.as_bytes().to_vec())
+            } else {
+                gate.lock().unwrap().world_download(&url)
+            };
             match got {
                 Ok(bytes) => {
                     let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..]).unwrap();
@@ -3631,7 +3702,14 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
             stop.store(true, Ordering::Relaxed);
             break;
         }
-        if path == "/gate/test" || path == "/gate/test/result" {
+        if method == "POST" && path == "/gate/test/copy" {
+            // Its own thread: it runs git and reads the project, and the plugins must keep talking.
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let (status, value) = crate::copytest::start(&gate, &body);
+                respond(req, status, value);
+            });
+        } else if path == "/gate/test" || path == "/gate/test/result" {
             let (status, value) = match (method.as_str(), path.as_str()) {
                 ("POST", "/gate/test") => crate::testrun::start(&gate, &body),
                 ("GET", "/gate/test") => {

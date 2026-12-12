@@ -163,3 +163,10 @@ fn plugin_terrain_packs_in_rusts_order_and_sets_slots_before_boxes() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/terrain.luau")).unwrap();
     run(&format!("SAMPLE_FP = \"220d93c3-294912\"\n{body}"), "terrain");
 }
+
+/// `gate test --copy`: who may run tests, what run mode holds, the edit DataModel unchanged.
+#[test]
+fn plugin_copy_test_fills_only_run_mode_and_only_for_its_own_copy() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/copy_test.luau")).unwrap();
+    run(&body, "copy-test");
+}

@@ -1,0 +1,201 @@
+-- Runs after the plugin (see prelude.luau): gate test --copy. A fake ExecuteRunModeAsync plays
+-- Studio: the run-mode DataModel is a clone of the edit one, gone when the test ends. Checks
+-- who may run tests, what run mode holds, and that the edit DataModel stays as it was.
+
+local FILES = {
+	{ path = { "ReplicatedStorage", "TS", "a" }, source = "return 'built'" }, -- the copy holds an older text
+	{ path = { "ReplicatedStorage", "TS", "a.spec" }, source = "return 'spec'" }, -- the copy has none
+	{ path = { "ReplicatedStorage", "TS", "jest.config" }, source = "return {}" },
+	{ path = { "ReplicatedStorage", "TS", "was_folder" }, source = "return 'mod'" },
+	{ path = { "ReplicatedStorage", "inc", "RuntimeLib" }, source = "patched" },
+	{ path = { "ReplicatedStorage", "inc", "node_modules", "@rbxts", "jest", "src" }, source = "jest" },
+}
+local RS = game:GetService("ReplicatedStorage")
+local ts = make("Folder", "TS", RS)
+make("ModuleScript", "a", ts, { Source = "return 'old'" })
+make("ModuleScript", "gone.spec", ts, { Source = "a spec the project no longer has" })
+make("ModuleScript", "kept", ts, { Source = "not in the project, not a spec" })
+make("ModuleScript", "child", make("Folder", "was_folder", ts), { Source = "c" })
+make("ModuleScript", "RuntimeLib", make("Folder", "inc", RS), { Source = "original" })
+game:GetService("ServerStorage"):SetAttribute("GateCopy", "a")
+
+local http = game:GetService("HttpService")
+local sts = game:GetService("StudioTestService")
+local runs = game:GetService("RunService")
+local RESULTS, FETCHED, OPS = {}, {}, {}
+http._extra.RequestAsync = function(_, req)
+	local path = string.match(req.Url, "/gate/(.*)$")
+	if string.match(path, "^outbox") then
+		return { Success = true, StatusCode = 200, Body = http:JSONEncode({ test = table.remove(OPS, 1) }) }
+	elseif string.match(path, "^test/files") then
+		table.insert(FETCHED, path)
+		return { Success = true, StatusCode = 200, Body = http:JSONEncode({ files = FILES }) }
+	elseif path == "test/result" then
+		table.insert(RESULTS, http:JSONDecode(req.Body))
+		return { Success = true, StatusCode = 200, Body = '{"ok":true}' }
+	end
+	error("unexpected request " .. path)
+end
+task.spawn = function(f, ...)
+	f(...)
+end
+local DELAYED = {}
+task.delay = function(s, f, ...)
+	table.insert(DELAYED, { s = s, f = f, args = { ... } })
+end
+rawset(http._extra, "UrlEncode", function(_, s)
+	return s
+end)
+
+local SEEN, REQUIRED, RAN, ENDED = nil, nil, 0, nil
+local LOADSTRING = loadstring
+require = function(m)
+	REQUIRED = m.Source
+	return {
+		runCLI = function(_, argv, projects)
+			RAN += 1
+			SEEN = { tree = SERIALIZE_TEXT(projects), runtime = RS.FindFirstChild(RS:FindFirstChild("inc"), "RuntimeLib").Source, argv = argv }
+			return {
+				expect = function()
+					return { results = { numPassedTests = 3, numFailedTests = 0, numPendingTests = 0, numTodoTests = 0, numTotalTests = 3, numTotalTestSuites = 1, numFailedTestSuites = 0, testResults = {} } }
+				end,
+			}
+		end,
+	}
+end
+local ARGS = nil
+sts._extra.GetTestArgs = function()
+	return ARGS
+end
+sts._extra.EndTest = function(_, v)
+	ENDED = v
+end
+local STARTED = 0
+sts._extra.ExecuteRunModeAsync = function(_, args)
+	STARTED += 1
+	ARGS, ENDED = args, nil
+	-- the run-mode DataModel: clones in place of the edit instances
+	local edit = RS:GetChildren()
+	local clones = {}
+	for _, c in edit do
+		table.insert(clones, c:Clone())
+	end
+	for _, c in edit do
+		c.Parent = nil
+	end
+	for _, c in clones do
+		c.Parent = RS
+	end
+	PLAYING = true
+	runs._extra.IsServer = function()
+		return true
+	end
+	CopyTest.run("a")
+	PLAYING = false
+	for _, c in RS:GetChildren() do
+		c.Parent = nil
+	end
+	for _, c in edit do
+		c.Parent = RS
+	end
+	return ENDED
+end
+
+IS_COPY, COPY_ID, session = true, "a", "s"
+local function op(copy)
+	return { id = "run-1", nonce = "n", roots = { "ReplicatedStorage/TS" }, jestPath = "ReplicatedStorage/inc/node_modules/@rbxts/jest/src", timeoutSecs = 60, copy = copy }
+end
+local function ask(o)
+	table.clear(RESULTS)
+	table.clear(WARNINGS)
+	table.insert(OPS, o)
+	return takePush("s", 0)
+end
+
+-- 1. The guard: only the copy the op names, never another copy, never a real place.
+do
+	for _, o in { op(nil), op("b") } do
+		ask(o)
+		check(STARTED == 0 and #RESULTS == 0 and #WARNINGS == 1, "an op that doesn't name this copy is ignored")
+	end
+	IS_COPY = false
+	ask(op("a"))
+	IS_COPY = true
+	check(STARTED == 0, "not a copy: ignored")
+	rawset(game, "PlaceId", 5)
+	ask(op("a"))
+	check(STARTED == 0, "a published place carrying the marker: ignored")
+	rawset(game, "PlaceId", 0)
+	check(CopyTest.mine(op(nil), "test-1") and not CopyTest.mine(op("a"), "test-1"), "a test place takes its own op only")
+	PLAYING = true
+	ask(op("a"))
+	PLAYING = false
+	check(STARTED == 0 and #RESULTS == 1 and string.find(RESULTS[1].result.error, "playing", 1, true) ~= nil and RESULTS[1].via == "edit", "a playing copy starts nothing and says so")
+end
+
+-- 2. A run: run mode holds the test project, the edit DataModel is what it was.
+do
+	local before = SERIALIZE_TEXT({ RS })
+	local job = ask(op("a"))
+	check(job == nil and STARTED == 1 and RAN == 1, "the op starts one run, and is no job")
+	check(FETCHED[1] == "test/files?id=run-1&nonce=n", "run mode asks for its own run's files " .. tostring(FETCHED[1]))
+	check(REQUIRED == "jest" and SEEN ~= nil and SEEN.runtime == "patched", "Jest and the patched RuntimeLib are in run mode")
+	local tree = SEEN.tree
+	for _, want in { "return 'built'", "return 'spec'", "jest.config", "not in the project, not a spec", "return 'mod'" } do
+		check(string.find(tree, want, 1, true) ~= nil, "run mode holds " .. want)
+	end
+	for _, gone in { "return 'old'", "gone.spec" } do
+		check(string.find(tree, gone, 1, true) == nil, "run mode doesn't hold " .. gone)
+	end
+	check(string.find(tree, '"child"', 1, true) ~= nil, "a folder that became a module keeps its children")
+	check(SERIALIZE_TEXT({ RS }) == before, "the edit DataModel is unchanged")
+	check(#RESULTS == 2 and RESULTS[1].via == "run" and RESULTS[1].result.numPassed == 3 and RESULTS[2].via == "edit" and RESULTS[2].nonce == "n", "both sides report, run mode first")
+end
+
+-- 3. --timeout: run mode ends itself, once.
+do
+	local last = DELAYED[#DELAYED]
+	check(last ~= nil and last.s == 60, "run mode's own deadline is --timeout")
+	local realDelay = task.delay
+	task.delay = function(_, f, ...)
+		f(...)
+	end
+	ask(op("a"))
+	task.delay = realDelay
+	check(#RESULTS == 2 and RESULTS[1].result.timedOut == true and ENDED ~= nil, "a late run reports timedOut and ends the test, once " .. #RESULTS)
+end
+
+-- 4. A copy without loadstring: says how to get one, and Jest doesn't run.
+do
+	local ran = RAN
+	table.clear(FETCHED)
+	loadstring = function()
+		error("loadstring() is not available")
+	end
+	ask(op("a"))
+	loadstring = LOADSTRING
+	check(RAN == ran and #FETCHED == 0 and string.find(RESULTS[1].result.error, "gate copy new --tests", 1, true) ~= nil, "loadstring off: the error names gate copy new --tests")
+end
+
+-- 5. A play session that isn't a gate test: no tests.
+do
+	local ran = RAN
+	ARGS = nil
+	PLAYING = true
+	local clock, t = os.clock, 0
+	os = setmetatable({ clock = function()
+		t += 1
+		return t
+	end }, { __index = os })
+	CopyTest.run("a")
+	ARGS = { gate = op("b") }
+	CopyTest.run("a")
+	PLAYING = false
+	check(RAN == ran, "an ordinary play, or another copy's args, runs nothing")
+	_ = clock
+end
+
+if FAILS > 0 then
+	error(FAILS .. " plugin check(s) failed")
+end
+print("all plugin checks passed")

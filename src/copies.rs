@@ -113,6 +113,14 @@ pub fn copy_json(c: &CopyEntry) -> Value {
     v
 }
 
+/// The registry key of a copy made for `gate test --copy` (`gate copy new --tests`).
+pub const TESTS: &str = "tests";
+
+/// Whether a copy was made for `gate test --copy`: its file has loadstring on, which Jest needs.
+pub fn for_tests(c: &CopyEntry) -> bool {
+    c.extra.get(TESTS).and_then(Value::as_bool) == Some(true)
+}
+
 pub fn lock_file(file: &Path) -> PathBuf {
     let mut s = file.as_os_str().to_owned();
     s.push(".lock");
@@ -341,7 +349,16 @@ impl Copies {
     /// Makes a copy of `base` (already downloaded and verified) with the marker, and registers
     /// it. `id`: the one asked for (refused if taken), else `default_id` made unique.
     pub fn create(&self, req: &NewCopy, base: &Base) -> Result<CopyEntry, String> {
-        let bytes = std::fs::read(&base.file).map_err(|e| format!("read {}: {e}", base.file.display()))?;
+        self.create_with(req, base, false)
+    }
+
+    /// [`Copies::create`]; `tests`: a copy for `gate test --copy` ([`TESTS`]), whose file has
+    /// `ServerScriptService.LoadStringEnabled` on.
+    pub fn create_with(&self, req: &NewCopy, base: &Base, tests: bool) -> Result<CopyEntry, String> {
+        let mut bytes = std::fs::read(&base.file).map_err(|e| format!("read {}: {e}", base.file.display()))?;
+        if tests {
+            bytes = crate::rbxl::set_load_string(&bytes)?;
+        }
         self.update(|reg| {
             let id = match &req.id {
                 Some(id) => {
@@ -375,7 +392,7 @@ impl Copies {
                 refreshed: None,
                 state: CopyState::Down,
                 pid: None,
-                extra: Map::new(),
+                extra: if tests { Map::from_iter([(TESTS.to_string(), Value::Bool(true))]) } else { Map::new() },
             };
             reg.copies.push(entry.clone());
             Ok(entry)
@@ -452,8 +469,12 @@ impl Copies {
 
     /// `base` marked as copy `id` of `place`: the bytes [`Copies::refresh`] writes (made before
     /// any lock is taken; a place file can be tens of MB).
-    pub fn marked_base(id: &str, place: u64, base: &Base) -> Result<Vec<u8>, String> {
-        let bytes = std::fs::read(&base.file).map_err(|e| format!("read {}: {e}", base.file.display()))?;
+    /// `tests`: whether the copy was made for `gate test --copy` ([`for_tests`]).
+    pub fn marked_base(id: &str, place: u64, base: &Base, tests: bool) -> Result<Vec<u8>, String> {
+        let mut bytes = std::fs::read(&base.file).map_err(|e| format!("read {}: {e}", base.file.display()))?;
+        if tests {
+            bytes = crate::rbxl::set_load_string(&bytes)?;
+        }
         crate::rbxl::set_marker(&bytes, &crate::rbxl::Marker { id: id.to_string(), source_place: place })
             .map_err(|e| format!("can't mark the base of place {place}: {e}"))
     }
