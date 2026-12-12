@@ -756,7 +756,7 @@ pub fn fixed_text(f: &Fixed) -> String {
 /// `--path`), and what to do instead.
 pub fn doctor_plugins_dir(dir: Result<PathBuf, String>) -> Result<PathBuf, String> {
     dir.map_err(|e| {
-        let reason = e.split("; pass --path").next().unwrap_or(&e).trim_end_matches(['.', ';', ' ']).to_string();
+        let reason = e.strip_suffix(crate::PLUGINS_DIR_PATH_ADVICE).unwrap_or(&e).to_string();
         if reason.contains("isn't set") {
             format!("{reason}: set it, or set GATE_PLUGINS_DIR to Studio's Plugins folder, and run gate doctor again")
         } else {
@@ -1267,11 +1267,12 @@ mod tests {
     #[test]
     fn doctor_plugins_dir_errors_say_what_doctor_can_do_not_pass_path() {
         for (e, wants) in [
-            ("LOCALAPPDATA isn't set; pass --path <Studio's Plugins folder>", "LOCALAPPDATA isn't set: set it, or set GATE_PLUGINS_DIR"),
-            ("HOME isn't set; pass --path <Studio's Plugins folder>", "HOME isn't set: set it"),
-            ("Roblox Studio runs on Windows and macOS only; pass --path <Studio's Plugins folder>", "on the Windows or macOS computer that has Studio"),
+            ("LOCALAPPDATA isn't set", "LOCALAPPDATA isn't set: set it, or set GATE_PLUGINS_DIR"),
+            ("HOME isn't set", "HOME isn't set: set it"),
+            ("Roblox Studio runs on Windows and macOS only", "on the Windows or macOS computer that has Studio"),
         ] {
-            let said = doctor_plugins_dir(Err(e.to_string())).unwrap_err();
+            // as plugins_dir() says it, its --path advice included
+            let said = doctor_plugins_dir(Err(format!("{e}{}", crate::PLUGINS_DIR_PATH_ADVICE))).unwrap_err();
             assert!(!said.contains("--path") && said.contains(wants) && said.contains("GATE_PLUGINS_DIR"), "{said}");
             let c = check_gate_plugin(&Err(said.clone()));
             assert!(c.level == Level::Fail && !c.detail.contains("--path"), "{c:?}");

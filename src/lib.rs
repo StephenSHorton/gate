@@ -89,26 +89,31 @@ pub fn plugin_protocol(src: &[u8]) -> Option<u64> {
 /// File name the plugin gets in Studio's Plugins folder.
 pub const PLUGIN_FILE: &str = "Gate.lua";
 
-/// Moves [`plugins_dir`] (for tests: `gate plugin install` and `gate doctor [--fix]` then use a
-/// scratch folder). Empty counts as unset.
+/// Moves [`plugins_dir`] (`gate plugin install` and `gate doctor [--fix]`): tests point it at a
+/// scratch folder, and doctor names it when it can't find Studio's Plugins folder. Empty counts as
+/// unset.
 pub const PLUGINS_DIR_ENV: &str = "GATE_PLUGINS_DIR";
 
 /// Studio's local plugins folder: `%LOCALAPPDATA%\Roblox\Plugins` on Windows,
 /// `~/Documents/Roblox/Plugins` on macOS, or `GATE_PLUGINS_DIR` when set. Other systems have no
 /// Studio.
+/// The advice ending every [`plugins_dir`] error (for `gate plugin install`); `gate doctor`, which
+/// has no `--path`, cuts it off and says its own.
+pub const PLUGINS_DIR_PATH_ADVICE: &str = "; pass --path <Studio's Plugins folder>";
+
 pub fn plugins_dir() -> Result<std::path::PathBuf, String> {
     use std::path::PathBuf;
     if let Some(p) = std::env::var_os(PLUGINS_DIR_ENV).filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(p));
     }
     if cfg!(windows) {
-        let base = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA isn't set; pass --path <Studio's Plugins folder>")?;
+        let base = std::env::var_os("LOCALAPPDATA").ok_or_else(|| format!("LOCALAPPDATA isn't set{PLUGINS_DIR_PATH_ADVICE}"))?;
         Ok(PathBuf::from(base).join("Roblox").join("Plugins"))
     } else if cfg!(target_os = "macos") {
-        let home = std::env::var_os("HOME").ok_or("HOME isn't set; pass --path <Studio's Plugins folder>")?;
+        let home = std::env::var_os("HOME").ok_or_else(|| format!("HOME isn't set{PLUGINS_DIR_PATH_ADVICE}"))?;
         Ok(PathBuf::from(home).join("Documents").join("Roblox").join("Plugins"))
     } else {
-        Err("Roblox Studio runs on Windows and macOS only; pass --path <Studio's Plugins folder>".into())
+        Err(format!("Roblox Studio runs on Windows and macOS only{PLUGINS_DIR_PATH_ADVICE}"))
     }
 }
 
