@@ -481,11 +481,17 @@ enum WorldCmd {
         #[command(flatten)]
         common: WorldCommon,
     },
-    /// Per unit and terrain box: the worktree's file against your copy.
+    /// Per unit and terrain box: the worktree's file against your copy. --shared: per copy of
+    /// the place, its tested commit, how far behind main and landed, base age and Studio version.
     #[command(after_help = WORLD_EXIT_CODES)]
     Status {
         /// Unit ids, `terrain` (every declared box) or `terrain:<range>`; none: everything.
         units: Vec<String>,
+        /// Per copy of the project's place instead: the commit gate test last tested there, how
+        /// far it is behind main and the landed commit, how old its base is (behindSecs), and
+        /// its Studio version against the shared Studio's. Reads only; takes no unit ids.
+        #[arg(long)]
+        shared: bool,
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -1089,7 +1095,13 @@ fn world(cmd: WorldCmd) {
             };
             (merge(&ctx(common), unit, all, take, *dry_run), common.json)
         }
-        WorldCmd::Status { units, common } => (cli::status(&ctx(common), units), common.json),
+        WorldCmd::Status { units, shared: true, common } => {
+            if !units.is_empty() {
+                finish_err(common.json, 1, "gate world status --shared lists your copies of the place and takes no unit ids; run gate world status <unit> for a unit in your copy");
+            }
+            (gate::world::copies_status::status_shared(&ctx(common)), common.json)
+        }
+        WorldCmd::Status { units, shared: false, common } => (cli::status(&ctx(common), units), common.json),
         WorldCmd::Diff { args, common } => (cli::diff(&ctx(common), args), common.json),
     };
     // the copy is free for gate test --copy again (its jobs kept it between them)
