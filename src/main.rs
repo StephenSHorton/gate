@@ -408,9 +408,17 @@ enum WorldCmd {
     Pull {
         /// Unit ids, `terrain` (every declared box) or `terrain:<range>`; none: everything.
         units: Vec<String>,
-        /// Pull from the shared place (not built yet: refuses, saying what to do instead).
-        #[arg(long)]
+        /// `shared`: pull the named units from the shared place (a person's live edits) into
+        /// the worktree under the land lease, giving hand-added parts ids there; nothing is
+        /// committed or stamped. Default: your copy.
+        #[arg(long, value_name = "copy|shared")]
         from: Option<String>,
+        /// With --from shared: the place to pull from (default: the project's one servePlaceId).
+        #[arg(long)]
+        place: Option<u64>,
+        /// With --from shared: seconds to wait while a land (from any PC) holds the land lease.
+        #[arg(long, default_value_t = 900)]
+        wait: u64,
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -1060,12 +1068,16 @@ fn world(cmd: WorldCmd) {
             Err(e) => fail(e),
         },
         WorldCmd::Add { path, id, class, owned, common } => (cli::add(&ctx(common), path, id.as_deref(), class.as_deref(), *owned), common.json),
-        WorldCmd::Pull { units, from, common } => {
-            if let Some(f) = from.as_deref().filter(|f| *f != "shared") {
-                finish_err(common.json, 1, format!("--from takes only \"shared\" (got {f:?})"));
+        WorldCmd::Pull { units, from, place, wait, common } => match from.as_deref() {
+            None | Some("copy") => {
+                if place.is_some() {
+                    finish_err(common.json, 1, "--place goes with --from shared (a copy pull reads your worktree's copy)");
+                }
+                (cli::pull(&ctx(common), units), common.json)
             }
-            (cli::pull(&ctx(common), units, from.is_some()), common.json)
-        }
+            Some("shared") => world_pull_shared(&ctx(common), units, *place, Duration::from_secs(*wait), common.json),
+            Some(f) => finish_err(common.json, 1, format!("--from takes \"copy\" or \"shared\" (got {f:?})")),
+        },
         WorldCmd::Push { units, dry_run, force, common } => (cli::push(&ctx(common), units, *dry_run, *force), common.json),
         WorldCmd::Adopt { unit, shared, place, wait, common } => {
             if !*shared {
@@ -1127,8 +1139,9 @@ struct SharedAdopt {
 
 impl SharedAdopt {
     /// Takes the repo's land lock and the place's land lease (waiting up to `wait` for another
-    /// land's) and reads the record; ends the command when there is none to stamp in.
-    fn start(ctx: &gate::world::cli::Ctx, place: Option<u64>, wait: Duration, jm: bool) -> SharedAdopt {
+    /// land's) and reads the record; ends the command when there is none to stamp in. `verb`
+    /// names the command in refusals ("adopt", "pull").
+    fn start(ctx: &gate::world::cli::Ctx, place: Option<u64>, wait: Duration, jm: bool, verb: &str) -> SharedAdopt {
         use gate::record;
         let started = Instant::now();
         let project = gate::server::canonical(&ctx.project).unwrap_or_else(|e| finish_err(jm, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", ctx.project.display())));
@@ -1167,7 +1180,7 @@ impl SharedAdopt {
                 said = true;
             }
             if started.elapsed() > wait {
-                finish_err(jm, 2, format!("a land into place {place} holds the lease {lease_name}: {who}. Adopt once it is done (--wait <seconds> waits longer)"));
+                finish_err(jm, 2, format!("a land into place {place} holds the lease {lease_name}: {who}. Run the {verb} again once it is done (--wait <seconds> waits longer)"));
             }
             std::thread::sleep(Duration::from_secs(1));
         };
@@ -1178,7 +1191,12 @@ impl SharedAdopt {
             finish_err(jm, 1, why);
         }
         let Some(rec) = raw.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).filter(Value::is_object) else {
-            finish_err(jm, 2, format!("place {place} has no landed record of this repo ({landed_name}) to stamp the adopt in: land the code first (gate land --init --code-only), then adopt"));
+            let why = if verb == "adopt" {
+                format!("place {place} has no landed record of this repo ({landed_name}) to stamp the adopt in: land the code first (gate land --init --code-only), then adopt")
+            } else {
+                format!("place {place} has no landed record of this repo ({landed_name}), so no unit of it was landed there to {verb}: a unit no land put there is taken over with gate world adopt <unit> --shared (with the person's yes)")
+            };
+            finish_err(jm, 2, why);
         };
         let rel = rel.to_string_lossy().replace('\\', "/");
         SharedAdopt { repo, _lock, rel, head: tip, place, landed_name, lease_name, land_id, raw, rec, min_gate }
@@ -1217,7 +1235,7 @@ impl SharedAdopt {
 fn world_adopt_terrain(ctx: &gate::world::cli::Ctx, range: Option<gate::world::terrain::Range>, place: Option<u64>, wait: Duration, jm: bool) -> (gate::world::cli::Out, bool) {
     use gate::world::cli::Out;
     use gate::world::terrain_adopt;
-    let a = SharedAdopt::start(ctx, place, wait, jm);
+    let a = SharedAdopt::start(ctx, place, wait, jm, "adopt");
     let world = gate::world::files::World::find(&ctx.project).unwrap_or_else(|e| finish_err(jm, 1, e));
     let name = range.map_or("terrain".to_string(), |r| format!("terrain:{}", r.text()));
     let renew = || a.renew(ctx.port);
@@ -1269,7 +1287,7 @@ fn world_adopt_terrain(ctx: &gate::world::cli::Ctx, range: Option<gate::world::t
 /// place, commit it on the current branch and stamp it in the landed record.
 fn world_adopt_shared(ctx: &gate::world::cli::Ctx, id: &str, place: Option<u64>, wait: Duration, jm: bool) -> (gate::world::cli::Out, bool) {
     use gate::world::cli::Out;
-    let a = SharedAdopt::start(ctx, place, wait, jm);
+    let a = SharedAdopt::start(ctx, place, wait, jm, "adopt");
     let (repo, place, mut rec) = (&a.repo, a.place, a.rec.clone());
     if !rec["world"]["units"][id].is_null() {
         finish_err(jm, 2, format!("{id} is already stamped in place {place}'s landed record: a land of this repo put it there, so gate land merges it; nothing to adopt"));
@@ -1301,6 +1319,34 @@ fn world_adopt_shared(ctx: &gate::world::cli::Ctx, id: &str, place: Option<u64>,
     warnings.extend(terrain_warning);
     let text = format!("adopted {id} from place {place} ({} instances), committed {} and stamped it: the next gate land merges from it\n{}", u["instances"], short(&sha), warnings.iter().map(|w| format!("WARNING: {w}\n")).collect::<String>());
     (Out { code: 0, v: json!({"placeId": place, "unit": u, "stamp": stamp, "commit": sha, "warnings": warnings, "exitCode": 0}), text }, jm)
+}
+
+/// `gate world pull <unit...> --from shared`: under the land lease, the shared place's live
+/// units into the worktree (roadmap D15): ids for hand-added parts written there, nothing
+/// committed, the landed record left as it is. Only units a land of this repo stamped.
+fn world_pull_shared(ctx: &gate::world::cli::Ctx, ids: &[String], place: Option<u64>, wait: Duration, jm: bool) -> (gate::world::cli::Out, bool) {
+    use gate::world::cli::{self, Out};
+    if let Err((code, why)) = cli::pull_shared_check(ctx, ids) {
+        finish_err(jm, code, why);
+    }
+    let a = SharedAdopt::start(ctx, place, wait, jm, "pull");
+    let place = a.place;
+    for id in ids {
+        if a.rec["world"]["units"][id].is_null() {
+            finish_err(jm, 2, format!("{id} isn't stamped in place {place}'s landed record: no land of this repo put it there, so there is nothing of it to pull. Land it, or (with the person's yes) gate world adopt {id} --shared takes over what the place holds"));
+        }
+    }
+    let lease = json!({"name": a.lease_name, "landId": a.land_id});
+    let (units, mut warnings) = cli::pull_shared(ctx, place, ids, lease).unwrap_or_else(|e| finish_err(jm, 1, e));
+    // the record never moves: give the lease back as it was taken
+    release_held_lease();
+    drop(a);
+    let code = cli::pull_exit(&units);
+    if code == 0 && !units.iter().any(|u| u["state"] == "pulled") {
+        warnings.push("the worktree's files already hold what the shared place has".into());
+    }
+    let text = cli::pull_shared_text(&units, &warnings);
+    (Out { code, v: json!({"placeId": place, "from": "shared", "units": units, "warnings": warnings, "exitCode": code}), text }, jm)
 }
 
 fn skill_install(path: Option<PathBuf>, json_mode: bool) {

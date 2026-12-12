@@ -173,6 +173,14 @@ fn plugin_terrain_land_checks_and_pastes_in_one_step() {
     run(&body, "terrain_land");
 }
 
+/// The live read and `gate world pull --from shared` in the real place (R6): a read writes
+/// nothing and keeps the budget; a shared pull never marks, sets ids only under the lease.
+#[test]
+fn plugin_live_read_and_shared_pull_write_only_ids_under_the_lease() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/live_read.luau")).unwrap();
+    run(&body, "live_read");
+}
+
 /// `gate test --copy`: who may run tests, what run mode holds, the edit DataModel unchanged.
 #[test]
 fn plugin_copy_test_fills_only_run_mode_and_only_for_its_own_copy() {

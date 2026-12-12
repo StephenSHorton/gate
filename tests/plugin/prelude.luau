@@ -705,6 +705,9 @@ do
 			return { Success = true, StatusCode = 200, Body = body }
 		elseif route == "outbox" and req.Method == "GET" then
 			return { Success = true, StatusCode = 200, Body = table.remove(OUTBOX, 1) or "{}" }
+		elseif route == "world/ids" and req.Method == "POST" and WORLD_IDS then
+			-- gate serve's ids answer, from the test: WORLD_IDS(request) -> {set, refused}
+			return { Success = true, StatusCode = 200, Body = encodeJson(WORLD_IDS(decodeJson(req.Body))) }
 		elseif route == "scripts" and req.Method == "POST" then
 			table.insert(POSTS, decodeJson(req.Body))
 			return { Success = true, StatusCode = 200, Body = '{"ok":true}' }
@@ -715,6 +718,7 @@ end
 BLOBS, UPLOADS, UPLOAD_FAIL, POSTS, OUTBOX = {}, {}, {}, {}, {}
 ON_PARENT = nil
 UPLOAD_ANSWER = nil
+WORLD_IDS = nil
 GENERATOR_DECLARES = nil
 SERIALIZED = 0
 SET_ENTRIES_FAIL, GET_ENTRIES_FAIL = false, false

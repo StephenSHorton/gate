@@ -2794,8 +2794,11 @@ impl Gate {
 
     /// `POST /gate/world {copy | place + shared, kind, units, bases?, blobs?, gate?}` (the CLI's
     /// `gate world`, and `gate land` for owned units): queues a world job in the target's push
-    /// slot. `gate world` works in copies only; `gate land` reads and lands units and terrain in the
-    /// real place (`place`, `shared: true`, kinds `read` and `apply`, W4a).
+    /// slot. `gate world` works in copies; in the real place (`place`, `shared: true`) `gate land`
+    /// reads and lands units and terrain (kinds `read` and `apply`, W4a), `gate world adopt
+    /// --shared` adopts, `gate world pull --from shared` pulls (kind `pull`, with the land
+    /// `lease` it holds, plugin feature `pullShared`), and `world::live::read_shared` reads
+    /// (kind `read` with `live: {budget}`, plugin feature `liveRead`).
     fn world_job(&mut self, body: &[u8]) -> (u16, Value) {
         let v: Value = match serde_json::from_slice(body) {
             Ok(v) => v,
@@ -2843,8 +2846,16 @@ impl Gate {
                 Target::Copy(copy.to_string())
             }
             (None, Some(place), true) => {
-                if kind == "pull" {
-                    return refuse(400, "nothing pulls from the shared place yet: units are built in copies (gate world pull there) and reach the shared place through gate land; gate world adopt --shared takes over one built there");
+                // gate world pull --from shared: it writes ids into the place, so only under the
+                // land lease the CLI holds (the plugin checks the job's against the place's)
+                if kind == "pull" && !(v["lease"]["name"].is_string() && v["lease"]["landId"].is_string()) {
+                    return refuse(400, "a pull from the shared place names the land lease it holds (`lease: {name, landId}`): run gate world pull <unit> --from shared, which takes it");
+                }
+                if kind == "pull" && terrain.is_some() {
+                    return refuse(400, "terrain doesn't pull from the shared place: gate world adopt terrain:<range> --shared takes it into git");
+                }
+                if v.get("live").is_some() && kind != "read" {
+                    return refuse(400, "`live` goes only with a shared read (kind read)");
                 }
                 Target::Place(place)
             }
@@ -2867,6 +2878,20 @@ impl Gate {
         } else {
             "world"
         };
+        // reads through world::live (joints, the budget, byPath) and pulls from the shared place:
+        // newer plugin capabilities, each behind its own feature (protocol stays 11)
+        let newer = if shared && kind == "pull" {
+            Some((crate::world::live::PULL_SHARED_FEATURE, "can't pull units from the shared place (gate world pull --from shared)"))
+        } else if shared && v.get("live").is_some() {
+            Some((crate::world::live::LIVE_READ_FEATURE, "can't read units live for this gate (the live read)"))
+        } else {
+            None
+        };
+        if let Some((f, what)) = newer {
+            if !s.features.iter().any(|x| x == f) {
+                return refuse(409, format!("the Gate plugin in {target}'s Studio is older than this gate and {what}: run `gate plugin install` on that PC and restart its Studio, then run it again"));
+            }
+        }
         if !s.features.iter().any(|f| f == feature) {
             return refuse(
                 409,
@@ -2890,7 +2915,7 @@ impl Gate {
             return r;
         }
         // GateMinGate: a gate the place keeps out writes nothing into it.
-        if shared && (kind == "apply" || kind == "adopt") {
+        if shared && (kind == "apply" || kind == "adopt" || kind == "pull") {
             let min = s.gate_attrs.get(crate::record::MIN_GATE_ATTR).map(String::as_str);
             let client = v.get("gate").and_then(Value::as_str).unwrap_or("0.0.0");
             for mine in [env!("CARGO_PKG_VERSION"), client] {
@@ -2939,7 +2964,15 @@ impl Gate {
                 spec: match (&terrain, shared) {
                     (Some(t), true) => json!({"kind": kind, "units": units, "terrain": t, "shared": true}),
                     (Some(t), false) => json!({"kind": kind, "units": units, "terrain": t}),
-                    (None, true) => json!({"kind": kind, "units": units, "shared": true}),
+                    (None, true) => {
+                        let mut spec = json!({"kind": kind, "units": units, "shared": true});
+                        for k in ["live", "lease"] {
+                            if let Some(x) = v.get(k).filter(|x| !x.is_null()) {
+                                spec[k] = x.clone();
+                            }
+                        }
+                        spec
+                    }
                     (None, false) => json!({"kind": kind, "units": units}),
                 },
                 bases,
@@ -3163,13 +3196,21 @@ impl Gate {
             return refuse(404, "no such world job in flight for this session");
         };
         let base = w.bases.get(&unit).cloned().unwrap_or_default();
-        let mut a = crate::world::ids::assign(&nodes, &base, &mut crate::world::ids::fresh_id);
+        // a pull from the shared place (D15): a duplicated GateId (a person's copy-paste) refuses
+        // the unit instead of being re-given, as a land does (no write gate can't prove right)
+        let shared_pull = w.kind == "pull" && w.spec["shared"] == true;
+        let dups = if shared_pull { crate::world::ids::duplicates(&nodes) } else { vec![] };
+        let mut a = if dups.is_empty() { crate::world::ids::assign(&nodes, &base, &mut crate::world::ids::fresh_id) } else { crate::world::ids::Assignment { set: vec![], refused: dups } };
         if !w.code.is_empty() {
             let asked = w.spec["units"].as_array().into_iter().flatten().find(|u| u["id"] == unit.as_str()).and_then(|u| u["path"].as_str());
             if let Some(root) = v["path"].as_str().or(asked) {
                 let more: Vec<(usize, String)> = code_refusals(&nodes, root, &w.code).into_iter().filter(|(i, _)| !a.refused.iter().any(|(k, _)| k == i)).collect();
                 a.refused.extend(more);
             }
+        }
+        if shared_pull && !a.refused.is_empty() {
+            // nothing is written into the shared place for a unit the pull refuses
+            a.set.clear();
         }
         (200, json!({"set": a.set, "refused": a.refused}))
     }
