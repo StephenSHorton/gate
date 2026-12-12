@@ -465,8 +465,9 @@ enum WorldCmd {
     /// experience's owner, swap the asset ids in (a MeshPart stays the same instance), pull the
     /// units and record the uploads in world/assets.json. The owner: --group/--user, else the
     /// project file's "gate": {"assetCreator": {"group": <id>}} (or {"user": <id>}), else the
-    /// place's owner as Roblox reports it to your sign-in. Copies only; gate land refuses units
-    /// that still hold such content.
+    /// place's owner as Roblox reports it to your sign-in. Copies only. assets.json is saved
+    /// after every job, so a rerun after a failure uploads only the rest. A pull refuses units
+    /// that still hold such content (the land can't see an EditableMesh: Studio saves it empty).
     #[command(after_help = WORLD_EXIT_CODES)]
     Assets {
         /// Unit ids; none: every declared unit.
