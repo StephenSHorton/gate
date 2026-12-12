@@ -2683,7 +2683,8 @@ end
 -- Signals on one landed unit; its root found as a land finds it (the GateUnit mark), never marked.
 function WorldMirror.watch(u: any, limit: number)
 	local id = tostring(u.id)
-	local w = { path = tostring(u.path), conns = {}, inst = {}, root = nil, count = 0 }
+	-- `count`: instances with signals; `total`: all of them; `over`: some have none (over `limit`)
+	local w = { path = tostring(u.path), conns = {}, inst = {}, root = nil, count = 0, total = 0, over = false }
 	WorldMirror.units[id] = w
 	local ok, root = pcall(findUnit, u, false)
 	if not ok or not root then
@@ -2694,7 +2695,10 @@ function WorldMirror.watch(u: any, limit: number)
 		WorldMirror.dirty[id] = true
 	end
 	local function hook(i: Instance)
-		if w.count >= limit or w.inst[i] then
+		if w.inst[i] then
+			return
+		elseif w.count >= limit then
+			w.over = true
 			return
 		end
 		w.count += 1
@@ -2708,7 +2712,8 @@ function WorldMirror.watch(u: any, limit: number)
 		w.inst[i] = list
 	end
 	local all = root:GetDescendants()
-	if #all + 1 <= limit then
+	w.total = #all + 1
+	if w.total <= limit then
 		hook(root)
 		for _, d in all do
 			hook(d)
@@ -2717,13 +2722,16 @@ function WorldMirror.watch(u: any, limit: number)
 		-- over the budget: the mirror never reads it, so no signal per instance (its root's moves only)
 		w.inst[root] = { root.Changed:Connect(mark) }
 		w.count = limit
+		w.over = true
 	end
 	table.insert(w.conns, root.DescendantAdded:Connect(function(d)
 		WorldMirror.dirty[id] = true
+		w.total += 1
 		hook(d)
 	end))
 	table.insert(w.conns, root.DescendantRemoving:Connect(function(d)
 		WorldMirror.dirty[id] = true
+		w.total -= 1
 		local list = w.inst[d]
 		if list then
 			w.inst[d] = nil
@@ -2737,7 +2745,8 @@ end
 
 -- What serve said in its last scripts answer: `{units = {{id, path}}, budget = {instances}}`, or
 -- nil (the mirror is off, or serve is older): then everything is let go. A unit whose root
--- wasn't there, or has left the place, is looked for again.
+-- wasn't there, has left the place, isn't the one marked instance any more, or got back under
+-- the budget is looked for again; found, it is dirty: nothing watched it meanwhile.
 function WorldMirror.set(spec: any)
 	if IS_COPY or game.PlaceId == 0 or type(spec) ~= "table" or type(spec.units) ~= "table" then
 		for id in WorldMirror.units do
@@ -2754,9 +2763,17 @@ function WorldMirror.set(spec: any)
 			want[u.id] = u
 		end
 	end
-	for id, w in WorldMirror.units do
-		local u = want[id]
-		if not u or u.path ~= w.path or (w.root and not w.root:IsDescendantOf(game)) then
+	-- the instances that carry each unit's mark: a duplicate, or another one than the watched root
+	local marked: { [string]: { Instance } } = {}
+	for _, i in CollectionService:GetTagged(GATE_UNIT) do
+		local id = i:GetAttribute(GATE_UNIT)
+		if type(id) == "string" and want[id] and i:IsDescendantOf(game) then
+			marked[id] = marked[id] or {}
+			table.insert(marked[id], i)
+		end
+	end
+	for id in WorldMirror.units do
+		if not want[id] then
 			WorldMirror.unwatch(id)
 		end
 	end
@@ -2764,9 +2781,16 @@ function WorldMirror.set(spec: any)
 		local w = WorldMirror.units[id]
 		if not w then
 			WorldMirror.watch(u, limit)
-		elseif not w.root then
+			continue
+		end
+		local at = marked[id] or {}
+		local same = w.root ~= nil and w.root:IsDescendantOf(game) and (#at == 0 or (#at == 1 and at[1] == w.root))
+		if not same or u.path ~= w.path or (w.over and w.total <= limit) then
 			WorldMirror.unwatch(id)
 			WorldMirror.watch(u, limit)
+			if WorldMirror.units[id].root then
+				WorldMirror.mark(id)
+			end
 		end
 	end
 end

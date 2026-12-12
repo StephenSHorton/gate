@@ -80,6 +80,54 @@ do
 	make("Part", "Crate", unit)
 	check(WorldMirror.dirty.shelf == true, "over the budget: an added instance still marks it")
 	WorldMirror.take()
+	-- ... and shrunk back under it: watched whole again, and dirty (its edits went unseen)
+	SCRIPTS_ANSWER = encodeJson({ ok = true, worldMirror = { units = { { id = "shelf", path = "Workspace.Shelf" } }, budget = { instances = 2 } } })
+	postNow()
+	WorldMirror.take()
+	check(WorldMirror.units.shelf.over == true, "three instances are over a budget of two")
+	for _, c in unit:GetChildren() do
+		if c.Name == "Crate" then
+			c:Destroy()
+		end
+	end
+	WorldMirror.take()
+	postNow()
+	check(WorldMirror.units.shelf.over == false and WorldMirror.dirty.shelf == true, "back under the budget: looked at again and dirty")
+	WorldMirror.take()
+	sign.Transparency = 0.25
+	check(WorldMirror.dirty.shelf == true, "back under the budget: an instance's own edit marks it")
+	WorldMirror.take()
+
+	-- the root leaves the place, is edited meanwhile and comes back (an undo): dirty when found
+	SCRIPTS_ANSWER = on
+	postNow()
+	unit.Parent = nil
+	postNow()
+	check(WorldMirror.units.shelf.root == nil, "a root out of the place is let go")
+	WorldMirror.take()
+	sign.Transparency = 0.6
+	unit.Parent = WS
+	postNow()
+	check(WorldMirror.units.shelf.root == unit and WorldMirror.dirty.shelf == true, "a root found again is dirty")
+	WorldMirror.take()
+	postNow()
+	check(next(WorldMirror.dirty) == nil, "found once, not marked again")
+	-- another instance carries the mark now: that one is watched, and dirty
+	local twin = make("Model", "Shelf", WS, nil, { GateUnit = "shelf", GateId = "root" })
+	twin:AddTag("GateUnit")
+	postNow()
+	check(next(WorldMirror.dirty) == nil, "two marked instances: neither is read")
+	unit:RemoveTag("GateUnit")
+	unit:SetAttribute("GateUnit", nil)
+	WorldMirror.take()
+	postNow()
+	check(WorldMirror.units.shelf.root == twin and WorldMirror.dirty.shelf == true, "the mark moved: its new holder is watched and dirty")
+	WorldMirror.take()
+	twin:Destroy()
+	unit:SetAttribute("GateUnit", "shelf")
+	unit:AddTag("GateUnit")
+	postNow()
+	WorldMirror.take()
 
 	-- a mirror read (serve's own) serializes nothing while a land lease is held
 	SCRIPTS_ANSWER = on
