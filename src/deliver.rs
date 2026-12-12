@@ -41,6 +41,8 @@
 //! where the project changed refuses the instance (`--force` sets it). A key with no base is set
 //! only if Studio holds the project's value or the class default (`new`, checked by the plugin;
 //! `--adopt` sets it anyway). One `props` op per instance, after every create and swap.
+//! Services too (`desired.services`, plugin feature `serviceProps`): the op goes on the service
+//! itself, and a property key with no base is taken over (`any`, [`plan_service_props`]).
 //!
 //! Model files and tables (protocol 11, design section 4): a model file (`.rbxm`/`.rbxmx`) is
 //! delivered whole by a `model` op (the plugin deserializes the file's bytes) and stamped
@@ -493,6 +495,10 @@ pub struct PushOpts {
     pub adopt: bool,
     /// Replace Studio edits instead of merging or refusing.
     pub force: bool,
+    /// Take over a service property key gate has no base for yet (`expect any`), whatever the
+    /// service holds: serve sets it for copies, and for a real place on `gate push --adopt` or
+    /// `gate land --take-service-values`. Without it such a key is left alone and listed in `skipped`.
+    pub take_service_keys: bool,
 }
 
 /// The stamp: the git blob id of the text (what `git hash-object` prints).
@@ -605,6 +611,16 @@ fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Stri
 
 /// A git command that talks to a remote (fetch, push): no prompts, and stopped after `limit`.
 pub(crate) fn git_net(repo: &Path, args: &[&str], limit: Duration) -> Result<(), String> {
+    run_net(repo, args, limit, false).map(|_| ())
+}
+
+/// `git_net` that also returns what git printed on stdout. Only for commands with small output
+/// (`ls-remote` of one ref): stdout is read after git exits, so a full pipe would stall it.
+pub(crate) fn git_net_out(repo: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    run_net(repo, args, limit, true)
+}
+
+fn run_net(repo: &Path, args: &[&str], limit: Duration, capture: bool) -> Result<String, String> {
     use std::io::Read;
     let mut child = Command::new("git")
         .arg("-C")
@@ -613,7 +629,7 @@ pub(crate) fn git_net(repo: &Path, args: &[&str], limit: Duration) -> Result<(),
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if capture { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("git: {e}"))?;
@@ -621,7 +637,11 @@ pub(crate) fn git_net(repo: &Path, args: &[&str], limit: Duration) -> Result<(),
     loop {
         if let Some(status) = child.try_wait().map_err(|e| format!("git: {e}"))? {
             if status.success() {
-                return Ok(());
+                let mut out = String::new();
+                if let Some(mut o) = child.stdout.take() {
+                    let _ = o.read_to_string(&mut out);
+                }
+                return Ok(out);
             }
             let mut err = String::new();
             if let Some(mut e) = child.stderr.take() {
@@ -1315,6 +1335,32 @@ fn plan_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, opts: Push
     }))
 }
 
+/// [`plan_props`] for a service (owned service values, world design section 7, W6 path A). A
+/// service always exists and every property already holds something (the place template's
+/// value, a person's), and the plugin can't make a fresh service to read a class default, so a
+/// property key gate has no base for yet can't be checked as `new`. It is taken over (`{"t":
+/// "any"}`) only with `opts.take_service_keys` (copies; a real place with `gate push --adopt` or
+/// `gate land --take-service-values`); otherwise the key is held back (the second value) and the
+/// rest of the service goes on: nothing in a shared place is overwritten unasked, and a project
+/// that always named such values (the roblox-ts template's `FilteringEnabled`) still lands. From then on it is per key like any
+/// delivered value: an unedited key takes the project's, a Studio edit the project didn't change
+/// stays, one it changed too refuses. Attributes and tags without a base keep `new` (an attribute
+/// a person set is theirs).
+fn plan_service_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, opts: PushOpts) -> Result<(Option<Op>, Vec<String>), String> {
+    let base = live.and_then(|l| props::parse_stamp(&l.stamp)).unwrap_or_default();
+    let fresh = |k: &str| !base.contains_key(k) && !k.starts_with('@') && k != "Tags";
+    let held: Vec<String> = if opts.take_service_keys { vec![] } else { want.props.keys().filter(|k| fresh(k)).cloned().collect() };
+    let mut want = want.clone();
+    want.props.retain(|k, _| !held.contains(k));
+    let mut op = plan_props(path, &want, live, opts)?;
+    if let Some(Op::Props { set, .. }) = &mut op {
+        for s in set.iter_mut().filter(|s| fresh(&s.key)) {
+            s.expect = serde_json::json!({"t": "any"});
+        }
+    }
+    Ok((op, held))
+}
+
 fn names(s: &ScriptMsg) -> Vec<String> {
     s.chain.iter().map(|l| l.name.clone()).collect()
 }
@@ -1682,6 +1728,51 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         }
     }
 
+    // owned service values (plugin feature `serviceProps`): one props op on the service itself
+    let mut held_back: Vec<String> = vec![];
+    for (name, want) in &desired.services {
+        let path = vec![name.clone()];
+        let reported = live.services.get(name);
+        if let Some(r) = reported.filter(|r| !r.class.is_empty() && r.class != want.class) {
+            out.refused.push(Refusal { path: name.clone(), reason: format!("is a {} in Studio but the project says {}", r.class, want.class), ..Default::default() });
+            continue;
+        }
+        match plan_service_props(&path, want, reported.and_then(|r| r.props.as_ref()), opts) {
+            Ok((op, held)) => {
+                prop_ops.extend(op);
+                if !held.is_empty() {
+                    held_back.push(format!(
+                        "{name} ($properties {}: gate never set {} here, so this place's own value stays. Check it in Studio and ask the person; with their yes, gate push --adopt (a land: gate land --again --take-service-values) takes it over)",
+                        held.join(", "),
+                        if held.len() == 1 { "it" } else { "them" }
+                    ));
+                }
+            }
+            Err(why) => out.refused.push(Refusal { path: name.clone(), reason: why, ..Default::default() }),
+        }
+    }
+    // a service carrying GateProps whose values the project dropped: still named, gate takes
+    // its own attributes and the stamp off (properties keep their values, as for any instance);
+    // not named at all (another project's, or the node went), it's left alone and said so
+    for (name, r) in live.services.iter().filter(|(n, _)| !desired.services.contains_key(*n)) {
+        if !desired.service_nodes.contains(name) {
+            out.kept.push(Refusal {
+                path: name.clone(),
+                reason: format!(
+                    "carries GateProps but the project doesn't name {name}; gate leaves its values and stamp. Name it in the project (\"{name}\": {{\"$className\": \"{}\"}}) and push to have gate take its attributes and stamp off, or ask the person to delete the GateProps attribute in Studio",
+                    if r.class.is_empty() { name.as_str() } else { r.class.as_str() }
+                ),
+                ..Default::default()
+            });
+            continue;
+        }
+        let want = DInst { class: if r.class.is_empty() { name.clone() } else { r.class.clone() }, ..Default::default() };
+        match plan_service_props(std::slice::from_ref(name), &want, r.props.as_ref(), opts) {
+            Ok((op, _)) => prop_ops.extend(op),
+            Err(why) => out.refused.push(Refusal { path: name.clone(), reason: why, ..Default::default() }),
+        }
+    }
+
     // two project files wanting one path: the loser isn't written
     out.refused.extend(clash_refusals(&desired.clashes));
     // everything refused so far is a write the push wanted (a land refuses whole on it);
@@ -1931,6 +2022,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         .iter()
         .filter(|f| !f.components().any(|c| c.as_os_str() == "node_modules"))
         .map(|f| f.strip_prefix(&desired.root).unwrap_or(f).to_string_lossy().replace('\\', "/"))
+        .chain(held_back)
         .collect();
     out.refused.sort_by(|a, b| a.path.cmp(&b.path));
     out.kept.sort_by(|a, b| a.path.cmp(&b.path));
@@ -2061,6 +2153,134 @@ mod tests {
         serde_json::json!({"t": "str", "v": x})
     }
 
+    fn n(x: f64) -> serde_json::Value {
+        serde_json::json!({"t": "num", "v": x})
+    }
+
+    /// The project owning Lighting's `props`.
+    fn lighting(d: &mut Desired, props: &[(&str, serde_json::Value)]) {
+        d.service_nodes.insert("Lighting".into());
+        let l = d.services.entry("Lighting".into()).or_insert_with(|| DInst { class: "Lighting".into(), ..Default::default() });
+        for (k, tv) in props {
+            l.props.insert(k.to_string(), tv.clone());
+        }
+    }
+
+    /// Studio's report of Lighting carrying `stamp`, `edited` keys holding `values`.
+    fn lighting_live(stamp: &Props, edited: &[(&str, serde_json::Value)]) -> Place {
+        let mut l = Place::default();
+        l.upsert_service(crate::layout::ServiceMsg {
+            name: "Lighting".into(),
+            class: "Lighting".into(),
+            props: Some(PropsMsg {
+                stamp: serde_json::to_string(stamp).unwrap(),
+                edited: edited.iter().map(|(k, _)| k.to_string()).collect(),
+                values: edited.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+                ..Default::default()
+            }),
+        });
+        l
+    }
+
+    #[test]
+    fn service_props_take_named_keys_then_merge_per_key() {
+        let o = objects();
+        // first push: no stamp on Lighting. A real place without --adopt leaves the property
+        // key gate has no base for alone (the place holds its own value there), naming it; the
+        // attribute, checked as `new`, goes
+        let mut d = desired(&[]);
+        lighting(&mut d, &[("ClockTime", n(12.0)), ("@Mood", s("dusk"))]);
+        let p = plan(&d, &Place::default(), &o, PushOpts::default());
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        let (set, _, stamp) = props_op(&p);
+        assert_eq!(set.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), vec!["@Mood"]);
+        assert!(!stamp.contains_key("ClockTime"), "a key held back isn't gate's: {stamp:?}");
+        assert!(p.skipped[0].starts_with("Lighting ($properties ClockTime: gate never set it here") && p.skipped[0].contains("--take-service-values"), "{:?}", p.skipped);
+        // taken over (a copy, --adopt, --take-service-values): every property of a service
+        // already holds something; an attribute keeps `new`
+        let take = PushOpts { take_service_keys: true, ..Default::default() };
+        let p = plan(&d, &Place::default(), &o, take);
+        assert_eq!(kinds(&p), vec!["props Lighting"]);
+        let (set, unset, stamp) = props_op(&p);
+        let expect = |k: &str| set.iter().find(|x| x.key == k).unwrap().expect.clone();
+        assert_eq!(expect("ClockTime"), serde_json::json!({"t": "any"}));
+        assert_eq!(expect("@Mood"), serde_json::json!({"t": "new"}));
+        assert!(unset.is_empty());
+        assert_eq!(stamp["ClockTime"], n(12.0));
+        assert!(matches!(&p.ops[0], Op::Props { class, path, adopt: false, .. } if class == "Lighting" && path == &v("Lighting")));
+
+        // stamped and unedited: nothing to do
+        let base: Props = [("ClockTime".to_string(), n(12.0)), ("@Mood".to_string(), s("dusk"))].into();
+        let p = plan(&d, &lighting_live(&base, &[]), &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused.is_empty(), "{:?}", p.ops);
+
+        // the project changes ClockTime, Studio didn't: compare-and-swap against gate's 12
+        let mut d2 = desired(&[]);
+        lighting(&mut d2, &[("ClockTime", n(18.0)), ("@Mood", s("dusk"))]);
+        let p = plan(&d2, &lighting_live(&base, &[]), &o, PushOpts::default());
+        let (set, _, _) = props_op(&p);
+        assert_eq!(set.len(), 1);
+        assert_eq!((set[0].key.as_str(), &set[0].expect), ("ClockTime", &n(12.0)));
+
+        // a person changed it in Studio and the project didn't: their value stays
+        let p = plan(&d, &lighting_live(&base, &[("ClockTime", serde_json::json!(9.0))]), &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused.is_empty(), "{:?} {:?}", p.ops, p.refused);
+        // both changed it: Lighting is refused, nothing written; --force sets the project's
+        let p = plan(&d2, &lighting_live(&base, &[("ClockTime", serde_json::json!(9.0))]), &o, PushOpts::default());
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        assert_eq!(p.refused[0].path, "Lighting");
+        assert!(p.refused[0].reason.contains("ClockTime edited in Studio and changed in the project"), "{}", p.refused[0].reason);
+        let p = plan(&d2, &lighting_live(&base, &[("ClockTime", serde_json::json!(9.0))]), &o, PushOpts { force: true, adopt: false, ..Default::default() });
+        let (set, _, _) = props_op(&p);
+        assert_eq!(set[0].expect, serde_json::json!({"t": "any"}));
+        // a key added later, on a stamped service, is held back the same way until taken over
+        let mut d4 = desired(&[]);
+        lighting(&mut d4, &[("ClockTime", n(12.0)), ("@Mood", s("dusk")), ("FogEnd", n(500.0))]);
+        let p = plan(&d4, &lighting_live(&base, &[]), &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused.is_empty() && p.skipped[0].starts_with("Lighting ($properties FogEnd: "), "{:?} {:?} {:?}", p.ops, p.refused, p.skipped);
+        let p = plan(&d4, &lighting_live(&base, &[]), &o, take);
+        let (set, _, _) = props_op(&p);
+        assert_eq!((set.len(), set[0].key.as_str(), &set[0].expect), (1, "FogEnd", &serde_json::json!({"t": "any"})));
+
+        // a key the project drops: a property only leaves the stamp, gate's attribute goes
+        let mut d3 = desired(&[]);
+        lighting(&mut d3, &[("ClockTime", n(12.0))]);
+        let p = plan(&d3, &lighting_live(&base, &[]), &o, PushOpts::default());
+        let (set, unset, stamp) = props_op(&p);
+        assert!(set.is_empty());
+        assert_eq!(unset[0].key, "@Mood");
+        assert_eq!(stamp.keys().collect::<Vec<_>>(), vec!["ClockTime"]);
+        // Studio reports another class under that name: refused, nothing planned
+        let mut l = Place::default();
+        l.upsert_service(crate::layout::ServiceMsg { name: "Lighting".into(), class: "Folder".into(), props: Some(PropsMsg { stamp: "{}".into(), ..Default::default() }) });
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused[0].reason.contains("is a Folder in Studio but the project says Lighting"), "{:?}", p.refused);
+    }
+
+    #[test]
+    fn service_values_dropped_take_the_stamp_off_only_while_named() {
+        let o = objects();
+        let base: Props = [("ClockTime".to_string(), n(12.0)), ("@Mood".to_string(), s("dusk")), ("@Fog".to_string(), s("thin"))].into();
+        // the project still names Lighting but gives it no values: gate's unedited attribute
+        // goes, the person's edit of @Fog stays, the property keeps its value, the stamp empties
+        let mut d = desired(&[]);
+        d.service_nodes.insert("Lighting".into());
+        let p = plan(&d, &lighting_live(&base, &[("@Fog", s("thick"))]), &o, PushOpts::default());
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        assert_eq!(kinds(&p), vec!["props Lighting"]);
+        let (set, unset, stamp) = props_op(&p);
+        assert!(set.is_empty());
+        assert_eq!(unset.iter().map(|u| u.key.as_str()).collect::<Vec<_>>(), vec!["@Mood"]);
+        assert!(stamp.is_empty(), "{stamp:?}");
+        // once the stamp is gone the plugin stops reporting Lighting: nothing more to do
+        assert!(plan(&d, &Place::default(), &o, PushOpts::default()).ops.is_empty());
+        // the project doesn't name Lighting at all: left alone, and said so
+        let p = plan(&desired(&[]), &lighting_live(&base, &[]), &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused.is_empty(), "{:?} {:?}", p.ops, p.refused);
+        assert_eq!(p.kept[0].path, "Lighting");
+        assert!(p.kept[0].reason.starts_with("carries GateProps but the project doesn't name Lighting"), "{}", p.kept[0].reason);
+    }
+
     #[test]
     fn new_instance_gets_its_properties_after_it_is_made() {
         let o = objects();
@@ -2106,7 +2326,7 @@ mod tests {
         assert_eq!(p.refused[0].path, "ReplicatedStorage.TS.Note");
         assert!(p.refused[0].reason.contains("Value edited in Studio and changed in the project"), "{:?}", p.refused);
         // --force takes the project's, whatever Studio holds
-        let p = plan(&want("b"), &live(&["Value"]), &o, PushOpts { force: true, adopt: false });
+        let p = plan(&want("b"), &live(&["Value"]), &o, PushOpts { force: true, adopt: false, ..Default::default() });
         let (set, _, _) = props_op(&p);
         assert_eq!(set[0].expect, serde_json::json!({"t": "any"}));
     }
@@ -2193,7 +2413,7 @@ mod tests {
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert!(p.refused[0].reason.contains("Disabled edited in Studio on the Script"), "{:?}", p.refused);
-        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false });
+        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false, ..Default::default() });
         assert_eq!(kinds(&p), vec!["swap Script->LocalScript ReplicatedStorage.TS.foo"]);
         // the plugin checks the edit again: the forced op names what it may drop
         assert!(matches!(&p.ops[0], Op::Swap { drop_edited, .. } if *drop_edited == vec!["Disabled".to_string()]), "{:?}", p.ops);
@@ -2218,7 +2438,7 @@ mod tests {
         l.upsert_folder(f).unwrap();
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(!kinds(&p).iter().any(|k| k.starts_with("swap")), "{:?}", kinds(&p));
-        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false });
+        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false, ..Default::default() });
         assert!(
             p.ops.iter().any(|op| matches!(op, Op::Swap { from, drop_edited, .. } if from == "Folder" && *drop_edited == vec!["@Kind".to_string()])),
             "{:?}",
@@ -2237,7 +2457,7 @@ mod tests {
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert!(p.kept[0].reason.contains("@Speed edited in Studio; left in place"), "{:?}", p.kept);
-        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false });
+        let p = plan(&d, &l, &o, PushOpts { force: true, adopt: false, ..Default::default() });
         assert!(matches!(&p.ops[..], [Op::Del { drop_edited, .. }] if *drop_edited == vec!["@Speed".to_string()]), "{:?}", p.ops);
         // unedited values don't hold it back, and the op drops nothing
         l.scripts.get_mut(&1).unwrap().props = edited_props("@Speed", false);
@@ -2397,7 +2617,7 @@ mod tests {
         assert_eq!(refused, vec!["ReplicatedStorage.TS.edited.A", "ReplicatedStorage.TS.outer.parts"]);
         assert!(p.kept[1].reason.contains("didn't write"), "{:?}", p.kept);
         // --force deletes the edited script, and then its folder can go
-        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true });
+        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true, ..Default::default() });
         assert_eq!(kinds(&p), vec!["del ReplicatedStorage.TS.edited.A", "rmdir ReplicatedStorage.TS.edited"]);
     }
 
@@ -2491,7 +2711,7 @@ mod tests {
             ],
         );
         l.folders.get_mut(&3).unwrap().chain[2].class = "Model".into();
-        let p = plan(&d, &l, &o, PushOpts { adopt: true, force: true });
+        let p = plan(&d, &l, &o, PushOpts { adopt: true, force: true, ..Default::default() });
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         let refused: Vec<(&str, &str)> = p.refused.iter().map(|r| (r.path.as_str(), r.reason.as_str())).collect();
         assert_eq!(refused.len(), 4, "{refused:?}");
@@ -2521,7 +2741,7 @@ mod tests {
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert_eq!(p.refused.len(), 2);
         assert!(p.refused[0].reason.contains("edited in Studio") && p.refused[0].reason.contains("--force"), "{:?}", p.refused);
-        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true });
+        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true, ..Default::default() });
         assert_eq!(kinds(&p), vec!["swap ModuleScript->Folder ReplicatedStorage.TS.Lib", "put ReplicatedStorage.TS.Lib.Util"]);
         assert!(matches!(&p.ops[0], Op::Swap { expect: Some(e), .. } if e == "return { edited = true }\n"));
     }
@@ -2548,7 +2768,7 @@ mod tests {
         let p = plan(&d, &l, &o, PushOpts::default());
         assert!(p.ops.is_empty(), "{:?}", p.ops);
         assert!(p.refused[0].reason.contains("is a Script in Studio but the project wants a ModuleScript, and it was edited"), "{:?}", p.refused);
-        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true });
+        let p = plan(&d, &l, &o, PushOpts { adopt: false, force: true, ..Default::default() });
         assert_eq!(kinds(&p), vec!["swap Script->ModuleScript ReplicatedStorage.TS.foo"]);
         // edited in Studio to exactly the project's text: swapped
         let l = live(&[(1, "ReplicatedStorage.TS.foo", "Script", "return 1\n", s)]);
@@ -2803,7 +3023,7 @@ mod tests {
         assert_eq!(p.refused.len(), 2);
         assert!(p.refused[1].reason.contains("wants a Script, and gate didn't write it (gate push --adopt"), "{:?}", p.refused);
         // --adopt takes over both, the wrong class through a swap
-        let p = plan(&d, &l, &o, PushOpts { adopt: true, force: false });
+        let p = plan(&d, &l, &o, PushOpts { adopt: true, force: false, ..Default::default() });
         assert!(p.refused.is_empty(), "{:?}", p.refused);
         assert_eq!(kinds(&p), vec!["put ReplicatedStorage.TS.A", "swap ModuleScript->Script ReplicatedStorage.TS.B"]);
     }
@@ -3118,8 +3338,8 @@ mod tests {
         plan_with(d, l, o, opts, None, r)
     }
 
-    const FORCE: PushOpts = PushOpts { force: true, adopt: false };
-    const ADOPT: PushOpts = PushOpts { force: false, adopt: true };
+    const FORCE: PushOpts = PushOpts { force: true, adopt: false, take_service_keys: false };
+    const ADOPT: PushOpts = PushOpts { force: false, adopt: true, take_service_keys: false };
 
     #[test]
     fn model_reads_are_only_the_models_that_may_change() {

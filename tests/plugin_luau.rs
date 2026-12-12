@@ -56,6 +56,17 @@ fn plugin_models_and_tables_apply_whole_and_stay_opaque() {
 }
 
 #[test]
+fn plugin_model_replace_and_delete_refuse_open_scripts() {
+    let plugin = include_str!("../plugin/Gate.server.luau");
+    assert!(
+        plugin.lines().any(|l| l.trim_start().starts_with("body.features = {") && l.contains(r#""modelOpen""#)),
+        "the plugin says modelOpen in begin's features"
+    );
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/model_open.luau")).unwrap();
+    run(&body, "model_open");
+}
+
+#[test]
 fn plugin_many_replaces_look_through_the_place_once() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/world.luau")).unwrap();
     run(&body, "world");
@@ -136,4 +147,19 @@ fn plugin_removes_an_old_generators_attribute_after_the_generator_moves() {
 #[test]
 fn plugin_waits_the_settle_again_before_reading_back_late_removals() {
     generator_switch("settle");
+}
+
+#[test]
+fn plugin_service_props_set_owned_keys_and_report_the_service() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/services.luau")).unwrap();
+    run(&body, "services");
+}
+
+/// The plugin's terrain boxes in a copy: the `.vox` pack order (the sample's fingerprint is
+/// `world::terrain::tests::SAMPLE_FP`, the same voxels packed by Rust), pull, read, slots set
+/// before boxes, compare-and-swaps, refusals outside copies.
+#[test]
+fn plugin_terrain_packs_in_rusts_order_and_sets_slots_before_boxes() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/terrain.luau")).unwrap();
+    run(&format!("SAMPLE_FP = \"220d93c3-294912\"\n{body}"), "terrain");
 }

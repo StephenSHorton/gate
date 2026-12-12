@@ -15,6 +15,7 @@
 //!   is toggled, and `PivotTo` leaves ulps, and neither is a person's edit. Base against ours
 //!   stays exact (a small edit in main still lands), and so do fingerprints. The cost: a person's
 //!   live edit under that tolerance, on a part this land moves, is overwritten without a clash.
+//!   [`merge_exact`] (`gate world merge`, where live is a git file too) turns the tolerance off.
 //! - **New in ours, new in live** (a person's hand-added part that reached the copy): an
 //!   instance new in ours and one without a `GateId` in live, under the same parent, with the
 //!   same `Name` and `ClassName`, unique on both sides, are the same instance added twice
@@ -234,9 +235,21 @@ struct Cx<'a> {
     opaque_live: HashSet<String>,
     /// Classes whose opaque chunk differs between ours and live.
     opaque_ours_live: HashSet<String>,
+    /// `live` is a git file too ([`merge_exact`]): every compare is exact.
+    exact: bool,
 }
 
 impl Cx<'_> {
+    /// A compare against `live`: [`same_key_live`] against what Studio holds, [`same_key`] in
+    /// exact mode (three git files).
+    fn same_live(&self, a: &Tree, ai: usize, b: &Tree, bi: usize, key: &str) -> bool {
+        if self.exact {
+            same_key(a, ai, b, bi, key)
+        } else {
+            same_key_live(a, ai, b, bi, key)
+        }
+    }
+
     /// Whether key `k` differs between base node `b` and live node `l` only by the generator's doing
     /// ([`Made`]); an attribute on both sides with another value is a person's.
     fn made_by_generator(&self, b: usize, l: usize, k: &str) -> bool {
@@ -316,10 +329,10 @@ impl Cx<'_> {
         for k in keys(ours, i, live, l, b.map(|b| (base, b))) {
             // against live, an assembly CFrame Studio settled a hair away is no one's edit
             // (same_key_live); base against ours stays exact, so a small edit in main still lands
-            let ours_live_near = same_key_live(ours, i, live, l, &k);
+            let ours_live_near = self.same_live(ours, i, live, l, &k);
             let (ours_ch, live_ch) = match b {
                 // what the generator added or dropped live is no one's edit: main's value goes
-                Some(b) => (!same_key(base, b, ours, i, &k), !same_key_live(base, b, live, l, &k) && !self.made_by_generator(b, l, &k)),
+                Some(b) => (!same_key(base, b, ours, i, &k), !self.same_live(base, b, live, l, &k) && !self.made_by_generator(b, l, &k)),
                 None => (!ours_live_near, !ours_live_near),
             };
             // live holds ours: exactly, or near it after live changed (an earlier land wrote it
@@ -401,7 +414,7 @@ impl Cx<'_> {
             out.push(format!("{path}: moved from {}", bn.parent.map(|p| base.path(p)).unwrap_or_default()));
         }
         for k in keys(base, b, live, l, Some((ours, i))) {
-            if !same_key_live(base, b, live, l, &k) && !same_key_live(ours, i, live, l, &k) && !self.made_by_generator(b, l, &k) {
+            if !self.same_live(base, b, live, l, &k) && !self.same_live(ours, i, live, l, &k) && !self.made_by_generator(b, l, &k) {
                 out.push(format!("{path}: {k} {} -> {}", key_words(base, b, &k), key_words(live, l, &k)));
             }
         }
@@ -463,6 +476,19 @@ pub fn merge(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
 
 /// [`merge`], told what the generators did.
 pub fn merge_made<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take<'a>, made: Made<'a>) -> Merge {
+    merge_with(base, ours, live, take, made, false)
+}
+
+/// [`merge`] of three git files (`gate world merge`, design 4.4): `live` is a file too, not what
+/// Studio holds, so no compare takes Studio's settle noise as the same value. A deliberate edit
+/// under the settle tolerance on either side counts (as base against ours always does), so a
+/// small move on the branch the copy holds clashes with the other branch's move of the same
+/// property instead of being overwritten.
+pub fn merge_exact(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
+    merge_with(base, ours, live, take, &|_, _, _| false, true)
+}
+
+fn merge_with<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take<'a>, made: Made<'a>, exact: bool) -> Merge {
     let mut m = Merge::default();
     let whole = |m: &mut Merge, text: String| {
         m.conflicts.push(Conflict { gid: String::new(), path: ours.path(0), prop: None, base: String::new(), ours: String::new(), live: String::new(), text, needs_replace: false })
@@ -515,6 +541,7 @@ pub fn merge_made<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take
         opaque_ours: opaque_changed(base, ours),
         opaque_live: opaque_changed(base, live),
         opaque_ours_live: opaque_changed(ours, live),
+        exact,
     };
     // pairing: new in ours, new (no GateId) in live, same parent, name and class, unique on both
     let mut pairs = vec![];
@@ -611,7 +638,7 @@ pub fn merge_made<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take
                 }
                 Some(xg) => match cx.bb.get(xg) {
                     None => edits.push(format!("{}: added in the shared place", live.path(x))),
-                    Some(&xb) => edits.extend(node_diff(base, xb, live, x, true, &cx.opaque_live, &|k| cx.made_by_generator(xb, x, k))),
+                    Some(&xb) => edits.extend(node_diff(base, xb, live, x, !cx.exact, &cx.opaque_live, &|k| cx.made_by_generator(xb, x, k))),
                 },
             }
             stack.extend(live.nodes[x].children.iter().copied());
@@ -1700,5 +1727,48 @@ mod tests {
         assert_eq!(sets_of(&m), vec![("a".to_string(), "CFrame".to_string())], "{:?}", m.ops);
         // ... but not when live holds it exactly
         assert!(merge(&base, &ours, &ours, &none).ops.is_empty());
+    }
+
+    #[test]
+    fn exact_mode_clashes_on_a_sub_tolerance_edit_the_copy_holds() {
+        // `gate world merge`: base, theirs (written) and ours (held in the copy) are all git
+        // files. Ours nudged A 5e-4 studs, theirs moved it 5 studs
+        let base = unit(&[("A", "a", 1), ("B", "b", 2)]);
+        let ours = moved(&base, "a", 5e-4, 0.0);
+        let theirs = moved(&base, "a", 5.0, 0.0);
+        // settled (land): the nudge reads as Studio's noise and theirs overwrites it, no clash
+        let m = merge(&base, &theirs, &ours, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(sets_of(&m), vec![("a".to_string(), "CFrame".to_string())]);
+        // exact: a clash on A.CFrame, nothing written
+        let m = merge_exact(&base, &theirs, &ours, &none);
+        assert_eq!(m.conflicts.len(), 1, "{:?}", m.conflicts);
+        assert_eq!((m.conflicts[0].gid.as_str(), m.conflicts[0].prop.as_deref()), ("a", Some("CFrame")));
+        assert!(sets_of(&m).is_empty(), "{:?}", m.ops);
+        // taking theirs writes it, expecting ours' exact value
+        let m = merge_exact(&base, &theirs, &ours, &|g, k| g == "a" && k == "CFrame");
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        let la = ours.by_gid()["a"];
+        assert_eq!(m.ops[0]["expect"], encode(&ours.nodes[la].props["CFrame"], &ours, None).unwrap());
+    }
+
+    #[test]
+    fn exact_mode_keeps_a_sub_tolerance_edit_and_merges_the_rest() {
+        let base = unit(&[("A", "a", 1), ("B", "b", 2)]);
+        // ours nudged A, theirs recoloured B: theirs' colour is the one op; A stays ours'
+        let ours = moved(&base, "a", 5e-4, 0.0);
+        let mut theirs = base.clone();
+        let j = theirs.by_gid()["b"];
+        theirs.nodes[j].props.insert("Color".into(), Variant::Color3uint8(Color3uint8::new(9, 9, 9)));
+        let m = merge_exact(&base, &theirs, &ours, &none);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(sets_of(&m), vec![("b".to_string(), "Color".to_string())], "{:?}", m.ops);
+        // ours deleted nothing, theirs deletes A, which ours nudged: exact sees the edit and
+        // refuses the delete (settled mode would delete it)
+        let theirs = unit(&[("B", "b", 2)]);
+        assert!(merge(&base, &theirs, &ours, &none).conflicts.is_empty());
+        let m = merge_exact(&base, &theirs, &ours, &none);
+        assert_eq!(m.conflicts.len(), 1, "{:?}", m.conflicts);
+        assert!(!m.ops.iter().any(|o| o["op"] == "delete"), "{:?}", m.ops);
     }
 }

@@ -44,7 +44,16 @@ local CLASS_PROPS = {
 	Atmosphere = { Density = 0.395, Haze = 0 },
 	Sky = { StarCount = 3000 },
 	BloomEffect = { Intensity = 1 },
+	-- services with properties (owned service values, feature serviceProps); the place
+	-- template's values, not a fresh instance's: services can't be made (NOT_CREATABLE)
+	Lighting = { ClockTime = 14.5, Brightness = 3 },
+	-- terrain boxes (W7): the grid and slots live in TERRAIN_VOXELS/TERRAIN_SLOTS below; a
+	-- region is a number into REGIONS, so it serializes like any property
+	Terrain = {},
+	TerrainRegion = { RegionId = 0 },
 }
+-- Classes Instance.new refuses, as Studio does for services.
+local NOT_CREATABLE = { Lighting = true, Workspace = true }
 local IS_A = {
 	Script = { BaseScript = true, LuaSourceContainer = true },
 	LocalScript = { BaseScript = true, LuaSourceContainer = true },
@@ -288,6 +297,9 @@ end
 
 Instance = {
 	new = function(class: string)
+		if NOT_CREATABLE[class] then
+			error("Unable to create an Instance of type \"" .. class .. "\"")
+		end
 		return newInst(class)
 	end,
 }
@@ -707,6 +719,130 @@ DateTime = {
 		return { UnixTimestampMillis = 0 }
 	end,
 }
+
+-- Terrain (W7): Workspace.Terrain as a voxel grid, TERRAIN_VOXELS["x,y,z"] = {material index,
+-- solid occupancy, liquid occupancy} (air when absent), with ReadVoxelChannels ([x][y][z]
+-- arrays, 1-based, as Studio answers), CopyRegion/PasteRegion (a TerrainRegion is a RegionId
+-- into REGIONS) and the slot table TERRAIN_SLOTS[n] = {material, variant, color} (empty when
+-- absent; SetMaterialSlot refuses a variant not in TERRAIN_VARIANTS). TERRAIN_LOG lists slot
+-- writes and pastes in order. Not Studio: the real channel and slot APIs are untested here.
+do
+	Vector3 = {
+		new = function(x, y, z)
+			return { X = x, Y = y, Z = z }
+		end,
+	}
+	Vector3int16 = Vector3
+	Region3 = {
+		new = function(a, b)
+			return { Min = a, Max = b }
+		end,
+	}
+	Region3int16 = Region3
+	Color3 = {
+		new = function(r, g, b)
+			return { R = r, G = g, B = b }
+		end,
+	}
+	local materials = {}
+	for _, name in { "Air", "Water", "Grass", "Rock", "Sand", "Ground", "Asphalt", "Brick", "Slate", "Mud" } do
+		materials[name] = { Name = name }
+	end
+	Enum.Material = setmetatable(materials, {
+		__index = function(_, k)
+			error(tostring(k) .. " is not a valid member of \"Enum.Material\"")
+		end,
+	})
+	TERRAIN_VOXELS, TERRAIN_SLOTS, TERRAIN_VARIANTS, TERRAIN_LOG, REGIONS = {}, {}, {}, {}, {}
+	local function key(x, y, z)
+		return x .. "," .. y .. "," .. z
+	end
+	function TERRAIN_SET(x, y, z, m, so, lo)
+		TERRAIN_VOXELS[key(x, y, z)] = if m == 0 and so == 0 and lo == 0 then nil else { m, so, lo }
+	end
+	local function get(x, y, z)
+		local v = TERRAIN_VOXELS[key(x, y, z)]
+		if v then
+			return v[1], v[2], v[3]
+		end
+		return 0, 0, 0
+	end
+	local t = newInst("Terrain")
+	setParent(t, service("Workspace"))
+	TERRAIN = t
+	local ex = t._extra
+	ex.ReadVoxelChannels = function(_, region, resolution, channels)
+		assert(resolution == 4, "ReadVoxelChannels at resolution " .. tostring(resolution))
+		local x0, y0, z0 = region.Min.X // 4, region.Min.Y // 4, region.Min.Z // 4
+		local nx, ny, nz = (region.Max.X - region.Min.X) // 4, (region.Max.Y - region.Min.Y) // 4, (region.Max.Z - region.Min.Z) // 4
+		local slot = { SolidMaterialIndex = 1, SolidOccupancy = 2, LiquidOccupancy = 3 }
+		local out = { Size = Vector3.new(nx, ny, nz) }
+		for _, c in channels do
+			local k = slot[c] or error("no channel " .. tostring(c))
+			local a = {}
+			for x = 1, nx do
+				a[x] = {}
+				for y = 1, ny do
+					a[x][y] = {}
+					for z = 1, nz do
+						a[x][y][z] = select(k, get(x0 + x - 1, y0 + y - 1, z0 + z - 1))
+					end
+				end
+			end
+			out[c] = a
+		end
+		return out
+	end
+	ex.CopyRegion = function(_, r)
+		local size = { r.Max.X - r.Min.X + 1, r.Max.Y - r.Min.Y + 1, r.Max.Z - r.Min.Z + 1 }
+		local cells = {}
+		for k, v in TERRAIN_VOXELS do
+			local x, y, z = string.match(k, "^(-?%d+),(-?%d+),(-?%d+)$")
+			x, y, z = tonumber(x) - r.Min.X, tonumber(y) - r.Min.Y, tonumber(z) - r.Min.Z
+			if x >= 0 and y >= 0 and z >= 0 and x < size[1] and y < size[2] and z < size[3] then
+				cells[key(x, y, z)] = table.clone(v)
+			end
+		end
+		table.insert(REGIONS, { size = size, cells = cells })
+		local region = newInst("TerrainRegion")
+		region._props.RegionId = #REGIONS
+		return region
+	end
+	ex.PasteRegion = function(_, region, corner, pasteEmptyCells)
+		local r = REGIONS[region.RegionId] or error("not a TerrainRegion this test made")
+		table.insert(TERRAIN_LOG, "paste " .. key(corner.X, corner.Y, corner.Z))
+		for x = 0, r.size[1] - 1 do
+			for y = 0, r.size[2] - 1 do
+				for z = 0, r.size[3] - 1 do
+					local v = r.cells[key(x, y, z)]
+					if v then
+						TERRAIN_SET(corner.X + x, corner.Y + y, corner.Z + z, v[1], v[2], v[3])
+					elseif pasteEmptyCells then
+						TERRAIN_SET(corner.X + x, corner.Y + y, corner.Z + z, 0, 0, 0)
+					end
+				end
+			end
+		end
+	end
+	ex.GetMaterialSlot = function(_, n)
+		local s = TERRAIN_SLOTS[n]
+		if not s then
+			return Enum.Material.Air, "", Color3.new(0, 0, 0)
+		end
+		return Enum.Material[s.material], s.variant, Color3.new(s.color[1], s.color[2], s.color[3])
+	end
+	ex.SetMaterialSlot = function(_, n, m, variant, c)
+		if variant ~= "" and not TERRAIN_VARIANTS[variant] then
+			error("MaterialVariant " .. variant .. " was not found")
+		end
+		TERRAIN_SLOTS[n] = { material = m.Name, variant = variant, color = { c.R, c.G, c.B } }
+		table.insert(TERRAIN_LOG, "slot " .. n)
+	end
+	ex.ResetMaterialSlot = function(_, n)
+		TERRAIN_SLOTS[n] = nil
+		table.insert(TERRAIN_LOG, "reset " .. n)
+	end
+end
 
 -- Test helpers.
 ON_SET = nil

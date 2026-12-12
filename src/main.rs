@@ -36,9 +36,11 @@ Guide for AI agents: docs/agents.md";
 const DOCTOR_EXIT_CODES: &str = "\
 Exit codes:
   0  every check is ok or only warns (no gate serve running is a warning, not a failure)
-  1  a check failed (each failed check says what to fix), or your home folder can't be found
+  1  a check failed (each failed check says what to fix), a --fix step failed, or your home
+     folder can't be found
 
-`--json` prints exactly one JSON object on stdout: {\"ok\", \"checks\", \"exitCode\"}.
+`--json` prints exactly one JSON object on stdout: {\"ok\", \"checks\", \"exitCode\"}, and
+with --fix also \"fixed\" (what moved where, how to move it back, the Gate plugin written).
 Guide for AI agents: docs/agents.md";
 
 #[derive(Parser)]
@@ -188,6 +190,12 @@ enum Cmd {
         /// Land only the code: leave every world unit as it is (and its stamp).
         #[arg(long)]
         code_only: bool,
+        /// Take over the service property keys main names that gate never set in this place
+        /// (`$properties` on a service node, Lighting.ClockTime): main's value replaces whatever
+        /// the place holds. Without it such a key is left alone and listed as not delivered. Only with the person's yes,
+        /// after checking the place's value.
+        #[arg(long)]
+        take_service_values: bool,
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -266,12 +274,18 @@ enum Cmd {
     /// Is this computer ready for gate? Checks Studio, Studio's sign-in (its newest log), the Gate
     /// plugin, gate's sign-in or API key (present or not: no value is read or shown), the
     /// hidden-Studio budget and free RAM, the serve, and the other plugins in Studio's Plugins
-    /// folder. Changes nothing. Exit 1 when a check failed; warnings don't fail it.
+    /// folder. Changes nothing without --fix. Exit 1 when a check failed; warnings don't fail it.
     #[command(after_help = DOCTOR_EXIT_CODES)]
     Doctor {
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
+        /// First move the plugins in the way (Rojo's, JestRobloxRunner) out of Studio's Plugins
+        /// folder into ~/.gate/plugins-moved/<time>/ (never deleted; prints how to move each
+        /// back), and install the Gate plugin when it is missing or stale (never over a newer
+        /// gate's). Then check.
+        #[arg(long)]
+        fix: bool,
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
         port: u16,
     },
@@ -310,9 +324,10 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SkillCmd,
     },
-    /// The place's world (parts, models, terrain-free units) in git: world/units/<id>.rbxm,
-    /// pulled from and pushed into your copy. `gate land` merges units into the shared place;
-    /// world outside units is edited live there under Coord claims.
+    /// The place's world in git: units (parts, models) as world/units/<id>.rbxm and terrain
+    /// boxes as world/terrain/<box>.vox + .rbxm, pulled from and pushed into your copy.
+    /// `gate land` merges units into the shared place (terrain stays in copies for now); world
+    /// outside units is edited live there under Coord claims.
     World {
         #[command(subcommand)]
         cmd: WorldCmd,
@@ -324,9 +339,13 @@ Exit codes:
   0  ok
   1  error: no gate serve, no copy for this worktree, the copy's Studio isn't up or never
      finished the job, a bad project or unit file
-  2  refused or not applied: a unit missing in the copy, duplicate ids, a unit edited in the
-     copy since its last pull or push (push without --force), ops refused by their
-     compare-and-swap, or a push that still serializes differently (drift)
+  2  refused or not applied: a unit missing in the copy, duplicate ids, a unit or terrain box
+     or slot edited in the copy since its last pull or push (push without --force, merge), a
+     terrain range overlapping a declared one, a pull of a slot that slots.json and the copy
+     both changed, a box using a slot slots.json doesn't define, the unit id `terrain`, ops
+     refused by their compare-and-swap, a push that still serializes or reads back differently
+     (drift), or a merge with clashes no side was named for, no merge in progress or the unit
+     not in conflict
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -349,7 +368,8 @@ struct WorldCommon {
 #[derive(Subcommand)]
 enum WorldCmd {
     /// Declare a unit at a path (e.g. Workspace.Map.Harbor) and, when your copy has it, give its
-    /// instances ids and pull it into world/units/<id>.rbxm.
+    /// instances ids and pull it into world/units/<id>.rbxm. `terrain:<x0_y0_z0>..<x1_y1_z1>`
+    /// declares terrain boxes (128 studs, corners in box units) and pulls them.
     #[command(after_help = WORLD_EXIT_CODES)]
     Add {
         path: String,
@@ -367,9 +387,10 @@ enum WorldCmd {
         common: WorldCommon,
     },
     /// Serialize units in your copy into the worktree (ids for new instances; bytes as Studio
-    /// wrote them).
+    /// wrote them), and capture terrain boxes (only changed ones are written).
     #[command(after_help = WORLD_EXIT_CODES)]
     Pull {
+        /// Unit ids, `terrain` (every declared box) or `terrain:<range>`; none: everything.
         units: Vec<String>,
         /// Pull from the shared place (not built yet: refuses, saying what to do instead).
         #[arg(long)]
@@ -378,14 +399,16 @@ enum WorldCmd {
         common: WorldCommon,
     },
     /// Make your copy's units match the worktree's files: per-instance ops, each a
-    /// compare-and-swap, whole units where ops can't. Copies only.
+    /// compare-and-swap, whole units where ops can't; then terrain slots and boxes (pasted,
+    /// read back). Copies only.
     #[command(after_help = WORLD_EXIT_CODES)]
     Push {
+        /// Unit ids, `terrain` (every declared box) or `terrain:<range>`; none: everything.
         units: Vec<String>,
         /// Show the plan; change nothing.
         #[arg(long)]
         dry_run: bool,
-        /// Replace units edited in the copy since their last pull or push.
+        /// Replace units, terrain boxes and slots edited in the copy since their last pull or push.
         #[arg(long)]
         force: bool,
         #[command(flatten)]
@@ -408,9 +431,35 @@ enum WorldCmd {
         #[command(flatten)]
         common: WorldCommon,
     },
-    /// Per unit: the worktree's file against your copy.
+    /// Resolve a git conflict on a unit file (`git merge` left world/units/<id>.rbxm unmerged):
+    /// takes base, ours and theirs from git, puts ours into your copy, applies what theirs
+    /// changed per property (each a compare-and-swap), pulls Studio's bytes and git-adds the
+    /// unit's files. A property both branches changed differently refuses until named. Refuses
+    /// when the copy holds unpulled edits of the unit. You commit.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Merge {
+        unit: String,
+        /// Every clash keeps ours (the branch you merge into).
+        #[arg(long, conflicts_with = "theirs")]
+        ours: bool,
+        /// Every clash takes theirs (the branch you merge in).
+        #[arg(long)]
+        theirs: bool,
+        /// One clash's side: <GateId>.<property>=ours|theirs (<GateId>=ours|theirs for every clash
+        /// of that instance), as the refusal names it under `take`. Beats --ours/--theirs.
+        /// Repeatable.
+        #[arg(long = "take")]
+        take: Vec<String>,
+        /// Plan from git only: change neither the copy nor the worktree.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Per unit and terrain box: the worktree's file against your copy.
     #[command(after_help = WORLD_EXIT_CODES)]
     Status {
+        /// Unit ids, `terrain` (every declared box) or `terrain:<range>`; none: everything.
         units: Vec<String>,
         #[command(flatten)]
         common: WorldCommon,
@@ -900,9 +949,9 @@ fn main() {
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
-        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, json, port } => {
+        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, take_service_values, json, port } => {
             let project = project_or_default(project, json);
-            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, json, port })
+            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, take_service_values, json, port })
         }
         Cmd::Test { paths, test_name_pattern, project, timeout, wait, json, port } => {
             run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, json, port)
@@ -929,14 +978,11 @@ fn main() {
         Cmd::Login { client_id, port, json } => login(client_id, port, json),
         Cmd::Logout { json } => logout(json),
         Cmd::Whoami { json } => whoami(json),
-        Cmd::Doctor { json, port } => {
-            let checks = gate::doctor::checks(&gate::doctor::gather(&gate_home(json), port));
-            let (code, v) = gate::doctor::report(&checks);
-            if json {
-                println!("{v}");
-            } else {
-                print!("{}", gate::doctor::text(&checks));
-            }
+        Cmd::Doctor { json, port, fix } => {
+            let home = gate_home(json);
+            let plugins = gate::doctor::doctor_plugins_dir(gate::plugins_dir());
+            let (code, out) = gate::doctor::run(&plugins, &home, gate::auth::now(), fix, json, || gate::doctor::gather(&home, port));
+            print!("{out}");
             std::process::exit(code);
         }
         Cmd::Place { cmd: PlaceCmd::Download { place_id, version, output, json } } => place_download(place_id, version, output, json),
@@ -997,6 +1043,17 @@ fn world(cmd: WorldCmd) {
                 finish_err(common.json, 1, "gate world adopt takes --shared (it adopts a unit in the shared place); in your copy, gate world add <path> adopts what is there");
             }
             world_adopt_shared(&ctx(common), unit, *place, common.json)
+        }
+        WorldCmd::Merge { unit, ours, theirs, take, dry_run, common } => {
+            use gate::world::gitmerge::{merge, Side};
+            let all = if *ours {
+                Some(Side::Ours)
+            } else if *theirs {
+                Some(Side::Theirs)
+            } else {
+                None
+            };
+            (merge(&ctx(common), unit, all, take, *dry_run), common.json)
         }
         WorldCmd::Status { units, common } => (cli::status(&ctx(common), units), common.json),
         WorldCmd::Diff { args, common } => (cli::diff(&ctx(common), args), common.json),
@@ -1458,6 +1515,7 @@ struct LandArgs {
     replace: Option<Vec<String>>,
     take_ours: Vec<String>,
     code_only: bool,
+    take_service_values: bool,
     json: bool,
     port: u16,
 }
@@ -1477,6 +1535,18 @@ static HELD_LEASE: Mutex<Option<(u16, u64, String, String)>> = Mutex::new(None);
 
 /// Set while `gate land` runs, so `finish_err` gives its JSON a `state` too.
 static IN_LAND: AtomicBool = AtomicBool::new(false);
+
+/// A recorded land's share of its landed ref, run last by `land_end` (`share_ref`).
+struct PendingShare {
+    repo: gate::land::Repo,
+    place: u64,
+    /// The commit the land recorded.
+    record: String,
+    /// The commit the record replaced.
+    replaced: Option<String>,
+}
+
+static PENDING_SHARE: Mutex<Option<PendingShare>> = Mutex::new(None);
 
 /// The serve port of the running `gate land`, for `land_end`'s regen step (0: none).
 static LAND_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
@@ -1717,7 +1787,7 @@ fn land(a: &LandArgs) {
     let mut out = json!({
         "dryRun": a.dry_run, "placeId": place, "branch": a.branch, "main": main, "previous": null, "previousFrom": null,
         "landed": null, "ancestry": null, "worktree": dir, "project": in_land, "warnings": [],
-        "repoId": repo_id, "repoIdFrom": repo_id_from, "record": null, "minGate": null, "regenerated": null,
+        "repoId": repo_id, "repoIdFrom": repo_id_from, "record": null, "minGate": null, "regenerated": null, "refPush": null,
     });
     let mut warnings: Vec<String> = vec![];
 
@@ -1885,6 +1955,17 @@ fn land(a: &LandArgs) {
                 warnings.push(format!("already landed, but couldn't update the local cache {} ({e}); the place's record is what counts", gate::land::landed_ref(place)));
             }
         }
+        // the remote's copy of the ref: caught up when this clone last saw it behind the record
+        // (a land skipped it, or its push failed); no network call when it's known in step
+        if !a.dry_run {
+            // the lease first: other PCs' lands needn't wait on this remote
+            release_held_lease();
+            // the record's `prev`: after a `--force` land whose share was skipped, the remote
+            // still holds the commit it replaced (no ancestor of the record); it's behind too
+            let rec = raw_record.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok());
+            let replaced = rec.as_ref().and_then(|r| r["prev"].as_str()).map(str::to_string);
+            out["refPush"] = share_ref(&repo, place, &main, replaced.as_deref(), true, jm, &mut warnings);
+        }
         if !jm {
             for w in &warnings {
                 eprintln!("gate: WARNING: {w}");
@@ -2023,7 +2104,7 @@ fn land(a: &LandArgs) {
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
-        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts});
+        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts, "takeServiceValues": a.take_service_values});
         let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
         // the push's own warnings (a model written but not fingerprinted) join the land's
@@ -2184,6 +2265,11 @@ fn land(a: &LandArgs) {
         }
         merged["warnings"].as_array_mut().unwrap().push(json!(w));
     }
+    // The shared remote's copy of the ref (a `git log` of lands): only once the landed commit is
+    // on the remote, never over a later land; a warning at worst, the record is what counts.
+    // land_end shares it last: after the lease is given back, GateMinGate is set and the
+    // ProceduralModels are repaired, so a slow remote delays none of them.
+    *PENDING_SHARE.lock().unwrap() = Some(PendingShare { repo: repo.clone(), place, record: main.clone(), replaced: previous.as_ref().map(|p| p.sha.clone()) });
     if let Some(m) = &a.min_gate {
         let ops = json!([{"op": "landMinGate", "expect": min_gate, "value": m}]);
         match record_job(a.port, place, &ops) {
@@ -2212,6 +2298,49 @@ fn land(a: &LandArgs) {
     land_end(jm, merged, 0, None, started);
 }
 
+/// Shares `refs/gate/landed/<place>` with the repo's remote (`origin`, or the only one) after a
+/// land recorded `record` (or found it already landed: `already`), through `land::share_landed`.
+/// Returns the land JSON's `refPush` (null without a remote); a skip prints a one-line note,
+/// anything that went wrong becomes a warning in `warnings`. Never changes the exit code.
+fn share_ref(repo: &gate::land::Repo, place: u64, record: &str, replaced: Option<&str>, already: bool, jm: bool, warnings: &mut Vec<String>) -> Value {
+    use gate::land::RefPush;
+    let r = gate::land::landed_ref(place);
+    let remote = match gate::land::ref_remote(repo) {
+        Ok(Some(remote)) => remote,
+        Ok(None) => return Value::Null,
+        Err(e) => {
+            warnings.push(format!("couldn't list the repo's remotes ({e}), so {r} wasn't shared; the place's record is what counts"));
+            return Value::Null;
+        }
+    };
+    let s = gate::land::share_landed(repo, &remote, place, record, replaced, already);
+    let mut v = json!({"remote": remote, "before": s.before, "state": s.state.word()});
+    if s.retried {
+        v["retried"] = json!(true);
+    }
+    let note = match &s.state {
+        RefPush::InStep | RefPush::Pushed => None,
+        RefPush::NotOnRemote if s.moved => Some(format!("{r} not shared: {remote}'s branches that held {} moved since this clone last fetched; fetch (push the branch if it isn't there), and the next land shares it", short(record))),
+        RefPush::NotOnRemote => Some(format!("{r} not shared: {} isn't on {remote} yet; push the branch and the next land shares it", short(record))),
+        RefPush::LeftAsIs(now) => Some(format!("{r} on {remote} left at {}: it isn't behind {} (a later land, or a commit this clone lacks)", short(now), short(record))),
+        RefPush::Refused(_) => {
+            warnings.push(format!("{r} on {remote} kept changing while gate pushed it, so gate left it as it is; the place's record is what counts, and the next land tries again"));
+            None
+        }
+        RefPush::Failed(e) => {
+            warnings.push(format!("couldn't share {r} with {remote} ({e}); the place's record is what counts, and the next land tries again"));
+            None
+        }
+    };
+    if let Some(n) = note {
+        if !jm {
+            eprintln!("gate: note: {n}");
+        }
+        v["note"] = json!(n);
+    }
+    v
+}
+
 /// Whether a land can stop at once because the place's record already names `main`: only a
 /// record read from the place itself (a local ref alone means the place has no record yet, which
 /// this land writes) that names this land's project file (a record without one, from an older
@@ -2235,6 +2364,21 @@ fn land_end(jm: bool, mut out: Value, code: i32, err: Option<&str>, started: Ins
     let port = LAND_PORT.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(place) = out["placeId"].as_u64().filter(|_| port != 0 && out["dryRun"] != true && land_wrote(&out)) {
         regen_after_land(port, place, jm, &mut out);
+    }
+    // the recorded land's landed ref, last: the lease is back and the place repaired by now
+    let share = PENDING_SHARE.lock().ok().and_then(|mut s| s.take());
+    if let Some(s) = share {
+        let mut ws = vec![];
+        out["refPush"] = share_ref(&s.repo, s.place, &s.record, s.replaced.as_deref(), false, jm, &mut ws);
+        for w in ws {
+            if !jm {
+                eprintln!("gate: WARNING: {w}");
+            }
+            if !out["warnings"].is_array() {
+                out["warnings"] = json!([]);
+            }
+            out["warnings"].as_array_mut().unwrap().push(json!(w));
+        }
     }
     // a push report brings its own `state`; a land that pushed no code gets one here
     let pushed = out.get("job").is_some();
@@ -2342,7 +2486,7 @@ fn push_text(r: &Value, took: Duration) -> String {
     }
     let skipped: Vec<&str> = r["skipped"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !skipped.is_empty() {
-        out += &format!("  not delivered (gate doesn't deliver these yet): {}\n", skipped.join(", "));
+        out += &format!("  not delivered: {}\n", skipped.join(", "));
     }
     if !refused.is_empty() {
         out += "  Refused scripts keep Studio's text, refused instances Studio's values. Take Studio's edit into the project (see the mirror, branch studio/<placeId>), build and push again; --force overwrites Studio and needs the person's yes.\n";

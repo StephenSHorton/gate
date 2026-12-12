@@ -115,6 +115,16 @@
 //!   the Play server DataModel also posts `POST /gate/activity {id}` every 5 s (served by
 //!   `studios`, outside the Gate lock). Places ignore `activity`.
 //!
+//! Terrain boxes in copies (design `world.md` W7, no protocol bump; `world::terrain_cli`):
+//! - `begin` gains `"terrain"` in `features`. `POST /gate/world {copy, kind: "read" | "pull" |
+//!   "apply", units: [], terrain: {boxes: [{id, corner, have?, expectFp?, uses?}], slots?,
+//!   stampSlots?: [slot...], stamp?, slotsStamp?}, blobs?}` queues a world job whose `world` carries `terrain`. Refused (400) with
+//!   `place`/`shared`, kind `adopt` or any `units`; 409 for a plugin without `terrain`.
+//! - The plugin answers per box `{unit: <x_y_z>, fp, stamp, blob?, written?, error?}` and for the
+//!   slot table `{unit: "~slots", slots, stamp, results?}`; it uploads `<box>.vox` (on read and
+//!   pull only when it isn't `have`; on pull `<box>.rbxm` too) to `world/blob`, and on apply
+//!   downloads `<box>.rbxm` from `blobs`. The CLI's GET of a terrain upload takes it out of serve.
+//!
 //! Protocol 6 adds the shared landed record (`record`, design `world.md` W1):
 //! - `begin` and `scripts` gain `gateAttrs: {name: text}`: a real place's `ServerStorage`
 //!   attributes `GateLanded_<repoId>`, `GateLandLease_<repoId>` and `GateMinGate` (a copy sends
@@ -139,10 +149,12 @@
 //!   a `test-*` copy or a plugin without `world` (409), 409 `retry` while the copy boots,
 //!   uploads or runs another job. `kind` is `read`, `pull` or `apply`; `units` are `{id, path}`
 //!   (plus `ops`, `whole`, `insertUnit`, `expectFp`, `blob` for apply); `bases` the unit files'
-//!   ids before a pull (`world::ids::BaseNode`); `blobs` the unit files, base64, for apply.
+//!   ids before a pull (`world::ids::BaseNode`); `blobs` the unit files, base64, for apply;
+//!   `code` (pull) the project's scripts, `{dotted path: source file}`.
 //! - The outbox sends `{job, world: {kind, units}}`. During the job the plugin calls
-//!   `POST /gate/world/ids {session, job, unit, nodes}` (pull: the scan, parent first) for
-//!   `{set: [[i, id]], refused: [[i, why]]}`, `GET /gate/world/blob?session&job&unit` for the
+//!   `POST /gate/world/ids {session, job, unit, nodes, path?}` (pull: the scan, parent first;
+//!   `path` the unit root's path) for `{set: [[i, id]], refused: [[i, why]]}` (a script at a
+//!   path in `code` is refused, why "code belongs to the project: ...", so it isn't stamped), `GET /gate/world/blob?session&job&unit` for the
 //!   unit file (raw bytes) and `POST /gate/world/blob?session&job&unit&part&parts` to upload its
 //!   settled serialization in raw parts of up to 1 MB. It reports `/gate/applied` with one
 //!   result per unit: `{unit, found, why?, fp, stamp?, path, idsSet?, refused?, results?,
@@ -209,9 +221,9 @@
 //!   additions.
 //! - `GateProps`, the attributes it lists and the tags in its `Tags` are gate's own: they don't
 //!   count as `extras` or `foreign`, and don't stop a swap or an adopt.
-//! - Push reports gain `skipped`: project files gate didn't deliver and services whose
-//!   `$properties` it didn't (`Lighting ($properties)`). Since protocol 11 model files and
-//!   `.csv` are delivered.
+//! - Push reports gain `skipped`: project files gate didn't deliver (and, until feature
+//!   `serviceProps` below, services whose `$properties` it didn't). Since protocol 11 model files
+//!   and `.csv` are delivered.
 //!
 //! Protocol 9 adds Layer 3 of the landed record (design `world.md` section 8, provenance):
 //! - `scripts` entries gain `land`: the script's `GateLand` attribute (`<repoId>:<sha>` of the
@@ -288,6 +300,12 @@
 //!   `{t: "any"}`): SetEntries and `GateTable`. `rmdir` refuses a table whose entries are edited.
 //! - Push and dry reports gain `warnings` (`"<path>: <warning>"`) and `modelReads` (how many
 //!   models the plan read).
+//! - Later, with no protocol bump (a feature flag): `begin` gains `"modelOpen"` in `features`: the
+//!   plugin refuses a `model` replace (adopt too) or a `modelDel` while the root or any script in
+//!   it is open in an editor of that Studio (`"<path> is open in an editor in Studio; close it
+//!   there, then push again"`, a `failed` entry), checked after `expect` and with no yield before
+//!   the write, like `put`/`del`/`swap`. Serve does nothing with the flag yet: an older plugin
+//!   still replaces such a model.
 //!
 //! Doubled `ProceduralModel`s (no protocol bump: additive, a feature flag):
 //! - When a land's code changes the ModuleScript a `ProceduralModel`'s `Generator` points at,
@@ -313,6 +331,23 @@
 //!   generated part at all). `GET /gate/push?id=N` reads it (`kind:
 //!   "regen"`). Regen jobs never show as a push. Generated content is derived (`tree::DERIVED`),
 //!   so this never shows in world diffs.
+//!
+//! Owned service values (world W6 path A; no protocol bump: additive, a feature flag):
+//! - `$properties`/`$attributes` on a service node of the project (`Lighting.ClockTime`) are
+//!   delivered by the same per-key `props` op, on the service itself (`path: ["Lighting"]`),
+//!   in pushes and lands alike. A property key with no base yet goes with `expect {"t":"any"}`
+//!   (a service's properties always hold something, and the plugin can't make a fresh service
+//!   for a default) only in a copy, or in a real place with `adopt` or the land's
+//!   `takeServiceValues`; otherwise the key is left alone and listed in `skipped`. Attributes
+//!   and tags keep `new`. A service reported with `GateProps` that the project still names but
+//!   gives no values gets a props op taking gate's attributes and the stamp off; one it doesn't
+//!   name is left and listed under `kept`.
+//! - `begin` gains `"serviceProps"` in `features`. A target whose plugin lacks it gets no
+//!   service op: each such service is listed in `skipped` as `Name ($properties: <what to do>)`
+//!   (in a land, `gate land --again`: the land records main without them).
+//! - Scripts posts gain `services: [{name, class, props?}]`: every service carrying `GateProps`
+//!   (its report as on a folder), and once with no `props` when the stamp went. Never in
+//!   `folders` (older serves refuse a one-link folder chain); older serves ignore the field.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -631,11 +666,34 @@ pub struct WorldWork {
     pub spec: Value,
     /// Per unit, base's ids (the worktree's file) for a pull's id assignment.
     pub bases: BTreeMap<String, Vec<crate::world::ids::BaseNode>>,
+    /// A pull's project scripts, dotted path -> source file: a script in a unit at one of these
+    /// paths is refused while ids are given, so the plugin doesn't stamp the copy.
+    pub code: BTreeMap<String, String>,
     /// Per unit, ours' rbxm for the plugin to take instances from.
     pub outgoing: BTreeMap<String, Vec<u8>>,
     /// Per unit, the serialization the plugin uploaded.
     pub incoming: BTreeMap<String, Vec<u8>>,
     parts: BTreeMap<String, BTreeMap<u64, Vec<u8>>>,
+}
+
+/// The scripts in a pull's scan (root at `root`, parents first) that `code` (dotted path ->
+/// source file) delivers: `(index, why)`.
+fn code_refusals(nodes: &[crate::world::ids::ScanNode], root: &str, code: &BTreeMap<String, String>) -> Vec<(usize, String)> {
+    let mut paths: Vec<String> = Vec::with_capacity(nodes.len());
+    let mut out = vec![];
+    for (i, n) in nodes.iter().enumerate() {
+        let path = match usize::try_from(n.parent).ok().filter(|p| *p < i) {
+            Some(p) => format!("{}.{}", paths[p], n.name),
+            None => root.to_string(),
+        };
+        if crate::world::cli::SCRIPT_CLASSES.contains(&n.class.as_str()) {
+            if let Some(file) = code.get(&path) {
+                out.push((i, crate::world::cli::code_why(file, &path)));
+            }
+        }
+        paths.push(path);
+    }
+    out
 }
 
 fn op_path(op: &Op) -> String {
@@ -915,6 +973,9 @@ struct LandPush {
     prev_roots: Vec<Vec<String>>,
     /// Which of them were `$path` mounts (`prevRootMounts`).
     prev_mounts: Vec<Vec<String>>,
+    /// `gate land --take-service-values`: take over service property keys gate has no base for
+    /// (`takeServiceValues`).
+    take_service_values: bool,
 }
 
 /// A copy as push routing sees it.
@@ -956,6 +1017,10 @@ struct PushSnapshot {
     landed: u64,
     /// The place's record attributes (for naming who landed what).
     attrs: BTreeMap<String, String>,
+    /// What the target's plugin said it can do (`serviceProps`: service `$properties`).
+    features: Vec<String>,
+    /// [`Gate::serve_no`].
+    serve_no: u64,
 }
 
 fn refuse(code: u16, msg: impl Into<String>) -> (u16, Value) {
@@ -976,6 +1041,7 @@ fn push_request(body: &[u8]) -> Result<PushRequest, (u16, Value)> {
     let opts = PushOpts {
         adopt: v.get("adopt").and_then(Value::as_bool).unwrap_or(false),
         force: v.get("force").and_then(Value::as_bool).unwrap_or(false),
+        ..Default::default()
     };
     Ok(PushRequest {
         project: PathBuf::from(project),
@@ -1003,6 +1069,7 @@ fn land_push(v: Option<&Value>) -> Result<Option<LandPush>, (u16, Value)> {
         partial: l.get("partial").and_then(Value::as_bool).unwrap_or(false),
         prev_roots: l.get("prevRoots").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default(),
         prev_mounts: l.get("prevRootMounts").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default(),
+        take_service_values: l.get("takeServiceValues").and_then(Value::as_bool).unwrap_or(false),
     }))
 }
 
@@ -1188,6 +1255,31 @@ struct Loaded {
     desired: crate::project::Desired,
     objects: Objects,
     prov: Option<deliver::Provenance>,
+    /// Take over service property keys with no base (a copy, or `gate land --take-service-values`).
+    take_service_keys: bool,
+}
+
+/// Plugin feature for owned service values (`$properties`/`$attributes` on a service node).
+pub const SERVICE_PROPS_FEATURE: &str = "serviceProps";
+
+/// A plugin without [`SERVICE_PROPS_FEATURE`] neither reports a service's `GateProps` nor keeps
+/// it out of its folders, so its service values aren't planned: each such service is listed in
+/// `skipped` with what to do, and the rest of the push goes on. A land still records main, so
+/// the next land of the same main is `alreadyLanded`: its words name `gate land --again`.
+fn hold_service_props(desired: &mut crate::project::Desired, features: &[String], land: bool) {
+    if features.iter().any(|f| f == SERVICE_PROPS_FEATURE) {
+        return;
+    }
+    let again = if land {
+        "land again with gate land --again (this land records main without them, so a plain gate land of the same main pushes nothing)"
+    } else {
+        "push again"
+    };
+    for name in std::mem::take(&mut desired.services).into_keys() {
+        desired.skipped.push(PathBuf::from(format!(
+            "{name} ($properties: the Gate plugin in this Studio is older than this gate; run gate plugin install and restart that Studio, then {again})"
+        )));
+    }
 }
 
 /// Loads the project for a push. Runs git (a land's provenance), so never call it with the
@@ -1197,22 +1289,27 @@ fn load_push(snap: &PushSnapshot, target: &Route, land: Option<&LandPush>) -> Re
         return Err(refuse(400, "a land goes into the real place, never a copy"));
     }
     let mut desired = crate::project::load(&target.project).map_err(|e| refuse(400, e))?;
+    hold_service_props(&mut desired, &snap.features, land.is_some());
     if target.test {
         crate::testrun::prepare(&mut desired).map_err(|e| refuse(400, e))?;
     }
     // A one-shot test place keeps its base texts in a temporary folder (gone with the place),
     // never in the project's .gate/objects or its repo.
     let objects = match (&target.target, target.test) {
-        (Target::Copy(id), true) => Objects::new(test_objects(id), None, false),
+        (Target::Copy(id), true) => Objects::new(test_objects(snap.serve_no, id), None, false),
         _ => Objects::for_project(&target.project, snap.share),
     };
     let prov = land.map(|l| land_provenance(snap, target, l));
-    Ok(Loaded { desired, objects, prov })
+    // a service property key gate has no base for is taken over in a copy (the agent's own),
+    // and in a real place only when asked (push --adopt below, land --take-service-values)
+    let take_service_keys = target.target.place().is_none() || land.is_some_and(|l| l.take_service_values);
+    Ok(Loaded { desired, objects, prov, take_service_keys })
 }
 
 /// Plans a loaded push with the models serve read for it. Runs git (possibly a network fetch
 /// for a missing base), so never call it with the Gate lock held.
 fn plan_loaded(l: &Loaded, snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool, reads: &deliver::ModelReads) -> deliver::PlanOut {
+    let opts = PushOpts { take_service_keys: opts.take_service_keys || opts.adopt || l.take_service_keys, ..opts };
     let plan = deliver::plan_with(&l.desired, &snap.place, &l.objects, opts, l.prov.as_ref(), reads);
     // A one-shot test place leaves no merge bases in the project's repo.
     if !dry_run && !target.test {
@@ -1320,8 +1417,10 @@ fn whole_refusal(route: &Route, plan: &deliver::PlanOut) -> Value {
 }
 
 /// Where a test place's pushes keep base texts: a temporary folder `forget_copy` deletes.
-fn test_objects(id: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("gate-test-objects-{}-{id}", std::process::id()))
+/// `serve` ([`Gate::serve_no`]) keeps two serves in one process (gate's tests), each with a
+/// `test-1`, out of each other's.
+fn test_objects(serve: u64, id: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("gate-test-objects-{}-{serve}-{id}", std::process::id()))
 }
 
 /// The answer to a `dryRun` push: the job report's shape, plus `plan`, with nothing queued.
@@ -1447,6 +1546,8 @@ pub struct Gate {
     pub projects: Vec<Served>,
     /// Push `refs/gate/bases` to origin after each push (`--share-bases`).
     pub share_bases: bool,
+    /// This serve's number within the process (names its test places' temporary folders).
+    serve_no: u64,
     /// The push in flight (queued or sent) per target.
     jobs: BTreeMap<Target, Job>,
     /// Copies a `gate copy refresh` is restarting: no job may start in them until it ends
@@ -1617,6 +1718,9 @@ struct Scripts {
     removed: Vec<Id>,
     #[serde(default)]
     folders: Vec<FolderMsg>,
+    /// Services carrying (or no longer carrying) `GateProps` (plugin feature `serviceProps`).
+    #[serde(default)]
+    services: Vec<crate::layout::ServiceMsg>,
     #[serde(default)]
     claims: Option<Vec<Value>>,
     #[serde(default)]
@@ -1701,6 +1805,10 @@ impl Gate {
             mirror,
             projects,
             share_bases: false,
+            serve_no: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             jobs: BTreeMap::new(),
             refreshing: BTreeSet::new(),
             history: BTreeMap::new(),
@@ -2236,6 +2344,9 @@ impl Gate {
                 errors.push(e);
             }
         }
+        for svc in m.services {
+            s.place.upsert_service(svc);
+        }
         let count = s.place.scripts.len();
         let mut first_upload = false;
         let edited = touched && s.initial_done;
@@ -2485,6 +2596,8 @@ impl Gate {
             place: s.place.clone(),
             landed: self.landed.get(target).copied().unwrap_or(0),
             attrs: s.gate_attrs.clone(),
+            features: s.features.clone(),
+            serve_no: self.serve_no,
         })
     }
 
@@ -2514,6 +2627,7 @@ impl Gate {
                 models: false,
                 spec: Value::Null,
                 bases: BTreeMap::new(),
+                code: BTreeMap::new(),
                 outgoing: plan.files,
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
@@ -2657,6 +2771,19 @@ impl Gate {
         let copy = v.get("copy").and_then(Value::as_str).filter(|c| !c.is_empty());
         let place = v.get("place").and_then(Value::as_u64).filter(|p| *p != 0);
         let shared = v.get("shared") == Some(&json!(true));
+        // terrain boxes (W7, plugin feature `terrain`): copies only in this gate, never with units
+        let terrain = v.get("terrain").filter(|t| t.is_object()).cloned();
+        if terrain.is_some() {
+            if shared || place.is_some() {
+                return refuse(400, "terrain jobs run only in copies: terrain boxes reach the shared place through a later gate's land; until then terrain there is edited live under Coord claims");
+            }
+            if kind == "adopt" {
+                return refuse(400, "terrain isn't adopted from a copy: gate world add terrain:<range> declares and pulls it");
+            }
+            if !units.is_empty() {
+                return refuse(400, "a terrain job lists no units (`units: []`): run units and terrain as separate world jobs");
+            }
+        }
         let target = match (copy, place, shared) {
             (Some(_), Some(_), _) | (Some(_), None, true) => {
                 return refuse(400, "a world request names a copy or (gate land, shared: true) the real place, never both: gate world works in copies, gate land in the shared place");
@@ -2686,11 +2813,18 @@ impl Gate {
                 _ => refuse(409, format!("{target} isn't connected to this gate serve: {NO_STUDIO}")),
             };
         };
-        let feature = if shared { "worldLand" } else { "world" };
+        let feature = if terrain.is_some() {
+            "terrain"
+        } else if shared {
+            "worldLand"
+        } else {
+            "world"
+        };
         if !s.features.iter().any(|f| f == feature) {
             return refuse(
                 409,
                 match &target {
+                    Target::Copy(copy) if terrain.is_some() => format!("the Gate plugin in copy {copy} is older than this gate and can't read or write terrain boxes: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
                     Target::Copy(copy) => format!("the Gate plugin in copy {copy} is older than this gate and can't run world jobs: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
                     _ => format!("the Gate plugin in {target}'s Studio is older than this gate and can't land world units: run `gate plugin install` on that PC and restart its Studio, then land again (`gate land --code-only` lands just the code meanwhile)"),
                 },
@@ -2726,6 +2860,7 @@ impl Gate {
                 }
             }
         }
+        let code: BTreeMap<String, String> = v.get("code").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, f)| Some((k.clone(), f.as_str()?.to_string()))).collect()).unwrap_or_default();
         let mut outgoing = BTreeMap::new();
         if let Some(b) = v.get("blobs").and_then(Value::as_object) {
             use base64::Engine;
@@ -2748,8 +2883,13 @@ impl Gate {
             world: Some(Box::new(WorldWork {
                 kind: kind.into(),
                 models: false,
-                spec: if shared { json!({"kind": kind, "units": units, "shared": true}) } else { json!({"kind": kind, "units": units}) },
+                spec: match (&terrain, shared) {
+                    (Some(t), _) => json!({"kind": kind, "units": units, "terrain": t}),
+                    (None, true) => json!({"kind": kind, "units": units, "shared": true}),
+                    (None, false) => json!({"kind": kind, "units": units}),
+                },
                 bases,
+                code,
                 outgoing,
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
@@ -2894,6 +3034,7 @@ impl Gate {
                 models: true,
                 spec: json!({"kind": "read", "models": true, "units": units}),
                 bases: BTreeMap::new(),
+                code: BTreeMap::new(),
                 outgoing: BTreeMap::new(),
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
@@ -2923,9 +3064,11 @@ impl Gate {
         Ok(id)
     }
 
-    /// `POST /gate/world/ids {session, job, unit, nodes}` (plugin, during a pull): which
+    /// `POST /gate/world/ids {session, job, unit, nodes, path?}` (plugin, during a pull): which
     /// `GateId` each instance gets (see `world::ids`). Answers `{set: [[index, id]],
-    /// refused: [[index, why]]}`, indexes into `nodes` from 0.
+    /// refused: [[index, why]]}`, indexes into `nodes` from 0. A script at a path the job's
+    /// `code` delivers is refused too (design world.md 9, "code belongs to the project"), placed
+    /// from `path`, the unit root's path in the copy (else the path the job asked for).
     fn world_ids(&mut self, body: &[u8]) -> (u16, Value) {
         let v: Value = match serde_json::from_slice(body) {
             Ok(v) => v,
@@ -2941,7 +3084,14 @@ impl Gate {
             return refuse(404, "no such world job in flight for this session");
         };
         let base = w.bases.get(&unit).cloned().unwrap_or_default();
-        let a = crate::world::ids::assign(&nodes, &base, &mut crate::world::ids::fresh_id);
+        let mut a = crate::world::ids::assign(&nodes, &base, &mut crate::world::ids::fresh_id);
+        if !w.code.is_empty() {
+            let asked = w.spec["units"].as_array().into_iter().flatten().find(|u| u["id"] == unit.as_str()).and_then(|u| u["path"].as_str());
+            if let Some(root) = v["path"].as_str().or(asked) {
+                let more: Vec<(usize, String)> = code_refusals(&nodes, root, &w.code).into_iter().filter(|(i, _)| !a.refused.iter().any(|(k, _)| k == i)).collect();
+                a.refused.extend(more);
+            }
+        }
         (200, json!({"set": a.set, "refused": a.refused}))
     }
 
@@ -2980,7 +3130,10 @@ impl Gate {
     /// `GET /gate/world/blob?job=&unit=[&session=]`: with `session` (the plugin, during the job)
     /// ours' rbxm the job carries; without (the CLI, after it) the serialization the plugin
     /// uploaded. Raw bytes.
-    pub fn world_download(&self, url: &str) -> Result<Vec<u8>, (u16, Value)> {
+    ///
+    /// A terrain job's blob is handed out once, then dropped: every `.vox` is 295 KB and the
+    /// last `HISTORY` jobs stay (a box a pull wrote is in the worktree by then).
+    pub fn world_download(&mut self, url: &str) -> Result<Vec<u8>, (u16, Value)> {
         let unit = query(url, "unit").unwrap_or_default();
         let job = query(url, "job").and_then(|j| j.parse::<u64>().ok()).unwrap_or(0);
         let missing = || refuse(404, format!("job {job} holds no unit file for {unit}"));
@@ -2990,6 +3143,9 @@ impl Gate {
                 j.world.as_ref().or(j.files.as_ref()).and_then(|w| w.outgoing.get(&unit)).cloned().ok_or_else(missing)
             }
             None => {
+                if let Some(w) = self.history.get_mut(&job).and_then(|j| j.world.as_mut()).filter(|w| w.spec["terrain"].is_object()) {
+                    return w.incoming.remove(&unit).ok_or_else(missing);
+                }
                 let j = self.find_job(job).ok_or_else(missing)?;
                 j.world.as_ref().or(j.files.as_ref()).and_then(|w| w.incoming.get(&unit)).cloned().ok_or_else(missing)
             }
@@ -3093,7 +3249,7 @@ impl Gate {
         let t = Target::Copy(id.to_string());
         self.sessions.remove(&t);
         self.test_ops.remove(id);
-        let _ = std::fs::remove_dir_all(test_objects(id));
+        let _ = std::fs::remove_dir_all(test_objects(self.serve_no, id));
         if let Some(mut j) = self.jobs.remove(&t) {
             let why = "the test place was stopped";
             j.give_up(why);
@@ -3587,7 +3743,7 @@ mod model_read_tests {
         let t = Target::Copy("c".into());
         g.sessions.insert(t.clone(), session(&t, "s1"));
         assert_eq!(g.copy_job("c"), None);
-        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new() };
+        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new(), features: vec![], serve_no: 0 };
         let job = g.queue_model_read(&snap, &[vec!["ReplicatedStorage".to_string(), "A".to_string()]]).unwrap();
         let why = g.copy_job("c").expect("a job in flight in copy c");
         assert!(why.contains(&format!(" {job} is still running in it")) && why.contains("gate copy refresh c again"), "{why}");
@@ -3642,7 +3798,7 @@ mod model_read_tests {
         let mut g = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
         let t = Target::Place(7);
         g.sessions.insert(t.clone(), session(&t, "s1"));
-        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new() };
+        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new(), features: vec![], serve_no: 0 };
         let p = |n: &str| vec!["ReplicatedStorage".to_string(), n.to_string()];
         let paths = vec![p("A"), p("B")];
         let first = g.queue_model_read(&snap, &paths).unwrap();
@@ -3772,5 +3928,21 @@ mod tests {
         assert_eq!(repo_key(&file).unwrap_err(), e, "the same failure, said the same way");
         assert_eq!(linked_clones(&file, &file).unwrap_err(), e);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pull's ids refuse a script at a path the project delivers (placed from the unit root's
+    /// path), never a non-script there or a script elsewhere.
+    #[test]
+    fn code_refusals_refuse_scripts_at_the_projects_paths_from_the_root() {
+        let n = |name: &str, class: &str, parent: i64| crate::world::ids::ScanNode { name: name.into(), class: class.into(), gid: None, parent };
+        // Plinth > Code > (Script Door, Folder Lib), Base > Script Glow
+        let nodes = [n("Plinth", "Model", -1), n("Code", "Folder", 0), n("Door", "Script", 1), n("Lib", "Folder", 1), n("Base", "Part", 0), n("Glow", "Script", 4)];
+        let code: BTreeMap<String, String> = [("Workspace.Plinth.Code.Door", "src/Door.server.luau"), ("Workspace.Plinth.Code.Lib", "src/Lib.luau")].into_iter().map(|(k, f)| (k.to_string(), f.to_string())).collect();
+        let r = code_refusals(&nodes, "Workspace.Plinth", &code);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].0, 2);
+        assert!(r[0].1.starts_with(crate::world::cli::CODE_WHY) && r[0].1.contains("src/Door.server.luau delivers Workspace.Plinth.Code.Door"), "{r:?}");
+        // the same unit moved in the copy: nothing at the project's paths
+        assert!(code_refusals(&nodes, "Workspace.Moved.Plinth", &code).is_empty());
     }
 }
