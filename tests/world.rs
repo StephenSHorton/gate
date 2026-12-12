@@ -8328,8 +8328,14 @@ fn world_assets_uploads_and_writes_assets_json() {
     let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Hut", "--owned"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "a pull can't keep copy-made meshes: {v}");
     let e = units(&v)[0]["error"].as_str().unwrap();
-    assert!(e.contains("Object MeshContent at Hut.Roof") && e.contains("gate world assets hut first"), "{e}");
+    assert!(e.starts_with("unit hut is declared, but nothing was pulled") && e.contains("Object MeshContent at Hut.Roof") && e.contains("gate world assets hut next") && !e.contains("nothing was written"), "{e}");
+    assert!(!v["warnings"].to_string().contains("declared"), "said once: {v}");
     assert!(std::fs::read_to_string(repo.join("world/units.json")).unwrap().contains(r#""id":"hut""#), "declared, so gate world assets can take it");
+    assert!(std::fs::read_to_string(repo.join(".gitattributes")).unwrap_or_default().contains("world/**/*.rbxm"), "git is set up as by any add");
+    // a pull of it did write nothing, and says so
+    let (code, p, _) = cli(&r, &repo, &["world", "pull", "hut"]);
+    let e = units(&p)[0]["error"].as_str().unwrap();
+    assert!(code == 2 && e.contains("gate world assets hut first") && e.ends_with("nothing was written"), "{p}");
     assert!(!repo.join("world/units/hut.rbxm").exists() && !repo.join("world/assets.json").exists());
 
     // no creator anywhere: the project names one (the copy can't tell the owner)

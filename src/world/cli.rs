@@ -528,7 +528,7 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         // for a gate that doesn't know the list, so this is looked at first)
         let made = unuploaded_of(r);
         if !made.is_empty() {
-            let words = unuploaded_words(&u.id, &made, target["shared"] == true, target["kind"] == "adopt");
+            let words = unuploaded_words(&u.id, &made, target["shared"] == true, adopt);
             out.push(json!({"id": u.id, "state": "refused", "unuploaded": made, "error": words}));
             continue;
         }
@@ -705,13 +705,19 @@ pub(crate) fn unuploaded_list(list: &[Value]) -> String {
 
 /// A pull's refusal of a unit holding content made in that Studio and never uploaded (the
 /// plugin's `unuploaded` list). `shared`: a pull `--from shared` or an adopt (`adopt`), where
-/// gate uploads nothing.
+/// gate uploads nothing. In a copy `adopt` is `gate world add`, which declares the unit all the
+/// same.
 fn unuploaded_words(id: &str, list: &[Value], shared: bool, adopt: bool) -> String {
     let what = unuploaded_list(list);
     if shared {
         let (verb, nothing) = if adopt { ("an adopt", "nothing was committed or stamped") } else { ("a pull", "nothing was written to your files") };
         return format!(
             "unit {id} holds meshes or images made in the shared place's Studio that aren't uploaded ({what}): {verb} would write them empty, and gate world assets uploads only in a copy. Ask who made them to upload them as assets there; {nothing}"
+        );
+    }
+    if adopt {
+        return format!(
+            "unit {id} is declared, but nothing was pulled: it holds meshes or images made in the copy that aren't uploaded ({what}), and a pull would write them empty. Run gate world assets {id} next: it uploads them, swaps in the asset ids and pulls"
         );
     }
     format!(
@@ -1046,9 +1052,10 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>, owned: 
                 warnings.push(format!("declared only: {} (build it in the copy, then gate world pull {id})", u[0]["error"].as_str().unwrap_or("")));
             } else if u[0]["state"] != "pulled" && u[0]["state"] != "unchanged" {
                 // copy-made meshes or images: declared anyway, so gate world assets can take it
+                // (its `error` says so)
                 if u[0]["unuploaded"].is_array() {
                     world.save_units(&decls)?;
-                    warnings.push(format!("{id} is declared but not pulled: run gate world assets {id} (it uploads, then pulls)"));
+                    warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
                 }
                 let code = exit_of(&u);
                 let text = units_text("add", &u, &warnings);
@@ -1848,6 +1855,8 @@ mod tests {
         assert!(shared.contains("made in the shared place's Studio") && shared.contains("Object MeshContent at Hut.Roof") && !shared.contains("Run gate world assets"), "{shared}");
         let adopt = unuploaded_words("hut", &list, true, true);
         assert!(adopt.contains("an adopt would write them empty") && adopt.contains("nothing was committed or stamped"), "{adopt}");
+        let add = unuploaded_words("hut", &list, false, true);
+        assert!(add.starts_with("unit hut is declared, but nothing was pulled") && add.contains("Run gate world assets hut next") && !add.contains("nothing was written"), "{add}");
     }
 
     /// However many units only differ in the order of children, a pull says so in one line.
