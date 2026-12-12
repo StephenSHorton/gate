@@ -111,6 +111,12 @@ do
 	TERRAIN_SLOTS[2] = { material = "Mud", variant = "", color = { 0, 1, 0 } }
 	rs = runWorld("s", 5, job({ a(held) }))
 	check(has(result(A.id), "material slot 2") and #TERRAIN_LOG == 0, "a box whose slot changed isn't pasted")
+	-- an empty slot the box uses, even one the plan says is empty: Studio can't write its voxels
+	TERRAIN_SLOTS[2] = nil
+	local empty = job({ a(held) })
+	empty.terrain.expectSlots = {}
+	rs = runWorld("s", 5, empty)
+	check(has(result(A.id), "is empty in this place") and #TERRAIN_LOG == 0, "a box using an empty slot isn't pasted: " .. tostring(result(A.id).error))
 	TERRAIN_SLOTS[2] = { material = "Grass", variant = "", color = { 0, 1, 0 } }
 
 	-- a region that isn't its .vox is taken out again

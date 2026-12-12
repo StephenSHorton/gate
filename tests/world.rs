@@ -5673,6 +5673,7 @@ fn terrain_readback_differs_is_contended() {
     assert_eq!((code, v["state"].as_str(), lstate(&v, "0_0_0").as_str()), (2, Some("done"), "contended"), "{v}");
     assert!(lerror(&v, "0_0_0").contains("8 voxel(s), in studs (0, 64, 0) to (8, 72, 8)"), "{v}");
     assert_eq!(tstamp(&w.attrs, "0_0_0"), stamp, "a contended box keeps its old stamp");
+    assert_eq!(unsettled(&w)["boxes"]["0_0_0"]["vox"].as_str(), Some(&*w.head("main:world/terrain/0_0_0.vox")), "and stays marked, so it stays pending: {v}");
     // the code landed; the box waits for a person
     let (code, v, _) = w.land(&[]);
     assert_eq!((code, v["codeAlreadyLanded"].as_bool(), lstate(&v, "0_0_0").as_str()), (2, Some(true), "refused"), "{v}");
@@ -5876,7 +5877,8 @@ fn terrain_live_repurposed_slot_refuses_boxes_using_it() {
     // main's table over it, with the person's yes; slot 20 is nobody's of gate's
     let (code, v, _) = w.land(&["--replace", "terrain:slots"]);
     assert_eq!((code, lslots(&v)["state"].as_str(), lstate(&v, "0_0_0").as_str()), (0, Some("landed"), "landed"), "{v}");
-    assert_eq!(w.wrote(), ["paste 1_0_0", "slot 3", "paste 0_0_0"]);
+    // another material goes in after the boxes
+    assert_eq!(w.wrote(), ["paste 1_0_0", "paste 0_0_0", "slot 3"]);
     assert_eq!(w.shared.lock().unwrap().terrain.slots[&20]["material"], "Sand");
 }
 
@@ -6425,16 +6427,20 @@ fn terrain_repurposed_slot_waits_for_refused_paint() {
     assert_eq!(code, 2, "{v}");
     assert!(v["warnings"].to_string().contains("voxels painted with it in terrain box 0_0_0"), "{v}");
 
-    // the paint taken back, and painted again between the plan and the write: a warning
+    // the paint taken back, and painted again between the plan and the write: the box isn't
+    // pasted, and the slot, set only after the boxes, keeps its look for that paint
     w.paint_live(|t| t.fill([0, 16, 0], [2, 18, 2], 0));
+    w.wrote();
     w.shared.lock().unwrap().before_apply.push(Box::new(|p: &mut Place| p.terrain.fill([0, 16, 0], [2, 18, 2], 24)));
     let (code, v, _) = w.land(&[]);
-    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str(), w.live_slot(24)), (2, "notApplied", "landed", snow()), "{v}");
-    assert!(v["warnings"].to_string().contains("slot 24: Ground") && v["warnings"].to_string().contains("terrain box 0_0_0 didn't land after it"), "{v}");
+    assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str(), w.live_slot(24)), (2, "notApplied", "landed", ground()), "{v}");
+    assert_eq!((lslots(&v)["state"].as_str(), w.wrote()), (Some("notApplied"), vec!["paste 1_0_0".to_string()]), "{v}");
+    assert!(lslots(&v)["error"].as_str().unwrap().contains("slot 24: not set: terrain box 0_0_0 holds voxels painted with it"), "{v}");
 
-    // paint in a box that isn't landing at all holds the slot too
+    // main's box over the paint, with the person's yes: then the slot takes the new look
     let (code, v, _) = w.land(&["--replace", "terrain:0_0_0"]);
-    assert_eq!(code, 0, "{v}");
+    assert_eq!((code, w.live_slot(24), w.wrote()), (0, snow(), vec!["paste 0_0_0".to_string(), "slot 24".into()]), "{v}");
+    // paint in a box that isn't landing at all holds the slot too
     w.paint_live(|t| t.fill([0, 16, 0], [2, 18, 2], 25));
     w.change("25 is mud", |t| {
         t.slots.insert(25, slot_of("Mud", [0.3, 0.2, 0.1]));

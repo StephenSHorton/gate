@@ -4224,8 +4224,12 @@ function TerrainBoxes.land(forSession: string, job: number, t: any, b: any, spec
 		want[s.slot] = s
 	end
 	for _, n in if type(b.uses) == "table" then b.uses else {} do
-		if not TerrainBoxes.same(TerrainBoxes.slot(t, n), want[n]) then
+		local now = TerrainBoxes.slot(t, n)
+		if not TerrainBoxes.same(now, want[n]) then
 			error(string.format("material slot %d, which the box uses, changed since gate read it; nothing of the box was written: land again", n), 0)
+		elseif now == nil then
+			-- Studio refuses to write a voxel with an empty slot's index (W8 spike)
+			error(string.format("material slot %d, which the box uses, is empty in this place; nothing of the box was written: land again (gate sets main's slots before the boxes)", n), 0)
 		end
 	end
 	if fingerprint(TerrainBoxes.read(t, b)) ~= b.expectFp then

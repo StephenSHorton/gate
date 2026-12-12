@@ -11,7 +11,8 @@
 //!   included, unless `--partial`. `--replace terrain:<range>` pastes over what is there.
 //! - **Material slots** ([`SlotPlan`]) are the whole place's, so `slots.json` lands per slot,
 //!   three ways (base: the `slots.json` the last land delivered): what only main changed is set,
-//!   before any box; what only the place changed stays (a slot repurposed there, another
+//!   before any box (one that takes another material or variant after them, like a reset);
+//!   what only the place changed stays (a slot repurposed there, another
 //!   material or variant, refuses the boxes that use it: their voxels would take its look; a
 //!   colour alone doesn't); both, to different values, is a clash. A slot only the place has is
 //!   never touched, and one main dropped is emptied last, once every box landed.
@@ -520,7 +521,8 @@ impl SlotOp {
 /// What the land does to the place's slot table, slot by slot.
 #[derive(Default)]
 struct SlotPlan {
-    /// Set before any box (`set`), and emptied after them all.
+    /// Set (`set`; before any box, or after them all when it takes another material or variant),
+    /// and emptied after them all.
     sets: Vec<SlotOp>,
     resets: Vec<SlotOp>,
     /// Slots main and the place changed differently (or that can't be told): why.
@@ -1199,10 +1201,13 @@ pub fn write(c: &Ctx, plan: Plan, stamps: &Stamps, blocked: Option<String>) -> O
             items.iter_mut().filter(|i| matches!(i.d, Decision::Paste { .. })).for_each(|i| fail(&mut i.v, "notApplied", why.clone()));
         }
         None => {
-            // slots first, in their own job: a paste writes slot indices whatever a slot holds
-            write_slots(c, &slots.sets, &mut failed, &mut did, &mut sv, &mut out);
+            // slots first, in their own job: a voxel can't be written with an empty slot's index.
+            // A slot that takes another material or variant waits until after the boxes, like a
+            // reset: live voxels of a box that then doesn't land would take its look
+            let (late, early): (Vec<SlotOp>, Vec<SlotOp>) = slots.sets.iter().cloned().partition(SlotOp::repurposes);
+            write_slots(c, &early, &mut failed, &mut did, &mut sv, &mut out);
             let mut table: BTreeMap<u8, Slot> = slots.live.iter().map(|s| (s.slot, s.clone())).collect();
-            table.extend(slots.sets.iter().filter(|o| !failed.contains_key(&o.slot)).filter_map(|o| Some((o.slot, o.set.clone()?))));
+            table.extend(early.iter().filter(|o| !failed.contains_key(&o.slot)).filter_map(|o| Some((o.slot, o.set.clone()?))));
             for i in items.iter_mut().filter(|i| matches!(i.d, Decision::Paste { .. })) {
                 if let Some((n, why)) = i.uses.iter().find_map(|n| failed.get_key_value(n)) {
                     fail(&mut i.v, "notApplied", format!("the box uses material slot {n}, which wasn't set ({why}). Nothing of this box was written; land again"));
@@ -1210,7 +1215,7 @@ pub fn write(c: &Ctx, plan: Plan, stamps: &Stamps, blocked: Option<String>) -> O
                 }
             }
             paste_all(c, &mut items, &table.into_values().collect::<Vec<_>>(), &mut out);
-            late_looks(c, stamps, &items, &slots, &failed, &mut out);
+            write_looks(c, stamps, &items, (late, &slots.warnings), &mut failed, &mut did, &mut sv, &mut out);
             // a slot main dropped goes last: until every box landed, live voxels may still use it.
             // Every box is read again right before, for paint since the plan
             let clean = out.error.is_none() && !items.iter().any(|i| unclean(i.v["state"].as_str()));
@@ -1275,23 +1280,46 @@ pub fn write(c: &Ctx, plan: Plan, stamps: &Stamps, blocked: Option<String>) -> O
     out
 }
 
-/// Warns about slots that took another look before a box that then didn't land (someone painted it
-/// after the plan): its voxels that use them changed look with the slot.
-fn late_looks(c: &Ctx, stamps: &Stamps, items: &[Item], slots: &SlotPlan, failed: &BTreeMap<u8, String>, out: &mut Outcome) {
-    let late: Vec<BoxId> = items.iter().filter(|i| i.v["state"] != "refused" && unclean(i.v["state"].as_str())).map(|i| i.b).collect();
-    let looks: BTreeMap<u8, &SlotOp> = slots.sets.iter().filter(|o| o.repurposes() && !failed.contains_key(&o.slot)).map(|o| (o.slot, o)).collect();
-    if late.is_empty() || looks.is_empty() {
+/// Sets, after the boxes, the slots that take another material or variant (`go`). Without
+/// `--replace terrain:slots` one waits while voxels painted with it that this land didn't replace
+/// are in a box gate keeps: in a box that was to land and didn't, or painted while the land ran
+/// (every box that doesn't hold main's now is read again right before). With it the look goes in
+/// anyway, with a warning naming such a box.
+#[allow(clippy::too_many_arguments)]
+fn write_looks(c: &Ctx, stamps: &Stamps, items: &[Item], (go, told): (Vec<SlotOp>, &[String]), failed: &mut BTreeMap<u8, String>, did: &mut Vec<String>, sv: &mut Value, out: &mut Outcome) {
+    if go.is_empty() {
         return;
     }
-    match painted(c, stamps, &late, &looks.keys().copied().collect()) {
-        Ok(at) => out.warnings.extend(at.iter().map(|(n, b)| {
-            format!("terrain: material {} went in, but terrain box {} didn't land after it: its voxels painted with that slot look different now. Ask who painted there, then settle the box (see its error)", looks[n].words(), b.name())
-        })),
-        Err(e) => out.warnings.push(format!(
-            "terrain: material {} went in, but not every box landed after it, and whether voxels there use the slot couldn't be read ({e}): look at terrain box(es) {} in Studio",
-            looks.values().map(|o| o.words()).collect::<Vec<_>>().join(", "),
-            late.iter().map(BoxId::name).collect::<Vec<_>>().join(", ")
-        )),
+    if let Some(e) = &out.error {
+        failed.extend(go.iter().map(|o| (o.slot, format!("not set: an earlier terrain job failed ({e}); land again"))));
+        return;
+    }
+    let forced = c.replace.slots;
+    let settled = |b: &BoxId| items.iter().any(|i| i.b == *b && matches!(i.v["state"].as_str(), Some("landed" | "alreadyThere")));
+    let read: Vec<BoxId> = owned(c, stamps).into_iter().filter(|b| !settled(b)).collect();
+    let at = match painted(c, stamps, &read, &go.iter().map(|o| o.slot).collect()) {
+        Ok(at) => at,
+        Err(e) if forced => {
+            out.warnings.push(format!("terrain: --replace terrain:slots gives slot(s) {} main's look; whether voxels this land didn't replace use them couldn't be read ({e}): look at the terrain in Studio", go.iter().map(|o| o.slot.to_string()).collect::<Vec<_>>().join(", ")));
+            BTreeMap::new()
+        }
+        Err(e) => {
+            failed.extend(go.iter().map(|o| (o.slot, format!("not set: whether voxels this land didn't replace still use it couldn't be read ({e}). Land again"))));
+            return;
+        }
+    };
+    let mut go = go;
+    if !forced {
+        go.retain(|o| !at.contains_key(&o.slot));
+        failed.extend(at.iter().map(|(n, b)| {
+            (*n, format!("not set: terrain box {} holds voxels painted with it that this land didn't replace (the box didn't land, or someone painted there while the land ran), and they would take the new look. Ask who painted them and settle the box (see its error), then land again", b.name()))
+        }));
+    }
+    write_slots(c, &go, failed, did, sv, out);
+    for o in go.iter().filter(|o| forced && !failed.contains_key(&o.slot)) {
+        if let Some(b) = at.get(&o.slot).filter(|b| !told.iter().any(|w| w.contains(&format!("slot {} main's look; voxels painted with it in terrain box {},", o.slot, b.name())))) {
+            out.warnings.push(format!("terrain: --replace terrain:slots gave material {}; voxels painted with it in terrain box {}, which this land didn't replace, changed look with it", o.words(), b.name()));
+        }
     }
 }
 
