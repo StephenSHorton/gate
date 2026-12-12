@@ -1338,8 +1338,26 @@ fn world_pull_shared(ctx: &gate::world::cli::Ctx, ids: &[String], place: Option<
             finish_err(jm, 2, format!("{id} isn't stamped in place {place}'s landed record: no land of this repo put it there, so there is nothing of it to pull. Land it, or (with the person's yes) gate world adopt {id} --shared takes over what the place holds"));
         }
     }
+    // a file that isn't what last landed holds unlanded changes the pull will replace with live
+    let world = gate::world::files::World::find(&ctx.project).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let mut ahead = vec![];
+    for id in ids {
+        let file = world.unit_file(id);
+        let blob = gate::land::git(&a.repo.here, &["hash-object", "--", &file.to_string_lossy()]).map(|b| b.trim().to_string()).unwrap_or_default();
+        let stamp = &a.rec["world"]["units"][id];
+        if stamp["blob"].as_str() != Some(blob.as_str()) {
+            let sha = stamp["sha"].as_str().unwrap_or("");
+            ahead.push(format!(
+                "{id}: the worktree's file wasn't what last landed (from {}), so its changes since are now replaced by what the shared place holds: if you meant to keep them, restore the file (git checkout -- world/units/{id}.rbxm) and pull on a branch from {} instead, then merge (gate world merge {id} on a git conflict)",
+                short(sha),
+                short(sha)
+            ));
+        }
+    }
     let lease = json!({"name": a.lease_name, "landId": a.land_id});
     let (units, mut warnings) = cli::pull_shared(ctx, place, ids, lease).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let pulled = |id: &str| units.iter().any(|u| u["id"] == id && u["state"] == "pulled");
+    warnings.extend(ahead.into_iter().filter(|w| pulled(w.split(':').next().unwrap_or(""))));
     // the record never moves: give the lease back as it was taken
     release_held_lease();
     drop(a);

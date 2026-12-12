@@ -40,8 +40,8 @@ pub const PULL_SHARED_FEATURE: &str = "pullShared";
 /// How big a unit may be before serializing it would freeze a person's Studio noticeably.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
-    /// Instances that serialize (archivable, derived subtrees left out), counted before
-    /// serializing.
+    /// Instances that serialize (archivable, derived subtrees included: they serialize too, and
+    /// `Tree::nodes` counts them), counted before serializing.
     pub instances: usize,
     /// Bytes of the serialization (known only after it).
     pub bytes: usize,

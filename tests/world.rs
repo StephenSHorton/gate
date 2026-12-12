@@ -1490,7 +1490,8 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
             r["features"] = if p.no_order { json!(["pivot"]) } else { json!(["pivot", "order"]) };
         }
         // as the plugin: over the budget's instance count a live read doesn't serialize
-        let n = scan(&p.dom, root).len() as u64;
+        // (every instance that serializes, derived subtrees too)
+        let n = subtree(&p.dom, root).len() as u64;
         if let Some(limit) = budget.and_then(|b| b["instances"].as_u64()).filter(|l| n > *l) {
             r["found"] = json!(true);
             r["path"] = json!(path_of(&p.dom, root));
@@ -7052,6 +7053,12 @@ fn world_pull_shared_live_edit_byte_equal() {
     git(&l.repo, &["commit", "-qam", "pulled"]);
     let (code, v, _) = l.pull(&["shelf"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+    assert!(!v["warnings"].to_string().contains("wasn't what last landed"), "{v}");
+    // the file is now ahead of the landed stamp: a pull over it says it replaced those changes
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(40, 50, 60)));
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert!(v["warnings"].to_string().contains("shelf: the worktree's file wasn't what last landed"), "{v}");
 }
 
 #[test]
@@ -7194,7 +7201,7 @@ fn world_live_read_shared_gives_bytes_sidecars_and_budget() {
     assert!(matches!(&got[2], LiveUnit::Found(g) if g.path == "ReplicatedStorage.Generators"), "{:?}", got[2]);
     // over the budget: not serialized
     let got = read_shared(l.r.port, 1, &units[..1], Some(Budget { instances: 1, bytes: 1 << 30 })).unwrap();
-    assert!(matches!(&got[0], LiveUnit::OverBudget { what, count: 2, limit: 1, .. } if what == "instances"), "{:?}", got[0]);
+    assert!(matches!(&got[0], LiveUnit::OverBudget { what, count: 6, limit: 1, .. } if what == "instances"), "{:?}", got[0]);
     // it read only: no ids, no marks, nothing in the record
     assert!(l.shared.lock().unwrap().unit_root("gens").is_empty());
     assert_eq!(l.record_text(), (rec, false));

@@ -4,7 +4,9 @@
 //! The CLI does the thinking (reads files, diffs, plans); serve queues a world job for the
 //! copy's plugin and moves bytes; the plugin finds units, sets ids, applies ops and serializes.
 //! Every command works in the worktree's copy: world edits reach the shared place only through
-//! `gate land`, which lands owned units (W4a, `super::land`).
+//! `gate land`, which lands owned units (W4a, `super::land`). The exceptions read the shared
+//! place under the land lease: `gate world adopt <unit> --shared` ([`adopt_shared`]) and
+//! `gate world pull <unit> --from shared` ([`pull_shared`], ids for hand-added parts only).
 
 use super::diff::{changes, plan};
 use super::files::{id_from_path, overlapping, split_path, valid_unit_id, OutRef, UnitDecl, World};

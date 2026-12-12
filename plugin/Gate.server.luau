@@ -2629,6 +2629,24 @@ local function scan(root: Instance): ({ any }, { Instance })
 	return nodes, insts
 end
 
+-- How many instances serializing `root` writes: every archivable one under archivable parents,
+-- derived subtrees included (they serialize too; the freeze budget counts them, as Rust's Tree
+-- does). Never yields.
+local function countSerialized(root: Instance): number
+	local n = 0
+	local function visit(i: Instance)
+		if not i.Archivable then
+			return
+		end
+		n += 1
+		for _, c in i:GetChildren() do
+			visit(c)
+		end
+	end
+	visit(root)
+	return n
+end
+
 -- `i` and its descendants, derived subtrees left out (as `scan` and src/world/tree.rs do: a
 -- generator's clones may carry GateIds of their templates, and must never stand in for them).
 local function eachOwnInstance(i: Instance, fn: (Instance) -> ())
@@ -3993,13 +4011,16 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		r.features = { "pivot", "order" }
 		-- the outside references the place holds now: a land stamps them, and the next one
 		-- compares (they serialize as nil, so the fingerprint can't see a person re-point one)
-		local _, insts = scan(root)
-		if budget and type(budget.instances) == "number" and #insts > budget.instances then
-			r.found = true
-			r.path = pathOf(root)
-			r.overBudget = { instances = #insts, limit = budget.instances }
-			return
+		if budget and type(budget.instances) == "number" then
+			local n = countSerialized(root)
+			if n > budget.instances then
+				r.found = true
+				r.path = pathOf(root)
+				r.overBudget = { instances = n, limit = budget.instances }
+				return
+			end
 		end
+		local _, insts = scan(root)
 		r.refs = outsideRefs(root, insts)
 		if st.live then
 			-- the joints sidecar too (a pull's first half reads them already)
