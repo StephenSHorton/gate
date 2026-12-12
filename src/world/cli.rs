@@ -233,7 +233,7 @@ pub fn copy_for(ctx: &Ctx) -> Result<String, String> {
     if let Some(c) = &ctx.copy {
         return Ok(c.clone());
     }
-    let none = "this worktree has no copy. World commands work in your copy: `gate copy new --id <card>` and `gate studio up <card>` first (or pass --copy <id>). The shared place takes world edits through gate land once it carries world (W4); until then through Coord in the shared Studio, unless the place retired Coord (`gate world coord`)";
+    let none = "this worktree has no copy. World commands work in your copy: `gate copy new --id <card>` and `gate studio up <card>` first (or pass --copy <id>). The shared place takes world edits through gate land; live edits there are only for places without a world folder and for hot-fixes the person says yes to, under Coord claims unless the place retired Coord (`gate world coord`)";
     let (Some(top), _) = crate::copies::worktree_of(&ctx.cwd) else { return Err(none.into()) };
     let reg = crate::copies::Copies::open()?.load()?;
     let norm = |p: &Path| crate::server::canonical(p).unwrap_or(p.to_path_buf()).to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
@@ -1283,7 +1283,7 @@ pub fn coord(ctx: &Ctx) -> Out {
     let mut text = if retired {
         "Coord is retired for world edits in this place: build in your copy as units, terrain boxes or service values and land them, with no Coord claims. What gate doesn't carry yet (terrain outside declared boxes, service values the project doesn't name) still goes live under Coord claims, with the person's yes, and so does a hot-fix they say yes to\n".to_string()
     } else {
-        "Coord still guards live world edits in this place: world outside units, terrain boxes and service values is edited live in the shared place under Coord claims\n".to_string()
+        "Coord still guards live world edits in this place. With a world folder (gate.world) those are only hot-fixes the person says yes to: build world in your copy as units, terrain boxes or service values and land them (what already stands in the shared place: gate world adopt <unit> --shared, with their yes). Without one, world is edited live in the shared place under Coord claims\n".to_string()
     };
     let mut v = json!({"project": ctx.project.display().to_string(), "coordRetired": retired, "exitCode": 0});
     if let Some(w) = warning {

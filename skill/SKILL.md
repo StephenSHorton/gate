@@ -254,7 +254,7 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 
 ## World edits
 
-**Check first: `gate world coord`** (or `coordRetired` in `gate world status --json`), and whether the project file has a world folder (`"gate": {"world": "world"}`). Both read only the project file. When it says Coord is retired, follow "Places that retired Coord" below instead of this section's live edits and Coord claims.
+**Check first: `gate world coord`** (or `coordRetired` in `gate world status --json`), and whether the project file has a world folder (`"gate": {"world": "world"}`). `gate world coord` reads only the project file. When it says Coord is retired, follow "Places that retired Coord" below instead of this section's live edits and Coord claims.
 
 **In a place with gate world, make no live world edits.** Every world change is a unit, a terrain box or a service value: build it in your copy, `gate world pull`, commit, merge to `main`, `gate land`. New world (an exhibit, a building, a builder script's output) is a unit from the start: `gate world add <path>` in your copy (`--owned` when code builds it). Something already in the shared place but not in git: propose taking it in, and with the person's yes for that one, `gate world adopt <unit> --shared`, or name the service value in the project file.
 
@@ -283,7 +283,7 @@ Keep those edits as small and as few as you can:
 A place retires Coord for world edits with `"gate": {"world": "world", "coordRetired": true}` in its project file (one place at a time, Test Gate first, each with the person's yes). The switch is the project's: a project serving several places (`servePlaceIds`) retires Coord in all of them. `gate world coord` says whether the place you work in has (exit 0 either way; `coordRetired` in `--json`). In a retired place:
 
 - **Take no Coord claims and make no live world edits** for anything gate carries. Every such world change is a unit, a terrain box or a service value: build it in your copy, `gate world pull`, commit, merge to `main`, `gate land`. Something not yet in a unit (an exhibit, a building) gets one: `gate world add <path>` in your copy, or, for what already stands in the shared place, `gate world adopt <unit> --shared` (with the person's yes).
-- **What gate doesn't carry yet stays live under Coord** (partial retirement): terrain outside declared boxes, service values the project doesn't name. Ask the person before such an edit, and take Coord claims for it as below.
+- **What gate doesn't carry yet stays live under Coord** (partial retirement): terrain outside declared boxes, service values the project doesn't name. Take it into git where you can (declare the box, name the value); otherwise it is a hot-fix: ask the person first, and take Coord claims for it as below.
 - **Coord stays in the place for hot-fixes:** a live fix only when the person says yes, under a Coord claim, released at once. Inside a unit or a declared terrain box, the next land merges with it (it is a person's live edit to gate).
 
 To retire Coord in a place (the lead, with the person's yes): `Coord.summary()` shows no open claims; every exhibit and building is a unit (`gate world add` in a copy, or `gate world adopt <unit> --shared`), landed; then set `coordRetired` in the project file, commit it to `main`, and tell the agents on that place's cards. `AgentTools.Coord` is not deleted.

@@ -3306,7 +3306,7 @@ impl Gate {
                 Target::Place(place)
             }
             _ => {
-                return refuse(400, "gate world works in copies only (`copy`): owned units reach the shared place through gate land; other world edits there are made in the shared Studio under Coord claims (in a place that retired Coord, see `gate world coord`, only what gate doesn't carry yet and hot-fixes)");
+                return refuse(400, "gate world works in copies only (`copy`): units, terrain boxes and service values reach the shared place through gate land; live world edits there are only for places without a world folder and for hot-fixes the person says yes to, under Coord claims unless the place retired Coord (`gate world coord`)");
             }
         };
         // gate copy refresh --paths: its copy jobs say `refresh`, and the plugin must take them
