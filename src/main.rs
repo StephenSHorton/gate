@@ -15,7 +15,10 @@ Exit codes:
   1  error: no gate serve, no Studio connected, a bad project, Studio never applied the push,
      not signed in and no API key, a failed sign-in or download, no such copy, a copy still
      open in Studio or in use (copy refresh), no slot or RAM for a hidden Studio, a Studio that failed to start
-  2  refused: push scripts refused (clash with a Studio edit) or not applied; place download
+  2  refused: push scripts refused (clash with a Studio edit) or not applied; copy refresh
+     --paths items refused (edited in the copy without --force, its references and joints to
+     outside included, not in the shared place, over the freeze budget, holding meshes or images that aren't uploaded, inside or above a
+     unit, project code) or not exact; place download
      or copy new denied for this sign-in or key (401/403/409); land refused (main moved since
      the last land, the place's record names a commit this clone lacks, another land holds
      the lease, or the place was never landed: gate land --init), a world unit clash or a
@@ -75,7 +78,8 @@ enum Cmd {
         /// when it exists. Added to the projects the last serve saved.
         #[arg(long)]
         project: Vec<PathBuf>,
-        /// Also commit everything Studio holds to this repo, branch studio/<placeId> per place.
+        /// Also commit everything Studio holds to this repo, branch studio/<placeId> per place
+        /// (scripts; landed world units too where the project says "gate": {"worldMirror": true}).
         #[arg(long)]
         mirror: Option<PathBuf>,
         /// A place to serve (repeatable). With one --project it is added to that project's
@@ -156,7 +160,9 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
         /// Land even when main doesn't contain the last land. That reverts what the last land
-        /// delivered and main lacks: only with the person's yes.
+        /// delivered and main lacks: only with the person's yes. Also lands units that hold
+        /// meshes or images made in a copy and never uploaded (they show empty; a warning says
+        /// so; gate world assets uploads them).
         #[arg(long)]
         force: bool,
         /// Land what isn't refused when some scripts were landed from history main lacks
@@ -215,7 +221,8 @@ enum Cmd {
     /// serve starts and stops (replaces jest-roblox). Build first. Needs gate serve.
     #[command(after_help = TEST_EXIT_CODES)]
     Test {
-        /// Spec files or folders (src/ or out/), or Jest path regexes. Default: every spec.
+        /// Spec files or folders (src/ or out/), or Jest path regexes. Default: every spec (with
+        /// paths or -t the tested commit is recorded as partial: only some specs ran).
         paths: Vec<String>,
         /// Only tests whose full name matches this regex (Jest's testNamePattern).
         #[arg(short = 't', long = "test-name-pattern")]
@@ -328,7 +335,10 @@ enum Cmd {
     /// View a model or place file (.rbxm, .rbxmx, .rbxl, .rbxlx) in gate-view, read-only: a
     /// window (returns at once unless --wait), or headless for agents (--shot, --shots, --info).
     /// --register makes double-click open models in it. Every flag goes to gate-view unchanged:
-    /// `gate view --help` lists them.
+    /// `gate view --help` lists them. `--copy <path> [--copy-id <id>] [--port <n>]` instead of a
+    /// file: serve reads that subtree of your copy (dotted, Workspace.Foo.Bar) into a temp .rbxm
+    /// first, writing nothing to the copy; never the shared place. A warning names meshes and
+    /// images made there and never uploaded (the picture shows them empty).
     #[command(disable_help_flag = true, disable_version_flag = true)]
     View {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
@@ -341,8 +351,9 @@ enum Cmd {
     },
     /// The place's world in git: units (parts, models) as world/units/<id>.rbxm and terrain
     /// boxes as world/terrain/<box>.vox + .rbxm, pulled from and pushed into your copy.
-    /// `gate land` merges units and terrain boxes (per voxel) into the shared place; other world
-    /// is edited live there under Coord claims.
+    /// `gate land` merges units and terrain boxes (per voxel) into the shared place. Live world
+    /// edits there are only for places without a world folder and for hot-fixes the person says
+    /// yes to, under Coord claims unless the place retired Coord (`gate world coord`).
     World {
         #[command(subcommand)]
         cmd: WorldCmd,
@@ -361,7 +372,11 @@ Exit codes:
      refused by their compare-and-swap, a push that still serializes or reads back differently
      (drift), or a merge with clashes no side was named for, no merge in progress or the unit
      not in conflict, or gate world adopt <unit>|terrain:<range> --shared with nothing to adopt
-     or refused (a range half declared, a branch without the last land, a slot clash)
+     or refused (a range half declared, a branch without the last land, a slot clash), or
+     gate world pull --from shared refused (uncommitted world files, a land holding the lease
+     past --wait, a unit no land stamped, a GateId held twice live), or a pull or adopt of a
+     unit holding meshes or images made in that Studio and not uploaded, or gate world assets with a
+     failed upload or swap, or no creator it can tell
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -408,9 +423,17 @@ enum WorldCmd {
     Pull {
         /// Unit ids, `terrain` (every declared box) or `terrain:<range>`; none: everything.
         units: Vec<String>,
-        /// Pull from the shared place (not built yet: refuses, saying what to do instead).
-        #[arg(long)]
+        /// `shared`: pull the named units from the shared place (a person's live edits) into
+        /// the worktree under the land lease, giving hand-added parts ids there; nothing is
+        /// committed or stamped. Default: your copy.
+        #[arg(long, value_name = "copy|shared")]
         from: Option<String>,
+        /// With --from shared: the place to pull from (default: the project's one servePlaceId).
+        #[arg(long)]
+        place: Option<u64>,
+        /// With --from shared: seconds to wait while a land (from any PC) holds the land lease.
+        #[arg(long, default_value_t = 900)]
+        wait: u64,
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -437,7 +460,8 @@ enum WorldCmd {
     /// landed record (land the code first) and the land lease. `terrain:<range>` takes the
     /// terrain the place holds there into git the same way (a landed box painted live since too).
     /// Only with the person's yes, per unit or range; merge the commit into main before the next
-    /// land.
+    /// land. A unit holding meshes or images made in that Studio and never uploaded is refused
+    /// (they would be empty in the file), before anything is written there.
     #[command(after_help = WORLD_EXIT_CODES)]
     Adopt {
         /// A unit id, `terrain:<range>` (undeclared boxes are declared) or `terrain` (every
@@ -453,6 +477,32 @@ enum WorldCmd {
         /// Seconds to wait while a land (from any PC) holds the place's land lease.
         #[arg(long, default_value_t = 900)]
         wait: u64,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Upload the meshes and images made in your copy (an EditableMesh or EditableImage in a
+    /// MeshContent, TextureContent, ... under the units) as Roblox assets owned by the
+    /// experience's owner, swap the asset ids in (a MeshPart stays the same instance), pull the
+    /// units and record the uploads in world/assets.json. The owner: --group/--user, else the
+    /// project file's "gate": {"assetCreator": {"group": <id>}} (or {"user": <id>}), else the
+    /// place's owner as Roblox reports it to your sign-in. Copies only. assets.json is saved
+    /// after every job, so a rerun after a failure uploads only the rest. A pull refuses units
+    /// that still hold such content (the land can't see an EditableMesh: Studio saves it empty).
+    /// An upload can't be undone: --dry-run first lists what would be uploaded and as whom.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Assets {
+        /// Unit ids; none: every declared unit.
+        units: Vec<String>,
+        /// List each mesh and image that would be uploaded, its type, and the creator (and where
+        /// the creator came from). Uploads and writes nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Upload as this group (a group-owned experience: every member's Studio can load them).
+        #[arg(long, conflicts_with = "user")]
+        group: Option<u64>,
+        /// Upload as this user (Studio must be signed in as them).
+        #[arg(long)]
+        user: Option<u64>,
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -481,11 +531,27 @@ enum WorldCmd {
         #[command(flatten)]
         common: WorldCommon,
     },
-    /// Per unit and terrain box: the worktree's file against your copy.
+    /// Per unit and terrain box: the worktree's file against your copy. --shared: per copy of
+    /// the place, its tested commit, how far behind main and landed, base age and Studio version.
     #[command(after_help = WORLD_EXIT_CODES)]
     Status {
         /// Unit ids, `terrain` (every declared box) or `terrain:<range>`; none: everything.
         units: Vec<String>,
+        /// Per copy of the project's place instead: the commit gate test last tested there, how
+        /// far it is behind main and the landed commit, how old its base is (behindSecs), and
+        /// its Studio version against the shared Studio's. Reads only; takes no unit ids.
+        #[arg(long)]
+        shared: bool,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Whether this place has retired Coord for world edits: "gate": {"coordRetired": true} in
+    /// its project file (beside "world"). Retired: build world as units, terrain boxes or
+    /// service values and land them; no Coord claims (Coord stays for a live hot-fix the person
+    /// said yes to). Not retired: live world edits in the shared place go under Coord claims.
+    /// Reads only the project file.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Coord {
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -636,10 +702,23 @@ enum CopyCmd {
     /// rewrite the copy's file from it (marker kept) and, when its Studio runs, restart it, so
     /// the first push on connect puts this worktree's branch back. World edits made only in the
     /// copy are lost (pull them first). Refused while the copy plays, runs a multiplayer test or
-    /// a push into it runs.
+    /// a push into it runs. With --paths: swap only those units or subtrees into the running
+    /// copy, read live from the shared place's Studio (no download, no restart).
     #[command(after_help = EXIT_CODES)]
     Refresh {
         id: String,
+        /// Unit ids or instance paths (comma-separated, e.g. shelf,Workspace.Map.Dock) to swap
+        /// into the running copy from the shared place as its connected Studio holds it now.
+        /// The rest of the copy is left as it is. Refused per item: a unit edited in the copy
+        /// since its last pull or push (unless --force), one the shared place doesn't hold, one
+        /// over the freeze budget, one holding meshes or images that aren't uploaded (made in the
+        /// copy: --force replaces them); and for the whole command: a path inside or above a declared
+        /// unit, overlapping items, project code, no shared Studio connected.
+        #[arg(long, value_delimiter = ',')]
+        paths: Vec<String>,
+        /// With --paths: replace units edited in the copy too.
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
@@ -1019,7 +1098,7 @@ fn main() {
         Cmd::Copy { cmd: CopyCmd::List { json, port } } => copy_list(json, port),
         Cmd::Copy { cmd: CopyCmd::Rm { id, json, port } } => copy_rm(&id, json, port),
         Cmd::Copy { cmd: CopyCmd::Prune { json, port } } => copy_prune(json, port),
-        Cmd::Copy { cmd: CopyCmd::Refresh { id, json, port } } => copy_refresh(&id, json, port),
+        Cmd::Copy { cmd: CopyCmd::Refresh { id, paths, force, json, port } } => copy_refresh(&id, &paths, force, json, port),
         Cmd::Studio { cmd: StudioCmd::Up { id, wait, wait_secs, json, port } } => studio_up(&id, wait, Duration::from_secs(wait_secs), json, port),
         Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
         Cmd::View { args } => std::process::exit(gate::view::run(args)),
@@ -1060,13 +1139,25 @@ fn world(cmd: WorldCmd) {
             Err(e) => fail(e),
         },
         WorldCmd::Add { path, id, class, owned, common } => (cli::add(&ctx(common), path, id.as_deref(), class.as_deref(), *owned), common.json),
-        WorldCmd::Pull { units, from, common } => {
-            if let Some(f) = from.as_deref().filter(|f| *f != "shared") {
-                finish_err(common.json, 1, format!("--from takes only \"shared\" (got {f:?})"));
+        WorldCmd::Pull { units, from, place, wait, common } => match from.as_deref() {
+            None | Some("copy") => {
+                if place.is_some() {
+                    finish_err(common.json, 1, "--place goes with --from shared (a copy pull reads your worktree's copy)");
+                }
+                (cli::pull(&ctx(common), units), common.json)
             }
-            (cli::pull(&ctx(common), units, from.is_some()), common.json)
-        }
+            Some("shared") => world_pull_shared(&ctx(common), units, *place, Duration::from_secs(*wait), common.json),
+            Some(f) => finish_err(common.json, 1, format!("--from takes \"copy\" or \"shared\" (got {f:?})")),
+        },
         WorldCmd::Push { units, dry_run, force, common } => (cli::push(&ctx(common), units, *dry_run, *force), common.json),
+        WorldCmd::Assets { units, dry_run, group, user, common } => {
+            let creator = group.map(gate::world::assets::Creator::Group).or(user.map(gate::world::assets::Creator::User));
+            let lookup = |place: u64| -> Result<gate::world::assets::Creator, String> {
+                let (ep, cred) = try_credential()?;
+                gate::place::owner(&ep, &cred, place)
+            };
+            (cli::assets(&ctx(common), units, creator, *dry_run, &lookup), common.json)
+        }
         WorldCmd::Adopt { unit, shared, place, wait, common } => {
             if !*shared {
                 finish_err(common.json, 1, "gate world adopt takes --shared (it adopts a unit in the shared place); in your copy, gate world add <path> adopts what is there");
@@ -1089,8 +1180,15 @@ fn world(cmd: WorldCmd) {
             };
             (merge(&ctx(common), unit, all, take, *dry_run), common.json)
         }
-        WorldCmd::Status { units, common } => (cli::status(&ctx(common), units), common.json),
+        WorldCmd::Status { units, shared: true, common } => {
+            if !units.is_empty() {
+                finish_err(common.json, 1, "gate world status --shared lists your copies of the place and takes no unit ids; run gate world status <unit> for a unit in your copy");
+            }
+            (gate::world::copies_status::status_shared(&ctx(common)), common.json)
+        }
+        WorldCmd::Status { units, shared: false, common } => (cli::status(&ctx(common), units), common.json),
         WorldCmd::Diff { args, common } => (cli::diff(&ctx(common), args), common.json),
+        WorldCmd::Coord { common } => (cli::coord(&ctx(common)), common.json),
     };
     // the copy is free for gate test --copy again (its jobs kept it between them)
     cli::release_holds();
@@ -1127,8 +1225,9 @@ struct SharedAdopt {
 
 impl SharedAdopt {
     /// Takes the repo's land lock and the place's land lease (waiting up to `wait` for another
-    /// land's) and reads the record; ends the command when there is none to stamp in.
-    fn start(ctx: &gate::world::cli::Ctx, place: Option<u64>, wait: Duration, jm: bool) -> SharedAdopt {
+    /// land's) and reads the record; ends the command when there is none to stamp in. `verb`
+    /// names the command in refusals ("adopt", "pull").
+    fn start(ctx: &gate::world::cli::Ctx, place: Option<u64>, wait: Duration, jm: bool, verb: &str) -> SharedAdopt {
         use gate::record;
         let started = Instant::now();
         let project = gate::server::canonical(&ctx.project).unwrap_or_else(|e| finish_err(jm, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", ctx.project.display())));
@@ -1167,7 +1266,7 @@ impl SharedAdopt {
                 said = true;
             }
             if started.elapsed() > wait {
-                finish_err(jm, 2, format!("a land into place {place} holds the lease {lease_name}: {who}. Adopt once it is done (--wait <seconds> waits longer)"));
+                finish_err(jm, 2, format!("a land into place {place} holds the lease {lease_name}: {who}. Run the {verb} again once it is done (--wait <seconds> waits longer)"));
             }
             std::thread::sleep(Duration::from_secs(1));
         };
@@ -1178,7 +1277,12 @@ impl SharedAdopt {
             finish_err(jm, 1, why);
         }
         let Some(rec) = raw.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).filter(Value::is_object) else {
-            finish_err(jm, 2, format!("place {place} has no landed record of this repo ({landed_name}) to stamp the adopt in: land the code first (gate land --init --code-only), then adopt"));
+            let why = if verb == "adopt" {
+                format!("place {place} has no landed record of this repo ({landed_name}) to stamp the adopt in: land the code first (gate land --init --code-only), then adopt")
+            } else {
+                format!("place {place} has no landed record of this repo ({landed_name}), so no unit of it was landed there to {verb}: a unit no land put there is taken over with gate world adopt <unit> --shared (with the person's yes)")
+            };
+            finish_err(jm, 2, why);
         };
         let rel = rel.to_string_lossy().replace('\\', "/");
         SharedAdopt { repo, _lock, rel, head: tip, place, landed_name, lease_name, land_id, raw, rec, min_gate }
@@ -1217,7 +1321,7 @@ impl SharedAdopt {
 fn world_adopt_terrain(ctx: &gate::world::cli::Ctx, range: Option<gate::world::terrain::Range>, place: Option<u64>, wait: Duration, jm: bool) -> (gate::world::cli::Out, bool) {
     use gate::world::cli::Out;
     use gate::world::terrain_adopt;
-    let a = SharedAdopt::start(ctx, place, wait, jm);
+    let a = SharedAdopt::start(ctx, place, wait, jm, "adopt");
     let world = gate::world::files::World::find(&ctx.project).unwrap_or_else(|e| finish_err(jm, 1, e));
     let name = range.map_or("terrain".to_string(), |r| format!("terrain:{}", r.text()));
     let renew = || a.renew(ctx.port);
@@ -1269,7 +1373,7 @@ fn world_adopt_terrain(ctx: &gate::world::cli::Ctx, range: Option<gate::world::t
 /// place, commit it on the current branch and stamp it in the landed record.
 fn world_adopt_shared(ctx: &gate::world::cli::Ctx, id: &str, place: Option<u64>, wait: Duration, jm: bool) -> (gate::world::cli::Out, bool) {
     use gate::world::cli::Out;
-    let a = SharedAdopt::start(ctx, place, wait, jm);
+    let a = SharedAdopt::start(ctx, place, wait, jm, "adopt");
     let (repo, place, mut rec) = (&a.repo, a.place, a.rec.clone());
     if !rec["world"]["units"][id].is_null() {
         finish_err(jm, 2, format!("{id} is already stamped in place {place}'s landed record: a land of this repo put it there, so gate land merges it; nothing to adopt"));
@@ -1292,15 +1396,77 @@ fn world_adopt_shared(ctx: &gate::world::cli::Ctx, id: &str, place: Option<u64>,
     let decl_path = u["unitPath"].as_str().map(String::from).unwrap_or_default();
     let mut refs: Vec<gate::world::files::OutRef> = serde_json::from_value(u["refs"].clone()).unwrap_or_default();
     refs.sort_by(|a, b| (&a.instance, &a.property).cmp(&(&b.instance, &b.property)));
-    let stamp = json!({"path": decl_path, "blob": blob, "fp": u["fp"], "sha": sha, "refs": refs});
+    let text = |k: &str| u[k].as_str().map(String::from);
+    let stamp = gate::world::land::Stamp { path: decl_path, blob, fp: text("fp").unwrap_or_default(), sha: sha.clone(), refs: Some(refs), settled: text("settled"), live: vec![] };
     // patched as read: everything but this stamp passes through (a newer gate's fields too)
-    gate::world::land::put_stamp(&mut rec, id, stamp.clone());
+    gate::world::land::put_stamp(&mut rec, id, &stamp);
     let terrain_warning = gate::world::land::terrain_gate_warning(place, Some(&rec), a.min_gate.as_deref());
     a.record(ctx.port, &rec, id, &sha, jm);
     warnings.push(format!("{id}'s file is now what the shared place holds; push it into your copy (gate world push {id} --force) before building on it there"));
     warnings.extend(terrain_warning);
     let text = format!("adopted {id} from place {place} ({} instances), committed {} and stamped it: the next gate land merges from it\n{}", u["instances"], short(&sha), warnings.iter().map(|w| format!("WARNING: {w}\n")).collect::<String>());
     (Out { code: 0, v: json!({"placeId": place, "unit": u, "stamp": stamp, "commit": sha, "warnings": warnings, "exitCode": 0}), text }, jm)
+}
+
+/// `gate world pull <unit...> --from shared`: under the land lease, the shared place's live
+/// units into the worktree (roadmap D15): ids for hand-added parts written there, nothing
+/// committed, the landed record left as it is. Only units a land of this repo stamped.
+fn world_pull_shared(ctx: &gate::world::cli::Ctx, ids: &[String], place: Option<u64>, wait: Duration, jm: bool) -> (gate::world::cli::Out, bool) {
+    use gate::world::cli::{self, Out};
+    if let Err((code, why)) = cli::pull_shared_check(ctx, ids) {
+        finish_err(jm, code, why);
+    }
+    let a = SharedAdopt::start(ctx, place, wait, jm, "pull");
+    let place = a.place;
+    // again: the wait for another land's lease may have been long, and the folder edited meanwhile
+    if let Err((code, why)) = cli::pull_shared_check(ctx, ids) {
+        finish_err(jm, code, why);
+    }
+    for id in ids {
+        if a.rec["world"]["units"][id].is_null() {
+            finish_err(jm, 2, format!("{id} isn't stamped in place {place}'s landed record: no land of this repo put it there, so there is nothing of it to pull. Land it, or (with the person's yes) gate world adopt {id} --shared takes over what the place holds"));
+        }
+    }
+    // a file that isn't what last landed holds unlanded changes the pull will replace with live
+    let world = gate::world::files::World::find(&ctx.project).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let mut ahead = vec![];
+    for id in ids {
+        let file = world.unit_file(id);
+        let blob = gate::land::git(&a.repo.here, &["hash-object", "--", &file.to_string_lossy()]).map(|b| b.trim().to_string()).unwrap_or_default();
+        let stamp = &a.rec["world"]["units"][id];
+        let sha = stamp["sha"].as_str().unwrap_or("");
+        // the sidecars too: what the branch holds against what landed (none of either is the same)
+        let sidecar_moved = || {
+            let g = |args: &[&str]| gate::land::git(&world.dir, args).map(|s| s.trim().to_string()).ok();
+            let commit = format!("{sha}^{{commit}}");
+            !sha.is_empty()
+                && g(&["cat-file", "-e", &commit]).is_some()
+                && ["refs", "joints"].iter().any(|k| {
+                    let at = |c: &str| g(&["rev-parse", "--verify", "--quiet", &format!("{c}:./units/{id}.{k}.json")]);
+                    at(sha) != at("HEAD")
+                })
+        };
+        if stamp["blob"].as_str() != Some(blob.as_str()) || sidecar_moved() {
+            ahead.push(format!(
+                "{id}: the worktree's files for it weren't what last landed (from {}), so their changes since are now replaced by what the shared place holds: if you meant to keep them, restore the files (git checkout -- \"world/units/{id}.*\"; delete a sidecar the pull made) and pull on a branch from {} instead, then merge (gate world merge {id} on a git conflict)",
+                short(sha),
+                short(sha)
+            ));
+        }
+    }
+    let lease = json!({"name": a.lease_name, "landId": a.land_id});
+    let (units, mut warnings) = cli::pull_shared(ctx, place, ids, lease).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let pulled = |id: &str| units.iter().any(|u| u["id"] == id && u["state"] == "pulled");
+    warnings.extend(ahead.into_iter().filter(|w| pulled(w.split(':').next().unwrap_or(""))));
+    // the record never moves: give the lease back as it was taken
+    release_held_lease();
+    drop(a);
+    let code = cli::pull_exit(&units);
+    if code == 0 && !units.iter().any(|u| u["state"] == "pulled") {
+        warnings.push("the worktree's files already hold what the shared place has".into());
+    }
+    let text = cli::pull_shared_text(&units, &warnings);
+    (Out { code, v: json!({"placeId": place, "from": "shared", "units": units, "warnings": warnings, "exitCode": code}), text }, jm)
 }
 
 fn skill_install(path: Option<PathBuf>, json_mode: bool) {
@@ -2227,7 +2393,7 @@ fn land(a: &LandArgs) {
     // 3b. World units: read and plan every one before anything is written (Stephen's 12-04
     // decision): a planned clash refuses the whole land, code included, unless --partial.
     let settle_ms = std::env::var("GATE_LAND_SETTLE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000u64);
-    let wctx = gate::world::land::LandCtx { port: a.port, place, repo: &repo, tip: &main, landed: previous.as_ref().map(|p| p.sha.as_str()), dry_run: a.dry_run, replace: replace.units.as_deref(), take: &take, settle: settle_ms as f64 / 1000.0 };
+    let wctx = gate::world::land::LandCtx { port: a.port, place, repo: &repo, tip: &main, landed: previous.as_ref().map(|p| p.sha.as_str()), dry_run: a.dry_run, replace: replace.units.as_deref(), take: &take, settle: settle_ms as f64 / 1000.0, force: a.force };
     let plan = if pending.is_empty() {
         None
     } else {
@@ -3001,6 +3167,18 @@ fn whoami(json_mode: bool) {
     std::process::exit(code);
 }
 
+/// [`credential`] without exiting: the error says how to get one.
+fn try_credential() -> Result<(gate::auth::Endpoints, gate::auth::Credential), String> {
+    let dir = gate::auth::gate_dir().ok_or("can't find your home folder (USERPROFILE/HOME isn't set)")?;
+    let store = gate::auth::SystemStore::new(&dir);
+    let ep = gate::auth::Endpoints::default();
+    let auth = gate::auth::Auth { ep: ep.clone(), store: &store, secret: gate::auth::client_secret(&env_var, config_text(&dir).as_deref()) };
+    let cred_reader = gate::auth::read_key_credential;
+    let warn = |m: &str| eprintln!("gate: {m}");
+    let cred = gate::auth::resolve(&auth, &key_lookup(&dir, &env_var, &cred_reader), &warn)?;
+    Ok((ep, cred))
+}
+
 /// The credential downloads use (sign-in, else API key), or exit 1 saying how to get one.
 fn credential(json_mode: bool) -> (gate::auth::Endpoints, gate::auth::Credential) {
     let dir = gate_home(json_mode);
@@ -3072,6 +3250,34 @@ fn copy_place(place: Option<u64>, project: Option<&Path>) -> Result<u64, String>
 
 use gate::copies::{copy_json, display_path};
 
+/// [`gate::copies::Copies::ensure_base`] against Roblox, with the base's save time (`saved`, for
+/// `behindSecs`) when it is the newest version Roblox listed. An older `--version` has none.
+fn base_for(
+    copies: &gate::copies::Copies,
+    ep: &gate::auth::Endpoints,
+    cred: &gate::auth::Credential,
+    place: u64,
+    want: Option<u64>,
+) -> Result<gate::copies::Base, gate::place::DownloadError> {
+    let seen: std::cell::RefCell<Option<gate::place::VersionInfo>> = Default::default();
+    let latest = || {
+        let v = gate::place::latest_version(ep, cred, place);
+        seen.replace(v.clone());
+        v.map(|v| v.version)
+    };
+    let download = |want: Option<u64>, tmp: &Path| {
+        gate::place::download(ep, cred, place, want, tmp).map(|d| {
+            if d.latest.is_some() {
+                seen.replace(d.latest.clone());
+            }
+            d.latest.map(|l| l.version)
+        })
+    };
+    let mut base = copies.ensure_base(place, want, &latest, &download)?;
+    base.saved = seen.into_inner().filter(|i| Some(i.version) == base.version).and_then(|i| i.create_time);
+    Ok(base)
+}
+
 fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, version: Option<u64>, tests: bool, json_mode: bool) {
     let started = Instant::now();
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
@@ -3088,9 +3294,7 @@ fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, ve
     let folder = worktree.as_deref().unwrap_or(&cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
     let (ep, cred) = credential(json_mode);
-    let latest = || gate::place::latest_version(&ep, &cred, place).map(|v| v.version);
-    let download = |want: Option<u64>, tmp: &Path| gate::place::download(&ep, &cred, place, want, tmp).map(|d| d.latest.map(|l| l.version));
-    let base = copies.ensure_base(place, version, &latest, &download).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
+    let base = base_for(&copies, &ep, &cred, place, version).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
     // The project serve pushes into the copy when its Studio first connects.
     let first_project = project.clone().or_else(|| Some(PathBuf::from("default.project.json"))).filter(|p| p.is_file()).and_then(|p| gate::server::canonical(&p).ok());
     let req = gate::copies::NewCopy { id, default_id: gate::copies::sanitize_id(&folder), place, worktree, commit, project: first_project };
@@ -3196,8 +3400,37 @@ fn copy_rm(id: &str, json_mode: bool, port: u16) {
     }
 }
 
-fn copy_refresh(id: &str, json_mode: bool, port: u16) {
+/// `gate copy refresh <id> --paths ...` (`gate::world::refresh`): no download, no restart;
+/// the source is the live shared place (roadmap D18). Exits.
+fn copy_refresh_paths(entry: &gate::copies::CopyEntry, paths: &[String], force: bool, json_mode: bool, port: u16) -> ! {
+    // the project whose world declares the units: the copy's own, else its worktree's default
+    let project = entry
+        .project
+        .clone()
+        .filter(|p| p.is_file())
+        .or_else(|| entry.worktree.as_ref().map(|w| w.join("default.project.json")).filter(|p| p.is_file()))
+        .or_else(|| Some(PathBuf::from("default.project.json")).filter(|p| p.is_file()));
+    let ask = gate::world::refresh::Ask { port, copy: &entry.id, place: entry.source_place, project, items: paths, force };
+    let out = gate::world::refresh::refresh_paths(&ask);
+    gate::world::cli::release_holds();
+    if json_mode {
+        println!("{}", out.v);
+    } else if out.code == 0 {
+        print!("{}", out.text);
+    } else {
+        eprint!("{}", out.text);
+        if !out.text.ends_with('\n') {
+            eprintln!();
+        }
+    }
+    std::process::exit(out.code);
+}
+
+fn copy_refresh(id: &str, paths: &[String], force: bool, json_mode: bool, port: u16) {
     let started = Instant::now();
+    if force && paths.is_empty() {
+        finish_err(json_mode, 1, "--force goes with --paths (it replaces units edited in the copy); a plain gate copy refresh rebuilds the whole copy anyway");
+    }
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
     let entry = match copies.get(id) {
         Ok(Some(e)) => e,
@@ -3207,14 +3440,15 @@ fn copy_refresh(id: &str, json_mode: bool, port: u16) {
     if gate::testrun::is_test(&entry) {
         finish_err(json_mode, 1, format!("{id} is a gate test place, made and removed by its run: there is nothing to refresh"));
     }
+    if !paths.is_empty() {
+        copy_refresh_paths(&entry, paths, force, json_mode, port);
+    }
     let place = entry.source_place;
     // The download first: one that fails leaves the copy and its Studio as they were.
     let (ep, cred) = credential(json_mode);
-    let latest = || gate::place::latest_version(&ep, &cred, place).map(|v| v.version);
-    let download = |want: Option<u64>, tmp: &Path| gate::place::download(&ep, &cred, place, want, tmp).map(|d| d.latest.map(|l| l.version));
-    let base = copies.ensure_base(place, None, &latest, &download).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
+    let base = base_for(&copies, &ep, &cred, place, None).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
     let ver = |v: &Value| v.as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
-    let body = json!({"id": id, "sha256": base.sha256, "version": base.version});
+    let body = json!({"id": id, "sha256": base.sha256, "version": base.version, "saved": base.saved});
     // A held Studio is stopped (up to about 10 s) and the place, tens of MB, written: more time
     // than other calls get.
     let sent = gate::http1::request(port, "POST", "/gate/copy/refresh", body.to_string().as_bytes(), gate::patience(Duration::from_secs(180)))
@@ -3242,6 +3476,9 @@ fn copy_refresh(id: &str, json_mode: bool, port: u16) {
         Err(_) => {
             let old = json!({"sha256": entry.base, "version": entry.version});
             if base.sha256 == entry.base {
+                if let Some(at) = &base.saved {
+                    let _ = copies.note_base_saved(id, &base.sha256, at);
+                }
                 json!({"id": id, "changed": false, "stopped": false, "restarted": false, "up": false, "base": old, "previousBase": old, "studioName": entry.studio_name(), "serve": false})
             } else {
                 let marked = gate::copies::Copies::marked_base(id, place, &base, gate::copies::for_tests(&entry)).unwrap_or_else(|e| finish_err(json_mode, 1, e));
@@ -3604,6 +3841,9 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         )
     };
     let copy = copy.map(|id| id.map_or_else(|| test_copy(&project), Ok).unwrap_or_else(|e| finish_err(json_mode, 1, e)));
+    // the commit this run tests, recorded on the worktree's copies when specs ran
+    let head = gate::testrun::head_of(&project);
+    let partial = !paths.is_empty() || name.is_some();
     let mut body = json!({
         "project": project.to_string_lossy(),
         "roots": filter.roots.iter().map(|r| r.join("/")).collect::<Vec<_>>(),
@@ -3680,8 +3920,13 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         }
     };
     let code = gate::testrun::exit_code(&run);
+    let tested = gate::copies::Copies::open().ok().and_then(|c| gate::testrun::record_tested(&c, &project, copy.as_deref(), head, partial, &run));
+    if let Some(e) = tested.as_ref().and_then(|t| t["error"].as_str()) {
+        eprintln!("gate: WARNING: {e}");
+    }
     if json_mode {
         let mut run = run;
+        run["tested"] = tested.unwrap_or(Value::Null);
         run["exitCode"] = json!(code);
         run["ms"] = json!(started.elapsed().as_millis() as u64);
         println!("{run}");

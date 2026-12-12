@@ -12,7 +12,7 @@
 //! - `POST /gate/studio/down {id}` -> `{id, stopped}` (stopped false: it wasn't running). Serve
 //!   kills the job at once: a plugin can't close Studio (`game:Shutdown()` lacks the
 //!   capability, S3), so there is nothing to wait for. The copy's file stays.
-//! - `POST /gate/copy/refresh {id, sha256, version}` (`gate copy refresh`, after it put the
+//! - `POST /gate/copy/refresh {id, sha256, version, saved?}` (`gate copy refresh`, after it put the
 //!   newer base in `~/.gate/bases/<placeId>/<sha256>.rbxl`) -> `{id, changed, stopped,
 //!   restarted, up, base, previousBase, pid, state, note}`: rewrites the copy's file from that
 //!   base (marker kept) and, if serve held its Studio, stops it and starts it again in one lock
@@ -23,7 +23,8 @@
 //!   409 for a `gate test` place or a base not cached.
 //! - `GET  /gate/copies` -> `{copies:[...], budget:{studios, testStudios, maxStudios, freeRamMb,
 //!   perStudioMb, measuredMb, reserveMb, fits, fitsTests, ...}}`;
-//!   each copy has `stale` (`gate copy prune` removes those).
+//!   each copy has `stale` (`gate copy prune` removes those) and `behindSecs` (seconds since its
+//!   base was saved, from `baseSaved`; null when unknown).
 //! - `POST /gate/activity {id}` (the Gate plugin in Play's server DataModel of copy `id`, every
 //!   5 s while Play runs) -> `{id, held}`: the copy is playing, so it isn't idle.
 //!
@@ -924,6 +925,12 @@ impl Studios {
     /// retry). Refused while the copy is in use ([`in_use`]) and for `gate test` places; the
     /// same base again changes nothing.
     pub fn refresh(&self, id: &str, sha256: &str, version: Option<u64>) -> Reply {
+        self.refresh_saved(id, sha256, version, None)
+    }
+
+    /// [`Studios::refresh`]; `saved`: when Roblox says that version was saved (the CLI's
+    /// `saved`), recorded as the copy's `baseSaved`.
+    pub fn refresh_saved(&self, id: &str, sha256: &str, version: Option<u64>, saved: Option<String>) -> Reply {
         let entry = match self.copies.get(id) {
             Ok(Some(e)) => e,
             Ok(None) => return err(404, format!("no copy {id}. gate copy list shows the copies there are; gate copy new makes one")),
@@ -933,11 +940,17 @@ impl Studios {
             return err(409, format!("{id} is a gate test place, made and removed by its run: there is nothing to refresh"));
         }
         let base = match self.copies.base_by_sha(entry.source_place, sha256, version) {
-            Ok(b) => b,
+            Ok(b) => crate::copies::Base { saved: saved.filter(|t| crate::auth::parse_iso(t).is_some()), ..b },
             Err(e) => return err(409, e),
         };
         let old = json!({"sha256": entry.base, "version": entry.version});
         if base.sha256 == entry.base {
+            // already on the newest save: only its save time may be new (a copy made before it was recorded)
+            if let Some(at) = &base.saved {
+                if let Err(e) = self.copies.note_base_saved(id, &base.sha256, at) {
+                    eprintln!("gate: copy {id}: couldn't record its base's save time: {e}");
+                }
+            }
             let held = self.inner().held.contains_key(id);
             return (200, json!({"id": id, "changed": false, "stopped": false, "restarted": false, "up": held, "base": old, "previousBase": old, "studioName": entry.studio_name()}));
         }
@@ -1209,6 +1222,12 @@ impl Studios {
         }
         h.first_push = Some(json!({"state": "planning"}));
         true
+    }
+
+    /// Why copy `id`'s Studio is in use (a play session, a multiplayer test), as plain `gate copy
+    /// refresh` refuses it; `None` when it isn't held or isn't in use.
+    pub fn in_use(&self, id: &str) -> Option<String> {
+        self.inner().held.get(id).and_then(in_use)
     }
 
     /// Why `gate test --copy` can't start in copy `id`'s Studio now, as an error: another
@@ -1553,7 +1572,7 @@ impl Studios {
                     Err(e) => return Some(err(400, format!("bad request: {e}"))),
                 };
                 match (v["id"].as_str(), v["sha256"].as_str()) {
-                    (Some(id), Some(sha)) => self.refresh(id, sha, v["version"].as_u64()),
+                    (Some(id), Some(sha)) => self.refresh_saved(id, sha, v["version"].as_u64(), v["saved"].as_str().map(String::from)),
                     _ => err(400, "the request names no copy id or base sha256"),
                 }
             }
@@ -1771,8 +1790,10 @@ mod tests {
         unchanged("stopping");
         st.inner().stopping = false;
         // with both cleared the refresh goes through
-        let (code, v) = st.refresh("c", &newer.sha256, Some(8));
+        let (code, v) = st.refresh_saved("c", &newer.sha256, Some(8), Some("2026-12-01T00:00:00Z".into()));
         assert_eq!((code, v["restarted"].as_bool()), (200, Some(true)), "{v}");
+        let saved = copies.get("c").unwrap().unwrap().base_saved.unwrap();
+        assert_eq!((saved.base, saved.at.as_str()), (newer.sha256.clone(), "2026-12-01T00:00:00Z"), "the refresh records the base's save time");
         drop(st);
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
     }

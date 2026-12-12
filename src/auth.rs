@@ -65,6 +65,36 @@ pub fn iso(t: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60)
 }
 
+/// `2026-12-03T21:51:00Z` (fractional seconds and a `+00:00` offset allowed, as Roblox writes
+/// `createTime`) as Unix seconds; None for anything else. The inverse of [`iso`].
+pub fn parse_iso(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> { s.get(r)?.parse().ok() };
+    let (y, m, d, hh, mm, ss) = (num(0..4)?, num(5..7)?, num(8..10)?, num(11..13)?, num(14..16)?, num(17..19)?);
+    let mut rest = &s[19..];
+    if let Some(r) = rest.strip_prefix('.') {
+        rest = r.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    if rest != "Z" && rest != "+00:00" {
+        return None;
+    }
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // civil date to days since 1970-01-01 (Howard Hinnant's algorithm)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Endpoints and the app
 
@@ -1296,5 +1326,12 @@ mod tests {
         assert_eq!(iso(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso(1_796_336_100), "2026-12-03T22:15:00Z");
         assert_eq!(iso(951_782_400), "2000-02-29T00:00:00Z");
+        for t in [0, 951_782_400, 1_796_336_100, 1_796_336_159] {
+            assert_eq!(parse_iso(&iso(t)), Some(t));
+        }
+        assert_eq!(parse_iso("2026-12-03T22:15:00.123456Z"), Some(1_796_336_100));
+        assert_eq!(parse_iso("2026-12-03T22:15:00+00:00"), Some(1_796_336_100));
+        assert_eq!(parse_iso("2026-12-03T22:15:00+02:00"), None);
+        assert_eq!(parse_iso("yesterday"), None);
     }
 }

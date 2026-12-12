@@ -159,6 +159,27 @@ pub fn overlapping<'a>(units: &'a [UnitDecl], path: &str, except: Option<&str>) 
     units.iter().filter(|u| Some(u.id.as_str()) != except).find(|u| under(path, &u.path) || under(&u.path, path))
 }
 
+/// Whether a place has retired Coord for world edits (W10, decision D16): `"gate":
+/// {"coordRetired": true}` in its project file, beside `"world"`. A git file, not a place
+/// attribute (decision D3 dropped soft claims, so nothing needs a store in the place), and a key
+/// older gates ignore. Absent or `false`: Coord claims still guard live world edits there. It
+/// counts only with a world folder (`gate.world`): units are what replace Coord. Read by
+/// `gate world coord` and `gate world status`; the skill tells agents to check it.
+/// Ok((retired, warning)).
+pub fn coord_retired(project_text: &str, label: &str) -> Result<(bool, Option<String>), String> {
+    let v: Value = serde_json::from_str(project_text).map_err(|e| format!("{label} isn't JSON: {e}"))?;
+    let flag = match v.pointer("/gate/coordRetired") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => return Err(format!("{label}: gate.coordRetired must be true or false, not {other}")),
+    };
+    let has_world = v.pointer("/gate/world").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    if flag && !has_world {
+        return Ok((false, Some(format!("{label} sets gate.coordRetired but has no world folder (gate.world), so Coord still guards live world edits here"))));
+    }
+    Ok((flag, None))
+}
+
 impl World {
     /// The world of `project_file` (`gate.world`). The error says how to add one.
     pub fn find(project_file: &Path) -> Result<World, String> {
@@ -361,6 +382,23 @@ fn textconv_exe() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coord_retired_reads_the_project_switch() {
+        let p = |t: &str| coord_retired(t, "p.json");
+        // absent, null or false: Coord still guards live world edits
+        assert_eq!(p(r#"{"gate":{"world":"world"}}"#), Ok((false, None)));
+        assert_eq!(p(r#"{"name":"x"}"#), Ok((false, None)));
+        assert_eq!(p(r#"{"gate":{"world":"world","coordRetired":false}}"#), Ok((false, None)));
+        assert_eq!(p(r#"{"gate":{"world":"world","coordRetired":null}}"#), Ok((false, None)));
+        assert_eq!(p(r#"{"gate":{"world":"world","coordRetired":true}}"#), Ok((true, None)));
+        // set without a world folder: not retired, and a warning says why
+        let (r, w) = p(r#"{"gate":{"coordRetired":true}}"#).unwrap();
+        assert!(!r && w.unwrap().contains("no world folder"));
+        // anything but a bool is an error naming the key
+        assert!(p(r#"{"gate":{"world":"world","coordRetired":"yes"}}"#).unwrap_err().contains("gate.coordRetired must be true or false"));
+        assert!(p("not json").is_err());
+    }
 
     #[test]
     fn ids_paths_and_nesting() {

@@ -14,7 +14,7 @@
 //! [`Tree::pruned`] (which every diff, plan and compare-and-swap reads) and of the textconv
 //! dump's lines (one collapsed line instead).
 
-use super::rbxm::{self, PropChunk};
+use super::rbxm::{self, LocalContent, PropChunk};
 use super::{GATE_ID, GATE_UNIT};
 use rbx_dom_weak::types::{CFrame, Ref, Variant, Vector3};
 use rbx_reflection::{PropertyKind, PropertySerialization, ReflectionDatabase};
@@ -30,15 +30,16 @@ pub fn derived_root(parent_class: &str, class: &str) -> bool {
     DERIVED.iter().any(|(p, c)| *p == parent_class && *c == class)
 }
 
-/// Properties of a `Model` (and its subclasses) the engine keeps for itself: the mesh it draws a
-/// far model with, and where that mesh is. No plugin can read or set them, `ModelMeshCFrame` adds
-/// up every `PivotTo` the model ever had, and the rest is rebuilt from the parts, so they are no
-/// one's edit: merges, plans and change lists leave them out. [`Tree::fingerprint`] (which lands
-/// stamp) keeps them; [`Tree::same_content`] doesn't.
-pub const CACHES: &[&str] = &["ModelMeshCFrame", "ModelMeshData", "ModelMeshSize", "SlimHash", "SlimNormalizationData"];
+/// Properties the engine keeps for itself, which no person or plugin can read or set. Of a `Model`
+/// (and its subclasses): the mesh it draws a far model with, and where that mesh is
+/// (`ModelMeshCFrame` adds up every `PivotTo` the model ever had, the rest is rebuilt from the
+/// parts). Of a union (`PartOperation` and its subclasses): `OffCentered`, which Studio computes
+/// again when it opens a place. So they are no one's edit: merges, plans and change lists leave
+/// them out. [`Tree::fingerprint`] (which lands stamp) keeps them; [`Tree::same_content`] doesn't.
+pub const CACHES: &[&str] = &["ModelMeshCFrame", "ModelMeshData", "ModelMeshSize", "OffCentered", "SlimHash", "SlimNormalizationData"];
 
-/// Whether a property is one of the engine's [`CACHES`] (no other class has properties of these
-/// names).
+/// Whether a property is one of the engine's [`CACHES`] (no class but those named there has
+/// properties of these names).
 pub fn is_cache(prop: &str) -> bool {
     CACHES.contains(&prop)
 }
@@ -80,11 +81,45 @@ pub struct Tree {
     /// The unit hash (`rbxm` module doc).
     pub hash: String,
     pub bytes: usize,
+    /// `Content` values that aren't uploaded assets (kind Object or Opaque: an `EditableMesh`,
+    /// an `EditableImage`, a `CreateDataModelContentAsync` handle), read from the raw chunks.
+    /// Another Studio can't load them: `gate land` refuses a unit holding any (design world.md 9,
+    /// 10; `gate world assets` uploads them in the copy first).
+    pub local_content: Vec<LocalContent>,
+    /// Asset ids in properties left out of `props` because another instance of the class holds
+    /// local content there (`hidden` in [`Tree::read`]): still part of [`Tree::asset_ids`].
+    hidden_asset_ids: BTreeSet<u64>,
     refs: HashMap<Ref, usize>,
 }
 
 pub fn db() -> &'static ReflectionDatabase<'static> {
     rbx_reflection_database::get().expect("the built-in reflection database loads")
+}
+
+/// `Opaque MeshContent at Harbor.Crane, Object TextureContent at ...` (ten at most).
+pub fn local_words(list: &[LocalContent]) -> String {
+    let mut words: Vec<String> = list.iter().take(10).map(|c| format!("{} {} at {}", rbxm::content_kind_name(c.kind), c.prop, c.path)).collect();
+    if list.len() > 10 {
+        words.push(format!("and {} more", list.len() - 10));
+    }
+    words.join(", ")
+}
+
+/// The asset id in a content string: `rbxassetid://123`, `https://www.roblox.com/asset/?id=123`
+/// (any host, `id=` query). Local files (`rbxasset://`) and anything else: none.
+pub fn asset_id_of(s: &str) -> Option<u64> {
+    let t = s.trim();
+    let lower = t.to_ascii_lowercase();
+    let digits = if let Some(rest) = lower.strip_prefix("rbxassetid://") {
+        rest
+    } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        let q = lower.split_once('?')?.1;
+        q.split('&').find_map(|kv| kv.strip_prefix("id="))?
+    } else {
+        return None;
+    };
+    let d: String = digits.chars().take_while(|c| c.is_ascii_digit()).collect();
+    d.parse().ok().filter(|n| *n != 0)
 }
 
 /// The canonical names a serialized property name `prop` of `class` may be decoded under.
@@ -119,7 +154,15 @@ impl Tree {
         let chunks = rbxm::read(b)?;
         let hash = chunks.hash();
         let prop_chunks = chunks.props()?;
-        let dom = rbx_binary::from_reader(b).map_err(|e| format!("the rbxm didn't decode: {e}"))?;
+        let local_content = chunks.local_content()?;
+        // Object/Opaque content (rbx_binary refuses Opaque and panics on an Object it has no
+        // entry for): decoded from a copy that holds None there, and those properties compared
+        // by their chunk's bytes instead (`hidden`, below)
+        let dom = match chunks.decodable() {
+            Some(d) => rbx_binary::from_reader(&d[..]).map_err(|e| format!("the rbxm didn't decode: {e} (it holds content that isn't uploaded: {})", local_words(&local_content)))?,
+            None => rbx_binary::from_reader(b).map_err(|e| format!("the rbxm didn't decode: {e}"))?,
+        };
+        let hidden: BTreeSet<(String, String)> = local_content.iter().map(|c| (c.class.clone(), c.prop.clone())).collect();
         let tops = dom.root().children().to_vec();
         if tops.len() != 1 {
             return Err(format!("a unit file holds exactly one instance at the top (its root); this one holds {}", tops.len()));
@@ -127,6 +170,7 @@ impl Tree {
         let mut nodes: Vec<Node> = vec![];
         let mut refs = HashMap::new();
         let mut keys: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut hidden_asset_ids = BTreeSet::new();
         // depth-first, parents before children, children in order
         let mut stack: Vec<(Ref, Option<usize>)> = vec![(tops[0], None)];
         while let Some((r, parent)) = stack.pop() {
@@ -138,6 +182,13 @@ impl Tree {
             let derived = parent.is_some_and(|p| nodes[p].derived || derived_root(&nodes[p].class, &class));
             let mut node = Node { gid: None, name: inst.name.clone(), class, parent, children: vec![], props: BTreeMap::new(), attrs: BTreeMap::new(), tags: vec![], derived };
             for (key, v) in &inst.properties {
+                if hidden.iter().any(|(c, p)| *c == node.class && canonical_names(c, p).iter().any(|n| n == key.as_str())) {
+                    // the instance's own local content decoded as None; another's asset id stays known
+                    if let (false, Variant::Content(c)) = (derived, v) {
+                        hidden_asset_ids.extend(c.as_uri().and_then(asset_id_of));
+                    }
+                    continue;
+                }
                 k.insert(key.to_string());
                 match (key.as_str(), v) {
                     ("Attributes", Variant::Attributes(a)) => {
@@ -182,7 +233,7 @@ impl Tree {
             })
             .map(|c| Opaque { class: c.class, prop: c.prop, ty: c.ty, sha: c.sha })
             .collect();
-        Ok(Tree { nodes, opaque, hash, bytes: b.len(), refs })
+        Ok(Tree { nodes, opaque, hash, bytes: b.len(), local_content, hidden_asset_ids, refs })
     }
 
     /// The node a decoded `Ref` value points at, if it is in this unit.
@@ -274,7 +325,7 @@ impl Tree {
         let outside: BTreeSet<&str> = self.nodes.iter().filter(|n| !n.derived).map(|n| n.class.as_str()).collect();
         let opaque = self.opaque.iter().filter(|o| outside.contains(o.class.as_str())).cloned().collect();
         let refs = self.refs.iter().filter_map(|(r, i)| map.get(i).map(|j| (*r, *j))).collect();
-        Tree { nodes, opaque, hash: self.fingerprint(), bytes: self.bytes, refs }
+        Tree { nodes, opaque, hash: self.fingerprint(), bytes: self.bytes, local_content: self.local_content.clone(), hidden_asset_ids: self.hidden_asset_ids.clone(), refs }
     }
 
     /// The unit's fingerprint: sha256 over every instance outside derived subtrees (path, class,
@@ -286,8 +337,30 @@ impl Tree {
         self.digest(true, false)
     }
 
+    /// The [`fingerprint`](Tree::fingerprint) without the engine's [`CACHES`] and without the order
+    /// of siblings (Studio lists a Team Create place's children in another order after it is
+    /// opened again): what a land's stamp keeps of the settled unit (`Stamp::settled`), so the
+    /// world mirror knows it again.
+    pub fn content_fp(&self) -> String {
+        let mut blocks: Vec<String> = self.blocks(false, false).into_iter().map(|(_, b)| b).collect();
+        blocks.sort();
+        self.hash_blocks(blocks, false)
+    }
+
+    /// The same unit without gate's marks (`GateUnit`, `GateId`s): to compare one gate never
+    /// marked with one it did.
+    pub fn unmarked(&self) -> Tree {
+        let mut t = self.clone();
+        for n in t.nodes.iter_mut() {
+            n.gid = None;
+            n.attrs.remove(GATE_ID);
+            n.attrs.remove(GATE_UNIT);
+            n.tags.retain(|x| x != GATE_UNIT);
+        }
+        t
+    }
+
     /// Whether two units hold the same: as the fingerprints say, the engine's [`CACHES`] aside.
-    /// (Never stored: stamps hold fingerprints.)
     pub fn same_content(&self, other: &Tree) -> bool {
         self.digest(false, false) == other.digest(false, false)
     }
@@ -315,42 +388,76 @@ impl Tree {
             })
     }
 
+    /// [`same_content_settled`](Tree::same_content_settled), siblings in another order being the
+    /// same too. Siblings alike but for a settled CFrame and without a `GateId` pair in the order
+    /// they come.
+    pub fn same_content_any_order(&self, other: &Tree) -> bool {
+        let sorted = |t: &Tree| {
+            let mut b = t.blocks(false, true);
+            b.sort_by(|x, y| (&x.1, x.0).cmp(&(&y.1, y.0)));
+            b
+        };
+        let (a, b) = (sorted(self), sorted(other));
+        a.len() == b.len() && self.opaque_lines(false) == other.opaque_lines(false) && a.iter().zip(&b).all(|(x, y)| x.1 == y.1 && self.settled_alike(&self.nodes[x.0], other, &other.nodes[y.0]))
+    }
+
+    /// Whether every settled CFrame of `a` is `b`'s, a hair aside.
+    fn settled_alike(&self, a: &Node, other: &Tree, b: &Node) -> bool {
+        a.props.iter().filter(|(k, _)| SETTLED_CFRAMES.contains(&k.as_str())).all(|(k, v)| same_value_settled(k, Some(v), self, b.props.get(k), other))
+    }
+
+    /// Each node outside derived subtrees in words, with its parent's id: what
+    /// [`content_fp`](Tree::content_fp) and [`digest`](Tree::digest) hash (`settle` as there).
+    fn blocks(&self, caches: bool, settle: bool) -> Vec<(usize, String)> {
+        let parent = |n: &Node| n.parent.and_then(|p| self.nodes[p].gid.clone());
+        (0..self.nodes.len()).filter(|i| !self.nodes[*i].derived).map(|i| (i, format!("in {:?}\n{}", parent(&self.nodes[i]), self.node_lines(i, caches, settle)))).collect()
+    }
+
+    fn node_lines(&self, i: usize, caches: bool, settle: bool) -> String {
+        use std::fmt::Write;
+        let n = &self.nodes[i];
+        let value = |v: &Variant| match v {
+            Variant::Ref(r) => format!("ref {:?}", self.ref_key(r)),
+            // a font's cached face is the engine's too (as in `same_value`): filled in once it loads
+            Variant::Font(f) if !caches => format!("font {:?} {:?} {:?}", f.family, f.weight, f.style),
+            other => format!("{other:?}"),
+        };
+        let mut out = format!("node {:?} {:?} {:?}\n", self.path(i), n.class, n.gid);
+        for (k, v) in n.props.iter().filter(|(k, _)| caches || !is_cache(k)) {
+            if settle && SETTLED_CFRAMES.contains(&k.as_str()) && matches!(v, Variant::CFrame(_) | Variant::OptionalCFrame(Some(_))) {
+                let _ = writeln!(out, "p {k:?} settled");
+                continue;
+            }
+            let _ = writeln!(out, "p {k:?} {}", value(v));
+        }
+        for (k, v) in &n.attrs {
+            let _ = writeln!(out, "a {k:?} {}", value(v));
+        }
+        let _ = writeln!(out, "t {:?}", n.tags);
+        out
+    }
+
+    /// The properties rbx_dom can't decode, by class.
+    fn opaque_lines(&self, caches: bool) -> String {
+        let outside: BTreeSet<&str> = self.nodes.iter().filter(|n| !n.derived).map(|n| n.class.as_str()).collect();
+        self.opaque.iter().filter(|o| outside.contains(o.class.as_str()) && (caches || !is_cache(&o.prop))).map(|o| format!("o {:?} {:?} {} {}\n", o.class, o.prop, o.ty, o.sha)).collect()
+    }
+
+    fn hash_blocks(&self, blocks: impl IntoIterator<Item = String>, caches: bool) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for b in blocks {
+            h.update(b.as_bytes());
+        }
+        h.update(self.opaque_lines(caches).as_bytes());
+        super::rbxm::hex(&h.finalize())
+    }
+
     /// The hash behind [`fingerprint`](Tree::fingerprint), with or without the [`CACHES`]. With
     /// `settle`, a [`SETTLED_CFRAMES`] property holding a CFrame is in it by its name only, for
     /// [`same_content_settled`](Tree::same_content_settled) to compare its value with tolerance.
     fn digest(&self, caches: bool, settle: bool) -> String {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        let mut line = |s: String| {
-            h.update(s.as_bytes());
-            h.update(b"\n");
-        };
-        let value = |v: &Variant| match v {
-            Variant::Ref(r) => format!("ref {:?}", self.ref_key(r)),
-            other => format!("{other:?}"),
-        };
-        for (i, n) in self.nodes.iter().enumerate() {
-            if n.derived {
-                continue;
-            }
-            line(format!("node {:?} {:?} {:?}", self.path(i), n.class, n.gid));
-            for (k, v) in n.props.iter().filter(|(k, _)| caches || !is_cache(k)) {
-                if settle && SETTLED_CFRAMES.contains(&k.as_str()) && matches!(v, Variant::CFrame(_) | Variant::OptionalCFrame(Some(_))) {
-                    line(format!("p {k:?} settled"));
-                    continue;
-                }
-                line(format!("p {k:?} {}", value(v)));
-            }
-            for (k, v) in &n.attrs {
-                line(format!("a {k:?} {}", value(v)));
-            }
-            line(format!("t {:?}", n.tags));
-        }
-        let outside: BTreeSet<&str> = self.nodes.iter().filter(|n| !n.derived).map(|n| n.class.as_str()).collect();
-        for o in self.opaque.iter().filter(|o| outside.contains(o.class.as_str()) && (caches || !is_cache(&o.prop))) {
-            line(format!("o {:?} {:?} {} {}", o.class, o.prop, o.ty, o.sha));
-        }
-        super::rbxm::hex(&h.finalize())
+        self.hash_blocks((0..self.nodes.len()).filter(|i| !self.nodes[*i].derived).map(|i| self.node_lines(i, caches, settle)), caches)
     }
 
     /// `Root.Child.Grandchild` (names from the root down).
@@ -363,6 +470,25 @@ impl Tree {
         }
         parts.reverse();
         parts.join(".")
+    }
+
+    /// Every asset id the unit's properties name (`Content` URIs and `ContentId`/string values
+    /// such as `MeshId`, `TextureID`), derived subtrees left out: what a land checks against the
+    /// live unit, the last land's file and `assets.json` (design world.md 9).
+    pub fn asset_ids(&self) -> BTreeSet<u64> {
+        let mut out = self.hidden_asset_ids.clone();
+        for n in self.nodes.iter().filter(|n| !n.derived) {
+            for v in n.props.values() {
+                let s = match v {
+                    Variant::Content(c) => c.as_uri(),
+                    Variant::ContentId(c) => Some(c.as_str()),
+                    Variant::String(s) => Some(s.as_str()),
+                    _ => None,
+                };
+                out.extend(s.and_then(asset_id_of));
+            }
+        }
+        out
     }
 
     /// The root's `GateUnit` attribute.
@@ -426,7 +552,7 @@ pub fn same_value_settled(key: &str, a: Option<&Variant>, ta: &Tree, b: Option<&
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::world::diff::changes;
     use rbx_dom_weak::types::{Attributes, Matrix3};
@@ -486,6 +612,54 @@ mod tests {
         // a real edit still shows
         let d = Tree::read(&unit_with(3, 0.0, 8.0, true)).unwrap();
         assert_ne!(a.fingerprint(), d.fingerprint());
+    }
+
+    /// `OffCentered` of a union (seen live 2026-12-12: an untouched copy read it false where the
+    /// file says true) is the engine's: no change anywhere, but in the fingerprint a land stamps.
+    #[test]
+    fn a_unions_off_centered_is_no_change() {
+        // only unions have a property of that name, and no plugin can read or write it
+        let holders: Vec<&str> = db().classes.values().filter(|c| c.properties.contains_key("OffCentered")).map(|c| c.name).collect();
+        assert_eq!(holders, ["PartOperation"]);
+        assert_eq!(crate::world::value::settable("UnionOperation", "OffCentered"), None);
+        let unit = |off: bool, locked: bool| {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let id = |g: &str| Variant::Attributes(Attributes::new().with("GateId", Variant::String(g.into())));
+            let root = dom.insert(dom.root_ref(), InstanceBuilder::new("Model").with_name("Hut").with_property("Attributes", id("h")));
+            dom.insert(root, InstanceBuilder::new("UnionOperation").with_name("Arch").with_property("Attributes", id("a")).with_property("OffCentered", off).with_property("Locked", locked));
+            let mut b = vec![];
+            rbx_binary::to_writer(&mut b, &dom, &[root]).unwrap();
+            Tree::read(&b).unwrap()
+        };
+        let (file, copy) = (unit(true, false), unit(false, false));
+        assert_eq!((file.nodes[1].props.get("OffCentered"), copy.nodes[1].props.get("OffCentered")), (Some(&Variant::Bool(true)), Some(&Variant::Bool(false))));
+        assert_ne!(file.fingerprint(), copy.fingerprint(), "what older gates stamped still matches");
+        assert!(changes(&file.pruned(), &copy.pruned()).is_empty(), "{:?}", changes(&file.pruned(), &copy.pruned()));
+        assert!(file.same_content(&copy) && file.same_content_any_order(&copy) && file.content_fp() == copy.content_fp());
+        assert_eq!(crate::world::diff::plan(&copy.pruned(), &file.pruned()), Default::default());
+        assert_eq!(changes(&file.pruned(), &unit(false, true).pruned()).len(), 1, "a real change still shows");
+    }
+
+    /// Every Gym exhibit with a label read as changed in a fresh copy (live, 2026-12-12): the
+    /// change list left the font's cached face out, the content compare didn't.
+    #[test]
+    fn a_fonts_cached_face_is_no_change() {
+        let label = |face: Option<&str>, family: &str| {
+            let font = rbx_types::Font { family: family.into(), weight: rbx_types::FontWeight::Bold, style: rbx_types::FontStyle::Normal, cached_face_id: face.map(String::from) };
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let gid = Variant::Attributes(Attributes::new().with("GateId", Variant::String("t".into())));
+            let l = dom.insert(dom.root_ref(), InstanceBuilder::new("TextLabel").with_name("Title").with_property("Attributes", gid).with_property("FontFace", Variant::Font(font)));
+            let mut b = vec![];
+            rbx_binary::to_writer(&mut b, &dom, &[l]).unwrap();
+            Tree::read(&b).unwrap()
+        };
+        let sans = "rbxasset://fonts/families/BuilderSans.json";
+        let (file, copy) = (label(None, sans), label(Some("rbxasset://fonts/BuilderSans-Bold.otf"), sans));
+        assert_ne!(file.fingerprint(), copy.fingerprint(), "what older gates stamped still matches");
+        assert!(changes(&file.pruned(), &copy.pruned()).is_empty());
+        assert!(file.same_content(&copy) && file.same_content_settled(&copy) && file.same_content_any_order(&copy) && file.content_fp() == copy.content_fp());
+        let other = label(None, "rbxasset://fonts/families/Arial.json");
+        assert!(!file.same_content(&other) && file.content_fp() != other.content_fp());
     }
 
     #[test]
@@ -611,5 +785,71 @@ mod tests {
             let found: Vec<String> = db().classes.values().filter_map(|c| c.properties.get(prop).map(|p| format!("{}.{prop} {:?}", c.name, p.data_type))).collect();
             assert!(!found.is_empty() && found.iter().all(|f| f.contains("CFrame")), "{prop}: {found:?}");
         }
+    }
+
+    /// A hut unit: a MeshPart `Roof` whose MeshContent is None (where Studio's file would hold an
+    /// EditableMesh's Object or a handle's Opaque kind) and a MeshPart `Door` with an asset id.
+    pub(crate) fn mesh_unit() -> Vec<u8> {
+        use rbx_dom_weak::types::Content;
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let hut = dom.insert(root, InstanceBuilder::new("Model").with_name("Hut").with_property("Attributes", Attributes::new().with(GATE_ID, "hut").with(GATE_UNIT, "hut")));
+        dom.insert(hut, InstanceBuilder::new("MeshPart").with_name("Roof").with_property("Attributes", Attributes::new().with(GATE_ID, "roof")).with_property("MeshContent", Content::none()));
+        dom.insert(hut, InstanceBuilder::new("MeshPart").with_name("Door").with_property("Attributes", Attributes::new().with(GATE_ID, "door")).with_property("MeshContent", Content::from_uri("rbxassetid://4242")));
+        let mut out = vec![];
+        rbx_binary::to_writer(&mut out, &dom, &[hut]).unwrap();
+        out
+    }
+
+    /// Copy-made meshes Studio generates (a ProceduralModel's GeneratedFolder) aren't content
+    /// that must be uploaded: every Studio generates them again.
+    #[test]
+    fn generated_mesh_content_needs_no_upload() {
+        use rbx_dom_weak::types::Content;
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let fence = dom.insert(dom.root_ref(), InstanceBuilder::new("ProceduralModel").with_name("Fence"));
+        let made = dom.insert(fence, InstanceBuilder::new("GeneratedFolder").with_name("Generated"));
+        dom.insert(made, InstanceBuilder::new("MeshPart").with_name("Post").with_property("MeshContent", Content::none()));
+        dom.insert(fence, InstanceBuilder::new("MeshPart").with_name("Gate").with_property("MeshContent", Content::none()));
+        let mut b = vec![];
+        rbx_binary::to_writer(&mut b, &dom, &[fence]).unwrap();
+        let c = rbxm::read(&b).unwrap();
+        let mut found: Vec<Vec<String>> = (0..2).map(|i| rbxm::read(&c.with_content_kind_for_tests("MeshPart", "MeshContent", i, 3)).unwrap().local_content().unwrap().into_iter().map(|l| l.path).collect()).collect();
+        found.sort();
+        assert_eq!(found, [vec![], vec!["Fence.Gate".to_string()]]);
+    }
+
+    /// [`mesh_unit`] with the Roof's MeshContent of `kind` (2 Object, 3 Opaque).
+    pub(crate) fn mesh_unit_with(kind: i32) -> Vec<u8> {
+        let b = mesh_unit();
+        let c = rbxm::read(&b).unwrap();
+        // the Roof's place among the file's MeshParts: the one whose None becomes `kind`
+        (0..2).map(|i| c.with_content_kind_for_tests("MeshPart", "MeshContent", i, kind)).find(|x| rbxm::read(x).unwrap().local_content().unwrap().iter().any(|l| l.path == "Hut.Roof")).expect("the Roof is one of two MeshParts")
+    }
+
+    #[test]
+    fn local_mesh_content_is_found_and_the_unit_still_reads() {
+        let plain = Tree::read(&mesh_unit()).unwrap();
+        assert!(plain.local_content.is_empty());
+        assert_eq!(plain.asset_ids(), [4242].into_iter().collect());
+        for (kind, name) in [(3, "Opaque"), (2, "Object"), (7, "Opaque")] {
+            let b = mesh_unit_with(kind);
+            let t = Tree::read(&b).unwrap_or_else(|e| panic!("kind {kind}: {e}"));
+            assert_eq!(t.local_content.len(), 1, "kind {kind}: {:?}", t.local_content);
+            let l = &t.local_content[0];
+            assert_eq!((l.path.as_str(), l.class.as_str(), l.prop.as_str(), rbxm::content_kind_name(l.kind)), ("Hut.Roof", "MeshPart", "MeshContent", name));
+            assert_eq!(local_words(&t.local_content), format!("{name} MeshContent at Hut.Roof"));
+            // the hash is over the real bytes; the Door's asset id still reads when the Roof's
+            // local content hides MeshContent from the decoded values (then the chunk is compared
+            // by its bytes), so a land's new-asset-id warning still sees it
+            assert_ne!(t.hash, plain.hash);
+            assert!(t.opaque.iter().any(|o| o.class == "MeshPart" && o.prop == "MeshContent"), "{:?}", t.opaque);
+            assert!(t.nodes.iter().all(|n| !n.props.contains_key("MeshContent")), "MeshContent isn't in the decoded values");
+            assert_eq!(t.asset_ids(), [4242].into_iter().collect(), "kind {kind}: the Door's asset id");
+        }
+        assert_eq!(asset_id_of("rbxassetid://12"), Some(12));
+        assert_eq!(asset_id_of("https://www.roblox.com/asset/?id=34&x=1"), Some(34));
+        assert_eq!(asset_id_of("rbxasset://textures/a.png"), None);
+        assert_eq!(asset_id_of("rbxassetid://0"), None);
     }
 }

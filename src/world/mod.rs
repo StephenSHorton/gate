@@ -13,9 +13,14 @@
 //! - `diff`: what changed between two trees, and the op plan that makes a copy's unit match a
 //!   file.
 //! - `cli`: `gate world ...`.
+//! - `assets`: `world/assets.json`, the creator setting and upload words (`gate world assets`,
+//!   W9-assets route A; the land's assets checks are in `land`).
 //! - `gitmerge`: `gate world merge <unit>`: a git conflict on a unit file resolved in the copy
 //!   (design 4.4), with `merge`'s exact mode.
 //! - `merge`: the three-way merge a land plans per unit (base, ours, live; W4).
+//! - `live`: live reads of units in the real shared place (settled bytes and sidecars), the
+//!   base `pull --from shared`, the world mirror and `copy refresh --paths` build on.
+//! - `refresh`: `gate copy refresh --paths`, live shared units swapped into a running copy.
 //! - `land`: units landed into the shared place by `gate land` (W4a whole, W4 merged).
 //! - `terrain`: terrain boxes in git (`world/terrain/`, the `.vox` layout, slots, textconv; W7).
 //! - `terrain_cli`: `gate world add terrain:<range>` and the terrain half of pull, push, status
@@ -26,14 +31,19 @@
 //!
 //! gate never writes an rbxm from Rust: the bytes in git are the bytes Studio serialized.
 
+pub mod assets;
 pub mod cli;
+pub mod copies_status;
 pub mod diff;
 pub mod files;
 pub mod gitmerge;
 pub mod ids;
 pub mod land;
+pub mod live;
 pub mod merge;
+pub mod mirror;
 pub mod rbxm;
+pub mod refresh;
 pub mod terrain;
 pub mod terrain_adopt;
 pub mod terrain_cli;

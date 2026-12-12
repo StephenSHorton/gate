@@ -44,8 +44,8 @@
 //!   result reaches the stamp, which `~written` was taken before.
 //! - **Derived subtrees** (`GeneratedFolder` under `ProceduralModel`) never count.
 
-use super::cli::{apply_job, fetch_blob, op_words, result_for, results, run_job, Applied, JobError, Work, WARN_BYTES, WARN_INSTANCES};
-use super::diff::changes;
+use super::cli::{apply_job, fetch_blob, freeze_words, op_words, result_for, results, run_job, Applied, JobError, Work, WARN_BYTES, WARN_INSTANCES};
+use super::diff::{change_keys, changes};
 use super::files::{parse_joints, parse_refs, parse_units, Joint, OutRef, UnitDecl};
 use super::merge::{merge_made, read_back, Conflict, Merge};
 use super::tree::Tree;
@@ -71,6 +71,58 @@ pub struct Stamp {
     /// from before they were kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs: Option<Vec<OutRef>>,
+    /// The unit's [`Tree::content_fp`] once Studio had settled what the land wrote (`fp` is from
+    /// before that wait): what the world mirror reads later when nobody touched it. None when
+    /// someone changed it meanwhile, and for a unit an older gate landed. In the record this and
+    /// `live` sit beside the stamps ([`MirrorStamp`]).
+    #[serde(skip)]
+    pub settled: Option<String>,
+    /// The live edits of people the unit held right after the land that main's file doesn't have
+    /// (the ones a merge kept), as [`change_keys`]; `["*"]` when there are more than
+    /// [`LIVE_KEYS`]. The world mirror reports the ones its branch didn't have yet as a person's.
+    #[serde(skip)]
+    pub live: Vec<String>,
+}
+
+/// What the world mirror knows a stamped unit by (`world.mirror.<id>`): [`Stamp::settled`] and
+/// [`Stamp::live`]. Beside `world.units`, not in it: a gate from before them (1.7.0) writes every
+/// unit's stamp back without the fields it doesn't know, whatever it landed, and keeps the rest of
+/// `world`.
+#[derive(Serialize, Deserialize)]
+struct MirrorStamp {
+    /// The start of the `fp` of the stamp it belongs to: one an older gate wrote since has another.
+    fp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    live: Vec<String>,
+}
+
+impl MirrorStamp {
+    fn fp_of(fp: &str) -> String {
+        fp.chars().take(16).collect()
+    }
+
+    /// `s`'s, when there is anything to keep.
+    fn of(s: &Stamp) -> Option<MirrorStamp> {
+        (s.settled.is_some() || !s.live.is_empty()).then(|| MirrorStamp { fp: MirrorStamp::fp_of(&s.fp), settled: s.settled.clone(), live: s.live.clone() })
+    }
+}
+
+/// How many kept live edits a stamp names (the record is one attribute).
+const LIVE_KEYS: usize = 40;
+
+/// [`Stamp::live`]: the edits `by` people made since the last land (keys) that `landed` still
+/// holds and main's file `ours` doesn't.
+fn live_in(by: &BTreeSet<String>, ours: &Tree, landed: &Tree) -> Vec<String> {
+    if by.is_empty() {
+        return vec![];
+    }
+    let keys: Vec<String> = change_keys(ours, landed).intersection(by).cloned().collect();
+    if keys.len() > LIVE_KEYS {
+        return vec!["*".into()];
+    }
+    keys
 }
 
 /// What a plugin that takes `pivot` ops (a moved `ProceduralModel`, with what it generated) says
@@ -85,13 +137,18 @@ pub const ORDER_FEATURE: &str = "order";
 
 pub type Stamps = BTreeMap<String, Stamp>;
 
-/// The stamps in a landed record's text (`world.units`); none when absent or unreadable.
+/// The stamps in a landed record's text (`world.units`, with their [`MirrorStamp`]s); none when
+/// absent or unreadable.
 pub fn stamps_of(record: Option<&str>) -> Stamps {
-    record
-        .and_then(|t| serde_json::from_str::<Value>(t).ok())
-        .and_then(|v| v.pointer("/world/units").cloned())
-        .and_then(|u| serde_json::from_value(u).ok())
-        .unwrap_or_default()
+    let Some(v) = record.and_then(|t| serde_json::from_str::<Value>(t).ok()) else { return Stamps::new() };
+    let mut stamps: Stamps = v.pointer("/world/units").and_then(|u| Stamps::deserialize(u).ok()).unwrap_or_default();
+    for (id, s) in stamps.iter_mut() {
+        let m = v["world"]["mirror"].get(id).and_then(|m| MirrorStamp::deserialize(m).ok());
+        if let Some(m) = m.filter(|m| m.fp == MirrorStamp::fp_of(&s.fp)) {
+            (s.settled, s.live) = (m.settled, m.live);
+        }
+    }
+    stamps
 }
 
 /// A declared unit as `main` has it.
@@ -249,6 +306,9 @@ pub struct LandCtx<'a> {
     pub take: &'a [(String, String, String)],
     /// Seconds the plugin waits after writing before it reads the land back (Layer 2's settle).
     pub settle: f64,
+    /// `gate land --force`: units holding content that isn't uploaded (Object/Opaque) land
+    /// anyway, with a warning (the person's yes), instead of being refused.
+    pub force: bool,
 }
 
 /// What the world part did: one JSON object per unit, the stamps to record (all of them, the
@@ -285,7 +345,8 @@ enum Decision {
     Insert,
     Replace { expect_fp: String, over_edits: bool },
     /// Live already holds what main wants: stamp it, write nothing.
-    AlreadyThere { fp: String, refs: Option<Vec<OutRef>>, kept: Vec<String> },
+    /// `settled` and `live`: as the stamp's ([`Stamp`]).
+    AlreadyThere { fp: String, refs: Option<Vec<OutRef>>, kept: Vec<String>, settled: String, live: Vec<String> },
     Merge(Box<Merged>),
     Refuse { error: String, changes: Vec<String>, conflicts: Vec<Conflict> },
 }
@@ -298,6 +359,8 @@ struct Merged {
     refs: Vec<Value>,
     /// Joints to make again (their parent is inserted).
     joints: Vec<Joint>,
+    /// What people changed live since the last land ([`change_keys`]).
+    live: BTreeSet<String>,
     /// What the land says about this unit, written or not (a dry run too).
     warnings: Vec<String>,
 }
@@ -374,13 +437,14 @@ pub(crate) fn untested_merge_warning(id: &str, kept: &[String]) -> Option<String
 }
 
 /// The top-level keys of a landed record a land writes. [`next_record`] sets those it is given
-/// and removes the rest of these; every other key, and every key of `world` but `units`, is
+/// and removes the rest of these; every other key, and every key of `world` but `units` and
+/// `mirror`, is
 /// carried over from the record as read (a newer gate's, kept for it).
 pub const LAND_OWNS: &[&str] = &["sha", "prev", "branch", "by", "gate", "landId", "project", "roots", "rootMounts"];
 
 /// The record a land writes: the record as read (`read`; none or not an object: empty), with
 /// the keys of [`LAND_OWNS`] set from `owned` (or removed when `owned` lacks them),
-/// `world.units` set to `stamps` (removed when empty, and `world` with it when nothing else is
+/// `world.units` and `world.mirror` set to `stamps` (removed when empty, and `world` with it when nothing else is
 /// left in it), and `at` left for the plugin to stamp. Unknown keys pass through untouched.
 pub fn next_record(read: Option<&Value>, owned: &Value, stamps: &Stamps) -> Value {
     let mut rec = read.filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
@@ -395,34 +459,40 @@ pub fn next_record(read: Option<&Value>, owned: &Value, stamps: &Stamps) -> Valu
     if stamps.is_empty() {
         if let Some(w) = o.get_mut("world").and_then(Value::as_object_mut) {
             w.remove("units");
+            w.remove("mirror");
             if w.is_empty() {
                 o.remove("world");
             }
         }
     } else {
-        put_stamps(&mut rec, |u| {
-            *u = json!(stamps);
-        });
+        put_in_world(&mut rec, "units", |u| *u = json!(stamps));
+        let mirror: BTreeMap<&String, MirrorStamp> = stamps.iter().filter_map(|(id, s)| Some((id, MirrorStamp::of(s)?))).collect();
+        if mirror.is_empty() {
+            rec["world"].as_object_mut().expect("an object").remove("mirror");
+        } else {
+            put_in_world(&mut rec, "mirror", |m| *m = json!(mirror));
+        }
     }
     rec
 }
 
-/// Sets `world.units.<id>` in a record (`adopt --shared`), making `world` and `units` when they
+/// Sets `world.units.<id>` (and `world.mirror.<id>`) in a record (`adopt --shared`), making `world` and `units` when they
 /// are missing and keeping everything else.
-pub fn put_stamp(rec: &mut Value, id: &str, stamp: Value) {
-    put_stamps(rec, |u| {
-        u[id] = stamp;
-    });
+pub fn put_stamp(rec: &mut Value, id: &str, stamp: &Stamp) {
+    put_in_world(rec, "units", |u| u[id] = json!(stamp));
+    if let Some(m) = MirrorStamp::of(stamp) {
+        put_in_world(rec, "mirror", |v| v[id] = json!(m));
+    }
 }
 
-fn put_stamps(rec: &mut Value, f: impl FnOnce(&mut Value)) {
+fn put_in_world(rec: &mut Value, key: &str, f: impl FnOnce(&mut Value)) {
     if !rec["world"].is_object() {
         rec["world"] = json!({});
     }
-    if !rec["world"]["units"].is_object() {
-        rec["world"]["units"] = json!({});
+    if !rec["world"][key].is_object() {
+        rec["world"][key] = json!({});
     }
-    f(&mut rec["world"]["units"]);
+    f(&mut rec["world"][key]);
 }
 
 /// The land's warning for a merge the write re-read and decided again (someone changed the unit
@@ -442,7 +512,8 @@ pub(crate) fn retried_merge_warning(id: &str, planned: &[String], kept: &[String
 /// read-back) freezes the shared Studio (the pull's thresholds, design 3.2).
 pub(crate) fn size_warning(id: &str, instances: usize, bytes: usize) -> Option<String> {
     (instances > WARN_INSTANCES || bytes > WARN_BYTES).then(|| {
-        format!("{id}: unit is {instances} instances, {bytes} bytes: serializing it freezes the shared Studio while the land reads and writes it; split it into smaller units (in a copy) before landing it again")
+        let freeze = freeze_words(instances).replace("a Studio", "the shared Studio");
+        format!("{id}: unit is {instances} instances, {bytes} bytes: {freeze} while the land reads and writes it; split it into smaller units (in a copy) before landing it again")
     })
 }
 
@@ -459,6 +530,70 @@ pub(crate) fn package_link_warning(id: &str, tree: &Tree) -> Option<String> {
     }
     Some(format!(
         "{id}: holds a package (PackageLink under {list}): the package may not survive a land (unproven, world.md spike W-S7). After the land, check in the shared Studio that it is still a package; if not, keep packages out of units"
+    ))
+}
+
+/// The land's check for content that isn't an uploaded asset (design world.md 9 and 10): a unit
+/// holding Object or Opaque `Content` (an `EditableMesh`, an `EditableImage`, a
+/// `CreateDataModelContentAsync` handle) would land empty in every other Studio. Refused
+/// (`Err`, the words) unless `force`, which lands it with a warning (`Ok(Some)`).
+pub fn local_content_check(id: &str, tree: &Tree, force: bool) -> Result<Option<String>, String> {
+    if tree.local_content.is_empty() {
+        return Ok(None);
+    }
+    let what = super::tree::local_words(&tree.local_content);
+    if force {
+        return Ok(Some(format!(
+            "{id}: --force lands content that isn't uploaded ({what}): no other Studio can load it, so the shared place shows those meshes or images empty until someone uploads them (gate world assets in a copy, pull, commit, land)"
+        )));
+    }
+    // what `gate world assets` can't upload needs an asset id set by hand
+    let hand: Vec<_> = tree.local_content.iter().filter(|c| !super::assets::uploads(&c.class, &c.prop)).cloned().collect();
+    let mut how = vec![];
+    if hand.len() < tree.local_content.len() {
+        how.push(format!("Upload it first: gate world assets {id} in a copy (it uploads, swaps in the asset ids and pulls)"));
+    }
+    if !hand.is_empty() {
+        how.push(format!("gate world assets doesn't upload {}: upload that yourself, set the property to its asset id in a copy and gate world pull {id}", super::tree::local_words(&hand)));
+    }
+    Err(format!(
+        "unit {id} holds content that isn't uploaded ({what}): no other Studio can load it, so it would land empty. {}. Then commit, fast-forward main and land again; --force lands it as it is (the person's yes)",
+        how.join(". ")
+    ))
+}
+
+fn local_json(tree: &Tree) -> Vec<Value> {
+    tree.local_content.iter().map(|c| json!({"path": c.path, "class": c.class, "property": c.prop, "kind": super::rbxm::content_kind_name(c.kind)})).collect()
+}
+
+/// `world/assets.json`'s asset ids at `tip` (the world folder is the unit file's grandparent);
+/// none when it has none or it doesn't read.
+fn assets_at(repo: &Repo, tip: &str, unit_file: &str) -> BTreeSet<u64> {
+    let Some(path) = assets_path(unit_file) else { return BTreeSet::new() };
+    git(&repo.here, &["show", &format!("{tip}:{path}")]).ok().and_then(|t| super::assets::AssetsFile::parse(&t, &path).ok()).map(|f| f.ids()).unwrap_or_default()
+}
+
+/// `assets.json`'s repo path beside the `units/` folder of `unit_file` (`world/units/hut.rbxm`;
+/// `units/hut.rbxm` when the world folder is the repo root).
+fn assets_path(unit_file: &str) -> Option<String> {
+    match unit_file.rsplit_once("/units/") {
+        Some((dir, _)) => Some(format!("{dir}/assets.json")),
+        None => unit_file.starts_with("units/").then(|| "assets.json".to_string()),
+    }
+}
+
+/// The warning for asset ids in `mine` that none of `known` holds.
+pub(crate) fn new_asset_warning(id: &str, mine: &BTreeSet<u64>, known: &[&BTreeSet<u64>]) -> Option<String> {
+    let new: Vec<String> = mine.iter().filter(|a| !known.iter().any(|k| k.contains(a))).map(u64::to_string).collect();
+    if new.is_empty() {
+        return None;
+    }
+    let mut list = new.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+    if new.len() > 10 {
+        list.push_str(&format!(" and {} more", new.len() - 10));
+    }
+    Some(format!(
+        "{id}: new asset ids: {list} (in neither the shared place's unit, the last land's file nor world/assets.json). gate can't check who may load them: make sure the experience's owner can (its own or a group upload, or a public Creator Store asset), or the shared place shows them empty"
     ))
 }
 
@@ -754,14 +889,14 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
         let over_edits = stamp.is_none_or(|s| s.fp != live_fp) || !refs_moved.is_empty();
         let refs_same = live.refs.as_ref().is_some_and(|l| sorted(l.clone()) == sorted(o.refs.clone()));
         if lt.same_content(ours) && refs_moved.is_empty() && !over_edits && refs_same {
-            return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![] });
+            return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![], settled: lt.content_fp(), live: vec![] });
         }
         return Ok(Decision::Replace { expect_fp, over_edits });
     }
     let Some(stamp) = stamp else {
         // live against main's file: an assembly CFrame Studio settled a hair away is no difference
         if lt.same_content_settled(ours) {
-            return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![] });
+            return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: vec![], settled: lt.content_fp(), live: vec![] });
         }
         let list = texts(&changes(&ours.pruned(), &lt.pruned()));
         return Ok(Decision::Refuse {
@@ -812,6 +947,12 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
             let [was, is] = known.entry(target).or_insert_with_key(|t| [stamp.sha.as_str(), landed].map(|sha| module_source(c.repo, sha, t)));
             generator_did([was, is], attr, now)
         }
+    };
+    // (an attribute the unit's own generator gave it is nobody's edit)
+    let by_people: BTreeSet<String> = {
+        let ids = lt.by_gid();
+        let generated = |k: &str| k.split_once(".@").is_some_and(|(g, a)| made(g, a, ids.get(g).and_then(|&i| lt.nodes[i].attrs.get(a))));
+        change_keys(&bt, &lt).into_iter().filter(|k| !generated(k)).collect()
     };
     let mut m = merge_made(&bt.pruned(), &ours.pruned(), &lt.pruned(), &take, &made);
     // references out of the unit, three ways
@@ -899,8 +1040,10 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
         let replace = if replace.is_empty() { replace } else { format!(". Besides, {replace}") };
         return Ok(Decision::Refuse {
             error: format!(
-                "{id} ({}) clashes with the shared place in {n} place(s) (under conflicts, each with base, main and live): main changed what someone changed live since the last land (from {}). If live's value is right: `gate world pull --from shared` isn't built yet, so build that value into the unit in a copy, commit, and land again. If main's is right: with the person's yes, `gate land --take-ours {id}/<GateId>.<property>`{replace}",
+                "{id} ({}) clashes with the shared place in {n} place(s) (under conflicts, each with base, main and live): main changed what someone changed live since the last land (from {}). If live's value is right: on a branch from the landed commit {} (`git switch -c <card> {}`), `gate world pull {id} --from shared` takes live into the file; commit, merge it into main (`gate world merge {id}` on a git conflict) and land again. If main's is right: with the person's yes, `gate land --take-ours {id}/<GateId>.<property>`{replace}",
                 o.decl.path,
+                short(&stamp.sha),
+                short(&stamp.sha),
                 short(&stamp.sha)
             ),
             changes: list,
@@ -944,10 +1087,10 @@ fn decide(c: &LandCtx, o: &LandUnit, ours: &Tree, live: &Live, stamp: Option<&St
         }
     }
     if m.ops.is_empty() && point.is_empty() && joints.is_empty() {
-        return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: std::mem::take(&mut m.kept) });
+        return Ok(Decision::AlreadyThere { fp: live_fp, refs: live.refs.clone(), kept: std::mem::take(&mut m.kept), settled: lt.content_fp(), live: live_in(&by_people, ours, &lt) });
     }
     hold_removals(&mut m.ops, &point, &live_refs);
-    Ok(Decision::Merge(Box::new(Merged { m, expect_fp, refs: point, joints, warnings })))
+    Ok(Decision::Merge(Box::new(Merged { m, expect_fp, refs: point, joints, live: by_people, warnings })))
 }
 
 /// Marks `afterRefs` on each attribute removal whose model's `Generator` this land points at
@@ -1056,9 +1199,17 @@ pub fn plan_world(c: &LandCtx, pending: &[&LandUnit], stamps: &Stamps) -> Result
             Some(blob) => {
                 let bytes = git_bytes(&c.repo.here, &["cat-file", "blob", blob])?;
                 match Tree::read(&bytes) {
-                    Ok(t) => {
-                        plan.ours.insert(id.clone(), (bytes, t));
-                    }
+                    Ok(t) => match local_content_check(id, &t, c.force) {
+                        Err(why) => {
+                            v["state"] = json!("refused");
+                            v["error"] = json!(why);
+                            v["localContent"] = json!(local_json(&t));
+                        }
+                        Ok(warning) => {
+                            plan.warnings.extend(warning);
+                            plan.ours.insert(id.clone(), (bytes, t));
+                        }
+                    },
                     Err(e) => {
                         v["state"] = json!("refused");
                         v["error"] = json!(format!("main's {} isn't a unit gate can read ({e}); pull it again in a copy and commit it", o.file));
@@ -1071,9 +1222,12 @@ pub fn plan_world(c: &LandCtx, pending: &[&LandUnit], stamps: &Stamps) -> Result
     let readable: Vec<&&LandUnit> = pending.iter().filter(|o| plan.ours.contains_key(&o.decl.id)).collect();
     let first = read_units(c, &readable.iter().map(|o| (**o, vec![])).collect::<Vec<_>>())?;
     let mut again: Vec<(&LandUnit, Vec<String>)> = vec![];
+    // asset ids the shared place's unit holds now (new asset ids are checked against them)
+    let mut live_ids: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     for o in &readable {
         let id = &o.decl.id;
         let live = &first[id];
+        live_ids.insert(id.clone(), live.bytes.as_deref().and_then(|b| Tree::read(b).ok()).map(|t| t.asset_ids()).unwrap_or_default());
         plan.live_found.insert(id.clone(), live.r["found"] == true);
         let d = decide(c, o, &plan.ours[id].1, live, stamps.get(id).filter(|s| s.path == o.decl.path), &mut plan.fetched)?;
         // instances it takes away: read once more, with the place scanned for references into them
@@ -1091,6 +1245,21 @@ pub fn plan_world(c: &LandCtx, pending: &[&LandUnit], stamps: &Stamps) -> Result
             let d = decide(c, o, &plan.ours[id].1, &second[id], stamps.get(id).filter(|s| s.path == o.decl.path), &mut plan.fetched)?;
             plan.decided.insert(id.clone(), d);
         }
+    }
+    // asset ids main's units name that neither the shared place's unit, nor the file the last
+    // land delivered, nor world/assets.json know (design world.md 9; per unit: gate reads no
+    // whole base place here)
+    let known = pending.first().map(|o| assets_at(c.repo, c.tip, &o.file)).unwrap_or_default();
+    for id in plan.order.clone() {
+        let Some((_, tree)) = plan.ours.get(&id) else { continue };
+        let mine = tree.asset_ids();
+        if mine.is_empty() {
+            continue;
+        }
+        let base = stamps.get(&id).and_then(|s| blob_bytes(c.repo, &s.blob, &mut plan.fetched)).and_then(|b| Tree::read(&b).ok()).map(|t| t.asset_ids()).unwrap_or_default();
+        let empty = BTreeSet::new();
+        let live = live_ids.get(&id).unwrap_or(&empty);
+        plan.warnings.extend(new_asset_warning(&id, &mine, &[live, &base, &known]));
     }
     for id in &plan.order {
         let Some((bytes, tree)) = plan.ours.get(id) else { continue };
@@ -1265,7 +1434,7 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
         };
         let o = unit(id);
         let blob = o.blob.clone().unwrap_or_default();
-        let stamp = |fp: String, refs: Option<Vec<OutRef>>| Stamp { path: o.decl.path.clone(), blob: blob.clone(), fp, sha: c.tip.to_string(), refs: refs.map(sorted) };
+        let stamp = |fp: String, refs: Option<Vec<OutRef>>, settled: Option<String>, live: Vec<String>| Stamp { path: o.decl.path.clone(), blob: blob.clone(), fp, sha: c.tip.to_string(), refs: refs.map(sorted), settled, live };
         let unstamped = |v: &mut Value, why: String| {
             v["state"] = json!("unstamped");
             v["error"] = json!(format!(
@@ -1277,9 +1446,9 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
         }
         match d {
             Decision::Refuse { .. } => {}
-            Decision::AlreadyThere { fp, refs, .. } => {
+            Decision::AlreadyThere { fp, refs, settled, live, .. } => {
                 if !c.dry_run {
-                    out.stamps.insert(id.clone(), stamp(fp.clone(), refs.clone()));
+                    out.stamps.insert(id.clone(), stamp(fp.clone(), refs.clone(), Some(settled.clone()), live.clone()));
                 }
             }
             _ if c.dry_run => {}
@@ -1358,6 +1527,8 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                 v["state"] = json!(action);
                 v["fp"] = json!(fp);
                 let (_, ot) = &plan.ours[id];
+                // read back after the settle wait: the same unit, so what it holds from now on
+                let settled = a.after.as_deref().and_then(|b| Tree::read(b).ok()).filter(|at| at.same_content_settled(&nt)).map(|at| at.content_fp());
                 if let Decision::Merge(mg) = d {
                     v["applied"] = json!(a.applied);
                     out.warnings.extend(rewarn.remove(id));
@@ -1381,7 +1552,7 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                         out.units.push(v);
                         continue;
                     }
-                    out.stamps.insert(id.clone(), stamp(fp, a.refs.clone()));
+                    out.stamps.insert(id.clone(), stamp(fp, a.refs.clone(), settled, live_in(&mg.live, ot, &nt)));
                     out.units.push(v);
                     continue;
                 }
@@ -1407,7 +1578,7 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                         v["changes"] = json!(during);
                     }
                 }
-                out.stamps.insert(id.clone(), stamp(fp, a.refs.clone()));
+                out.stamps.insert(id.clone(), stamp(fp, a.refs.clone(), settled, vec![]));
             }
         }
         out.units.push(v);
@@ -1586,7 +1757,7 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
     fn a_units_only_land_keeps_the_record_fields_it_does_not_know() {
         let read = newer_gates_record();
         let mut stamps = stamps_of(Some(&read.to_string()));
-        stamps.insert("crate".into(), Stamp { path: "Workspace.Crate".into(), blob: "c".into(), fp: "cf".into(), sha: "new".into(), refs: None });
+        stamps.insert("crate".into(), Stamp { path: "Workspace.Crate".into(), blob: "c".into(), fp: "cf".into(), sha: "new".into(), refs: None, settled: None, live: vec![] });
         // owned units only: the code didn't move, so the record's prev and roots stay
         let mut o = owned(read["prev"].clone());
         o["roots"] = read["roots"].clone();
@@ -1615,18 +1786,44 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         assert_eq!(rec, owned(Value::Null));
     }
 
+    /// A land from a gate that doesn't know `settled` and `live` (1.7.0) writes every unit's stamp
+    /// back without them: they come back for the units it left as they were.
+    #[test]
+    fn an_older_gates_land_keeps_what_the_mirror_knows_a_unit_by() {
+        let st = |fp: &str, live: &[&str]| Stamp { path: "Workspace.X".into(), blob: "b".into(), fp: fp.into(), sha: "s".into(), refs: Some(vec![]), settled: Some(format!("{fp} settled")), live: live.iter().map(|l| l.to_string()).collect() };
+        let stamps: Stamps = [("harbor".to_string(), st("f1", &["h.Color"])), ("shelf".to_string(), st("f2", &[]))].into();
+        let rec = next_record(None, &owned(Value::Null), &stamps);
+        assert_eq!(stamps_of(Some(&rec.to_string())), stamps);
+        // as 1.7.0 writes it: `units` from its own struct, everything else as read; the shelf landed
+        let mut old = rec.clone();
+        for (id, fp) in [("harbor", "f1"), ("shelf", "f3")] {
+            old["world"]["units"][id] = json!({"path": "Workspace.X", "blob": "b", "fp": fp, "sha": "s", "refs": []});
+        }
+        let got = stamps_of(Some(&old.to_string()));
+        assert_eq!(got["harbor"], stamps["harbor"]);
+        assert_eq!((&got["shelf"].settled, got["shelf"].live.len(), got["shelf"].fp.as_str()), (&None, 0, "f3"), "what an earlier land left counts for another write");
+        // an adopt adds its own beside the others'
+        let mut rec = old.clone();
+        put_stamp(&mut rec, "crate", &st("f4", &[]));
+        let got = stamps_of(Some(&rec.to_string()));
+        assert_eq!((&got["crate"], &got["harbor"]), (&st("f4", &[]), &stamps["harbor"]));
+        // no units any more: nothing of it stays
+        assert!(next_record(Some(&rec), &owned(Value::Null), &Stamps::new()).get("world").is_none());
+    }
+
     #[test]
     fn adopt_stamps_one_unit_and_keeps_the_rest_of_the_record() {
         let read = newer_gates_record();
         let mut rec = read.clone();
-        put_stamp(&mut rec, "crate", json!({"path": "Workspace.Crate", "blob": "c"}));
+        let crate_ = Stamp { path: "Workspace.Crate".into(), blob: "c".into(), fp: "f".into(), sha: "a".into(), refs: None, settled: None, live: vec![] };
+        put_stamp(&mut rec, "crate", &crate_);
         assert_eq!(rec["world"]["units"]["crate"]["blob"], "c");
         assert_eq!(rec["world"]["units"]["shelf"], read["world"]["units"]["shelf"]);
         assert_eq!(rec["world"]["terrain"], read["world"]["terrain"]);
         assert_eq!(rec["future"], read["future"]);
         let mut bare = json!({"sha": "a"});
-        put_stamp(&mut bare, "crate", json!({"blob": "c"}));
-        assert_eq!(bare, json!({"sha": "a", "world": {"units": {"crate": {"blob": "c"}}}}));
+        put_stamp(&mut bare, "crate", &crate_);
+        assert_eq!(bare, json!({"sha": "a", "world": {"units": {"crate": crate_}}}));
     }
 
     #[test]
@@ -1670,6 +1867,10 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         assert_eq!(size_warning("u", WARN_INSTANCES, WARN_BYTES), None);
         assert!(size_warning("u", WARN_INSTANCES + 1, 10).unwrap().contains(&format!("{} instances", WARN_INSTANCES + 1)));
         assert!(size_warning("u", 10, WARN_BYTES + 1).unwrap().contains("split it"));
+        // W-S6: 10,000 instances warn; above 15,000 the words say a write passes 100 ms
+        assert_eq!((WARN_INSTANCES, WARN_BYTES), (10_000, 4 * 1024 * 1024));
+        assert!(size_warning("u", WARN_INSTANCES + 1, 10).unwrap().contains("serializing it freezes the shared Studio"));
+        assert!(size_warning("u", super::super::live::STRONG_WARN_INSTANCES + 1, 10).unwrap().contains("each write of it freezes the shared Studio for over 100 ms"));
         // packages: each PackageLink named by the instance it sits under
         use rbx_dom_weak::{InstanceBuilder, WeakDom};
         let tree = |with: bool| {
@@ -1741,7 +1942,7 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         let lu = |id: &str, blob: &str| LandUnit { decl: decl(id), file: format!("world/units/{id}.rbxm"), refs_file: String::new(), joints_file: String::new(), blob: Some(blob.into()), refs: vec![], joints: vec![] };
         let units = vec![lu("a", "b1"), lu("b", "b2")];
         let mut stamps = Stamps::new();
-        stamps.insert("a".into(), Stamp { path: "Workspace.a".into(), blob: "b1".into(), fp: "f".into(), sha: "s".into(), refs: None });
+        stamps.insert("a".into(), Stamp { path: "Workspace.a".into(), blob: "b1".into(), fp: "f".into(), sha: "s".into(), refs: None, settled: None, live: vec![] });
         let ids = |v: Vec<&LandUnit>| v.iter().map(|o| o.decl.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(pending(&units, &stamps, None, None)), vec!["b"]);
         assert_eq!(ids(pending(&units, &stamps, Some(&[]), None)), vec!["a", "b"]);
@@ -1756,5 +1957,41 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         assert_eq!(t[2].2, "@label");
         assert!(parse_take(&["zz/x.Color".into()], &units).is_err());
         assert!(parse_take(&["a".into()], &units).is_err());
+    }
+
+    /// The land's assets check over a Tree holding Opaque MeshContent: refused, and with
+    /// `--force` a warning instead (design world.md 9, 10).
+    #[test]
+    fn opaque_mesh_content_refuses_the_unit_and_force_lands_it_with_a_warning() {
+        let opaque = Tree::read(&crate::world::tree::tests::mesh_unit_with(3)).unwrap();
+        let why = local_content_check("hut", &opaque, false).unwrap_err();
+        assert!(why.contains("unit hut holds content that isn't uploaded (Opaque MeshContent at Hut.Roof)") && why.contains("gate world assets hut") && why.contains("--force"), "{why}");
+        assert!(!why.contains("doesn't upload"), "{why}");
+        // what gate world assets has no upload for: set by hand, the command isn't offered
+        let mut sky = opaque.clone();
+        (sky.local_content[0].class, sky.local_content[0].prop) = ("Sky".into(), "SkyboxUpContent".into());
+        let by_hand = local_content_check("hut", &sky, false).unwrap_err();
+        assert!(by_hand.contains("gate world assets doesn't upload Opaque SkyboxUpContent") && !by_hand.contains("gate world assets hut in a copy"), "{by_hand}");
+        let w = local_content_check("hut", &opaque, true).unwrap().expect("a warning");
+        assert!(w.starts_with("hut: --force lands content that isn't uploaded"), "{w}");
+        let object = Tree::read(&crate::world::tree::tests::mesh_unit_with(2)).unwrap();
+        assert!(local_content_check("hut", &object, false).unwrap_err().contains("Object MeshContent at Hut.Roof"));
+        let plain = Tree::read(&crate::world::tree::tests::mesh_unit()).unwrap();
+        assert_eq!(local_content_check("hut", &plain, false), Ok(None));
+        // new asset ids: those no known set holds
+        let mine = plain.asset_ids();
+        assert!(new_asset_warning("hut", &mine, &[&BTreeSet::new()]).unwrap().contains("hut: new asset ids: 4242"));
+        assert_eq!(new_asset_warning("hut", &mine, &[&BTreeSet::new(), &[4242].into_iter().collect()]), None);
+        // with --force the Roof's local content doesn't hide the Door's new asset id
+        assert!(new_asset_warning("hut", &opaque.asset_ids(), &[&BTreeSet::new()]).unwrap().contains("hut: new asset ids: 4242"));
+    }
+
+    /// assets.json sits beside `units/`, also when the world folder is the repo root.
+    #[test]
+    fn assets_json_path_beside_the_units_folder() {
+        assert_eq!(assets_path("world/units/hut.rbxm").as_deref(), Some("world/assets.json"));
+        assert_eq!(assets_path("game/world/units/hut.rbxm").as_deref(), Some("game/world/assets.json"));
+        assert_eq!(assets_path("units/hut.rbxm").as_deref(), Some("assets.json"));
+        assert_eq!(assets_path("hut.rbxm"), None);
     }
 }

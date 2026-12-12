@@ -51,6 +51,10 @@
 -- runs in that agent's own copy. The edit DataModel is only asked to start run mode; the specs,
 -- Jest, the patched RuntimeLib and the jest.config modules come from GET /gate/test/files and go
 -- into the run-mode DataModel alone, which is thrown away when the test ends.
+-- gate view --copy (feature "copyRead", no protocol bump): a world job {kind = read, copyRead =
+-- true, units = {{id, path}}} serializes the subtree at a dotted path of an agent's own copy and
+-- uploads it as the unit (Models.copyRead). It only reads: no GateId, mark, stamp, attribute or
+-- recording, and it runs in an agent's copy alone (never a test place or a real place).
 --
 -- The Gate panel (protocol 7): a dock widget, made only in the real place's edit DataModel
 -- (never in copies, test places or Play), showing the connection, the place's mirror and last
@@ -1069,6 +1073,9 @@ local function claimsNow(): { any }
 	return list
 end
 
+-- The world mirror (src/world/mirror.rs, feature "worldMirror"): filled in below, next to findUnit.
+local WorldMirror: { [string]: any } = { units = {}, dirty = {}, key = nil }
+
 local session: string? = nil
 local running = false
 local generation = 0
@@ -1222,7 +1229,15 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared", "worldMirror", "refreshPaths", "copyRead", "studioVersion", "assets" }
+	-- feature "studioVersion" (no protocol bump): Studio's version(), which serve records per copy
+	-- for gate world status --shared and shows in gate status for a place.
+	pcall(function()
+		local v = version()
+		if type(v) == "string" and v ~= "" then
+			body.studioVersion = v
+		end
+	end)
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -1285,7 +1300,15 @@ local function post(
 	if IS_COPY then
 		body.activity = { playing = playing, edits = edits }
 	end
+	-- the world mirror's dirty units go with the post; back in the set if it fails
+	local dirtyUnits = WorldMirror.take()
+	if #dirtyUnits > 0 then
+		body.worldDirty = dirtyUnits
+	end
 	local ok, code, v = request("POST", "scripts", body)
+	if not ok or session ~= forSession then
+		WorldMirror.restore(dirtyUnits)
+	end
 	if session ~= forSession then
 		return false -- stopped or restarted while the request was out
 	end
@@ -1317,6 +1340,8 @@ local function post(
 	for i, inst in serviceInsts or {} do
 		sentServiceKey[inst] = (serviceKeys :: { string })[i]
 	end
+	-- serve says which landed units to watch while the world mirror is on; nothing: watch none
+	WorldMirror.set(if type(v) == "table" then v.worldMirror else nil)
 	if type(v) == "table" and v.errors and #v.errors > 0 then
 		problem("gate serve skipped scripts: " .. table.concat(v.errors, "; "))
 	elseif lastProblem then
@@ -1515,6 +1540,7 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 		or next(pendingRemoved) ~= nil
 		or os.clock() - lastSent > HEARTBEAT_SECONDS
 		or (IS_COPY and (editCount > 0 or playingNow() ~= reportedPlaying))
+		or next(WorldMirror.dirty) ~= nil
 	then
 		if not flush(true) then
 			return false
@@ -2290,6 +2316,20 @@ local function leaseHolder(text: string?, now: number): string?
 	return if type(lease.landId) == "string" then lease.landId else ""
 end
 
+-- Why a write into the real place under the land lease may not go on: `lease` ({name, landId})
+-- isn't the land lease the place holds now. Nil when it is. Never yields. (`gate world pull
+-- --from shared` sets ids only under it; terrain has its own words, TerrainBoxes.leaseLost.)
+local function landLeaseLost(lease: any): string?
+	local name = if type(lease) == "table" then lease.name else nil
+	if type(name) ~= "string" or string.sub(name, 1, 14) ~= "GateLandLease_" or type(lease.landId) ~= "string" or lease.landId == "" then
+		return "a pull from the shared place writes ids only under the land lease, and this job names none: run gate world pull <unit> --from shared"
+	end
+	if leaseHolder(attrText(name), serverNow()) ~= lease.landId then
+		return "the land lease isn't this pull's any more (it ran out, or a land took it), so no ids were set: pull again"
+	end
+	return nil
+end
+
 -- One record op (`gate land`, see src/record.rs). Never yields. Returns ok and the answer.
 local function applyRecordOp(op: any, now: number): (boolean, { [string]: any })
 	local function check(name: any): boolean
@@ -2427,6 +2467,10 @@ end
 --          whole unit (whole, insertUnit) from the file gate sends (GET world/blob); then points
 --          the unit's references out of it again (u.refs, by target path), serializes, uploads
 --          and stamps.
+--   apply with u.refresh (`gate copy refresh --paths`, feature "refreshPaths"): the shared
+--          place's live subtree (GET world/blob) replaces the copy's whole (the marked unit, or
+--          with u.byPath the instance at the path), or goes in at the path; joints and
+--          references as above; stamped unless u.noStamp (a subtree that isn't a unit).
 -- The serialization counts once two in a row agree (0.5 s apart), as W-S1 found.
 -- `gate land` sends world units to the real place (W4a, W4) as {kind = read | apply | adopt,
 -- shared = true}, never in a copy, never stamped here (gate keeps the stamps in the landed
@@ -2589,6 +2633,180 @@ local function findUnit(u: any, adopt: boolean): (Instance?, string?)
 	return at, nil
 end
 
+-- The world mirror (src/world/mirror.rs, plugin feature "worldMirror"). Only in the real place's
+-- edit DataModel, and only while serve hands this plugin the landed units to watch (the mirror is
+-- switched on for the place: `gate.worldMirror` in its project): otherwise nothing is connected
+-- and nothing tracked. A unit is marked dirty from signals on its own instances (Changed and
+-- AttributeChanged on each, DescendantAdded/Removing on its root): Team Create edits from other
+-- Studios replicate in without undo recordings, so ChangeHistoryService can't see them. The
+-- handlers only set a flag; nothing is serialized here. Dirty ids go out with the next scripts
+-- post (`worldDirty`), and serve asks for a read (a live read with `live.mirror`) once the unit
+-- has been quiet. A unit with more instances than the budget gets only its root's signals: serve
+-- never serializes it anyway.
+function WorldMirror.mark(id: string)
+	WorldMirror.dirty[id] = true
+end
+
+-- The dirty ids, cleared (the post that carries them puts them back if it fails).
+function WorldMirror.take(): { string }
+	local list = {}
+	for id in WorldMirror.dirty do
+		table.insert(list, id)
+	end
+	table.sort(list)
+	table.clear(WorldMirror.dirty)
+	return list
+end
+
+function WorldMirror.restore(list: { string })
+	for _, id in list do
+		WorldMirror.dirty[id] = true
+	end
+end
+
+function WorldMirror.unwatch(id: string)
+	local w = WorldMirror.units[id]
+	if not w then
+		return
+	end
+	for _, c in w.conns do
+		c:Disconnect()
+	end
+	for _, list in w.inst do
+		for _, c in list do
+			c:Disconnect()
+		end
+	end
+	WorldMirror.units[id] = nil
+end
+
+-- Signals on one landed unit; its root found as a land finds it (the GateUnit mark), never marked.
+function WorldMirror.watch(u: any, limit: number)
+	local id = tostring(u.id)
+	-- `count`: instances with signals; `total`: all of them; `over`: some have none (over `limit`)
+	local w = { path = tostring(u.path), conns = {}, inst = {}, root = nil, count = 0, total = 0, over = false }
+	WorldMirror.units[id] = w
+	local ok, root = pcall(findUnit, u, false)
+	if not ok or not root then
+		return
+	end
+	w.root = root
+	local function mark()
+		WorldMirror.dirty[id] = true
+	end
+	local function hook(i: Instance)
+		if w.inst[i] then
+			return
+		elseif w.count >= limit then
+			w.over = true
+			return
+		end
+		w.count += 1
+		local list = { i.Changed:Connect(mark), i.AttributeChanged:Connect(mark) }
+		if i:IsA("ValueBase") then
+			-- a value object's Changed fires for Value only: its name is a change too
+			pcall(function()
+				table.insert(list, i:GetPropertyChangedSignal("Name"):Connect(mark))
+			end)
+		end
+		w.inst[i] = list
+	end
+	local all = root:GetDescendants()
+	w.total = #all + 1
+	if w.total <= limit then
+		hook(root)
+		for _, d in all do
+			hook(d)
+		end
+	else
+		-- over the budget: the mirror never reads it, so no signal per instance (its root's moves only)
+		w.inst[root] = { root.Changed:Connect(mark) }
+		w.count = limit
+		w.over = true
+	end
+	table.insert(w.conns, root.DescendantAdded:Connect(function(d)
+		WorldMirror.dirty[id] = true
+		w.total += 1
+		hook(d)
+	end))
+	table.insert(w.conns, root.DescendantRemoving:Connect(function(d)
+		WorldMirror.dirty[id] = true
+		w.total -= 1
+		local list = w.inst[d]
+		if list then
+			w.inst[d] = nil
+			w.count -= 1
+			for _, c in list do
+				c:Disconnect()
+			end
+		end
+	end))
+end
+
+-- What serve said in its last scripts answer: `{units = {{id, path}}, budget = {instances}}`, or
+-- nil (the mirror is off, or serve is older): then everything is let go. A unit whose root
+-- wasn't there, has left the place, isn't the one marked instance any more, or got back under
+-- the budget is looked for again; found, it is dirty: nothing watched it meanwhile.
+function WorldMirror.set(spec: any)
+	if IS_COPY or game.PlaceId == 0 or type(spec) ~= "table" or type(spec.units) ~= "table" then
+		for id in WorldMirror.units do
+			WorldMirror.unwatch(id)
+		end
+		table.clear(WorldMirror.dirty)
+		WorldMirror.key = nil
+		return
+	end
+	local limit = if type(spec.budget) == "table" and type(spec.budget.instances) == "number" then spec.budget.instances else 10000
+	local want = {}
+	for _, u in spec.units do
+		if type(u) == "table" and type(u.id) == "string" and type(u.path) == "string" then
+			want[u.id] = u
+		end
+	end
+	-- the instances that carry each unit's mark: a duplicate, or another one than the watched root
+	local marked: { [string]: { Instance } } = {}
+	for _, i in CollectionService:GetTagged(GATE_UNIT) do
+		local id = i:GetAttribute(GATE_UNIT)
+		if type(id) == "string" and want[id] and i:IsDescendantOf(game) then
+			marked[id] = marked[id] or {}
+			table.insert(marked[id], i)
+		end
+	end
+	for id in WorldMirror.units do
+		if not want[id] then
+			WorldMirror.unwatch(id)
+		end
+	end
+	for id, u in want do
+		local w = WorldMirror.units[id]
+		if not w then
+			WorldMirror.watch(u, limit)
+			continue
+		end
+		local at = marked[id] or {}
+		local same = w.root ~= nil and w.root:IsDescendantOf(game) and (#at == 0 or (#at == 1 and at[1] == w.root))
+		if not same or u.path ~= w.path or (w.over and w.total <= limit) then
+			WorldMirror.unwatch(id)
+			WorldMirror.watch(u, limit)
+			if WorldMirror.units[id].root then
+				WorldMirror.mark(id)
+			end
+		end
+	end
+end
+
+-- Whether a land lease holds in the place now: a mirror read then serializes nothing (serve reads
+-- again after the next quiet spell). Never yields.
+function WorldMirror.leaseHeld(): boolean
+	local now = serverNow()
+	for name, value in ServerStorage:GetAttributes() do
+		if string.sub(name, 1, 14) == "GateLandLease_" and leaseHolder(if type(value) == "string" then value else nil, now) ~= nil then
+			return true
+		end
+	end
+	return false
+end
+
 -- The unit as the worktree's file has it, deserialized (not parented).
 local function download(forSession: string, job: number, unit: string): Instance
 	local list = Models.files(forSession, job, unit)
@@ -2613,6 +2831,24 @@ local function scan(root: Instance): ({ any }, { Instance })
 	end
 	visit(root, -1)
 	return nodes, insts
+end
+
+-- How many instances serializing `root` writes: every archivable one under archivable parents,
+-- derived subtrees included (they serialize too; the freeze budget counts them, as Rust's Tree
+-- does). Never yields.
+local function countSerialized(root: Instance): number
+	local n = 0
+	local function visit(i: Instance)
+		if not i.Archivable then
+			return
+		end
+		n += 1
+		for _, c in i:GetChildren() do
+			visit(c)
+		end
+	end
+	visit(root)
+	return n
 end
 
 -- `i` and its descendants, derived subtrees left out (as `scan` and src/world/tree.rs do: a
@@ -2646,7 +2882,8 @@ local function gidOf(i: Instance?): string?
 	return if type(g) == "string" then g else nil
 end
 
--- What in the place may hold a reference: one look through the whole place, shared by everything
+-- What in the place may hold a reference: one look through the place's own services (RefWalk.IN:
+-- what a saved place holds), shared by everything
 -- in a world job that asks who points at an instance (the inbound scan of a read, the replaces of
 -- a land). Never one look per instance: 193 replaces once froze Studio that way.
 -- `open` yields every few ms and keeps the instances whose class has a reference property;
@@ -2656,7 +2893,36 @@ local RefWalk: { [string]: any } = {
 	BEAT = HEARTBEAT_SECONDS,
 	LIMIT = 60, -- seconds before it gives up (serve gives a job 120)
 	props = {} :: { [string]: { string } },
+	-- The services looked through, by class: those a saved place holds instances in. Never the
+	-- rest of `game` (W-S9): Studio's dragger outline, CoreGui.DraggerUI.Outline, holds an Adornee
+	-- into the part a person hovers or selects, which made a land refuse that part's delete. A list
+	-- of what counts, as Studio has hundreds of services of its own and new ones come.
+	IN = { TestService = true, JointsService = true } :: { [string]: boolean },
 }
+for _, name in ROOT_NAMES do
+	RefWalk.IN[name] = true
+end
+
+-- The place's own services in `game` now. One whose class can't be read is Studio's.
+function RefWalk.services(): { Instance }
+	local out = {}
+	for _, svc in game:GetChildren() do
+		local ok, class = pcall(RefWalk.read, svc, "ClassName")
+		if ok and RefWalk.IN[class] then
+			table.insert(out, svc)
+		end
+	end
+	return out
+end
+
+-- Whether `d` is one of those services or under one.
+function RefWalk.inPlace(d: Instance): boolean
+	local at: Instance? = d
+	while at and at.Parent ~= game do
+		at = at.Parent
+	end
+	return at ~= nil and RefWalk.IN[at.ClassName] == true
+end
 
 function RefWalk.read(d: any, prop: string): any
 	return d[prop]
@@ -2738,12 +3004,31 @@ function RefWalk.open(forSession: string): any
 			table.insert(holders, d)
 		end
 	end
-	walk.conn = game.DescendantAdded:Connect(add)
+	walk.conn = game.DescendantAdded:Connect(function(d)
+		local okIn, here = pcall(RefWalk.inPlace, d)
+		if okIn and here then
+			add(d)
+		end
+	end)
 	local ok, err = pcall(function()
 		local t = RefWalk.timer(forSession)
-		for _, d in game:GetDescendants() do
-			add(d)
-			RefWalk.breathe(t)
+		-- every list before the first yield: a holder moved between services meanwhile is in one
+		local lists = {}
+		for _, svc in RefWalk.services() do
+			-- (Workspace holds a PrimaryPart itself)
+			table.insert(lists, { svc })
+			local okList, list = pcall(svc.GetDescendants, svc)
+			if not okList then
+				-- it may hold a reference: never passed over
+				error("couldn't look through " .. svc.Name .. " for references (" .. cleanMessage(list) .. "); nothing was written", 0)
+			end
+			table.insert(lists, list)
+		end
+		for _, list in lists do
+			for _, d in list do
+				add(d)
+				RefWalk.breathe(t)
+			end
 		end
 	end)
 	if not ok then
@@ -2776,7 +3061,7 @@ function RefWalk.find(walk: any, targets: { [Instance]: any }, t: any?): { any }
 	return out
 end
 
--- References from instances outside the unit (anywhere in the place) to the instances with
+-- References from instances outside the unit (anywhere in the place's own services) to the instances with
 -- GateIds `gids` or anything under them: {holder, property, target = gid, targetPath}. Yields
 -- (a read job); only asked for when a land deletes or replaces.
 local function inboundRefs(root: Instance, gids: { string }, walk: any, forSession: string): { any }
@@ -3641,6 +3926,50 @@ local function refHolder(root: Instance, live: { [string]: Instance }, x: any): 
 	return live[tostring(x.instance)], nil
 end
 
+-- Adds to `refs` and `joints` the recorded ones (`u.oldRefs`, `u.oldJoints`: the unit's refs.json
+-- and joints.json) this place can't hold: the holder is there and empty (no joint of that name and
+-- class), and the target (the outside part) isn't in the place, so a push or land left it out. One
+-- whose holder is gone, or that was cleared, deleted or re-pointed, isn't added. (In a table: the
+-- chunk is near Luau's 200 locals.)
+function RefWalk.keepRecorded(root: Instance, u: any, refs: { any }, joints: { any }, warnings: { string }, where: string)
+	local live = byGid(root)
+	for _, j in (if type(u.oldJoints) == "table" then u.oldJoints else {}) do
+		local parent = live[tostring(j.parent)]
+		local lacks: string? = nil
+		for _, x in { tostring(j.part0), tostring(j.part1) } do
+			local g = string.match(x, "^gid:(.*)$")
+			if g then
+				parent = if live[g] then parent else nil
+			elseif x ~= "" and not resolveUnitPath(x) then
+				lacks = x
+			end
+		end
+		for _, c in if parent then (parent :: Instance):GetChildren() else {} do
+			if c.Name == j.name and c.ClassName == j.class then
+				parent = nil
+				break
+			end
+		end
+		if parent and lacks then
+			table.insert(joints, j)
+			table.insert(warnings, pathOf(parent :: Instance) .. "." .. tostring(j.name) .. ": kept the recorded joint to " .. lacks .. ", which isn't in " .. where)
+		end
+	end
+	for _, x in (if type(u.oldRefs) == "table" then u.oldRefs else {}) do
+		local holder = refHolder(root, live, x)
+		if holder then
+			local okRead, cur = pcall(function()
+				return (holder :: any)[x.property]
+			end)
+			local empty = okRead and (cur == nil or (typeof(cur) == "Instance" and not cur:IsDescendantOf(game)))
+			if empty and not resolveUnitPath(tostring(x.target)) then
+				table.insert(refs, { instance = x.instance, property = x.property, target = x.target })
+				table.insert(warnings, pathOf(holder) .. "." .. tostring(x.property) .. ": kept the recorded reference to " .. tostring(x.target) .. ", which isn't in " .. where)
+			end
+		end
+	end
+end
+
 -- Points the unit's outside references again after an insert or replace (with `onlyBroken`, just
 -- the ones left pointing at an instance a replace destroyed: a unit that refers into a replaced
 -- one). A land's merge also sends ones to clear (no `target`) and compare-and-swaps (`check`:
@@ -3711,6 +4040,400 @@ local function pointRefs(root: Instance, refs: any, onlyBroken: boolean?): ({ st
 	return warnings, contended
 end
 
+-- Copy-made meshes and images (gate world assets: world W9-assets route A, feature "assets", no
+-- protocol bump; src/world/assets.rs). A MeshPart built from an EditableMesh, or any content
+-- property holding an EditableImage or a CreateDataModelContentAsync handle, serializes as
+-- nothing another Studio can load (MeshContent comes back None; W-S3). In a copy, `Assets.run`
+-- uploads each with AssetService:CreateAssetAsync as the creator gate names (W-S11: a hidden
+-- copy uploads with no prompt, ~1.5 s each, as a user or a group) and swaps in the asset id.
+local Assets = {}
+-- Content properties per class, and what they upload as (src/world/assets.rs UPLOADS lists the
+-- same ones: a land's refusal sends only those here). A name a class doesn't have is skipped.
+Assets.PROPS = {
+	MeshPart = { { "MeshContent", "Mesh" }, { "TextureContent", "Image" } },
+	SpecialMesh = { { "MeshContent", "Mesh" }, { "TextureContent", "Image" } },
+	Decal = {
+		{ "ColorMapContent", "Image" },
+		{ "NormalMapContent", "Image" },
+		{ "MetalnessMapContent", "Image" },
+		{ "RoughnessMapContent", "Image" },
+		{ "EmissiveMaskContent", "Image" },
+	},
+	SurfaceAppearance = {
+		{ "ColorMapContent", "Image" },
+		{ "NormalMapContent", "Image" },
+		{ "MetalnessMapContent", "Image" },
+		{ "RoughnessMapContent", "Image" },
+		{ "EmissiveMaskContent", "Image" },
+	},
+	ParticleEmitter = { { "TextureContent", "Image" } },
+	Beam = { { "TextureContent", "Image" } },
+	Trail = { { "TextureContent", "Image" } },
+	ImageLabel = { { "ImageContent", "Image" } },
+	ImageButton = { { "ImageContent", "Image" }, { "HoverImageContent", "Image" }, { "PressedImageContent", "Image" } },
+}
+Assets.PROPS.Texture = Assets.PROPS.Decal
+-- Seconds one upload may take before the job moves on (the call's thread is left to end: it
+-- may still create an asset nobody records, which shows on the Creator Dashboard).
+Assets.TIMEOUT = 30
+-- Seconds of uploads one job starts at most; the rest count in `left` for the next job. With
+-- TIMEOUT that keeps a job inside serve's 120 s for a sent job.
+Assets.BUDGET = 50
+-- Uploads per job by default (the CLI asks again for the rest): keeps a job well inside serve's
+-- and the CLI's job waits.
+Assets.MAX = 40
+-- Stand-ins in plugin tests; else the services.
+Assets.service = nil :: any
+Assets.studio = nil :: any
+
+-- Keeps the session alive while a job uploads (the poll loop waits for the job, as RefWalk's).
+function Assets.beat(t: { [string]: any })
+	if t.session and os.clock() - t.beat > HEARTBEAT_SECONDS then
+		pcall(post, t.session, {}, {}, {}, false, {}, {}, {})
+		t.beat = os.clock()
+	end
+end
+
+local function assetService(): any
+	return Assets.service or game:GetService("AssetService")
+end
+
+-- "Object" or "Opaque" for a content value that isn't an uploaded asset (None and Uri: nil).
+function Assets.kind(c: any): string?
+	if c == nil or type(c) == "string" or type(c) == "number" then
+		return nil
+	end
+	local ok, st = pcall(function()
+		return c.SourceType
+	end)
+	if not ok or st == nil then
+		return nil
+	end
+	local name = tostring(if type(st) == "table" or typeof(st) == "EnumItem" then st.Name else st)
+	if name == "None" or name == "Uri" then
+		return nil
+	end
+	return if name == "Object" then "Object" else "Opaque"
+end
+
+-- Every such content value under `root` (itself included), over the instances that travel (as
+-- `scan`: Archivable, derived subtrees left out), parent first. `path` names one instance: the
+-- second and later of same-named siblings read `Rock[2]`, `Rock[3]` (src/world/assets.rs counts
+-- them the same way).
+function Assets.find(root: Instance): { any }
+	local out, names = {}, {}
+	local function visit(i: Instance, name: string)
+		table.insert(names, name)
+		for _, pt in Assets.PROPS[i.ClassName] or {} do
+			local ok, c = pcall(function()
+				return (i :: any)[pt[1]]
+			end)
+			local k = if ok then Assets.kind(c) else nil
+			if k then
+				local gid = i:GetAttribute(GATE_ID)
+				table.insert(out, { inst = i, path = table.concat(names, "."), class = i.ClassName, property = pt[1], type = pt[2], kind = k, content = c, gid = if type(gid) == "string" then gid else nil })
+			end
+		end
+		local seen: { [string]: number } = {}
+		for _, c in i:GetChildren() do
+			if c.Archivable and not derivedRoot(c) then
+				local n = (seen[c.Name] or 0) + 1
+				seen[c.Name] = n
+				visit(c, if n == 1 then c.Name else c.Name .. "[" .. n .. "]")
+			end
+		end
+		table.remove(names)
+	end
+	visit(root, root.Name)
+	return out
+end
+
+-- The list a result carries as `unuploaded` (no instances): what the serialization can't keep.
+-- `gid` is for gate world assets --dry-run, which matches earlier uploads as `Assets.known` does.
+function Assets.listed(found: { any }): { any }
+	local out = {}
+	for _, f in found do
+		table.insert(out, { path = f.path, gid = f.gid, class = f.class, property = f.property, kind = f.kind })
+	end
+	return out
+end
+
+-- `found` in words, for a gate that doesn't know `unuploaded` (it prints the result's `error`).
+function Assets.words(found: { any }): string
+	local out = {}
+	for k = 1, math.min(#found, 10) do
+		local f = found[k]
+		table.insert(out, f.kind .. " " .. f.property .. " at " .. f.path)
+	end
+	if #found > 10 then
+		table.insert(out, "and " .. (#found - 10) .. " more")
+	end
+	return table.concat(out, ", ")
+end
+
+-- The editable object behind a content value: Object's own, or one read from an Opaque handle.
+function Assets.editable(f: any): any
+	if f.kind == "Object" then
+		local o = f.content.Object
+		assert(o ~= nil, "the content's object is gone")
+		return o
+	end
+	local svc = assetService()
+	if f.type == "Mesh" then
+		return svc:CreateEditableMeshAsync(f.content)
+	end
+	return svc:CreateEditableImageAsync(f.content)
+end
+
+-- A fingerprint of the source: the mesh's vertex positions and faces, or the image's pixels.
+function Assets.source(obj: any, t: string): string
+	local ok, r = pcall(function()
+		if t == "Mesh" then
+			local index, parts = {}, {}
+			for n, v in obj:GetVertices() do
+				index[v] = n
+				local p = obj:GetPosition(v)
+				table.insert(parts, string.format("%.9g,%.9g,%.9g", p.X, p.Y, p.Z))
+			end
+			table.insert(parts, "|")
+			for _, f in obj:GetFaces() do
+				local ids = {}
+				for _, v in obj:GetFaceVertices(f) do
+					table.insert(ids, tostring(index[v]))
+				end
+				table.insert(parts, table.concat(ids, " "))
+			end
+			return fingerprint(buffer.fromstring(table.concat(parts, ";")))
+		end
+		return fingerprint(obj:ReadPixelsBuffer(Vector2.zero, obj.Size))
+	end)
+	return if ok then r else "unread"
+end
+
+-- One upload, waited on for at most TIMEOUT seconds: the asset id, or why not.
+function Assets.upload(obj: any, t: string, params: any, timer: any?): (number?, string?)
+	local svc = assetService()
+	local done, okCall, a, b = false, false, nil, nil
+	task.spawn(function()
+		okCall, a, b = pcall(function()
+			return svc:CreateAssetAsync(obj, (Enum :: any).AssetType[t], params)
+		end)
+		done = true
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < Assets.TIMEOUT do
+		task.wait(0.1)
+		if timer then
+			Assets.beat(timer)
+		end
+	end
+	if not done then
+		return nil, string.format("CreateAssetAsync timed out after %d s", Assets.TIMEOUT)
+	end
+	if not okCall then
+		return nil, cleanMessage(a)
+	end
+	if a ~= (Enum :: any).CreateAssetResult.Success then
+		return nil, "CreateAssetAsync answered " .. tostring(a)
+	end
+	local id = tonumber(b)
+	if not id or id <= 0 then
+		return nil, "CreateAssetAsync gave no asset id (" .. tostring(b) .. ")"
+	end
+	return id, nil
+end
+
+-- What ApplyMesh copies from the other MeshPart besides its mesh and MeshSize.
+Assets.APPLIED = { "CollisionFidelity", "RenderFidelity", "FluidFidelity", "TextureContent" }
+
+-- Puts asset `id` where the copy-made content was. A MeshPart's mesh: a MeshPart made from the
+-- asset (CreateMeshPartAsync) applied to the same instance (ApplyMesh), so its identity, GateId,
+-- children and properties stay; else the property set to the asset's content. ApplyMesh copies the
+-- texture and the three fidelities along with the mesh, so the new MeshPart is made with this
+-- one's, and one that still changed is set back (said when it can't be).
+-- Returns how, or errors.
+function Assets.swap(f: any, id: number): string
+	local content = (Content :: any).fromAssetId(id)
+	local inst = f.inst :: any
+	local how = "set"
+	if f.class == "MeshPart" and f.property == "MeshContent" then
+		local keep: { [string]: any }, options: { [string]: any } = {}, {}
+		for _, prop in Assets.APPLIED do
+			pcall(function()
+				keep[prop] = inst[prop]
+			end)
+			if prop ~= "TextureContent" then
+				options[prop] = keep[prop]
+			end
+		end
+		local ok = pcall(function()
+			local made = assetService():CreateMeshPartAsync(content, options)
+			pcall(function()
+				made.TextureContent = keep.TextureContent
+			end)
+			inst:ApplyMesh(made)
+			pcall(function()
+				made:Destroy()
+			end)
+		end)
+		if ok and Assets.kind(inst[f.property]) == nil then
+			how = "ApplyMesh"
+			for _, prop in Assets.APPLIED do
+				local okSet, why = pcall(function()
+					if keep[prop] ~= nil and inst[prop] ~= keep[prop] then
+						inst[prop] = keep[prop]
+					end
+				end)
+				if not okSet then
+					how ..= ", but " .. prop .. " couldn't be set back: " .. cleanMessage(why)
+				end
+			end
+		end
+	end
+	if how == "set" then
+		inst[f.property] = content
+	end
+	assert(Assets.kind(inst[f.property]) == nil, f.property .. " still holds the copy-made content after the swap")
+	return how
+end
+
+-- Why a creator can't be uploaded as from this Studio, or nil. A user creator must be the
+-- signed-in Studio user (a second account's Studio can't upload as the first).
+function Assets.creatorProblem(creator: any): string?
+	if type(creator) ~= "table" or (creator.type ~= "Group" and creator.type ~= "User") or type(creator.id) ~= "number" then
+		return "the job names no creator (gate world assets passes one)"
+	end
+	if creator.type == "User" then
+		local ok, me = pcall(function()
+			return (Assets.studio or StudioService):GetUserId()
+		end)
+		if ok and type(me) == "number" and me ~= 0 and me ~= creator.id then
+			return string.format("this Studio is signed in as user %d, not user %d, so it can't upload as them: on a group-owned experience set the group as creator (gate.assetCreator {\"group\": <id>}), else sign this Studio in as user %d", me, creator.id, creator.id)
+		end
+	end
+	return nil
+end
+
+-- Whether the job's `skip` list (what failed earlier in this run) names this content.
+function Assets.skipped(skip: any, f: any): boolean
+	for _, k in (if type(skip) == "table" then skip else {}) do
+		if type(k) == "table" and k.path == f.path and k.property == f.property then
+			return true
+		end
+	end
+	return false
+end
+
+-- The asset id gate recorded for this content with the same source (`known`: the unit's
+-- uploads whose swap failed), or nil: that id is swapped in again, nothing uploaded twice.
+function Assets.known(known: any, f: any, source: string): number?
+	if source == "unread" then
+		return nil
+	end
+	for _, k in (if type(known) == "table" then known else {}) do
+		if type(k) ~= "table" then
+			continue
+		end
+		local same = if type(k.gid) == "string" and f.gid then k.gid == f.gid else k.path == f.path
+		if same and k.property == f.property and k.source == source and type(k.assetId) == "number" and k.assetId > 0 then
+			return k.assetId
+		end
+	end
+	return nil
+end
+
+-- One unit of an assets job.
+function Assets.unit(u: any, timer: any): { [string]: any }
+	local r: { [string]: any } = { unit = u.id, uploads = {}, left = 0 }
+	local root, why = findUnit(u, false)
+	if not root and why and string.find(why, "isn't marked as unit", 1, true) then
+		-- declared and never pulled; a unit marked twice, or another unit at the path, stays
+		-- refused (the pull after the uploads would fail, and an upload can't be undone)
+		root, why = resolveUnitPath(u.path)
+	end
+	if not root then
+		r.found = false
+		r.why = why
+		return r
+	end
+	r.found = true
+	r.path = pathOf(root)
+	local problem = Assets.creatorProblem(u.creator)
+	if problem then
+		r.refused = problem
+		return r
+	end
+	local found = Assets.find(root)
+	local max = if type(u.max) == "number" and u.max > 0 then u.max else Assets.MAX
+	local creatorType = (Enum :: any).AssetCreatorType[u.creator.type]
+	local tried = 0
+	for _, f in found do
+		if Assets.skipped(u.skip, f) then
+			continue
+		end
+		tried += 1
+		if tried > max or os.clock() - timer.started > Assets.BUDGET then
+			r.left += 1
+			continue
+		end
+		local up: { [string]: any } = { path = f.path, gid = f.gid, class = f.class, property = f.property, type = f.type, kind = f.kind }
+		table.insert(r.uploads, up)
+		local okObj, obj = pcall(Assets.editable, f)
+		if not okObj then
+			up.error = "couldn't read the " .. string.lower(f.kind) .. " content back: " .. cleanMessage(obj)
+			continue
+		end
+		up.source = Assets.source(obj, f.type)
+		local known = Assets.known(u.known, f, up.source)
+		local id, err = known, nil
+		if known then
+			up.reused = true
+		else
+			id, err = Assets.upload(obj, f.type, {
+				Name = string.sub((f.inst :: Instance).Name, 1, 50),
+				Description = "gate world assets: unit " .. tostring(u.id) .. ", " .. f.path .. "." .. f.property,
+				CreatorId = u.creator.id,
+				CreatorType = creatorType,
+			}, timer)
+		end
+		if not id then
+			up.error = err
+		else
+			up.assetId = id
+			local okSwap, how = pcall(Assets.swap, f, id)
+			if okSwap then
+				up.swapped = true
+				up.how = how
+			else
+				up.error = (if known then "asset " .. id .. " (uploaded before)" else "uploaded as asset " .. id) .. ", but the swap failed: " .. cleanMessage(how) .. " (recorded: the next gate world assets swaps it in again, nothing uploaded twice)"
+			end
+		end
+		-- a yield between uploads, and a heartbeat now and then (the poll loop waits for the job)
+		task.wait()
+		Assets.beat(timer)
+	end
+	return r
+end
+
+-- An assets job: one result per unit, every swap in one "Gate world assets" recording.
+function Assets.run(forSession: string, units: { any }): { any }
+	local results = {}
+	local now = os.clock()
+	local timer = { session = forSession, started = now, beat = now }
+	recorded("Gate world assets", function()
+		for k, u in units do
+			local ok, r = pcall(Assets.unit, u, timer)
+			results[k] = if ok then r else { unit = u.id, error = cleanMessage(r) }
+		end
+	end)
+	local n = 0
+	for _, r in results do
+		n += if type(r.uploads) == "table" then #r.uploads else 0
+	end
+	say(string.format("world assets: %d upload(s) in %d unit(s)", n, #results), true)
+	return results
+end
+
 -- The first half of one unit of a world job: find it, write it (apply), give it ids (pull).
 -- Returns its result so far; `st.root` is the unit for the second half (`finishUnit`), which
 -- runs once every unit of the job is written, so references between units resolve.
@@ -3731,31 +4454,87 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		return r
 	end
 	local pulls = kind == "pull" or kind == "adopt"
-	local root, why = findUnit(u, pulls)
-	if kind == "apply" and (u.insertUnit or u.whole) then
+	-- a pull marks an unmarked instance at the path only in a copy: in the shared place that is
+	-- adopt's job (with the person's yes)
+	local root, why
+	if shared and kind == "read" and st.live and u.byPath == true then
+		-- a live read of a subtree that needn't be a unit (copy refresh --paths): never marked
+		root, why = resolveUnitPath(tostring(u.path))
+	else
+		root, why = findUnit(u, kind == "pull" and not shared)
+		if kind == "adopt" and not root and why and string.find(why, "isn't marked as unit", 1, true) then
+			-- marked below, once nothing refuses the unit
+			root, why = resolveUnitPath(tostring(u.path))
+		end
+		if kind == "read" and not shared and u.byPath == true and not root and why and string.find(why, "isn't marked as unit", 1, true) then
+			-- copy refresh --paths reads a unit this copy never marked too (its edits count); one
+			-- marked twice, or another unit at the path, stays refused
+			root, why = resolveUnitPath(tostring(u.path))
+			r.unmarked = if root then true else nil
+		end
+	end
+	if shared and kind == "pull" and not root and why and string.find(why, "isn't marked as unit", 1, true) then
+		why = "the instance at " .. tostring(u.path) .. " isn't marked as unit " .. tostring(u.id) .. " in the shared place: no land put it there. With the person's yes, gate world adopt " .. tostring(u.id) .. " --shared takes it over"
+	end
+	-- the parent an inserted unit goes under: the path's folders, made where missing (marked
+	-- DIR_MARK); returns it and the root's name
+	local function insertParent(path: string): (Instance, string)
+		local parts = string.split(path, ".")
+		local parent: Instance? = nil
+		pcall(function()
+			parent = game:FindService(parts[1])
+		end)
+		parent = parent or game:FindFirstChild(parts[1])
+		assert(parent, "the place has no " .. parts[1])
+		for i = 2, #parts - 1 do
+			local nextOne = (parent :: Instance):FindFirstChild(parts[i])
+			if not nextOne then
+				nextOne = Instance.new("Folder")
+				nextOne.Name = parts[i];
+				(nextOne :: Instance):SetAttribute(DIR_MARK, true)
+				nextOne.Parent = parent
+			end
+			parent = nextOne
+		end
+		return parent :: Instance, parts[#parts]
+	end
+	if kind == "apply" and u.refresh == true and not shared then
+		-- gate copy refresh --paths (feature refreshPaths): the shared place's subtree, read live,
+		-- swapped in whole. A unit marked here is replaced where it is; else (u.byPath: a subtree
+		-- that isn't a unit, or a unit this copy never marked) the instance at the path, marked
+		-- or not, never marked by this; nothing there: inserted at the path.
+		local ours = download(forSession, job, u.id)
+		local target: Instance? = root
+		if u.byPath == true then
+			target, why = resolveUnitPath(tostring(u.path))
+		end
+		if why then
+			ours:Destroy()
+			error(why, 0)
+		end
+		if target then
+			if u.expectFp and fingerprint(serializeSettled(target :: Instance)) ~= u.expectFp then
+				ours:Destroy()
+				error(tostring(u.path) .. " changed in the copy since gate read it; run the command again", 0)
+			end
+			ours.Parent = (target :: Instance).Parent;
+			(target :: Instance):Destroy()
+		else
+			local parent, name = insertParent(tostring(u.path))
+			ours.Name = name
+			ours.Parent = parent
+		end
+		st.written = true
+		root = ours
+		r.results = {}
+	elseif kind == "apply" and (u.insertUnit or u.whole) then
 		local ours = download(forSession, job, u.id)
 		if u.insertUnit then
 			if root or why then
 				error(why or ("unit " .. u.id .. " is already in " .. where .. " at " .. pathOf(root :: Instance)), 0)
 			end
-			local parts = string.split(u.path, ".")
-			local parent: Instance? = nil
-			pcall(function()
-				parent = game:FindService(parts[1])
-			end)
-			parent = parent or game:FindFirstChild(parts[1])
-			assert(parent, "the place has no " .. parts[1])
-			for i = 2, #parts - 1 do
-				local nextOne = (parent :: Instance):FindFirstChild(parts[i])
-				if not nextOne then
-					nextOne = Instance.new("Folder")
-					nextOne.Name = parts[i];
-					(nextOne :: Instance):SetAttribute(DIR_MARK, true)
-					nextOne.Parent = parent
-				end
-				parent = nextOne
-			end
-			ours.Name = parts[#parts]
+			local parent, name = insertParent(u.path)
+			ours.Name = name
 			ours.Parent = parent
 		else
 			if not root then
@@ -3798,6 +4577,41 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		if not ok or type(v) ~= "table" then
 			error("gate serve didn't give ids (" .. tostring(code) .. "): " .. tostring(if type(v) == "table" then v.error else v), 0)
 		end
+		if shared then
+			-- content made in this Studio and never uploaded serializes as None: the pull or adopt
+			-- is refused, checked with no yield before its first write into everyone's place
+			local made = Assets.find(root :: Instance)
+			if #made > 0 then
+				r.found = true
+				r.path = pathOf(root :: Instance)
+				r.unuploaded = Assets.listed(made)
+				r.error = "unit " .. u.id .. " holds meshes or images made in the shared place's Studio that aren't uploaded (" .. Assets.words(made) .. "); nothing was written in the place"
+				return r
+			end
+		end
+		if kind == "adopt" then
+			-- marked only when it is still the instance read above (no yield in between)
+			local at, whyNot = findUnit(u, false)
+			if not at and whyNot and string.find(whyNot, "isn't marked as unit", 1, true) then
+				at, whyNot = resolveUnitPath(tostring(u.path))
+			end
+			if at ~= root then
+				error(whyNot or ("unit " .. u.id .. " moved while gate read it; run the command again"), 0)
+			end
+			findUnit(u, true)
+		end
+		local sharedPull = shared and kind == "pull"
+		if sharedPull and #(v.set or {}) > 0 then
+			-- ids go into everyone's place: only under the land lease, checked with no yield
+			-- before the writes; and nothing of a unit the pull refuses (duplicates, code)
+			local lost = landLeaseLost(st.lease)
+			if lost then
+				error(lost, 0)
+			end
+			if #(v.refused or {}) > 0 then
+				v.set = {}
+			end
+		end
 		for _, pair in v.set or {} do
 			insts[pair[1] + 1]:SetAttribute(GATE_ID, pair[2])
 		end
@@ -3811,21 +4625,9 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		local warnings = {}
 		local refs = outsideRefs(root :: Instance, after, warnings)
 		r.joints = outsideJoints(root :: Instance, after, warnings)
-		-- a recorded reference whose target this copy lacks (it stayed empty when pushed) is
-		-- kept: the pull drops one only when its holder is gone or it was cleared or re-pointed
-		local live = byGid(root :: Instance)
-		for _, x in (if type(u.oldRefs) == "table" then u.oldRefs else {}) do
-			local holder = refHolder(root :: Instance, live, x)
-			if holder then
-				local okRead, cur = pcall(function()
-					return (holder :: any)[x.property]
-				end)
-				local empty = okRead and (cur == nil or (typeof(cur) == "Instance" and not cur:IsDescendantOf(game)))
-				if empty and not resolveUnitPath(tostring(x.target)) then
-					table.insert(refs, { instance = x.instance, property = x.property, target = x.target })
-					table.insert(warnings, pathOf(holder) .. "." .. tostring(x.property) .. ": kept the recorded reference to " .. tostring(x.target) .. ", which isn't in this copy")
-				end
-			end
+		-- (an adopt takes what the place holds: finishUnit reads it)
+		if kind == "pull" then
+			RefWalk.keepRecorded(root :: Instance, u, refs, r.joints, warnings, if shared then "the shared place" else "this copy")
 		end
 		r.refs = refs
 		r.warnings = warnings
@@ -3948,15 +4750,56 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		st.refs.walk = st.refs.walk or RefWalk.open(forSession)
 		r.inbound = inboundRefs(root, u.inbound, st.refs.walk, forSession)
 	end
+	-- a live read (src/world/live.rs): over the budget's instance count it isn't serialized
+	-- at all (the freeze is the cost), over its bytes it isn't uploaded
+	local budget = if type(st.live) == "table" and type(st.live.budget) == "table" then st.live.budget else nil
 	if shared then
 		-- what this plugin can do that an older one can't (src/world/land.rs PIVOT_FEATURE)
-		r.features = { "pivot", "order" }
+		-- (`unuploaded`: its adopts, pulls and live reads list content that isn't uploaded)
+		r.features = { "pivot", "order", "unuploaded" }
 		-- the outside references the place holds now: a land stamps them, and the next one
 		-- compares (they serialize as nil, so the fingerprint can't see a person re-point one)
+		if budget and type(budget.instances) == "number" then
+			local n = countSerialized(root)
+			if n > budget.instances then
+				r.found = true
+				r.path = pathOf(root)
+				r.overBudget = { instances = n, limit = budget.instances }
+				return
+			end
+		end
+		local _, insts = scan(root)
+		local warnings = if type(r.warnings) == "table" then r.warnings else {}
+		-- (a pull's first half listed them, with the recorded ones it keeps)
+		if kind ~= "pull" or r.refs == nil then
+			r.refs = outsideRefs(root, insts, if st.live then warnings else nil)
+		end
+		if st.live then
+			-- the joints sidecar too (a pull's first half reads them already)
+			r.joints = outsideJoints(root, insts, warnings)
+			r.warnings = warnings
+		end
+	elseif kind == "read" and u.byPath == true then
+		-- copy refresh --paths compares the sidecars too: the bytes hold neither
 		local _, insts = scan(root)
 		r.refs = outsideRefs(root, insts)
+		r.joints = outsideJoints(root, insts, {})
+		-- (apart: gate counts one as held only where the shared place holds it)
+		r.keptRefs, r.keptJoints = {}, {}
+		RefWalk.keepRecorded(root, u, r.keptRefs, r.keptJoints, {}, "this copy")
 	end
+	-- copy-made meshes and images serialize as None, so a result names them (`unuploaded`): the
+	-- CLI refuses the unit (pull, adopt, copy refresh --paths) and the mirror holds it. Looked for
+	-- before the serialization and after it: content uploaded meanwhile is still None in the bytes.
+	local names = kind == "pull" or kind == "adopt" or (kind == "read" and (st.live ~= nil or u.byPath == true))
+	local made = if names then Assets.find(root) else {}
 	local b = serializeSettled(root)
+	if budget and type(budget.bytes) == "number" and buffer.len(b) > budget.bytes then
+		r.found = true
+		r.path = pathOf(root)
+		r.overBudget = { bytes = buffer.len(b), limit = budget.bytes }
+		return
+	end
 	upload(forSession, job, u.id, b)
 	local fp = fingerprint(b)
 	r.found = true
@@ -3968,11 +4811,20 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 	-- blessed for the next push. (An apply's ops can't race an edit: the unit check above runs
 	-- with no yield before them, so a failed op is gate's own and the copy holds what it wrote.)
 	local clean = not (r.refused and #r.refused > 0)
+	if names and #made == 0 then
+		made = Assets.find(root)
+	end
+	if #made > 0 then
+		-- (a pull in a copy: gate world assets first, and the copy's stamp stays as it was)
+		r.unuploaded = Assets.listed(made)
+		clean = false
+	end
 	if shared then
 		return
 	elseif kind == "read" then
 		r.stamp = stamps()[u.id]
-	elseif clean then
+	elseif clean and u.noStamp ~= true then
+		-- (noStamp: a refreshed subtree that isn't a unit; its id is only the job's key)
 		setStamp(u.id, fp)
 	end
 end
@@ -4084,6 +4936,63 @@ function Models.read(forSession: string, job: number, kind: string, units: { any
 		results[k] = if ok then r else { unit = u.id, error = cleanMessage(r) }
 	end
 	say(string.format("models %s %d: %d model(s)", kind, job, #results), true)
+	return results
+end
+
+-- gate view --copy (feature "copyRead", no protocol bump): per unit {id, path}, the settled
+-- serialization of the instance at the dotted `path` of this copy, uploaded as the unit. Reads
+-- only (no ids, marks, stamps, attributes or recording), and only in an agent's own copy: a test
+-- place or a real place answers every unit with an error and uploads nothing.
+function Models.copyRead(forSession: string, job: number, w: any): { any }
+	local results = {}
+	local units = if type(w.units) == "table" then w.units else {}
+	local refusal = nil
+	if w.shared == true or not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
+		refusal = "gate view --copy reads only an agent's own copy, never a test place or the shared place"
+	elseif w.kind ~= "read" then
+		refusal = "gate view --copy only reads"
+	end
+	if refusal then
+		for k, u in units do
+			results[k] = { unit = u.id, error = refusal }
+		end
+		return results
+	end
+	local roots: { [number]: Instance } = {}
+	for k, u in units do
+		local path = u.path
+		if type(path) ~= "string" or path == "" then
+			results[k] = { unit = u.id, error = "the unit came without a path" }
+			continue
+		end
+		local root, why = resolveUnitPath(path)
+		if why then
+			results[k] = { unit = u.id, error = why }
+		elseif not root then
+			results[k] = { unit = u.id, found = false }
+		else
+			roots[k] = root
+		end
+	end
+	-- what comes out empty in the picture (content made here and never uploaded), named
+	local made = {}
+	for k, root in roots do
+		made[k] = Assets.find(root)
+	end
+	local settled = Models.settleAll(roots)
+	for k, root in roots do
+		local u = units[k]
+		local ok, r = pcall(function()
+			local bytes = settled[k]
+			if type(bytes) == "string" then
+				error(bytes, 0)
+			end
+			upload(forSession, job, tostring(u.id), bytes)
+			return { unuploaded = if #made[k] > 0 then Assets.listed(made[k]) else nil, unit = u.id, found = true, path = pathOf(root), class = root.ClassName, instances = 1 + #root:GetDescendants(), bytes = buffer.len(bytes), blob = true }
+		end)
+		results[k] = if ok then r else { unit = u.id, error = cleanMessage(r) }
+	end
+	say(string.format("copy read %d: %d subtree(s)", job, #units), true)
 	return results
 end
 
@@ -4709,6 +5618,9 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	local results = {}
 	local units = if type(w.units) == "table" then w.units else {}
 	local shared = w.shared == true
+	if w.copyRead == true then
+		return Models.copyRead(forSession, job, w)
+	end
 	if type(w.terrain) == "table" then
 		return TerrainBoxes.run(forSession, job, w)
 	end
@@ -4722,8 +5634,8 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	if shared then
 		if IS_COPY or game.PlaceId == 0 then
 			refusal = "gate land's world jobs run only in the real place, never in a copy"
-		elseif w.kind ~= "read" and w.kind ~= "apply" and w.kind ~= "adopt" then
-			refusal = "gate land only reads, adopts and lands units in the real place"
+		elseif w.kind ~= "read" and w.kind ~= "apply" and w.kind ~= "adopt" and w.kind ~= "pull" then
+			refusal = "in the real place gate only reads, adopts, pulls and lands units"
 		end
 	elseif not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
 		refusal = "world jobs run only in an agent's copy"
@@ -4735,6 +5647,17 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 		return results
 	end
 	local kind = tostring(w.kind)
+	-- a world mirror read (serve's own, src/world/mirror.rs) never runs beside a land
+	local mirrorRead = shared and kind == "read" and type(w.live) == "table" and w.live.mirror == true
+	if mirrorRead and WorldMirror.leaseHeld() then
+		for _, u in units do
+			table.insert(results, { unit = u.id, found = false, leased = true, why = "a land holds the lease" })
+		end
+		return results
+	end
+	if kind == "assets" then
+		return Assets.run(forSession, units)
+	end
 	local function failed(u: any, st: any, err: any): { [string]: any }
 		return { unit = u.id, error = cleanMessage(err), written = if st.written then true else nil }
 	end
@@ -4763,7 +5686,9 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 		local states = {}
 		-- every unit written first ...
 		for k, u in units do
-			local st = { refs = refs }
+			-- `live`: a live read's options (src/world/live.rs); `lease`: the land lease a shared
+			-- pull holds
+			local st = { refs = refs, live = if shared and type(w.live) == "table" then w.live else nil, lease = w.lease }
 			states[k] = st
 			local ok, r
 			if shared and kind == "apply" and not (u.insertUnit or u.whole or u.refsOnly or u.merge or u.pivotMerge) then
@@ -4819,7 +5744,10 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 		-- ... then serializations
 		for k, u in units do
 			local st = states[k]
-			if st.root then
+			if st.root and mirrorRead and WorldMirror.leaseHeld() then
+				-- a land took the lease while this read ran: nothing more is serialized
+				results[k] = { unit = u.id, found = false, leased = true, why = "a land holds the lease" }
+			elseif st.root then
 				local ok, err = pcall(finishUnit, forSession, job, kind, u, shared, st, results[k])
 				if not ok then
 					results[k] = failed(u, st, err)
@@ -4831,7 +5759,7 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 		if kind == "read" then
 			body()
 		else
-			recorded(if shared then "Gate land world" else "Gate world " .. kind, body)
+			recorded(if shared and kind == "pull" then "Gate world pull from shared" elseif shared then "Gate land world" else "Gate world " .. kind, body)
 		end
 	end)
 	RefWalk.close(refs.walk)
@@ -5188,6 +6116,7 @@ local function stop()
 	table.clear(connections)
 	table.clear(tracked)
 	table.clear(folders)
+	WorldMirror.set(nil)
 end
 
 -- Gate on or off for this place (remembered).

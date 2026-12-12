@@ -782,3 +782,70 @@ fn a_copy_push_never_reaches_a_serve_older_than_protocol_5() {
     handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// W5-stale-copy: copy plugins with feature `studioVersion` get their Studio version recorded
+/// in the registry, an older plugin's copy stays unknown with words, and `gate world status
+/// --shared` shows per copy the commit gate test last tested, how far it is behind main and the
+/// landed commit, and the Studio version against the shared Studio's.
+#[test]
+fn world_status_shared_shows_tested_commit_lag_and_studio_versions_per_copy() {
+    let home = temp_home("stale");
+    let (wt, project) = worktree(&home);
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(&wt).output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["branch", "-M", "main"]);
+    let first = git(&["rev-parse", "HEAD"]);
+    git(&["update-ref", "refs/gate/landed/1", &first]);
+    std::fs::write(wt.join("out/B.luau"), "return 'b'\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "two"]);
+    let second = git(&["rev-parse", "HEAD"]);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), Some(&project));
+    register(&c, "b", Some(&wt), Some(&project));
+    let tested = gate::copies::Tested { commit: first.clone(), dirty: false, passed: true, at: "2026-12-12T00:00:00Z".into(), ran_in: "copy".into(), partial: false };
+    c.record_tested(&["a".into()], &tested).unwrap();
+    let r = start(&home, Some(&project), true, |_| {});
+
+    // the shared Studio and copy a report their versions; copy b's plugin is older (no feature,
+    // so a stray studioVersion is ignored)
+    let with = |place: u64, copy: Option<Value>, client: &str, features: Value, version: &str| {
+        let mut b = json!({"protocol": gate::PROTOCOL, "placeId": place, "placeName": "P", "client": client, "features": features, "studioVersion": version});
+        if let Some(c) = copy {
+            b["copy"] = c;
+        }
+        let (code, v) = post(&r.base, "/gate/begin", b);
+        assert_eq!(code, 200, "{v}");
+    };
+    with(1, None, "shared", json!(["studioVersion"]), "0.701.0.1");
+    with(0, Some(json!({"id": "a", "sourcePlace": 1})), "ca", json!(["test", "studioVersion"]), "0.700.0.9");
+    with(0, Some(json!({"id": "b", "sourcePlace": 1})), "cb", json!(["test"]), "0.701.0.1");
+    wait_until("copy a's Studio version in the registry", Duration::from_secs(5), || c.get("a").unwrap().unwrap().studio.is_some());
+    let st = get(&r.base, "/gate/status");
+    let place = st["places"].as_array().unwrap().iter().find(|p| p["placeId"] == 1).unwrap();
+    assert_eq!(place["studioVersion"], "0.701.0.1", "{st}");
+    assert_eq!(copy_of(&st, "a")["session"]["studioVersion"], "0.700.0.9", "{st}");
+    assert!(copy_of(&st, "b")["session"]["studioVersion"].is_null(), "{st}");
+
+    let (code, v, err) = cli(&r, &wt, &["world", "status", "--shared"]);
+    assert_eq!(code, 0, "{v}{err}");
+    assert_eq!((v["place"].as_u64(), v["main"].as_str(), v["landed"].as_str()), (Some(1), Some(second.as_str()), Some(first.as_str())), "{v}");
+    assert_eq!(v["sharedStudio"]["version"], "0.701.0.1", "{v}");
+    let a = copy_of(&v, "a");
+    assert_eq!(a["tested"]["commit"], first.as_str(), "{a}");
+    assert_eq!((&a["main"], &a["landed"]), (&json!({"behind": 1, "ahead": 0}), &json!({"behind": 0, "ahead": 0})), "{a}");
+    assert_eq!((a["studioVersion"].as_str(), a["studioDiffers"].as_bool()), (Some("0.700.0.9"), Some(true)), "{a}");
+    assert!(a["notes"].to_string().contains("merge path"), "{a}");
+    let b = copy_of(&v, "b");
+    assert!(b["tested"].is_null() && b["main"].is_null() && b["studioVersion"].is_null() && b["studioDiffers"].is_null(), "{b}");
+    let notes = b["notes"].to_string();
+    assert!(notes.contains("never tested") && notes.contains("gate plugin install"), "{notes}");
+
+    // unit ids don't go with --shared
+    let (code, v, _) = cli(&r, &wt, &["world", "status", "--shared", "Harbor"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("takes no unit ids"), "{v}");
+}

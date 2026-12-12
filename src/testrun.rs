@@ -436,6 +436,54 @@ pub fn exit_code(run: &Value) -> i32 {
     0
 }
 
+/// HEAD of the git worktree `project` is in, and whether that worktree has changes git doesn't
+/// have (so HEAD alone isn't what ran). Taken when a run starts. None outside git or before the
+/// first commit.
+pub fn head_of(project: &Path) -> Option<(String, bool)> {
+    let (top, head) = crate::copies::worktree_of(project.parent().unwrap_or(project));
+    let (top, head) = (top?, head?);
+    let dirty = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&top)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_none_or(|o| !o.stdout.iter().all(u8::is_ascii_whitespace));
+    Some((head, dirty))
+}
+
+/// After a run that ran specs (exit 0 or 2): records the commit it tested ([`head_of`], taken at
+/// the start) on the copies it ran for, as `tested` in `copies.json`: `copy` (`gate test
+/// --copy`), else every copy of this worktree made from a project in the project's folder
+/// (`copytest::candidates`; none is fine). `partial`: only some specs ran (paths or `-t` given), so
+/// the record says so and never takes a whole run's place for the same commit. Returns what `gate test --json` shows as `tested`;
+/// None when nothing is recorded (no specs ran, or not in git).
+pub fn record_tested(copies: &Copies, project: &Path, copy: Option<&str>, head: Option<(String, bool)>, partial: bool, run: &Value) -> Option<Value> {
+    let code = exit_code(run);
+    let (commit, dirty) = head.filter(|_| code != 1)?;
+    let tested = crate::copies::Tested {
+        commit: commit.clone(),
+        dirty,
+        passed: code == 0,
+        at: crate::auth::iso(crate::auth::now()),
+        ran_in: if copy.is_some() { "copy" } else { "place" }.into(),
+        partial,
+    };
+    let ids = match copy {
+        Some(c) => Ok(vec![c.to_string()]),
+        None => copies.load().map(|reg| crate::copytest::candidates(&reg.copies, project, crate::copytest::worktree(project).as_deref())),
+    };
+    let mut v = json!({"commit": commit, "dirty": dirty, "copies": []});
+    if partial {
+        v["partial"] = json!(true);
+    }
+    match ids.and_then(|ids| if ids.is_empty() { Ok(ids) } else { copies.record_tested(&ids, &tested) }) {
+        Ok(done) => v["copies"] = json!(done),
+        Err(e) => v["error"] = json!(format!("couldn't record the tested commit in copies.json: {e}")),
+    }
+    Some(v)
+}
+
 /// Drops terminal colour codes (Jest's messages carry them).
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -748,6 +796,9 @@ pub fn create_copy(copies: &Copies, project: &Path, from: u64) -> Result<CopyEnt
             refreshed: None,
             state: CopyState::Down,
             pid: None,
+            tested: None,
+            base_saved: None,
+            studio: None,
             extra,
         };
         reg.copies.push(entry.clone());
@@ -1224,5 +1275,66 @@ mod tests {
         let sp = svc("StarterPlayer");
         let kids: Vec<&str> = sp.children().iter().map(|r| dom.get_by_ref(*r).unwrap().class.as_str()).collect();
         assert!(kids.contains(&"StarterPlayerScripts") && kids.contains(&"StarterCharacterScripts"), "{kids:?}");
+    }
+
+    /// `gate test` records the commit it ran at on this worktree's copy of the project (and, with
+    /// `--copy`, on that copy), says whether the worktree was dirty, and records nothing when no
+    /// spec ran.
+    #[test]
+    fn record_tested_marks_the_worktrees_copies_when_specs_ran() {
+        let root = std::env::temp_dir().join(format!("gate-record-tested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let wt = root.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&wt).output().unwrap().status.success(), "git {args:?}");
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "test"]);
+        git(&["config", "user.email", "test@localhost"]);
+        std::fs::write(wt.join("default.project.json"), "{}").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        let project = crate::server::canonical(&wt.join("default.project.json")).unwrap();
+        let (top, head) = crate::copies::worktree_of(&wt);
+        let (top, head) = (top.unwrap(), head.unwrap());
+        let copies = Copies::new(&root.join(".gate"));
+        let entry = |id: &str, worktree: Option<&Path>| -> CopyEntry {
+            serde_json::from_value(json!({"id": id, "file": root.join(id), "sourcePlace": 1, "version": null, "base": "00",
+                "worktree": worktree, "commit": null, "created": "2026-12-12T00:00:00Z", "project": project})).unwrap()
+        };
+        let (mine, other) = (entry("mine", Some(&top)), entry("other", Some(&root)));
+        copies.update(|reg| {
+            reg.copies.extend([mine, other]);
+            Ok(())
+        })
+        .unwrap();
+        let passed = json!({"numTotal": 2, "numPassed": 2});
+        let failed = json!({"numTotal": 2, "numPassed": 1, "numFailed": 1});
+
+        assert_eq!(head_of(&project), Some((head.clone(), false)));
+        let v = record_tested(&copies, &project, None, head_of(&project), false, &passed).unwrap();
+        assert_eq!(v, json!({"commit": head, "dirty": false, "copies": ["mine"]}));
+        let t = copies.get("mine").unwrap().unwrap().tested.unwrap();
+        assert_eq!((t.commit.as_str(), t.passed, t.dirty, t.ran_in.as_str()), (head.as_str(), true, false, "place"));
+        assert!(copies.get("other").unwrap().unwrap().tested.is_none(), "another worktree's copy is left alone");
+
+        // only some specs: the whole run's record for this commit stays
+        let v = record_tested(&copies, &project, None, head_of(&project), true, &passed).unwrap();
+        assert_eq!(v, json!({"commit": head, "dirty": false, "partial": true, "copies": []}));
+        assert!(!copies.get("mine").unwrap().unwrap().tested.unwrap().partial);
+
+        // a dirty worktree and a failing run in the copy itself
+        std::fs::write(wt.join("new.luau"), "return 1").unwrap();
+        assert_eq!(head_of(&project), Some((head.clone(), true)));
+        let v = record_tested(&copies, &project, Some("mine"), head_of(&project), false, &failed).unwrap();
+        assert_eq!((v["dirty"].as_bool(), &v["copies"]), (Some(true), &json!(["mine"])));
+        let t = copies.get("mine").unwrap().unwrap().tested.unwrap();
+        assert_eq!((t.passed, t.dirty, t.ran_in.as_str()), (false, true, "copy"));
+
+        // no spec ran, or Jest couldn't run: nothing recorded
+        assert_eq!(record_tested(&copies, &project, None, head_of(&project), false, &json!({"numTotal": 0})), None);
+        assert_eq!(record_tested(&copies, &project, None, head_of(&project), false, &json!({"error": "boot"})), None);
+        assert_eq!(record_tested(&copies, &project, None, None, false, &passed), None, "outside git");
+        assert!(!copies.get("mine").unwrap().unwrap().tested.unwrap().passed);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

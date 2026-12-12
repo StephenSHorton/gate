@@ -147,6 +147,17 @@ impl Range {
         out
     }
 
+    /// The studs it spans: its lowest corner, and its highest (where the next box begins).
+    pub fn studs(&self) -> ([i64; 3], [i64; 3]) {
+        (self.min.min_studs(), self.max.min_studs().map(|v| v + BOX_STUDS))
+    }
+
+    /// [`studs`](Range::studs) in words.
+    pub fn studs_words(&self) -> String {
+        let (lo, hi) = self.studs();
+        format!("x {}..{}, y {}..{}, z {}..{}", lo[0], hi[0], lo[1], hi[1], lo[2], hi[2])
+    }
+
     pub fn contains(&self, b: BoxId) -> bool {
         (self.min.x..=self.max.x).contains(&b.x) && (self.min.y..=self.max.y).contains(&b.y) && (self.min.z..=self.max.z).contains(&b.z)
     }
@@ -794,6 +805,8 @@ mod tests {
         assert_eq!((r.min, r.max, r.count(), r.text()), (BoxId { x: 0, y: 0, z: 0 }, BoxId { x: 1, y: 0, z: 1 }, 4, "0_0_0..1_0_1".to_string()));
         assert_eq!(r.boxes().iter().map(BoxId::name).collect::<Vec<_>>(), ["0_0_0", "1_0_0", "0_0_1", "1_0_1"]);
         assert_eq!(Range::parse("2_2_2").unwrap().count(), 1);
+        assert_eq!(Range::parse("47_0_47").unwrap().studs_words(), "x 6016..6144, y 0..128, z 6016..6144");
+        assert_eq!(Range::parse("-1_0_-2..0_1_-2").unwrap().studs(), ([-128, 0, -256], [128, 256, -128]));
         assert!(Range::parse("0_0_0..20_20_20").unwrap_err().contains("at most"));
         assert!(matches!(selector("terrain"), Some(Ok(None))));
         assert!(matches!(selector("terrain:0_0_0"), Some(Ok(Some(_)))));

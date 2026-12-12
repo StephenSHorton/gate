@@ -110,9 +110,14 @@ impl Drop for Running {
 }
 
 fn start(home: &Path, project: &Path) -> Running {
+    start_with(home, project, None)
+}
+
+/// `start`, committing what the shared place holds to `mirror` (`gate serve --mirror`).
+fn start_with(home: &Path, project: &Path, mirror: Option<gate::mirror::Mirror>) -> Running {
     gate::set_time_scale(scale());
     let served = vec![Served { project: project.to_path_buf(), places: vec![1] }];
-    let mut g = Gate::new(None, served, vec![1], Duration::from_millis(100), false);
+    let mut g = Gate::new(mirror, served, vec![1], Duration::from_millis(100), false);
     // the copy supervisor (it starts no Studio here: the fake plugins connect by themselves)
     let budget = Budget { min_free_after_launch_mb: 0, launch_estimate_mb: 0, ..Budget::default() };
     let mut cfg = Config::new(budget, Arc::new(|| Ok(64 * 1024)));
@@ -227,6 +232,23 @@ struct Place {
     written: HashMap<String, Vec<u8>>,
     /// `Workspace.Terrain` (W7): voxels and material slots.
     terrain: FakeTerrain,
+    /// Scripts open in a script editor of this Studio, by full path (`FindScriptDocument`): a
+    /// `model` replace or `modelDel` whose root or a script inside is open refuses (D29).
+    open: HashSet<String>,
+    /// Copy-made content (gate world assets): instance -> the property holding an EditableMesh.
+    /// The dom holds None there, as Studio serializes it.
+    editable: HashMap<Ref, String>,
+    /// Every CreateAssetAsync the fake made: `{path, property, creator}`.
+    asset_calls: Vec<Value>,
+    /// Each assets job's unit specs, as gate sent them.
+    asset_jobs: Vec<Value>,
+    /// The plugin of copy `.1` dies in the assets job with number `.0` (1 = the first), never
+    /// reports it, and Studio comes back with a new session.
+    lose_assets_job: Option<(usize, String)>,
+    /// Paths in their unit whose upload is refused (no asset id), and whose swap fails after
+    /// the upload (an asset id, the content kept).
+    fail_uploads: HashSet<String>,
+    fail_swaps: HashSet<String>,
 }
 
 fn attrs_of(dom: &WeakDom, r: Ref) -> Attributes {
@@ -667,6 +689,46 @@ fn model_read_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<
     out
 }
 
+/// As the plugin's `Assets.listed(Assets.find(root))`: the copy-made content under `root`.
+fn copy_made(p: &Place, root: Ref) -> Vec<Value> {
+    let one = |x: Ref, prop: &String| {
+        let mut v = json!({"path": path_in_unit(&p.dom, root, x), "class": p.dom.get_by_ref(x).unwrap().class.as_str(), "property": prop, "kind": "Object"});
+        if let Some(gid) = gid_of(&p.dom, x) {
+            v["gid"] = json!(gid);
+        }
+        v
+    };
+    subtree(&p.dom, root).into_iter().filter_map(|x| p.editable.get(&x).map(|prop| one(x, prop))).collect()
+}
+
+/// A `gate view --copy` read (feature `copyRead`), as the plugin answers it: the subtree's
+/// serialization uploaded as the unit, nothing written; refused outside an agent's copy.
+fn copy_read_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place>, real_place: bool) -> Vec<Value> {
+    let p = place.lock().unwrap();
+    let mut out = vec![];
+    for u in w["units"].as_array().unwrap() {
+        let unit = u["id"].as_str().unwrap();
+        if real_place || w["shared"] == true || w["kind"] != "read" {
+            out.push(json!({"unit": unit, "error": "gate view --copy reads only an agent's own copy, never a test place or the shared place"}));
+            continue;
+        }
+        let Some(r) = resolve_path(&p.dom, u["path"].as_str().unwrap()) else {
+            out.push(json!({"unit": unit, "found": false}));
+            continue;
+        };
+        let bytes = serialize(&p.dom, r);
+        upload(base, session, job, unit, &bytes);
+        let i = p.dom.get_by_ref(r).unwrap();
+        let mut v = json!({"unit": unit, "found": true, "path": path_of(&p.dom, r), "class": i.class.as_str(), "instances": subtree(&p.dom, r).len(), "bytes": bytes.len(), "blob": true});
+        let made = copy_made(&p, r);
+        if !made.is_empty() {
+            v["unuploaded"] = json!(made);
+        }
+        out.push(v);
+    }
+    out
+}
+
 /// After every job, as the plugin's sweep: what the place holds now (reporting places only).
 fn post_report(base: &str, session: &str, place: &Mutex<Place>) {
     let mut p = place.lock().unwrap();
@@ -719,7 +781,21 @@ impl Place {
             declares: vec![],
             written: HashMap::new(),
             terrain: FakeTerrain::default(),
+            open: HashSet::new(),
+            editable: HashMap::new(),
+            asset_calls: vec![],
+            asset_jobs: vec![],
+            lose_assets_job: None,
+            fail_uploads: HashSet::new(),
+            fail_swaps: HashSet::new(),
         }
+    }
+
+    /// The plugin's `Models.openInside`: the first script at or under `root` open in an editor.
+    fn open_inside(&self, root: Ref) -> Option<String> {
+        let script = |r: Ref| matches!(self.dom.get_by_ref(r).unwrap().class.as_str(), "Script" | "LocalScript" | "ModuleScript");
+        let found = subtree(&self.dom, root).into_iter().find(|r| script(*r) && self.open.contains(&path_of(&self.dom, *r)))?;
+        Some(format!("{} is open in an editor in Studio; close it there, then push again", path_of(&self.dom, found)))
     }
 
     /// The default Studio puts back for attribute `name` of `inst`, removed now (see `declares`).
@@ -915,6 +991,9 @@ impl Place {
                         if !ok {
                             return fail("changed in Studio since gate read it; push again".into());
                         }
+                        if let Some(why) = old.and_then(|o| self.open_inside(o)) {
+                            return fail(why);
+                        }
                         old
                     }
                 };
@@ -941,6 +1020,9 @@ impl Place {
                 }
                 if Some(fingerprint(&serialize(&self.dom, r)).as_str()) != op["expect"]["fp"].as_str() {
                     return fail("edited in Studio since gate read it; left in place".into());
+                }
+                if let Some(why) = self.open_inside(r) {
+                    return fail(why);
                 }
                 self.dom.destroy(r);
                 json!({"ok": true})
@@ -1230,6 +1312,8 @@ fn download(base: &str, session: &str, job: u64, unit: &str) -> WeakDom {
     let resp = AGENT.get(&format!("{base}/gate/world/blob?session={session}&job={job}&unit={unit}")).call().unwrap();
     let mut b = vec![];
     resp.into_reader().read_to_end(&mut b).unwrap();
+    // Studio reads Opaque content rbx_binary can't: decode the copy that holds None there
+    let b = gate::world::rbxm::read(&b).unwrap().decodable().unwrap_or(b);
     rbx_binary::from_reader(&b[..]).unwrap()
 }
 
@@ -1262,16 +1346,39 @@ struct JobCx<'a> {
     kind: &'a str,
     place: &'a Mutex<Place>,
     shared: bool,
+    /// A live read's options (`live`, src/world/live.rs), shared reads only.
+    live: Option<&'a Value>,
+    /// The shared place's attributes and the job's `lease`: a shared pull sets ids only while
+    /// the lease is the place's.
+    attrs: Option<&'a Attrs>,
+    lease: &'a Value,
 }
 
 fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
-    let JobCx { base, session, job, kind, place, shared } = *cx;
+    let JobCx { base, session, job, kind, place, shared, .. } = *cx;
     let id = u["id"].as_str().unwrap();
     let path = u["path"].as_str().unwrap();
     let mut p = place.lock().unwrap();
     let marked = p.unit_root(id);
     let mut r = json!({"unit": id});
     let mut root = marked.first().copied();
+    if shared && kind == "read" && cx.live.is_some() && u["byPath"] == true {
+        // as the plugin: a live read of any subtree, marked or not, never marked by it
+        root = resolve_path(&p.dom, path);
+        if root.is_none() {
+            return json!({"unit": id, "found": false});
+        }
+    }
+    if !shared && kind == "read" && u["byPath"] == true && root.is_none() {
+        // as the plugin (copy refresh --paths): a unit this copy never marked reads by its path
+        root = resolve_path(&p.dom, path);
+        if let Some(other) = root.and_then(|x| attr_str(&p.dom, x, "GateUnit")) {
+            return json!({"unit": id, "found": false, "why": format!("{path} is marked as unit {other}, not {id}")});
+        }
+        if root.is_some() {
+            r["unmarked"] = json!(true);
+        }
+    }
     if kind == "apply" && u["refsOnly"] == true {
         match root {
             Some(at) => {
@@ -1282,7 +1389,31 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         }
         return r;
     }
-    if kind == "apply" && (u["insertUnit"] == true || u["whole"] == true) {
+    if kind == "apply" && u["refresh"] == true && !shared {
+        // as the plugin (gate copy refresh --paths): the marked unit, or byPath the instance at
+        // the path, replaced whole; nothing there: inserted at the path
+        let file = download(base, session, job, id);
+        let src = file.get_by_ref(file.root_ref()).unwrap().children()[0];
+        let target = if u["byPath"] == true { resolve_path(&p.dom, path) } else { root };
+        let parent = match target {
+            Some(old) => {
+                if let Some(fp) = u["expectFp"].as_str() {
+                    if fingerprint(&serialize(&p.dom, old)) != fp {
+                        return json!({"unit": id, "error": format!("{path} changed in the copy since gate read it; run the command again")});
+                    }
+                }
+                let parent = p.dom.get_by_ref(old).unwrap().parent();
+                p.dom.destroy(old);
+                parent
+            }
+            None => resolve_path(&p.dom, path.rsplit_once('.').unwrap().0).unwrap(),
+        };
+        let new = copy_in(&file, src, &mut p.dom, parent);
+        p.repoint(new, Some(&file));
+        st.written = true;
+        root = Some(new);
+        r["results"] = json!([]);
+    } else if kind == "apply" && (u["insertUnit"] == true || u["whole"] == true) {
         let file = download(base, session, job, id);
         let src = file.get_by_ref(file.root_ref()).unwrap().children()[0];
         let parent = if u["insertUnit"] == true {
@@ -1318,8 +1449,10 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
             }
         }
     } else if root.is_none() {
-        // adopt the instance at the path on a pull
+        // adopt the instance at the path on a pull (in a copy) or an adopt
         match resolve_path(&p.dom, path) {
+            Some(_) if shared && kind == "pull" => return json!({"unit": id, "found": false, "why": format!("the instance at {path} isn't marked as unit {id} in the shared place: no land put it there. With the person's yes, gate world adopt {id} --shared takes it over")}),
+            Some(at) if shared && kind == "adopt" && !copy_made(&p, at).is_empty() => root = Some(at),
             Some(at) if kind == "pull" || kind == "adopt" => {
                 set_attr(&mut p.dom, at, "GateUnit", Some(Variant::String(id.into())));
                 let mut t = tags_of(&p.dom, at);
@@ -1331,12 +1464,13 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
             None => return json!({"unit": id, "found": false}),
         }
     } else if kind == "apply" {
+        let Some(root) = root else { unreachable!("a missing root took the branch above") };
         if p.no_pivot && u["merge"] != true && shared {
             return json!({"unit": id, "error": "gate land lands whole units or merges"});
         }
         // as the plugin: the whole unit as gate read it, or nothing
         if let Some(fp) = u["expectFp"].as_str() {
-            if fingerprint(&serialize(&p.dom, root.unwrap())) != fp {
+            if fingerprint(&serialize(&p.dom, root)) != fp {
                 return json!({"unit": id, "error": "changed since gate read it"});
             }
         }
@@ -1347,7 +1481,7 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         let all = u["ops"].as_array().unwrap();
         let (late, first): (Vec<usize>, Vec<usize>) = (0..all.len()).partition(|&i| all[i]["afterRefs"] == true);
         let ops: Vec<Value> = first.iter().map(|&i| all[i].clone()).collect();
-        let res = p.apply_ops(root.unwrap(), &ops, file.as_ref(), shared);
+        let res = p.apply_ops(root, &ops, file.as_ref(), shared);
         let mut results = vec![json!({"ok": false, "late": true, "reason": "held until the references were pointed, and not run"}); all.len()];
         for (n, &i) in first.iter().enumerate() {
             results[i] = res[n].clone();
@@ -1355,7 +1489,7 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         r["results"] = json!(results);
         st.late = late;
         if shared {
-            let now = serialize(&p.dom, root.unwrap());
+            let now = serialize(&p.dom, root);
             p.written.insert(id.to_string(), now.clone());
             drop(p);
             upload(base, session, job, &format!("{id}~written"), &now);
@@ -1381,34 +1515,69 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         let (code, v) = post(base, "/gate/world/ids", json!({"session": session, "job": job, "unit": id, "nodes": nodes, "path": root_path}));
         assert_eq!(code, 200, "{v}");
         p = place.lock().unwrap();
+        // as the plugin: content that isn't uploaded refuses before the first write there
+        let made = copy_made(&p, root);
+        if shared && !made.is_empty() {
+            return json!({"unit": id, "found": true, "path": path_of(&p.dom, root), "unuploaded": made, "error": "as an older gate prints it"});
+        }
+        if shared && kind == "pull" && !v["set"].as_array().unwrap().is_empty() {
+            // as the plugin: ids only under the land lease the job names, none for a refused unit
+            let a = cx.attrs.expect("a shared pull in a copy").lock().unwrap();
+            let held: Value = a.get(cx.lease["name"].as_str().unwrap_or("")).and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
+            if held["landId"].is_null() || held["landId"] != cx.lease["landId"] {
+                return json!({"unit": id, "error": "the land lease isn't this pull's any more (it ran out, or a land took it), so no ids were set: pull again"});
+            }
+            assert!(v["refused"].as_array().unwrap().is_empty(), "serve gave ids for a unit it refused: {v}");
+        }
         for pair in v["set"].as_array().unwrap() {
             let r = all[pair[0].as_u64().unwrap() as usize];
             set_attr(&mut p.dom, r, "GateId", Some(Variant::String(pair[1].as_str().unwrap().into())));
         }
         r["idsSet"] = json!(v["set"].as_array().unwrap().len());
         r["refused"] = json!(v["refused"].as_array().unwrap().iter().map(|x| json!({"path": path_of(&p.dom, all[x[0].as_u64().unwrap() as usize]), "why": x[1]})).collect::<Vec<_>>());
-        let mut refs = outside_refs(&p.dom, root);
-        let mut warnings = vec![];
-        // as the plugin: a recorded reference whose target this copy lacks is kept
-        let ids = by_gid(&p.dom, root);
-        for x in u["oldRefs"].as_array().into_iter().flatten() {
-            let (inst, prop, target) = (x["instance"].as_str().unwrap(), x["property"].as_str().unwrap(), x["target"].as_str().unwrap());
-            let Some(h) = ids.get(inst).copied() else { continue };
-            let empty = match p.dom.get_by_ref(h).unwrap().properties.get(&ustr(prop)) {
-                Some(Variant::Ref(t)) => t.is_none() || p.dom.get_by_ref(*t).is_none(),
-                _ => true,
-            };
-            if empty && resolve_path(&p.dom, target).is_none() {
-                refs.push(x.clone());
-                warnings.push(format!("{}.{prop}: kept the recorded reference to {target}, which isn't in this copy", path_of(&p.dom, h)));
-            }
-        }
+        let (refs, joints, warnings) = sidecars(&p, root, u, shared, kind == "adopt");
         r["refs"] = json!(refs);
-        r["joints"] = json!(outside_joints(&p.dom, root));
+        r["joints"] = json!(joints);
         r["warnings"] = json!(warnings);
     }
     st.root = Some(root);
     r
+}
+
+/// As the plugin: the references and joints to outside the unit, with the recorded ones
+/// (`keepRecorded`; not for an `adopt`) whose other end this place lacks. Returns warnings too.
+fn sidecars(p: &Place, root: Ref, u: &Value, shared: bool, adopt: bool) -> (Vec<Value>, Vec<Value>, Vec<String>) {
+    let (mut refs, mut joints, mut warnings) = (outside_refs(&p.dom, root), outside_joints(&p.dom, root), vec![]);
+    if adopt {
+        return (refs, joints, warnings);
+    }
+    let place = if shared { "the shared place" } else { "this copy" };
+    let ids = by_gid(&p.dom, root);
+    for x in u["oldRefs"].as_array().into_iter().flatten() {
+        let (inst, prop, target) = (x["instance"].as_str().unwrap(), x["property"].as_str().unwrap(), x["target"].as_str().unwrap());
+        let Some(h) = ids.get(inst).copied() else { continue };
+        let empty = match p.dom.get_by_ref(h).unwrap().properties.get(&ustr(prop)) {
+            Some(Variant::Ref(t)) => t.is_none() || p.dom.get_by_ref(*t).is_none(),
+            _ => true,
+        };
+        if empty && resolve_path(&p.dom, target).is_none() {
+            refs.push(x.clone());
+            warnings.push(format!("{}.{prop}: kept the recorded reference to {target}, which isn't in {place}", path_of(&p.dom, h)));
+        }
+    }
+    for j in u["oldJoints"].as_array().into_iter().flatten() {
+        let s = |k: &str| j[k].as_str().unwrap();
+        let Some(&parent) = ids.get(s("parent")) else { continue };
+        let have = p.dom.get_by_ref(parent).unwrap().children().iter().any(|c| p.dom.get_by_ref(*c).is_some_and(|i| i.name == s("name") && i.class.as_str() == s("class")));
+        let parts = [s("part0"), s("part1")];
+        let gone = parts.iter().any(|x| x.strip_prefix("gid:").is_some_and(|g| !ids.contains_key(g)));
+        let lacks = parts.iter().find(|x| !x.is_empty() && !x.starts_with("gid:") && resolve_path(&p.dom, x).is_none());
+        if let (false, false, Some(x)) = (have, gone, lacks) {
+            joints.push(j.clone());
+            warnings.push(format!("{}.{}: kept the recorded joint to {x}, which isn't in {place}", path_of(&p.dom, parent), s("name")));
+        }
+    }
+    (refs, joints, warnings)
 }
 
 /// As the plugin's `pointUnit`: joints and references, then the removals held for after them
@@ -1445,7 +1614,7 @@ fn point(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
 
 /// As the plugin: the second half (serialization, stamp).
 fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
-    let JobCx { base, session, job, kind, place, shared } = *cx;
+    let JobCx { base, session, job, kind, place, shared, .. } = *cx;
     let id = u["id"].as_str().unwrap();
     let root = st.root.unwrap();
     let mut p = place.lock().unwrap();
@@ -1461,11 +1630,32 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
         *r = json!({"unit": id, "error": "uploading unit failed", "written": true});
         return;
     }
+    let budget = cx.live.map(|l| &l["budget"]).filter(|b| b.is_object());
     if shared {
         if !p.no_pivot {
-            r["features"] = if p.no_order { json!(["pivot"]) } else { json!(["pivot", "order"]) };
+            r["features"] = if p.no_order { json!(["pivot"]) } else { json!(["pivot", "order", "unuploaded"]) };
         }
-        r["refs"] = json!(outside_refs(&p.dom, root));
+        // as the plugin: over the budget's instance count a live read doesn't serialize
+        // (every instance that serializes, derived subtrees too)
+        let n = subtree(&p.dom, root).len() as u64;
+        if let Some(limit) = budget.and_then(|b| b["instances"].as_u64()).filter(|l| n > *l) {
+            r["found"] = json!(true);
+            r["path"] = json!(path_of(&p.dom, root));
+            r["overBudget"] = json!({"instances": n, "limit": limit});
+            return;
+        }
+        if kind != "pull" || r["refs"].is_null() {
+            r["refs"] = json!(outside_refs(&p.dom, root));
+        }
+        if cx.live.is_some() {
+            r["joints"] = json!(outside_joints(&p.dom, root));
+        }
+    } else if kind == "read" && u["byPath"] == true {
+        let (all, all_joints, _) = sidecars(&p, root, u, false, false);
+        let (refs, joints) = (outside_refs(&p.dom, root), outside_joints(&p.dom, root));
+        r["keptRefs"] = json!(all.iter().filter(|x| !refs.contains(x)).collect::<Vec<_>>());
+        r["keptJoints"] = json!(all_joints.iter().filter(|x| !joints.contains(x)).collect::<Vec<_>>());
+        (r["refs"], r["joints"]) = (json!(refs), json!(joints));
     }
     let bytes = serialize(&p.dom, root);
     let fp = fingerprint(&bytes);
@@ -1473,12 +1663,19 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     r["blob"] = json!(true);
     r["fp"] = json!(fp);
     r["path"] = json!(path_of(&p.dom, root));
-    // as the plugin: no stamp after refused ids
-    let clean = r["refused"].as_array().is_none_or(Vec::is_empty);
+    // as the plugin: no stamp after refused ids, nor after a pull of copy-made content
+    let mut clean = r["refused"].as_array().is_none_or(Vec::is_empty);
+    if kind == "pull" || kind == "adopt" || (kind == "read" && (cx.live.is_some() || u["byPath"] == true)) {
+        let inside = copy_made(&p, root);
+        if !inside.is_empty() {
+            r["unuploaded"] = json!(inside);
+            clean = false;
+        }
+    }
     if shared {
     } else if kind == "read" {
         r["stamp"] = json!(p.stamps.get(id));
-    } else if clean {
+    } else if clean && u["noStamp"] != true {
         p.stamps.insert(id.to_string(), fp);
     }
     let bytes = if p.garble.contains(id) { b"1a
@@ -1498,6 +1695,9 @@ fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place
     }
     let kind = w["kind"].as_str().unwrap();
     let shared = w["shared"] == true;
+    if kind == "assets" {
+        return assets_job(w, place);
+    }
     if kind == "apply" {
         let hooks = std::mem::take(&mut place.lock().unwrap().before_apply);
         for h in hooks {
@@ -1506,7 +1706,8 @@ fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place
     }
     let units = w["units"].as_array().unwrap();
     let mut states: Vec<UnitState> = units.iter().map(|_| UnitState::default()).collect();
-    let cx = JobCx { base, session, job, kind, place, shared };
+    let live = w.get("live").filter(|l| shared && l.is_object());
+    let cx = JobCx { base, session, job, kind, place, shared, live, attrs, lease: &w["lease"] };
     let mut results: Vec<Value> = units.iter().zip(states.iter_mut()).map(|(u, st)| world_unit(&cx, u, st)).collect();
     // (the plugin waits the settle here, and again after held removals: the fake's Studio does
     // what it does at once, in `apply_ops`)
@@ -1523,6 +1724,81 @@ fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place
         }
     }
     results
+}
+
+/// [`path_in_unit`] as the plugin's `Assets.find` words it: the second and later of same-named
+/// siblings numbered (`Rock[2]`).
+fn asset_path(dom: &WeakDom, root: Ref, r: Ref) -> String {
+    let i = dom.get_by_ref(r).unwrap();
+    if r == root {
+        return i.name.clone();
+    }
+    let same: Vec<Ref> = dom.get_by_ref(i.parent()).unwrap().children().iter().copied().filter(|c| dom.get_by_ref(*c).unwrap().name == i.name).collect();
+    let k = same.iter().position(|c| *c == r).unwrap() + 1;
+    let above = asset_path(dom, root, i.parent());
+    if k == 1 { format!("{above}.{}", i.name) } else { format!("{above}.{}[{k}]", i.name) }
+}
+
+/// As the plugin's `Assets.run`: every copy-made mesh under each unit uploaded (asset ids from
+/// 900001) and swapped in (ApplyMesh: the same instance, now with the asset's MeshContent), `max`
+/// per job (the rest counted in `left`), `skip` left out, a `known` id with the same source
+/// (`fnv-<path>` here) swapped in again without an upload.
+fn assets_job(w: &Value, place: &Mutex<Place>) -> Vec<Value> {
+    use rbx_dom_weak::types::Content;
+    let mut p = place.lock().unwrap();
+    let mut out = vec![];
+    for u in w["units"].as_array().unwrap() {
+        let id = u["id"].as_str().unwrap();
+        let Some(root) = p.unit_root(id).first().copied().or_else(|| resolve_path(&p.dom, u["path"].as_str().unwrap())) else {
+            out.push(json!({"unit": id, "found": false, "uploads": [], "left": 0}));
+            continue;
+        };
+        let mut uploads = vec![];
+        let (max, mut left) = (u["max"].as_u64().unwrap_or(40) as usize, 0);
+        let listed = |l: &Value, path: &str, prop: &str| l.as_array().is_some_and(|l| l.iter().any(|k| k["path"] == path && k["property"] == prop));
+        for x in subtree(&p.dom, root) {
+            let Some(prop) = p.editable.get(&x).cloned() else { continue };
+            let path = asset_path(&p.dom, root, x);
+            if listed(&u["skip"], &path, &prop) {
+                continue;
+            }
+            if uploads.len() >= max {
+                left += 1;
+                continue;
+            }
+            let source = format!("fnv-{path}");
+            let mut up = json!({"path": path, "gid": gid_of(&p.dom, x), "class": p.dom.get_by_ref(x).unwrap().class.as_str(), "property": prop, "type": "Mesh", "kind": "Object", "source": source});
+            let known = u["known"].as_array().and_then(|l| l.iter().find(|k| k["path"] == path.as_str() && k["property"] == prop.as_str() && k["source"] == source.as_str())).and_then(|k| k["assetId"].as_u64());
+            let asset = match known {
+                Some(a) => {
+                    up["reused"] = json!(true);
+                    a
+                }
+                None => {
+                    p.asset_calls.push(json!({"path": path, "property": prop, "creator": u["creator"]}));
+                    if p.fail_uploads.contains(&path) {
+                        up["error"] = json!("User is not authorized to create assets for this group");
+                        uploads.push(up);
+                        continue;
+                    }
+                    900_000 + p.asset_calls.len() as u64
+                }
+            };
+            up["assetId"] = json!(asset);
+            if p.fail_swaps.contains(&path) {
+                up["error"] = json!(format!("uploaded as asset {asset}, but the swap failed: ApplyMesh refused"));
+                uploads.push(up);
+                continue;
+            }
+            p.editable.remove(&x);
+            p.dom.get_by_ref_mut(x).unwrap().properties.insert(ustr(&prop), Variant::Content(Content::from_uri(format!("rbxassetid://{asset}"))));
+            up["swapped"] = json!(true);
+            up["how"] = json!("ApplyMesh");
+            uploads.push(up);
+        }
+        out.push(json!({"unit": id, "found": true, "path": path_of(&p.dom, root), "uploads": uploads, "left": left}));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2034,6 +2310,13 @@ impl Plugin {
                     post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
                     continue;
                 }
+                if out["world"]["copyRead"] == true {
+                    // gate view --copy: reads only, and only in an agent's copy
+                    let results = copy_read_job(&base, &session, job, &out["world"], &place, attrs.is_some());
+                    post_report(&base, &session, &place);
+                    post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
+                    continue;
+                }
                 if out["regen"].is_object() {
                     // nothing generated twice here: the plugin finds none
                     assert!(attrs.is_some(), "a regen job in a copy: {out}");
@@ -2044,6 +2327,20 @@ impl Plugin {
                 if let Some(w) = out.get("world") {
                     // as the plugin: shared jobs only in the real place, copy jobs only in copies
                     assert_eq!(w["shared"] == true, attrs.is_some(), "a world job in the wrong kind of place: {out}");
+                }
+                if out["world"]["kind"] == "assets" {
+                    let mut p = place.lock().unwrap();
+                    p.asset_jobs.push(out["world"]["units"].clone());
+                    if let Some((_, copy)) = p.lose_assets_job.clone().filter(|(n, _)| *n == p.asset_jobs.len()) {
+                        drop(p);
+                        let copy = copy.as_str();
+                        let b = json!({"protocol": gate::PROTOCOL, "placeId": 0, "placeName": "P", "client": copy, "copy": {"id": copy, "sourcePlace": 1}, "features": ["world", "assets"]});
+                        let (code, v) = post(&base, "/gate/begin", b);
+                        assert_eq!(code, 200, "{v}");
+                        session = v["session"].as_str().unwrap().to_string();
+                        post(&base, "/gate/scripts", json!({"session": session, "scripts": [], "initialDone": true}));
+                        continue;
+                    }
                 }
                 if out["world"]["kind"] == "apply" && std::mem::take(&mut place.lock().unwrap().lose_apply) {
                     let hooks = std::mem::take(&mut place.lock().unwrap().before_apply);
@@ -2283,10 +2580,12 @@ fn world_jobs_go_only_into_copies_with_a_world_plugin() {
     let (code, v, _) = cli(&r, &wt, &["world", "push"]);
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
-    // --from shared isn't built (W4 notes)
+    // --from shared names its units (it serializes in a person's Studio), and --from is copy|shared
     let (code, v, _) = cli(&r, &wt, &["world", "pull", "--from", "shared"]);
     assert_eq!(code, 1, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("isn't built"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("takes the unit ids"), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "--from", "elsewhere"]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("\"copy\" or \"shared\""), "{v}");
     // outside any copy's worktree, the error says how to get a copy
     let (code, v, _) = cli(&r, &home, &["world", "push", "--project", &project.to_string_lossy()]);
     assert_eq!(code, 1, "{v}");
@@ -2547,7 +2846,7 @@ fn build_shelf(p: &mut Place, generator: Ref) {
     p.dom.insert(model, part("Sign", [0.0, 4.0, 0.0], [200, 0, 0]));
 }
 
-const SHARED_FEATURES: &[&str] = &["test", "world", "worldLand", "regen", "terrain", "terrainLand", "terrainMerge"];
+const SHARED_FEATURES: &[&str] = &["test", "world", "worldLand", "regen", "terrain", "terrainLand", "terrainMerge", "liveRead", "pullShared"];
 
 /// The shared place's Studio on `r`'s serve (place 1, a Roblox user, a plugin that lands).
 fn connect_place(r: &Running, attrs: &Attrs, machine: &str) -> String {
@@ -2611,6 +2910,11 @@ fn sign_color(p: &Mutex<Place>) -> Variant {
 
 /// The shelf built in a copy, added as an owned unit and committed to main.
 fn owned_shelf(home: &Path) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
+    owned_shelf_with(home, &["world"])
+}
+
+/// [`owned_shelf`], the copy's plugin saying `features`.
+fn owned_shelf_with(home: &Path, features: &[&str]) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
     let (repo, project) = land_repo(home, "repo");
     let c = Copies::new(&home.join(".gate"));
     register(&c, "a", Some(&repo));
@@ -2621,7 +2925,7 @@ fn owned_shelf(home: &Path) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
         let g = add_generator(&mut p);
         build_shelf(&mut p, g);
     }
-    let pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    let pa = Plugin::run(&r.base, &connect(&r, "a", features), copy.clone());
     let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Shelf", "--owned"]);
     assert_eq!(code, 0, "{v}");
     git(&repo, &["add", "-A"]);
@@ -3695,6 +3999,42 @@ fn a_pull_whose_only_change_is_child_order_keeps_the_file() {
     assert!(!v["warnings"].to_string().contains("in another order"), "{v}");
 }
 
+/// A fresh copy lists children in another order by itself (Studio reorders a Team Create place's
+/// once it was saved or opened again), and nobody touched the unit: clean, the parents named.
+#[test]
+fn status_says_clean_when_only_the_child_order_differs() {
+    let home = temp_home("status-order");
+    let (repo, r, copy, _pa) = pulled_crate(&home);
+    let status = || {
+        let (code, v, _) = cli(&r, &repo, &["world", "status", "crate"]);
+        assert_eq!(code, 0, "{v}");
+        v
+    };
+    let v = status();
+    assert_eq!((state_of(&v, "crate"), &units(&v)[0]["reordered"]), ("clean".into(), &Value::Null), "{v}");
+    box_last(&copy);
+    let v = status();
+    assert_eq!((state_of(&v, "crate"), &units(&v)[0]["reordered"], &units(&v)[0]["changes"]), ("clean".into(), &json!(["Crate"]), &Value::Null), "{v}");
+    // a duplicate made in the copy has the same GateId, so in words only the order differs
+    let dup = {
+        let mut p = copy.lock().unwrap();
+        let (lid, crate_) = (p.at("Workspace.Crate.Lid"), p.at("Workspace.Crate"));
+        let i = p.dom.get_by_ref(lid).unwrap();
+        let (class, name, props) = (i.class, i.name.clone(), i.properties.clone());
+        let d = p.dom.insert(crate_, InstanceBuilder::new(class).with_name(name));
+        p.dom.get_by_ref_mut(d).unwrap().properties = props;
+        d
+    };
+    let v = status();
+    assert_eq!((state_of(&v, "crate"), &units(&v)[0]["reordered"]), ("editedInCopy".into(), &Value::Null), "{v}");
+    copy.lock().unwrap().dom.destroy(dup);
+    // and a real change beside the order is an edit
+    copy.lock().unwrap().set("Workspace.Crate.Lid", "Anchored", Variant::Bool(false));
+    let v = status();
+    assert_eq!((state_of(&v, "crate"), &units(&v)[0]["reordered"]), ("editedInCopy".into(), &Value::Null), "{v}");
+    assert!(units(&v)[0]["changes"].to_string().contains("Crate.Lid: Anchored"), "{v}");
+}
+
 #[test]
 fn a_pull_with_order_and_a_real_change_writes_the_file() {
     let home = temp_home("pull-order-change");
@@ -4075,6 +4415,7 @@ fn adopt_shared_takes_over_a_unit_no_land_put_there() {
     git(&repo, &["checkout", "-q", "-b", "card"]);
     let (code, v, _) = cli(&r, &repo, &["world", "adopt", "shelf", "--shared"]);
     assert_eq!(code, 0, "{v}");
+    assert!(!v["warnings"].to_string().contains("can't tell whether"), "{v}");
     git(&repo, &["checkout", "-q", "main"]);
     git(&repo, &["commit", "-q", "--allow-empty", "-m", "main moves on"]);
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
@@ -4101,6 +4442,46 @@ fn adopt_shared_takes_over_a_unit_no_land_put_there() {
     // adopting it again refuses: it is stamped
     let (code, v, _) = cli(&r, &repo, &["world", "adopt", "shelf", "--shared"]);
     assert_eq!(code, 2, "{v}");
+}
+
+/// A mesh made in the shared Studio and never uploaded serializes as None: the adopt is refused
+/// with words, and nothing is marked, written, committed or stamped.
+#[test]
+fn adopt_shared_refuses_a_unit_whose_content_isnt_uploaded() {
+    let home = temp_home("land-adopt-made");
+    let (repo, r, _copy, _pa) = owned_shelf(&home);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init", "--code-only"]);
+    assert_eq!(code, 0, "{v}");
+    let bowl = {
+        let mut p = shared.lock().unwrap();
+        // built by hand: no mark, no ids
+        let ws = p.at("Workspace");
+        let shelf = p.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Shelf"));
+        let bowl = p.dom.insert(shelf, InstanceBuilder::new("MeshPart").with_name("Bowl"));
+        p.editable.insert(bowl, "MeshContent".into());
+        bowl
+    };
+    let (before, head, rec) = (snapshot(&shared), git(&repo, &["rev-parse", "HEAD"]), record(&attrs));
+    let (code, v, _) = cli(&r, &repo, &["world", "adopt", "shelf", "--shared"]);
+    let e = v["error"].as_str().unwrap_or_default();
+    assert!(code == 2 && e.contains("Object MeshContent at Shelf.Bowl") && e.contains("an adopt would write them empty") && e.contains("nothing was committed or stamped"), "{v}");
+    assert!(snapshot(&shared) == before, "a refused adopt wrote into the shared place");
+    assert_eq!((git(&repo, &["rev-parse", "HEAD"]), record(&attrs)), (head, rec));
+    assert!(git(&repo, &["status", "--porcelain"]).trim().is_empty());
+    assert!(!attrs.lock().unwrap().keys().any(|k| k.starts_with("GateLandLease_")), "the lease wasn't given back");
+    // uploaded: adopted. A plugin that doesn't say it looks for such content: a warning says so
+    {
+        let mut p = shared.lock().unwrap();
+        p.editable.remove(&bowl);
+        p.no_order = true;
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "adopt", "shelf", "--shared"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(v["warnings"].to_string().contains("can't tell whether the unit holds meshes or images"), "{v}");
 }
 
 /// Another module next to the shelf's generator (`ReplicatedStorage.Generators.<name>`).
@@ -4647,6 +5028,52 @@ fn a_dropped_model_goes_unless_edited() {
     assert!(exists(&place, "ReplicatedStorage.TS.Props.Shelf") && exists(&place, "ReplicatedStorage.TS.Props"));
 }
 
+/// D29: a model replace or `modelDel` while a script inside it is open in an editor comes back as
+/// a `failed` entry with the plugin's words, changes nothing, and the same push goes in once the
+/// script is closed.
+#[test]
+fn a_model_with_an_open_script_is_neither_replaced_nor_deleted_until_closed() {
+    let home = temp_home("models-open");
+    let (repo, r, place, _s, _pa) = models_copy(&home, &[("Props/Shelf.rbxm", shelf_rbxm([200, 0, 0]))]);
+    let shelf = "ReplicatedStorage.TS.Props.Shelf";
+    let board = "ReplicatedStorage.TS.Props.Shelf.Board";
+    let spin = "ReplicatedStorage.TS.Props.Shelf.Spin";
+    let words = format!("{spin} is open in an editor in Studio; close it there, then push again");
+    let failed_on = |v: &Value, path: &str| v["failed"].as_array().into_iter().flatten().find(|f| f["path"] == path).map(|f| f["reason"].as_str().unwrap_or("").to_string());
+    assert_eq!(cli(&r, &repo, &["push"]).0, 0);
+    // replace: the file changed while Spin is open -> failed, nothing changed
+    let old = place.lock().unwrap().at(shelf);
+    let stamp = gate_model(&place, shelf);
+    place.lock().unwrap().open.insert(spin.into());
+    let green = shelf_rbxm([0, 200, 0]);
+    std::fs::write(repo.join("out/Props/Shelf.rbxm"), &green).unwrap();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(failed_on(&v, shelf).as_deref(), Some(words.as_str()), "{v}");
+    assert_eq!(place.lock().unwrap().at(shelf), old, "the old root stays");
+    assert_eq!(color_of(&place, board), rgb([200, 0, 0]));
+    assert_eq!(gate_model(&place, shelf), stamp, "the stamp stays");
+    // closed: the same push replaces it
+    place.lock().unwrap().open.clear();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 0, "{v}");
+    assert_ne!(place.lock().unwrap().at(shelf), old);
+    assert_eq!(color_of(&place, board), rgb([0, 200, 0]));
+    assert_eq!(gate_model(&place, shelf).blob, gate::deliver::hash_bytes(&green));
+    // modelDel: the file dropped while Spin is open -> failed, the model and its folder stay
+    place.lock().unwrap().open.insert(spin.into());
+    std::fs::remove_dir_all(repo.join("out/Props")).unwrap();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(failed_on(&v, shelf).as_deref(), Some(words.as_str()), "{v}");
+    assert!(exists(&place, shelf) && exists(&place, "ReplicatedStorage.TS.Props"), "{v}");
+    // closed: the next push deletes it and its folder
+    place.lock().unwrap().open.clear();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!exists(&place, shelf) && !exists(&place, "ReplicatedStorage.TS.Props"), "{v}");
+}
+
 #[test]
 fn a_land_refuses_whole_on_an_edited_model_before_anything_is_written() {
     let home = temp_home("models-land");
@@ -5059,8 +5486,9 @@ fn terrain_add_declares_range() {
     assert!(slots.contains(r#""slot":2,"material":"Grass""#) && slots.contains(r#""slot":3,"material":"Rock""#), "{slots}");
     let ga = std::fs::read_to_string(wt.join(".gitattributes")).unwrap();
     assert!(ga.contains("world/terrain/*.vox -text diff=gate-world -merge") && ga.contains("world/**/*.rbxm -text diff=gate-world -merge"), "{ga}");
-    // the same range again: declared already, pulled again (unchanged)
+    // the same range again: declared already, pulled again (unchanged), and where it is in studs
     let (code, v, _) = cli(&r, &wt, &["world", "add", "terrain:1_0_0..0_0_0"]);
+    assert_eq!(v["terrain"]["studs"], json!({"min": [0, 0, 0], "max": [256, 128, 128]}), "{v}");
     assert_eq!((code, v["terrain"]["declared"].as_bool(), tbox(&v, "0_0_0")["state"].as_str()), (0, Some(false), Some("unchanged")), "{v}");
     // an overlapping range, and Terrain as a unit: refused, nothing declared
     let (code, v, _) = cli(&r, &wt, &["world", "add", "terrain:1_0_0..2_0_0"]);
@@ -6941,4 +7369,1328 @@ fn terrain_next_land_leaves_kept_live_voxels() {
     // takes it (that is how the person's paint gets into git), not "nothing to adopt"
     let (code, v, _) = w.adopt(&["terrain:0_0_0"]);
     assert_eq!((code, tbox(&v, "0_0_0")["state"].as_str()), (0, Some("adopted")), "{v}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// pull --from shared (R6, roadmap D15) and the live read under it (`gate::world::live`)
+
+/// The owned shelf landed into a shared place (place 1) whose plugin pulls and reads live.
+/// (Fields drop in order: the fake plugins stop before serve does, as locals would.)
+struct Landed {
+    _ps: Plugin,
+    _pa: Plugin,
+    repo: PathBuf,
+    r: Running,
+    shared: Arc<Mutex<Place>>,
+    attrs: Attrs,
+    copy: Arc<Mutex<Place>>,
+}
+
+fn landed_shelf(name: &str, features: &[&str]) -> Landed {
+    landed_shelf_with(name, features, &["world"])
+}
+
+/// [`landed_shelf`], the copy's plugin saying `copy_features`.
+fn landed_shelf_with(name: &str, features: &[&str], copy_features: &[&str]) -> Landed {
+    let home = temp_home(name);
+    let (repo, r, copy, pa) = owned_shelf_with(&home, copy_features);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let ps = Plugin::shared(&r.base, &connect_place_with(&r, &attrs, "PC-A", features), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
+    Landed { repo, r, shared, attrs, copy, _pa: pa, _ps: ps }
+}
+
+impl Landed {
+    fn pull(&self, args: &[&str]) -> (i32, Value, String) {
+        let mut a = vec!["world", "pull"];
+        a.extend(args);
+        a.extend(["--from", "shared"]);
+        cli_env(&self.r, &self.repo, &a, &[("GATE_MACHINE", "PC-A")])
+    }
+
+    fn file(&self) -> Vec<u8> {
+        std::fs::read(self.repo.join("world/units/shelf.rbxm")).unwrap()
+    }
+
+    /// The record attribute's text as it stands, and whether any lease is held.
+    fn record_text(&self) -> (String, bool) {
+        let a = self.attrs.lock().unwrap();
+        let rec = a.iter().find(|(k, _)| k.starts_with("GateLanded_")).map(|(_, v)| v.clone()).unwrap_or_default();
+        (rec, a.keys().any(|k| k.starts_with("GateLandLease_")))
+    }
+}
+
+#[test]
+fn world_pull_shared_live_edit_byte_equal() {
+    let l = landed_shelf("pull-shared-edit", SHARED_FEATURES);
+    let head = git(&l.repo, &["rev-parse", "HEAD"]);
+    let (rec, _) = l.record_text();
+    // a person recolours the sign in the shared Studio
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let (code, v, text) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v} {text}");
+    assert!(units(&v)[0]["changes"].to_string().contains("Color"), "the change against the branch's file isn't listed: {v}");
+    assert_eq!(l.file(), l.shared.lock().unwrap().unit_bytes("shelf"), "the file isn't the shared place's bytes");
+    // the sidecars are what the place holds: the generator reference
+    let refs = std::fs::read_to_string(l.repo.join("world/units/shelf.refs.json")).unwrap();
+    assert!(refs.contains("ReplicatedStorage.Generators.Shelf"), "{refs}");
+    // never stamped, never committed, the lease given back
+    assert_eq!(l.record_text(), (rec, false), "the pull moved the record or kept the lease");
+    assert_eq!(git(&l.repo, &["rev-parse", "HEAD"]), head, "the pull committed");
+    assert!(git(&l.repo, &["status", "--porcelain"]).contains("world/units/shelf.rbxm"), "the pulled file isn't left for review");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("gate world push shelf --force") && w.contains("nothing was committed"), "{v}");
+    // pulling again: nothing new
+    git(&l.repo, &["commit", "-qam", "pulled"]);
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+    assert!(!v["warnings"].to_string().contains("weren't what last landed"), "{v}");
+    // the file is now ahead of the landed stamp: a pull over it says it replaced those changes
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(40, 50, 60)));
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert!(v["warnings"].to_string().contains("shelf: the worktree's files for it weren't what last landed"), "{v}");
+}
+
+/// The sidecars are the unit's too: a reference a person re-pointed is a pulled unit although the
+/// bytes are the same, one whose target the shared place lacks stays recorded, and a branch whose
+/// only change is a sidecar is told it was replaced.
+#[test]
+fn world_pull_shared_reports_and_keeps_references() {
+    let l = landed_shelf("pull-shared-refs", SHARED_FEATURES);
+    let refs_file = l.repo.join("world/units/shelf.refs.json");
+    let landed = std::fs::read_to_string(&refs_file).unwrap();
+    let (gens, oak) = {
+        let mut p = l.shared.lock().unwrap();
+        let gens = p.at("ReplicatedStorage.Generators");
+        let oak = p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name("Oak"));
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(oak));
+        (gens, oak)
+    };
+    let before = l.file();
+    let (code, v, _) = l.pull(&["shelf"]);
+    let u = &units(&v)[0];
+    assert_eq!((code, u["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert!(u["changes"].to_string().contains("Generator: ReplicatedStorage.Generators.Shelf -> ReplicatedStorage.Generators.Oak"), "{v}");
+    assert_eq!(l.file(), before, "only the reference changed");
+    assert!(std::fs::read_to_string(&refs_file).unwrap().contains("Generators.Oak"));
+    assert!(!v["warnings"].to_string().contains("weren't what last landed"), "{v}");
+    // committed, the branch's sidecar is ahead of the landed one: a pull over it says so
+    git(&l.repo, &["commit", "-qam", "oak"]);
+    {
+        let mut p = l.shared.lock().unwrap();
+        let shelf = p.at("ReplicatedStorage.Generators.Shelf");
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(shelf));
+    }
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert_eq!(std::fs::read_to_string(&refs_file).unwrap(), landed);
+    assert!(v["warnings"].to_string().contains("shelf: the worktree's files for it weren't what last landed"), "{v}");
+    git(&l.repo, &["commit", "-qam", "shelf"]);
+    // the generator is gone from the shared place, the reference empty with it: still recorded
+    {
+        let mut p = l.shared.lock().unwrap();
+        p.dom.destroy(oak);
+        p.dom.destroy(gens);
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(Ref::none()));
+    }
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+    assert_eq!(std::fs::read_to_string(&refs_file).unwrap(), landed, "the recorded reference was dropped: {v}");
+    assert!(v["warnings"].to_string().contains("isn't in the shared place"), "{v}");
+}
+
+/// A joint no land could make (its outside part isn't in the shared place) stays recorded, as a
+/// reference there does; one a person deleted doesn't.
+#[test]
+fn world_pull_shared_keeps_a_joint_whose_outside_part_the_place_lacks() {
+    let home = temp_home("pull-shared-joint");
+    let (repo, r, _copy, _pa) = pulled_crate(&home);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place_with(&r, &attrs, "PC-A", SHARED_FEATURES), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, v["warnings"].to_string().contains("the joint wasn't made")), (0, true), "{v}");
+    let file = repo.join("world/units/crate.joints.json");
+    let landed = std::fs::read_to_string(&file).unwrap();
+    assert!(landed.contains("Workspace.Dock.Post"), "{landed}");
+    shared.lock().unwrap().set("Workspace.Crate.Lid", "Color", Variant::Color3uint8(Color3uint8::new(9, 9, 9)));
+    let pull = || cli_env(&r, &repo, &["world", "pull", "crate", "--from", "shared"], &[("GATE_MACHINE", "PC-A")]);
+    let (code, v, _) = pull();
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), landed, "the recorded joint was dropped: {v}");
+    assert!(v["warnings"].to_string().contains("kept the recorded joint") && !units(&v)[0]["changes"].to_string().contains("joint"), "{v}");
+    // the post is there, the joint isn't: nobody can tell that from a deleted one
+    git(&repo, &["commit", "-qam", "lid"]);
+    build_dock(&mut shared.lock().unwrap());
+    let (code, v, _) = pull();
+    assert_eq!((code, units(&v)[0]["state"].as_str(), file.exists()), (0, Some("pulled"), false), "{v}");
+}
+
+/// A unit a person moved: the pull says the next land refuses it, and with units.json's path
+/// changed the land finds it already there.
+#[test]
+fn world_pull_shared_of_a_moved_unit_says_what_the_next_land_needs() {
+    let l = landed_shelf("pull-shared-moved", SHARED_FEATURES);
+    {
+        let mut p = l.shared.lock().unwrap();
+        let (ws, shelf) = (p.at("Workspace"), p.at("Workspace.Shelf"));
+        let map = p.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Map"));
+        p.dom.transfer_within(shelf, map);
+        p.set("Workspace.Map.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    }
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("at Workspace.Map.Shelf, not at Workspace.Shelf") && w.contains("every gate land refuses it") && !w.contains("finds nothing to do"), "{v}");
+    git(&l.repo, &["commit", "-qam", "pulled"]);
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    let f = l.repo.join("world/units.json");
+    std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace("Workspace.Shelf", "Workspace.Map.Shelf")).unwrap();
+    git(&l.repo, &["commit", "-qam", "moved"]);
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("alreadyThere")), "{v}");
+}
+
+/// The world folder is checked again after the wait for another land's lease.
+#[test]
+fn world_pull_shared_refuses_a_folder_edited_during_the_wait() {
+    let l = landed_shelf("pull-shared-wait-dirty", SHARED_FEATURES);
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let lease = {
+        let mut a = l.attrs.lock().unwrap();
+        let name = a.keys().find(|k| k.starts_with("GateLanded_")).unwrap().replace("GateLanded_", "GateLandLease_");
+        a.insert(name.clone(), json!({"holder": "PC-B", "landId": "other", "until": 9.0e9}).to_string());
+        name
+    };
+    let (attrs, file) = (l.attrs.clone(), l.repo.join("world/units/shelf.rbxm"));
+    let edit = std::thread::spawn(move || {
+        // long enough for the pull to have passed its first check and wait
+        std::thread::sleep(Duration::from_secs(3).mul_f64(scale()));
+        std::fs::write(&file, b"mine").unwrap();
+        attrs.lock().unwrap().remove(&lease);
+    });
+    let (code, v, _) = l.pull(&["shelf", "--wait", "60"]);
+    edit.join().unwrap();
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("uncommitted"), "{v}");
+    assert_eq!(l.file(), b"mine", "the pull wrote over an edit made while it waited");
+    assert!(!l.record_text().1, "the lease wasn't given back");
+}
+
+#[test]
+fn world_pull_shared_next_land_is_noop() {
+    let l = landed_shelf("pull-shared-noop", SHARED_FEATURES);
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!(code, 0, "{v}");
+    git(&l.repo, &["commit", "-qam", "world: pull shelf from place 1"]);
+    let before = l.shared.lock().unwrap().unit_bytes("shelf");
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    let u = &world_units(&v)[0];
+    assert_eq!((code, u["state"].as_str()), (0, Some("alreadyThere")), "{v}");
+    assert_eq!(l.shared.lock().unwrap().unit_bytes("shelf"), before, "the land wrote into the unit");
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+}
+
+#[test]
+fn world_pull_shared_hand_added_part_not_inserted_twice() {
+    let l = landed_shelf("pull-shared-added", SHARED_FEATURES);
+    let lamp = {
+        let mut p = l.shared.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        p.dom.insert(shelf, part("Lamp", [0.0, 8.0, 0.0], [255, 255, 0]))
+    };
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), units(&v)[0]["idsSet"].as_u64()), (0, Some("pulled"), Some(1)), "{v}");
+    let gid = gid_of(&l.shared.lock().unwrap().dom, lamp).expect("the hand-added part got no GateId in the shared place");
+    let file = gate::world::tree::Tree::read(&l.file()).unwrap();
+    assert!(file.nodes.iter().any(|n| n.name == "Lamp" && n.gid.as_deref() == Some(gid.as_str())), "the file lacks the lamp with its id");
+    assert_eq!(l.file(), l.shared.lock().unwrap().unit_bytes("shelf"));
+    git(&l.repo, &["commit", "-qam", "lamp"]);
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("alreadyThere")), "{v}");
+    assert_eq!(children_named(&l.shared, "Workspace.Shelf", "Lamp").len(), 1, "the lamp was inserted twice");
+}
+
+#[test]
+fn world_pull_shared_waits_on_held_lease() {
+    let l = landed_shelf("pull-shared-lease", SHARED_FEATURES);
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let before = l.file();
+    let (rec, _) = l.record_text();
+    let lease = {
+        let mut a = l.attrs.lock().unwrap();
+        let name = a.keys().find(|k| k.starts_with("GateLanded_")).unwrap().replace("GateLanded_", "GateLandLease_");
+        a.insert(name.clone(), json!({"holder": "PC-B", "landId": "other", "until": 9.0e9}).to_string());
+        name
+    };
+    let (code, v, _) = l.pull(&["shelf", "--wait", "0"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("holds the lease") && v["error"].as_str().unwrap().contains("pull again"), "{v}");
+    assert_eq!(l.file(), before, "a refused pull wrote the file");
+    assert!(l.attrs.lock().unwrap()[&lease].contains("other"), "the pull took another land's lease");
+    // the land is done: the pull goes through
+    l.attrs.lock().unwrap().remove(&lease);
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert_eq!(l.record_text(), (rec, false));
+}
+
+#[test]
+fn world_pull_shared_refuses_dirty_folder() {
+    let l = landed_shelf("pull-shared-dirty", SHARED_FEATURES);
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    std::fs::write(l.repo.join("world/notes.txt"), "mine\n").unwrap();
+    let before = l.file();
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("uncommitted"), "{v}");
+    assert_eq!(l.file(), before);
+    assert!(!l.record_text().1, "a refused pull took the lease");
+    // names are needed, and terrain doesn't pull from the shared place
+    std::fs::remove_file(l.repo.join("world/notes.txt")).unwrap();
+    let (code, v, _) = l.pull(&[]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("takes the unit ids"), "{v}");
+    let (code, v, _) = l.pull(&["terrain:0_0_0"]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("gate world adopt terrain:0_0_0 --shared"), "{v}");
+}
+
+#[test]
+fn world_pull_shared_refuses_duplicate_ids() {
+    let l = landed_shelf("pull-shared-dups", SHARED_FEATURES);
+    let lamp = {
+        let mut p = l.shared.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        // a person's Ctrl+D of the sign (its GateId came along) and a new part beside it
+        let sign = p.at("Workspace.Shelf.Sign");
+        let attrs = p.dom.get_by_ref(sign).unwrap().properties.get(&ustr("Attributes")).cloned().unwrap();
+        p.dom.insert(shelf, part("Sign", [0.0, 6.0, 0.0], [200, 0, 0]).with_property("Attributes", attrs));
+        p.dom.insert(shelf, part("Lamp", [0.0, 8.0, 0.0], [255, 255, 0]))
+    };
+    let before = l.file();
+    let (code, v, _) = l.pull(&["shelf"]);
+    let u = &units(&v)[0];
+    assert_eq!((code, u["state"].as_str()), (2, Some("refused")), "{v}");
+    assert_eq!(u["refused"].as_array().unwrap().len(), 2, "{v}");
+    assert!(u["refused"].to_string().contains("Ctrl+D"), "{v}");
+    assert_eq!(gid_of(&l.shared.lock().unwrap().dom, lamp), None, "a refused pull wrote an id into the shared place");
+    assert_eq!(l.file(), before);
+    assert!(!l.record_text().1, "the lease wasn't given back");
+}
+
+/// Refused for content that isn't uploaded before any id goes into the shared place.
+#[test]
+fn world_pull_shared_refuses_unuploaded_content_before_any_id() {
+    let l = landed_shelf("pull-shared-made", SHARED_FEATURES);
+    let lamp = {
+        let mut p = l.shared.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        let bowl = p.dom.insert(shelf, InstanceBuilder::new("MeshPart").with_name("Bowl"));
+        p.editable.insert(bowl, "MeshContent".into());
+        p.dom.insert(shelf, part("Lamp", [0.0, 8.0, 0.0], [255, 255, 0]))
+    };
+    let (before, file) = (snapshot(&l.shared), l.file());
+    let (code, v, _) = l.pull(&["shelf"]);
+    let u = &units(&v)[0];
+    assert_eq!((code, u["state"].as_str(), u["unuploaded"][0]["path"].as_str()), (2, Some("refused"), Some("Shelf.Bowl")), "{v}");
+    assert!(u["error"].as_str().unwrap().contains("made in the shared place's Studio"), "{v}");
+    assert_eq!(gid_of(&l.shared.lock().unwrap().dom, lamp), None, "a refused pull wrote an id into the shared place");
+    assert!(snapshot(&l.shared) == before && l.file() == file);
+    assert!(!l.record_text().1, "the lease wasn't given back");
+}
+
+#[test]
+fn world_pull_shared_refuses_older_plugin_and_unlanded_unit() {
+    let without: Vec<&str> = SHARED_FEATURES.iter().copied().filter(|f| *f != "pullShared" && *f != "liveRead").collect();
+    let l = landed_shelf("pull-shared-old", &without);
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate plugin install") && v["error"].as_str().unwrap().contains("--from shared"), "{v}");
+    assert!(!l.record_text().1, "the lease wasn't given back");
+    // the live read refuses too, while gate land's own reads keep working with this plugin
+    let e = gate::world::live::read_shared(l.r.port, 1, &[gate::world::live::LiveSpec::unit("shelf", "Workspace.Shelf")], None).unwrap_err();
+    assert!(e.contains("gate plugin install") && e.contains("live read"), "{e}");
+    // a declared unit no land stamped: adopt's job, refused before any job
+    let file = l.repo.join("world/units.json");
+    let mut decls: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    decls.push(json!({"id": "loose", "path": "Workspace.Loose", "class": "Model"}));
+    std::fs::write(&file, serde_json::to_string(&decls).unwrap()).unwrap();
+    git(&l.repo, &["commit", "-qam", "declare loose"]);
+    let (code, v, _) = l.pull(&["loose"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("isn't stamped") && v["error"].as_str().unwrap().contains("gate world adopt loose --shared"), "{v}");
+    assert!(!l.record_text().1, "the lease wasn't given back");
+}
+
+#[test]
+fn world_live_read_shared_gives_bytes_sidecars_and_budget() {
+    use gate::world::live::{read_shared, Budget, LiveSpec, LiveUnit};
+    let l = landed_shelf("live-read", SHARED_FEATURES);
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let (rec, _) = l.record_text();
+    let units = [LiveSpec::unit("shelf", "Workspace.Shelf"), LiveSpec::unit("nope", "Workspace.Nope"), LiveSpec { id: "gens".into(), path: "ReplicatedStorage.Generators".into(), by_path: true }];
+    let got = read_shared(l.r.port, 1, &units, Some(gate::world::live::BUDGET)).unwrap();
+    let LiveUnit::Found(f) = &got[0] else { panic!("{:?}", got[0]) };
+    assert_eq!(f.bytes, l.shared.lock().unwrap().unit_bytes("shelf"));
+    assert_eq!((f.path.as_str(), f.refs.len(), f.joints.len()), ("Workspace.Shelf", 1, 0), "{f:?}");
+    assert!(matches!(&got[1], LiveUnit::Missing { .. }), "{:?}", got[1]);
+    assert!(matches!(&got[2], LiveUnit::Found(g) if g.path == "ReplicatedStorage.Generators"), "{:?}", got[2]);
+    // over the budget: not serialized
+    let got = read_shared(l.r.port, 1, &units[..1], Some(Budget { instances: 1, bytes: 1 << 30 })).unwrap();
+    assert!(matches!(&got[0], LiveUnit::OverBudget { what, count: 6, limit: 1, .. } if what == "instances"), "{:?}", got[0]);
+    // it read only: no ids, no marks, nothing in the record
+    assert!(l.shared.lock().unwrap().unit_root("gens").is_empty());
+    assert_eq!(l.record_text(), (rec, false));
+}
+
+/// The world mirror (W9, src/world/mirror.rs) with the fake shared plugin: a land's own write
+/// reaches `studio/1` tagged as the land's (no live-changed event), and a person's edit after it
+/// as Studio's exact bytes with a live-changed event.
+#[test]
+fn world_mirror_tags_a_lands_write_and_commits_a_persons_edit_byte_equal() {
+    let home = temp_home("world-mirror");
+    let (repo, project) = land_repo(&home, "repo");
+    // switched on in the project serve binds to the place (read when the shared Studio connects)
+    let text = std::fs::read_to_string(&project).unwrap().replace(r#""gate":{"world":"world"}"#, r#""gate":{"world":"world","worldMirror":true}"#);
+    assert!(text.contains("worldMirror"));
+    std::fs::write(&project, text).unwrap();
+    git(&repo, &["commit", "-qam", "mirror on"]);
+    let mdir = home.join("mirror");
+    let mirror = gate::mirror::Mirror::new(&mdir);
+    mirror.ensure_repo().unwrap();
+    set_test_config(&mdir, "false");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let r = start_with(&home, &project, Some(mirror));
+    let copy = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = copy.lock().unwrap();
+        let g = add_generator(&mut p);
+        build_shelf(&mut p, g);
+    }
+    let _pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Shelf", "--owned"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "shelf"]);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let mut features = SHARED_FEATURES.to_vec();
+    features.push("worldMirror");
+    let session = connect_place_with(&r, &attrs, "PC-A", &features);
+    let _ps = Plugin::shared(&r.base, &session, shared.clone(), attrs.clone());
+    // Studio settles the sign a hair away after the land wrote it (and after the stamp's bytes)
+    let settled = CFrame::new(Vector3::new(2.5e-4, 4.0, 0.0), Matrix3::identity());
+    shared.lock().unwrap().after_write.push(Box::new(move |p: &mut Place| p.set("Workspace.Shelf.Sign", "CFrame", Variant::CFrame(settled))));
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
+    let sha = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    let rec = record(&attrs);
+    let repo_id = attrs.lock().unwrap().keys().find_map(|k| k.strip_prefix("GateLanded_").map(String::from)).unwrap();
+    // the plugin saw the land write the unit (as the real one would, from its signals)
+    let ga = json!(attrs.lock().unwrap().clone());
+    let dirty = |r: &Running| {
+        let ga = json!(attrs.lock().unwrap().clone());
+        let (code, v) = post(&r.base, "/gate/scripts", json!({"session": session, "worldDirty": ["shelf"], "gateAttrs": ga}));
+        assert_eq!(code, 200, "{v}");
+        v
+    };
+    let answer = dirty(&r);
+    assert_eq!(answer["worldMirror"]["units"], json!([{"id": "shelf", "path": "Workspace.Shelf"}]), "{answer} {ga}");
+    let mgit = |args: &[&str]| git(&mdir, args);
+    let has_unit = || mgit(&["ls-tree", "-r", "--name-only", "studio/1"]).contains("world/units/shelf.rbxm");
+    let t = std::time::Instant::now();
+    while !has_unit() {
+        assert!(t.elapsed() < Duration::from_secs(6).mul_f64(scale()), "the land's write never reached the mirror");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let msg = mgit(&["log", "-1", "--format=%B", "studio/1", "--", "world"]);
+    assert!(msg.contains(&format!("Gate-Land: {repo_id} {sha}")) && !msg.contains("Gate-Live-Changed"), "a land's own write was mirrored as a person's edit: {msg} (record {rec})");
+    assert_eq!(git_bytes(&mdir, &["cat-file", "blob", "studio/1:world/units/shelf.rbxm"]), shared.lock().unwrap().unit_bytes("shelf"));
+    assert!(!get(&r.base, "/gate/events?since=0").to_string().contains("live-changed"));
+    // a person recolours the sign in the shared Studio
+    let commits = |n: &str| mgit(&["rev-list", "--count", "studio/1", "--", "world"]).trim() == n;
+    shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    dirty(&r);
+    let t = std::time::Instant::now();
+    while !commits("2") {
+        assert!(t.elapsed() < Duration::from_secs(6).mul_f64(scale()), "the person's edit never reached the mirror");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(git_bytes(&mdir, &["cat-file", "blob", "studio/1:world/units/shelf.rbxm"]), shared.lock().unwrap().unit_bytes("shelf"), "not the shared place's bytes");
+    let msg = mgit(&["log", "-1", "--format=%B", "studio/1", "--", "world"]);
+    assert!(msg.contains("changed live") && msg.contains("Gate-Live-Changed: shelf") && msg.contains("Color"), "{msg}");
+    assert!(get(&r.base, "/gate/events?since=0").to_string().contains("live-changed Shared (1): shelf"));
+    // the record never moved: the mirror only reads
+    assert_eq!(record(&attrs), rec);
+    // a person fades the sign, and before the mirror reads it a land merges main's change over it:
+    // the commit is the land's and the person's
+    shared.lock().unwrap().set("Workspace.Shelf.Sign", "Transparency", Variant::Float32(0.5));
+    {
+        let mut p = copy.lock().unwrap();
+        let sign = p.at("Workspace.Shelf.Sign");
+        set_attr(&mut p.dom, sign, "Text", Some(Variant::String("Open".into())));
+    }
+    pull_and_commit(&r, &repo, "text");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("merged")), "{v}");
+    let live = record(&attrs)["world"]["mirror"]["shelf"]["live"].to_string();
+    assert!(live.contains(".Transparency") && live.contains(".Color") && !live.contains("@Text"), "{live}");
+    dirty(&r);
+    let t = std::time::Instant::now();
+    while !commits("3") {
+        assert!(t.elapsed() < Duration::from_secs(6).mul_f64(scale()), "the merged land never reached the mirror");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let msg = mgit(&["log", "-1", "--format=%B", "studio/1", "--", "world"]);
+    assert!(msg.contains("as gate land wrote them") && msg.contains("Gate-Land: ") && msg.contains("Gate-Live-Changed: shelf"), "{msg}");
+    // main changes again: the edits it keeps are on the branch already, so it is the land's alone
+    {
+        let mut p = copy.lock().unwrap();
+        let sign = p.at("Workspace.Shelf.Sign");
+        set_attr(&mut p.dom, sign, "Text", Some(Variant::String("Shut".into())));
+    }
+    pull_and_commit(&r, &repo, "text again");
+    let (code, v, _) = land(&r, &repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("merged")), "{v}");
+    dirty(&r);
+    let t = std::time::Instant::now();
+    while !commits("4") {
+        assert!(t.elapsed() < Duration::from_secs(6).mul_f64(scale()), "the second land never reached the mirror");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let msg = mgit(&["log", "-1", "--format=%B", "studio/1", "--", "world"]);
+    assert!(msg.contains("Gate-Land: ") && !msg.contains("Gate-Live-Changed"), "an edit already mirrored was reported again: {msg}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// gate copy refresh --paths (roadmap copy-refresh, D18: the live shared place is the source)
+
+const REFRESH_COPY: &[&str] = &["world", "refreshPaths"];
+
+impl Landed {
+    fn refresh(&self, args: &[&str]) -> (i32, Value, String) {
+        let mut a = vec!["copy", "refresh", "a"];
+        a.extend(args);
+        cli(&self.r, &self.repo, &a)
+    }
+
+    /// The copy's serialization of the subtree at `path`.
+    fn copy_bytes(&self, path: &str) -> Vec<u8> {
+        let p = self.copy.lock().unwrap();
+        serialize(&p.dom, p.at(path))
+    }
+}
+
+/// The copy and the shared place each hold a loose part next to the shelf.
+fn add_loose(p: &Mutex<Place>, color: [u8; 3]) {
+    let mut p = p.lock().unwrap();
+    let ws = p.at("Workspace");
+    p.dom.insert(ws, part("Loose", [9.0, 0.0, 0.0], color));
+}
+
+#[test]
+fn copy_refresh_paths_swaps_one_unit_rest_untouched() {
+    let l = landed_shelf_with("refresh-paths-swap", SHARED_FEATURES, REFRESH_COPY);
+    add_loose(&l.copy, [1, 1, 1]);
+    add_loose(&l.shared, [2, 2, 2]);
+    // a person recolours the shelf's sign in the shared Studio, and changes the generator folder
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    {
+        let mut p = l.shared.lock().unwrap();
+        let gens = p.at("ReplicatedStorage.Generators");
+        p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name("Extra"));
+    }
+    let file = l.file();
+    let (loose, gens) = (l.copy_bytes("Workspace.Loose"), l.copy_bytes("ReplicatedStorage.Generators"));
+    let (code, v, text) = l.refresh(&["--paths", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("refreshed")), "{v} {text}");
+    assert_eq!((v["paths"].as_bool(), v["from"].as_str(), units(&v).len()), (Some(true), Some("shared"), 1), "{v}");
+    // the copy's shelf is the shared place's, byte for byte, and stamped as gate's own
+    let shelf = l.copy.lock().unwrap().unit_bytes("shelf");
+    assert_eq!(shelf, l.shared.lock().unwrap().unit_bytes("shelf"), "the copy's shelf isn't the shared one");
+    assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    assert_eq!(l.copy.lock().unwrap().stamps.get("shelf"), Some(&fingerprint(&shelf)), "the refreshed unit isn't stamped");
+    // the rest of the copy is untouched: its own loose part, its generators (not the shared ones)
+    assert_eq!((l.copy_bytes("Workspace.Loose"), l.copy_bytes("ReplicatedStorage.Generators")), (loose, gens), "something besides the shelf changed");
+    // the generator reference still points into the copy
+    let p = l.copy.lock().unwrap();
+    assert_eq!(ref_prop(&p, "Workspace.Shelf", "Generator"), p.at("ReplicatedStorage.Generators.Shelf"));
+    drop(p);
+    // the worktree's file isn't touched, and the warning says how to take it in
+    assert_eq!(l.file(), file);
+    assert!(v["warnings"].to_string().contains("gate world pull shelf"), "{v}");
+    // again: nothing new
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+}
+
+#[test]
+fn copy_refresh_paths_refuses_a_unit_edited_in_the_copy_unless_force() {
+    let l = landed_shelf_with("refresh-paths-dirty", SHARED_FEATURES, REFRESH_COPY);
+    l.copy.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(7, 7, 7)));
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    let u = &units(&v)[0];
+    assert_eq!((code, u["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(u["error"].as_str().unwrap().contains("gate world pull shelf") && u["changes"].to_string().contains("Color"), "{v}");
+    assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(7, 7, 7)), "a refused refresh changed the copy");
+    let (code, v, _) = l.refresh(&["--paths", "shelf", "--force"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("refreshed")), "{v}");
+    assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    // never pulled or pushed in the copy (no stamp): an edit is what differs from the worktree's file
+    l.copy.lock().unwrap().stamps.clear();
+    l.copy.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(8, 8, 8)));
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(40, 50, 60)));
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "an unstamped copy edit was replaced: {v}");
+    assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(8, 8, 8)));
+}
+
+/// A unit the copy holds unmarked (made before the shared place adopted it) is compared with the
+/// worktree's file before it is replaced.
+#[test]
+fn copy_refresh_paths_refuses_edits_in_a_unit_the_copy_never_marked() {
+    let l = landed_shelf_with("refresh-paths-unmarked", SHARED_FEATURES, REFRESH_COPY);
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let unmark = || {
+        let mut p = l.copy.lock().unwrap();
+        p.stamps.clear();
+        let root = p.at("Workspace.Shelf");
+        for x in subtree(&p.dom, root) {
+            set_attr(&mut p.dom, x, "GateId", None);
+            set_attr(&mut p.dom, x, "GateUnit", None);
+            p.dom.get_by_ref_mut(x).unwrap().properties.remove(&ustr("Tags"));
+        }
+        assert!(p.unit_root("shelf").is_empty());
+    };
+    unmark();
+    l.copy.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(7, 7, 7)));
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(7, 7, 7)), "an edit in an unmarked unit was replaced");
+    let (code, v, _) = l.refresh(&["--paths", "shelf", "--force"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("refreshed")), "{v}");
+    assert_eq!(l.copy.lock().unwrap().unit_root("shelf").len(), 1, "the swapped unit takes the marks");
+    // another unit's mark at the path: refused, also with --force
+    unmark();
+    {
+        let mut p = l.copy.lock().unwrap();
+        let root = p.at("Workspace.Shelf");
+        set_attr(&mut p.dom, root, "GateUnit", Some(Variant::String("other".into())));
+    }
+    let (code, v, _) = l.refresh(&["--paths", "shelf", "--force"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(units(&v)[0]["error"].as_str().unwrap().contains("marked as unit other"), "{v}");
+    // unmarked and as the worktree's file has it: nothing to lose, swapped without --force
+    unmark();
+    l.copy.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(200, 0, 0)));
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("refreshed")), "{v}");
+}
+
+/// Content that isn't uploaded: the shared place's is refused before the copy is touched (it
+/// would arrive empty), the copy's own counts as an edit (its fingerprint can't show it).
+#[test]
+fn copy_refresh_paths_refuses_content_that_isnt_uploaded() {
+    let l = landed_shelf_with("refresh-paths-made", SHARED_FEATURES, REFRESH_COPY);
+    add_loose(&l.copy, [1, 1, 1]);
+    add_loose(&l.shared, [2, 2, 2]);
+    let make = |p: &Mutex<Place>, at: &str| {
+        let mut p = p.lock().unwrap();
+        let x = p.at(at);
+        p.editable.insert(x, "MeshContent".into());
+        x
+    };
+    let (sign, loose) = (make(&l.shared, "Workspace.Shelf.Sign"), make(&l.shared, "Workspace.Loose"));
+    let before = snapshot(&l.copy);
+    // the shelf serializes alike on both sides: still refused, never "unchanged"
+    let (code, v, _) = l.refresh(&["--paths", "shelf,Workspace.Loose", "--force"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), units(&v)[1]["state"].as_str()), (2, Some("refused"), Some("refused")), "{v}");
+    let e = units(&v)[0]["error"].as_str().unwrap();
+    assert!(e.contains("Object MeshContent at Shelf.Sign") && e.contains("made in the shared place's Studio") && e.contains("the copy was left as it is"), "{v}");
+    assert_eq!(units(&v)[1]["unuploaded"][0]["path"], "Loose", "{v}");
+    assert!(snapshot(&l.copy) == before, "a refused refresh changed the copy");
+    {
+        let mut p = l.shared.lock().unwrap();
+        p.editable.remove(&sign);
+        p.editable.remove(&loose);
+    }
+    // the copy's own: refused until uploaded, or --force
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    make(&l.copy, "Workspace.Shelf.Sign");
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(units(&v)[0]["error"].as_str().unwrap().contains("gate world assets shelf"), "{v}");
+    assert!(snapshot(&l.copy) == before, "a refused refresh changed the copy");
+    let (code, v, _) = l.refresh(&["--paths", "shelf", "--force"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("refreshed")), "{v}");
+}
+
+/// A named unit that isn't swapped (unchanged) still has its references into a path swapped in
+/// the same command pointed again.
+#[test]
+fn copy_refresh_paths_points_an_unchanged_named_unit_at_what_was_swapped() {
+    let l = landed_shelf_with("refresh-paths-unchanged-refs", SHARED_FEATURES, REFRESH_COPY);
+    {
+        let mut p = l.shared.lock().unwrap();
+        let gens = p.at("ReplicatedStorage.Generators");
+        p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name("Extra"));
+    }
+    let (code, v, _) = l.refresh(&["--paths", "ReplicatedStorage.Generators,shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), units(&v)[1]["state"].as_str()), (0, Some("refreshed"), Some("unchanged")), "{v}");
+    let p = l.copy.lock().unwrap();
+    assert_eq!(ref_prop(&p, "Workspace.Shelf", "Generator"), p.at("ReplicatedStorage.Generators.Shelf"), "the shelf still points at the module the swap took away");
+}
+
+/// References and joints to outside the unit aren't in its bytes: one that differs is a
+/// difference, and the copy's own is never replaced without --force.
+#[test]
+fn copy_refresh_paths_sees_references_and_joints_to_outside_the_unit() {
+    let l = landed_shelf_with("refresh-paths-side", SHARED_FEATURES, REFRESH_COPY);
+    for p in [&l.copy, &l.shared] {
+        add_loose(p, [1, 1, 1]);
+        let mut p = p.lock().unwrap();
+        let gens = p.at("ReplicatedStorage.Generators");
+        for name in ["Oak", "Elm"] {
+            p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name(name));
+        }
+    }
+    let point = |p: &Mutex<Place>, to: &str| {
+        let mut p = p.lock().unwrap();
+        let to = p.at(&format!("ReplicatedStorage.Generators.{to}"));
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(to));
+    };
+    let generator = || {
+        let p = l.copy.lock().unwrap();
+        let r = ref_prop(&p, "Workspace.Shelf", "Generator");
+        path_of(&p.dom, r)
+    };
+    let run = |args: &[&str], want: (i32, &str)| {
+        let (code, v, _) = l.refresh(&[&["--paths", "shelf"], args].concat());
+        assert_eq!((code, units(&v)[0]["state"].as_str()), (want.0, Some(want.1)), "{v}");
+        v
+    };
+    let bytes = |p: &Mutex<Place>| p.lock().unwrap().unit_bytes("shelf");
+    point(&l.shared, "Oak");
+    assert_eq!(bytes(&l.copy), bytes(&l.shared), "the bytes can't tell");
+    run(&[], (0, "refreshed"));
+    assert_eq!(generator(), "ReplicatedStorage.Generators.Oak");
+    run(&[], (0, "unchanged"));
+    // a weld from the sign to something outside
+    {
+        let mut p = l.shared.lock().unwrap();
+        let (sign, loose) = (p.at("Workspace.Shelf.Sign"), p.at("Workspace.Loose"));
+        p.dom.insert(sign, InstanceBuilder::new("Weld").with_name("ToLoose").with_property("Part0", sign).with_property("Part1", loose));
+    }
+    assert_eq!(bytes(&l.copy), bytes(&l.shared), "the bytes can't tell");
+    run(&[], (0, "refreshed"));
+    assert_eq!(children_named(&l.copy, "Workspace.Shelf.Sign", "ToLoose").len(), 1);
+    run(&[], (0, "unchanged"));
+    // re-pointed in the copy too, and never pulled
+    point(&l.copy, "Elm");
+    let v = run(&[], (2, "refused"));
+    assert!(units(&v)[0]["changes"].to_string().contains("Generators.Oak -> ReplicatedStorage.Generators.Elm") && units(&v)[0]["error"].as_str().unwrap().contains("--force"), "{v}");
+    assert_eq!(generator(), "ReplicatedStorage.Generators.Elm", "the copy's own reference was replaced");
+    run(&["--force"], (0, "refreshed"));
+    assert_eq!(generator(), "ReplicatedStorage.Generators.Oak");
+    // the recorded target isn't in the copy: it can't hold more than it does; nor in either place
+    let lose = |p: &Mutex<Place>| {
+        let mut p = p.lock().unwrap();
+        let shelf = p.at("ReplicatedStorage.Generators.Shelf");
+        p.dom.destroy(shelf);
+        p.set("Workspace.Shelf", "Generator", Variant::Ref(Ref::none()));
+    };
+    point(&l.shared, "Shelf");
+    lose(&l.copy);
+    run(&[], (0, "unchanged"));
+    lose(&l.shared);
+    run(&[], (0, "unchanged"));
+}
+
+#[test]
+fn copy_refresh_paths_swaps_a_subtree_unstamped_and_never_deletes() {
+    let l = landed_shelf_with("refresh-paths-subtree", SHARED_FEATURES, REFRESH_COPY);
+    {
+        let mut p = l.shared.lock().unwrap();
+        let gens = p.at("ReplicatedStorage.Generators");
+        p.dom.insert(gens, InstanceBuilder::new("ModuleScript").with_name("Extra"));
+    }
+    add_loose(&l.shared, [2, 2, 2]);
+    let shelf = l.copy.lock().unwrap().unit_bytes("shelf");
+    // a subtree that isn't a unit, and one only the shared place has (inserted)
+    let (code, v, text) = l.refresh(&["--paths", "ReplicatedStorage.Generators,Workspace.Loose"]);
+    assert_eq!(code, 0, "{v} {text}");
+    assert!(units(&v).iter().all(|u| u["state"] == "refreshed" && u["unit"] == false), "{v}");
+    assert!(resolve_path(&l.copy.lock().unwrap().dom, "ReplicatedStorage.Generators.Extra").is_some());
+    assert!(resolve_path(&l.copy.lock().unwrap().dom, "Workspace.Loose").is_some());
+    // never stamped under its key; the shelf's reference into the swapped folder points again
+    assert!(l.copy.lock().unwrap().stamps.keys().all(|k| k == "shelf"), "{:?}", l.copy.lock().unwrap().stamps);
+    let p = l.copy.lock().unwrap();
+    assert_eq!(ref_prop(&p, "Workspace.Shelf", "Generator"), p.at("ReplicatedStorage.Generators.Shelf"), "the shelf's Generator wasn't pointed at the new module");
+    assert_eq!(serialize(&p.dom, p.unit_root("shelf")[0]), shelf);
+    drop(p);
+    // not in the shared place: left in the copy
+    {
+        let mut p = l.copy.lock().unwrap();
+        let ws = p.at("Workspace");
+        p.dom.insert(ws, part("Mine", [0.0, 0.0, 9.0], [3, 3, 3]));
+    }
+    let (code, v, _) = l.refresh(&["--paths", "Workspace.Mine"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("missing")), "{v}");
+    assert!(resolve_path(&l.copy.lock().unwrap().dom, "Workspace.Mine").is_some(), "a refresh deleted from the copy");
+    // inside a unit, and project code: refused before anything runs
+    let (code, v, _) = l.refresh(&["--paths", "Workspace.Shelf.Sign"]);
+    assert!(code == 2 && v["error"].as_str().unwrap().contains("inside unit shelf"), "{v}");
+    let (code, v, _) = l.refresh(&["--paths", "ReplicatedStorage.TS"]);
+    assert!(code == 2 && v["error"].as_str().unwrap().contains("delivers code"), "{v}");
+}
+
+#[test]
+fn copy_refresh_paths_refuses_an_older_copy_plugin_and_no_shared_studio() {
+    // the copy's plugin lacks refreshPaths: refused before the shared place is read
+    let l = landed_shelf("refresh-paths-old-plugin", SHARED_FEATURES);
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
+    drop(l);
+    // no shared Studio connected: refused with words, the copy left as it is
+    let home = temp_home("refresh-paths-no-shared");
+    let (repo, r, copy, _pa) = owned_shelf_with(&home, REFRESH_COPY);
+    let before = copy.lock().unwrap().unit_bytes("shelf");
+    let (code, v, _) = cli(&r, &repo, &["copy", "refresh", "a", "--paths", "shelf"]);
+    let e = v["error"].as_str().unwrap_or("");
+    assert!(code == 1 && e.contains("can't read place 1 live") && e.contains("no cloud fallback"), "{v}");
+    assert_eq!(copy.lock().unwrap().unit_bytes("shelf"), before);
+}
+
+/// `cargo build --example gate-fake-view` puts it in target/<profile>/examples.
+fn fake_view() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let profile = exe.parent().unwrap().parent().unwrap();
+    let fake = profile.join("examples").join(format!("gate-fake-view{}", std::env::consts::EXE_SUFFIX));
+    assert!(fake.is_file(), "{} is missing: run `cargo build --example gate-fake-view` first", fake.display());
+    fake
+}
+
+/// Every byte of the fake place and its stamps.
+fn snapshot(place: &Mutex<Place>) -> (Vec<u8>, BTreeMap<String, String>) {
+    let p = place.lock().unwrap();
+    let kids = p.dom.get_by_ref(p.dom.root_ref()).unwrap().children().to_vec();
+    let mut out = vec![];
+    rbx_binary::to_writer(&mut out, &p.dom, &kids).unwrap();
+    (out, p.stamps.clone())
+}
+
+#[test]
+fn view_copy_reads_a_subtree_outside_every_unit_and_writes_nothing() {
+    let home = temp_home("viewcopy");
+    let (wt, project) = worktree(&home, "wt");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "mine", Some(&wt));
+    register(&c, "old", None);
+    let r = start(&home, &project);
+    // built in the copy outside every unit: the worktree declares none
+    let place = Arc::new(Mutex::new(Place::new()));
+    build_plinth(&mut place.lock().unwrap());
+    let before = snapshot(&place);
+    let _p = Plugin::run(&r.base, &connect(&r, "mine", &["test", "world", "copyRead"]), place.clone());
+    let fake = fake_view().display().to_string();
+    let mark = home.join("mark.jsonl");
+    let mark_s = mark.display().to_string();
+    let tmp = home.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp_s = tmp.display().to_string();
+    let env = [("GATE_VIEW_EXE", fake.as_str()), ("GATE_FAKE_VIEW_MARK", mark_s.as_str()), ("TMP", tmp_s.as_str()), ("TEMP", tmp_s.as_str()), ("TMPDIR", tmp_s.as_str())];
+
+    let (code, v, err) = cli_env(&r, &wt, &["view", "--copy", "Workspace.Plinth", "--info"], &env);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["fake"], true, "stdout is gate-view's one JSON object: {v}");
+    let args = v["args"].as_array().unwrap();
+    assert_eq!(args[1..], [json!("--info"), json!("--json")], "gate's own flags taken out, the rest unchanged: {v}");
+    let file = PathBuf::from(args[0].as_str().unwrap());
+    assert!(file.starts_with(&tmp) && file.extension().is_some_and(|e| e == "rbxm"), "{}", file.display());
+    assert!(err.contains("read Workspace.Plinth from copy mine") && err.contains("nothing in the copy changed"), "{err}");
+    // the file is the subtree as the plugin serialized it: no GateId, no GateUnit
+    let bytes = std::fs::read(&file).unwrap();
+    {
+        let p = place.lock().unwrap();
+        assert_eq!(bytes, serialize(&p.dom, resolve_path(&p.dom, "Workspace.Plinth").unwrap()));
+    }
+    let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+    let top = dom.get_by_ref(dom.root_ref()).unwrap().children()[0];
+    assert_eq!(dom.get_by_ref(top).unwrap().name, "Plinth");
+    for x in subtree(&dom, top) {
+        assert!(attr_str(&dom, x, "GateId").is_none() && attr_str(&dom, x, "GateUnit").is_none(), "no ids or marks in the file");
+    }
+    // the read wrote nothing to the copy
+    assert!(snapshot(&place) == before, "the copy changed");
+    assert!(!wt.join("world").exists(), "nothing in the worktree either");
+
+    // nothing at the path: exit 1, gate-view never started
+    let (code, v, _) = cli_env(&r, &wt, &["view", "--copy", "Workspace.Nope", "--info"], &env);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("has nothing at Workspace.Nope"), "{v}");
+    // a copy whose plugin predates copyRead: refused with what to do
+    let _old = Plugin::run(&r.base, &connect(&r, "old", &["test", "world"]), Arc::new(Mutex::new(Place::new())));
+    let (code, v, _) = cli_env(&r, &wt, &["view", "--copy", "Workspace.Plinth", "--copy-id", "old", "--info"], &env);
+    assert_eq!(code, 1, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("can't read a subtree") && e.contains("gate plugin install"), "{v}");
+    assert_eq!(std::fs::read_to_string(&mark).unwrap().lines().count(), 1, "gate-view ran only for the read that worked");
+
+    // never the shared place, never a test place, even with a plugin that has the flag
+    let attrs: Attrs = Arc::new(Mutex::new(BTreeMap::new()));
+    let shared = Arc::new(Mutex::new(Place::new()));
+    build_plinth(&mut shared.lock().unwrap());
+    let shared_before = snapshot(&shared);
+    let _s = Plugin::shared(&r.base, &connect_place_with(&r, &attrs, "PC-A", &["test", "world", "worldLand", "copyRead"]), shared.clone(), attrs.clone());
+    for (bad, want) in [
+        (json!({"place": 1, "path": "Workspace.Plinth"}), 400),
+        (json!({"place": 1, "shared": true, "path": "Workspace.Plinth"}), 400),
+        (json!({"copy": "mine", "place": 1, "path": "Workspace.Plinth"}), 400),
+        (json!({"path": "Workspace.Plinth"}), 400),
+        (json!({"copy": "mine", "path": "Workspace..Plinth"}), 400),
+        (json!({"copy": "test-3", "path": "Workspace.Plinth"}), 409),
+    ] {
+        let (code, v) = post(&r.base, "/gate/world/subtree", bad.clone());
+        assert_eq!(code, want, "{bad}: {v}");
+    }
+    let (_, v) = post(&r.base, "/gate/world/subtree", json!({"place": 1, "path": "Workspace.Plinth"}));
+    assert!(v["error"].as_str().unwrap().contains("never the shared place"), "{v}");
+    assert!(snapshot(&shared) == shared_before, "the shared place changed");
+}
+
+/// A picture of copy-made content is taken all the same, with a warning naming what comes out
+/// empty (on stderr: stdout stays gate-view's one JSON object).
+#[test]
+fn view_copy_warns_of_content_that_isnt_uploaded() {
+    let home = temp_home("viewcopy-made");
+    let (wt, project) = worktree(&home, "wt");
+    register(&Copies::new(&home.join(".gate")), "mine", Some(&wt));
+    let r = start(&home, &project);
+    let place = Arc::new(Mutex::new(Place::new()));
+    let roof = build_hut(&mut place.lock().unwrap(), None);
+    let _p = Plugin::run(&r.base, &connect(&r, "mine", &["test", "world", "copyRead"]), place.clone());
+    let fake = fake_view().display().to_string();
+    let tmp_s = home.display().to_string();
+    let env = [("GATE_VIEW_EXE", fake.as_str()), ("TMP", tmp_s.as_str()), ("TEMP", tmp_s.as_str()), ("TMPDIR", tmp_s.as_str())];
+    let view = || cli_env(&r, &wt, &["view", "--copy", "Workspace.Hut", "--info"], &env);
+    let (code, v, err) = view();
+    assert!(code == 0 && !err.contains("WARNING"), "{v} {err}");
+    place.lock().unwrap().editable.insert(roof, "MeshContent".into());
+    let (code, v, err) = view();
+    assert_eq!((code, v["fake"].as_bool()), (0, Some(true)), "{v} {err}");
+    assert!(err.contains("WARNING") && err.contains("Object MeshContent at Hut.Roof") && err.contains("shows them empty"), "{err}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// gate world assets and the land's assets checks (W9-assets route A)
+
+/// Workspace.Hut: a MeshPart `Roof` (MeshContent None) and a MeshPart `Door` with a Creator
+/// Store mesh (`door_asset`, when given).
+fn build_hut(p: &mut Place, door_asset: Option<u64>) -> Ref {
+    use rbx_dom_weak::types::Content;
+    let ws = p.at("Workspace");
+    let hut = p.dom.insert(ws, InstanceBuilder::new("Model").with_name("Hut"));
+    let roof = p.dom.insert(hut, InstanceBuilder::new("MeshPart").with_name("Roof").with_property("Anchored", true).with_property("MeshContent", Content::none()));
+    let door = door_asset.map_or_else(Content::none, |a| Content::from_uri(format!("rbxassetid://{a}")));
+    p.dom.insert(hut, InstanceBuilder::new("MeshPart").with_name("Door").with_property("Anchored", true).with_property("MeshContent", door));
+    roof
+}
+
+/// The hut built in a copy, added as an owned unit and committed to main.
+fn owned_hut(home: &Path, door_asset: Option<u64>) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin, Ref) {
+    let (repo, project) = land_repo(home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let r = start(home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    let roof = build_hut(&mut copy.lock().unwrap(), door_asset);
+    let pa = Plugin::run(&r.base, &connect(&r, "a", &["world", "assets"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Hut", "--owned"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "hut"]);
+    (repo, r, copy, pa, roof)
+}
+
+#[test]
+fn world_assets_uploads_and_writes_assets_json() {
+    let home = temp_home("assets");
+    let (repo, project) = land_repo(&home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let r = start(&home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    // the agent builds the roof from an EditableMesh: Studio would serialize it as None
+    let roof = build_hut(&mut copy.lock().unwrap(), None);
+    copy.lock().unwrap().editable.insert(roof, "MeshContent".into());
+    let _pa = Plugin::run(&r.base, &connect(&r, "a", &["world", "assets"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Hut", "--owned"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "a pull can't keep copy-made meshes: {v}");
+    let e = units(&v)[0]["error"].as_str().unwrap();
+    assert!(e.starts_with("unit hut is declared, but nothing was pulled") && e.contains("Object MeshContent at Hut.Roof") && e.contains("gate world assets hut next") && !e.contains("nothing was written"), "{e}");
+    assert!(!v["warnings"].to_string().contains("declared"), "said once: {v}");
+    assert!(std::fs::read_to_string(repo.join("world/units.json")).unwrap().contains(r#""id":"hut""#), "declared, so gate world assets can take it");
+    assert!(std::fs::read_to_string(repo.join(".gitattributes")).unwrap_or_default().contains("world/**/*.rbxm"), "git is set up as by any add");
+    // a pull of it did write nothing, and says so
+    let (code, p, _) = cli(&r, &repo, &["world", "pull", "hut"]);
+    let e = units(&p)[0]["error"].as_str().unwrap();
+    assert!(code == 2 && e.contains("gate world assets hut first") && e.ends_with("nothing was written"), "{p}");
+    assert!(!repo.join("world/units/hut.rbxm").exists() && !repo.join("world/assets.json").exists());
+
+    // no creator anywhere: the project names one (the copy can't tell the owner)
+    let text = std::fs::read_to_string(&project).unwrap().replace(r#""gate":{"world":"world"}"#, r#""gate":{"world":"world","assetCreator":{"group":5}}"#);
+    std::fs::write(&project, text).unwrap();
+    let (code, v, _) = cli(&r, &repo, &["world", "assets"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((v["creator"].clone(), v["creatorFrom"].as_str(), v["recorded"].as_u64()), (json!({"group": 5}), Some("project"), Some(1)), "{v}");
+    let up = &units(&v)[0]["uploads"][0];
+    assert_eq!((up["path"].as_str(), up["assetId"].as_u64(), up["how"].as_str()), (Some("Hut.Roof"), Some(900_001), Some("ApplyMesh")), "{v}");
+    assert_eq!(copy.lock().unwrap().asset_calls, vec![json!({"path": "Hut.Roof", "property": "MeshContent", "creator": {"type": "Group", "id": 5}})]);
+    assert_eq!(v["pulled"][0]["state"], "pulled", "{v}");
+
+    // assets.json: the unit, the roof's GateId, the asset, the group and the source
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+    let a = &file["assets"][0];
+    let gid = gid_of(&copy.lock().unwrap().dom, roof).expect("the roof has a GateId");
+    assert_eq!(
+        (a["unit"].as_str(), a["gid"].as_str(), a["path"].as_str(), a["property"].as_str(), a["type"].as_str(), a["assetId"].as_u64(), a["creator"].clone(), a["source"].as_str()),
+        (Some("hut"), Some(gid.as_str()), Some("Hut.Roof"), Some("MeshContent"), Some("Mesh"), Some(900_001), json!({"group": 5}), Some("fnv-Hut.Roof")),
+        "{file}"
+    );
+    // the unit's file now loads the asset: an asset id, and nothing copy-made left
+    let t = gate::world::tree::Tree::read(&std::fs::read(repo.join("world/units/hut.rbxm")).unwrap()).unwrap();
+    assert!(t.asset_ids().contains(&900_001) && t.local_content.is_empty(), "{:?}", t.asset_ids());
+    let roof_node = t.nodes.iter().find(|n| n.name == "Roof").unwrap();
+    assert_eq!(roof_node.gid.as_deref(), Some(gid.as_str()), "the same roof instance");
+    // nothing left to upload: a second run uploads nothing
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("nothing")), "{v}");
+    assert_eq!(copy.lock().unwrap().asset_calls.len(), 1);
+}
+
+/// An upload can't be undone, so `--dry-run` says first what would go up and as whom, and
+/// nothing is uploaded, swapped, stamped or written.
+#[test]
+fn world_assets_dry_run_lists_uploads_and_writes_nothing() {
+    let home = temp_home("assets-dry");
+    let (repo, r, copy, _pa) = many_meshes_hut(&home, 2);
+    copy.lock().unwrap().fail_swaps.insert("Hut.M1".into());
+    let (roof_gid, m1) = {
+        let p = copy.lock().unwrap();
+        (gid_of(&p.dom, p.at("Workspace.Hut.Roof")), p.at("Workspace.Hut.M1"))
+    };
+    let before = git(&repo, &["status", "--porcelain", "-uall"]);
+    let (dom, stamps) = {
+        let p = copy.lock().unwrap();
+        (serialize(&p.dom, p.at("Workspace.Hut")), p.stamps.clone())
+    };
+    let dry = |args: &[&str]| cli(&r, &repo, &[&["world", "assets", "--dry-run"], args].concat());
+    let (code, v, _) = dry(&["hut"]);
+    assert_eq!((code, v["dryRun"].as_bool(), v["creator"].clone(), v["creatorFrom"].as_str(), v["wouldUpload"].as_u64()), (0, Some(true), json!({"group": 5}), Some("project"), Some(3)), "{v}");
+    assert_eq!(units(&v)[0]["state"], "planned", "{v}");
+    assert_eq!(units(&v)[0]["uploads"][0], json!({"path": "Hut.Roof", "gid": roof_gid.unwrap(), "class": "MeshPart", "property": "MeshContent", "type": "Mesh", "kind": "Object"}), "{v}");
+    // the flag wins here too
+    let (code, v, _) = dry(&["--user", "8"]);
+    assert_eq!((code, v["creator"].clone(), v["creatorFrom"].as_str()), (0, json!({"user": 8}), Some("flag")), "{v}");
+    {
+        let p = copy.lock().unwrap();
+        assert!(p.asset_calls.is_empty() && p.asset_jobs.is_empty(), "nothing was uploaded");
+        assert_eq!((serialize(&p.dom, p.at("Workspace.Hut")), p.stamps.clone()), (dom, stamps), "the copy is as it was");
+    }
+    assert_eq!(git(&repo, &["status", "--porcelain", "-uall"]), before, "nothing was written");
+    // an upload whose swap failed is swapped in again, not uploaded twice; then nothing is left
+    assert_eq!(cli(&r, &repo, &["world", "assets", "hut"]).0, 2);
+    let (code, v, _) = dry(&["hut"]);
+    let ups = units(&v)[0]["uploads"].as_array().unwrap();
+    assert_eq!((code, v["wouldUpload"].as_u64(), ups.len(), ups[0]["path"].as_str(), ups[0]["assetId"].is_u64()), (0, Some(0), 1, Some("Hut.M1"), true), "{v}");
+    // renamed since: still that upload, told by its GateId, and another part now at its old path isn't
+    let rename = |x: Ref, name: &str| copy.lock().unwrap().dom.get_by_ref_mut(x).unwrap().name = name.into();
+    rename(m1, "Wall");
+    let other = {
+        let mut p = copy.lock().unwrap();
+        let hut = p.at("Workspace.Hut");
+        let gid = Attributes::new().with("GateId", Variant::String("other".into()));
+        let m = p.dom.insert(hut, InstanceBuilder::new("MeshPart").with_name("M1").with_property("Attributes", gid));
+        p.editable.insert(m, "MeshContent".into());
+        m
+    };
+    let (_, v, _) = dry(&["hut"]);
+    let got: Vec<_> = units(&v)[0]["uploads"].as_array().unwrap().iter().map(|x| (x["path"].as_str().unwrap(), x["assetId"].is_u64())).collect();
+    assert_eq!((v["wouldUpload"].as_u64(), got), (Some(1), vec![("Hut.Wall", true), ("Hut.M1", false)]), "{v}");
+    copy.lock().unwrap().dom.destroy(other);
+    copy.lock().unwrap().editable.remove(&other);
+    rename(m1, "M1");
+    copy.lock().unwrap().fail_swaps.clear();
+    assert_eq!(cli(&r, &repo, &["world", "assets", "hut"]).0, 0);
+    let (code, v, _) = dry(&["hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), v["wouldUpload"].as_u64()), (0, Some("nothing"), Some(0)), "{v}");
+    // a unit the copy lacks: exit 2, as the upload would
+    {
+        let mut p = copy.lock().unwrap();
+        let hut = p.at("Workspace.Hut");
+        p.dom.destroy(hut);
+    }
+    let (code, v, _) = dry(&["hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("missing")), "{v}");
+}
+
+/// A job that fails partway (Studio reconnected during the second job of a unit) keeps the
+/// first job's asset ids in assets.json and exits 1; the rerun uploads only the rest.
+#[test]
+fn world_assets_keeps_earlier_jobs_when_a_later_job_fails() {
+    let home = temp_home("assets-partial");
+    let (repo, r, copy, _pa) = many_meshes_hut(&home, 44);
+    copy.lock().unwrap().lose_assets_job = Some((2, "a".into()));
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), v["recorded"].as_u64()), (1, Some("failed"), Some(40)), "{v}");
+    assert!(units(&v)[0]["error"].as_str().unwrap().contains("reconnected"), "{v}");
+    assert!(v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("a job failed")), "{v}");
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+    assert_eq!(file["assets"].as_array().unwrap().len(), 40, "the first job's uploads are recorded: {file}");
+    let jobs = copy.lock().unwrap().asset_jobs.clone();
+    assert!(jobs.iter().all(|j| j[0]["known"] == json!([])), "swapped uploads are never offered again: {jobs:?}");
+    // the rerun uploads only the five left, then pulls the unit and fills in the GateIds
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), v["recorded"].as_u64()), (0, Some("uploaded"), Some(5)), "{v}");
+    assert_eq!(v["pulled"][0]["state"], "pulled", "{v}");
+    assert_eq!(copy.lock().unwrap().asset_calls.len(), 45);
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+    let list = file["assets"].as_array().unwrap();
+    assert!(list.len() == 45 && list.iter().all(|a| a["gid"].is_string()), "{file}");
+}
+
+/// The hut with `n` more copy-made MeshParts `M0..` beside the roof, declared (not pulled), in
+/// copy "a" with the group 5 as assetCreator.
+fn many_meshes_hut(home: &Path, n: usize) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
+    many_meshes_hut_named(home, n, |i| format!("M{i}"))
+}
+
+fn many_meshes_hut_named(home: &Path, n: usize, name: impl Fn(usize) -> String) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
+    use rbx_dom_weak::types::Content;
+    let (repo, project) = land_repo(home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let text = std::fs::read_to_string(&project).unwrap().replace(r#""gate":{"world":"world"}"#, r#""gate":{"world":"world","assetCreator":{"group":5}}"#);
+    std::fs::write(&project, text).unwrap();
+    let r = start(home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = copy.lock().unwrap();
+        let roof = build_hut(&mut p, None);
+        p.editable.insert(roof, "MeshContent".into());
+        let hut = p.dom.get_by_ref(roof).unwrap().parent();
+        for i in 0..n {
+            let m = p.dom.insert(hut, InstanceBuilder::new("MeshPart").with_name(name(i)).with_property("Anchored", true).with_property("MeshContent", Content::none()));
+            p.editable.insert(m, "MeshContent".into());
+        }
+    }
+    let pa = Plugin::run(&r.base, &connect(&r, "a", &["world", "assets"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Hut", "--owned"]);
+    assert_eq!(code, 2, "declared, not pulled: {v}");
+    (repo, r, copy, pa)
+}
+
+/// What failed in a run isn't tried again in it (`skip`), an upload whose swap failed is
+/// recorded `unswapped` and swapped in again by the next run without a second upload (`known`),
+/// and a unit whose uploads all failed reads `failed` with exit 2.
+#[test]
+fn world_assets_skips_failures_and_swaps_recorded_ids_in_again() {
+    let home = temp_home("assets-skip");
+    let (repo, r, copy, _pa) = many_meshes_hut(&home, 44);
+    {
+        let mut p = copy.lock().unwrap();
+        p.fail_uploads.insert("Hut.M0".into());
+        p.fail_swaps.insert("Hut.M1".into());
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), v["recorded"].as_u64()), (2, Some("uploaded"), Some(44)), "{v}");
+    let ups = units(&v)[0]["uploads"].as_array().unwrap().clone();
+    assert_eq!((ups.iter().filter(|x| x["path"] == "Hut.M0").count(), ups.iter().filter(|x| x["path"] == "Hut.M1").count()), (1, 1), "tried once each: {v}");
+    let jobs = copy.lock().unwrap().asset_jobs.clone();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert_eq!(jobs[1][0]["skip"], json!([{"path": "Hut.M0", "property": "MeshContent"}, {"path": "Hut.M1", "property": "MeshContent"}]), "{jobs:?}");
+    assert_eq!(copy.lock().unwrap().asset_calls.len(), 45);
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+    let m1 = file["assets"].as_array().unwrap().iter().find(|a| a["path"] == "Hut.M1").cloned().unwrap();
+    assert_eq!(m1["unswapped"], true, "{file}");
+    assert!(file["assets"].as_array().unwrap().iter().filter(|a| a["path"] != "Hut.M1").all(|a| a["unswapped"].is_null()), "{file}");
+
+    // the next run: M1's recorded id is offered and swapped in without an upload; M0 is tried again
+    copy.lock().unwrap().fail_swaps.clear();
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), v["recorded"].as_u64()), (2, Some("uploaded"), Some(0)), "{v}");
+    let jobs = copy.lock().unwrap().asset_jobs.clone();
+    assert_eq!(jobs[2][0]["known"].as_array().unwrap().iter().map(|k| k["path"].clone()).collect::<Vec<_>>(), vec![json!("Hut.M1")], "only the unswapped upload is offered: {jobs:?}");
+    let m1 = units(&v)[0]["uploads"].as_array().unwrap().iter().find(|x| x["path"] == "Hut.M1").cloned().unwrap();
+    assert_eq!((m1["reused"].clone(), m1["swapped"].clone(), m1["assetId"].clone()), (json!(true), json!(true), json!(900_003)), "{v}");
+    assert_eq!(copy.lock().unwrap().asset_calls.len(), 46, "only M0 tried again");
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+    assert!(file["assets"].as_array().unwrap().iter().all(|a| a["unswapped"].is_null()), "{file}");
+
+    // only M0 is left and its upload fails: the unit failed, exit 2 (not "nothing")
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("failed")), "{v}");
+    assert!(units(&v)[0]["uploads"][0]["error"].as_str().unwrap().contains("not authorized"), "{v}");
+}
+
+/// Same-named meshes each keep their own entry (and their own GateId after the pull), and one
+/// whose upload failed doesn't hide its siblings.
+#[test]
+fn world_assets_tells_same_named_meshes_apart() {
+    let home = temp_home("assets-twins");
+    let (repo, r, copy, _pa) = many_meshes_hut_named(&home, 3, |_| "Rock".into());
+    copy.lock().unwrap().fail_swaps.insert("Hut.Rock".into());
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, v["recorded"].as_u64()), (2, Some(4)), "{v}");
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!(code, 2, "{v}");
+    copy.lock().unwrap().fail_swaps.clear();
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, v["recorded"].as_u64()), (0, Some(0)), "{v}");
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+    let list = file["assets"].as_array().unwrap();
+    let col = |k: &str| list.iter().map(|a| a[k].to_string()).collect::<BTreeSet<_>>().len();
+    assert_eq!((list.len(), col("assetId"), col("gid"), col("path")), (4, 4, 4, 4), "{file}");
+    assert!(list.iter().all(|a| a["gid"].is_string() && a["unswapped"].is_null()), "{file}");
+    assert_eq!(copy.lock().unwrap().asset_calls.len(), 4, "nothing uploaded twice");
+}
+
+/// A pull refused after the uploads (one failed) leaves the unit's old file, where the copy's
+/// paths name other instances: no entry takes a GateId from it, and none loses its own.
+#[test]
+fn world_assets_fills_gate_ids_only_from_a_file_the_pull_wrote() {
+    use rbx_dom_weak::types::Content;
+    let home = temp_home("assets-stale");
+    let (repo, r, copy, _pa) = many_meshes_hut_named(&home, 2, |_| "Rock".into());
+    let entries = || -> Vec<Value> {
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+        file["assets"].as_array().unwrap().clone()
+    };
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, v["pulled"][0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    let second = entries().into_iter().find(|a| a["path"] == "Hut.Rock[2]").unwrap();
+    assert!(second["gid"].is_string(), "{second}");
+    // the first rock goes, a new one comes last (so it is Rock[2] now), and another mesh fails
+    {
+        let mut p = copy.lock().unwrap();
+        let hut = p.at("Workspace.Hut");
+        let first = p.dom.get_by_ref(hut).unwrap().children().iter().copied().find(|c| p.dom.get_by_ref(*c).unwrap().name == "Rock").unwrap();
+        p.dom.destroy(first);
+        for name in ["Rock", "Bad"] {
+            let m = p.dom.insert(hut, InstanceBuilder::new("MeshPart").with_name(name).with_property("Anchored", true).with_property("MeshContent", Content::none()));
+            p.editable.insert(m, "MeshContent".into());
+        }
+        p.fail_uploads.insert("Hut.Bad".into());
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, v["pulled"][0]["state"].as_str()), (2, Some("refused")), "{v}");
+    let list = entries();
+    assert!(list.contains(&second), "the second rock's entry is gone: {list:?}");
+    assert!(list.iter().any(|a| a["path"] == "Hut.Rock[2]" && a["gid"].is_null()), "the new rock has another's GateId: {list:?}");
+    // the rest uploaded and pulled: each its own
+    copy.lock().unwrap().fail_uploads.clear();
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, v["pulled"][0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    let list = entries();
+    assert!(list.contains(&second) && list.iter().all(|a| a["gid"].is_string()), "{list:?}");
+    assert_eq!(list.iter().map(|a| a["gid"].to_string()).collect::<BTreeSet<_>>().len(), list.len(), "{list:?}");
+}
+
+/// A copy whose plugin can't upload: the first job's refusal is the command's error (exit 1),
+/// not a unit list.
+#[test]
+fn world_assets_refuses_an_older_plugin_with_words() {
+    let home = temp_home("assets-old");
+    let (repo, project) = land_repo(&home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let text = std::fs::read_to_string(&project).unwrap().replace(r#""gate":{"world":"world"}"#, r#""gate":{"world":"world","assetCreator":{"group":5}}"#);
+    std::fs::write(&project, text).unwrap();
+    let r = start(&home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    build_hut(&mut copy.lock().unwrap(), None);
+    let _pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Hut", "--owned"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!(code, 1, "{v}");
+    let e = v["error"].as_str().unwrap_or_default();
+    assert!(e.contains("older than this gate and can't upload meshes or images") && v["units"].is_null(), "{v}");
+}
+
+/// main's hut file with the roof's MeshContent made Opaque (a CreateDataModelContentAsync handle
+/// as Studio would write it), committed.
+fn commit_opaque_roof(repo: &Path) {
+    let f = repo.join("world/units/hut.rbxm");
+    let b = std::fs::read(&f).unwrap();
+    let c = gate::world::rbxm::read(&b).unwrap();
+    let opaque = (0..2).map(|i| c.with_content_kind_for_tests("MeshPart", "MeshContent", i, 3)).find(|x| gate::world::rbxm::read(x).unwrap().local_content().unwrap().iter().any(|l| l.path == "Hut.Roof")).unwrap();
+    std::fs::write(&f, opaque).unwrap();
+    git(repo, &["commit", "-qam", "opaque roof"]);
+}
+
+fn shared_place(r: &Running) -> (Arc<Mutex<Place>>, Attrs, Plugin) {
+    let shared = Arc::new(Mutex::new(Place::new()));
+    let attrs: Attrs = Arc::default();
+    let ps = Plugin::shared(&r.base, &connect_place(r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    (shared, attrs, ps)
+}
+
+#[test]
+fn world_land_refuses_unuploaded_mesh_content() {
+    let home = temp_home("assets-refuse");
+    let (repo, r, _copy, _pa, _roof) = owned_hut(&home, None);
+    commit_opaque_roof(&repo);
+    let (shared, _attrs, _ps) = shared_place(&r);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    let e = world_units(&v)[0]["error"].as_str().unwrap();
+    assert!(e.contains("unit hut holds content that isn't uploaded (Opaque MeshContent at Hut.Roof)") && e.contains("gate world assets hut") && e.contains("--force"), "{e}");
+    assert_eq!(world_units(&v)[0]["localContent"][0]["kind"], "Opaque", "{v}");
+    assert!(shared.lock().unwrap().unit_root("hut").is_empty(), "a refused land wrote the unit");
+    assert!(v["error"].as_str().unwrap().contains("nothing written (code included)"), "{v}");
+}
+
+#[test]
+fn world_land_force_lands_unuploaded_with_warning() {
+    let home = temp_home("assets-force");
+    let (repo, r, _copy, _pa, _roof) = owned_hut(&home, None);
+    commit_opaque_roof(&repo);
+    let (shared, _attrs, _ps) = shared_place(&r);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init", "--force"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("hut: --force lands content that isn't uploaded (Opaque MeshContent at Hut.Roof)"), "{v}");
+    assert_eq!(shared.lock().unwrap().unit_root("hut").len(), 1, "the forced land didn't write the unit");
+}
+
+#[test]
+fn world_land_warns_unknown_asset_id() {
+    let home = temp_home("assets-unknown");
+    let (repo, r, _copy, _pa, _roof) = owned_hut(&home, Some(4242));
+    let (shared, _attrs, _ps) = shared_place(&r);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init", "--dry-run"]);
+    assert_eq!((code, world_units(&v)[0]["action"].as_str()), (0, Some("insert")), "{v}");
+    assert!(v["warnings"].to_string().contains("hut: new asset ids: 4242 (in neither the shared place's unit, the last land's file nor world/assets.json)"), "{v}");
+    assert!(shared.lock().unwrap().unit_root("hut").is_empty(), "a dry run wrote");
+    // an id world/assets.json records (this repo uploaded it) is known
+    std::fs::write(
+        repo.join("world/assets.json"),
+        r#"{"assets":[{"unit":"hut","path":"Hut.Door","property":"MeshContent","type":"Mesh","assetId":4242,"creator":{"group":5},"source":"x"}]}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "assets"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
+    assert!(!v["warnings"].to_string().contains("new asset ids"), "{v}");
 }

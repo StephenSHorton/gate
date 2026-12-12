@@ -4,10 +4,12 @@
 //! The CLI does the thinking (reads files, diffs, plans); serve queues a world job for the
 //! copy's plugin and moves bytes; the plugin finds units, sets ids, applies ops and serializes.
 //! Every command works in the worktree's copy: world edits reach the shared place only through
-//! `gate land`, which lands owned units (W4a, `super::land`).
+//! `gate land`, which lands owned units (W4a, `super::land`). The exceptions read the shared
+//! place under the land lease: `gate world adopt <unit> --shared` ([`adopt_shared`]) and
+//! `gate world pull <unit> --from shared` ([`pull_shared`], ids for hand-added parts only).
 
 use super::diff::{changes, plan};
-use super::files::{id_from_path, overlapping, split_path, valid_unit_id, OutRef, UnitDecl, World};
+use super::files::{coord_retired, id_from_path, overlapping, split_path, valid_unit_id, OutRef, UnitDecl, World};
 use super::ids::base_nodes;
 use super::text::dump;
 use super::tree::Tree;
@@ -42,9 +44,20 @@ pub struct Ctx {
 /// How long to wait for a busy copy, and for its plugin to finish a job.
 const BUSY_WAIT: Duration = Duration::from_secs(120);
 const JOB_WAIT: Duration = Duration::from_secs(180);
-/// Units above these sizes freeze a Studio noticeably when serialized (design 3.2).
-pub(crate) const WARN_INSTANCES: usize = 5000;
-pub(crate) const WARN_BYTES: usize = 4 * 1024 * 1024;
+/// Units above these sizes freeze a Studio noticeably when serialized (design 3.2): the one
+/// freeze budget, [`super::live::BUDGET`] (W-S6's numbers).
+pub(crate) const WARN_INSTANCES: usize = super::live::BUDGET.instances;
+pub(crate) const WARN_BYTES: usize = super::live::BUDGET.bytes;
+
+/// The size warning's words for a unit of `instances` instances: above
+/// [`super::live::STRONG_WARN_INSTANCES`] a single write freezes a Studio for over 100 ms.
+pub(crate) fn freeze_words(instances: usize) -> &'static str {
+    if instances > super::live::STRONG_WARN_INSTANCES {
+        "each write of it freezes a Studio for over 100 ms"
+    } else {
+        "serializing it freezes a Studio"
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // talking to serve
@@ -77,6 +90,18 @@ impl From<JobError> for String {
 /// Queues a world job and waits for the plugin to report it. Returns the job report.
 pub(crate) fn run_job(port: u16, body: &Value) -> Result<Value, JobError> {
     let queued = queue_job(port, body)?;
+    wait_job(port, body, queued).map_err(|error| JobError { error, may_have_run: true })
+}
+
+/// [`run_job`] for a job whose serve must say `mark: true` when it queues it (a field an older
+/// serve would ignore); `older` is the refusal when it doesn't, and nothing was run then only if
+/// the job was refused, so callers send such a job first and harmlessly (a read).
+pub(crate) fn run_job_marked(port: u16, body: &Value, mark: &str, older: &str) -> Result<Value, JobError> {
+    let queued = queue_job(port, body)?;
+    if queued[mark] != true {
+        let _ = wait_job(port, body, queued);
+        return Err(JobError { error: older.to_string(), may_have_run: true });
+    }
     wait_job(port, body, queued).map_err(|error| JobError { error, may_have_run: true })
 }
 
@@ -133,8 +158,14 @@ fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
         if code == 404 && msg.contains("no route") {
             return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and has no world jobs: stop it and start gate serve again with this gate")));
         }
+        if code == 400 && msg.contains("unknown world job kind") && body["kind"] == "assets" {
+            return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't run gate world assets: stop it and start gate serve again with this gate (then gate plugin install, and restart the copy's Studio)")));
+        }
         if code == 400 && msg.contains("works in copies only") && body.get("place").is_some() {
             return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't land world units: stop it and start gate serve again with this gate")));
+        }
+        if code == 400 && msg.contains("nothing pulls from the shared place") {
+            return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't pull from the shared place: stop it and start gate serve again with this gate (then gate plugin install, and restart Studio)")));
         }
         if code == 400 && msg.contains("terrain jobs run only in copies") && body.get("place").is_some() {
             return Err(refused(format!(
@@ -155,7 +186,7 @@ fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
 }
 
 /// Waits for the plugin's report of a queued world job (`report`: serve's answer so far).
-fn wait_job(port: u16, body: &Value, mut report: Value) -> Result<Value, String> {
+pub(crate) fn wait_job(port: u16, body: &Value, mut report: Value) -> Result<Value, String> {
     let id = report["job"].as_u64().unwrap_or(0);
     let waiting = Instant::now();
     while report["state"] == "queued" || report["state"] == "sent" {
@@ -205,7 +236,7 @@ pub fn copy_for(ctx: &Ctx) -> Result<String, String> {
     if let Some(c) = &ctx.copy {
         return Ok(c.clone());
     }
-    let none = "this worktree has no copy. World commands work in your copy: `gate copy new --id <card>` and `gate studio up <card>` first (or pass --copy <id>). The shared place takes world edits through gate land once it carries world (W4); until then through Coord in the shared Studio";
+    let none = "this worktree has no copy. World commands work in your copy: `gate copy new --id <card>` and `gate studio up <card>` first (or pass --copy <id>). The shared place takes world edits through gate land; live edits there are only for places without a world folder and for hot-fixes the person says yes to, under Coord claims unless the place retired Coord (`gate world coord`)";
     let (Some(top), _) = crate::copies::worktree_of(&ctx.cwd) else { return Err(none.into()) };
     let reg = crate::copies::Copies::open()?.load()?;
     let norm = |p: &Path| crate::server::canonical(p).unwrap_or(p.to_path_buf()).to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
@@ -342,7 +373,7 @@ pub(crate) fn code_why(file: &str, path: &str) -> String {
 }
 
 /// The project file that delivers `d`, relative to the project's root.
-fn source_name(code: &crate::project::Desired, d: &crate::project::DInst) -> String {
+pub(crate) fn source_name(code: &crate::project::Desired, d: &crate::project::DInst) -> String {
     match &d.file {
         Some(f) => f.strip_prefix(&code.root).unwrap_or(f).to_string_lossy().replace('\\', "/"),
         None => "the project file".to_string(),
@@ -468,8 +499,8 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
     }
     let mut spec: Vec<Value> = vec![];
     for u in picked {
-        // the recorded references: one whose target this copy lacks is kept (plugin)
-        spec.push(json!({"id": u.id, "path": u.path, "adopt": adopt, "oldRefs": world.load_refs(&u.id)?}));
+        // the recorded references and joints: one whose other end this place lacks is kept (plugin)
+        spec.push(json!({"id": u.id, "path": u.path, "adopt": adopt, "oldRefs": world.load_refs(&u.id)?, "oldJoints": world.load_joints(&u.id)?}));
     }
     let mut body = target.clone();
     body["units"] = json!(spec);
@@ -484,15 +515,32 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
     let mut warnings = vec![];
     // nothing is written until every unit has read: a failed pull leaves the worktree as it was
     let mut writes: Vec<PullWrite> = vec![];
+    let mut reordered: Vec<(String, Vec<String>)> = vec![];
     for u in picked {
         let file = world.unit_file(&u.id);
         let Some(r) = result_for(&rs, &u.id) else {
             out.push(json!({"id": u.id, "state": "failed", "error": "the plugin didn't report this unit"}));
             continue;
         };
+        // copy-made meshes and images (Object/Opaque content) serialize as nothing another
+        // Studio loads: refused before anything is written. From a copy the plugin kept the
+        // copy's stamp; in the shared place it wrote no id or mark (it says so in `error` too,
+        // for a gate that doesn't know the list, so this is looked at first)
+        let made = unuploaded_of(r);
+        if !made.is_empty() {
+            let words = unuploaded_words(&u.id, &made, target["shared"] == true, adopt);
+            out.push(json!({"id": u.id, "state": "refused", "unuploaded": made, "error": words}));
+            continue;
+        }
         if let Some(e) = r["error"].as_str() {
             out.push(json!({"id": u.id, "state": "failed", "error": e}));
             continue;
+        }
+        if target["kind"] == "adopt" && r["found"] == true && !r["features"].as_array().is_some_and(|f| f.iter().any(|x| x == UNUPLOADED_FEATURE)) {
+            warnings.push(format!(
+                "{}: the Gate plugin in {label}'s Studio is older than this gate and can't tell whether the unit holds meshes or images made in that Studio and never uploaded (they would be empty in the file): run gate plugin install on that PC, restart its Studio, and look at the unit's MeshParts and images",
+                u.id
+            ));
         }
         if r["found"] != true {
             let why = r["why"].as_str().map(String::from).unwrap_or_else(|| format!("{label} has no unit {} (no instance with GateUnit = {:?}) and nothing at {}", u.id, u.id, u.path));
@@ -556,16 +604,12 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         // a copy that only holds some children in another order than the file (a land's replace
         // or insert put them last in the place the copy came from): the file keeps its order,
         // which gate world push puts back. Only from a copy: an adopt writes what the place holds.
-        let order_only = keep_order && !same && old.is_some() && target["kind"] == "pull" && !changed.is_empty() && changed.iter().all(|c| c["kind"] == "order");
-        if order_only {
-            let parents: Vec<&str> = changed.iter().filter_map(|c| c["path"].as_str()).collect();
-            warnings.push(format!(
-                "{}: the copy holds {}'s children in another order than the file; the file keeps its order (gate world push puts it back)",
-                u.id,
-                parents.join(", ")
-            ));
-        }
-        let same = same || order_only;
+        let parents = match &old {
+            Some((_, t)) if keep_order && !same && target["kind"] == "pull" => order_only(t, &tree),
+            _ => None,
+        };
+        let same = same || parents.is_some();
+        reordered.extend(parents.map(|p| (u.id.clone(), p)));
         // references to outside the unit came out nil in the bytes: the plugin listed them
         let refs: Vec<OutRef> = match r.get("refs") {
             Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's references for {} didn't read ({e}); run gate plugin install", u.id))?,
@@ -575,7 +619,7 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         let dropped: Vec<&OutRef> = was.iter().filter(|w| !refs.iter().any(|n| n.instance == w.instance && n.property == w.property)).collect();
         for d in &dropped {
             warnings.push(format!(
-                "{}: the copy's {} {} is empty, so the pull drops its recorded reference to {} (units/{}.refs.json). If the copy shouldn't have cleared it, set it again in the copy and pull, or keep main's refs file",
+                "{}: {label}'s {} {} is empty, so the pull drops its recorded reference to {} (units/{}.refs.json). If it shouldn't have been cleared there, set it again in {label} and pull, or keep main's refs file",
                 u.id, d.instance, d.property, d.target, u.id
             ));
         }
@@ -584,12 +628,15 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's joints for {} didn't read ({e}); run gate plugin install", u.id))?,
             None => world.load_joints(&u.id)?,
         };
+        // from the shared place the sidecars count too: one that changed is a pulled unit, the
+        // bytes the same or not (a copy's pull goes by the file alone, as docs/agents.md says)
+        let side = if target["shared"] == true && target["kind"] == "pull" { sidecar_changes((&was, &world.load_joints(&u.id)?), (&refs, &joints)) } else { vec![] };
         writes.push(PullWrite { id: u.id.clone(), bytes: (!same).then(|| bytes.clone()), refs: refs.clone(), joints: joints.clone() });
         for j in &joints {
             warnings.push(format!("{}: {} {} joins {} and {} across the unit's edge: it travels in units/{}.joints.json, not in the rbxm", u.id, j.class, j.name, j.part0, j.part1, u.id));
         }
         if tree.nodes.len() > WARN_INSTANCES || bytes.len() > WARN_BYTES {
-            warnings.push(format!("unit {} is {} instances, {} bytes: serializing it freezes a Studio for the land; split it into smaller units", u.id, tree.nodes.len(), bytes.len()));
+            warnings.push(format!("unit {} is {} instances, {} bytes: {} for the land; split it into smaller units", u.id, tree.nodes.len(), bytes.len(), freeze_words(tree.nodes.len())));
         }
         for w in r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             warnings.push(format!("{}: {w}", u.id));
@@ -603,16 +650,28 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             d.class = tree.nodes[0].class.clone();
         }
         out.push(json!({
-            "id": u.id, "state": if same { "unchanged" } else { "pulled" }, "file": file, "bytes": bytes.len(), "hash": tree.hash,
-            "instances": tree.nodes.len(), "idsSet": r["idsSet"], "changes": texts(&changed), "refs": refs, "joints": joints, "derived": tree.derived_count(),
+            "id": u.id, "state": if same && side.is_empty() { "unchanged" } else { "pulled" }, "file": file, "bytes": bytes.len(), "hash": tree.hash,
+            "instances": tree.nodes.len(), "idsSet": r["idsSet"], "changes": texts(&changed).into_iter().chain(side).collect::<Vec<_>>(), "refs": refs, "joints": joints, "derived": tree.derived_count(),
         }));
     }
+    warnings.extend(order_warning(&reordered));
     if out.iter().any(|u| u["state"] == "failed") {
         for u in out.iter_mut().filter(|u| matches!(u["state"].as_str(), Some("pulled" | "unchanged"))) {
             u["state"] = json!("notWritten");
             u["error"] = json!("read fine, but another unit failed, so the pull wrote nothing; fix that and pull again");
         }
         return Ok((out, warnings));
+    }
+    // a pull from the shared place waited for the lease and the read: what was edited in the world
+    // folder meanwhile is kept, and nothing written over it
+    if target["shared"] == true && target["kind"] == "pull" && !writes.is_empty() {
+        if let Some(d) = world_dirty(world)? {
+            for u in out.iter_mut().filter(|u| matches!(u["state"].as_str(), Some("pulled" | "unchanged"))) {
+                u["state"] = json!("refused");
+                u["error"] = json!(dirty_words(world, &d));
+            }
+            return Ok((out, warnings));
+        }
     }
     for w in &writes {
         if let Some(b) = &w.bytes {
@@ -622,6 +681,118 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         world.save_joints(&w.id, &w.joints)?;
     }
     Ok((out, warnings))
+}
+
+/// What a plugin whose adopts, pulls and live reads list content that isn't uploaded says in a
+/// shared result's `features`.
+const UNUPLOADED_FEATURE: &str = "unuploaded";
+
+/// The content a world job's result `r` says was made in that Studio and never uploaded
+/// (`unuploaded`: `[{path, gid?, class, property, kind}]`): it is empty in the serialization. None
+/// listed also means an older plugin, which doesn't look.
+pub(crate) fn unuploaded_of(r: &Value) -> Vec<Value> {
+    r["unuploaded"].as_array().cloned().unwrap_or_default()
+}
+
+/// [`unuploaded_of`] in words: `Object MeshContent at Hut.Roof, ...`.
+pub(crate) fn unuploaded_list(list: &[Value]) -> String {
+    let mut what: Vec<String> = list.iter().take(10).map(|x| format!("{} {} at {}", x["kind"].as_str().unwrap_or("?"), x["property"].as_str().unwrap_or("?"), x["path"].as_str().unwrap_or("?"))).collect();
+    if list.len() > 10 {
+        what.push(format!("and {} more", list.len() - 10));
+    }
+    what.join(", ")
+}
+
+/// A pull's refusal of a unit holding content made in that Studio and never uploaded (the
+/// plugin's `unuploaded` list). `shared`: a pull `--from shared` or an adopt (`adopt`), where
+/// gate uploads nothing. In a copy `adopt` is `gate world add`, which declares the unit all the
+/// same.
+fn unuploaded_words(id: &str, list: &[Value], shared: bool, adopt: bool) -> String {
+    let what = unuploaded_list(list);
+    if shared {
+        let (verb, nothing) = if adopt { ("an adopt", "nothing was committed or stamped") } else { ("a pull", "nothing was written to your files") };
+        return format!(
+            "unit {id} holds meshes or images made in the shared place's Studio that aren't uploaded ({what}): {verb} would write them empty, and gate world assets uploads only in a copy. Ask who made them to upload them as assets there; {nothing}"
+        );
+    }
+    if adopt {
+        return format!(
+            "unit {id} is declared, but nothing was pulled: it holds meshes or images made in the copy that aren't uploaded ({what}), and a pull would write them empty. Run gate world assets {id} next: it uploads them, swaps in the asset ids and pulls (--dry-run first lists what it would upload, and as whom)"
+        );
+    }
+    format!(
+        "unit {id} holds meshes or images made in the copy that aren't uploaded ({what}): a pull would write them empty. Run gate world assets {id} first (it uploads them, swaps in the asset ids and pulls); nothing was written"
+    )
+}
+
+/// What changed between two sets of sidecars (references, joints), in words.
+pub(super) fn sidecar_changes(old: (&[OutRef], &[super::files::Joint]), new: (&[OutRef], &[super::files::Joint])) -> Vec<String> {
+    let mut out = vec![];
+    let to = |list: &[OutRef], r: &OutRef| list.iter().find(|x| x.instance == r.instance && x.property == r.property).map(|x| x.target.clone());
+    let keys: std::collections::BTreeSet<&OutRef> = old.0.iter().chain(new.0).collect();
+    for r in keys {
+        let (was, now) = (to(old.0, r), to(new.0, r));
+        let line = format!("ref {}.{}: {} -> {}", r.instance, r.property, was.as_deref().unwrap_or("(none)"), now.as_deref().unwrap_or("(none)"));
+        if was != now && !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    for (list, other, what) in [(old.1, new.1, "gone or changed"), (new.1, old.1, "new or changed")] {
+        for j in list.iter().filter(|j| !other.contains(j)) {
+            out.push(format!("joint {} {} ({} and {}): {what}", j.class, j.name, j.part0, j.part1));
+        }
+    }
+    out
+}
+
+/// The instances whose children the copy lists in another order than the file, when that is all
+/// that differs (Studio lists a Team Create place's children in another order once it was saved or
+/// opened again, so it is rarely anyone's edit). `None`: nothing differs, or something else does
+/// too; a duplicate with its source's `GateId`, which `changes` can't tell apart, as well.
+fn order_only(file: &Tree, copy: &Tree) -> Option<Vec<String>> {
+    let c = changes(&file.pruned(), &copy.pruned());
+    let only = !c.is_empty() && c.iter().all(|x| x["kind"] == "order") && file.same_content_any_order(copy);
+    only.then(|| c.iter().filter_map(|x| x["path"].as_str().map(String::from)).collect())
+}
+
+/// The first few of `parents`, and how many more.
+fn parents_words(parents: &[String]) -> String {
+    let more = if parents.len() > 3 { format!(" and {} more", parents.len() - 3) } else { String::new() };
+    format!("{}{more}", parents.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+}
+
+/// A pull's one warning about the units (`(id, parents)`) whose file it left alone because only
+/// the order of children differs; `None` when there are none.
+fn order_warning(units: &[(String, Vec<String>)]) -> Option<String> {
+    match units {
+        [] => None,
+        [(id, parents)] => Some(format!("{id}: the copy holds {}'s children in another order than the file; the file keeps its order (gate world push puts it back)", parents_words(parents))),
+        many => Some(format!(
+            "the copy holds children in another order than the file in {} units, under: {}; the files keep their order (gate world push puts it back)",
+            many.len(),
+            many.iter().map(|(id, parents)| format!("{id} ({})", parents_words(parents))).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// `gate world status`'s line under a `clean` unit whose children the copy lists in another order
+/// (`order_only`). It can't tell whose order is the newer one, so it says what each command does.
+fn reordered_words(id: &str, parents: &[String]) -> String {
+    format!("  (but for the order of children under {}, which Studio often changes by itself: a pull keeps the file's order, gate world push {id} puts it in the copy)\n", parents_words(parents))
+}
+
+/// What a unit's status means, in words. Commands name the unit: a bare one takes every unit.
+fn status_words(id: &str, state: &str) -> String {
+    match state {
+        "clean" => "clean: the copy holds what the file holds".into(),
+        "ahead" => format!("the file changed (merge, checkout) and the copy didn't: gate world push {id}"),
+        "editedInCopy" => format!("edited in the copy since the last pull or push: gate world pull {id}"),
+        "differs" => "the copy and the file differ: pull what you built, or push the file".into(),
+        "notPulled" => format!("in the copy, no file yet: gate world pull {id}"),
+        "missingInCopy" => format!("file only, not in the copy: gate world push {id}"),
+        "nowhere" => "declared, but in neither the copy nor a file".into(),
+        _ => "no copy (gate copy new)".into(),
+    }
 }
 
 /// What a pull writes for one unit once every unit has read.
@@ -634,7 +805,7 @@ struct PullWrite {
     joints: Vec<super::files::Joint>,
 }
 
-fn exit_of(units: &[Value]) -> i32 {
+pub(crate) fn exit_of(units: &[Value]) -> i32 {
     if units.iter().any(|u| u["state"] == "failed") {
         1
     } else if units.iter().any(|u| matches!(u["state"].as_str(), Some("missing" | "refused" | "drift" | "notApplied"))) {
@@ -644,7 +815,7 @@ fn exit_of(units: &[Value]) -> i32 {
     }
 }
 
-fn units_text(verb: &str, units: &[Value], warnings: &[String]) -> String {
+pub(crate) fn units_text(verb: &str, units: &[Value], warnings: &[String]) -> String {
     let mut t = String::new();
     for u in units {
         let id = u["id"].as_str().unwrap_or("?");
@@ -696,10 +867,8 @@ fn units_text(verb: &str, units: &[Value], warnings: &[String]) -> String {
 }
 
 /// `gate world pull [unit...]`: serialize units in the copy into `world/units/<id>.rbxm`.
-pub fn pull(ctx: &Ctx, ids: &[String], from_shared: bool) -> Out {
-    if from_shared {
-        return Out::err(1, "gate world pull --from shared isn't built yet: a person's live edit in the shared place stays there (gate land merges around it), and reaches git when someone builds it into the unit in a copy (gate world pull there) and commits. `gate world adopt <unit> --shared` takes over a whole unit that no land put there");
-    }
+/// (`--from shared` is [`pull_shared`], which `main` runs under the land lease.)
+pub fn pull(ctx: &Ctx, ids: &[String]) -> Out {
     let run = || -> Result<Out, String> {
         let (world, mut decls) = world_of(ctx)?;
         let p = pick_both(&world, &decls, ids)?;
@@ -728,6 +897,84 @@ pub fn pull(ctx: &Ctx, ids: &[String], from_shared: bool) -> Out {
     run().unwrap_or_else(|e| Out::err(1, e))
 }
 
+/// Why `gate world pull --from shared` can't start in this worktree: `ids` must name units (no
+/// terrain, at least one), and the world folder must hold nothing uncommitted (the pull writes
+/// there for review). Checked before the land lease is taken. `Err((exit code, words))`.
+pub fn pull_shared_check(ctx: &Ctx, ids: &[String]) -> Result<(), (i32, String)> {
+    if ids.is_empty() {
+        return Err((1, "gate world pull --from shared takes the unit ids to pull (it serializes each in a person's Studio): name them, e.g. gate world pull shelf --from shared".into()));
+    }
+    if let Some(t) = ids.iter().find(|i| super::terrain::selector(i).is_some() && !declares(&ctx.project, i)) {
+        return Err((1, format!("{t}: terrain doesn't pull from the shared place; with the person's yes, gate world adopt {t} --shared takes the shared place's boxes into git")));
+    }
+    let (world, decls) = world_of(ctx).map_err(|e| (1, e))?;
+    pick(&decls, ids).map_err(|e| (1, e))?;
+    world_dirty(&world).map_err(|e| (1, e))?.map_or(Ok(()), |d| Err((2, dirty_words(&world, &d))))
+}
+
+/// The refusal of a pull from the shared place into a world folder with the changes `d`.
+fn dirty_words(world: &World, d: &str) -> String {
+    format!("{} has uncommitted changes, and the pull would mix the shared place's bytes into them: commit or stash them first, then pull again
+{d}", world.dir.display())
+}
+
+/// What `git status` lists under the world folder, `None` when it is clean.
+fn world_dirty(world: &World) -> Result<Option<String>, String> {
+    let dirty = crate::land::git(&world.dir, &["status", "--porcelain", "--", "."])?;
+    Ok((!dirty.trim().is_empty()).then(|| dirty.trim_end().to_string()))
+}
+
+/// `gate world pull <unit...> --from shared`, the world half (`main` holds the land lease
+/// `lease` = `{name, landId}`, checked [`pull_shared_check`] first, and gives the lease back):
+/// the shared place's live units into the worktree's files and sidecars. The plugin gives
+/// id-less instances (a person's hand-added parts) ids in the shared place first, by ordinal
+/// inheritance from the worktree's file (design 3.2), in one recording, only while `lease` is
+/// the lease the place holds; a unit holding a duplicated `GateId` is refused whole and nothing
+/// is set. Never moves the landed record or commits (roadmap D15): the files stay for review.
+/// Returns the units (as `pull`'s JSON) and warnings.
+pub fn pull_shared(ctx: &Ctx, place: u64, ids: &[String], lease: Value) -> Result<(Vec<Value>, Vec<String>), String> {
+    let (world, mut decls) = world_of(ctx)?;
+    let picked = pick(&decls, ids)?;
+    let (code, mut warnings) = match crate::project::load(&world.project) {
+        Ok(d) => (Some(d), vec![]),
+        Err(e) => (None, vec![format!("the project didn't read ({e}), so scripts in units weren't checked against the code it delivers; fix it and pull again")]),
+    };
+    let target = json!({"place": place, "shared": true, "kind": "pull", "gate": env!("CARGO_PKG_VERSION"), "lease": lease});
+    // keep_order false: the file takes live's child order too, so it equals live byte for byte
+    let (mut units, w) = pull_from(ctx.port, &target, &format!("place {place}"), &world, &mut decls, &picked, false, false, code.as_ref())?;
+    warnings.extend(w);
+    let mut settled = false;
+    for u in units.iter_mut() {
+        let id = u["id"].as_str().unwrap_or("").to_string();
+        let declared = picked.iter().find(|d| d.id == id).map(|d| d.path.clone()).unwrap_or_default();
+        if let Some(now) = decls.iter().find(|d| d.id == id).map(|d| d.path.clone()).filter(|p| *p != declared) {
+            // units.json keeps the landed path: the land's stamp is for that one
+            warnings.push(format!("{id}: the shared place holds it at {now}, not at {declared} as units.json says, so every gate land refuses it (a land never moves a unit). Either set its path in world/units.json to {now} and commit that with the pulled files (the next land then finds it already there), or, with the person's yes, move it back to {declared} in the shared Studio"));
+        } else if u["state"] == "pulled" {
+            settled = true;
+        }
+        if u["state"] == "pulled" {
+            warnings.push(format!("{id}'s file is now what the shared place holds; push it into your copy (gate world push {id} --force) before building on it there"));
+        }
+    }
+    if units.iter().any(|u| u["state"] == "pulled") {
+        let then = if settled { "; the next gate land from main then finds nothing to do for the units that are where units.json says" } else { "" };
+        warnings.push(format!("nothing was committed: review the pulled files (git diff -- world) and commit them{then}"));
+    }
+    warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
+    Ok((units, warnings))
+}
+
+/// Text for `pull --from shared`.
+pub fn pull_shared_text(units: &[Value], warnings: &[String]) -> String {
+    units_text("pull", units, warnings)
+}
+
+/// The exit code of a pull's units (1 a failure, 2 refused or missing, else 0).
+pub fn pull_exit(units: &[Value]) -> i32 {
+    exit_of(units)
+}
+
 /// `gate world adopt <unit> --shared`, the world half: marks the unit in the shared place (by its
 /// declared path), gives its instances ids there and writes what the place holds into
 /// `world/units/<id>.rbxm` and its sidecars. Returns the unit's pull summary (with `fp`, the
@@ -748,7 +995,9 @@ pub fn adopt_shared(ctx: &Ctx, place: u64, id: &str) -> Result<(Value, Vec<Strin
     if u["state"] == "pulled" || u["state"] == "unchanged" {
         let file = world.unit_file(id);
         let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        u["fp"] = json!(Tree::read(&bytes)?.fingerprint());
+        let t = Tree::read(&bytes)?;
+        u["fp"] = json!(t.fingerprint());
+        u["settled"] = json!(t.content_fp());
         world.save_units(&decls)?;
         warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
     }
@@ -822,6 +1071,12 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>, owned: 
                 }
                 warnings.push(format!("declared only: {} (build it in the copy, then gate world pull {id})", u[0]["error"].as_str().unwrap_or("")));
             } else if u[0]["state"] != "pulled" && u[0]["state"] != "unchanged" {
+                // copy-made meshes or images: declared anyway, so gate world assets can take it
+                // (its `error` says so)
+                if u[0]["unuploaded"].is_array() {
+                    world.save_units(&decls)?;
+                    warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
+                }
                 let code = exit_of(&u);
                 let text = units_text("add", &u, &warnings);
                 return Ok(Out { code, v: json!({"copy": copy, "units": u, "warnings": warnings, "exitCode": code}), text });
@@ -1170,6 +1425,32 @@ pub(crate) fn op_words(o: &Value) -> String {
 // status, diff, textconv
 
 /// `gate world status [unit...]`: per unit, the worktree file against the copy.
+/// What `coord_retired` says about `project` (the project file must exist); Ok((retired, warning)).
+fn coord_of(project: &Path) -> Result<(bool, Option<String>), String> {
+    let text = std::fs::read_to_string(project).map_err(|e| format!("project file {}: {e}. Run in the project folder or pass --project <file>", project.display()))?;
+    coord_retired(&text, &project.display().to_string())
+}
+
+/// `gate world coord`: whether this place has retired Coord for world edits (`"gate":
+/// {"coordRetired": true}` in the project file). Reads only the project file: no copy, no serve.
+pub fn coord(ctx: &Ctx) -> Out {
+    let (retired, warning) = match coord_of(&ctx.project) {
+        Ok(r) => r,
+        Err(e) => return Out::err(1, e),
+    };
+    let mut text = if retired {
+        "Coord is retired for world edits in this place: build in your copy as units, terrain boxes or service values and land them, with no Coord claims. What gate doesn't carry yet (terrain outside declared boxes, service values the project doesn't name) still goes live under Coord claims, with the person's yes, and so does a hot-fix they say yes to\n".to_string()
+    } else {
+        "Coord still guards live world edits in this place. With a world folder (gate.world) those are only hot-fixes the person says yes to: build world in your copy as units, terrain boxes or service values and land them (what already stands in the shared place: gate world adopt <unit> --shared, with their yes). Without one, world is edited live in the shared place under Coord claims\n".to_string()
+    };
+    let mut v = json!({"project": ctx.project.display().to_string(), "coordRetired": retired, "exitCode": 0});
+    if let Some(w) = warning {
+        text.push_str(&format!("WARNING: {w}\n"));
+        v["warnings"] = json!([w]);
+    }
+    Out { code: 0, v, text }
+}
+
 pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
     let run = || -> Result<Out, String> {
         let (world, decls) = world_of(ctx)?;
@@ -1202,6 +1483,9 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
                     v["copy"] = json!({"bytes": l.bytes.as_ref().map(Vec::len), "hash": lt.hash, "instances": lt.nodes.len()});
                     if lt.hash == ft.hash || lt.same_content(ft) {
                         "clean"
+                    } else if let Some(parents) = order_only(ft, &lt) {
+                        v["reordered"] = json!(parents);
+                        "clean"
                     } else {
                         v["changes"] = json!(texts(&changes(&ft.pruned(), &lt.pruned())));
                         match (&l.fp, &l.stamp) {
@@ -1215,22 +1499,16 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
             v["state"] = json!(state);
             units.push(v);
         }
-        let words = |s: &str| match s {
-            "clean" => "clean: the copy holds the file's bytes",
-            "ahead" => "the file changed (merge, checkout) and the copy didn't: gate world push",
-            "editedInCopy" => "edited in the copy since the last pull or push: gate world pull",
-            "differs" => "the copy and the file differ: pull what you built, or push the file",
-            "notPulled" => "in the copy, no file yet: gate world pull",
-            "missingInCopy" => "file only, not in the copy: gate world push",
-            "nowhere" => "declared, but in neither the copy nor a file",
-            _ => "no copy (gate copy new)",
-        };
         let mut text = String::new();
         for u in &units {
             let owned = if u["owned"] == true { ", owned" } else { "" };
-            text.push_str(&format!("{} ({}{owned}): {}\n", u["id"].as_str().unwrap_or("?"), u["path"].as_str().unwrap_or("?"), words(u["state"].as_str().unwrap_or(""))));
+            let id = u["id"].as_str().unwrap_or("?");
+            text.push_str(&format!("{id} ({}{owned}): {}\n", u["path"].as_str().unwrap_or("?"), status_words(id, u["state"].as_str().unwrap_or(""))));
             for r in u["refs"].as_array().into_iter().flatten() {
                 text.push_str(&format!("  ref {}.{} -> {}\n", r["instance"].as_str().unwrap_or("?"), r["property"].as_str().unwrap_or("?"), r["target"].as_str().unwrap_or("?")));
+            }
+            if let Ok(parents) = serde_json::from_value::<Vec<String>>(u["reordered"].clone()) {
+                text.push_str(&reordered_words(id, &parents));
             }
             if let Some(e) = u["error"].as_str() {
                 text.push_str(&format!("  {e}\n"));
@@ -1239,7 +1517,13 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
                 text.push_str(&format!("  {}\n", c.as_str().unwrap_or("")));
             }
         }
-        let mut v = json!({"copy": copy, "units": units, "exitCode": 0});
+        let mut warnings = p.warnings.clone();
+        let (retired, coord_warning) = coord_of(&world.project)?;
+        warnings.extend(coord_warning);
+        if retired {
+            text.push_str("Coord retired here (gate.coordRetired): world edits land through gate, no Coord claims (except what gate doesn't carry yet and hot-fixes: gate world coord)\n");
+        }
+        let mut v = json!({"copy": copy, "units": units, "coordRetired": retired, "exitCode": 0});
         let mut code = 0;
         if !p.boxes.is_empty() {
             let (t, _) = terrain_half(!picked.is_empty(), super::terrain_cli::status(ctx.port, copy.as_deref(), &p.terrain, &p.boxes).map(|t| (t, vec![])))?;
@@ -1250,9 +1534,9 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
             text.push_str(&super::terrain_cli::status_text(&t));
             v["terrain"] = t;
         }
-        if !p.warnings.is_empty() {
-            text.push_str(&p.warnings.iter().map(|w| format!("WARNING: {w}\n")).collect::<String>());
-            v["warnings"] = json!(p.warnings);
+        if !warnings.is_empty() {
+            text.push_str(&warnings.iter().map(|w| format!("WARNING: {w}\n")).collect::<String>());
+            v["warnings"] = json!(warnings);
         }
         Ok(Out { code, v, text })
     };
@@ -1317,8 +1601,386 @@ pub fn textconv(file: &Path) -> Result<String, String> {
     })
 }
 
+// ---------------------------------------------------------------------------------------------
+// gate world assets (W9-assets route A, `super::assets`)
+
+/// Who `gate world assets` uploads as, and where that came from: the flag, else the project's
+/// `gate.assetCreator`, else `lookup` of the copy's source place (`place`, read only then).
+/// `Err`: the refusal words.
+pub(crate) fn choose_creator(
+    flag: Option<super::assets::Creator>,
+    project: Option<super::assets::Creator>,
+    place: impl FnOnce() -> Option<u64>,
+    lookup: &dyn Fn(u64) -> Result<super::assets::Creator, String>,
+) -> Result<(super::assets::Creator, &'static str), String> {
+    use super::assets::no_creator_words;
+    if let Some(c) = flag {
+        return Ok((c, "flag"));
+    }
+    if let Some(c) = project {
+        return Ok((c, "project"));
+    }
+    match place().map(lookup) {
+        Some(Ok(c)) => Ok((c, "owner")),
+        Some(Err(e)) => Err(no_creator_words(Some(&e))),
+        None => Err(no_creator_words(None)),
+    }
+}
+
+/// `gate world assets --dry-run`: what each unit in the copy holds that would be uploaded as
+/// `creator` (`from`: where that came from). One read job by path, which writes nothing (a pull
+/// would give ids); `file`: `assets.json`, whose uploads that never swapped in aren't repeated.
+fn assets_dry_run(port: u16, copy: &str, picked: &[UnitDecl], creator: super::assets::Creator, from: &str, file: &super::assets::AssetsFile) -> Result<Out, String> {
+    let spec: Vec<Value> = picked.iter().map(|u| json!({"id": u.id, "path": u.path, "byPath": true})).collect();
+    let report = run_job(port, &json!({"copy": copy, "kind": "read", "units": spec}))?;
+    let rs = results(&report);
+    let mut units = vec![];
+    let mut lines = String::new();
+    let mut would = 0;
+    for u in picked {
+        let r = result_for(&rs, &u.id).cloned().unwrap_or_else(|| json!({"error": "the plugin didn't report this unit"}));
+        let (state, error) = if let Some(e) = r["error"].as_str() {
+            ("failed", Some(e.to_string()))
+        } else if r["found"] != true {
+            ("missing", Some(r["why"].as_str().map(String::from).unwrap_or_else(|| format!("copy {copy} has no unit {} at {}", u.id, u.path))))
+        } else if r["keptRefs"].is_null() {
+            // a plugin that answers a read by path without these doesn't list the content either
+            return Err(format!("the Gate plugin in copy {copy} is older than this gate and can't list what gate world assets would upload: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"));
+        } else if unuploaded_of(&r).is_empty() {
+            ("nothing", None)
+        } else {
+            ("planned", None)
+        };
+        lines.push_str(&format!("{}: {state}\n", u.id));
+        let mut v = json!({"id": u.id, "state": state, "uploads": []});
+        if let Some(e) = error {
+            lines.push_str(&format!("  {e}\n"));
+            v["error"] = json!(e);
+        } else {
+            for mut x in unuploaded_of(&r) {
+                let (path, prop) = (x["path"].as_str().unwrap_or("?").to_string(), x["property"].as_str().unwrap_or("?").to_string());
+                let t = super::assets::upload_type(&prop);
+                x["type"] = json!(t);
+                // the same instance as the plugin's `Assets.known` tells it: by GateId when both have
+                // one (a renamed part keeps it), else by path
+                let same = |e: &super::assets::Entry| match (&e.gid, x["gid"].as_str()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => e.path == path,
+                };
+                let again = file.assets.iter().find(|e| e.unit == u.id && e.unswapped && e.creator == creator && !e.source.is_empty() && e.source != "unread" && same(e) && e.property == prop);
+                match again {
+                    Some(e) => {
+                        x["assetId"] = json!(e.asset_id);
+                        lines.push_str(&format!("  {path}.{prop}: {t}, uploaded before as asset {}: swapped in, or uploaded again if it changed since\n", e.asset_id));
+                    }
+                    None => {
+                        would += 1;
+                        lines.push_str(&format!("  {path}.{prop}: {t}\n"));
+                    }
+                }
+                v["uploads"].as_array_mut().unwrap().push(x);
+            }
+        }
+        units.push(v);
+    }
+    let whence = match from {
+        "flag" => "from the flag",
+        "project" => "from gate.assetCreator in the project file",
+        _ => "the place's owner",
+    };
+    let text = format!("dry run: {would} upload(s) as {} ({whence}); nothing was uploaded or written\n{lines}", creator.words());
+    let code = exit_of(&units);
+    let v = json!({"copy": copy, "dryRun": true, "creator": creator.json(), "creatorFrom": from, "units": units, "wouldUpload": would, "warnings": [], "exitCode": code});
+    Ok(Out { code, v, text })
+}
+
+/// How many uploads one assets job takes (the plugin asks again for the rest).
+const ASSETS_PER_JOB: u64 = 40;
+
+/// `gate world assets [unit...]`: in the copy, upload every copy-made mesh and image under the
+/// units as Roblox assets owned by the experience's owner (`creator`, else the project's
+/// `gate.assetCreator`, else `lookup` of the copy's source place), swap the asset ids in, pull
+/// the units that changed and record the uploads in `world/assets.json` (kept even when some
+/// fail, so the next run doesn't upload them twice). Exit 2 when an upload or swap failed.
+/// `dry_run`: only what would be uploaded and as whom ([`assets_dry_run`]).
+pub fn assets(ctx: &Ctx, ids: &[String], creator: Option<super::assets::Creator>, dry_run: bool, lookup: &dyn Fn(u64) -> Result<super::assets::Creator, String>) -> Out {
+    use super::assets::{project_creator, upload_failure_words, AssetsFile, Entry};
+    let run = || -> Result<Out, String> {
+        let (world, mut decls) = world_of(ctx)?;
+        if ids.iter().any(|i| super::terrain::selector(i).is_some()) {
+            return Ok(Out::err(1, "terrain holds no meshes or images: gate world assets takes unit ids"));
+        }
+        let picked = pick(&decls, ids)?;
+        let copy = copy_for(ctx)?;
+        let project = project_creator(&world.project)?;
+        let place = || crate::copies::Copies::open().and_then(|c| c.load()).ok().and_then(|reg| reg.copies.iter().find(|c| c.id == copy).map(|c| c.source_place)).filter(|p| *p != 0);
+        let (creator, from) = match choose_creator(creator, project, place, lookup) {
+            Ok(x) => x,
+            Err(why) => return Ok(Out::err(2, why)),
+        };
+        let mut file = AssetsFile::load(&world.dir)?;
+        if dry_run {
+            return assets_dry_run(ctx.port, &copy, &picked, creator, from, &file);
+        }
+        let mut units_out: Vec<Value> = vec![];
+        let mut warnings: Vec<String> = vec![];
+        let mut touched: Vec<UnitDecl> = vec![];
+        let mut failed = 0usize;
+        let mut recorded = 0usize;
+        // a job that failed (serve gave up, Studio reconnected, the queue refused): the run stops
+        // there, keeping what earlier jobs uploaded and pulling the units they swapped
+        let mut stopped: Option<String> = None;
+        let mut unit_errors = false;
+        // some job of this run reported
+        let mut ran = false;
+        for u in &picked {
+            if stopped.is_some() {
+                unit_errors = true;
+                units_out.push(json!({"id": u.id, "state": "failed", "uploads": [], "error": "not tried: an earlier job failed; run gate world assets again"}));
+                continue;
+            }
+            let mut uploads: Vec<Value> = vec![];
+            let mut error: Option<String> = None;
+            let mut fixed: Option<&str> = None;
+            // what failed in this run (the plugin doesn't try it again before the next run)
+            let mut skip: Vec<Value> = vec![];
+            // a job at a time, until the plugin has none left (or a round makes no progress)
+            let mut last_left = u64::MAX;
+            loop {
+                // uploads of the unit whose swap failed: the plugin swaps that id in again instead
+                // of uploading the same source twice (never a swapped one: the fingerprint leaves
+                // out UVs, normals and colours, so an edit of those would get the old asset)
+                let known: Vec<Value> = file
+                    .assets
+                    .iter()
+                    .filter(|e| e.unit == u.id && e.unswapped && e.creator == creator && !e.source.is_empty() && e.source != "unread")
+                    .map(|e| json!({"path": e.path, "gid": e.gid, "property": e.property, "source": e.source, "assetId": e.asset_id}))
+                    .collect();
+                let body = json!({"copy": copy, "kind": "assets", "units": [{"id": u.id, "path": u.path, "creator": creator.spec(), "max": ASSETS_PER_JOB, "known": known, "skip": skip}]});
+                let report = match run_job(ctx.port, &body) {
+                    Ok(r) => r,
+                    // the first job refused (an older plugin, the copy down): nothing to keep
+                    Err(e) if !ran => return Err(e.into()),
+                    Err(e) => {
+                        let e = String::from(e);
+                        error = Some(e.clone());
+                        stopped = Some(e);
+                        break;
+                    }
+                };
+                ran = true;
+                let rs = results(&report);
+                let Some(r) = result_for(&rs, &u.id) else {
+                    error = Some("the plugin didn't report this unit".into());
+                    break;
+                };
+                if r["found"] == false {
+                    fixed = Some("missing");
+                    error = Some(r["why"].as_str().map(String::from).unwrap_or_else(|| format!("copy {copy} has no unit {} at {}", u.id, u.path)));
+                    break;
+                }
+                if let Some(e) = r["refused"].as_str() {
+                    fixed = Some("refused");
+                    error = Some(e.to_string());
+                    break;
+                }
+                if let Some(e) = r["error"].as_str() {
+                    error = Some(e.to_string());
+                    break;
+                }
+                let list = r["uploads"].as_array().cloned().unwrap_or_default();
+                let mut progress = false;
+                let mut new_ids = false;
+                for x in &list {
+                    let mut x = x.clone();
+                    if let Some(id) = x["assetId"].as_u64() {
+                        progress = true;
+                        file.put(Entry {
+                            unit: u.id.clone(),
+                            gid: x["gid"].as_str().map(String::from),
+                            path: x["path"].as_str().unwrap_or("").to_string(),
+                            property: x["property"].as_str().unwrap_or("").to_string(),
+                            kind: x["type"].as_str().unwrap_or("").to_string(),
+                            asset_id: id,
+                            creator,
+                            source: x["source"].as_str().unwrap_or("").to_string(),
+                            unswapped: x["swapped"] != true,
+                        });
+                        new_ids = true;
+                        if x["reused"] != true {
+                            recorded += 1;
+                        }
+                    }
+                    if let Some(e) = x["error"].as_str() {
+                        failed += 1;
+                        skip.push(json!({"path": x["path"], "property": x["property"]}));
+                        let words = if x["assetId"].is_u64() { e.to_string() } else { upload_failure_words(e, creator) };
+                        x["error"] = json!(words);
+                    }
+                    uploads.push(x);
+                }
+                // save what was uploaded at once: a later failure mustn't lose an asset id
+                if new_ids {
+                    file.save(&world.dir)?;
+                }
+                let left = r["left"].as_u64().unwrap_or(0);
+                if left == 0 || !progress || left >= last_left {
+                    if left > 0 {
+                        warnings.push(format!("{}: {left} upload(s) not tried (the last job made no progress); run gate world assets {} again", u.id, u.id));
+                    }
+                    break;
+                }
+                last_left = left;
+            }
+            let swapped = uploads.iter().any(|x| x["swapped"] == true);
+            if swapped {
+                touched.push(u.clone());
+            }
+            // uploaded: something was swapped in (an upload's own error says what wasn't); failed:
+            // nothing was, and the unit's error or its uploads' errors say why
+            let state = match fixed {
+                Some(s) => s,
+                None if swapped && error.is_none() => "uploaded",
+                None if error.is_some() || uploads.iter().any(|x| x["error"].is_string()) => "failed",
+                None => "nothing",
+            };
+            if error.is_some() && fixed.is_none() {
+                unit_errors = true;
+            }
+            let mut v = json!({"id": u.id, "state": state, "uploads": uploads});
+            if let Some(e) = error {
+                v["error"] = json!(e);
+            }
+            units_out.push(v);
+        }
+        if let Some(e) = &stopped {
+            warnings.push(format!("a job failed ({e}): the uploads before it are recorded in {}; run gate world assets again for the rest", AssetsFile::path(&world.dir).display()));
+        }
+        // the units now hold asset ids: pull them, then give the entries their GateIds. A pull
+        // that fails is said, not thrown: a rerun doesn't find swapped content again, so it
+        // wouldn't pull them either
+        let mut pulled = vec![];
+        let mut pull_failed = false;
+        if !touched.is_empty() {
+            match pull_units(ctx.port, &copy, &world, &mut decls, &touched, false) {
+                Ok((p, w)) => {
+                    warnings.extend(w);
+                    if !p.iter().any(|u| u["state"] == "failed") {
+                        world.save_units(&decls)?;
+                    }
+                    // (a refused or failed pull left the file as it was: there the copy's paths may
+                    // name other instances, so those entries wait for the next pull)
+                    let written = |id: &str| p.iter().any(|x| x["id"] == id && matches!(x["state"].as_str(), Some("pulled" | "unchanged")));
+                    for u in touched.iter().filter(|u| written(&u.id)) {
+                        if let Some((_, t)) = read_tree(&world.unit_file(&u.id))? {
+                            file.fill_gids(&u.id, &t);
+                        }
+                    }
+                    file.save(&world.dir)?;
+                    pulled = p;
+                }
+                Err(e) => {
+                    pull_failed = true;
+                    let ids: Vec<&str> = touched.iter().map(|u| u.id.as_str()).collect();
+                    warnings.push(format!("the swapped units weren't pulled ({e}): run gate world pull {}", ids.join(" ")));
+                }
+            }
+        }
+        let mut code = if unit_errors || pull_failed { 1 } else if failed > 0 || units_out.iter().any(|u| u["state"] == "missing" || u["state"] == "refused") { 2 } else { 0 };
+        code = combine(code, exit_of(&pulled));
+        let mut text = String::new();
+        for u in &units_out {
+            text.push_str(&format!("{}: {}
+", u["id"].as_str().unwrap_or("?"), u["state"].as_str().unwrap_or("?")));
+            if let Some(e) = u["error"].as_str() {
+                text.push_str(&format!("  {e}
+"));
+            }
+            for x in u["uploads"].as_array().into_iter().flatten() {
+                match (x["assetId"].as_u64(), x["error"].as_str()) {
+                    (Some(id), None) => text.push_str(&format!("  {}.{}: asset {id} ({})
+", x["path"].as_str().unwrap_or("?"), x["property"].as_str().unwrap_or("?"), x["how"].as_str().unwrap_or("set"))),
+                    (_, Some(e)) => text.push_str(&format!("  {}.{}: {e}
+", x["path"].as_str().unwrap_or("?"), x["property"].as_str().unwrap_or("?"))),
+                    _ => {}
+                }
+            }
+        }
+        if !pulled.is_empty() {
+            text.push_str(&units_text("pull", &pulled, &[]));
+        }
+        if recorded > 0 {
+            warnings.push(format!("new assets are moderated before other accounts can load them: the shared place shows them empty until then. Commit {} with the units", AssetsFile::path(&world.dir).display()));
+        }
+        for w in &warnings {
+            text.push_str(&format!("WARNING: {w}
+"));
+        }
+        let v = json!({
+            "copy": copy, "creator": creator.json(), "creatorFrom": from, "units": units_out, "pulled": pulled,
+            "assetsFile": AssetsFile::path(&world.dir), "recorded": recorded, "warnings": warnings, "exitCode": code,
+        });
+        Ok(Out { code, v, text })
+    };
+    run().unwrap_or_else(|e| Out::err(1, e))
+}
+
 #[cfg(test)]
 mod tests {
+    /// A pull's refusal of content that isn't uploaded names the remedy for where it was made.
+    #[test]
+    fn unuploaded_words_fit_a_copy_and_the_shared_place() {
+        let list = [json!({"path": "Hut.Roof", "class": "MeshPart", "property": "MeshContent", "kind": "Object"})];
+        let copy = unuploaded_words("hut", &list, false, false);
+        assert!(copy.contains("made in the copy") && copy.contains("Object MeshContent at Hut.Roof") && copy.contains("Run gate world assets hut first"), "{copy}");
+        let shared = unuploaded_words("hut", &list, true, false);
+        assert!(shared.contains("made in the shared place's Studio") && shared.contains("Object MeshContent at Hut.Roof") && !shared.contains("Run gate world assets"), "{shared}");
+        let adopt = unuploaded_words("hut", &list, true, true);
+        assert!(adopt.contains("an adopt would write them empty") && adopt.contains("nothing was committed or stamped"), "{adopt}");
+        let add = unuploaded_words("hut", &list, false, true);
+        assert!(add.starts_with("unit hut is declared, but nothing was pulled") && add.contains("Run gate world assets hut next") && !add.contains("nothing was written"), "{add}");
+    }
+
+    /// However many units only differ in the order of children, a pull says so in one line.
+    #[test]
+    fn a_pulls_order_warning_is_one_line() {
+        let unit = |id: &str, parents: &[&str]| (id.to_string(), parents.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        assert_eq!(order_warning(&[]), None);
+        let one = order_warning(&[unit("hut", &["Hut"])]).unwrap();
+        assert!(one.starts_with("hut: the copy holds Hut's children in another order than the file; the file keeps its order"), "{one}");
+        let many = order_warning(&[unit("hut", &["Hut"]), unit("barn", &["Barn", "Barn.A", "Barn.B", "Barn.C", "Barn.D"])]).unwrap();
+        assert!(many.contains("in 2 units, under: hut (Hut), barn (Barn, Barn.A, Barn.B and 2 more); the files keep their order") && !many.contains('\n'), "{many}");
+    }
+
+    /// Status names the unit in the commands it gives (a bare pull takes everyone's units), and
+    /// doesn't call another child order nothing to do: the file's may be the newer one.
+    #[test]
+    fn status_commands_name_the_unit() {
+        for (state, cmd) in [("ahead", "gate world push hut"), ("editedInCopy", "gate world pull hut"), ("notPulled", "gate world pull hut"), ("missingInCopy", "gate world push hut")] {
+            assert!(status_words("hut", state).ends_with(cmd), "{state}");
+        }
+        let t = crate::world::terrain_cli::status_text(&json!({"boxes": [{"id": "0_0_0", "state": "editedInCopy"}], "slots": {"state": "notPulled"}}));
+        assert!(t.contains("gate world pull terrain:0_0_0\n") && t.contains("gate world pull terrain\n"), "{t}");
+        let w = reordered_words("hut", &["Hut".into()]);
+        assert!(w.contains("children under Hut,") && w.contains("gate world push hut puts it in the copy") && !w.contains("nothing to do"), "{w}");
+    }
+
+    /// `gate world assets`'s creator: the flag, else the project's, else the place's owner from the
+    /// lookup (asked only then), else refusal words; a failed lookup says why.
+    #[test]
+    fn assets_creator_falls_through_flag_project_owner() {
+        use crate::world::assets::Creator;
+        let never = |_: u64| -> Result<Creator, String> { panic!("looked up the owner") };
+        assert_eq!(choose_creator(Some(Creator::User(1)), Some(Creator::Group(2)), || panic!("read the copy"), &never), Ok((Creator::User(1), "flag")));
+        assert_eq!(choose_creator(None, Some(Creator::Group(2)), || panic!("read the copy"), &never), Ok((Creator::Group(2), "project")));
+        let owner = |p: u64| -> Result<Creator, String> { if p == 7 { Ok(Creator::Group(70)) } else { Err("Roblox answered 403 for asset 8".into()) } };
+        assert_eq!(choose_creator(None, None, || Some(7), &owner), Ok((Creator::Group(70), "owner")));
+        let e = choose_creator(None, None, || Some(8), &owner).unwrap_err();
+        assert!(e.contains("looking up the place's owner failed: Roblox answered 403") && e.contains("\"assetCreator\""), "{e}");
+        let e = choose_creator(None, None, || None, &owner).unwrap_err();
+        assert!(e.starts_with("gate doesn't know who owns the experience") && e.contains("--group <id>"), "{e}");
+    }
+
     use super::*;
     use crate::project::{DInst, Desired};
     use rbx_dom_weak::{InstanceBuilder, WeakDom};

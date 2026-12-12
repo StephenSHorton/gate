@@ -44,6 +44,12 @@ fn plugin_scan_swap_and_del_keep_studio_edits() {
 }
 
 #[test]
+fn plugin_assets_find_upload_and_swap_copy_made_content() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/assets.luau")).unwrap();
+    run(&body, "assets");
+}
+
+#[test]
 fn plugin_regen_repairs_only_doubled_procedural_models() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/regen.luau")).unwrap();
     run(&body, "regen");
@@ -67,9 +73,26 @@ fn plugin_model_replace_and_delete_refuse_open_scripts() {
 }
 
 #[test]
+fn plugin_copy_read_serializes_a_copy_subtree_and_writes_nothing() {
+    let plugin = include_str!("../plugin/Gate.server.luau");
+    assert!(
+        plugin.lines().any(|l| l.trim_start().starts_with("body.features = {") && l.contains(r#""copyRead""#)),
+        "the plugin says copyRead in begin's features"
+    );
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/copy_read.luau")).unwrap();
+    run(&body, "copy_read");
+}
+
+#[test]
 fn plugin_many_replaces_look_through_the_place_once() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/world.luau")).unwrap();
     run(&body, "world");
+}
+
+#[test]
+fn plugin_inbound_scan_leaves_out_studios_own_ui() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/ref_scope.luau")).unwrap();
+    run(&body, "ref_scope");
 }
 
 #[test]
@@ -173,9 +196,50 @@ fn plugin_terrain_land_checks_and_pastes_in_one_step() {
     run(&body, "terrain_land");
 }
 
+/// The live read and `gate world pull --from shared` in the real place (R6): a read writes
+/// nothing and keeps the budget; a shared pull never marks, sets ids only under the lease.
+#[test]
+fn plugin_live_read_and_shared_pull_write_only_ids_under_the_lease() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/live_read.luau")).unwrap();
+    run(&body, "live_read");
+}
+
+/// `gate copy refresh --paths` in a copy (feature refreshPaths): units replaced whole or by
+/// path, subtrees inserted, only units stamped, a copy edit since the read refused.
+#[test]
+fn plugin_refresh_paths_swaps_whole_and_stamps_only_units() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/refresh_paths.luau")).unwrap();
+    run(&body, "refresh_paths");
+}
+
 /// `gate test --copy`: who may run tests, what run mode holds, the edit DataModel unchanged.
+#[test]
+fn plugin_world_mirror_tracks_dirty_units_only_when_on_and_never_serializes_before_asked() {
+    let plugin = include_str!("../plugin/Gate.server.luau");
+    assert!(
+        plugin.lines().any(|l| l.trim_start().starts_with("body.features = {") && l.contains(r#""worldMirror""#)),
+        "the plugin says worldMirror in begin's features"
+    );
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/world_mirror.luau")).unwrap();
+    run(&body, "world_mirror");
+}
+
 #[test]
 fn plugin_copy_test_fills_only_run_mode_and_only_for_its_own_copy() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/copy_test.luau")).unwrap();
     run(&body, "copy-test");
+}
+
+/// W5-stale-copy: the plugin says `studioVersion` in begin's features and sends Studio's
+/// `version()` (guarded, so a host without it still begins); serve records it per copy.
+#[test]
+fn plugin_reports_studio_version_in_begin() {
+    let plugin = include_str!("../plugin/Gate.server.luau");
+    assert!(
+        plugin.lines().any(|l| l.trim_start().starts_with("body.features = {") && l.contains(r#""studioVersion""#)),
+        "the plugin says studioVersion in begin's features"
+    );
+    let begin = &plugin[plugin.find("local function begin()").unwrap()..];
+    let begin = &begin[..begin.find("request(\"POST\", \"begin\"").unwrap()];
+    assert!(begin.contains("pcall(function()") && begin.contains("local v = version()") && begin.contains("body.studioVersion = v"), "{begin}");
 }

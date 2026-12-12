@@ -68,7 +68,7 @@ do
 	local descendants = methods.GetDescendants
 	local counting = true
 	methods.GetDescendants = function(self)
-		if self == game and counting then
+		if self == WS and counting then -- (a look goes service by service)
 			walks += 1
 		end
 		return descendants(self)

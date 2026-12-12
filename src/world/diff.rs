@@ -5,7 +5,7 @@
 //! bytes, and when it differs every instance of that class counts as changed on it (4.1).
 
 use super::text::{change_words, enum_of};
-use super::tree::{is_cache, same_value, Node, Tree};
+use super::tree::{is_cache, same_value, same_value_settled, Node, Tree};
 use super::value::{encode, settable};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -82,6 +82,63 @@ pub fn changes(old: &Tree, new: &Tree) -> Vec<Value> {
             out.push(line("opaque", String::new(), "", Some(k.1), format!("{}.{}: changed (a property gate can't read: compared by its bytes)", k.0, k.1)));
         }
     }
+    out
+}
+
+/// The changes from `old` to `new` as short keys (`<GateId>.<property>`, `<GateId>.@<attribute>`,
+/// `<GateId>.added`, `noId:<path>`, ...), an assembly CFrame Studio settled a hair away left out
+/// ([`same_value_settled`]). An instance without a `GateId` goes by its path: a key when `old` and
+/// `new` don't hold the same there ([`bare_changes`]). What a land's stamp and the world mirror
+/// compare to tell a person's edit from a land's.
+pub fn change_keys(old: &Tree, new: &Tree) -> BTreeSet<String> {
+    let (old, new) = (old.pruned(), new.pruned());
+    let (ob, nb) = (old.by_gid(), new.by_gid());
+    changes(&old, &new)
+        .iter()
+        .filter_map(|c| {
+            let (kind, gid) = (c["kind"].as_str()?, c["gid"].as_str()?);
+            let prop = c["prop"].as_str();
+            if let ("prop", Some(k), Some(&a), Some(&b)) = (kind, prop, ob.get(gid), nb.get(gid)) {
+                if k != "ClassName" && k != "Name" && same_value_settled(k, old.nodes[a].props.get(k), &old, new.nodes[b].props.get(k), &new) {
+                    return None;
+                }
+            }
+            match (kind, prop) {
+                ("noId", _) => None,
+                ("attr", Some(k)) => Some(format!("{gid}.@{k}")),
+                ("opaque", Some(_)) => Some(c["text"].as_str()?.split(':').next()?.to_string()),
+                (_, Some(k)) => Some(format!("{gid}.{k}")),
+                (kind, None) => Some(format!("{gid}.{kind}")),
+            }
+        })
+        .chain(bare_changes(&old, &new).into_iter().map(|path| format!("noId:{path}")))
+        .collect()
+}
+
+/// The paths where `old` and `new` don't hold the same instances without a `GateId`: one more or
+/// less there, or one that changed (a settled CFrame and the engine's caches aside).
+fn bare_changes(old: &Tree, new: &Tree) -> Vec<String> {
+    let by_path = |t: &Tree| {
+        let mut m: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for i in t.without_gid() {
+            m.entry(t.path(i)).or_default().push(i);
+        }
+        m
+    };
+    let same = |a: &Node, b: &Node| {
+        let keys: BTreeSet<&String> = a.props.keys().chain(b.props.keys()).filter(|k| !is_cache(k)).collect();
+        a.class == b.class && a.attrs == b.attrs && a.tags == b.tags && keys.iter().all(|k| same_value_settled(k, a.props.get(*k), old, b.props.get(*k), new))
+    };
+    let (was, mut now) = (by_path(old), by_path(new));
+    let mut out: Vec<String> = vec![];
+    for (path, list) in was {
+        let mut left = now.remove(&path).unwrap_or_default();
+        let found = list.iter().all(|&a| left.iter().position(|&b| same(&old.nodes[a], &new.nodes[b])).map(|k| left.remove(k)).is_some());
+        if !found || !left.is_empty() {
+            out.push(path);
+        }
+    }
+    out.extend(now.into_keys());
     out
 }
 

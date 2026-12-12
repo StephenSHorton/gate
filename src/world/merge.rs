@@ -488,6 +488,9 @@ pub fn merge_exact(base: &Tree, ours: &Tree, live: &Tree, take: Take) -> Merge {
     merge_with(base, ours, live, take, &|_, _, _| false, true)
 }
 
+/// How many of the instances people added live a merge names; the rest are counted.
+const ADDED_LISTED: usize = 50;
+
 fn merge_with<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take<'a>, made: Made<'a>, exact: bool) -> Merge {
     let mut m = Merge::default();
     let whole = |m: &mut Merge, text: String| {
@@ -670,6 +673,19 @@ fn merge_with<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take<'a>
         // `keep`: what this land moves out first; the plugin refuses the delete while one of them
         // is still inside (its move failed)
         deletes.push(json!({"op": "delete", "gid": g, "class": ln.class, "name": ln.name, "parent": cx.live_parent(l), "path": live.path(l), "keep": keep}));
+    }
+    // what a person built into the unit live stays too: named once per whole subtree (its ids are
+    // no one's, so nothing above compares it)
+    if !exact {
+        let added = |l: usize| match live.nodes[l].gid.as_deref() {
+            None => cx.lgid[l].is_none(),
+            Some(g) => !dups.contains(g) && !cx.bb.contains_key(g) && !cx.ob.contains_key(g),
+        };
+        let new: Vec<usize> = (0..live.nodes.len()).filter(|l| !live.nodes[*l].derived && live.nodes[*l].parent.is_some_and(|p| !added(p)) && added(*l)).collect();
+        m.kept.extend(new.iter().take(ADDED_LISTED).map(|l| format!("{} [{}]: added in the shared place, kept", live.path(*l), live.nodes[*l].class)));
+        if new.len() > ADDED_LISTED {
+            m.kept.push(format!("{} more added in the shared place, kept", new.len() - ADDED_LISTED));
+        }
     }
     m.ops = pairs;
     m.ops.extend(inserts);
@@ -1253,6 +1269,23 @@ mod tests {
         assert_eq!((plain, unset, pivots), (2, 5, 3), "{:?}", m.ops);
     }
 
+    /// The two-account test (2026-12-12): a crate the other account put in a landed hut stayed, but
+    /// the land never said so.
+    #[test]
+    fn what_a_person_added_live_is_named_as_kept() {
+        let (base, ours) = (unit(&[("A", "a", 1)]), unit(&[("A", "a", 9)]));
+        let mut live = unit(&[("A", "a", 1), ("Crate", "c", 2)]);
+        let c = live.by_gid()["c"];
+        live.nodes[c].gid = None;
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.conflicts.is_empty() && m.ops.len() == 1, "{m:?}");
+        assert!(m.kept.len() == 1 && m.kept[0].contains("Crate [Part]: added in the shared place, kept"), "{:?}", m.kept);
+        // main has it too (it reached a copy): paired, main's own
+        let ours = unit(&[("A", "a", 1), ("Crate", "c", 2)]);
+        let m = merge(&base, &ours, &live, &none);
+        assert!(m.kept.is_empty() && m.ops[0]["op"] == "pair", "{m:?}");
+    }
+
     #[test]
     fn ours_and_live_merge_per_property_and_clash_on_the_same_one() {
         let base = unit(&[("A", "a", 1), ("B", "b", 2)]);
@@ -1500,7 +1533,9 @@ mod tests {
         }
         let (base, ours, live) = (flat(&base_ids, &[]), flat(&ours_ids, &["c5"]), flat(&live_ids, &[]));
         let m = merge(&base, &ours, &live, &none);
-        assert!(m.conflicts.is_empty() && m.kept.is_empty(), "{:?}", m.conflicts.first());
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts.first());
+        // the person's 5000 parts: the first ones named, the rest counted
+        assert!(m.kept.len() == ADDED_LISTED + 1 && m.kept[ADDED_LISTED] == "4950 more added in the shared place, kept", "{:?}", m.kept.last());
         let mut want = vec![];
         for g in &ours_ids {
             want.push(g.clone());

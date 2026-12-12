@@ -110,6 +110,28 @@ impl<'a> Dups<'a> {
     }
 }
 
+/// Every instance holding a `GateId` another instance of the unit holds too, with why: what a
+/// pull from the shared place refuses (a land refuses them too; only a copy's pull resolves
+/// them). Derived subtrees aren't in `scan`. Empty when every id is held once.
+pub fn duplicates(scan: &[ScanNode]) -> Vec<(usize, String)> {
+    let mut holders: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, n) in scan.iter().enumerate() {
+        if let Some(g) = n.gid.as_deref().filter(|g| !g.is_empty()) {
+            holders.entry(g).or_default().push(i);
+        }
+    }
+    let mut out: Vec<(usize, String)> = holders
+        .into_iter()
+        .filter(|(_, l)| l.len() > 1)
+        .flat_map(|(g, l)| {
+            let n = l.len();
+            l.into_iter().map(move |i| (i, format!("holds GateId {g} like {} other instance(s) in the shared place (duplicated with Ctrl+D or copy-paste?); nothing of the unit was written or pulled: ask the person to delete the copy or clear its GateId attribute, then pull again", n - 1)))
+        })
+        .collect();
+    out.sort_by_key(|r| r.0);
+    out
+}
+
 /// Ids for a pull (see the module doc). `fresh` makes new ids (tests pass a counter).
 pub fn assign(scan: &[ScanNode], base: &[BaseNode], fresh: &mut dyn FnMut() -> String) -> Assignment {
     let parent = |i: usize| usize::try_from(scan[i].parent).ok().filter(|p| *p < i);
@@ -198,6 +220,15 @@ mod tests {
     }
     fn b(gid: &str, parent: Option<&str>, name: &str, class: &str) -> BaseNode {
         BaseNode { gid: gid.into(), parent: parent.map(String::from), name: name.into(), class: class.into() }
+    }
+
+    #[test]
+    fn duplicates_lists_every_holder_of_a_shared_id() {
+        let scan = [n("M", "Model", Some("m"), -1), n("P", "Part", Some("p"), 0), n("P", "Part", Some("p"), 0), n("Q", "Part", None, 0)];
+        let d = duplicates(&scan);
+        assert_eq!(d.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2]);
+        assert!(d[0].1.contains("GateId p") && d[0].1.contains("1 other"), "{d:?}");
+        assert!(duplicates(&scan[..2]).is_empty());
     }
     fn counter() -> impl FnMut() -> String {
         let mut k = 0;
