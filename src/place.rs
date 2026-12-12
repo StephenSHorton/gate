@@ -107,6 +107,21 @@ pub fn latest_version(ep: &Endpoints, cred: &Credential, place: u64) -> Option<V
     Some(VersionInfo { version, create_time: first["createTime"].as_str().map(str::to_string) })
 }
 
+/// Who owns `place` (a place id is its asset id), from Open Cloud's asset read
+/// (`GET /assets/v1/assets/{id}`, scope `asset:read`, which the sign-in has):
+/// `creationContext.creator`. `gate world assets` uploads as that owner when the project names
+/// none (`world::assets`).
+pub fn owner(ep: &Endpoints, cred: &Credential, place: u64) -> Result<crate::world::assets::Creator, String> {
+    let (h, v) = cred.header();
+    let url = format!("{}/assets/v1/assets/{place}", ep.apis);
+    let body: Value = match agent().get(&url).set(h, &v).call() {
+        Ok(resp) => resp.into_json().map_err(|e| format!("Roblox's answer for asset {place} wasn't JSON ({e})"))?,
+        Err(ureq::Error::Status(status, resp)) => return Err(format!("Roblox answered {status} for asset {place}: {}", roblox_message(&resp.into_string().unwrap_or_default()))),
+        Err(e) => return Err(format!("can't reach Roblox: {e}")),
+    };
+    crate::world::assets::creator_of_asset(&body).ok_or_else(|| format!("Roblox's answer for place {place} names no owner"))
+}
+
 /// Downloads `place` (or one saved `version` of it) to `out`.
 pub fn download(ep: &Endpoints, cred: &Credential, place: u64, version: Option<u64>, out: &Path) -> Result<Downloaded, DownloadError> {
     let (h, v) = cred.header();

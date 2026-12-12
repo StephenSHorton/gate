@@ -159,7 +159,9 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
         /// Land even when main doesn't contain the last land. That reverts what the last land
-        /// delivered and main lacks: only with the person's yes.
+        /// delivered and main lacks: only with the person's yes. Also lands units that hold
+        /// meshes or images made in a copy and never uploaded (they show empty; a warning says
+        /// so; gate world assets uploads them).
         #[arg(long)]
         force: bool,
         /// Land what isn't refused when some scripts were landed from history main lacks
@@ -369,7 +371,9 @@ Exit codes:
      not in conflict, or gate world adopt <unit>|terrain:<range> --shared with nothing to adopt
      or refused (a range half declared, a branch without the last land, a slot clash), or
      gate world pull --from shared refused (uncommitted world files, a land holding the lease
-     past --wait, a unit no land stamped, a GateId held twice live)
+     past --wait, a unit no land stamped, a GateId held twice live), or a pull of a unit
+     holding meshes or images made in the copy and not uploaded, or gate world assets with a
+     failed upload or swap, or no creator it can tell
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -469,6 +473,27 @@ enum WorldCmd {
         /// Seconds to wait while a land (from any PC) holds the place's land lease.
         #[arg(long, default_value_t = 900)]
         wait: u64,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Upload the meshes and images made in your copy (an EditableMesh or EditableImage in a
+    /// MeshContent, TextureContent, ... under the units) as Roblox assets owned by the
+    /// experience's owner, swap the asset ids in (a MeshPart stays the same instance), pull the
+    /// units and record the uploads in world/assets.json. The owner: --group/--user, else the
+    /// project file's "gate": {"assetCreator": {"group": <id>}} (or {"user": <id>}), else the
+    /// place's owner as Roblox reports it to your sign-in. Copies only. assets.json is saved
+    /// after every job, so a rerun after a failure uploads only the rest. A pull refuses units
+    /// that still hold such content (the land can't see an EditableMesh: Studio saves it empty).
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Assets {
+        /// Unit ids; none: every declared unit.
+        units: Vec<String>,
+        /// Upload as this group (a group-owned experience: every member's Studio can load them).
+        #[arg(long, conflicts_with = "user")]
+        group: Option<u64>,
+        /// Upload as this user (Studio must be signed in as them).
+        #[arg(long)]
+        user: Option<u64>,
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -1115,6 +1140,14 @@ fn world(cmd: WorldCmd) {
             Some(f) => finish_err(common.json, 1, format!("--from takes \"copy\" or \"shared\" (got {f:?})")),
         },
         WorldCmd::Push { units, dry_run, force, common } => (cli::push(&ctx(common), units, *dry_run, *force), common.json),
+        WorldCmd::Assets { units, group, user, common } => {
+            let creator = group.map(gate::world::assets::Creator::Group).or(user.map(gate::world::assets::Creator::User));
+            let lookup = |place: u64| -> Result<gate::world::assets::Creator, String> {
+                let (ep, cred) = try_credential()?;
+                gate::place::owner(&ep, &cred, place)
+            };
+            (cli::assets(&ctx(common), units, creator, &lookup), common.json)
+        }
         WorldCmd::Adopt { unit, shared, place, wait, common } => {
             if !*shared {
                 finish_err(common.json, 1, "gate world adopt takes --shared (it adopts a unit in the shared place); in your copy, gate world add <path> adopts what is there");
@@ -2334,7 +2367,7 @@ fn land(a: &LandArgs) {
     // 3b. World units: read and plan every one before anything is written (Stephen's 12-04
     // decision): a planned clash refuses the whole land, code included, unless --partial.
     let settle_ms = std::env::var("GATE_LAND_SETTLE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000u64);
-    let wctx = gate::world::land::LandCtx { port: a.port, place, repo: &repo, tip: &main, landed: previous.as_ref().map(|p| p.sha.as_str()), dry_run: a.dry_run, replace: replace.units.as_deref(), take: &take, settle: settle_ms as f64 / 1000.0 };
+    let wctx = gate::world::land::LandCtx { port: a.port, place, repo: &repo, tip: &main, landed: previous.as_ref().map(|p| p.sha.as_str()), dry_run: a.dry_run, replace: replace.units.as_deref(), take: &take, settle: settle_ms as f64 / 1000.0, force: a.force };
     let plan = if pending.is_empty() {
         None
     } else {
@@ -3106,6 +3139,18 @@ fn whoami(json_mode: bool) {
         }
     }
     std::process::exit(code);
+}
+
+/// [`credential`] without exiting: the error says how to get one.
+fn try_credential() -> Result<(gate::auth::Endpoints, gate::auth::Credential), String> {
+    let dir = gate::auth::gate_dir().ok_or("can't find your home folder (USERPROFILE/HOME isn't set)")?;
+    let store = gate::auth::SystemStore::new(&dir);
+    let ep = gate::auth::Endpoints::default();
+    let auth = gate::auth::Auth { ep: ep.clone(), store: &store, secret: gate::auth::client_secret(&env_var, config_text(&dir).as_deref()) };
+    let cred_reader = gate::auth::read_key_credential;
+    let warn = |m: &str| eprintln!("gate: {m}");
+    let cred = gate::auth::resolve(&auth, &key_lookup(&dir, &env_var, &cred_reader), &warn)?;
+    Ok((ep, cred))
 }
 
 /// The credential downloads use (sign-in, else API key), or exit 1 saying how to get one.

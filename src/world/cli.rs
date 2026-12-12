@@ -158,6 +158,9 @@ fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
         if code == 404 && msg.contains("no route") {
             return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and has no world jobs: stop it and start gate serve again with this gate")));
         }
+        if code == 400 && msg.contains("unknown world job kind") && body["kind"] == "assets" {
+            return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't run gate world assets: stop it and start gate serve again with this gate (then gate plugin install, and restart the copy's Studio)")));
+        }
         if code == 400 && msg.contains("works in copies only") && body.get("place").is_some() {
             return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't land world units: stop it and start gate serve again with this gate")));
         }
@@ -527,6 +530,12 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             out.push(json!({"id": u.id, "state": "missing", "error": why}));
             continue;
         }
+        // copy-made meshes and images (Object/Opaque content) serialize as nothing another
+        // Studio loads: refused before anything is written (the plugin kept the copy's stamp)
+        if let Some(list) = r["unuploaded"].as_array().filter(|l| !l.is_empty()) {
+            out.push(json!({"id": u.id, "state": "refused", "unuploaded": list, "error": unuploaded_words(&u.id, list)}));
+            continue;
+        }
         // refused while ids were given (so the plugin left the copy's stamp as it was): ids
         // another instance holds too, or scripts the project delivers (serve's check, below)
         let plugin_refused = r["refused"].as_array().cloned().unwrap_or_default();
@@ -650,6 +659,18 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         world.save_joints(&w.id, &w.joints)?;
     }
     Ok((out, warnings))
+}
+
+/// A pull's refusal of a unit holding copy-made content (the plugin's `unuploaded` list).
+fn unuploaded_words(id: &str, list: &[Value]) -> String {
+    let mut what: Vec<String> = list.iter().take(10).map(|x| format!("{} {} at {}", x["kind"].as_str().unwrap_or("?"), x["property"].as_str().unwrap_or("?"), x["path"].as_str().unwrap_or("?"))).collect();
+    if list.len() > 10 {
+        what.push(format!("and {} more", list.len() - 10));
+    }
+    format!(
+        "unit {id} holds meshes or images made in the copy that aren't uploaded ({}): a pull would write them empty. Run gate world assets {id} first (it uploads them, swaps in the asset ids and pulls); nothing was written",
+        what.join(", ")
+    )
 }
 
 /// What a pull writes for one unit once every unit has read.
@@ -919,6 +940,11 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>, owned: 
                 }
                 warnings.push(format!("declared only: {} (build it in the copy, then gate world pull {id})", u[0]["error"].as_str().unwrap_or("")));
             } else if u[0]["state"] != "pulled" && u[0]["state"] != "unchanged" {
+                // copy-made meshes or images: declared anyway, so gate world assets can take it
+                if u[0]["unuploaded"].is_array() {
+                    world.save_units(&decls)?;
+                    warnings.push(format!("{id} is declared but not pulled: run gate world assets {id} (it uploads, then pulls)"));
+                }
                 let code = exit_of(&u);
                 let text = units_text("add", &u, &warnings);
                 return Ok(Out { code, v: json!({"copy": copy, "units": u, "warnings": warnings, "exitCode": code}), text });
@@ -1446,8 +1472,277 @@ pub fn textconv(file: &Path) -> Result<String, String> {
     })
 }
 
+// ---------------------------------------------------------------------------------------------
+// gate world assets (W9-assets route A, `super::assets`)
+
+/// Who `gate world assets` uploads as, and where that came from: the flag, else the project's
+/// `gate.assetCreator`, else `lookup` of the copy's source place (`place`, read only then).
+/// `Err`: the refusal words.
+pub(crate) fn choose_creator(
+    flag: Option<super::assets::Creator>,
+    project: Option<super::assets::Creator>,
+    place: impl FnOnce() -> Option<u64>,
+    lookup: &dyn Fn(u64) -> Result<super::assets::Creator, String>,
+) -> Result<(super::assets::Creator, &'static str), String> {
+    use super::assets::no_creator_words;
+    if let Some(c) = flag {
+        return Ok((c, "flag"));
+    }
+    if let Some(c) = project {
+        return Ok((c, "project"));
+    }
+    match place().map(lookup) {
+        Some(Ok(c)) => Ok((c, "owner")),
+        Some(Err(e)) => Err(no_creator_words(Some(&e))),
+        None => Err(no_creator_words(None)),
+    }
+}
+
+/// How many uploads one assets job takes (the plugin asks again for the rest).
+const ASSETS_PER_JOB: u64 = 40;
+
+/// `gate world assets [unit...]`: in the copy, upload every copy-made mesh and image under the
+/// units as Roblox assets owned by the experience's owner (`creator`, else the project's
+/// `gate.assetCreator`, else `lookup` of the copy's source place), swap the asset ids in, pull
+/// the units that changed and record the uploads in `world/assets.json` (kept even when some
+/// fail, so the next run doesn't upload them twice). Exit 2 when an upload or swap failed.
+pub fn assets(ctx: &Ctx, ids: &[String], creator: Option<super::assets::Creator>, lookup: &dyn Fn(u64) -> Result<super::assets::Creator, String>) -> Out {
+    use super::assets::{project_creator, upload_failure_words, AssetsFile, Entry};
+    let run = || -> Result<Out, String> {
+        let (world, mut decls) = world_of(ctx)?;
+        if ids.iter().any(|i| super::terrain::selector(i).is_some()) {
+            return Ok(Out::err(1, "terrain holds no meshes or images: gate world assets takes unit ids"));
+        }
+        let picked = pick(&decls, ids)?;
+        let copy = copy_for(ctx)?;
+        let project = project_creator(&world.project)?;
+        let place = || crate::copies::Copies::open().and_then(|c| c.load()).ok().and_then(|reg| reg.copies.iter().find(|c| c.id == copy).map(|c| c.source_place)).filter(|p| *p != 0);
+        let (creator, from) = match choose_creator(creator, project, place, lookup) {
+            Ok(x) => x,
+            Err(why) => return Ok(Out::err(2, why)),
+        };
+        let mut file = AssetsFile::load(&world.dir)?;
+        let mut units_out: Vec<Value> = vec![];
+        let mut warnings: Vec<String> = vec![];
+        let mut touched: Vec<UnitDecl> = vec![];
+        let mut failed = 0usize;
+        let mut recorded = 0usize;
+        // a job that failed (serve gave up, Studio reconnected, the queue refused): the run stops
+        // there, keeping what earlier jobs uploaded and pulling the units they swapped
+        let mut stopped: Option<String> = None;
+        let mut unit_errors = false;
+        // some job of this run reported
+        let mut ran = false;
+        for u in &picked {
+            if stopped.is_some() {
+                unit_errors = true;
+                units_out.push(json!({"id": u.id, "state": "failed", "uploads": [], "error": "not tried: an earlier job failed; run gate world assets again"}));
+                continue;
+            }
+            let mut uploads: Vec<Value> = vec![];
+            let mut error: Option<String> = None;
+            let mut fixed: Option<&str> = None;
+            // what failed in this run (the plugin doesn't try it again before the next run)
+            let mut skip: Vec<Value> = vec![];
+            // a job at a time, until the plugin has none left (or a round makes no progress)
+            let mut last_left = u64::MAX;
+            loop {
+                // uploads of the unit whose swap failed: the plugin swaps that id in again instead
+                // of uploading the same source twice (never a swapped one: the fingerprint leaves
+                // out UVs, normals and colours, so an edit of those would get the old asset)
+                let known: Vec<Value> = file
+                    .assets
+                    .iter()
+                    .filter(|e| e.unit == u.id && e.unswapped && e.creator == creator && !e.source.is_empty() && e.source != "unread")
+                    .map(|e| json!({"path": e.path, "gid": e.gid, "property": e.property, "source": e.source, "assetId": e.asset_id}))
+                    .collect();
+                let body = json!({"copy": copy, "kind": "assets", "units": [{"id": u.id, "path": u.path, "creator": creator.spec(), "max": ASSETS_PER_JOB, "known": known, "skip": skip}]});
+                let report = match run_job(ctx.port, &body) {
+                    Ok(r) => r,
+                    // the first job refused (an older plugin, the copy down): nothing to keep
+                    Err(e) if !ran => return Err(e.into()),
+                    Err(e) => {
+                        let e = String::from(e);
+                        error = Some(e.clone());
+                        stopped = Some(e);
+                        break;
+                    }
+                };
+                ran = true;
+                let rs = results(&report);
+                let Some(r) = result_for(&rs, &u.id) else {
+                    error = Some("the plugin didn't report this unit".into());
+                    break;
+                };
+                if r["found"] == false {
+                    fixed = Some("missing");
+                    error = Some(r["why"].as_str().map(String::from).unwrap_or_else(|| format!("copy {copy} has no unit {} at {}", u.id, u.path)));
+                    break;
+                }
+                if let Some(e) = r["refused"].as_str() {
+                    fixed = Some("refused");
+                    error = Some(e.to_string());
+                    break;
+                }
+                if let Some(e) = r["error"].as_str() {
+                    error = Some(e.to_string());
+                    break;
+                }
+                let list = r["uploads"].as_array().cloned().unwrap_or_default();
+                let mut progress = false;
+                let mut new_ids = false;
+                for x in &list {
+                    let mut x = x.clone();
+                    if let Some(id) = x["assetId"].as_u64() {
+                        progress = true;
+                        file.put(Entry {
+                            unit: u.id.clone(),
+                            gid: x["gid"].as_str().map(String::from),
+                            path: x["path"].as_str().unwrap_or("").to_string(),
+                            property: x["property"].as_str().unwrap_or("").to_string(),
+                            kind: x["type"].as_str().unwrap_or("").to_string(),
+                            asset_id: id,
+                            creator,
+                            source: x["source"].as_str().unwrap_or("").to_string(),
+                            unswapped: x["swapped"] != true,
+                        });
+                        new_ids = true;
+                        if x["reused"] != true {
+                            recorded += 1;
+                        }
+                    }
+                    if let Some(e) = x["error"].as_str() {
+                        failed += 1;
+                        skip.push(json!({"path": x["path"], "property": x["property"]}));
+                        let words = if x["assetId"].is_u64() { e.to_string() } else { upload_failure_words(e, creator) };
+                        x["error"] = json!(words);
+                    }
+                    uploads.push(x);
+                }
+                // save what was uploaded at once: a later failure mustn't lose an asset id
+                if new_ids {
+                    file.save(&world.dir)?;
+                }
+                let left = r["left"].as_u64().unwrap_or(0);
+                if left == 0 || !progress || left >= last_left {
+                    if left > 0 {
+                        warnings.push(format!("{}: {left} upload(s) not tried (the last job made no progress); run gate world assets {} again", u.id, u.id));
+                    }
+                    break;
+                }
+                last_left = left;
+            }
+            let swapped = uploads.iter().any(|x| x["swapped"] == true);
+            if swapped {
+                touched.push(u.clone());
+            }
+            // uploaded: something was swapped in (an upload's own error says what wasn't); failed:
+            // nothing was, and the unit's error or its uploads' errors say why
+            let state = match fixed {
+                Some(s) => s,
+                None if swapped && error.is_none() => "uploaded",
+                None if error.is_some() || uploads.iter().any(|x| x["error"].is_string()) => "failed",
+                None => "nothing",
+            };
+            if error.is_some() && fixed.is_none() {
+                unit_errors = true;
+            }
+            let mut v = json!({"id": u.id, "state": state, "uploads": uploads});
+            if let Some(e) = error {
+                v["error"] = json!(e);
+            }
+            units_out.push(v);
+        }
+        if let Some(e) = &stopped {
+            warnings.push(format!("a job failed ({e}): the uploads before it are recorded in {}; run gate world assets again for the rest", AssetsFile::path(&world.dir).display()));
+        }
+        // the units now hold asset ids: pull them, then give the entries their GateIds. A pull
+        // that fails is said, not thrown: a rerun doesn't find swapped content again, so it
+        // wouldn't pull them either
+        let mut pulled = vec![];
+        let mut pull_failed = false;
+        if !touched.is_empty() {
+            match pull_units(ctx.port, &copy, &world, &mut decls, &touched, false) {
+                Ok((p, w)) => {
+                    warnings.extend(w);
+                    if !p.iter().any(|u| u["state"] == "failed") {
+                        world.save_units(&decls)?;
+                    }
+                    for u in &touched {
+                        if let Some((_, t)) = read_tree(&world.unit_file(&u.id))? {
+                            let by_path: BTreeMap<String, String> = (0..t.nodes.len()).filter_map(|i| t.nodes[i].gid.clone().map(|g| (t.path(i), g))).collect();
+                            for e in file.assets.iter_mut().filter(|e| e.unit == u.id && e.gid.is_none()) {
+                                e.gid = by_path.get(&e.path).cloned();
+                            }
+                        }
+                    }
+                    file.save(&world.dir)?;
+                    pulled = p;
+                }
+                Err(e) => {
+                    pull_failed = true;
+                    let ids: Vec<&str> = touched.iter().map(|u| u.id.as_str()).collect();
+                    warnings.push(format!("the swapped units weren't pulled ({e}): run gate world pull {}", ids.join(" ")));
+                }
+            }
+        }
+        let mut code = if unit_errors || pull_failed { 1 } else if failed > 0 || units_out.iter().any(|u| u["state"] == "missing" || u["state"] == "refused") { 2 } else { 0 };
+        code = combine(code, exit_of(&pulled));
+        let mut text = String::new();
+        for u in &units_out {
+            text.push_str(&format!("{}: {}
+", u["id"].as_str().unwrap_or("?"), u["state"].as_str().unwrap_or("?")));
+            if let Some(e) = u["error"].as_str() {
+                text.push_str(&format!("  {e}
+"));
+            }
+            for x in u["uploads"].as_array().into_iter().flatten() {
+                match (x["assetId"].as_u64(), x["error"].as_str()) {
+                    (Some(id), None) => text.push_str(&format!("  {}.{}: asset {id} ({})
+", x["path"].as_str().unwrap_or("?"), x["property"].as_str().unwrap_or("?"), x["how"].as_str().unwrap_or("set"))),
+                    (_, Some(e)) => text.push_str(&format!("  {}.{}: {e}
+", x["path"].as_str().unwrap_or("?"), x["property"].as_str().unwrap_or("?"))),
+                    _ => {}
+                }
+            }
+        }
+        if !pulled.is_empty() {
+            text.push_str(&units_text("pull", &pulled, &[]));
+        }
+        if recorded > 0 {
+            warnings.push(format!("new assets are moderated before other accounts can load them: the shared place shows them empty until then. Commit {} with the units", AssetsFile::path(&world.dir).display()));
+        }
+        for w in &warnings {
+            text.push_str(&format!("WARNING: {w}
+"));
+        }
+        let v = json!({
+            "copy": copy, "creator": creator.json(), "creatorFrom": from, "units": units_out, "pulled": pulled,
+            "assetsFile": AssetsFile::path(&world.dir), "recorded": recorded, "warnings": warnings, "exitCode": code,
+        });
+        Ok(Out { code, v, text })
+    };
+    run().unwrap_or_else(|e| Out::err(1, e))
+}
+
 #[cfg(test)]
 mod tests {
+    /// `gate world assets`'s creator: the flag, else the project's, else the place's owner from the
+    /// lookup (asked only then), else refusal words; a failed lookup says why.
+    #[test]
+    fn assets_creator_falls_through_flag_project_owner() {
+        use crate::world::assets::Creator;
+        let never = |_: u64| -> Result<Creator, String> { panic!("looked up the owner") };
+        assert_eq!(choose_creator(Some(Creator::User(1)), Some(Creator::Group(2)), || panic!("read the copy"), &never), Ok((Creator::User(1), "flag")));
+        assert_eq!(choose_creator(None, Some(Creator::Group(2)), || panic!("read the copy"), &never), Ok((Creator::Group(2), "project")));
+        let owner = |p: u64| -> Result<Creator, String> { if p == 7 { Ok(Creator::Group(70)) } else { Err("Roblox answered 403 for asset 8".into()) } };
+        assert_eq!(choose_creator(None, None, || Some(7), &owner), Ok((Creator::Group(70), "owner")));
+        let e = choose_creator(None, None, || Some(8), &owner).unwrap_err();
+        assert!(e.contains("looking up the place's owner failed: Roblox answered 403") && e.contains("\"assetCreator\""), "{e}");
+        let e = choose_creator(None, None, || None, &owner).unwrap_err();
+        assert!(e.starts_with("gate doesn't know who owns the experience") && e.contains("--group <id>"), "{e}");
+    }
+
     use super::*;
     use crate::project::{DInst, Desired};
     use rbx_dom_weak::{InstanceBuilder, WeakDom};

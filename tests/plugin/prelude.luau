@@ -69,7 +69,9 @@ local CLASS_PROPS = {
 	-- Generator's default is nil in Studio; false stands in (a nil default can't be listed)
 	ProceduralModel = { Generator = false },
 	GeneratedFolder = {},
-	MeshPart = { Anchored = false, Transparency = 0, CFrame = "0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1", Size = "4, 1, 2" },
+	-- MeshContent/TextureContent: Content values (gate world assets); nil = none set
+	MeshPart = { Anchored = false, Transparency = 0, CFrame = "0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1", Size = "4, 1, 2", MeshContent = NONE, TextureContent = NONE },
+	Decal = { ColorMapContent = NONE },
 	Script = { Source = "", Enabled = true, Disabled = false },
 	LocalScript = { Source = "", Enabled = true, Disabled = false },
 	ModuleScript = { Source = "" },

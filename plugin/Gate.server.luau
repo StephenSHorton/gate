@@ -1229,7 +1229,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared", "worldMirror", "refreshPaths", "copyRead", "studioVersion" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared", "worldMirror", "refreshPaths", "copyRead", "studioVersion", "assets" }
 	-- feature "studioVersion" (no protocol bump): Studio's version(), which serve records per copy
 	-- for gate world status --shared and shows in gate status for a place.
 	pcall(function()
@@ -3923,6 +3923,333 @@ local function pointRefs(root: Instance, refs: any, onlyBroken: boolean?): ({ st
 	return warnings, contended
 end
 
+-- Copy-made meshes and images (gate world assets: world W9-assets route A, feature "assets", no
+-- protocol bump; src/world/assets.rs). A MeshPart built from an EditableMesh, or any content
+-- property holding an EditableImage or a CreateDataModelContentAsync handle, serializes as
+-- nothing another Studio can load (MeshContent comes back None; W-S3). In a copy, `Assets.run`
+-- uploads each with AssetService:CreateAssetAsync as the creator gate names (W-S11: a hidden
+-- copy uploads with no prompt, ~1.5 s each, as a user or a group) and swaps in the asset id.
+local Assets = {}
+-- Content properties per class, and what they upload as. A name a class doesn't have is skipped.
+Assets.PROPS = {
+	MeshPart = { { "MeshContent", "Mesh" }, { "TextureContent", "Image" } },
+	Decal = { { "ColorMapContent", "Image" } },
+	Texture = { { "ColorMapContent", "Image" } },
+	SurfaceAppearance = {
+		{ "ColorMapContent", "Image" },
+		{ "NormalMapContent", "Image" },
+		{ "MetalnessMapContent", "Image" },
+		{ "RoughnessMapContent", "Image" },
+	},
+	ImageLabel = { { "ImageContent", "Image" } },
+	ImageButton = { { "ImageContent", "Image" } },
+}
+-- Seconds one upload may take before the job moves on (the call's thread is left to end: it
+-- may still create an asset nobody records, which shows on the Creator Dashboard).
+Assets.TIMEOUT = 30
+-- Seconds of uploads one job starts at most; the rest count in `left` for the next job. With
+-- TIMEOUT that keeps a job inside serve's 120 s for a sent job.
+Assets.BUDGET = 50
+-- Uploads per job by default (the CLI asks again for the rest): keeps a job well inside serve's
+-- and the CLI's job waits.
+Assets.MAX = 40
+-- Stand-ins in plugin tests; else the services.
+Assets.service = nil :: any
+Assets.studio = nil :: any
+
+-- Keeps the session alive while a job uploads (the poll loop waits for the job, as RefWalk's).
+function Assets.beat(t: { [string]: any })
+	if t.session and os.clock() - t.beat > HEARTBEAT_SECONDS then
+		pcall(post, t.session, {}, {}, {}, false, {}, {}, {})
+		t.beat = os.clock()
+	end
+end
+
+local function assetService(): any
+	return Assets.service or game:GetService("AssetService")
+end
+
+-- "Object" or "Opaque" for a content value that isn't an uploaded asset (None and Uri: nil).
+function Assets.kind(c: any): string?
+	if c == nil or type(c) == "string" or type(c) == "number" then
+		return nil
+	end
+	local ok, st = pcall(function()
+		return c.SourceType
+	end)
+	if not ok or st == nil then
+		return nil
+	end
+	local name = tostring(if type(st) == "table" or typeof(st) == "EnumItem" then st.Name else st)
+	if name == "None" or name == "Uri" then
+		return nil
+	end
+	return if name == "Object" then "Object" else "Opaque"
+end
+
+-- Every such content value under `root` (itself included), in descendant order.
+function Assets.find(root: Instance): { any }
+	local out = {}
+	local list = root:GetDescendants()
+	table.insert(list, 1, root)
+	for _, i in list do
+		for _, pt in Assets.PROPS[i.ClassName] or {} do
+			local ok, c = pcall(function()
+				return (i :: any)[pt[1]]
+			end)
+			local k = if ok then Assets.kind(c) else nil
+			if k then
+				local gid = i:GetAttribute(GATE_ID)
+				table.insert(out, { inst = i, path = pathInUnit(root, i), class = i.ClassName, property = pt[1], type = pt[2], kind = k, content = c, gid = if type(gid) == "string" then gid else nil })
+			end
+		end
+	end
+	return out
+end
+
+-- The list a pull's result carries (no instances): what the pull can't keep.
+function Assets.listed(found: { any }): { any }
+	local out = {}
+	for _, f in found do
+		table.insert(out, { path = f.path, class = f.class, property = f.property, kind = f.kind })
+	end
+	return out
+end
+
+-- The editable object behind a content value: Object's own, or one read from an Opaque handle.
+function Assets.editable(f: any): any
+	if f.kind == "Object" then
+		local o = f.content.Object
+		assert(o ~= nil, "the content's object is gone")
+		return o
+	end
+	local svc = assetService()
+	if f.type == "Mesh" then
+		return svc:CreateEditableMeshAsync(f.content)
+	end
+	return svc:CreateEditableImageAsync(f.content)
+end
+
+-- A fingerprint of the source: the mesh's vertex positions and faces, or the image's pixels.
+function Assets.source(obj: any, t: string): string
+	local ok, r = pcall(function()
+		if t == "Mesh" then
+			local index, parts = {}, {}
+			for n, v in obj:GetVertices() do
+				index[v] = n
+				local p = obj:GetPosition(v)
+				table.insert(parts, string.format("%.9g,%.9g,%.9g", p.X, p.Y, p.Z))
+			end
+			table.insert(parts, "|")
+			for _, f in obj:GetFaces() do
+				local ids = {}
+				for _, v in obj:GetFaceVertices(f) do
+					table.insert(ids, tostring(index[v]))
+				end
+				table.insert(parts, table.concat(ids, " "))
+			end
+			return fingerprint(buffer.fromstring(table.concat(parts, ";")))
+		end
+		return fingerprint(obj:ReadPixelsBuffer(Vector2.zero, obj.Size))
+	end)
+	return if ok then r else "unread"
+end
+
+-- One upload, waited on for at most TIMEOUT seconds: the asset id, or why not.
+function Assets.upload(obj: any, t: string, params: any, timer: any?): (number?, string?)
+	local svc = assetService()
+	local done, okCall, a, b = false, false, nil, nil
+	task.spawn(function()
+		okCall, a, b = pcall(function()
+			return svc:CreateAssetAsync(obj, (Enum :: any).AssetType[t], params)
+		end)
+		done = true
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < Assets.TIMEOUT do
+		task.wait(0.1)
+		if timer then
+			Assets.beat(timer)
+		end
+	end
+	if not done then
+		return nil, string.format("CreateAssetAsync timed out after %d s", Assets.TIMEOUT)
+	end
+	if not okCall then
+		return nil, cleanMessage(a)
+	end
+	if a ~= (Enum :: any).CreateAssetResult.Success then
+		return nil, "CreateAssetAsync answered " .. tostring(a)
+	end
+	local id = tonumber(b)
+	if not id or id <= 0 then
+		return nil, "CreateAssetAsync gave no asset id (" .. tostring(b) .. ")"
+	end
+	return id, nil
+end
+
+-- Puts asset `id` where the copy-made content was. A MeshPart's mesh: a MeshPart made from the
+-- asset (CreateMeshPartAsync) applied to the same instance (ApplyMesh), so its identity, GateId,
+-- children and every other property stay; else the property set to the asset's content.
+-- Returns how, or errors.
+function Assets.swap(f: any, id: number): string
+	local content = (Content :: any).fromAssetId(id)
+	local inst = f.inst :: any
+	local how = "set"
+	if f.class == "MeshPart" and f.property == "MeshContent" then
+		local ok = pcall(function()
+			local made = assetService():CreateMeshPartAsync(content)
+			inst:ApplyMesh(made)
+			pcall(function()
+				made:Destroy()
+			end)
+		end)
+		if ok and Assets.kind(inst[f.property]) == nil then
+			how = "ApplyMesh"
+		end
+	end
+	if how == "set" then
+		inst[f.property] = content
+	end
+	assert(Assets.kind(inst[f.property]) == nil, f.property .. " still holds the copy-made content after the swap")
+	return how
+end
+
+-- Why a creator can't be uploaded as from this Studio, or nil. A user creator must be the
+-- signed-in Studio user (a second account's Studio can't upload as the first).
+function Assets.creatorProblem(creator: any): string?
+	if type(creator) ~= "table" or (creator.type ~= "Group" and creator.type ~= "User") or type(creator.id) ~= "number" then
+		return "the job names no creator (gate world assets passes one)"
+	end
+	if creator.type == "User" then
+		local ok, me = pcall(function()
+			return (Assets.studio or StudioService):GetUserId()
+		end)
+		if ok and type(me) == "number" and me ~= 0 and me ~= creator.id then
+			return string.format("this Studio is signed in as user %d, not user %d, so it can't upload as them: on a group-owned experience set the group as creator (gate.assetCreator {\"group\": <id>}), else sign this Studio in as user %d", me, creator.id, creator.id)
+		end
+	end
+	return nil
+end
+
+-- Whether the job's `skip` list (what failed earlier in this run) names this content.
+function Assets.skipped(skip: any, f: any): boolean
+	for _, k in (if type(skip) == "table" then skip else {}) do
+		if type(k) == "table" and k.path == f.path and k.property == f.property then
+			return true
+		end
+	end
+	return false
+end
+
+-- The asset id gate recorded for this content with the same source (`known`: the unit's
+-- uploads whose swap failed), or nil: that id is swapped in again, nothing uploaded twice.
+function Assets.known(known: any, f: any, source: string): number?
+	if source == "unread" then
+		return nil
+	end
+	for _, k in (if type(known) == "table" then known else {}) do
+		if type(k) ~= "table" then
+			continue
+		end
+		local same = if type(k.gid) == "string" and f.gid then k.gid == f.gid else k.path == f.path
+		if same and k.property == f.property and k.source == source and type(k.assetId) == "number" and k.assetId > 0 then
+			return k.assetId
+		end
+	end
+	return nil
+end
+
+-- One unit of an assets job.
+function Assets.unit(u: any, timer: any): { [string]: any }
+	local r: { [string]: any } = { unit = u.id, uploads = {}, left = 0 }
+	local root, why = findUnit(u, false)
+	if not root then
+		root, why = resolveUnitPath(u.path)
+	end
+	if not root then
+		r.found = false
+		r.why = why
+		return r
+	end
+	r.found = true
+	r.path = pathOf(root)
+	local problem = Assets.creatorProblem(u.creator)
+	if problem then
+		r.refused = problem
+		return r
+	end
+	local found = Assets.find(root)
+	local max = if type(u.max) == "number" and u.max > 0 then u.max else Assets.MAX
+	local creatorType = (Enum :: any).AssetCreatorType[u.creator.type]
+	local tried = 0
+	for _, f in found do
+		if Assets.skipped(u.skip, f) then
+			continue
+		end
+		tried += 1
+		if tried > max or os.clock() - timer.started > Assets.BUDGET then
+			r.left += 1
+			continue
+		end
+		local up: { [string]: any } = { path = f.path, gid = f.gid, class = f.class, property = f.property, type = f.type, kind = f.kind }
+		table.insert(r.uploads, up)
+		local okObj, obj = pcall(Assets.editable, f)
+		if not okObj then
+			up.error = "couldn't read the " .. string.lower(f.kind) .. " content back: " .. cleanMessage(obj)
+			continue
+		end
+		up.source = Assets.source(obj, f.type)
+		local known = Assets.known(u.known, f, up.source)
+		local id, err = known, nil
+		if known then
+			up.reused = true
+		else
+			id, err = Assets.upload(obj, f.type, {
+				Name = string.sub((f.inst :: Instance).Name, 1, 50),
+				Description = "gate world assets: unit " .. tostring(u.id) .. ", " .. f.path .. "." .. f.property,
+				CreatorId = u.creator.id,
+				CreatorType = creatorType,
+			}, timer)
+		end
+		if not id then
+			up.error = err
+		else
+			up.assetId = id
+			local okSwap, how = pcall(Assets.swap, f, id)
+			if okSwap then
+				up.swapped = true
+				up.how = how
+			else
+				up.error = (if known then "asset " .. id .. " (uploaded before)" else "uploaded as asset " .. id) .. ", but the swap failed: " .. cleanMessage(how) .. " (recorded: the next gate world assets swaps it in again, nothing uploaded twice)"
+			end
+		end
+		-- a yield between uploads, and a heartbeat now and then (the poll loop waits for the job)
+		task.wait()
+		Assets.beat(timer)
+	end
+	return r
+end
+
+-- An assets job: one result per unit, every swap in one "Gate world assets" recording.
+function Assets.run(forSession: string, units: { any }): { any }
+	local results = {}
+	local now = os.clock()
+	local timer = { session = forSession, started = now, beat = now }
+	recorded("Gate world assets", function()
+		for k, u in units do
+			local ok, r = pcall(Assets.unit, u, timer)
+			results[k] = if ok then r else { unit = u.id, error = cleanMessage(r) }
+		end
+	end)
+	local n = 0
+	for _, r in results do
+		n += if type(r.uploads) == "table" then #r.uploads else 0
+	end
+	say(string.format("world assets: %d upload(s) in %d unit(s)", n, #results), true)
+	return results
+end
+
 -- The first half of one unit of a world job: find it, write it (apply), give it ids (pull).
 -- Returns its result so far; `st.root` is the unit for the second half (`finishUnit`), which
 -- runs once every unit of the job is written, so references between units resolve.
@@ -4262,6 +4589,15 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 	-- blessed for the next push. (An apply's ops can't race an edit: the unit check above runs
 	-- with no yield before them, so a failed op is gate's own and the copy holds what it wrote.)
 	local clean = not (r.refused and #r.refused > 0)
+	-- a pull can't keep copy-made meshes and images (they serialize as None): listed, so the
+	-- CLI refuses the unit (gate world assets first), and the copy's stamp stays as it was
+	if kind == "pull" then
+		local loc = Assets.find(root)
+		if #loc > 0 then
+			r.unuploaded = Assets.listed(loc)
+			clean = false
+		end
+	end
 	if shared then
 		return
 	elseif kind == "read" then
@@ -5092,6 +5428,9 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 			table.insert(results, { unit = u.id, found = false, leased = true, why = "a land holds the lease" })
 		end
 		return results
+	end
+	if kind == "assets" then
+		return Assets.run(forSession, units)
 	end
 	local function failed(u: any, st: any, err: any): { [string]: any }
 		return { unit = u.id, error = cleanMessage(err), written = if st.written then true else nil }

@@ -235,6 +235,20 @@ struct Place {
     /// Scripts open in a script editor of this Studio, by full path (`FindScriptDocument`): a
     /// `model` replace or `modelDel` whose root or a script inside is open refuses (D29).
     open: HashSet<String>,
+    /// Copy-made content (gate world assets): instance -> the property holding an EditableMesh.
+    /// The dom holds None there, as Studio serializes it.
+    editable: HashMap<Ref, String>,
+    /// Every CreateAssetAsync the fake made: `{path, property, creator}`.
+    asset_calls: Vec<Value>,
+    /// Each assets job's unit specs, as gate sent them.
+    asset_jobs: Vec<Value>,
+    /// The plugin of copy `.1` dies in the assets job with number `.0` (1 = the first), never
+    /// reports it, and Studio comes back with a new session.
+    lose_assets_job: Option<(usize, String)>,
+    /// Paths in their unit whose upload is refused (no asset id), and whose swap fails after
+    /// the upload (an asset id, the content kept).
+    fail_uploads: HashSet<String>,
+    fail_swaps: HashSet<String>,
 }
 
 fn attrs_of(dom: &WeakDom, r: Ref) -> Attributes {
@@ -751,6 +765,12 @@ impl Place {
             written: HashMap::new(),
             terrain: FakeTerrain::default(),
             open: HashSet::new(),
+            editable: HashMap::new(),
+            asset_calls: vec![],
+            asset_jobs: vec![],
+            lose_assets_job: None,
+            fail_uploads: HashSet::new(),
+            fail_swaps: HashSet::new(),
         }
     }
 
@@ -1275,6 +1295,8 @@ fn download(base: &str, session: &str, job: u64, unit: &str) -> WeakDom {
     let resp = AGENT.get(&format!("{base}/gate/world/blob?session={session}&job={job}&unit={unit}")).call().unwrap();
     let mut b = vec![];
     resp.into_reader().read_to_end(&mut b).unwrap();
+    // Studio reads Opaque content rbx_binary can't: decode the copy that holds None there
+    let b = gate::world::rbxm::read(&b).unwrap().decodable().unwrap_or(b);
     rbx_binary::from_reader(&b[..]).unwrap()
 }
 
@@ -1579,8 +1601,15 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     r["blob"] = json!(true);
     r["fp"] = json!(fp);
     r["path"] = json!(path_of(&p.dom, root));
-    // as the plugin: no stamp after refused ids
-    let clean = r["refused"].as_array().is_none_or(Vec::is_empty);
+    // as the plugin: no stamp after refused ids, nor after a pull of copy-made content
+    let mut clean = r["refused"].as_array().is_none_or(Vec::is_empty);
+    if kind == "pull" {
+        let inside: Vec<Value> = subtree(&p.dom, root).into_iter().filter_map(|x| p.editable.get(&x).map(|prop| json!({"path": path_in_unit(&p.dom, root, x), "class": p.dom.get_by_ref(x).unwrap().class.as_str(), "property": prop, "kind": "Object"}))).collect();
+        if !inside.is_empty() {
+            r["unuploaded"] = json!(inside);
+            clean = false;
+        }
+    }
     if shared {
     } else if kind == "read" {
         r["stamp"] = json!(p.stamps.get(id));
@@ -1604,6 +1633,9 @@ fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place
     }
     let kind = w["kind"].as_str().unwrap();
     let shared = w["shared"] == true;
+    if kind == "assets" {
+        return assets_job(w, place);
+    }
     if kind == "apply" {
         let hooks = std::mem::take(&mut place.lock().unwrap().before_apply);
         for h in hooks {
@@ -1630,6 +1662,68 @@ fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place
         }
     }
     results
+}
+
+/// As the plugin's `Assets.run`: every copy-made mesh under each unit uploaded (asset ids from
+/// 900001) and swapped in (ApplyMesh: the same instance, now with the asset's MeshContent), `max`
+/// per job (the rest counted in `left`), `skip` left out, a `known` id with the same source
+/// (`fnv-<path>` here) swapped in again without an upload.
+fn assets_job(w: &Value, place: &Mutex<Place>) -> Vec<Value> {
+    use rbx_dom_weak::types::Content;
+    let mut p = place.lock().unwrap();
+    let mut out = vec![];
+    for u in w["units"].as_array().unwrap() {
+        let id = u["id"].as_str().unwrap();
+        let Some(root) = p.unit_root(id).first().copied().or_else(|| resolve_path(&p.dom, u["path"].as_str().unwrap())) else {
+            out.push(json!({"unit": id, "found": false, "uploads": [], "left": 0}));
+            continue;
+        };
+        let mut uploads = vec![];
+        let (max, mut left) = (u["max"].as_u64().unwrap_or(40) as usize, 0);
+        let listed = |l: &Value, path: &str, prop: &str| l.as_array().is_some_and(|l| l.iter().any(|k| k["path"] == path && k["property"] == prop));
+        for x in subtree(&p.dom, root) {
+            let Some(prop) = p.editable.get(&x).cloned() else { continue };
+            let path = path_in_unit(&p.dom, root, x);
+            if listed(&u["skip"], &path, &prop) {
+                continue;
+            }
+            if uploads.len() >= max {
+                left += 1;
+                continue;
+            }
+            let source = format!("fnv-{path}");
+            let mut up = json!({"path": path, "gid": gid_of(&p.dom, x), "class": p.dom.get_by_ref(x).unwrap().class.as_str(), "property": prop, "type": "Mesh", "kind": "Object", "source": source});
+            let known = u["known"].as_array().and_then(|l| l.iter().find(|k| k["path"] == path.as_str() && k["property"] == prop.as_str() && k["source"] == source.as_str())).and_then(|k| k["assetId"].as_u64());
+            let asset = match known {
+                Some(a) => {
+                    up["reused"] = json!(true);
+                    a
+                }
+                None => {
+                    p.asset_calls.push(json!({"path": path, "property": prop, "creator": u["creator"]}));
+                    if p.fail_uploads.contains(&path) {
+                        up["error"] = json!("User is not authorized to create assets for this group");
+                        uploads.push(up);
+                        continue;
+                    }
+                    900_000 + p.asset_calls.len() as u64
+                }
+            };
+            up["assetId"] = json!(asset);
+            if p.fail_swaps.contains(&path) {
+                up["error"] = json!(format!("uploaded as asset {asset}, but the swap failed: ApplyMesh refused"));
+                uploads.push(up);
+                continue;
+            }
+            p.editable.remove(&x);
+            p.dom.get_by_ref_mut(x).unwrap().properties.insert(ustr(&prop), Variant::Content(Content::from_uri(format!("rbxassetid://{asset}"))));
+            up["swapped"] = json!(true);
+            up["how"] = json!("ApplyMesh");
+            uploads.push(up);
+        }
+        out.push(json!({"unit": id, "found": true, "path": path_of(&p.dom, root), "uploads": uploads, "left": left}));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2158,6 +2252,20 @@ impl Plugin {
                 if let Some(w) = out.get("world") {
                     // as the plugin: shared jobs only in the real place, copy jobs only in copies
                     assert_eq!(w["shared"] == true, attrs.is_some(), "a world job in the wrong kind of place: {out}");
+                }
+                if out["world"]["kind"] == "assets" {
+                    let mut p = place.lock().unwrap();
+                    p.asset_jobs.push(out["world"]["units"].clone());
+                    if let Some((_, copy)) = p.lose_assets_job.clone().filter(|(n, _)| *n == p.asset_jobs.len()) {
+                        drop(p);
+                        let copy = copy.as_str();
+                        let b = json!({"protocol": gate::PROTOCOL, "placeId": 0, "placeName": "P", "client": copy, "copy": {"id": copy, "sourcePlace": 1}, "features": ["world", "assets"]});
+                        let (code, v) = post(&base, "/gate/begin", b);
+                        assert_eq!(code, 200, "{v}");
+                        session = v["session"].as_str().unwrap().to_string();
+                        post(&base, "/gate/scripts", json!({"session": session, "scripts": [], "initialDone": true}));
+                        continue;
+                    }
                 }
                 if out["world"]["kind"] == "apply" && std::mem::take(&mut place.lock().unwrap().lose_apply) {
                     let hooks = std::mem::take(&mut place.lock().unwrap().before_apply);
@@ -7654,4 +7762,270 @@ fn view_copy_reads_a_subtree_outside_every_unit_and_writes_nothing() {
     let (_, v) = post(&r.base, "/gate/world/subtree", json!({"place": 1, "path": "Workspace.Plinth"}));
     assert!(v["error"].as_str().unwrap().contains("never the shared place"), "{v}");
     assert!(snapshot(&shared) == shared_before, "the shared place changed");
+}
+
+// ---------------------------------------------------------------------------------------------
+// gate world assets and the land's assets checks (W9-assets route A)
+
+/// Workspace.Hut: a MeshPart `Roof` (MeshContent None) and a MeshPart `Door` with a Creator
+/// Store mesh (`door_asset`, when given).
+fn build_hut(p: &mut Place, door_asset: Option<u64>) -> Ref {
+    use rbx_dom_weak::types::Content;
+    let ws = p.at("Workspace");
+    let hut = p.dom.insert(ws, InstanceBuilder::new("Model").with_name("Hut"));
+    let roof = p.dom.insert(hut, InstanceBuilder::new("MeshPart").with_name("Roof").with_property("Anchored", true).with_property("MeshContent", Content::none()));
+    let door = door_asset.map_or_else(Content::none, |a| Content::from_uri(format!("rbxassetid://{a}")));
+    p.dom.insert(hut, InstanceBuilder::new("MeshPart").with_name("Door").with_property("Anchored", true).with_property("MeshContent", door));
+    roof
+}
+
+/// The hut built in a copy, added as an owned unit and committed to main.
+fn owned_hut(home: &Path, door_asset: Option<u64>) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin, Ref) {
+    let (repo, project) = land_repo(home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let r = start(home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    let roof = build_hut(&mut copy.lock().unwrap(), door_asset);
+    let pa = Plugin::run(&r.base, &connect(&r, "a", &["world", "assets"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Hut", "--owned"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "hut"]);
+    (repo, r, copy, pa, roof)
+}
+
+#[test]
+fn world_assets_uploads_and_writes_assets_json() {
+    let home = temp_home("assets");
+    let (repo, project) = land_repo(&home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let r = start(&home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    // the agent builds the roof from an EditableMesh: Studio would serialize it as None
+    let roof = build_hut(&mut copy.lock().unwrap(), None);
+    copy.lock().unwrap().editable.insert(roof, "MeshContent".into());
+    let _pa = Plugin::run(&r.base, &connect(&r, "a", &["world", "assets"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Hut", "--owned"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "a pull can't keep copy-made meshes: {v}");
+    let e = units(&v)[0]["error"].as_str().unwrap();
+    assert!(e.contains("Object MeshContent at Hut.Roof") && e.contains("gate world assets hut first"), "{e}");
+    assert!(std::fs::read_to_string(repo.join("world/units.json")).unwrap().contains(r#""id":"hut""#), "declared, so gate world assets can take it");
+    assert!(!repo.join("world/units/hut.rbxm").exists() && !repo.join("world/assets.json").exists());
+
+    // no creator anywhere: the project names one (the copy can't tell the owner)
+    let text = std::fs::read_to_string(&project).unwrap().replace(r#""gate":{"world":"world"}"#, r#""gate":{"world":"world","assetCreator":{"group":5}}"#);
+    std::fs::write(&project, text).unwrap();
+    let (code, v, _) = cli(&r, &repo, &["world", "assets"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((v["creator"].clone(), v["creatorFrom"].as_str(), v["recorded"].as_u64()), (json!({"group": 5}), Some("project"), Some(1)), "{v}");
+    let up = &units(&v)[0]["uploads"][0];
+    assert_eq!((up["path"].as_str(), up["assetId"].as_u64(), up["how"].as_str()), (Some("Hut.Roof"), Some(900_001), Some("ApplyMesh")), "{v}");
+    assert_eq!(copy.lock().unwrap().asset_calls, vec![json!({"path": "Hut.Roof", "property": "MeshContent", "creator": {"type": "Group", "id": 5}})]);
+    assert_eq!(v["pulled"][0]["state"], "pulled", "{v}");
+
+    // assets.json: the unit, the roof's GateId, the asset, the group and the source
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+    let a = &file["assets"][0];
+    let gid = gid_of(&copy.lock().unwrap().dom, roof).expect("the roof has a GateId");
+    assert_eq!(
+        (a["unit"].as_str(), a["gid"].as_str(), a["path"].as_str(), a["property"].as_str(), a["type"].as_str(), a["assetId"].as_u64(), a["creator"].clone(), a["source"].as_str()),
+        (Some("hut"), Some(gid.as_str()), Some("Hut.Roof"), Some("MeshContent"), Some("Mesh"), Some(900_001), json!({"group": 5}), Some("fnv-Hut.Roof")),
+        "{file}"
+    );
+    // the unit's file now loads the asset: an asset id, and nothing copy-made left
+    let t = gate::world::tree::Tree::read(&std::fs::read(repo.join("world/units/hut.rbxm")).unwrap()).unwrap();
+    assert!(t.asset_ids().contains(&900_001) && t.local_content.is_empty(), "{:?}", t.asset_ids());
+    let roof_node = t.nodes.iter().find(|n| n.name == "Roof").unwrap();
+    assert_eq!(roof_node.gid.as_deref(), Some(gid.as_str()), "the same roof instance");
+    // nothing left to upload: a second run uploads nothing
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("nothing")), "{v}");
+    assert_eq!(copy.lock().unwrap().asset_calls.len(), 1);
+}
+
+/// A job that fails partway (Studio reconnected during the second job of a unit) keeps the
+/// first job's asset ids in assets.json and exits 1; the rerun uploads only the rest.
+#[test]
+fn world_assets_keeps_earlier_jobs_when_a_later_job_fails() {
+    let home = temp_home("assets-partial");
+    let (repo, r, copy, _pa) = many_meshes_hut(&home, 44);
+    copy.lock().unwrap().lose_assets_job = Some((2, "a".into()));
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), v["recorded"].as_u64()), (1, Some("failed"), Some(40)), "{v}");
+    assert!(units(&v)[0]["error"].as_str().unwrap().contains("reconnected"), "{v}");
+    assert!(v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("a job failed")), "{v}");
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+    assert_eq!(file["assets"].as_array().unwrap().len(), 40, "the first job's uploads are recorded: {file}");
+    let jobs = copy.lock().unwrap().asset_jobs.clone();
+    assert!(jobs.iter().all(|j| j[0]["known"] == json!([])), "swapped uploads are never offered again: {jobs:?}");
+    // the rerun uploads only the five left, then pulls the unit and fills in the GateIds
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), v["recorded"].as_u64()), (0, Some("uploaded"), Some(5)), "{v}");
+    assert_eq!(v["pulled"][0]["state"], "pulled", "{v}");
+    assert_eq!(copy.lock().unwrap().asset_calls.len(), 45);
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+    let list = file["assets"].as_array().unwrap();
+    assert!(list.len() == 45 && list.iter().all(|a| a["gid"].is_string()), "{file}");
+}
+
+/// The hut with `n` more copy-made MeshParts `M0..` beside the roof, declared (not pulled), in
+/// copy "a" with the group 5 as assetCreator.
+fn many_meshes_hut(home: &Path, n: usize) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
+    use rbx_dom_weak::types::Content;
+    let (repo, project) = land_repo(home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let text = std::fs::read_to_string(&project).unwrap().replace(r#""gate":{"world":"world"}"#, r#""gate":{"world":"world","assetCreator":{"group":5}}"#);
+    std::fs::write(&project, text).unwrap();
+    let r = start(home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    {
+        let mut p = copy.lock().unwrap();
+        let roof = build_hut(&mut p, None);
+        p.editable.insert(roof, "MeshContent".into());
+        let hut = p.dom.get_by_ref(roof).unwrap().parent();
+        for i in 0..n {
+            let m = p.dom.insert(hut, InstanceBuilder::new("MeshPart").with_name(format!("M{i}")).with_property("Anchored", true).with_property("MeshContent", Content::none()));
+            p.editable.insert(m, "MeshContent".into());
+        }
+    }
+    let pa = Plugin::run(&r.base, &connect(&r, "a", &["world", "assets"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Hut", "--owned"]);
+    assert_eq!(code, 2, "declared, not pulled: {v}");
+    (repo, r, copy, pa)
+}
+
+/// What failed in a run isn't tried again in it (`skip`), an upload whose swap failed is
+/// recorded `unswapped` and swapped in again by the next run without a second upload (`known`),
+/// and a unit whose uploads all failed reads `failed` with exit 2.
+#[test]
+fn world_assets_skips_failures_and_swaps_recorded_ids_in_again() {
+    let home = temp_home("assets-skip");
+    let (repo, r, copy, _pa) = many_meshes_hut(&home, 44);
+    {
+        let mut p = copy.lock().unwrap();
+        p.fail_uploads.insert("Hut.M0".into());
+        p.fail_swaps.insert("Hut.M1".into());
+    }
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), v["recorded"].as_u64()), (2, Some("uploaded"), Some(44)), "{v}");
+    let ups = units(&v)[0]["uploads"].as_array().unwrap().clone();
+    assert_eq!((ups.iter().filter(|x| x["path"] == "Hut.M0").count(), ups.iter().filter(|x| x["path"] == "Hut.M1").count()), (1, 1), "tried once each: {v}");
+    let jobs = copy.lock().unwrap().asset_jobs.clone();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert_eq!(jobs[1][0]["skip"], json!([{"path": "Hut.M0", "property": "MeshContent"}, {"path": "Hut.M1", "property": "MeshContent"}]), "{jobs:?}");
+    assert_eq!(copy.lock().unwrap().asset_calls.len(), 45);
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+    let m1 = file["assets"].as_array().unwrap().iter().find(|a| a["path"] == "Hut.M1").cloned().unwrap();
+    assert_eq!(m1["unswapped"], true, "{file}");
+    assert!(file["assets"].as_array().unwrap().iter().filter(|a| a["path"] != "Hut.M1").all(|a| a["unswapped"].is_null()), "{file}");
+
+    // the next run: M1's recorded id is offered and swapped in without an upload; M0 is tried again
+    copy.lock().unwrap().fail_swaps.clear();
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), v["recorded"].as_u64()), (2, Some("uploaded"), Some(0)), "{v}");
+    let jobs = copy.lock().unwrap().asset_jobs.clone();
+    assert_eq!(jobs[2][0]["known"].as_array().unwrap().iter().map(|k| k["path"].clone()).collect::<Vec<_>>(), vec![json!("Hut.M1")], "only the unswapped upload is offered: {jobs:?}");
+    let m1 = units(&v)[0]["uploads"].as_array().unwrap().iter().find(|x| x["path"] == "Hut.M1").cloned().unwrap();
+    assert_eq!((m1["reused"].clone(), m1["swapped"].clone(), m1["assetId"].clone()), (json!(true), json!(true), json!(900_003)), "{v}");
+    assert_eq!(copy.lock().unwrap().asset_calls.len(), 46, "only M0 tried again");
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+    assert!(file["assets"].as_array().unwrap().iter().all(|a| a["unswapped"].is_null()), "{file}");
+
+    // only M0 is left and its upload fails: the unit failed, exit 2 (not "nothing")
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("failed")), "{v}");
+    assert!(units(&v)[0]["uploads"][0]["error"].as_str().unwrap().contains("not authorized"), "{v}");
+}
+
+/// A copy whose plugin can't upload: the first job's refusal is the command's error (exit 1),
+/// not a unit list.
+#[test]
+fn world_assets_refuses_an_older_plugin_with_words() {
+    let home = temp_home("assets-old");
+    let (repo, project) = land_repo(&home, "repo");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&repo));
+    let text = std::fs::read_to_string(&project).unwrap().replace(r#""gate":{"world":"world"}"#, r#""gate":{"world":"world","assetCreator":{"group":5}}"#);
+    std::fs::write(&project, text).unwrap();
+    let r = start(&home, &project);
+    let copy = Arc::new(Mutex::new(Place::new()));
+    build_hut(&mut copy.lock().unwrap(), None);
+    let _pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Hut", "--owned"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!(code, 1, "{v}");
+    let e = v["error"].as_str().unwrap_or_default();
+    assert!(e.contains("older than this gate and can't upload meshes or images") && v["units"].is_null(), "{v}");
+}
+
+/// main's hut file with the roof's MeshContent made Opaque (a CreateDataModelContentAsync handle
+/// as Studio would write it), committed.
+fn commit_opaque_roof(repo: &Path) {
+    let f = repo.join("world/units/hut.rbxm");
+    let b = std::fs::read(&f).unwrap();
+    let c = gate::world::rbxm::read(&b).unwrap();
+    let opaque = (0..2).map(|i| c.with_content_kind_for_tests("MeshPart", "MeshContent", i, 3)).find(|x| gate::world::rbxm::read(x).unwrap().local_content().unwrap().iter().any(|l| l.path == "Hut.Roof")).unwrap();
+    std::fs::write(&f, opaque).unwrap();
+    git(repo, &["commit", "-qam", "opaque roof"]);
+}
+
+fn shared_place(r: &Running) -> (Arc<Mutex<Place>>, Attrs, Plugin) {
+    let shared = Arc::new(Mutex::new(Place::new()));
+    let attrs: Attrs = Arc::default();
+    let ps = Plugin::shared(&r.base, &connect_place(r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    (shared, attrs, ps)
+}
+
+#[test]
+fn world_land_refuses_unuploaded_mesh_content() {
+    let home = temp_home("assets-refuse");
+    let (repo, r, _copy, _pa, _roof) = owned_hut(&home, None);
+    commit_opaque_roof(&repo);
+    let (shared, _attrs, _ps) = shared_place(&r);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    let e = world_units(&v)[0]["error"].as_str().unwrap();
+    assert!(e.contains("unit hut holds content that isn't uploaded (Opaque MeshContent at Hut.Roof)") && e.contains("gate world assets hut") && e.contains("--force"), "{e}");
+    assert_eq!(world_units(&v)[0]["localContent"][0]["kind"], "Opaque", "{v}");
+    assert!(shared.lock().unwrap().unit_root("hut").is_empty(), "a refused land wrote the unit");
+    assert!(v["error"].as_str().unwrap().contains("nothing written (code included)"), "{v}");
+}
+
+#[test]
+fn world_land_force_lands_unuploaded_with_warning() {
+    let home = temp_home("assets-force");
+    let (repo, r, _copy, _pa, _roof) = owned_hut(&home, None);
+    commit_opaque_roof(&repo);
+    let (shared, _attrs, _ps) = shared_place(&r);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init", "--force"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("hut: --force lands content that isn't uploaded (Opaque MeshContent at Hut.Roof)"), "{v}");
+    assert_eq!(shared.lock().unwrap().unit_root("hut").len(), 1, "the forced land didn't write the unit");
+}
+
+#[test]
+fn world_land_warns_unknown_asset_id() {
+    let home = temp_home("assets-unknown");
+    let (repo, r, _copy, _pa, _roof) = owned_hut(&home, Some(4242));
+    let (shared, _attrs, _ps) = shared_place(&r);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init", "--dry-run"]);
+    assert_eq!((code, world_units(&v)[0]["action"].as_str()), (0, Some("insert")), "{v}");
+    assert!(v["warnings"].to_string().contains("hut: new asset ids: 4242 (in neither the shared place's unit, the last land's file nor world/assets.json)"), "{v}");
+    assert!(shared.lock().unwrap().unit_root("hut").is_empty(), "a dry run wrote");
+    // an id world/assets.json records (this repo uploaded it) is known
+    std::fs::write(
+        repo.join("world/assets.json"),
+        r#"{"assets":[{"unit":"hut","path":"Hut.Door","property":"MeshContent","type":"Mesh","assetId":4242,"creator":{"group":5},"source":"x"}]}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "assets"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
+    assert!(!v["warnings"].to_string().contains("new asset ids"), "{v}");
 }
