@@ -353,6 +353,8 @@ pub fn check_credentials(c: &Creds) -> Check {
         check(NAME, Level::Ok, tail(format!("a gate sign-in is stored in {at}{also} (not checked with Roblox: gate whoami does)")), None)
     } else if !keys.is_empty() {
         check(NAME, Level::Ok, tail(format!("no gate sign-in; an API key is in the {}", keys.join(" and "))), None)
+    } else if matches!(&c.signed_in, Err(e) if e == crate::auth::MAC_KEYCHAIN_UNASKED) {
+        check(NAME, Level::Warn, tail("no API key found, and the sign-in store couldn't be checked".into()), Some("gate whoami checks the sign-in; gate login signs in".into()))
     } else if let Some(p) = &c.dotenv {
         check(
             NAME,
@@ -612,6 +614,19 @@ mod tests {
         // the budget came from serve's numbers
         assert_eq!(by(&cs, "budget").data["studios"], 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unasked_sign_in_store_warns_and_never_claims_no_sign_in() {
+        let c = Creds { signed_in: Err(crate::auth::MAC_KEYCHAIN_UNASKED.into()), env_key: false, dotenv: None, key_credential: Err(crate::auth::MAC_KEYCHAIN_UNASKED.into()) };
+        let r = check_credentials(&c);
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["level"], "warn", "{v}");
+        let words = v.to_string();
+        assert!(words.contains("couldn't be checked") && words.contains("gate whoami"), "{words}");
+        // with an API key it's still ok
+        let k = Creds { env_key: true, ..c };
+        assert_eq!(serde_json::to_value(check_credentials(&k)).unwrap()["level"], "ok");
     }
 
     #[test]

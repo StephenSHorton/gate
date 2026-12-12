@@ -978,8 +978,18 @@ pub fn read_key_credential() -> Option<String> {
 /// never decodes the secret (keyring's macOS store reads it to answer and drops it). For
 /// `gate doctor`, which reports presence and never a value.
 fn entry_present(e: &keyring::Entry) -> Result<bool, String> {
+    // macOS: keyring's get_attributes reads the secret itself, and a new gate binary then gets
+    // the keychain's "Allow gate to use..." prompt, which blocks until someone clicks. A
+    // presence check must never prompt, so on macOS it doesn't ask at all.
+    if cfg!(target_os = "macos") {
+        let _ = e;
+        return Err(MAC_KEYCHAIN_UNASKED.into());
+    }
     presence(e.get_attributes())
 }
+
+/// Why a presence check didn't ask the macOS keychain (see [`entry_present`]).
+pub const MAC_KEYCHAIN_UNASKED: &str = "not asked: on macOS reading the keychain can raise a permission prompt (gate whoami checks the sign-in)";
 
 /// A credential store answer as presence: no entry is `false`, any other error stays one. Pure.
 fn presence<T>(answer: Result<T, keyring::Error>) -> Result<bool, String> {
