@@ -73,14 +73,40 @@ pub struct Stamp {
     pub refs: Option<Vec<OutRef>>,
     /// The unit's [`Tree::content_fp`] once Studio had settled what the land wrote (`fp` is from
     /// before that wait): what the world mirror reads later when nobody touched it. None when
-    /// someone changed it meanwhile, and in an older gate's stamp.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// someone changed it meanwhile, and for a unit an older gate landed. In the record this and
+    /// `live` sit beside the stamps ([`MirrorStamp`]).
+    #[serde(skip)]
     pub settled: Option<String>,
     /// The live edits of people the unit held right after the land that main's file doesn't have
     /// (the ones a merge kept), as [`change_keys`]; `["*"]` when there are more than
     /// [`LIVE_KEYS`]. The world mirror reports the ones its branch didn't have yet as a person's.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip)]
     pub live: Vec<String>,
+}
+
+/// What the world mirror knows a stamped unit by (`world.mirror.<id>`): [`Stamp::settled`] and
+/// [`Stamp::live`]. Beside `world.units`, not in it: a gate from before them (1.7.0) writes every
+/// unit's stamp back without the fields it doesn't know, whatever it landed, and keeps the rest of
+/// `world`.
+#[derive(Serialize, Deserialize)]
+struct MirrorStamp {
+    /// The start of the `fp` of the stamp it belongs to: one an older gate wrote since has another.
+    fp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    live: Vec<String>,
+}
+
+impl MirrorStamp {
+    fn fp_of(fp: &str) -> String {
+        fp.chars().take(16).collect()
+    }
+
+    /// `s`'s, when there is anything to keep.
+    fn of(s: &Stamp) -> Option<MirrorStamp> {
+        (s.settled.is_some() || !s.live.is_empty()).then(|| MirrorStamp { fp: MirrorStamp::fp_of(&s.fp), settled: s.settled.clone(), live: s.live.clone() })
+    }
 }
 
 /// How many kept live edits a stamp names (the record is one attribute).
@@ -111,13 +137,18 @@ pub const ORDER_FEATURE: &str = "order";
 
 pub type Stamps = BTreeMap<String, Stamp>;
 
-/// The stamps in a landed record's text (`world.units`); none when absent or unreadable.
+/// The stamps in a landed record's text (`world.units`, with their [`MirrorStamp`]s); none when
+/// absent or unreadable.
 pub fn stamps_of(record: Option<&str>) -> Stamps {
-    record
-        .and_then(|t| serde_json::from_str::<Value>(t).ok())
-        .and_then(|v| v.pointer("/world/units").cloned())
-        .and_then(|u| serde_json::from_value(u).ok())
-        .unwrap_or_default()
+    let Some(v) = record.and_then(|t| serde_json::from_str::<Value>(t).ok()) else { return Stamps::new() };
+    let mut stamps: Stamps = v.pointer("/world/units").and_then(|u| Stamps::deserialize(u).ok()).unwrap_or_default();
+    for (id, s) in stamps.iter_mut() {
+        let m = v["world"]["mirror"].get(id).and_then(|m| MirrorStamp::deserialize(m).ok());
+        if let Some(m) = m.filter(|m| m.fp == MirrorStamp::fp_of(&s.fp)) {
+            (s.settled, s.live) = (m.settled, m.live);
+        }
+    }
+    stamps
 }
 
 /// A declared unit as `main` has it.
@@ -406,13 +437,14 @@ pub(crate) fn untested_merge_warning(id: &str, kept: &[String]) -> Option<String
 }
 
 /// The top-level keys of a landed record a land writes. [`next_record`] sets those it is given
-/// and removes the rest of these; every other key, and every key of `world` but `units`, is
+/// and removes the rest of these; every other key, and every key of `world` but `units` and
+/// `mirror`, is
 /// carried over from the record as read (a newer gate's, kept for it).
 pub const LAND_OWNS: &[&str] = &["sha", "prev", "branch", "by", "gate", "landId", "project", "roots", "rootMounts"];
 
 /// The record a land writes: the record as read (`read`; none or not an object: empty), with
 /// the keys of [`LAND_OWNS`] set from `owned` (or removed when `owned` lacks them),
-/// `world.units` set to `stamps` (removed when empty, and `world` with it when nothing else is
+/// `world.units` and `world.mirror` set to `stamps` (removed when empty, and `world` with it when nothing else is
 /// left in it), and `at` left for the plugin to stamp. Unknown keys pass through untouched.
 pub fn next_record(read: Option<&Value>, owned: &Value, stamps: &Stamps) -> Value {
     let mut rec = read.filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
@@ -427,34 +459,40 @@ pub fn next_record(read: Option<&Value>, owned: &Value, stamps: &Stamps) -> Valu
     if stamps.is_empty() {
         if let Some(w) = o.get_mut("world").and_then(Value::as_object_mut) {
             w.remove("units");
+            w.remove("mirror");
             if w.is_empty() {
                 o.remove("world");
             }
         }
     } else {
-        put_stamps(&mut rec, |u| {
-            *u = json!(stamps);
-        });
+        put_in_world(&mut rec, "units", |u| *u = json!(stamps));
+        let mirror: BTreeMap<&String, MirrorStamp> = stamps.iter().filter_map(|(id, s)| Some((id, MirrorStamp::of(s)?))).collect();
+        if mirror.is_empty() {
+            rec["world"].as_object_mut().expect("an object").remove("mirror");
+        } else {
+            put_in_world(&mut rec, "mirror", |m| *m = json!(mirror));
+        }
     }
     rec
 }
 
-/// Sets `world.units.<id>` in a record (`adopt --shared`), making `world` and `units` when they
+/// Sets `world.units.<id>` (and `world.mirror.<id>`) in a record (`adopt --shared`), making `world` and `units` when they
 /// are missing and keeping everything else.
-pub fn put_stamp(rec: &mut Value, id: &str, stamp: Value) {
-    put_stamps(rec, |u| {
-        u[id] = stamp;
-    });
+pub fn put_stamp(rec: &mut Value, id: &str, stamp: &Stamp) {
+    put_in_world(rec, "units", |u| u[id] = json!(stamp));
+    if let Some(m) = MirrorStamp::of(stamp) {
+        put_in_world(rec, "mirror", |v| v[id] = json!(m));
+    }
 }
 
-fn put_stamps(rec: &mut Value, f: impl FnOnce(&mut Value)) {
+fn put_in_world(rec: &mut Value, key: &str, f: impl FnOnce(&mut Value)) {
     if !rec["world"].is_object() {
         rec["world"] = json!({});
     }
-    if !rec["world"]["units"].is_object() {
-        rec["world"]["units"] = json!({});
+    if !rec["world"][key].is_object() {
+        rec["world"][key] = json!({});
     }
-    f(&mut rec["world"]["units"]);
+    f(&mut rec["world"][key]);
 }
 
 /// The land's warning for a merge the write re-read and decided again (someone changed the unit
@@ -1748,18 +1786,44 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         assert_eq!(rec, owned(Value::Null));
     }
 
+    /// A land from a gate that doesn't know `settled` and `live` (1.7.0) writes every unit's stamp
+    /// back without them: they come back for the units it left as they were.
+    #[test]
+    fn an_older_gates_land_keeps_what_the_mirror_knows_a_unit_by() {
+        let st = |fp: &str, live: &[&str]| Stamp { path: "Workspace.X".into(), blob: "b".into(), fp: fp.into(), sha: "s".into(), refs: Some(vec![]), settled: Some(format!("{fp} settled")), live: live.iter().map(|l| l.to_string()).collect() };
+        let stamps: Stamps = [("harbor".to_string(), st("f1", &["h.Color"])), ("shelf".to_string(), st("f2", &[]))].into();
+        let rec = next_record(None, &owned(Value::Null), &stamps);
+        assert_eq!(stamps_of(Some(&rec.to_string())), stamps);
+        // as 1.7.0 writes it: `units` from its own struct, everything else as read; the shelf landed
+        let mut old = rec.clone();
+        for (id, fp) in [("harbor", "f1"), ("shelf", "f3")] {
+            old["world"]["units"][id] = json!({"path": "Workspace.X", "blob": "b", "fp": fp, "sha": "s", "refs": []});
+        }
+        let got = stamps_of(Some(&old.to_string()));
+        assert_eq!(got["harbor"], stamps["harbor"]);
+        assert_eq!((&got["shelf"].settled, got["shelf"].live.len(), got["shelf"].fp.as_str()), (&None, 0, "f3"), "what an earlier land left counts for another write");
+        // an adopt adds its own beside the others'
+        let mut rec = old.clone();
+        put_stamp(&mut rec, "crate", &st("f4", &[]));
+        let got = stamps_of(Some(&rec.to_string()));
+        assert_eq!((&got["crate"], &got["harbor"]), (&st("f4", &[]), &stamps["harbor"]));
+        // no units any more: nothing of it stays
+        assert!(next_record(Some(&rec), &owned(Value::Null), &Stamps::new()).get("world").is_none());
+    }
+
     #[test]
     fn adopt_stamps_one_unit_and_keeps_the_rest_of_the_record() {
         let read = newer_gates_record();
         let mut rec = read.clone();
-        put_stamp(&mut rec, "crate", json!({"path": "Workspace.Crate", "blob": "c"}));
+        let crate_ = Stamp { path: "Workspace.Crate".into(), blob: "c".into(), fp: "f".into(), sha: "a".into(), refs: None, settled: None, live: vec![] };
+        put_stamp(&mut rec, "crate", &crate_);
         assert_eq!(rec["world"]["units"]["crate"]["blob"], "c");
         assert_eq!(rec["world"]["units"]["shelf"], read["world"]["units"]["shelf"]);
         assert_eq!(rec["world"]["terrain"], read["world"]["terrain"]);
         assert_eq!(rec["future"], read["future"]);
         let mut bare = json!({"sha": "a"});
-        put_stamp(&mut bare, "crate", json!({"blob": "c"}));
-        assert_eq!(bare, json!({"sha": "a", "world": {"units": {"crate": {"blob": "c"}}}}));
+        put_stamp(&mut bare, "crate", &crate_);
+        assert_eq!(bare, json!({"sha": "a", "world": {"units": {"crate": crate_}}}));
     }
 
     #[test]

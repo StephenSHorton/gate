@@ -7743,7 +7743,7 @@ fn world_mirror_tags_a_lands_write_and_commits_a_persons_edit_byte_equal() {
     pull_and_commit(&r, &repo, "text");
     let (code, v, _) = land(&r, &repo, "PC-A", &[]);
     assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("merged")), "{v}");
-    let live = record(&attrs)["world"]["units"]["shelf"]["live"].to_string();
+    let live = record(&attrs)["world"]["mirror"]["shelf"]["live"].to_string();
     assert!(live.contains(".Transparency") && live.contains(".Color") && !live.contains("@Text"), "{live}");
     dirty(&r);
     let t = std::time::Instant::now();
