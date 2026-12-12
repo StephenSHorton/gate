@@ -248,6 +248,8 @@ Each copy Studio holds about 3.7 GB of RAM in Edit and 4.5 GB in Play, about 1 G
 
 ## World edits
 
+**Terrain inside a declared box is not a live edit:** sculpt it in your copy and land it. Painted live, the next land of that box refuses, until `gate world adopt terrain:<box> --shared` takes it into git.
+
 **Outside units, the shared place's world still goes live**: make the change **live in the shared place** (its `studio_id`) under Coord claims, as before. Keep those edits as small and as few as you can:
 
 - **Generated content stays code:** builder code in git (`tools/*.luau`). Run it in your copy to try it and lint it, then in the shared place under a claim to land it. It checks `Coord.mayEdit` at the top, rebuilds only paths you hold, and is safe to re-run.

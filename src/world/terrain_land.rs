@@ -1062,3 +1062,52 @@ fn paste_all(c: &Ctx, items: &mut [Item], slots: &[Slot], out: &mut Outcome) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// A serve that gives its one request the answer `(code, body)`.
+    fn serve_once(code: u16, body: Value) -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+            loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).to_lowercase();
+                let whole = text.split_once("\r\n\r\n").is_some_and(|(h, b)| {
+                    let len = h.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+                    b.len() >= len
+                });
+                if n == 0 || whole {
+                    break;
+                }
+            }
+            let body = body.to_string();
+            let _ = write!(s, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        });
+        port
+    }
+
+    #[test]
+    fn older_serves_make_terrain_unavailable() {
+        // 1.5.0 refuses the request in these words; a serve from before terrain drops the
+        // request's `terrain` and runs a job without units, which reports nothing
+        let v150 = json!({"error": "terrain jobs run only in copies: terrain boxes reach the shared place through a later gate's land; until then terrain there is edited live under Coord claims"});
+        for (code, answer) in [(400, v150), (200, json!({"job": 7, "state": "done", "results": []}))] {
+            let port = serve_once(code, answer);
+            let b = crate::world::terrain::Range::parse("0_0_0").unwrap().boxes();
+            match job(port, 1, "read", json!({"boxes": []}), Value::Null, &b, true) {
+                Err(JobFail::Unavailable(e)) => {
+                    assert!(e.contains("older than this gate") && e.contains(super::super::NO_TERRAIN_LAND) && e.contains("start gate serve again"), "{e}")
+                }
+                Err(JobFail::Failed(e, ran)) => panic!("{code}: failed ({ran}): {e}"),
+                Ok(_) => panic!("{code}: ran"),
+            }
+        }
+    }
+}

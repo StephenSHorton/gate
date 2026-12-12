@@ -313,7 +313,7 @@ Terrain is one instance holding a voxel grid, so it isn't instance-shaped. It la
 This is the "shared" finding, adopted with world added. Today `refs/gate/landed/<placeId>` is local to one repo on one PC: PC B's land can revert what PC A just landed, silently.
 
 **Layer 1: the record in the place.**
-- `ServerStorage` attribute `GateLanded_<repoId>` (repoId = the repo's root commit sha, first 12 hex) = JSON `{sha, prev, branch, remote, userId, name, pc, card, landId, at, gate, world: {units, boxes}}`. As built (`src/record.rs`, `gate land` in `src/main.rs`): `{sha, prev, branch, by: {userId, machine}, at, gate, landId, project, roots, rootMounts, world: {units}}`, `world` only once a land has stamped a unit; no `remote`, `name`, `card` or `boxes`.
+- `ServerStorage` attribute `GateLanded_<repoId>` (repoId = the repo's root commit sha, first 12 hex) = JSON `{sha, prev, branch, remote, userId, name, pc, card, landId, at, gate, world: {units, boxes}}`. As built (`src/record.rs`, `gate land` in `src/main.rs`): `{sha, prev, branch, by: {userId, machine}, at, gate, landId, project, roots, rootMounts, world: {units, terrain: {boxes, slots}}}`, `world` only once a land has stamped a unit or terrain (section 6); no `remote`, `name`, `card` or `boxes`.
 - `at` is `workspace:GetServerTimeNow()`. PC clocks were seen about 4.3 s off server time.
 - The plugin writes it as the last op of a land, after every code and world op has reported back.
 - Before anything else, `gate land` reads it through the plugin: the recorded sha must be an ancestor of `main`'s tip.

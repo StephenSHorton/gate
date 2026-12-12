@@ -6192,22 +6192,28 @@ fn terrain_adopt_under_held_lease_waits() {
     assert_eq!((code, w.head("main")), (2, head.clone()), "{v}");
     assert!(v["error"].as_str().unwrap().contains("holds the lease") && v["error"].as_str().unwrap().contains("PC-B"), "{v}");
     assert_eq!(w.attrs.lock().unwrap()[&name], held, "another land's lease was touched");
-    // it waits, and adopts once the land is done: nothing captured or committed before
-    let released = Arc::new(AtomicBool::new(false));
-    std::thread::scope(|s| {
-        let done = released.clone();
-        let (attrs, name, repo, head) = (w.attrs.clone(), name.clone(), w.repo.clone(), head.clone());
-        s.spawn(move || {
-            std::thread::sleep(Duration::from_millis(2500));
-            assert_eq!(git(&repo, &["rev-parse", "main"]).trim(), head);
-            done.store(true, Ordering::SeqCst);
-            attrs.lock().unwrap().remove(&name);
-        });
-        let (code, v, text) = w.adopt(&["terrain:0_0_0"]);
-        assert!(released.load(Ordering::SeqCst), "it didn't wait: {v}");
-        assert_eq!((code, tbox(&v, "0_0_0")["state"].as_str()), (0, Some("adopted")), "{v}");
-        assert!(text.contains("waiting: a land into place 1 holds the lease"), "{text}");
-    });
+    // it waits, and adopts once the land is done (the test lets go only when it says it waits):
+    // nothing captured or committed before
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .args(["world", "adopt", "terrain:0_0_0", "--shared", "--json", "--port", &w.r.port.to_string()])
+        .current_dir(&w.repo)
+        .env("USERPROFILE", &w.r.home)
+        .env("HOME", &w.r.home)
+        .env("GATE_TIME_SCALE", scale().to_string())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufRead::lines(std::io::BufReader::new(child.stderr.take().unwrap()));
+    // a child that ends without waiting closes its stderr, so this can't hang
+    assert!(lines.by_ref().map_while(Result::ok).any(|l| l.contains("waiting: a land into place 1 holds the lease")), "it didn't wait");
+    assert_eq!(w.head("main"), head);
+    assert!(git(&w.repo, &["status", "--porcelain"]).trim().is_empty());
+    w.attrs.lock().unwrap().remove(&name);
+    let rest = std::thread::spawn(move || lines.map_while(Result::ok).collect::<Vec<_>>().join("\n"));
+    let out = child.wait_with_output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((out.status.code(), tbox(&v, "0_0_0")["state"].as_str()), (Some(0), Some("adopted")), "{v} {}", rest.join().unwrap());
     assert_ne!(w.head("main"), head);
     assert_eq!(tstamp(&w.attrs, "0_0_0")["sha"], w.head("main"));
 }
