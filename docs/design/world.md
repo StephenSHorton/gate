@@ -149,7 +149,9 @@ git can't merge the bytes, and gate won't write rbxm from Rust. The merge runs i
 3. The copy's plugin deserializes **ours** into the copy (replacing the unit there), then applies the op list "theirs vs base" with the same compare-and-swap ops a land uses.
 4. It serializes the result into `units/<id>.rbxm` and marks the file resolved.
 
-Clashes on one property are listed. The agent picks a side per property (`--ours`/`--theirs`, or `--take <GateId>.<prop>=theirs`) or rebuilds that bit with its builder script. Until `gate world merge` exists (build step W5), the rule is: take main's file, `gate world push`, and redo your change, which is cheap when the change is a builder script.
+Clashes on one property are listed. The agent picks a side per property (`--ours`/`--theirs`, or `--take <GateId>.<prop>=theirs`) or rebuilds that bit with its builder script.
+
+**Built (W5-merge, src/world/gitmerge.rs; tested with fakes, not yet run live):** as above, in the worktree's own copy (decision D1 (a)), refusing a copy with unpulled edits of the unit; clashes refuse until named (D2 (a)). Base, ours and theirs compare exactly (`merge::merge_exact`): no settle tolerance between git files. Steps 3 and 4 run as two copy apply jobs (ours whole when the copy doesn't hold it, then theirs' ops), then a pull and `git add`; no protocol change. Sidecars come from the merge base, `HEAD` and `MERGE_HEAD`. Contract: docs/agents.md "Unit file conflicts".
 
 ### 4.5 Claims become soft
 

@@ -13,6 +13,8 @@
 //! - `diff`: what changed between two trees, and the op plan that makes a copy's unit match a
 //!   file.
 //! - `cli`: `gate world ...`.
+//! - `gitmerge`: `gate world merge <unit>`: a git conflict on a unit file resolved in the copy
+//!   (design 4.4), with `merge`'s exact mode.
 //! - `merge`: the three-way merge a land plans per unit (base, ours, live; W4).
 //! - `land`: units landed into the shared place by `gate land` (W4a whole, W4 merged).
 //!
@@ -21,6 +23,7 @@
 pub mod cli;
 pub mod diff;
 pub mod files;
+pub mod gitmerge;
 pub mod ids;
 pub mod land;
 pub mod merge;

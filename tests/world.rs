@@ -4343,3 +4343,203 @@ fn a_land_of_models_warns_while_older_gates_can_land_here() {
     assert!(!warns(&v), "{v}");
     assert_eq!(attrs.lock().unwrap().get("GateMinGate").map(String::as_str), Some("1.1.0"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// gate world merge: a git conflict on a unit file, resolved in the copy
+
+type Edit = Box<dyn FnOnce(&mut Place)>;
+
+/// The plinth committed as the merge base, then branch `theirs` (its copy edit pulled and
+/// committed) and the starting branch with `ours` on top, then `git merge theirs`, which leaves
+/// the unit in conflict. The copy holds ours, as pulled.
+fn conflicted_plinth(name: &str, theirs: Edit, ours: Edit) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
+    let home = temp_home(name);
+    let (wt, project) = worktree(&home, "wt");
+    register(&Copies::new(&home.join(".gate")), "a", Some(&wt));
+    let r = start(&home, &project);
+    let place = Arc::new(Mutex::new(Place::new()));
+    build_plinth(&mut place.lock().unwrap());
+    let plugin = Plugin::run(&r.base, &connect(&r, "a", &["test", "world"]), place.clone());
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!(code, 0, "{v}");
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "base"]);
+    git(&wt, &["checkout", "-q", "-b", "theirs"]);
+    theirs(&mut place.lock().unwrap());
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "plinth"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    git(&wt, &["commit", "-qam", "theirs"]);
+    git(&wt, &["checkout", "-q", "-"]);
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "plinth"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pushed")), "{v}");
+    ours(&mut place.lock().unwrap());
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "plinth"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    git(&wt, &["commit", "-qam", "ours"]);
+    let out = std::process::Command::new("git").args(["merge", "-q", "--no-edit", "theirs"]).current_dir(&wt).output().unwrap();
+    assert!(!out.status.success(), "git merged the unit by itself: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(git(&wt, &["ls-files", "-u", "--", "world/units/plinth.rbxm"]).contains("plinth.rbxm"), "the unit isn't in conflict");
+    (wt, r, place, plugin)
+}
+
+fn move_top(y: f32) -> Edit {
+    Box::new(move |p: &mut Place| p.set("Workspace.Plinth.Top", "CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, y, 0.0), Matrix3::identity()))))
+}
+
+fn colour_base(c: [u8; 3]) -> Edit {
+    Box::new(move |p: &mut Place| p.set("Workspace.Plinth.Base", "Color", Variant::Color3uint8(Color3uint8::new(c[0], c[1], c[2]))))
+}
+
+fn unmerged(wt: &Path) -> bool {
+    !git(wt, &["ls-files", "-u", "--", "world/units/plinth.rbxm"]).trim().is_empty()
+}
+
+#[test]
+fn world_merge_two_branches_moving_different_parts_merge_without_a_person() {
+    let (wt, r, place, _p) = conflicted_plinth("merge-both", move_top(3.5), colour_base([10, 20, 30]));
+    // a dry run plans from git alone: theirs' move, nothing written
+    let before = place.lock().unwrap().unit_bytes("plinth");
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth", "--dry-run"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("planned")), "{v}");
+    assert!(v["ops"].to_string().contains(".CFrame") && !v["ops"].to_string().contains(".Color"), "{v}");
+    assert_eq!(place.lock().unwrap().unit_bytes("plinth"), before);
+    assert!(unmerged(&wt));
+    // an unpulled edit in the copy: refused, nothing written (D1)
+    place.lock().unwrap().set("Workspace.Plinth.Step", "Anchored", Variant::Bool(false));
+    let edited = place.lock().unwrap().unit_bytes("plinth");
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth"]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("editedInCopy")), "{v}");
+    assert!(v["changes"].to_string().contains("Anchored true -> false"), "{v}");
+    assert_eq!(place.lock().unwrap().unit_bytes("plinth"), edited);
+    assert!(unmerged(&wt));
+    // dropped (the worktree holds ours during the merge): then the merge runs
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "plinth", "--force"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pushed")), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(v["changes"].to_string().contains("Plinth.Top: CFrame moved 2 studs"), "{v}");
+    assert!(v["staged"].to_string().contains("units/plinth.rbxm"), "{v}");
+    // the copy, the worktree and the index hold Studio's bytes, both edits in them
+    let merged = place.lock().unwrap().unit_bytes("plinth");
+    assert_eq!(std::fs::read(wt.join("world/units/plinth.rbxm")).unwrap(), merged);
+    assert_eq!(git_bytes(&wt, &["cat-file", "blob", ":world/units/plinth.rbxm"]), merged);
+    assert!(!unmerged(&wt));
+    let dump = gate::world::cli::textconv(&wt.join("world/units/plinth.rbxm")).unwrap();
+    assert!(dump.contains("CFrame = pos (0, 3.5, 0) rot identity"), "{dump}");
+    assert!(dump.contains("Color = RGB(10, 20, 30)"), "{dump}");
+    // the next push plans nothing; the merge commits; a second merge has none to resolve
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "plinth", "--dry-run"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+    git(&wt, &["commit", "-q", "--no-edit"]);
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth"]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("no merge in progress"), "{v}");
+}
+
+#[test]
+fn world_merge_same_property_clash_lists_both_values_and_writes_nothing() {
+    let (wt, r, place, _p) = conflicted_plinth("merge-clash", colour_base([200, 0, 0]), colour_base([10, 20, 30]));
+    let before = place.lock().unwrap().unit_bytes("plinth");
+    let file = std::fs::read(wt.join("world/units/plinth.rbxm")).unwrap();
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth"]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    let c = &v["conflicts"].as_array().unwrap_or_else(|| panic!("no conflicts: {v}"))[0];
+    let gid = gid_at(&place, "Workspace.Plinth.Base");
+    assert_eq!((c["gid"].as_str(), c["prop"].as_str()), (Some(gid.as_str()), Some("Color")), "{v}");
+    assert_eq!((c["base"].as_str(), c["ours"].as_str(), c["theirs"].as_str()), (Some("RGB(120, 120, 120)"), Some("RGB(10, 20, 30)"), Some("RGB(200, 0, 0)")), "{v}");
+    assert_eq!(c["take"].as_str(), Some(format!("{gid}.Color").as_str()), "{v}");
+    // nothing written: the copy, the worktree's file and the conflict stay
+    assert_eq!(place.lock().unwrap().unit_bytes("plinth"), before);
+    assert_eq!(std::fs::read(wt.join("world/units/plinth.rbxm")).unwrap(), file);
+    assert!(unmerged(&wt));
+    // a copy that holds another version (here the merge base, pushed and so gate's own): ours
+    // goes in whole first, then --ours settles the clash as ours has it
+    std::fs::write(wt.join("world/units/plinth.rbxm"), git_bytes(&wt, &["cat-file", "blob", ":1:world/units/plinth.rbxm"])).unwrap();
+    let (code, v, _) = cli(&r, &wt, &["world", "push", "plinth"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pushed")), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth", "--ours"]);
+    assert_eq!((code, v["state"].as_str(), v["pushedOurs"].as_bool()), (0, Some("merged"), Some(true)), "{v}");
+    assert_eq!(v["resolved"][0]["took"].as_str(), Some("ours"), "{v}");
+    assert_eq!(prop_at(&place, "Workspace.Plinth.Base", "Color"), Some(Variant::Color3uint8(Color3uint8::new(10, 20, 30))));
+    assert_eq!(git_bytes(&wt, &["cat-file", "blob", ":world/units/plinth.rbxm"]), git_bytes(&wt, &["cat-file", "blob", "HEAD:world/units/plinth.rbxm"]));
+    assert!(!unmerged(&wt));
+}
+
+#[test]
+fn world_merge_take_theirs_resolves_one_clash() {
+    let theirs: Edit = Box::new(|p: &mut Place| {
+        colour_base([200, 0, 0])(p);
+        move_top(3.5)(p);
+    });
+    let (wt, r, place, _p) = conflicted_plinth("merge-take", theirs, colour_base([10, 20, 30]));
+    let gid = gid_at(&place, "Workspace.Plinth.Base");
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth", "--take", &format!("{gid}.Color=theirs")]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(v["conflicts"].is_null(), "{v}");
+    assert_eq!(v["warnings"].as_array().map(Vec::len), Some(0), "{v}");
+    assert_eq!((v["resolved"][0]["took"].as_str(), v["resolved"][0]["prop"].as_str()), (Some("theirs"), Some("Color")), "{v}");
+    // theirs' colour (the one named) and theirs' move (no clash) both in
+    assert_eq!(prop_at(&place, "Workspace.Plinth.Base", "Color"), Some(Variant::Color3uint8(Color3uint8::new(200, 0, 0))));
+    let dump = gate::world::cli::textconv(&wt.join("world/units/plinth.rbxm")).unwrap();
+    assert!(dump.contains("CFrame = pos (0, 3.5, 0) rot identity") && dump.contains("Color = RGB(200, 0, 0)"), "{dump}");
+    assert_eq!(git_bytes(&wt, &["cat-file", "blob", ":world/units/plinth.rbxm"]), place.lock().unwrap().unit_bytes("plinth"));
+    assert!(!unmerged(&wt));
+}
+
+#[test]
+fn world_merge_exact_mode_keeps_sub_tolerance_edit() {
+    // ours nudged Top 1e-4 studs (under Studio's settle tolerance), theirs moved it 2 studs: a
+    // land's settled compare would overwrite the nudge; git's three files compare exactly
+    let (wt, r, place, _p) = conflicted_plinth("merge-exact", move_top(3.5), move_top(1.5001));
+    let gid = gid_at(&place, "Workspace.Plinth.Top");
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth"]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    let c = &v["conflicts"][0];
+    assert_eq!((c["gid"].as_str(), c["prop"].as_str()), (Some(gid.as_str()), Some("CFrame")), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth", "--take", &format!("{gid}.CFrame=ours")]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("merged")), "{v}");
+    assert_eq!(prop_at(&place, "Workspace.Plinth.Top", "CFrame"), Some(Variant::CFrame(CFrame::new(Vector3::new(0.0, 1.5001, 0.0), Matrix3::identity()))));
+    assert!(!unmerged(&wt));
+}
+
+#[test]
+fn world_merge_a_part_written_apply_puts_ours_back_so_the_rerun_merges() {
+    let (wt, r, place, _p) = conflicted_plinth("merge-partial", move_top(3.5), colour_base([10, 20, 30]));
+    let ours = place.lock().unwrap().unit_bytes("plinth");
+    // theirs' ops are written, then the plugin's second half fails: no stamp for that write
+    place.lock().unwrap().fail_finish = true;
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth"]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("notApplied")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate put ours back in copy"), "{v}");
+    assert_eq!(place.lock().unwrap().unit_bytes("plinth"), ours, "ours is back in the copy");
+    assert!(unmerged(&wt));
+    // so the rerun finds the copy holding ours (not editedInCopy) and merges
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(!unmerged(&wt));
+}
+
+#[test]
+fn world_merge_stages_theirs_child_order() {
+    // theirs put Base after Step and recoloured it; ours recoloured it too and --ours keeps
+    // ours' colour, so theirs' reorder is all the merge changes
+    let theirs: Edit = Box::new(|p: &mut Place| {
+        colour_base([200, 0, 0])(p);
+        let (b, m) = (p.at("Workspace.Plinth.Base"), p.at("Workspace.Plinth"));
+        p.dom.transfer_within(b, m);
+    });
+    let (wt, r, place, _p) = conflicted_plinth("merge-order", theirs, colour_base([10, 20, 30]));
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth", "--ours"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(!v["warnings"].to_string().contains("in another order"), "{v}");
+    {
+        let p = place.lock().unwrap();
+        let kids: Vec<String> = p.dom.get_by_ref(p.at("Workspace.Plinth")).unwrap().children().iter().map(|c| p.dom.get_by_ref(*c).unwrap().name.clone()).collect();
+        assert_eq!(kids, ["Top", "Step", "Base"], "{v}");
+    }
+    let merged = place.lock().unwrap().unit_bytes("plinth");
+    assert_eq!(std::fs::read(wt.join("world/units/plinth.rbxm")).unwrap(), merged);
+    assert_eq!(git_bytes(&wt, &["cat-file", "blob", ":world/units/plinth.rbxm"]), merged);
+    assert_ne!(merged, git_bytes(&wt, &["cat-file", "blob", "HEAD:world/units/plinth.rbxm"]), "theirs' order is staged");
+    assert!(!unmerged(&wt));
+}

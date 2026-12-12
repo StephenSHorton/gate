@@ -179,7 +179,7 @@ fn world_of(ctx: &Ctx) -> Result<(World, Vec<UnitDecl>), String> {
 }
 
 /// The declared units named (all when none are).
-fn pick(units: &[UnitDecl], ids: &[String]) -> Result<Vec<UnitDecl>, String> {
+pub(super) fn pick(units: &[UnitDecl], ids: &[String]) -> Result<Vec<UnitDecl>, String> {
     if ids.is_empty() {
         if units.is_empty() {
             return Err("the world declares no units yet: `gate world add <path>` (e.g. Workspace.Map.Harbor) first".into());
@@ -202,7 +202,7 @@ fn read_tree(path: &Path) -> Result<Option<(Vec<u8>, Tree)>, String> {
     }
 }
 
-fn texts(list: &[Value]) -> Vec<String> {
+pub(super) fn texts(list: &[Value]) -> Vec<String> {
     list.iter().filter_map(|c| c["text"].as_str().map(String::from)).collect()
 }
 
@@ -314,19 +314,32 @@ pub(crate) fn unmapped_scripts_warning(id: &str, scripts: &[UnitScript]) -> Opti
 /// A unit holding a script the project also delivers as code is refused (nothing of it is
 /// written); scripts the project doesn't deliver are warned about ([`unit_scripts`]).
 fn pull_units(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool) -> Result<(Vec<Value>, Vec<String>), String> {
+    pull_copy(port, copy, world, decls, picked, adopt, true)
+}
+
+/// [`pull_units`] (scripts checked too) that writes a copy whose only difference from the file
+/// is child order: for `gate world merge`, whose order ops put theirs' order there on purpose.
+pub(super) fn pull_units_with_order(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl]) -> Result<(Vec<Value>, Vec<String>), String> {
+    pull_copy(port, copy, world, decls, picked, false, false)
+}
+
+/// [`pull_from`] a copy, with the project's scripts to check the units against.
+fn pull_copy(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool, keep_order: bool) -> Result<(Vec<Value>, Vec<String>), String> {
     let (code, mut warnings) = match crate::project::load(&world.project) {
         Ok(d) => (Some(d), vec![]),
         Err(e) => (None, vec![format!("the project didn't read ({e}), so scripts in units weren't checked against the code it delivers; fix it and pull again")]),
     };
-    let (out, w) = pull_from(port, &json!({"copy": copy, "kind": "pull"}), &format!("copy {copy}"), world, decls, picked, adopt, code.as_ref())?;
+    let (out, w) = pull_from(port, &json!({"copy": copy, "kind": "pull"}), &format!("copy {copy}"), world, decls, picked, adopt, keep_order, code.as_ref())?;
     warnings.extend(w);
     Ok((out, warnings))
 }
 
 /// [`pull_units`] from `target` (`{copy, kind}`, or `{place, shared: true, kind: "adopt"}`),
-/// named `label` in messages. `code`: the project, to check scripts in units against.
+/// named `label` in messages. `keep_order`: a copy that only holds children in another order
+/// keeps the file as it is (see `order_only`). `code`: the project, to check scripts in units
+/// against.
 #[allow(clippy::too_many_arguments)]
-fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool, code: Option<&crate::project::Desired>) -> Result<(Vec<Value>, Vec<String>), String> {
+fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool, keep_order: bool, code: Option<&crate::project::Desired>) -> Result<(Vec<Value>, Vec<String>), String> {
     let mut bases = serde_json::Map::new();
     for u in picked {
         if let Some((_, t)) = read_tree(&world.unit_file(&u.id))? {
@@ -423,7 +436,7 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         // a copy that only holds some children in another order than the file (a land's replace
         // or insert put them last in the place the copy came from): the file keeps its order,
         // which gate world push puts back. Only from a copy: an adopt writes what the place holds.
-        let order_only = !same && old.is_some() && target["kind"] == "pull" && !changed.is_empty() && changed.iter().all(|c| c["kind"] == "order");
+        let order_only = keep_order && !same && old.is_some() && target["kind"] == "pull" && !changed.is_empty() && changed.iter().all(|c| c["kind"] == "order");
         if order_only {
             let parents: Vec<&str> = changed.iter().filter_map(|c| c["path"].as_str()).collect();
             warnings.push(format!(
@@ -598,7 +611,7 @@ pub fn adopt_shared(ctx: &Ctx, place: u64, id: &str) -> Result<(Value, Vec<Strin
 {}", world.dir.display(), dirty.trim_end()));
     }
     let target = json!({"place": place, "shared": true, "kind": "adopt", "gate": env!("CARGO_PKG_VERSION")});
-    let (mut units, mut warnings) = pull_from(ctx.port, &target, &format!("place {place}"), &world, &mut decls, &picked, true, None)?;
+    let (mut units, mut warnings) = pull_from(ctx.port, &target, &format!("place {place}"), &world, &mut decls, &picked, true, true, None)?;
     let mut u = units.remove(0);
     if u["state"] == "pulled" || u["state"] == "unchanged" {
         let file = world.unit_file(id);
@@ -683,15 +696,15 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>, owned: 
 // ---------------------------------------------------------------------------------------------
 // reading the copy
 
-struct Live {
-    found: bool,
-    bytes: Option<Vec<u8>>,
-    fp: Option<String>,
-    stamp: Option<String>,
-    why: Option<String>,
+pub(super) struct Live {
+    pub found: bool,
+    pub bytes: Option<Vec<u8>>,
+    pub fp: Option<String>,
+    pub stamp: Option<String>,
+    pub why: Option<String>,
 }
 
-fn read_live(port: u16, copy: &str, picked: &[UnitDecl]) -> Result<Vec<(UnitDecl, Live)>, String> {
+pub(super) fn read_live(port: u16, copy: &str, picked: &[UnitDecl]) -> Result<Vec<(UnitDecl, Live)>, String> {
     let spec: Vec<Value> = picked.iter().map(|u| json!({"id": u.id, "path": u.path})).collect();
     let report = run_job(port, &json!({"copy": copy, "kind": "read", "units": spec}))?;
     let job = report["job"].as_u64().unwrap_or(0);
