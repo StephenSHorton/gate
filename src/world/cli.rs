@@ -83,6 +83,18 @@ pub(crate) fn run_job(port: u16, body: &Value) -> Result<Value, JobError> {
     wait_job(port, body, queued).map_err(|error| JobError { error, may_have_run: true })
 }
 
+/// [`run_job`] for a job whose serve must say `mark: true` when it queues it (a field an older
+/// serve would ignore); `older` is the refusal when it doesn't, and nothing was run then only if
+/// the job was refused, so callers send such a job first and harmlessly (a read).
+pub(crate) fn run_job_marked(port: u16, body: &Value, mark: &str, older: &str) -> Result<Value, JobError> {
+    let queued = queue_job(port, body)?;
+    if queued[mark] != true {
+        let _ = wait_job(port, body, queued);
+        return Err(JobError { error: older.to_string(), may_have_run: true });
+    }
+    wait_job(port, body, queued).map_err(|error| JobError { error, may_have_run: true })
+}
+
 /// This run's token on its copy jobs (`hold`): serve keeps the copy in this command from one of
 /// its jobs to the next, so `gate test --copy` can't start in between (see [`release_holds`]).
 fn hold_token() -> &'static str {

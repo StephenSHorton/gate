@@ -7316,6 +7316,13 @@ fn copy_refresh_paths_refuses_a_unit_edited_in_the_copy_unless_force() {
     let (code, v, _) = l.refresh(&["--paths", "shelf", "--force"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("refreshed")), "{v}");
     assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    // never pulled or pushed in the copy (no stamp): an edit is what differs from the worktree's file
+    l.copy.lock().unwrap().stamps.clear();
+    l.copy.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(8, 8, 8)));
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(40, 50, 60)));
+    let (code, v, _) = l.refresh(&["--paths", "shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "an unstamped copy edit was replaced: {v}");
+    assert_eq!(sign_color(&l.copy), Variant::Color3uint8(Color3uint8::new(8, 8, 8)));
 }
 
 #[test]

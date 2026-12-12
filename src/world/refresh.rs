@@ -12,15 +12,19 @@
 //!    copy's plugin lacks [`REFRESH_PATHS_FEATURE`], or while the copy plays, as plain refresh
 //!    does) reads the declared units: a unit edited in the copy since its last pull or push
 //!    (its fingerprint isn't its stamp) is refused unless `--force`, as `gate world push`
-//!    refuses. A subtree that isn't a unit has no stamp: hand edits there can't be told and are
-//!    replaced.
+//!    refuses; one with no stamp (never pulled or pushed in this copy) counts as edited when it
+//!    isn't the worktree's file. A subtree that isn't a unit, or a unit this copy holds unmarked,
+//!    has no stamp: hand edits there can't be told and are replaced. Serve must echo `refresh`
+//!    on this first job (an older serve ignores it): else refused before the shared read.
 //! 3. **The source** is the shared place as its Studio holds it now ([`super::live::read_shared`],
 //!    one small read per item, every item `byPath`, under [`super::live::BUDGET`]: the person's
 //!    Studio serializes it unasked). No shared Studio connected (or one whose plugin lacks
 //!    `liveRead`) refuses the whole command with serve's words. There is no fallback to the
 //!    cloud base: nothing in gate cuts a subtree out of an `.rbxl`, and plain `gate copy refresh`
 //!    already takes the whole newest save. An item the shared place doesn't hold is refused,
-//!    never deleted from the copy; one over the budget is refused.
+//!    never deleted from the copy; one over the budget is refused. Items are read by path, so a
+//!    unit the shared place moved or renamed reads as missing there. `Workspace.Terrain` is
+//!    refused up front (one instance that would serialize whole).
 //! 4. **The swap.** One copy `apply` job: per item `{refresh, byPath?, expectFp?, refs, joints}`
 //!    plus the shared bytes. The plugin replaces the marked unit (or, `byPath`, the instance at
 //!    the path, marked or not) whole, or inserts it at the path, points its joints and outside
@@ -32,7 +36,7 @@
 //! The worktree's files aren't touched: after a refreshed unit the copy is ahead of its file
 //! (`gate world pull <unit>` takes it into the worktree; a `gate world push` puts the file back).
 
-use super::cli::{apply_job, exit_of, fetch_blob, result_for, results, run_job, same_unit, texts, units_text, Out, Work, SCRIPT_CLASSES};
+use super::cli::{apply_job, exit_of, fetch_blob, result_for, results, run_job_marked, same_unit, texts, units_text, Out, Work, SCRIPT_CLASSES};
 use super::diff::changes;
 use super::files::{overlapping, split_path, UnitDecl, World};
 use super::live::{read_shared, LiveSpec, LiveUnit, BUDGET};
@@ -85,6 +89,9 @@ fn items(raw: &[String], decls: &[UnitDecl], code: Option<&crate::project::Desir
             Item { key: d.id.clone(), path: d.path.clone(), unit: true }
         } else {
             split_path(name).map_err(|e| (1, e))?;
+            if under(name, "Workspace.Terrain") {
+                return Err((2, format!("{name}: terrain isn't refreshed by path (serializing it would freeze the shared Studio, and terrain moves in 128-stud boxes): after the next autosave plain gate copy refresh takes it; nothing was changed")));
+            }
             if let Some(d) = decls.iter().find(|d| d.path == *name) {
                 Item { key: d.id.clone(), path: d.path.clone(), unit: true }
             } else if let Some(d) = overlapping(decls, name, None) {
@@ -129,7 +136,8 @@ struct InCopy {
 /// The copy read: the declared units (none: only the feature and play checks run).
 fn read_copy(port: u16, copy: &str, units: &[&Item]) -> Result<Vec<InCopy>, String> {
     let spec: Vec<Value> = units.iter().map(|u| json!({"id": u.key, "path": u.path})).collect();
-    let report = run_job(port, &json!({"copy": copy, "refresh": true, "kind": "read", "units": spec}))?;
+    let older = format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't refresh copies by path: stop it and start gate serve again with this gate (then gate plugin install, and restart the copy's Studio); nothing was changed");
+    let report = run_job_marked(port, &json!({"copy": copy, "refresh": true, "kind": "read", "units": spec}), "refresh", &older)?;
     let job = report["job"].as_u64().unwrap_or(0);
     let rs = results(&report);
     let mut out = vec![];
@@ -221,9 +229,6 @@ pub fn refresh_paths(a: &Ask) -> Out {
                     continue;
                 }
             };
-            if found.path != item.path {
-                warnings.push(format!("{label}: the shared place holds it at {}, not {}", found.path, item.path));
-            }
             let mut spec = json!({"id": item.key, "path": item.path, "refresh": true, "refs": found.refs, "joints": found.joints});
             if item.unit {
                 let k = declared.iter().position(|d| d.key == item.key).unwrap_or(0);
@@ -235,19 +240,26 @@ pub fn refresh_paths(a: &Ask) -> Out {
                         units.push(u);
                         continue;
                     }
-                    if let (Some(fp), Some(stamp)) = (&c.fp, &c.stamp) {
-                        if fp != stamp && !a.force {
-                            if let (Ok(lt), Ok(st)) = (Tree::read(&now), Tree::read(&found.bytes)) {
-                                u["changes"] = json!(texts(&changes(&st.pruned(), &lt.pruned())));
-                            }
-                            u["state"] = json!("refused");
-                            u["error"] = json!(format!(
-                                "{label} was edited in copy {} since its last pull or push; the refresh would replace those edits. Pull them first (gate world pull {label}), or --force to replace them",
-                                a.copy
-                            ));
-                            units.push(u);
-                            continue;
+                    // edited in the copy: its fingerprint isn't its stamp, or (never pulled or pushed
+                    // in this copy, so no stamp) it isn't the worktree's file
+                    let edited = match (&c.fp, &c.stamp) {
+                        (Some(fp), Some(stamp)) => fp != stamp,
+                        _ => match &world {
+                            Some(Ok(w)) => std::fs::read(w.unit_file(&item.key)).is_ok_and(|file| !same_unit(&now, &file)),
+                            _ => false,
+                        },
+                    };
+                    if edited && !a.force {
+                        if let (Ok(lt), Ok(st)) = (Tree::read(&now), Tree::read(&found.bytes)) {
+                            u["changes"] = json!(texts(&changes(&st.pruned(), &lt.pruned())));
                         }
+                        u["state"] = json!("refused");
+                        u["error"] = json!(format!(
+                            "{label} was edited in copy {} since its last pull or push (or, never pulled there, isn't your worktree's file); the refresh would replace those edits. Pull them first (gate world pull {label}), or --force to replace them",
+                            a.copy
+                        ));
+                        units.push(u);
+                        continue;
                     }
                     spec["expectFp"] = json!(c.fp);
                 } else {
@@ -364,5 +376,7 @@ mod tests {
         let e = items(&["Workspace.Dock,Workspace.Dock.Crate".into()], &decls, None, "units.json").unwrap_err();
         assert!(e.0 == 2 && e.1.contains("overlap"), "{e:?}");
         assert_eq!(items(&[",".into()], &decls, None, "units.json").unwrap_err().0, 1);
+        let e = items(&["Workspace.Terrain".into()], &decls, None, "units.json").unwrap_err();
+        assert!(e.0 == 2 && e.1.contains("terrain"), "{e:?}");
     }
 }
