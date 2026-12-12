@@ -30,15 +30,16 @@ pub fn derived_root(parent_class: &str, class: &str) -> bool {
     DERIVED.iter().any(|(p, c)| *p == parent_class && *c == class)
 }
 
-/// Properties of a `Model` (and its subclasses) the engine keeps for itself: the mesh it draws a
-/// far model with, and where that mesh is. No plugin can read or set them, `ModelMeshCFrame` adds
-/// up every `PivotTo` the model ever had, and the rest is rebuilt from the parts, so they are no
-/// one's edit: merges, plans and change lists leave them out. [`Tree::fingerprint`] (which lands
-/// stamp) keeps them; [`Tree::same_content`] doesn't.
-pub const CACHES: &[&str] = &["ModelMeshCFrame", "ModelMeshData", "ModelMeshSize", "SlimHash", "SlimNormalizationData"];
+/// Properties the engine keeps for itself, which no person or plugin can read or set. Of a `Model`
+/// (and its subclasses): the mesh it draws a far model with, and where that mesh is
+/// (`ModelMeshCFrame` adds up every `PivotTo` the model ever had, the rest is rebuilt from the
+/// parts). Of a union (`PartOperation` and its subclasses): `OffCentered`, which Studio computes
+/// again when it opens a place. So they are no one's edit: merges, plans and change lists leave
+/// them out. [`Tree::fingerprint`] (which lands stamp) keeps them; [`Tree::same_content`] doesn't.
+pub const CACHES: &[&str] = &["ModelMeshCFrame", "ModelMeshData", "ModelMeshSize", "OffCentered", "SlimHash", "SlimNormalizationData"];
 
-/// Whether a property is one of the engine's [`CACHES`] (no other class has properties of these
-/// names).
+/// Whether a property is one of the engine's [`CACHES`] (no class but those named there has
+/// properties of these names).
 pub fn is_cache(prop: &str) -> bool {
     CACHES.contains(&prop)
 }
@@ -609,6 +610,32 @@ pub(crate) mod tests {
         // a real edit still shows
         let d = Tree::read(&unit_with(3, 0.0, 8.0, true)).unwrap();
         assert_ne!(a.fingerprint(), d.fingerprint());
+    }
+
+    /// `OffCentered` of a union (seen live 2026-12-12: an untouched copy read it false where the
+    /// file says true) is the engine's: no change anywhere, but in the fingerprint a land stamps.
+    #[test]
+    fn a_unions_off_centered_is_no_change() {
+        // only unions have a property of that name, and no plugin can read or write it
+        let holders: Vec<&str> = db().classes.values().filter(|c| c.properties.contains_key("OffCentered")).map(|c| c.name).collect();
+        assert_eq!(holders, ["PartOperation"]);
+        assert_eq!(crate::world::value::settable("UnionOperation", "OffCentered"), None);
+        let unit = |off: bool, locked: bool| {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let id = |g: &str| Variant::Attributes(Attributes::new().with("GateId", Variant::String(g.into())));
+            let root = dom.insert(dom.root_ref(), InstanceBuilder::new("Model").with_name("Hut").with_property("Attributes", id("h")));
+            dom.insert(root, InstanceBuilder::new("UnionOperation").with_name("Arch").with_property("Attributes", id("a")).with_property("OffCentered", off).with_property("Locked", locked));
+            let mut b = vec![];
+            rbx_binary::to_writer(&mut b, &dom, &[root]).unwrap();
+            Tree::read(&b).unwrap()
+        };
+        let (file, copy) = (unit(true, false), unit(false, false));
+        assert_eq!((file.nodes[1].props.get("OffCentered"), copy.nodes[1].props.get("OffCentered")), (Some(&Variant::Bool(true)), Some(&Variant::Bool(false))));
+        assert_ne!(file.fingerprint(), copy.fingerprint(), "what older gates stamped still matches");
+        assert!(changes(&file.pruned(), &copy.pruned()).is_empty(), "{:?}", changes(&file.pruned(), &copy.pruned()));
+        assert!(file.same_content(&copy) && file.same_content_any_order(&copy) && file.content_fp() == copy.content_fp());
+        assert_eq!(crate::world::diff::plan(&copy.pruned(), &file.pruned()), Default::default());
+        assert_eq!(changes(&file.pruned(), &unit(false, true).pruned()).len(), 1, "a real change still shows");
     }
 
     #[test]

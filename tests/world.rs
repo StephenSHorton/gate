@@ -3992,6 +3992,42 @@ fn a_pull_whose_only_change_is_child_order_keeps_the_file() {
     assert!(!v["warnings"].to_string().contains("in another order"), "{v}");
 }
 
+/// A fresh copy lists children in another order by itself (Studio reorders a Team Create place's
+/// once it was saved or opened again), and nobody touched the unit: clean, the parents named.
+#[test]
+fn status_says_clean_when_only_the_child_order_differs() {
+    let home = temp_home("status-order");
+    let (repo, r, copy, _pa) = pulled_crate(&home);
+    let status = || {
+        let (code, v, _) = cli(&r, &repo, &["world", "status", "crate"]);
+        assert_eq!(code, 0, "{v}");
+        v
+    };
+    let v = status();
+    assert_eq!((state_of(&v, "crate"), &units(&v)[0]["reordered"]), ("clean".into(), &Value::Null), "{v}");
+    box_last(&copy);
+    let v = status();
+    assert_eq!((state_of(&v, "crate"), &units(&v)[0]["reordered"], &units(&v)[0]["changes"]), ("clean".into(), &json!(["Crate"]), &Value::Null), "{v}");
+    // a duplicate made in the copy has the same GateId, so in words only the order differs
+    let dup = {
+        let mut p = copy.lock().unwrap();
+        let (lid, crate_) = (p.at("Workspace.Crate.Lid"), p.at("Workspace.Crate"));
+        let i = p.dom.get_by_ref(lid).unwrap();
+        let (class, name, props) = (i.class, i.name.clone(), i.properties.clone());
+        let d = p.dom.insert(crate_, InstanceBuilder::new(class).with_name(name));
+        p.dom.get_by_ref_mut(d).unwrap().properties = props;
+        d
+    };
+    let v = status();
+    assert_eq!((state_of(&v, "crate"), &units(&v)[0]["reordered"]), ("editedInCopy".into(), &Value::Null), "{v}");
+    copy.lock().unwrap().dom.destroy(dup);
+    // and a real change beside the order is an edit
+    copy.lock().unwrap().set("Workspace.Crate.Lid", "Anchored", Variant::Bool(false));
+    let v = status();
+    assert_eq!((state_of(&v, "crate"), &units(&v)[0]["reordered"]), ("editedInCopy".into(), &Value::Null), "{v}");
+    assert!(units(&v)[0]["changes"].to_string().contains("Crate.Lid: Anchored"), "{v}");
+}
+
 #[test]
 fn a_pull_with_order_and_a_real_change_writes_the_file() {
     let home = temp_home("pull-order-change");

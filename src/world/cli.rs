@@ -515,6 +515,7 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
     let mut warnings = vec![];
     // nothing is written until every unit has read: a failed pull leaves the worktree as it was
     let mut writes: Vec<PullWrite> = vec![];
+    let mut reordered: Vec<(String, Vec<String>)> = vec![];
     for u in picked {
         let file = world.unit_file(&u.id);
         let Some(r) = result_for(&rs, &u.id) else {
@@ -603,16 +604,12 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         // a copy that only holds some children in another order than the file (a land's replace
         // or insert put them last in the place the copy came from): the file keeps its order,
         // which gate world push puts back. Only from a copy: an adopt writes what the place holds.
-        let order_only = keep_order && !same && old.is_some() && target["kind"] == "pull" && !changed.is_empty() && changed.iter().all(|c| c["kind"] == "order");
-        if order_only {
-            let parents: Vec<&str> = changed.iter().filter_map(|c| c["path"].as_str()).collect();
-            warnings.push(format!(
-                "{}: the copy holds {}'s children in another order than the file; the file keeps its order (gate world push puts it back)",
-                u.id,
-                parents.join(", ")
-            ));
-        }
-        let same = same || order_only;
+        let parents = match &old {
+            Some((_, t)) if keep_order && !same && target["kind"] == "pull" => order_only(t, &tree),
+            _ => None,
+        };
+        let same = same || parents.is_some();
+        reordered.extend(parents.map(|p| (u.id.clone(), p)));
         // references to outside the unit came out nil in the bytes: the plugin listed them
         let refs: Vec<OutRef> = match r.get("refs") {
             Some(list) => serde_json::from_value(list.clone()).map_err(|e| format!("the plugin's references for {} didn't read ({e}); run gate plugin install", u.id))?,
@@ -657,6 +654,7 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
             "instances": tree.nodes.len(), "idsSet": r["idsSet"], "changes": texts(&changed).into_iter().chain(side).collect::<Vec<_>>(), "refs": refs, "joints": joints, "derived": tree.derived_count(),
         }));
     }
+    warnings.extend(order_warning(&reordered));
     if out.iter().any(|u| u["state"] == "failed") {
         for u in out.iter_mut().filter(|u| matches!(u["state"].as_str(), Some("pulled" | "unchanged"))) {
             u["state"] = json!("notWritten");
@@ -739,6 +737,36 @@ pub(super) fn sidecar_changes(old: (&[OutRef], &[super::files::Joint]), new: (&[
         }
     }
     out
+}
+
+/// The instances whose children the copy lists in another order than the file, when that is all
+/// that differs (Studio lists a Team Create place's children in another order once it was saved or
+/// opened again, so it is rarely anyone's edit). `None`: nothing differs, or something else does
+/// too; a duplicate with its source's `GateId`, which `changes` can't tell apart, as well.
+fn order_only(file: &Tree, copy: &Tree) -> Option<Vec<String>> {
+    let c = changes(&file.pruned(), &copy.pruned());
+    let only = !c.is_empty() && c.iter().all(|x| x["kind"] == "order") && file.same_content_any_order(copy);
+    only.then(|| c.iter().filter_map(|x| x["path"].as_str().map(String::from)).collect())
+}
+
+/// The first few of `parents`, and how many more.
+fn parents_words(parents: &[String]) -> String {
+    let more = if parents.len() > 3 { format!(" and {} more", parents.len() - 3) } else { String::new() };
+    format!("{}{more}", parents.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+}
+
+/// A pull's one warning about the units (`(id, parents)`) whose file it left alone because only
+/// the order of children differs; `None` when there are none.
+fn order_warning(units: &[(String, Vec<String>)]) -> Option<String> {
+    match units {
+        [] => None,
+        [(id, parents)] => Some(format!("{id}: the copy holds {}'s children in another order than the file; the file keeps its order (gate world push puts it back)", parents_words(parents))),
+        many => Some(format!(
+            "the copy holds children in another order than the file in {} units, under: {}; the files keep their order (gate world push puts it back)",
+            many.len(),
+            many.iter().map(|(id, parents)| format!("{id} ({})", parents_words(parents))).collect::<Vec<_>>().join(", ")
+        )),
+    }
 }
 
 /// What a pull writes for one unit once every unit has read.
@@ -1428,6 +1456,9 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
                     v["copy"] = json!({"bytes": l.bytes.as_ref().map(Vec::len), "hash": lt.hash, "instances": lt.nodes.len()});
                     if lt.hash == ft.hash || lt.same_content(ft) {
                         "clean"
+                    } else if let Some(parents) = order_only(ft, &lt) {
+                        v["reordered"] = json!(parents);
+                        "clean"
                     } else {
                         v["changes"] = json!(texts(&changes(&ft.pruned(), &lt.pruned())));
                         match (&l.fp, &l.stamp) {
@@ -1442,7 +1473,7 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
             units.push(v);
         }
         let words = |s: &str| match s {
-            "clean" => "clean: the copy holds the file's bytes",
+            "clean" => "clean: the copy holds what the file holds",
             "ahead" => "the file changed (merge, checkout) and the copy didn't: gate world push",
             "editedInCopy" => "edited in the copy since the last pull or push: gate world pull",
             "differs" => "the copy and the file differ: pull what you built, or push the file",
@@ -1457,6 +1488,9 @@ pub fn status(ctx: &Ctx, ids: &[String]) -> Out {
             text.push_str(&format!("{} ({}{owned}): {}\n", u["id"].as_str().unwrap_or("?"), u["path"].as_str().unwrap_or("?"), words(u["state"].as_str().unwrap_or(""))));
             for r in u["refs"].as_array().into_iter().flatten() {
                 text.push_str(&format!("  ref {}.{} -> {}\n", r["instance"].as_str().unwrap_or("?"), r["property"].as_str().unwrap_or("?"), r["target"].as_str().unwrap_or("?")));
+            }
+            if let Ok(parents) = serde_json::from_value::<Vec<String>>(u["reordered"].clone()) {
+                text.push_str(&format!("  (but for the order of children under {}: Studio changes that by itself, nothing to do)\n", parents_words(&parents)));
             }
             if let Some(e) = u["error"].as_str() {
                 text.push_str(&format!("  {e}\n"));
@@ -1814,6 +1848,17 @@ mod tests {
         assert!(shared.contains("made in the shared place's Studio") && shared.contains("Object MeshContent at Hut.Roof") && !shared.contains("Run gate world assets"), "{shared}");
         let adopt = unuploaded_words("hut", &list, true, true);
         assert!(adopt.contains("an adopt would write them empty") && adopt.contains("nothing was committed or stamped"), "{adopt}");
+    }
+
+    /// However many units only differ in the order of children, a pull says so in one line.
+    #[test]
+    fn a_pulls_order_warning_is_one_line() {
+        let unit = |id: &str, parents: &[&str]| (id.to_string(), parents.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        assert_eq!(order_warning(&[]), None);
+        let one = order_warning(&[unit("hut", &["Hut"])]).unwrap();
+        assert!(one.starts_with("hut: the copy holds Hut's children in another order than the file; the file keeps its order"), "{one}");
+        let many = order_warning(&[unit("hut", &["Hut"]), unit("barn", &["Barn", "Barn.A", "Barn.B", "Barn.C", "Barn.D"])]).unwrap();
+        assert!(many.contains("in 2 units, under: hut (Hut), barn (Barn, Barn.A, Barn.B and 2 more); the files keep their order") && !many.contains('\n'), "{many}");
     }
 
     /// `gate world assets`'s creator: the flag, else the project's, else the place's owner from the
