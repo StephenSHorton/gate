@@ -8369,6 +8369,51 @@ fn world_assets_uploads_and_writes_assets_json() {
     assert_eq!(copy.lock().unwrap().asset_calls.len(), 1);
 }
 
+/// An upload can't be undone, so `--dry-run` says first what would go up and as whom, and
+/// nothing is uploaded, swapped, stamped or written.
+#[test]
+fn world_assets_dry_run_lists_uploads_and_writes_nothing() {
+    let home = temp_home("assets-dry");
+    let (repo, r, copy, _pa) = many_meshes_hut(&home, 2);
+    copy.lock().unwrap().fail_swaps.insert("Hut.M1".into());
+    let before = git(&repo, &["status", "--porcelain", "-uall"]);
+    let (dom, stamps) = {
+        let p = copy.lock().unwrap();
+        (serialize(&p.dom, p.at("Workspace.Hut")), p.stamps.clone())
+    };
+    let dry = |args: &[&str]| cli(&r, &repo, &[&["world", "assets", "--dry-run"], args].concat());
+    let (code, v, _) = dry(&["hut"]);
+    assert_eq!((code, v["dryRun"].as_bool(), v["creator"].clone(), v["creatorFrom"].as_str(), v["wouldUpload"].as_u64()), (0, Some(true), json!({"group": 5}), Some("project"), Some(3)), "{v}");
+    assert_eq!(units(&v)[0]["state"], "planned", "{v}");
+    assert_eq!(units(&v)[0]["uploads"][0], json!({"path": "Hut.Roof", "class": "MeshPart", "property": "MeshContent", "type": "Mesh", "kind": "Object"}), "{v}");
+    // the flag wins here too
+    let (code, v, _) = dry(&["--user", "8"]);
+    assert_eq!((code, v["creator"].clone(), v["creatorFrom"].as_str()), (0, json!({"user": 8}), Some("flag")), "{v}");
+    {
+        let p = copy.lock().unwrap();
+        assert!(p.asset_calls.is_empty() && p.asset_jobs.is_empty(), "nothing was uploaded");
+        assert_eq!((serialize(&p.dom, p.at("Workspace.Hut")), p.stamps.clone()), (dom, stamps), "the copy is as it was");
+    }
+    assert_eq!(git(&repo, &["status", "--porcelain", "-uall"]), before, "nothing was written");
+    // an upload whose swap failed is swapped in again, not uploaded twice; then nothing is left
+    assert_eq!(cli(&r, &repo, &["world", "assets", "hut"]).0, 2);
+    let (code, v, _) = dry(&["hut"]);
+    let ups = units(&v)[0]["uploads"].as_array().unwrap();
+    assert_eq!((code, v["wouldUpload"].as_u64(), ups.len(), ups[0]["path"].as_str(), ups[0]["assetId"].is_u64()), (0, Some(0), 1, Some("Hut.M1"), true), "{v}");
+    copy.lock().unwrap().fail_swaps.clear();
+    assert_eq!(cli(&r, &repo, &["world", "assets", "hut"]).0, 0);
+    let (code, v, _) = dry(&["hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), v["wouldUpload"].as_u64()), (0, Some("nothing"), Some(0)), "{v}");
+    // a unit the copy lacks: exit 2, as the upload would
+    {
+        let mut p = copy.lock().unwrap();
+        let hut = p.at("Workspace.Hut");
+        p.dom.destroy(hut);
+    }
+    let (code, v, _) = dry(&["hut"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("missing")), "{v}");
+}
+
 /// A job that fails partway (Studio reconnected during the second job of a unit) keeps the
 /// first job's asset ids in assets.json and exits 1; the rerun uploads only the rest.
 #[test]

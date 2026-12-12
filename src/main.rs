@@ -488,10 +488,15 @@ enum WorldCmd {
     /// place's owner as Roblox reports it to your sign-in. Copies only. assets.json is saved
     /// after every job, so a rerun after a failure uploads only the rest. A pull refuses units
     /// that still hold such content (the land can't see an EditableMesh: Studio saves it empty).
+    /// An upload can't be undone: --dry-run first lists what would be uploaded and as whom.
     #[command(after_help = WORLD_EXIT_CODES)]
     Assets {
         /// Unit ids; none: every declared unit.
         units: Vec<String>,
+        /// List each mesh and image that would be uploaded, its type, and the creator (and where
+        /// the creator came from). Uploads and writes nothing.
+        #[arg(long)]
+        dry_run: bool,
         /// Upload as this group (a group-owned experience: every member's Studio can load them).
         #[arg(long, conflicts_with = "user")]
         group: Option<u64>,
@@ -1145,13 +1150,13 @@ fn world(cmd: WorldCmd) {
             Some(f) => finish_err(common.json, 1, format!("--from takes \"copy\" or \"shared\" (got {f:?})")),
         },
         WorldCmd::Push { units, dry_run, force, common } => (cli::push(&ctx(common), units, *dry_run, *force), common.json),
-        WorldCmd::Assets { units, group, user, common } => {
+        WorldCmd::Assets { units, dry_run, group, user, common } => {
             let creator = group.map(gate::world::assets::Creator::Group).or(user.map(gate::world::assets::Creator::User));
             let lookup = |place: u64| -> Result<gate::world::assets::Creator, String> {
                 let (ep, cred) = try_credential()?;
                 gate::place::owner(&ep, &cred, place)
             };
-            (cli::assets(&ctx(common), units, creator, &lookup), common.json)
+            (cli::assets(&ctx(common), units, creator, *dry_run, &lookup), common.json)
         }
         WorldCmd::Adopt { unit, shared, place, wait, common } => {
             if !*shared {

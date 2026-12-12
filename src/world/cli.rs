@@ -717,7 +717,7 @@ fn unuploaded_words(id: &str, list: &[Value], shared: bool, adopt: bool) -> Stri
     }
     if adopt {
         return format!(
-            "unit {id} is declared, but nothing was pulled: it holds meshes or images made in the copy that aren't uploaded ({what}), and a pull would write them empty. Run gate world assets {id} next: it uploads them, swaps in the asset ids and pulls"
+            "unit {id} is declared, but nothing was pulled: it holds meshes or images made in the copy that aren't uploaded ({what}), and a pull would write them empty. Run gate world assets {id} next: it uploads them, swaps in the asset ids and pulls (--dry-run first lists what it would upload, and as whom)"
         );
     }
     format!(
@@ -1616,6 +1616,67 @@ pub(crate) fn choose_creator(
     }
 }
 
+/// `gate world assets --dry-run`: what each unit in the copy holds that would be uploaded as
+/// `creator` (`from`: where that came from). One read job by path, which writes nothing (a pull
+/// would give ids); `file`: `assets.json`, whose uploads that never swapped in aren't repeated.
+fn assets_dry_run(port: u16, copy: &str, picked: &[UnitDecl], creator: super::assets::Creator, from: &str, file: &super::assets::AssetsFile) -> Result<Out, String> {
+    let spec: Vec<Value> = picked.iter().map(|u| json!({"id": u.id, "path": u.path, "byPath": true})).collect();
+    let report = run_job(port, &json!({"copy": copy, "kind": "read", "units": spec}))?;
+    let rs = results(&report);
+    let mut units = vec![];
+    let mut lines = String::new();
+    let mut would = 0;
+    for u in picked {
+        let r = result_for(&rs, &u.id).cloned().unwrap_or_else(|| json!({"error": "the plugin didn't report this unit"}));
+        let (state, error) = if let Some(e) = r["error"].as_str() {
+            ("failed", Some(e.to_string()))
+        } else if r["found"] != true {
+            ("missing", Some(r["why"].as_str().map(String::from).unwrap_or_else(|| format!("copy {copy} has no unit {} at {}", u.id, u.path))))
+        } else if r["keptRefs"].is_null() {
+            // a plugin that answers a read by path without these doesn't list the content either
+            return Err(format!("the Gate plugin in copy {copy} is older than this gate and can't list what gate world assets would upload: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"));
+        } else if unuploaded_of(&r).is_empty() {
+            ("nothing", None)
+        } else {
+            ("planned", None)
+        };
+        lines.push_str(&format!("{}: {state}\n", u.id));
+        let mut v = json!({"id": u.id, "state": state, "uploads": []});
+        if let Some(e) = error {
+            lines.push_str(&format!("  {e}\n"));
+            v["error"] = json!(e);
+        } else {
+            for mut x in unuploaded_of(&r) {
+                let (path, prop) = (x["path"].as_str().unwrap_or("?").to_string(), x["property"].as_str().unwrap_or("?").to_string());
+                let t = super::assets::upload_type(&prop);
+                x["type"] = json!(t);
+                let again = file.assets.iter().find(|e| e.unit == u.id && e.unswapped && e.creator == creator && !e.source.is_empty() && e.source != "unread" && e.path == path && e.property == prop);
+                match again {
+                    Some(e) => {
+                        x["assetId"] = json!(e.asset_id);
+                        lines.push_str(&format!("  {path}.{prop}: {t}, uploaded before as asset {}: swapped in, or uploaded again if it changed since\n", e.asset_id));
+                    }
+                    None => {
+                        would += 1;
+                        lines.push_str(&format!("  {path}.{prop}: {t}\n"));
+                    }
+                }
+                v["uploads"].as_array_mut().unwrap().push(x);
+            }
+        }
+        units.push(v);
+    }
+    let whence = match from {
+        "flag" => "from the flag",
+        "project" => "from gate.assetCreator in the project file",
+        _ => "the place's owner",
+    };
+    let text = format!("dry run: {would} upload(s) as {} ({whence}); nothing was uploaded or written\n{lines}", creator.words());
+    let code = exit_of(&units);
+    let v = json!({"copy": copy, "dryRun": true, "creator": creator.json(), "creatorFrom": from, "units": units, "wouldUpload": would, "warnings": [], "exitCode": code});
+    Ok(Out { code, v, text })
+}
+
 /// How many uploads one assets job takes (the plugin asks again for the rest).
 const ASSETS_PER_JOB: u64 = 40;
 
@@ -1624,7 +1685,8 @@ const ASSETS_PER_JOB: u64 = 40;
 /// `gate.assetCreator`, else `lookup` of the copy's source place), swap the asset ids in, pull
 /// the units that changed and record the uploads in `world/assets.json` (kept even when some
 /// fail, so the next run doesn't upload them twice). Exit 2 when an upload or swap failed.
-pub fn assets(ctx: &Ctx, ids: &[String], creator: Option<super::assets::Creator>, lookup: &dyn Fn(u64) -> Result<super::assets::Creator, String>) -> Out {
+/// `dry_run`: only what would be uploaded and as whom ([`assets_dry_run`]).
+pub fn assets(ctx: &Ctx, ids: &[String], creator: Option<super::assets::Creator>, dry_run: bool, lookup: &dyn Fn(u64) -> Result<super::assets::Creator, String>) -> Out {
     use super::assets::{project_creator, upload_failure_words, AssetsFile, Entry};
     let run = || -> Result<Out, String> {
         let (world, mut decls) = world_of(ctx)?;
@@ -1640,6 +1702,9 @@ pub fn assets(ctx: &Ctx, ids: &[String], creator: Option<super::assets::Creator>
             Err(why) => return Ok(Out::err(2, why)),
         };
         let mut file = AssetsFile::load(&world.dir)?;
+        if dry_run {
+            return assets_dry_run(ctx.port, &copy, &picked, creator, from, &file);
+        }
         let mut units_out: Vec<Value> = vec![];
         let mut warnings: Vec<String> = vec![];
         let mut touched: Vec<UnitDecl> = vec![];

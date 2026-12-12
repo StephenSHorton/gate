@@ -202,6 +202,15 @@ pub fn uploads(class: &str, prop: &str) -> bool {
     UPLOADS.iter().any(|(c, props)| *c == class && props.contains(&prop))
 }
 
+/// What `gate world assets` uploads a content property as (the plugin's `Assets.PROPS`).
+pub fn upload_type(prop: &str) -> &'static str {
+    if prop == "MeshContent" {
+        "Mesh"
+    } else {
+        "Image"
+    }
+}
+
 /// The creator a project file names (`gate.assetCreator`). `Err` when it is there but not one of
 /// the two shapes.
 pub fn project_creator(project_file: &Path) -> Result<Option<Creator>, String> {
@@ -338,6 +347,10 @@ mod tests {
                 from[..end].split('"').filter(|w| w.ends_with("Content")).collect()
             };
             assert_eq!(&theirs, props, "{class}");
+            for p in theirs.iter().filter(|_| *class != "Texture") {
+                assert!(table.contains(&format!("{{ \"{p}\", \"{}\" }}", upload_type(p))), "{class}.{p}");
+                assert!(!table.contains(&format!("{{ \"{p}\", \"{}\" }}", if upload_type(p) == "Mesh" { "Image" } else { "Mesh" })), "{class}.{p}");
+            }
             for p in *props {
                 let mut at = db.classes.get(class);
                 let found = loop {
