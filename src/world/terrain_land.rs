@@ -1224,10 +1224,16 @@ fn decide(c: &Ctx, b: BoxId, live: (&str, Option<&[u8]>), stamps: &Stamps, held:
                         short(&s.sha)
                     ));
                 }
-                // voxels an earlier land set out to write and live holds are gate's own
-                let base = match tried_bytes.and_then(|v| Vox::decode(v).ok()) {
-                    Some(t) => merge::with_marked(&base, &t, &live),
-                    None => base,
+                // voxels an earlier land set out to write and live holds are gate's own, when that
+                // land's commit is main's (as for a box live holds whole as the mark)
+                let base = match (tried, tried_bytes.and_then(|v| Vox::decode(v).ok())) {
+                    (Some(t), Some(v)) => {
+                        if let Err(e) = provenance(c.repo, &c.tip.sha, &t.sha, fetched) {
+                            return refuse(it, format!("terrain box {id} was {e}"));
+                        }
+                        merge::with_marked(&base, &v, &live)
+                    }
+                    _ => base,
                 };
                 return merge_box(c, it, (&base, &ours, &live), live_fp, slots, &names, &format!("from {}{unsettled}", short(&s.sha)));
             }

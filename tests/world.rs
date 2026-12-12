@@ -6405,6 +6405,17 @@ fn terrain_write_nobody_reported_is_read_again() {
     assert!(!p.terrain.voxels.contains_key(&[30, 5, 28]) && p.terrain.voxels.contains_key(&[0, 16, 0]), "the pillar went, the rock stayed");
     drop(p);
     assert!(unsettled(&w).is_null(), "{v}");
+
+    // another merge nobody reported on: adopted, the box is settled and the mark goes
+    w.change("a post", |t| t.fill([12, 4, 28], [12, 8, 28], 3));
+    w.shared.lock().unwrap().lose_apply = true;
+    let (code, v, _) = w.land(&[]);
+    assert_eq!((code, lstate(&v, "0_0_0").as_str()), (1, "unknown"), "{v}");
+    assert!(!unsettled(&w).is_null());
+    let (code, v, _) = w.adopt(&["terrain:0_0_0"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(unsettled(&w).is_null(), "{v}");
+    assert!(v["warnings"].to_string().contains("into main before the next land"), "{v}");
 }
 
 #[test]
@@ -6879,4 +6890,8 @@ fn terrain_next_land_leaves_kept_live_voxels() {
     assert_eq!((code, lstate(&v, "0_0_0").as_str(), &lslots(&v)["refused"]), (2, "planned", &json!([3])), "{v}");
     assert!(lslots(&v)["error"].as_str().unwrap().contains("terrain box 0_0_0 in the shared place holds voxels painted with that slot that this land leaves there"), "{v}");
     assert!(w.wrote().is_empty() && w.live_slot(3)["material"] == "Rock");
+    // the kept rock is in no git file yet, though the place holds what the merge left: an adopt
+    // takes it (that is how the person's paint gets into git), not "nothing to adopt"
+    let (code, v, _) = w.adopt(&["terrain:0_0_0"]);
+    assert_eq!((code, tbox(&v, "0_0_0")["state"].as_str()), (0, Some("adopted")), "{v}");
 }

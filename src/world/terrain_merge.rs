@@ -212,7 +212,8 @@ mod tests {
         let (base, ours, live) = (w8("base"), w8("ours"), w8("live"));
         let m = three_way(&base, &ours, &live);
         assert_eq!((m.write.len(), m.conflicts.len()), (786, 0));
-        assert!(!m.kept.is_empty());
+        // results.md: 9,065 voxels live changed, none the same change as ours
+        assert_eq!(m.kept.len(), 9065);
         let got = expected(&live, &ours, &m.write);
         assert_eq!(fp(&got.encode()), fp(&w8("merged").encode()), "the merged box, byte for byte");
         // the runs carry exactly the write set
@@ -237,7 +238,8 @@ mod tests {
         let m = three_way(&base, &ours, &live);
         assert_eq!((m.write.len(), m.conflicts.len()), (132, 654));
         assert_eq!(bounds(&m.conflicts), Some(([0, 4, 9], [27, 14, 25])));
-        assert!(m.ours_empty_repainted > 0 && m.ours_empty_repainted <= 654, "{}", m.ours_empty_repainted);
+        // results.md: in 324 of them ours is empty and live changed only the material
+        assert_eq!(m.ours_empty_repainted, 324);
         let b = BoxId { x: 1, y: 0, z: -1 };
         assert_eq!(studs(b, bounds(&m.conflicts).unwrap()), ([128, 16, -92], [240, 60, -24]));
         assert!(!slots_in(&live, &m.conflicts).is_empty());
