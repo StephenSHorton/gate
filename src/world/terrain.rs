@@ -626,41 +626,47 @@ pub fn dump(v: &Vox, slots: &[Slot]) -> String {
     t
 }
 
-/// The slot table to name materials by in a textconv of `file`: `slots.json` next to it, else
-/// the one in the world of a project file in the current folder (git runs textconv at the
-/// repo's top, with old versions in temporary files). Never fails: none is an empty table.
-pub fn slots_near(file: &Path) -> Vec<Slot> {
-    let mut tries = vec![];
-    if let Some(p) = file.parent() {
-        tries.push(p.join("slots.json"));
-    }
-    if let Ok(rd) = std::fs::read_dir(".") {
+/// The slot table a textconv names materials by: the `slots.json` of the one world under the
+/// current folder (a `*.project.json` up to 3 folders down whose `gate.world` has one). git runs
+/// textconv at the repo's top and hands it old versions as temporary files, so the file's own
+/// path can't decide: both sides of a diff must use the same names, or every line differs. No
+/// such world, or several: an empty table (`slot N`). Never fails.
+pub fn slots_here(top: &Path) -> Vec<Slot> {
+    fn walk(d: &Path, depth: usize, out: &mut std::collections::BTreeSet<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(d) else { return };
         for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
             let p = e.path();
-            if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".project.json")) {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if depth > 0 && !name.starts_with('.') && name != "node_modules" && name != "target" {
+                    walk(&p, depth - 1, out);
+                }
+            } else if name.ends_with(".project.json") {
                 if let Ok(w) = super::files::World::find(&p) {
-                    tries.push(Files::of(&w.dir).slots_file());
+                    let f = Files::of(&w.dir).slots_file();
+                    if f.is_file() {
+                        out.insert(crate::server::canonical(&f).unwrap_or(f));
+                    }
                 }
             }
         }
     }
-    tries.iter().find_map(|f| std::fs::read_to_string(f).ok().and_then(|t| parse_slots(&t).ok())).unwrap_or_default()
+    let mut found = std::collections::BTreeSet::new();
+    walk(top, 3, &mut found);
+    match found.iter().collect::<Vec<_>>().as_slice() {
+        [one] => std::fs::read_to_string(one).ok().and_then(|t| parse_slots(&t).ok()).unwrap_or_default(),
+        _ => vec![],
+    }
 }
 
-/// textconv for a file under `world/terrain/`: a `.vox` (by its length) as [`dump`], a `.json`
-/// as itself. `None`: anything else (the caller dumps it as a unit, or says it can't).
-pub fn textconv(file: &Path, b: &[u8]) -> Option<String> {
-    if b.starts_with(b"<roblox") {
+/// textconv for a `.vox` (told by its length, whatever the name: git hands old versions as
+/// temporary files) as [`dump`]. `None`: not one (the caller dumps it as a unit, or says it
+/// can't read it).
+pub fn textconv(b: &[u8]) -> Option<String> {
+    if b.len() != VOX_LEN || b.starts_with(b"<roblox") {
         return None;
     }
-    if b.len() == VOX_LEN && !b.starts_with(b"{") {
-        let v = Vox::decode(b).ok()?;
-        return Some(dump(&v, &slots_near(file)));
-    }
-    if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
-        return std::str::from_utf8(b).ok().map(String::from);
-    }
-    None
+    Vox::decode(b).ok().map(|v| dump(&v, &slots_here(Path::new("."))))
 }
 
 #[cfg(test)]
@@ -792,8 +798,28 @@ mod tests {
         let da = dump(&a, &slots);
         assert_eq!(line(&da, " 0"), line(&d, " 0"));
         assert_ne!(line(&da, " 1"), line(&d, " 1"));
-        assert_eq!(textconv(Path::new("x.vox"), &b.encode()).unwrap().lines().next(), d.lines().next());
-        assert!(textconv(Path::new("x.rbxm"), b"<roblox!xx").is_none());
+        assert_eq!(textconv(&b.encode()).unwrap().lines().next(), d.lines().next());
+        assert!(textconv(b"<roblox!xx").is_none() && textconv(b"{}").is_none());
+    }
+
+    /// Names come from the one world under the folder, also when the project sits in a subfolder
+    /// (so both sides of a diff get the same); with two worlds, none.
+    #[test]
+    fn slot_names_come_from_the_one_world_below() {
+        let d = std::env::temp_dir().join(format!("gate-terrain-slots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let world = |at: &str| {
+            let p = d.join(at);
+            std::fs::create_dir_all(p.join("world/terrain")).unwrap();
+            std::fs::write(p.join("default.project.json"), r#"{"name":"g","gate":{"world":"world"},"tree":{}}"#).unwrap();
+            let s = [Slot { slot: 5, material: "Mud".into(), variant: String::new(), color: [0.1, 0.1, 0.1] }];
+            std::fs::write(p.join("world/terrain/slots.json"), slots_text(&s)).unwrap();
+        };
+        world("places/gym");
+        assert_eq!(material_name(&slots_here(&d), 5), "slot 5 Mud");
+        world("places/arena");
+        assert_eq!(material_name(&slots_here(&d), 5), "slot 5");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

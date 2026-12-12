@@ -299,8 +299,9 @@ impl World {
         let dir = crate::server::canonical(&self.dir).unwrap_or(self.dir.clone());
         let rel = dir.strip_prefix(&top).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| "world".into());
         let rel = if rel.is_empty() { "." } else { &rel };
-        // units, and terrain boxes (`.vox`, region `.rbxm`, slots.json: design 6)
-        let lines = [format!("{rel}/**/*.rbxm -text diff={ATTR_DRIVER} -merge"), format!("{rel}/terrain/* -text diff={ATTR_DRIVER} -merge")];
+        // units and terrain regions, and terrain voxels (design 6; terrain.json and slots.json
+        // stay plain text, so two branches that each declare a range merge like any text)
+        let lines = [format!("{rel}/**/*.rbxm -text diff={ATTR_DRIVER} -merge"), format!("{rel}/terrain/*.vox -text diff={ATTR_DRIVER} -merge")];
         let ga = top.join(".gitattributes");
         for line in lines {
             let old = std::fs::read_to_string(&ga).unwrap_or_default();

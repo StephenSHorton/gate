@@ -56,10 +56,15 @@ do
 	check(result("1_0_-1").fp == SAMPLE_FP and result("1_0_-1").error == nil, "pull reports the fingerprint " .. tostring(result("1_0_-1").error))
 	check(UPLOADS["1_0_-1.vox"] == buffer.tostring(b), "pull uploads the .vox")
 	check(string.find(UPLOADS["1_0_-1.rbxm"] or "", "TerrainRegion", 1, true) ~= nil, "pull uploads the region's serialization")
-	check(stamps()["terrain:1_0_-1"] == SAMPLE_FP, "pull stamps the box")
+	check(stamps()["terrain:1_0_-1"] == nil and stamps()["terrain:slots"] == nil, "pull stamps nothing (the files aren't written yet)")
 	local sl = result("~slots").slots or {}
 	check(#sl == 2 and sl[1].slot == 2 and sl[1].material == "Grass" and sl[2].slot == 7, "pull answers the slot table")
-	check(type(stamps()["terrain:slots"]) == "string" and string.find(stamps()["terrain:slots"], "Rock", 1, true) ~= nil, "pull stamps the slot table")
+	-- the files written: the CLI's stamp job
+	rs = runWorld("s", 1, { kind = "apply", units = {}, terrain = { boxes = {}, stamp = { { id = box.id, corner = box.corner, fp = SAMPLE_FP } }, slotsStamp = sl } })
+	check(result("1_0_-1").stamped == true and stamps()["terrain:1_0_-1"] == SAMPLE_FP, "a box that still holds the pulled voxels is stamped")
+	check(result("~slots").stamped == true and string.find(stamps()["terrain:slots"], "Rock", 1, true) ~= nil, "the slot table is stamped")
+	rs = runWorld("s", 1, { kind = "apply", units = {}, terrain = { boxes = {}, stamp = { { id = box.id, corner = box.corner, fp = "other" } }, slotsStamp = { sl[1] } } })
+	check(result("1_0_-1").stamped == false and result("~slots").stamped == false and stamps()["terrain:1_0_-1"] == SAMPLE_FP, "a box or table changed since keeps its old stamp")
 
 	local pulledRegion = UPLOADS["1_0_-1.rbxm"]
 

@@ -1070,7 +1070,7 @@ pub fn textconv(file: &Path) -> Result<String, String> {
     if b.is_empty() {
         return Ok(String::new());
     }
-    if let Some(t) = super::terrain::textconv(file, &b) {
+    if let Some(t) = super::terrain::textconv(&b) {
         return Ok(t);
     }
     Ok(match Tree::read(&b) {

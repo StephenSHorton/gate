@@ -3,15 +3,17 @@
 //! serve hands only to a copy's plugin with the feature `terrain` (no protocol bump):
 //!
 //! - `pull`: per box `CopyRegion` serialized (`<box>.rbxm`) and the packed channels
-//!   (`<box>.vox`), both uploaded; the copy's stamp `terrain:<box>` set to the `.vox`'s
-//!   fingerprint. With `slots: true` the slot table too (result unit `~slots`, stamp
-//!   `terrain:slots` = the table as JSON).
+//!   (`<box>.vox`), both uploaded; with `slots: true` the slot table too (result unit `~slots`).
+//!   It stamps nothing: once the files are written, an `apply` with `stamp: [{id, corner, fp}]`
+//!   and `slotsStamp` sets the copy's stamps (`terrain:<box>` = the `.vox`'s fingerprint,
+//!   `terrain:slots` = the table as JSON) where the copy still holds them.
 //! - `read`: per box the fingerprint and stamp; the `.vox` is uploaded only when the fingerprint
 //!   isn't `have` (the file's).
-//! - `apply`: slot ops first (`{slot, set, expect}`, each a compare-and-swap against what the read
-//!   saw; `set` null resets the slot), then per box: the region from `<box>.rbxm`, a check that
-//!   the box still has `expectFp`, `PasteRegion(region, corner, true)`, the read-back uploaded as
-//!   `<box>.vox` and stamped. A box whose `uses` names a slot that failed is not written.
+//! - `apply`: slot ops (`{slot, set, expect}`, each a compare-and-swap against what the read saw;
+//!   `set` null resets the slot), which the CLI sends as a job of their own before any box; then
+//!   per box: the region from `<box>.rbxm`, a check that the box still has `expectFp`,
+//!   `PasteRegion(region, corner, true)`, the read-back uploaded as `<box>.vox` and stamped. A
+//!   box that uses a slot that failed is never sent (nor written, should one be in the same job).
 //!
 //! Nothing here writes into the shared place: terrain lands are a later step (R4).
 
@@ -185,7 +187,32 @@ pub fn pull(port: u16, copy: &str, files: &Files, boxes: &[BoxId]) -> Result<(Va
     if slots_changed {
         write_if_changed(&files.slots_file(), slots_text(&live_slots).as_bytes())?;
     }
-    Ok((json!({"boxes": out, "slots": slots}), vec![]))
+    // the files are written: only now does the copy's stamp move, and only where the copy still
+    // holds what was pulled (a pull that failed leaves every stamp, so a push still refuses)
+    let mut warnings = vec![];
+    let entries: Vec<Value> = got.iter().map(|g| json!({"id": g.b.name(), "corner": g.b.corner(), "fp": fp(&g.vox)})).collect();
+    let chunks: Vec<&[Value]> = if entries.is_empty() { vec![&[]] } else { entries.chunks(BOXES_PER_JOB).collect() };
+    for (k, chunk) in chunks.into_iter().enumerate() {
+        let mut t = json!({"boxes": [], "stamp": chunk});
+        if k == 0 {
+            t["slotsStamp"] = json!(live_slots);
+        }
+        let rs = match run_job(port, &json!({"copy": copy, "kind": "apply", "units": [], "terrain": t})) {
+            Ok(report) => results(&report),
+            Err(e) => {
+                warnings.push(format!("terrain was pulled, but marking it in copy {copy} failed ({}): the next status may say editedInCopy; pull terrain again", String::from(e)));
+                break;
+            }
+        };
+        let not: Vec<String> = chunk.iter().filter_map(|c| c["id"].as_str()).filter(|id| result_for(&rs, id).is_none_or(|r| r["stamped"] != true)).map(String::from).collect();
+        if !not.is_empty() {
+            warnings.push(format!("terrain box(es) {} changed in copy {copy} during the pull (or couldn't be marked): pull terrain again", not.join(", ")));
+        }
+        if k == 0 && result_for(&rs, SLOTS).is_none_or(|r| r["stamped"] != true) {
+            warnings.push(format!("the material slots changed in copy {copy} during the pull (or couldn't be marked): pull terrain again"));
+        }
+    }
+    Ok((json!({"boxes": out, "slots": slots}), warnings))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -449,10 +476,41 @@ pub fn push(port: u16, copy: &str, files: &Files, boxes: &[BoxId], dry_run: bool
     if dry_run || (work.is_empty() && slot_ops.is_empty()) {
         return Ok((json!({"boxes": out, "slots": slots}), warnings));
     }
+    // slots first, in their own job, before any box is pasted: a paste writes slot indices
+    // whatever the slot holds
+    let mut failed_slots: BTreeMap<u8, String> = BTreeMap::new();
+    if !slot_ops.is_empty() {
+        let body = json!({"copy": copy, "kind": "apply", "units": [], "terrain": {"boxes": [], "slots": slot_ops, "stampSlots": refused_slots.is_empty()}});
+        let (_, rs) = job(port, &body, &[], true).map_err(|e| format!("setting the copy's material slots: {e} (no box was written)"))?;
+        let r = result_for(&rs, SLOTS).cloned().unwrap_or(Value::Null);
+        let results = r["results"].as_array().cloned().unwrap_or_default();
+        for (k, op) in slot_ops.iter().enumerate() {
+            let x = results.get(k).cloned().unwrap_or(Value::Null);
+            if x["ok"] != true {
+                let why = r["error"].as_str().or(x["reason"].as_str()).unwrap_or("not set").to_string();
+                failed_slots.insert(op["slot"].as_u64().unwrap_or(0) as u8, why);
+            }
+        }
+        if !failed_slots.is_empty() {
+            slots["state"] = json!("notApplied");
+            slots["error"] = json!(format!("not set: {}", failed_slots.iter().map(|(n, w)| format!("slot {n}: {w}")).collect::<Vec<_>>().join("; ")));
+        } else if slots["state"] == "planned" {
+            slots["state"] = json!("pushed");
+        }
+    }
+    let mut paste: Vec<BoxWork> = vec![];
+    for w in work {
+        match w.uses.iter().find_map(|n| failed_slots.get(n).map(|why| (n, why))) {
+            Some((n, why)) => {
+                let u = out.iter_mut().find(|u| u["id"] == w.b.name().as_str()).unwrap();
+                u["state"] = json!("notApplied");
+                u["error"] = json!(format!("not written: the box uses slot {n}, which wasn't set ({why})"));
+            }
+            None => paste.push(w),
+        }
+    }
     use base64::Engine;
-    let groups: Vec<&[BoxWork]> = if work.is_empty() { vec![&[]] } else { work.chunks(BOXES_PER_JOB).collect() };
-    for (k, group) in groups.into_iter().enumerate() {
-        let first = k == 0;
+    for group in paste.chunks(BOXES_PER_JOB) {
         let ids: Vec<BoxId> = group.iter().map(|w| w.b).collect();
         let mut blobs = serde_json::Map::new();
         for w in group {
@@ -467,33 +525,19 @@ pub fn push(port: u16, copy: &str, files: &Files, boxes: &[BoxId], dry_run: bool
                 s
             })
             .collect();
-        let mut t = json!({"boxes": spec});
-        if first && !slot_ops.is_empty() {
-            t["slots"] = json!(slot_ops);
-            t["stampSlots"] = json!(refused_slots.is_empty());
-        }
-        let body = json!({"copy": copy, "kind": "apply", "units": [], "terrain": t, "blobs": blobs});
-        let (job_id, rs) = job(port, &body, &ids, first && !slot_ops.is_empty())?;
-        if first && !slot_ops.is_empty() {
-            let r = result_for(&rs, SLOTS).cloned().unwrap_or(Value::Null);
-            let failed: Vec<String> = r["results"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .zip(slot_ops.iter())
-                .filter(|(x, _)| x["ok"] != true)
-                .map(|(x, op)| format!("slot {}: {}", op["slot"], x["reason"].as_str().unwrap_or("not set")))
-                .collect();
-            if let Some(e) = r["error"].as_str() {
-                slots["state"] = json!("failed");
-                slots["error"] = json!(e);
-            } else if !failed.is_empty() {
-                slots["state"] = json!("notApplied");
-                slots["error"] = json!(format!("not set: {}", failed.join("; ")));
-            } else if slots["state"] == "planned" {
-                slots["state"] = json!("pushed");
+        let body = json!({"copy": copy, "kind": "apply", "units": [], "terrain": {"boxes": spec}, "blobs": blobs});
+        let (job_id, rs) = match job(port, &body, &ids, false) {
+            Ok(x) => x,
+            Err(e) => {
+                // this group's boxes only: the groups before stay reported
+                for b in &ids {
+                    let u = out.iter_mut().find(|u| u["id"] == b.name().as_str()).unwrap();
+                    u["state"] = json!("failed");
+                    u["error"] = json!(format!("whether box {} was written is unknown: {e}. Run gate world status terrain, then push again", b.name()));
+                }
+                continue;
             }
-        }
+        };
         for BoxWork { b, vox, .. } in group {
             let id = b.name();
             let r = result_for(&rs, &id).cloned().unwrap_or(Value::Null);

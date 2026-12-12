@@ -1656,11 +1656,29 @@ fn terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Pla
         }
         results.push(json!({"unit": "~slots", "results": rs, "slots": after}));
     } else if t["slots"] == true {
-        let mut p = place.lock().unwrap();
+        let p = place.lock().unwrap();
         let list = p.terrain.slot_list();
         results.push(json!({"unit": "~slots", "slots": list, "stamp": p.stamps.get("terrain:slots")}));
-        if kind == "pull" {
-            p.stamps.insert("terrain:slots".into(), list.to_string());
+    }
+    // after a pull wrote its files: the stamps, where the copy still holds what was pulled
+    if kind == "apply" {
+        let mut p = place.lock().unwrap();
+        for e in t["stamp"].as_array().into_iter().flatten() {
+            let c: Vec<i32> = e["corner"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i32).collect();
+            let same = fp(&p.terrain.read([c[0], c[1], c[2]])) == e["fp"].as_str().unwrap();
+            let id = e["id"].as_str().unwrap().to_string();
+            if same {
+                p.stamps.insert(format!("terrain:{id}"), e["fp"].as_str().unwrap().to_string());
+            }
+            results.push(json!({"unit": id, "stamped": same}));
+        }
+        if let Some(want) = t["slotsStamp"].as_array() {
+            let now = p.terrain.slot_list();
+            let same = now.as_array().unwrap().len() == want.len() && now.as_array().unwrap().iter().zip(want).all(|(a, b)| a["slot"] == b["slot"] && same_slot(a, b));
+            if same {
+                p.stamps.insert("terrain:slots".into(), now.to_string());
+            }
+            results.push(json!({"unit": "~slots", "stamped": same}));
         }
     }
     for b in boxes {
@@ -1682,11 +1700,13 @@ fn terrain_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Pla
                 results.push(r);
             }
             "pull" => {
-                let vox = place.lock().unwrap().terrain.read(corner);
+                let (vox, garbled) = {
+                    let p = place.lock().unwrap();
+                    (p.terrain.read(corner), p.garble.contains(&id))
+                };
                 let f = fp(&vox);
-                upload(base, session, job, &format!("{id}.vox"), &vox);
+                upload(base, session, job, &format!("{id}.vox"), if garbled { b"not a .vox at all" } else { &vox });
                 upload(base, session, job, &format!("{id}.rbxm"), &region_bytes(&vox));
-                place.lock().unwrap().stamps.insert(format!("terrain:{id}"), f.clone());
                 results.push(json!({"unit": id, "fp": f}));
             }
             _ => {
@@ -4537,7 +4557,7 @@ fn terrain_add_declares_range() {
     let slots = std::fs::read_to_string(dir.join("slots.json")).unwrap();
     assert!(slots.contains(r#""slot":2,"material":"Grass""#) && slots.contains(r#""slot":3,"material":"Rock""#), "{slots}");
     let ga = std::fs::read_to_string(wt.join(".gitattributes")).unwrap();
-    assert!(ga.contains("world/terrain/* -text diff=gate-world -merge") && ga.contains("world/**/*.rbxm -text diff=gate-world -merge"), "{ga}");
+    assert!(ga.contains("world/terrain/*.vox -text diff=gate-world -merge") && ga.contains("world/**/*.rbxm -text diff=gate-world -merge"), "{ga}");
     // the same range again: declared already, pulled again (unchanged)
     let (code, v, _) = cli(&r, &wt, &["world", "add", "terrain:1_0_0..0_0_0"]);
     assert_eq!((code, v["terrain"]["declared"].as_bool(), tbox(&v, "0_0_0")["state"].as_str()), (0, Some(false), Some("unchanged")), "{v}");
@@ -4579,6 +4599,22 @@ fn terrain_pull_writes_only_changed_boxes() {
     assert_eq!(std::fs::read(dir.join("0_0_0.rbxm")).unwrap(), rbxm0);
     let (code, v, _) = cli(&r, &wt, &["world", "pull", "terrain:1_0_0"]);
     assert_eq!((code, tbox(&v, "1_0_0")["state"].as_str(), v["terrain"]["slots"]["state"].as_str()), (0, Some("unchanged"), Some("unchanged")), "{v}");
+
+    // a pull with a box it can't read writes nothing and stamps nothing: the edits stay the
+    // copy's, so a push of the files still refuses them
+    let files = |id: &str| std::fs::read(dir.join(format!("{id}.vox"))).unwrap();
+    let was = (files("0_0_0"), files("1_0_0"));
+    {
+        let mut p = place.lock().unwrap();
+        p.terrain.fill([0, 4, 0], [2, 6, 2], 3);
+        p.terrain.fill([60, 4, 0], [62, 6, 2], 3);
+        p.garble.insert("1_0_0".into());
+    }
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!((code, tbox(&v, "0_0_0")["state"].as_str(), tbox(&v, "1_0_0")["state"].as_str()), (1, Some("notWritten"), Some("failed")), "{v}");
+    assert_eq!((files("0_0_0"), files("1_0_0")), was);
+    let (code, v, _) = cli(&r, &wt, &["world", "push"]);
+    assert_eq!((code, tbox(&v, "0_0_0")["state"].as_str(), tbox(&v, "1_0_0")["state"].as_str()), (2, Some("refused"), Some("refused")), "{v}");
 }
 
 #[test]

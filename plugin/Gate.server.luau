@@ -3850,13 +3850,15 @@ end
 -- (and `units` empty) reads or writes boxes of 32x32x32 voxels (128 studs) instead of units:
 --   read:  per box its packed channels' fingerprint and the copy's stamp (`terrain:<box>` in
 --          GateWorld's Stamps); the .vox is uploaded only when the fingerprint isn't `have`.
---   pull:  per box the .vox and CopyRegion's serialization (.rbxm) uploaded, the stamp set.
+--   pull:  per box the .vox and CopyRegion's serialization (.rbxm) uploaded. Stamps nothing: the
+--          CLI writes the files first, then an apply with `stamp`/`slotsStamp` stamps what the
+--          copy still holds (a failed pull leaves the stamps, so a push still refuses edits).
 --   apply: slot ops first (each a compare-and-swap against what the read saw), then per box
 --          the region from the job's .rbxm, a check that the box still has `expectFp`,
 --          PasteRegion(region, corner, true), the read-back stamped and uploaded. Between the
 --          check and the stamp nothing yields; the job yields between boxes.
--- `slots: true` (read, pull) answers the slot table as unit "~slots" (pull stamps it as
--- `terrain:slots`, the table as JSON). Never in the real place: terrain lands come later.
+-- `slots: true` (read, pull) answers the slot table as unit "~slots" (its stamp `terrain:slots`
+-- is the table as JSON). Never in the real place: terrain lands come later.
 local TerrainBoxes = {}
 TerrainBoxes.VOXELS = 32 * 32 * 32
 TerrainBoxes.CHANNELS = { "SolidMaterialIndex", "SolidOccupancy", "LiquidOccupancy" }
@@ -3996,7 +3998,6 @@ function TerrainBoxes.box(forSession: string, job: number, kind: string, t: any,
 		local fp = fingerprint(vox)
 		upload(forSession, job, id .. ".vox", vox)
 		upload(forSession, job, id .. ".rbxm", bytes)
-		setStamp("terrain:" .. id, fp)
 		return { unit = id, fp = fp }
 	end
 	for _, n in if type(b.uses) == "table" then b.uses else {} do
@@ -4023,6 +4024,39 @@ function TerrainBoxes.box(forSession: string, job: number, kind: string, t: any,
 	region:Destroy()
 	upload(forSession, job, id .. ".vox", after)
 	return { unit = id, fp = fp, written = true, blob = true }
+end
+
+-- After a pull wrote its files: stamps each box in `spec.stamp` ({id, corner, fp}) that still
+-- holds `fp`, and the slot table when it still is `spec.slotsStamp`. A copy changed meanwhile
+-- keeps its old stamp, so its edits still read as made in the copy.
+function TerrainBoxes.stamp(t: any, spec: any, results: { any })
+	for k, b in if type(spec.stamp) == "table" then spec.stamp else {} do
+		if k > 1 then
+			task.wait()
+		end
+		local ok, same = pcall(function()
+			return fingerprint(TerrainBoxes.read(t, b)) == b.fp
+		end)
+		if ok and same then
+			setStamp("terrain:" .. tostring(b.id), b.fp)
+		end
+		table.insert(results, { unit = b.id, stamped = ok and same, error = if ok then nil else cleanMessage(same) })
+	end
+	if type(spec.slotsStamp) == "table" then
+		local now = TerrainBoxes.slots(t)
+		local want = {}
+		for _, s in spec.slotsStamp do
+			want[s.slot] = s
+		end
+		local same = #now == #spec.slotsStamp
+		for _, s in now do
+			same = same and TerrainBoxes.same(s, want[s.slot])
+		end
+		if same then
+			setStamp("terrain:slots", HttpService:JSONEncode(now))
+		end
+		table.insert(results, { unit = TerrainBoxes.SLOTS, stamped = same })
+	end
 end
 
 function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
@@ -4073,9 +4107,9 @@ function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 		elseif spec.slots == true then
 			local list = TerrainBoxes.slots(t)
 			table.insert(results, { unit = TerrainBoxes.SLOTS, slots = list, stamp = stamps()["terrain:slots"] })
-			if kind == "pull" then
-				setStamp("terrain:slots", HttpService:JSONEncode(list))
-			end
+		end
+		if kind == "apply" and (type(spec.stamp) == "table" or type(spec.slotsStamp) == "table") then
+			TerrainBoxes.stamp(t, spec, results)
 		end
 		for k, b in boxes do
 			if k > 1 then
