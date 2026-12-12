@@ -605,6 +605,16 @@ fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, Stri
 
 /// A git command that talks to a remote (fetch, push): no prompts, and stopped after `limit`.
 pub(crate) fn git_net(repo: &Path, args: &[&str], limit: Duration) -> Result<(), String> {
+    run_net(repo, args, limit, false).map(|_| ())
+}
+
+/// `git_net` that also returns what git printed on stdout. Only for commands with small output
+/// (`ls-remote` of one ref): stdout is read after git exits, so a full pipe would stall it.
+pub(crate) fn git_net_out(repo: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    run_net(repo, args, limit, true)
+}
+
+fn run_net(repo: &Path, args: &[&str], limit: Duration, capture: bool) -> Result<String, String> {
     use std::io::Read;
     let mut child = Command::new("git")
         .arg("-C")
@@ -613,7 +623,7 @@ pub(crate) fn git_net(repo: &Path, args: &[&str], limit: Duration) -> Result<(),
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if capture { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("git: {e}"))?;
@@ -621,7 +631,11 @@ pub(crate) fn git_net(repo: &Path, args: &[&str], limit: Duration) -> Result<(),
     loop {
         if let Some(status) = child.try_wait().map_err(|e| format!("git: {e}"))? {
             if status.success() {
-                return Ok(());
+                let mut out = String::new();
+                if let Some(mut o) = child.stdout.take() {
+                    let _ = o.read_to_string(&mut out);
+                }
+                return Ok(out);
             }
             let mut err = String::new();
             if let Some(mut e) = child.stderr.take() {

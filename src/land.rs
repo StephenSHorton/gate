@@ -15,6 +15,10 @@
 //! - Lands in one repo take turns under `<git common dir>/gate/land.lock` (a file lock across
 //!   processes), held across checkout, build, push and the ref move. The ref moves by
 //!   compare-and-swap too.
+//! - With a remote (`origin`, or the only one), a land reads the remote's `landed_ref` before it
+//!   starts and pushes the ref there after it records, with `--force-with-lease` against that
+//!   read (`ref_remote`, `remote_landed`, `push_landed`): a racing update of the shared ref is
+//!   refused, never overwritten. The place's record stays what counts; the ref is a log.
 //!
 //! This module is the git side; the CLI (`src/main.rs`) runs the push through `gate serve`.
 
@@ -412,6 +416,73 @@ pub fn fetch_remotes(dir: &Path) -> Result<bool, String> {
     }
     crate::deliver::git_net(dir, &["fetch", "--quiet", "--all", "--no-tags"], FETCH_LIMIT)?;
     Ok(true)
+}
+
+/// The remote a land shares `landed_ref` with: `origin`, else the repo's only remote. None when
+/// the repo has no remote (or several and none is `origin`): then a land stays off the network.
+/// Always asks `git remote`: a remote may come from the global, system or worktree config, not
+/// only the repo's own `config`.
+pub fn ref_remote(repo: &Repo) -> Result<Option<String>, String> {
+    let list = git(&repo.here, &["remote"])?;
+    let names: Vec<&str> = list.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    Ok(match names.as_slice() {
+        [one] => Some(one.to_string()),
+        many => many.iter().find(|n| **n == "origin").map(|n| n.to_string()),
+    })
+}
+
+/// What `remote` holds at `landed_ref(place)` now: Ok(None) when it has no such ref. A land reads
+/// this before it starts and pushes against it (`push_landed`).
+pub fn remote_landed(dir: &Path, remote: &str, place: u64) -> Result<Option<String>, String> {
+    let r = landed_ref(place);
+    let out = crate::deliver::git_net_out(dir, &["ls-remote", "--refs", remote, &r], FETCH_LIMIT)?;
+    for line in out.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(sha), Some(name)) = (parts.next(), parts.next()) {
+            if name == r {
+                if !is_sha(sha) {
+                    return Err(format!("{remote} answered {line:?} for {r}"));
+                }
+                return Ok(Some(sha.to_lowercase()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// How pushing `landed_ref` to the remote went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefPush {
+    Pushed,
+    /// The remote's ref isn't what the land read before it started: another land (or a person)
+    /// moved it meanwhile. Left as it is.
+    Refused(String),
+    Failed(String),
+}
+
+impl RefPush {
+    pub fn word(&self) -> &'static str {
+        match self {
+            RefPush::Pushed => "pushed",
+            RefPush::Refused(_) => "refused",
+            RefPush::Failed(_) => "failed",
+        }
+    }
+}
+
+/// Pushes `new` to `remote`'s `landed_ref(place)` with `--force-with-lease` against `expected`
+/// (what `remote_landed` read before the land; None = the ref must not exist yet), so a racing
+/// update of the remote's ref is refused, never overwritten. Forced past that lease, because a
+/// `--force` land may move the ref off its line.
+pub fn push_landed(dir: &Path, remote: &str, place: u64, new: &str, expected: Option<&str>) -> RefPush {
+    let r = landed_ref(place);
+    let lease = format!("--force-with-lease={r}:{}", expected.unwrap_or(""));
+    let spec = format!("{new}:{r}");
+    match crate::deliver::git_net(dir, &["push", "--quiet", &lease, remote, &spec], FETCH_LIMIT) {
+        Ok(()) => RefPush::Pushed,
+        Err(e) if e.contains("stale info") => RefPush::Refused(e),
+        Err(e) => RefPush::Failed(e),
+    }
 }
 
 /// Decides whether `main` may land on top of `landed`. `fetched`: the remotes were fetched
