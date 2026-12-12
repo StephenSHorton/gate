@@ -8,7 +8,7 @@
 //!   `--status`, `--json`, `--wait`, help, any flag the window doesn't take, or no file at
 //!   all, so gate-view's usage error comes back; no arguments at all is gate's own usage
 //!   error, exit 2): stdout and stderr piped and relayed, gate-view's exit code passed through,
-//!   under a timeout (`GATE_VIEW_TIMEOUT_SECS`, default 300; none for `--wait`).
+//!   under a timeout (`GATE_VIEW_TIMEOUT_SECS`, default 300; none for `--wait` and `--register`, which wait for a person).
 //!
 //! **`--copy <path>`** (plugin feature [`COPY_READ_FEATURE`], no protocol bump): gate first asks
 //! the running gate serve (`--port`, default 34880) to read the subtree at the dotted instance
@@ -340,7 +340,12 @@ pub fn run(args: Vec<OsString>) -> i32 {
                 Err(e) => error_out(false, 1, &format!("couldn't start {}: {e}", viewer.display())),
             }
         }
-        Launch::Relay { wait } => relay(&viewer, &args, if wait { None } else { Some(timeout()) }, json),
+        Launch::Relay { wait } => {
+            // --register may wait for a person (macOS can ask before a default changes); it has
+            // its own limits.
+            let person = wait || args.iter().any(|a| flag_is(a, "--register"));
+            relay(&viewer, &args, if person { None } else { Some(timeout()) }, json)
+        }
     }
 }
 

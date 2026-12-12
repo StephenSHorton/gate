@@ -1,5 +1,5 @@
 //! File association (design section 2): `--register [--places] [--take]`, `--unregister`,
-//! `--status`. Windows now; Mac is phase 2.
+//! `--status` on Windows; a Mac has its own store and rules in [`crate::assoc_mac`].
 //!
 //! Everything goes through [`AssocStore`]: get/set/delete a value under a key relative to the
 //! classes root (`HKCU\Software\Classes` for real), plus two read-only lookups (the
@@ -489,7 +489,7 @@ pub fn book_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".gate").join("view-assoc.json"))
 }
 
-pub fn load_book(path: &Path) -> Result<Option<Book>, String> {
+pub fn load_book<B: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<B>, String> {
     match std::fs::read(path) {
         Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| format!("{} is unreadable ({e}); fix or delete it, then run the command again", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -497,7 +497,7 @@ pub fn load_book(path: &Path) -> Result<Option<Book>, String> {
     }
 }
 
-pub fn save_book(path: &Path, book: &Book) -> Result<(), String> {
+pub fn save_book<B: Serialize>(path: &Path, book: &B) -> Result<(), String> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("couldn't create {}: {e}", d.display()))?;
     }
@@ -513,7 +513,7 @@ pub fn current_exe() -> Result<String, String> {
 }
 
 /// The `associationStale` warning for the running gate-view, if the association points
-/// elsewhere (design section 2, "Moved or updated exe"). Reads the registry only.
+/// elsewhere (design section 2, "Moved or updated exe"). Reads only.
 pub fn stale_warning() -> Option<String> {
     // Tests that run the binary set this so they never read the user's registry.
     if std::env::var_os("GATE_VIEW_NO_ASSOC_CHECK").is_some() {
@@ -527,18 +527,26 @@ pub fn stale_warning() -> Option<String> {
         let why = v["staleWhy"].as_str()?;
         Some(stale_message(why, v["registeredExe"].as_str().unwrap_or("?"), &exe))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::assoc_mac::stale_warning()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         None
     }
 }
 
-/// `--register`, `--unregister` or `--status` for real: the user's registry and `~/.gate`.
+/// `--register`, `--unregister` or `--status` for real: the user's registry (or apps) and `~/.gate`.
 pub fn run(args: &Args) -> Result<Value, Failure> {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::assoc_mac::run(args)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = args;
-        Err(Failure::error("file association on this OS comes with the Mac viewer (phase 2); for now: gate view <file>"))
+        Err(Failure::error("gate registers file types on Windows and macOS only; gate view <file> works here"))
     }
     #[cfg(windows)]
     {
@@ -555,7 +563,7 @@ pub fn run(args: &Args) -> Result<Value, Failure> {
 
 /// [`run`] against any store and bookkeeping path (the scratch-root test uses this).
 pub fn run_with(mode: &Mode, store: &mut dyn AssocStore, book_file: &Path, exe: &str) -> Result<Value, String> {
-    let book = load_book(book_file)?;
+    let book: Option<Book> = load_book(book_file)?;
     match mode {
         Mode::Register { places, take } => {
             let r = register(store, book, exe, *places, *take)?;
@@ -574,6 +582,7 @@ pub fn run_with(mode: &Mode, store: &mut dyn AssocStore, book_file: &Path, exe: 
     }
 }
 
+#[cfg(windows)]
 fn print_human(mode: &Mode, v: &Value) {
     match mode {
         Mode::Register { .. } => {
@@ -1047,7 +1056,7 @@ mod tests {
         save_book(&file, &r.book).unwrap();
         assert_eq!(load_book(&file).unwrap(), Some(r.book));
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(load_book(&file).unwrap(), None);
+        assert_eq!(load_book::<Book>(&file).unwrap(), None);
         assert_eq!(exe_of_command(&open_command(EXE)).as_deref(), Some(EXE));
         assert_eq!(exe_of_command("gate-view.exe %1"), None);
         assert_eq!(plain_path(Path::new(r"\\?\C:\a\b.exe")), r"C:\a\b.exe");

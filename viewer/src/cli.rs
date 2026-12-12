@@ -31,7 +31,8 @@ pub struct Raw {
     /// Window: select and frame this instance (dot path, `Workspace.Map.Harbor`).
     #[arg(long)]
     pub select: Option<String>,
-    /// Window: wait until it is closed instead of returning at once.
+    /// Window: wait until it is closed instead of returning at once. On a Mac, until every window
+    /// is: files double-clicked meanwhile can open in the same viewer.
     #[arg(long)]
     pub wait: bool,
     /// Headless: render one PNG to this file and exit.

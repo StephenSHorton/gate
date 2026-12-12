@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Gate Viewer.app (docs/design/viewer.md section 2 "Mac"). scripts/release-mac.sh puts the
+     version in for @VERSION@. viewer/src/assoc_mac.rs reads the bundle id and version back. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.stephenshorton.gate.viewer</string>
+	<key>CFBundleName</key>
+	<string>Gate Viewer</string>
+	<key>CFBundleDisplayName</key>
+	<string>Gate Viewer</string>
+	<key>CFBundleExecutable</key>
+	<string>gate-view</string>
+	<key>CFBundleIconFile</key>
+	<string>gate</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>12.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Roblox model</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.stephenshorton.gate.rbxm</string>
+				<string>com.stephenshorton.gate.rbxmx</string>
+			</array>
+		</dict>
+		<!-- Studio's own type (.rbxl, .rbxlx): in "Open With", never the default over Studio. -->
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Roblox place</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.Roblox.RobloxStudio-document</string>
+			</array>
+		</dict>
+	</array>
+	<!-- Nothing else declares model files, Studio included. -->
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.stephenshorton.gate.rbxm</string>
+			<key>UTTypeDescription</key>
+			<string>Roblox model</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>rbxm</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.stephenshorton.gate.rbxmx</string>
+			<key>UTTypeDescription</key>
+			<string>Roblox model (XML)</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.xml</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>rbxmx</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+	<!-- Studio's type, for a Mac without Studio; an import gives way to Studio's own export. -->
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.Roblox.RobloxStudio-document</string>
+			<key>UTTypeDescription</key>
+			<string>Roblox place</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>rbxl</string>
+					<string>rbxlx</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>

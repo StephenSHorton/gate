@@ -49,6 +49,22 @@ egui-winit = { version = "0.38.0", default-features = false }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
+# Files Finder opens (mac_open.rs), the error box, and the file association (assoc_mac.rs).
+# The 0.6/0.3 line the lock already has through wgpu; winit 0.30 uses its own older one.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSDate", "NSError", "NSObject", "NSRunLoop", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-uniform-type-identifiers", "NSApplication", "NSResponder", "NSWorkspace"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFDate", "CFString", "CFURL", "CFUserNotification"] }
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTType"] }
+
+# Runs the real winit loop, which macOS allows only on the process's main thread (the test
+# harness runs tests on others). Nothing on other systems.
+[[test]]
+name = "mac_open"
+harness = false
+
 # Icon and VERSIONINFO ("Gate Viewer" in Open with), Windows only (build.rs).
 [build-dependencies]
 embed-resource = "3"

@@ -31,7 +31,7 @@ Download the zip for your computer from the [latest release](https://github.com/
 | Mac, Apple silicon | `gate-<version>-macos-aarch64.zip` |
 | Mac, Intel | `gate-<version>-macos-x86_64.zip` |
 
-Unzip it and put `gate` (`gate.exe` on Windows) in a folder on your `PATH`. On Windows keep `gate-view.exe`, the model viewer, in the same folder ([Viewing models](#viewing-models)). If macOS refuses to open it, run `xattr -d com.apple.quarantine gate` once.
+Unzip it and put `gate` (`gate.exe` on Windows) in a folder on your `PATH`. Keep the model viewer (`gate-view.exe` on Windows, `Gate Viewer.app` on a Mac) in the same folder ([Viewing models](#viewing-models)). If macOS refuses to open it, run `xattr -dr com.apple.quarantine gate "Gate Viewer.app"` once in that folder.
 
 Or build it from source with Rust:
 
@@ -189,7 +189,7 @@ Each hidden Studio takes about 4-5 GB of RAM. Free memory decides how many run:
 
 ## Viewing models
 
-`gate view` opens a `.rbxm`, `.rbxmx`, `.rbxl` or `.rbxlx` file in gate's own viewer (`gate-view.exe`, in the Windows zip next to `gate.exe`; Mac comes later). It only reads the file: it never writes it and never talks to Studio.
+`gate view` opens a `.rbxm`, `.rbxmx`, `.rbxl` or `.rbxlx` file in gate's own viewer (`gate-view.exe` or `Gate Viewer.app`, next to `gate` in the release zip). It only reads the file: it never writes it and never talks to Studio.
 
 ```sh
 gate view world/units/harbor.rbxm                        # a window; gate returns at once
@@ -207,6 +207,8 @@ gate view --unregister        # removes exactly what --register wrote
 ```
 
 Windows may ask "How do you want to open this file?" the first time: pick Gate Viewer. Places (`.rbxl`, `.rbxlx`) stay Studio's: `--register --places` adds Gate Viewer to their right-click "Open with" without touching Studio's default (`--take` makes it the default anyway). If `.rbxm` already opens in another app, `--register` says so and leaves it (exit 2); `--take` takes it. The registration names the folder `gate-view.exe` is in, so keep gate in one folder; after moving it, run `gate view --register` again.
+
+On a Mac, `--register` copies `Gate Viewer.app` into `~/Applications` and registers that copy, so after updating gate run it again. Each file you double-click gets its own window. Places stay Studio's, with Gate Viewer in their right-click "Open With" (`--register --places --take` makes it the default). `--unregister` removes the copy and gives back any default `--take` took.
 
 **Boxes for now:** MeshParts and unions are drawn as boxes of the right size in the right place until gate fetches their meshes (a later version). The window's top bar says how many, so a model made of meshes reads as boxes, not as broken.
 

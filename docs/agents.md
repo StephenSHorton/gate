@@ -575,7 +575,7 @@ With `gate serve --mirror <repo>`, people's live edits to **landed** units can b
 
 ## Seeing what you built
 
-`gate view` renders a model or place file to PNGs without a window (design `docs/design/viewer.md`), so you can look at what you built. Needs `gate-view` next to `gate` (it is in the release zip). It only reads the file: it never talks to serve, Studio or a place (except `--copy`, below, which reads your copy through serve).
+`gate view` renders a model or place file to PNGs without a window (design `docs/design/viewer.md`), so you can look at what you built. Needs `gate-view` next to `gate` (it is in the release zip; on a Mac inside `Gate Viewer.app`). It only reads the file: it never talks to serve, Studio or a place (except `--copy`, below, which reads your copy through serve).
 
 The usual loop, for a world unit you built in your copy:
 
@@ -639,7 +639,7 @@ gate view --copy Workspace.Harbor.Crane --shots out --json
 - `approximated`: at most 50 entries; `approximatedTotals` counts all of them by `why`: `meshAsBox`, `unionAsBox`, `materialApprox` (a truss as a box), `unsupportedShape` (a part class or shape drawn as a block), `specialMeshApprox` (a `SpecialMesh`, `BlockMesh`, `CylinderMesh` or `FileMesh` child isn't applied: the part's own shape is drawn at its `Size`), `decalMissing` / `textureMissing` (a `Decal` / `Texture` child isn't drawn; `detail` names the face); one entry per part, the first that applies in that order (class, mesh child, decal, texture). A `NegateOperation` is `unionAsBox`, drawn see-through as Studio shows it; later phases add `terrainSkipped`.
 - `notDrawnTotals`: instances not drawn, by class.
 - `focus` (with `--focus`): `{path, bounds}` of what was framed.
-- `warnings`: properties the file holds that the decoder couldn't read (skipped, the file still loads), `--hide` paths that matched nothing, and `associationStale: ...` when the double-click association points at a gate-view that is gone or another copy (re-run `gate view --register`; the person's call).
+- `warnings`: properties the file holds that the decoder couldn't read (skipped, the file still loads), `--hide` paths that matched nothing, and `associationStale: ...` when the double-click association points at a gate-view that is gone or another copy (on a Mac: that the installed app is gone or another version; re-run `gate view --register`; the person's call).
 
 Exit codes: **0** ok (approximations are not failures), **1** error (the file can't be read or isn't a Roblox file, no GPU adapter at all: try `--adapter software`, a `--focus` with nothing drawn, the PNG can't be written, `gate-view` missing, or `gate view`'s time limit: a piped run, everything but the window, that takes longer than `GATE_VIEW_TIMEOUT_SECS` seconds (default 300) is stopped with "gate-view didn't finish in N s"; set it higher for a large place on `--adapter software`), **2** usage error (unknown flag, flags that don't go together such as `--camera` with `--shots`). With `--json` every path, errors included, prints one object: `{"error": "...", "exitCode": 1}`. Without `--json` it prints a short summary (what it wrote, the counts, the approximation totals) to stdout.
 
