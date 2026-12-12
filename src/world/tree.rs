@@ -85,6 +85,9 @@ pub struct Tree {
     /// Another Studio can't load them: `gate land` refuses a unit holding any (design world.md 9,
     /// 10; `gate world assets` uploads them in the copy first).
     pub local_content: Vec<LocalContent>,
+    /// Asset ids in properties left out of `props` because another instance of the class holds
+    /// local content there (`hidden` in [`Tree::read`]): still part of [`Tree::asset_ids`].
+    hidden_asset_ids: BTreeSet<u64>,
     refs: HashMap<Ref, usize>,
 }
 
@@ -166,6 +169,7 @@ impl Tree {
         let mut nodes: Vec<Node> = vec![];
         let mut refs = HashMap::new();
         let mut keys: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut hidden_asset_ids = BTreeSet::new();
         // depth-first, parents before children, children in order
         let mut stack: Vec<(Ref, Option<usize>)> = vec![(tops[0], None)];
         while let Some((r, parent)) = stack.pop() {
@@ -178,6 +182,10 @@ impl Tree {
             let mut node = Node { gid: None, name: inst.name.clone(), class, parent, children: vec![], props: BTreeMap::new(), attrs: BTreeMap::new(), tags: vec![], derived };
             for (key, v) in &inst.properties {
                 if hidden.iter().any(|(c, p)| *c == node.class && canonical_names(c, p).iter().any(|n| n == key.as_str())) {
+                    // the instance's own local content decoded as None; another's asset id stays known
+                    if let (false, Variant::Content(c)) = (derived, v) {
+                        hidden_asset_ids.extend(c.as_uri().and_then(asset_id_of));
+                    }
                     continue;
                 }
                 k.insert(key.to_string());
@@ -224,7 +232,7 @@ impl Tree {
             })
             .map(|c| Opaque { class: c.class, prop: c.prop, ty: c.ty, sha: c.sha })
             .collect();
-        Ok(Tree { nodes, opaque, hash, bytes: b.len(), local_content, refs })
+        Ok(Tree { nodes, opaque, hash, bytes: b.len(), local_content, hidden_asset_ids, refs })
     }
 
     /// The node a decoded `Ref` value points at, if it is in this unit.
@@ -316,7 +324,7 @@ impl Tree {
         let outside: BTreeSet<&str> = self.nodes.iter().filter(|n| !n.derived).map(|n| n.class.as_str()).collect();
         let opaque = self.opaque.iter().filter(|o| outside.contains(o.class.as_str())).cloned().collect();
         let refs = self.refs.iter().filter_map(|(r, i)| map.get(i).map(|j| (*r, *j))).collect();
-        Tree { nodes, opaque, hash: self.fingerprint(), bytes: self.bytes, local_content: self.local_content.clone(), refs }
+        Tree { nodes, opaque, hash: self.fingerprint(), bytes: self.bytes, local_content: self.local_content.clone(), hidden_asset_ids: self.hidden_asset_ids.clone(), refs }
     }
 
     /// The unit's fingerprint: sha256 over every instance outside derived subtrees (path, class,
@@ -411,7 +419,7 @@ impl Tree {
     /// such as `MeshId`, `TextureID`), derived subtrees left out: what a land checks against the
     /// live unit, the last land's file and `assets.json` (design world.md 9).
     pub fn asset_ids(&self) -> BTreeSet<u64> {
-        let mut out = BTreeSet::new();
+        let mut out = self.hidden_asset_ids.clone();
         for n in self.nodes.iter().filter(|n| !n.derived) {
             for v in n.props.values() {
                 let s = match v {
@@ -708,13 +716,13 @@ pub(crate) mod tests {
             let l = &t.local_content[0];
             assert_eq!((l.path.as_str(), l.class.as_str(), l.prop.as_str(), rbxm::content_kind_name(l.kind)), ("Hut.Roof", "MeshPart", "MeshContent", name));
             assert_eq!(local_words(&t.local_content), format!("{name} MeshContent at Hut.Roof"));
-            // the hash is over the real bytes; the Door's asset id still reads when Opaque hides
-            // MeshContent from the decoded values (then the chunk is compared by its bytes)
+            // the hash is over the real bytes; the Door's asset id still reads when the Roof's
+            // local content hides MeshContent from the decoded values (then the chunk is compared
+            // by its bytes), so a land's new-asset-id warning still sees it
             assert_ne!(t.hash, plain.hash);
-            {
-                assert!(t.opaque.iter().any(|o| o.class == "MeshPart" && o.prop == "MeshContent"), "{:?}", t.opaque);
-                assert!(t.asset_ids().is_empty(), "MeshContent isn't decoded for Opaque units");
-            }
+            assert!(t.opaque.iter().any(|o| o.class == "MeshPart" && o.prop == "MeshContent"), "{:?}", t.opaque);
+            assert!(t.nodes.iter().all(|n| !n.props.contains_key("MeshContent")), "MeshContent isn't in the decoded values");
+            assert_eq!(t.asset_ids(), [4242].into_iter().collect(), "kind {kind}: the Door's asset id");
         }
         assert_eq!(asset_id_of("rbxassetid://12"), Some(12));
         assert_eq!(asset_id_of("https://www.roblox.com/asset/?id=34&x=1"), Some(34));

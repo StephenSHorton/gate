@@ -491,9 +491,17 @@ fn local_json(tree: &Tree) -> Vec<Value> {
 /// `world/assets.json`'s asset ids at `tip` (the world folder is the unit file's grandparent);
 /// none when it has none or it doesn't read.
 fn assets_at(repo: &Repo, tip: &str, unit_file: &str) -> BTreeSet<u64> {
-    let Some((dir, _)) = unit_file.rsplit_once("/units/") else { return BTreeSet::new() };
-    let path = format!("{dir}/assets.json");
+    let Some(path) = assets_path(unit_file) else { return BTreeSet::new() };
     git(&repo.here, &["show", &format!("{tip}:{path}")]).ok().and_then(|t| super::assets::AssetsFile::parse(&t, &path).ok()).map(|f| f.ids()).unwrap_or_default()
+}
+
+/// `assets.json`'s repo path beside the `units/` folder of `unit_file` (`world/units/hut.rbxm`;
+/// `units/hut.rbxm` when the world folder is the repo root).
+fn assets_path(unit_file: &str) -> Option<String> {
+    match unit_file.rsplit_once("/units/") {
+        Some((dir, _)) => Some(format!("{dir}/assets.json")),
+        None => unit_file.starts_with("units/").then(|| "assets.json".to_string()),
+    }
 }
 
 /// The warning for asset ids in `mine` that none of `known` holds.
@@ -1850,5 +1858,16 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         let mine = plain.asset_ids();
         assert!(new_asset_warning("hut", &mine, &[&BTreeSet::new()]).unwrap().contains("hut: new asset ids: 4242"));
         assert_eq!(new_asset_warning("hut", &mine, &[&BTreeSet::new(), &[4242].into_iter().collect()]), None);
+        // with --force the Roof's local content doesn't hide the Door's new asset id
+        assert!(new_asset_warning("hut", &opaque.asset_ids(), &[&BTreeSet::new()]).unwrap().contains("hut: new asset ids: 4242"));
+    }
+
+    /// assets.json sits beside `units/`, also when the world folder is the repo root.
+    #[test]
+    fn assets_json_path_beside_the_units_folder() {
+        assert_eq!(assets_path("world/units/hut.rbxm").as_deref(), Some("world/assets.json"));
+        assert_eq!(assets_path("game/world/units/hut.rbxm").as_deref(), Some("game/world/assets.json"));
+        assert_eq!(assets_path("units/hut.rbxm").as_deref(), Some("assets.json"));
+        assert_eq!(assets_path("hut.rbxm"), None);
     }
 }
