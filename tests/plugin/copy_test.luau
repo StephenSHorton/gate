@@ -195,6 +195,29 @@ do
 	_ = clock
 end
 
+-- 6. A gate test place (plain gate test) runs as before: its own op, nothing fetched, no
+-- deadline of its own (serve kills it); an op for a copy is ignored.
+do
+	COPY_ID = "test-1"
+	local run = CopyTest.run
+	CopyTest.run = function()
+		run("test-1")
+	end
+	local started, ran, delayed = STARTED, RAN, #DELAYED
+	table.clear(FETCHED)
+	ask(op("test-1"))
+	check(STARTED == started and #RESULTS == 0, "a test place ignores an op that names a copy")
+	local before = SERIALIZE_TEXT({ RS })
+	-- the push puts Jest there itself
+	local inc = RS:FindFirstChild("inc")
+	local jest = make("ModuleScript", "src", make("Folder", "jest", make("Folder", "@rbxts", make("Folder", "node_modules", inc))), { Source = "jest" })
+	ask(op(nil))
+	check(STARTED == started + 1 and RAN == ran + 1 and RESULTS[1].via == "run" and RESULTS[1].result.numPassed == 3, "plain gate test runs Jest once and reports")
+	check(#FETCHED == 0 and #DELAYED == delayed and SEEN.runtime == "original", "it fetches and changes nothing")
+	jest.Parent.Parent.Parent:Destroy()
+	check(SERIALIZE_TEXT({ RS }) == before, "the place is as it was")
+end
+
 if FAILS > 0 then
 	error(FAILS .. " plugin check(s) failed")
 end

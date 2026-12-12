@@ -645,6 +645,8 @@ fn copy_rig(name: &str, features: Value) -> CopyRig {
                 // the run-mode side: only its own nonce gets the files
                 assert!(get(&base, &format!("/gate/test/files?id={id}&nonce=other"))["error"].is_string());
                 *f.lock().unwrap() = get(&base, &format!("/gate/test/files?id={id}&nonce={nonce}"));
+                // run mode's plugin reports play, as in any playtest in a copy
+                post(&base, "/gate/activity", json!({"id": "a"}));
                 if let Answer::Result(res) = a.lock().unwrap().clone() {
                     for via in ["run", "edit"] {
                         post(&base, "/gate/test/result", json!({"id": id, "nonce": nonce, "result": res, "via": via}));
@@ -724,6 +726,24 @@ fn copy_tests_run_in_the_agents_copy_and_leave_it_as_it_was() {
     let (id, nonce) = (op["id"].as_str().unwrap(), op["nonce"].as_str().unwrap());
     assert!(get(&rig.r.base, &format!("/gate/test/files?id={id}&nonce={nonce}"))["error"].as_str().unwrap().contains("is over"));
 
+    // the text output, and what the copy's world lacks from the test project on stderr
+    std::fs::write(rig.proj.join("out/shared/extra.server.luau"), "print('only the test project maps this')").unwrap();
+    let mut t: Value = serde_json::from_str(&std::fs::read_to_string(rig.proj.join("test.project.json")).unwrap()).unwrap();
+    t["tree"]["ServerScriptService"]["Extra"] = json!({"$path": "out/shared/extra.server.luau"});
+    std::fs::write(rig.proj.join("test.project.json"), t.to_string()).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .env("GATE_TIME_SCALE", scale().to_string())
+        .args(["test", "--port", &rig.r.port.to_string(), "--copy"])
+        .current_dir(&rig.proj)
+        .env("USERPROFILE", &rig.r.home)
+        .env("HOME", &rig.r.home)
+        .output()
+        .unwrap();
+    let (text, err) = (String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string());
+    assert_eq!(out.status.code(), Some(0), "{text}{err}");
+    assert!(text.contains("Tests: 0 failed, 2 passed") && text.contains("Studio boot -, push -, run "), "{text}");
+    assert!(err.contains("testing in your copy gate-a.rbxl") && err.contains("WARNING: ") && err.contains("Extra") && !text.contains("WARNING"), "{err}");
+
     // failing: exit 2, without naming the copy (this worktree has one)
     let failing = json!({
         "numPassed": 1, "numFailed": 1, "numTotal": 2, "numSuites": 1, "numFailedSuites": 1,
@@ -731,7 +751,7 @@ fn copy_tests_run_in_the_agents_copy_and_leave_it_as_it_was() {
     });
     *rig.answer.lock().unwrap() = Answer::Result(failing);
     let (code, v) = rig.test(&["--copy"]);
-    assert_eq!((code, v["id"].as_str()), (2, Some("run-2")), "{v}");
+    assert_eq!((code, v["id"].as_str()), (2, Some("run-3")), "{v}");
     assert_eq!(v["failures"], json!([{"file": "TS/ecs/spin.spec", "test": "spin stops", "message": "Expected: 1"}]));
 
     // Jest couldn't run, or run mode ended itself at --timeout: exit 1
@@ -772,7 +792,8 @@ fn copy_tests_take_turns_and_a_hung_run_never_stops_the_copy() {
         let (code, v) = post(&rig.r.base, "/gate/world", json!({"copy": "a", "kind": "read", "units": []}));
         assert_eq!(code, 409, "{v}");
         let row = rig.row();
-        assert_eq!(row["lastActivity"], "gate test", "{row}");
+        // in use, whichever of the run and run mode's own play report came last
+        assert!(["gate test", "play (test server)"].contains(&row["lastActivity"].as_str().unwrap()) && row["idleSecs"].as_u64() < Some(5), "{row}");
 
         let (code, v) = hung.join().unwrap();
         assert_eq!(code, 1, "{v}");

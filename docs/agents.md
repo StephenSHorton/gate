@@ -274,6 +274,7 @@ Serve also keeps an event log for the Gate panel in Studio: `GET /gate/events?si
 - `cached`: true when the base was already in `~/.gate/bases` (no download).
 - `live`: always false for now (no live snapshot from the shared Studio yet); `--no-live` is accepted and changes nothing.
 - `worktree`/`commit`: the git toplevel and HEAD where the command ran; null outside git.
+- `tests`: true for a copy made with `--tests` (ready for `gate test --copy`); else the field is missing.
 
 ### `gate copy list --json`
 
