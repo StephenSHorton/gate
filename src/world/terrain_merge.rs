@@ -166,8 +166,11 @@ pub fn runs(ours: &Vox, write: &[usize]) -> Vec<u8> {
     out
 }
 
+/// One run read back: its first voxel's index and its voxels (material, solid, liquid).
+pub type Run = (usize, Vec<(u8, f32, f32)>);
+
 /// A `<box>.runs` read back: per run its first voxel's index and its voxels.
-pub fn decode_runs(b: &[u8]) -> Result<Vec<(usize, Vec<(u8, f32, f32)>)>, String> {
+pub fn decode_runs(b: &[u8]) -> Result<Vec<Run>, String> {
     let mut out = vec![];
     let mut at = 0;
     while at < b.len() {

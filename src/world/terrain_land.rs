@@ -1,14 +1,18 @@
-//! Terrain boxes in `gate land` (design `world.md` section 6, W7-land; `world::terrain` for the
-//! files). A box lands whole: there is no voxel merge yet (W8).
+//! Terrain boxes in `gate land` (design `world.md` section 6, W7-land and W8; `world::terrain` for
+//! the files, `world::terrain_merge` for the voxel three-way).
 //!
 //! - **Pending:** a declared box whose `.vox` blob at main's tip isn't the one its stamp names,
 //!   decided from git and the record alone ([`pending`]).
 //! - **Plan** ([`plan`]), with the units and before the code push: every pending box is read in
 //!   the shared place (the `.vox` uploaded only when its fingerprint is none of ours, base's or
 //!   air's) and decided. Live holds ours: stamped, nothing written. Live holds the base (the
-//!   `.vox` the last land delivered, from git): pasted. No stamp and live is air: pasted. Anything
-//!   else refuses with the voxel count and bounds, and a refusal refuses the whole land, code
-//!   included, unless `--partial`. `--replace terrain:<range>` pastes over what is there.
+//!   `.vox` the last land delivered, from git): pasted. No stamp and live is air: pasted. Live
+//!   changed since a stamped land: merged per voxel ([`merge_box`], W8; a plugin without
+//!   [`MERGE_FEATURE`] refuses it whole instead): main's changes live didn't touch are written as
+//!   runs, live's paint main didn't touch is kept, voxels both changed differently refuse the box
+//!   with their count and bounds (`--take-ours terrain:<box>` writes main's there). No stamp and
+//!   live isn't air refuses (adopt it). A refusal refuses the whole land, code included, unless
+//!   `--partial`. `--replace terrain:<range>` pastes over what is there.
 //! - **Material slots** ([`SlotPlan`]) are the whole place's, so `slots.json` lands per slot,
 //!   three ways (base: the `slots.json` the last land delivered): what only main changed is set,
 //!   before any box (one that takes another material or variant after them, like a reset);
@@ -17,9 +21,11 @@
 //!   colour alone doesn't); both, to different values, is a clash. A slot only the place has is
 //!   never touched, and one main dropped is emptied last, once every box landed.
 //! - **Write** ([`write`]), after code and units, under the land's lease: one job per
-//!   [`BOXES_PER_JOB`] boxes; the plugin checks lease, slots and voxels, pastes and reads back
-//!   in one step per box, waits the settle once and reads every box again (`contended` when
-//!   it isn't ours any more).
+//!   [`BOXES_PER_JOB`] boxes; the plugin checks lease, slots and voxels, pastes (or writes a
+//!   merge's runs, put back from a `CopyRegion` when a write throws or the read-back isn't the
+//!   merge) and reads back in one step per box, waits the settle once and reads every box again
+//!   (`contended` when it isn't what was written any more). A merge's stamp is main's `.vox` with
+//!   the read-back as `live`, so the next land leaves the kept paint alone.
 //! - **Stamps** live in the landed record, `world.terrain.boxes.<x_y_z>` = [`BoxStamp`] and
 //!   `world.terrain.slots` = [`SlotsStamp`], patched in place ([`put`]): whatever else
 //!   `world.terrain` holds passes through.
