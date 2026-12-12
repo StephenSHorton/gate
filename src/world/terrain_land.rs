@@ -178,7 +178,7 @@ impl Tip {
         self.files.get(&format!("{}.rbxm", b.name()))
     }
 
-    fn slots_blob(&self) -> Option<&String> {
+    pub(super) fn slots_blob(&self) -> Option<&String> {
         self.files.get("slots.json")
     }
 }
@@ -497,22 +497,17 @@ fn plan_slots(c: &Ctx, pending: bool, stamps: &Stamps, live: Vec<Slot>, fetched:
         None => {}
         Some(Err(e)) if !forced => p.blocked = Some(format!("{e}, so gate can't tell which slots the place changed. {hint}")),
         Some(Err(_)) => {}
-        Some(Ok(s)) => {
-            let blob = read_blob(c.repo, &s.blob, fetched)?;
-            let text = blob.map(|b| String::from_utf8_lossy(&b).to_string());
-            match text.map(|t| parse_slots(&t)) {
-                Some(Ok(b)) => {
-                    p.base = b.into_iter().filter(|x| !s.held.contains_key(&x.slot)).collect();
-                    p.base.extend(s.held.iter().filter_map(|(n, v)| v.clone().map(|v| Slot { slot: *n, ..v })));
-                    stamped = true;
-                    if let (false, Err(e)) = (forced, provenance(c.repo, &c.tip.sha, &s.sha, fetched)) {
-                        p.blocked = Some(format!("the material slots were {e}"));
-                    }
+        Some(Ok(s)) => match base_of(c.repo, s, fetched)? {
+            Some(b) => {
+                p.base = b;
+                stamped = true;
+                if let (false, Err(e)) = (forced, provenance(c.repo, &c.tip.sha, &s.sha, fetched)) {
+                    p.blocked = Some(format!("the material slots were {e}"));
                 }
-                _ if forced => {}
-                _ => p.blocked = Some(format!("the slots.json last landed from {} (blob {}) isn't in this clone or doesn't read, so gate can't tell which slots the place changed. Fetch that commit, or {hint}", short(&s.sha), short(&s.blob))),
             }
-        }
+            None if forced => {}
+            None => p.blocked = Some(format!("{}. Fetch that commit, or {hint}", lost_base(s))),
+        },
     }
     if p.blocked.is_some() {
         return Ok(p);
@@ -555,6 +550,28 @@ fn plan_slots(c: &Ctx, pending: bool, stamps: &Stamps, live: Vec<Slot>, fetched:
         }
     }
     Ok(p)
+}
+
+/// The slot table a stamp says the place was left with; None when git lacks it.
+fn base_of(repo: &Repo, s: &SlotsStamp, fetched: &mut bool) -> Result<Option<Vec<Slot>>, String> {
+    let text = read_blob(repo, &s.blob, fetched)?.map(|b| String::from_utf8_lossy(&b).to_string());
+    let Some(Ok(b)) = text.map(|t| parse_slots(&t)) else { return Ok(None) };
+    let mut base: Vec<Slot> = b.into_iter().filter(|x| !s.held.contains_key(&x.slot)).collect();
+    base.extend(s.held.iter().filter_map(|(n, v)| v.clone().map(|v| Slot { slot: *n, ..v })));
+    Ok(Some(base))
+}
+
+fn lost_base(s: &SlotsStamp) -> String {
+    format!("the slots.json last landed from {} (blob {}) isn't in this clone or doesn't read, so gate can't tell which slots the place changed", short(&s.sha), short(&s.blob))
+}
+
+/// The landed slot table and the commit it came from, for an adopt; None when none landed.
+pub(super) fn slots_base(repo: &Repo, stamps: &Stamps) -> Result<Option<(Vec<Slot>, String)>, String> {
+    match &stamps.slots {
+        None => Ok(None),
+        Some(Err(e)) => Err(e.clone()),
+        Some(Ok(s)) => base_of(repo, s, &mut false)?.map(|b| Some((b, s.sha.clone()))).ok_or_else(|| lost_base(s)),
+    }
 }
 
 /// The slots main's declared boxes use, each with a box that does.
@@ -772,7 +789,7 @@ fn decide(c: &Ctx, b: BoxId, live: (&str, Option<&[u8]>), stamps: &Stamps, held:
     match (&stamp, forced) {
         (_, true) => {}
         (Some(Err(e)), _) => {
-            return refuse(it, format!("terrain box {id}: {e}, so gate can't tell what the last land put there. gate land --replace terrain:{id} lands main's over it (with the person's yes)"));
+            return refuse(it, format!("terrain box {id}: {e}, so gate can't tell what the last land put there. gate world adopt terrain:{id} --shared takes the place's box into git, or gate land --replace terrain:{id} lands main's over it (with the person's yes)"));
         }
         (Some(Ok(s)), _) => {
             if let Err(e) = provenance(c.repo, &c.tip.sha, &s.sha, fetched) {
@@ -788,7 +805,7 @@ fn decide(c: &Ctx, b: BoxId, live: (&str, Option<&[u8]>), stamps: &Stamps, held:
                 let base = Vox::decode(bytes).map_err(|e| format!("the .vox it last landed (blob {}): {e}", short(&s.vox)))?;
                 let words = put_diff(&mut it.v, b, &base, &live, &names);
                 return refuse(it, format!(
-                    "terrain box {id} was changed in the shared place since it last landed (from {}): {words}. gate doesn't merge voxels, so ask who painted it. If main's is right: with their yes, gate land --replace terrain:{id}",
+                    "terrain box {id} was changed in the shared place since it last landed (from {}): {words}. gate doesn't merge voxels, so ask who painted it. If theirs is right: gate world adopt terrain:{id} --shared takes the place's box into git, then redo main's change on top of it in a copy and land. If main's is right: with their yes, gate land --replace terrain:{id}",
                     short(&s.sha)
                 ));
             }
@@ -797,7 +814,7 @@ fn decide(c: &Ctx, b: BoxId, live: (&str, Option<&[u8]>), stamps: &Stamps, held:
         (None, _) if !is_air(&live) => {
             let words = put_diff(&mut it.v, b, &Vox::air(), &live, &names);
             return refuse(it, format!(
-                "terrain box {id} already holds terrain in the shared place that no land of this repo put there (no stamp in the place's landed record), and it isn't main's: {words}. gate land --replace terrain:{id} puts main's over it (with the person's yes)"
+                "terrain box {id} already holds terrain in the shared place that no land of this repo put there (no stamp in the place's landed record), and it isn't main's: {words}. gate world adopt terrain:{id} --shared takes it into git as the box's base, or gate land --replace terrain:{id} puts main's over it (with the person's yes)"
             ));
         }
         (None, _) => {}
@@ -1040,7 +1057,7 @@ fn paste_all(c: &Ctx, items: &mut [Item], slots: &[Slot], out: &mut Outcome) {
                 _ => "what changed didn't arrive".into(),
             };
             fail(&mut i.v, "contended", format!(
-                "terrain box {id} was pasted, then changed in the shared place before gate read it back ({words}): someone painted it while the land ran. It isn't stamped, so the next land refuses it with its voxels and bounds. Ask who painted it; gate land --replace terrain:{id} puts main's back (with their yes)"
+                "terrain box {id} was pasted, then changed in the shared place before gate read it back ({words}): someone painted it while the land ran. It isn't stamped, so the next land refuses it with its voxels and bounds. Ask who painted it: gate world adopt terrain:{id} --shared keeps what is there, gate land --replace terrain:{id} puts main's back (with their yes)"
             ));
         }
     }

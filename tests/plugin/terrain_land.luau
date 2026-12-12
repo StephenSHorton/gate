@@ -88,6 +88,10 @@ do
 	check(result(A.id).fp == baseA and result(A.id).blob == nil, "a box gate has isn't uploaded")
 	check(result(B.id).blob == true and result("~slots").slots[1].material == "Grass", "one it lacks is, with the slots")
 
+	UPLOADS = {}
+	rs = runWorld("s", 2, { kind = "read", shared = true, units = {}, terrain = { boxes = { { id = A.id, corner = A.corner, have = true } } } })
+	check(result(A.id).fp == baseA and next(UPLOADS) == nil, "have = true asks for the fingerprint alone")
+
 	-- two boxes: fetch, then check-read, copy, paste, read without anything that yields; the
 	-- settle once after both, then both read again
 	EVENTS = {}

@@ -184,6 +184,11 @@ fn world_of(ctx: &Ctx) -> Result<(World, Vec<UnitDecl>), String> {
     Ok((w, units))
 }
 
+/// Whether the project's world declares a unit called `id`.
+pub fn declares(project: &Path, id: &str) -> bool {
+    World::find(project).and_then(|w| w.load_units()).is_ok_and(|l| l.iter().any(|d| d.id == id))
+}
+
 /// What a command works on: declared units and terrain boxes. `ids` are unit ids, `terrain`
 /// (every declared box) or `terrain:<range>`; none is everything declared.
 struct Picked {

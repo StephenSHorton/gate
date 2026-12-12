@@ -3940,7 +3940,8 @@ end
 -- look edited in the copy.
 --
 -- In the real place only for gate land and `gate world adopt --shared` (`shared`, feature
--- "terrainLand"): `read` as above without stamps (`have` is a list), `adopt` = pull, and `apply`
+-- "terrainLand"): `read` as above without stamps (`have` is a list, or true for the fingerprint
+-- alone), `adopt` = pull, and `apply`
 -- = TerrainBoxes.land. Nothing is stamped there (the stamps live in the landed record), and an
 -- apply or adopt names the land lease it holds (`lease` = {name, landId}): without it, or once
 -- it is another land's, nothing is written.
@@ -4094,7 +4095,7 @@ function TerrainBoxes.box(forSession: string, job: number, kind: string, t: any,
 		local vox = TerrainBoxes.read(t, b)
 		local fp = fingerprint(vox)
 		local r = { unit = id, fp = fp, stamp = if IS_COPY then stamps()["terrain:" .. id] else nil }
-		if not (fp == b.have or type(b.have) == "table" and table.find(b.have, fp)) then
+		if not (b.have == true or fp == b.have or type(b.have) == "table" and table.find(b.have, fp)) then
 			upload(forSession, job, id .. ".vox", vox)
 			r.blob = true
 		end
