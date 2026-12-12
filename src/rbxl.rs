@@ -24,6 +24,8 @@ const HEADER: usize = 32;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 /// Property type id of `String` (`AttributesSerialize` is one).
 const TYPE_STRING: u8 = 0x01;
+/// Property type id of `Bool` (`LoadStringEnabled`).
+const TYPE_BOOL: u8 = 0x02;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Marker {
@@ -128,21 +130,24 @@ struct Found {
     attributes: Option<(usize, Vec<u8>)>,
 }
 
-fn find_server_storage(b: &[u8], list: &[Chunk]) -> Result<Option<Found>, String> {
-    let mut class_id = None;
+/// The class id of the place's one `service`.
+fn find_service(b: &[u8], list: &[Chunk], service: &str) -> Result<Option<u32>, String> {
     for c in list.iter().filter(|c| &c.name == b"INST") {
         let d = payload(b, c)?;
         let mut i = 4;
-        if read_string(&d, &mut i)? == "ServerStorage" {
+        if read_string(&d, &mut i)? == service {
             let count = u32_at(&d, i + 1)?;
             if count != 1 {
-                return Err(format!("the place file has {count} ServerStorage instances; a place has exactly one"));
+                return Err(format!("the place file has {count} {service} instances; a place has exactly one"));
             }
-            class_id = Some(u32_at(&d, 0)?);
-            break;
+            return Ok(Some(u32_at(&d, 0)?));
         }
     }
-    let Some(class_id) = class_id else { return Ok(None) };
+    Ok(None)
+}
+
+fn find_server_storage(b: &[u8], list: &[Chunk]) -> Result<Option<Found>, String> {
+    let Some(class_id) = find_service(b, list, "ServerStorage")? else { return Ok(None) };
     for (n, c) in list.iter().enumerate().filter(|(_, c)| &c.name == b"PROP") {
         let d = payload(b, c)?;
         if u32_at(&d, 0)? != class_id {
@@ -216,14 +221,45 @@ pub fn set_marker(b: &[u8], m: &Marker) -> Result<Vec<u8>, String> {
     data.push(TYPE_STRING);
     data.extend_from_slice(&(new_blob.len() as u32).to_le_bytes());
     data.extend_from_slice(&new_blob);
+    with_prop(b, &list, replace, &data)
+}
 
+/// `b` with `ServerScriptService.LoadStringEnabled` on (`gate copy new --tests`), and every
+/// other chunk kept verbatim, as [`set_marker`] does. Jest loads modules with `loadstring`,
+/// which a place allows only with this property, and no script or plugin can set it.
+pub fn set_load_string(b: &[u8]) -> Result<Vec<u8>, String> {
+    let list = chunks(b)?;
+    let class_id = find_service(b, &list, "ServerScriptService")?.ok_or("the place file has no ServerScriptService, so loadstring can't be turned on in it")?;
+    let mut data = class_id.to_le_bytes().to_vec();
+    let name = "LoadStringEnabled";
+    data.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    data.extend_from_slice(name.as_bytes());
+    data.push(TYPE_BOOL);
+    let mut replace = None;
+    for (n, c) in list.iter().enumerate().filter(|(_, c)| &c.name == b"PROP") {
+        let d = payload(b, c)?;
+        if d.starts_with(&data[..data.len() - 1]) {
+            if !d.starts_with(&data) || d.len() != data.len() + 1 {
+                return Err("ServerScriptService.LoadStringEnabled isn't one true or false in this file; gate doesn't know this format".into());
+            }
+            replace = Some(n);
+            break;
+        }
+    }
+    data.push(1);
+    with_prop(b, &list, replace, &data)
+}
+
+/// `b` with the PROP chunk payload `data` in place of chunk `replace`, or added when None;
+/// every other chunk is copied verbatim.
+fn with_prop(b: &[u8], list: &[Chunk], replace: Option<usize>, data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(b.len() + data.len() + 16);
     out.extend_from_slice(&b[..HEADER]);
     match replace {
         Some(n) => {
             for (k, c) in list.iter().enumerate() {
                 if k == n {
-                    out.extend(encode_chunk(b"PROP", &data, c.compression)?);
+                    out.extend(encode_chunk(b"PROP", data, c.compression)?);
                 } else {
                     out.extend_from_slice(&b[c.start..c.end]);
                 }
@@ -236,7 +272,7 @@ pub fn set_marker(b: &[u8], m: &Marker) -> Result<Vec<u8>, String> {
             let at = list.iter().position(|c| &c.name == b"PRNT" || &c.name == b"END\0").unwrap_or(list.len() - 1);
             for (k, c) in list.iter().enumerate() {
                 if k == at {
-                    out.extend(encode_chunk(b"PROP", &data, compression)?);
+                    out.extend(encode_chunk(b"PROP", data, compression)?);
                 }
                 out.extend_from_slice(&b[c.start..c.end]);
             }
@@ -315,6 +351,38 @@ mod tests {
             assert_eq!(read_marker(&again).unwrap(), Some(m2));
             assert_eq!(raw_chunks(&again).unwrap().len(), raw_chunks(&out).unwrap().len());
         }
+    }
+
+    /// `gate copy new --tests`: only `LoadStringEnabled` changes, whether the file says off or
+    /// doesn't say.
+    #[test]
+    fn load_string_is_turned_on_and_nothing_else_changes() {
+        let on = |b: &[u8]| {
+            let dom = rbx_binary::from_reader(b).unwrap();
+            let s = dom.root().children().iter().map(|r| dom.get_by_ref(*r).unwrap()).find(|i| i.class == "ServerScriptService").unwrap();
+            s.properties.get(&"LoadStringEnabled".into()).cloned()
+        };
+        for said in [Some(false), Some(true), None] {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let root = dom.root_ref();
+            let mut sss = InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService");
+            if let Some(v) = said {
+                sss = sss.with_property("LoadStringEnabled", v);
+            }
+            dom.insert(root, sss);
+            dom.insert(root, InstanceBuilder::new("ServerStorage").with_name("ServerStorage"));
+            let mut base = vec![];
+            rbx_binary::to_writer(&mut base, &dom, dom.root().children()).unwrap();
+            let out = set_load_string(&base).unwrap();
+            assert_eq!(on(&out), Some(Variant::Bool(true)), "{said:?}");
+            let rest = |b: &[u8]| {
+                let mut c = unpacked_chunks(b).unwrap().1;
+                c.retain(|(_, d)| !d.windows(17).any(|w| w == b"LoadStringEnabled"));
+                c
+            };
+            assert_eq!(rest(&out), rest(&base), "{said:?}");
+        }
+        assert!(set_load_string(&place(true)).unwrap_err().contains("no ServerScriptService"));
     }
 
     #[test]

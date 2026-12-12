@@ -225,6 +225,12 @@ enum Cmd {
         /// failing. Test Studios don't take a copy slot (maxStudios).
         #[arg(long)]
         wait: bool,
+        /// Run in your own running copy instead of a second Studio (no boot, no extra RAM; --wait
+        /// has nothing to wait for). Without an id: this worktree's copy of the same project.
+        /// The copy must be up, in edit mode and made with gate copy new --tests; its edit mode
+        /// and file stay as they are. Give spec paths before --copy.
+        #[arg(long, value_name = "ID", num_args = 0..=1)]
+        copy: Option<Option<String>>,
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -594,6 +600,10 @@ enum CopyCmd {
         /// is cloud-base only until the live overlay exists.
         #[arg(long)]
         no_live: bool,
+        /// Make it ready for gate test --copy: turn on ServerScriptService.LoadStringEnabled in
+        /// the copy's file (Jest needs loadstring, and no script can turn it on).
+        #[arg(long)]
+        tests: bool,
         #[arg(long)]
         json: bool,
     },
@@ -966,8 +976,8 @@ fn main() {
             let project = project_or_default(project, json);
             land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, take_service_values, json, port })
         }
-        Cmd::Test { paths, test_name_pattern, project, timeout, wait, json, port } => {
-            run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, json, port)
+        Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, json, port } => {
+            run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, copy, json, port)
         }
         Cmd::Sourcemap { project, output } => {
             let project = project_or_default(project, false);
@@ -999,7 +1009,7 @@ fn main() {
             std::process::exit(code);
         }
         Cmd::Place { cmd: PlaceCmd::Download { place_id, version, output, json } } => place_download(place_id, version, output, json),
-        Cmd::Copy { cmd: CopyCmd::New { id, place, project, version, no_live: _, json } } => copy_new(id, place, project, version, json),
+        Cmd::Copy { cmd: CopyCmd::New { id, place, project, version, no_live: _, tests, json } } => copy_new(id, place, project, version, tests, json),
         Cmd::Copy { cmd: CopyCmd::List { json, port } } => copy_list(json, port),
         Cmd::Copy { cmd: CopyCmd::Rm { id, json, port } } => copy_rm(&id, json, port),
         Cmd::Copy { cmd: CopyCmd::Prune { json, port } } => copy_prune(json, port),
@@ -3046,7 +3056,7 @@ fn copy_place(place: Option<u64>, project: Option<&Path>) -> Result<u64, String>
 
 use gate::copies::{copy_json, display_path};
 
-fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, version: Option<u64>, json_mode: bool) {
+fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, version: Option<u64>, tests: bool, json_mode: bool) {
     let started = Instant::now();
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
     // a bad or taken --id fails before any download
@@ -3068,7 +3078,7 @@ fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, ve
     // The project serve pushes into the copy when its Studio first connects.
     let first_project = project.clone().or_else(|| Some(PathBuf::from("default.project.json"))).filter(|p| p.is_file()).and_then(|p| gate::server::canonical(&p).ok());
     let req = gate::copies::NewCopy { id, default_id: gate::copies::sanitize_id(&folder), place, worktree, commit, project: first_project };
-    let c = copies.create(&req, &base).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let c = copies.create_with(&req, &base, tests).unwrap_or_else(|e| finish_err(json_mode, 1, e));
     if json_mode {
         let mut v = copy_json(&c);
         v["baseFile"] = json!(display_path(&base.file));
@@ -3218,7 +3228,7 @@ fn copy_refresh(id: &str, json_mode: bool, port: u16) {
             if base.sha256 == entry.base {
                 json!({"id": id, "changed": false, "stopped": false, "restarted": false, "up": false, "base": old, "previousBase": old, "studioName": entry.studio_name(), "serve": false})
             } else {
-                let marked = gate::copies::Copies::marked_base(id, place, &base).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+                let marked = gate::copies::Copies::marked_base(id, place, &base, gate::copies::for_tests(&entry)).unwrap_or_else(|e| finish_err(json_mode, 1, e));
                 let (_, now) = copies.refresh(id, &base, place, &marked).unwrap_or_else(|e| finish_err(json_mode, 1, e));
                 json!({"id": id, "changed": true, "stopped": false, "restarted": false, "up": false,
                        "base": {"sha256": now.base, "version": now.version}, "previousBase": old,
@@ -3536,8 +3546,24 @@ fn serve_stop(handover: bool, json_mode: bool, port: u16) {
 // ---------------------------------------------------------------------------------------------
 // gate test
 
-/// `gate test`: checks the project here, asks serve to run it, waits, reports.
-fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, timeout: Duration, wait: bool, json_mode: bool, port: u16) {
+/// The copy `gate test --copy` without an id means: this worktree's one copy made from a
+/// project in the test project's folder.
+fn test_copy(project: &Path) -> Result<String, String> {
+    let reg = gate::copies::Copies::open().and_then(|c| c.load())?;
+    let folder = display_path(project.parent().unwrap_or(project));
+    match gate::copytest::candidates(&reg.copies, project, gate::copytest::worktree(project).as_deref()).as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(format!(
+            "this worktree has no copy made from a project in {folder}. Make one there (gate copy new --tests) and start it (gate studio up <id> --wait), or run gate test without --copy"
+        )),
+        many => Err(format!("this worktree has several copies of the project in {folder} ({}); pass --copy <id>", many.join(", "))),
+    }
+}
+
+/// `gate test`: checks the project here, asks serve to run it, waits, reports. `copy`: `--copy`,
+/// with the id when one was given.
+#[allow(clippy::too_many_arguments)]
+fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, timeout: Duration, wait: bool, copy: Option<Option<String>>, json_mode: bool, port: u16) {
     let started = Instant::now();
     let project = project.unwrap_or_else(|| {
         let t = PathBuf::from("test.project.json");
@@ -3561,7 +3587,8 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
             "gate test needs a running gate serve on 127.0.0.1:{port} ({e}): serve starts the hidden test Studio and stops it. Start one (gate serve --project default.project.json) and run gate test again"
         )
     };
-    let body = json!({
+    let copy = copy.map(|id| id.map_or_else(|| test_copy(&project), Ok).unwrap_or_else(|e| finish_err(json_mode, 1, e)));
+    let mut body = json!({
         "project": project.to_string_lossy(),
         "roots": filter.roots.iter().map(|r| r.join("/")).collect::<Vec<_>>(),
         "jestPath": jest,
@@ -3570,19 +3597,44 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         "timeoutSecs": timeout.as_secs(),
         "wait": wait,
     });
-    let v = match http(port, "POST", "/gate/test", Some(body)) {
-        Ok((200, v)) => v,
-        Ok((code, v)) if old_serve(code, &v) => finish_err(
-            json_mode,
-            1,
-            format!("the gate serve on 127.0.0.1:{port} is older than gate test. Stop it and start gate serve again with this gate"),
-        ),
-        Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
-        Err(e) => finish_err(json_mode, 1, need_serve(&e)),
+    // its own route: a serve that doesn't know it must not start a one-shot run instead
+    let route = match &copy {
+        Some(c) => {
+            body["copy"] = json!(c);
+            "/gate/test/copy"
+        }
+        None => "/gate/test",
+    };
+    let mut said_busy = false;
+    let v = loop {
+        match http(port, "POST", route, Some(body.clone())) {
+            Ok((200, v)) => break v,
+            Ok((code, v)) if old_serve(code, &v) && copy.is_some() => finish_err(
+                json_mode,
+                1,
+                format!("{}; or run gate test without --copy", old_serve_for("gate test --copy")),
+            ),
+            Ok((code, v)) if old_serve(code, &v) => finish_err(
+                json_mode,
+                1,
+                format!("the gate serve on 127.0.0.1:{port} is older than gate test. Stop it and start gate serve again with this gate"),
+            ),
+            // a push or world job is still going into the copy, or it is booting: as gate push
+            Ok((409, v)) if copy.is_some() && v["retry"] == true && started.elapsed() < busy_wait() => {
+                if !said_busy {
+                    eprintln!("waiting: {}", v["error"].as_str().unwrap_or("the copy is busy"));
+                    said_busy = true;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+            Err(e) => finish_err(json_mode, 1, need_serve(&e)),
+        }
     };
     let id = v["id"].as_str().unwrap_or_default().to_string();
     if !json_mode {
-        eprintln!("gate: test place {} ({})", v["studioName"].as_str().unwrap_or("?"), display_path(&project));
+        let what = if copy.is_some() { "testing in your copy" } else { "test place" };
+        eprintln!("gate: {what} {} ({})", v["studioName"].as_str().unwrap_or("?"), display_path(&project));
     }
     // Serve ends every run itself (boot timeout, push wait, --timeout); this only guards
     // against a serve that stopped answering.
@@ -3618,6 +3670,9 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         run["ms"] = json!(started.elapsed().as_millis() as u64);
         println!("{run}");
     } else {
+        for w in run["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            eprintln!("gate: WARNING: {w}");
+        }
         print!("{}", test_text(&run, code));
     }
     std::process::exit(code);

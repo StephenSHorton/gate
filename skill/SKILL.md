@@ -54,7 +54,7 @@ Build before the copy's Studio starts: serve pushes the worktree's built project
 gate copy new --id <card> --json
 ```
 
-Run it from the worktree. The place is the one in the project's `servePlaceIds` (`--place <id>` if there are several; `--project <file>` if the project isn't `default.project.json`). It downloads the place's latest Team Create save (cached; at most one autosave, about 4 minutes, behind the shared place), marks it, and registers it for this worktree. Note `studioName`: the copy's file name, `gate-<card>.rbxl`.
+Run it from the worktree. The place is the one in the project's `servePlaceIds` (`--place <id>` if there are several; `--project <file>` if the project isn't `default.project.json`). It downloads the place's latest Team Create save (cached; at most one autosave, about 4 minutes, behind the shared place), marks it, and registers it for this worktree. Note `studioName`: the copy's file name, `gate-<card>.rbxl`. If the project has specs, use `gate copy new --id <card> --tests --json`: then `gate test --copy` can run them in this copy (see "Test").
 
 - Exit 1 "gate isn't signed in to Roblox and has no API key": ask the person to run `gate login` (it needs their browser). Never run `gate login` yourself while they're away: it waits five minutes for a click.
 - Exit 2 (401/403/409): Roblox refused the sign-in or key for this place. Tell the person; don't retry.
@@ -123,13 +123,16 @@ bun run test                                             # the templates define 
 bun run build && gate test --json                        # every spec, one JSON object
 gate test src/shared/ecs --json                          # only the specs under a folder (or one .spec.ts file; in a multi-place repo, places/<place>/src/...)
 gate test -t "spin stops" --json                         # only tests whose full name matches
+gate test src/shared/ecs --copy --json                   # the same, in your own running copy: no second Studio
 ```
 
-Flags: `[paths...] [-t <regex>] [--project <file>] [--timeout 300] [--wait] [--json]`. Build first: it pushes what the build wrote. The default project is `test.project.json`, else `default.project.json`; it should map `rbxts_include` to the real `include` folder (gate patches RuntimeLib itself). One that maps it to `.jest-roblox/include` fails in a fresh worktree, since only the old jest-roblox prep made that folder: fix the mapping in your branch.
+Flags: `[paths...] [-t <regex>] [--project <file>] [--timeout 300] [--wait] [--copy [<id>]] [--json]`. Build first: it pushes what the build wrote. The default project is `test.project.json`, else `default.project.json`; it should map `rbxts_include` to the real `include` folder (gate patches RuntimeLib itself). One that maps it to `.jest-roblox/include` fails in a fresh worktree, since only the old jest-roblox prep made that folder: fix the mapping in your branch.
+
+**While you work, use `gate test --copy`** (paths go before it): it runs the build on disk inside your copy (pushed or not, deleted modules gone too), with no boot and no extra RAM. The copy must be up, not playing, and made with `--tests`; its edit mode is untouched, and gate never stops it. Your copy's world and Scripts run beside the specs, so run plain `gate test` once before you land. Exit 1 "loadstring is off in this copy": the copy was made without `--tests`. Use plain `gate test`, or make the copy again. Don't start Play or drive the copy until it is done.
 
 **Test Studios don't take a copy slot,** so run `gate test` with your copy up; never `gate studio down` your copy to make room for a test. A test Studio still needs RAM: if there isn't enough, `gate test` exits 1 ("not enough free RAM"); run it again with `--wait`, which waits (up to 10 minutes) for RAM instead of failing.
 
-It is a one-shot run of the project's specs in a fresh hidden test Studio (`gate-test-<n>.rbxl`) that serve starts, pushes into and kills: exit 0 all passed, 2 some failed or a spec file failed to load (`failures` names file, test and message; `suiteErrors` the spec files that didn't load), 1 it couldn't run (`error` says why: no serve, no specs, no Jest, a changed RuntimeLib, not enough RAM, the Studio didn't start, `--timeout`, or no test ran). It doesn't touch your copy, so run it with your copy up. Exit 1 "run gate plugin install": the Gate plugin in Studio is older than this gate; tell the person (installing it needs a Studio restart). Snapshots (`toMatchSnapshot`) and coverage aren't supported.
+Without `--copy` it is a one-shot run of the project's specs in a fresh hidden test Studio (`gate-test-<n>.rbxl`) that serve starts, pushes into and kills: exit 0 all passed, 2 some failed or a spec file failed to load (`failures` names file, test and message; `suiteErrors` the spec files that didn't load), 1 it couldn't run (`error` says why: no serve, no specs, no Jest, a changed RuntimeLib, not enough RAM, the Studio didn't start, `--timeout`, or no test ran). It doesn't touch your copy, so run it with your copy up. Exit 1 "run gate plugin install": the Gate plugin in Studio is older than this gate; tell the person (installing it needs a Studio restart). Snapshots (`toMatchSnapshot`) and coverage aren't supported.
 
 ### 8. Land
 

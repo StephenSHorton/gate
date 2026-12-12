@@ -942,7 +942,7 @@ impl Studios {
             return (200, json!({"id": id, "changed": false, "stopped": false, "restarted": false, "up": held, "base": old, "previousBase": old, "studioName": entry.studio_name()}));
         }
         // the marked file is made before the lock: a place can be tens of MB
-        let marked = match Copies::marked_base(id, entry.source_place, &base) {
+        let marked = match Copies::marked_base(id, entry.source_place, &base, crate::copies::for_tests(&entry)) {
             Ok(m) => m,
             Err(e) => return err(500, e),
         };
@@ -1209,6 +1209,18 @@ impl Studios {
         }
         h.first_push = Some(json!({"state": "planning"}));
         true
+    }
+
+    /// Why `gate test --copy` can't start in copy `id`'s Studio now, as an error: another
+    /// session plays in it, or (`retry`) its first push is still being planned.
+    pub fn test_refusal(&self, id: &str) -> Option<Reply> {
+        let inner = self.inner();
+        let h = inner.held.get(id)?;
+        if let Some(why) = in_use(h) {
+            return Some(err(409, format!("copy {id} is in use: {why}. gate test --copy needs it in edit mode: stop that play (EndTest, or start_stop_play), then run it again")));
+        }
+        let planning = h.first_push.as_ref().is_some_and(|p| p["state"] == "planning");
+        planning.then(|| (409, json!({"error": format!("the first push into copy {id} is still being planned"), "retry": true})))
     }
 
     /// Records how the first push into copy `id` went (shown as `firstPush`).

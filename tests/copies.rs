@@ -263,6 +263,43 @@ fn copy_new_says_which_place_to_pass() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// `gate copy new --tests`: loadstring on in the file, and still on after a refresh; a plain
+/// copy never gets it.
+#[test]
+fn a_copy_for_tests_has_loadstring_on_and_a_refresh_keeps_it() {
+    let home = tmp("fortests");
+    let c = Copies::new(&home.join(".gate"));
+    let save = |name: &str| {
+        let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        dom.insert(root, rbx_dom_weak::InstanceBuilder::new("ServerStorage").with_name("ServerStorage").with_child(rbx_dom_weak::InstanceBuilder::new("Folder").with_name(name)));
+        dom.insert(root, rbx_dom_weak::InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService").with_property("LoadStringEnabled", false));
+        let mut out = vec![];
+        rbx_binary::to_writer(&mut out, &dom, dom.root().children()).unwrap();
+        out
+    };
+    let on = |file: &Path| {
+        let dom = rbx_binary::from_reader(&std::fs::read(file).unwrap()[..]).unwrap();
+        let s = dom.root().children().iter().map(|r| dom.get_by_ref(*r).unwrap()).find(|i| i.class == "ServerScriptService").unwrap();
+        s.properties.get(&"LoadStringEnabled".into()) == Some(&rbx_dom_weak::types::Variant::Bool(true))
+    };
+    let base = base_of(&c, 5, &save("one"));
+    let req = |id: &str| NewCopy { id: Some(id.into()), default_id: "x".into(), place: 5, worktree: Some(home.clone()), commit: None, project: None };
+    let plain = c.create(&req("plain"), &base).unwrap();
+    let t = c.create_with(&req("t"), &base, true).unwrap();
+    assert_eq!((on(&plain.file), on(&t.file)), (false, true));
+    assert_eq!(read_marker(&std::fs::read(&t.file).unwrap()).unwrap().unwrap().id, "t");
+    let newer = base_of(&c, 5, &save("two"));
+    for (id, want) in [("plain", false), ("t", true)] {
+        let entry = c.get(id).unwrap().unwrap(); // as the registry file holds it
+        let marked = Copies::marked_base(id, 5, &newer, gate::copies::for_tests(&entry)).unwrap();
+        c.refresh(id, &newer, 5, &marked).unwrap();
+        assert_eq!(on(&entry.file), want, "{id}");
+        assert_eq!(gate::copies::for_tests(&c.get(id).unwrap().unwrap()), want, "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Without a serve, `gate copy list` marks stale copies (a down copy whose worktree is gone; never
 /// a gate test place, which only a serve can tell is done) and `gate copy prune` removes exactly those.
 #[test]

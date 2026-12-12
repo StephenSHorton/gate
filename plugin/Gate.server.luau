@@ -47,6 +47,10 @@
 -- and calls EndTest. The edit-mode side posts what ExecuteRunModeAsync returned as well; gate
 -- serve takes the first. The args are under `gate` and never set `test = true`, so other test
 -- runner plugins (jest-roblox's) stand down.
+-- gate test --copy (feature "copyTest", no protocol bump): the same op, carrying copy = <id>,
+-- runs in that agent's own copy. The edit DataModel is only asked to start run mode; the specs,
+-- Jest, the patched RuntimeLib and the jest.config modules come from GET /gate/test/files and go
+-- into the run-mode DataModel alone, which is thrown away when the test ends.
 --
 -- The Gate panel (protocol 7): a dock widget, made only in the real place's edit DataModel
 -- (never in copies, test places or Play), showing the connection, the place's mirror and last
@@ -74,6 +78,12 @@ local ScriptEditorService = game:GetService("ScriptEditorService")
 local ServerStorage = game:GetService("ServerStorage")
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local StudioTestService = game:GetService("StudioTestService")
+
+-- The git blob id of the text gate delivered, on every script it wrote.
+local STAMP = "GateHash"
+-- Studio refuses .Source assignments of this many characters or more; UpdateSourceAsync takes them
+-- (in run mode too, measured).
+local SOURCE_LIMIT = 200000
 
 -- gate test, run-mode side ---------------------------------------------------------------------
 
@@ -110,12 +120,146 @@ local function findPath(path: string): Instance
 	return current :: Instance
 end
 
+-- gate test --copy, run-mode side: the test project's modules, as gate serve sends them.
+local CopyTest = {}
+
+-- Whether a `test` op or run-mode args (`g`) are for this Studio: a gate test place's own, or,
+-- when they name a copy, that very copy. Never a real place, whatever it carries.
+function CopyTest.mine(g: any, copyId: any): boolean
+	if type(g) ~= "table" or type(copyId) ~= "string" or copyId == "" or game.PlaceId ~= 0 then
+		return false
+	end
+	if string.match(copyId, "^test%-") then
+		return g.copy == nil
+	end
+	return g.copy == copyId
+end
+
+function CopyTest.fetch(g: any): any
+	local port = tonumber(plugin:GetSetting("GatePort")) or 34880
+	local res = HttpService:RequestAsync({
+		Url = "http://127.0.0.1:" .. port .. "/gate/test/files?id=" .. g.id .. "&nonce=" .. g.nonce,
+		Method = "GET",
+	})
+	if not res.Success then
+		error("gate serve didn't hand over the test files: " .. tostring(res.Body))
+	end
+	return HttpService:JSONDecode(res.Body)
+end
+
+function CopyTest.write(module: any, source: string)
+	if #source < SOURCE_LIMIT then
+		module.Source = source
+		return
+	end
+	ScriptEditorService:UpdateSourceAsync(module, function(): string
+		return source
+	end)
+	if module.Source ~= source then
+		error("couldn't write the " .. #source .. "-character module " .. module.Name .. " into run mode")
+	end
+end
+
+-- Takes out the modules gate once delivered (stamped) at or under `inst` that `wanted` (path keys)
+-- no longer has, as a push would; one that still holds something becomes a Folder.
+function CopyTest.drop(inst: Instance, key: string, wanted: { [string]: boolean })
+	for _, c in inst:GetChildren() do
+		CopyTest.drop(c, key .. "\0" .. c.Name, wanted)
+	end
+	if wanted[key] or not inst:IsA("ModuleScript") or inst:GetAttribute(STAMP) == nil then
+		return
+	end
+	local children, parent = inst:GetChildren(), inst.Parent
+	inst.Parent = nil
+	if #children > 0 then
+		local folder = Instance.new("Folder")
+		folder.Name = inst.Name
+		for _, c in children do
+			c.Parent = folder
+		end
+		folder.Parent = parent
+	end
+end
+
+-- Makes the modules under this (run-mode) DataModel those of the test project: missing ones
+-- made, different ones rewritten, and taken out: those gate delivered that neither it nor the
+-- copy's project (`also`) has now, and any spec under the test roots it doesn't have.
+function CopyTest.apply(g: any, payload: any)
+	local wanted: { [string]: boolean } = {}
+	for _, f in payload.files do
+		wanted[table.concat(f.path, "\0")] = true
+	end
+	for _, path in payload.also do
+		wanted[table.concat(path, "\0")] = true
+	end
+	for _, path in payload.mounts do
+		local at: Instance? = game:GetService(path[1])
+		for i = 2, #path do
+			at = at and at:FindFirstChild(path[i])
+		end
+		if at then
+			CopyTest.drop(at, table.concat(path, "\0"), wanted)
+		end
+	end
+	local kept: { [Instance]: boolean } = {}
+	for n, f in payload.files do
+		local parent: Instance = game:GetService(f.path[1])
+		for i = 2, #f.path - 1 do
+			local child = parent:FindFirstChild(f.path[i])
+			if not child then
+				child = Instance.new("Folder")
+				child.Name = f.path[i]
+				child.Parent = parent
+			end
+			parent = child
+		end
+		local name = f.path[#f.path]
+		local current: any = parent:FindFirstChild(name)
+		if current and current:IsA("ModuleScript") then
+			if current.Source ~= f.source then
+				CopyTest.write(current, f.source)
+			end
+		else
+			local made: any = Instance.new("ModuleScript")
+			made.Name = name
+			CopyTest.write(made, f.source)
+			if current then
+				for _, c in current:GetChildren() do
+					c.Parent = made
+				end
+				current:Destroy()
+			end
+			made.Parent = parent
+			current = made
+		end
+		kept[current] = true
+		if n % 300 == 0 then
+			task.wait()
+		end
+	end
+	for _, r in g.roots do
+		for _, d in findPath(r):GetDescendants() do
+			if not kept[d] and d:IsA("ModuleScript") and (string.match(d.Name, "%.spec$") or string.match(d.Name, "%.test$")) then
+				d.Parent = nil
+			end
+		end
+	end
+end
+
 -- Runs Jest over the test roots and returns the compact result gate serve reads.
 local function runJest(g: any): { [string]: any }
 	if not pcall(function()
-		loadstring("return true")
+		(loadstring("return true") :: any)()
 	end) then
-		error("loadstring is off in the test place (ServerScriptService.LoadStringEnabled); Jest needs it")
+		error(
+			if g.copy
+				then "loadstring is off in this copy (ServerScriptService.LoadStringEnabled), and Jest needs it. Make the copy with gate copy new --tests, or run gate test without --copy"
+				else "loadstring is off in the test place (ServerScriptService.LoadStringEnabled); Jest needs it",
+			0
+		)
+	end
+	if g.copy then
+		CopyTest.apply(g, CopyTest.fetch(g))
 	end
 	local jestModule = findPath(g.jestPath)
 	local Jest = (require :: any)(jestModule)
@@ -168,12 +312,8 @@ local function runJest(g: any): { [string]: any }
 	}
 end
 
-local function runGateTest(g: any)
+local function sendGateTest(g: any, result: any)
 	local port = tonumber(plugin:GetSetting("GatePort")) or 34880
-	local ok, result = pcall(runJest, g)
-	if not ok then
-		result = { error = tostring(result) }
-	end
 	local okEncode, encoded = pcall(HttpService.JSONEncode, HttpService, { id = g.id, nonce = g.nonce, result = result, via = "run" })
 	if not okEncode then
 		-- a result Jest filled with something JSON can't carry: still report, never hang the run
@@ -194,6 +334,49 @@ local function runGateTest(g: any)
 	end)
 end
 
+local function runGateTest(g: any)
+	local over = false
+	local function finish(result: any)
+		if not over then
+			over = true
+			sendGateTest(g, result)
+		end
+	end
+	if g.copy then
+		-- gate serve never stops an agent's copy, so run mode ends itself at --timeout
+		local spent = (DateTime.now().UnixTimestampMillis - (tonumber(g.startedMs) or 0)) / 1000
+		local left = if g.startedMs then math.max(g.timeoutSecs - spent, 0) else g.timeoutSecs
+		task.delay(left, finish, { error = "the tests didn't finish in time", timedOut = true })
+	end
+	local ok, result = pcall(runJest, g)
+	finish(if ok then result else { error = tostring(result) })
+end
+
+-- Waits for run mode and its args, and runs the tests gate serve asked for here, if any.
+-- In a test place it gives up after a while (serve kills that Studio). In an agent's copy nobody
+-- else ends run mode, so it keeps asking until this DataModel goes away: a run that starts past
+-- its --timeout ends at once. Asking costs nothing in a play session of the person's or the
+-- agent's: it has no such args.
+function CopyTest.run(copyId: string)
+	local patient = string.match(copyId, "^test%-") == nil
+	local runningBy = os.clock() + 10
+	while not RunService:IsRunning() and (patient or os.clock() < runningBy) do
+		task.wait(0.05)
+	end
+	if not (RunService:IsRunning() and RunService:IsServer()) then
+		return
+	end
+	local args = gateTestArgs()
+	local deadline = os.clock() + 5
+	while args == nil and (patient or os.clock() < deadline) do
+		task.wait(if os.clock() < deadline then 0.1 else 1)
+		args = gateTestArgs()
+	end
+	if args and CopyTest.mine(args, copyId) then
+		runGateTest(args)
+	end
+end
+
 if RunService:IsRunning() or not RunService:IsEdit() then
 	-- Playtest Server/Client DataModels: nothing to mirror. In a gate test place's run mode,
 	-- run the tests gate serve asked for. The plugin may load before the run-mode DataModel
@@ -202,22 +385,7 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 	-- DataModel, and this loop with it, goes away when the test stops).
 	local copyId = ServerStorage:GetAttribute("GateCopy")
 	if type(copyId) == "string" and string.match(copyId, "^test%-") then
-		local runningBy = os.clock() + 10
-		while not RunService:IsRunning() and os.clock() < runningBy do
-			task.wait(0.05)
-		end
-		if not (RunService:IsRunning() and RunService:IsServer()) then
-			return
-		end
-		local args = gateTestArgs()
-		local deadline = os.clock() + 5
-		while args == nil and os.clock() < deadline do
-			task.wait(0.1)
-			args = gateTestArgs()
-		end
-		if args then
-			runGateTest(args)
-		end
+		CopyTest.run(copyId)
 	elseif
 		RunService:IsServer()
 		and type(copyId) == "string"
@@ -226,6 +394,7 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 	then
 		local url = "http://127.0.0.1:" .. (tonumber(plugin:GetSetting("GatePort")) or 34880) .. "/gate/activity"
 		local body = HttpService:JSONEncode({ id = copyId })
+		task.spawn(CopyTest.run, copyId)
 		task.spawn(function()
 			while true do
 				pcall(HttpService.RequestAsync, HttpService, {
@@ -242,7 +411,6 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 end
 
 local PROTOCOL = 11
-local STAMP = "GateHash"
 -- `<repoId>:<sha>` of the gate land that last wrote a script (protocol 9, world design Layer 3).
 -- Only lands set it; serve refuses a land over a script another land wrote from history it lacks.
 local LAND_STAMP = "GateLand"
@@ -253,8 +421,6 @@ local PROPS = "GateProps"
 -- On a delivered model's root, and on a LocalizationTable whose entries gate set: {blob, fp}
 -- (protocol 11). Gate's own attributes, like the ones above.
 local MODEL, TABLE = "GateModel", "GateTable"
--- Studio refuses .Source assignments of this many characters or more; UpdateSourceAsync takes them.
-local SOURCE_LIMIT = 200000
 local POLL_SECONDS = 0.5
 local PORT = tonumber(plugin:GetSetting("GatePort")) or 34880
 local BASE = "http://127.0.0.1:" .. PORT .. "/gate/"
@@ -1056,7 +1222,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -4699,12 +4865,18 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 	end
 	if type(v) == "table" and type(v.test) == "table" then
 		-- gate test: run the tests in run mode, beside the poll loop (it is the heartbeat).
-		-- Only ever in a test place: never run test code in a real place or an agent's copy.
-		if not (IS_COPY and string.match(COPY_ID, "^test%-")) then
-			warn("[Gate] ignored a gate test request: this isn't a gate test place")
+		-- Only ever in a test place, or in an agent's copy when the op names it (serve sends
+		-- that for `gate test --copy` from the copy's own worktree): never in a real place.
+		local args = v.test
+		if not (IS_COPY and CopyTest.mine(args, COPY_ID)) then
+			warn("[Gate] ignored a gate test request: this isn't a gate test place, nor the copy it names")
 			return nil, nil
 		end
-		local args = v.test
+		if args.copy and playingNow() then
+			request("POST", "test/result", { id = args.id, nonce = args.nonce, result = { error = "the copy is playing; stop that first" }, via = "edit" })
+			return nil, nil
+		end
+		args.startedMs = DateTime.now().UnixTimestampMillis
 		task.spawn(function()
 			say("gate test: running Jest in run mode")
 			local okRun, res = pcall(function()
@@ -4715,6 +4887,9 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 				result = { error = "ExecuteRunModeAsync failed: " .. tostring(res) }
 			elseif type(res) == "table" and type(res.gateResult) == "table" then
 				result = res.gateResult
+			elseif args.copy then
+				-- serve waits for this: the copy is back in edit mode
+				result = { error = "run mode ended without a result" }
 			end
 			if result then
 				request("POST", "test/result", { id = args.id, nonce = args.nonce, result = result, via = "edit" })
