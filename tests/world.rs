@@ -232,6 +232,9 @@ struct Place {
     written: HashMap<String, Vec<u8>>,
     /// `Workspace.Terrain` (W7): voxels and material slots.
     terrain: FakeTerrain,
+    /// Scripts open in a script editor of this Studio, by full path (`FindScriptDocument`): a
+    /// `model` replace or `modelDel` whose root or a script inside is open refuses (D29).
+    open: HashSet<String>,
 }
 
 fn attrs_of(dom: &WeakDom, r: Ref) -> Attributes {
@@ -747,7 +750,15 @@ impl Place {
             declares: vec![],
             written: HashMap::new(),
             terrain: FakeTerrain::default(),
+            open: HashSet::new(),
         }
+    }
+
+    /// The plugin's `Models.openInside`: the first script at or under `root` open in an editor.
+    fn open_inside(&self, root: Ref) -> Option<String> {
+        let script = |r: Ref| matches!(self.dom.get_by_ref(r).unwrap().class.as_str(), "Script" | "LocalScript" | "ModuleScript");
+        let found = subtree(&self.dom, root).into_iter().find(|r| script(*r) && self.open.contains(&path_of(&self.dom, *r)))?;
+        Some(format!("{} is open in an editor in Studio; close it there, then push again", path_of(&self.dom, found)))
     }
 
     /// The default Studio puts back for attribute `name` of `inst`, removed now (see `declares`).
@@ -943,6 +954,9 @@ impl Place {
                         if !ok {
                             return fail("changed in Studio since gate read it; push again".into());
                         }
+                        if let Some(why) = old.and_then(|o| self.open_inside(o)) {
+                            return fail(why);
+                        }
                         old
                     }
                 };
@@ -969,6 +983,9 @@ impl Place {
                 }
                 if Some(fingerprint(&serialize(&self.dom, r)).as_str()) != op["expect"]["fp"].as_str() {
                     return fail("edited in Studio since gate read it; left in place".into());
+                }
+                if let Some(why) = self.open_inside(r) {
+                    return fail(why);
                 }
                 self.dom.destroy(r);
                 json!({"ok": true})
@@ -4748,6 +4765,52 @@ fn a_dropped_model_goes_unless_edited() {
     assert!(kept.contains(&"ReplicatedStorage.TS.Props.Shelf"), "{v}");
     assert!(v["kept"].as_array().unwrap().iter().any(|k| k["reason"].as_str().unwrap().contains("edited in Studio; left in place")), "{v}");
     assert!(exists(&place, "ReplicatedStorage.TS.Props.Shelf") && exists(&place, "ReplicatedStorage.TS.Props"));
+}
+
+/// D29: a model replace or `modelDel` while a script inside it is open in an editor comes back as
+/// a `failed` entry with the plugin's words, changes nothing, and the same push goes in once the
+/// script is closed.
+#[test]
+fn a_model_with_an_open_script_is_neither_replaced_nor_deleted_until_closed() {
+    let home = temp_home("models-open");
+    let (repo, r, place, _s, _pa) = models_copy(&home, &[("Props/Shelf.rbxm", shelf_rbxm([200, 0, 0]))]);
+    let shelf = "ReplicatedStorage.TS.Props.Shelf";
+    let board = "ReplicatedStorage.TS.Props.Shelf.Board";
+    let spin = "ReplicatedStorage.TS.Props.Shelf.Spin";
+    let words = format!("{spin} is open in an editor in Studio; close it there, then push again");
+    let failed_on = |v: &Value, path: &str| v["failed"].as_array().into_iter().flatten().find(|f| f["path"] == path).map(|f| f["reason"].as_str().unwrap_or("").to_string());
+    assert_eq!(cli(&r, &repo, &["push"]).0, 0);
+    // replace: the file changed while Spin is open -> failed, nothing changed
+    let old = place.lock().unwrap().at(shelf);
+    let stamp = gate_model(&place, shelf);
+    place.lock().unwrap().open.insert(spin.into());
+    let green = shelf_rbxm([0, 200, 0]);
+    std::fs::write(repo.join("out/Props/Shelf.rbxm"), &green).unwrap();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(failed_on(&v, shelf).as_deref(), Some(words.as_str()), "{v}");
+    assert_eq!(place.lock().unwrap().at(shelf), old, "the old root stays");
+    assert_eq!(color_of(&place, board), rgb([200, 0, 0]));
+    assert_eq!(gate_model(&place, shelf), stamp, "the stamp stays");
+    // closed: the same push replaces it
+    place.lock().unwrap().open.clear();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 0, "{v}");
+    assert_ne!(place.lock().unwrap().at(shelf), old);
+    assert_eq!(color_of(&place, board), rgb([0, 200, 0]));
+    assert_eq!(gate_model(&place, shelf).blob, gate::deliver::hash_bytes(&green));
+    // modelDel: the file dropped while Spin is open -> failed, the model and its folder stay
+    place.lock().unwrap().open.insert(spin.into());
+    std::fs::remove_dir_all(repo.join("out/Props")).unwrap();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(failed_on(&v, shelf).as_deref(), Some(words.as_str()), "{v}");
+    assert!(exists(&place, shelf) && exists(&place, "ReplicatedStorage.TS.Props"), "{v}");
+    // closed: the next push deletes it and its folder
+    place.lock().unwrap().open.clear();
+    let (code, v, _) = cli(&r, &repo, &["push"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!exists(&place, shelf) && !exists(&place, "ReplicatedStorage.TS.Props"), "{v}");
 }
 
 #[test]
