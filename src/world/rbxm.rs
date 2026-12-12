@@ -213,6 +213,22 @@ impl Chunks {
                 }
             }
         }
+        let classes: std::collections::HashMap<i32, &str> = insts.values().flat_map(|(c, refs)| refs.iter().map(move |r| (*r, c.as_str()))).collect();
+        // inside what Studio generates from its parent (`tree::DERIVED`): every Studio makes it
+        // again, so it needs no upload (and `gate world assets` finds nothing there)
+        let derived = |r: i32| {
+            let mut at = r;
+            for _ in 0..10_000 {
+                let Some(&p) = parents.get(&at).filter(|p| **p >= 0) else { return false };
+                if let (Some(pc), Some(c)) = (classes.get(&p), classes.get(&at)) {
+                    if super::tree::derived_root(pc, c) {
+                        return true;
+                    }
+                }
+                at = p;
+            }
+            false
+        };
         let path = |r: i32| {
             let mut parts = vec![];
             let mut at = Some(r);
@@ -238,7 +254,7 @@ impl Chunks {
             let (class, refs) = insts.get(&id).ok_or_else(|| format!("a PROP chunk names class id {id}, which no INST chunk declares"))?;
             let kinds = interleaved_i32(p.get(at + 1..).ok_or_else(bad)?, refs.len()).ok_or_else(bad)?;
             for (r, k) in refs.iter().zip(kinds) {
-                if k != 0 && k != 1 {
+                if k != 0 && k != 1 && !derived(*r) {
                     out.push(LocalContent { path: path(*r), class: class.clone(), prop: prop.clone(), kind: k });
                 }
             }

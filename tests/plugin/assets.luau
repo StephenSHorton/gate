@@ -76,9 +76,14 @@ do
 			nextId += 1
 			return Enum.CreateAssetResult.Success, nextId
 		end,
-		CreateMeshPartAsync = function(_, c)
+		CreateMeshPartAsync = function(_, c, options)
 			local made = Instance.new("MeshPart")
 			made.MeshContent = c
+			-- Studio's defaults for what the options leave out
+			made.CollisionFidelity = options and options.CollisionFidelity or "Default"
+			made.RenderFidelity = options and options.RenderFidelity or "Automatic"
+			made.FluidFidelity = "Automatic"
+			made.TextureContent = content("None")
 			return made
 		end,
 		CreateEditableMeshAsync = function()
@@ -99,11 +104,14 @@ do
 	local hut = make("Model", "Hut", WS, nil, { GateUnit = "hut", GateId = "hut" })
 	hut:AddTag("GateUnit")
 	local roofMesh = editableMesh(3)
-	local roof = make("MeshPart", "Roof", hut, { MeshContent = content("Object", { Object = roofMesh }) }, { GateId = "roof" })
+	local roofTexture = content("Uri", { Uri = "rbxassetid://77" })
+	local roof = make("MeshPart", "Roof", hut, { MeshContent = content("Object", { Object = roofMesh }), TextureContent = roofTexture, CollisionFidelity = "Box", RenderFidelity = "Precise", FluidFidelity = "UseCollisionGeometry" }, { GateId = "roof" })
 	local applied = {}
 	roof._extra.ApplyMesh = function(self, other)
 		table.insert(applied, other)
-		self.MeshContent = other.MeshContent
+		for _, prop in { "MeshContent", "TextureContent", "CollisionFidelity", "RenderFidelity", "FluidFidelity" } do
+			self[prop] = other[prop]
+		end
 	end
 	local door = make("MeshPart", "Door", hut, { MeshContent = content("Opaque") })
 	local sign = make("Decal", "Sign", door, { ColorMapContent = content("Object", { Object = image }) })
@@ -115,6 +123,28 @@ do
 	check(found[1].path == "Hut.Roof" and found[1].kind == "Object" and found[1].type == "Mesh" and found[1].gid == "roof", "the roof: Object mesh with its GateId")
 	check(found[2].path == "Hut.Door" and found[2].kind == "Opaque", "the door: Opaque")
 	check(found[3].path == "Hut.Door.Sign" and found[3].property == "ColorMapContent" and found[3].type == "Image", "the sign: an image")
+
+	-- what never travels isn't uploaded: generated content and instances that aren't Archivable
+	local gen = make("ProceduralModel", "Fence", hut)
+	local folder = make("GeneratedFolder", "Generated", gen)
+	make("MeshPart", "Post", folder, { MeshContent = content("Object", { Object = roofMesh }) })
+	local draft = make("Folder", "Draft", hut)
+	draft.Archivable = false
+	make("MeshPart", "Sketch", draft, { MeshContent = content("Object", { Object = roofMesh }) })
+	check(#Assets.find(hut) == 3, "generated and non-Archivable content is left out")
+	gen:Destroy()
+	draft:Destroy()
+	-- same-named siblings each have a path of their own
+	local twins = make("Model", "Twins", WS)
+	for _ = 1, 3 do
+		make("MeshPart", "Rock", twins, { MeshContent = content("Object", { Object = roofMesh }) })
+	end
+	local paths = {}
+	for _, f in Assets.find(twins) do
+		table.insert(paths, f.path)
+	end
+	check(table.concat(paths, " ") == "Twins.Rock Twins.Rock[2] Twins.Rock[3]", "same-named siblings: " .. table.concat(paths, " "))
+	twins:Destroy()
 
 	-- a user creator that isn't this Studio's user is refused before any upload
 	local r = runWorld("s", 1, { kind = "assets", units = { { id = "hut", path = "Workspace.Hut", creator = { type = "User", id = 5 } } } })
@@ -129,6 +159,7 @@ do
 	check(u.uploads[1].assetId == 1001 and u.uploads[1].swapped == true and u.uploads[1].how == "ApplyMesh", "the roof swapped through ApplyMesh: " .. json(u.uploads[1]))
 	check(#applied == 1 and roof.Parent == hut and roof:GetAttribute("GateId") == "roof", "the same roof instance keeps its GateId")
 	check(roof.MeshContent.Uri == "rbxassetid://1001", "the roof now loads asset 1001")
+	check(roof.CollisionFidelity == "Box" and roof.RenderFidelity == "Precise" and roof.FluidFidelity == "UseCollisionGeometry" and roof.TextureContent == roofTexture, "the swap keeps the roof's texture and fidelities")
 	check(u.uploads[1].source == Assets.source(roofMesh, "Mesh") and u.uploads[1].source ~= "unread", "the source fingerprint is the mesh's")
 	check(u.uploads[2].assetId == 1002 and u.uploads[2].how == "set" and door.MeshContent.Uri == "rbxassetid://1002", "the opaque door read back, uploaded and set: " .. json(u.uploads[2]))
 

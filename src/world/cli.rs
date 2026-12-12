@@ -1679,10 +1679,7 @@ pub fn assets(ctx: &Ctx, ids: &[String], creator: Option<super::assets::Creator>
                     }
                     for u in &touched {
                         if let Some((_, t)) = read_tree(&world.unit_file(&u.id))? {
-                            let by_path: BTreeMap<String, String> = (0..t.nodes.len()).filter_map(|i| t.nodes[i].gid.clone().map(|g| (t.path(i), g))).collect();
-                            for e in file.assets.iter_mut().filter(|e| e.unit == u.id && e.gid.is_none()) {
-                                e.gid = by_path.get(&e.path).cloned();
-                            }
+                            file.fill_gids(&u.id, &t);
                         }
                     }
                     file.save(&world.dir)?;

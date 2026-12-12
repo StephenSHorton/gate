@@ -1664,6 +1664,19 @@ fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place
     results
 }
 
+/// [`path_in_unit`] as the plugin's `Assets.find` words it: the second and later of same-named
+/// siblings numbered (`Rock[2]`).
+fn asset_path(dom: &WeakDom, root: Ref, r: Ref) -> String {
+    let i = dom.get_by_ref(r).unwrap();
+    if r == root {
+        return i.name.clone();
+    }
+    let same: Vec<Ref> = dom.get_by_ref(i.parent()).unwrap().children().iter().copied().filter(|c| dom.get_by_ref(*c).unwrap().name == i.name).collect();
+    let k = same.iter().position(|c| *c == r).unwrap() + 1;
+    let above = asset_path(dom, root, i.parent());
+    if k == 1 { format!("{above}.{}", i.name) } else { format!("{above}.{}[{k}]", i.name) }
+}
+
 /// As the plugin's `Assets.run`: every copy-made mesh under each unit uploaded (asset ids from
 /// 900001) and swapped in (ApplyMesh: the same instance, now with the asset's MeshContent), `max`
 /// per job (the rest counted in `left`), `skip` left out, a `known` id with the same source
@@ -1683,7 +1696,7 @@ fn assets_job(w: &Value, place: &Mutex<Place>) -> Vec<Value> {
         let listed = |l: &Value, path: &str, prop: &str| l.as_array().is_some_and(|l| l.iter().any(|k| k["path"] == path && k["property"] == prop));
         for x in subtree(&p.dom, root) {
             let Some(prop) = p.editable.get(&x).cloned() else { continue };
-            let path = path_in_unit(&p.dom, root, x);
+            let path = asset_path(&p.dom, root, x);
             if listed(&u["skip"], &path, &prop) {
                 continue;
             }
@@ -7914,6 +7927,10 @@ fn world_assets_keeps_earlier_jobs_when_a_later_job_fails() {
 /// The hut with `n` more copy-made MeshParts `M0..` beside the roof, declared (not pulled), in
 /// copy "a" with the group 5 as assetCreator.
 fn many_meshes_hut(home: &Path, n: usize) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
+    many_meshes_hut_named(home, n, |i| format!("M{i}"))
+}
+
+fn many_meshes_hut_named(home: &Path, n: usize, name: impl Fn(usize) -> String) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
     use rbx_dom_weak::types::Content;
     let (repo, project) = land_repo(home, "repo");
     let c = Copies::new(&home.join(".gate"));
@@ -7928,7 +7945,7 @@ fn many_meshes_hut(home: &Path, n: usize) -> (PathBuf, Running, Arc<Mutex<Place>
         p.editable.insert(roof, "MeshContent".into());
         let hut = p.dom.get_by_ref(roof).unwrap().parent();
         for i in 0..n {
-            let m = p.dom.insert(hut, InstanceBuilder::new("MeshPart").with_name(format!("M{i}")).with_property("Anchored", true).with_property("MeshContent", Content::none()));
+            let m = p.dom.insert(hut, InstanceBuilder::new("MeshPart").with_name(name(i)).with_property("Anchored", true).with_property("MeshContent", Content::none()));
             p.editable.insert(m, "MeshContent".into());
         }
     }
@@ -7979,6 +7996,28 @@ fn world_assets_skips_failures_and_swaps_recorded_ids_in_again() {
     let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("failed")), "{v}");
     assert!(units(&v)[0]["uploads"][0]["error"].as_str().unwrap().contains("not authorized"), "{v}");
+}
+
+/// Same-named meshes each keep their own entry (and their own GateId after the pull), and one
+/// whose upload failed doesn't hide its siblings.
+#[test]
+fn world_assets_tells_same_named_meshes_apart() {
+    let home = temp_home("assets-twins");
+    let (repo, r, copy, _pa) = many_meshes_hut_named(&home, 3, |_| "Rock".into());
+    copy.lock().unwrap().fail_swaps.insert("Hut.Rock".into());
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, v["recorded"].as_u64()), (2, Some(4)), "{v}");
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!(code, 2, "{v}");
+    copy.lock().unwrap().fail_swaps.clear();
+    let (code, v, _) = cli(&r, &repo, &["world", "assets", "hut"]);
+    assert_eq!((code, v["recorded"].as_u64()), (0, Some(0)), "{v}");
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("world/assets.json")).unwrap()).unwrap();
+    let list = file["assets"].as_array().unwrap();
+    let col = |k: &str| list.iter().map(|a| a[k].to_string()).collect::<BTreeSet<_>>().len();
+    assert_eq!((list.len(), col("assetId"), col("gid"), col("path")), (4, 4, 4, 4), "{file}");
+    assert!(list.iter().all(|a| a["gid"].is_string() && a["unswapped"].is_null()), "{file}");
+    assert_eq!(copy.lock().unwrap().asset_calls.len(), 4, "nothing uploaded twice");
 }
 
 /// A copy whose plugin can't upload: the first job's refusal is the command's error (exit 1),

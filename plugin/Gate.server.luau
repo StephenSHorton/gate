@@ -4003,20 +4003,32 @@ end
 -- uploads each with AssetService:CreateAssetAsync as the creator gate names (W-S11: a hidden
 -- copy uploads with no prompt, ~1.5 s each, as a user or a group) and swaps in the asset id.
 local Assets = {}
--- Content properties per class, and what they upload as. A name a class doesn't have is skipped.
+-- Content properties per class, and what they upload as (src/world/assets.rs UPLOADS lists the
+-- same ones: a land's refusal sends only those here). A name a class doesn't have is skipped.
 Assets.PROPS = {
 	MeshPart = { { "MeshContent", "Mesh" }, { "TextureContent", "Image" } },
-	Decal = { { "ColorMapContent", "Image" } },
-	Texture = { { "ColorMapContent", "Image" } },
+	SpecialMesh = { { "MeshContent", "Mesh" }, { "TextureContent", "Image" } },
+	Decal = {
+		{ "ColorMapContent", "Image" },
+		{ "NormalMapContent", "Image" },
+		{ "MetalnessMapContent", "Image" },
+		{ "RoughnessMapContent", "Image" },
+		{ "EmissiveMaskContent", "Image" },
+	},
 	SurfaceAppearance = {
 		{ "ColorMapContent", "Image" },
 		{ "NormalMapContent", "Image" },
 		{ "MetalnessMapContent", "Image" },
 		{ "RoughnessMapContent", "Image" },
+		{ "EmissiveMaskContent", "Image" },
 	},
+	ParticleEmitter = { { "TextureContent", "Image" } },
+	Beam = { { "TextureContent", "Image" } },
+	Trail = { { "TextureContent", "Image" } },
 	ImageLabel = { { "ImageContent", "Image" } },
-	ImageButton = { { "ImageContent", "Image" } },
+	ImageButton = { { "ImageContent", "Image" }, { "HoverImageContent", "Image" }, { "PressedImageContent", "Image" } },
 }
+Assets.PROPS.Texture = Assets.PROPS.Decal
 -- Seconds one upload may take before the job moves on (the call's thread is left to end: it
 -- may still create an asset nobody records, which shows on the Creator Dashboard).
 Assets.TIMEOUT = 30
@@ -4060,12 +4072,14 @@ function Assets.kind(c: any): string?
 	return if name == "Object" then "Object" else "Opaque"
 end
 
--- Every such content value under `root` (itself included), in descendant order.
+-- Every such content value under `root` (itself included), over the instances that travel (as
+-- `scan`: Archivable, derived subtrees left out), parent first. `path` names one instance: the
+-- second and later of same-named siblings read `Rock[2]`, `Rock[3]` (src/world/assets.rs counts
+-- them the same way).
 function Assets.find(root: Instance): { any }
-	local out = {}
-	local list = root:GetDescendants()
-	table.insert(list, 1, root)
-	for _, i in list do
+	local out, names = {}, {}
+	local function visit(i: Instance, name: string)
+		table.insert(names, name)
 		for _, pt in Assets.PROPS[i.ClassName] or {} do
 			local ok, c = pcall(function()
 				return (i :: any)[pt[1]]
@@ -4073,10 +4087,20 @@ function Assets.find(root: Instance): { any }
 			local k = if ok then Assets.kind(c) else nil
 			if k then
 				local gid = i:GetAttribute(GATE_ID)
-				table.insert(out, { inst = i, path = pathInUnit(root, i), class = i.ClassName, property = pt[1], type = pt[2], kind = k, content = c, gid = if type(gid) == "string" then gid else nil })
+				table.insert(out, { inst = i, path = table.concat(names, "."), class = i.ClassName, property = pt[1], type = pt[2], kind = k, content = c, gid = if type(gid) == "string" then gid else nil })
 			end
 		end
+		local seen: { [string]: number } = {}
+		for _, c in i:GetChildren() do
+			if c.Archivable and not derivedRoot(c) then
+				local n = (seen[c.Name] or 0) + 1
+				seen[c.Name] = n
+				visit(c, if n == 1 then c.Name else c.Name .. "[" .. n .. "]")
+			end
+		end
+		table.remove(names)
 	end
+	visit(root, root.Name)
 	return out
 end
 
@@ -4161,17 +4185,34 @@ function Assets.upload(obj: any, t: string, params: any, timer: any?): (number?,
 	return id, nil
 end
 
+-- What ApplyMesh copies from the other MeshPart besides its mesh and MeshSize.
+Assets.APPLIED = { "CollisionFidelity", "RenderFidelity", "FluidFidelity", "TextureContent" }
+
 -- Puts asset `id` where the copy-made content was. A MeshPart's mesh: a MeshPart made from the
 -- asset (CreateMeshPartAsync) applied to the same instance (ApplyMesh), so its identity, GateId,
--- children and every other property stay; else the property set to the asset's content.
+-- children and properties stay; else the property set to the asset's content. ApplyMesh copies the
+-- texture and the three fidelities along with the mesh, so the new MeshPart is made with this
+-- one's, and one that still changed is set back (said when it can't be).
 -- Returns how, or errors.
 function Assets.swap(f: any, id: number): string
 	local content = (Content :: any).fromAssetId(id)
 	local inst = f.inst :: any
 	local how = "set"
 	if f.class == "MeshPart" and f.property == "MeshContent" then
+		local keep: { [string]: any }, options: { [string]: any } = {}, {}
+		for _, prop in Assets.APPLIED do
+			pcall(function()
+				keep[prop] = inst[prop]
+			end)
+			if prop ~= "TextureContent" then
+				options[prop] = keep[prop]
+			end
+		end
 		local ok = pcall(function()
-			local made = assetService():CreateMeshPartAsync(content)
+			local made = assetService():CreateMeshPartAsync(content, options)
+			pcall(function()
+				made.TextureContent = keep.TextureContent
+			end)
 			inst:ApplyMesh(made)
 			pcall(function()
 				made:Destroy()
@@ -4179,6 +4220,16 @@ function Assets.swap(f: any, id: number): string
 		end)
 		if ok and Assets.kind(inst[f.property]) == nil then
 			how = "ApplyMesh"
+			for _, prop in Assets.APPLIED do
+				local okSet, why = pcall(function()
+					if keep[prop] ~= nil and inst[prop] ~= keep[prop] then
+						inst[prop] = keep[prop]
+					end
+				end)
+				if not okSet then
+					how ..= ", but " .. prop .. " couldn't be set back: " .. cleanMessage(why)
+				end
+			end
 		end
 	end
 	if how == "set" then

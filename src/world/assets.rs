@@ -17,9 +17,10 @@
 //!   vertices and faces or the image's pixels: Luau has no sha256 in Studio). `gate land` treats
 //!   these ids as known (no "new asset id" warning).
 
+use super::tree::Tree;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Who uploads own: a group (a group-owned experience) or a user.
@@ -68,7 +69,8 @@ pub struct Entry {
     /// The instance's `GateId` (None while it has none: before its first pull).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gid: Option<String>,
-    /// Its path in the unit (root's name first) when uploaded.
+    /// Its path in the unit (root's name first) when uploaded; the second and later of same-named
+    /// siblings read `Rock[2]`, `Rock[3]` ([`paths`]).
     pub path: String,
     /// `MeshContent`, `TextureContent`, ...
     pub property: String,
@@ -122,22 +124,82 @@ impl AssetsFile {
         std::fs::write(&f, text).map_err(|e| format!("write {}: {e}", f.display()))
     }
 
-    /// Adds `e`, replacing an entry for the same instance and property (by `GateId` when both
-    /// have one, else by path).
+    /// Adds `e`, replacing an entry for the same instance and property: the same `GateId`, or the
+    /// same path when the entry there has none yet (one with a `GateId` is another instance that
+    /// has since left the path, or a sibling).
     pub fn put(&mut self, e: Entry) {
         self.assets.retain(|x| {
             let same_inst = match (&x.gid, &e.gid) {
                 (Some(a), Some(b)) => a == b,
-                _ => x.path == e.path,
+                (None, _) => x.path == e.path,
+                (Some(_), None) => false,
             };
             !(x.unit == e.unit && x.property == e.property && same_inst)
         });
         self.assets.push(e);
     }
 
+    /// Gives `unit`'s entries without a `GateId` the one their instance got in the pull after the
+    /// upload (`tree`: the unit's file), dropping an older entry for the same instance.
+    pub fn fill_gids(&mut self, unit: &str, tree: &Tree) {
+        let by_path: BTreeMap<String, &str> = paths(tree).into_iter().enumerate().filter_map(|(i, p)| Some((p?, tree.nodes[i].gid.as_deref()?))).collect();
+        let (mut bare, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.assets).into_iter().partition(|e| e.unit == unit && e.gid.is_none());
+        self.assets = kept;
+        for e in bare.iter_mut() {
+            e.gid = by_path.get(&e.path).map(|g| g.to_string());
+        }
+        // (the ones that stay without an id first: `put` never takes a path from them after)
+        bare.sort_by_key(|e| e.gid.is_some());
+        for e in bare {
+            self.put(e);
+        }
+    }
+
     pub fn ids(&self) -> BTreeSet<u64> {
         self.assets.iter().map(|e| e.asset_id).collect()
     }
+}
+
+/// Each node's path as the plugin's `Assets.find` words it, so one path names one instance: the
+/// second and later of same-named siblings get their number (`Rock`, `Rock[2]`). None inside a
+/// derived subtree, which nothing uploads.
+pub fn paths(tree: &Tree) -> Vec<Option<String>> {
+    let mut seen: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut out: Vec<Option<String>> = vec![];
+    // (nodes are parent first)
+    for n in &tree.nodes {
+        let path = match n.parent {
+            _ if n.derived => None,
+            None => Some(n.name.clone()),
+            Some(p) => {
+                let k = seen.entry((p, n.name.as_str())).or_default();
+                *k += 1;
+                out[p].as_ref().map(|above| if *k == 1 { format!("{above}.{}", n.name) } else { format!("{above}.{}[{k}]", n.name) })
+            }
+        };
+        out.push(path);
+    }
+    out
+}
+
+/// The content properties `gate world assets` uploads, per class (the plugin's `Assets.PROPS`).
+const UPLOADS: &[(&str, &[&str])] = &[
+    ("MeshPart", &["MeshContent", "TextureContent"]),
+    ("SpecialMesh", &["MeshContent", "TextureContent"]),
+    ("Decal", &["ColorMapContent", "NormalMapContent", "MetalnessMapContent", "RoughnessMapContent", "EmissiveMaskContent"]),
+    ("Texture", &["ColorMapContent", "NormalMapContent", "MetalnessMapContent", "RoughnessMapContent", "EmissiveMaskContent"]),
+    ("SurfaceAppearance", &["ColorMapContent", "NormalMapContent", "MetalnessMapContent", "RoughnessMapContent", "EmissiveMaskContent"]),
+    ("ParticleEmitter", &["TextureContent"]),
+    ("Beam", &["TextureContent"]),
+    ("Trail", &["TextureContent"]),
+    ("ImageLabel", &["ImageContent"]),
+    ("ImageButton", &["ImageContent", "HoverImageContent", "PressedImageContent"]),
+];
+
+/// Whether `gate world assets` can upload what `class.prop` holds; else only a hand-set asset id
+/// helps.
+pub fn uploads(class: &str, prop: &str) -> bool {
+    UPLOADS.iter().any(|(c, props)| *c == class && props.contains(&prop))
 }
 
 /// The creator a project file names (`gate.assetCreator`). `Err` when it is there but not one of
@@ -227,6 +289,68 @@ mod tests {
         assert!(text.contains("\"assetId\":3") && text.contains("\"creator\":{\"group\":1}"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(AssetsFile::parse("[1]", "x").unwrap_err().contains("isn't an assets file"));
+    }
+
+    #[test]
+    fn same_named_siblings_keep_an_entry_each() {
+        use rbx_dom_weak::types::{Attributes, Variant};
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let id = |g: &str| Variant::Attributes(Attributes::new().with("GateId", Variant::String(g.into())));
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.insert(dom.root_ref(), InstanceBuilder::new("Model").with_name("Hut").with_property("Attributes", id("h")));
+        for g in ["r1", "r2", "r3"] {
+            dom.insert(root, InstanceBuilder::new("Part").with_name("Rock").with_property("Attributes", id(g)));
+        }
+        let mut b = vec![];
+        rbx_binary::to_writer(&mut b, &dom, &[root]).unwrap();
+        let t = Tree::read(&b).unwrap();
+        let words: Vec<String> = paths(&t).into_iter().flatten().collect();
+        assert_eq!(words, ["Hut", "Hut.Rock", "Hut.Rock[2]", "Hut.Rock[3]"]);
+        let e = |gid: Option<&str>, path: &str, id: u64| Entry { unit: "hut".into(), gid: gid.map(String::from), path: path.into(), property: "MeshContent".into(), kind: "Mesh".into(), asset_id: id, creator: Creator::Group(1), source: "s".into(), unswapped: false };
+        let mut f = AssetsFile::default();
+        // an older upload of r2, and a sibling with an id where a new one without is uploaded
+        f.put(e(Some("r2"), "Hut.Rock", 1));
+        for (path, n) in [("Hut.Rock", 2), ("Hut.Rock[2]", 3), ("Hut.Rock[3]", 4)] {
+            f.put(e(None, path, n));
+        }
+        assert_eq!(f.assets.len(), 4, "{:?}", f.assets);
+        f.fill_gids("hut", &t);
+        let mut got: Vec<(Option<&str>, u64)> = f.assets.iter().map(|e| (e.gid.as_deref(), e.asset_id)).collect();
+        got.sort();
+        assert_eq!(got, [(Some("r1"), 2), (Some("r2"), 3), (Some("r3"), 4)]);
+    }
+
+    /// A land's refusal names `gate world assets` only for what the plugin uploads, and every
+    /// name is a Content property of its class.
+    #[test]
+    fn uploads_are_the_plugins_props_and_real_names() {
+        let plugin = include_str!("../../plugin/Gate.server.luau").replace("\r\n", "\n");
+        let table = plugin.split_once("\nAssets.PROPS = {\n").unwrap().1.split_once("\n}\n").unwrap().0;
+        let db = crate::world::tree::db();
+        for (class, props) in UPLOADS {
+            let theirs: Vec<&str> = if *class == "Texture" {
+                assert!(plugin.contains("Assets.PROPS.Texture = Assets.PROPS.Decal"));
+                UPLOADS.iter().find(|(c, _)| *c == "Decal").unwrap().1.to_vec()
+            } else {
+                let from = table.split_once(&format!("\t{class} = {{")).unwrap_or_else(|| panic!("the plugin has no {class}")).1;
+                // up to the next class (a line with one tab and a letter)
+                let end = from.match_indices("\n\t").find(|(i, _)| from[i + 2..].starts_with(char::is_alphabetic)).map_or(from.len(), |(i, _)| i);
+                from[..end].split('"').filter(|w| w.ends_with("Content")).collect()
+            };
+            assert_eq!(&theirs, props, "{class}");
+            for p in *props {
+                let mut at = db.classes.get(class);
+                let found = loop {
+                    let c = at.unwrap_or_else(|| panic!("{class} has no {p}"));
+                    if let Some(d) = c.properties.get(*p) {
+                        break d;
+                    }
+                    at = c.superclass.as_ref().and_then(|s| db.classes.get(s));
+                };
+                assert!(matches!(found.data_type, rbx_reflection::DataType::Value(rbx_dom_weak::types::VariantType::Content)), "{class}.{p}");
+            }
+        }
+        assert_eq!(table.matches(" = {").count() + 1, UPLOADS.len(), "the plugin uploads a class UPLOADS lacks");
     }
 
     #[test]

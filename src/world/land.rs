@@ -509,8 +509,18 @@ pub fn local_content_check(id: &str, tree: &Tree, force: bool) -> Result<Option<
             "{id}: --force lands content that isn't uploaded ({what}): no other Studio can load it, so the shared place shows those meshes or images empty until someone uploads them (gate world assets in a copy, pull, commit, land)"
         )));
     }
+    // what `gate world assets` can't upload needs an asset id set by hand
+    let hand: Vec<_> = tree.local_content.iter().filter(|c| !super::assets::uploads(&c.class, &c.prop)).cloned().collect();
+    let mut how = vec![];
+    if hand.len() < tree.local_content.len() {
+        how.push(format!("Upload it first: gate world assets {id} in a copy (it uploads, swaps in the asset ids and pulls)"));
+    }
+    if !hand.is_empty() {
+        how.push(format!("gate world assets doesn't upload {}: upload that yourself, set the property to its asset id in a copy and gate world pull {id}", super::tree::local_words(&hand)));
+    }
     Err(format!(
-        "unit {id} holds content that isn't uploaded ({what}): no other Studio can load it, so it would land empty. Upload it first: gate world assets {id} in a copy (it uploads, swaps in the asset ids and pulls), commit, fast-forward main and land again; --force lands it as it is (the person's yes)"
+        "unit {id} holds content that isn't uploaded ({what}): no other Studio can load it, so it would land empty. {}. Then commit, fast-forward main and land again; --force lands it as it is (the person's yes)",
+        how.join(". ")
     ))
 }
 
@@ -1892,6 +1902,12 @@ if attrs.Faces == 4 then end", "Faces", Variant::Float64(2.0)));
         let opaque = Tree::read(&crate::world::tree::tests::mesh_unit_with(3)).unwrap();
         let why = local_content_check("hut", &opaque, false).unwrap_err();
         assert!(why.contains("unit hut holds content that isn't uploaded (Opaque MeshContent at Hut.Roof)") && why.contains("gate world assets hut") && why.contains("--force"), "{why}");
+        assert!(!why.contains("doesn't upload"), "{why}");
+        // what gate world assets has no upload for: set by hand, the command isn't offered
+        let mut sky = opaque.clone();
+        (sky.local_content[0].class, sky.local_content[0].prop) = ("Sky".into(), "SkyboxUpContent".into());
+        let by_hand = local_content_check("hut", &sky, false).unwrap_err();
+        assert!(by_hand.contains("gate world assets doesn't upload Opaque SkyboxUpContent") && !by_hand.contains("gate world assets hut in a copy"), "{by_hand}");
         let w = local_content_check("hut", &opaque, true).unwrap().expect("a warning");
         assert!(w.starts_with("hut: --force lands content that isn't uploaded"), "{w}");
         let object = Tree::read(&crate::world::tree::tests::mesh_unit_with(2)).unwrap();

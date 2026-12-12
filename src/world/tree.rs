@@ -701,6 +701,24 @@ pub(crate) mod tests {
         out
     }
 
+    /// Copy-made meshes Studio generates (a ProceduralModel's GeneratedFolder) aren't content
+    /// that must be uploaded: every Studio generates them again.
+    #[test]
+    fn generated_mesh_content_needs_no_upload() {
+        use rbx_dom_weak::types::Content;
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let fence = dom.insert(dom.root_ref(), InstanceBuilder::new("ProceduralModel").with_name("Fence"));
+        let made = dom.insert(fence, InstanceBuilder::new("GeneratedFolder").with_name("Generated"));
+        dom.insert(made, InstanceBuilder::new("MeshPart").with_name("Post").with_property("MeshContent", Content::none()));
+        dom.insert(fence, InstanceBuilder::new("MeshPart").with_name("Gate").with_property("MeshContent", Content::none()));
+        let mut b = vec![];
+        rbx_binary::to_writer(&mut b, &dom, &[fence]).unwrap();
+        let c = rbxm::read(&b).unwrap();
+        let mut found: Vec<Vec<String>> = (0..2).map(|i| rbxm::read(&c.with_content_kind_for_tests("MeshPart", "MeshContent", i, 3)).unwrap().local_content().unwrap().into_iter().map(|l| l.path).collect()).collect();
+        found.sort();
+        assert_eq!(found, [vec![], vec!["Fence.Gate".to_string()]]);
+    }
+
     /// [`mesh_unit`] with the Roof's MeshContent of `kind` (2 Object, 3 Opaque).
     pub(crate) fn mesh_unit_with(kind: i32) -> Vec<u8> {
         let b = mesh_unit();

@@ -70,7 +70,7 @@ local CLASS_PROPS = {
 	ProceduralModel = { Generator = false },
 	GeneratedFolder = {},
 	-- MeshContent/TextureContent: Content values (gate world assets); nil = none set
-	MeshPart = { Anchored = false, Transparency = 0, CFrame = "0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1", Size = "4, 1, 2", MeshContent = NONE, TextureContent = NONE },
+	MeshPart = { Anchored = false, Transparency = 0, CFrame = "0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1", Size = "4, 1, 2", MeshContent = NONE, TextureContent = NONE, CollisionFidelity = "Default", RenderFidelity = "Automatic", FluidFidelity = "Automatic" },
 	Decal = { ColorMapContent = NONE },
 	Script = { Source = "", Enabled = true, Disabled = false },
 	LocalScript = { Source = "", Enabled = true, Disabled = false },
@@ -325,6 +325,9 @@ Inst.__newindex = function(i, k, v)
 			ON_PARENT(i, v) -- a test's look at an instance as it is parented
 		end
 		setParent(i, v)
+		return
+	elseif k == "Archivable" then
+		rawset(i, k, v) -- read before `methods.Archivable` (true)
 		return
 	end
 	local cp = CLASS_PROPS[rawget(i, "ClassName")]
