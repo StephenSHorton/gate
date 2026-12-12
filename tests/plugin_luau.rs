@@ -85,6 +85,12 @@ fn plugin_settled_assembly_cframe_passes_expect_a_real_move_doesnt() {
     run(&body, "settle");
 }
 
+#[test]
+fn plugin_unit_right_under_a_service_inserts_and_resolves_through_it() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/lighting.luau")).unwrap();
+    run(&body, "lighting");
+}
+
 /// `tests/plugin/joints.luau` with `CASE` set to one of its cases.
 fn joints(case: &str) {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/joints.luau")).unwrap();

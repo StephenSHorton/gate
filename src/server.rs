@@ -1449,6 +1449,9 @@ pub struct Gate {
     pub share_bases: bool,
     /// The push in flight (queued or sent) per target.
     jobs: BTreeMap<Target, Job>,
+    /// Copies a `gate copy refresh` is restarting: no job may start in them until it ends
+    /// ([`Gate::begin_refresh`]).
+    refreshing: BTreeSet<String>,
     /// Finished jobs by id, the last `HISTORY` of them.
     history: BTreeMap<u64, Job>,
     next_job: u64,
@@ -1699,6 +1702,7 @@ impl Gate {
             projects,
             share_bases: false,
             jobs: BTreeMap::new(),
+            refreshing: BTreeSet::new(),
             history: BTreeMap::new(),
             next_job: 0,
             landed: BTreeMap::new(),
@@ -2451,6 +2455,9 @@ impl Gate {
 
     fn push_snapshot(&self, target: &Target, dry_run: bool, client_gate: Option<&str>) -> Result<PushSnapshot, (u16, Value)> {
         if !dry_run {
+            if let Some(r) = self.refreshing(target) {
+                return Err(r);
+            }
             // a models read in the slot lets the push plan: `queue_model_read` waits on the same
             // read or refuses, and `install` refuses while the slot is held
             if let Some(j) = self.jobs.get(target).filter(|j| j.world.as_ref().is_none_or(|w| !w.models)) {
@@ -2490,6 +2497,9 @@ impl Gate {
         }
         if let Some(j) = self.jobs.get(&target) {
             return retry(format!("push {} to {target} is still being applied", j.id));
+        }
+        if let Some(r) = self.refreshing(&target) {
+            return r;
         }
         if self.landed.get(&target).copied().unwrap_or(0) != snap.landed {
             return retry("another push to this place landed while this one was planned; push again");
@@ -2689,6 +2699,9 @@ impl Gate {
         if !s.initial_done {
             return retry(format!("{target}'s Studio is still uploading its scripts"));
         }
+        if let Some(r) = self.refreshing(&target) {
+            return r;
+        }
         // GateMinGate: a gate the place keeps out writes nothing into it.
         if shared && (kind == "apply" || kind == "adopt") {
             let min = s.gate_attrs.get(crate::record::MIN_GATE_ATTR).map(String::as_str);
@@ -2853,6 +2866,9 @@ impl Gate {
         let target = snap.target.clone();
         if self.sessions.get(&target).is_none_or(|s| s.id != snap.session || !s.live()) {
             return Err(retry("Studio reconnected while gate planned the push; push again"));
+        }
+        if let Some(r) = self.refreshing(&target) {
+            return Err(r);
         }
         let units: Vec<Value> = paths.iter().enumerate().map(|(k, p)| json!({"id": format!("m{k}"), "modelPath": p})).collect();
         if let Some(j) = self.jobs.get(&target) {
@@ -3022,6 +3038,48 @@ impl Gate {
     /// Queues the `test` op for test copy `id`'s plugin.
     pub fn queue_test(&mut self, id: &str, op: Value) {
         self.test_ops.insert(id.to_string(), op);
+    }
+
+    /// Why copy `id` can't be restarted now: a job (push, world, test) still running in it.
+    pub fn copy_job(&self, id: &str) -> Option<String> {
+        let j = self.jobs.get(&Target::Copy(id.to_string())).filter(|j| matches!(j.state, JobState::Queued | JobState::Sent))?;
+        Some(format!(
+            "copy {id} is in use: {} {} is still running in it. Refreshing restarts its Studio, which would end that. Run gate copy refresh {id} again once it is done",
+            job_noun(j),
+            j.id
+        ))
+    }
+
+    /// `gate copy refresh <id>` begins: refused (why) while a job runs in the copy, else the copy
+    /// is marked so that no push or world job starts in it until [`Gate::end_refresh`], since its
+    /// Studio is about to be stopped. The check and the mark are one hold of the Gate lock.
+    pub fn begin_refresh(&mut self, id: &str) -> Result<(), String> {
+        if let Some(why) = self.copy_job(id) {
+            return Err(why);
+        }
+        if !self.refreshing.insert(id.to_string()) {
+            return Err(format!("copy {id} is in use: another gate copy refresh of it is running. Run gate copy refresh {id} again once it is done"));
+        }
+        Ok(())
+    }
+
+    /// The refresh of copy `id` is over: jobs may start in it again. `stopped`: its Studio was
+    /// stopped, so its old session ends too, in the same hold (a push let in before that would
+    /// be sent to the dead Studio's session).
+    pub fn end_refresh(&mut self, id: &str, stopped: bool) {
+        if stopped {
+            self.end_copy_session(id);
+        }
+        self.refreshing.remove(id);
+    }
+
+    /// The refusal of a push or world job into `target` while `gate copy refresh` restarts it
+    /// (`retry`: the CLI and the first push on connect try again).
+    fn refreshing(&self, target: &Target) -> Option<(u16, Value)> {
+        let id = target.copy()?;
+        self.refreshing
+            .contains(id)
+            .then(|| retry(format!("copy {id} is being refreshed (gate copy refresh restarts its Studio); push again once it is back up")))
     }
 
     /// Ends copy `id`'s session (its Studio was stopped, or a new one is starting), so the next
@@ -3237,6 +3295,20 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 /// How long the first push into a copy keeps retrying a busy target.
 const FIRST_PUSH_PATIENCE: Duration = Duration::from_secs(120);
 
+/// A `gate copy refresh` in flight ([`Gate::begin_refresh`]): dropped, even by a panicking
+/// handler, it ends the refresh ([`Gate::end_refresh`]) so the copy never stays closed to jobs.
+struct RefreshMark<'a> {
+    gate: &'a Mutex<Gate>,
+    id: &'a str,
+    stopped: bool,
+}
+
+impl Drop for RefreshMark<'_> {
+    fn drop(&mut self) {
+        self.gate.lock().unwrap_or_else(|p| p.into_inner()).end_refresh(self.id, self.stopped);
+    }
+}
+
 /// Pushes copy `id`'s project into it (its plugin just finished the first upload), retrying
 /// while another push to it is in flight, and records the outcome for `gate copy list`.
 fn first_push(gate: &Mutex<Gate>, studios: &crate::studios::Studios, id: &str, project: &Path) {
@@ -3434,14 +3506,31 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
             let st = st.clone();
             let gate = gate.clone();
             std::thread::spawn(move || {
-                let (status, value) = st.handle(&method, &path, &body).unwrap_or((404, json!({"error": "no route"})));
-                // A stopped Studio's session ends now, so the next Studio for that copy (`gate
-                // studio down` then `up`) may begin at once instead of being refused until the
-                // old session goes quiet.
-                let ended = path == "/gate/studio/down" && value["stopped"] == json!(true);
-                if let (true, Some(id)) = (ended, value["id"].as_str()) {
-                    gate.lock().unwrap().end_copy_session(id);
-                }
+                // A refresh restarts the copy's Studio: never under a job still running there,
+                // and no job may start in the copy until it is over (`Gate::begin_refresh`, in
+                // the same Gate lock hold as the check).
+                let refresh = (path == "/gate/copy/refresh")
+                    .then(|| serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["id"].as_str().map(String::from)))
+                    .flatten();
+                let busy = refresh.as_deref().and_then(|id| gate.lock().unwrap().begin_refresh(id).err());
+                let (status, value) = match busy {
+                    Some(why) => (409, json!({"error": why, "inUse": true})),
+                    None => {
+                        let mut mark = refresh.as_deref().map(|id| RefreshMark { gate: &gate, id, stopped: false });
+                        let (status, value) = st.handle(&method, &path, &body).unwrap_or((404, json!({"error": "no route"})));
+                        // A stopped Studio's session ends now, so the next Studio for that copy
+                        // (`gate studio down` then `up`, or the one a refresh starts) may begin
+                        // at once instead of being refused until the old session goes quiet.
+                        let stopped = value["stopped"] == json!(true);
+                        match (&mut mark, value["id"].as_str()) {
+                            (Some(m), _) => m.stopped = stopped,
+                            (None, Some(id)) if path == "/gate/studio/down" && stopped => gate.lock().unwrap().end_copy_session(id),
+                            _ => {}
+                        }
+                        drop(mark);
+                        (status, value)
+                    }
+                };
                 respond(req, status, value);
             });
         } else if let (Some(why), true) = (&copies_elsewhere, crate::studios::is_route(&method, &path)) {
@@ -3489,6 +3578,63 @@ mod model_read_tests {
             test: false,
             gone_noted: false,
         }
+    }
+
+    /// `gate copy refresh` restarts a copy's Studio: refused while a job runs in that copy.
+    #[test]
+    fn copy_job_names_a_job_in_flight_in_that_copy_only() {
+        let mut g = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
+        let t = Target::Copy("c".into());
+        g.sessions.insert(t.clone(), session(&t, "s1"));
+        assert_eq!(g.copy_job("c"), None);
+        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new() };
+        let job = g.queue_model_read(&snap, &[vec!["ReplicatedStorage".to_string(), "A".to_string()]]).unwrap();
+        let why = g.copy_job("c").expect("a job in flight in copy c");
+        assert!(why.contains(&format!(" {job} is still running in it")) && why.contains("gate copy refresh c again"), "{why}");
+        assert_eq!(g.copy_job("other"), None, "another copy's job doesn't count");
+        g.jobs.get_mut(&t).unwrap().state = JobState::Failed;
+        assert_eq!(g.copy_job("c"), None, "a finished job doesn't count");
+    }
+
+    /// `gate copy refresh` marks the copy in the same Gate lock hold as its job check: until the
+    /// refresh ends no push, models read or world job starts in it (a retry, so the CLI and the
+    /// first push on connect try again), and a second refresh of it is refused.
+    #[test]
+    fn a_copy_being_refreshed_takes_no_job_until_the_refresh_ends() {
+        let mut g = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
+        let t = Target::Copy("c".into());
+        let mut s = session(&t, "s1");
+        s.features = vec!["world".into()];
+        g.sessions.insert(t.clone(), s);
+        let snap = g.push_snapshot(&t, false, None).unwrap();
+        g.begin_refresh("c").unwrap();
+        let refused = |r: (u16, Value)| {
+            assert_eq!((r.0, &r.1["retry"]), (409, &json!(true)), "{}", r.1);
+            assert!(r.1["error"].as_str().unwrap().contains("copy c is being refreshed"), "{}", r.1);
+        };
+        refused(g.push_snapshot(&t, false, None).err().expect("a push snapshot of a copy being refreshed"));
+        // a push planned before the refresh began isn't installed either
+        refused(g.install(&snap, Route { target: t.clone(), project: PathBuf::new(), test: false }, deliver::PlanOut::default()));
+        refused(g.queue_model_read(&snap, &[vec!["ReplicatedStorage".to_string(), "A".to_string()]]).unwrap_err());
+        let world = json!({"copy": "c", "kind": "read", "units": []}).to_string();
+        refused(g.world_job(world.as_bytes()));
+        assert!(g.begin_refresh("c").unwrap_err().contains("another gate copy refresh of it is running"));
+        let other = Target::Copy("other".into());
+        g.sessions.insert(other.clone(), session(&other, "s9"));
+        assert!(g.push_snapshot(&other, false, None).is_ok(), "another copy isn't marked");
+        // a refresh that stopped the Studio ends its session in the same hold
+        g.end_refresh("c", true);
+        assert!(!g.sessions.contains_key(&t), "the stopped Studio's session lives on");
+        g.sessions.insert(t.clone(), {
+            let mut s = session(&t, "s2");
+            s.features = vec!["world".into()];
+            s
+        });
+        let (code, v) = g.world_job(world.as_bytes());
+        assert_eq!(code, 200, "{v}");
+        // and a job in flight refuses the next refresh, marking nothing
+        assert!(g.begin_refresh("c").unwrap_err().contains("is still running in it"));
+        assert!(!g.refreshing.contains("c"));
     }
 
     #[test]

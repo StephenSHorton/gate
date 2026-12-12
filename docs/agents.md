@@ -19,10 +19,12 @@ gate puts code from git into live Team Create places without overwriting anyone'
 | `gate login [--client-id <id>] [--port 34881] [--json]` | Sign the person in with Roblox in their browser (OAuth + PKCE). Needs the person: they click Allow. Waits up to five minutes. |
 | `gate logout [--json]` | Revoke the sign-in at Roblox and delete the stored tokens. |
 | `gate whoami [--json]` | Who gate acts as: signed-in user, token expiry, any API key found (never the key itself). No network. |
+| `gate doctor [--json] [--port]` | Is this computer ready for gate: Studio, Studio's sign-in, the Gate plugin, gate's sign-in or API key, the hidden-Studio budget and free RAM, the serve, other plugins. Read-only; reports presence of a sign-in or key, never a value (`~/.gate/.env` isn't opened). Exit 1 when a check fails; warnings exit 0. See "`gate doctor --json`". |
 | `gate place download <placeId> [--version <n>] [-o <file>] [--json]` | Download the place file: the latest Team Create save (about every 4 minutes), or a saved version. Default file `<placeId>.rbxl`. |
 | `gate copy new [--id <id>] [--place <id>] [--project <file>] [--version <n>] [--no-live] [--json]` | Make a local copy of the place for this worktree: `~/.gate/copies/<id>/gate-<id>.rbxl`, marked as a copy. See "Copies". |
 | `gate copy list [--json] [--port]` | Every copy: id, state, pid, RAM, idle seconds, place, version, worktree, file, `stale`; plus the hidden-Studio budget. Asks the running serve; without one every copy is `down`. |
 | `gate copy rm <id> [--json] [--port]` | Stop the copy's Studio (through serve), delete its files and unregister it. Refused while a Studio gate didn't start has it open. |
+| `gate copy refresh <id> [--json] [--port]` | Rebuild the copy from the place's newest save (downloaded, or the cached one when Roblox lists that version): its file is rewritten from it (marker kept) and, when serve runs its Studio, that Studio is stopped and started again, so the first push on connect puts the branch back (`firstPush` in `gate copy list`). World edits made only in the copy are lost: `gate world pull` them first. Refused (exit 1, `inUse: true` in the `--json` error) while the copy plays, runs a multiplayer test or a push or world job into it runs; also for a `gate test` place. The same save again changes nothing (`changed: false`). Without a serve the file is rewritten unless another Studio has it open. See `gate copy refresh --json`. |
 | `gate copy prune [--json] [--port]` | Remove every stale copy: down copies whose worktree is gone, and `gate test` places whose run has ended (known only while serve runs). |
 | `gate studio up <id> [--wait] [--wait-secs 600] [--json] [--port]` | Start the copy's Studio hidden (gate's hidden desktop on Windows, hidden from gate's copy of Studio's app on a Mac), held by the running serve. `--wait` waits for a free slot or enough free memory instead of failing, and says on stderr what it waits for (`waiting for memory: ...` with the numbers, again every 30 s, or `waiting for slot: ...`) (not for the boot: `gate copy list` shows `up` once its plugin connected). |
 | `gate studio down <id> [--json] [--port]` | Stop the copy's Studio: serve kills it at once and saves nothing (a plugin can't close Studio). The copy's file stays. |
@@ -54,6 +56,8 @@ Rules of thumb:
 `gate test` has its own meaning for 2: **0** every test passed, **2** a test failed or a spec file failed to load, **1** the tests couldn't run (no serve, no specs, no Jest, RuntimeLib changed, not enough free RAM for the test Studio, Studio didn't start, the push into the test place failed, `--timeout`, or no test ran at all).
 
 `gate world`: **0** ok, **1** an error (no serve, no copy for this worktree, the copy's Studio not up or the job never finished, a bad project or unit file), **2** refused or not applied (a unit missing in the copy, duplicate ids, a unit edited in the copy since its last pull or push and no `--force`, ops whose compare-and-swap failed, or a push that still serializes differently: `drift`).
+
+`gate doctor`: **0** every check is ok or only warns (no gate serve is a warning, not a failure), **1** a check failed (or your home folder can't be found). It never exits 2.
 
 `gate copy` and `gate studio` errors (no such copy, an id that is taken or invalid, no place given, a copy still open in a Studio gate didn't start, no gate serve, no free slot or RAM, Studio failed to start) are exit 1.
 
@@ -99,7 +103,7 @@ With `--json`, stdout holds exactly one JSON object and nothing else (progress s
 ```
 
 - `target`: where it went: `"place:<placeId>"` (the shared place) or `"copy:<id>"`. For a copy, `copy` is the id and `placeId` is null.
-- `warnings`: always there, usually `[]`. Only pushes into the shared place ever warn; a push into a copy never does. The push still happened either way. Six warnings exist: a push into a place that has been landed (the place holds a landed record for the project's repo, or `refs/gate/landed/<placeId>` exists in it) gets `"this place is landed from main through gate land; scripts this push changes that main lacks will be overwritten by the next land of a new main (or gate land --again) ..."`, and `--shared`/`--place` from a worktree that has a copy gets one naming the copy; `gate land` into a place without `GateMinGate` gets the third, and `gate land` of a project with properties or data files into a place whose `GateMinGate` is below 0.6.0 the fourth (see "Landing"), a land with world units into a place whose `GateMinGate` is below 0.6.0 the fifth (see "World lands"), and a land of a project with model files or `.csv` into a place whose `GateMinGate` is below 1.1.0 the sixth (see "Model files"). Text mode prints each on stderr as `gate: WARNING: ...`; with `--json` they are only in `warnings`, never on stderr too.
+- `warnings`: always there, usually `[]`. Only pushes into the shared place ever warn; a push into a copy never does. The push still happened either way. Seven warnings exist: a push into a place that has been landed (the place holds a landed record for the project's repo, or `refs/gate/landed/<placeId>` exists in it) gets `"this place is landed from main through gate land; scripts this push changes that main lacks will be overwritten by the next land of a new main (or gate land --again) ..."`, and `--shared`/`--place` from a worktree that has a copy gets one naming the copy; `gate land` into a place without `GateMinGate` gets the third, and `gate land` of a project with properties or data files into a place whose `GateMinGate` is below 0.6.0 the fourth (see "Landing"), a land with world units into a place whose `GateMinGate` is below 0.6.0 the fifth (see "World lands"), and a land of a project with model files or `.csv` into a place whose `GateMinGate` is below 1.1.0 the sixth (see "Model files"), and a land (or `gate world adopt --shared`) into a place whose record holds terrain stamps and whose `GateMinGate` is below 1.4.0 the seventh (see "World lands"). Text mode prints each on stderr as `gate: WARNING: ...`; with `--json` they are only in `warnings`, never on stderr too.
 - `state`: `done` or `failed` (`failed` comes with `error`, exit 1). A dry run says `planned`.
 - `ops`: how many writes were sent. `applied` of them landed; `failed` lists the ones Studio didn't take.
 - `merged`: scripts where a Studio edit and the project's change were merged line by line.
@@ -217,6 +221,20 @@ Serve also keeps an event log for the Gate panel in Studio: `GET /gate/events?si
 - `apiKey.source`: `env` (`ROBLOX_API_KEY`), `dotenv` (`~/.gate/.env`, with `path`), `credentialManager` (credential `gate-opencloud`), or `apiKey` is null.
 - Not signed in: `{"signedIn": false, "uses": "apiKey", "apiKey": {...}, "exitCode": 0}`.
 
+### `gate doctor --json`
+
+```json
+{"ok": true, "exitCode": 0, "checks": [
+ {"name": "studio", "ok": true, "level": "ok", "detail": "C:\\...\\RobloxStudioBeta.exe", "fix": null},
+ {"name": "plugins", "ok": true, "level": "warn", "detail": "JestRobloxRunner...rbxm: these poll ports and slow every hidden Studio's boot",
+  "fix": "if you don't use them, move ... out of ... by hand",
+  "data": {"folder": "...", "plugins": ["Gate.lua", "JestRobloxRunner...rbxm"], "inTheWay": ["JestRobloxRunner...rbxm"], "unknown": []}}]}
+```
+
+- `level`: `ok`, `warn` (worth knowing, gate still works: `ok` stays true) or `fail` (`ok` false; the command exits 1). `fix` says what to do when the level isn't `ok`; it is usually for the person.
+- Checks, in order: `studio` (the Studio gate would start: `GATE_STUDIO_EXE`, else the newest installed; on a Mac also gate's own copies of the app in `~/.gate/studio-apps` from their notes, `data.appCopies`: none yet is fine, gate makes one at the first launch; a copy the guard refused warns with the folder to delete; the installed version isn't compared, so a stale copy isn't flagged: gate replaces it at the next launch), `studioSignIn` (the newest Studio log's last `Authenticated :` line; the login dialog after it fails; no log or no line yet warns; `data.log`, `data.ageSecs`), `gatePlugin` (Studio's `Plugins\Gate.lua` is this gate's plugin byte for byte, else fail: `gate plugin install`), `signIn` (a stored gate sign-in, `ROBLOX_API_KEY` in the environment or credential `gate-opencloud`, by presence only; not checked with Roblox, `gate whoami` does; with only `~/.gate/.env` present it warns, since doctor never reads that file; `data` has booleans and the `.env` path), `budget` (`~/.gate/budget.json` valid; with a serve, its numbers, failing on `ramAlarm` and warning when RAM fits no more hidden Studio; without, free RAM against `minFreeAfterLaunchMb` and `launchEstimateMb`; `data` is the budget as `gate copy list` shows it), `serve` (a gate serve on `--port`; none, another version or protocol, or something else on the port warns), `plugins` (Studio's Plugins folder: the Rojo managed plugin and JestRobloxRunner are flagged as in the way, anything gate doesn't know as unknown; both warn).
+- `GATE_STUDIO_LOGS` and `GATE_STUDIO_EXE` move what it looks at, as for serve. `gatePlugin` and `plugins` read the folder `gate plugin install` writes to (`%LOCALAPPDATA%\Roblox\Plugins`, on a Mac `~/Documents/Roblox/Plugins`); `GATE_ROBLOX_DIR` doesn't move it (it is serve's settings folder). `--fix` isn't built.
+
 ### `gate place download --json`
 
 ```json
@@ -291,6 +309,19 @@ Serve also keeps an event log for the Gate panel in Studio: `GET /gate/events?si
 ```
 
 `kept`: stale copies it couldn't remove, each `{id, error}` (a Studio gate didn't start still has the file open, say); then exit 1.
+
+### `gate copy refresh --json`
+
+```json
+{"id": "boxes-7", "changed": true, "stopped": true, "restarted": true, "up": true, "pid": 5150, "state": "booting",
+ "base": {"sha256": "...", "version": 412}, "previousBase": {"sha256": "...", "version": 398},
+ "file": "...", "studioName": "gate-boxes-7.rbxl", "refreshed": "2026-12-11T10:00:00Z", "cached": false, "auth": "user",
+ "exitCode": 0, "ms": 5321}
+```
+
+- `changed: false`: the copy already has the newest save (the shared place hasn't autosaved since): nothing was stopped or rewritten. Run it again after the next autosave (about every 4 minutes).
+- `stopped`/`restarted`: serve held the copy's Studio, stopped it and started it again on the new file (a new `pid`; pick the new Studio MCP row). `restarted: false` with `stopped: true` comes with a `note` (no room to start it again): `gate studio up <id> --wait`.
+- `serve: false`: no gate serve answered, so the file was rewritten by the CLI (no Studio of gate's ran).
 
 ### `gate studio up --json`
 
@@ -407,10 +438,12 @@ After the guard, `gate land` reads every declared unit whose file, path or refer
 - **A land that half went in** (`contended`, `unstamped`, `notApplied`) lands again from the same base: what it already wrote (a class change, a property gate can't set) reads as there, not as a person's edit.
 - **Owned units** (`"owned": true`) are ones the code builds (builder scripts, procedural models); people's edits inside them are merged the same way, and reach git only when someone builds them into the unit in a copy. Every instance in a unit carries a `GateId`.
 - Derived subtrees (`GeneratedFolder` under `ProceduralModel`) never count.
+- **Warnings from the plan** (in `warnings`, a `--dry-run` too, before anything is written): `<id>: lands merged with N live edit(s) your copy didn't have` (the merge keeps live edits, listed under `kept`: a combination nobody ran in a copy; re-test it in a fresh copy once it lands, or land as is); `<id>: unit is N instances, B bytes` (over 5000 instances or 4 MB, the same limits as `pull`: serializing it freezes the shared Studio; split it in a copy); `<id>: holds a package (PackageLink under <path>, ...)` (whether a package survives a land is unproven: check it is still a package in the shared Studio after the land). None of them refuses.
 - **A generator's own attributes:** when a landed change to a generator adds or drops attributes, Studio does the same on its `ProceduralModel`s. Where `main` deletes or replaces such a model, that isn't a person's edit, and where `main` sets such an attribute itself, `main`'s value lands over the generator's; an attribute's changed value still is a person's edit. gate tells by the module's source in git (one file of the module's name in the repo, `.ts`, `.tsx`, `.lua` or `.luau`), and a new attribute's value must be a number, boolean or string written there (mentions in comments don't count; a land that brings the generator's change itself judges by `main`'s source once its code is in); anything else clashes as before. When `main` switches a model's `Generator` and drops an attribute only the old generator had, the land removes it after the switch, in the same land (else Studio puts it back). If a person switched the `Generator` in Studio and the old value stayed, that still clashes.
 - `gate world status`/`diff` show `owned` per unit.
 - **Raise `GateMinGate` to 0.6.0 in a place whose project has properties or data files** (`$properties`, `$attributes`, meta `properties`/`attributes`, `.txt`, `.json`, `.model.json`; `gate land --min-gate 0.6.0`, once every PC that pushes or lands there runs 0.6.0 or newer; the person's call). A gate before 0.6.0 doesn't know those files: it deletes the scripts gate made for `.json` files and leaves properties alone, and the next newer land puts them back. Until then `gate land` warns ("the project delivers properties or data files ...").
 - **Raise `GateMinGate` to 0.6.0 in a place that uses world lands** (`gate land --min-gate 0.6.0`, once every PC that pushes or lands there runs 0.6.0 or newer; the person's call, as below). The stamps live in the record's `world` field, which gate 0.4.0 doesn't know: a land with 0.4.0 rewrites the record without them, and the next land of a newer gate then refuses every unit as not gate's. Gate 0.5.0 (owned units landed whole) reads a merged unit's stamp as "nobody edited it" and lands it whole over the live edits the merge kept, and drops other units' stamps. `GateMinGate` 0.6.0 keeps both out; while a place's `GateMinGate` is lower, a land with world units warns (`warnings`).
+- **A land keeps the record's fields it doesn't know** (1.4.0 on): it starts from the record as read and sets only its own keys (`sha`, `prev`, `branch`, `by`, `gate`, `landId`, `project`, `roots`, `rootMounts`, `world.units`), so what a newer gate writes there (terrain stamps in `world.terrain`, anything else) passes through; `gate world adopt --shared` patches only its unit's stamp. Older gates rebuild the record and drop such fields: **raise `GateMinGate` to 1.4.0 in a place whose record holds terrain stamps** (`gate land --min-gate 1.4.0`, once every PC that lands there runs 1.4.0 or newer; the person's call). Until then a land or `gate world adopt --shared` in a place whose GateMinGate is set below 1.4.0 warns ("... holds terrain stamps (world.terrain) and its GateMinGate is ..."); a place with no GateMinGate gets only `gate land`'s general "has no ServerStorage.GateMinGate" warning, and adopt says nothing about it.
 
 ## Seeing what you built
 
