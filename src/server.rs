@@ -290,6 +290,12 @@
 //!   `{t: "any"}`): SetEntries and `GateTable`. `rmdir` refuses a table whose entries are edited.
 //! - Push and dry reports gain `warnings` (`"<path>: <warning>"`) and `modelReads` (how many
 //!   models the plan read).
+//! - Later, with no protocol bump (a feature flag): `begin` gains `"modelOpen"` in `features`: the
+//!   plugin refuses a `model` replace (adopt too) or a `modelDel` while the root or any script in
+//!   it is open in an editor of that Studio (`"<path> is open in an editor in Studio; close it
+//!   there, then push again"`, a `failed` entry), checked after `expect` and with no yield before
+//!   the write, like `put`/`del`/`swap`. Serve does nothing with the flag yet: an older plugin
+//!   still replaces such a model.
 //!
 //! Doubled `ProceduralModel`s (no protocol bump: additive, a feature flag):
 //! - When a land's code changes the ModuleScript a `ProceduralModel`'s `Generator` points at,
