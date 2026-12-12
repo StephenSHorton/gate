@@ -15,6 +15,15 @@
 //! - Lands in one repo take turns under `<git common dir>/gate/land.lock` (a file lock across
 //!   processes), held across checkout, build, push and the ref move. The ref moves by
 //!   compare-and-swap too.
+//! - With a remote (`origin`, or the only one), a land that recorded shares `landed_ref` there
+//!   (`share_landed`), never publishing a commit nobody pushed: only when a remote-tracking ref
+//!   already contains the landed commit, then one `ls-remote` of the ref and of those branches
+//!   (one of them must still hold the commit, as far as this clone knows after fetching just
+//!   the branches that moved: a tracking ref can be stale) and a push with `--force-with-lease` against what it read, and only over a value the record supersedes
+//!   (none, the commit the land replaced, or an ancestor), so it never moves backwards or over a
+//!   racing update. Otherwise it skips with a note; the next land retries. An already-landed run
+//!   goes to the network only when `seen_ref` says the remote is behind; refused lands never.
+//!   The place's record stays what counts; the ref is a log.
 //!
 //! This module is the git side; the CLI (`src/main.rs`) runs the push through `gate serve`.
 
@@ -412,6 +421,231 @@ pub fn fetch_remotes(dir: &Path) -> Result<bool, String> {
     }
     crate::deliver::git_net(dir, &["fetch", "--quiet", "--all", "--no-tags"], FETCH_LIMIT)?;
     Ok(true)
+}
+
+/// The remote a land shares `landed_ref` with: `origin`, else the repo's only remote. None when
+/// the repo has no remote (or several and none is `origin`): then a land stays off the network.
+/// Always asks `git remote`: a remote may come from the global, system or worktree config, not
+/// only the repo's own `config`.
+pub fn ref_remote(repo: &Repo) -> Result<Option<String>, String> {
+    let list = git(&repo.here, &["remote"])?;
+    let names: Vec<&str> = list.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    Ok(match names.as_slice() {
+        [one] => Some(one.to_string()),
+        many => many.iter().find(|n| **n == "origin").map(|n| n.to_string()),
+    })
+}
+
+/// What `remote` holds at `landed_ref(place)` now: Ok(None) when it has no such ref. One
+/// `ls-remote` of that one ref.
+pub fn remote_landed(dir: &Path, remote: &str, place: u64) -> Result<Option<String>, String> {
+    let r = landed_ref(place);
+    Ok(remote_refs(dir, remote, std::slice::from_ref(&r))?.remove(&r))
+}
+
+/// What `remote` holds at each of `names` (full ref names) now, in one `ls-remote`; a name the
+/// remote lacks is missing from the map. Names match exactly (`ls-remote` patterns match tails).
+pub fn remote_refs(dir: &Path, remote: &str, names: &[String]) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut args = vec!["ls-remote", "--refs", remote];
+    args.extend(names.iter().map(String::as_str));
+    let out = crate::deliver::git_net_out(dir, &args, FETCH_LIMIT)?;
+    let mut found = std::collections::HashMap::new();
+    for line in out.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(sha), Some(name)) = (parts.next(), parts.next()) {
+            if names.iter().any(|n| n == name) {
+                if !is_sha(sha) {
+                    return Err(format!("{remote} answered {line:?} for {name}"));
+                }
+                found.insert(name.to_string(), sha.to_lowercase());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Where this clone notes what the remote's `landed_ref(place)` held when it last looked (an
+/// `ls-remote`, or a push that went through), so an already-landed run stays off the network
+/// while the remote is known to be in step. Outside `refs/remotes/`: a prune never drops it, and
+/// it never counts as proof that a commit is on the remote.
+pub fn seen_ref(place: u64) -> String {
+    format!("refs/gate/landed-remote/{place}")
+}
+
+/// The branches of `remote` (`refs/heads/<name>`) that, as far as this clone knows without the
+/// network, contain commit `sha`: its remote-tracking refs (moved by a fetch or a push) that do,
+/// newest first, at most 8 (`<remote>/HEAD` left out). Empty: `sha` isn't on the remote. A
+/// tracking ref can be stale (the branch force-pushed away since), so `share_landed` checks what
+/// the remote holds at those branches in the same `ls-remote` that reads `landed_ref`.
+pub fn on_remote(dir: &Path, remote: &str, sha: &str) -> Result<Vec<String>, String> {
+    let prefix = format!("refs/remotes/{remote}/");
+    let out = git(dir, &["for-each-ref", "--count=9", "--sort=-committerdate", "--format=%(refname)", "--contains", sha, &prefix])?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(&prefix))
+        .filter(|b| !b.is_empty() && *b != "HEAD")
+        .take(8)
+        .map(|b| format!("refs/heads/{b}"))
+        .collect())
+}
+
+/// How sharing `landed_ref` with the remote went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefPush {
+    /// The remote already holds the record's commit there.
+    InStep,
+    Pushed,
+    /// No remote-tracking ref contains the landed commit (no network call was made), or the
+    /// remote's branches those refs name no longer hold it as far as this clone knows (they
+    /// moved since its last fetch: `Shared::moved`): pushing the ref could publish it. Left for
+    /// a land after the branch is pushed (or fetched).
+    NotOnRemote,
+    /// The remote holds a commit the record doesn't supersede (a later land, or one this clone
+    /// lacks): left as it is.
+    LeftAsIs(String),
+    /// The remote's ref moved between the read and the push, twice: left as it is.
+    Refused(String),
+    Failed(String),
+}
+
+impl RefPush {
+    pub fn word(&self) -> &'static str {
+        match self {
+            RefPush::InStep => "inStep",
+            RefPush::Pushed => "pushed",
+            RefPush::NotOnRemote => "notOnRemote",
+            RefPush::LeftAsIs(_) => "leftAsIs",
+            RefPush::Refused(_) => "refused",
+            RefPush::Failed(_) => "failed",
+        }
+    }
+}
+
+/// What `share_landed` did: `before` is the last value it read from the remote (None when it
+/// read nothing or the remote had no ref), `retried` when a refused push was tried once more,
+/// `moved` when it is `NotOnRemote` because the remote's branches moved since the last fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shared {
+    pub state: RefPush,
+    pub before: Option<String>,
+    pub retried: bool,
+    pub moved: bool,
+}
+
+/// Pushes `new` to `remote`'s `landed_ref(place)` with `--force-with-lease` against `expected`
+/// (None = the ref must not exist yet), so a racing update of the remote's ref is refused, never
+/// overwritten. Forced past that lease, because a `--force` land may move the ref off its line.
+pub fn push_landed(dir: &Path, remote: &str, place: u64, new: &str, expected: Option<&str>) -> RefPush {
+    let r = landed_ref(place);
+    let lease = format!("--force-with-lease={r}:{}", expected.unwrap_or(""));
+    let spec = format!("{new}:{r}");
+    match crate::deliver::git_net(dir, &["push", "--quiet", &lease, remote, &spec], FETCH_LIMIT) {
+        Ok(()) => RefPush::Pushed,
+        Err(e) if e.contains("stale info") => RefPush::Refused(e),
+        Err(e) => RefPush::Failed(e),
+    }
+}
+
+/// Brings `remote`'s `landed_ref(place)` to `record` (the commit the place's record names now)
+/// when that's safe, as a log of lands; never publishes a commit nobody pushed.
+/// - `already` (the land found the place already landed): when `seen_ref` says the remote holds
+///   `record`, `InStep` with no network call.
+/// - `record` on no remote-tracking ref of `remote`: `NotOnRemote`, no network call.
+/// - Else one `ls-remote` of the ref (value R) and of the branches those tracking refs name. R =
+///   `record`: in step. None of those branches holds `record` or a commit this clone has that
+///   contains it (after fetching just the branches that moved to commits it lacks, once): a
+///   stale tracking ref, `NotOnRemote`, `moved`. R absent, R = `replaced`
+///   (the commit this land's record replaced; covers `--force`) or an ancestor of `record`:
+///   pushed with a lease against R (refused once: read and tried again). Anything else (a later
+///   land, a commit this clone lacks) is left as it is.
+pub fn share_landed(repo: &Repo, remote: &str, place: u64, record: &str, replaced: Option<&str>, already: bool) -> Shared {
+    let dir = &repo.here;
+    let seen = seen_ref(place);
+    let note_seen = |sha: &str| {
+        let _ = git(dir, &["update-ref", &seen, sha]);
+    };
+    let mut out = Shared { state: RefPush::NotOnRemote, before: None, retried: false, moved: false };
+    if already && git(dir, &["rev-parse", "--verify", "--quiet", &seen]).ok().as_deref() == Some(record) {
+        out.state = RefPush::InStep;
+        return out;
+    }
+    let heads = match on_remote(dir, remote, record) {
+        Ok(h) if h.is_empty() => return out,
+        Ok(h) => h,
+        Err(e) => {
+            out.state = RefPush::Failed(e);
+            return out;
+        }
+    };
+    let r_name = landed_ref(place);
+    let mut names = vec![r_name.clone()];
+    names.extend(heads.iter().cloned());
+    let holds = |v: &str| v == record || (repo.has_commit(v) && repo.descends(record, v).unwrap_or(false));
+    let mut fetched = false;
+    for attempt in 0..2 {
+        let mut read = match remote_refs(dir, remote, &names) {
+            Ok(v) => v,
+            Err(e) => {
+                out.state = RefPush::Failed(e);
+                return out;
+            }
+        };
+        let now = read.remove(&r_name);
+        out.before = now.clone();
+        if now.as_deref() == Some(record) {
+            note_seen(record);
+            out.state = RefPush::InStep;
+            return out;
+        }
+        // the branches still hold it: a tracking ref may be stale (force-pushed away upstream)
+        let mut held = heads.iter().any(|h| read.get(h).is_some_and(|v| holds(v)));
+        // a branch moved on to commits this clone lacks (someone pushed on top, or forced it
+        // away): fetch just those branches, then look again
+        let unknown: Vec<&str> = heads.iter().filter(|h| read.get(*h).is_some_and(|v| !repo.has_commit(v))).map(String::as_str).collect();
+        if !held && !fetched && !unknown.is_empty() {
+            fetched = true;
+            let mut args = vec!["fetch", "--quiet", "--no-tags", remote];
+            args.extend(unknown);
+            if crate::deliver::git_net(dir, &args, FETCH_LIMIT).is_ok() {
+                held = heads.iter().any(|h| read.get(h).is_some_and(|v| holds(v)));
+            }
+        }
+        if !held {
+            if let Some(r) = now.as_deref() {
+                note_seen(r);
+            }
+            out.state = RefPush::NotOnRemote;
+            out.moved = true;
+            return out;
+        }
+        let Some(r) = now.as_deref() else {
+            out.state = push_landed(dir, remote, place, record, None);
+            if out.state == RefPush::Pushed {
+                note_seen(record);
+            }
+            if matches!(out.state, RefPush::Refused(_)) && attempt == 0 {
+                out.retried = true;
+                continue;
+            }
+            return out;
+        };
+        let behind = replaced == Some(r) || (repo.has_commit(r) && repo.descends(r, record).unwrap_or(false));
+        if !behind {
+            note_seen(r);
+            out.state = RefPush::LeftAsIs(r.to_string());
+            return out;
+        }
+        out.state = push_landed(dir, remote, place, record, Some(r));
+        match &out.state {
+            RefPush::Pushed => {
+                note_seen(record);
+                return out;
+            }
+            RefPush::Refused(_) if attempt == 0 => out.retried = true,
+            _ => return out,
+        }
+    }
+    out
 }
 
 /// Decides whether `main` may land on top of `landed`. `fetched`: the remotes were fetched
