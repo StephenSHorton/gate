@@ -207,17 +207,98 @@ fn texts(list: &[Value]) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// scripts inside units (design world.md section 9, roadmap D4 (a))
+
+/// The classes a project delivers as code.
+const SCRIPT_CLASSES: [&str; 3] = ["Script", "LocalScript", "ModuleScript"];
+
+/// A script found inside a unit: its full instance path from the service down, its class, and
+/// the project file that also delivers it as code (`None`: the project doesn't).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UnitScript {
+    pub path: Vec<String>,
+    pub class: String,
+    pub from: Option<String>,
+}
+
+/// Every script in `tree` (the unit whose root sits at `unit_path`), outside derived subtrees
+/// (Studio regenerates those), each with the project file that delivers code at its path in
+/// `code`. A script the project delivers is refused at pull and add (code belongs to the
+/// project); the others are warned about (they would land as world, without code provenance).
+pub(crate) fn unit_scripts(tree: &Tree, unit_path: &[String], code: &crate::project::Desired) -> Vec<UnitScript> {
+    let prefix = &unit_path[..unit_path.len().saturating_sub(1)];
+    let mut out = vec![];
+    for (i, n) in tree.nodes.iter().enumerate() {
+        if n.derived || !SCRIPT_CLASSES.contains(&n.class.as_str()) {
+            continue;
+        }
+        let mut names = vec![];
+        let mut at = Some(i);
+        while let Some(k) = at {
+            names.push(tree.nodes[k].name.clone());
+            at = tree.nodes[k].parent;
+        }
+        names.reverse();
+        let path: Vec<String> = prefix.iter().cloned().chain(names).collect();
+        let from = code.insts.get(&path).filter(|d| SCRIPT_CLASSES.contains(&d.class.as_str())).map(|d| match &d.file {
+            Some(f) => f.strip_prefix(&code.root).unwrap_or(f).to_string_lossy().replace('\\', "/"),
+            None => "the project file".to_string(),
+        });
+        out.push(UnitScript { path, class: n.class.clone(), from });
+    }
+    out
+}
+
+/// The refusal entries (`refused` in the unit's JSON) for the scripts the project delivers.
+pub(crate) fn mapped_script_refusals(scripts: &[UnitScript]) -> Vec<Value> {
+    scripts
+        .iter()
+        .filter_map(|s| {
+            let from = s.from.as_deref()?;
+            let path = s.path.join(".");
+            Some(json!({"path": path, "class": s.class, "file": from, "why": format!(
+                "code belongs to the project: {from} delivers {path} as code, so the unit can't hold it too"
+            )}))
+        })
+        .collect()
+}
+
+/// The warning for scripts in unit `id` that the project doesn't deliver (`None`: there are none).
+pub(crate) fn unmapped_scripts_warning(id: &str, scripts: &[UnitScript]) -> Option<String> {
+    let list: Vec<String> = scripts.iter().filter(|s| s.from.is_none()).map(|s| format!("{} [{}]", s.path.join("."), s.class)).collect();
+    if list.is_empty() {
+        return None;
+    }
+    let shown = list.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    let more = if list.len() > 5 { format!(" and {} more", list.len() - 5) } else { String::new() };
+    Some(format!(
+        "{id}: {} script(s) in the unit that the project doesn't deliver: {shown}{more}. They land as world, without code provenance (no GateLand stamp, so no guard against another repo's land replacing them); to land them as code, move them into the project's source and out of the unit",
+        list.len()
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
 // pull
 
 /// Pulls `picked` from the copy into the worktree (with `adopt`, a unit not yet marked in the
 /// copy is found by its path and marked). Returns per unit a JSON summary, and warnings.
+///
+/// A unit holding a script the project also delivers as code is refused (nothing of it is
+/// written); scripts the project doesn't deliver are warned about ([`unit_scripts`]).
 fn pull_units(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool) -> Result<(Vec<Value>, Vec<String>), String> {
-    pull_from(port, &json!({"copy": copy, "kind": "pull"}), &format!("copy {copy}"), world, decls, picked, adopt)
+    let (code, mut warnings) = match crate::project::load(&world.project) {
+        Ok(d) => (Some(d), vec![]),
+        Err(e) => (None, vec![format!("the project didn't read ({e}), so scripts in units weren't checked against the code it delivers; fix it and pull again")]),
+    };
+    let (out, w) = pull_from(port, &json!({"copy": copy, "kind": "pull"}), &format!("copy {copy}"), world, decls, picked, adopt, code.as_ref())?;
+    warnings.extend(w);
+    Ok((out, warnings))
 }
 
 /// [`pull_units`] from `target` (`{copy, kind}`, or `{place, shared: true, kind: "adopt"}`),
-/// named `label` in messages.
-fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool) -> Result<(Vec<Value>, Vec<String>), String> {
+/// named `label` in messages. `code`: the project, to check scripts in units against.
+#[allow(clippy::too_many_arguments)]
+fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool, code: Option<&crate::project::Desired>) -> Result<(Vec<Value>, Vec<String>), String> {
     let mut bases = serde_json::Map::new();
     for u in picked {
         if let Some((_, t)) = read_tree(&world.unit_file(&u.id))? {
@@ -271,6 +352,19 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
                 "the serialization of {} has {} instance(s) without a GateId and {} duplicate id(s) after the pull (an instance changed during it?); pull again",
                 u.id, tree.without_gid().len(), tree.duplicate_gids().len())}));
             continue;
+        }
+        // scripts inside the unit (design 9, D4 (a)): code the project delivers belongs to it
+        if let Some(code) = code {
+            let at = r["path"].as_str().and_then(|p| split_path(p).ok()).unwrap_or_else(|| split_path(&u.path).unwrap_or_default());
+            let scripts = unit_scripts(&tree, &at, code);
+            let refused = mapped_script_refusals(&scripts);
+            if !refused.is_empty() {
+                out.push(json!({"id": u.id, "state": "refused", "refused": refused, "error": format!(
+                    "{} script(s) in unit {} are code the project also delivers at the same path; nothing of the unit was written. Code belongs to the project: delete them from the unit in the copy (gate push delivers the project's own), or move them out of the unit's path in the project (or the unit away from them), then pull again",
+                    refused.len(), u.id)}));
+                continue;
+            }
+            warnings.extend(unmapped_scripts_warning(&u.id, &scripts));
         }
         let old = read_tree(&file)?;
         let changed: Vec<Value> = match &old {
@@ -458,7 +552,7 @@ pub fn adopt_shared(ctx: &Ctx, place: u64, id: &str) -> Result<(Value, Vec<Strin
 {}", world.dir.display(), dirty.trim_end()));
     }
     let target = json!({"place": place, "shared": true, "kind": "adopt", "gate": env!("CARGO_PKG_VERSION")});
-    let (mut units, mut warnings) = pull_from(ctx.port, &target, &format!("place {place}"), &world, &mut decls, &picked, true)?;
+    let (mut units, mut warnings) = pull_from(ctx.port, &target, &format!("place {place}"), &world, &mut decls, &picked, true, None)?;
     let mut u = units.remove(0);
     if u["state"] == "pulled" || u["state"] == "unchanged" {
         let file = world.unit_file(id);
@@ -968,4 +1062,63 @@ pub fn textconv(file: &Path) -> Result<String, String> {
         Err(e) => format!("(not a unit gate can read: {e}; {} bytes, sha256 {})
 ", b.len(), super::rbxm::sha256_hex(&b)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{DInst, Desired};
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    fn key(p: &str) -> Vec<String> {
+        p.split('.').map(String::from).collect()
+    }
+
+    /// Harbor > Code > (Script Door, ModuleScript Lib), Dock > LocalScript Lamp.
+    fn harbor() -> Tree {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let m = dom.insert(root, InstanceBuilder::new("Model").with_name("Harbor"));
+        let code = dom.insert(m, InstanceBuilder::new("Folder").with_name("Code"));
+        dom.insert(code, InstanceBuilder::new("Script").with_name("Door"));
+        dom.insert(code, InstanceBuilder::new("ModuleScript").with_name("Lib"));
+        let dock = dom.insert(m, InstanceBuilder::new("Part").with_name("Dock"));
+        dom.insert(dock, InstanceBuilder::new("LocalScript").with_name("Lamp"));
+        let mut out = vec![];
+        rbx_binary::to_writer(&mut out, &dom, &[m]).unwrap();
+        Tree::read(&out).unwrap()
+    }
+
+    #[test]
+    fn unit_scripts_refuse_only_code_the_project_delivers_at_the_same_path() {
+        let root = std::path::PathBuf::from("proj");
+        let mut d = Desired { root: root.clone(), ..Default::default() };
+        // the project's Door script at the same path; Lib only as a folder (not code); Lamp at another path
+        d.insts.insert(key("Workspace.Map.Harbor.Code.Door"), DInst { class: "Script".into(), source: Some("x".into()), file: Some(root.join("src").join("Door.server.luau")), ..Default::default() });
+        d.insts.insert(key("Workspace.Map.Harbor.Code.Lib"), DInst { class: "Folder".into(), ..Default::default() });
+        d.insts.insert(key("Workspace.Map.Lamp"), DInst { class: "LocalScript".into(), source: Some("x".into()), ..Default::default() });
+        let scripts = unit_scripts(&harbor(), &key("Workspace.Map.Harbor"), &d);
+        let paths: Vec<String> = scripts.iter().map(|s| s.path.join(".")).collect();
+        assert_eq!(paths, ["Workspace.Map.Harbor.Code.Door", "Workspace.Map.Harbor.Code.Lib", "Workspace.Map.Harbor.Dock.Lamp"]);
+        let refused = mapped_script_refusals(&scripts);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!((refused[0]["path"].as_str(), refused[0]["file"].as_str(), refused[0]["class"].as_str()), (Some("Workspace.Map.Harbor.Code.Door"), Some("src/Door.server.luau"), Some("Script")));
+        assert!(refused[0]["why"].as_str().unwrap().starts_with("code belongs to the project"));
+        let w = unmapped_scripts_warning("harbor", &scripts).unwrap();
+        assert!(w.starts_with("harbor: 2 script(s)") && w.contains("Workspace.Map.Harbor.Code.Lib [ModuleScript], Workspace.Map.Harbor.Dock.Lamp [LocalScript]"), "{w}");
+        assert!(!w.contains("Door"), "{w}");
+        // a project that delivers no code there: nothing refused, all three warned about
+        let none = unit_scripts(&harbor(), &key("Workspace.Map.Harbor"), &Desired::default());
+        assert!(mapped_script_refusals(&none).is_empty());
+        assert!(unmapped_scripts_warning("harbor", &none).unwrap().starts_with("harbor: 3 script(s)"));
+    }
+
+    #[test]
+    fn unmapped_scripts_warning_lists_five_and_counts_the_rest() {
+        let s = |i: usize| UnitScript { path: key(&format!("Workspace.U.S{i}")), class: "Script".into(), from: None };
+        assert_eq!(unmapped_scripts_warning("u", &[]), None);
+        assert_eq!(unmapped_scripts_warning("u", &[UnitScript { from: Some("a.luau".into()), ..s(0) }]), None);
+        let w = unmapped_scripts_warning("u", &(0..8).map(s).collect::<Vec<_>>()).unwrap();
+        assert!(w.contains("u: 8 script(s)") && w.contains("Workspace.U.S4 [Script] and 3 more") && !w.contains("S5"), "{w}");
+    }
 }

@@ -1913,6 +1913,73 @@ fn a_refused_pull_leaves_the_stamp_so_the_next_push_still_refuses() {
     assert!(!place.lock().unwrap().unit_root("plinth").is_empty());
 }
 
+/// Scripts inside a unit (design world.md section 9, roadmap D4 (a)): one the project also
+/// delivers as code at the same path is refused at add and pull, nothing of the unit written;
+/// one the project doesn't deliver is warned about (it would land without code provenance).
+#[test]
+fn world_pull_refuses_script_the_project_maps() {
+    let home = temp_home("unit-scripts");
+    let (wt, project) = worktree(&home, "wt");
+    // the project also delivers Workspace.Plinth.Code.Door as code
+    std::fs::write(
+        &project,
+        r#"{"name":"t","servePlaceIds":[1],"gate":{"world":"world"},"tree":{"$className":"DataModel","ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}},"Workspace":{"$className":"Workspace","Plinth":{"$className":"Model","Code":{"$path":"plinthcode"}}}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(wt.join("plinthcode")).unwrap();
+    std::fs::write(wt.join("plinthcode/Door.server.luau"), "print('door')\n").unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "door"]);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt));
+    let r = start(&home, &project);
+    let place = Arc::new(Mutex::new(Place::new()));
+    let add_door = |p: &mut Place| {
+        let model = p.at("Workspace.Plinth");
+        let code = p.dom.insert(model, InstanceBuilder::new("Folder").with_name("Code"));
+        p.dom.insert(code, InstanceBuilder::new("Script").with_name("Door").with_property("Source", "print('door')\n"));
+    };
+    {
+        let mut p = place.lock().unwrap();
+        build_plinth(&mut p);
+        add_door(&mut p);
+        // a script of the unit's own, which the project doesn't deliver
+        let base = p.at("Workspace.Plinth.Base");
+        p.dom.insert(base, InstanceBuilder::new("Script").with_name("Glow").with_property("Source", "print('glow')"));
+    }
+    let _p = Plugin::run(&r.base, &connect(&r, "a", &["world"]), place.clone());
+
+    // add: refused, nothing declared or written
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    let refused = units(&v)[0]["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 1, "{v}");
+    assert_eq!((refused[0]["path"].as_str(), refused[0]["file"].as_str()), (Some("Workspace.Plinth.Code.Door"), Some("plinthcode/Door.server.luau")), "{v}");
+    assert!(refused[0]["why"].as_str().unwrap().contains("code belongs to the project"), "{v}");
+    assert!(!wt.join("world/units.json").exists() && !wt.join("world/units/plinth.rbxm").exists(), "{v}");
+
+    // without the project's script: declared and pulled, with a warning for the unit's own script
+    {
+        let mut p = place.lock().unwrap();
+        let code = p.at("Workspace.Plinth.Code");
+        p.dom.destroy(code);
+    }
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!(code, 0, "{v}");
+    let warned: Vec<&str> = v["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("Workspace.Plinth.Base.Glow [Script]")).collect();
+    assert_eq!(warned.len(), 1, "{v}");
+    assert!(warned[0].starts_with("plinth: 1 script(s)") && warned[0].contains("without code provenance"), "{v}");
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "plinth"]);
+
+    // the project's script back in the unit: pull refuses and leaves the worktree as it was
+    add_door(&mut place.lock().unwrap());
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
+    assert_eq!(units(&v)[0]["refused"][0]["path"], "Workspace.Plinth.Code.Door", "{v}");
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "", "{v}");
+}
+
 #[test]
 fn a_pull_with_a_failed_unit_writes_nothing_and_a_quiet_pull_keeps_units_json() {
     let home = temp_home("pullfail");

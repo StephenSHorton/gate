@@ -342,7 +342,7 @@ All are warnings except the guard. They show in `warnings` and on stderr.
 | Assets | a unit holds `MeshContent`/`TextureContent` of kind `Opaque` or `Object`; or an asset id that is in neither the base place nor `assets.json`; or an uploaded asset still in moderation | "upload it first: `gate world assets`", "new asset ids: ...", "asset <id> is still in moderation" (section 10) |
 | Packages | a unit is or holds a `PackageLink` | "a later AutoUpdate can overwrite this land" |
 | Claims | a landed unit is claimed by another card | names the card |
-| Scripts in units | a unit holds a `LuaSourceContainer` that the project also maps | refused at pull: "code belongs to the project" |
+| Scripts in units | a unit holds a `Script`/`LocalScript`/`ModuleScript` at a path where the project also delivers a script | refused at `gate world pull` and `add` (built, `world::cli::unit_scripts`): "code belongs to the project"; scripts the project doesn't deliver are a warning there (they land without code provenance) |
 | Size | a unit's serialization exceeds the freeze budget | "split it" |
 | Untested merge | the plan keeps live edits the copy never saw (live ≠ what the copy's base had for that unit) | "Harbor lands merged with 3 live edits your copy didn't have: <props>; `gate copy refresh --paths` and re-test, or land as is". This is the honest limit of "tested in a copy": a merge is a combination nobody ran. |
 
