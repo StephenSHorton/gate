@@ -69,7 +69,13 @@ pub fn split_copy(args: &[OsString]) -> Result<Option<CopyArgs>, String> {
         let mut own = None;
         for f in ["--copy", "--copy-id", "--port"] {
             if s == f {
-                let Some(v) = args.get(i + 1).filter(|_| i + 1 < end) else { return Err(format!("{f} needs a value")) };
+                let Some(v) = args.get(i + 1).filter(|_| i + 1 < end) else {
+                    // without --copy, every flag is gate-view's to judge
+                    if !args[..end].iter().any(|a| flag_is(a, "--copy")) {
+                        return Ok(None);
+                    }
+                    return Err(format!("{f} needs a value"));
+                };
                 own = Some((f, v.to_string_lossy().to_string()));
                 i += 1;
             } else if let Some(v) = s.strip_prefix(f).and_then(|r| r.strip_prefix('=')) {
@@ -82,7 +88,7 @@ pub fn split_copy(args: &[OsString]) -> Result<Option<CopyArgs>, String> {
         match own {
             Some(("--copy", v)) => path = Some(v),
             Some(("--copy-id", v)) => copy = Some(v),
-            Some((_, v)) => port = Some(v.parse::<u16>().map_err(|_| format!("--port takes a port number, not {v:?}"))?),
+            Some((_, v)) => port = Some(v),
             None => rest.push(args[i].clone()),
         }
         i += 1;
@@ -112,7 +118,11 @@ pub fn split_copy(args: &[OsString]) -> Result<Option<CopyArgs>, String> {
         }
         j += 1;
     }
-    Ok(Some(CopyArgs { path, copy, port: port.unwrap_or(crate::DEFAULT_PORT), rest }))
+    let port = match port {
+        Some(v) => v.parse::<u16>().map_err(|_| format!("--port takes a port number, not {v:?}"))?,
+        None => crate::DEFAULT_PORT,
+    };
+    Ok(Some(CopyArgs { path, copy, port, rest }))
 }
 
 /// The temp file a copy read goes into: `<temp>/gate-view-copy/<copy>-<path>.rbxm`, the path's
@@ -129,7 +139,15 @@ fn read_copy(c: &CopyArgs) -> Result<(PathBuf, String), String> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let copy = match &c.copy {
         Some(id) => id.clone(),
-        None => cli::copy_for(&cli::Ctx { port: c.port, project: cwd.clone(), copy: None, cwd }).map_err(|e| e.replace("World commands work in your copy", "gate view --copy reads your copy"))?,
+        None => cli::copy_for(&cli::Ctx { port: c.port, project: cwd.clone(), copy: None, cwd }).map_err(|e| {
+            if e.contains("several copies") {
+                e
+            } else if e.contains("this worktree has no copy") {
+                "this worktree has no copy, and gate view --copy reads your copy: `gate copy new --id <card>` and `gate studio up <card>` first, or pass --copy-id <id>".to_string()
+            } else {
+                format!("can't tell which copy is this worktree's ({e}); pass --copy-id <id>")
+            }
+        })?,
     };
     let body = serde_json::json!({"copy": copy, "path": c.path, "gate": env!("CARGO_PKG_VERSION")});
     let started = Instant::now();
@@ -459,6 +477,8 @@ mod tests {
     #[test]
     fn view_copy_takes_out_gates_own_flags() {
         assert_eq!(split(&["m.rbxm", "--port", "9", "--info"]), Ok(None), "no --copy: everything goes to gate-view");
+        assert_eq!(split(&["m.rbxm", "--port", "x"]), Ok(None), "no --copy: gate-view judges a bad --port");
+        assert_eq!(split(&["m.rbxm", "--port"]), Ok(None), "no --copy: gate-view judges a bare --port");
         let c = split(&["--copy", "Workspace.Foo.Bar", "--shots", "out", "--port=9", "--copy-id", "a", "--json"]).unwrap().unwrap();
         assert_eq!((c.path.as_str(), c.copy.as_deref(), c.port), ("Workspace.Foo.Bar", Some("a"), 9));
         assert_eq!(c.rest, ["--shots", "out", "--json"].map(OsString::from).to_vec());
