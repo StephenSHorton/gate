@@ -44,6 +44,12 @@ fn plugin_scan_swap_and_del_keep_studio_edits() {
 }
 
 #[test]
+fn plugin_assets_find_upload_and_swap_copy_made_content() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/assets.luau")).unwrap();
+    run(&body, "assets");
+}
+
+#[test]
 fn plugin_regen_repairs_only_doubled_procedural_models() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/regen.luau")).unwrap();
     run(&body, "regen");
