@@ -1,5 +1,6 @@
-"""Writes gate-view.ico: an isometric block (top, left and right faces) on a transparent
-background, PNG-compressed entries at 16-256 px. Run from this folder: python make-icon.py.
+"""Writes gate-view.ico (16-256 px) and, for the Mac app, gate.icns (32-1024 px): an isometric
+block (top, left and right faces) on a transparent background, PNG-compressed entries. Run from
+this folder: python make-icon.py (a minute or two, the 1024 px one is slow).
 No dependencies beyond the standard library."""
 import math
 import struct
@@ -78,6 +79,16 @@ def ico(sizes):
     return out + b"".join(imgs)
 
 
+def icns():
+    # type code -> pixels; ic11-ic14 are the @2x entries of 16, 32, 128 and 256 points
+    kinds = [("ic11", 32), ("ic12", 64), ("ic07", 128), ("ic13", 256), ("ic08", 256), ("ic14", 512), ("ic09", 512), ("ic10", 1024)]
+    imgs = {s: png(s) for s in {s for _, s in kinds}}
+    body = b"".join(k.encode() + struct.pack(">I", 8 + len(imgs[s])) + imgs[s] for k, s in kinds)
+    return b"icns" + struct.pack(">I", 8 + len(body)) + body
+
+
 if __name__ == "__main__":
     with open("gate-view.ico", "wb") as f:
         f.write(ico([16, 24, 32, 48, 64, 256]))
+    with open("gate.icns", "wb") as f:
+        f.write(icns())

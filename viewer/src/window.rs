@@ -10,6 +10,10 @@
 //!   error in it (a double-clicked gate-view has no console). Only "no GPU at all" falls
 //!   back to a message box.
 //!
+//! On a Mac, files double-clicked in Finder arrive while the app runs (`mac_open.rs`), so
+//! one process can hold several windows ([`Windows`]): each [`App`] is one, with its own file,
+//! camera and GPU device. The process ends with its last window.
+//!
 //! Each frame is two passes ([`record_frame`]): the core renderer's (clears, MSAA, resolves
 //! into the target) and egui's (loads, draws the bar on the single-sample target). Both draw
 //! to an sRGB view of the surface (`*Srgb` format, or a non-sRGB surface with an sRGB view
@@ -48,8 +52,8 @@ pub fn run(args: &Args) -> Result<serde_json::Value, Failure> {
     open(content, args.adapter, Some((file.clone(), select.clone()))).map(|_| serde_json::json!({}))
 }
 
-/// gate-view started with no arguments (the exe itself double-clicked): a window that says
-/// how to open a file.
+/// gate-view started with no arguments: a window that says how to open a file. On a Mac that is
+/// also how a double-clicked file starts it; then the file's window opens instead.
 pub fn run_without_file() -> i32 {
     let c = Content {
         title: "Gate Viewer".into(),
@@ -474,16 +478,28 @@ struct App {
     selected: Option<usize>,
     /// The file and `--select`, to reload.
     source: Option<(PathBuf, Option<String>)>,
+}
+
+/// Every open window of this process: one, and on a Mac one more per file Finder opens.
+struct Windows {
+    open: Vec<App>,
+    adapter: AdapterPref,
+    /// The first window couldn't start: the process's error.
     failed: Option<String>,
 }
 
 fn open(content: Content, adapter: AdapterPref, source: Option<(PathBuf, Option<String>)>) -> Result<(), Failure> {
     let event_loop = EventLoop::new().map_err(|e| fatal(format!("couldn't start the window: {e}")))?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let ui = UiState { can_reload: source.is_some(), ..Default::default() };
-    let mut app = App { content, adapter, live: None, orbit: None, input: Input::default(), ui, selected: None, source, failed: None };
-    event_loop.run_app(&mut app).map_err(|e| fatal(format!("the window failed: {e}")))?;
-    match app.failed {
+    #[allow(unused_mut)]
+    let mut content = content;
+    #[cfg(target_os = "macos")]
+    if let Err(e) = crate::mac_open::install(&event_loop) {
+        content.notes.push(format!("files double-clicked in Finder won't open here ({e}); use gate view <file>"));
+    }
+    let mut windows = Windows { open: vec![App::new(content, adapter, source)], adapter, failed: None };
+    event_loop.run_app(&mut windows).map_err(|e| fatal(format!("the window failed: {e}")))?;
+    match windows.failed {
         Some(e) => Err(fatal(e)),
         None => Ok(()),
     }
@@ -503,11 +519,28 @@ fn error_box(msg: &str) {
     unsafe { MessageBoxW(std::ptr::null_mut(), w(msg).as_ptr(), w("Gate Viewer").as_ptr(), MB_OK | MB_ICONERROR) };
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+use crate::mac_open::error_box;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn error_box(_msg: &str) {}
 
+/// Files macOS asked this process to open since the last call; none elsewhere.
+fn take_opened() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return crate::mac_open::take_opened();
+    #[cfg(not(target_os = "macos"))]
+    vec![]
+}
+
 impl App {
-    fn start(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+    fn new(content: Content, adapter: AdapterPref, source: Option<(PathBuf, Option<String>)>) -> App {
+        let ui = UiState { can_reload: source.is_some(), ..Default::default() };
+        App { content, adapter, live: None, orbit: None, input: Input::default(), ui, selected: None, source }
+    }
+
+    /// Opens the window; `nth` others are open already (it steps aside from them).
+    fn start(&mut self, el: &ActiveEventLoop, nth: usize) -> Result<(), String> {
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes().with_title(self.content.title.clone()).with_inner_size(winit::dpi::LogicalSize::new(1280.0, 800.0));
         #[cfg(windows)]
@@ -519,6 +552,10 @@ impl App {
             }
         }
         let window = Arc::new(el.create_window(attrs).map_err(|e| format!("couldn't open the window: {e}"))?);
+        if let (1.., Ok(at)) = (nth, window.outer_position()) {
+            let step = (28.0 * (nth % 8) as f64 * window.scale_factor()) as i32;
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(at.x + step, at.y + step));
+        }
         let instance = crate::render::new_instance();
         let surface = instance.create_surface(window.clone()).map_err(|e| format!("couldn't draw into the window: {e}"))?;
         let gpu = request_gpu(&instance, self.adapter, Some(&surface), wgpu::MemoryHints::default())?;
@@ -795,18 +832,8 @@ fn attachments(device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, u
     (msaa, texture(device, DEPTH_FORMAT, size, samples))
 }
 
-impl ApplicationHandler for App {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.live.is_some() {
-            return;
-        }
-        if let Err(e) = self.start(el) {
-            self.failed = Some(e);
-            el.exit();
-        }
-    }
-
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+impl App {
+    fn event(&mut self, event: WindowEvent) {
         let Some(l) = self.live.as_mut() else { return };
         let r = l.egui_state.on_window_event(&l.window, &event);
         if r.repaint {
@@ -814,7 +841,6 @@ impl ApplicationHandler for App {
         }
         let on_egui = r.consumed || l.egui_ctx.egui_wants_pointer_input();
         match event {
-            WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(s) => self.resize(s.width, s.height),
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::ModifiersChanged(m) => self.input.mods = m.state(),
@@ -839,11 +865,88 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        if let (DeviceEvent::MouseMotion { delta }, Some((DragMode::Look, _)), Some(o)) = (event, self.input.drag, self.orbit.as_mut()) {
+    fn mouse_motion(&mut self, delta: (f64, f64)) {
+        if let (Some((DragMode::Look, _)), Some(o)) = (self.input.drag, self.orbit.as_mut()) {
             let (a, b) = drag_to_look(delta.0 as f32, delta.1 as f32);
             o.look(a, b);
             self.request_redraw();
+        }
+    }
+}
+
+impl Windows {
+    /// A window per file Finder asked for. A file that can't be shown gets an error box and no
+    /// window. The "no file to show" window gives way to the first that opens, and is never
+    /// shown when the app was started by a double-click.
+    fn open_files(&mut self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        let mut opened = vec![];
+        for file in files {
+            let content = load_content(&file, None);
+            match &content.error {
+                Some(e) => error_box(e),
+                None => opened.push(App::new(content, self.adapter, Some((file, None)))),
+            }
+        }
+        let any = !opened.is_empty();
+        self.open.retain(|w| w.source.is_some() || (w.live.is_some() && !any));
+        self.open.extend(opened);
+    }
+
+    /// Shows the windows that aren't yet; ends the process when none is left.
+    fn show(&mut self, el: &ActiveEventLoop) {
+        let mut i = 0;
+        while i < self.open.len() {
+            if self.open[i].live.is_none() {
+                if let Err(e) = self.open[i].start(el, i) {
+                    self.open.remove(i);
+                    if self.open.is_empty() {
+                        self.failed = Some(e);
+                    } else {
+                        error_box(&e);
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if self.open.is_empty() {
+            el.exit();
+        }
+    }
+}
+
+impl ApplicationHandler for Windows {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        self.open_files(take_opened());
+        self.show(el);
+    }
+
+    /// `mac_open` woke the loop: Finder opened files.
+    fn user_event(&mut self, el: &ActiveEventLoop, _: ()) {
+        self.open_files(take_opened());
+        self.show(el);
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(i) = self.open.iter().position(|w| w.live.as_ref().is_some_and(|l| l.window.id() == id)) else { return };
+        if event == WindowEvent::CloseRequested {
+            self.open.remove(i);
+            if self.open.is_empty() {
+                el.exit();
+            }
+            return;
+        }
+        self.open[i].event(event);
+    }
+
+    fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            for w in &mut self.open {
+                w.mouse_motion(delta);
+            }
         }
     }
 }
@@ -936,6 +1039,22 @@ mod tests {
         assert!(lines.iter().flatten().all(|p| p.0 > 0.0 && p.0 < 300.0 && p.1 > 0.0 && p.1 < 200.0), "{lines:?}");
         o.fly(Vec3::new(0.0, 0.0, o.distance));
         assert!(outline(&s.draws[0], &o, (300.0, 200.0)).iter().flatten().all(|p| p.0.is_finite() && p.1.is_finite()), "from inside it");
+    }
+
+    /// Finder's files become windows (nothing is shown here: no window is started).
+    #[test]
+    fn window_files_from_finder_replace_the_no_file_window() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/world");
+        let empty = || App::new(Content { title: String::new(), file_name: String::new(), scene: None, error: Some("No file".into()), select: None, notes: vec![] }, AdapterPref::Auto, None);
+        let mut w = Windows { open: vec![empty()], adapter: AdapterPref::Software, failed: None };
+        w.open_files(vec![]);
+        assert_eq!(w.open.len(), 1, "no file asked for: the window that says how to open one stays");
+        w.open_files(vec![dir.join("b1.rbxm"), dir.join("b2.rbxm")]);
+        let names = |w: &Windows| w.open.iter().map(|a| a.content.file_name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&w), ["b1.rbxm", "b2.rbxm"]);
+        assert!(w.open.iter().all(|a| a.ui.can_reload && a.adapter == AdapterPref::Software));
+        w.open_files(vec![dir.join("b1.rbxm")]);
+        assert_eq!(names(&w), ["b1.rbxm", "b2.rbxm", "b1.rbxm"], "a later file gets its own window");
     }
 
     #[test]

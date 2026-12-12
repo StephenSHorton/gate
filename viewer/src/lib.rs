@@ -9,12 +9,16 @@
 //! - [`render`]: wgpu device, renderer (shared by the window and shots), offscreen + PNG.
 //! - [`cli`]: the flags, the modes, exit codes; `dispatch` hands each mode to its module:
 //!   [`window`] (phase 1a), [`shots`] (`--shot`/`--shots`/`--info`, phase 1b), [`assoc`]
-//!   (`--register`/`--unregister`/`--status`, phase 1a).
+//!   (`--register`/`--unregister`/`--status`, phase 1a; [`assoc_mac`] on a Mac).
+//! - `mac_open` (Mac only): the files Finder asks the running app to open.
 
 pub mod assoc;
+pub mod assoc_mac;
 pub mod camera;
 pub mod cli;
 pub mod load;
+#[cfg(target_os = "macos")]
+pub mod mac_open;
 pub mod mesh;
 pub mod render;
 pub mod scene;
