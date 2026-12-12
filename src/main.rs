@@ -156,7 +156,9 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
         /// Land even when main doesn't contain the last land. That reverts what the last land
-        /// delivered and main lacks: only with the person's yes.
+        /// delivered and main lacks: only with the person's yes. Also lands units that hold
+        /// meshes or images made in a copy and never uploaded (they show empty; a warning says
+        /// so; gate world assets uploads them).
         #[arg(long)]
         force: bool,
         /// Land what isn't refused when some scripts were landed from history main lacks
@@ -361,7 +363,9 @@ Exit codes:
      refused by their compare-and-swap, a push that still serializes or reads back differently
      (drift), or a merge with clashes no side was named for, no merge in progress or the unit
      not in conflict, or gate world adopt <unit>|terrain:<range> --shared with nothing to adopt
-     or refused (a range half declared, a branch without the last land, a slot clash)
+     or refused (a range half declared, a branch without the last land, a slot clash), a pull
+     of a unit holding meshes or images made in the copy and not uploaded, or gate world assets
+     with a failed upload or swap, or no creator it can tell
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
