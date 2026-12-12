@@ -75,9 +75,57 @@ pub struct CopyEntry {
     pub state: CopyState,
     #[serde(default)]
     pub pid: Option<u32>,
+    /// The last `gate test` that ran specs for this copy's worktree (gate 1.8: absent before,
+    /// and kept by an older gate through `extra`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested: Option<Tested>,
+    /// When the copy's base version was saved, for `behindSecs` (gate 1.8; absent: unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_saved: Option<BaseSaved>,
+    /// The Studio version the copy's Studio last reported (plugin feature `studioVersion`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio: Option<StudioSeen>,
     /// Fields a newer gate wrote, kept when this one rewrites the registry.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// What `gate test` records on the copies of the worktree it ran in ([`Copies::record_tested`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tested {
+    /// HEAD of the worktree when the run started.
+    pub commit: String,
+    /// The worktree had changes git doesn't have yet (so `commit` alone isn't what ran).
+    #[serde(default)]
+    pub dirty: bool,
+    /// Every spec passed.
+    pub passed: bool,
+    /// ISO time the run ended.
+    pub at: String,
+    /// `copy` (`gate test --copy`, in this copy) or `place` (a one-shot test place).
+    #[serde(rename = "in")]
+    pub ran_in: String,
+}
+
+/// When the base a copy was made (or refreshed) from was saved. `base` is the sha256 it was
+/// recorded for: an older gate's refresh changes `CopyEntry::base` but carries this field over
+/// as it is, and a save time for another base is never used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaseSaved {
+    pub base: String,
+    /// ISO time Roblox says that version was saved (`createTime`).
+    pub at: String,
+}
+
+/// A Studio version as the copy's plugin reported it in `begin` (`version()`), and when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioSeen {
+    pub version: String,
+    /// ISO time of that `begin`.
+    pub at: String,
 }
 
 impl CopyEntry {
@@ -91,6 +139,13 @@ impl CopyEntry {
     /// `<file>.lock`: Studio holds it while the file is open.
     pub fn lock_file(&self) -> PathBuf {
         lock_file(&self.file)
+    }
+
+    /// Seconds from when the copy's base version was saved to `now` (Unix seconds): None when
+    /// the save time isn't known for the base the copy holds now.
+    pub fn behind_secs(&self, now: u64) -> Option<u64> {
+        let b = self.base_saved.as_ref().filter(|b| b.base == self.base)?;
+        Some(now.saturating_sub(crate::auth::parse_iso(&b.at)?))
     }
 }
 
@@ -110,6 +165,7 @@ pub fn copy_json(c: &CopyEntry) -> Value {
     v["file"] = Value::from(display_path(&c.file));
     v["worktree"] = c.worktree.as_deref().map(display_path).map(Value::from).unwrap_or(Value::Null);
     v["studioName"] = Value::from(c.studio_name());
+    v["behindSecs"] = c.behind_secs(crate::auth::now()).map(Value::from).unwrap_or(Value::Null);
     v
 }
 
@@ -341,6 +397,33 @@ impl Copies {
         })
     }
 
+    /// Records `tested` on copies `ids` (the ones `gate test` ran for). Ids no longer
+    /// registered are skipped. Returns the ids it recorded on.
+    pub fn record_tested(&self, ids: &[String], tested: &Tested) -> Result<Vec<String>, String> {
+        self.update(|reg| {
+            let mut done = vec![];
+            for c in reg.copies.iter_mut().filter(|c| ids.contains(&c.id)) {
+                c.tested = Some(tested.clone());
+                done.push(c.id.clone());
+            }
+            Ok(done)
+        })
+    }
+
+    /// Records the Studio version copy `id`'s plugin reported. Writes only when the version
+    /// changed (each `begin` would otherwise rewrite the registry). Ok(false): unchanged or no
+    /// such copy.
+    pub fn set_studio_version(&self, id: &str, version: &str) -> Result<bool, String> {
+        if self.get(id)?.is_none_or(|c| c.studio.as_ref().is_some_and(|s| s.version == version)) {
+            return Ok(false);
+        }
+        self.update(|reg| {
+            let Some(c) = reg.get_mut(id) else { return Ok(false) };
+            c.studio = Some(StudioSeen { version: version.to_string(), at: crate::auth::iso(crate::auth::now()) });
+            Ok(true)
+        })
+    }
+
     /// Ids in use: registered, or a folder left in `~/.gate/copies`.
     fn taken(&self, reg: &Registry, id: &str) -> bool {
         reg.get(id).is_some() || self.dir(id).exists()
@@ -392,6 +475,9 @@ impl Copies {
                 refreshed: None,
                 state: CopyState::Down,
                 pid: None,
+                tested: None,
+                base_saved: base.saved.clone().map(|at| BaseSaved { base: base.sha256.clone(), at }),
+                studio: None,
                 extra: if tests { Map::from_iter([(TESTS.to_string(), Value::Bool(true))]) } else { Map::new() },
             };
             reg.copies.push(entry.clone());
@@ -464,7 +550,7 @@ impl Copies {
         if sha256_hex(&bytes) != sha256 {
             return Err(format!("{} doesn't hash to its name. Delete it and run gate copy refresh again", file.display()));
         }
-        Ok(Base { file, sha256: sha256.to_string(), version, cached: true })
+        Ok(Base { file, sha256: sha256.to_string(), version, cached: true, saved: None })
     }
 
     /// `base` marked as copy `id` of `place`: the bytes [`Copies::refresh`] writes (made before
@@ -517,6 +603,7 @@ impl Copies {
             let c = reg.get_mut(id).expect("checked above");
             c.base = base.sha256.clone();
             c.version = base.version;
+            c.base_saved = base.saved.clone().map(|at| BaseSaved { base: base.sha256.clone(), at });
             c.refreshed = Some(crate::auth::iso(crate::auth::now()));
             Ok(Ok((entry, c.clone())))
         });
@@ -570,6 +657,9 @@ pub struct Base {
     pub version: Option<u64>,
     /// True when no download was needed.
     pub cached: bool,
+    /// ISO time Roblox says `version` was saved, when the caller knows it ([`Copies::create`]
+    /// and [`Copies::refresh`] record it as the copy's `baseSaved`).
+    pub saved: Option<String>,
 }
 
 fn sha256_hex(b: &[u8]) -> String {
@@ -590,7 +680,7 @@ impl Copies {
         let sha = self.version_index(place).get(&version)?.clone();
         let file = self.bases(place).join(format!("{sha}.rbxl"));
         let bytes = std::fs::read(&file).ok()?;
-        (sha256_hex(&bytes) == sha).then_some(Base { file, sha256: sha, version: Some(version), cached: true })
+        (sha256_hex(&bytes) == sha).then_some(Base { file, sha256: sha, version: Some(version), cached: true, saved: None })
     }
 
     /// The base for a copy of `place`: `want` (a saved version) or the latest save.
@@ -651,7 +741,7 @@ impl Copies {
             });
             r.map_err(failed)?;
         }
-        Ok(Base { file, sha256: sha, version, cached: false })
+        Ok(Base { file, sha256: sha, version, cached: false, saved: None })
     }
 }
 
@@ -1023,6 +1113,112 @@ mod tests {
         assert!(c.set_state("nope", CopyState::Up, None).is_err());
         std::fs::write(c.registry_file(), "{bad").unwrap();
         assert!(c.load().unwrap_err().contains("isn't valid"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `CopyEntry` as gate 1.7 has it: no `tested`, `baseSaved` or `studio`.
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OlderEntry {
+        id: String,
+        file: PathBuf,
+        source_place: u64,
+        version: Option<u64>,
+        base: String,
+        worktree: Option<PathBuf>,
+        commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<PathBuf>,
+        created: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refreshed: Option<String>,
+        #[serde(default)]
+        state: CopyState,
+        #[serde(default)]
+        pid: Option<u32>,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct OlderRegistry {
+        #[serde(default)]
+        copies: Vec<OlderEntry>,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    }
+
+    fn entry_with_new_fields(home: &Path) -> CopyEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": "a", "file": home.join("gate-a.rbxl"), "sourcePlace": 5, "version": 18, "base": "s1",
+            "worktree": null, "commit": "c0", "created": "2026-12-01T00:00:00Z",
+            "tested": {"commit": "c1", "dirty": true, "passed": true, "at": "2026-12-02T00:00:00Z", "in": "copy"},
+            "baseSaved": {"base": "s1", "at": "2026-12-01T00:00:00Z"},
+            "studio": {"version": "0.700.0.123", "at": "2026-12-02T00:00:00Z"},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn stale_copy_fields_survive_a_rewrite_by_an_older_gate() {
+        let home = tmp("older-rewrite");
+        let c = Copies::new(&home);
+        let ours = entry_with_new_fields(&home);
+        c.update(|reg| {
+            reg.copies.push(ours.clone());
+            Ok(())
+        })
+        .unwrap();
+        // an older gate's read-modify-write (its set_state), through its own struct
+        let mut older: OlderRegistry = serde_json::from_slice(&std::fs::read(c.registry_file()).unwrap()).unwrap();
+        older.copies[0].state = CopyState::Up;
+        older.copies[0].pid = Some(9);
+        write_atomic(&c.registry_file(), &serde_json::to_vec_pretty(&older).unwrap()).unwrap();
+        let back = c.get("a").unwrap().unwrap();
+        assert_eq!((back.state, back.pid), (CopyState::Up, Some(9)));
+        assert_eq!((&back.tested, &back.base_saved, &back.studio), (&ours.tested, &ours.base_saved, &ours.studio));
+        assert!(back.extra.is_empty(), "the new fields are typed again, not left in extra: {:?}", back.extra);
+        assert_eq!(back.behind_secs(crate::auth::parse_iso("2026-12-01T01:00:00Z").unwrap()), Some(3600));
+
+        // an older gate's refresh moves the base and carries baseSaved over as it was: its save
+        // time is then for another base, and behindSecs is unknown rather than wrong
+        let mut older: OlderRegistry = serde_json::from_slice(&std::fs::read(c.registry_file()).unwrap()).unwrap();
+        older.copies[0].base = "s2".into();
+        older.copies[0].version = Some(19);
+        write_atomic(&c.registry_file(), &serde_json::to_vec_pretty(&older).unwrap()).unwrap();
+        let back = c.get("a").unwrap().unwrap();
+        assert_eq!(back.base_saved, ours.base_saved);
+        assert_eq!(back.behind_secs(crate::auth::now()), None);
+        assert_eq!(copy_json(&back)["behindSecs"], Value::Null);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_entry_without_stale_copy_fields_writes_none_and_records_them() {
+        let home = tmp("new-fields");
+        let c = Copies::new(&home);
+        std::fs::write(
+            c.registry_file(),
+            r#"{"copies": [{"id": "a", "file": "f", "sourcePlace": 5, "version": null, "base": "s",
+                 "worktree": null, "commit": null, "created": "t"}]}"#,
+        )
+        .unwrap();
+        c.set_state("a", CopyState::Up, None).unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(c.registry_file()).unwrap()).unwrap();
+        for k in ["tested", "baseSaved", "studio"] {
+            assert!(raw["copies"][0].get(k).is_none(), "{k} written for an entry that has none");
+        }
+        let t = Tested { commit: "c1".into(), dirty: false, passed: false, at: "2026-12-02T00:00:00Z".into(), ran_in: "place".into() };
+        assert_eq!(c.record_tested(&["a".into(), "gone".into()], &t).unwrap(), vec!["a".to_string()]);
+        assert_eq!(c.get("a").unwrap().unwrap().tested, Some(t));
+        assert!(c.set_studio_version("a", "0.700.0.1").unwrap());
+        assert!(!c.set_studio_version("a", "0.700.0.1").unwrap(), "the same version again writes nothing");
+        assert!(c.set_studio_version("a", "0.701.0.2").unwrap());
+        assert!(!c.set_studio_version("gone", "0.701.0.2").unwrap());
+        assert_eq!(c.get("a").unwrap().unwrap().studio.unwrap().version, "0.701.0.2");
+        let raw: Value = serde_json::from_slice(&std::fs::read(c.registry_file()).unwrap()).unwrap();
+        assert_eq!(raw["copies"][0]["tested"]["in"], "place");
+        assert_eq!(raw["copies"][0]["studio"]["version"], "0.701.0.2");
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -12,7 +12,7 @@
 //! - `POST /gate/studio/down {id}` -> `{id, stopped}` (stopped false: it wasn't running). Serve
 //!   kills the job at once: a plugin can't close Studio (`game:Shutdown()` lacks the
 //!   capability, S3), so there is nothing to wait for. The copy's file stays.
-//! - `POST /gate/copy/refresh {id, sha256, version}` (`gate copy refresh`, after it put the
+//! - `POST /gate/copy/refresh {id, sha256, version, saved?}` (`gate copy refresh`, after it put the
 //!   newer base in `~/.gate/bases/<placeId>/<sha256>.rbxl`) -> `{id, changed, stopped,
 //!   restarted, up, base, previousBase, pid, state, note}`: rewrites the copy's file from that
 //!   base (marker kept) and, if serve held its Studio, stops it and starts it again in one lock
@@ -924,6 +924,12 @@ impl Studios {
     /// retry). Refused while the copy is in use ([`in_use`]) and for `gate test` places; the
     /// same base again changes nothing.
     pub fn refresh(&self, id: &str, sha256: &str, version: Option<u64>) -> Reply {
+        self.refresh_saved(id, sha256, version, None)
+    }
+
+    /// [`Studios::refresh`]; `saved`: when Roblox says that version was saved (the CLI's
+    /// `saved`), recorded as the copy's `baseSaved`.
+    pub fn refresh_saved(&self, id: &str, sha256: &str, version: Option<u64>, saved: Option<String>) -> Reply {
         let entry = match self.copies.get(id) {
             Ok(Some(e)) => e,
             Ok(None) => return err(404, format!("no copy {id}. gate copy list shows the copies there are; gate copy new makes one")),
@@ -933,7 +939,7 @@ impl Studios {
             return err(409, format!("{id} is a gate test place, made and removed by its run: there is nothing to refresh"));
         }
         let base = match self.copies.base_by_sha(entry.source_place, sha256, version) {
-            Ok(b) => b,
+            Ok(b) => crate::copies::Base { saved: saved.filter(|t| crate::auth::parse_iso(t).is_some()), ..b },
             Err(e) => return err(409, e),
         };
         let old = json!({"sha256": entry.base, "version": entry.version});
@@ -1553,7 +1559,7 @@ impl Studios {
                     Err(e) => return Some(err(400, format!("bad request: {e}"))),
                 };
                 match (v["id"].as_str(), v["sha256"].as_str()) {
-                    (Some(id), Some(sha)) => self.refresh(id, sha, v["version"].as_u64()),
+                    (Some(id), Some(sha)) => self.refresh_saved(id, sha, v["version"].as_u64(), v["saved"].as_str().map(String::from)),
                     _ => err(400, "the request names no copy id or base sha256"),
                 }
             }

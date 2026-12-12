@@ -3072,6 +3072,34 @@ fn copy_place(place: Option<u64>, project: Option<&Path>) -> Result<u64, String>
 
 use gate::copies::{copy_json, display_path};
 
+/// [`gate::copies::Copies::ensure_base`] against Roblox, with the base's save time (`saved`, for
+/// `behindSecs`) when it is the newest version Roblox listed. An older `--version` has none.
+fn base_for(
+    copies: &gate::copies::Copies,
+    ep: &gate::auth::Endpoints,
+    cred: &gate::auth::Credential,
+    place: u64,
+    want: Option<u64>,
+) -> Result<gate::copies::Base, gate::place::DownloadError> {
+    let seen: std::cell::RefCell<Option<gate::place::VersionInfo>> = Default::default();
+    let latest = || {
+        let v = gate::place::latest_version(ep, cred, place);
+        seen.replace(v.clone());
+        v.map(|v| v.version)
+    };
+    let download = |want: Option<u64>, tmp: &Path| {
+        gate::place::download(ep, cred, place, want, tmp).map(|d| {
+            if d.latest.is_some() {
+                seen.replace(d.latest.clone());
+            }
+            d.latest.map(|l| l.version)
+        })
+    };
+    let mut base = copies.ensure_base(place, want, &latest, &download)?;
+    base.saved = seen.into_inner().filter(|i| Some(i.version) == base.version).and_then(|i| i.create_time);
+    Ok(base)
+}
+
 fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, version: Option<u64>, tests: bool, json_mode: bool) {
     let started = Instant::now();
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
@@ -3088,9 +3116,7 @@ fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, ve
     let folder = worktree.as_deref().unwrap_or(&cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
     let (ep, cred) = credential(json_mode);
-    let latest = || gate::place::latest_version(&ep, &cred, place).map(|v| v.version);
-    let download = |want: Option<u64>, tmp: &Path| gate::place::download(&ep, &cred, place, want, tmp).map(|d| d.latest.map(|l| l.version));
-    let base = copies.ensure_base(place, version, &latest, &download).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
+    let base = base_for(&copies, &ep, &cred, place, version).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
     // The project serve pushes into the copy when its Studio first connects.
     let first_project = project.clone().or_else(|| Some(PathBuf::from("default.project.json"))).filter(|p| p.is_file()).and_then(|p| gate::server::canonical(&p).ok());
     let req = gate::copies::NewCopy { id, default_id: gate::copies::sanitize_id(&folder), place, worktree, commit, project: first_project };
@@ -3210,11 +3236,9 @@ fn copy_refresh(id: &str, json_mode: bool, port: u16) {
     let place = entry.source_place;
     // The download first: one that fails leaves the copy and its Studio as they were.
     let (ep, cred) = credential(json_mode);
-    let latest = || gate::place::latest_version(&ep, &cred, place).map(|v| v.version);
-    let download = |want: Option<u64>, tmp: &Path| gate::place::download(&ep, &cred, place, want, tmp).map(|d| d.latest.map(|l| l.version));
-    let base = copies.ensure_base(place, None, &latest, &download).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
+    let base = base_for(&copies, &ep, &cred, place, None).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
     let ver = |v: &Value| v.as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
-    let body = json!({"id": id, "sha256": base.sha256, "version": base.version});
+    let body = json!({"id": id, "sha256": base.sha256, "version": base.version, "saved": base.saved});
     // A held Studio is stopped (up to about 10 s) and the place, tens of MB, written: more time
     // than other calls get.
     let sent = gate::http1::request(port, "POST", "/gate/copy/refresh", body.to_string().as_bytes(), gate::patience(Duration::from_secs(180)))

@@ -748,6 +748,9 @@ pub fn create_copy(copies: &Copies, project: &Path, from: u64) -> Result<CopyEnt
             refreshed: None,
             state: CopyState::Down,
             pid: None,
+            tested: None,
+            base_saved: None,
+            studio: None,
             extra,
         };
         reg.copies.push(entry.clone());
