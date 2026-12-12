@@ -192,7 +192,7 @@ enum Cmd {
         code_only: bool,
         /// Take over the service property keys main names that gate never set in this place
         /// (`$properties` on a service node, Lighting.ClockTime): main's value replaces whatever
-        /// the place holds. Without it such a key refuses the land. Only with the person's yes,
+        /// the place holds. Without it such a key is left alone and listed as not delivered. Only with the person's yes,
         /// after checking the place's value.
         #[arg(long)]
         take_service_values: bool,

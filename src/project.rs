@@ -402,7 +402,19 @@ impl Walker {
             // owned service values (world design section 7, W6 path A): only the keys named
             let name = path[0].clone();
             let entry = self.d.services.entry(name.clone()).or_insert_with(|| DInst { class: class.unwrap_or(&name).to_string(), ..Default::default() });
-            props::collect(&entry.class, props, attrs, &mut entry.props).map_err(|e| format!("project node {name}: {e}"))?;
+            let class = entry.class.clone();
+            // a value no plugin may set is skipped with words, not an error: every roblox-ts
+            // template's project sets HttpService.HttpEnabled, which Rojo leaves alone too
+            let mut props = props.cloned();
+            if let Some(o) = props.as_mut().and_then(Value::as_object_mut) {
+                let gone: Vec<String> = o.keys().filter(|k| props::unsettable(&class, k)).cloned().collect();
+                for k in gone {
+                    o.remove(&k);
+                    self.d.skipped.push(PathBuf::from(format!("{name} ($properties {k}: Studio lets no plugin set it; set it by hand in Studio)")));
+                }
+            }
+            let entry = self.d.services.get_mut(&name).expect("just added");
+            props::collect(&class, props.as_ref(), attrs, &mut entry.props).map_err(|e| format!("project node {name}: {e}"))?;
         } else {
             self.add_props(&path, props, attrs, &format!("project node {}", path.join(".")))?;
         }
@@ -1050,13 +1062,33 @@ mod tests {
         assert_eq!(p.service_nodes.iter().map(String::as_str).collect::<Vec<_>>(), vec!["Lighting", "ReplicatedStorage", "Workspace"]);
         let _ = fs::remove_dir_all(&d);
 
-        // a key a plugin can't set fails the load, naming it, before anything is planned
+        // a key no plugin can set is skipped with words and the rest goes on: the roblox-ts
+        // template's service values, which every project made from it has
+        let d = fixture(
+            "services-template",
+            &[(
+                "default.project.json",
+                r#"{"tree":{"$className":"DataModel",
+                    "Workspace":{"$className":"Workspace","$properties":{"FilteringEnabled":true}},
+                    "HttpService":{"$className":"HttpService","$properties":{"HttpEnabled":true}},
+                    "SoundService":{"$className":"SoundService","$properties":{"RespectFilteringEnabled":true}},
+                    "Lighting":{"$className":"Lighting","$properties":{"Technology":"Future","ClockTime":9}}}}"#,
+            )],
+        );
+        let p = load(&d.join("default.project.json")).unwrap();
+        let skipped: Vec<String> = p.skipped.iter().map(|f| f.to_string_lossy().to_string()).collect();
+        assert!(skipped.iter().any(|s| s.starts_with("HttpService ($properties HttpEnabled: ")), "{skipped:?}");
+        assert!(skipped.iter().any(|s| s.starts_with("Lighting ($properties Technology: ")), "{skipped:?}");
+        assert_eq!(p.services["Lighting"].props.keys().map(String::as_str).collect::<Vec<_>>(), vec!["ClockTime"]);
+        let _ = fs::remove_dir_all(&d);
+
+        // a name the class doesn't have is a typo: the load fails, naming it
         let d = fixture(
             "services-bad",
-            &[("default.project.json", r#"{"tree":{"$className":"DataModel","Lighting":{"$className":"Lighting","$properties":{"Technology":"Future"}}}}"#)],
+            &[("default.project.json", r#"{"tree":{"$className":"DataModel","Lighting":{"$className":"Lighting","$properties":{"ClokTime":9}}}}"#)],
         );
         let e = load(&d.join("default.project.json")).unwrap_err();
-        assert_eq!(e, "project node Lighting: Lighting.Technology can't be set by a plugin, so gate can't deliver it");
+        assert_eq!(e, "project node Lighting: Lighting has no property ClokTime");
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -216,20 +216,7 @@ pub fn property(class: &str, name: &str, v: &Value) -> Result<(String, Value), S
         };
         return Ok(("Tags".into(), tags(inner)?));
     }
-    let d = db();
-    let c = d.classes.get(class).ok_or_else(|| format!("{class} isn't a class gate knows"))?;
-    let mut found = None;
-    for cls in d.superclasses_iter(c) {
-        if let Some(p) = cls.properties.get(name) {
-            found = Some(p);
-            break;
-        }
-    }
-    let mut p = found.ok_or_else(|| format!("{class} has no property {name}"))?;
-    if let PropertyKind::Alias { alias_for } = &p.kind {
-        let canon = d.superclasses_iter(c).find_map(|cls| cls.properties.get(alias_for));
-        p = canon.ok_or_else(|| format!("{class}.{name} is an alias of {alias_for}, which gate can't find"))?;
-    }
+    let p = lookup(class, name)?;
     if !matches!(p.scriptability, Scriptability::ReadWrite) {
         return Err(format!("{class}.{} can't be set by a plugin, so gate can't deliver it", p.name));
     }
@@ -265,6 +252,24 @@ pub fn attribute(name: &str, v: &Value) -> Result<(String, Value), String> {
     }
     .map_err(|e| format!("attribute {name}: {e}"))?;
     Ok((format!("@{name}"), tv))
+}
+
+/// The property `class` (or a superclass) has by `name`, an alias followed to its real one.
+fn lookup(class: &str, name: &str) -> Result<&'static rbx_reflection::PropertyDescriptor<'static>, String> {
+    let d = db();
+    let c = d.classes.get(class).ok_or_else(|| format!("{class} isn't a class gate knows"))?;
+    let p = d.superclasses_iter(c).find_map(|cls| cls.properties.get(name)).ok_or_else(|| format!("{class} has no property {name}"))?;
+    if let PropertyKind::Alias { alias_for } = &p.kind {
+        let canon = d.superclasses_iter(c).find_map(|cls| cls.properties.get(alias_for));
+        return canon.ok_or_else(|| format!("{class}.{name} is an alias of {alias_for}, which gate can't find"));
+    }
+    Ok(p)
+}
+
+/// Whether `class` has this property but no plugin may set it (`HttpService.HttpEnabled`).
+/// Unknown names are false: [`collect`] refuses those with its own words.
+pub fn unsettable(class: &str, name: &str) -> bool {
+    !matches!(name, "Tags" | "Attributes") && lookup(class, name).is_ok_and(|p| !matches!(p.scriptability, Scriptability::ReadWrite))
 }
 
 /// Everything one node gives its instance: `properties` (with Rojo's `Tags` and `Attributes`

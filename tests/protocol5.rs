@@ -410,7 +410,7 @@ fn pushes_go_to_the_worktrees_copy_and_shared_only_when_asked() {
 }
 
 #[test]
-fn copy_pushes_take_service_keys_over_and_the_shared_place_refuses_them() {
+fn copy_pushes_take_service_keys_over_and_the_shared_place_keeps_its_own() {
     let home = temp_home("svc");
     let (wt, project) = worktree(&home);
     std::fs::write(
@@ -442,10 +442,10 @@ fn copy_pushes_take_service_keys_over_and_the_shared_place_refuses_them() {
     let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "a", "dryRun": true}));
     assert_eq!((code, &v["refused"]), (200, &json!([])), "{v}");
     assert!(props(&v), "{v}");
-    // the shared place: refused, naming the key, until --adopt
+    // the shared place: left alone, naming the key, until --adopt
     let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "dryRun": true}));
     assert_eq!(code, 200, "{v}");
-    assert!(!props(&v) && v["refused"][0]["path"] == "Lighting" && v["refused"][0]["reason"].as_str().unwrap().starts_with("ClockTime isn't gate's yet"), "{v}");
+    assert!(!props(&v) && v["refused"] == json!([]) && v["skipped"][0].as_str().unwrap().starts_with("Lighting ($properties ClockTime: "), "{v}");
     let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "dryRun": true, "adopt": true}));
     assert_eq!((code, &v["refused"]), (200, &json!([])), "{v}");
     assert!(props(&v), "{v}");

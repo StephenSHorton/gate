@@ -338,7 +338,7 @@
 //!   in pushes and lands alike. A property key with no base yet goes with `expect {"t":"any"}`
 //!   (a service's properties always hold something, and the plugin can't make a fresh service
 //!   for a default) only in a copy, or in a real place with `adopt` or the land's
-//!   `takeServiceValues`; otherwise the service is refused at plan, naming the keys. Attributes
+//!   `takeServiceValues`; otherwise the key is left alone and listed in `skipped`. Attributes
 //!   and tags keep `new`. A service reported with `GateProps` that the project still names but
 //!   gives no values gets a props op taking gate's attributes and the stamp off; one it doesn't
 //!   name is left and listed under `kept`.
@@ -1019,6 +1019,8 @@ struct PushSnapshot {
     attrs: BTreeMap<String, String>,
     /// What the target's plugin said it can do (`serviceProps`: service `$properties`).
     features: Vec<String>,
+    /// [`Gate::serve_no`].
+    serve_no: u64,
 }
 
 fn refuse(code: u16, msg: impl Into<String>) -> (u16, Value) {
@@ -1294,7 +1296,7 @@ fn load_push(snap: &PushSnapshot, target: &Route, land: Option<&LandPush>) -> Re
     // A one-shot test place keeps its base texts in a temporary folder (gone with the place),
     // never in the project's .gate/objects or its repo.
     let objects = match (&target.target, target.test) {
-        (Target::Copy(id), true) => Objects::new(test_objects(id), None, false),
+        (Target::Copy(id), true) => Objects::new(test_objects(snap.serve_no, id), None, false),
         _ => Objects::for_project(&target.project, snap.share),
     };
     let prov = land.map(|l| land_provenance(snap, target, l));
@@ -1415,8 +1417,10 @@ fn whole_refusal(route: &Route, plan: &deliver::PlanOut) -> Value {
 }
 
 /// Where a test place's pushes keep base texts: a temporary folder `forget_copy` deletes.
-fn test_objects(id: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("gate-test-objects-{}-{id}", std::process::id()))
+/// `serve` ([`Gate::serve_no`]) keeps two serves in one process (gate's tests), each with a
+/// `test-1`, out of each other's.
+fn test_objects(serve: u64, id: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("gate-test-objects-{}-{serve}-{id}", std::process::id()))
 }
 
 /// The answer to a `dryRun` push: the job report's shape, plus `plan`, with nothing queued.
@@ -1542,6 +1546,8 @@ pub struct Gate {
     pub projects: Vec<Served>,
     /// Push `refs/gate/bases` to origin after each push (`--share-bases`).
     pub share_bases: bool,
+    /// This serve's number within the process (names its test places' temporary folders).
+    serve_no: u64,
     /// The push in flight (queued or sent) per target.
     jobs: BTreeMap<Target, Job>,
     /// Copies a `gate copy refresh` is restarting: no job may start in them until it ends
@@ -1799,6 +1805,10 @@ impl Gate {
             mirror,
             projects,
             share_bases: false,
+            serve_no: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             jobs: BTreeMap::new(),
             refreshing: BTreeSet::new(),
             history: BTreeMap::new(),
@@ -2587,6 +2597,7 @@ impl Gate {
             landed: self.landed.get(target).copied().unwrap_or(0),
             attrs: s.gate_attrs.clone(),
             features: s.features.clone(),
+            serve_no: self.serve_no,
         })
     }
 
@@ -3238,7 +3249,7 @@ impl Gate {
         let t = Target::Copy(id.to_string());
         self.sessions.remove(&t);
         self.test_ops.remove(id);
-        let _ = std::fs::remove_dir_all(test_objects(id));
+        let _ = std::fs::remove_dir_all(test_objects(self.serve_no, id));
         if let Some(mut j) = self.jobs.remove(&t) {
             let why = "the test place was stopped";
             j.give_up(why);
@@ -3732,7 +3743,7 @@ mod model_read_tests {
         let t = Target::Copy("c".into());
         g.sessions.insert(t.clone(), session(&t, "s1"));
         assert_eq!(g.copy_job("c"), None);
-        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new(), features: vec![] };
+        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new(), features: vec![], serve_no: 0 };
         let job = g.queue_model_read(&snap, &[vec!["ReplicatedStorage".to_string(), "A".to_string()]]).unwrap();
         let why = g.copy_job("c").expect("a job in flight in copy c");
         assert!(why.contains(&format!(" {job} is still running in it")) && why.contains("gate copy refresh c again"), "{why}");
@@ -3787,7 +3798,7 @@ mod model_read_tests {
         let mut g = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
         let t = Target::Place(7);
         g.sessions.insert(t.clone(), session(&t, "s1"));
-        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new(), features: vec![] };
+        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new(), features: vec![], serve_no: 0 };
         let p = |n: &str| vec!["ReplicatedStorage".to_string(), n.to_string()];
         let paths = vec![p("A"), p("B")];
         let first = g.queue_model_read(&snap, &paths).unwrap();

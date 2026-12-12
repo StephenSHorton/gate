@@ -1921,21 +1921,21 @@ fn services_clocktime_lands() {
     world.services.lock().unwrap().insert("Lighting".into(), (None, [("ClockTime".to_string(), tagged("ClockTime", json!(14.5))), ("Brightness".to_string(), tagged("Brightness", json!(3)))].into()));
     let r = rig_with(repo.clone(), world, "PC-A", 7, &["regen", "serviceProps"]);
 
-    // gate never set ClockTime here: the land refuses whole, naming the key and the flag
+    // gate never set ClockTime here: the land leaves it alone, names it and the flag, and the
+    // code lands
     let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
-    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
-    let refused = v["refused"].as_array().unwrap();
-    assert!(refused.iter().any(|x| x["path"] == "Lighting" && x["reason"].as_str().unwrap().starts_with("ClockTime isn't gate's yet") && x["reason"].as_str().unwrap().contains("gate land --take-service-values")), "{v}");
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    let said = v["skipped"][0].as_str().unwrap_or_default();
+    assert!(said.starts_with("Lighting ($properties ClockTime: ") && said.contains("gate land --again --take-service-values"), "{v}");
     assert_eq!(lighting(&r, "ClockTime"), Some(tagged("ClockTime", json!(14.5))), "the place's value stays");
-    assert_eq!(src(&r, "ReplicatedStorage.TS.A"), None, "refused whole: the code waits too");
+    assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "the code landed");
 
     // with the person's yes it takes ClockTime over and leaves Brightness, which the project doesn't name
-    let (code, v, _) = gate_json(&r, &repo, &["land", "--init", "--take-service-values"]);
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--again", "--take-service-values"]);
     assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
     assert_eq!(lighting(&r, "ClockTime"), Some(tagged("ClockTime", json!(12))));
     assert_eq!(lighting(&r, "Brightness"), Some(tagged("Brightness", json!(3))));
     assert!(r.world.services.lock().unwrap()["Lighting"].0.as_deref().is_some_and(|s| s.contains("ClockTime")), "Lighting carries GateProps");
-    assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "the code landed with it");
 
     // a person tunes ClockTime live; main changes it too: the land refuses whole, nothing written
     r.world.services.lock().unwrap().get_mut("Lighting").unwrap().1.insert("ClockTime".into(), tagged("ClockTime", json!(9)));

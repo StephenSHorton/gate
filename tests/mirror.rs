@@ -1652,12 +1652,12 @@ fn services_live_brightness_untouched() {
     let mut place = template_lighting();
     let plan = dry_plan(&r, &pf);
     assert!(plan.as_array().unwrap().iter().all(|o| o["op"] != "props"), "{plan}");
-    // a real place: gate never set ClockTime there, so Lighting is refused, naming it; the code goes
+    // a real place: gate never set ClockTime there, so it's left alone, naming it; the code goes
     let (code, v) = post(&r, "/gate/push", json!({"project": pf}));
     assert_eq!(code, 200, "{v}");
-    assert_eq!(v["skipped"], json!([]), "{v}");
-    assert_eq!(v["refused"][0]["path"], "Lighting", "{v}");
-    assert!(v["refused"][0]["reason"].as_str().unwrap().starts_with("ClockTime isn't gate's yet") && v["refused"][0]["reason"].as_str().unwrap().contains("gate push --adopt"), "{v}");
+    assert_eq!(v["refused"], json!([]), "{v}");
+    let said = v["skipped"][0].as_str().unwrap_or_default();
+    assert!(said.starts_with("Lighting ($properties ClockTime: ") && said.contains("gate push --adopt"), "{v}");
     assert_eq!(place.apply(&r, &s), 2); // dir TS, create A
     assert_eq!(place.live["Lighting"]["ClockTime"], lit("ClockTime", json!(14.5)));
     // --adopt (the person's yes) takes it over

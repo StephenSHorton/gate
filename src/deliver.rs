@@ -497,7 +497,7 @@ pub struct PushOpts {
     pub force: bool,
     /// Take over a service property key gate has no base for yet (`expect any`), whatever the
     /// service holds: serve sets it for copies, and for a real place on `gate push --adopt` or
-    /// `gate land --take-service-values`. Without it such a key refuses the service at plan.
+    /// `gate land --take-service-values`. Without it such a key is left alone and listed in `skipped`.
     pub take_service_keys: bool,
 }
 
@@ -1340,30 +1340,25 @@ fn plan_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, opts: Push
 /// value, a person's), and the plugin can't make a fresh service to read a class default, so a
 /// property key gate has no base for yet can't be checked as `new`. It is taken over (`{"t":
 /// "any"}`) only with `opts.take_service_keys` (copies; a real place with `gate push --adopt` or
-/// `gate land --take-service-values`); otherwise the service is refused at plan, naming the keys,
-/// so nothing in a shared place is overwritten unasked. From then on it is per key like any
+/// `gate land --take-service-values`); otherwise the key is held back (the second value) and the
+/// rest of the service goes on: nothing in a shared place is overwritten unasked, and a project
+/// that always named such values (the roblox-ts template's `FilteringEnabled`) still lands. From then on it is per key like any
 /// delivered value: an unedited key takes the project's, a Studio edit the project didn't change
 /// stays, one it changed too refuses. Attributes and tags without a base keep `new` (an attribute
 /// a person set is theirs).
-fn plan_service_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, opts: PushOpts) -> Result<Option<Op>, String> {
-    let mut op = plan_props(path, want, live, opts)?;
+fn plan_service_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, opts: PushOpts) -> Result<(Option<Op>, Vec<String>), String> {
+    let base = live.and_then(|l| props::parse_stamp(&l.stamp)).unwrap_or_default();
+    let fresh = |k: &str| !base.contains_key(k) && !k.starts_with('@') && k != "Tags";
+    let held: Vec<String> = if opts.take_service_keys { vec![] } else { want.props.keys().filter(|k| fresh(k)).cloned().collect() };
+    let mut want = want.clone();
+    want.props.retain(|k, _| !held.contains(k));
+    let mut op = plan_props(path, &want, live, opts)?;
     if let Some(Op::Props { set, .. }) = &mut op {
-        let fresh = |s: &PropSet| s.expect["t"] == "new" && !s.key.starts_with('@') && s.key != "Tags";
-        if !opts.take_service_keys {
-            let keys: Vec<&str> = set.iter().filter(|s| fresh(s)).map(|s| s.key.as_str()).collect();
-            if !keys.is_empty() {
-                return Err(format!(
-                    "{} {} gate's yet, and this place holds its own value there, which the project's would replace. Check the value in Studio and ask the person; with their yes, gate push --adopt (a land: gate land --take-service-values) takes it over",
-                    keys.join(", "),
-                    if keys.len() == 1 { "isn't" } else { "aren't" }
-                ));
-            }
-        }
-        for s in set.iter_mut().filter(|s| fresh(s)) {
+        for s in set.iter_mut().filter(|s| fresh(&s.key)) {
             s.expect = serde_json::json!({"t": "any"});
         }
     }
-    Ok(op)
+    Ok((op, held))
 }
 
 fn names(s: &ScriptMsg) -> Vec<String> {
@@ -1734,6 +1729,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
     }
 
     // owned service values (plugin feature `serviceProps`): one props op on the service itself
+    let mut held_back: Vec<String> = vec![];
     for (name, want) in &desired.services {
         let path = vec![name.clone()];
         let reported = live.services.get(name);
@@ -1742,8 +1738,16 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             continue;
         }
         match plan_service_props(&path, want, reported.and_then(|r| r.props.as_ref()), opts) {
-            Ok(Some(op)) => prop_ops.push(op),
-            Ok(None) => {}
+            Ok((op, held)) => {
+                prop_ops.extend(op);
+                if !held.is_empty() {
+                    held_back.push(format!(
+                        "{name} ($properties {}: gate never set {} here, so this place's own value stays. Check it in Studio and ask the person; with their yes, gate push --adopt (a land: gate land --again --take-service-values) takes it over)",
+                        held.join(", "),
+                        if held.len() == 1 { "it" } else { "them" }
+                    ));
+                }
+            }
             Err(why) => out.refused.push(Refusal { path: name.clone(), reason: why, ..Default::default() }),
         }
     }
@@ -1764,8 +1768,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         }
         let want = DInst { class: if r.class.is_empty() { name.clone() } else { r.class.clone() }, ..Default::default() };
         match plan_service_props(std::slice::from_ref(name), &want, r.props.as_ref(), opts) {
-            Ok(Some(op)) => prop_ops.push(op),
-            Ok(None) => {}
+            Ok((op, _)) => prop_ops.extend(op),
             Err(why) => out.refused.push(Refusal { path: name.clone(), reason: why, ..Default::default() }),
         }
     }
@@ -2019,6 +2022,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         .iter()
         .filter(|f| !f.components().any(|c| c.as_os_str() == "node_modules"))
         .map(|f| f.strip_prefix(&desired.root).unwrap_or(f).to_string_lossy().replace('\\', "/"))
+        .chain(held_back)
         .collect();
     out.refused.sort_by(|a, b| a.path.cmp(&b.path));
     out.kept.sort_by(|a, b| a.path.cmp(&b.path));
@@ -2181,14 +2185,17 @@ mod tests {
     #[test]
     fn service_props_take_named_keys_then_merge_per_key() {
         let o = objects();
-        // first push: no stamp on Lighting. A real place without --adopt refuses the property
-        // key gate has no base for (the place holds its own value there), naming it
+        // first push: no stamp on Lighting. A real place without --adopt leaves the property
+        // key gate has no base for alone (the place holds its own value there), naming it; the
+        // attribute, checked as `new`, goes
         let mut d = desired(&[]);
         lighting(&mut d, &[("ClockTime", n(12.0)), ("@Mood", s("dusk"))]);
         let p = plan(&d, &Place::default(), &o, PushOpts::default());
-        assert!(p.ops.is_empty(), "{:?}", p.ops);
-        assert_eq!(p.refused[0].path, "Lighting");
-        assert!(p.refused[0].reason.starts_with("ClockTime isn't gate's yet") && p.refused[0].reason.contains("gate land --take-service-values"), "{}", p.refused[0].reason);
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        let (set, _, stamp) = props_op(&p);
+        assert_eq!(set.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), vec!["@Mood"]);
+        assert!(!stamp.contains_key("ClockTime"), "a key held back isn't gate's: {stamp:?}");
+        assert!(p.skipped[0].starts_with("Lighting ($properties ClockTime: gate never set it here") && p.skipped[0].contains("--take-service-values"), "{:?}", p.skipped);
         // taken over (a copy, --adopt, --take-service-values): every property of a service
         // already holds something; an attribute keeps `new`
         let take = PushOpts { take_service_keys: true, ..Default::default() };
@@ -2226,11 +2233,11 @@ mod tests {
         let p = plan(&d2, &lighting_live(&base, &[("ClockTime", serde_json::json!(9.0))]), &o, PushOpts { force: true, adopt: false, ..Default::default() });
         let (set, _, _) = props_op(&p);
         assert_eq!(set[0].expect, serde_json::json!({"t": "any"}));
-        // a key added later, on a stamped service, is refused the same way until taken over
+        // a key added later, on a stamped service, is held back the same way until taken over
         let mut d4 = desired(&[]);
         lighting(&mut d4, &[("ClockTime", n(12.0)), ("@Mood", s("dusk")), ("FogEnd", n(500.0))]);
         let p = plan(&d4, &lighting_live(&base, &[]), &o, PushOpts::default());
-        assert!(p.ops.is_empty() && p.refused[0].reason.starts_with("FogEnd isn't gate's yet"), "{:?} {:?}", p.ops, p.refused);
+        assert!(p.ops.is_empty() && p.refused.is_empty() && p.skipped[0].starts_with("Lighting ($properties FogEnd: "), "{:?} {:?} {:?}", p.ops, p.refused, p.skipped);
         let p = plan(&d4, &lighting_live(&base, &[]), &o, take);
         let (set, _, _) = props_op(&p);
         assert_eq!((set.len(), set[0].key.as_str(), &set[0].expect), (1, "FogEnd", &serde_json::json!({"t": "any"})));
