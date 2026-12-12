@@ -1540,7 +1540,7 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
 /// As the plugin: the references and joints to outside the unit, with the recorded ones
 /// (`keepRecorded`; not for an `adopt`) whose other end this place lacks. Returns warnings too.
 fn sidecars(p: &Place, root: Ref, u: &Value, shared: bool, adopt: bool) -> (Vec<Value>, Vec<Value>, Vec<String>) {
-    let (mut refs, joints, mut warnings) = (outside_refs(&p.dom, root), outside_joints(&p.dom, root), vec![]);
+    let (mut refs, mut joints, mut warnings) = (outside_refs(&p.dom, root), outside_joints(&p.dom, root), vec![]);
     if adopt {
         return (refs, joints, warnings);
     }
@@ -1556,6 +1556,18 @@ fn sidecars(p: &Place, root: Ref, u: &Value, shared: bool, adopt: bool) -> (Vec<
         if empty && resolve_path(&p.dom, target).is_none() {
             refs.push(x.clone());
             warnings.push(format!("{}.{prop}: kept the recorded reference to {target}, which isn't in {place}", path_of(&p.dom, h)));
+        }
+    }
+    for j in u["oldJoints"].as_array().into_iter().flatten() {
+        let s = |k: &str| j[k].as_str().unwrap();
+        let Some(&parent) = ids.get(s("parent")) else { continue };
+        let have = p.dom.get_by_ref(parent).unwrap().children().iter().any(|c| p.dom.get_by_ref(*c).is_some_and(|i| i.name == s("name") && i.class.as_str() == s("class")));
+        let parts = [s("part0"), s("part1")];
+        let gone = parts.iter().any(|x| x.strip_prefix("gid:").is_some_and(|g| !ids.contains_key(g)));
+        let lacks = parts.iter().find(|x| !x.is_empty() && !x.starts_with("gid:") && resolve_path(&p.dom, x).is_none());
+        if let (false, false, Some(x)) = (have, gone, lacks) {
+            joints.push(j.clone());
+            warnings.push(format!("{}.{}: kept the recorded joint to {x}, which isn't in {place}", path_of(&p.dom, parent), s("name")));
         }
     }
     (refs, joints, warnings)
@@ -1632,10 +1644,11 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
             r["joints"] = json!(outside_joints(&p.dom, root));
         }
     } else if kind == "read" && u["byPath"] == true {
-        let (all, _, _) = sidecars(&p, root, u, false, false);
-        let refs = outside_refs(&p.dom, root);
+        let (all, all_joints, _) = sidecars(&p, root, u, false, false);
+        let (refs, joints) = (outside_refs(&p.dom, root), outside_joints(&p.dom, root));
         r["keptRefs"] = json!(all.iter().filter(|x| !refs.contains(x)).collect::<Vec<_>>());
-        (r["refs"], r["joints"]) = (json!(refs), json!(outside_joints(&p.dom, root)));
+        r["keptJoints"] = json!(all_joints.iter().filter(|x| !joints.contains(x)).collect::<Vec<_>>());
+        (r["refs"], r["joints"]) = (json!(refs), json!(joints));
     }
     let bytes = serialize(&p.dom, root);
     let fp = fingerprint(&bytes);
@@ -7444,6 +7457,33 @@ fn world_pull_shared_reports_and_keeps_references() {
     assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
     assert_eq!(std::fs::read_to_string(&refs_file).unwrap(), landed, "the recorded reference was dropped: {v}");
     assert!(v["warnings"].to_string().contains("isn't in the shared place"), "{v}");
+}
+
+/// A joint no land could make (its outside part isn't in the shared place) stays recorded, as a
+/// reference there does; one a person deleted doesn't.
+#[test]
+fn world_pull_shared_keeps_a_joint_whose_outside_part_the_place_lacks() {
+    let home = temp_home("pull-shared-joint");
+    let (repo, r, _copy, _pa) = pulled_crate(&home);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place_with(&r, &attrs, "PC-A", SHARED_FEATURES), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, v["warnings"].to_string().contains("the joint wasn't made")), (0, true), "{v}");
+    let file = repo.join("world/units/crate.joints.json");
+    let landed = std::fs::read_to_string(&file).unwrap();
+    assert!(landed.contains("Workspace.Dock.Post"), "{landed}");
+    shared.lock().unwrap().set("Workspace.Crate.Lid", "Color", Variant::Color3uint8(Color3uint8::new(9, 9, 9)));
+    let pull = || cli_env(&r, &repo, &["world", "pull", "crate", "--from", "shared"], &[("GATE_MACHINE", "PC-A")]);
+    let (code, v, _) = pull();
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), landed, "the recorded joint was dropped: {v}");
+    assert!(v["warnings"].to_string().contains("kept the recorded joint") && !units(&v)[0]["changes"].to_string().contains("joint"), "{v}");
+    // the post is there, the joint isn't: nobody can tell that from a deleted one
+    git(&repo, &["commit", "-qam", "lid"]);
+    build_dock(&mut shared.lock().unwrap());
+    let (code, v, _) = pull();
+    assert_eq!((code, units(&v)[0]["state"].as_str(), file.exists()), (0, Some("pulled"), false), "{v}");
 }
 
 /// A unit a person moved: the pull says the next land refuses it, and with units.json's path

@@ -153,6 +153,19 @@ do
 	link.Value = make("Folder", "Twin", WS)
 	rs = read({ shelf }, {})
 	check(#rs[1].refs == 0 and string.find(table.concat(rs[1].warnings or {}, " "), "isn't recorded: 2 instances are at Workspace.Twin", 1, true) ~= nil, "live read: a reference no path names is a warning")
+	-- a recorded joint whose outside part the place lacks (no land could make it) is kept; one
+	-- whose parts are all there and that is gone was deleted; one with a part of the unit gone too
+	make("Part", "Wall", WS)
+	local function joint(name, part0, part1)
+		return { class = "Weld", name = name, parent = "sign", part0 = part0, part1 = part1, c0 = { t = "CF", v = { "0" } }, c1 = { t = "CF", v = { "1" } }, enabled = true }
+	end
+	local withJoints = { id = "shelf", path = "Workspace.Shelf", oldJoints = { joint("ToHook", "gid:sign", "Workspace.Crane.Hook"), joint("ToWall", "gid:sign", "Workspace.Wall"), joint("Half", "gid:nope", "Workspace.Crane.Hook") } }
+	r = pull({ withJoints }, lease)[1]
+	check(#r.joints == 1 and r.joints[1].name == "ToHook" and r.joints[1].c1.v[1] == "1" and string.find(table.concat(r.warnings, " "), "ToHook: kept the recorded joint", 1, true) ~= nil, "shared pull: a joint to a part the place lacks is kept " .. encodeJson(r.joints))
+	make("Weld", "ToHook", unit:FindFirstChild("Sign"))
+	r = pull({ withJoints }, lease)[1]
+	check(#r.joints == 0, "shared pull: not when the unit holds a joint of that name " .. encodeJson(r.joints))
+	unit:FindFirstChild("Sign"):FindFirstChild("ToHook"):Destroy()
 	-- an unmarked instance at the path is adopt's, never marked by a pull
 	rs = pull({ { id = "loose", path = "Workspace.Loose" } }, lease)
 	check(rs[1].found == false and string.find(rs[1].why or "", "gate world adopt loose --shared", 1, true) ~= nil and loose:GetAttribute("GateUnit") == nil, "shared pull: an unmarked instance stays unmarked " .. tostring(rs[1].why))

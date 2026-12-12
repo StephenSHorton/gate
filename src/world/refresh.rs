@@ -143,8 +143,8 @@ struct InCopy {
     unuploaded: Vec<Value>,
     /// Its references and joints to outside it (None: the plugin didn't say).
     side: Option<(Vec<OutRef>, Vec<Joint>)>,
-    /// The recorded references that are empty in the copy because their target isn't in it.
-    kept: Vec<OutRef>,
+    /// The recorded ones the copy can't hold: their target (outside part) isn't in it.
+    kept: (Vec<OutRef>, Vec<Joint>),
 }
 
 /// Whether the copy holds a reference or joint of its own: one that is neither the shared place's
@@ -157,7 +157,7 @@ fn own_sidecars(copy: (&[OutRef], &[Joint]), shared: (&[OutRef], &[Joint]), file
 /// sidecars the worktree records for each (`recorded`: the plugin lists what of them this copy
 /// can't hold).
 fn read_copy(port: u16, copy: &str, units: &[&Item], recorded: &[(Vec<OutRef>, Vec<Joint>)]) -> Result<Vec<InCopy>, String> {
-    let spec: Vec<Value> = units.iter().zip(recorded).map(|(u, (refs, _))| json!({"id": u.key, "path": u.path, "byPath": true, "oldRefs": refs})).collect();
+    let spec: Vec<Value> = units.iter().zip(recorded).map(|(u, (refs, joints))| json!({"id": u.key, "path": u.path, "byPath": true, "oldRefs": refs, "oldJoints": joints})).collect();
     let older = format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't refresh copies by path: stop it and start gate serve again with this gate (then gate plugin install, and restart the copy's Studio); nothing was changed");
     let report = run_job_marked(port, &json!({"copy": copy, "refresh": true, "kind": "read", "units": spec}), "refresh", &older)?;
     let job = report["job"].as_u64().unwrap_or(0);
@@ -175,7 +175,10 @@ fn read_copy(port: u16, copy: &str, units: &[&Item], recorded: &[(Vec<OutRef>, V
             (Some(Ok(refs)), Some(Ok(joints))) => Some((refs, joints)),
             _ => None,
         };
-        let kept = list("keptRefs").and_then(|l| serde_json::from_value(l).ok()).unwrap_or_default();
+        let kept = (
+            list("keptRefs").and_then(|l| serde_json::from_value(l).ok()).unwrap_or_default(),
+            list("keptJoints").and_then(|l| serde_json::from_value(l).ok()).unwrap_or_default(),
+        );
         out.push(InCopy { side, kept, found, bytes, fp: r["fp"].as_str().map(String::from), stamp: r["stamp"].as_str().map(String::from), why: r["why"].as_str().map(String::from), unmarked: r["unmarked"] == true, unuploaded: unuploaded_of(&r) });
     }
     Ok(out)
@@ -287,8 +290,9 @@ pub fn refresh_paths(a: &Ask) -> Out {
                     let theirs = (&found.refs[..], &found.joints[..]);
                     // (one the copy never marked has no ids to compare them by; the bytes differ)
                     // and what this copy can't hold of the shared place's is no difference
-                    let mine = c.side.clone().filter(|_| !c.unmarked).map(|(mut refs, joints)| {
-                        refs.extend(c.kept.iter().filter(|r| found.refs.contains(r)).cloned());
+                    let mine = c.side.clone().filter(|_| !c.unmarked).map(|(mut refs, mut joints)| {
+                        refs.extend(c.kept.0.iter().filter(|r| found.refs.contains(r)).cloned());
+                        joints.extend(c.kept.1.iter().filter(|j| found.joints.contains(j)).cloned());
                         (refs, joints)
                     });
                     let side = mine.as_ref().map(|(r, j)| (&r[..], &j[..]));

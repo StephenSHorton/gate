@@ -499,8 +499,8 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
     }
     let mut spec: Vec<Value> = vec![];
     for u in picked {
-        // the recorded references: one whose target this copy lacks is kept (plugin)
-        spec.push(json!({"id": u.id, "path": u.path, "adopt": adopt, "oldRefs": world.load_refs(&u.id)?}));
+        // the recorded references and joints: one whose other end this place lacks is kept (plugin)
+        spec.push(json!({"id": u.id, "path": u.path, "adopt": adopt, "oldRefs": world.load_refs(&u.id)?, "oldJoints": world.load_joints(&u.id)?}));
     }
     let mut body = target.clone();
     body["units"] = json!(spec);

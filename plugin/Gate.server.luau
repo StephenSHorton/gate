@@ -3926,11 +3926,34 @@ local function refHolder(root: Instance, live: { [string]: Instance }, x: any): 
 	return live[tostring(x.instance)], nil
 end
 
--- Adds to `refs` the recorded references (`u.oldRefs`, the unit's refs.json) this place can't hold:
--- the holder is there and empty, and the target isn't in the place (it stayed empty when pushed or
--- landed). One whose holder is gone, or that was cleared or re-pointed, isn't added.
-local function keepRecorded(root: Instance, u: any, refs: { any }, warnings: { string }, where: string)
+-- Adds to `refs` and `joints` the recorded ones (`u.oldRefs`, `u.oldJoints`: the unit's refs.json
+-- and joints.json) this place can't hold: the holder is there and empty (no joint of that name and
+-- class), and the target (the outside part) isn't in the place, so a push or land left it out. One
+-- whose holder is gone, or that was cleared, deleted or re-pointed, isn't added.
+local function keepRecorded(root: Instance, u: any, refs: { any }, joints: { any }, warnings: { string }, where: string)
 	local live = byGid(root)
+	for _, j in (if type(u.oldJoints) == "table" then u.oldJoints else {}) do
+		local parent = live[tostring(j.parent)]
+		local lacks: string? = nil
+		for _, x in { tostring(j.part0), tostring(j.part1) } do
+			local g = string.match(x, "^gid:(.*)$")
+			if g then
+				parent = if live[g] then parent else nil
+			elseif x ~= "" and not resolveUnitPath(x) then
+				lacks = x
+			end
+		end
+		for _, c in if parent then (parent :: Instance):GetChildren() else {} do
+			if c.Name == j.name and c.ClassName == j.class then
+				parent = nil
+				break
+			end
+		end
+		if parent and lacks then
+			table.insert(joints, j)
+			table.insert(warnings, pathOf(parent :: Instance) .. "." .. tostring(j.name) .. ": kept the recorded joint to " .. lacks .. ", which isn't in " .. where)
+		end
+	end
 	for _, x in (if type(u.oldRefs) == "table" then u.oldRefs else {}) do
 		local holder = refHolder(root, live, x)
 		if holder then
@@ -4595,7 +4618,7 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		r.joints = outsideJoints(root :: Instance, after, warnings)
 		-- (an adopt takes what the place holds: finishUnit reads it)
 		if kind == "pull" then
-			keepRecorded(root :: Instance, u, refs, warnings, if shared then "the shared place" else "this copy")
+			keepRecorded(root :: Instance, u, refs, r.joints, warnings, if shared then "the shared place" else "this copy")
 		end
 		r.refs = refs
 		r.warnings = warnings
@@ -4753,8 +4776,8 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		r.refs = outsideRefs(root, insts)
 		r.joints = outsideJoints(root, insts, {})
 		-- (apart: gate counts one as held only where the shared place holds it)
-		r.keptRefs = {}
-		keepRecorded(root, u, r.keptRefs, {}, "this copy")
+		r.keptRefs, r.keptJoints = {}, {}
+		keepRecorded(root, u, r.keptRefs, r.keptJoints, {}, "this copy")
 	end
 	-- copy-made meshes and images serialize as None, so a result names them (`unuploaded`): the
 	-- CLI refuses the unit (pull, adopt, copy refresh --paths) and the mirror holds it. Looked for
