@@ -2243,12 +2243,14 @@ impl Gate {
             use crate::world::live::LiveUnit;
             match got {
                 LiveUnit::Found(f) => {
-                    let by = crate::world::mirror::landed_as(u, &f.fp);
+                    // stamps hold the Tree fingerprint of what the land wrote (`Stamp::fp`)
+                    let fp = f.tree.fingerprint();
+                    let by = crate::world::mirror::landed_as(u, &fp);
                     if by.is_empty() {
-                        live.push((u.id.clone(), f.bytes, f.fp));
+                        live.push((u.id.clone(), f.bytes, fp));
                     } else {
                         land_by.extend(by.iter().map(|b| format!("{} {}", b.repo, b.sha)));
-                        land.push((u.id.clone(), f.bytes, f.fp));
+                        land.push((u.id.clone(), f.bytes, fp));
                     }
                 }
                 LiveUnit::Missing { why, .. } => {

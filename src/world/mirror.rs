@@ -96,7 +96,8 @@ pub fn lease_held(attrs: &BTreeMap<String, String>, now: f64) -> bool {
     })
 }
 
-/// The stamps that say `fp` is what a land wrote for `unit` (gate's own write, not a person's).
+/// The stamps that say `fp` (the read's `Tree::fingerprint`, as `land::Stamp::fp` holds it) is
+/// what a land wrote for `unit`: gate's own write, not a person's.
 pub fn landed_as<'a>(unit: &'a MirrorUnit, fp: &str) -> Vec<&'a LandStamp> {
     unit.stamps.iter().filter(|s| !fp.is_empty() && s.fp == fp).collect()
 }

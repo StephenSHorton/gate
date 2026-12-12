@@ -1756,6 +1756,11 @@ fn unit_bytes(name: &str, part: &str) -> Vec<u8> {
     out
 }
 
+/// What a land's stamp holds for `bytes` (`Tree::fingerprint`).
+fn stamp_fp(bytes: &[u8]) -> String {
+    gate::world::tree::Tree::read(bytes).unwrap().fingerprint()
+}
+
 /// A `GateLanded_<repo>` record's text stamping `units` as `(id, path, fp)`.
 fn landed_record(sha: &str, units: &[(&str, &str, &str)]) -> String {
     let mut u = serde_json::Map::new();
@@ -1841,13 +1846,13 @@ fn count(r: &Running) -> String {
 fn world_mirror_commits_a_dirty_units_exact_bytes_and_tags_a_lands_own() {
     let (dir, served) = world_project(9, true);
     let r = start_served(None, 100, vec![served]);
-    let attrs = json!({"GateLanded_repoa": landed_record("sha1", &[("shelf", "Workspace.Shelf", "fpland")])});
+    let landed = unit_bytes("Shelf", "Sign");
+    let attrs = json!({"GateLanded_repoa": landed_record("sha1", &[("shelf", "Workspace.Shelf", &stamp_fp(&landed))])});
     let (s, answer) = begin_world(&r, 9, MIRROR_FEATURES, &attrs);
     assert_eq!(answer["worldMirror"]["units"], json!([{"id": "shelf", "path": "Workspace.Shelf"}]), "the plugin is told what to watch: {answer}");
     assert_eq!(count(&r), "1");
     // the branch has no file for the landed unit yet: read once after a quiet spell; its bytes
     // are what the land stamped, so the commit is the land's, not a person's
-    let landed = unit_bytes("Shelf", "Sign");
     let out = next_job(&r, &s);
     assert_eq!(out["world"]["units"], json!([{"id": "shelf", "path": "Workspace.Shelf"}]), "{out}");
     answer_read(&r, &s, &out, &[("shelf", &landed, "fpland")]);
@@ -1871,7 +1876,7 @@ fn world_mirror_commits_a_dirty_units_exact_bytes_and_tags_a_lands_own() {
     assert!(std::fs::read_to_string(r.dir.join(".gitattributes")).unwrap().contains("world/**/*.rbxm -text diff=gate-world -merge"));
     let st = get(&r, "/gate/status");
     let unit = &st["places"][0]["worldMirror"]["units"]["shelf"];
-    assert_eq!((unit["state"].as_str(), unit["commits"].as_u64(), unit["fp"].as_str()), (Some("mirrored"), Some(2), Some("fpperson")), "{st}");
+    assert_eq!((unit["state"].as_str(), unit["commits"].as_u64(), unit["fp"].as_str()), (Some("mirrored"), Some(2), Some(stamp_fp(&edited).as_str())), "{st}");
     // a land lease held: no read at all, however long the unit has been quiet
     let lease = json!({"GateLanded_repoa": attrs["GateLanded_repoa"], "GateLandLease_repoa": json!({"holder": "PC-B", "landId": "l1", "until": 9.0e9}).to_string()});
     post(&r, "/gate/scripts", json!({"session": s, "worldDirty": ["shelf"], "gateAttrs": lease}));
@@ -1893,13 +1898,13 @@ fn world_mirror_commits_a_dirty_units_exact_bytes_and_tags_a_lands_own() {
 fn world_mirror_two_repos_in_one_place_both_mirror() {
     let (dir, served) = world_project(9, true);
     let r = start_served(None, 100, vec![served]);
+    let (shelf, dock) = (unit_bytes("Shelf", "Sign"), unit_bytes("Dock", "Bollard"));
     let attrs = json!({
-        "GateLanded_repoa": landed_record("a1", &[("shelf", "Workspace.Shelf", "fa")]),
-        "GateLanded_repob": landed_record("b1", &[("dock", "Workspace.Harbor.Dock", "fb")]),
+        "GateLanded_repoa": landed_record("a1", &[("shelf", "Workspace.Shelf", &stamp_fp(&shelf))]),
+        "GateLanded_repob": landed_record("b1", &[("dock", "Workspace.Harbor.Dock", "an older land's fingerprint")]),
     });
     let (s, answer) = begin_world(&r, 9, MIRROR_FEATURES, &attrs);
     assert_eq!(answer["worldMirror"]["units"].as_array().unwrap().len(), 2, "{answer}");
-    let (shelf, dock) = (unit_bytes("Shelf", "Sign"), unit_bytes("Dock", "Bollard"));
     let out = next_job(&r, &s);
     assert_eq!(out["world"]["units"].as_array().unwrap().len(), 2, "one read for both repos' units: {out}");
     // a person changed the dock since its land; the shelf is as landed
