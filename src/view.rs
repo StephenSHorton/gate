@@ -10,6 +10,14 @@
 //!   error, exit 2): stdout and stderr piped and relayed, gate-view's exit code passed through,
 //!   under a timeout (`GATE_VIEW_TIMEOUT_SECS`, default 300; none for `--wait`).
 //!
+//! **`--copy <path>`** (plugin feature [`COPY_READ_FEATURE`], no protocol bump): gate first asks
+//! the running gate serve (`--port`, default 34880) to read the subtree at the dotted instance
+//! path of the worktree's copy (`--copy-id <id>` names another), `POST /gate/world/subtree`. The
+//! copy's plugin serializes it and writes nothing to the copy. gate writes the bytes to
+//! `<temp>/gate-view-copy/<copy>-<path>.rbxm` (kept: a window reads it after gate returns), says
+//! so on stderr, and runs gate-view on that file with the other arguments, as above. Never the
+//! shared place: serve and the plugin each refuse anything but an agent's own copy.
+//!
 //! Which gate-view: `GATE_VIEW_EXE` when set (tests point it at a fake; it wins over the
 //! copy next to gate so a test never opens the real window), else the one next to gate's own
 //! exe (on Mac also inside `Gate Viewer.app` there or in `~/Applications`).
@@ -25,6 +33,169 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// gate-view's file name on this OS.
 pub const VIEWER_EXE: &str = if cfg!(windows) { "gate-view.exe" } else { "gate-view" };
+
+/// What a plugin that reads a copy's subtree for `gate view --copy` says in `begin`'s `features`.
+pub const COPY_READ_FEATURE: &str = "copyRead";
+
+/// The unit id a copy read's upload goes under.
+pub const COPY_READ_UNIT: &str = "view";
+
+/// How long `gate view --copy` waits for a busy copy (`retry` answers).
+const COPY_BUSY_WAIT: Duration = Duration::from_secs(120);
+
+/// `gate view --copy <path> [--copy-id <id>] [--port <n>] <gate-view args>`, split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyArgs {
+    /// The dotted instance path in the copy.
+    pub path: String,
+    /// `--copy-id`; else the worktree's one copy.
+    pub copy: Option<String>,
+    pub port: u16,
+    /// What goes to gate-view after the file.
+    pub rest: Vec<OsString>,
+}
+
+/// Takes gate's own flags (`--copy`, `--copy-id`, `--port`) out of the arguments when `--copy`
+/// is there (before any `--`). `Ok(None)`: no `--copy`, the arguments go to gate-view unchanged.
+pub fn split_copy(args: &[OsString]) -> Result<Option<CopyArgs>, String> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut path = None;
+    let mut copy = None;
+    let mut port = None;
+    let mut rest = vec![];
+    let mut i = 0;
+    while i < end {
+        let s = args[i].to_string_lossy().to_string();
+        let mut own = None;
+        for f in ["--copy", "--copy-id", "--port"] {
+            if s == f {
+                let Some(v) = args.get(i + 1).filter(|_| i + 1 < end) else {
+                    // without --copy, every flag is gate-view's to judge
+                    if !args[..end].iter().any(|a| flag_is(a, "--copy")) {
+                        return Ok(None);
+                    }
+                    return Err(format!("{f} needs a value"));
+                };
+                own = Some((f, v.to_string_lossy().to_string()));
+                i += 1;
+            } else if let Some(v) = s.strip_prefix(f).and_then(|r| r.strip_prefix('=')) {
+                own = Some((f, v.to_string()));
+            }
+            if own.is_some() {
+                break;
+            }
+        }
+        match own {
+            Some(("--copy", v)) => path = Some(v),
+            Some(("--copy-id", v)) => copy = Some(v),
+            Some((_, v)) => port = Some(v),
+            None => rest.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    let Some(path) = path else {
+        return if copy.is_some() { Err("--copy-id goes with --copy <path>: gate view --copy Workspace.Foo --copy-id <id>".into()) } else { Ok(None) };
+    };
+    if path.is_empty() || path.split('.').any(str::is_empty) {
+        return Err(format!("--copy takes an instance path in your copy, dotted from the service (like Workspace.Foo.Bar), not {path:?}"));
+    }
+    if let Some(f) = rest.iter().map(|a| a.to_string_lossy()).find(|a| ["--register", "--unregister", "--status"].iter().any(|f| flag_is(OsStr::new(a.as_ref()), f))) {
+        return Err(format!("{f} doesn't go with --copy: --copy reads a subtree of your copy to view it"));
+    }
+    if args.len() > end {
+        return Err("--copy gives gate-view its file: give no file after --".into());
+    }
+    // a file of its own besides --copy's
+    let mut j = 0;
+    while j < rest.len() {
+        let s = rest[j].to_string_lossy();
+        if VALUE_FLAGS.iter().any(|f| s == *f) {
+            j += 2;
+            continue;
+        }
+        if !s.starts_with('-') {
+            return Err(format!("--copy gives gate-view its file; drop {s} (or drop --copy)"));
+        }
+        j += 1;
+    }
+    let port = match port {
+        Some(v) => v.parse::<u16>().map_err(|_| format!("--port takes a port number, not {v:?}"))?,
+        None => crate::DEFAULT_PORT,
+    };
+    Ok(Some(CopyArgs { path, copy, port, rest }))
+}
+
+/// The temp file a copy read goes into: `<temp>/gate-view-copy/<copy>-<path>.rbxm`, the path's
+/// characters a file name can't hold made `_`.
+pub fn copy_file(temp: &Path, copy: &str, path: &str) -> PathBuf {
+    let clean: String = format!("{copy}-{path}").chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).take(150).collect();
+    temp.join("gate-view-copy").join(format!("{clean}.rbxm"))
+}
+
+/// Reads the subtree from the copy through serve and writes it to its temp file. Returns the
+/// file and a line for stderr.
+fn read_copy(c: &CopyArgs) -> Result<(PathBuf, String), String> {
+    use crate::world::cli;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let copy = match &c.copy {
+        Some(id) => id.clone(),
+        None => cli::copy_for(&cli::Ctx { port: c.port, project: cwd.clone(), copy: None, cwd }).map_err(|e| {
+            if e.contains("several copies") {
+                e
+            } else if e.contains("this worktree has no copy") {
+                "this worktree has no copy, and gate view --copy reads your copy: `gate copy new --id <card>` and `gate studio up <card>` first, or pass --copy-id <id>".to_string()
+            } else {
+                format!("can't tell which copy is this worktree's ({e}); pass --copy-id <id>")
+            }
+        })?,
+    };
+    let body = serde_json::json!({"copy": copy, "path": c.path, "gate": env!("CARGO_PKG_VERSION")});
+    let started = Instant::now();
+    let mut backoff = Duration::from_millis(250);
+    let queued = loop {
+        let (code, out) = cli::http(c.port, "POST", "/gate/world/subtree", body.to_string().as_bytes())?;
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
+        if code == 200 {
+            break v;
+        }
+        let msg = v["error"].as_str().unwrap_or("the copy read was refused").to_string();
+        if code == 404 && msg.contains("no route") {
+            return Err(format!("the gate serve on 127.0.0.1:{} is older than this gate and can't read a copy's subtree: stop it and start gate serve again with this gate", c.port));
+        }
+        if code == 409 && v["retry"] == true && started.elapsed() < crate::patience(COPY_BUSY_WAIT) {
+            if backoff == Duration::from_millis(250) {
+                eprintln!("waiting: {msg}");
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(4));
+            continue;
+        }
+        return Err(msg);
+    };
+    let report = cli::wait_job(c.port, &body, queued)?;
+    let rs = cli::results(&report);
+    let r = cli::result_for(&rs, COPY_READ_UNIT).cloned().unwrap_or_default();
+    if let Some(e) = r["error"].as_str() {
+        return Err(format!("copy {copy} couldn't read {}: {e}", c.path));
+    }
+    if r["found"] != true {
+        return Err(format!("copy {copy} has nothing at {}: check the path (names are case-sensitive, dotted from the service, like Workspace.Foo.Bar)", c.path));
+    }
+    let job = report["job"].as_u64().unwrap_or(0);
+    let bytes = cli::fetch_blob(c.port, job, COPY_READ_UNIT)?;
+    let file = copy_file(&std::env::temp_dir(), &copy, &c.path);
+    let dir = file.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+    let tmp = file.with_extension(format!("rbxm.{}", std::process::id()));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("can't write {} ({e}); is it open in a gate-view window? Close it and run again", file.display()));
+    }
+    let n = r["instances"].as_u64().map(|n| format!(", {n} instance(s)")).unwrap_or_default();
+    let line = format!("read {} from copy {copy} into {} ({} bytes{n}); nothing in the copy changed", c.path, file.display(), bytes.len());
+    Ok((file, line))
+}
 
 /// How to run gate-view for these arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +297,17 @@ fn error_out(json: bool, code: i32, msg: &str) -> i32 {
 /// `gate view <args>`: returns the exit code.
 pub fn run(args: Vec<OsString>) -> i32 {
     let json = json_requested(&args);
+    let args = match split_copy(&args) {
+        Ok(None) => args,
+        Ok(Some(c)) => match read_copy(&c) {
+            Ok((file, line)) => {
+                eprintln!("gate: {line}");
+                std::iter::once(file.into_os_string()).chain(c.rest).collect()
+            }
+            Err(e) => return error_out(json, 1, &e),
+        },
+        Err(e) => return error_out(json, 2, &e),
+    };
     if args.is_empty() {
         // Never start gate-view without arguments: that is its "double-clicked exe" window.
         return error_out(false, 2, "gate view needs a file: gate view <file.rbxm|.rbxmx|.rbxl|.rbxlx> (gate view --help lists the flags)");
@@ -286,6 +468,37 @@ mod tests {
         ] {
             assert_eq!(c(a), Launch::Relay { wait: false }, "{a:?}");
         }
+    }
+
+    fn split(args: &[&str]) -> Result<Option<CopyArgs>, String> {
+        split_copy(&args.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn view_copy_takes_out_gates_own_flags() {
+        assert_eq!(split(&["m.rbxm", "--port", "9", "--info"]), Ok(None), "no --copy: everything goes to gate-view");
+        assert_eq!(split(&["m.rbxm", "--port", "x"]), Ok(None), "no --copy: gate-view judges a bad --port");
+        assert_eq!(split(&["m.rbxm", "--port"]), Ok(None), "no --copy: gate-view judges a bare --port");
+        let c = split(&["--copy", "Workspace.Foo.Bar", "--shots", "out", "--port=9", "--copy-id", "a", "--json"]).unwrap().unwrap();
+        assert_eq!((c.path.as_str(), c.copy.as_deref(), c.port), ("Workspace.Foo.Bar", Some("a"), 9));
+        assert_eq!(c.rest, ["--shots", "out", "--json"].map(OsString::from).to_vec());
+        let c = split(&["--copy=Workspace.X"]).unwrap().unwrap();
+        assert_eq!((c.copy, c.port, c.rest.len()), (None, crate::DEFAULT_PORT, 0));
+        for (bad, says) in [
+            (&["--copy-id", "a", "m.rbxm"][..], "goes with --copy"),
+            (&["--copy"][..], "needs a value"),
+            (&["--copy", "Workspace..X"][..], "dotted from the service"),
+            (&["--copy", "Workspace.X", "m.rbxm"][..], "drop m.rbxm"),
+            (&["--copy", "Workspace.X", "--info", "m.rbxm"][..], "drop m.rbxm"),
+            (&["--copy", "Workspace.X", "--status"][..], "doesn't go with --copy"),
+            (&["--copy", "Workspace.X", "--port", "x"][..], "port number"),
+            (&["--copy", "Workspace.X", "--", "m.rbxm"][..], "no file after --"),
+        ] {
+            let e = split(bad).unwrap_err();
+            assert!(e.contains(says), "{bad:?}: {e}");
+        }
+        let f = copy_file(Path::new("T"), "a", "Workspace.Foo Bar/x");
+        assert_eq!(f, Path::new("T").join("gate-view-copy").join("a-Workspace.Foo_Bar_x.rbxm"));
     }
 
     #[test]

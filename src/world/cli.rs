@@ -173,7 +173,7 @@ fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
 }
 
 /// Waits for the plugin's report of a queued world job (`report`: serve's answer so far).
-fn wait_job(port: u16, body: &Value, mut report: Value) -> Result<Value, String> {
+pub(crate) fn wait_job(port: u16, body: &Value, mut report: Value) -> Result<Value, String> {
     let id = report["job"].as_u64().unwrap_or(0);
     let waiting = Instant::now();
     while report["state"] == "queued" || report["state"] == "sent" {

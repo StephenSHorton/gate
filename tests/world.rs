@@ -672,6 +672,29 @@ fn model_read_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<
     out
 }
 
+/// A `gate view --copy` read (feature `copyRead`), as the plugin answers it: the subtree's
+/// serialization uploaded as the unit, nothing written; refused outside an agent's copy.
+fn copy_read_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place>, real_place: bool) -> Vec<Value> {
+    let p = place.lock().unwrap();
+    let mut out = vec![];
+    for u in w["units"].as_array().unwrap() {
+        let unit = u["id"].as_str().unwrap();
+        if real_place || w["shared"] == true || w["kind"] != "read" {
+            out.push(json!({"unit": unit, "error": "gate view --copy reads only an agent's own copy, never a test place or the shared place"}));
+            continue;
+        }
+        let Some(r) = resolve_path(&p.dom, u["path"].as_str().unwrap()) else {
+            out.push(json!({"unit": unit, "found": false}));
+            continue;
+        };
+        let bytes = serialize(&p.dom, r);
+        upload(base, session, job, unit, &bytes);
+        let i = p.dom.get_by_ref(r).unwrap();
+        out.push(json!({"unit": unit, "found": true, "path": path_of(&p.dom, r), "class": i.class.as_str(), "instances": subtree(&p.dom, r).len(), "bytes": bytes.len(), "blob": true}));
+    }
+    out
+}
+
 /// After every job, as the plugin's sweep: what the place holds now (reporting places only).
 fn post_report(base: &str, session: &str, place: &Mutex<Place>) {
     let mut p = place.lock().unwrap();
@@ -2096,6 +2119,13 @@ impl Plugin {
                 if out["world"]["models"] == true {
                     // a push's read of its models: in any place or copy (it only reads)
                     let results = model_read_job(&base, &session, job, &out["world"], &place);
+                    post_report(&base, &session, &place);
+                    post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
+                    continue;
+                }
+                if out["world"]["copyRead"] == true {
+                    // gate view --copy: reads only, and only in an agent's copy
+                    let results = copy_read_job(&base, &session, job, &out["world"], &place, attrs.is_some());
                     post_report(&base, &session, &place);
                     post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
                     continue;
@@ -7463,4 +7493,101 @@ fn copy_refresh_paths_refuses_an_older_copy_plugin_and_no_shared_studio() {
     let e = v["error"].as_str().unwrap_or("");
     assert!(code == 1 && e.contains("can't read place 1 live") && e.contains("no cloud fallback"), "{v}");
     assert_eq!(copy.lock().unwrap().unit_bytes("shelf"), before);
+}
+
+/// `cargo build --example gate-fake-view` puts it in target/<profile>/examples.
+fn fake_view() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let profile = exe.parent().unwrap().parent().unwrap();
+    let fake = profile.join("examples").join(format!("gate-fake-view{}", std::env::consts::EXE_SUFFIX));
+    assert!(fake.is_file(), "{} is missing: run `cargo build --example gate-fake-view` first", fake.display());
+    fake
+}
+
+/// Every byte of the fake place and its stamps.
+fn snapshot(place: &Mutex<Place>) -> (Vec<u8>, BTreeMap<String, String>) {
+    let p = place.lock().unwrap();
+    let kids = p.dom.get_by_ref(p.dom.root_ref()).unwrap().children().to_vec();
+    let mut out = vec![];
+    rbx_binary::to_writer(&mut out, &p.dom, &kids).unwrap();
+    (out, p.stamps.clone())
+}
+
+#[test]
+fn view_copy_reads_a_subtree_outside_every_unit_and_writes_nothing() {
+    let home = temp_home("viewcopy");
+    let (wt, project) = worktree(&home, "wt");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "mine", Some(&wt));
+    register(&c, "old", None);
+    let r = start(&home, &project);
+    // built in the copy outside every unit: the worktree declares none
+    let place = Arc::new(Mutex::new(Place::new()));
+    build_plinth(&mut place.lock().unwrap());
+    let before = snapshot(&place);
+    let _p = Plugin::run(&r.base, &connect(&r, "mine", &["test", "world", "copyRead"]), place.clone());
+    let fake = fake_view().display().to_string();
+    let mark = home.join("mark.jsonl");
+    let mark_s = mark.display().to_string();
+    let tmp = home.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp_s = tmp.display().to_string();
+    let env = [("GATE_VIEW_EXE", fake.as_str()), ("GATE_FAKE_VIEW_MARK", mark_s.as_str()), ("TMP", tmp_s.as_str()), ("TEMP", tmp_s.as_str()), ("TMPDIR", tmp_s.as_str())];
+
+    let (code, v, err) = cli_env(&r, &wt, &["view", "--copy", "Workspace.Plinth", "--info"], &env);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["fake"], true, "stdout is gate-view's one JSON object: {v}");
+    let args = v["args"].as_array().unwrap();
+    assert_eq!(args[1..], [json!("--info"), json!("--json")], "gate's own flags taken out, the rest unchanged: {v}");
+    let file = PathBuf::from(args[0].as_str().unwrap());
+    assert!(file.starts_with(&tmp) && file.extension().is_some_and(|e| e == "rbxm"), "{}", file.display());
+    assert!(err.contains("read Workspace.Plinth from copy mine") && err.contains("nothing in the copy changed"), "{err}");
+    // the file is the subtree as the plugin serialized it: no GateId, no GateUnit
+    let bytes = std::fs::read(&file).unwrap();
+    {
+        let p = place.lock().unwrap();
+        assert_eq!(bytes, serialize(&p.dom, resolve_path(&p.dom, "Workspace.Plinth").unwrap()));
+    }
+    let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+    let top = dom.get_by_ref(dom.root_ref()).unwrap().children()[0];
+    assert_eq!(dom.get_by_ref(top).unwrap().name, "Plinth");
+    for x in subtree(&dom, top) {
+        assert!(attr_str(&dom, x, "GateId").is_none() && attr_str(&dom, x, "GateUnit").is_none(), "no ids or marks in the file");
+    }
+    // the read wrote nothing to the copy
+    assert!(snapshot(&place) == before, "the copy changed");
+    assert!(!wt.join("world").exists(), "nothing in the worktree either");
+
+    // nothing at the path: exit 1, gate-view never started
+    let (code, v, _) = cli_env(&r, &wt, &["view", "--copy", "Workspace.Nope", "--info"], &env);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("has nothing at Workspace.Nope"), "{v}");
+    // a copy whose plugin predates copyRead: refused with what to do
+    let _old = Plugin::run(&r.base, &connect(&r, "old", &["test", "world"]), Arc::new(Mutex::new(Place::new())));
+    let (code, v, _) = cli_env(&r, &wt, &["view", "--copy", "Workspace.Plinth", "--copy-id", "old", "--info"], &env);
+    assert_eq!(code, 1, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("can't read a subtree") && e.contains("gate plugin install"), "{v}");
+    assert_eq!(std::fs::read_to_string(&mark).unwrap().lines().count(), 1, "gate-view ran only for the read that worked");
+
+    // never the shared place, never a test place, even with a plugin that has the flag
+    let attrs: Attrs = Arc::new(Mutex::new(BTreeMap::new()));
+    let shared = Arc::new(Mutex::new(Place::new()));
+    build_plinth(&mut shared.lock().unwrap());
+    let shared_before = snapshot(&shared);
+    let _s = Plugin::shared(&r.base, &connect_place_with(&r, &attrs, "PC-A", &["test", "world", "worldLand", "copyRead"]), shared.clone(), attrs.clone());
+    for (bad, want) in [
+        (json!({"place": 1, "path": "Workspace.Plinth"}), 400),
+        (json!({"place": 1, "shared": true, "path": "Workspace.Plinth"}), 400),
+        (json!({"copy": "mine", "place": 1, "path": "Workspace.Plinth"}), 400),
+        (json!({"path": "Workspace.Plinth"}), 400),
+        (json!({"copy": "mine", "path": "Workspace..Plinth"}), 400),
+        (json!({"copy": "test-3", "path": "Workspace.Plinth"}), 409),
+    ] {
+        let (code, v) = post(&r.base, "/gate/world/subtree", bad.clone());
+        assert_eq!(code, want, "{bad}: {v}");
+    }
+    let (_, v) = post(&r.base, "/gate/world/subtree", json!({"place": 1, "path": "Workspace.Plinth"}));
+    assert!(v["error"].as_str().unwrap().contains("never the shared place"), "{v}");
+    assert!(snapshot(&shared) == shared_before, "the shared place changed");
 }

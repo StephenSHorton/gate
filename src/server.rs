@@ -229,6 +229,16 @@
 //!   source}], also: [path], mounts: [path]}`, and `result` with `via: "edit"` says run mode ended. A plugin without the feature
 //!   gets no such op (refused, 409); an older serve has no such route (404).
 //!
+//! `gate view --copy` (no protocol bump; see `view`): `begin` gains `"copyRead"` in `features`
+//! (a plugin that reads a copy's subtree). `POST /gate/world/subtree {copy, path}` (the CLI)
+//! queues a world job `{kind: "read", copyRead: true, units: [{id: "view", path}]}` (report
+//! `worldKind: "subtree"`) in the copy's push slot; the plugin uploads the settled serialization
+//! of the instance at the dotted `path` as unit `view` and reports `{unit, found, path?, class?,
+//! instances?, bytes?, blob?, error?}`. It writes nothing to the copy (no ids, marks, stamps,
+//! recording). Refused: a `place` or `shared` (400; the shared place is never read this way), no
+//! `copy` or a bad path (400), a `test-*` copy or a plugin without `copyRead` (409). An older
+//! serve has no such route (404).
+//!
 //! Protocol 7 adds the event log, for the Gate panel in the real place's Studio:
 //! - `GET /gate/events?since=<seq>` -> `{events: [{seq, at, level, text}], next, serve}`: what serve saw
 //!   happen, oldest first (`events`, the last 500 kept): plugin sessions connected, refused and
@@ -2446,6 +2456,7 @@ impl Gate {
             ("POST", "/gate/regen") => self.regen_job(body),
             ("POST", "/gate/world/ids") => self.world_ids(body),
             ("POST", "/gate/world/release") => self.world_release(body),
+            ("POST", "/gate/world/subtree") => self.copy_read_job(body),
             ("POST", "/gate/world/blob") => self.world_upload(url, body),
             ("GET", "/gate/outbox") => self.outbox(&query(url, "session").unwrap_or_default()),
             ("POST", "/gate/applied") => match serde_json::from_slice::<Value>(body) {
@@ -3433,6 +3444,91 @@ impl Gate {
         if let (Target::Copy(copy), Some(hold)) = (&target, v.get("hold").and_then(Value::as_str).filter(|h| !h.is_empty())) {
             self.world_holds.insert(copy.clone(), (hold.to_string(), Instant::now()));
         }
+        self.jobs.insert(target, job);
+        (200, report)
+    }
+
+    /// `POST /gate/world/subtree {copy, path}` (the CLI's `gate view --copy`): queues a read of
+    /// the subtree at the dotted `path` of an agent's own copy, a world job `{kind: "read",
+    /// copyRead: true, units: [{id: "view", path}]}` in its push slot (`worldKind` `subtree`).
+    /// The plugin uploads the subtree's serialization as unit `view` and writes nothing. Refused:
+    /// no copy, a `place` or `shared` (the real place is never read this way), a `test-*` copy,
+    /// a plugin without `copyRead` (409); the usual `retry`s while the copy boots or is busy.
+    fn copy_read_job(&mut self, body: &[u8]) -> (u16, Value) {
+        let v: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return refuse(400, format!("bad subtree request: {e}")),
+        };
+        if v.get("place").is_some_and(|p| !p.is_null()) || v.get("shared") == Some(&json!(true)) {
+            return refuse(400, "gate view --copy reads only an agent's own copy, never the shared place: build or copy the thing into your copy, or download the place (gate place download) and view that");
+        }
+        let Some(copy) = v.get("copy").and_then(Value::as_str).filter(|c| !c.is_empty()) else {
+            return refuse(400, "a subtree request names the copy (`copy`): gate view --copy reads only an agent's own copy");
+        };
+        let path = v.get("path").and_then(Value::as_str).unwrap_or("");
+        if path.is_empty() || path.split('.').any(str::is_empty) {
+            return refuse(400, format!("{path:?} isn't an instance path: give it dotted from the service, like Workspace.Foo.Bar"));
+        }
+        if copy.starts_with("test-") {
+            return refuse(409, format!("{copy} is a gate test place; gate view --copy reads your own copy (gate copy list)"));
+        }
+        let target = Target::Copy(copy.to_string());
+        let Some(s) = self.sessions.get(&target).filter(|s| s.live()) else {
+            return retry(format!("copy {copy} has no live Gate plugin: it is booting, or down (gate studio up {copy})"));
+        };
+        if !s.features.iter().any(|f| f == crate::view::COPY_READ_FEATURE) {
+            return refuse(
+                409,
+                format!("the Gate plugin in copy {copy} is older than this gate and can't read a subtree for gate view --copy: run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`"),
+            );
+        }
+        if !s.initial_done {
+            return retry(format!("{target}'s Studio is still uploading its scripts"));
+        }
+        if let Some(r) = self.refreshing(&target) {
+            return r;
+        }
+        if let Some(j) = self.jobs.get(&target) {
+            return retry(format!("job {} to {target} is still being applied", j.id));
+        }
+        self.touched(&target, "push");
+        self.next_job += 1;
+        let job = Job {
+            id: self.next_job,
+            target: target.clone(),
+            ops: vec![],
+            record: vec![],
+            world: Some(Box::new(WorldWork {
+                kind: "subtree".into(),
+                models: false,
+                spec: json!({"kind": "read", "copyRead": true, "units": [{"id": crate::view::COPY_READ_UNIT, "path": path}]}),
+                bases: BTreeMap::new(),
+                code: BTreeMap::new(),
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                parts: BTreeMap::new(),
+            })),
+            regen: None,
+            refused: vec![],
+            kept: vec![],
+            pending_roots: vec![],
+            unchanged: 0,
+            merged: vec![],
+            skipped: vec![],
+            state: JobState::Queued,
+            sent_at: None,
+            sent_session: None,
+            results: vec![],
+            error: None,
+            project: PathBuf::new(),
+            late_ok: false,
+            late: false,
+            files: None,
+            model_reads: 0,
+            queued_at: SystemTime::now(),
+            finished_at: None,
+        };
+        let report = job.report();
         self.jobs.insert(target, job);
         (200, report)
     }

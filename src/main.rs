@@ -331,7 +331,9 @@ enum Cmd {
     /// View a model or place file (.rbxm, .rbxmx, .rbxl, .rbxlx) in gate-view, read-only: a
     /// window (returns at once unless --wait), or headless for agents (--shot, --shots, --info).
     /// --register makes double-click open models in it. Every flag goes to gate-view unchanged:
-    /// `gate view --help` lists them.
+    /// `gate view --help` lists them. `--copy <path> [--copy-id <id>] [--port <n>]` instead of a
+    /// file: serve reads that subtree of your copy (dotted, Workspace.Foo.Bar) into a temp .rbxm
+    /// first, writing nothing to the copy; never the shared place.
     #[command(disable_help_flag = true, disable_version_flag = true)]
     View {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
