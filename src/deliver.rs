@@ -41,6 +41,8 @@
 //! where the project changed refuses the instance (`--force` sets it). A key with no base is set
 //! only if Studio holds the project's value or the class default (`new`, checked by the plugin;
 //! `--adopt` sets it anyway). One `props` op per instance, after every create and swap.
+//! Services too (`desired.services`, plugin feature `serviceProps`): the op goes on the service
+//! itself, and a property key with no base is taken over (`any`, [`plan_service_props`]).
 //!
 //! Model files and tables (protocol 11, design section 4): a model file (`.rbxm`/`.rbxmx`) is
 //! delivered whole by a `model` op (the plugin deserializes the file's bytes) and stamped
@@ -1315,6 +1317,23 @@ fn plan_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, opts: Push
     }))
 }
 
+/// [`plan_props`] for a service (owned service values, world design section 7, W6 path A). A
+/// service always exists and every property already holds something (the place template's
+/// value, a person's), so a property key gate has no base for yet is taken over: the project
+/// names it, so the first push or land sets it whatever Studio holds (`{"t": "any"}`; a dry run
+/// lists it). From then on it is per key like any delivered value: an unedited key takes the
+/// project's, a Studio edit the project didn't change stays, one it changed too refuses.
+/// Attributes and tags without a base keep `new` (an attribute a person set is theirs).
+fn plan_service_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, opts: PushOpts) -> Result<Option<Op>, String> {
+    let mut op = plan_props(path, want, live, opts)?;
+    if let Some(Op::Props { set, .. }) = &mut op {
+        for s in set.iter_mut().filter(|s| s.expect["t"] == "new" && !s.key.starts_with('@') && s.key != "Tags") {
+            s.expect = serde_json::json!({"t": "any"});
+        }
+    }
+    Ok(op)
+}
+
 fn names(s: &ScriptMsg) -> Vec<String> {
     s.chain.iter().map(|l| l.name.clone()).collect()
 }
@@ -1679,6 +1698,21 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
                 Ok(None) => {}
                 Err(why) => out.refused.push(Refusal { path: dotted, reason: why, ..Default::default() }),
             }
+        }
+    }
+
+    // owned service values (plugin feature `serviceProps`): one props op on the service itself
+    for (name, want) in &desired.services {
+        let path = vec![name.clone()];
+        let reported = live.services.get(name);
+        if let Some(r) = reported.filter(|r| !r.class.is_empty() && r.class != want.class) {
+            out.refused.push(Refusal { path: name.clone(), reason: format!("is a {} in Studio but the project says {}", r.class, want.class), ..Default::default() });
+            continue;
+        }
+        match plan_service_props(&path, want, reported.and_then(|r| r.props.as_ref()), opts) {
+            Ok(Some(op)) => prop_ops.push(op),
+            Ok(None) => {}
+            Err(why) => out.refused.push(Refusal { path: name.clone(), reason: why, ..Default::default() }),
         }
     }
 
@@ -2059,6 +2093,91 @@ mod tests {
 
     fn s(x: &str) -> serde_json::Value {
         serde_json::json!({"t": "str", "v": x})
+    }
+
+    fn n(x: f64) -> serde_json::Value {
+        serde_json::json!({"t": "num", "v": x})
+    }
+
+    /// The project owning Lighting's `props`.
+    fn lighting(d: &mut Desired, props: &[(&str, serde_json::Value)]) {
+        let l = d.services.entry("Lighting".into()).or_insert_with(|| DInst { class: "Lighting".into(), ..Default::default() });
+        for (k, tv) in props {
+            l.props.insert(k.to_string(), tv.clone());
+        }
+    }
+
+    /// Studio's report of Lighting carrying `stamp`, `edited` keys holding `values`.
+    fn lighting_live(stamp: &Props, edited: &[(&str, serde_json::Value)]) -> Place {
+        let mut l = Place::default();
+        l.upsert_service(crate::layout::ServiceMsg {
+            name: "Lighting".into(),
+            class: "Lighting".into(),
+            props: Some(PropsMsg {
+                stamp: serde_json::to_string(stamp).unwrap(),
+                edited: edited.iter().map(|(k, _)| k.to_string()).collect(),
+                values: edited.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+                ..Default::default()
+            }),
+        });
+        l
+    }
+
+    #[test]
+    fn service_props_take_named_keys_then_merge_per_key() {
+        let o = objects();
+        // first push: no stamp on Lighting. Its properties are taken over (every property of a
+        // service already holds something); an attribute keeps `new`
+        let mut d = desired(&[]);
+        lighting(&mut d, &[("ClockTime", n(12.0)), ("@Mood", s("dusk"))]);
+        let p = plan(&d, &Place::default(), &o, PushOpts::default());
+        assert_eq!(kinds(&p), vec!["props Lighting"]);
+        let (set, unset, stamp) = props_op(&p);
+        let expect = |k: &str| set.iter().find(|x| x.key == k).unwrap().expect.clone();
+        assert_eq!(expect("ClockTime"), serde_json::json!({"t": "any"}));
+        assert_eq!(expect("@Mood"), serde_json::json!({"t": "new"}));
+        assert!(unset.is_empty());
+        assert_eq!(stamp["ClockTime"], n(12.0));
+        assert!(matches!(&p.ops[0], Op::Props { class, path, adopt: false, .. } if class == "Lighting" && path == &v("Lighting")));
+
+        // stamped and unedited: nothing to do
+        let base: Props = [("ClockTime".to_string(), n(12.0)), ("@Mood".to_string(), s("dusk"))].into();
+        let p = plan(&d, &lighting_live(&base, &[]), &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused.is_empty(), "{:?}", p.ops);
+
+        // the project changes ClockTime, Studio didn't: compare-and-swap against gate's 12
+        let mut d2 = desired(&[]);
+        lighting(&mut d2, &[("ClockTime", n(18.0)), ("@Mood", s("dusk"))]);
+        let p = plan(&d2, &lighting_live(&base, &[]), &o, PushOpts::default());
+        let (set, _, _) = props_op(&p);
+        assert_eq!(set.len(), 1);
+        assert_eq!((set[0].key.as_str(), &set[0].expect), ("ClockTime", &n(12.0)));
+
+        // a person changed it in Studio and the project didn't: their value stays
+        let p = plan(&d, &lighting_live(&base, &[("ClockTime", serde_json::json!(9.0))]), &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused.is_empty(), "{:?} {:?}", p.ops, p.refused);
+        // both changed it: Lighting is refused, nothing written; --force sets the project's
+        let p = plan(&d2, &lighting_live(&base, &[("ClockTime", serde_json::json!(9.0))]), &o, PushOpts::default());
+        assert!(p.ops.is_empty(), "{:?}", p.ops);
+        assert_eq!(p.refused[0].path, "Lighting");
+        assert!(p.refused[0].reason.contains("ClockTime edited in Studio and changed in the project"), "{}", p.refused[0].reason);
+        let p = plan(&d2, &lighting_live(&base, &[("ClockTime", serde_json::json!(9.0))]), &o, PushOpts { force: true, adopt: false });
+        let (set, _, _) = props_op(&p);
+        assert_eq!(set[0].expect, serde_json::json!({"t": "any"}));
+
+        // a key the project drops: a property only leaves the stamp, gate's attribute goes
+        let mut d3 = desired(&[]);
+        lighting(&mut d3, &[("ClockTime", n(12.0))]);
+        let p = plan(&d3, &lighting_live(&base, &[]), &o, PushOpts::default());
+        let (set, unset, stamp) = props_op(&p);
+        assert!(set.is_empty());
+        assert_eq!(unset[0].key, "@Mood");
+        assert_eq!(stamp.keys().collect::<Vec<_>>(), vec!["ClockTime"]);
+        // Studio reports another class under that name: refused, nothing planned
+        let mut l = Place::default();
+        l.upsert_service(crate::layout::ServiceMsg { name: "Lighting".into(), class: "Folder".into(), props: Some(PropsMsg { stamp: "{}".into(), ..Default::default() }) });
+        let p = plan(&d, &l, &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused[0].reason.contains("is a Folder in Studio but the project says Lighting"), "{:?}", p.refused);
     }
 
     #[test]

@@ -288,6 +288,8 @@ Terrain is one instance holding a voxel grid, so it isn't instance-shaped. It la
 
 ## 7. Lighting and other services
 
+**As built (W6 path A, decided 12-11):** owned service values come from `$properties`/`$attributes` on the service node of the project file, not `services.json`, and are delivered with the code by the per-key `props` op (stamp `GateProps` on the service itself, plugin feature `serviceProps`); see docs/agents.md "Service properties". The `services.json` / `S_<Service>` / `pull --service` design below is not built; a pull from a copy may come later if agents tune lighting in Studio rather than in JSON.
+
 - **Service properties** that the repo owns are listed in `services.json`, only the ones someone chose to own (`gate world pull --service Lighting.ClockTime,Lighting.Ambient`). Each lands as `setProp` with compare-and-swap against the stamp `S_<Service>`, which holds the JSON of the owned values as last landed (not built; as built that stamp goes in the landed record, 3.3). Properties nobody listed are never touched, so a person tuning `Lighting.Brightness` live isn't overwritten.
 - **Children of services** are units: `Lighting.Atmosphere`, `Lighting.Sky`, post effects, `SoundService` SoundGroups, `Teams.Red`, `MaterialService` variants, `StarterGui.HUD`, `StarterPlayer.StarterCharacterScripts` contents that aren't code.
 - **Non-scriptable service properties** (`SignalBehavior2`, `StreamingEnabled` family, `UseNewLuauTypeSolver`, `FluidForces`, `ExtendLightRangeTo120`): live-only, changed by a person in Studio or Game Settings. `gate world status --shared` lists their live values read from the latest base file, so a copy test that depends on them can say so.

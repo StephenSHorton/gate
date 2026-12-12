@@ -137,3 +137,9 @@ fn plugin_removes_an_old_generators_attribute_after_the_generator_moves() {
 fn plugin_waits_the_settle_again_before_reading_back_late_removals() {
     generator_switch("settle");
 }
+
+#[test]
+fn plugin_service_props_set_owned_keys_and_report_the_service() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/services.luau")).unwrap();
+    run(&body, "services");
+}

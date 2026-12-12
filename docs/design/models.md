@@ -60,7 +60,7 @@ A `node_modules/**/package.json` now delivers as a ModuleScript, as in Rojo. rob
 
 **Clashes.** Two containers of different classes at one path, either with properties (`Foo.txt` beside `Foo/`), are a clash like a script beside a folder: the first stays, the second is refused.
 
-**Services.** `$properties` on a service node are not delivered: world.md section 7 makes service properties opt-in world (`services.json`, W6). Gate warns and lists them in `skipped`.
+**Services.** `$properties`/`$attributes` on a service node are owned service values (world W6, path A, decided 12-11 instead of world.md section 7's `services.json`): the same `props` op on the service itself, stamped `GateProps` there; a property key with no base is taken over (`any`). Plugin feature `serviceProps`; an older plugin gets the service under `skipped`. Contract: docs/agents.md "Service properties".
 
 ## 3. Files
 

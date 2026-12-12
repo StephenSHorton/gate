@@ -11,6 +11,9 @@
 -- Properties (protocol 8): a props op sets properties, attributes and tags, each a compare-and-
 -- swap against what gate last delivered, kept in the GateProps attribute; the plugin reports
 -- which of those Studio now holds differently, so gate serve keeps or refuses a person's edit.
+-- Owned service values (feature "serviceProps", no protocol bump): the same props op on a
+-- service itself (Lighting.ClockTime from the project's $properties); a service carrying
+-- GateProps is reported in the post's own `services` list, never as a folder.
 --
 -- On by default: it connects whenever a gate serve is running, and stays quiet when none is.
 -- In the real place the Gate toolbar button (Plugins tab) opens the Gate panel, whose switch
@@ -318,6 +321,8 @@ local tracked: { [Instance]: boolean } = {}
 local folders: { [Instance]: boolean } = {}
 local sentFolderKey: { [Instance]: string } = {}
 local sentFolderId: { [Instance]: number } = {}
+-- Services carrying GateProps (or that did): the report key last sent, per service.
+local sentServiceKey: { [Instance]: string } = {}
 local sentSource: { [Instance]: string } = {}
 local sentKey: { [Instance]: string } = {}
 local sentStamp: { [Instance]: string | false } = {} -- false = sent without a stamp
@@ -1051,7 +1056,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -1072,6 +1077,7 @@ local function begin(): boolean
 	table.clear(sentId)
 	table.clear(sentFolderKey)
 	table.clear(sentFolderId)
+	table.clear(sentServiceKey)
 	table.clear(pendingRemoved)
 	lastProblem = nil
 	return true
@@ -1086,7 +1092,10 @@ local function post(
 	initialDone: boolean,
 	folderBatch: { any },
 	folderInsts: { Instance },
-	folderKeys: { string }
+	folderKeys: { string },
+	services: { any }?,
+	serviceInsts: { Instance }?,
+	serviceKeys: { string }?
 ): boolean
 	if session ~= forSession then
 		return false
@@ -1099,6 +1108,7 @@ local function post(
 		session = forSession,
 		scripts = batch,
 		folders = folderBatch,
+		services = if services and #services > 0 then services else nil,
 		removed = removed,
 		claims = claimsNow(),
 		initialDone = initialDone,
@@ -1138,6 +1148,9 @@ local function post(
 		sentFolderKey[inst] = folderKeys[i]
 		sentFolderId[inst] = folderBatch[i].id
 	end
+	for i, inst in serviceInsts or {} do
+		sentServiceKey[inst] = (serviceKeys :: { string })[i]
+	end
 	if type(v) == "table" and v.errors and #v.errors > 0 then
 		problem("gate serve skipped scripts: " .. table.concat(v.errors, "; "))
 	elseif lastProblem then
@@ -1162,10 +1175,12 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 	local batch, insts, keys, bytes = {}, {}, {}, 0
 	-- folders go out with the last chunk, after every script they may hold
 	local folderBatch, folderInsts, folderKeys = {}, {}, {}
+	-- services carrying GateProps go with the last chunk too (their own list: not folders)
+	local serviceBatch, serviceInsts, serviceKeys = {}, {}, {}
 	local function flush(last: boolean): boolean
 		local okSend
 		if last then
-			okSend = post(forSession, batch, insts, keys, initial, folderBatch, folderInsts, folderKeys)
+			okSend = post(forSession, batch, insts, keys, initial, folderBatch, folderInsts, folderKeys, serviceBatch, serviceInsts, serviceKeys)
 		else
 			okSend = post(forSession, batch, insts, keys, false, {}, {}, {})
 		end
@@ -1299,6 +1314,18 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 			end
 		end
 	end
+	-- Services: reported while they carry GateProps, and once more when it goes (props nil).
+	for _, svc in game:GetChildren() do
+		if svc:GetAttribute(PROPS) ~= nil or sentServiceKey[svc] ~= nil then
+			local props, propsKey = propsReport(svc)
+			local skey = if props then "p:" .. propsKey else ""
+			if skey ~= sentServiceKey[svc] then
+				table.insert(serviceBatch, { name = svc.Name, class = svc.ClassName, props = props })
+				table.insert(serviceInsts, svc)
+				table.insert(serviceKeys, skey)
+			end
+		end
+	end
 	-- Forget ids of instances no longer on any script's or reported folder's chain.
 	for inst in ids do
 		if not seen[inst] then
@@ -1309,6 +1336,7 @@ local function sweep(myGeneration: number, initial: boolean): boolean
 		initial
 		or #batch > 0
 		or #folderBatch > 0
+		or #serviceBatch > 0
 		or next(pendingRemoved) ~= nil
 		or os.clock() - lastSent > HEARTBEAT_SECONDS
 		or (IS_COPY and (editCount > 0 or playingNow() ~= reportedPlaying))
@@ -2015,7 +2043,8 @@ local function applyOp(op: any): (string?, boolean?, any?)
 			table.insert(done, w)
 		end
 		inst:SetAttribute(PROPS, if op.stamp == "{}" then nil else op.stamp)
-		if not isScript(inst) then
+		-- a service is never a folder: the sweep reports it in `services` from its stamp
+		if not isScript(inst) and inst.Parent ~= game then
 			folders[inst] = true
 		end
 		return nil

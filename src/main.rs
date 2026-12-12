@@ -2342,7 +2342,7 @@ fn push_text(r: &Value, took: Duration) -> String {
     }
     let skipped: Vec<&str> = r["skipped"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !skipped.is_empty() {
-        out += &format!("  not delivered (gate doesn't deliver these yet): {}\n", skipped.join(", "));
+        out += &format!("  not delivered: {}\n", skipped.join(", "));
     }
     if !refused.is_empty() {
         out += "  Refused scripts keep Studio's text, refused instances Studio's values. Take Studio's edit into the project (see the mirror, branch studio/<placeId>), build and push again; --force overwrites Studio and needs the person's yes.\n";

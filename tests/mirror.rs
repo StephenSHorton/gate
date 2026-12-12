@@ -1302,8 +1302,10 @@ impl PropPlace {
             }
             out_folders.push(m);
         }
+        // a service (a one-name path) goes in `services`, never in folders
+        let services: Vec<Value> = msgs.iter().filter(|(k, _)| !k.contains('.')).map(|(k, m)| json!({"name": k, "class": k, "props": m})).collect();
         let removed = std::mem::take(&mut p.removed);
-        let (code, v) = post(r, "/gate/scripts", json!({"session": s, "scripts": out_scripts, "folders": out_folders, "removed": removed}));
+        let (code, v) = post(r, "/gate/scripts", json!({"session": s, "scripts": out_scripts, "folders": out_folders, "removed": removed, "services": services}));
         assert_eq!(code, 200, "{v}");
     }
 }
@@ -1572,4 +1574,116 @@ fn events_log_sessions_refusals_and_commits() {
     let other = start(Some(100), 50);
     let other_id = get(&other, "/gate/events")["serve"].as_u64().expect("serve id");
     assert_ne!(other_id, serve_id);
+}
+
+/// A project for place 3 whose Lighting node owns `props`, beside `ReplicatedStorage.TS` <- `out`.
+fn lighting_project(dir: &std::path::Path, props: Value) -> String {
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    std::fs::write(dir.join("out/A.luau"), "return 'a'\n").unwrap();
+    let pf = dir.join("default.project.json");
+    let json = json!({"name": "t", "servePlaceIds": [3], "tree": {"$className": "DataModel",
+        "Lighting": {"$className": "Lighting", "$properties": props},
+        "ReplicatedStorage": {"$className": "ReplicatedStorage", "TS": {"$path": "out"}}}});
+    std::fs::write(&pf, json.to_string()).unwrap();
+    pf.to_string_lossy().to_string()
+}
+
+/// `connected`, with the plugin's `features`.
+fn connected_with(r: &Running, features: &[&str]) -> String {
+    let (code, v) = post(r, "/gate/begin", json!({"protocol": gate::PROTOCOL, "placeId": 3, "placeName": "Test Place", "userId": 7, "client": "studio-a", "features": features}));
+    assert_eq!(code, 200, "{v}");
+    let s = v["session"].as_str().unwrap().to_string();
+    post(r, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    s
+}
+
+/// Lighting's tagged value for `key = v`, as the project types it.
+fn lit(key: &str, v: Value) -> Value {
+    gate::props::property("Lighting", key, &v).unwrap().1
+}
+
+/// A place whose Lighting holds the template's ClockTime 14.5 and Brightness 3.
+fn template_lighting() -> PropPlace {
+    let mut place = PropPlace::default();
+    place.live.insert("Lighting".into(), [("ClockTime".to_string(), lit("ClockTime", json!(14.5))), ("Brightness".to_string(), lit("Brightness", json!(3)))].into());
+    place
+}
+
+#[test]
+fn services_live_brightness_untouched() {
+    let repo = temp_dir();
+    let pf = lighting_project(&repo, json!({"ClockTime": 12}));
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let s = connected_with(&r, &["serviceProps"]);
+    let mut place = template_lighting();
+    let plan = dry_plan(&r, &pf);
+    let props = plan.as_array().unwrap().iter().find(|o| o["op"] == "props").unwrap();
+    assert_eq!((props["path"].as_str(), &props["keys"]), (Some("Lighting"), &json!(["ClockTime"])), "{plan}");
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf}));
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["skipped"], json!([]), "{v}");
+    assert_eq!(place.apply(&r, &s), 3); // dir TS, create A, props Lighting
+    assert_eq!(place.live["Lighting"]["ClockTime"], lit("ClockTime", json!(12)));
+    assert_eq!(place.live["Lighting"]["Brightness"], lit("Brightness", json!(3)), "a key the project doesn't name is untouched");
+    assert!(place.stamps["Lighting"].contains("ClockTime") && !place.stamps["Lighting"].contains("Brightness"));
+    // stamped: nothing to do; a person's Brightness change is none of gate's business
+    wait_for(|| dry_plan(&r, &pf) == json!([]));
+    place.live.get_mut("Lighting").unwrap().insert("Brightness".into(), lit("Brightness", json!(1)));
+    place.report(&r, &s);
+    assert_eq!(dry_plan(&r, &pf), json!([]));
+    let st = get(&r, "/gate/status");
+    assert_eq!(st["places"][0]["folders"], 1, "Lighting isn't a folder (only TS is): {st}");
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn services_live_clocktime_change_refuses() {
+    let repo = temp_dir();
+    let pf = lighting_project(&repo, json!({"ClockTime": 12}));
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    let s = connected_with(&r, &["serviceProps"]);
+    let mut place = template_lighting();
+    post(&r, "/gate/push", json!({"project": pf}));
+    assert_eq!(place.apply(&r, &s), 3);
+    wait_for(|| dry_plan(&r, &pf) == json!([]));
+
+    // a person tunes ClockTime in Studio; the project didn't change it: their value stays
+    place.live.get_mut("Lighting").unwrap().insert("ClockTime".into(), lit("ClockTime", json!(9)));
+    place.report(&r, &s);
+    wait_for(|| dry_plan(&r, &pf) == json!([]));
+    // the project changes it too: Lighting refused, nothing written; the code still goes
+    lighting_project(&repo, json!({"ClockTime": 18}));
+    std::fs::write(repo.join("out/A.luau"), "return 'a2'\n").unwrap();
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf}));
+    assert_eq!(v["refused"][0]["path"], "Lighting", "{v}");
+    assert!(v["refused"][0]["reason"].as_str().unwrap().contains("ClockTime edited in Studio and changed in the project (gate push --force sets the project's)"), "{v}");
+    assert_eq!(place.apply(&r, &s), 1);
+    assert_eq!(place.live["Lighting"]["ClockTime"], lit("ClockTime", json!(9)));
+    assert_eq!(place.place.scripts["ReplicatedStorage.TS.A"].0, "return 'a2'\n");
+    // --force sets the project's
+    let (_, v) = post(&r, "/gate/push", json!({"project": pf, "force": true}));
+    assert_eq!(v["refused"], json!([]), "{v}");
+    assert_eq!(place.apply(&r, &s), 1);
+    assert_eq!(place.live["Lighting"]["ClockTime"], lit("ClockTime", json!(18)));
+    wait_for(|| dry_plan(&r, &pf) == json!([]));
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn services_wait_for_a_plugin_with_service_props() {
+    let repo = temp_dir();
+    let pf = lighting_project(&repo, json!({"ClockTime": 12}));
+    let r = start_with(None, 100, Some(repo.join("default.project.json")));
+    // an older plugin: no `serviceProps` in begin
+    let s = connected_with(&r, &["test", "world", "worldLand", "regen"]);
+    let mut place = template_lighting();
+    let (code, v) = post(&r, "/gate/push", json!({"project": pf}));
+    assert_eq!(code, 200, "{v}");
+    let skipped = v["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{v}");
+    assert!(skipped[0].as_str().unwrap().starts_with("Lighting ($properties: the Gate plugin in this Studio is older than this gate; run gate plugin install"), "{v}");
+    assert_eq!(v["refused"], json!([]), "{v}");
+    assert_eq!(place.apply(&r, &s), 2, "the code goes, Lighting isn't touched"); // dir TS, create A
+    assert_eq!(place.live["Lighting"]["ClockTime"], lit("ClockTime", json!(14.5)));
+    let _ = std::fs::remove_dir_all(&repo);
 }

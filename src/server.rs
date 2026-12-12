@@ -209,9 +209,9 @@
 //!   additions.
 //! - `GateProps`, the attributes it lists and the tags in its `Tags` are gate's own: they don't
 //!   count as `extras` or `foreign`, and don't stop a swap or an adopt.
-//! - Push reports gain `skipped`: project files gate didn't deliver and services whose
-//!   `$properties` it didn't (`Lighting ($properties)`). Since protocol 11 model files and
-//!   `.csv` are delivered.
+//! - Push reports gain `skipped`: project files gate didn't deliver (and, until feature
+//!   `serviceProps` below, services whose `$properties` it didn't). Since protocol 11 model files
+//!   and `.csv` are delivered.
 //!
 //! Protocol 9 adds Layer 3 of the landed record (design `world.md` section 8, provenance):
 //! - `scripts` entries gain `land`: the script's `GateLand` attribute (`<repoId>:<sha>` of the
@@ -313,6 +313,18 @@
 //!   generated part at all). `GET /gate/push?id=N` reads it (`kind:
 //!   "regen"`). Regen jobs never show as a push. Generated content is derived (`tree::DERIVED`),
 //!   so this never shows in world diffs.
+//!
+//! Owned service values (world W6 path A; no protocol bump: additive, a feature flag):
+//! - `$properties`/`$attributes` on a service node of the project (`Lighting.ClockTime`) are
+//!   delivered by the same per-key `props` op, on the service itself (`path: ["Lighting"]`),
+//!   in pushes and lands alike. A property key with no base yet goes with `expect {"t":"any"}`
+//!   (a service's properties always hold something; the project names the key, so it takes it
+//!   over); attributes and tags keep `new`.
+//! - `begin` gains `"serviceProps"` in `features`. A target whose plugin lacks it gets no
+//!   service op: each such service is listed in `skipped` as `Name ($properties: <what to do>)`.
+//! - Scripts posts gain `services: [{name, class, props?}]`: every service carrying `GateProps`
+//!   (its report as on a folder), and once with no `props` when the stamp went. Never in
+//!   `folders` (older serves refuse a one-link folder chain); older serves ignore the field.
 
 use crate::deliver::{self, Objects, Op, PushOpts, Refusal};
 use crate::layout::{FolderMsg, Id, Place, ScriptMsg};
@@ -956,6 +968,8 @@ struct PushSnapshot {
     landed: u64,
     /// The place's record attributes (for naming who landed what).
     attrs: BTreeMap<String, String>,
+    /// What the target's plugin said it can do (`serviceProps`: service `$properties`).
+    features: Vec<String>,
 }
 
 fn refuse(code: u16, msg: impl Into<String>) -> (u16, Value) {
@@ -1190,6 +1204,23 @@ struct Loaded {
     prov: Option<deliver::Provenance>,
 }
 
+/// Plugin feature for owned service values (`$properties`/`$attributes` on a service node).
+pub const SERVICE_PROPS_FEATURE: &str = "serviceProps";
+
+/// A plugin without [`SERVICE_PROPS_FEATURE`] neither reports a service's `GateProps` nor keeps
+/// it out of its folders, so its service values aren't planned: each such service is listed in
+/// `skipped` with what to do, and the rest of the push goes on.
+fn hold_service_props(desired: &mut crate::project::Desired, features: &[String]) {
+    if features.iter().any(|f| f == SERVICE_PROPS_FEATURE) {
+        return;
+    }
+    for name in std::mem::take(&mut desired.services).into_keys() {
+        desired.skipped.push(PathBuf::from(format!(
+            "{name} ($properties: the Gate plugin in this Studio is older than this gate; run gate plugin install and restart that Studio, then push again)"
+        )));
+    }
+}
+
 /// Loads the project for a push. Runs git (a land's provenance), so never call it with the
 /// Gate lock held.
 fn load_push(snap: &PushSnapshot, target: &Route, land: Option<&LandPush>) -> Result<Loaded, (u16, Value)> {
@@ -1197,6 +1228,7 @@ fn load_push(snap: &PushSnapshot, target: &Route, land: Option<&LandPush>) -> Re
         return Err(refuse(400, "a land goes into the real place, never a copy"));
     }
     let mut desired = crate::project::load(&target.project).map_err(|e| refuse(400, e))?;
+    hold_service_props(&mut desired, &snap.features);
     if target.test {
         crate::testrun::prepare(&mut desired).map_err(|e| refuse(400, e))?;
     }
@@ -1617,6 +1649,9 @@ struct Scripts {
     removed: Vec<Id>,
     #[serde(default)]
     folders: Vec<FolderMsg>,
+    /// Services carrying (or no longer carrying) `GateProps` (plugin feature `serviceProps`).
+    #[serde(default)]
+    services: Vec<crate::layout::ServiceMsg>,
     #[serde(default)]
     claims: Option<Vec<Value>>,
     #[serde(default)]
@@ -2236,6 +2271,9 @@ impl Gate {
                 errors.push(e);
             }
         }
+        for svc in m.services {
+            s.place.upsert_service(svc);
+        }
         let count = s.place.scripts.len();
         let mut first_upload = false;
         let edited = touched && s.initial_done;
@@ -2485,6 +2523,7 @@ impl Gate {
             place: s.place.clone(),
             landed: self.landed.get(target).copied().unwrap_or(0),
             attrs: s.gate_attrs.clone(),
+            features: s.features.clone(),
         })
     }
 
@@ -3587,7 +3626,7 @@ mod model_read_tests {
         let t = Target::Copy("c".into());
         g.sessions.insert(t.clone(), session(&t, "s1"));
         assert_eq!(g.copy_job("c"), None);
-        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new() };
+        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new(), features: vec![] };
         let job = g.queue_model_read(&snap, &[vec!["ReplicatedStorage".to_string(), "A".to_string()]]).unwrap();
         let why = g.copy_job("c").expect("a job in flight in copy c");
         assert!(why.contains(&format!(" {job} is still running in it")) && why.contains("gate copy refresh c again"), "{why}");
@@ -3642,7 +3681,7 @@ mod model_read_tests {
         let mut g = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
         let t = Target::Place(7);
         g.sessions.insert(t.clone(), session(&t, "s1"));
-        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new() };
+        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new(), features: vec![] };
         let p = |n: &str| vec!["ReplicatedStorage".to_string(), n.to_string()];
         let paths = vec![p("A"), p("B")];
         let first = g.queue_model_read(&snap, &paths).unwrap();
