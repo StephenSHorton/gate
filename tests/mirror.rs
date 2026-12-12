@@ -2045,22 +2045,27 @@ fn world_mirror_reads_every_unit_once_per_session_in_batches() {
 fn world_mirror_two_repos_in_one_place_both_mirror() {
     let (dir, served) = world_project(9, true);
     let r = start_served(None, 100, vec![served]);
-    let (shelf, dock) = (unit_bytes("Shelf", "Sign"), unit_bytes("Dock", "Bollard"));
+    let (shelf, dock, crane) = (unit_bytes("Shelf", "Sign"), unit_bytes("Dock", "Bollard"), unit_bytes("Crane", "Hook"));
+    // the crane's land was an older gate's: its stamp doesn't say what the unit settled to
+    let mut b: Value = serde_json::from_str(&landed_record("b1", &[("dock", "Workspace.Harbor.Dock", "an older land's fingerprint"), ("crane", "Workspace.Crane", "another")])).unwrap();
+    b["world"]["mirror"] = json!({"dock": {"fp": "an older land's ", "settled": "what it settled to"}});
     let attrs = json!({
         "GateLanded_repoa": landed_record("a1", &[("shelf", "Workspace.Shelf", &stamp_fp(&shelf))]),
-        "GateLanded_repob": landed_record("b1", &[("dock", "Workspace.Harbor.Dock", "an older land's fingerprint")]),
+        "GateLanded_repob": b.to_string(),
     });
     let (s, answer) = begin_world(&r, 9, MIRROR_FEATURES, &attrs);
-    assert_eq!(answer["worldMirror"]["units"].as_array().unwrap().len(), 2, "{answer}");
+    assert_eq!(answer["worldMirror"]["units"].as_array().unwrap().len(), 3, "{answer}");
     let out = next_job(&r, &s);
-    assert_eq!(out["world"]["units"].as_array().unwrap().len(), 2, "one read for both repos' units: {out}");
+    assert_eq!(out["world"]["units"].as_array().unwrap().len(), 3, "one read for both repos' units: {out}");
     // a person changed the dock since its land; the shelf is as landed
-    answer_read(&r, &s, &out, &[("shelf", &shelf, "fa"), ("dock", &dock, "fperson")]);
+    answer_read(&r, &s, &out, &[("shelf", &shelf, "fa"), ("dock", &dock, "fperson"), ("crane", &crane, "fcrane")]);
     wait_for(|| count(&r) == "3");
     assert_eq!(blob_at(&r, "studio/9", "world/units/shelf.rbxm"), shelf);
     assert_eq!(blob_at(&r, "studio/9", "world/units/dock.rbxm"), dock);
     let log = git(&r, &["log", "-2", "--format=%B%x00", "studio/9"]);
-    assert!(log.contains("Gate-Land: repoa a1") && log.contains("Gate-Live-Changed: dock") && !log.contains("Gate-Land: repob"), "{log}");
+    // the crane's first read may be only Studio's own order: nobody is named for it
+    assert!(log.contains("1 unit changed live, 1 as first read") && log.contains("Gate-Live-Changed: dock\n"), "{log}");
+    assert!(log.contains("Gate-Land: repoa a1") && !log.contains("Gate-Land: repob"), "{log}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

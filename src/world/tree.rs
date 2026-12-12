@@ -336,10 +336,14 @@ impl Tree {
         self.digest(true, false)
     }
 
-    /// The [`fingerprint`](Tree::fingerprint) without the engine's [`CACHES`]: what a land's stamp
-    /// keeps of the settled unit (`Stamp::settled`), so the world mirror knows it again.
+    /// The [`fingerprint`](Tree::fingerprint) without the engine's [`CACHES`] and without the order
+    /// of siblings (Studio lists a Team Create place's children in another order after it is
+    /// opened again): what a land's stamp keeps of the settled unit (`Stamp::settled`), so the
+    /// world mirror knows it again.
     pub fn content_fp(&self) -> String {
-        self.digest(false, false)
+        let mut blocks: Vec<String> = self.blocks(false, false).into_iter().map(|(_, b)| b).collect();
+        blocks.sort();
+        self.hash_blocks(blocks, false)
     }
 
     /// The same unit without gate's marks (`GateUnit`, `GateId`s): to compare one gate never
@@ -383,42 +387,74 @@ impl Tree {
             })
     }
 
-    /// The hash behind [`fingerprint`](Tree::fingerprint), with or without the [`CACHES`]. With
-    /// `settle`, a [`SETTLED_CFRAMES`] property holding a CFrame is in it by its name only, for
-    /// [`same_content_settled`](Tree::same_content_settled) to compare its value with tolerance.
-    fn digest(&self, caches: bool, settle: bool) -> String {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        let mut line = |s: String| {
-            h.update(s.as_bytes());
-            h.update(b"\n");
+    /// [`same_content_settled`](Tree::same_content_settled), siblings in another order being the
+    /// same too. Siblings alike but for a settled CFrame and without a `GateId` pair in the order
+    /// they come.
+    pub fn same_content_any_order(&self, other: &Tree) -> bool {
+        let sorted = |t: &Tree| {
+            let mut b = t.blocks(false, true);
+            b.sort_by(|x, y| (&x.1, x.0).cmp(&(&y.1, y.0)));
+            b
         };
+        let (a, b) = (sorted(self), sorted(other));
+        a.len() == b.len() && self.opaque_lines(false) == other.opaque_lines(false) && a.iter().zip(&b).all(|(x, y)| x.1 == y.1 && self.settled_alike(&self.nodes[x.0], other, &other.nodes[y.0]))
+    }
+
+    /// Whether every settled CFrame of `a` is `b`'s, a hair aside.
+    fn settled_alike(&self, a: &Node, other: &Tree, b: &Node) -> bool {
+        a.props.iter().filter(|(k, _)| SETTLED_CFRAMES.contains(&k.as_str())).all(|(k, v)| same_value_settled(k, Some(v), self, b.props.get(k), other))
+    }
+
+    /// Each node outside derived subtrees in words, with its parent's id: what
+    /// [`content_fp`](Tree::content_fp) and [`digest`](Tree::digest) hash (`settle` as there).
+    fn blocks(&self, caches: bool, settle: bool) -> Vec<(usize, String)> {
+        let parent = |n: &Node| n.parent.and_then(|p| self.nodes[p].gid.clone());
+        (0..self.nodes.len()).filter(|i| !self.nodes[*i].derived).map(|i| (i, format!("in {:?}\n{}", parent(&self.nodes[i]), self.node_lines(i, caches, settle)))).collect()
+    }
+
+    fn node_lines(&self, i: usize, caches: bool, settle: bool) -> String {
+        use std::fmt::Write;
+        let n = &self.nodes[i];
         let value = |v: &Variant| match v {
             Variant::Ref(r) => format!("ref {:?}", self.ref_key(r)),
             other => format!("{other:?}"),
         };
-        for (i, n) in self.nodes.iter().enumerate() {
-            if n.derived {
+        let mut out = format!("node {:?} {:?} {:?}\n", self.path(i), n.class, n.gid);
+        for (k, v) in n.props.iter().filter(|(k, _)| caches || !is_cache(k)) {
+            if settle && SETTLED_CFRAMES.contains(&k.as_str()) && matches!(v, Variant::CFrame(_) | Variant::OptionalCFrame(Some(_))) {
+                let _ = writeln!(out, "p {k:?} settled");
                 continue;
             }
-            line(format!("node {:?} {:?} {:?}", self.path(i), n.class, n.gid));
-            for (k, v) in n.props.iter().filter(|(k, _)| caches || !is_cache(k)) {
-                if settle && SETTLED_CFRAMES.contains(&k.as_str()) && matches!(v, Variant::CFrame(_) | Variant::OptionalCFrame(Some(_))) {
-                    line(format!("p {k:?} settled"));
-                    continue;
-                }
-                line(format!("p {k:?} {}", value(v)));
-            }
-            for (k, v) in &n.attrs {
-                line(format!("a {k:?} {}", value(v)));
-            }
-            line(format!("t {:?}", n.tags));
+            let _ = writeln!(out, "p {k:?} {}", value(v));
         }
+        for (k, v) in &n.attrs {
+            let _ = writeln!(out, "a {k:?} {}", value(v));
+        }
+        let _ = writeln!(out, "t {:?}", n.tags);
+        out
+    }
+
+    /// The properties rbx_dom can't decode, by class.
+    fn opaque_lines(&self, caches: bool) -> String {
         let outside: BTreeSet<&str> = self.nodes.iter().filter(|n| !n.derived).map(|n| n.class.as_str()).collect();
-        for o in self.opaque.iter().filter(|o| outside.contains(o.class.as_str()) && (caches || !is_cache(&o.prop))) {
-            line(format!("o {:?} {:?} {} {}", o.class, o.prop, o.ty, o.sha));
+        self.opaque.iter().filter(|o| outside.contains(o.class.as_str()) && (caches || !is_cache(&o.prop))).map(|o| format!("o {:?} {:?} {} {}\n", o.class, o.prop, o.ty, o.sha)).collect()
+    }
+
+    fn hash_blocks(&self, blocks: impl IntoIterator<Item = String>, caches: bool) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for b in blocks {
+            h.update(b.as_bytes());
         }
+        h.update(self.opaque_lines(caches).as_bytes());
         super::rbxm::hex(&h.finalize())
+    }
+
+    /// The hash behind [`fingerprint`](Tree::fingerprint), with or without the [`CACHES`]. With
+    /// `settle`, a [`SETTLED_CFRAMES`] property holding a CFrame is in it by its name only, for
+    /// [`same_content_settled`](Tree::same_content_settled) to compare its value with tolerance.
+    fn digest(&self, caches: bool, settle: bool) -> String {
+        self.hash_blocks((0..self.nodes.len()).filter(|i| !self.nodes[*i].derived).map(|i| self.node_lines(i, caches, settle)), caches)
     }
 
     /// `Root.Child.Grandchild` (names from the root down).

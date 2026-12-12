@@ -36,7 +36,9 @@
 //! event. Anything else is a person's edit: committed with `Gate-Live-Changed:` and a
 //! `live-changed` line in serve's event log (gate stays Hearth-free: whoever wants a card watches
 //! the branch). A land that merged over a person's edit this branch doesn't have yet
-//! ([`kept_edit`]) gets both.
+//! ([`kept_edit`]) gets both. The first read of a unit an older gate landed, with no file on the
+//! branch, that isn't byte for byte what it stamped, is committed with neither
+//! ([`knows_lands`]): it may be only Studio's order of siblings.
 
 use super::tree::Tree;
 use serde_json::Value;
@@ -114,11 +116,18 @@ pub fn lease_held(attrs: &BTreeMap<String, String>, now: f64) -> bool {
 
 /// The stamps that say `read` is what a land left in the place for `unit`: as it wrote it
 /// (`Stamp::fp`), or as Studio settled that a moment later (`Stamp::settled`: an assembly CFrame
-/// moves a hair, a cache is filled in). Gate's own write, but for the live edits a merge kept
+/// moves a hair, a cache is filled in, siblings come in another order). Gate's own write, but for the live edits a merge kept
 /// ([`kept_edit`]).
 pub fn landed_as<'a>(unit: &'a MirrorUnit, read: &Tree) -> Vec<&'a LandStamp> {
     let (fp, content) = (read.fingerprint(), read.content_fp());
     unit.stamps.iter().filter(|s| s.fp == fp || s.settled.as_ref() == Some(&content)).collect()
+}
+
+/// Whether a read that matches none of `unit`'s stamps is surely somebody's edit even when the
+/// branch has no file to compare with: every stamp says what it settled to. One from a land before
+/// gate 1.8.0 doesn't, so the first read of such a unit may be only Studio's own order or settling.
+pub fn knows_lands(unit: &MirrorUnit) -> bool {
+    unit.stamps.iter().all(|s| s.settled.is_some())
 }
 
 /// Whether going from the branch's file (`old`; none yet) to `new`, which a land wrote, brings in
@@ -139,9 +148,10 @@ pub fn kept_edit(live: &[String], old: Option<&[u8]>, new: &[u8]) -> bool {
 }
 
 /// Whether the branch's file `old` already holds the unit `new` reads as: the same bytes, or only
-/// what Studio itself moved (a settled CFrame, its caches) differs, which is nobody's edit.
+/// what Studio itself moved (a settled CFrame, its caches, the order of siblings after the place
+/// was opened again) differs, which is nobody's edit.
 pub fn same(old: &[u8], new: &[u8]) -> bool {
-    old == new || matches!((Tree::read(old), Tree::read(new)), (Ok(a), Ok(b)) if a.same_content_settled(&b))
+    old == new || matches!((Tree::read(old), Tree::read(new)), (Ok(a), Ok(b)) if a.same_content_any_order(&b))
 }
 
 /// The unit's file in the mirror repo.
@@ -179,11 +189,17 @@ pub fn change_lines(id: &str, old: Option<&[u8]>, new: &[u8], max: usize) -> Vec
 
 /// A mirror commit's message: a person's edits (`land` empty), or what a land wrote (`land`: the
 /// stamps that match, `<repoId> <sha>` each). `edited`: the units of it that bring in a person's
-/// edit (all of them without a land).
+/// edit; none of them and no land: units read for the first time ([`knows_lands`]).
 pub fn message(place_label: &str, place_id: u64, units: &[String], edited: &[String], land: &[String], lines: &[String]) -> String {
-    let n = units.len();
-    let s = if n == 1 { "" } else { "s" };
-    let mut msg = if land.is_empty() { format!("World: {n} unit{s} changed live in {place_label}\n\n") } else { format!("World: {n} unit{s} as gate land wrote them in {place_label}\n\n") };
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let (n, e) = (units.len(), edited.len());
+    let what = match (land.is_empty(), e) {
+        (false, _) => format!("{n} unit{} as gate land wrote them", plural(n)),
+        (true, 0) => format!("{n} unit{} as first read", plural(n)),
+        (true, e) if e < n => format!("{e} unit{} changed live, {} as first read", plural(e), n - e),
+        (true, _) => format!("{n} unit{} changed live", plural(n)),
+    };
+    let mut msg = format!("World: {what} in {place_label}\n\n");
     for l in lines {
         msg.push_str(l);
         msg.push('\n');
@@ -255,6 +271,30 @@ mod tests {
         assert!(!kept_edit(&live, Some(&kept), &later) && !kept_edit(&[], Some(&before), &kept));
     }
 
+    /// W4aSign from Test Gate as landed, and as Studio listed it once the place was opened again
+    /// (2026-12-12, live): the same two parts in another order, nobody's edit.
+    #[test]
+    fn siblings_in_another_order_are_no_edit() {
+        let (landed, reopened) = (include_bytes!("../../tests/fixtures/world/mirror/sign-landed.rbxm"), include_bytes!("../../tests/fixtures/world/mirror/sign-reopened.rbxm"));
+        let (l, r) = (Tree::read(landed).unwrap(), Tree::read(reopened).unwrap());
+        assert_eq!(l.fingerprint(), "7c55fcf3e8622df797da4f4668acb64d376c8cd226cc09f75597ea7e16af5331", "what gate 1.6.0 stamped: fingerprints in records must stay readable");
+        assert_ne!(l.fingerprint(), r.fingerprint());
+        assert_eq!(l.content_fp(), r.content_fp());
+        assert!(!l.same_content_settled(&r) && same(landed, reopened) && same(reopened, landed));
+        let unit = |settled| MirrorUnit { id: "sign".into(), path: "Workspace.W4aSign".into(), stamps: vec![LandStamp { repo: "one".into(), fp: l.fingerprint(), settled, live: vec![], sha: "s".into() }] };
+        let (new, old) = (unit(Some(l.content_fp())), unit(None));
+        assert_eq!((landed_as(&new, &r).len(), knows_lands(&new)), (1, true));
+        assert_eq!((landed_as(&old, &r).len(), knows_lands(&old)), (0, false));
+        // a part that changed, or went under another parent, still is one
+        let last = r.nodes.len() - 1;
+        let (mut moved, mut faded) = (r.clone(), r.clone());
+        moved.nodes[last].parent = Some(last - 1);
+        faded.nodes[last].props.insert("Transparency".into(), rbx_dom_weak::types::Variant::Float32(0.5));
+        for t in [moved, faded] {
+            assert!(!t.same_content_any_order(&l) && t.content_fp() != l.content_fp());
+        }
+    }
+
     /// A part a person added by hand (no GateId, or one a pull gave it) and a land kept: their
     /// later edits to it are theirs, though the stamp only names the part itself.
     #[test]
@@ -320,6 +360,10 @@ mod tests {
         let m = message("Shared (1)", 1, &["shelf".into()], &["shelf".into()], &[], &["M world/units/shelf.rbxm".into()]);
         assert!(m.starts_with("World: 1 unit changed live in Shared (1)") && m.contains("Gate-Live-Changed: shelf") && !m.contains("Gate-Land"), "{m}");
         let m = message("Shared (1)", 1, &["a".into(), "b".into()], &[], &["one s1".into()], &[]);
+        let first = message("Shared (1)", 1, &["a".into()], &[], &[], &[]);
+        let both = message("Shared (1)", 1, &["a".into(), "b".into()], &["b".into()], &[], &[]);
+        assert!(both.starts_with("World: 1 unit changed live, 1 as first read in Shared (1)") && both.contains("Gate-Live-Changed: b\n"), "{both}");
+        assert!(first.starts_with("World: 1 unit as first read in Shared (1)") && !first.contains("Gate-Land") && !first.contains("Live-Changed"), "{first}");
         assert!(m.starts_with("World: 2 units as gate land wrote them") && m.contains("Gate-Land: one s1") && !m.contains("Live-Changed"), "{m}");
     }
 }

@@ -645,6 +645,8 @@ struct MirrorRow {
     kept: Vec<String>,
     /// The stamps it matches (`<repoId> <sha>`): the lands that wrote it.
     by: Vec<String>,
+    /// Matching none is surely an edit, even with no file on the branch yet (`knows_lands`).
+    sure: bool,
 }
 
 /// A world mirror read serve queued itself (W9): the units it reads and the place's record
@@ -2365,7 +2367,7 @@ impl Gate {
                 LiveUnit::Found(f) => {
                     let by = crate::world::mirror::landed_as(u, &f.tree);
                     let kept = by.iter().flat_map(|b| b.live.iter().cloned()).collect();
-                    let row = MirrorRow { id: u.id.clone(), bytes: f.bytes, fp: f.tree.fingerprint(), kept, by: by.iter().map(|b| format!("{} {}", b.repo, b.sha)).collect() };
+                    let row = MirrorRow { id: u.id.clone(), bytes: f.bytes, fp: f.tree.fingerprint(), kept, by: by.iter().map(|b| format!("{} {}", b.repo, b.sha)).collect(), sure: crate::world::mirror::knows_lands(u) };
                     if by.is_empty() { &mut live } else { &mut land }.push(row);
                 }
                 LiveUnit::Missing { why, .. } => {
@@ -2421,12 +2423,13 @@ impl Gate {
         // would find the file already there and never commit the edit)
         let mut before: Vec<(String, Option<Vec<u8>>)> = vec![];
         let result = mirror.ensure_branch(&branch).and_then(|_| {
-            for MirrorRow { id, bytes, kept, by, .. } in &group {
+            for MirrorRow { id, bytes, kept, by, sure, .. } in &group {
                 let old = mirror.world_file(id);
                 if old.as_deref().is_some_and(|o| crate::world::mirror::same(o, bytes)) {
                     continue;
                 }
-                if !land || crate::world::mirror::kept_edit(kept, old.as_deref(), bytes) {
+                let theirs = if land { crate::world::mirror::kept_edit(kept, old.as_deref(), bytes) } else { *sure || old.is_some() };
+                if theirs {
                     edited.push(id.clone());
                 }
                 lines.extend(crate::world::mirror::change_lines(id, old.as_deref(), bytes, 40));
@@ -2450,7 +2453,7 @@ impl Gate {
                     let e = st.world.entry(id.clone()).or_default();
                     e.fp = Some(fp.clone());
                     e.why = None;
-                    e.state = if !changed.contains(id) { "same" } else if !edited.contains(id) { "landed" } else { "mirrored" }.into();
+                    e.state = if !changed.contains(id) { "same" } else if land && !edited.contains(id) { "landed" } else { "mirrored" }.into();
                     if let (Some(sha), true) = (&done, changed.contains(id)) {
                         e.commits += 1;
                         e.last_commit = Some(sha.clone());
@@ -2465,6 +2468,10 @@ impl Gate {
                     // (and the commit's Gate-Live-Changed trailer); whoever wants a card watches
                     if land {
                         self.events().info(format!("mirror {short}: world units as gate land wrote them in {label}: {}", changed.join(", ")));
+                    }
+                    let first: Vec<&str> = if land { vec![] } else { changed.iter().filter(|c| !edited.contains(c)).map(String::as_str).collect() };
+                    if !first.is_empty() {
+                        self.events().info(format!("mirror {short}: world units read for the first time in {label}: {}", first.join(", ")));
                     }
                     if !edited.is_empty() {
                         self.events().info(format!("live-changed {label}: {} (mirror {short})", edited.join(", ")));
