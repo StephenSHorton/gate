@@ -482,7 +482,7 @@ Roadmap D19 (a). Tested with fakes; the run-mode half ran in a real hidden Studi
 **S6 result** (hidden copy of Test Gate, then a one-shot test place):
 - `ExecuteRunModeAsync` from edit, `GetTestArgs` and `EndTest` work in a copy as in a test place. Sources changed and modules made in run mode are gone from edit afterwards.
 - Jest loads modules with `loadstring(module.Source)`, so a RuntimeLib patched in run mode before Jest starts is what it loads.
-- `loadstring` is off in a copy of an ordinary place, for plugins too, and `LoadStringEnabled` isn't scriptable. Hence `gate copy new --tests`: `rbxl::set_load_string` edits that one property in the copy's file, the registry entry carries `tests: true`, `gate copy refresh` keeps it. Opt-in, since it makes the copy differ from its place.
+- `loadstring` is off in a copy of an ordinary place, for plugins too, and `LoadStringEnabled` isn't scriptable. Hence `gate copy new --tests`: `rbxl::set_load_string` edits that one property in the copy's file, the registry entry carries `tests: true`, `gate copy refresh` keeps it. In a real hidden copy made that way `loadstring` ran in edit and in run mode. Opt-in, since it makes the copy differ from its place.
 - The overlay below, run in a real run-mode DataModel stripped of Jest, specs and the patch, gave the same 38 passing tests on Test Gate's project as plain `gate test` (529 modules fetched, applied and run in about 1 s).
 
 **How** (`src/copytest.rs`; no protocol bump, plugin feature `copyTest`):
