@@ -20,6 +20,9 @@ pub struct Mirror {
     restage: AtomicBool,
     /// The textconv driver is set in the repo's config (once per serve, at the first world write).
     textconv_set: AtomicBool,
+    /// World unit files written since the last commit (repo paths): the next commit stages
+    /// exactly these under `world/`.
+    world_written: Mutex<BTreeSet<String>>,
 }
 
 #[cfg(test)]
@@ -35,9 +38,10 @@ fn spawned() {
 #[cfg(not(test))]
 fn spawned() {}
 
-/// Files gate owns in the mirror. Anything else in the repository is left alone. `world/` holds
-/// the world mirror's unit files (`crate::world::mirror`); `write_plan` never touches it.
-const OWNED: [&str; 5] = ["src", "gate-tree.json", "gate-place.json", ".gitattributes", "world"];
+/// Files gate owns in the mirror. Anything else in the repository is left alone. In `world/` only
+/// the unit files the world mirror itself wrote are gate's ([`Mirror::write_world`],
+/// `crate::world::mirror`): a commit stages those and no other file there.
+const OWNED: [&str; 4] = ["src", "gate-tree.json", "gate-place.json", ".gitattributes"];
 
 /// The `.gitattributes` line that diffs the world mirror's unit files in words (as a project's
 /// own `world/` does, `crate::world::files::World::ensure_git`).
@@ -45,7 +49,7 @@ const WORLD_ATTRIBUTES: &str = "world/**/*.rbxm -text diff=gate-world -merge";
 
 impl Mirror {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), identity: Mutex::new(None), restage: AtomicBool::new(true), textconv_set: AtomicBool::new(false) }
+        Self { dir: dir.into(), identity: Mutex::new(None), restage: AtomicBool::new(true), textconv_set: AtomicBool::new(false), world_written: Mutex::default() }
     }
 
     fn run(&self, args: &[&str]) -> Result<(bool, String), String> {
@@ -173,7 +177,10 @@ impl Mirror {
         }
         let mut args = vec!["status", "--porcelain", "--"];
         args.extend(OWNED);
+        args.push("world");
+        // (a person's own untracked files under world/ stay where they are)
         let dirty = self.git(&args)?;
+        let dirty = dirty.lines().filter(|l| !l.starts_with("?? world/")).collect::<Vec<_>>().join("\n");
         if !dirty.is_empty() {
             return Err(format!("the mirror has uncommitted changes, so it can't switch to {branch}:\n{dirty}"));
         }
@@ -190,6 +197,9 @@ impl Mirror {
             }
             None => {
                 self.git(&["checkout", "-q", "--orphan", branch])?;
+                // the other place's unit files go from disk too (they are committed there);
+                // write_plan cleans src/ itself
+                self.git(&["rm", "-r", "-q", "-f", "--ignore-unmatch", "--", "world"])?;
                 self.git(&["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", "."])?;
             }
         }
@@ -256,6 +266,7 @@ impl Mirror {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
             }
+            self.world_written.lock().unwrap_or_else(|e| e.into_inner()).insert(rel.clone());
             fs::write(&path, bytes).map_err(|e| format!("write {rel}: {e}"))?;
         }
         Ok(())
@@ -313,26 +324,37 @@ impl Mirror {
         if self.restage.load(Ordering::Relaxed) {
             self.git(&["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", "src"])?;
         }
-        if !present.is_empty() {
+        let world: Vec<String> = self.world_written.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        // (one a failed commit took back is gone from disk, and maybe still staged)
+        let (here, gone): (Vec<&str>, Vec<&str>) = world.iter().map(String::as_str).partition(|p| self.dir.join(p).exists());
+        if !gone.is_empty() {
+            let mut rm = vec!["rm", "-q", "--cached", "--ignore-unmatch", "--"];
+            rm.extend(&gone);
+            self.git(&rm)?;
+        }
+        if !present.is_empty() || !here.is_empty() {
             let mut add = vec!["add", "-A", "--"];
             add.extend(&present);
+            add.extend(&here);
             self.git(&add)?;
         }
         self.restage.store(false, Ordering::Relaxed);
         // One diff answers both "anything to commit?" and "anyone else's work staged?".
         let staged = self.git(&["diff", "--cached", "--name-only"])?;
-        let owned = |p: &str| OWNED.iter().any(|o| p == *o || p.starts_with(&format!("{o}/")));
+        let owned = |p: &str| OWNED.iter().any(|o| p == *o || p.starts_with(&format!("{o}/"))) || world.iter().any(|w| w == p);
         let foreign: Vec<&str> = staged.lines().filter(|p| !owned(p)).collect();
         if !foreign.is_empty() {
             // Someone else's staged work would ride along in gate's commit: refuse, and unstage
             // gate's own files again so the person's next commit doesn't take them along.
             let mut reset = vec!["reset", "-q", "--"];
             reset.extend(OWNED);
+            reset.extend(world.iter().map(String::as_str));
             let _ = self.run(&reset);
             self.restage.store(true, Ordering::Relaxed);
             return Err(format!("the mirror has other staged changes; commit or unstage them: {}", foreign.join(", ")));
         }
         if staged.is_empty() {
+            self.world_written.lock().unwrap_or_else(|e| e.into_inner()).clear();
             return Ok(None);
         }
         let mut args: Vec<&str> = vec![];
@@ -367,6 +389,7 @@ impl Mirror {
             *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Err(format!("git commit: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
+        self.world_written.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let id = match self.head_id_from_files() {
             Some(id) => id[..7].to_string(),
             None => self.git(&["rev-parse", "--short", "HEAD"])?,
@@ -530,6 +553,35 @@ mod tests {
         let attrs = fs::read_to_string(dir.join(".gitattributes")).unwrap();
         assert!(attrs.contains(WORLD_ATTRIBUTES) && attrs.contains("* -text"), "{attrs}");
         assert!(m.git(&["config", "--get", "diff.gate-world.textconv"]).unwrap().contains("world textconv"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// No main or master (the usual mirror gate made itself): another place's branch starts with
+    /// nothing of the first one's world, and a person's own file under world/ is never taken.
+    #[test]
+    fn a_new_places_branch_takes_no_other_places_world_files() {
+        let dir = scratch("world-two");
+        let m = Mirror::new(&dir);
+        m.ensure_repo().unwrap();
+        step(&m, &[("src/A.luau", "a")]);
+        m.write_world(&[("shelf".into(), b"one".to_vec())]).unwrap();
+        assert!(m.commit("world").unwrap().is_some());
+        fs::write(dir.join("world/mine.txt"), "x").unwrap();
+        m.ensure_branch("studio/2").unwrap();
+        m.write_plan(&plan(&[("src/B.luau", "b")]), "{}\n").unwrap();
+        assert!(m.commit("two").unwrap().is_some());
+        assert_eq!(m.git(&["ls-tree", "-r", "--name-only", "studio/2", "--", "world"]).unwrap(), "");
+        assert!(m.world_file("shelf").is_none() && dir.join("world/mine.txt").exists());
+        // back on the first place's branch its unit is there again
+        m.ensure_branch("studio/1").unwrap();
+        assert_eq!(m.world_file("shelf").as_deref(), Some(&b"one"[..]));
+        // a commit that failed takes its file back: the next commit goes through without it
+        m.write_world(&[("crane".into(), b"two".to_vec())]).unwrap();
+        m.git(&["add", "--", "world/units/crane.rbxm"]).unwrap();
+        m.restore_world_file("crane", None);
+        m.write_plan(&plan(&[("src/A.luau", "a2")]), "{}\n").unwrap();
+        assert!(m.commit("change").unwrap().is_some());
+        assert_eq!(m.git(&["ls-files", "world"]).unwrap(), "world/units/shelf.rbxm");
         let _ = fs::remove_dir_all(&dir);
     }
 }
