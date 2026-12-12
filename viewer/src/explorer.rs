@@ -20,6 +20,9 @@ use crate::scene::{Approximation, Bounds, Scene, SceneRefs};
 /// `Node::parent` of the file's roots.
 const NO_PARENT: u32 = u32::MAX;
 
+/// See [`Objects::place`].
+type Place = Vec<(String, usize)>;
+
 #[derive(Debug, Clone, Copy)]
 struct Node {
     id: Ref,
@@ -130,20 +133,24 @@ impl Objects {
         None
     }
 
-    /// The same instance in the file read again: by name at every level, and by which one of
-    /// that name.
-    fn same_in(&self, node: u32, to: &Objects) -> Option<u32> {
-        let mut steps: Vec<u32> = self.ancestors(node).collect();
+    /// Where a node is, to find it in the file read again: at every level its name, and which
+    /// one of that name.
+    fn place(&self, node: u32) -> Place {
+        let mut steps: Place = std::iter::once(node)
+            .chain(self.ancestors(node))
+            .filter_map(|s| {
+                let name = &self.instance(s)?.name;
+                let parent = Some(self.nodes[s as usize].parent).filter(|p| *p != NO_PARENT);
+                let nth = self.children(parent).take_while(|c| *c < s).filter(|c| self.instance(*c).is_some_and(|i| i.name == *name)).count();
+                Some((name.clone(), nth))
+            })
+            .collect();
         steps.reverse();
-        steps.push(node);
-        let mut at = None;
-        for s in steps {
-            let name = &self.instance(s)?.name;
-            let parent = Some(self.nodes[s as usize].parent).filter(|p| *p != NO_PARENT);
-            let nth = self.children(parent).take_while(|c| *c < s).filter(|c| self.instance(*c).is_some_and(|i| i.name == *name)).count();
-            at = Some(to.children(at).filter(|c| to.instance(*c).is_some_and(|i| i.name == *name)).nth(nth)?);
-        }
-        at
+        steps
+    }
+
+    fn at_place(&self, place: &Place) -> Option<u32> {
+        place.iter().try_fold(None, |at, (name, nth)| self.children(at).filter(|c| self.instance(*c).is_some_and(|i| i.name == *name)).nth(*nth).map(Some))?
     }
 
     /// The box around what is drawn of a node: the part's own, else around every part in it.
@@ -182,6 +189,14 @@ struct Selection {
     corners: Option<[Vec3; 8]>,
 }
 
+/// See [`Explorer::keep`].
+#[derive(Debug)]
+pub struct Kept {
+    open: Vec<Place>,
+    selected: Option<Place>,
+    query: String,
+}
+
 /// One window's explorer.
 #[derive(Debug, Clone, Default)]
 pub struct Explorer {
@@ -215,16 +230,23 @@ impl Explorer {
         Explorer { open, stale: true, ..Default::default() }
     }
 
-    /// The explorer for the file read again: open rows, search and selection stay.
-    pub fn reloaded(&self, old: &Objects, new: &Objects, scene: &Scene) -> Explorer {
-        let mut ex = Explorer { open: vec![Open::No; new.len()], query: self.query.clone(), stale: true, ..Default::default() };
-        for (i, _) in self.open.iter().enumerate().filter(|(_, s)| **s != Open::No) {
-            if let Some(n) = old.same_in(i as u32, new) {
-                ex.open[n as usize] = Open::All;
-            }
+    /// What to carry over to the file read again. Holds nothing of `o`, which can go before
+    /// the file is loaded: a big place is in memory once.
+    pub fn keep(&self, o: &Objects) -> Kept {
+        Kept {
+            open: (0u32..).zip(&self.open).filter(|(_, s)| **s != Open::No).map(|(n, _)| o.place(n)).collect(),
+            selected: self.selected.as_ref().map(|s| o.place(s.node)),
+            query: self.query.clone(),
         }
-        let node = self.selected.as_ref().and_then(|s| old.same_in(s.node, new));
-        ex.select(new, scene, node);
+    }
+
+    /// The explorer for the file read again: open rows, search and selection stay.
+    pub fn reloaded(kept: Kept, o: &Objects, scene: &Scene) -> Explorer {
+        let mut ex = Explorer { open: vec![Open::No; o.len()], query: kept.query, stale: true, ..Default::default() };
+        for n in kept.open.iter().filter_map(|p| o.at_place(p)) {
+            ex.open[n as usize] = Open::All;
+        }
+        ex.select(o, scene, kept.selected.and_then(|p| o.at_place(&p)));
         ex
     }
 
@@ -632,10 +654,10 @@ pub(crate) mod tests {
         let mut roots = harbor();
         roots.insert(0, InstanceBuilder::new("Folder").with_name("New"));
         let (new, scene) = opened(roots);
-        let mut after = ex.reloaded(&old, &new, &scene);
+        let mut after = Explorer::reloaded(ex.keep(&old), &new, &scene);
         assert_eq!(rows(&mut after, &new), ["New", "Harbor", "Crane", "Hook", "Hook", "Hook", "Dock.Base", "Spin"]);
         assert_eq!(after.selected.as_ref().map(|s| s.node), Some(5), "the third Hook still");
         let (gone, scene) = opened(vec![InstanceBuilder::new("Folder").with_name("New")]);
-        assert!(ex.reloaded(&old, &gone, &scene).details().is_none());
+        assert!(Explorer::reloaded(ex.keep(&old), &gone, &scene).details().is_none());
     }
 }

@@ -778,10 +778,11 @@ impl App {
             Action::Reload => {
                 if let Some((file, select)) = &self.source {
                     let had = self.content.scene.is_some();
-                    let old = std::mem::replace(&mut self.content, load_content(file, select.as_deref()));
                     let before = std::mem::take(&mut self.ui.explorer);
+                    let kept = self.content.objects.take().map(|o| before.keep(&o));
+                    self.content = load_content(file, select.as_deref());
                     if let (Some(o), Some(scene)) = (&self.content.objects, &self.content.scene) {
-                        self.ui.explorer = old.objects.as_ref().map_or_else(|| Explorer::new(o), |was| before.reloaded(was, o, scene));
+                        self.ui.explorer = kept.map_or_else(|| Explorer::new(o), |k| Explorer::reloaded(k, o, scene));
                     }
                     if let Some(l) = self.live.as_mut() {
                         l.gs = self.content.scene.as_ref().map(|s| l.renderer.upload(&l.device, s));
