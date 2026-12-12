@@ -1414,12 +1414,13 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
             None => return json!({"unit": id, "found": false}),
         }
     } else if kind == "apply" {
+        let Some(root) = root else { unreachable!("a missing root took the branch above") };
         if p.no_pivot && u["merge"] != true && shared {
             return json!({"unit": id, "error": "gate land lands whole units or merges"});
         }
         // as the plugin: the whole unit as gate read it, or nothing
         if let Some(fp) = u["expectFp"].as_str() {
-            if fingerprint(&serialize(&p.dom, root.unwrap())) != fp {
+            if fingerprint(&serialize(&p.dom, root)) != fp {
                 return json!({"unit": id, "error": "changed since gate read it"});
             }
         }
@@ -1430,7 +1431,7 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         let all = u["ops"].as_array().unwrap();
         let (late, first): (Vec<usize>, Vec<usize>) = (0..all.len()).partition(|&i| all[i]["afterRefs"] == true);
         let ops: Vec<Value> = first.iter().map(|&i| all[i].clone()).collect();
-        let res = p.apply_ops(root.unwrap(), &ops, file.as_ref(), shared);
+        let res = p.apply_ops(root, &ops, file.as_ref(), shared);
         let mut results = vec![json!({"ok": false, "late": true, "reason": "held until the references were pointed, and not run"}); all.len()];
         for (n, &i) in first.iter().enumerate() {
             results[i] = res[n].clone();
@@ -1438,7 +1439,7 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         r["results"] = json!(results);
         st.late = late;
         if shared {
-            let now = serialize(&p.dom, root.unwrap());
+            let now = serialize(&p.dom, root);
             p.written.insert(id.to_string(), now.clone());
             drop(p);
             upload(base, session, job, &format!("{id}~written"), &now);

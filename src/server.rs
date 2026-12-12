@@ -3537,6 +3537,7 @@ impl Gate {
                 outgoing: BTreeMap::new(),
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
+                mirror: None,
             })),
             regen: None,
             refused: vec![],
