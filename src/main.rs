@@ -456,6 +456,26 @@ enum WorldCmd {
         #[command(flatten)]
         common: WorldCommon,
     },
+    /// Upload the meshes and images made in your copy (an EditableMesh or EditableImage in a
+    /// MeshContent, TextureContent, ... under the units) as Roblox assets owned by the
+    /// experience's owner, swap the asset ids in (a MeshPart stays the same instance), pull the
+    /// units and record the uploads in world/assets.json. The owner: --group/--user, else the
+    /// project file's "gate": {"assetCreator": {"group": <id>}} (or {"user": <id>}), else the
+    /// place's owner as Roblox reports it to your sign-in. Copies only; gate land refuses units
+    /// that still hold such content.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Assets {
+        /// Unit ids; none: every declared unit.
+        units: Vec<String>,
+        /// Upload as this group (a group-owned experience: every member's Studio can load them).
+        #[arg(long, conflicts_with = "user")]
+        group: Option<u64>,
+        /// Upload as this user (Studio must be signed in as them).
+        #[arg(long)]
+        user: Option<u64>,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
     /// Resolve a git conflict on a unit file (`git merge` left world/units/<id>.rbxm unmerged):
     /// takes base, ours and theirs from git, puts ours into your copy, applies what theirs
     /// changed per property (each a compare-and-swap), pulls Studio's bytes and git-adds the
@@ -1067,6 +1087,14 @@ fn world(cmd: WorldCmd) {
             (cli::pull(&ctx(common), units, from.is_some()), common.json)
         }
         WorldCmd::Push { units, dry_run, force, common } => (cli::push(&ctx(common), units, *dry_run, *force), common.json),
+        WorldCmd::Assets { units, group, user, common } => {
+            let creator = group.map(gate::world::assets::Creator::Group).or(user.map(gate::world::assets::Creator::User));
+            let lookup = |place: u64| -> Result<gate::world::assets::Creator, String> {
+                let (ep, cred) = try_credential()?;
+                gate::place::owner(&ep, &cred, place)
+            };
+            (cli::assets(&ctx(common), units, creator, &lookup), common.json)
+        }
         WorldCmd::Adopt { unit, shared, place, wait, common } => {
             if !*shared {
                 finish_err(common.json, 1, "gate world adopt takes --shared (it adopts a unit in the shared place); in your copy, gate world add <path> adopts what is there");
@@ -2999,6 +3027,18 @@ fn whoami(json_mode: bool) {
         }
     }
     std::process::exit(code);
+}
+
+/// [`credential`] without exiting: the error says how to get one.
+fn try_credential() -> Result<(gate::auth::Endpoints, gate::auth::Credential), String> {
+    let dir = gate::auth::gate_dir().ok_or("can't find your home folder (USERPROFILE/HOME isn't set)")?;
+    let store = gate::auth::SystemStore::new(&dir);
+    let ep = gate::auth::Endpoints::default();
+    let auth = gate::auth::Auth { ep: ep.clone(), store: &store, secret: gate::auth::client_secret(&env_var, config_text(&dir).as_deref()) };
+    let cred_reader = gate::auth::read_key_credential;
+    let warn = |m: &str| eprintln!("gate: {m}");
+    let cred = gate::auth::resolve(&auth, &key_lookup(&dir, &env_var, &cred_reader), &warn)?;
+    Ok((ep, cred))
 }
 
 /// The credential downloads use (sign-in, else API key), or exit 1 saying how to get one.
