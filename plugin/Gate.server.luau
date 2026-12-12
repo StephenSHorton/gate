@@ -1051,7 +1051,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen" }
+	body.features = { "test", "world", "worldLand", "regen", "modelOpen" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -1528,6 +1528,33 @@ local function modelStampText(blob: any, fp: string): string
 	return HttpService:JSONEncode({ blob = tostring(blob), fp = fp })
 end
 
+-- Why a model at `root` may not be replaced or deleted now: a script in it (or the root itself)
+-- is open in an editor, whose document can hold text .Source and the serialization don't show
+-- yet (design 4.6, like put/del/swap; plugin feature `modelOpen`). Doesn't yield. Only this
+-- Studio's editors are seen.
+function Models.openInside(root: Instance): string?
+	local function open(s: Instance): boolean
+		if not isScript(s) then
+			return false
+		end
+		local okDoc, doc = pcall(ScriptEditorService.FindScriptDocument, ScriptEditorService, s)
+		return okDoc and doc ~= nil
+	end
+	local found = if open(root) then root else nil
+	if not found then
+		for _, d in root:GetDescendants() do
+			if open(d) then
+				found = d
+				break
+			end
+		end
+	end
+	if not found then
+		return nil
+	end
+	return found:GetFullName() .. " is open in an editor in Studio; close it there, then push again"
+end
+
 -- `model` (design 4.6): the file's one root replaces what is at op.path whole, as a compare-and-
 -- swap of the old root's settled serialization (op.expect.fp), or lands where nothing is
 -- (op.expect null). Returns nil and {fp} or {warning} on success, else why.
@@ -1584,6 +1611,11 @@ function Models.model(op: any): (string?, any?)
 			new:Destroy()
 			return "changed in Studio since gate read it; push again"
 		end
+		local open = Models.openInside(old :: Instance)
+		if open then
+			new:Destroy()
+			return open
+		end
 	end
 	local okAdd, addErr = pcall(function()
 		new.Parent = parent
@@ -1631,6 +1663,10 @@ function Models.modelDel(op: any): string?
 	-- no yield from here to the delete
 	if inst.Parent ~= parent or inst:GetAttribute(MODEL) ~= raw or type(op.expect) ~= "table" or fingerprint(bytes) ~= op.expect.fp then
 		return "edited in Studio since gate read it; left in place"
+	end
+	local open = Models.openInside(inst)
+	if open then
+		return open
 	end
 	inst:Destroy()
 	return nil
