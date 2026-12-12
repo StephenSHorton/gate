@@ -4,7 +4,9 @@
 //! The CLI does the thinking (reads files, diffs, plans); serve queues a world job for the
 //! copy's plugin and moves bytes; the plugin finds units, sets ids, applies ops and serializes.
 //! Every command works in the worktree's copy: world edits reach the shared place only through
-//! `gate land`, which lands owned units (W4a, `super::land`).
+//! `gate land`, which lands owned units (W4a, `super::land`). The exceptions read the shared
+//! place under the land lease: `gate world adopt <unit> --shared` ([`adopt_shared`]) and
+//! `gate world pull <unit> --from shared` ([`pull_shared`], ids for hand-added parts only).
 
 use super::diff::{changes, plan};
 use super::files::{id_from_path, overlapping, split_path, valid_unit_id, OutRef, UnitDecl, World};
@@ -42,9 +44,10 @@ pub struct Ctx {
 /// How long to wait for a busy copy, and for its plugin to finish a job.
 const BUSY_WAIT: Duration = Duration::from_secs(120);
 const JOB_WAIT: Duration = Duration::from_secs(180);
-/// Units above these sizes freeze a Studio noticeably when serialized (design 3.2).
-pub(crate) const WARN_INSTANCES: usize = 5000;
-pub(crate) const WARN_BYTES: usize = 4 * 1024 * 1024;
+/// Units above these sizes freeze a Studio noticeably when serialized (design 3.2): the one
+/// freeze budget, [`super::live::BUDGET`].
+pub(crate) const WARN_INSTANCES: usize = super::live::BUDGET.instances;
+pub(crate) const WARN_BYTES: usize = super::live::BUDGET.bytes;
 
 // ---------------------------------------------------------------------------------------------
 // talking to serve
@@ -135,6 +138,9 @@ fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
         }
         if code == 400 && msg.contains("works in copies only") && body.get("place").is_some() {
             return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't land world units: stop it and start gate serve again with this gate")));
+        }
+        if code == 400 && msg.contains("nothing pulls from the shared place") {
+            return Err(refused(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't pull from the shared place: stop it and start gate serve again with this gate (then gate plugin install, and restart Studio)")));
         }
         if code == 400 && msg.contains("terrain jobs run only in copies") && body.get("place").is_some() {
             return Err(refused(format!(
@@ -696,10 +702,8 @@ fn units_text(verb: &str, units: &[Value], warnings: &[String]) -> String {
 }
 
 /// `gate world pull [unit...]`: serialize units in the copy into `world/units/<id>.rbxm`.
-pub fn pull(ctx: &Ctx, ids: &[String], from_shared: bool) -> Out {
-    if from_shared {
-        return Out::err(1, "gate world pull --from shared isn't built yet: a person's live edit in the shared place stays there (gate land merges around it), and reaches git when someone builds it into the unit in a copy (gate world pull there) and commits. `gate world adopt <unit> --shared` takes over a whole unit that no land put there");
-    }
+/// (`--from shared` is [`pull_shared`], which `main` runs under the land lease.)
+pub fn pull(ctx: &Ctx, ids: &[String]) -> Out {
     let run = || -> Result<Out, String> {
         let (world, mut decls) = world_of(ctx)?;
         let p = pick_both(&world, &decls, ids)?;
@@ -726,6 +730,77 @@ pub fn pull(ctx: &Ctx, ids: &[String], from_shared: bool) -> Out {
         Ok(Out { code, v, text })
     };
     run().unwrap_or_else(|e| Out::err(1, e))
+}
+
+/// Why `gate world pull --from shared` can't start in this worktree: `ids` must name units (no
+/// terrain, at least one), and the world folder must hold nothing uncommitted (the pull writes
+/// there for review). Checked before the land lease is taken. `Err((exit code, words))`.
+pub fn pull_shared_check(ctx: &Ctx, ids: &[String]) -> Result<(), (i32, String)> {
+    if ids.is_empty() {
+        return Err((1, "gate world pull --from shared takes the unit ids to pull (it serializes each in a person's Studio): name them, e.g. gate world pull shelf --from shared".into()));
+    }
+    if let Some(t) = ids.iter().find(|i| super::terrain::selector(i).is_some() && !declares(&ctx.project, i)) {
+        return Err((1, format!("{t}: terrain doesn't pull from the shared place; with the person's yes, gate world adopt {t} --shared takes the shared place's boxes into git")));
+    }
+    let (world, decls) = world_of(ctx).map_err(|e| (1, e))?;
+    pick(&decls, ids).map_err(|e| (1, e))?;
+    world_dirty(&world).map_err(|e| (1, e))?.map_or(Ok(()), |d| {
+        Err((2, format!("{} has uncommitted changes, and the pull would mix the shared place's bytes into them: commit or stash them first, then pull again
+{d}", world.dir.display())))
+    })
+}
+
+/// What `git status` lists under the world folder, `None` when it is clean.
+fn world_dirty(world: &World) -> Result<Option<String>, String> {
+    let dirty = crate::land::git(&world.dir, &["status", "--porcelain", "--", "."])?;
+    Ok((!dirty.trim().is_empty()).then(|| dirty.trim_end().to_string()))
+}
+
+/// `gate world pull <unit...> --from shared`, the world half (`main` holds the land lease
+/// `lease` = `{name, landId}`, checked [`pull_shared_check`] first, and gives the lease back):
+/// the shared place's live units into the worktree's files and sidecars. The plugin gives
+/// id-less instances (a person's hand-added parts) ids in the shared place first, by ordinal
+/// inheritance from the worktree's file (design 3.2), in one recording, only while `lease` is
+/// the lease the place holds; a unit holding a duplicated `GateId` is refused whole and nothing
+/// is set. Never moves the landed record or commits (roadmap D15): the files stay for review.
+/// Returns the units (as `pull`'s JSON) and warnings.
+pub fn pull_shared(ctx: &Ctx, place: u64, ids: &[String], lease: Value) -> Result<(Vec<Value>, Vec<String>), String> {
+    let (world, mut decls) = world_of(ctx)?;
+    let picked = pick(&decls, ids)?;
+    let (code, mut warnings) = match crate::project::load(&world.project) {
+        Ok(d) => (Some(d), vec![]),
+        Err(e) => (None, vec![format!("the project didn't read ({e}), so scripts in units weren't checked against the code it delivers; fix it and pull again")]),
+    };
+    let target = json!({"place": place, "shared": true, "kind": "pull", "gate": env!("CARGO_PKG_VERSION"), "lease": lease});
+    // keep_order false: the file takes live's child order too, so it equals live byte for byte
+    let (mut units, w) = pull_from(ctx.port, &target, &format!("place {place}"), &world, &mut decls, &picked, false, false, code.as_ref())?;
+    warnings.extend(w);
+    for u in units.iter_mut() {
+        let id = u["id"].as_str().unwrap_or("").to_string();
+        let declared = picked.iter().find(|d| d.id == id).map(|d| d.path.clone()).unwrap_or_default();
+        if let Some(now) = decls.iter().find(|d| d.id == id).map(|d| d.path.clone()).filter(|p| *p != declared) {
+            // units.json keeps the landed path: the land's stamp is for that one
+            warnings.push(format!("{id}: the shared place holds it at {now}, not at {declared} as units.json says; units.json keeps {declared} (a land puts it back there unless you change units.json)"));
+        }
+        if u["state"] == "pulled" {
+            warnings.push(format!("{id}'s file is now what the shared place holds; push it into your copy (gate world push {id} --force) before building on it there"));
+        }
+    }
+    if units.iter().any(|u| u["state"] == "pulled") {
+        warnings.push("nothing was committed: review the pulled files (git diff -- world) and commit them; the next gate land from main then finds nothing to do for these units".into());
+    }
+    warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
+    Ok((units, warnings))
+}
+
+/// Text for `pull --from shared`.
+pub fn pull_shared_text(units: &[Value], warnings: &[String]) -> String {
+    units_text("pull", units, warnings)
+}
+
+/// The exit code of a pull's units (1 a failure, 2 refused or missing, else 0).
+pub fn pull_exit(units: &[Value]) -> i32 {
+    exit_of(units)
 }
 
 /// `gate world adopt <unit> --shared`, the world half: marks the unit in the shared place (by its

@@ -1222,7 +1222,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -2290,6 +2290,20 @@ local function leaseHolder(text: string?, now: number): string?
 	return if type(lease.landId) == "string" then lease.landId else ""
 end
 
+-- Why a write into the real place under the land lease may not go on: `lease` ({name, landId})
+-- isn't the land lease the place holds now. Nil when it is. Never yields. (`gate world pull
+-- --from shared` sets ids only under it; terrain has its own words, TerrainBoxes.leaseLost.)
+local function landLeaseLost(lease: any): string?
+	local name = if type(lease) == "table" then lease.name else nil
+	if type(name) ~= "string" or string.sub(name, 1, 14) ~= "GateLandLease_" or type(lease.landId) ~= "string" or lease.landId == "" then
+		return "a pull from the shared place writes ids only under the land lease, and this job names none: run gate world pull <unit> --from shared"
+	end
+	if leaseHolder(attrText(name), serverNow()) ~= lease.landId then
+		return "the land lease isn't this pull's any more (it ran out, or a land took it), so no ids were set: pull again"
+	end
+	return nil
+end
+
 -- One record op (`gate land`, see src/record.rs). Never yields. Returns ok and the answer.
 local function applyRecordOp(op: any, now: number): (boolean, { [string]: any })
 	local function check(name: any): boolean
@@ -2613,6 +2627,24 @@ local function scan(root: Instance): ({ any }, { Instance })
 	end
 	visit(root, -1)
 	return nodes, insts
+end
+
+-- How many instances serializing `root` writes: every archivable one under archivable parents,
+-- derived subtrees included (they serialize too; the freeze budget counts them, as Rust's Tree
+-- does). Never yields.
+local function countSerialized(root: Instance): number
+	local n = 0
+	local function visit(i: Instance)
+		if not i.Archivable then
+			return
+		end
+		n += 1
+		for _, c in i:GetChildren() do
+			visit(c)
+		end
+	end
+	visit(root)
+	return n
 end
 
 -- `i` and its descendants, derived subtrees left out (as `scan` and src/world/tree.rs do: a
@@ -3731,7 +3763,18 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		return r
 	end
 	local pulls = kind == "pull" or kind == "adopt"
-	local root, why = findUnit(u, pulls)
+	-- a pull marks an unmarked instance at the path only in a copy: in the shared place that is
+	-- adopt's job (with the person's yes)
+	local root, why
+	if shared and kind == "read" and st.live and u.byPath == true then
+		-- a live read of a subtree that needn't be a unit (copy refresh --paths): never marked
+		root, why = resolveUnitPath(tostring(u.path))
+	else
+		root, why = findUnit(u, kind == "adopt" or (kind == "pull" and not shared))
+	end
+	if shared and kind == "pull" and not root and why and string.find(why, "isn't marked as unit", 1, true) then
+		why = "the instance at " .. tostring(u.path) .. " isn't marked as unit " .. tostring(u.id) .. " in the shared place: no land put it there. With the person's yes, gate world adopt " .. tostring(u.id) .. " --shared takes it over"
+	end
 	if kind == "apply" and (u.insertUnit or u.whole) then
 		local ours = download(forSession, job, u.id)
 		if u.insertUnit then
@@ -3797,6 +3840,18 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 		local ok, code, v = request("POST", "world/ids", { session = forSession, job = job, unit = u.id, nodes = nodes, path = pathOf(root :: Instance) })
 		if not ok or type(v) ~= "table" then
 			error("gate serve didn't give ids (" .. tostring(code) .. "): " .. tostring(if type(v) == "table" then v.error else v), 0)
+		end
+		local sharedPull = shared and kind == "pull"
+		if sharedPull and #(v.set or {}) > 0 then
+			-- ids go into everyone's place: only under the land lease, checked with no yield
+			-- before the writes; and nothing of a unit the pull refuses (duplicates, code)
+			local lost = landLeaseLost(st.lease)
+			if lost then
+				error(lost, 0)
+			end
+			if #(v.refused or {}) > 0 then
+				v.set = {}
+			end
 		end
 		for _, pair in v.set or {} do
 			insts[pair[1] + 1]:SetAttribute(GATE_ID, pair[2])
@@ -3948,15 +4003,39 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		st.refs.walk = st.refs.walk or RefWalk.open(forSession)
 		r.inbound = inboundRefs(root, u.inbound, st.refs.walk, forSession)
 	end
+	-- a live read (src/world/live.rs): over the budget's instance count it isn't serialized
+	-- at all (the freeze is the cost), over its bytes it isn't uploaded
+	local budget = if type(st.live) == "table" and type(st.live.budget) == "table" then st.live.budget else nil
 	if shared then
 		-- what this plugin can do that an older one can't (src/world/land.rs PIVOT_FEATURE)
 		r.features = { "pivot", "order" }
 		-- the outside references the place holds now: a land stamps them, and the next one
 		-- compares (they serialize as nil, so the fingerprint can't see a person re-point one)
+		if budget and type(budget.instances) == "number" then
+			local n = countSerialized(root)
+			if n > budget.instances then
+				r.found = true
+				r.path = pathOf(root)
+				r.overBudget = { instances = n, limit = budget.instances }
+				return
+			end
+		end
 		local _, insts = scan(root)
 		r.refs = outsideRefs(root, insts)
+		if st.live then
+			-- the joints sidecar too (a pull's first half reads them already)
+			local warnings = if type(r.warnings) == "table" then r.warnings else {}
+			r.joints = outsideJoints(root, insts, warnings)
+			r.warnings = warnings
+		end
 	end
 	local b = serializeSettled(root)
+	if budget and type(budget.bytes) == "number" and buffer.len(b) > budget.bytes then
+		r.found = true
+		r.path = pathOf(root)
+		r.overBudget = { bytes = buffer.len(b), limit = budget.bytes }
+		return
+	end
 	upload(forSession, job, u.id, b)
 	local fp = fingerprint(b)
 	r.found = true
@@ -4722,8 +4801,8 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	if shared then
 		if IS_COPY or game.PlaceId == 0 then
 			refusal = "gate land's world jobs run only in the real place, never in a copy"
-		elseif w.kind ~= "read" and w.kind ~= "apply" and w.kind ~= "adopt" then
-			refusal = "gate land only reads, adopts and lands units in the real place"
+		elseif w.kind ~= "read" and w.kind ~= "apply" and w.kind ~= "adopt" and w.kind ~= "pull" then
+			refusal = "in the real place gate only reads, adopts, pulls and lands units"
 		end
 	elseif not IS_COPY or string.match(COPY_ID, "^test%-") or game.PlaceId ~= 0 then
 		refusal = "world jobs run only in an agent's copy"
@@ -4763,7 +4842,9 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 		local states = {}
 		-- every unit written first ...
 		for k, u in units do
-			local st = { refs = refs }
+			-- `live`: a live read's options (src/world/live.rs); `lease`: the land lease a shared
+			-- pull holds
+			local st = { refs = refs, live = if shared and type(w.live) == "table" then w.live else nil, lease = w.lease }
 			states[k] = st
 			local ok, r
 			if shared and kind == "apply" and not (u.insertUnit or u.whole or u.refsOnly or u.merge or u.pivotMerge) then
@@ -4831,7 +4912,7 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 		if kind == "read" then
 			body()
 		else
-			recorded(if shared then "Gate land world" else "Gate world " .. kind, body)
+			recorded(if shared and kind == "pull" then "Gate world pull from shared" elseif shared then "Gate land world" else "Gate world " .. kind, body)
 		end
 	end)
 	RefWalk.close(refs.walk)

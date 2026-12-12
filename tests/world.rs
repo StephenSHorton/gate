@@ -1262,16 +1262,29 @@ struct JobCx<'a> {
     kind: &'a str,
     place: &'a Mutex<Place>,
     shared: bool,
+    /// A live read's options (`live`, src/world/live.rs), shared reads only.
+    live: Option<&'a Value>,
+    /// The shared place's attributes and the job's `lease`: a shared pull sets ids only while
+    /// the lease is the place's.
+    attrs: Option<&'a Attrs>,
+    lease: &'a Value,
 }
 
 fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
-    let JobCx { base, session, job, kind, place, shared } = *cx;
+    let JobCx { base, session, job, kind, place, shared, .. } = *cx;
     let id = u["id"].as_str().unwrap();
     let path = u["path"].as_str().unwrap();
     let mut p = place.lock().unwrap();
     let marked = p.unit_root(id);
     let mut r = json!({"unit": id});
     let mut root = marked.first().copied();
+    if shared && kind == "read" && cx.live.is_some() && u["byPath"] == true {
+        // as the plugin: a live read of any subtree, marked or not, never marked by it
+        root = resolve_path(&p.dom, path);
+        if root.is_none() {
+            return json!({"unit": id, "found": false});
+        }
+    }
     if kind == "apply" && u["refsOnly"] == true {
         match root {
             Some(at) => {
@@ -1318,8 +1331,9 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
             }
         }
     } else if root.is_none() {
-        // adopt the instance at the path on a pull
+        // adopt the instance at the path on a pull (in a copy) or an adopt
         match resolve_path(&p.dom, path) {
+            Some(_) if shared && kind == "pull" => return json!({"unit": id, "found": false, "why": format!("the instance at {path} isn't marked as unit {id} in the shared place: no land put it there. With the person's yes, gate world adopt {id} --shared takes it over")}),
             Some(at) if kind == "pull" || kind == "adopt" => {
                 set_attr(&mut p.dom, at, "GateUnit", Some(Variant::String(id.into())));
                 let mut t = tags_of(&p.dom, at);
@@ -1381,6 +1395,15 @@ fn world_unit(cx: &JobCx, u: &Value, st: &mut UnitState) -> Value {
         let (code, v) = post(base, "/gate/world/ids", json!({"session": session, "job": job, "unit": id, "nodes": nodes, "path": root_path}));
         assert_eq!(code, 200, "{v}");
         p = place.lock().unwrap();
+                if shared && kind == "pull" && !v["set"].as_array().unwrap().is_empty() {
+            // as the plugin: ids only under the land lease the job names, none for a refused unit
+            let a = cx.attrs.expect("a shared pull in a copy").lock().unwrap();
+            let held: Value = a.get(cx.lease["name"].as_str().unwrap_or("")).and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
+            if held["landId"].is_null() || held["landId"] != cx.lease["landId"] {
+                return json!({"unit": id, "error": "the land lease isn't this pull's any more (it ran out, or a land took it), so no ids were set: pull again"});
+            }
+            assert!(v["refused"].as_array().unwrap().is_empty(), "serve gave ids for a unit it refused: {v}");
+        }
         for pair in v["set"].as_array().unwrap() {
             let r = all[pair[0].as_u64().unwrap() as usize];
             set_attr(&mut p.dom, r, "GateId", Some(Variant::String(pair[1].as_str().unwrap().into())));
@@ -1445,7 +1468,7 @@ fn point(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
 
 /// As the plugin: the second half (serialization, stamp).
 fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
-    let JobCx { base, session, job, kind, place, shared } = *cx;
+    let JobCx { base, session, job, kind, place, shared, .. } = *cx;
     let id = u["id"].as_str().unwrap();
     let root = st.root.unwrap();
     let mut p = place.lock().unwrap();
@@ -1461,11 +1484,24 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
         *r = json!({"unit": id, "error": "uploading unit failed", "written": true});
         return;
     }
+    let budget = cx.live.map(|l| &l["budget"]).filter(|b| b.is_object());
     if shared {
         if !p.no_pivot {
             r["features"] = if p.no_order { json!(["pivot"]) } else { json!(["pivot", "order"]) };
         }
+        // as the plugin: over the budget's instance count a live read doesn't serialize
+        // (every instance that serializes, derived subtrees too)
+        let n = subtree(&p.dom, root).len() as u64;
+        if let Some(limit) = budget.and_then(|b| b["instances"].as_u64()).filter(|l| n > *l) {
+            r["found"] = json!(true);
+            r["path"] = json!(path_of(&p.dom, root));
+            r["overBudget"] = json!({"instances": n, "limit": limit});
+            return;
+        }
         r["refs"] = json!(outside_refs(&p.dom, root));
+        if cx.live.is_some() {
+            r["joints"] = json!(outside_joints(&p.dom, root));
+        }
     }
     let bytes = serialize(&p.dom, root);
     let fp = fingerprint(&bytes);
@@ -1506,7 +1542,8 @@ fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place
     }
     let units = w["units"].as_array().unwrap();
     let mut states: Vec<UnitState> = units.iter().map(|_| UnitState::default()).collect();
-    let cx = JobCx { base, session, job, kind, place, shared };
+    let live = w.get("live").filter(|l| shared && l.is_object());
+    let cx = JobCx { base, session, job, kind, place, shared, live, attrs, lease: &w["lease"] };
     let mut results: Vec<Value> = units.iter().zip(states.iter_mut()).map(|(u, st)| world_unit(&cx, u, st)).collect();
     // (the plugin waits the settle here, and again after held removals: the fake's Studio does
     // what it does at once, in `apply_ops`)
@@ -2283,10 +2320,12 @@ fn world_jobs_go_only_into_copies_with_a_world_plugin() {
     let (code, v, _) = cli(&r, &wt, &["world", "push"]);
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("gate plugin install"), "{v}");
-    // --from shared isn't built (W4 notes)
+    // --from shared names its units (it serializes in a person's Studio), and --from is copy|shared
     let (code, v, _) = cli(&r, &wt, &["world", "pull", "--from", "shared"]);
     assert_eq!(code, 1, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("isn't built"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("takes the unit ids"), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "--from", "elsewhere"]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("\"copy\" or \"shared\""), "{v}");
     // outside any copy's worktree, the error says how to get a copy
     let (code, v, _) = cli(&r, &home, &["world", "push", "--project", &project.to_string_lossy()]);
     assert_eq!(code, 1, "{v}");
@@ -2547,7 +2586,7 @@ fn build_shelf(p: &mut Place, generator: Ref) {
     p.dom.insert(model, part("Sign", [0.0, 4.0, 0.0], [200, 0, 0]));
 }
 
-const SHARED_FEATURES: &[&str] = &["test", "world", "worldLand", "regen", "terrain", "terrainLand", "terrainMerge"];
+const SHARED_FEATURES: &[&str] = &["test", "world", "worldLand", "regen", "terrain", "terrainLand", "terrainMerge", "liveRead", "pullShared"];
 
 /// The shared place's Studio on `r`'s serve (place 1, a Roblox user, a plugin that lands).
 fn connect_place(r: &Running, attrs: &Attrs, machine: &str) -> String {
@@ -6941,4 +6980,229 @@ fn terrain_next_land_leaves_kept_live_voxels() {
     // takes it (that is how the person's paint gets into git), not "nothing to adopt"
     let (code, v, _) = w.adopt(&["terrain:0_0_0"]);
     assert_eq!((code, tbox(&v, "0_0_0")["state"].as_str()), (0, Some("adopted")), "{v}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// pull --from shared (R6, roadmap D15) and the live read under it (`gate::world::live`)
+
+/// The owned shelf landed into a shared place (place 1) whose plugin pulls and reads live.
+/// (Fields drop in order: the fake plugins stop before serve does, as locals would.)
+struct Landed {
+    _ps: Plugin,
+    _pa: Plugin,
+    repo: PathBuf,
+    r: Running,
+    shared: Arc<Mutex<Place>>,
+    attrs: Attrs,
+    _copy: Arc<Mutex<Place>>,
+}
+
+fn landed_shelf(name: &str, features: &[&str]) -> Landed {
+    let home = temp_home(name);
+    let (repo, r, copy, pa) = owned_shelf(&home);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let ps = Plugin::shared(&r.base, &connect_place_with(&r, &attrs, "PC-A", features), shared.clone(), attrs.clone());
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
+    Landed { repo, r, shared, attrs, _copy: copy, _pa: pa, _ps: ps }
+}
+
+impl Landed {
+    fn pull(&self, args: &[&str]) -> (i32, Value, String) {
+        let mut a = vec!["world", "pull"];
+        a.extend(args);
+        a.extend(["--from", "shared"]);
+        cli_env(&self.r, &self.repo, &a, &[("GATE_MACHINE", "PC-A")])
+    }
+
+    fn file(&self) -> Vec<u8> {
+        std::fs::read(self.repo.join("world/units/shelf.rbxm")).unwrap()
+    }
+
+    /// The record attribute's text as it stands, and whether any lease is held.
+    fn record_text(&self) -> (String, bool) {
+        let a = self.attrs.lock().unwrap();
+        let rec = a.iter().find(|(k, _)| k.starts_with("GateLanded_")).map(|(_, v)| v.clone()).unwrap_or_default();
+        (rec, a.keys().any(|k| k.starts_with("GateLandLease_")))
+    }
+}
+
+#[test]
+fn world_pull_shared_live_edit_byte_equal() {
+    let l = landed_shelf("pull-shared-edit", SHARED_FEATURES);
+    let head = git(&l.repo, &["rev-parse", "HEAD"]);
+    let (rec, _) = l.record_text();
+    // a person recolours the sign in the shared Studio
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let (code, v, text) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v} {text}");
+    assert!(units(&v)[0]["changes"].to_string().contains("Color"), "the change against the branch's file isn't listed: {v}");
+    assert_eq!(l.file(), l.shared.lock().unwrap().unit_bytes("shelf"), "the file isn't the shared place's bytes");
+    // the sidecars are what the place holds: the generator reference
+    let refs = std::fs::read_to_string(l.repo.join("world/units/shelf.refs.json")).unwrap();
+    assert!(refs.contains("ReplicatedStorage.Generators.Shelf"), "{refs}");
+    // never stamped, never committed, the lease given back
+    assert_eq!(l.record_text(), (rec, false), "the pull moved the record or kept the lease");
+    assert_eq!(git(&l.repo, &["rev-parse", "HEAD"]), head, "the pull committed");
+    assert!(git(&l.repo, &["status", "--porcelain"]).contains("world/units/shelf.rbxm"), "the pulled file isn't left for review");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("gate world push shelf --force") && w.contains("nothing was committed"), "{v}");
+    // pulling again: nothing new
+    git(&l.repo, &["commit", "-qam", "pulled"]);
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+    assert!(!v["warnings"].to_string().contains("wasn't what last landed"), "{v}");
+    // the file is now ahead of the landed stamp: a pull over it says it replaced those changes
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(40, 50, 60)));
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert!(v["warnings"].to_string().contains("shelf: the worktree's file wasn't what last landed"), "{v}");
+}
+
+#[test]
+fn world_pull_shared_next_land_is_noop() {
+    let l = landed_shelf("pull-shared-noop", SHARED_FEATURES);
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!(code, 0, "{v}");
+    git(&l.repo, &["commit", "-qam", "world: pull shelf from place 1"]);
+    let before = l.shared.lock().unwrap().unit_bytes("shelf");
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    let u = &world_units(&v)[0];
+    assert_eq!((code, u["state"].as_str()), (0, Some("alreadyThere")), "{v}");
+    assert_eq!(l.shared.lock().unwrap().unit_bytes("shelf"), before, "the land wrote into the unit");
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("alreadyLanded")), "{v}");
+}
+
+#[test]
+fn world_pull_shared_hand_added_part_not_inserted_twice() {
+    let l = landed_shelf("pull-shared-added", SHARED_FEATURES);
+    let lamp = {
+        let mut p = l.shared.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        p.dom.insert(shelf, part("Lamp", [0.0, 8.0, 0.0], [255, 255, 0]))
+    };
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str(), units(&v)[0]["idsSet"].as_u64()), (0, Some("pulled"), Some(1)), "{v}");
+    let gid = gid_of(&l.shared.lock().unwrap().dom, lamp).expect("the hand-added part got no GateId in the shared place");
+    let file = gate::world::tree::Tree::read(&l.file()).unwrap();
+    assert!(file.nodes.iter().any(|n| n.name == "Lamp" && n.gid.as_deref() == Some(gid.as_str())), "the file lacks the lamp with its id");
+    assert_eq!(l.file(), l.shared.lock().unwrap().unit_bytes("shelf"));
+    git(&l.repo, &["commit", "-qam", "lamp"]);
+    let (code, v, _) = land(&l.r, &l.repo, "PC-A", &[]);
+    assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("alreadyThere")), "{v}");
+    assert_eq!(children_named(&l.shared, "Workspace.Shelf", "Lamp").len(), 1, "the lamp was inserted twice");
+}
+
+#[test]
+fn world_pull_shared_waits_on_held_lease() {
+    let l = landed_shelf("pull-shared-lease", SHARED_FEATURES);
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let before = l.file();
+    let (rec, _) = l.record_text();
+    let lease = {
+        let mut a = l.attrs.lock().unwrap();
+        let name = a.keys().find(|k| k.starts_with("GateLanded_")).unwrap().replace("GateLanded_", "GateLandLease_");
+        a.insert(name.clone(), json!({"holder": "PC-B", "landId": "other", "until": 9.0e9}).to_string());
+        name
+    };
+    let (code, v, _) = l.pull(&["shelf", "--wait", "0"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("holds the lease") && v["error"].as_str().unwrap().contains("pull again"), "{v}");
+    assert_eq!(l.file(), before, "a refused pull wrote the file");
+    assert!(l.attrs.lock().unwrap()[&lease].contains("other"), "the pull took another land's lease");
+    // the land is done: the pull goes through
+    l.attrs.lock().unwrap().remove(&lease);
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert_eq!(l.record_text(), (rec, false));
+}
+
+#[test]
+fn world_pull_shared_refuses_dirty_folder() {
+    let l = landed_shelf("pull-shared-dirty", SHARED_FEATURES);
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    std::fs::write(l.repo.join("world/notes.txt"), "mine\n").unwrap();
+    let before = l.file();
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("uncommitted"), "{v}");
+    assert_eq!(l.file(), before);
+    assert!(!l.record_text().1, "a refused pull took the lease");
+    // names are needed, and terrain doesn't pull from the shared place
+    std::fs::remove_file(l.repo.join("world/notes.txt")).unwrap();
+    let (code, v, _) = l.pull(&[]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("takes the unit ids"), "{v}");
+    let (code, v, _) = l.pull(&["terrain:0_0_0"]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("gate world adopt terrain:0_0_0 --shared"), "{v}");
+}
+
+#[test]
+fn world_pull_shared_refuses_duplicate_ids() {
+    let l = landed_shelf("pull-shared-dups", SHARED_FEATURES);
+    let lamp = {
+        let mut p = l.shared.lock().unwrap();
+        let shelf = p.at("Workspace.Shelf");
+        // a person's Ctrl+D of the sign (its GateId came along) and a new part beside it
+        let sign = p.at("Workspace.Shelf.Sign");
+        let attrs = p.dom.get_by_ref(sign).unwrap().properties.get(&ustr("Attributes")).cloned().unwrap();
+        p.dom.insert(shelf, part("Sign", [0.0, 6.0, 0.0], [200, 0, 0]).with_property("Attributes", attrs));
+        p.dom.insert(shelf, part("Lamp", [0.0, 8.0, 0.0], [255, 255, 0]))
+    };
+    let before = l.file();
+    let (code, v, _) = l.pull(&["shelf"]);
+    let u = &units(&v)[0];
+    assert_eq!((code, u["state"].as_str()), (2, Some("refused")), "{v}");
+    assert_eq!(u["refused"].as_array().unwrap().len(), 2, "{v}");
+    assert!(u["refused"].to_string().contains("Ctrl+D"), "{v}");
+    assert_eq!(gid_of(&l.shared.lock().unwrap().dom, lamp), None, "a refused pull wrote an id into the shared place");
+    assert_eq!(l.file(), before);
+    assert!(!l.record_text().1, "the lease wasn't given back");
+}
+
+#[test]
+fn world_pull_shared_refuses_older_plugin_and_unlanded_unit() {
+    let without: Vec<&str> = SHARED_FEATURES.iter().copied().filter(|f| *f != "pullShared" && *f != "liveRead").collect();
+    let l = landed_shelf("pull-shared-old", &without);
+    let (code, v, _) = l.pull(&["shelf"]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate plugin install") && v["error"].as_str().unwrap().contains("--from shared"), "{v}");
+    assert!(!l.record_text().1, "the lease wasn't given back");
+    // the live read refuses too, while gate land's own reads keep working with this plugin
+    let e = gate::world::live::read_shared(l.r.port, 1, &[gate::world::live::LiveSpec::unit("shelf", "Workspace.Shelf")], None).unwrap_err();
+    assert!(e.contains("gate plugin install") && e.contains("live read"), "{e}");
+    // a declared unit no land stamped: adopt's job, refused before any job
+    let file = l.repo.join("world/units.json");
+    let mut decls: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    decls.push(json!({"id": "loose", "path": "Workspace.Loose", "class": "Model"}));
+    std::fs::write(&file, serde_json::to_string(&decls).unwrap()).unwrap();
+    git(&l.repo, &["commit", "-qam", "declare loose"]);
+    let (code, v, _) = l.pull(&["loose"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("isn't stamped") && v["error"].as_str().unwrap().contains("gate world adopt loose --shared"), "{v}");
+    assert!(!l.record_text().1, "the lease wasn't given back");
+}
+
+#[test]
+fn world_live_read_shared_gives_bytes_sidecars_and_budget() {
+    use gate::world::live::{read_shared, Budget, LiveSpec, LiveUnit};
+    let l = landed_shelf("live-read", SHARED_FEATURES);
+    l.shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    let (rec, _) = l.record_text();
+    let units = [LiveSpec::unit("shelf", "Workspace.Shelf"), LiveSpec::unit("nope", "Workspace.Nope"), LiveSpec { id: "gens".into(), path: "ReplicatedStorage.Generators".into(), by_path: true }];
+    let got = read_shared(l.r.port, 1, &units, Some(gate::world::live::BUDGET)).unwrap();
+    let LiveUnit::Found(f) = &got[0] else { panic!("{:?}", got[0]) };
+    assert_eq!(f.bytes, l.shared.lock().unwrap().unit_bytes("shelf"));
+    assert_eq!((f.path.as_str(), f.refs.len(), f.joints.len()), ("Workspace.Shelf", 1, 0), "{f:?}");
+    assert!(matches!(&got[1], LiveUnit::Missing { .. }), "{:?}", got[1]);
+    assert!(matches!(&got[2], LiveUnit::Found(g) if g.path == "ReplicatedStorage.Generators"), "{:?}", got[2]);
+    // over the budget: not serialized
+    let got = read_shared(l.r.port, 1, &units[..1], Some(Budget { instances: 1, bytes: 1 << 30 })).unwrap();
+    assert!(matches!(&got[0], LiveUnit::OverBudget { what, count: 6, limit: 1, .. } if what == "instances"), "{:?}", got[0]);
+    // it read only: no ids, no marks, nothing in the record
+    assert!(l.shared.lock().unwrap().unit_root("gens").is_empty());
+    assert_eq!(l.record_text(), (rec, false));
 }
