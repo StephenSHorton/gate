@@ -1,6 +1,6 @@
 [package]
 name = "gate-view"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 description = "gate's model and place viewer: a read-only window and headless shots of .rbxm/.rbxmx/.rbxl/.rbxlx files"
 license = "MIT"

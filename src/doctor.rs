@@ -400,13 +400,7 @@ pub fn check_credentials(c: &Creds) -> Check {
         "keyCredential": matches!(c.key_credential, Ok(true)),
         "dotenv": c.dotenv.as_ref().map(|p| p.display().to_string()),
     });
-    let mut notes: Vec<String> = vec![];
-    if let Err(e) = &c.signed_in {
-        notes.push(format!("the sign-in store couldn't be asked: {e}"));
-    }
-    if let Err(e) = &c.key_credential {
-        notes.push(format!("credential gate-opencloud couldn't be asked: {e}"));
-    }
+    let notes = credential_notes(c.signed_in.as_ref().err().map(String::as_str), c.key_credential.as_ref().err().map(String::as_str));
     let tail = |s: String| if notes.is_empty() { s } else { format!("{s} ({})", notes.join("; ")) };
     let out = if let Ok(Some(at)) = &c.signed_in {
         let also = if keys.is_empty() { String::new() } else { format!("; API key also in the {}", keys.join(" and ")) };
@@ -426,6 +420,25 @@ pub fn check_credentials(c: &Creds) -> Check {
         check(NAME, Level::Fail, tail("no gate sign-in and no API key".into()), Some("gate login (signs in with Roblox in the browser), or set ROBLOX_API_KEY".into()))
     };
     out.with(data)
+}
+
+/// The bracketed notes of the signIn check for the credential stores that couldn't be asked.
+/// The same reason for both (macOS's `MAC_KEYCHAIN_UNASKED`) is said once.
+pub fn credential_notes(signed_in: Option<&str>, key_credential: Option<&str>) -> Vec<String> {
+    match (signed_in, key_credential) {
+        (Some(a), Some(b)) if a == b && a == crate::auth::MAC_KEYCHAIN_UNASKED => vec![a.to_string()],
+        (Some(a), Some(b)) if a == b => vec![format!("the sign-in store and credential gate-opencloud couldn't be asked: {a}")],
+        (a, b) => {
+            let mut notes = vec![];
+            if let Some(e) = a {
+                notes.push(format!("the sign-in store couldn't be asked: {e}"));
+            }
+            if let Some(e) = b {
+                notes.push(format!("credential gate-opencloud couldn't be asked: {e}"));
+            }
+            notes
+        }
+    }
 }
 
 /// The hidden-Studio budget is valid and RAM has room for one more Studio. With a serve that
@@ -913,6 +926,24 @@ mod tests {
         // with an API key it's still ok
         let k = Creds { env_key: true, ..c };
         assert_eq!(serde_json::to_value(check_credentials(&k)).unwrap()["level"], "ok");
+    }
+
+    #[test]
+    fn credential_notes_say_a_shared_reason_once() {
+        let mac = crate::auth::MAC_KEYCHAIN_UNASKED;
+        assert_eq!(credential_notes(Some(mac), Some(mac)), vec![mac.to_string()]);
+        assert_eq!(credential_notes(Some("locked"), Some("locked")), vec!["the sign-in store and credential gate-opencloud couldn't be asked: locked".to_string()]);
+        assert_eq!(
+            credential_notes(Some("a"), Some("b")),
+            vec!["the sign-in store couldn't be asked: a".to_string(), "credential gate-opencloud couldn't be asked: b".to_string()]
+        );
+        assert_eq!(credential_notes(None, Some("b")), vec!["credential gate-opencloud couldn't be asked: b".to_string()]);
+        assert!(credential_notes(None, None).is_empty());
+        // the whole check, as macOS builds it: the reason appears once
+        let c = Creds { signed_in: Err(mac.into()), env_key: false, dotenv: None, key_credential: Err(mac.into()) };
+        let detail = serde_json::to_value(check_credentials(&c)).unwrap()["detail"].as_str().unwrap().to_string();
+        assert_eq!(detail.matches("on macOS reading the keychain").count(), 1, "{detail}");
+        assert_eq!(detail, format!("no API key found, and the sign-in store couldn't be checked ({mac})"));
     }
 
     #[test]

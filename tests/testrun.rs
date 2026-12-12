@@ -826,7 +826,15 @@ fn copy_tests_take_turns_and_a_hung_run_never_stops_the_copy() {
 fn copy_tests_wait_between_the_jobs_of_a_world_command() {
     let rig = copy_rig("copyworld", json!(["test", "copyTest", "world", "terrain"]));
     let job = json!({"copy": "a", "kind": "apply", "units": [], "terrain": {"boxes": []}, "hold": "cmd-1"});
-    let (code, v) = post(&rig.r.base, "/gate/world", job);
+    // the copy's boot push may still be applying under load: retry as clients do on `retry`
+    let t = Instant::now();
+    let (code, v) = loop {
+        let (code, v) = post(&rig.r.base, "/gate/world", job.clone());
+        if !(code == 409 && v["retry"] == true) || t.elapsed() > Duration::from_secs(30).mul_f64(scale()) {
+            break (code, v);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     assert_eq!(code, 200, "{v}");
     let id = v["job"].as_u64().unwrap();
     let t = Instant::now();

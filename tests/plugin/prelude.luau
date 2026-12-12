@@ -829,6 +829,50 @@ do
 			end
 		end
 	end
+	-- WriteVoxelChannels as the W8 spike measured it: an index whose slot is empty throws with
+	-- nothing written (in this call), `Size` isn't a channel, and the write normalises (no solid:
+	-- air with its water; solid 1.0 drops the liquid). WRITE_THROW_AFTER = n makes the call after
+	-- n more succeed throw, as a write can fail partway through many.
+	WRITE_THROW_AFTER = nil
+	ex.WriteVoxelChannels = function(_, region, resolution, channels)
+		assert(resolution == 4, "WriteVoxelChannels at resolution " .. tostring(resolution))
+		if channels.Size ~= nil then
+			error("Unknown channel id 'Size'")
+		end
+		if WRITE_THROW_AFTER ~= nil then
+			if WRITE_THROW_AFTER == 0 then
+				WRITE_THROW_AFTER = nil
+				error("the write failed (a test)")
+			end
+			WRITE_THROW_AFTER -= 1
+		end
+		local x0, y0, z0 = region.Min.X // 4, region.Min.Y // 4, region.Min.Z // 4
+		local mats, solid, liquid = channels.SolidMaterialIndex, channels.SolidOccupancy, channels.LiquidOccupancy
+		for x = 1, #mats do
+			for y = 1, #mats[x] do
+				for z = 1, #mats[x][y] do
+					local m = mats[x][y][z]
+					if m >= 2 and not TERRAIN_SLOTS[m] then
+						error("Empty slot can not be written")
+					end
+				end
+			end
+		end
+		for x = 1, #mats do
+			for y = 1, #mats[x] do
+				for z = 1, #mats[x][y] do
+					local m, so, lo = mats[x][y][z], solid[x][y][z], liquid[x][y][z]
+					if m == 0 or so == 0 then
+						m, so = 0, 0
+					elseif so == 1 and lo > 0 then
+						lo = 0
+					end
+					TERRAIN_SET(x0 + x - 1, y0 + y - 1, z0 + z - 1, m, so, lo)
+				end
+			end
+		end
+		table.insert(TERRAIN_LOG, "write " .. key(x0, y0, z0))
+	end
 	ex.GetMaterialSlot = function(_, n)
 		local s = TERRAIN_SLOTS[n]
 		if not s then

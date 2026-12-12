@@ -98,6 +98,11 @@ pub fn capture(c: &Ctx, sel: Option<Range>, landed: &Stamps) -> Result<Captured,
     if let Some(e) = &landed.unreadable {
         return Err((2, format!("{e}, so nothing was adopted")));
     }
+    // a merged land (W8) stamps main's file with live paint kept beside it: such a box holds
+    // what the land left there and still something git doesn't have, so it is adopted
+    let stamped: Vec<&str> = boxes.iter().filter_map(|b| landed.boxes.get(b)?.as_ref().ok()).map(|s| s.vox.as_str()).collect();
+    let git_fp: BTreeMap<String, String> = blobs(c.repo, &stamped).map_err(|e| (1, e))?.into_iter().map(|(k, v)| (k, fp(&v))).collect();
+    let in_git = |s: &BoxStamp| git_fp.get(&s.vox) == Some(&s.live);
     let mut report: BTreeMap<BoxId, Value> = BTreeMap::new();
     let mut take = vec![];
     for chunk in boxes.chunks(BOXES_PER_JOB) {
@@ -118,7 +123,7 @@ pub fn capture(c: &Ctx, sel: Option<Range>, landed: &Stamps) -> Result<Captured,
             }
             let live = r["fp"].as_str().unwrap_or("");
             let file = files.read_vox(*b).map_err(io)?;
-            if matches!(landed.boxes.get(b), Some(Ok(s)) if s.live == live) {
+            if matches!(landed.boxes.get(b), Some(Ok(s)) if s.live == live && in_git(s)) {
                 report.insert(*b, json!({"id": b.name(), "state": "unchanged", "error": "the place holds what the last land or adopt left there: nothing to adopt"}));
             } else if live == air && file.is_some() && !landed.boxes.contains_key(b) {
                 report.insert(*b, json!({"id": b.name(), "state": "empty", "error": "the place holds no terrain there, and this branch has a file for it: gate land puts it there"}));
@@ -215,7 +220,7 @@ pub fn capture(c: &Ctx, sel: Option<Range>, landed: &Stamps) -> Result<Captured,
         let stamped = landed.boxes.get(b).and_then(|s| s.as_ref().ok());
         let old = was.as_deref().and_then(|v| Vox::decode(v).ok());
         if let (Some(s), Some(w)) = (stamped, &was) {
-            if fp(w) != s.live {
+            if git_fp.get(&s.vox).map_or(fp(w) != s.live, |g| fp(w) != *g) {
                 warnings.push(format!("terrain box {}: this branch changed it after it last landed, and the adopt put the place's box over that change (it is in git: redo it on top, in a copy)", b.name()));
             }
         } else if was.as_deref().is_some_and(|w| w != g.vox) {

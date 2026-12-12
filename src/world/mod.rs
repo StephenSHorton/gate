@@ -21,6 +21,7 @@
 //! - `terrain_cli`: `gate world add terrain:<range>` and the terrain half of pull, push, status
 //!   (copies only).
 //! - `terrain_land`: terrain boxes landed into the shared place by `gate land`.
+//! - `terrain_merge`: the voxel three-way of a box a land merges (base, ours, live; W8).
 //! - `terrain_adopt`: `gate world adopt terrain:<range> --shared`, the shared place's boxes into git.
 //!
 //! gate never writes an rbxm from Rust: the bytes in git are the bytes Studio serialized.
@@ -37,6 +38,7 @@ pub mod terrain;
 pub mod terrain_adopt;
 pub mod terrain_cli;
 pub mod terrain_land;
+pub mod terrain_merge;
 pub mod text;
 pub mod tree;
 pub mod value;

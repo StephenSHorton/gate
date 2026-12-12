@@ -1222,7 +1222,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -4109,7 +4109,8 @@ end
 -- In the real place only for gate land and `gate world adopt --shared` (`shared`, feature
 -- "terrainLand"): `read` as above without stamps (`have` is a list, or true for the fingerprint
 -- alone), `adopt` = pull, and `apply`
--- = TerrainBoxes.land. Nothing is stamped there (the stamps live in the landed record), and an
+-- = TerrainBoxes.land (or TerrainBoxes.merge for a box with `merge`, W8: only main's voxels live
+-- didn't change, feature "terrainMerge"). Nothing is stamped there (the stamps live in the landed record), and an
 -- apply or adopt names the land lease it holds (`lease` = {name, landId}): without it, or once
 -- it is another land's, nothing is written.
 local TerrainBoxes = {}
@@ -4386,6 +4387,114 @@ function TerrainBoxes.landRefusal(kind: string, spec: any): string?
 	return nil
 end
 
+-- The slots a land's box uses (`uses`) still hold what the plan read (`expectSlots`), and none is
+-- empty: Studio refuses to write a voxel with an empty slot's index (W8 spike). Never yields.
+function TerrainBoxes.checkSlots(t: any, b: any, spec: any)
+	local want: { [number]: any } = {}
+	for _, s in if type(spec.expectSlots) == "table" then spec.expectSlots else {} do
+		want[s.slot] = s
+	end
+	for _, n in if type(b.uses) == "table" then b.uses else {} do
+		local now = TerrainBoxes.slot(t, n)
+		if not TerrainBoxes.same(now, want[n]) then
+			error(string.format("material slot %d, which the box uses, changed since gate read it; nothing of the box was written: land again", n), 0)
+		elseif now == nil then
+			error(string.format("material slot %d, which the box uses, is empty in this place; nothing of the box was written: land again (gate sets main's slots before the boxes)", n), 0)
+		end
+	end
+end
+
+-- The bytes gate serve holds for `unit` in this job, as they are.
+function TerrainBoxes.fetch(forSession: string, job: number, unit: string): buffer
+	local q = string.format("world/blob?session=%s&job=%d&unit=%s", HttpService:UrlEncode(forSession), job, HttpService:UrlEncode(unit))
+	local ok, code, body = requestRaw("GET", q, nil)
+	if not ok then
+		error("fetching " .. unit .. " from gate serve failed (" .. tostring(code) .. "): " .. tostring(body), 0)
+	end
+	return buffer.fromstring(body)
+end
+
+-- A merge's write set (`<box>.runs`, `world::terrain_merge::runs`): runs of voxels along z, each
+-- [x, y, z, k] (box-local, u8) and k voxels [material u8, solid f32, liquid f32]. Answers per run
+-- its region in studs (box `b` placed) and WriteVoxelChannels' channels (1 x 1 x k arrays), and
+-- the slot indices (2-63) the voxels use.
+function TerrainBoxes.runs(b: any, bytes: buffer): ({ any }, { [number]: boolean })
+	local cx, cy, cz = TerrainBoxes.corner(b)
+	local out, used = {}, {}
+	local at, len = 0, buffer.len(bytes)
+	while at < len do
+		if at + 4 > len then
+			error("the box's write set is cut short; nothing of it was written: land again", 0)
+		end
+		local x, y, z, n = buffer.readu8(bytes, at), buffer.readu8(bytes, at + 1), buffer.readu8(bytes, at + 2), buffer.readu8(bytes, at + 3)
+		at += 4
+		if x > 31 or y > 31 or n == 0 or z + n > 32 or at + 9 * n > len then
+			error("the box's write set doesn't read; nothing of it was written: land again", 0)
+		end
+		local m, so, lo = {}, {}, {}
+		for k = 1, n do
+			m[k], so[k], lo[k] = buffer.readu8(bytes, at), buffer.readf32(bytes, at + 1), buffer.readf32(bytes, at + 5)
+			if m[k] >= 2 then
+				used[m[k]] = true
+			end
+			at += 9
+		end
+		local lo3 = Vector3.new((cx + x) * 4, (cy + y) * 4, (cz + z) * 4)
+		local hi3 = Vector3.new((cx + x + 1) * 4, (cy + y + 1) * 4, (cz + z + n) * 4)
+		table.insert(out, { region = Region3.new(lo3, hi3), channels = { SolidMaterialIndex = { { m } }, SolidOccupancy = { { so } }, LiquidOccupancy = { { lo } } } })
+	end
+	return out, used
+end
+
+-- One box of a gate land that merges (W8, feature "terrainMerge"): main's voxels live didn't
+-- change (`<box>.runs`) into the live box, which the plan read as `expectFp`; the box must read
+-- back as `mergedFp`. After the file is here nothing yields: lease, slots (also every slot the
+-- runs use, GetMaterialSlot) and voxels are checked, the box is copied (CopyRegion), the runs are
+-- written (WriteVoxelChannels each) and the box read back. A write that throws partway or a
+-- read-back that isn't `mergedFp` pastes the copy back: the box is never left half written.
+function TerrainBoxes.merge(forSession: string, job: number, t: any, b: any, spec: any, st: any)
+	local id = tostring(b.id)
+	local runs, used = TerrainBoxes.runs(b, TerrainBoxes.fetch(forSession, job, id .. ".runs"))
+	RefWalk.connected(forSession)
+	local lost = TerrainBoxes.leaseLost(spec.lease)
+	if lost then
+		error(lost, 0)
+	end
+	if type(b.expectFp) ~= "string" or type(b.mergedFp) ~= "string" then
+		error("a land's merged terrain box comes with expectFp and mergedFp; nothing of it was written", 0)
+	end
+	TerrainBoxes.checkSlots(t, b, spec)
+	for n in used do
+		if TerrainBoxes.slot(t, n) == nil then
+			error(string.format("material slot %d, which main's voxels in the box use, is empty in this place; nothing of the box was written: land again (gate sets main's slots before the boxes)", n), 0)
+		end
+	end
+	if fingerprint(TerrainBoxes.read(t, b)) ~= b.expectFp then
+		error("the box changed since gate read it (someone painted it while the land ran); nothing of it was written: land again", 0)
+	end
+	local x, y, z = TerrainBoxes.corner(b)
+	local corner = Vector3int16.new(x, y, z)
+	local old = t:CopyRegion(TerrainBoxes.cells(b))
+	st.written = true
+	local ok, err = pcall(function()
+		for _, r in runs do
+			t:WriteVoxelChannels(r.region, 4, r.channels)
+		end
+	end)
+	if ok and fingerprint(TerrainBoxes.read(t, b)) == b.mergedFp then
+		old:Destroy()
+		return
+	end
+	t:PasteRegion(old, corner, true)
+	old:Destroy()
+	local why = if ok then "main's voxels didn't read back as written" else "writing main's voxels failed (" .. cleanMessage(err) .. ")"
+	if fingerprint(TerrainBoxes.read(t, b)) == b.expectFp then
+		st.written = false
+		error(why .. ", so the box was put back as it was: land again", 0)
+	end
+	error(why .. ", and putting the box back left it different: look at it in Studio", 0)
+end
+
 -- One box of a gate land: main's region over the live box. `expectFp` is the fingerprint the
 -- plan read, `oursFp` main's .vox's, `uses` the slots main's .vox uses and `expectSlots` what
 -- the plan says they hold. After the file is here nothing yields: lease, slots and voxels are
@@ -4410,19 +4519,7 @@ function TerrainBoxes.land(forSession: string, job: number, t: any, b: any, spec
 	if type(b.expectFp) ~= "string" or type(b.oursFp) ~= "string" then
 		error("a land's terrain box comes with expectFp and oursFp; nothing of it was written", 0)
 	end
-	local want: { [number]: any } = {}
-	for _, s in if type(spec.expectSlots) == "table" then spec.expectSlots else {} do
-		want[s.slot] = s
-	end
-	for _, n in if type(b.uses) == "table" then b.uses else {} do
-		local now = TerrainBoxes.slot(t, n)
-		if not TerrainBoxes.same(now, want[n]) then
-			error(string.format("material slot %d, which the box uses, changed since gate read it; nothing of the box was written: land again", n), 0)
-		elseif now == nil then
-			-- Studio refuses to write a voxel with an empty slot's index (W8 spike)
-			error(string.format("material slot %d, which the box uses, is empty in this place; nothing of the box was written: land again (gate sets main's slots before the boxes)", n), 0)
-		end
-	end
+	TerrainBoxes.checkSlots(t, b, spec)
 	if fingerprint(TerrainBoxes.read(t, b)) ~= b.expectFp then
 		error("the box changed since gate read it (someone painted it while the land ran); nothing of it was written: land again", 0)
 	end
@@ -4494,7 +4591,7 @@ function TerrainBoxes.landAll(forSession: string, job: number, t: any, spec: any
 			task.wait()
 		end
 		local st = { written = false }
-		local ok, err = pcall(TerrainBoxes.land, forSession, job, t, b, spec, st)
+		local ok, err = pcall(if b.merge == true then TerrainBoxes.merge else TerrainBoxes.land, forSession, job, t, b, spec, st)
 		if ok then
 			table.insert(pasted, b)
 		else
@@ -4512,10 +4609,11 @@ function TerrainBoxes.landAll(forSession: string, job: number, t: any, spec: any
 		local ok, r = pcall(function()
 			local vox = TerrainBoxes.read(t, b)
 			local fp = fingerprint(vox)
-			if fp ~= b.oursFp then
+			local want = if b.merge == true then b.mergedFp else b.oursFp
+			if fp ~= want then
 				upload(forSession, job, tostring(b.id) .. ".vox", vox)
 			end
-			return { unit = b.id, fp = fp, written = true, blob = if fp ~= b.oursFp then true else nil }
+			return { unit = b.id, fp = fp, written = true, blob = if fp ~= want then true else nil }
 		end)
 		table.insert(results, if ok then r else { unit = b.id, error = cleanMessage(r), written = true })
 	end
@@ -4582,7 +4680,9 @@ function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 			table.insert(results, { unit = TerrainBoxes.SLOTS, results = rs, slots = TerrainBoxes.slots(t) })
 		elseif spec.slots == true then
 			local list = TerrainBoxes.slots(t)
-			table.insert(results, { unit = TerrainBoxes.SLOTS, slots = list, stamp = if IS_COPY then stamps()["terrain:slots"] else nil })
+			-- `features`: what this plugin does in a land, read before the plan (an older serve
+			-- passes it through)
+			table.insert(results, { unit = TerrainBoxes.SLOTS, slots = list, stamp = if IS_COPY then stamps()["terrain:slots"] else nil, features = if shared then { "terrainMerge" } else nil })
 		end
 		if kind == "apply" and (type(spec.stamp) == "table" or type(spec.slotsStamp) == "table") then
 			TerrainBoxes.stamp(t, spec, results)
