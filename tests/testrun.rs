@@ -804,6 +804,12 @@ fn copy_tests_take_turns_and_a_hung_run_never_stops_the_copy() {
         let (code, v) = post(&rig.r.base, "/gate/push", push);
         assert_eq!(code, 200, "{v}");
         *rig.answer.lock().unwrap() = Answer::Result(passing());
+        // run mode never said it ended: the copy counts as playing until its last report is old
+        let t = Instant::now();
+        while rig.row()["playing"] == true {
+            assert!(t.elapsed() < Duration::from_secs(60).mul_f64(scale()), "still playing: {}", rig.row());
+            std::thread::sleep(Duration::from_millis(200));
+        }
         let (code, v) = rig.test(&["--copy"]);
         assert_eq!(code, 0, "{v}");
     });
