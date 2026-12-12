@@ -217,7 +217,7 @@ mod skill_tests {
         for gone in ["--set-min-gate", "lockPlaytest("] {
             assert!(!skill.contains(gone), "SKILL.md mentions {gone:?}");
         }
-        for cmd in ["gate copy new --id <card>", "gate copy new --id <card> --tests", "gate test --copy", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "gate copy refresh <card>", "gate copy refresh <card> --paths", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "gate world pull <unit> --from shared", "gate world merge <unit>", "--take-ours", "PlayLock.<COMPUTER>", "gate view world/units/<unit>.rbxm --shots", "gate doctor", "gate doctor --fix", "gate world coord"] {
+        for cmd in ["gate copy new --id <card>", "gate copy new --id <card> --tests", "gate test --copy", "gate studio up <card> --wait", "gate-<card>.rbxl", "gate push", "gate test", "gate land", "gate copy rm <card>", "gate copy prune", "gate copy refresh <card>", "gate copy refresh <card> --paths", "EndTest", "gate world add", "gate world pull", "gate world push", "gate world status", "gate world adopt <unit> --shared", "gate world pull <unit> --from shared", "gate world merge <unit>", "--take-ours", "PlayLock.<COMPUTER>", "gate view world/units/<unit>.rbxm --shots", "gate doctor", "gate doctor --fix", "gate world coord", "gate view --copy", "gate world status --shared", "gate serve --mirror <repo>", "\"worldMirror\": true"] {
             assert!(skill.contains(cmd), "SKILL.md lacks {cmd:?}");
         }
     }
@@ -235,6 +235,14 @@ mod skill_tests {
         let edits = skill.split("## World edits").nth(1).expect("a World edits section");
         let check = edits.find("**Check first: `gate world coord`**").expect("World edits doesn't start with the check");
         assert!(check < edits.find("under Coord claims").unwrap(), "the check comes after the Coord instructions");
+        // W10-skill: with gate world, live edits are left for places without it and for
+        // hot-fixes the person says yes to
+        let no_live = edits.find("**In a place with gate world, make no live world edits.**").expect("World edits doesn't say a world place takes no live edits");
+        assert!(no_live < edits.find("under Coord claims").unwrap(), "the no-live rule comes after the Coord instructions");
+        for words in ["**A place without gate world**", "**A hot-fix the person says yes to:**"] {
+            assert!(edits.contains(words), "World edits lacks {words:?}");
+        }
+        assert!(front.contains("only for places without gate world and for hot-fixes the person says yes to"), "the description doesn't say when live edits are left");
         let retired = edits.split("### Places that retired Coord").nth(1).unwrap().split("\n### ").next().unwrap();
         for words in ["Take no Coord claims and make no live world edits", "Coord stays in the place for hot-fixes", "the person says yes", "gate world adopt <unit> --shared", "`AgentTools.Coord` is not deleted"] {
             assert!(retired.contains(words), "Places that retired Coord lacks {words:?}");

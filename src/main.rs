@@ -346,9 +346,9 @@ enum Cmd {
     },
     /// The place's world in git: units (parts, models) as world/units/<id>.rbxm and terrain
     /// boxes as world/terrain/<box>.vox + .rbxm, pulled from and pushed into your copy.
-    /// `gate land` merges units and terrain boxes (per voxel) into the shared place; other world
-    /// is edited live there under Coord claims, unless the place retired Coord (`gate world
-    /// coord`).
+    /// `gate land` merges units and terrain boxes (per voxel) into the shared place. Live world
+    /// edits there are only for places without a world folder and for hot-fixes the person says
+    /// yes to, under Coord claims unless the place retired Coord (`gate world coord`).
     World {
         #[command(subcommand)]
         cmd: WorldCmd,
