@@ -1211,6 +1211,12 @@ impl Studios {
         true
     }
 
+    /// Why copy `id`'s Studio is in use (a play session, a multiplayer test), as plain `gate copy
+    /// refresh` refuses it; `None` when it isn't held or isn't in use.
+    pub fn in_use(&self, id: &str) -> Option<String> {
+        self.inner().held.get(id).and_then(in_use)
+    }
+
     /// Why `gate test --copy` can't start in copy `id`'s Studio now, as an error: another
     /// session plays in it, or (`retry`) its first push is still being planned.
     pub fn test_refusal(&self, id: &str) -> Option<Reply> {

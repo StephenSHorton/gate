@@ -15,7 +15,9 @@ Exit codes:
   1  error: no gate serve, no Studio connected, a bad project, Studio never applied the push,
      not signed in and no API key, a failed sign-in or download, no such copy, a copy still
      open in Studio or in use (copy refresh), no slot or RAM for a hidden Studio, a Studio that failed to start
-  2  refused: push scripts refused (clash with a Studio edit) or not applied; place download
+  2  refused: push scripts refused (clash with a Studio edit) or not applied; copy refresh
+     --paths items refused (edited in the copy without --force, not in the shared place, over
+     the freeze budget, inside or above a unit, project code) or not exact; place download
      or copy new denied for this sign-in or key (401/403/409); land refused (main moved since
      the last land, the place's record names a commit this clone lacks, another land holds
      the lease, or the place was never landed: gate land --init), a world unit clash or a
@@ -646,10 +648,22 @@ enum CopyCmd {
     /// rewrite the copy's file from it (marker kept) and, when its Studio runs, restart it, so
     /// the first push on connect puts this worktree's branch back. World edits made only in the
     /// copy are lost (pull them first). Refused while the copy plays, runs a multiplayer test or
-    /// a push into it runs.
+    /// a push into it runs. With --paths: swap only those units or subtrees into the running
+    /// copy, read live from the shared place's Studio (no download, no restart).
     #[command(after_help = EXIT_CODES)]
     Refresh {
         id: String,
+        /// Unit ids or instance paths (comma-separated, e.g. shelf,Workspace.Map.Dock) to swap
+        /// into the running copy from the shared place as its connected Studio holds it now.
+        /// The rest of the copy is left as it is. Refused per item: a unit edited in the copy
+        /// since its last pull or push (unless --force), one the shared place doesn't hold, one
+        /// over the freeze budget; and for the whole command: a path inside or above a declared
+        /// unit, overlapping items, project code, no shared Studio connected.
+        #[arg(long, value_delimiter = ',')]
+        paths: Vec<String>,
+        /// With --paths: replace units edited in the copy too.
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
@@ -1029,7 +1043,7 @@ fn main() {
         Cmd::Copy { cmd: CopyCmd::List { json, port } } => copy_list(json, port),
         Cmd::Copy { cmd: CopyCmd::Rm { id, json, port } } => copy_rm(&id, json, port),
         Cmd::Copy { cmd: CopyCmd::Prune { json, port } } => copy_prune(json, port),
-        Cmd::Copy { cmd: CopyCmd::Refresh { id, json, port } } => copy_refresh(&id, json, port),
+        Cmd::Copy { cmd: CopyCmd::Refresh { id, paths, force, json, port } } => copy_refresh(&id, &paths, force, json, port),
         Cmd::Studio { cmd: StudioCmd::Up { id, wait, wait_secs, json, port } } => studio_up(&id, wait, Duration::from_secs(wait_secs), json, port),
         Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
         Cmd::View { args } => std::process::exit(gate::view::run(args)),
@@ -3262,8 +3276,37 @@ fn copy_rm(id: &str, json_mode: bool, port: u16) {
     }
 }
 
-fn copy_refresh(id: &str, json_mode: bool, port: u16) {
+/// `gate copy refresh <id> --paths ...` (`gate::world::refresh`): no download, no restart;
+/// the source is the live shared place (roadmap D18). Exits.
+fn copy_refresh_paths(entry: &gate::copies::CopyEntry, paths: &[String], force: bool, json_mode: bool, port: u16) -> ! {
+    // the project whose world declares the units: the copy's own, else its worktree's default
+    let project = entry
+        .project
+        .clone()
+        .filter(|p| p.is_file())
+        .or_else(|| entry.worktree.as_ref().map(|w| w.join("default.project.json")).filter(|p| p.is_file()))
+        .or_else(|| Some(PathBuf::from("default.project.json")).filter(|p| p.is_file()));
+    let ask = gate::world::refresh::Ask { port, copy: &entry.id, place: entry.source_place, project, items: paths, force };
+    let out = gate::world::refresh::refresh_paths(&ask);
+    gate::world::cli::release_holds();
+    if json_mode {
+        println!("{}", out.v);
+    } else if out.code == 0 {
+        print!("{}", out.text);
+    } else {
+        eprint!("{}", out.text);
+        if !out.text.ends_with('\n') {
+            eprintln!();
+        }
+    }
+    std::process::exit(out.code);
+}
+
+fn copy_refresh(id: &str, paths: &[String], force: bool, json_mode: bool, port: u16) {
     let started = Instant::now();
+    if force && paths.is_empty() {
+        finish_err(json_mode, 1, "--force goes with --paths (it replaces units edited in the copy); a plain gate copy refresh rebuilds the whole copy anyway");
+    }
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
     let entry = match copies.get(id) {
         Ok(Some(e)) => e,
@@ -3272,6 +3315,9 @@ fn copy_refresh(id: &str, json_mode: bool, port: u16) {
     };
     if gate::testrun::is_test(&entry) {
         finish_err(json_mode, 1, format!("{id} is a gate test place, made and removed by its run: there is nothing to refresh"));
+    }
+    if !paths.is_empty() {
+        copy_refresh_paths(&entry, paths, force, json_mode, port);
     }
     let place = entry.source_place;
     // The download first: one that fails leaves the copy and its Studio as they were.

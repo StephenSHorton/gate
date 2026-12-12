@@ -2863,6 +2863,11 @@ impl Gate {
                 return refuse(400, "gate world works in copies only (`copy`): owned units reach the shared place through gate land; other world edits there are made in the shared Studio under Coord claims");
             }
         };
+        // gate copy refresh --paths: its copy jobs say `refresh`, and the plugin must take them
+        let refresh = v.get("refresh") == Some(&json!(true));
+        if refresh && target.copy().is_none() {
+            return refuse(400, "`refresh` goes only with a copy's job (gate copy refresh --paths); the shared place is only read");
+        }
         let Some(s) = self.sessions.get(&target).filter(|s| s.live()) else {
             return match &target {
                 Target::Copy(copy) => retry(format!("copy {copy} has no live Gate plugin: it is booting, or down (gate studio up {copy})")),
@@ -2887,6 +2892,18 @@ impl Gate {
         } else {
             None
         };
+        if let (true, Target::Copy(copy)) = (refresh, &target) {
+            if !s.features.iter().any(|x| x == crate::world::refresh::REFRESH_PATHS_FEATURE) {
+                return refuse(
+                    409,
+                    format!("the Gate plugin in copy {copy} is older than this gate and can't take units from the shared place (gate copy refresh --paths): run `gate plugin install`, then `gate studio down {copy}` and `gate studio up {copy}`, and run it again (plain gate copy refresh {copy} works with it)"),
+                );
+            }
+            // as plain refresh: never into a copy someone plays in
+            if let Some(why) = self.studios.as_ref().and_then(|st| st.in_use(copy)) {
+                return (409, json!({"error": format!("copy {copy} is in use: {why}. gate copy refresh --paths changes its edit DataModel, which that play wouldn't see: stop it (EndTest, or start_stop_play), then run it again"), "inUse": true}));
+            }
+        }
         if let Some((f, what)) = newer {
             if !s.features.iter().any(|x| x == f) {
                 return refuse(409, format!("the Gate plugin in {target}'s Studio is older than this gate and {what}: run `gate plugin install` on that PC and restart its Studio, then run it again"));

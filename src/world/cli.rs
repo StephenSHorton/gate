@@ -348,7 +348,7 @@ pub(crate) fn code_why(file: &str, path: &str) -> String {
 }
 
 /// The project file that delivers `d`, relative to the project's root.
-fn source_name(code: &crate::project::Desired, d: &crate::project::DInst) -> String {
+pub(crate) fn source_name(code: &crate::project::Desired, d: &crate::project::DInst) -> String {
     match &d.file {
         Some(f) => f.strip_prefix(&code.root).unwrap_or(f).to_string_lossy().replace('\\', "/"),
         None => "the project file".to_string(),
@@ -640,7 +640,7 @@ struct PullWrite {
     joints: Vec<super::files::Joint>,
 }
 
-fn exit_of(units: &[Value]) -> i32 {
+pub(crate) fn exit_of(units: &[Value]) -> i32 {
     if units.iter().any(|u| u["state"] == "failed") {
         1
     } else if units.iter().any(|u| matches!(u["state"].as_str(), Some("missing" | "refused" | "drift" | "notApplied"))) {
@@ -650,7 +650,7 @@ fn exit_of(units: &[Value]) -> i32 {
     }
 }
 
-fn units_text(verb: &str, units: &[Value], warnings: &[String]) -> String {
+pub(crate) fn units_text(verb: &str, units: &[Value], warnings: &[String]) -> String {
     let mut t = String::new();
     for u in units {
         let id = u["id"].as_str().unwrap_or("?");

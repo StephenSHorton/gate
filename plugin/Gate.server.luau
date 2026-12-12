@@ -1222,7 +1222,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared", "refreshPaths" }
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
@@ -2441,6 +2441,10 @@ end
 --          whole unit (whole, insertUnit) from the file gate sends (GET world/blob); then points
 --          the unit's references out of it again (u.refs, by target path), serializes, uploads
 --          and stamps.
+--   apply with u.refresh (`gate copy refresh --paths`, feature "refreshPaths"): the shared
+--          place's live subtree (GET world/blob) replaces the copy's whole (the marked unit, or
+--          with u.byPath the instance at the path), or goes in at the path; joints and
+--          references as above; stamped unless u.noStamp (a subtree that isn't a unit).
 -- The serialization counts once two in a row agree (0.5 s apart), as W-S1 found.
 -- `gate land` sends world units to the real place (W4a, W4) as {kind = read | apply | adopt,
 -- shared = true}, never in a copy, never stamped here (gate keeps the stamps in the landed
@@ -3775,30 +3779,65 @@ local function worldUnit(forSession: string, job: number, kind: string, u: any, 
 	if shared and kind == "pull" and not root and why and string.find(why, "isn't marked as unit", 1, true) then
 		why = "the instance at " .. tostring(u.path) .. " isn't marked as unit " .. tostring(u.id) .. " in the shared place: no land put it there. With the person's yes, gate world adopt " .. tostring(u.id) .. " --shared takes it over"
 	end
-	if kind == "apply" and (u.insertUnit or u.whole) then
+	-- the parent an inserted unit goes under: the path's folders, made where missing (marked
+	-- DIR_MARK); returns it and the root's name
+	local function insertParent(path: string): (Instance, string)
+		local parts = string.split(path, ".")
+		local parent: Instance? = nil
+		pcall(function()
+			parent = game:FindService(parts[1])
+		end)
+		parent = parent or game:FindFirstChild(parts[1])
+		assert(parent, "the place has no " .. parts[1])
+		for i = 2, #parts - 1 do
+			local nextOne = (parent :: Instance):FindFirstChild(parts[i])
+			if not nextOne then
+				nextOne = Instance.new("Folder")
+				nextOne.Name = parts[i];
+				(nextOne :: Instance):SetAttribute(DIR_MARK, true)
+				nextOne.Parent = parent
+			end
+			parent = nextOne
+		end
+		return parent :: Instance, parts[#parts]
+	end
+	if kind == "apply" and u.refresh == true and not shared then
+		-- gate copy refresh --paths (feature refreshPaths): the shared place's subtree, read live,
+		-- swapped in whole. A unit marked here is replaced where it is; else (u.byPath: a subtree
+		-- that isn't a unit, or a unit this copy never marked) the instance at the path, marked
+		-- or not, never marked by this; nothing there: inserted at the path.
+		local ours = download(forSession, job, u.id)
+		local target: Instance? = root
+		if u.byPath == true then
+			target, why = resolveUnitPath(tostring(u.path))
+		end
+		if why then
+			ours:Destroy()
+			error(why, 0)
+		end
+		if target then
+			if u.expectFp and fingerprint(serializeSettled(target :: Instance)) ~= u.expectFp then
+				ours:Destroy()
+				error(tostring(u.path) .. " changed in the copy since gate read it; run the command again", 0)
+			end
+			ours.Parent = (target :: Instance).Parent;
+			(target :: Instance):Destroy()
+		else
+			local parent, name = insertParent(tostring(u.path))
+			ours.Name = name
+			ours.Parent = parent
+		end
+		st.written = true
+		root = ours
+		r.results = {}
+	elseif kind == "apply" and (u.insertUnit or u.whole) then
 		local ours = download(forSession, job, u.id)
 		if u.insertUnit then
 			if root or why then
 				error(why or ("unit " .. u.id .. " is already in " .. where .. " at " .. pathOf(root :: Instance)), 0)
 			end
-			local parts = string.split(u.path, ".")
-			local parent: Instance? = nil
-			pcall(function()
-				parent = game:FindService(parts[1])
-			end)
-			parent = parent or game:FindFirstChild(parts[1])
-			assert(parent, "the place has no " .. parts[1])
-			for i = 2, #parts - 1 do
-				local nextOne = (parent :: Instance):FindFirstChild(parts[i])
-				if not nextOne then
-					nextOne = Instance.new("Folder")
-					nextOne.Name = parts[i];
-					(nextOne :: Instance):SetAttribute(DIR_MARK, true)
-					nextOne.Parent = parent
-				end
-				parent = nextOne
-			end
-			ours.Name = parts[#parts]
+			local parent, name = insertParent(u.path)
+			ours.Name = name
 			ours.Parent = parent
 		else
 			if not root then
@@ -4051,7 +4090,8 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		return
 	elseif kind == "read" then
 		r.stamp = stamps()[u.id]
-	elseif clean then
+	elseif clean and u.noStamp ~= true then
+		-- (noStamp: a refreshed subtree that isn't a unit; its id is only the job's key)
 		setStamp(u.id, fp)
 	end
 end
