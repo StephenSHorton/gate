@@ -6436,6 +6436,8 @@ fn terrain_repurposed_slot_waits_for_refused_paint() {
     assert_eq!((code, lstate(&v, "0_0_0").as_str(), lstate(&v, "1_0_0").as_str(), w.live_slot(24)), (2, "notApplied", "landed", ground()), "{v}");
     assert_eq!((lslots(&v)["state"].as_str(), w.wrote()), (Some("notApplied"), vec!["paste 1_0_0".to_string()]), "{v}");
     assert!(lslots(&v)["error"].as_str().unwrap().contains("slot 24: not set: terrain box 0_0_0 holds voxels painted with it"), "{v}");
+    // box 1_0_0 landed with main's voxels in slot 24, which keeps its old look meanwhile
+    assert!(v["warnings"].to_string().contains("terrain: box 1_0_0 landed, but material slot 24: Ground RGB(255, 0, 0) -> Snow RGB(255, 255, 255) wasn't set"), "{v}");
 
     // main's box over the paint, with the person's yes: then the slot takes the new look
     let (code, v, _) = w.land(&["--replace", "terrain:0_0_0"]);

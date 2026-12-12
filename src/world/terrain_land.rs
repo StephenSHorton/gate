@@ -1294,6 +1294,7 @@ fn write_looks(c: &Ctx, stamps: &Stamps, items: &[Item], (go, told): (Vec<SlotOp
         failed.extend(go.iter().map(|o| (o.slot, format!("not set: an earlier terrain job failed ({e}); land again"))));
         return;
     }
+    let all = go.clone();
     let forced = c.replace.slots;
     let settled = |b: &BoxId| items.iter().any(|i| i.b == *b && matches!(i.v["state"].as_str(), Some("landed" | "alreadyThere")));
     let read: Vec<BoxId> = owned(c, stamps).into_iter().filter(|b| !settled(b)).collect();
@@ -1316,6 +1317,15 @@ fn write_looks(c: &Ctx, stamps: &Stamps, items: &[Item], (go, told): (Vec<SlotOp
         }));
     }
     write_slots(c, &go, failed, did, sv, out);
+    // a box that landed with main's voxels in such a slot shows the slot's old look until it is set
+    for o in all.iter().filter(|o| failed.contains_key(&o.slot)) {
+        for i in items.iter().filter(|i| i.v["state"] == "landed" && i.uses.contains(&o.slot)) {
+            out.warnings.push(format!(
+                "terrain: box {} landed, but material {} wasn't set (see the slots' error), so its voxels painted with that slot show {} until it is: settle that, then land again",
+                i.b.name(), o.words(), slot_words(o.expect.as_ref())
+            ));
+        }
+    }
     for o in go.iter().filter(|o| forced && !failed.contains_key(&o.slot)) {
         if let Some(b) = at.get(&o.slot).filter(|b| !told.iter().any(|w| w.contains(&format!("slot {} main's look; voxels painted with it in terrain box {},", o.slot, b.name())))) {
             out.warnings.push(format!("terrain: --replace terrain:slots gave material {}; voxels painted with it in terrain box {}, which this land didn't replace, changed look with it", o.words(), b.name()));
