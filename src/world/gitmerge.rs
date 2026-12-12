@@ -21,8 +21,8 @@
 //!
 //! `--dry-run` plans from git alone and touches neither the copy nor the worktree.
 
-use super::cli::{apply_job, copy_for, op_words, pick, pull_units, read_live, same_unit, texts, Ctx, Out, Work};
-use super::files::{parse_joints, parse_refs, Joint, OutRef, World};
+use super::cli::{apply_job, copy_for, op_words, pick, pull_units_with_order, read_live, same_unit, texts, Ctx, Live, Out, Work};
+use super::files::{parse_joints, parse_refs, Joint, OutRef, UnitDecl, World};
 use super::land::{hold_removals, merge_refs};
 use super::merge::{merge_exact, Conflict};
 use super::tree::Tree;
@@ -300,6 +300,40 @@ fn plan(base: &Tree, ours: &Tree, theirs: &Tree, refs: [&[OutRef]; 3], joints: [
     Planned { ops: m.ops, needs_blob, point, joints, refs, conflicts, resolved, warnings }
 }
 
+/// Puts ours whole into the copy over what `live` read there (a missing unit is inserted). The
+/// apply stamps the copy's unit, so the next merge finds it holding ours. Returns its fingerprint.
+fn put_ours(port: u16, copy: &str, decl: &UnitDecl, live: &Live, ours: &[u8], refs: &[OutRef], joints: &[Joint]) -> Result<Option<String>, String> {
+    let id = &decl.id;
+    let spec = if live.found {
+        json!({"id": id, "path": decl.path, "whole": true, "ops": [], "expectFp": live.fp, "refs": refs, "joints": joints})
+    } else {
+        json!({"id": id, "path": decl.path, "insertUnit": true, "ops": [], "refs": refs, "joints": joints})
+    };
+    let done = apply_job(port, &json!({"copy": copy}), "apply", &[Work { spec, blob: true, ours: ours.to_vec() }])?;
+    let a = done.get(id.as_str()).ok_or("the copy didn't report the unit")?;
+    match &a.error {
+        Some(e) => Err(e.clone()),
+        None => Ok(a.fp.clone()),
+    }
+}
+
+/// After an apply job failed with something of the unit written: the plugin skipped the stamp,
+/// so the copy's unit reads as edited in the copy and a plain rerun would refuse it. Puts ours
+/// back (read again, then whole) and says what to run next.
+fn after_partial_write(port: u16, copy: &str, decl: &UnitDecl, ours: &[u8], refs: &[OutRef], joints: &[Joint], sidecars: &str) -> String {
+    let id = &decl.id;
+    let back = read_live(port, copy, std::slice::from_ref(decl)).and_then(|l| match &l[0].1.why {
+        Some(why) => Err(why.clone()),
+        None => put_ours(port, copy, decl, &l[0].1, ours, refs, joints),
+    });
+    match back {
+        Ok(_) => format!("gate put ours back in copy {copy}: run gate world merge {id} again"),
+        Err(e) => format!(
+            "putting ours back in copy {copy} failed too ({e}), so the copy's unit is half written and a rerun refuses it as editedInCopy. Put ours there: `git checkout HEAD -- {sidecars}` if git left markers in them, then `gate world push --force {id}` (the worktree holds ours during the merge), then gate world merge {id}"
+        ),
+    }
+}
+
 /// The JSON and text a merge ends with.
 fn finish(code: i32, mut v: Value, warnings: Vec<String>) -> Out {
     v["warnings"] = json!(warnings);
@@ -352,6 +386,7 @@ pub fn merge(ctx: &Ctx, id: &str, all: Option<Side>, takes: &[String], dry_run: 
         let decl = pick(&decls, &[id.to_string()])?.remove(0);
         let dir = &world.dir;
         let (rbxm, refs_rel, joints_rel) = (format!("units/{id}.rbxm"), format!("units/{id}.refs.json"), format!("units/{id}.joints.json"));
+        let sidecars = format!("world/{refs_rel} world/{joints_rel}");
         let mut v = json!({"unit": id, "dryRun": dry_run});
         let refuse = |v: &mut Value, state: &str, e: String| {
             v["state"] = json!(state);
@@ -444,7 +479,9 @@ pub fn merge(ctx: &Ctx, id: &str, all: Option<Side>, takes: &[String], dry_run: 
             let first = apply_job(ctx.port, &json!({"copy": copy}), "apply", &[Work { spec, blob: true, ours: ours_bytes.clone() }])?;
             let a = first.get(id).ok_or("the copy didn't report the unit")?;
             if let Some(e) = &a.error {
-                refuse(&mut v, "failed", format!("putting ours into copy {copy} failed: {e}. Run gate world merge {id} again"));
+                // written in part: unstamped, so a plain rerun would refuse it as editedInCopy
+                let next = if a.written { after_partial_write(ctx.port, &copy, &decl, &ours_bytes, &refs[1], &joints[1], &sidecars) } else { format!("Run gate world merge {id} again") };
+                refuse(&mut v, "failed", format!("putting ours into copy {copy} failed: {e}. {next}"));
                 return Ok(finish(1, v, warnings));
             }
             expect_fp = a.fp.clone();
@@ -461,7 +498,9 @@ pub fn merge(ctx: &Ctx, id: &str, all: Option<Side>, takes: &[String], dry_run: 
             warnings.extend(a.ref_warnings.iter().map(|s| format!("{id}: {s}")));
             let again = format!("Run gate world merge {id} again: the copy's unit is gate's own write, so it puts ours back first");
             if let Some(e) = &a.error {
-                refuse(&mut v, if a.written { "notApplied" } else { "failed" }, format!("applying theirs in copy {copy} failed: {e}. {again}"));
+                // written in part: the plugin skipped the stamp, so gate puts ours back itself
+                let next = if a.written { after_partial_write(ctx.port, &copy, &decl, &ours_bytes, &refs[1], &joints[1], &sidecars) } else { format!("Run gate world merge {id} again") };
+                refuse(&mut v, if a.written { "notApplied" } else { "failed" }, format!("applying theirs in copy {copy} failed: {e}. {next}"));
                 return Ok(finish(if a.written { 2 } else { 1 }, v, warnings));
             }
             if !a.failed.is_empty() || !a.ref_contended.is_empty() {
@@ -485,7 +524,9 @@ pub fn merge(ctx: &Ctx, id: &str, all: Option<Side>, takes: &[String], dry_run: 
         }
         world.save_joints(id, &js)?;
         let mut decls_now = decls.clone();
-        let (pulled, w) = pull_units(ctx.port, &copy, &world, &mut decls_now, std::slice::from_ref(&decl), false)?;
+        // theirs' order ops put children in theirs' order on purpose: the pull writes it, where a
+        // plain pull keeps the file's order (a land's inserts put children last)
+        let (pulled, w) = pull_units_with_order(ctx.port, &copy, &world, &mut decls_now, std::slice::from_ref(&decl))?;
         warnings.extend(w);
         let u = pulled.into_iter().next().unwrap_or(Value::Null);
         v["changes"] = u["changes"].clone();

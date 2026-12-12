@@ -4428,3 +4428,45 @@ fn world_merge_exact_mode_keeps_sub_tolerance_edit() {
     assert_eq!(prop_at(&place, "Workspace.Plinth.Top", "CFrame"), Some(Variant::CFrame(CFrame::new(Vector3::new(0.0, 1.5001, 0.0), Matrix3::identity()))));
     assert!(!unmerged(&wt));
 }
+
+#[test]
+fn world_merge_a_part_written_apply_puts_ours_back_so_the_rerun_merges() {
+    let (wt, r, place, _p) = conflicted_plinth("merge-partial", move_top(3.5), colour_base([10, 20, 30]));
+    let ours = place.lock().unwrap().unit_bytes("plinth");
+    // theirs' ops are written, then the plugin's second half fails: no stamp for that write
+    place.lock().unwrap().fail_finish = true;
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth"]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("notApplied")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate put ours back in copy"), "{v}");
+    assert_eq!(place.lock().unwrap().unit_bytes("plinth"), ours, "ours is back in the copy");
+    assert!(unmerged(&wt));
+    // so the rerun finds the copy holding ours (not editedInCopy) and merges
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(!unmerged(&wt));
+}
+
+#[test]
+fn world_merge_stages_theirs_child_order() {
+    // theirs put Base after Step and recoloured it; ours recoloured it too and --ours keeps
+    // ours' colour, so theirs' reorder is all the merge changes
+    let theirs: Edit = Box::new(|p: &mut Place| {
+        colour_base([200, 0, 0])(p);
+        let (b, m) = (p.at("Workspace.Plinth.Base"), p.at("Workspace.Plinth"));
+        p.dom.transfer_within(b, m);
+    });
+    let (wt, r, place, _p) = conflicted_plinth("merge-order", theirs, colour_base([10, 20, 30]));
+    let (code, v, _) = cli(&r, &wt, &["world", "merge", "plinth", "--ours"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("merged")), "{v}");
+    assert!(!v["warnings"].to_string().contains("in another order"), "{v}");
+    {
+        let p = place.lock().unwrap();
+        let kids: Vec<String> = p.dom.get_by_ref(p.at("Workspace.Plinth")).unwrap().children().iter().map(|c| p.dom.get_by_ref(*c).unwrap().name.clone()).collect();
+        assert_eq!(kids, ["Top", "Step", "Base"], "{v}");
+    }
+    let merged = place.lock().unwrap().unit_bytes("plinth");
+    assert_eq!(std::fs::read(wt.join("world/units/plinth.rbxm")).unwrap(), merged);
+    assert_eq!(git_bytes(&wt, &["cat-file", "blob", ":world/units/plinth.rbxm"]), merged);
+    assert_ne!(merged, git_bytes(&wt, &["cat-file", "blob", "HEAD:world/units/plinth.rbxm"]), "theirs' order is staged");
+    assert!(!unmerged(&wt));
+}

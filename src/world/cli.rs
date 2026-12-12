@@ -212,12 +212,20 @@ pub(super) fn texts(list: &[Value]) -> Vec<String> {
 /// Pulls `picked` from the copy into the worktree (with `adopt`, a unit not yet marked in the
 /// copy is found by its path and marked). Returns per unit a JSON summary, and warnings.
 pub(super) fn pull_units(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool) -> Result<(Vec<Value>, Vec<String>), String> {
-    pull_from(port, &json!({"copy": copy, "kind": "pull"}), &format!("copy {copy}"), world, decls, picked, adopt)
+    pull_from(port, &json!({"copy": copy, "kind": "pull"}), &format!("copy {copy}"), world, decls, picked, adopt, true)
+}
+
+/// [`pull_units`] that writes a copy whose only difference from the file is child order: for
+/// `gate world merge`, whose order ops put theirs' order there on purpose.
+pub(super) fn pull_units_with_order(port: u16, copy: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl]) -> Result<(Vec<Value>, Vec<String>), String> {
+    pull_from(port, &json!({"copy": copy, "kind": "pull"}), &format!("copy {copy}"), world, decls, picked, false, false)
 }
 
 /// [`pull_units`] from `target` (`{copy, kind}`, or `{place, shared: true, kind: "adopt"}`),
-/// named `label` in messages.
-fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool) -> Result<(Vec<Value>, Vec<String>), String> {
+/// named `label` in messages. `keep_order`: a copy that only holds children in another order
+/// keeps the file as it is (see `order_only`).
+#[allow(clippy::too_many_arguments)]
+fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut [UnitDecl], picked: &[UnitDecl], adopt: bool, keep_order: bool) -> Result<(Vec<Value>, Vec<String>), String> {
     let mut bases = serde_json::Map::new();
     for u in picked {
         if let Some((_, t)) = read_tree(&world.unit_file(&u.id))? {
@@ -283,7 +291,7 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         // a copy that only holds some children in another order than the file (a land's replace
         // or insert put them last in the place the copy came from): the file keeps its order,
         // which gate world push puts back. Only from a copy: an adopt writes what the place holds.
-        let order_only = !same && old.is_some() && target["kind"] == "pull" && !changed.is_empty() && changed.iter().all(|c| c["kind"] == "order");
+        let order_only = keep_order && !same && old.is_some() && target["kind"] == "pull" && !changed.is_empty() && changed.iter().all(|c| c["kind"] == "order");
         if order_only {
             let parents: Vec<&str> = changed.iter().filter_map(|c| c["path"].as_str()).collect();
             warnings.push(format!(
@@ -458,7 +466,7 @@ pub fn adopt_shared(ctx: &Ctx, place: u64, id: &str) -> Result<(Value, Vec<Strin
 {}", world.dir.display(), dirty.trim_end()));
     }
     let target = json!({"place": place, "shared": true, "kind": "adopt", "gate": env!("CARGO_PKG_VERSION")});
-    let (mut units, mut warnings) = pull_from(ctx.port, &target, &format!("place {place}"), &world, &mut decls, &picked, true)?;
+    let (mut units, mut warnings) = pull_from(ctx.port, &target, &format!("place {place}"), &world, &mut decls, &picked, true, true)?;
     let mut u = units.remove(0);
     if u["state"] == "pulled" || u["state"] == "unchanged" {
         let file = world.unit_file(id);
