@@ -146,6 +146,75 @@ do
 	task.wait = waited
 	check(result(A.id).written == true and result(A.id).fp ~= oursA and result(A.id).blob == true and UPLOADS["0_0_0.vox"] ~= nil, "a paint during the settle is reported")
 
+	-- merged voxels (W8, feature "terrainMerge"): only the runs are written, in one step that
+	-- never yields, and the box is put back whole when a write throws or the read-back differs
+	local function runsOf(list)
+		local parts = {}
+		for _, r in list do
+			table.insert(parts, string.char(r[1], r[2], r[3], #r[4]))
+			for _, v in r[4] do
+				local b = buffer.create(9)
+				buffer.writeu8(b, 0, v[1])
+				buffer.writef32(b, 1, v[2])
+				buffer.writef32(b, 5, v[3])
+				table.insert(parts, buffer.tostring(b))
+			end
+		end
+		return table.concat(parts)
+	end
+	local merging = {}
+	for k, v in TERRAIN_VOXELS do
+		merging[k] = table.clone(v)
+	end
+	-- live: what is there, plus a person's voxel; main's runs: two voxels along z and one more,
+	-- one of them solid 1.0 with water (written without it)
+	TERRAIN_SET(20, 20, 20, 2, 1, 0)
+	local liveA = fpOf(A)
+	BLOBS["0_0_0.runs"] = runsOf({ { 5, 6, 7, { { 2, 1, 0 }, { 2, 0.5, 0 } } }, { 10, 11, 12, { { 2, 1, 1 } } } })
+	TERRAIN_SET(5, 6, 7, 2, 1, 0)
+	TERRAIN_SET(5, 6, 8, 2, 0.5, 0)
+	TERRAIN_SET(10, 11, 12, 2, 1, 0)
+	local mergedA = fpOf(A)
+	TERRAIN_SET(5, 6, 7, 0, 0, 0)
+	TERRAIN_SET(5, 6, 8, 0, 0, 0)
+	TERRAIN_SET(10, 11, 12, 0, 0, 0)
+	local function m(expect, merged)
+		return { id = A.id, corner = A.corner, merge = true, expectFp = expect or liveA, mergedFp = merged or mergedA, oursFp = oursA, uses = { 2 } }
+	end
+	wrap(TERRAIN._extra, "WriteVoxelChannels", "write")
+	-- the person painted after the plan: nothing written
+	TERRAIN_LOG = {}
+	rs = runWorld("s", 30, job({ m("x") }))
+	check(has(result(A.id), "changed since gate read it") and result(A.id).written == nil and #TERRAIN_LOG == 0, "a box painted meanwhile isn't merged: " .. tostring(result(A.id).error))
+	-- a slot the runs use that is empty: refused before anything is copied or written
+	local runsA = BLOBS["0_0_0.runs"]
+	BLOBS["0_0_0.runs"] = runsOf({ { 1, 1, 1, { { 7, 1, 0 } } } })
+	EVENTS, TERRAIN_LOG = {}, {}
+	rs = runWorld("s", 31, job({ m() }))
+	check(has(result(A.id), "material slot 7") and has(result(A.id), "is empty") and #TERRAIN_LOG == 0, "an empty slot in the runs refuses the box: " .. tostring(result(A.id).error))
+	check(not string.find(table.concat(EVENTS, " "), "copy", 1, true), "nothing was copied: " .. table.concat(EVENTS, " "))
+	BLOBS["0_0_0.runs"] = runsA
+	-- a write that throws partway: put back whole
+	WRITE_THROW_AFTER = 1
+	rs = runWorld("s", 32, job({ m() }))
+	check(has(result(A.id), "put back as it was") and result(A.id).written == nil and fpOf(A) == liveA, "a write that threw is put back: " .. tostring(result(A.id).error))
+	check(WRITE_THROW_AFTER == nil, "the first run was written before the throw")
+	-- a read-back that isn't the merge: put back whole
+	rs = runWorld("s", 33, job({ m(nil, "x") }))
+	check(has(result(A.id), "didn't read back as written") and has(result(A.id), "put back as it was") and fpOf(A) == liveA, "a read-back that differs is put back: " .. tostring(result(A.id).error))
+	-- merged: fetch, check-read, copy, the two writes, read, without a yield; then the settle
+	EVENTS, TERRAIN_LOG = {}, {}
+	rs = runWorld("s", 34, job({ m() }))
+	local mline = table.concat(EVENTS, " ")
+	check(result(A.id).fp == mergedA and result(A.id).written == true and result(A.id).blob == nil, "the box merged: " .. tostring(result(A.id).error))
+	check(mline == "request read copy write write read wait read", "nothing yields between the check and the read-back: " .. mline)
+	check(table.concat(TERRAIN_LOG, " ") == "write 5,6,7 write 10,11,12", "only the runs were written: " .. table.concat(TERRAIN_LOG, " "))
+	check(TERRAIN_VOXELS["20,20,20"] ~= nil and TERRAIN_VOXELS["10,11,12"][3] == 0, "the person's voxel stays, main's goes in without the water")
+	-- the shared read says the plugin merges
+	rs = runWorld("s", 35, { kind = "read", shared = true, units = {}, terrain = { boxes = {}, slots = true } })
+	check(table.find(result("~slots").features or {}, "terrainMerge") ~= nil, "the read lists terrainMerge")
+	TERRAIN_VOXELS = merging
+
 	-- slots: a job of their own, each op a compare-and-swap under the lease, one settle, the table
 	local sand = { material = "Sand", variant = "", color = { 1, 1, 0 } }
 	local function slotJob(l)
