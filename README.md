@@ -213,9 +213,11 @@ Windows may ask "How do you want to open this file?" the first time: pick Gate V
 
 On a Mac, `--register` copies `Gate Viewer.app` into `~/Applications` and registers that copy, so after updating gate run it again. `gate view` without `--register` uses the plain `gate-view` and changes nothing about which app opens your files; opening `Gate Viewer.app` yourself does tell macOS about it. Each file you double-click gets its own window. Places stay Studio's, with Gate Viewer in their right-click "Open With" (`--register --places --take` makes it the default). `--unregister` removes the copy and gives back any default `--take` took.
 
-**Meshes and images** live on Roblox, not in the file. The window fetches them with your sign-in (`gate login`), after it has opened, and keeps them in `~/.gate/assets` (up to 1 GB) for the next time. Until one is there, or when your account may not read it, its part is a box of the same size, and the window's top bar says how many are left, so a model of boxes isn't a broken one. `--assets off` or `--assets cache` makes no network call. `SurfaceAppearance` and materials aren't drawn.
+**Meshes and images** live on Roblox, not in the file. The window fetches them with your sign-in (`gate login`), after it has opened, and keeps them in `~/.gate/assets` (up to 1 GB) for the next time. Until one is there, or when your account may not read it, its part is a box of the same size, and the window's top bar says how many are left, so a model of boxes isn't a broken one. `--assets off` or `--assets cache` makes no network call. A `SurfaceAppearance`'s maps come the same way.
 
-**Terrain** is drawn from its voxels in its materials' plain colours: its shape follows Studio's (Rock is rougher there), without the textures, grass and blended edges. Water is see-through.
+**Materials** show as patterns of gate's own, so you can tell wood from brick or metal, not as Studio's exact textures; a `MaterialVariant` shows as its base material. A place is lit by its own `Lighting` (time of day, latitude, ambient, brightness) and its point, spot and surface lights, which cast no shadows; a model always has the same fixed light. A very dark place is drawn a little lighter, so you can still see it.
+
+**Terrain** is drawn from its voxels, with the same patterns: its shape follows Studio's (Rock is rougher there), without the grass and blended edges. Water is see-through.
 
 For agents, `gate view <file> --shot out.png --json` renders without a window and says what it drew and what it only approximated; add `--assets fetch` to download meshes it doesn't have yet ([docs/agents.md](docs/agents.md)).
 

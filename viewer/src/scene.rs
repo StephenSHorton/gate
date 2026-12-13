@@ -9,7 +9,8 @@
 //! approximately (or that would be, if a clear part's only images were here) and terrain, once
 //! however many draws it takes or when it couldn't be read (`terrainSkipped`), `notDrawn` = every other instance (scripts, services, a place's parts
 //! outside `Workspace`, parts with `Transparency` 1, under a `--hide` path or with a mesh
-//! child Studio draws as nothing, empty terrain), so `drawn + approximated + notDrawn == instances`. `parts` counts the `BasePart`s in scope
+//! child Studio draws as nothing, empty terrain, and lights, which shine on the rest but aren't
+//! in `not_drawn_totals`), so `drawn + approximated + notDrawn == instances`. `parts` counts the `BasePart`s in scope
 //! (Terrain excepted), drawn or not.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

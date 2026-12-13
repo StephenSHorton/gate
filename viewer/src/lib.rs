@@ -12,6 +12,8 @@
 //!   [`stock`] builds the scene again as they arrive.
 //! - [`terrain`]: terrain voxels, as a place, a region and gate's `.vox` hold them;
 //!   [`terrain_mesh`] makes triangles of them.
+//! - [`materials`]: a row of numbers for every `Enum.Material`, which `materials.wgsl` draws its
+//!   pattern from. [`lighting`]: the sun, fill, sky and lamps of a scene (`parts.wgsl`).
 //! - [`camera`]: named views, explicit cameras, orbit math. No GPU.
 //! - [`render`]: wgpu device, renderer (shared by the window and shots), offscreen + PNG.
 //! - [`explorer`]: the window's instance tree and its panels; [`props`] formats properties.

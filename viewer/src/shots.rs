@@ -242,6 +242,9 @@ pub fn text(v: &Value) -> String {
         let hint = if t.contains_key("notCached") { " (--assets fetch downloads what isn't cached)" } else { "" };
         s += &format!("assets missing: {}{hint}\n", list.join(", "));
     }
+    for n in v["notes"].as_array().into_iter().flatten() {
+        s += &format!("note: {}\n", n.as_str().unwrap_or(""));
+    }
     if let Some(a) = v["adapter"].as_object() {
         s += &format!("adapter: {} ({}{})\n", a["name"].as_str().unwrap_or(""), a["backend"].as_str().unwrap_or(""), if a["software"] == true { ", software" } else { "" });
     }
