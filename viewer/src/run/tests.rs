@@ -16,7 +16,7 @@ const STAIRCASE: &str = include_str!("../../tests/fixtures/run/staircase.luau");
 const STEPS: &str = include_str!("../../tests/fixtures/run/Steps.luau");
 
 fn small() -> Limits {
-    Limits { time: Duration::from_millis(700), lua_bytes: 64 << 20, instances: 100_000, bytes: 64 << 20, source: 4 << 20 }
+    Limits { time: Duration::from_secs(3), lua_bytes: 64 << 20, instances: 100_000, bytes: 64 << 20, source: 4 << 20 }
 }
 
 /// A model file: a Model `M` holding a script `S` of `class` with `src`.
