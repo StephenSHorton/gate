@@ -1,7 +1,7 @@
 //! Code that isn't in the file: in a gate project a unit's file holds a `ProceduralModel` whose
 //! `Generator` lies outside it, so the reference is nil there and `<unit>.refs.json` names the
-//! target (`ReplicatedStorage.TS.gym.BoxGenerator`). The project file's tree says where that
-//! is on disk: its built modules, and the models beside them the code clones (`SoftShapes.rbxm`).
+//! target (`ReplicatedStorage.Shared.StairsGenerator`). The project file's tree says where that
+//! is on disk: its built modules, and the model files beside them the code may clone.
 //!
 //! For a run, the project's tree is put into the run's dom (where the file has nothing of that
 //! name: the file's own wins), the references are set, and all of it is taken out again after.
@@ -167,7 +167,8 @@ struct Mount<'a> {
 }
 
 fn globs(v: &Value) -> Vec<String> {
-    v.get("globIgnorePaths").and_then(Value::as_array).map(|a| a.iter().filter_map(|g| g.as_str().map(str::to_string)).take(1000).collect()).unwrap_or_default()
+    // A pattern is matched by recursion: a long one is no real pattern, and is skipped.
+    v.get("globIgnorePaths").and_then(Value::as_array).map(|a| a.iter().filter_map(|g| g.as_str().filter(|g| g.len() <= 1024).map(str::to_string)).take(1000).collect()).unwrap_or_default()
 }
 
 /// As gate's globset reads `globIgnorePaths`: `*` and `**` match anything, '/' too, `**/` also

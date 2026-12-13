@@ -401,6 +401,35 @@ fn run_check_big_attributes_are_charged_to_the_byte_budget() {
 }
 
 #[test]
+fn run_check_names_the_script_chooses_are_kept_short() {
+    let (_, ran) = script(r#"
+local p = Instance.new("Part")
+local big = string.rep("x", 100000)
+for i = 1, 1000 do pcall(function() return p[big .. i] end) end
+for i = 1, 1000 do p:GetPropertyChangedSignal(big .. i):Connect(function() end) end
+for i = 1, 1000 do pcall(function() return p["n" .. i] end) end
+print("long key", pcall(function() return p[string.rep("y", 5000000)] end))
+"#, "Script", Limits { time: Duration::from_secs(60), ..small() });
+    assert!(ran.ok, "{ran:?}");
+    assert!(ran.notes.len() < 300, "{}", ran.notes.len());
+    assert!(ran.notes.iter().all(|n| n.len() < 1000));
+    assert!(printed(&ran).contains("long key false"));
+}
+
+#[test]
+fn run_check_properties_scripts_cant_read_arent_there() {
+    let (_, ran) = ok(r#"
+local p = Instance.new("Part") p:SetAttribute("A", 1) p:AddTag("T")
+print("attributes", pcall(function() return p.Attributes end))
+print("tags", pcall(function() return p.Tags end))
+print("size", typeof(p.Size))
+"#);
+    let p = printed(&ran);
+    assert!(p.contains("attributes false Attributes is not a valid member of Part"), "{p}");
+    assert!(p.contains("tags false") && p.contains("size Vector3"), "{p}");
+}
+
+#[test]
 fn run_check_prints_are_kept_short() {
     let (_, ran) = ok("local big = string.rep('x', 1000000)\nfor i = 1, 500 do print(big) end");
     assert!(ran.notes.iter().map(String::len).sum::<usize>() < 64 << 10);
@@ -501,7 +530,7 @@ fn write(p: &Path, s: &str) {
     std::fs::write(p, s).unwrap();
 }
 
-/// A project like the gym's: `ReplicatedStorage.TS` = `out`, a unit beside its refs.json.
+/// A roblox-ts project's layout: `ReplicatedStorage.TS` = `out`, a unit beside its refs.json.
 fn project(name: &str, target: &str) -> (Scratch, PathBuf) {
     let s = scratch(name);
     write(&s.0.join("default.project.json"), r#"{"name": "t", "globIgnorePaths": ["out/**/*.spec.luau"], "tree": {"$className": "DataModel", "ReplicatedStorage": {"TS": {"$path": "out"}}}}"#);

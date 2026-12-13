@@ -37,11 +37,31 @@ pub struct Notes {
 }
 
 const PRINTED: usize = 50;
+/// The most names kept of calls that did nothing and of members the viewer lacks, and their
+/// length: a script chooses them.
+const KEYS: usize = 100;
+const KEY: usize = 120;
+
+pub fn short(s: &str) -> String {
+    let mut out: String = s.chars().take(KEY).collect();
+    if out.len() < s.len() {
+        out.push_str("...");
+    }
+    out
+}
 const PRINTED_LINE: usize = 500;
 
 impl Notes {
     pub fn quiet(&mut self, what: &str) {
-        *self.quiet.entry(what.to_string()).or_default() += 1;
+        let what = short(what);
+        if self.quiet.len() < KEYS || self.quiet.contains_key(&what) {
+            *self.quiet.entry(what).or_default() += 1;
+        }
+    }
+    pub fn unknown(&mut self, what: &str) {
+        if self.unknown.len() < KEYS {
+            self.unknown.insert(short(what));
+        }
     }
     pub fn print(&mut self, kind: &str, line: &str) {
         if self.printed.len() >= PRINTED {
@@ -167,7 +187,9 @@ impl World {
             return Ok(vec![]);
         }
         let mut v = self.subtree(r, clock)?;
-        v.remove(0);
+        if !v.is_empty() {
+            v.remove(0);
+        }
         Ok(v)
     }
     /// Parents up to the root, nearest first.
@@ -693,8 +715,21 @@ fn class_of(lua: &Lua, i: &Inst) -> LuaResult<rbx_dom_weak::Ustr> {
     world(lua).borrow().class(i.0)
 }
 fn not_member<T>(lua: &Lua, name: &str, class: &str) -> LuaResult<T> {
-    world(lua).borrow_mut().notes.unknown.insert(format!("{class}.{name}"));
-    err(format!("{name} is not a valid member of {class}"))
+    world(lua).borrow_mut().notes.unknown(&format!("{class}.{}", short(name)));
+    err(format!("{} is not a valid member of {class}", short(name)))
+}
+/// A member's name; one longer than any name is no member, and isn't copied out of Luau.
+fn key(lua: &Lua, i: &Inst, name: &LuaString) -> LuaResult<String> {
+    if name.as_bytes().len() > 1000 {
+        let class = class_of(lua, i)?;
+        return not_member(lua, &short_lua(name), &class);
+    }
+    Ok(name.to_string_lossy())
+}
+/// A name from the script, cut before it is copied out of Luau.
+fn short_lua(s: &LuaString) -> String {
+    let b = s.as_bytes();
+    short(&String::from_utf8_lossy(&b[..b.len().min(KEY * 4)]))
 }
 fn want(lua: &Lua, i: &Inst, class: &str, name: &str) -> LuaResult<()> {
     let c = class_of(lua, i)?;
@@ -725,7 +760,8 @@ impl LuaUserData for Inst {
     fn add_methods<M: LuaUserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(LuaMetaMethod::ToString, |lua, i, ()| Ok(world(lua).borrow().name(i.0)));
         m.add_meta_method(LuaMetaMethod::Eq, |_, a, b: Other| Ok(a.0 == b.0));
-        m.add_meta_method(LuaMetaMethod::Index, |lua, i, name: String| {
+        m.add_meta_method(LuaMetaMethod::Index, |lua, i, name: LuaString| {
+            let name = key(lua, i, &name)?;
             let w = world(lua);
             let class = w.borrow().class(i.0)?;
             match name.as_str() {
@@ -751,7 +787,11 @@ impl LuaUserData for Inst {
                     lv(Vec3::new(x, y, z) * (180. / std::f32::consts::PI))
                 }));
             }
-            if let Some((stored, ty, _)) = prop(&class, &name, 0) {
+            if let Some((stored, ty, can)) = prop(&class, &name, 0) {
+                // As in Roblox: what scripts can't read isn't there for them (Attributes, Tags).
+                if matches!(can, Scriptability::None | Scriptability::Write) || matches!(ty, DataType::Value(VT::Attributes | VT::Tags | VT::SharedString)) {
+                    return not_member(lua, &name, &class);
+                }
                 let en = match ty {
                     DataType::Enum(e) => Some(*e),
                     _ => None,
@@ -767,7 +807,8 @@ impl LuaUserData for Inst {
             }
             not_member(lua, &name, &class)
         });
-        m.add_meta_method(LuaMetaMethod::NewIndex, |lua, i, (name, v): (String, LuaValue)| {
+        m.add_meta_method(LuaMetaMethod::NewIndex, |lua, i, (name, v): (LuaString, LuaValue)| {
+            let name = key(lua, i, &name)?;
             let w = world(lua);
             let class = w.borrow().class(i.0)?;
             match name.as_str() {
@@ -1021,8 +1062,8 @@ impl LuaUserData for Inst {
             }
             Ok(())
         });
-        m.add_method("GetAttributeChangedSignal", |_, _, n: String| Ok(Signal(format!("AttributeChanged {n}"))));
-        m.add_method("GetPropertyChangedSignal", |_, _, n: String| Ok(Signal(format!("Changed {n}"))));
+        m.add_method("GetAttributeChangedSignal", |_, _, n: LuaString| Ok(Signal(format!("AttributeChanged {}", short_lua(&n)))));
+        m.add_method("GetPropertyChangedSignal", |_, _, n: LuaString| Ok(Signal(format!("Changed {}", short_lua(&n)))));
         // Instance:AddTag(tag), and CollectionService:AddTag(instance, tag).
         m.add_method("AddTag", |lua, i, (a, b): (LuaValue, Option<LuaString>)| {
             let (r, n) = tag_args(lua, i, a, b)?;

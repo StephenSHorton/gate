@@ -4,7 +4,7 @@
 //! Material, Transparency, Shape, Anchored, CanCollide, CastShadow, Massless, CFrame within
 //! 2e-3; welds by name). Reads only; nothing from the folder is kept.
 //!
-//! `cargo run -p gate-view --example run-compare -- <folder> [-v]`
+//! `cargo run -p gate-view --release --example run-compare -- <folder> [-v] [--only <file stem>]`
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -19,18 +19,20 @@ const PROPS: [&str; 9] = ["Size", "Color", "Material", "Transparency", "Shape", 
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(dir) = args.iter().find(|a| !a.starts_with('-')).map(PathBuf::from) else {
+    let Some(dir) = args.first().filter(|a| !a.starts_with('-')).map(PathBuf::from) else {
         eprintln!("usage: run-compare <folder of model files> [-v]");
         std::process::exit(2);
     };
     let verbose = args.iter().any(|a| a == "-v");
+    // `--only <file stem>`: that file alone, every difference listed.
+    let only = args.iter().position(|a| a == "--only").and_then(|i| args.get(i + 1)).cloned();
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).expect("the folder reads").filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "rbxm" || x == "rbxmx")).collect();
     files.sort();
     // module -> (runs, ran, exact, ms)
     let mut by: BTreeMap<String, (usize, usize, usize, f64)> = BTreeMap::new();
     let mut errors: BTreeMap<String, usize> = BTreeMap::new();
     let (mut runs, mut ran, mut exact) = (0, 0, 0);
-    for f in &files {
+    for f in files.iter().filter(|f| only.as_ref().is_none_or(|o| f.file_stem().is_some_and(|s| s.to_string_lossy() == *o))) {
         let Ok(saved) = load_path(f) else { continue };
         let outside = Outside::find(f);
         let models: Vec<(String, usize)> = {
@@ -75,6 +77,11 @@ fn main() {
             if d.clean() {
                 exact += 1;
                 entry.2 += 1;
+            } else if only.is_some() {
+                println!("{path}#{nth} ({module}): {r:?}");
+                for l in d.props.iter().chain(&d.missing.iter().map(|m| format!("missing {m}")).collect::<Vec<_>>()).chain(&d.extra.iter().map(|m| format!("extra {m}")).collect::<Vec<_>>()) {
+                    println!("  {l}");
+                }
             } else if verbose {
                 println!("{} {path}#{nth} ({module}): {} missing, {} extra, first: {:?}", f.file_name().unwrap().to_string_lossy(), d.missing.len(), d.extra.len(), d.props.iter().chain(&d.missing).chain(&d.extra).take(3).collect::<Vec<_>>());
             }
