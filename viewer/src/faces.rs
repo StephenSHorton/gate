@@ -58,6 +58,28 @@ pub struct Skin {
     pub color: [f32; 3],
 }
 
+/// A `SurfaceAppearance` on a mesh's own uvs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Surface {
+    /// Colour, normal, roughness and metalness; None where it names none.
+    pub maps: [Option<Arc<Picture>>; 4],
+    pub alpha: Alpha,
+    /// Its `Color`, over the colour map.
+    pub color: [f32; 3],
+}
+
+/// What the colour map's alpha does (`AlphaMode`). The shader knows them by number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alpha {
+    /// Where it is clear the part's colour shows.
+    Overlay = 0,
+    /// Where it is clear there is a hole.
+    Holes = 1,
+    /// Where it is solid the part's colour tints it.
+    Tint = 2,
+    Nothing = 3,
+}
+
 /// The map of face `face` (a `NormalId` name) on `shape`; None where Studio draws no image.
 pub fn face_map(shape: Shape, face: &str) -> Option<FaceMap> {
     let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);

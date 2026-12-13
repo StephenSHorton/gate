@@ -435,7 +435,7 @@ mod tests {
                 assert_eq!((m.min, m.max), (turned([-1., -4., -1.]), turned([1., 4., 1.])), "{axis} {style:?}");
                 // Where a ray from `from` along `dir` meets it, in the truss's own turn.
                 let hit = |from: [f32; 3], dir: [f32; 3]| m.hit(turned(from), turned(dir)).map(|t| (t * 1e3).round() / 1e3);
-                let (x, z) = ([-1., 0., 0.], [0., 0., -1.]);
+                let x = [-1., 0., 0.];
                 assert_eq!(hit([9., 1., 0.9], x), Some(8.0), "a long bar");
                 assert_eq!(hit([9., 0.2, 0.], x), Some(8.0), "a bar across, as wide on both sides of a joint");
                 assert_eq!(hit([9., 1.3, 0.], x), None, "above the middle of an opening");

@@ -31,9 +31,11 @@ pub mod explorer;
 pub mod faces;
 pub mod fetch;
 pub mod filemesh;
+pub mod lighting;
 pub mod load;
 #[cfg(target_os = "macos")]
 pub mod mac_open;
+pub mod materials;
 pub mod mesh;
 pub mod picture;
 pub mod props;

@@ -128,6 +128,8 @@ struct Inner {
     meshes: HashMap<(u64, bool), Solid>,
     unions: HashMap<u64, Solid>,
     pictures: HashMap<u64, Arc<Picture>>,
+    /// The same images as numbers, not colours ([`Picture::data`]).
+    data: HashMap<u64, Arc<Picture>>,
     /// The image each decal asset names.
     images_of: HashMap<u64, u64>,
     missing: BTreeMap<u64, Missing>,
@@ -162,6 +164,7 @@ impl Library {
             meshes: HashMap::new(),
             unions: HashMap::new(),
             pictures: HashMap::new(),
+            data: HashMap::new(),
             images_of: HashMap::new(),
             missing: BTreeMap::new(),
             room: [9_000_000, PICTURE_ROOM],
@@ -289,6 +292,20 @@ impl Library {
         Ok(i.pictures[&at].clone())
     }
 
+    /// An image whose numbers aren't colours: a normal, roughness or metalness map.
+    pub fn data(&self, id: u64) -> Result<Arc<Picture>, Missing> {
+        let seen = self.picture(id)?;
+        let mut i = self.lock();
+        if let Some(p) = i.data.get(&id) {
+            return Ok(p.clone());
+        }
+        let l = &seen.levels[0];
+        let p = Arc::new(Picture::new(l.width, l.height, l.rgba.clone(), l.width.max(l.height), true).ok_or(Missing::Unreadable)?);
+        i.room[1] = i.room[1].saturating_sub(p.bytes());
+        i.data.insert(id, p.clone());
+        Ok(p)
+    }
+
     /// Of the assets in `used`, how many are drawn, and why the others aren't.
     pub fn tally(&self, used: &BTreeSet<u64>) -> Tally {
         let i = self.lock();
@@ -314,7 +331,7 @@ fn solid(i: &mut Inner, read: Result<Solid, String>) -> Result<Solid, Missing> {
 
 fn picture(i: &mut Inner, bytes: &[u8]) -> Result<Arc<Picture>, Missing> {
     let side = if i.room[1] == 0 { SMALL_SIDE } else { KEEP_SIDE };
-    let p = Picture::read(bytes, side).map_err(|_| Missing::Unreadable)?;
+    let p = Picture::read(bytes, side, false).map_err(|_| Missing::Unreadable)?;
     i.room[1] = i.room[1].saturating_sub(p.bytes());
     Ok(Arc::new(p))
 }
@@ -333,6 +350,8 @@ fn decal_image(bytes: &[u8]) -> Option<u64> {
 pub const MESH: &[&str] = &["MeshContent", "MeshId", "MeshID"];
 pub const TEXTURE: &[&str] = &["TextureContent", "TextureID", "TextureId"];
 pub const DECAL_IMAGE: &[&str] = &["TextureContent", "Texture", "ColorMapContent", "ColorMap"];
+/// A `SurfaceAppearance`'s colour, normal, roughness and metalness maps.
+pub const SURFACE: [&[&str]; 4] = [&["ColorMapContent", "ColorMap"], &["NormalMapContent", "NormalMap"], &["RoughnessMapContent", "RoughnessMap"], &["MetalnessMapContent", "MetalnessMap"]];
 pub const UNION: &[&str] = &["Content", "AssetId"];
 
 #[cfg(test)]

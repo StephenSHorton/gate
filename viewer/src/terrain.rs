@@ -23,6 +23,8 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+use crate::materials;
+
 /// Voxels along a chunk's edge, and in a chunk.
 pub const N: usize = 32;
 pub const VOXELS: usize = N * N * N;
@@ -256,9 +258,16 @@ pub fn read_vox(b: &[u8]) -> Result<Chunk, String> {
     Ok(Chunk::new(&slots, &solids, &liquids))
 }
 
-/// A colour for each slot that has one. 0 and 1 are never ground.
+/// A colour for each slot that has one, and its `Enum.Material` number where a file gives one
+/// (else 0). Slots 0 and 1 are never ground.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Colors(pub [Option<[u8; 3]>; 64]);
+pub struct Colors(pub [Option<[u8; 3]>; 64], pub [u32; 64]);
+
+/// What the slots every place starts with are, from 2 on.
+const USUAL: [&str; 21] = [
+    "Grass", "Slate", "Concrete", "Brick", "Sand", "WoodPlanks", "Rock", "Glacier", "Snow", "Sandstone", "Mud", "Basalt", "Ground", "CrackedLava", "Asphalt", "Cobblestone", "Ice", "LeafyGrass", "Salt",
+    "Limestone", "Pavement",
+];
 
 impl Colors {
     /// What Studio gives the slots every place starts with, 2 to 22 (read from it, spike S9;
@@ -292,7 +301,7 @@ impl Colors {
             c[i + 2] = Some(START[i]);
             i += 1;
         }
-        Colors(c)
+        Colors(c, [0; 64])
     };
 
     /// `MaterialColors`, which names those same slots, in their order.
@@ -301,15 +310,24 @@ impl Colors {
         for (slot, rgb) in c[2..].iter_mut().zip(bytes.get(6..).unwrap_or_default().chunks_exact(3)) {
             *slot = Some([rgb[0], rgb[1], rgb[2]]);
         }
-        Colors(c)
+        Colors(c, [0; 64])
     }
 
     /// These slots' colours in the place of the ones before.
     pub fn with(mut self, slots: &[Slot]) -> Colors {
         for s in slots {
             self.0[usize::from(s.slot)] = Some(s.color);
+            self.1[usize::from(s.slot)] = s.material;
         }
         self
+    }
+
+    /// Each slot's row in `materials.rs`; 0 is plain.
+    pub fn patterns(&self) -> [u8; 64] {
+        std::array::from_fn(|slot| match self.1[slot] {
+            0 => slot.checked_sub(2).and_then(|k| USUAL.get(k)).and_then(|n| materials::named(n)).unwrap_or(0),
+            n => materials::index(n).unwrap_or(0),
+        })
     }
 }
 
@@ -573,6 +591,8 @@ pub(crate) mod tests {
         assert_eq!(read_slots(&write_slots(&slots)).unwrap(), slots);
         let c = none.with(&slots);
         assert_eq!((c.0[2], c.0[3], c.0[40]), (Some([255, 0, 128]), none.0[3], Some([51, 102, 153])));
+        let of = |c: &Colors, slot: usize| materials::name(c.patterns()[slot]);
+        assert_eq!((of(&c, 2), of(&c, 22), of(&c, 40), of(&c, 41)), ("Grass", "Pavement", "Slate", "Plastic"));
         assert!(read_slots_json(r#"{"slots": [{"slot":64,"material":"Grass","color":[1,1,1]}]}"#).is_err());
         // Damage: every cut, and lengths far past the end.
         let b = write_slots(&slots);

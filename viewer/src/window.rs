@@ -1140,6 +1140,8 @@ mod tests {
             rotation: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
             color: [200, 60, 40],
             vertex_colors: false,
+            material: 0,
+            surface: None,
             skin: None,
             faces: vec![],
             transparency: 0.0,
@@ -1162,6 +1164,7 @@ mod tests {
             warnings: vec![],
             parts: None,
             terrain: vec![],
+            ..Default::default()
         }
     }
 

@@ -24,9 +24,10 @@ pub enum Format {
 }
 
 /// A model (any instances), a place (services at the root) or a gate project's world folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
+    #[default]
     Model,
     Place,
     World,

@@ -22,7 +22,9 @@ use rbx_reflection::ReflectionDatabase;
 use serde::Serialize;
 
 use crate::assets::{self, Library, Missing, Source, Tally};
-use crate::faces::{face_map, sheet, FaceImage, Skin};
+use crate::faces::{face_map, sheet, Alpha, FaceImage, Skin, Surface};
+use crate::lighting::{self, Cone, Lamp, LampReport, Light, LightingReport};
+use crate::materials;
 use crate::load::Kind;
 use crate::mesh::{mesh_scale, truss, unit, Shape, TriMesh, TrussStyle, TRUSS_MAX_CELLS};
 use crate::solid::{self, Solid};
@@ -95,9 +97,15 @@ pub struct Draw {
     /// The mesh's own colours are multiplied in.
     #[serde(skip)]
     pub vertex_colors: bool,
+    /// Its row in `materials.rs`.
+    #[serde(skip)]
+    pub material: u8,
     /// The image on the mesh's own uvs.
     #[serde(skip)]
     pub skin: Option<Skin>,
+    /// In the place of `skin`.
+    #[serde(skip)]
+    pub surface: Option<Surface>,
     /// `Decal`s and `Texture`s, the lowest first.
     #[serde(skip)]
     pub faces: Vec<FaceImage>,
@@ -208,7 +216,7 @@ pub struct SceneOptions {
 }
 
 /// What to draw, in a deterministic order (depth first, the file's child order).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Scene {
     pub kind: Kind,
@@ -228,6 +236,20 @@ pub struct Scene {
     /// Held so the next scene of the same file needn't mesh it again (`terrain_mesh::made`).
     #[serde(skip)]
     pub terrain: Vec<Arc<Made>>,
+    #[serde(skip)]
+    pub light: Light,
+    /// What `light` is made from; None is a model's fixed one.
+    #[serde(skip)]
+    pub lighting: Option<LightingReport>,
+    /// `PointLight`s, `SpotLight`s and `SurfaceLight`s that shine.
+    #[serde(skip)]
+    pub lamps: Vec<Lamp>,
+    /// How many parts show each material as gate's own pattern.
+    #[serde(skip)]
+    pub materials: BTreeMap<&'static str, u64>,
+    /// What isn't drawn as in Studio and isn't about one part.
+    #[serde(skip)]
+    pub notes: Vec<String>,
 }
 
 /// The design's JSON (section 1) minus `shots` and `adapter`, which the shot modes add.
@@ -242,6 +264,12 @@ pub struct Report {
     pub approximated_totals: BTreeMap<Why, u64>,
     pub not_drawn_totals: BTreeMap<String, u64>,
     pub assets: AssetReport,
+    pub lighting: LightingReport,
+    pub lights: LampReport,
+    /// Parts by material, where they show gate's own pattern for it and not Studio's texture.
+    pub materials: BTreeMap<&'static str, u64>,
+    /// What isn't drawn as in Studio and isn't about one part.
+    pub notes: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -278,6 +306,10 @@ impl Scene {
                 missing: self.assets.missing.iter().map(|(why, ids)| (*why, ids.iter().copied().take(APPROXIMATED_LISTED).collect())).collect(),
                 missing_totals: self.assets.missing.iter().map(|(why, ids)| (*why, ids.len())).collect(),
             },
+            lighting: self.lighting.clone().unwrap_or_else(LightingReport::fixed),
+            lights: LampReport::of(self.lamps.len()),
+            materials: self.materials.clone(),
+            notes: self.notes.clone(),
             warnings: self.warnings.clone(),
         }
     }
@@ -333,6 +365,22 @@ fn float(inst: &Instance, name: &str) -> Option<f32> {
         Some(Variant::Float32(f)) => Some(*f),
         Some(Variant::Float64(f)) => Some(*f as f32),
         _ => None,
+    }
+}
+
+/// An sRGB colour as numbers, which can be over 1.
+fn color3(inst: &Instance, name: &str) -> Option<[f32; 3]> {
+    match prop(inst, name)? {
+        Variant::Color3(c) => Some([c.r, c.g, c.b]),
+        Variant::Color3uint8(c) => Some([c.r, c.g, c.b].map(|x| f32::from(x) / 255.0)),
+        _ => None,
+    }
+}
+
+fn is_set(inst: &Instance, name: &str, or: bool) -> bool {
+    match prop(inst, name) {
+        Some(Variant::Bool(b)) => *b,
+        _ => or,
     }
 }
 
@@ -404,12 +452,14 @@ struct Look {
     offset: Vec3,
     colors: Colors,
     skin: Option<Skin>,
+    surface: Option<Surface>,
     faces: Vec<FaceImage>,
     wrap: Wrap,
     /// Why it is approximate: one reason per part, the first that applies: the part's class
     /// (mesh, union, truss, unsupported shape), then a mesh child (`specialMeshApprox`), then
-    /// its own image (`textureMissing`) or `SurfaceAppearance` (`materialApprox`), then its
-    /// `Decal`s and `Texture`s from the lowest (`decalMissing`, `textureMissing`).
+    /// its own image or a map of its `SurfaceAppearance` (`textureMissing`), then its `Decal`s
+    /// and `Texture`s from the lowest (`decalMissing`, `textureMissing`), then its material
+    /// (`materialApprox`).
     approx: Option<Approx>,
 }
 
@@ -446,7 +496,7 @@ struct Approx {
 impl Look {
     /// A shape with a unit mesh, in a box of `size`.
     fn unit(shape: Shape, size: Vec3) -> Look {
-        Look { shape, mesh: unit(shape), scale: mesh_scale(shape, size), offset: Vec3::ZERO, colors: Colors::Nothing, skin: None, faces: vec![], wrap: Wrap::Shape, approx: None }
+        Look { shape, mesh: unit(shape), scale: mesh_scale(shape, size), offset: Vec3::ZERO, colors: Colors::Nothing, skin: None, surface: None, faces: vec![], wrap: Wrap::Shape, approx: None }
     }
     fn approx(self, why: Why, detail: impl Into<String>) -> Look {
         Look { approx: self.approx.or_else(|| Some(Approx { why, detail: detail.into(), asset: None })), ..self }
@@ -465,6 +515,9 @@ struct No {
     asset: Option<(Option<u64>, Missing)>,
 }
 
+/// A mesh kept so that its address stays its own, and its triangles on one face.
+type Sheet = (Arc<TriMesh>, Option<Arc<TriMesh>>);
+
 /// The meshes made for one scene: parts that look the same share one.
 struct Meshes<'a> {
     library: &'a Library,
@@ -473,9 +526,9 @@ struct Meshes<'a> {
     /// By the hash of the file's bytes: thousands of unions can share a few meshes.
     unions: HashMap<Vec<u8>, Result<Solid, String>>,
     trusses: HashMap<(u32, usize, TrussStyle), Arc<TriMesh>>,
-    /// The triangles of a mesh on one of its faces, for decals: by the mesh, kept so that its
-    /// address stays its own, the face, and whether the image covers the whole mesh.
-    sheets: HashMap<(*const TriMesh, &'static str, bool), (Arc<TriMesh>, Option<Arc<TriMesh>>)>,
+    /// The triangles of a mesh on one of its faces, for decals: by the mesh, the
+    /// face, and whether the image covers the whole mesh.
+    sheets: HashMap<(*const TriMesh, &'static str, bool), Sheet>,
     /// Corners of the file's union meshes still allowed in memory, of any read mesh drawn, and
     /// of `sheets`.
     room: [usize; 3],
@@ -709,12 +762,175 @@ fn mesh_part_look(inst: &Instance, size: Vec3, children: &[&Instance], meshes: &
         }
     };
     let colors = if colored { Colors::Times } else { Colors::Nothing };
-    let mut look = Look { mesh, scale, colors, wrap: Wrap::Mesh, ..Look::unit(Shape::Mesh, size) };
-    look = with_skin(look, inst, [1.0; 3], meshes);
-    if children.iter().any(|c| c.class == "SurfaceAppearance") {
-        look = look.approx(Why::MaterialApprox, "SurfaceAppearance not drawn: the part's own colour and TextureID are");
+    let look = Look { mesh, scale, colors, wrap: Wrap::Mesh, ..Look::unit(Shape::Mesh, size) };
+    match children.iter().find(|c| c.class == "SurfaceAppearance") {
+        Some(c) => with_surface(look, inst, c, meshes),
+        None => with_skin(look, inst, [1.0; 3], meshes),
     }
-    look
+}
+
+/// A `SurfaceAppearance` in the place of the part's own image. Without its colour map the part
+/// shows what it would without one; the other maps can be missing.
+fn with_surface(look: Look, part: &Instance, inst: &Instance, meshes: &mut Meshes) -> Look {
+    const NAMES: [&str; 4] = ["ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap"];
+    let mut look = look;
+    let (mut maps, mut no_color) = ([None, None, None, None], false);
+    for (k, name) in NAMES.iter().enumerate() {
+        match meshes.asset(inst, assets::SURFACE[k], "image", |l, id| if k == 0 { l.picture(id) } else { l.data(id) }) {
+            None => {}
+            Some(Ok(p)) => maps[k] = Some(p),
+            Some(Err(no)) => {
+                no_color |= k == 0;
+                look = look.without(Why::TextureMissing, &format!("{name} of its SurfaceAppearance isn't drawn"), no);
+            }
+        }
+    }
+    if no_color {
+        return with_skin(look, part, [1.0; 3], meshes);
+    }
+    if maps.iter().all(Option::is_none) {
+        look = look.approx(Why::MaterialApprox, "its SurfaceAppearance names no image gate can draw");
+        return with_skin(look, part, [1.0; 3], meshes);
+    }
+    if assets::source(inst, &["EmissiveMaskContent"]) != assets::Source::Nothing {
+        look = look.approx(Why::MaterialApprox, "its SurfaceAppearance's EmissiveMask isn't drawn");
+    }
+    let alpha = match enum_item(inst, "AlphaMode", "AlphaMode") {
+        // With no colour map the part's colour shows.
+        _ if maps[0].is_none() => Alpha::Overlay,
+        Some("Transparency") => Alpha::Holes,
+        Some("TintMask") => Alpha::Tint,
+        Some("Opaque") => Alpha::Nothing,
+        _ => Alpha::Overlay,
+    };
+    Look { surface: Some(Surface { maps, alpha, color: color3(inst, "Color").unwrap_or([1.0; 3]) }), ..look }
+}
+
+/// The material a part shows, and what of it gate draws otherwise: its row in `materials.rs`.
+fn with_material(look: Look, inst: &Instance) -> (Look, u8) {
+    let number = enum_value(inst, "Material").unwrap_or(0);
+    let found = materials::index(number);
+    // An image on the mesh covers it.
+    if look.skin.is_some() || look.surface.is_some() {
+        return (look, found.unwrap_or(0));
+    }
+    let variant = ["MaterialVariantSerialized", "MaterialVariant"].iter().find_map(|n| match prop(inst, n) {
+        Some(Variant::String(s)) if !s.is_empty() => Some(s.chars().take(100).collect::<String>()),
+        _ => None,
+    });
+    let look = match (variant, found) {
+        (Some(v), k) => look.approx(Why::MaterialApprox, format!("MaterialVariant {v} not drawn: shown as {}", materials::name(k.unwrap_or(0)))),
+        (None, None) if number != 0 => look.approx(Why::MaterialApprox, format!("Material {number} is one gate doesn't know: shown plain")),
+        (None, Some(k)) if materials::is_shell(k) => look.approx(Why::MaterialApprox, "ForceField drawn as a see-through shell, without its moving pattern"),
+        _ => look,
+    };
+    (look, found.unwrap_or(0))
+}
+
+/// The light of a place: what its `Lighting` says, and for what it doesn't, Studio's Baseplate.
+fn lighting_of(inst: Option<&Instance>) -> (Light, LightingReport, Vec<String>) {
+    let mut s = lighting::Settings::default();
+    let Some(inst) = inst else {
+        let (l, r) = lighting::of_place(&s);
+        return (l, r, vec![]);
+    };
+    let own = |name: &str| inst.properties.get(&rbx_dom_weak::ustr(name));
+    let number = |name: &str, or: f32| own(name).and_then(|_| float(inst, name)).unwrap_or(or);
+    let tint = |name: &str, or: [f32; 3]| own(name).and_then(|_| color3(inst, name)).unwrap_or(or);
+    let time = match own("TimeOfDay") {
+        Some(Variant::String(t)) => lighting::hours(t),
+        _ => None,
+    };
+    s.clock = number("ClockTime", time.unwrap_or(s.clock));
+    s.latitude = number("GeographicLatitude", s.latitude);
+    s.brightness = number("Brightness", s.brightness);
+    s.environment = number("EnvironmentDiffuseScale", s.environment);
+    s.ambient = tint("Ambient", s.ambient);
+    s.outdoor = tint("OutdoorAmbient", s.outdoor);
+    s.shift_top = tint("ColorShift_Top", s.shift_top);
+    s.shift_bottom = tint("ColorShift_Bottom", s.shift_bottom);
+    if let Some(Variant::Bool(b)) = own("GlobalShadows") {
+        s.shadows = *b;
+    }
+    let (light, report) = lighting::of_place(&s);
+    let mut notes = vec![];
+    if s.shift_top != [0.0; 3] || s.shift_bottom != [0.0; 3] {
+        notes.push("Lighting's ColorShift is drawn by guess: how strong it is in Studio wasn't measured".to_string());
+    }
+    if number("ExposureCompensation", 0.0) != 0.0 {
+        notes.push("Lighting's ExposureCompensation isn't drawn".to_string());
+    }
+    (light, report, notes)
+}
+
+/// Where an attachment or a part is: place and rotation. `rows` as [`Draw::rotation`].
+fn frame_of(dom: &WeakDom, inst: &Instance) -> Option<(Vec3, Mat3)> {
+    let frame = |i: &Instance| {
+        let (p, r) = cframe(i);
+        (Vec3::from(p), Mat3::from_cols_array_2d(&r).transpose())
+    };
+    if is_a(inst.class.as_str(), "BasePart") {
+        return Some(frame(inst));
+    }
+    if !is_a(inst.class.as_str(), "Attachment") {
+        return None;
+    }
+    let parent = dom.get_by_ref(inst.parent()).filter(|p| is_a(p.class.as_str(), "BasePart"))?;
+    let ((p, r), (q, s)) = (frame(parent), frame(inst));
+    Some((p + r * q, r * s))
+}
+
+/// A `PointLight`, `SpotLight` or `SurfaceLight` in a part or an attachment; None when it gives
+/// no light.
+fn lamp_of(dom: &WeakDom, inst: &Instance) -> Option<Lamp> {
+    if !is_set(inst, "Enabled", true) {
+        return None;
+    }
+    let parent = dom.get_by_ref(inst.parent())?;
+    let (at, turn) = frame_of(dom, parent)?;
+    let cone = |size: Vec3| {
+        let (dir, a, b) = match enum_item(inst, "Face", "NormalId") {
+            Some("Right") => (Vec3::X, Vec3::Y, Vec3::Z),
+            Some("Left") => (Vec3::NEG_X, Vec3::Y, Vec3::Z),
+            Some("Top") => (Vec3::Y, Vec3::X, Vec3::Z),
+            Some("Bottom") => (Vec3::NEG_Y, Vec3::X, Vec3::Z),
+            Some("Back") => (Vec3::Z, Vec3::X, Vec3::Y),
+            _ => (Vec3::NEG_Z, Vec3::X, Vec3::Y),
+        };
+        let half = size * 0.5;
+        let cone = Cone { dir: turn * dir, angle: float(inst, "Angle").unwrap_or(90.0), face: [turn * (a * half), turn * (b * half)] };
+        (turn * (dir * half), cone)
+    };
+    let (moved, cone) = match inst.class.as_str() {
+        "PointLight" => (Vec3::ZERO, None),
+        // From the middle of the part, whatever its Face.
+        "SpotLight" => (Vec3::ZERO, Some(cone(Vec3::ZERO).1)),
+        "SurfaceLight" => {
+            let (to_face, c) = cone(if is_a(parent.class.as_str(), "BasePart") { vec3(parent, "Size", Vec3::ZERO) } else { Vec3::ZERO });
+            (to_face, Some(c))
+        }
+        _ => return None,
+    };
+    Lamp::new(at + moved, float(inst, "Range").unwrap_or(16.0), float(inst, "Brightness").unwrap_or(1.0), color3(inst, "Color").unwrap_or([1.0; 3]), cone)
+}
+
+/// What a place holds that changes the whole picture and isn't drawn.
+fn note_of(inst: &Instance) -> Option<String> {
+    let class = inst.class.as_str();
+    match class {
+        "Atmosphere" => Some("Atmosphere's haze isn't drawn".into()),
+        "Clouds" => is_set(inst, "Enabled", true).then(|| "Clouds aren't drawn".into()),
+        "Sky" => Some("the Sky's own pictures aren't drawn: the sky is plain".into()),
+        "MaterialService" => {
+            let given = |(name, v): (&rbx_dom_weak::Ustr, &Variant)| match v {
+                Variant::String(s) => name.as_str().strip_suffix("Name").is_some_and(|m| !m.is_empty() && !s.is_empty() && s != m),
+                _ => false,
+            };
+            inst.properties.iter().any(given).then(|| "MaterialService gives some materials a variant of the place's own, which isn't drawn".into())
+        }
+        _ if is_a(class, "PostEffect") => is_set(inst, "Enabled", true).then(|| format!("{class} isn't drawn")),
+        _ => None,
+    }
 }
 
 /// The image a mesh names for its own uvs.
@@ -933,6 +1149,8 @@ fn terrain_look(inst: &Instance, path: &str, kind: Kind, s: &mut Scene, room: &m
         rotation: Mat3::IDENTITY.to_cols_array_2d(),
         color: if p.water { water } else { [255; 3] },
         vertex_colors: !p.water,
+        material: 0,
+        surface: None,
         skin: None,
         faces: vec![],
         transparency: if p.water { clear } else { 0.0 },
@@ -942,7 +1160,7 @@ fn terrain_look(inst: &Instance, path: &str, kind: Kind, s: &mut Scene, room: &m
     let [ground, wet] = surface.triangles();
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let mut detail = format!(
-        "drawn from its voxels ({}, {}{}) in its materials' plain colours: its shape follows Studio's as measured on a few materials (Rock is rougher there), and their textures and soft edges, grass and the look of water aren't drawn as in Studio",
+        "drawn from its voxels ({}, {}{}) with gate's own patterns for its materials: its shape follows Studio's as measured on a few materials (Rock is rougher there), and Studio's textures and soft edges, grass and the look of water aren't drawn as in Studio",
         count(surface.chunks, "chunk"),
         count(ground, "triangle"),
         if wet > 0 { format!(" and {wet} of water") } else { String::new() }
@@ -989,18 +1207,13 @@ pub fn build_scene(dom: &WeakDom, kind: Kind, opts: &SceneOptions) -> Scene {
 }
 
 fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -> Scene {
-    let mut s = Scene {
-        kind,
-        draws: vec![],
-        counts: Counts::default(),
-        approximations: vec![],
-        not_drawn_totals: BTreeMap::new(),
-        assets: Tally::default(),
-        bounds: None,
-        warnings: vec![],
-        parts: None,
-        terrain: vec![],
-    };
+    let mut s = Scene { kind, ..Default::default() };
+    if kind != Kind::Model {
+        let service = dom.root().children().iter().filter_map(|r| dom.get_by_ref(*r)).find(|i| i.class == "Lighting");
+        let (light, report, notes) = lighting_of(service);
+        (s.light, s.lighting, s.notes) = (light, Some(report), notes);
+    }
+    let mut noted = BTreeSet::new();
     let mut room = Room::ALL;
     let mut meshes = Meshes::new(&opts.library);
     let mut hide_hit = vec![false; opts.hide.len()];
@@ -1028,13 +1241,23 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         s.counts.instances += 1;
         let class = inst.class.as_str();
         let drawable = scope && class != "Terrain" && is_a(class, "BasePart");
-        let mut drew = false;
+        let (mut drew, mut shines) = (false, false);
         // Studio shows no region that lies in a place; one in a model is what was asked for.
         if scope && !hidden && (class == "Terrain" || (class == "TerrainRegion" && kind == Kind::Model)) {
             if let Some(Approx { why, detail, .. }) = terrain_look(inst, &path, kind, &mut s, &mut room) {
                 s.approximations.push(Approximation { path: path.clone(), class: class.to_string(), why, detail: Some(detail), asset: None, reason: None });
                 drew = true;
                 s.counts.approximated += 1;
+            }
+        }
+        // Everything in a model is in it; of a place, what its own services hold.
+        if kind != Kind::Model && !hidden {
+            noted.extend(note_of(inst));
+        }
+        if scope && !hidden && is_a(class, "Light") {
+            if let Some(lamp) = lamp_of(dom, inst) {
+                s.lamps.push(lamp);
+                shines = true;
             }
         }
         if drawable {
@@ -1056,6 +1279,10 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
                 drew = true;
             }
             if let Some(look) = look {
+                let (look, material) = if clear { (look, 0) } else { with_material(look, inst) };
+                if !clear && look.skin.is_none() && look.surface.is_none() && !materials::is_plain(material) {
+                    *s.materials.entry(materials::name(material)).or_insert(0) += 1;
+                }
                 if class == "NegateOperation" {
                     // Studio shows a loose negate part see-through (and it's invisible in game),
                     // never as a solid block hiding what it cuts away.
@@ -1079,7 +1306,9 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
                     rotation,
                     color: if look.colors == Colors::Own { [255; 3] } else { color(inst) },
                     vertex_colors: look.colors != Colors::Nothing,
+                    material,
                     skin: look.skin,
+                    surface: look.surface,
                     faces: look.faces,
                     transparency,
                     cast_shadow: !matches!(prop(inst, "CastShadow"), Some(Variant::Bool(false))),
@@ -1094,7 +1323,9 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         refs.approximations.resize(s.approximations.len(), r);
         if !drew {
             s.counts.not_drawn += 1;
-            *s.not_drawn_totals.entry(class.to_string()).or_insert(0) += 1;
+            if !shines {
+                *s.not_drawn_totals.entry(class.to_string()).or_insert(0) += 1;
+            }
         }
         for c in inst.children().iter().rev() {
             if let Some(ci) = dom.get_by_ref(*c) {
@@ -1106,6 +1337,22 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         if !hit {
             s.warnings.push(format!("--hide {}: no instance at that path", opts.hide[k]));
         }
+    }
+    s.notes.extend(noted);
+    if s.materials.contains_key("Neon") {
+        s.notes.push("Neon's glow around it isn't drawn".into());
+    }
+    if ["Metal", "DiamondPlate", "Foil"].iter().any(|m| s.materials.contains_key(m)) {
+        s.notes.push("metal mirrors a plain sky, not what stands around it".into());
+    }
+    if !s.lamps.is_empty() {
+        s.notes.push("lights shine through walls: their shadows aren't drawn, nor the Soft style's wider, blurred light".into());
+    }
+    if s.lighting.as_ref().is_some_and(|l| l.raised) {
+        s.notes.push("the place is so dark that gate adds light to it, so the picture can be read".into());
+    }
+    if s.lighting.as_ref().is_some_and(|l| l.lit_by == Some("moon")) {
+        s.notes.push("the night sky is drawn lighter than Studio's".into());
     }
     s.assets = opts.library.tally(&meshes.used);
     s.bounds = Bounds::from_points(s.draws.iter().flat_map(|d| d.corners()));
@@ -1514,6 +1761,134 @@ mod tests {
         load_bytes(&write(&dom, dom.root().children())).unwrap()
     }
 
+    /// A part with a light in it, and the lamp it makes.
+    fn lamp(class: &str, props: Vec<(&'static str, Variant)>, at: CFrame) -> Option<Lamp> {
+        let light = props.into_iter().fold(InstanceBuilder::new(class), |l, (k, v)| l.with_property(k, v));
+        let p = part("Part", "P", (0.0, 0.0, 0.0), (2.0, 4.0, 6.0)).with_property("CFrame", at).with_child(light);
+        let s = build_scene(&place(vec![p]).dom, Kind::Place, &SceneOptions::default());
+        assert!(s.lamps.len() <= 1);
+        s.lamps.first().copied()
+    }
+
+    #[test]
+    fn scene_lights_shine_from_their_part() {
+        let plain = CFrame::new(Vector3::new(1., 2., 3.), Matrix3::identity());
+        let l = lamp("PointLight", vec![("Range", 8.0f32.into()), ("Brightness", 2.0f32.into()), ("Color", Color3::new(1., 0., 0.).into())], plain).unwrap();
+        assert_eq!((l.at, l.range, l.color, l.cone), (Vec3::new(1., 2., 3.), 8., Vec3::new(2., 0., 0.), None));
+        let face = |f: &str| ("Face", Variant::Enum(Enum::from_u32(item("NormalId", f))));
+        // Every face, on a part turned a quarter about Y: its own -Z looks along world -X.
+        let turned = CFrame::new(Vector3::new(0., 0., 0.), Matrix3::new(Vector3::new(0., 0., 1.), Vector3::new(0., 1., 0.), Vector3::new(-1., 0., 0.)));
+        for (f, to, far) in [("Front", -Vec3::X, 3.), ("Back", Vec3::X, 3.), ("Right", -Vec3::Z, 1.), ("Left", Vec3::Z, 1.), ("Top", Vec3::Y, 2.), ("Bottom", -Vec3::Y, 2.)] {
+            let spot = lamp("SpotLight", vec![face(f), ("Angle", 60.0f32.into())], turned).unwrap();
+            let c = spot.cone.unwrap();
+            assert_eq!((c.dir, c.angle, c.face, spot.at), (to, 60., [Vec3::ZERO; 2], Vec3::ZERO), "{f}");
+            let wide = lamp("SurfaceLight", vec![face(f)], turned).unwrap();
+            assert_eq!((wide.at, wide.cone.unwrap().dir), (to * far, to), "{f}");
+            let sides: Vec3 = wide.cone.unwrap().face.iter().map(|v| v.abs()).sum();
+            assert_eq!(sides + to.abs() * far, Vec3::new(3., 2., 1.), "{f}: half the part each way");
+        }
+        for off in [("Enabled", Variant::Bool(false)), ("Brightness", 0.0f32.into()), ("Range", 0.0f32.into()), ("Range", f32::NAN.into()), ("Color", Color3::new(0., 0., 0.).into())] {
+            assert_eq!(lamp("PointLight", vec![off.clone()], plain), None, "{off:?}");
+        }
+    }
+
+    #[test]
+    fn scene_lights_in_attachments_count_and_hidden_ones_dont() {
+        let spot = || InstanceBuilder::new("PointLight");
+        let held = InstanceBuilder::new("Attachment").with_property("CFrame", CFrame::new(Vector3::new(0., 5., 0.), Matrix3::identity())).with_child(spot());
+        // An unseen part's light still shines; one in a Folder or outside Workspace has nowhere to.
+        let unseen = part("Part", "Unseen", (0., 1., 0.), (1., 1., 1.)).with_property("Transparency", 1.0f32).with_child(spot()).with_child(held);
+        let l = place(vec![unseen, InstanceBuilder::new("Folder").with_child(spot())]);
+        let s = build_scene(&l.dom, l.kind, &SceneOptions::default());
+        assert_eq!(s.lamps.iter().map(|l| l.at.y).collect::<Vec<_>>(), [1., 6.]);
+        assert_eq!(s.not_drawn_totals.get("PointLight"), Some(&1), "only the one that gives no light");
+        assert!(s.notes.iter().any(|n| n.contains("shine through walls")));
+        let j = serde_json::to_value(s.report("p.rbxl")).unwrap();
+        assert_eq!(j["lights"], serde_json::json!({"count": 2, "atOnce": 64, "over": 0, "shadows": false}));
+        let hidden = build_scene(&l.dom, l.kind, &SceneOptions { hide: vec!["Workspace.Unseen".into()], ..Default::default() });
+        assert!(hidden.lamps.is_empty());
+    }
+
+    #[test]
+    fn scene_places_have_their_own_light_and_models_the_fixed_one() {
+        let with = |class: &str, l: InstanceBuilder| {
+            let top = InstanceBuilder::new(class).with_name(class).with_child(part("Part", "P", (0., 0., 0.), (1., 1., 1.)));
+            let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(top).with_child(l));
+            let l = load_bytes(&write(&dom, dom.root().children())).unwrap();
+            build_scene(&l.dom, l.kind, &SceneOptions::default())
+        };
+        let lighting = || InstanceBuilder::new("Lighting").with_property("TimeOfDay", "06:30:00").with_property("GeographicLatitude", 23.5f32);
+        let s = with("Workspace", lighting());
+        let r = s.lighting.clone().unwrap();
+        assert_eq!((r.clock_time, r.latitude, r.lit_by, r.from), (Some(6.5), Some(23.5), Some("sun"), "place"));
+        assert!(s.light.place && s.light.dir.x > 0.9 && s.light.dir.y > 0.1);
+        // What shapes the whole picture and isn't drawn is said once.
+        let s = with("Workspace", lighting().with_property("ColorShift_Top", Color3::new(1., 0., 0.)).with_child(InstanceBuilder::new("Atmosphere")).with_child(InstanceBuilder::new("BloomEffect")));
+        for word in ["Atmosphere", "BloomEffect", "ColorShift"] {
+            assert_eq!(s.notes.iter().filter(|n| n.contains(word)).count(), 1, "{word}: {:?}", s.notes);
+        }
+        // Nothing said: Studio's Baseplate.
+        let s = build_scene(&place(vec![]).dom, Kind::Place, &SceneOptions::default());
+        assert_eq!(s.lighting.unwrap().clock_time, Some(14.5));
+        let s = with_assets(vec![], |dom, m| {
+            dom.insert(m, part("Part", "P", (0., 0., 0.), (1., 1., 1.)));
+        });
+        assert_eq!((s.light, s.lighting.is_none()), (Light::model(), true));
+        assert_eq!(serde_json::to_value(s.report("m.rbxm")).unwrap()["lighting"], serde_json::json!({"from": "fixed", "raised": false}));
+    }
+
+    #[test]
+    fn scene_materials_are_counted_and_only_what_differs_is_approximated() {
+        let of = |name: &str| Variant::Enum(Enum::from_u32(item("Material", name)));
+        let s = with_assets(vec![(1, corner_box()), (2, four_corners(8))], |dom, m| {
+            for (name, material) in [("A", "Brick"), ("B", "Brick"), ("C", "Neon"), ("D", "SmoothPlastic"), ("E", "ForceField")] {
+                dom.insert(m, part("Part", name, (0., 0., 0.), (1., 1., 1.)).with_property("Material", of(material)));
+            }
+            dom.insert(m, part("Part", "Own", (0., 0., 0.), (1., 1., 1.)).with_property("Material", of("Wood")).with_property("MaterialVariantSerialized", "Oak"));
+            dom.insert(m, part("Part", "New", (0., 0., 0.), (1., 1., 1.)).with_property("Material", Enum::from_u32(4_000_000)));
+            dom.insert(m, part("Part", "Clear", (0., 0., 0.), (1., 1., 1.)).with_property("Material", of("Brick")).with_property("Transparency", 1.0f32));
+            // An image covers the material.
+            dom.insert(m, mesh_part("Skinned", (2., 2., 2.)).with_property("TextureContent", uri(2)).with_property("Material", of("Brick")));
+        });
+        let counts: Vec<_> = s.materials.iter().map(|(k, n)| (*k, *n)).collect();
+        assert_eq!(counts, [("Brick", 2), ("ForceField", 1), ("Neon", 1), ("Wood", 1)]);
+        let got: Vec<_> = s.approximations.iter().map(|a| (a.path.as_str(), a.why)).collect();
+        assert_eq!(got, [("M.E", Why::MaterialApprox), ("M.Own", Why::MaterialApprox), ("M.New", Why::MaterialApprox)]);
+        assert_eq!(s.approximations[1].detail.as_deref().unwrap(), "MaterialVariant Oak not drawn: shown as Wood");
+        assert!(s.notes.iter().any(|n| n.starts_with("Neon's glow")));
+        assert_eq!(serde_json::to_value(s.report("m.rbxm")).unwrap()["materials"]["Brick"], 2);
+    }
+
+    #[test]
+    fn scene_surface_appearances_are_drawn_from_their_maps() {
+        let sa = |maps: &[(&'static str, u64)], mode: &str| {
+            let b = InstanceBuilder::new("SurfaceAppearance").with_property("AlphaMode", Enum::from_u32(item("AlphaMode", mode)));
+            maps.iter().fold(b, |b, (k, id)| b.with_property(*k, uri(*id)))
+        };
+        let s = with_assets(vec![(1, corner_box()), (2, four_corners(8)), (3, b"no image".to_vec())], |dom, m| {
+            for (name, sa) in [
+                ("All", sa(&[("ColorMapContent", 2), ("NormalMapContent", 2), ("RoughnessMapContent", 2), ("MetalnessMapContent", 2)], "Transparency")),
+                ("Color", sa(&[("ColorMapContent", 2)], "TintMask")),
+                ("NoColor", sa(&[("ColorMapContent", 9), ("NormalMapContent", 2)], "Overlay")),
+                ("NoNormal", sa(&[("ColorMapContent", 2), ("NormalMapContent", 3)], "Overlay")),
+                ("OnlyNormal", sa(&[("NormalMapContent", 2)], "Transparency")),
+            ] {
+                dom.insert(m, mesh_part(name, (2., 2., 2.)).with_property("TextureContent", uri(2)).with_child(sa));
+            }
+        });
+        let maps = |k: usize| s.draws[k].surface.as_ref().map(|s| (s.maps.each_ref().map(Option::is_some), s.alpha));
+        assert_eq!(maps(0), Some(([true; 4], Alpha::Holes)));
+        assert!(s.draws[0].skin.is_none());
+        let of = |k: usize| s.draws[0].surface.as_ref().unwrap().maps[k].as_ref().unwrap().data;
+        assert_eq!([0, 1, 2, 3].map(of), [false, true, true, true], "only the colour map holds colours");
+        assert_eq!(maps(1), Some(([true, false, false, false], Alpha::Tint)));
+        assert_eq!((maps(2), s.draws[2].skin.is_some()), (None, true), "without its colour map, the part's own image");
+        assert_eq!(maps(3), Some(([true, false, false, false], Alpha::Overlay)));
+        assert_eq!(maps(4), Some(([false, true, false, false], Alpha::Overlay)), "no colour map, so nothing to cut holes with");
+        let got: Vec<_> = s.approximations.iter().map(|a| (a.path.as_str(), a.why, a.asset, a.reason)).collect();
+        assert_eq!(got, [("M.NoColor", Why::TextureMissing, Some(9), Some(Missing::NotCached)), ("M.NoNormal", Why::TextureMissing, Some(3), Some(Missing::Unreadable))]);
+    }
+
     #[test]
     fn scene_draws_terrain_as_one_approximated_thing() {
         use crate::terrain::{encode, tests::grid, write_slots, Slot};
@@ -1537,7 +1912,7 @@ mod tests {
         assert!(ground.len() >= 2 && water.len() == 1, "{} {}", ground.len(), water.len());
         assert_eq!((water[0].color, water[0].transparency), ([0, 0, 255], 0.9));
         let colors: std::collections::BTreeSet<[u8; 4]> = ground.iter().flat_map(|d| d.mesh.vertices.iter().map(|v| v.color)).collect();
-        assert_eq!(colors.into_iter().collect::<Vec<_>>(), [[1, 2, 3, 255], [111, 126, 62, 255]]);
+        assert_eq!(colors.into_iter().collect::<Vec<_>>(), [[1, 2, 3, materials::named("Concrete").unwrap()], [111, 126, 62, materials::named("Grass").unwrap()]]);
         assert_eq!(s.counts, Counts { instances: 3, parts: 1, drawn: 1, approximated: 1, not_drawn: 1 });
         let [a] = &s.approximations[..] else { panic!("{:?}", s.approximations) };
         assert_eq!((a.path.as_str(), a.why), ("Workspace.Terrain", Why::TerrainApprox));

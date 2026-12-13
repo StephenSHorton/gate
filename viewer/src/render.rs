@@ -7,9 +7,9 @@
 //! 2. **Drawing:** [`Renderer::new`] for a target format and sample count, [`Renderer::upload`]
 //!    a [`Scene`] once, [`Renderer::draw`] into views the caller owns (an offscreen texture or
 //!    a surface texture). Each mesh is uploaded once and instanced; opaque first, then transparent
-//!    parts sorted back to front with blending. Lighting: a warm sun with soft shadows (one
-//!    shadow map fitted to the whole scene, so shadows don't swim as the camera moves) + a
-//!    sky/ground fill (section 4.3, model defaults; Lighting from places is phase 3).
+//!    parts sorted back to front with blending. The light is the scene's (`lighting.rs`): a sun
+//!    with soft shadows (one shadow map fitted to the whole scene, so shadows don't swim as the
+//!    camera moves), a fill from above, beside and below, and lamps; a place also has a sky.
 //! 3. **Offscreen:** [`Offscreen`] renders into a texture of a given size and reads back RGBA
 //!    (rows unpadded), [`encode_png`], and the one-call [`render_png`].
 //!
@@ -18,37 +18,35 @@
 //! each pixel works out its place on the face (`faces.rs`) and is dropped when it is off it.
 //! An image is uploaded once, with its small sizes, and stays there for the next scene.
 //!
+//! A part without an image shows its material (`materials.rs`), worked out for every pixel from
+//! where it is on the part. One with a `SurfaceAppearance` shows its four maps ([`Surface`]).
+//! The shaders are `parts.wgsl` and `materials.wgsl`.
+//!
 //! Colours: part colours are sRGB bytes, converted to linear for the shader; targets are
 //! `*Srgb` formats, so the hardware converts back. A window surface without an sRGB format
 //! needs the conversion in the shader instead.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use glam::{Mat4, Vec3};
 use serde::Serialize;
 use wgpu::util::DeviceExt;
 
 use crate::camera::Camera;
-use crate::faces::{Bend, FaceImage};
+use crate::faces::{Alpha, Bend, FaceImage, Surface};
+use crate::lighting::{chosen, Lamp, LampRaw, Light, LAMPS_MOST};
+use crate::materials;
 use crate::mesh::{Shape, TriMesh, Vertex};
 use crate::picture::Picture;
-use crate::scene::{Bounds, Scene};
+use crate::scene::{Bounds, Draw, Scene};
 
 /// Offscreen colour format.
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Background of a model shot (sRGB).
 pub const BACKGROUND_SRGB: [u8; 3] = [206, 214, 224];
-
-// Lighting (linear, multiplied into the part's linear colour). The CPU mirror is `lit`.
-// The sun stands front-left, across from `iso`'s front-right, so iso sees lit tops, half-lit
-// fronts, shaded right sides and the shadows they throw.
-const SUN_DIR: [f32; 3] = [-0.75, 1.0, -0.5];
-const SUN: [f32; 3] = [0.88, 0.83, 0.74];
-const SKY: [f32; 3] = [0.34, 0.37, 0.42];
-const GROUND: [f32; 3] = [0.17, 0.16, 0.15];
 
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Shadow map pixels each way, for scenes up to [`SHADOW_SMALL_STUDS`] across and larger ones.
@@ -183,9 +181,9 @@ pub fn background() -> wgpu::Color {
 }
 
 /// The sun's orthographic view of `points`, and one shadow map pixel's size in studs.
-fn sun_view(points: &[Vec3], px: impl Fn(f32) -> u32) -> (Mat4, u32, f32) {
-    let sun = Vec3::from(SUN_DIR).normalize();
-    let view = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, -sun, Vec3::Y);
+fn sun_view(sun: Vec3, points: &[Vec3], px: impl Fn(f32) -> u32) -> (Mat4, u32, f32) {
+    let up = if sun.y.abs() > 0.999 { Vec3::Z } else { Vec3::Y };
+    let view = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, -sun, up);
     let (lo, hi) = match Bounds::from_points(points.iter().map(|p| view.transform_point3(*p))) {
         Some(b) => (Vec3::from(b.min), Vec3::from(b.max)),
         None => (Vec3::NEG_ONE, Vec3::ONE),
@@ -200,212 +198,62 @@ fn sun_view(points: &[Vec3], px: impl Fn(f32) -> u32) -> (Mat4, u32, f32) {
 }
 
 /// CPU mirror of the shader: the sRGB colour an unshadowed opaque face with world normal `normal`
-/// shows (tests compare pixels against it).
+/// shows in a model (tests compare pixels against it).
 pub fn lit(color: [u8; 3], normal: Vec3) -> [u8; 3] {
-    let n = normal.normalize();
-    let sun = Vec3::from(SUN_DIR).normalize();
-    let light = Vec3::from(GROUND).lerp(Vec3::from(SKY), n.y * 0.5 + 0.5) + Vec3::from(SUN) * n.dot(sun).max(0.0);
-    let mut k = 0;
-    color.map(|c| {
-        k += 1;
-        linear_to_srgb(srgb_to_linear(c) * light[k - 1])
-    })
+    Light::model().on(color, normal)
 }
 
-const SHADER: &str = r#"
-struct U {
-    view_proj: mat4x4<f32>,
-    sun_view_proj: mat4x4<f32>,
-    // w: a shadow map pixel in studs
-    sun_dir: vec4<f32>,
-    sun: vec4<f32>,
-    sky: vec4<f32>,
-    ground: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> u: U;
-@group(1) @binding(0) var shadow_map: texture_depth_2d;
-@group(1) @binding(1) var shadow_cmp: sampler_comparison;
-
-struct VIn {
-    @location(0) pos: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) m0: vec4<f32>,
-    @location(3) m1: vec4<f32>,
-    @location(4) m2: vec4<f32>,
-    @location(5) m3: vec4<f32>,
-    @location(6) n0: vec4<f32>,
-    @location(7) n1: vec4<f32>,
-    @location(8) n2: vec4<f32>,
-    @location(9) color: vec4<f32>,
-    // sRGB; multiplied in where n0.w is 1
-    @location(10) vertex_color: vec4<f32>,
-    @location(11) uv: vec2<f32>,
-};
-struct VOut {
-    // invariant: images are drawn over a part by a second shader, at the same depth
-    @builtin(position) @invariant clip: vec4<f32>,
-    @location(0) normal: vec3<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) world: vec3<f32>,
-};
-
-@vertex fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
-    return u.sun_view_proj * mat4x4<f32>(v.m0, v.m1, v.m2, v.m3) * vec4<f32>(v.pos, 1.0);
-}
-
-fn linear(c: vec3<f32>) -> vec3<f32> {
-    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
-}
-
-fn mesh_color(v: VIn) -> vec3<f32> {
-    return mix(vec3<f32>(1.0), linear(v.vertex_color.rgb), v.n0.w);
-}
-
-@vertex fn vs(v: VIn) -> VOut {
-    let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
-    let nm = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
-    var o: VOut;
-    let world = model * vec4<f32>(v.pos, 1.0);
-    o.clip = u.view_proj * world;
-    o.world = world.xyz;
-    o.normal = normalize(nm * v.normal);
-    o.color = vec4<f32>(v.color.rgb * mesh_color(v), v.color.a);
-    return o;
-}
-
-// How much of the sun reaches a point: 5x5 bilinear samples. The point is moved off its own
-// face first (more where the sun grazes it), so a face doesn't shadow itself.
-fn sunlight(world: vec3<f32>, n: vec3<f32>, facing: f32) -> f32 {
-    let p = u.sun_view_proj * vec4<f32>(world + n * u.sun_dir.w * (1.0 + 3.0 * (1.0 - facing)), 1.0);
-    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    let px = 1.0 / vec2<f32>(textureDimensions(shadow_map));
-    var sum = 0.0;
-    for (var y = -2; y <= 2; y++) {
-        for (var x = -2; x <= 2; x++) {
-            sum += textureSampleCompareLevel(shadow_map, shadow_cmp, uv + vec2<f32>(f32(x), f32(y)) * px, p.z);
-        }
-    }
-    return sum / 25.0;
-}
-
-fn light(normal: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
-    let n = normalize(normal);
-    let facing = dot(n, u.sun_dir.xyz);
-    var k = mix(u.ground.rgb, u.sky.rgb, n.y * 0.5 + 0.5);
-    if (facing > 0.0) {
-        k += u.sun.rgb * facing * sunlight(world, n, facing);
-    }
-    return k;
-}
-
-@fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(i.color.rgb * light(i.normal, i.world), i.color.a);
-}
-
-@group(2) @binding(0) var image: texture_2d<f32>;
-@group(2) @binding(1) var image_sampler: sampler;
-
-// A part with an image. The four vectors are `ImageRaw`.
-struct ImageIn {
-    @location(12) a: vec4<f32>,
-    @location(13) b: vec4<f32>,
-    @location(14) c: vec4<f32>,
-    @location(15) d: vec4<f32>,
-};
-struct ImageOut {
-    @builtin(position) @invariant clip: vec4<f32>,
-    @location(0) normal: vec3<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) world: vec3<f32>,
-    @location(3) mesh_pos: vec3<f32>,
-    @location(4) mesh_normal: vec3<f32>,
-    @location(5) mesh_color: vec3<f32>,
-    @location(6) uv: vec2<f32>,
-    @location(7) @interpolate(flat) a: vec4<f32>,
-    @location(8) @interpolate(flat) b: vec4<f32>,
-    @location(9) @interpolate(flat) c: vec4<f32>,
-    @location(10) @interpolate(flat) d: vec4<f32>,
-};
-
-@vertex fn vs_image(v: VIn, i: ImageIn) -> ImageOut {
-    let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
-    let nm = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
-    var o: ImageOut;
-    let world = model * vec4<f32>(v.pos, 1.0);
-    o.clip = u.view_proj * world;
-    o.world = world.xyz;
-    o.normal = normalize(nm * v.normal);
-    o.color = v.color;
-    o.mesh_pos = v.pos;
-    o.mesh_normal = v.normal;
-    o.mesh_color = mesh_color(v);
-    o.uv = v.uv;
-    o.a = i.a;
-    o.b = i.b;
-    o.c = i.c;
-    o.d = i.d;
-    return o;
-}
-
-// An image on the mesh's own uvs: the part's colour where it is clear.
-@fragment fn fs_skin(i: ImageOut) -> @location(0) vec4<f32> {
-    let t = textureSample(image, image_sampler, i.uv);
-    let c = mix(i.color.rgb, t.rgb * i.a.rgb, t.a) * i.mesh_color;
-    return vec4<f32>(c * light(i.normal, i.world), i.color.a);
-}
-
-// An image on one face: `FaceMap::uv`, or the sheet's own uvs where the map has no normal, then
-// tiles.
-@fragment fn fs_face(i: ImageOut) -> @location(0) vec4<f32> {
-    let sheet = all(i.c.xyz == vec3<f32>(0.0));
-    let depth = dot(i.mesh_pos, i.c.xyz);
-    let bent = max(i.d.xyz, vec3<f32>(0.0));
-    let q = i.mesh_pos * (1.0 - bent) + i.mesh_pos * bent / (2.0 * max(depth, 1e-6));
-    let uv = select(vec2<f32>(0.5 + dot(q, i.a.xyz), 0.5 - dot(q, i.b.xyz)), i.uv, sheet);
-    let t = textureSample(image, image_sampler, uv * vec2<f32>(i.a.w, i.b.w) + vec2<f32>(i.c.w, i.d.w));
-    var off = dot(normalize(i.mesh_normal), i.c.xyz) <= 0.01;
-    if (any(bent > vec3<f32>(0.0))) {
-        off = off || depth <= 0.0 || any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0));
-    }
-    if (i.d.x < 0.0) {
-        off = off || abs(dot(i.mesh_pos, i.a.xyz)) * 0.962 > depth;
-    }
-    if (off && !sheet) {
-        discard;
-    }
-    return vec4<f32>(t.rgb * i.color.rgb * light(i.normal, i.world), t.a * i.color.a);
-}
-"#;
+const SHADER: &str = concat!(include_str!("parts.wgsl"), include_str!("materials.wgsl"));
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
     view_proj: [f32; 16],
     sun_view_proj: [f32; 16],
-    sun_dir: [f32; 4],
-    sun: [f32; 4],
-    sky: [f32; 4],
-    ground: [f32; 4],
+    /// As the shader's `U` has them.
+    rest: [[f32; 4]; 13],
 }
 
-/// Per-part instance data: model matrix, normal matrix (inverse transpose, so slopes of
-/// scaled wedges light right; its first spare number is 1 to multiply the mesh's colours in),
-/// linear colour with alpha = 1 - Transparency.
+/// Per-part instance data: the part's axes and place in rows, its scale, linear colour with
+/// alpha = 1 - Transparency. The scale's spare number holds, from the lowest bit: 1 to multiply
+/// the mesh's colours in, three bits for how a material lies on it ([`lies`]), and the material.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct InstanceRaw {
-    model: [f32; 16],
-    normal: [f32; 12],
+    rows: [[f32; 4]; 3],
+    scale: [f32; 4],
     color: [f32; 4],
 }
 
-const INSTANCE_ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
-    2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4,
-    6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4
-];
+impl InstanceRaw {
+    fn new(d: &Draw) -> InstanceRaw {
+        let rows = std::array::from_fn(|k| {
+            let [x, y, z] = d.rotation[k];
+            [x, y, z, d.position[k]]
+        });
+        let what = u32::from(d.vertex_colors) | lies(d.shape) << 1 | u32::from(d.material) << 4;
+        let [r, g, b] = d.color.map(srgb_to_linear);
+        InstanceRaw { rows, scale: Vec3::from(d.scale).extend(what as f32).to_array(), color: [r, g, b, 1.0 - d.transparency] }
+    }
+}
+
+/// The shader's `kind` of `place_on`.
+fn lies(shape: Shape) -> u32 {
+    match shape {
+        Shape::Block | Shape::Truss | Shape::Mesh | Shape::Water => 0,
+        Shape::Ball => 1,
+        Shape::Cylinder => 2,
+        Shape::UprightCylinder | Shape::Head => 3,
+        Shape::Wedge | Shape::CornerWedge => 4,
+        Shape::Terrain => 5,
+    }
+}
+
+const INSTANCE_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 9 => Float32x4];
 const VERTEX_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 11 => Float32x2, 10 => Unorm8x4];
 
-/// The rest of an instance that has an image. On a mesh's uvs: the tint in `a`. On a face:
+/// The rest of an instance that has an image. On a mesh's uvs: the tint in `a`, and for a
+/// `SurfaceAppearance` what its alpha does. On a face:
 /// right, up, normal and bend of its `FaceMap`, with tiles across and down and the offsets
 /// in tiles in the spare numbers.
 #[repr(C)]
@@ -430,10 +278,7 @@ impl ImageRaw {
 
 /// `Color3` and `VertexColor` numbers, which can be over 1.
 fn tint(c: [f32; 3]) -> [f32; 3] {
-    c.map(|c| match c {
-        c if c > 0.04045 => ((c.min(100.0) + 0.055) / 1.055).powf(2.4),
-        c => c.max(0.0) / 12.92,
-    })
+    c.map(|c| crate::lighting::linear(c.min(100.0)))
 }
 
 /// Meshes are packed into buffers of about this many bytes: one buffer each would cost 64 KB
@@ -476,38 +321,210 @@ fn pack(device: &wgpu::Device, meshes: &[&TriMesh]) -> (Vec<Pool>, Vec<MeshAt>) 
     (pools, at)
 }
 
+/// What the renderer draws with, one a pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Pass {
+    Opaque,
+    Blended,
+    PatternOpaque,
+    PatternBlended,
+    SkinOpaque,
+    SkinBlended,
+    SurfaceOpaque,
+    SurfaceCut,
+    SurfaceBlended,
+    Face,
+    Sky,
+    Shadow,
+    ShadowCut,
+}
+
+/// Each pipeline is built the first time a scene needs it: building one takes a good part of a
+/// second on some drivers, and most scenes need few.
+struct Pipelines {
+    device: wgpu::Device,
+    shader: wgpu::ShaderModule,
+    layouts: [wgpu::PipelineLayout; 5],
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+    made: [OnceLock<wgpu::RenderPipeline>; 13],
+}
+
+impl Pipelines {
+    fn get(&self, pass: Pass) -> &wgpu::RenderPipeline {
+        self.made[pass as usize].get_or_init(|| self.make(pass))
+    }
+
+    /// Builds these at the same time.
+    fn ready(&self, passes: &HashSet<Pass>) {
+        std::thread::scope(|s| {
+            for p in passes.iter().filter(|p| self.made[**p as usize].get().is_none()) {
+                s.spawn(|| self.get(*p));
+            }
+        });
+    }
+
+    fn make(&self, pass: Pass) -> wgpu::RenderPipeline {
+        let [layout, image_pass_layout, surface_pass_layout, shadow_pass_layout, holes_layout] = &self.layouts;
+        let buffers = [
+            Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &VERTEX_ATTRS }),
+            Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<InstanceRaw>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &INSTANCE_ATTRS }),
+            Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<ImageRaw>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &IMAGE_ATTRS }),
+        ];
+        let shadow = |holes: bool| {
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("shadow"),
+                layout: Some(if holes { holes_layout } else { shadow_pass_layout }),
+                vertex: wgpu::VertexState {
+                    module: &self.shader,
+                    entry_point: Some(if holes { "vs_holes" } else { "vs_shadow" }),
+                    compilation_options: Default::default(),
+                    buffers: &buffers[..2],
+                },
+                primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: SHADOW_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+                }),
+                multisample: Default::default(),
+                fragment: holes.then(|| wgpu::FragmentState { module: &self.shader, entry_point: Some("fs_holes"), compilation_options: Default::default(), targets: &[] }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = |fragment: &str, blend: bool, cut: bool| {
+            let (image, sky) = (!matches!(fragment, "fs" | "fs_simple" | "fs_sky"), fragment == "fs_sky");
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if blend { "parts-blended" } else { "parts-opaque" }),
+                layout: Some(match fragment {
+                    "fs_surface" => surface_pass_layout,
+                    _ if image => image_pass_layout,
+                    _ => layout,
+                }),
+                vertex: wgpu::VertexState {
+                    module: &self.shader,
+                    entry_point: Some(match fragment {
+                        "fs" | "fs_simple" => "vs",
+                        "fs_sky" => "vs_sky",
+                        _ => "vs_image",
+                    }),
+                    compilation_options: Default::default(),
+                    buffers: &buffers[..if sky { 0 } else { 2 + usize::from(image) }],
+                },
+                primitive: wgpu::PrimitiveState { cull_mode: (!sky).then_some(wgpu::Face::Back), ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(!blend && !sky),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: self.sample_count, alpha_to_coverage_enabled: cut && self.sample_count > 1, ..Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.shader,
+                    entry_point: Some(fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.format,
+                        blend: Some(match (blend, cut) {
+                            (true, _) => wgpu::BlendState::ALPHA_BLENDING,
+                            // A hole's edge covers a pixel in part; the picture stays solid.
+                            (_, true) => wgpu::BlendState {
+                                alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+                                ..wgpu::BlendState::REPLACE
+                            },
+                            _ => wgpu::BlendState::REPLACE,
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        match pass {
+            Pass::Opaque => pipeline("fs_simple", false, false),
+            Pass::Blended => pipeline("fs_simple", true, false),
+            Pass::PatternOpaque => pipeline("fs", false, false),
+            Pass::PatternBlended => pipeline("fs", true, false),
+            Pass::SkinOpaque => pipeline("fs_skin", false, false),
+            Pass::SkinBlended => pipeline("fs_skin", true, false),
+            Pass::SurfaceOpaque => pipeline("fs_surface", false, false),
+            Pass::SurfaceCut => pipeline("fs_surface", false, true),
+            Pass::SurfaceBlended => pipeline("fs_surface", true, false),
+            Pass::Face => pipeline("fs_face", true, false),
+            Pass::Sky => pipeline("fs_sky", false, false),
+            Pass::Shadow => shadow(false),
+            Pass::ShadowCut => shadow(true),
+        }
+    }
+}
+
 /// Pipelines for one target format and sample count.
 pub struct Renderer {
     format: wgpu::TextureFormat,
     sample_count: u32,
-    opaque: wgpu::RenderPipeline,
-    blended: wgpu::RenderPipeline,
-    skin_opaque: wgpu::RenderPipeline,
-    skin_blended: wgpu::RenderPipeline,
-    face: wgpu::RenderPipeline,
-    shadow: wgpu::RenderPipeline,
+    pipelines: Pipelines,
     shadow_layout: wgpu::BindGroupLayout,
     shadow_sampler: wgpu::Sampler,
     image_layout: wgpu::BindGroupLayout,
+    surface_layout: wgpu::BindGroupLayout,
+    /// What a `SurfaceAppearance` has where it names no map: nothing over the part's colour,
+    /// flat, rather rough, no metal.
+    no_maps: [Arc<Picture>; 4],
     /// Stretched once over a face, and tiled.
     image_samplers: [wgpu::Sampler; 2],
     /// Images on the GPU by the picture's address, for as long as someone holds the picture.
     images: Mutex<HashMap<usize, (Weak<Picture>, GpuImage)>>,
     bind_group: wgpu::BindGroup,
     uniforms: wgpu::Buffer,
+    lamps: wgpu::Buffer,
 }
 
-/// An uploaded image, bound with each sampler.
-type GpuImage = [wgpu::BindGroup; 2];
+/// An uploaded image, alone and bound with each sampler.
+#[derive(Clone)]
+struct GpuImage {
+    view: wgpu::TextureView,
+    bound: [wgpu::BindGroup; 2],
+}
 
 /// How a run of instances is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum How {
     Plain,
+    /// With a material's pattern.
+    Pattern,
     /// With an image on the mesh's uvs.
     Skin(usize),
+    /// With a `SurfaceAppearance`; true where its image cuts holes.
+    Surface(usize, bool),
     /// An image on a face, stretched or tiled.
     Face(usize, bool),
+}
+
+impl How {
+    /// Without an image.
+    fn bare(self) -> bool {
+        matches!(self, How::Plain | How::Pattern)
+    }
+
+    fn pass(self, blend: bool) -> Pass {
+        match (self, blend) {
+            (How::Plain, false) => Pass::Opaque,
+            (How::Plain, true) => Pass::Blended,
+            (How::Pattern, false) => Pass::PatternOpaque,
+            (How::Pattern, true) => Pass::PatternBlended,
+            (How::Skin(_), false) => Pass::SkinOpaque,
+            (How::Skin(_), true) => Pass::SkinBlended,
+            (How::Surface(_, false), false) => Pass::SurfaceOpaque,
+            (How::Surface(_, true), false) => Pass::SurfaceCut,
+            (How::Surface(..), true) => Pass::SurfaceBlended,
+            (How::Face(..), _) => Pass::Face,
+        }
+    }
 }
 
 /// Instances that share a mesh and an image: a run of the instance buffers.
@@ -543,7 +560,7 @@ impl Batch {
         }
         let buffer = |contents| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("instances"), contents, usage: wgpu::BufferUsages::VERTEX });
         let parts: Vec<InstanceRaw> = items.iter().map(|i| i.part).collect();
-        let images: Option<Vec<ImageRaw>> = items.iter().any(|i| i.how != How::Plain).then(|| items.iter().map(|i| i.image).collect());
+        let images: Option<Vec<ImageRaw>> = items.iter().any(|i| !i.how.bare()).then(|| items.iter().map(|i| i.image).collect());
         Batch { groups: groups(items), parts: Some(buffer(bytemuck::cast_slice(&parts))), images: images.as_ref().map(|i| buffer(bytemuck::cast_slice(i))) }
     }
 }
@@ -579,6 +596,9 @@ pub struct GpuScene {
     pools: Vec<Pool>,
     meshes: Vec<MeshAt>,
     images: Vec<GpuImage>,
+    surfaces: Vec<wgpu::BindGroup>,
+    light: Light,
+    lamps: Vec<Lamp>,
     /// Plain parts, then those with an image on their mesh.
     opaque: [Batch; 2],
     /// Images on faces of opaque parts.
@@ -598,25 +618,29 @@ pub struct GpuScene {
 impl Renderer {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u32) -> Renderer {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("parts"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let uniform = |label, size: usize| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+        };
+        let uniforms = uniform("uniforms", std::mem::size_of::<Uniforms>());
+        let lamps = uniform("lamps", LAMPS_MOST * std::mem::size_of::<LampRaw>());
+        let table = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("materials"), contents: bytemuck::cast_slice(&materials::rows()), usage: wgpu::BufferUsages::UNIFORM });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("uniforms"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
+            entries: &[0, 1, 2].map(|binding| wgpu::BindGroupLayoutEntry {
+                binding,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                 count: None,
-            }],
+            }),
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("uniforms"),
             layout: &bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: table.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: lamps.as_entire_binding() },
+            ],
         });
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow map"),
@@ -642,18 +666,18 @@ impl Renderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
-        let image_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("image"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-            ],
-        });
+        let image_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: match binding {
+                1 => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                _ => wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            },
+            count: None,
+        };
+        let image_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("image"), entries: &[0, 1].map(image_entry) });
+        let surface_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("surface"), entries: &[0, 1, 2, 3, 4].map(image_entry) });
+        let no_maps = [[0; 4], [128, 128, 255, 255], [204, 204, 204, 255], [0, 0, 0, 255]].map(|c: [u8; 4]| Arc::new(Picture::new(1, 1, c.to_vec(), 1, true).expect("one pixel")));
         let image_samplers = [wgpu::AddressMode::ClampToEdge, wgpu::AddressMode::Repeat].map(|wrap| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("image"),
@@ -669,79 +693,32 @@ impl Renderer {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("parts"), bind_group_layouts: &[Some(&bgl), Some(&shadow_layout)], immediate_size: 0 });
         let image_pass_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("images"), bind_group_layouts: &[Some(&bgl), Some(&shadow_layout), Some(&image_layout)], immediate_size: 0 });
+        let surface_pass_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("surfaces"), bind_group_layouts: &[Some(&bgl), Some(&shadow_layout), Some(&surface_layout)], immediate_size: 0 });
+        let holes_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("holes"), bind_group_layouts: &[Some(&bgl), None, Some(&surface_layout)], immediate_size: 0 });
         let shadow_pass_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadow"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-        let buffers = [
-            Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &VERTEX_ATTRS }),
-            Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<InstanceRaw>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &INSTANCE_ATTRS }),
-            Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<ImageRaw>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &IMAGE_ATTRS }),
-        ];
-        let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("shadow"),
-            layout: Some(&shadow_pass_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow"), compilation_options: Default::default(), buffers: &buffers[..2] },
-            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: SHADOW_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
-            }),
-            multisample: Default::default(),
-            fragment: None,
-            multiview_mask: None,
-            cache: None,
-        });
-        let pipeline = |fragment: &str, blend: bool| {
-            let image = fragment != "fs";
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(if blend { "parts-blended" } else { "parts-opaque" }),
-                layout: Some(if image { &image_pass_layout } else { &layout }),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(if image { "vs_image" } else { "vs" }),
-                    compilation_options: Default::default(),
-                    buffers: &buffers[..if image { 3 } else { 2 }],
-                },
-                primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(!blend),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fragment),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(if blend { wgpu::BlendState::ALPHA_BLENDING } else { wgpu::BlendState::REPLACE }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+        let pipelines = Pipelines {
+            device: device.clone(),
+            shader,
+            layouts: [layout, image_pass_layout, surface_pass_layout, shadow_pass_layout, holes_layout],
+            format,
+            sample_count,
+            made: Default::default(),
         };
         Renderer {
             format,
             sample_count,
-            opaque: pipeline("fs", false),
-            blended: pipeline("fs", true),
-            skin_opaque: pipeline("fs_skin", false),
-            skin_blended: pipeline("fs_skin", true),
-            face: pipeline("fs_face", true),
-            shadow,
+            pipelines,
             shadow_layout,
             shadow_sampler,
             image_layout,
+            surface_layout,
+            no_maps,
             image_samplers,
             images: Default::default(),
             bind_group,
             uniforms,
+            lamps,
         }
     }
 
@@ -764,7 +741,7 @@ impl Renderer {
                 mip_level_count: picture.levels.len() as u32,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                format: if picture.data { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::Rgba8UnormSrgb },
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
@@ -777,7 +754,7 @@ impl Renderer {
                 );
             }
             let view = texture.create_view(&Default::default());
-            let groups = [0, 1].map(|k| {
+            let bound = [0, 1].map(|k| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("image"),
                     layout: &self.image_layout,
@@ -787,7 +764,7 @@ impl Renderer {
                     ],
                 })
             });
-            (Arc::downgrade(picture), groups)
+            (Arc::downgrade(picture), GpuImage { view, bound })
         });
         image.clone()
     }
@@ -804,6 +781,7 @@ impl Renderer {
                 images.len() - 1
             })
         };
+        let (mut surfaces, mut surface_at): (Vec<[usize; 4]>, HashMap<[usize; 4], usize>) = Default::default();
         // Each mesh once: the built-in shapes first, then in the order they appear.
         let mut first: HashMap<*const TriMesh, (Shape, usize, usize, &TriMesh)> = HashMap::new();
         for (i, d) in scene.draws.iter().enumerate() {
@@ -817,21 +795,25 @@ impl Renderer {
         let index: HashMap<*const TriMesh, usize> = meshes.iter().enumerate().map(|(k, m)| (*m as *const TriMesh, k)).collect();
         let (mut opaque, mut faces, mut transparent) = ([vec![], vec![]], vec![], vec![]);
         for d in &scene.draws {
-            let model = d.model_matrix();
-            let nm = d.normal_matrix();
-            let [r, g, b] = d.color.map(srgb_to_linear);
-            let normal = [nm.x_axis.extend(f32::from(u8::from(d.vertex_colors))), nm.y_axis.extend(0.0), nm.z_axis.extend(0.0)];
-            let part = InstanceRaw {
-                model: model.to_cols_array(),
-                normal: bytemuck::cast(normal.map(|v| v.to_array())),
-                color: [r, g, b, 1.0 - d.transparency],
-            };
+            let part = InstanceRaw::new(d);
             let mesh = index[&Arc::as_ptr(&d.mesh)];
-            let (how, extra) = match &d.skin {
-                None => (How::Plain, ImageRaw::default()),
-                Some(s) => {
-                    let [r, g, b] = tint(s.color);
-                    (How::Skin(image(&s.picture)), ImageRaw([[r, g, b, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]]))
+            let tinted = |c, alpha| {
+                let [r, g, b] = tint(c);
+                ImageRaw([[r, g, b, alpha], [0.0; 4], [0.0; 4], [0.0; 4]])
+            };
+            let (how, extra) = match (&d.surface, &d.skin) {
+                (Some(Surface { maps, alpha, color }), _) => {
+                    let maps = [0, 1, 2, 3].map(|k| image(maps[k].as_ref().unwrap_or(&self.no_maps[k])));
+                    let at = *surface_at.entry(maps).or_insert_with(|| {
+                        surfaces.push(maps);
+                        surfaces.len() - 1
+                    });
+                    (How::Surface(at, *alpha == Alpha::Holes), tinted(*color, *alpha as u32 as f32))
+                }
+                (None, Some(s)) => (How::Skin(image(&s.picture)), tinted(s.color, 0.0)),
+                (None, None) => {
+                    let simple = !matches!(d.shape, Shape::Terrain) && materials::is_simple(d.material);
+                    (if simple { How::Plain } else { How::Pattern }, ImageRaw::default())
                 }
             };
             let own = Item { how, mesh, casts: d.cast_shadow, part, image: extra };
@@ -841,12 +823,12 @@ impl Renderer {
                 let mesh = f.sheet.as_ref().map_or(mesh, |s| index[&Arc::as_ptr(s)]);
                 (layer, Item { how: How::Face(image(&f.picture), f.tiles.is_some()), mesh, casts: false, part, image: ImageRaw::face(f) })
             });
-            if d.transparency > 0.0 {
+            if d.transparency > 0.0 || (how.bare() && materials::is_shell(d.material)) {
                 // At 1 there is nothing but the images.
                 let items = (d.transparency < 1.0).then_some(own).into_iter().chain(on_faces.map(|f| f.1)).collect();
-                transparent.push(SeeThrough { water: d.shape == Shape::Water, centre: model.transform_point3((d.mesh.min + d.mesh.max) * 0.5), items });
+                transparent.push(SeeThrough { water: d.shape == Shape::Water, centre: d.model_matrix().transform_point3((d.mesh.min + d.mesh.max) * 0.5), items });
             } else {
-                opaque[usize::from(d.skin.is_some())].push(own);
+                opaque[usize::from(!how.bare())].push(own);
                 faces.extend(on_faces);
             }
         }
@@ -869,7 +851,7 @@ impl Renderer {
             })
         });
         let points: Vec<Vec3> = scene.draws.iter().flat_map(|d| d.corners()).collect();
-        let (sun_view_proj, size, shadow_px) = sun_view(&points, |across| if points.is_empty() { 1 } else { SHADOW_SIZE[usize::from(across > SHADOW_SMALL_STUDS)] });
+        let (sun_view_proj, size, shadow_px) = sun_view(scene.light.dir, &points, |across| if points.is_empty() { 1 } else { SHADOW_SIZE[usize::from(across > SHADOW_SMALL_STUDS)] });
         let shadow_view = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("shadow map"),
@@ -890,17 +872,47 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
             ],
         });
+        let passes = |items: &[Item], blend: bool| items.iter().map(|i| i.how.pass(blend)).collect::<Vec<_>>();
+        let mut needed: HashSet<Pass> = [&opaque[0], &opaque[1], &faces].into_iter().flat_map(|items| passes(items, false)).collect();
+        needed.extend(transparent.iter().flat_map(|t| passes(&t.items, true)));
+        if scene.light.place {
+            needed.insert(Pass::Sky);
+        }
+        if scene.light.shadows {
+            needed.extend(opaque.iter().flatten().filter(|i| i.casts).map(|i| if matches!(i.how, How::Surface(_, true)) { Pass::ShadowCut } else { Pass::Shadow }));
+        }
+        self.pipelines.ready(&needed);
+        let surfaces = surfaces
+            .iter()
+            .map(|maps| {
+                let view = |k: usize| wgpu::BindingResource::TextureView(&images[maps[k]].view);
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("surface"),
+                    layout: &self.surface_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: view(0) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.image_samplers[1]) },
+                        wgpu::BindGroupEntry { binding: 2, resource: view(1) },
+                        wgpu::BindGroupEntry { binding: 3, resource: view(2) },
+                        wgpu::BindGroupEntry { binding: 4, resource: view(3) },
+                    ],
+                })
+            })
+            .collect();
         GpuScene {
             pools,
             meshes,
             images,
+            surfaces,
+            light: scene.light,
+            lamps: scene.lamps.clone(),
             opaque: [Batch::new(device, &opaque[0]), Batch::new(device, &opaque[1])],
             faces: Batch::new(device, &faces),
             shadow_view,
             shadow_group,
             sun_view_proj,
             shadow_px,
-            shadows: true,
+            shadows: scene.light.shadows,
             transparent,
             transparent_buf,
             bounds: scene.bounds,
@@ -925,16 +937,36 @@ impl Renderer {
         aspect: f32,
         clear: wgpu::Color,
     ) {
-        let sun = Vec3::from(SUN_DIR).normalize();
+        let view_proj = camera.view_proj(aspect, gs.bounds.as_ref());
+        let lamps = chosen(&gs.lamps, camera, &view_proj);
+        // The camera's axes, across and up as long as half the picture is at 1 stud.
+        let to_world = camera.view().inverse();
+        let tall = (camera.fov.to_radians() * 0.5).tan();
+        let l = &gs.light;
+        let v = |v: Vec3, w: f32| v.extend(w).to_array();
         let u = Uniforms {
-            view_proj: camera.view_proj(aspect, gs.bounds.as_ref()).to_cols_array(),
+            view_proj: view_proj.to_cols_array(),
             sun_view_proj: gs.sun_view_proj.to_cols_array(),
-            sun_dir: [sun.x, sun.y, sun.z, gs.shadow_px],
-            sun: Vec3::from(SUN).extend(0.0).to_array(),
-            sky: Vec3::from(SKY).extend(0.0).to_array(),
-            ground: Vec3::from(GROUND).extend(0.0).to_array(),
+            rest: [
+                v(l.dir, gs.shadow_px),
+                v(l.sun, f32::from(u8::from(l.place))),
+                v(l.away, 0.0),
+                v(l.up, 0.0),
+                v(l.side, 0.0),
+                v(l.down, 0.0),
+                v(l.sky[0], 0.0),
+                v(l.sky[1], 0.0),
+                v(l.sky[2], 0.0),
+                v(camera.pos, lamps.len() as f32),
+                (to_world.x_axis * tall * aspect).to_array(),
+                (to_world.y_axis * tall).to_array(),
+                (-to_world.z_axis).to_array(),
+            ],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
+        if !lamps.is_empty() {
+            queue.write_buffer(&self.lamps, 0, bytemuck::cast_slice(&lamps.iter().map(Lamp::raw).collect::<Vec<_>>()));
+        }
         // Some parts of one mesh, from the instance buffer set before.
         let draw = |rp: &mut wgpu::RenderPass<'_>, mesh: usize, parts: Range<u32>| {
             let m = gs.meshes[mesh];
@@ -967,12 +999,17 @@ impl Renderer {
                 multiview_mask: None,
             });
             rp.set_bind_group(0, &self.bind_group, &[]);
-            rp.set_pipeline(&self.shadow);
             // See-through parts cast none.
             for batch in gs.opaque.iter().filter(|_| gs.shadows) {
                 let Some(parts) = &batch.parts else { continue };
                 rp.set_vertex_buffer(1, parts.slice(..));
                 for g in batch.groups.iter().filter(|g| g.casts > g.parts.start) {
+                    if let How::Surface(s, true) = g.how {
+                        rp.set_pipeline(self.pipelines.get(Pass::ShadowCut));
+                        rp.set_bind_group(2, &gs.surfaces[s], &[]);
+                    } else {
+                        rp.set_pipeline(self.pipelines.get(Pass::Shadow));
+                    }
                     draw(&mut rp, g.mesh, g.parts.start..g.casts);
                 }
             }
@@ -996,31 +1033,36 @@ impl Renderer {
         });
         rp.set_bind_group(0, &self.bind_group, &[]);
         rp.set_bind_group(1, &gs.shadow_group, &[]);
-        let mut run = |groups: &[Group], parts: &wgpu::Buffer, images: Option<&wgpu::Buffer>, plain: &wgpu::RenderPipeline, skin: &wgpu::RenderPipeline| {
+        let run = |rp: &mut wgpu::RenderPass<'_>, groups: &[Group], parts: &wgpu::Buffer, images: Option<&wgpu::Buffer>, blend: bool| {
             rp.set_vertex_buffer(1, parts.slice(..));
             if let Some(i) = images {
                 rp.set_vertex_buffer(2, i.slice(..));
             }
             for g in groups {
-                let (pipeline, image) = match g.how {
-                    How::Plain => (plain, None),
-                    How::Skin(i) => (skin, Some((i, true))),
-                    How::Face(i, tiled) => (&self.face, Some((i, tiled))),
+                let image = match g.how {
+                    How::Plain | How::Pattern => None,
+                    How::Skin(i) => Some(&gs.images[i].bound[1]),
+                    How::Surface(s, _) => Some(&gs.surfaces[s]),
+                    How::Face(i, tiled) => Some(&gs.images[i].bound[usize::from(tiled)]),
                 };
-                rp.set_pipeline(pipeline);
-                if let Some((i, tiled)) = image {
-                    rp.set_bind_group(2, &gs.images[i][usize::from(tiled)], &[]);
+                rp.set_pipeline(self.pipelines.get(g.how.pass(blend)));
+                if let Some(image) = image {
+                    rp.set_bind_group(2, image, &[]);
                 }
-                draw(&mut rp, g.mesh, g.parts.clone());
+                draw(rp, g.mesh, g.parts.clone());
             }
         };
         for batch in [&gs.opaque[0], &gs.opaque[1], &gs.faces] {
             if let Some(parts) = &batch.parts {
-                run(&batch.groups, parts, batch.images.as_ref(), &self.opaque, &self.skin_opaque);
+                run(&mut rp, &batch.groups, parts, batch.images.as_ref(), false);
             }
         }
+        if l.place {
+            rp.set_pipeline(self.pipelines.get(Pass::Sky));
+            rp.draw(0..3, 0..1);
+        }
         if let Some([parts, images]) = &gs.transparent_buf {
-            run(&see_through, parts, Some(images), &self.blended, &self.skin_blended);
+            run(&mut rp, &see_through, parts, Some(images), true);
         }
     }
 }
@@ -1143,7 +1185,8 @@ mod tests {
     use crate::camera::{frame, View};
     use crate::load::Kind;
     use crate::mesh::{unit, Shape};
-    use crate::scene::{Counts, Draw};
+    use crate::scene::Counts;
+    use crate::lighting::MODEL_SUN;
     use std::collections::BTreeMap;
 
     fn one_block(color: [u8; 3]) -> Scene {
@@ -1157,6 +1200,8 @@ mod tests {
             rotation: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
             color,
             vertex_colors: false,
+            material: 0,
+            surface: None,
             skin: None,
             faces: vec![],
             transparency: 0.0,
@@ -1175,6 +1220,7 @@ mod tests {
             warnings: vec![],
             parts: None,
             terrain: vec![],
+            ..Default::default()
         }
     }
 
@@ -1223,7 +1269,7 @@ mod tests {
             // Where the sun through the roof's middle meets the floor's top (5.5 studs lower).
             let gs = off.upload(&s);
             assert_eq!((gs.meshes.len(), gs.opaque[0].groups.len(), gs.opaque[0].groups[0].parts.clone()), (1, 1, 0..2), "one mesh, one draw");
-            let hit = Vec3::new(0.0, 0.5, 0.0) - Vec3::new(SUN_DIR[0], 0.0, SUN_DIR[2]) * 5.5;
+            let hit = Vec3::new(0.0, 0.5, 0.0) - Vec3::new(MODEL_SUN[0], 0.0, MODEL_SUN[2]) * 5.5;
             let at = |p: Vec3| {
                 let cam = Camera::looking(p + Vec3::new(4.0, 3.0, 4.0), p, 20.0);
                 px(&off.render_rgba(&gs, &cam, 32, 32).unwrap(), 32, 16, 16)

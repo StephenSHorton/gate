@@ -267,6 +267,7 @@ impl Work {
                 }
             }
         }
+        let patterns = colors.patterns();
         let (mut vertices, mut indices) = (Vec::with_capacity(self.corners.len()), Vec::with_capacity(6 * self.quads.len()));
         for q in &self.quads {
             // A corner is a vertex in each slot it touches, all in one place, so the ground
@@ -278,7 +279,7 @@ impl Work {
                 }
                 let [r, g, b] = colors.0[usize::from(q.slot)].unwrap_or(UNKNOWN);
                 let normal = c.out.try_normalize().unwrap_or(Vec3::Y).to_array();
-                vertices.push(Vertex { pos: c.pos.to_array(), normal, uv: [0.0; 2], color: [r, g, b, 255] });
+                vertices.push(Vertex { pos: c.pos.to_array(), normal, uv: [0.0; 2], color: [r, g, b, patterns[usize::from(q.slot)]] });
                 c.vertices.push((q.slot, vertices.len() as u32 - 1));
                 vertices.len() as u32 - 1
             });
@@ -461,7 +462,8 @@ mod tests {
         let all: Vec<&Vertex> = ground(&s).flat_map(|m| &m.vertices).collect();
         let (lo, hi) = all.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(l, h), v| (l.min(v.pos.into()), h.max(v.pos.into())));
         assert_eq!((lo, hi), (Vec3::splat(-2.0), Vec3::new(258.0, 34.0, 130.0)));
-        assert!(all.iter().all(|v| v.color == [207, 203, 167, 255]), "Sand");
+        let sand = crate::materials::named("Sand").unwrap();
+        assert!(all.iter().all(|v| v.color == [207, 203, 167, sand]), "Sand");
         let top = all.iter().filter(|v| v.pos[0] > 8.0 && v.pos[0] < 248.0 && v.pos[2] > 8.0 && v.pos[2] < 120.0 && v.pos[1] > 16.0);
         assert!(top.clone().count() > 500 && top.clone().all(|v| v.pos[1] == 34.0 && v.normal == [0.0, 1.0, 0.0]));
         // One thin layer still shows: a plate 4 studs x its level each way from its middle.
@@ -511,7 +513,7 @@ mod tests {
         let odd = grid([[0, 0, 0]], |[_, y, _]| if y < 4 { (50, 255, 0) } else { (0, 0, 0) });
         let s = surface(&odd, &defaults()).unwrap();
         assert_eq!(s.unknown, [50]);
-        assert_eq!(ground(&s).next().unwrap().vertices[0].color, [140, 140, 140, 255]);
+        assert_eq!(ground(&s).next().unwrap().vertices[0].color, [140, 140, 140, 0]);
     }
 
     #[test]
@@ -520,7 +522,7 @@ mod tests {
         let made = |blob: &[u8], most| made(blob, &defaults(), most);
         let a = made(&blob, MOST);
         assert!(Arc::ptr_eq(&a, &made(&blob, MOST)) && Arc::ptr_eq(&a, &made(&blob, 5)), "it is there already");
-        let other = super::made(&blob, &Colors([None; 64]), MOST);
+        let other = super::made(&blob, &Colors([None; 64], [0; 64]), MOST);
         assert!(!Arc::ptr_eq(&a, &other), "other colours");
         // A refusal is held too, but only for as much room as it had.
         drop(a);

@@ -19,7 +19,7 @@ use gate_view::load::load_bytes;
 use gate_view::render::{AdapterPref, Offscreen};
 use gate_view::scene::{scene_of, Scene, SceneOptions};
 use gate_view::shots::{render_views, target_bounds};
-use rbx_dom_weak::types::{CFrame, Color3uint8, Content, Enum, Matrix3, NetAssetRef, Ref, Vector3};
+use rbx_dom_weak::types::{CFrame, Color3, Color3uint8, Content, Enum, Matrix3, NetAssetRef, Ref, Vector3};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
 #[path = "common/holder.rs"]
@@ -427,4 +427,143 @@ fn golden_meshes_320() {
     });
     assert!(sc.approximations.is_empty(), "{:?}", sc.approximations);
     check("meshes", &sc, &[View::Iso, View::Front], (320, 320));
+}
+
+/// A place: `parts` in a Workspace, and its Lighting.
+fn place(library: Library, parts: Vec<InstanceBuilder>, lighting: InstanceBuilder) -> Scene {
+    let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(InstanceBuilder::new("Workspace").with_name("Workspace").with_children(parts)).with_child(lighting));
+    let mut bytes = vec![];
+    rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+    let loaded = load_bytes(&bytes).unwrap();
+    scene_of(&loaded, &SceneOptions { library: Arc::new(library), ..Default::default() })
+}
+
+fn lighting(clock: f32, brightness: f32, ambient: f32) -> InstanceBuilder {
+    let time = format!("{:02}:{:02}:00", clock as u32, (clock.fract() * 60.0) as u32);
+    let ambient = Color3::new(ambient, ambient, ambient);
+    InstanceBuilder::new("Lighting").with_property("TimeOfDay", time).with_property("Brightness", brightness).with_property("Ambient", ambient).with_property("OutdoorAmbient", ambient)
+}
+
+const WOOD: [u8; 3] = [160, 110, 65];
+const STONE: [u8; 3] = [150, 150, 152];
+const CLAY: [u8; 3] = [175, 85, 60];
+const LEAF: [u8; 3] = [85, 130, 60];
+const PALE: [u8; 3] = [225, 235, 240];
+const EARTH: [u8; 3] = [130, 100, 70];
+
+/// Every material, a sheet a family: a block and a ball of each, in colours people give them.
+#[test]
+fn golden_materials_320() {
+    type Family<'a> = (&'a str, &'a [(&'a str, [u8; 3])]);
+    let families: [Family; 6] = [
+        ("wood_cloth", &[("Wood", WOOD), ("WoodPlanks", WOOD), ("Cardboard", WOOD), ("Fabric", RED), ("Carpet", BLUE), ("Leather", WOOD), ("Rubber", GREY), ("Plaster", PALE)]),
+        ("laid", &[("Brick", CLAY), ("Pavement", STONE), ("Cobblestone", STONE), ("Pebble", STONE), ("CeramicTiles", PALE), ("ClayRoofTiles", CLAY), ("RoofShingles", GREY), ("Concrete", STONE)]),
+        ("stone", &[("Marble", PALE), ("Granite", STONE), ("Slate", GREY), ("Basalt", GREY), ("Rock", STONE), ("Limestone", PALE), ("Sandstone", EARTH), ("CrackedLava", [255, 90, 20])]),
+        ("metal_light", &[("Metal", STONE), ("DiamondPlate", STONE), ("CorrodedMetal", STONE), ("Foil", STONE), ("Glass", BLUE), ("Neon", GREEN), ("ForceField", BLUE), ("SmoothPlastic", RED)]),
+        ("ground", &[("Grass", LEAF), ("LeafyGrass", LEAF), ("Ground", EARTH), ("Mud", EARTH), ("Sand", [215, 195, 150]), ("Asphalt", GREY), ("Salt", PALE), ("Plastic", YELLOW)]),
+        ("cold", &[("Snow", PALE), ("Ice", [170, 205, 235]), ("Glacier", [150, 195, 230]), ("Water", BLUE), ("Air", GREY)]),
+    ];
+    for (family, list) in families {
+        let parts = list.iter().enumerate().flat_map(|(k, (name, color))| {
+            // Four across, right to left, as seen from the front.
+            let (x, y) = (-10.0 * (k % 4) as f32, -19.0 * (k / 4) as f32);
+            let material = item("Material", name);
+            let block = part("Part", name, [x, y, 0.], [8., 8., 8.], *color).with_property("Material", material);
+            let ball = part("Part", name, [x, y - 9., 0.], [8., 8., 8.], *color).with_property("Material", material).with_property("Shape", shape("Ball"));
+            [block, ball]
+        });
+        let sc = place(Library::off(), parts.collect(), lighting(13.0, 3.0, 0.27).with_property("GeographicLatitude", -30.0f32));
+        assert!(sc.approximations.iter().all(|a| a.path.ends_with("ForceField")), "{:?}", sc.approximations);
+        check(&format!("materials_{family}"), &sc, &[View::Front], (320, 320));
+    }
+}
+
+/// Patterns on every shape, on a turned part and at the size of a wall: never stretched, and
+/// still from far away.
+#[test]
+fn golden_materials_on_shapes_320() {
+    let sc = scene(|dom, root| {
+        let brick = |class: &str, name: &str, pos: [f32; 3], size: [f32; 3]| part(class, name, pos, size, CLAY).with_property("Material", item("Material", "Brick"));
+        dom.insert(root, brick("Part", "Block", [0., 0., 0.], [4., 4., 4.]));
+        dom.insert(root, brick("Part", "Long", [0., -3.5, 0.], [26., 1., 5.]));
+        dom.insert(root, brick("WedgePart", "Wedge", [6., 0., 0.], [4., 4., 4.]));
+        dom.insert(root, brick("CornerWedgePart", "Corner", [11., 0., 0.], [4., 4., 4.]));
+        dom.insert(root, brick("Part", "Cylinder", [-5., 0., 0.], [5., 4., 4.]).with_property("Shape", shape("Cylinder")));
+        dom.insert(root, brick("Part", "Ball", [-10.5, 0., 0.], [4., 4., 4.]).with_property("Shape", shape("Ball")));
+        let turn = CFrame::new(Vector3::new(0., 6., 0.), Matrix3::new(Vector3::new(0.8, -0.6, 0.), Vector3::new(0.6, 0.8, 0.), Vector3::new(0., 0., 1.)));
+        dom.insert(root, brick("Part", "Turned", [0.; 3], [6., 3., 3.]).with_property("CFrame", turn));
+    });
+    check("materials_shapes", &sc, &[View::Iso], (320, 320));
+    let wall = scene(|dom, root| {
+        dom.insert(root, part("Part", "Wall", [0., 0., 0.], [400., 400., 4.], CLAY).with_property("Material", item("Material", "Brick")));
+    });
+    check("materials_far", &wall, &[View::Iso], (320, 320));
+}
+
+/// What the light falls on in the two next: a hut on a lawn, with posts.
+fn yard() -> Vec<InstanceBuilder> {
+    let of = |name: &str, pos, size, color, material: &str| part("Part", name, pos, size, color).with_property("Material", item("Material", material));
+    vec![
+        of("Lawn", [0., -0.5, 0.], [44., 1., 44.], LEAF, "Grass"),
+        of("Walls", [0., 4., 4.], [14., 8., 10.], CLAY, "Brick"),
+        of("Roof", [0., 8.5, 4.], [17., 1., 13.], WOOD, "WoodPlanks"),
+        of("Post", [12., 4., -8.], [1.5, 8., 1.5], STONE, "Metal"),
+        of("Ball", [-11., 3., -9.], [6., 6., 6.], PALE, "SmoothPlastic").with_property("Shape", shape("Ball")),
+    ]
+}
+
+/// A place's own sun in the afternoon, and its night: moonlight that can be read.
+#[test]
+fn golden_lit_places_320() {
+    for (name, clock, kept) in [("place_day", 15.5, 0.27), ("place_night", 0.0, 0.0)] {
+        let sc = place(Library::off(), yard(), lighting(clock, 2.0, kept));
+        assert_eq!(sc.lighting.as_ref().unwrap().raised, clock == 0.0);
+        check(name, &sc, &[View::Iso], (320, 320));
+    }
+}
+
+/// The three kinds of light at night.
+#[test]
+fn golden_lamps_320() {
+    let light = |class: &str, range: f32, color: [f32; 3]| InstanceBuilder::new(class).with_property("Range", range).with_property("Brightness", 4.0f32).with_property("Color", Color3::new(color[0], color[1], color[2]));
+    let down = |l: InstanceBuilder| l.with_property("Face", item("NormalId", "Bottom")).with_property("Angle", 80.0f32);
+    let mut parts = yard();
+    parts.push(part("Part", "Bulb", [12., 8.5, -8.], [1., 1., 1.], YELLOW).with_property("Material", item("Material", "Neon")).with_child(light("PointLight", 14., [1., 0.8, 0.4])));
+    parts.push(part("Part", "Spot", [-11., 13., -9.], [1., 1., 1.], GREY).with_child(down(light("SpotLight", 20., [0.4, 0.6, 1.]))));
+    parts.push(part("Part", "Panel", [0., 7.7, -2.], [8., 0.4, 2.], GREY).with_child(down(light("SurfaceLight", 12., [1., 0.4, 0.4]))));
+    let sc = place(Library::off(), parts, lighting(0.0, 0.5, 0.0));
+    assert_eq!(sc.lamps.len(), 3);
+    check("lamps", &sc, &[View::Iso, View::Front], (320, 320));
+}
+
+/// A `SurfaceAppearance` on a square that stands up: its maps one at a time, all of them, and
+/// what its alpha does.
+#[test]
+fn golden_surface_appearances_320() {
+    let corner = |x: i32, y: i32| format!("[{x},{y},0][0,0,-1][{},{},0]", (4 - x) as f32 / 4.0, y as f32 / 4.0);
+    let square = format!("version 1.01\n2\n{}", [(0, 0), (0, 4), (4, 4), (0, 0), (4, 4), (4, 0)].map(|(x, y)| corner(x, y)).concat());
+    let map = |f: &dyn Fn(f32, f32) -> [f32; 4]| {
+        let px: Vec<u8> = (0..64 * 64).flat_map(|i| f((i % 64) as f32 / 63.0, (i / 64) as f32 / 63.0)).map(|v| (v * 255.0).round() as u8).collect();
+        gate_view::render::encode_png(&px, 64, 64)
+    };
+    // A dome in the middle; rough at the top and smooth below; metal on the right half.
+    let dome = map(&|x, y| {
+        let (a, b) = ((x - 0.5) * 2.4, (y - 0.5) * 2.4);
+        let d = (a * a + b * b).sqrt();
+        let (a, b) = if d < 1.0 { (a * 0.8, b * 0.8) } else { (0.0, 0.0) };
+        [0.5 + 0.5 * a, 0.5 - 0.5 * b, 0.5 + 0.5 * (1.0 - a * a - b * b).sqrt(), 1.0]
+    });
+    let rough = map(&|_, y| [1.0 - y, 1.0 - y, 1.0 - y, 1.0]);
+    let metal = map(&|x, _| [f32::from(x > 0.5), 0.0, 0.0, 1.0]);
+    let assets = [(1, letter()), (2, dome), (3, rough), (4, metal), (5, square.into_bytes())];
+    let maps = ["ColorMapContent", "NormalMapContent", "RoughnessMapContent", "MetalnessMapContent"];
+    let parts = [("Color", 0b0001, "Overlay"), ("Holes", 0b0001, "Transparency"), ("Tint", 0b0001, "TintMask"), ("Dome", 0b0010, "Overlay"), ("Metal", 0b1100, "Overlay"), ("All", 0b1111, "Opaque")].into_iter().enumerate().map(|(k, (name, which, mode))| {
+        let sa = InstanceBuilder::new("SurfaceAppearance").with_property("AlphaMode", item("AlphaMode", mode));
+        let sa = (0..4u64).filter(|m| which >> m & 1 == 1).fold(sa, |sa, m| sa.with_property(maps[m as usize], uri(m + 1)));
+        part("MeshPart", name, [-5.0 * (k % 3) as f32, -5.0 * (k / 3) as f32, 0.], [4., 4., 0.], GREEN).with_property("MeshContent", uri(5)).with_child(sa)
+    });
+    let back = part("Part", "Back", [-5., -2.5, 3.], [18., 12., 1.], STONE);
+    let sc = place(stocked(assets), parts.chain([back]).collect(), lighting(11.0, 3.0, 0.27).with_property("GeographicLatitude", -10.0f32));
+    assert!(sc.approximations.is_empty(), "{:?}", sc.approximations);
+    check("surface_appearance", &sc, &[View::Front], (320, 320));
 }
