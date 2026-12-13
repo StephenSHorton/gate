@@ -355,6 +355,23 @@ impl Pipelines {
         self.made[pass as usize].get_or_init(|| self.make(pass))
     }
 
+    /// Every pass not built yet, one after another.
+    const ALL: [Pass; 13] = [
+        Pass::Opaque,
+        Pass::Blended,
+        Pass::PatternOpaque,
+        Pass::PatternBlended,
+        Pass::SkinOpaque,
+        Pass::SkinBlended,
+        Pass::SurfaceOpaque,
+        Pass::SurfaceCut,
+        Pass::SurfaceBlended,
+        Pass::Face,
+        Pass::Sky,
+        Pass::Shadow,
+        Pass::ShadowCut,
+    ];
+
     /// Builds these at the same time.
     fn ready(&self, passes: &HashSet<Pass>) {
         std::thread::scope(|s| {
@@ -467,7 +484,7 @@ impl Pipelines {
 pub struct Renderer {
     format: wgpu::TextureFormat,
     sample_count: u32,
-    pipelines: Pipelines,
+    pipelines: Arc<Pipelines>,
     shadow_layout: wgpu::BindGroupLayout,
     shadow_sampler: wgpu::Sampler,
     image_layout: wgpu::BindGroupLayout,
@@ -697,14 +714,14 @@ impl Renderer {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("surfaces"), bind_group_layouts: &[Some(&bgl), Some(&shadow_layout), Some(&surface_layout)], immediate_size: 0 });
         let holes_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("holes"), bind_group_layouts: &[Some(&bgl), None, Some(&surface_layout)], immediate_size: 0 });
         let shadow_pass_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadow"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-        let pipelines = Pipelines {
+        let pipelines = Arc::new(Pipelines {
             device: device.clone(),
             shader,
             layouts: [layout, image_pass_layout, surface_pass_layout, shadow_pass_layout, holes_layout],
             format,
             sample_count,
             made: Default::default(),
-        };
+        });
         Renderer {
             format,
             sample_count,
@@ -767,6 +784,18 @@ impl Renderer {
             (Arc::downgrade(picture), GpuImage { view, bound })
         });
         image.clone()
+    }
+
+    /// Builds the pipelines no scene has needed yet on a thread of their own, so a later scene
+    /// (a file's images arriving, a reload) doesn't stop the window while they are built. For
+    /// the window only: shots build just what they draw.
+    pub fn warm_up(&self) {
+        let pipelines = self.pipelines.clone();
+        let _ = std::thread::Builder::new().name("pipelines".into()).spawn(move || {
+            for p in Pipelines::ALL {
+                pipelines.get(p);
+            }
+        });
     }
 
     /// Puts a scene's parts into GPU buffers (once per scene; the scene can be dropped after).
@@ -1287,6 +1316,26 @@ mod tests {
         let png = off.render_png(&gs, &cam, 32, 32).unwrap();
         let info = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap().info().clone();
         assert_eq!((info.width, info.height), (32, 32));
+    }
+
+    /// The window's warm-up builds every pipeline beside a scene that needs some of them, each
+    /// once, and the scene draws as without it.
+    #[test]
+    fn render_warm_up_builds_every_pipeline_beside_an_upload() {
+        let off = Offscreen::new(AdapterPref::Software).expect("software adapter (WARP)");
+        let mut scene = one_block([200, 40, 40]);
+        scene.draws[0].material = crate::materials::named("Brick").unwrap();
+        off.renderer.warm_up();
+        let gs = off.upload(&scene);
+        let cam = frame(View::Front, scene.bounds.as_ref(), 1.0, 70.0);
+        let c = px(&off.render_rgba(&gs, &cam, 32, 32).unwrap(), 32, 16, 16);
+        assert!(c[0] > c[1] + 40, "brick red {c:?}");
+        let pipelines = off.renderer.pipelines.clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while Pipelines::ALL.iter().any(|p| pipelines.made[*p as usize].get().is_none()) {
+            assert!(std::time::Instant::now() < deadline, "the warm-up never finished");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     /// Many parts with one mesh and one image: each is uploaded once, and drawn in one go. And a

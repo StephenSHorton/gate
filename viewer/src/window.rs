@@ -716,6 +716,8 @@ impl App {
         // What was on this computer may be ready by now: no boxes to flash then.
         self.poll();
         let gs = self.content.scene.as_ref().map(|s| renderer.upload(&gpu.device, &gpu.queue, s));
+        // After the first picture's own: it isn't held up by them.
+        renderer.warm_up();
         let egui_ctx = egui::Context::default();
         style(&egui_ctx);
         let max_side = gpu.device.limits().max_texture_dimension_2d as usize;
