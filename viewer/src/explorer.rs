@@ -7,6 +7,7 @@
 //! on screen are drawn, so a place of 100k instances stays quick.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use egui::{pos2, vec2, Align2, Color32, RichText, Sense, TextStyle};
 use glam::Vec3;
@@ -35,7 +36,8 @@ struct Node {
 /// A file's instances. A node is an index into `nodes`: depth first, in the file's order.
 #[derive(Debug)]
 pub struct Objects {
-    pub dom: WeakDom,
+    /// Shared with the thread that builds the scene again as assets arrive.
+    pub dom: Arc<WeakDom>,
     nodes: Vec<Node>,
     /// The node of each of the scene's draws (ascending), and of each approximation.
     draws: Vec<u32>,
@@ -44,7 +46,7 @@ pub struct Objects {
 
 impl Objects {
     pub fn new(loaded: Loaded, refs: &SceneRefs) -> Objects {
-        let dom = loaded.dom;
+        let dom = Arc::new(loaded.dom);
         let mut nodes: Vec<Node> = vec![];
         let mut stack: Vec<(Ref, u32, u32)> = dom.root().children().iter().rev().map(|r| (*r, NO_PARENT, 0)).collect();
         while let Some((id, parent, depth)) = stack.pop() {
@@ -60,20 +62,26 @@ impl Objects {
                 p.end = p.end.max(end);
             }
         }
+        let mut o = Objects { dom, nodes, draws: vec![], approximations: vec![] };
+        o.drawn_by(refs);
+        o
+    }
+
+    /// Takes another scene of the same file.
+    pub fn drawn_by(&mut self, refs: &SceneRefs) {
         // The scene is built in this same order.
         let find = |refs: &[Ref]| {
             let mut at = 0;
             refs.iter()
                 .map(|r| {
-                    while at < nodes.len() && nodes[at].id != *r {
+                    while at < self.nodes.len() && self.nodes[at].id != *r {
                         at += 1;
                     }
                     at as u32
                 })
                 .collect::<Vec<_>>()
         };
-        let (draws, approximations) = (find(&refs.draws), find(&refs.approximations));
-        Objects { dom, nodes, draws, approximations }
+        (self.draws, self.approximations) = (find(&refs.draws), find(&refs.approximations));
     }
 
     pub fn len(&self) -> usize {
@@ -256,6 +264,13 @@ impl Explorer {
             details: o.nodes.get(node as usize).and_then(|n| details(&o.dom, n.id)),
             corners: o.corners(scene, node),
         });
+    }
+
+    /// The selection again, on another scene of the same file.
+    pub fn redrawn(&mut self, o: &Objects, scene: &Scene) {
+        if let Some(s) = &mut self.selected {
+            s.corners = o.corners(scene, s.node);
+        }
     }
 
     /// Selects, and brings the row into view.

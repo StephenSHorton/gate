@@ -8,6 +8,7 @@
 //!   `Size` scales them); [`solid`] reads a union's mesh from the file.
 //! - [`assets`]: meshes and images from Roblox by id, read by [`filemesh`] and [`picture`];
 //!   [`cache`] keeps them on disk, [`fetch`] gets them. [`faces`] puts images on part shapes.
+//!   [`stock`] builds the scene again as they arrive.
 //! - [`camera`]: named views, explicit cameras, orbit math. No GPU.
 //! - [`render`]: wgpu device, renderer (shared by the window and shots), offscreen + PNG.
 //! - [`explorer`]: the window's instance tree and its panels; [`props`] formats properties.
@@ -36,4 +37,5 @@ pub mod render;
 pub mod scene;
 pub mod shots;
 pub mod solid;
+pub mod stock;
 pub mod window;

@@ -17,6 +17,11 @@
 //! one process can hold several windows ([`Windows`]): each [`App`] is one, with its own file,
 //! camera and GPU device. The process ends with its last window.
 //!
+//! Meshes and images ([`crate::stock`]): the window opens at once with boxes in their place, a
+//! thread reads and fetches them, and each better scene takes the place of the one before
+//! ([`App::swap`]), with the camera and the selection where they were. Nobody signed in, or no
+//! network: the boxes stay, and the bar counts them.
+//!
 //! Each frame is two passes ([`record_frame`]): the core renderer's (clears, MSAA, resolves
 //! into the target) and egui's (loads, draws the bar on the single-sample target). Both draw
 //! to an sRGB view of the surface (`*Srgb` format, or a non-sRGB surface with an sRGB view
@@ -29,21 +34,22 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glam::{Mat4, Vec3, Vec4Swizzles};
 
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::camera::{frame_centred, Orbit, View, DEFAULT_FOV};
-use crate::cli::{Args, Failure, Mode, EXIT_ERROR, EXIT_OK};
+use crate::cli::{Args, Assets, Failure, Mode, EXIT_ERROR, EXIT_OK};
 use crate::explorer::{self, Explorer, Objects};
 use crate::render::{background, pick_sample_count, request_gpu, AdapterPref, GpuScene, Renderer, DEPTH_FORMAT};
-use crate::scene::{Bounds, Draw, Scene, SceneOptions, Why};
+use crate::scene::{Bounds, Draw, Scene, SceneOptions, SceneRefs, Why};
+use crate::stock::Loader;
 
 /// `gate-view <file> [--select <path>] [--wait]`. Returns when the window closes.
 pub fn run(args: &Args) -> Result<serde_json::Value, Failure> {
@@ -53,7 +59,7 @@ pub fn run(args: &Args) -> Result<serde_json::Value, Failure> {
     if let Some(w) = crate::assoc::stale_warning() {
         content.notes.push(w);
     }
-    open(content, args.adapter, Some((file.clone(), select.clone()))).map(|_| serde_json::json!({}))
+    open(content, args.adapter, args.assets, Some((file.clone(), select.clone()))).map(|_| serde_json::json!({}))
 }
 
 /// gate-view started with no arguments: a window that says how to open a file. On a Mac that is
@@ -68,7 +74,7 @@ pub fn run_without_file() -> i32 {
         select: None,
         notes: vec![],
     };
-    match open(c, AdapterPref::Auto, None) {
+    match open(c, AdapterPref::Auto, Assets::Fetch, None) {
         Ok(()) => EXIT_OK,
         Err(_) => EXIT_ERROR,
     }
@@ -126,10 +132,14 @@ pub fn bar_text(file_name: &str, scene: &Scene) -> (String, Option<String>) {
     };
     let summary = format!("{file_name}   {kind}, {} instances, {} parts, {} drawn", c.instances, c.parts, c.drawn + c.approximated);
     let boxes = scene.approximations.iter().filter(|a| matches!(a.why, Why::MeshAsBox | Why::UnionAsBox)).count();
-    let other = scene.approximations.len() - boxes;
+    let images = scene.approximations.iter().filter(|a| matches!(a.why, Why::TextureMissing | Why::DecalMissing)).count();
+    let other = scene.approximations.len() - boxes - images;
     let mut parts = vec![];
     if boxes > 0 {
         parts.push(format!("{boxes} part{}", if boxes == 1 { " drawn as a box" } else { "s drawn as boxes" }));
+    }
+    if images > 0 {
+        parts.push(format!("{images} part{} without an image", if images == 1 { "" } else { "s" }));
     }
     if other > 0 {
         parts.push(format!("{other} other approximation{}", if other == 1 { "" } else { "s" }));
@@ -546,6 +556,10 @@ struct Input {
 struct App {
     content: Content,
     adapter: AdapterPref,
+    /// `--assets`, and how a loader wakes the window; None until it opens, so never in a test.
+    assets: Option<(Assets, EventLoopProxy<()>)>,
+    /// Brings scenes with more of their assets.
+    loader: Option<Loader>,
     live: Option<Live>,
     orbit: Option<Orbit>,
     input: Input,
@@ -558,11 +572,14 @@ struct App {
 struct Windows {
     open: Vec<App>,
     adapter: AdapterPref,
+    assets: Assets,
+    /// Wakes the loop from a loader's thread; None in tests.
+    proxy: Option<EventLoopProxy<()>>,
     /// The first window couldn't start: the process's error.
     failed: Option<String>,
 }
 
-fn open(content: Content, adapter: AdapterPref, source: Option<(PathBuf, Option<String>)>) -> Result<(), Failure> {
+fn open(content: Content, adapter: AdapterPref, assets: Assets, source: Option<(PathBuf, Option<String>)>) -> Result<(), Failure> {
     let event_loop = EventLoop::new().map_err(|e| fatal(format!("couldn't start the window: {e}")))?;
     event_loop.set_control_flow(ControlFlow::Wait);
     #[allow(unused_mut)]
@@ -571,7 +588,8 @@ fn open(content: Content, adapter: AdapterPref, source: Option<(PathBuf, Option<
     if let Err(e) = crate::mac_open::install(&event_loop) {
         content.notes.push(format!("files double-clicked in Finder won't open here ({e}); use gate view <file>"));
     }
-    let mut windows = Windows { open: vec![App::new(content, adapter, source)], adapter, failed: None };
+    let proxy = Some(event_loop.create_proxy());
+    let mut windows = Windows { open: vec![App::new(content, adapter, source)], adapter, assets, proxy, failed: None };
     event_loop.run_app(&mut windows).map_err(|e| fatal(format!("the window failed: {e}")))?;
     match windows.failed {
         Some(e) => Err(fatal(e)),
@@ -615,7 +633,44 @@ impl App {
             let select = source.as_ref().and_then(|s| s.1.as_deref());
             ui.explorer.go_to(o, scene, select.and_then(|p| o.find(p)));
         }
-        App { content, adapter, live: None, orbit: None, input: Input::default(), ui, source }
+        App { content, adapter, assets: None, loader: None, live: None, orbit: None, input: Input::default(), ui, source }
+    }
+
+    /// Starts reading and fetching the file's assets, instead of any such work before.
+    fn load_assets(&mut self) {
+        self.loader = match (&self.assets, &self.content.objects, &self.content.scene) {
+            (Some((assets, proxy)), Some(o), Some(s)) if *assets != Assets::Off => {
+                let proxy = proxy.clone();
+                Some(Loader::start(o.dom.clone(), s.kind, *assets, move || {
+                    let _ = proxy.send_event(());
+                }))
+            }
+            _ => None,
+        };
+    }
+
+    /// Shows the newest scene the loader has, if any.
+    fn poll(&mut self) {
+        if let Some((scene, refs)) = self.loader.as_ref().and_then(Loader::newest) {
+            self.swap(scene, &refs);
+        }
+    }
+
+    /// Takes another scene of the same file: the camera, the tree and the selection stay.
+    fn swap(&mut self, mut scene: Scene, refs: &SceneRefs) {
+        let (Some(o), Some(old)) = (&mut self.content.objects, &self.content.scene) else { return };
+        scene.warnings = old.warnings.clone();
+        o.drawn_by(refs);
+        self.ui.explorer.redrawn(o, &scene);
+        if self.content.select.is_some() {
+            let path = self.source.as_ref().and_then(|s| s.1.as_deref());
+            self.content.select = path.and_then(|p| select_bounds(&scene, p).ok()).or(self.content.select);
+        }
+        if let Some(l) = self.live.as_mut() {
+            l.gs = Some(l.renderer.upload(&l.device, &l.queue, &scene));
+        }
+        self.content.scene = Some(scene);
+        self.request_redraw();
     }
 
     /// Opens the window; `nth` others are open already (it steps aside from them).
@@ -655,7 +710,9 @@ impl App {
         surface.configure(&gpu.device, &config);
         let samples = pick_sample_count(&gpu.adapter, view_format);
         let renderer = Renderer::new(&gpu.device, view_format, samples);
-        let gs = self.content.scene.as_ref().map(|s| renderer.upload(&gpu.device, s));
+        // What was on this computer may be ready by now: no boxes to flash then.
+        self.poll();
+        let gs = self.content.scene.as_ref().map(|s| renderer.upload(&gpu.device, &gpu.queue, s));
         let egui_ctx = egui::Context::default();
         style(&egui_ctx);
         let max_side = gpu.device.limits().max_texture_dimension_2d as usize;
@@ -783,8 +840,12 @@ impl App {
                     if let (Some(o), Some(scene)) = (&self.content.objects, &self.content.scene) {
                         self.ui.explorer = kept.map_or_else(|| Explorer::new(o), |k| Explorer::reloaded(k, o, scene));
                     }
-                    if let Some(l) = self.live.as_mut() {
-                        l.gs = self.content.scene.as_ref().map(|s| l.renderer.upload(&l.device, s));
+                    self.load_assets();
+                    // A moment for what is on this computer, so nothing turns to boxes and back.
+                    if let Some((scene, refs)) = self.loader.as_ref().and_then(|l| l.first(Duration::from_millis(300))) {
+                        self.swap(scene, &refs);
+                    } else if let Some(l) = self.live.as_mut() {
+                        l.gs = self.content.scene.as_ref().map(|s| l.renderer.upload(&l.device, &l.queue, s));
                     }
                     if !had {
                         self.orbit = Some(initial_orbit(&self.content, aspect));
@@ -995,6 +1056,8 @@ impl Windows {
         let mut i = 0;
         while i < self.open.len() {
             if self.open[i].live.is_none() {
+                self.open[i].assets = self.proxy.clone().map(|p| (self.assets, p));
+                self.open[i].load_assets();
                 if let Err(e) = self.open[i].start(el, i) {
                     self.open.remove(i);
                     if self.open.is_empty() {
@@ -1019,8 +1082,9 @@ impl ApplicationHandler for Windows {
         self.show(el);
     }
 
-    /// `mac_open` woke the loop: Finder opened files.
+    /// `mac_open` woke the loop (Finder opened files), or a loader did.
     fn user_event(&mut self, el: &ActiveEventLoop, _: ()) {
+        self.open.iter_mut().for_each(App::poll);
         self.open_files(take_opened());
         self.show(el);
     }
@@ -1035,6 +1099,13 @@ impl ApplicationHandler for Windows {
             return;
         }
         self.open[i].event(event);
+    }
+
+    /// The process ends after this (on a Mac without returning from the loop): never in the
+    /// middle of renewing gate's sign-in.
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        self.open.clear();
+        std::mem::forget(crate::fetch::settle());
     }
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
@@ -1066,6 +1137,8 @@ mod tests {
             rotation: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
             color: [200, 60, 40],
             vertex_colors: false,
+            skin: None,
+            faces: vec![],
             transparency: 0.0,
             cast_shadow: true,
             approximated: why,
@@ -1077,13 +1150,64 @@ mod tests {
         let bounds = Bounds::from_points(draws.iter().flat_map(|d| d.corners()));
         Scene {
             kind: Kind::Model,
-            approximations: draws.iter().filter_map(|d| d.approximated.map(|why| Approximation { path: d.path.clone(), class: d.class.clone(), why, detail: None })).collect(),
+            approximations: draws.iter().filter_map(|d| d.approximated.map(|why| Approximation { path: d.path.clone(), class: d.class.clone(), why, detail: None, asset: None, reason: None })).collect(),
             draws,
             counts: Counts { instances: 5, parts: 3, drawn: 1, approximated: 2, not_drawn: 2 },
             not_drawn_totals: BTreeMap::new(),
+            assets: Default::default(),
             bounds,
             warnings: vec![],
         }
+    }
+
+    /// A better scene takes the place of the first: what the person set stays.
+    #[test]
+    fn window_swaps_in_a_scene_with_assets() {
+        use crate::assets::{Library, Missing};
+        let dir = std::env::temp_dir().join(format!("gate-view-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("m.rbxm");
+        let dom = crate::stock::tests::model();
+        let mut bytes = vec![];
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        let mut a = App::new(load_content(&file, Some("M.B")), AdapterPref::Software, Some((file.clone(), Some("M.B".into()))));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(a.loader.is_none(), "nothing is loaded before the window opens");
+        let bar = |a: &App| bar_text("m.rbxm", a.content.scene.as_ref().unwrap()).1;
+        assert_eq!(bar(&a).as_deref(), Some("2 parts drawn as boxes; 1 part without an image"));
+        a.content.scene.as_mut().unwrap().warnings.push("from the decoder".into());
+        a.orbit = Some(Orbit { distance: 77.0, ..initial_orbit(&a.content, 1.0) });
+        let (before, orbit) = (a.ui.explorer.corners(), a.orbit);
+        assert!(before.is_some());
+
+        let library = Arc::new(Library::by_hand());
+        let opts = SceneOptions { library: library.clone(), ..Default::default() };
+        let dom = a.content.objects.as_ref().unwrap().dom.clone();
+        let again = |a: &mut App| {
+            let (scene, refs) = crate::scene::scene_of_dom(&dom, Kind::Model, &opts);
+            a.swap(scene, &refs);
+        };
+        again(&mut a);
+        // Only B's mesh, which is 3 long, off its middle; then the rest but for one image.
+        let tall = crate::mesh::TriMesh::new(unit(Shape::Block).vertices.iter().map(|v| crate::mesh::Vertex { pos: [v.pos[0], v.pos[1] * 3.0 + 1.0, v.pos[2]], ..*v }).collect(), unit(Shape::Block).indices.clone());
+        library.put(2, Ok(crate::filemesh::files::v2(&tall)));
+        again(&mut a);
+        assert_eq!(bar(&a).as_deref(), Some("1 part drawn as a box; 2 parts without an image"));
+        assert_ne!(a.ui.explorer.corners(), before, "the outline is the mesh's now");
+        assert_eq!((a.orbit, a.ui.explorer.details().map(|d| d.path.clone())), (orbit, Some("M.B".into())));
+        assert_eq!(a.content.scene.as_ref().unwrap().warnings, ["from the decoder"]);
+        assert_eq!(a.content.select.map(|b| b.max), a.content.scene.as_ref().unwrap().bounds_under("M.B").map(|b| b.max));
+        library.put(1, Ok(crate::filemesh::files::v2(&tall)));
+        library.put(3, Ok(crate::picture::tests::four_corners(8)));
+        library.put(4, Err(Missing::NoAccess));
+        again(&mut a);
+        assert_eq!(bar(&a).as_deref(), Some("1 part without an image"));
+        let o = a.content.objects.as_ref().unwrap();
+        assert_eq!(o.of_draw(2), Some(3), "the approximation and the draws still name their instances");
+        library.put(4, Ok(crate::picture::tests::four_corners(8)));
+        again(&mut a);
+        assert_eq!(bar(&a), None);
     }
 
     #[test]
@@ -1152,7 +1276,7 @@ mod tests {
     fn window_files_from_finder_replace_the_no_file_window() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/world");
         let empty = || App::new(Content { title: String::new(), file_name: String::new(), scene: None, objects: None, error: Some("No file".into()), select: None, notes: vec![] }, AdapterPref::Auto, None);
-        let mut w = Windows { open: vec![empty()], adapter: AdapterPref::Software, failed: None };
+        let mut w = Windows { open: vec![empty()], adapter: AdapterPref::Software, assets: Assets::Off, proxy: None, failed: None };
         w.open_files(vec![]);
         assert_eq!(w.open.len(), 1, "no file asked for: the window that says how to open one stays");
         w.open_files(vec![dir.join("b1.rbxm"), dir.join("b2.rbxm")]);
@@ -1485,7 +1609,7 @@ mod tests {
         gpu.device.on_uncaptured_error(Arc::new(move |e| e2.lock().unwrap().push(e.to_string())));
         let samples = pick_sample_count(&gpu.adapter, fmt);
         let renderer = Renderer::new(&gpu.device, fmt, samples);
-        let gs = content.scene.as_ref().map(|s| renderer.upload(&gpu.device, s));
+        let gs = content.scene.as_ref().map(|s| renderer.upload(&gpu.device, &gpu.queue, s));
         let points = (size.0 as f32, size.1 as f32);
         let orbit = initial_orbit(content, if content.objects.is_some() { st.clear_aspect(points.0, points.1) } else { points.0 / points.1 });
         st.outline = st.explorer.corners().map(|c| outline(c, &orbit, points)).unwrap_or_default();
