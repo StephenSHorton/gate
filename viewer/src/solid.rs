@@ -136,7 +136,7 @@ pub fn read(bytes: &[u8]) -> Result<Solid, String> {
             }));
         }
     }
-    Ok(Solid { mesh: Arc::new(TriMesh::new(vertices, indices)), colored: !colors.is_empty() })
+    Ok(Solid { mesh: Arc::new(TriMesh::new(vertices, indices)), colored: !color_at.is_empty() })
 }
 
 #[cfg(test)]
@@ -169,7 +169,8 @@ mod tests {
         // 70000 points; steps past 63 and back past -64 take three bytes.
         let points: Vec<[f32; 3]> = (0..70_000).map(|i| [i as f32, (i % 7) as f32, 0.]).collect();
         let at = vec![0, 63, 64, 69_999, 0, 69_936, 69_872, 69_809, 69_744];
-        let s = read(&raw(&[points, vec![], vec![], vec![]], &[at.clone(), vec![], vec![], vec![]])).unwrap();
+        // The colours are stored and no corner uses them.
+        let s = read(&raw(&[points, vec![], vec![], vec![[1., 0., 0.]]], &[at.clone(), vec![], vec![], vec![]])).unwrap();
         assert_eq!(s.mesh.indices.iter().map(|i| s.mesh.vertices[*i as usize].pos[0] as i32).collect::<Vec<_>>(), at);
         assert!(!s.colored);
         assert!(s.mesh.vertices.iter().all(|v| Vec3::from(v.normal).is_normalized()), "no normals stored: the triangle's");

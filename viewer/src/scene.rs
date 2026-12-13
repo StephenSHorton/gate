@@ -359,11 +359,21 @@ impl Look {
 }
 
 /// The meshes made for one scene: parts that look the same share one.
-#[derive(Default)]
 struct Meshes {
     /// By the hash of the file's bytes: thousands of unions can share a few meshes.
     unions: HashMap<Vec<u8>, Result<Solid, String>>,
     trusses: HashMap<(u32, usize, TrussStyle), Arc<TriMesh>>,
+    /// Corners of union meshes still allowed in memory, and drawn over all unions.
+    room: [usize; 2],
+}
+
+impl Default for Meshes {
+    /// 3 million triangles read and 20 million drawn, far over the places at hand (50 thousand
+    /// and 650 thousand): a small file can unpack to far more, or draw one big mesh thousands
+    /// of times. WARP takes about 10 s to upload a million triangles.
+    fn default() -> Meshes {
+        Meshes { unions: HashMap::new(), trusses: HashMap::new(), room: [9_000_000, 60_000_000] }
+    }
 }
 
 /// How `inst` is drawn; None when Studio draws nothing for it (S8).
@@ -373,13 +383,14 @@ fn look(dom: &WeakDom, inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Opti
     if is_a(class, "MeshPart") {
         return Some(block().approx(Why::MeshAsBox, "drawn as a box of its Size: meshes aren't loaded yet, and one that isn't centred on its part sits elsewhere"));
     }
-    // S8 saw no decal on a truss, so its children change nothing.
-    if class == "TrussPart" {
-        return Some(truss_look(inst, size, meshes).unwrap_or_else(|| block().approx(Why::MaterialApprox, "a truss of this Size is drawn as a solid box")));
-    }
     let children: Vec<&Instance> = inst.children().iter().filter_map(|r| dom.get_by_ref(*r)).collect();
     let mesh_child = children.iter().find(|c| is_a(c.class.as_str(), "DataModelMesh"));
-    let own = if is_a(class, "PartOperation") {
+    let own = if class == "TrussPart" {
+        match truss_look(inst, size, meshes) {
+            Some(l) => l,
+            None => return Some(block().approx(Why::MaterialApprox, "a truss of this Size is drawn as a solid box")),
+        }
+    } else if is_a(class, "PartOperation") {
         match union_look(inst, size, meshes) {
             Ok(l) => l,
             Err(why) => {
@@ -391,6 +402,7 @@ fn look(dom: &WeakDom, inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Opti
         // A mesh child takes the place of the part's own shape.
         match mesh_child.map(|m| child_look(m, size)) {
             Some(ChildLook::Nothing) => return None,
+            Some(ChildLook::Drawn(l)) if l.approx.is_some() => return Some(l),
             Some(ChildLook::Drawn(l)) => return Some(with_faces(l, &children)),
             Some(ChildLook::Unknown) | None => {}
         }
@@ -414,6 +426,8 @@ fn look(dom: &WeakDom, inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Opti
             };
             own.approx(Why::SpecialMeshApprox, format!("{what} not applied: drawn as the part's own shape at its Size"))
         }
+        // S8 saw no decal on a truss.
+        None if class == "TrussPart" => own,
         None => with_faces(own, &children),
     })
 }
@@ -457,7 +471,8 @@ fn child_look(m: &Instance, size: Vec3) -> ChildLook {
         _ => return ChildLook::Unknown,
     };
     // A negative Scale wasn't measured; as it is, it would turn the mesh inside out.
-    let s = size * vec3(m, "Scale", Vec3::ONE).abs();
+    let k = vec3(m, "Scale", Vec3::ONE);
+    let s = size * k.abs();
     let mut look = match shape {
         // An ellipsoid, not the Ball's rule.
         Shape::Ball => Look { scale: s, ..Look::unit(shape, s) },
@@ -466,6 +481,9 @@ fn child_look(m: &Instance, size: Vec3) -> ChildLook {
         _ => Look::unit(shape, s),
     };
     look.offset = vec3(m, "Offset", Vec3::ZERO);
+    if k.cmplt(Vec3::ZERO).any() {
+        look = look.approx(Why::SpecialMeshApprox, format!("{} with a negative Scale drawn as with a positive one", m.class));
+    }
     ChildLook::Drawn(look)
 }
 
@@ -510,8 +528,17 @@ fn union_look(inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Result<Look, 
         let older = if inst.class == "NegateOperation" { "" } else { " (older unions keep it on Roblox, and gate doesn't download it yet)" };
         return Err(format!("the file doesn't hold its mesh{older}"));
     }
-    let read = || solid::read(bytes).map_err(|e| format!("gate can't read its mesh: {e}"));
-    let Solid { mesh, colored } = meshes.unions.entry(hash).or_insert_with(read).clone()?;
+    const TOO_MANY: &str = "the file's unions have more triangles than gate draws";
+    if !meshes.unions.contains_key(&hash) {
+        if meshes.room[0] == 0 {
+            return Err(TOO_MANY.into());
+        }
+        let read = solid::read(bytes).map_err(|e| format!("gate can't read its mesh: {e}"));
+        let corners = read.as_ref().map_or(0, |s| s.mesh.indices.len());
+        meshes.room[0] = meshes.room[0].saturating_sub(corners);
+        meshes.unions.insert(hash.clone(), read);
+    }
+    let Solid { mesh, colored } = meshes.unions[&hash].clone()?;
     // Not the class's default, which is no union's: without one, the mesh's own size.
     let initial = match inst.properties.get(&rbx_dom_weak::ustr("InitialSize")) {
         Some(Variant::Vector3(v)) if [v.x, v.y, v.z].iter().all(|k| k.is_finite() && *k > 0.0) => Vec3::new(v.x, v.y, v.z),
@@ -519,6 +546,11 @@ fn union_look(inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Result<Look, 
     };
     // A flat mesh stays flat.
     let scale = Vec3::select(initial.cmpgt(Vec3::ZERO), size / initial, Vec3::ONE);
+    // A damaged InitialSize can blow the mesh up past any number.
+    if !(mesh.min * scale).is_finite() || !(mesh.max * scale).is_finite() {
+        return Err("its Size or InitialSize is damaged".into());
+    }
+    meshes.room[1] = meshes.room[1].checked_sub(mesh.indices.len()).ok_or(TOO_MANY)?;
     let vertex_colors = colored && !matches!(prop(inst, "UsePartColor"), Some(Variant::Bool(true)));
     Ok(Look { shape: Shape::Mesh, mesh, scale, offset: Vec3::ZERO, vertex_colors, approx: None })
 }
@@ -967,7 +999,6 @@ mod tests {
             (special("Sphere", k), Some((Shape::Ball, [2., 6., 15.]))),
             (special("Cylinder", [1., 2., 0.5]), Some((Shape::Cylinder, [4., 5., 5.]))),
             (special("Head", [1.; 3]), Some((Shape::Head, [4., 6., 4.]))),
-            (special("Brick", [-1., 1., 1.]), Some((Shape::Block, [4., 6., 10.]))),
             (mesh_child("BlockMesh", k, [0.; 3]), Some((Shape::Block, [2., 6., 15.]))),
             (mesh_child("CylinderMesh", [3., 1., 0.3], [0.; 3]), Some((Shape::UprightCylinder, [3., 6., 3.]))),
             (special("Prism", [1.; 3]), None),
@@ -996,6 +1027,17 @@ mod tests {
         let b = s.bounds.unwrap();
         assert!((b.center() - Vec3::new(103., 2., -1.)).length() < 1e-4 && (Vec3::from(b.size) - Vec3::new(15., 6., 2.)).length() < 1e-4, "{b:?}");
         assert_eq!(s.draws[0].approximated, Some(Why::DecalMissing));
+        // Not measured: a negative Scale, and a mesh child on a truss.
+        let s = one_model(|dom, m| {
+            let p = dom.insert(m, part("Part", "P", (0., 0., 0.), (4., 6., 10.)));
+            dom.insert(p, special("Wedge", [-1., 1., 1.]));
+            let t = dom.insert(m, part("TrussPart", "T", (9., 0., 0.), (2., 6., 2.)));
+            dom.insert(t, special("Brick", [1.; 3]));
+        });
+        let got: Vec<_> = s.draws.iter().map(|d| (d.shape, d.scale, d.approximated)).collect();
+        let why = Some(Why::SpecialMeshApprox);
+        assert_eq!(got, [(Shape::Wedge, [4., 6., 10.], why), (Shape::Truss, [1.; 3], why)]);
+        assert_eq!(s.approximations[0].detail.as_deref(), Some("SpecialMesh with a negative Scale drawn as with a positive one"));
     }
 
     /// The sizes S8 tried around the change from the rounded head to the plain cylinder.
@@ -1088,6 +1130,39 @@ mod tests {
             assert_eq!(s.approximations[0].detail.as_deref(), Some("drawn as a box of its Size: gate can't read its mesh: it says 569 bytes and has 564"));
             assert_eq!((s.counts.drawn, s.counts.approximated), (4, 1));
         }
+    }
+
+    /// A small file can hold huge meshes, or one big one for thousands of unions.
+    #[test]
+    fn scene_unions_past_the_triangle_limits_are_boxes() {
+        use crate::solid::holder::{cuboid, holder};
+        let blob = |x: f32| holder(&cuboid([-x; 3], [x; 3], [1.; 3]));
+        let [a, b] = [1., 2.].map(|x| union("UnionOperation", "U", blob(x), true));
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let top = dom.root_ref();
+        let [a, b] = [a, b].map(|u| dom.insert(top, u));
+        // A box has 36 corners.
+        let mut meshes = Meshes { room: [36, 36 * 3], ..Default::default() };
+        let mut ok = |r| union_look(dom.get_by_ref(r).unwrap(), Vec3::ONE, &mut meshes).map(|l| l.mesh.indices.len());
+        let full = Err("the file's unions have more triangles than gate draws".to_string());
+        assert_eq!([ok(a), ok(b), ok(a), ok(a), ok(a)], [Ok(36), full.clone(), Ok(36), Ok(36), full]);
+    }
+
+    #[test]
+    fn scene_damaged_sizes_keep_the_bounds_finite() {
+        use crate::solid::holder::{cuboid, holder};
+        let blob = holder(&cuboid([-1.; 3], [1.; 3], [1.; 3]));
+        let s = one_model(|dom, m| {
+            for (size, initial) in [([1e3; 3], [1e-38; 3]), ([f32::NAN; 3], [2.; 3]), ([f32::INFINITY, 1., 1.], [2.; 3]), ([1e30; 3], [1e-30; 3]), ([2.; 3], [2.; 3])] {
+                let v = |v: [f32; 3]| Vector3::new(v[0], v[1], v[2]);
+                dom.insert(m, union("UnionOperation", "U", blob.clone(), true).with_property("Size", v(size)).with_property("InitialSize", v(initial)));
+            }
+        });
+        assert_eq!(s.draws.iter().map(|d| d.shape == Shape::Mesh).collect::<Vec<_>>(), [false, false, false, false, true]);
+        assert_eq!(s.approximations[0].detail.as_deref(), Some("drawn as a box of its Size: its Size or InitialSize is damaged"));
+        assert_eq!(s.counts.drawn + s.counts.approximated + s.counts.not_drawn, s.counts.instances);
+        let b = s.bounds.unwrap();
+        assert!(Vec3::from(b.min).is_finite() && Vec3::from(b.max).is_finite(), "{b:?}");
     }
 
     #[test]
