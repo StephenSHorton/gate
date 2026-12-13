@@ -12,7 +12,8 @@
 //! where each came from), and writes the Gate plugin (`gate plugin install`) when it is missing
 //! or stale ([`PluginState`]); a newer gate's plugin is left alone; and it moves the
 //! auto-recovery files ended copies left in Studio's AutoSaves folder ([`check_recovery`]) into
-//! `~/.gate/recovery-moved/<UTC time>/` ([`fix_recovery`]). Anything gate doesn't know stays where
+//! `~/.gate/recovery-moved/<UTC time>/` ([`fix_recovery`]), where [`recovery::prune`] deletes them
+//! after [`recovery::KEEP_DAYS`] days. Anything gate doesn't know stays where
 //! it is. Every move is printed with how to move it back, so agents may run it.
 //!
 //! [`gather`] reads the computer into [`Inputs`]; [`checks`] is pure over them, so tests feed
@@ -630,7 +631,7 @@ pub fn check_recovery(a: &AutoSaves) -> Check {
         return check(NAME, Level::Ok, format!("no auto-recovery files of ended copies in {}{not_gates}", dir.display()), None).with(data);
     }
     let detail = format!("{} auto-recovery files of ended copies in {} (Studio may offer to recover them){not_gates}", l.left.len(), dir.display());
-    let fix = format!("gate doctor --fix moves them into {RECOVERY_DIR_SAID} (nothing is deleted; it prints how to move them back)");
+    let fix = format!("gate doctor --fix moves them into {RECOVERY_DIR_SAID} (it prints how to move them back; gate deletes them there after {} days)", recovery::KEEP_DAYS);
     check(NAME, Level::Warn, detail, Some(fix)).with(data)
 }
 

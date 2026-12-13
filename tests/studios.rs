@@ -888,7 +888,12 @@ fn a_boot_timeout_retries_the_boot_once() {
     cfg.desktop = TEST_DESKTOP.into();
     cfg.boot_timeout = Duration::from_millis(600);
     cfg.log_dir = Some(logs.clone());
-    let st = Studios::new(Copies::new(&home), cfg);
+    let saves = home.join("AutoSaves");
+    std::fs::create_dir_all(&saves).unwrap();
+    let mut copies = Copies::new(&home);
+    copies.autosaves = Some(saves.clone());
+    std::fs::copy(copies.file("slow"), saves.join("gate-slow_AutoRecovery_0.rbxl")).unwrap();
+    let st = Studios::new(copies, cfg);
     let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
 
     // slow: times out once, is started again (new pid, still booting), then its plugin begins
@@ -905,6 +910,7 @@ fn a_boot_timeout_retries_the_boot_once() {
     assert_ne!(s["pid"].as_u64(), Some(first_pid), "{s}");
     assert_eq!(st.hold("slow"), gate::studios::Hold::Booting);
     assert!(s["lastKill"].as_str().unwrap().starts_with("boot timeout:") && s["lastKill"].as_str().unwrap().contains("started Studio once more"), "{s}");
+    assert!(s["lastKill"].as_str().unwrap().contains(&home.join("recovery-moved").display().to_string()), "where the first Studio's auto-recovery files are: {s}");
     let second = Watch::new(s["pid"].as_u64().unwrap() as u32);
     assert!(st.copy_began("slow"));
     assert_eq!(state("slow")["state"], "up");

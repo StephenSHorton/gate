@@ -307,7 +307,7 @@ enum Cmd {
         /// folder into ~/.gate/plugins-moved/<time>/ (never deleted; prints how to move each
         /// back), install the Gate plugin when it is missing or stale (never over a newer
         /// gate's), and move the auto-recovery files ended copies left in Studio's AutoSaves folder
-        /// into ~/.gate/recovery-moved/<time>/. Then check.
+        /// into ~/.gate/recovery-moved/<time>/ (kept 14 days there). Then check.
         #[arg(long)]
         fix: bool,
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
