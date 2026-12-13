@@ -425,6 +425,9 @@ enum UploadCmd {
         /// Who uploaded (default: GATE_UPLOADER, else git user.name, else this computer's name).
         #[arg(long)]
         by: Option<String>,
+        /// The original file name to record (default: the file's, without a staged `<hash>-`).
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long)]
         project: Option<PathBuf>,
         #[arg(long)]
@@ -1177,7 +1180,7 @@ fn main() {
         Cmd::View { args } => std::process::exit(gate::view::run(args)),
         Cmd::Skill { cmd: SkillCmd::Install { path, json } } => skill_install(path, json),
         Cmd::World { cmd } => world(cmd),
-        Cmd::Upload { cmd: Some(UploadCmd::Record { file, asset_id, moderation, asset_type, by, project, json }), .. } => upload_record(file, asset_id, moderation, asset_type, by, project, json),
+        Cmd::Upload { cmd: Some(UploadCmd::Record { file, asset_id, moderation, asset_type, by, name, project, json }), .. } => upload_record(file, asset_id, moderation, asset_type, by, name, project, json),
         Cmd::Upload { cmd: None, files, project, dir, asset_type, group, user, json } => upload(files, project, dir, asset_type, group, user, json),
         Cmd::Plugin { cmd: PluginCmd::Install { path } } => {
             let dir = path.map(Ok).unwrap_or_else(gate::plugins_dir).unwrap_or_else(|e| fail(e));
@@ -1657,7 +1660,9 @@ fn upload(files: Vec<PathBuf>, project: Option<PathBuf>, dir: Option<PathBuf>, a
             v["alreadyStaged"] = json!(already);
             v["invoke"] = upload::invoke(c, &staged, creator);
             v["poll"] = json!(upload::POLL);
-            v["record"] = json!(format!("gate upload record {} --asset-id <assetId>{type_arg}{project_arg}", upload::shell_word(&staged.display().to_string())));
+            // the staged name keeps the original's only when it had nothing to replace
+            let name_arg = if upload::staged_name(&c.sha256, &c.name).ends_with(&format!("-{}", c.name)) { String::new() } else { format!(" --name {}", upload::shell_word(&c.name)) };
+            v["record"] = json!(format!("gate upload record {} --asset-id <assetId>{type_arg}{name_arg}{project_arg}", upload::shell_word(&staged.display().to_string())));
         }
         out.push(v);
     }
@@ -1687,7 +1692,8 @@ fn upload(files: Vec<PathBuf>, project: Option<PathBuf>, dir: Option<PathBuf>, a
 }
 
 /// `gate upload record FILE --asset-id N`: writes the ledger entry.
-fn upload_record(file: PathBuf, asset_id: u64, moderation: Option<String>, asset_type: Option<String>, by: Option<String>, project: Option<PathBuf>, json_mode: bool) {
+#[allow(clippy::too_many_arguments)]
+fn upload_record(file: PathBuf, asset_id: u64, moderation: Option<String>, asset_type: Option<String>, by: Option<String>, name: Option<String>, project: Option<PathBuf>, json_mode: bool) {
     use gate::upload;
     if asset_id == 0 {
         finish_err(json_mode, 1, "--asset-id must be the id Roblox gave the upload (the operation's response, once done is true)");
@@ -1706,7 +1712,7 @@ fn upload_record(file: PathBuf, asset_id: u64, moderation: Option<String>, asset
     let dir = project.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // the original's name: a staged copy is `<hash12>-<name>`
     let prefix = format!("{}-", &c.sha256[..12]);
-    let name = c.name.strip_prefix(&prefix).unwrap_or(&c.name).to_string();
+    let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| c.name.strip_prefix(&prefix).unwrap_or(&c.name).to_string());
     let entry = upload::Entry {
         sha256: c.sha256.clone(),
         asset_id,

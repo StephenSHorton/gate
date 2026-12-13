@@ -159,6 +159,25 @@ fn no_creator_warns_and_leaves_a_placeholder_and_flags_override() {
     let (code, v, _) = run(&root, &p, &["upload", "moo.ogg", "--dir", other.to_str().unwrap(), "--json"]);
     assert_eq!(code, 0);
     assert!(v["files"][0]["staged"].as_str().unwrap().starts_with(other.to_str().unwrap()), "{v}");
+    // a relative --dir comes out absolute, without `..`
+    std::fs::create_dir_all(root.join("rel")).unwrap();
+    let (code, v, _) = run(&root, &p, &["upload", "moo.ogg", "--dir", "../rel/./up", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    let staged = v["files"][0]["staged"].as_str().unwrap();
+    assert!(Path::new(staged).is_absolute() && !staged.contains("..") && !staged.contains("/./"), "{staged}");
+    assert!(Path::new(staged).starts_with(std::fs::canonicalize(root.join("rel")).unwrap().join("up")), "{staged}");
+    assert_eq!(v["files"][0]["invoke"]["files"][0]["path"], staged);
+    // a name the staged file can't keep goes into the record line, and the ledger keeps it
+    std::fs::write(p.join("big moo.ogg"), b"big moo").unwrap();
+    let (code, v, _) = run(&root, &p, &["upload", "big moo.ogg", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    let line = v["files"][0]["record"].as_str().unwrap();
+    assert!(line.contains("--name 'big moo.ogg'"), "{line}");
+    let staged = v["files"][0]["staged"].as_str().unwrap();
+    let (code, v, _) = run(&root, &p, &["upload", "record", staged, "--asset-id", "8", "--name", "big moo.ogg", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["entry"]["name"], "big moo.ogg");
+    assert!(!v["files"].is_array());
     let _ = std::fs::remove_dir_all(&root);
 }
 
