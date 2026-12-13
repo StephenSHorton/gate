@@ -753,8 +753,8 @@ pub fn sweep_orphans_named(exe_name: &str, held_pids: &[u32]) -> Result<Vec<Orph
 
 #[cfg(windows)]
 pub use win::{
-    adopt, computer_names, current_desktop_name, free_ram_mb, has_window_on_this_desktop, kill_pid, launch,
-    list_processes_named, pids_named, priority_class, probe_pid, process_created, process_memory, wait_exit, StudioJob,
+    adopt, computer_names, current_desktop_name, free_ram_mb, has_window_on_this_desktop, image_path, image_paths_named, kill_pid,
+    launch, list_processes_named, pids_named, priority_class, probe_pid, process_created, process_memory, wait_exit, StudioJob,
 };
 
 /// What [`probe_pid`] found out about a process id, all through one handle (so a reused pid
@@ -1398,6 +1398,32 @@ mod win {
     /// (case-insensitive). Processes gate can't open (another user's, elevated) are skipped.
     pub fn list_processes_named(exe_name: &str) -> Result<Vec<(u32, String)>, String> {
         Ok(pids_named(exe_name)?.into_iter().filter_map(|pid| command_line_of(pid).ok().map(|l| (pid, l))).collect())
+    }
+
+    /// The program path of process `pid`: `native` gives the kernel's form
+    /// (`\Device\HarddiskVolume3\...`, what audio session identifiers hold), else the drive form.
+    pub fn image_path(pid: u32, native: bool) -> Result<String, String> {
+        use windows::Win32::System::Threading::PROCESS_NAME_NATIVE;
+        let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        let form = if native { PROCESS_NAME_NATIVE } else { PROCESS_NAME_WIN32 };
+        unsafe { QueryFullProcessImageNameW(h.0, form, PWSTR(buf.as_mut_ptr()), &mut len) }.map_err(|e| format!("couldn't read process {pid}'s program: {e}"))?;
+        Ok(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    /// The program path of every running process named `exe_name`. Err when one of them can't
+    /// be read (it could be running from anywhere), unless it has ended meanwhile.
+    pub fn image_paths_named(exe_name: &str) -> Result<Vec<PathBuf>, String> {
+        let mut out = vec![];
+        for pid in pids_named(exe_name)? {
+            match image_path(pid, false) {
+                Ok(p) => out.push(PathBuf::from(p)),
+                Err(_) if matches!(probe_pid(pid), super::PidProbe::Gone | super::PidProbe::Exited) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
     }
 
     /// Pids of every running process whose image is `exe_name` (case-insensitive). Opens no
