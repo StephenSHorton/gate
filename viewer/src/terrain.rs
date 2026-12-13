@@ -54,7 +54,8 @@ pub enum Plane {
 
 impl Plane {
     fn new(v: &[u8]) -> Plane {
-        match v.iter().all(|x| *x == v[0]) {
+        // (Each with the next one: compared as blocks of memory, so quick.)
+        match v[1..] == v[..v.len() - 1] {
             true => Plane::Same(v[0]),
             false => Plane::Each(v.into()),
         }

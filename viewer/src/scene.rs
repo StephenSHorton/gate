@@ -12,7 +12,7 @@
 //! child Studio draws as nothing, empty terrain), so `drawn + approximated + notDrawn == instances`. `parts` counts the `BasePart`s in scope
 //! (Terrain excepted), drawn or not.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use glam::{Mat3, Mat4, Vec3};
@@ -798,12 +798,16 @@ fn union_look(inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Result<Look, 
 /// What is left for terrain, of which a small file can hold any number. The first that is too
 /// big ends it: each would take as long to refuse as the most takes to draw.
 struct Room {
-    /// Of [`terrain_mesh::MOST`].
+    /// Bytes of voxels to read, whatever comes of them: 100,000 chunks of air take 27 MB.
+    blobs: usize,
+    /// Of [`terrain_mesh::MOST`]. The same voxels again are drawn again, so they count again.
     triangles: usize,
     /// Bytes of `Draw`s: each chunk's holds the path.
     draws: usize,
-    /// The surfaces drawn so far, by address: the scene holds them. One drawn again is free.
-    drawn: HashSet<*const Made>,
+}
+
+impl Room {
+    const ALL: Room = Room { blobs: 64 << 20, triangles: terrain_mesh::MOST, draws: 64 << 20 };
 }
 
 /// Terrain's draws, a chunk each, and how it is drawn other than in Studio; None when there is
@@ -817,8 +821,16 @@ fn terrain_look(inst: &Instance, path: &str, kind: Kind, s: &mut Scene, room: &m
         Some(Variant::SharedString(b)) => b.data(),
         _ => return None,
     };
-    if room.triangles == 0 && blob.len() > 2 {
-        return too_much();
+    // A version and a size, and no chunks.
+    if blob.len() <= 2 {
+        return None;
+    }
+    match room.blobs.checked_sub(blob.len()) {
+        Some(left) if room.triangles > 0 => room.blobs = left,
+        _ => {
+            room.triangles = 0;
+            return too_much();
+        }
     }
     let mut colors = match get("MaterialColors") {
         Some(Variant::MaterialColors(m)) => SlotColors::of_materials(m),
@@ -848,9 +860,8 @@ fn terrain_look(inst: &Instance, path: &str, kind: Kind, s: &mut Scene, room: &m
             return approx(Why::TerrainSkipped, format!("not drawn: {e}"));
         }
     };
-    let size = if room.drawn.insert(Arc::as_ptr(&made)) { surface.size() } else { 0 };
     let draws = surface.pieces.len() * (std::mem::size_of::<Draw>() + path.len());
-    let (Some(triangles), Some(draws)) = (room.triangles.checked_sub(size), room.draws.checked_sub(draws)) else {
+    let (Some(triangles), Some(draws)) = (room.triangles.checked_sub(surface.size()), room.draws.checked_sub(draws)) else {
         room.triangles = 0;
         return too_much();
     };
@@ -944,7 +955,7 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         parts: None,
         terrain: vec![],
     };
-    let mut room = Room { triangles: terrain_mesh::MOST, draws: 64 << 20, drawn: HashSet::new() };
+    let mut room = Room::ALL;
     let mut meshes = Meshes::new(&opts.library);
     let mut hide_hit = vec![false; opts.hide.len()];
     // (ref, path, in drawing scope, hidden)
@@ -1474,7 +1485,7 @@ mod tests {
             (dom, r)
         };
         let empty = || build_scene(&WeakDom::new(InstanceBuilder::new("DataModel")), Kind::Model, &SceneOptions::default());
-        let room = |triangles, draws| Room { triangles, draws, drawn: HashSet::new() };
+        let room = |triangles, draws| Room { triangles, draws, ..Room::ALL };
         let (a, b) = (region(2), region(3));
         let look = |(dom, r): &(WeakDom, Ref), path: &str, s: &mut Scene, room: &mut Room| terrain_look(dom.get_by_ref(*r).unwrap(), path, Kind::Model, s, room).unwrap().why;
         let mut s = empty();
@@ -1482,12 +1493,18 @@ mod tests {
         let (one, pieces) = (s.terrain[0].as_ref().as_ref().unwrap().size(), s.draws.len());
         assert!(one > 8000 && pieces > 1);
 
-        // Room for one and a half: the same one again is free, another is too much, and so is
-        // all that comes after.
-        let (mut s, mut left) = (empty(), room(one * 3 / 2, 1 << 20));
+        // Room for two and a half, the same ones or not: the third is too much, and so is all
+        // that comes after.
+        let (mut s, mut left) = (empty(), room(one * 5 / 2, 1 << 20));
         let got: Vec<Why> = [&a, &a, &b, &a].map(|r| look(r, "R", &mut s, &mut left)).to_vec();
         assert_eq!(got, [Why::TerrainApprox, Why::TerrainApprox, Why::TerrainSkipped, Why::TerrainSkipped]);
         assert_eq!(s.draws.len(), 2 * pieces);
+
+        // Voxels that come to nothing are read too: each takes of the room.
+        let air = WeakDom::new(InstanceBuilder::new("DataModel").with_children((0..3).map(|_| terrain("TerrainRegion", [&[1, 5][..], &[0; 12], &[128, 255].repeat(128)].concat()))));
+        let (mut s, mut left) = (empty(), Room { blobs: 600, ..Room::ALL });
+        let got = air.root().children().iter().map(|r| terrain_look(air.get_by_ref(*r).unwrap(), "R", Kind::Model, &mut s, &mut left).map(|a| a.why));
+        assert_eq!(got.collect::<Vec<_>>(), [None, None, Some(Why::TerrainSkipped)]);
 
         let long = "n".repeat(300_000);
         let mut s = empty();
@@ -1499,7 +1516,7 @@ mod tests {
     fn scene_says_when_terrain_cant_be_drawn() {
         use crate::terrain::{encode, tests::grid};
         let of = |blob: Vec<u8>| scene_of(&place(vec![terrain("Terrain", blob)]), &SceneOptions::default());
-        for (blob, says) in [(vec![2, 5, 0], "version 2"), (vec![1, 5, 0], "ends in the middle")] {
+        for (blob, says) in [(vec![2, 5, 0], "version 2"), (vec![1, 5, 9, 9], "ends in the middle"), (vec![1, 5, 0], "ends in the middle")] {
             let s = of(blob);
             assert_eq!((s.draws.len(), s.approximations[0].why, s.counts.approximated), (0, Why::TerrainSkipped, 1));
             assert!(s.approximations[0].detail.as_ref().unwrap().contains(says), "{:?}", s.approximations);
