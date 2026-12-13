@@ -19,7 +19,7 @@ Read from the registry (no change made):
 
 `HKCU\Software\Classes\Roblox.Place\shell\Open\command` = `"...\Roblox\Versions\version-7f4fdf0456f844a4\RobloxStudioBeta.exe" "%1"`: a version-pinned path that Studio rewrites when it updates. So **Studio holds places, not models**. Double-clicking a `.rbxm` today does nothing useful, which is why taking models by default is safe and taking places is not.
 
-Also from the repo: `gate login` already asks for `openid profile legacy-asset:manage asset:read` (`src/auth.rs`), the scope community reports name for Asset Delivery downloads (unverified for OAuth tokens, spike S4). The repo has `rbx_binary` 3.0.1 / `rbx_dom_weak` 4.2 / `rbx_reflection` 7 / `rbx_reflection_database` 3 and, since models part 2, `rbx_xml` 3.0.1 (`src/models.rs`); `gate-view` takes the same versions (section 3).
+Also from the repo: `gate login` already asks for `openid profile legacy-asset:manage asset:read` (`auth/`, `src/auth.rs`), the scope community reports name for Asset Delivery downloads (unverified for OAuth tokens, spike S4). The repo has `rbx_binary` 3.0.1 / `rbx_dom_weak` 4.2 / `rbx_reflection` 7 / `rbx_reflection_database` 3 and, since models part 2, `rbx_xml` 3.0.1 (`src/models.rs`); `gate-view` takes the same versions (section 3).
 
 ## 1. Command surface
 

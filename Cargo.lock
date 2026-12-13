@@ -955,10 +955,10 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "flate2",
+ "gate-auth",
  "gate-mac",
  "getrandom 0.2.17",
  "globset",
- "keyring",
  "lz4_flex",
  "rbx_binary",
  "rbx_dom_weak",
@@ -975,6 +975,19 @@ dependencies = [
  "webbrowser",
  "windows",
  "zstd",
+]
+
+[[package]]
+name = "gate-auth"
+version = "1.8.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.2.17",
+ "keyring",
+ "serde",
+ "serde_json",
+ "tiny_http",
+ "ureq",
 ]
 
 [[package]]

@@ -9,7 +9,7 @@ publish = false
 # with no dependency on gate. The root package stays the default member, so `cargo build`,
 # `cargo test` and scripts/test-all.sh at the root still build only gate.
 [workspace]
-members = ["viewer", "mac"]
+members = ["auth", "viewer", "mac"]
 
 [lib]
 name = "gate"
@@ -28,7 +28,8 @@ sha2 = "0.10"
 globset = "0.4"
 tiny_http = "0.12"
 ureq = { version = "2", features = ["json"] }
-keyring = { version = "3", features = ["windows-native", "apple-native"] }
+# The stored sign-in, shared with the viewer (`auth/`).
+gate-auth = { path = "auth" }
 base64 = "0.22"
 getrandom = "0.2"
 webbrowser = "1"

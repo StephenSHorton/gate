@@ -3040,22 +3040,14 @@ fn gate_home(json_mode: bool) -> PathBuf {
     gate::auth::gate_dir().unwrap_or_else(|| finish_err(json_mode, 1, "can't find your home folder (USERPROFILE/HOME isn't set)"))
 }
 
-/// `~/.gate/config`, then `~/.gate/.env` (the same file that can hold ROBLOX_API_KEY), joined:
-/// the last match wins, so a key set in `config` beats `.env`.
-fn config_text(dir: &Path) -> Option<String> {
-    let parts: Vec<String> = [".env", "config"].iter().filter_map(|f| std::fs::read_to_string(dir.join(f)).ok()).collect();
-    (!parts.is_empty()).then(|| parts.join("
-"))
-}
-
 fn login(client_id: Option<String>, port: u16, json_mode: bool) {
     let dir = gate_home(json_mode);
-    let config = config_text(&dir);
+    let config = gate::auth::config_text(&dir);
     let Some((id, _)) = gate::auth::client_id(client_id.as_deref(), &env_var, config.as_deref()) else {
         finish_err(json_mode, 1, gate::auth::no_client_id_message(port))
     };
     let opts = gate::auth::LoginOptions {
-        client: gate::auth::Client { id, secret: gate::auth::client_secret(&env_var, config.as_deref()) },
+        client: gate::auth::Client { id, secret: gate::auth::stored_secret(&dir, &env_var) },
         port,
         timeout: gate::auth::LOGIN_TIMEOUT,
         scope: gate::auth::SCOPES.into(),
@@ -3082,7 +3074,7 @@ fn login(client_id: Option<String>, port: u16, json_mode: bool) {
 fn logout(json_mode: bool) {
     let dir = gate_home(json_mode);
     let store = gate::auth::SystemStore::new(&dir);
-    let auth = gate::auth::Auth { ep: gate::auth::Endpoints::default(), store: &store, secret: gate::auth::client_secret(&env_var, config_text(&dir).as_deref()) };
+    let auth = gate::auth::Auth::stored(gate::auth::Endpoints::default(), &store, &dir, &env_var);
     let (was, revoked) = auth.logout().unwrap_or_else(|e| finish_err(json_mode, 1, format!("couldn't delete the stored sign-in: {e}")));
     if json_mode {
         println!(
@@ -3172,7 +3164,7 @@ fn try_credential() -> Result<(gate::auth::Endpoints, gate::auth::Credential), S
     let dir = gate::auth::gate_dir().ok_or("can't find your home folder (USERPROFILE/HOME isn't set)")?;
     let store = gate::auth::SystemStore::new(&dir);
     let ep = gate::auth::Endpoints::default();
-    let auth = gate::auth::Auth { ep: ep.clone(), store: &store, secret: gate::auth::client_secret(&env_var, config_text(&dir).as_deref()) };
+    let auth = gate::auth::Auth::stored(ep.clone(), &store, &dir, &env_var);
     let cred_reader = gate::auth::read_key_credential;
     let warn = |m: &str| eprintln!("gate: {m}");
     let cred = gate::auth::resolve(&auth, &key_lookup(&dir, &env_var, &cred_reader), &warn)?;
@@ -3184,7 +3176,7 @@ fn credential(json_mode: bool) -> (gate::auth::Endpoints, gate::auth::Credential
     let dir = gate_home(json_mode);
     let store = gate::auth::SystemStore::new(&dir);
     let ep = gate::auth::Endpoints::default();
-    let auth = gate::auth::Auth { ep: ep.clone(), store: &store, secret: gate::auth::client_secret(&env_var, config_text(&dir).as_deref()) };
+    let auth = gate::auth::Auth::stored(ep.clone(), &store, &dir, &env_var);
     let cred_reader = gate::auth::read_key_credential;
     let warn = |m: &str| eprintln!("gate: {m}");
     let cred = gate::auth::resolve(&auth, &key_lookup(&dir, &env_var, &cred_reader), &warn).unwrap_or_else(|e| finish_err(json_mode, 1, e));
