@@ -5,22 +5,25 @@
 //! them; a changed golden is looked at as an image before it is committed. A mismatch writes
 //! the actual image under the target's temp folder, never into `goldens/`.
 //!
-//! The goldens pin `mesh.rs`'s shape convention (wedge high at the back +Z, sloping down to
-//! the front -Z; corner wedge apex over (+X, -Z)), not Studio's: spike S8 compares them with
-//! Studio screenshots and re-blesses whatever differs.
+//! The shapes are as measured in Studio (spike S8): wedge high at the back +Z, sloping down to
+//! the front -Z; corner wedge apex over (+X, -Z).
 
 #![cfg(windows)]
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use gate_view::assets::Library;
 use gate_view::camera::{CameraSpec, View};
 use gate_view::load::load_bytes;
 use gate_view::render::{AdapterPref, Offscreen};
 use gate_view::scene::{scene_of, Scene, SceneOptions};
 use gate_view::shots::{render_views, target_bounds};
-use rbx_dom_weak::types::{CFrame, Color3uint8, Enum, Matrix3, Ref, Vector3};
+use rbx_dom_weak::types::{CFrame, Color3uint8, Content, Enum, Matrix3, NetAssetRef, Ref, Vector3};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+#[path = "common/holder.rs"]
+mod holder;
 
 const TOLERANCE: u8 = 8;
 const MAX_OVER: f64 = 0.005;
@@ -36,9 +39,13 @@ fn offscreen() -> &'static Mutex<Offscreen> {
     })
 }
 
-fn shape(name: &str) -> Enum {
+fn item(of: &str, name: &str) -> Enum {
     let db = rbx_reflection_database::get().unwrap();
-    Enum::from_u32(*db.enums.get("PartType").unwrap().items.get(name).unwrap())
+    Enum::from_u32(*db.enums.get(of).unwrap().items.get(name).unwrap())
+}
+
+fn shape(name: &str) -> Enum {
+    item("PartType", name)
 }
 
 fn part(class: &str, name: &str, pos: [f32; 3], size: [f32; 3], color: [u8; 3]) -> InstanceBuilder {
@@ -59,6 +66,10 @@ const GREY: [u8; 3] = [120, 120, 120];
 /// A model file built by `build` under a root Model, written with rbx_binary, read back and
 /// turned into a scene as `--shot` does.
 fn scene(build: impl FnOnce(&mut WeakDom, Ref)) -> Scene {
+    scene_with(Library::off(), build)
+}
+
+fn scene_with(library: Library, build: impl FnOnce(&mut WeakDom, Ref)) -> Scene {
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let top = dom.root_ref();
     let root = dom.insert(top, InstanceBuilder::new("Model").with_name("Root"));
@@ -66,7 +77,41 @@ fn scene(build: impl FnOnce(&mut WeakDom, Ref)) -> Scene {
     let mut bytes = vec![];
     rbx_binary::to_writer(&mut bytes, &dom, &[root]).unwrap();
     let loaded = load_bytes(&bytes).unwrap();
-    scene_of(&loaded, &SceneOptions::default())
+    scene_of(&loaded, &SceneOptions { library: Arc::new(library), ..Default::default() })
+}
+
+/// An image that shows which way up it is, which way round, and where it ends: an F, a red
+/// edge at the top and a blue one on the left.
+fn letter() -> Vec<u8> {
+    let at = |x: i32, y: i32| {
+        let f = (22..=28).contains(&x) && (16..=50).contains(&y) || (22..=44).contains(&x) && (16..=22).contains(&y) || (22..=38).contains(&x) && (30..=36).contains(&y);
+        match () {
+            _ if f => [20, 20, 20, 255],
+            _ if y < 5 => [220, 30, 30, 255],
+            _ if x < 5 => [30, 60, 220, 255],
+            // Clear in the last corner: the part shows.
+            _ if x > 48 && y > 48 => [0, 0, 0, 0],
+            _ => [250, 240, 200, 255],
+        }
+    };
+    let px: Vec<u8> = (0..64 * 64).flat_map(|i| at(i % 64, i / 64)).collect();
+    gate_view::render::encode_png(&px, 64, 64)
+}
+
+fn uri(id: u64) -> Content {
+    Content::from(format!("rbxassetid://{id}"))
+}
+
+fn stocked(assets: impl IntoIterator<Item = (u64, Vec<u8>)>) -> Library {
+    let l = Library::by_hand();
+    assets.into_iter().for_each(|(id, b)| l.put(id, Ok(b)));
+    l
+}
+
+const FACES: [&str; 6] = ["Front", "Back", "Right", "Left", "Top", "Bottom"];
+
+fn on_face(class: &str, face: &str) -> InstanceBuilder {
+    InstanceBuilder::new(class).with_property("TextureContent", uri(1)).with_property("Face", item("NormalId", face))
 }
 
 fn goldens_dir() -> PathBuf {
@@ -196,4 +241,126 @@ fn golden_all_shapes_iso_256() {
         }
     });
     check("all_shapes", &sc, &[View::Iso], (256, 256));
+}
+
+/// Mesh children on parts of 4 x 2 x 3, from iso. Back row (+Z) from +X: Head, Sphere,
+/// Cylinder, CylinderMesh. Front row: a tall Head (a plain cylinder), a Wedge on a Ball part, a
+/// half-size BlockMesh moved up by its Offset, and a Pyramid, which Studio doesn't draw.
+#[test]
+fn golden_mesh_children_iso_256() {
+    let special = |t: &str, scale: [f32; 3]| InstanceBuilder::new("SpecialMesh").with_property("MeshType", item("MeshType", t)).with_property("Scale", Vector3::new(scale[0], scale[1], scale[2]));
+    let sc = scene(|dom, root| {
+        let mut put = |k: usize, color, child| {
+            let p = dom.insert(root, part("Part", "P", [(k % 4) as f32 * -5., 0., (k / 4) as f32 * -6.], [4., 2., 3.], color).with_property("Shape", shape("Ball")));
+            dom.insert(p, child);
+        };
+        put(0, YELLOW, special("Head", [1., 1.5, 1.5]));
+        put(1, GREEN, special("Sphere", [1.; 3]));
+        put(2, BLUE, special("Cylinder", [1.; 3]));
+        put(3, PURPLE, InstanceBuilder::new("CylinderMesh"));
+        put(4, YELLOW, special("Head", [0.2, 1.8, 0.25]));
+        put(5, RED, special("Wedge", [1.; 3]));
+        put(6, GREY, InstanceBuilder::new("BlockMesh").with_property("Scale", Vector3::new(0.5, 0.5, 0.5)).with_property("Offset", Vector3::new(0., 2., 0.)));
+        put(7, RED, special("Pyramid", [1.; 3]));
+    });
+    assert_eq!((sc.draws.len(), sc.approximations.len()), (7, 0));
+    check("mesh_children", &sc, &[View::Iso], (256, 256));
+}
+
+/// A truss of each style, 8 studs tall, from iso and from the right (+X): an X in each cell
+/// seen through both sides, one diagonal turning halfway up, none, as in S8's picture.
+#[test]
+fn golden_truss_styles_256() {
+    let sc = scene(|dom, root| {
+        for (k, (style, color)) in [("AlternatingSupports", GREY), ("BridgeStyleSupports", BLUE), ("NoSupports", RED)].into_iter().enumerate() {
+            dom.insert(root, part("TrussPart", style, [0., 0., k as f32 * -3.], [2., 8., 2.], color).with_property("style", item("Style", style)));
+        }
+    });
+    assert!(sc.approximations.is_empty());
+    check("truss", &sc, &[View::Iso, View::Right], (256, 256));
+}
+
+/// Unions from the mesh in the file: an L of two colours drawn in the part's colour, the same
+/// with its own colours, both twice as tall as they were made, and one half see-through.
+#[test]
+fn golden_unions_iso_256() {
+    let mut faces = holder::cuboid([-2., -1., -1.5], [2., 0., 1.5], [0.8, 0.25, 0.25]);
+    faces.extend(holder::cuboid([0., 0., -1.5], [2., 1., 1.5], [0.25, 0.4, 0.8]));
+    let blob = holder::holder(&faces);
+    let sc = scene(|dom, root| {
+        for (k, (own, transparency)) in [(false, 0f32), (true, 0.), (true, 0.5)].into_iter().enumerate() {
+            let u = part("UnionOperation", "U", [k as f32 * -6., 0., 0.], [4., 4., 3.], GREEN);
+            let u = u.with_property("InitialSize", Vector3::new(4., 2., 3.)).with_property("SolidMeshHolder", NetAssetRef::new(blob.clone()));
+            dom.insert(root, u.with_property("UsePartColor", !own).with_property("Transparency", transparency));
+        }
+    });
+    assert!(sc.approximations.is_empty());
+    check("unions", &sc, &[View::Iso], (256, 256));
+}
+
+/// Studio's own union (W0's `s3_union.rbxm`: a block and a ball less a post).
+#[test]
+fn golden_studio_union_iso_256() {
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/world/s3_union.rbxm");
+    let sc = scene_of(&load_bytes(&std::fs::read(file).unwrap()).unwrap(), &SceneOptions::default());
+    assert!(sc.approximations.is_empty());
+    check("studio_union", &sc, &[View::Iso], (256, 256));
+}
+
+/// The same image on every face of every shape, seen from each side as S8 took its pictures.
+#[test]
+fn golden_decals_on_shapes_320() {
+    let sc = scene_with(stocked([(1, letter())]), |dom, root| {
+        let mesh = |t: &str| InstanceBuilder::new("SpecialMesh").with_property("MeshType", item("MeshType", t));
+        let plain = |s: &str| ("Part", Some(s.to_string()), None);
+        let parts = [plain("Block"), ("WedgePart", None, None), ("CornerWedgePart", None, None), plain("Ball"), plain("Cylinder"), ("Part", None, Some(mesh("Head"))), ("Part", None, Some(InstanceBuilder::new("CylinderMesh")))];
+        for (i, (class, shape_name, child)) in parts.into_iter().enumerate() {
+            let mut p = part(class, &format!("P{i}"), [(i % 4) as f32 * 6.0, (i / 4) as f32 * 6.0, (i / 4) as f32 * 6.0], [4.0, 4.0, 4.0], GREEN);
+            if let Some(s) = shape_name {
+                p = p.with_property("Shape", shape(&s));
+            }
+            dom.insert(root, p.with_children(child).with_children(FACES.map(|f| on_face("Decal", f))));
+        }
+    });
+    assert!(sc.approximations.is_empty(), "{:?}", sc.approximations);
+    check("decals", &sc, &[View::Iso, View::Front, View::Back, View::Left, View::Right, View::Top, View::Bottom], (320, 320));
+}
+
+/// Tiled images with an offset; one over another; on a see-through part and on no part at all.
+#[test]
+fn golden_textures_iso_320() {
+    let sc = scene_with(stocked([(1, letter())]), |dom, root| {
+        let tiled = |face: &str, per: f32, off: [f32; 2]| on_face("Texture", face).with_property("StudsPerTileU", per).with_property("StudsPerTileV", per).with_property("OffsetStudsU", off[0]).with_property("OffsetStudsV", off[1]);
+        dom.insert(root, part("Part", "Tiled", [0.; 3], [6., 4., 4.], GREEN).with_children([tiled("Front", 2., [0.; 2]), tiled("Right", 1., [0.; 2]), tiled("Top", 2., [1., 0.5])]));
+        dom.insert(root, part("WedgePart", "Slope", [7., 0., 0.], [4., 4., 6.], BLUE).with_children([tiled("Top", 1., [0.; 2])]));
+        let over = on_face("Decal", "Front").with_property("Transparency", 0.5f32).with_property("ZIndex", 2i32).with_property("Color3", rbx_dom_weak::types::Color3::new(1., 0.4, 0.4));
+        dom.insert(root, part("Part", "Two", [0., 6., 0.], [4., 4., 4.], GREY).with_children([over, tiled("Front", 1., [0.; 2])]));
+        dom.insert(root, part("Part", "Glass", [6., 6., -2.], [4., 4., 1.], BLUE).with_property("Transparency", 0.5f32).with_children([on_face("Decal", "Front"), on_face("Decal", "Back")]));
+        dom.insert(root, part("Part", "Clear", [12., 4., 0.], [4., 4., 1.], RED).with_property("Transparency", 1f32).with_child(on_face("Decal", "Front")));
+    });
+    assert!(sc.approximations.is_empty(), "{:?}", sc.approximations);
+    check("textures", &sc, &[View::Iso, View::Front], (320, 320));
+}
+
+/// Mesh files: test-gate's own two (the spike stands off its middle), at their own size and
+/// stretched, with and without an image, and as a `SpecialMesh`.
+#[test]
+fn golden_meshes_320() {
+    // Version 1: a 4 by 4 square standing up, its image on its own uvs, seen from the front.
+    let corner = |x: i32, y: i32| format!("[{x},{y},0][0,0,-1][{},{},0]", (4 - x) as f32 / 4.0, y as f32 / 4.0);
+    let square = format!("version 1.01\n2\n{}", [(0, 0), (0, 4), (4, 4), (0, 0), (4, 4), (4, 0)].map(|(x, y)| corner(x, y)).concat());
+    let fixture = |name: &str| std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap();
+    let sc = scene_with(stocked([(1, letter()), (2, fixture("hull.mesh")), (3, fixture("spike.mesh")), (4, square.into_bytes())]), |dom, root| {
+        let mesh = |name: &str, id: u64, x: f32, size: [f32; 3], color| part("MeshPart", name, [x, 0., 0.], size, color).with_property("MeshContent", uri(id));
+        let made = |s: [f32; 3]| Vector3::new(s[0], s[1], s[2]);
+        dom.insert(root, part("Part", "Floor", [8., -3., 0.], [26., 1., 8.], GREY));
+        dom.insert(root, mesh("Spike", 3, 0., [2., 4., 2.], RED).with_property("InitialSize", made([2., 4., 2.])));
+        dom.insert(root, mesh("Wide", 3, 5., [4., 4., 2.], YELLOW).with_property("InitialSize", made([2., 4., 2.])));
+        dom.insert(root, mesh("Hull", 2, 9., [3., 3., 3.], PURPLE).with_property("InitialSize", made([1.; 3])));
+        dom.insert(root, mesh("Picture", 4, 14., [4., 4., 0.], GREEN).with_property("TextureContent", uri(1)));
+        let file = InstanceBuilder::new("SpecialMesh").with_property("MeshType", item("MeshType", "FileMesh")).with_property("MeshContent", uri(4)).with_property("TextureContent", uri(1));
+        dom.insert(root, part("Part", "Special", [0., 5., 0.], [1., 1., 1.], BLUE).with_child(file.with_property("Scale", Vector3::new(1.5, 1., 1.)).with_property("VertexColor", Vector3::new(1., 0.6, 0.6))));
+    });
+    assert!(sc.approximations.is_empty(), "{:?}", sc.approximations);
+    check("meshes", &sc, &[View::Iso, View::Front], (320, 320));
 }

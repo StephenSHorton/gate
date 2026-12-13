@@ -1,12 +1,13 @@
-//! Every bit of part-shape geometry lives here: the unit meshes and how a part's `Size`
-//! scales them.
+//! Triangle meshes, and every bit of part-shape geometry: the unit meshes, the truss, and how
+//! a part's `Size` scales them. Union meshes come from `solid.rs`.
 //!
-//! **Unverified until spike S8** (design section 4.1): these follow memory of Studio, not a
-//! measurement. Cylinder along X with its diameter from the smaller of Y/Z; Ball the sphere
-//! inscribed in the smallest axis; Wedge full height at the back (+Z), sloping down to the
-//! bottom-front edge (-Z, the front face); CornerWedge with its apex above the (+X, -Z)
-//! corner. The goldens (`viewer/tests/goldens`) pin this convention; S8 compares them with
-//! Studio screenshots, and what differs is fixed here and re-blessed.
+//! **Measured in Studio 0.750** (spike S8, design section 4.1), by raycasts for the part shapes
+//! and from pictures for the mesh children and the truss: Cylinder along X with its diameter
+//! from the smaller of Y/Z; Ball the sphere inscribed in the smallest axis; Wedge full height
+//! at the back (+Z), sloping down to the bottom-front edge (-Z, the front face); CornerWedge
+//! with its apex above the (+X, -Z) corner.
+
+use std::sync::{Arc, LazyLock};
 
 use glam::Vec3;
 use serde::Serialize;
@@ -20,17 +21,23 @@ pub enum Shape {
     Cylinder,
     Wedge,
     CornerWedge,
+    /// A `CylinderMesh`, or a tall `Head`: a cylinder along Y.
+    UprightCylinder,
+    /// `MeshType` Head: an upright cylinder with rounded edges, a little smaller than its box.
+    Head,
+    /// Bars, see [`truss`].
+    Truss,
+    /// Triangles from the file (a union).
+    Mesh,
 }
 
 impl Shape {
-    pub const ALL: [Shape; 5] = [Shape::Block, Shape::Ball, Shape::Cylinder, Shape::Wedge, Shape::CornerWedge];
-
-    pub fn index(self) -> usize {
-        self as usize
-    }
+    /// The ones with a unit mesh, in the enum's order.
+    pub const UNIT: [Shape; 7] = [Shape::Block, Shape::Ball, Shape::Cylinder, Shape::Wedge, Shape::CornerWedge, Shape::UprightCylinder, Shape::Head];
 }
 
-/// The scale applied to the unit mesh for a part of this `Size`.
+/// The scale applied to the unit mesh to fill a box of `size`. A `MeshType` Sphere doesn't
+/// follow Ball's rule (`scene.rs`).
 pub fn mesh_scale(shape: Shape, size: Vec3) -> Vec3 {
     match shape {
         Shape::Ball => Vec3::splat(size.min_element()),
@@ -38,20 +45,178 @@ pub fn mesh_scale(shape: Shape, size: Vec3) -> Vec3 {
             let d = size.y.min(size.z);
             Vec3::new(size.x, d, d)
         }
-        Shape::Block | Shape::Wedge | Shape::CornerWedge => size,
+        Shape::UprightCylinder | Shape::Head => {
+            let d = size.x.min(size.z);
+            Vec3::new(d, size.y, d)
+        }
+        _ => size,
     }
 }
 
-/// One vertex of a unit mesh: position in [-0.5, 0.5]^3 and its normal.
+/// One vertex of a mesh.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
+    /// Where an image goes on a mesh from a file, from its top left; 0 on the others
+    /// (`faces.rs` puts decals on them).
+    pub uv: [f32; 2],
+    /// sRGB; counts only in a part with `Draw::vertex_colors`.
+    pub color: [u8; 4],
 }
 
-/// The unit mesh of a shape, as a triangle list, counter-clockwise seen from outside.
-pub fn unit_mesh(shape: Shape) -> Vec<Vertex> {
+/// A triangle list, counter-clockwise seen from outside. Shared by every part that uses it.
+#[derive(Clone, PartialEq)]
+pub struct TriMesh {
+    pub vertices: Vec<Vertex>,
+    /// Three a triangle, each below `vertices.len()`.
+    pub indices: Vec<u32>,
+    /// The box around the vertices.
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl std::fmt::Debug for TriMesh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TriMesh({} triangles, {} to {})", self.indices.len() / 3, self.min, self.max)
+    }
+}
+
+impl TriMesh {
+    /// `indices` must fit `vertices` (whoever reads them from a file checks).
+    pub fn new(vertices: Vec<Vertex>, indices: Vec<u32>) -> TriMesh {
+        let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for v in &vertices {
+            (min, max) = (min.min(v.pos.into()), max.max(v.pos.into()));
+        }
+        if vertices.is_empty() {
+            (min, max) = (Vec3::ZERO, Vec3::ZERO);
+        }
+        TriMesh { vertices, indices, min, max }
+    }
+
+    /// The mesh seen from both sides (`DoubleSided`): every triangle again, turned round.
+    pub fn both_sides(&self) -> TriMesh {
+        let n = self.vertices.len() as u32;
+        let back = self.vertices.iter().map(|v| Vertex { normal: v.normal.map(|c| -c), ..*v });
+        let turned = self.indices.chunks_exact(3).flat_map(|t| [t[0] + n, t[2] + n, t[1] + n]);
+        TriMesh {
+            vertices: self.vertices.iter().copied().chain(back).collect(),
+            indices: self.indices.iter().copied().chain(turned).collect(),
+            ..*self
+        }
+    }
+
+    /// How far along `dir` (in its lengths) a ray first enters the mesh, if it does. Only
+    /// faces seen from outside count, as only they are drawn.
+    pub fn hit(&self, from: Vec3, dir: Vec3) -> Option<f32> {
+        // The box first: most parts end here. Padded, as a flat mesh has a box of no depth.
+        let pad = Vec3::splat(1e-4) + (self.max - self.min) * 1e-4;
+        let (a, b) = ((self.min - pad - from) / dir, (self.max + pad - from) / dir);
+        let (near, far) = (a.min(b).max_element(), a.max(b).min_element());
+        if !near.is_finite() || near > far || far < 0.0 {
+            return None;
+        }
+        let at = |i: u32| Vec3::from(self.vertices[i as usize].pos);
+        self.indices
+            .chunks_exact(3)
+            .filter_map(|t| {
+                let a = at(t[0]);
+                let (e1, e2, s) = (at(t[1]) - a, at(t[2]) - a, from - a);
+                let p = dir.cross(e2);
+                let det = e1.dot(p);
+                let q = s.cross(e1);
+                let (u, v, t) = (s.dot(p) / det, dir.dot(q) / det, e2.dot(q) / det);
+                // A hair over the edge counts, so no ray slips between two triangles.
+                (det > 0.0 && u >= -1e-5 && v >= -1e-5 && u + v <= 1.0 + 1e-5 && t > 0.0).then_some(t)
+            })
+            .min_by(f32::total_cmp)
+    }
+}
+
+/// The shape's unit mesh, in [-0.5, 0.5]^3, made once. A shape without one gives the block.
+pub fn unit(shape: Shape) -> Arc<TriMesh> {
+    static UNITS: LazyLock<Vec<Arc<TriMesh>>> = LazyLock::new(|| Shape::UNIT.iter().map(|s| Arc::new(Mesh(unit_mesh(*s)).done())).collect());
+    UNITS[Shape::UNIT.iter().position(|s| *s == shape).unwrap_or(0)].clone()
+}
+
+/// `TrussPart.Style`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrussStyle {
+    Alternating,
+    Bridge,
+    NoSupports,
+}
+
+/// The longest truss drawn as bars, in cells of 2 studs.
+pub const TRUSS_MAX_CELLS: u32 = 64;
+
+/// A truss as bars of 0.25 studs: `cells` cells of 2 studs along `axis` (0 X, 1 Y, 2 Z), each
+/// framed by the 12 edges of its cube, with diagonals by `style`. In studs, centred.
+///
+/// S8 saw it along Y, head on and see-through: the two diagonals of an `Alternating` cell
+/// cross. Here each side has one of them, turning at every cell, and the side across from it
+/// the other. Which side has which wasn't measured, nor were the diagonals along X and Z.
+pub fn truss(cells: u32, axis: usize, style: TrussStyle) -> TriMesh {
+    const BAR: f32 = 0.25;
+    let mut m = Mesh::default();
+    // Built along Y, then turned by moving every axis one place round, which keeps the winding.
+    let turn = |p: Vec3| match axis {
+        0 => Vec3::new(p.y, p.z, p.x),
+        2 => Vec3::new(p.z, p.x, p.y),
+        _ => p,
+    };
+    let half = cells as f32;
+    // The four long bars, whole; the bars across fit between them, so no two faces overlap.
+    for (x, z) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+        let c = Vec3::new(x, 0., z) * (1.0 - BAR / 2.0);
+        m.box_at(c, Vec3::new(BAR / 2.0, half, BAR / 2.0), [true; 3], turn);
+    }
+    let inner = 1.0 - BAR;
+    for k in 0..=cells {
+        // Between two cells their bars touch: one of twice the width.
+        let (lo, hi) = (if k == 0 { 0.0 } else { -BAR }, if k == cells { 0.0 } else { BAR });
+        let (y, hy) = (k as f32 * 2.0 - half + (lo + hi) / 2.0, (hi - lo) / 2.0);
+        for s in [-1., 1.] {
+            let c = s * (1.0 - BAR / 2.0);
+            m.box_at(Vec3::new(c, y, 0.), Vec3::new(BAR / 2.0, hy, inner), [true, true, false], turn);
+            m.box_at(Vec3::new(0., y, c), Vec3::new(inner, hy, BAR / 2.0), [false, true, true], turn);
+        }
+    }
+    for k in 0..cells {
+        let y = k as f32 * 2.0 + 1.0 - half;
+        for (side, s) in [(Vec3::X, -1.), (Vec3::X, 1.), (Vec3::Z, -1.), (Vec3::Z, 1.)] {
+            // Going up toward the back on an X side, toward the right on a Z side.
+            let rising = match style {
+                TrussStyle::NoSupports => continue,
+                // Only the X sides, both the same way: toward the back in the upper half.
+                TrussStyle::Bridge if side == Vec3::Z => continue,
+                TrussStyle::Bridge => k >= cells.div_ceil(2),
+                TrussStyle::Alternating => (k % 2 == 0) == (s > 0.),
+            };
+            let across = Vec3::new(side.z, 0., side.x) * if rising { 1. } else { -1. };
+            // The bar from corner to corner of the opening, cut off at its frame.
+            let (a, b) = (inner, inner - BAR * std::f32::consts::SQRT_2 / 2.0);
+            let ring = [(-a, -a), (-b, -a), (a, b), (a, a), (b, a), (-a, -b)].map(|(u, v)| across * u + Vec3::Y * (v + y));
+            let (out, back) = (side * s, side * s * inner);
+            for (at, n) in [(out, out), (back, -out)] {
+                let p = ring.map(|r| r + at);
+                for t in 1..5 {
+                    m.flat_tri([p[0], p[t], p[t + 1]].map(turn), turn(n));
+                }
+            }
+            for (p, q) in [(ring[1], ring[2]), (ring[4], ring[5])] {
+                let n = ((p + q) / 2.0 - Vec3::Y * y).normalize();
+                m.flat_quad([p + out, q + out, q + back, p + back].map(turn), turn(n));
+            }
+        }
+    }
+    m.done()
+}
+
+/// The unit mesh of a shape, three vertices a triangle.
+fn unit_mesh(shape: Shape) -> Vec<Vertex> {
     let mut m = Mesh::default();
     let h = 0.5;
     match shape {
@@ -102,6 +267,38 @@ pub fn unit_mesh(shape: Shape) -> Vec<Vertex> {
                 }
             }
         }
+        Shape::UprightCylinder => {
+            // The one along X with every axis moved one place round, which keeps the winding.
+            let up = |[x, y, z]: [f32; 3]| [z, x, y];
+            return unit_mesh(Shape::Cylinder).into_iter().map(|v| Vertex { pos: up(v.pos), normal: up(v.normal), ..v }).collect();
+        }
+        Shape::Head => {
+            // Studio's own head.mesh: edges rounded by a quarter circle of radius R.
+            const R: f32 = 0.2405;
+            let segs = 36;
+            let ring = |j: usize| {
+                let a = (5.0 + 360.0 * j as f32 / segs as f32).to_radians();
+                Vec3::new(a.sin(), 0., a.cos())
+            };
+            // (angle up, height of the circle's centre), from the bottom's edge to the top's.
+            let quarter = [0., 22.5, 45., 67.5, 90.].map(f32::to_radians);
+            let steps: Vec<(f32, f32)> = quarter.iter().rev().map(|a| (-a, -R)).chain(quarter.iter().map(|a| (*a, R))).collect();
+            let at = |(a, y): (f32, f32), r: Vec3| (r * (R + R * a.cos()) + Vec3::Y * (y + R * a.sin()), r * a.cos() + Vec3::Y * a.sin());
+            for j in 0..segs {
+                let (r0, r1) = (ring(j), ring(j + 1));
+                for s in steps.windows(2) {
+                    let [(a, na), (b, nb), (c, nc), (d, nd)] = [at(s[0], r0), at(s[0], r1), at(s[1], r1), at(s[1], r0)];
+                    m.smooth_tri([a, b, c], [na, nb, nc]);
+                    m.smooth_tri([a, c, d], [na, nc, nd]);
+                }
+                for s in [-1., 1.] {
+                    let c = Vec3::Y * (2.0 * R * s);
+                    m.flat_tri([c, c + r0 * R, c + r1 * R], Vec3::Y * s);
+                }
+            }
+        }
+        // Not unit meshes.
+        Shape::Truss | Shape::Mesh => {}
         Shape::Cylinder => {
             let segs = 32;
             let ring = |j: usize| {
@@ -142,7 +339,7 @@ impl Mesh {
             n.swap(1, 2);
         }
         for k in 0..3 {
-            self.0.push(Vertex { pos: p[k].to_array(), normal: n[k].normalize().to_array() });
+            self.0.push(Vertex { pos: p[k].to_array(), normal: n[k].normalize().to_array(), uv: [0.0; 2], color: [255; 4] });
         }
     }
     fn flat_tri(&mut self, p: [Vec3; 3], n: Vec3) {
@@ -155,6 +352,20 @@ impl Mesh {
         self.flat_tri([q[0], q[1], q[2]], n);
         self.flat_tri([q[0], q[2], q[3]], n);
     }
+    /// A box by its centre and half size, with its two faces on each axis `faces` names.
+    fn box_at(&mut self, c: Vec3, half: Vec3, faces: [bool; 3], turn: impl Fn(Vec3) -> Vec3) {
+        for (axis, _) in Vec3::AXES.into_iter().zip(faces).filter(|f| f.1) {
+            let (u, v) = (Vec3::new(axis.y, axis.z, axis.x), Vec3::new(axis.z, axis.x, axis.y));
+            for n in [axis, -axis] {
+                let q = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)].map(|(a, b)| turn(c + (n + u * a + v * b) * half));
+                self.flat_quad(q, turn(n));
+            }
+        }
+    }
+    fn done(self) -> TriMesh {
+        let n = self.0.len() as u32;
+        TriMesh::new(self.0, (0..n).collect())
+    }
 }
 
 #[cfg(test)]
@@ -163,7 +374,7 @@ mod tests {
 
     #[test]
     fn mesh_shapes_fit_the_unit_box_and_face_outward() {
-        for shape in Shape::ALL {
+        for shape in Shape::UNIT {
             let m = unit_mesh(shape);
             assert!(!m.is_empty() && m.len().is_multiple_of(3), "{shape:?}");
             let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -174,7 +385,7 @@ mod tests {
                     hi = hi.max(*q);
                 }
                 // Wound counter-clockwise from outside: the winding normal points away from the
-                // shape's centre (all five shapes are convex and contain the origin's side).
+                // shape's centre (every unit mesh is convex and contains the origin's side).
                 let wn = (p[1] - p[0]).cross(p[2] - p[0]);
                 let c = (p[0] + p[1] + p[2]) / 3.0;
                 let inner = match shape {
@@ -185,10 +396,66 @@ mod tests {
                 assert!(wn.dot(c - inner) > 0.0, "{shape:?} triangle {p:?} winds inward");
             }
             assert!(lo.cmpge(Vec3::splat(-0.5001)).all() && hi.cmple(Vec3::splat(0.5001)).all(), "{shape:?} {lo} {hi}");
-            assert!((hi - lo).cmpgt(Vec3::splat(0.99)).all(), "{shape:?} spans the box: {lo} {hi}");
+            // A Head is 0.962 of its box.
+            let span = if shape == Shape::Head { 0.957 } else { 0.99 };
+            assert!((hi - lo).cmpgt(Vec3::splat(span)).all(), "{shape:?} spans the box: {lo} {hi}");
         }
         assert_eq!(mesh_scale(Shape::Ball, Vec3::new(4., 2., 3.)), Vec3::splat(2.));
         assert_eq!(mesh_scale(Shape::Cylinder, Vec3::new(6., 2., 3.)), Vec3::new(6., 2., 2.));
         assert_eq!(mesh_scale(Shape::Wedge, Vec3::new(6., 2., 3.)), Vec3::new(6., 2., 3.));
+    }
+
+    #[test]
+    fn mesh_head_has_studios_profile() {
+        let m = unit(Shape::Head);
+        let mut rings: Vec<(f32, f32)> = m.vertices.iter().filter(|v| v.pos[0] != 0.).map(|v| (v.pos[1].abs(), v.pos[0].hypot(v.pos[2]))).collect();
+        rings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rings.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-4);
+        let want = [(0.2405, 0.481), (0.3325, 0.4626), (0.4106, 0.4106), (0.4626, 0.3325), (0.481, 0.2405)];
+        assert_eq!(rings.len(), want.len(), "{rings:?}");
+        assert!(rings.iter().zip(want).all(|(a, b)| (a.0 - b.0).abs() < 2e-4 && (a.1 - b.1).abs() < 2e-4), "{rings:?}");
+    }
+
+    #[test]
+    fn mesh_truss_is_bars_along_its_axis() {
+        for axis in 0..3 {
+            let turned = |v: [f32; 3]| Vec3::from_array([[v[1], v[2], v[0]], v, [v[2], v[0], v[1]]][axis]);
+            for style in [TrussStyle::NoSupports, TrussStyle::Bridge, TrussStyle::Alternating] {
+                let m = truss(4, axis, style);
+                assert_eq!((m.min, m.max), (turned([-1., -4., -1.]), turned([1., 4., 1.])), "{axis} {style:?}");
+                // Where a ray from `from` along `dir` meets it, in the truss's own turn.
+                let hit = |from: [f32; 3], dir: [f32; 3]| m.hit(turned(from), turned(dir)).map(|t| (t * 1e3).round() / 1e3);
+                let (x, z) = ([-1., 0., 0.], [0., 0., -1.]);
+                assert_eq!(hit([9., 1., 0.9], x), Some(8.0), "a long bar");
+                assert_eq!(hit([9., 0.2, 0.], x), Some(8.0), "a bar across, as wide on both sides of a joint");
+                assert_eq!(hit([9., 1.3, 0.], x), None, "above the middle of an opening");
+                assert_eq!(hit([0., 9., 0.], [0., -1., 0.]), None, "open along its length");
+                // The middle of a cell: a diagonal on the near side.
+                let (on_x, on_z) = (style != TrussStyle::NoSupports, style == TrussStyle::Alternating);
+                assert_eq!(hit([9., 1., 0.], x), on_x.then_some(8.0), "{style:?}");
+                assert_eq!(hit([0., 1., 9.], z), on_z.then_some(8.0), "{style:?}");
+                // Off the middle, toward the back and up: which of the two sides has it.
+                let up_back = |y: f32| hit([9., y + 0.4, 0.4], x);
+                let want = match style {
+                    TrussStyle::NoSupports => [None; 4],
+                    // Both X sides the same: down toward the back below the middle, up above it.
+                    TrussStyle::Bridge => [None, None, Some(8.0), Some(8.0)],
+                    TrussStyle::Alternating => [Some(8.0), Some(9.75), Some(8.0), Some(9.75)],
+                };
+                assert_eq!([-3., -1., 1., 3.].map(up_back), want, "{axis} {style:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_ray_meets_triangles_not_the_box() {
+        let w = unit(Shape::Wedge);
+        // Over the slope's low front: in the box, past the wedge.
+        assert_eq!(w.hit(Vec3::new(2., 0.4, -0.4), -Vec3::X), None);
+        assert!((w.hit(Vec3::new(2., -0.4, 0.4), -Vec3::X).unwrap() - 1.5).abs() < 1e-5);
+        assert_eq!(w.hit(Vec3::new(2., -0.4, 0.4), Vec3::X), None, "behind");
+        assert_eq!(unit(Shape::Block).hit(Vec3::ZERO, Vec3::X), None, "from inside");
+        // Straight at the line two triangles share.
+        assert_eq!(unit(Shape::Block).hit(Vec3::new(0., 0., 2.), -Vec3::Z), Some(1.5));
     }
 }

@@ -61,8 +61,8 @@ pub struct Raw {
     /// One JSON object on stdout.
     #[arg(long)]
     pub json: bool,
-    /// cache (default), fetch, off. Not used yet: no mode loads meshes or textures, and meshes and
-    /// unions are drawn as boxes.
+    /// Meshes and images from Roblox. cache: what is on this computer (default without a
+    /// window). fetch: download the rest with gate's sign-in (default for the window). off.
     #[arg(long, value_name = "MODE")]
     pub assets: Option<String>,
     /// auto (default), hardware, software. Also GATE_VIEW_ADAPTER.
@@ -85,7 +85,7 @@ pub struct Raw {
     pub take: bool,
 }
 
-/// Asset handling (phase 4; parsed now).
+/// Where meshes and images come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Assets {
     Cache,
@@ -193,7 +193,7 @@ fn check(r: Raw, env_adapter: Option<&str>) -> Result<Args, UsageError> {
     only(r.views.is_some(), "--views", &["--shots"])?;
     only(r.camera.is_some(), "--camera", &["--shot"])?;
     only(r.size.is_some(), "--size", &["--shot", "--shots"])?;
-    only(r.assets.is_some(), "--assets", &["--shot", "--shots", "the window"])?;
+    only(r.assets.is_some(), "--assets", &["--shot", "--shots", "--info", "the window"])?;
     only(r.adapter.is_some(), "--adapter", &["--shot", "--shots", "the window"])?;
     only(r.focus.is_some(), "--focus", &["--shot", "--shots", "--info"])?;
     only(!r.hide.is_empty(), "--hide", &["--shot", "--shots", "--info"])?;
@@ -220,6 +220,8 @@ fn check(r: Raw, env_adapter: Option<&str>) -> Result<Args, UsageError> {
         None => DEFAULT_SIZE,
     };
     let assets = match r.assets.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+        // Shots make no network call unless asked to.
+        None if mode_name == "the window" => Assets::Fetch,
         None => Assets::Cache,
         Some(s) if s == "cache" => Assets::Cache,
         Some(s) if s == "fetch" => Assets::Fetch,
@@ -347,7 +349,11 @@ mod tests {
     fn cli_parses_every_mode() {
         let a = p(&["m.rbxm"]).unwrap();
         assert_eq!(a.mode, Mode::Window { file: "m.rbxm".into(), select: None, wait: false });
-        assert_eq!((a.size, a.assets, a.adapter, a.json), (DEFAULT_SIZE, Assets::Cache, AdapterPref::Auto, false));
+        assert_eq!((a.size, a.assets, a.adapter, a.json), (DEFAULT_SIZE, Assets::Fetch, AdapterPref::Auto, false));
+        for mode in [&["--shot", "o.png"][..], &["--shots", "out"], &["--info"]] {
+            let with = |more: &[&str]| p(&[&["m.rbxm"], mode, more].concat()).unwrap().assets;
+            assert_eq!((with(&[]), with(&["--assets", "fetch"])), (Assets::Cache, Assets::Fetch), "no network unless asked: {mode:?}");
+        }
         let a = p(&["m.rbxl", "--select", "Workspace.Map", "--wait"]).unwrap();
         assert_eq!(a.mode, Mode::Window { file: "m.rbxl".into(), select: Some("Workspace.Map".into()), wait: true });
 
@@ -390,6 +396,7 @@ mod tests {
             (&["m.rbxm", "--shots", "d", "--views", "iso,sideways"][..], "unknown view"),
             (&["m.rbxm", "--shot", "a.png", "--camera", "pos=1,2"][..], "--camera"),
             (&["m.rbxm", "--shot", "a.png", "--assets", "maybe"][..], "cache, fetch or off"),
+            (&["--status", "--assets", "off"], "--assets works only with"),
             (&["m.rbxm", "--shot", "a.png", "--adapter", "quantum"][..], "auto, hardware or software"),
             (&["m.rbxm", "--frobnicate"][..], "--frobnicate"),
         ] {

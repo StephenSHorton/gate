@@ -1,6 +1,7 @@
 //! Headless modes (phase 1b): `--shot`, `--shots`, `--info` and their JSON (design section 1).
 //!
-//! One path for all three: [`load_scene`] reads the file and builds the [`Scene`], dropping the
+//! One path for all three: [`load_scene`] reads the file and builds the [`Scene`] (with the
+//! assets `--assets` allows, see `stock.rs`), dropping the
 //! decoded DOM before any GPU work (S1: the DOM is the memory cost); [`target_bounds`] picks
 //! what the named views frame (`--focus`); [`render_views`] renders every camera on one
 //! [`Offscreen`] (one adapter per process); [`report`] is the JSON. `--info` never opens a GPU
@@ -14,14 +15,18 @@
 //! `focus: {path, bounds}`, and a `--focus` with nothing drawn at or under it is exit 1.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::camera::{resolve, Camera, CameraSpec, View};
 use crate::cli::{Args, Failure, Mode};
+use crate::fetch::Until;
 use crate::load::load_path;
 use crate::render::{encode_png, AdapterInfo, Offscreen};
-use crate::scene::{scene_of, Bounds, Scene, SceneOptions};
+use crate::scene::{scene_of, Bounds, Scene};
+use crate::stock::{with_stock, Stock};
 
 /// One rendered image.
 pub struct Image {
@@ -42,25 +47,27 @@ pub struct Written {
 }
 
 /// `--shot`, `--shots` or `--info` as the binary runs them: [`run`] plus the
-/// `associationStale` warning, which reads the user's registry (never call this in a test).
+/// `associationStale` warning, which reads the user's registry, and the assets `--assets`
+/// allows, from the user's cache and sign-in (never call this in a test).
 pub fn run_for_cli(args: &Args) -> Result<Value, Failure> {
-    run_with(args, crate::assoc::stale_warning())
+    // Renewing the sign-in can take a minute: not when gate may stop this process in it.
+    with_stock(args.assets, run_limit() >= Duration::from_secs(180), |stock| run_with(args, crate::assoc::stale_warning(), stock))
 }
 
 /// `--shot`, `--shots` or `--info`. Without `--json` prints a short text summary to stdout.
-/// Reads no registry (tests call this).
+/// Reads no registry and no assets (tests call this).
 pub fn run(args: &Args) -> Result<Value, Failure> {
-    run_with(args, None)
+    run_with(args, None, &Stock::Off)
 }
 
-fn run_with(args: &Args, stale: Option<String>) -> Result<Value, Failure> {
+fn run_with(args: &Args, stale: Option<String>, stock: &Stock) -> Result<Value, Failure> {
     let (file, specs, out): (&Path, Vec<CameraSpec>, Out) = match &args.mode {
         Mode::Shot { file, out, camera } => (file, vec![*camera], Out::File(out.clone())),
         Mode::Shots { file, dir, views } => (file, views.iter().map(|v| CameraSpec::View(*v)).collect(), Out::Dir(dir.clone())),
         Mode::Info { file } => (file, vec![], Out::None),
         _ => unreachable!("shots::run takes --shot, --shots or --info"),
     };
-    let scene = load_scene(file, &args.hide)?;
+    let scene = load_scene(file, &args.hide, stock)?;
     let bounds = target_bounds(&scene, args.focus.as_deref())?;
     let file_s = file.display().to_string();
     let (written, adapter) = if matches!(out, Out::None) {
@@ -90,11 +97,36 @@ enum Out {
     Dir(PathBuf),
 }
 
-/// Reads `file` and builds its scene; the decoded DOM is dropped before this returns.
-pub fn load_scene(file: &Path, hide: &[String]) -> Result<Scene, Failure> {
+/// What `gate view` gives the whole run before it stops it, read as it reads it.
+fn run_limit() -> Duration {
+    limit_of(std::env::var("GATE_VIEW_TIMEOUT_SECS").ok().as_deref())
+}
+
+fn limit_of(set: Option<&str>) -> Duration {
+    let secs = set.and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0);
+    Duration::try_from_secs_f64(secs.unwrap_or(300.0)).unwrap_or(Duration::MAX)
+}
+
+/// The longest a headless run waits for assets: half of it, as the pictures still have to be
+/// drawn.
+fn patience() -> Duration {
+    (run_limit() / 2).min(Duration::from_secs(120))
+}
+
+/// Reads `file` and builds its scene with the assets in `stock`; the decoded DOM is dropped
+/// before this returns.
+pub fn load_scene(file: &Path, hide: &[String], stock: &Stock) -> Result<Scene, Failure> {
     let loaded = load_path(file).map_err(|e| Failure::error(e.0))?;
-    let scene = scene_of(&loaded, &SceneOptions { hide: hide.to_vec() });
+    let (mut scene, stop) = (None, AtomicBool::new(false));
+    let until = Until { deadline: Some(Instant::now() + patience()), stop: &stop };
+    let fetched = stock.run(hide, &until, None, &mut |opts| scene = Some(scene_of(&loaded, opts)));
     drop(loaded);
+    let mut scene = scene.expect("a stock builds at least once");
+    match fetched {
+        Ok(n) => scene.assets.fetched = n,
+        Err(e) if e.nobody => scene.warnings.push("assets weren't fetched: nobody is signed in; run gate login, then this again".into()),
+        Err(e) => scene.warnings.push(format!("assets weren't fetched: {}", e.message)),
+    }
     Ok(scene)
 }
 
@@ -199,6 +231,11 @@ pub fn text(v: &Value) -> String {
         let list: Vec<String> = t.iter().map(|(k, n)| format!("{k} {n}")).collect();
         s += &format!("approximated: {} (drawn as boxes or simplified; --json lists them)\n", list.join(", "));
     }
+    if let Some(t) = v["assets"]["missingTotals"].as_object().filter(|t| !t.is_empty()) {
+        let list: Vec<String> = t.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        let hint = if t.contains_key("notCached") { " (--assets fetch downloads what isn't cached)" } else { "" };
+        s += &format!("assets missing: {}{hint}\n", list.join(", "));
+    }
     if let Some(a) = v["adapter"].as_object() {
         s += &format!("adapter: {} ({}{})\n", a["name"].as_str().unwrap_or(""), a["backend"].as_str().unwrap_or(""), if a["software"] == true { ", software" } else { "" });
     }
@@ -255,7 +292,7 @@ mod tests {
         let f = model_file(&d);
         let fs = f.to_str().unwrap();
         let v = run(&args(&[fs, "--info", "--json"])).unwrap();
-        for k in ["file", "kind", "shots", "bounds", "counts", "approximated", "approximatedTotals", "notDrawnTotals", "adapter", "warnings"] {
+        for k in ["file", "kind", "shots", "bounds", "counts", "approximated", "approximatedTotals", "notDrawnTotals", "assets", "adapter", "warnings"] {
             assert!(v.get(k).is_some(), "missing {k}: {v}");
         }
         assert_eq!(v["file"], fs);
@@ -263,7 +300,7 @@ mod tests {
         assert_eq!(v["shots"], json!([]));
         assert_eq!(v["adapter"], Value::Null);
         assert_eq!(v["counts"], json!({"instances": 5, "parts": 3, "drawn": 2, "approximated": 1, "notDrawn": 2}));
-        assert_eq!(v["approximated"], json!([{"path": "Root.Mesh", "class": "MeshPart", "why": "meshAsBox", "detail": "drawn as its bounding box: meshes aren't loaded yet"}]));
+        assert_eq!(v["approximated"], json!([{"path": "Root.Mesh", "class": "MeshPart", "why": "meshAsBox", "detail": "drawn as a box of its Size, which is off when the mesh isn't centred on the part: it names no mesh"}]));
         assert_eq!(v["approximatedTotals"], json!({"meshAsBox": 1}));
         assert_eq!(v["bounds"]["min"], json!([-4.0, -0.5, -4.0]));
         assert!(v.get("focus").is_none());
@@ -287,7 +324,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// `--assets cache` asks nobody, `--assets fetch` gets what is missing, once.
+    #[test]
+    fn shots_info_reads_the_cache_and_fetches_when_asked() {
+        use crate::cache::Cache;
+        use crate::fetch::{tests::Tokens, Fetcher};
+        let dir = scratch("assets");
+        let (file, cache, fake) = (dir.join("m.rbxm"), Cache::new(dir.join("cache")), crate::stock::tests::shop());
+        let dom = crate::stock::tests::model();
+        let mut bytes = vec![];
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        fake.files.lock().unwrap().remove(&4);
+        fake.api.lock().unwrap().insert(4, vec![(200, vec![], r#"{"errors":[{"code":403}]}"#.into())]);
+        let args = parse(["gate-view", file.to_str().unwrap(), "--info", "--json"], None).unwrap();
+        let info = |tokens: Vec<&'static str>, fetch: bool| {
+            let sign_in = Tokens(std::sync::Mutex::new(tokens));
+            let f = Fetcher { http: &fake, sign_in: &sign_in, apis: crate::fetch::tests::APIS, cache: &cache };
+            run_with(&args, None, &if fetch { Stock::Fetch(f) } else { Stock::Cache(&cache) }).unwrap()
+        };
+        let v = info(vec!["T"], false);
+        assert_eq!(v["assets"]["missing"], json!({"notCached": [1, 2, 4]}));
+        assert!(text(&v).contains("assets missing: notCached 3 (--assets fetch"), "{}", text(&v));
+        let v = info(vec![], true);
+        assert!(v["warnings"][0].as_str().unwrap().contains("gate login"), "{}", v["warnings"]);
+        assert!(fake.asked.lock().unwrap().is_empty());
+        // B's image is asked for once its mesh is there.
+        let v = info(vec!["T"], true);
+        assert_eq!(v["assets"], json!({"drawn": 3, "fetched": 3, "missing": {"noAccess": [4]}, "missingTotals": {"noAccess": 1}}));
+        assert_eq!((&v["warnings"], &v["approximated"][0]["reason"]), (&json!([]), &json!("noAccess")));
+        assert!(text(&v).contains("assets missing: noAccess 1\n"), "{}", text(&v));
+        let asked = fake.asked.lock().unwrap().len();
+        let v = info(vec!["T"], true);
+        assert_eq!((&v["assets"]["drawn"], &v["assets"]["fetched"], &v["assets"]["missing"]), (&json!(3), &json!(0), &json!({"noAccess": [4]})));
+        assert_eq!(fake.asked.lock().unwrap().len(), asked, "the refusal is remembered too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `approximated` lists at most 50; the totals and counts cover every one.
+    #[test]
+    fn shots_time_limit_is_read_as_gate_reads_it() {
+        let secs = |s| limit_of(s).as_secs_f64();
+        assert_eq!((secs(Some(" 2.5 ")), secs(Some("600"))), (2.5, 600.0));
+        for s in [None, Some(""), Some("0"), Some("-1"), Some("nan"), Some("x")] {
+            assert_eq!(secs(s), 300.0, "{s:?}");
+        }
+        assert_eq!(limit_of(Some("1e300")), Duration::MAX);
+    }
+
     #[test]
     fn shots_info_lists_50_approximations_and_counts_all() {
         use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};

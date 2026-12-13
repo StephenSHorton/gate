@@ -84,7 +84,8 @@ fn info_json_on_w0_studio_blobs() {
             seen_mesh = true;
         }
         if name == "s3_union.rbxm" {
-            assert!(v["approximatedTotals"]["unionAsBox"].as_u64().unwrap_or(0) >= 1, "{name}: {}", v["approximatedTotals"]);
+            assert_eq!(v["approximatedTotals"], serde_json::json!({}), "{name}: drawn from the mesh Studio put in the file");
+            assert!(get("drawn") >= 1, "{name}");
             seen_union = true;
         }
         // Studio's own files decode whole: nothing skipped.
@@ -94,7 +95,7 @@ fn info_json_on_w0_studio_blobs() {
 }
 
 fn exe(args: &[&str]) -> (i32, Value) {
-    let out = Command::new(env!("CARGO_BIN_EXE_gate-view")).args(args).env("GATE_VIEW_NO_ASSOC_CHECK", "1").output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_gate-view")).args(args).env("GATE_VIEW_NO_ASSOC_CHECK", "1").env("GATE_VIEW_ASSETS_DIR", std::env::temp_dir().join("gate-view-no-assets")).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     let v: Value = serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{args:?}: stdout isn't one JSON object ({e}): {text:?}"));
     (out.status.code().unwrap(), v)

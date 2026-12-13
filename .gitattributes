@@ -1,2 +1,3 @@
 # shell scripts run under bash on Windows too: never CRLF
 *.sh text eol=lf
+*.mesh binary

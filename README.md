@@ -212,9 +212,9 @@ Windows may ask "How do you want to open this file?" the first time: pick Gate V
 
 On a Mac, `--register` copies `Gate Viewer.app` into `~/Applications` and registers that copy, so after updating gate run it again. `gate view` without `--register` uses the plain `gate-view` and changes nothing about which app opens your files; opening `Gate Viewer.app` yourself does tell macOS about it. Each file you double-click gets its own window. Places stay Studio's, with Gate Viewer in their right-click "Open With" (`--register --places --take` makes it the default). `--unregister` removes the copy and gives back any default `--take` took.
 
-**Boxes for now:** MeshParts and unions are drawn as boxes of the right size in the right place until gate fetches their meshes (a later version). The window's top bar says how many, so a model made of meshes reads as boxes, not as broken.
+**Meshes and images** live on Roblox, not in the file. The window fetches them with your sign-in (`gate login`), after it has opened, and keeps them in `~/.gate/assets` (up to 1 GB) for the next time. Until one is there, or when your account may not read it, its part is a box of the same size, and the window's top bar says how many are left, so a model of boxes isn't a broken one. `--assets off` or `--assets cache` makes no network call. `SurfaceAppearance` and materials aren't drawn.
 
-For agents, `gate view <file> --shot out.png --json` renders without a window and says what it drew and what it only approximated ([docs/agents.md](docs/agents.md)).
+For agents, `gate view <file> --shot out.png --json` renders without a window and says what it drew and what it only approximated; add `--assets fetch` to download meshes it doesn't have yet ([docs/agents.md](docs/agents.md)).
 
 ## The agent skill
 

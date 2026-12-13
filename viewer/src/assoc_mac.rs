@@ -627,7 +627,8 @@ mod real {
     }
 }
 
-#[cfg(test)]
+// Mac paths: on Windows `/tools/...` joins and canonicalizes to something else.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

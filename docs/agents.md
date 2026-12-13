@@ -606,9 +606,9 @@ gate view --copy Workspace.Harbor.Crane --shots out --json
 
 | Command | What it does |
 |---|---|
-| `gate view <file> --shots <dir> [--views iso,front,top,...] [--size 1024x768] [--focus <path>] [--hide <path>]... [--adapter auto\|hardware\|software] [--json]` | One load, several views, `<dir>/<view>.png` each (default views `iso,front,top`). Use this for more than one picture: each process start costs seconds on a busy PC. |
-| `gate view <file> --shot <out.png> [--camera <cam>] [--size ...] [--focus/--hide/--adapter as --shots] [--json]` | One PNG. |
-| `gate view <file> --info [--focus <path>] [--hide <path>]... [--json]` | No picture and no GPU: counts, bounds, what would be approximated. |
+| `gate view <file> --shots <dir> [--views iso,front,top,...] [--size 1024x768] [--focus <path>] [--hide <path>]... [--assets cache\|fetch\|off] [--adapter auto\|hardware\|software] [--json]` | One load, several views, `<dir>/<view>.png` each (default views `iso,front,top`). Use this for more than one picture: each process start costs seconds on a busy PC. |
+| `gate view <file> --shot <out.png> [--camera <cam>] [--size ...] [--focus/--hide/--assets/--adapter as --shots] [--json]` | One PNG. |
+| `gate view <file> --info [--focus <path>] [--hide <path>]... [--assets ...] [--json]` | No picture and no GPU: counts, bounds, what would be approximated. |
 
 - `<file>`: `.rbxm`, `.rbxmx`, `.rbxl`, `.rbxlx`; the format is read from the file, not the name. A model draws every part in it; a place draws its `Workspace`.
 - **Views:** `iso` (front-right-above), `front`, `back`, `left`, `right`, `top`, `bottom`, each framed to what is drawn. Roblox axes: Y up, a part's front is -Z, so `front` looks from the -Z side toward +Z and shows world +X on the picture's left; `top` has +Z (the back) at the top of the picture.
@@ -616,8 +616,9 @@ gate view --copy Workspace.Harbor.Crane --shots out --json
 - **Places:** a place frames its whole `Workspace`, baseplate included, so shoot it with `--focus` on what you built (`--focus Workspace.Map.Harbor`), or everything else is specks on a huge floor.
 - `--focus Harbor.Crane`: frame only what is drawn at or under that dot path (from the file's root; in a place `Workspace.Map.Harbor`). Nothing drawn there is exit 1. `--hide <path>` (repeatable) leaves a subtree out of the picture and the bounds; a path that matches nothing is a warning.
 - `--adapter`: `auto` (default; the GPU, else the software adapter), `hardware`, `software` (Windows' WARP: slower on big scenes, uses no VRAM; use it when VRAM is short). Also `GATE_VIEW_ADAPTER`; the flag wins.
+- `--assets`: `cache` (default: no network), `fetch` (downloads what the cache lacks with gate's sign-in, then draws; it waits at most 2 minutes, and what hadn't come by then is `offline`), `off` (neither). Not signed in: a warning, and the picture is made from the cache. With `GATE_VIEW_TIMEOUT_SECS` under 180 a sign-in that ran out isn't renewed, which says so too: any `gate` command that signs in renews it.
 
-**Read `approximated` before you trust the picture.** This gate-view loads no assets, with `--assets fetch` neither: MeshParts and unions are always drawn as their bounding boxes (`meshAsBox`, `unionAsBox`), trusses as solid boxes, and materials and textures aren't drawn. A model made of MeshParts is a set of boxes of the right size in the right places: check layout, size and placement from it, and looks with Studio MCP's `screen_capture` of your copy. Not drawn at all: anything with `Transparency` 1, terrain, and everything that isn't a part (scripts, attachments, GUIs, effects).
+**Read `approximated` before you trust the picture.** Meshes, decals and textures live on Roblox: a shot draws those in the cache (`~/.gate/assets`) and asks nobody for the rest, so **for a model with MeshParts pass `--assets fetch` once**; after that the cache has them. What is still missing stays a box of its `Size` (`meshAsBox`, in the right place unless the mesh isn't centred on its part) or a plain face, with the asset's id and the `reason`. Materials and `SurfaceAppearance` aren't drawn: check those looks with Studio MCP's `screen_capture` of your copy. Unions, trusses and parts with a `SpecialMesh`, `BlockMesh` or `CylinderMesh` are drawn as Studio draws them, from the file alone (old unions from their asset); not compared with Studio: the colours of a union with `UsePartColor` off, and which way a truss's diagonals run. Not drawn at all: anything with `Transparency` 1 (its decals are), a part whose `SpecialMesh` is a Prism, Pyramid, ParallelRamp or RightAngleRamp (Studio shows nothing either), terrain, and everything that isn't a part (scripts, attachments, GUIs, effects).
 
 ### `gate view --json`
 
@@ -631,9 +632,10 @@ gate view --copy Workspace.Harbor.Crane --shots out --json
              "camera": {"pos": [41.2, 30.5, -38.0], "look": [0.0, 4.0, 0.0], "fov": 70.0}}],
   "bounds": {"min": [-20.0, 0.0, -14.0], "max": [20.0, 8.0, 14.0], "size": [40.0, 8.0, 28.0]},
   "counts": {"instances": 812, "parts": 640, "drawn": 601, "approximated": 39, "notDrawn": 172},
-  "approximated": [{"path": "Harbor.Crane.Hook", "class": "MeshPart", "why": "meshAsBox", "detail": "drawn as its bounding box: meshes aren't loaded yet"}],
-  "approximatedTotals": {"meshAsBox": 31, "unionAsBox": 8},
+  "approximated": [{"path": "Harbor.Crane.Hook", "class": "MeshPart", "why": "meshAsBox", "detail": "...", "asset": 1234567, "reason": "noAccess"}],
+  "approximatedTotals": {"meshAsBox": 31, "decalMissing": 8},
   "notDrawnTotals": {"Model": 42, "Script": 40, "Attachment": 90},
+  "assets": {"drawn": 12, "fetched": 3, "missing": {"noAccess": [1234567]}, "missingTotals": {"noAccess": 1}},
   "adapter": {"name": "NVIDIA GeForce RTX 5080", "backend": "dx12", "software": false},
   "warnings": [],
   "exitCode": 0
@@ -642,8 +644,9 @@ gate view --copy Workspace.Harbor.Crane --shots out --json
 
 - `shots[].path`: where the PNG was written (`<dir>/<view>.png`, joined with the platform's separator, so `out\iso.png` in JSON on Windows; or `--shot`'s path as given). `view`: the view's name, or null for an explicit `--camera`.
 - `bounds`: of everything drawn, in studs, world space (null when nothing is drawn).
-- `counts`: `drawn + approximated + notDrawn == instances`. `parts` are the parts in scope, drawn or not (a hidden or fully transparent part counts in `parts` and `notDrawn`).
-- `approximated`: at most 50 entries; `approximatedTotals` counts all of them by `why`: `meshAsBox`, `unionAsBox`, `materialApprox` (a truss as a box), `unsupportedShape` (a part class or shape drawn as a block), `specialMeshApprox` (a `SpecialMesh`, `BlockMesh`, `CylinderMesh` or `FileMesh` child isn't applied: the part's own shape is drawn at its `Size`), `decalMissing` / `textureMissing` (a `Decal` / `Texture` child isn't drawn; `detail` names the face); one entry per part, the first that applies in that order (class, mesh child, decal, texture). A `NegateOperation` is `unionAsBox`, drawn see-through as Studio shows it; later phases add `terrainSkipped`.
+- `counts`: `drawn + approximated + notDrawn == instances`. `parts` are the parts in scope, drawn or not (a hidden or fully transparent part, or one Studio draws as nothing, counts in `parts` and `notDrawn`; a transparent one whose decal is missing, in `approximated`).
+- `approximated`: at most 50 entries; `approximatedTotals` counts all of them by `why`: `meshAsBox` (a MeshPart whose mesh isn't at hand), `unionAsBox` (a union whose mesh isn't in the file or the cache, can't be read, or is past the limit on triangles: `detail` says which), `materialApprox` (a truss of a `Size` Studio doesn't make, as a box; a `SurfaceAppearance` not drawn), `unsupportedShape` (a part class or shape drawn as a block), `specialMeshApprox` (a `SpecialMesh` of type FileMesh whose mesh isn't at hand, or a mesh child on a union or a truss, isn't applied: the part's own shape is drawn at its `Size`; or its `Scale` is negative and drawn as positive), `decalMissing` / `textureMissing` (a `Decal` / `Texture` child, or a mesh's own image, isn't drawn; `detail` names the face and says why; on a MeshPart, union or FileMesh no decal is); one entry per part, the first that applies in that order (class, mesh child, decal, texture). A `NegateOperation` is drawn see-through, as Studio shows it; later phases add `terrainSkipped`.
+- `asset`, `reason` (on an entry that lacks an asset) and `assets`: `drawn` (read for this picture) and `fetched` (this run) count assets, `missing` lists ids by reason (`missingTotals` counts them): `notCached` (not downloaded yet: `--assets fetch`), `noAccess` (the signed-in account may not read it), `notFound` (no such asset; with no id, a file of Studio's own, one never saved to Roblox, or an address gate doesn't know), `offline` (Roblox didn't answer, or not in time: try again), `unreadable` (a file gate can't read). `noAccess` and `notFound` are believed for 6 hours before they are asked again.
 - `notDrawnTotals`: instances not drawn, by class.
 - `focus` (with `--focus`): `{path, bounds}` of what was framed.
 - `warnings`: properties the file holds that the decoder couldn't read (skipped, the file still loads), `--hide` paths that matched nothing, and `associationStale: ...` when the double-click association points at a gate-view that is gone or another copy (on a Mac: that the installed app is gone or another version; re-run `gate view --register`; the person's call).

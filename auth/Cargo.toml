@@ -1,0 +1,22 @@
+[package]
+name = "gate-auth"
+version = "1.8.0"
+edition = "2021"
+description = "gate's stored Roblox sign-in: read, renewed and kept the same way by gate and gate-view"
+license = "MIT"
+publish = false
+
+# What gate and gate-view both need of a sign-in. The browser sign-in itself (`gate login`)
+# stays in gate, so the viewer carries no listener. The crates are gate's own, same versions.
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
+base64 = "0.22"
+getrandom = "0.2"
+
+# The token endpoint the tests talk to (127.0.0.1).
+[dev-dependencies]
+tiny_http = "0.12"
