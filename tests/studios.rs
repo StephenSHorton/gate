@@ -912,7 +912,7 @@ fn a_boot_timeout_retries_the_boot_once() {
     assert_eq!(s["state"], "booting", "{s}");
     assert_ne!(s["pid"].as_u64(), Some(first_pid), "{s}");
     assert_eq!(st.hold("slow"), gate::studios::Hold::Booting);
-    assert!(s["lastKill"].as_str().unwrap().starts_with("boot timeout:") && s["lastKill"].as_str().unwrap().contains("started Studio once more"), "{s}");
+    assert!(s["lastKill"].as_str().unwrap().starts_with("boot timeout:") && s["lastKill"].as_str().unwrap().contains("started Studio once more after this boot timeout: start 2"), "{s}");
     assert!(s["lastKill"].as_str().unwrap().contains(&home.join("recovery-moved").display().to_string()), "where the first Studio's auto-recovery files are: {s}");
     let second = Watch::new(s["pid"].as_u64().unwrap() as u32);
     assert!(st.copy_began("slow"));
@@ -940,10 +940,16 @@ fn a_boot_timeout_retries_the_boot_once() {
     let k = d["lastKill"].as_str().unwrap();
     // the log written before the retry started still reaches the message
     assert!(k.contains("boot timeout") && k.contains("twice") && k.contains("sign-in dialog is up"), "{k}");
+    assert!(!k.contains("three times"), "a copy started from the normal folder gets the one retry: {k}");
 
     let (events, _) = st.events.since(0);
     let texts: Vec<&str> = events.iter().map(|e| e.text.as_str()).collect();
-    for part in ["copy slow: boot timeout after 0.6 s; starting it once more", "copy slow: Studio starting again (boot retry)", "copy dead: boot timeout after 0.6 s; starting it once more"] {
+    // no own Studio folder in this serve: the one retry, said plainly which start it is
+    for part in [
+        "copy slow: boot timeout after 0.6 s (start 1); starting it once more (start 2)",
+        "copy slow: Studio starting again (boot retry, start 2, from Studio's normal folder, not muted)",
+        "copy dead: boot timeout after 0.6 s (start 1); starting it once more (start 2)",
+    ] {
         assert!(texts.iter().any(|t| t.contains(part)), "no event {part:?} in {texts:#?}");
     }
     assert_eq!(texts.iter().filter(|t| t.contains("copy dead: boot timeout after")).count(), 1, "{texts:#?}");
@@ -1751,16 +1757,18 @@ fn copies_start_from_gates_own_studio_folder_and_only_their_sessions_are_muted()
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
-/// A Studio that doesn't boot from gate's own Studio folder boots again from the normal one,
-/// unmuted and saying so. Once is a slow boot: the next start tries gate's folder again. Twice
-/// in a row, later starts of that Studio go the normal way too. Never a mute on the normal path.
+/// A Studio that doesn't boot from gate's own Studio folder is started there once more, still
+/// muted; only when that retry times out too does it start a third time from the normal folder,
+/// unmuted and saying so. Once is taken as a slow boot: the next start tries gate's folder again.
+/// Twice in a row, later starts of that Studio go the normal way too. Never a mute on the normal
+/// path, and a third start that doesn't boot either is the end.
 #[cfg(windows)]
 #[test]
 fn a_studio_that_wont_boot_from_gates_folder_starts_unmuted_from_the_normal_one() {
     let home = tmp("own-fallback").join(".gate");
     let exe = fake_version(home.parent().unwrap());
     let c = Copies::new(&home);
-    for id in ["a", "b", "c"] {
+    for id in ["a", "b", "c", "z"] {
         register(&c, id, None);
     }
     let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
@@ -1773,33 +1781,57 @@ fn a_studio_that_wont_boot_from_gates_folder_starts_unmuted_from_the_normal_one(
     let st = Studios::new(Copies::new(&home), cfg);
     let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
     let normal = |pid: u32| gate::studio_dir::inside(Path::new(&gate::runner::image_path(pid, false).unwrap()), exe.parent().unwrap());
-    // starts `id` from gate's folder, lets it time out, and checks the retry runs unmuted from
-    // the normal folder, untouched by the mute; then its plugin begins there
+    // lets the Studio held for `id` time out; returns the next one's state
+    let timeout = |id: &str| {
+        let w = Watch::new(state(id)["pid"].as_u64().unwrap() as u32);
+        std::thread::sleep(Duration::from_millis(700));
+        st.tick();
+        assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())));
+        state(id)
+    };
+    // starts `id` from gate's folder, lets it time out twice there (the retry is muted from gate's
+    // folder too), then checks the third start runs unmuted from the normal folder, untouched by
+    // the mute; then its plugin begins there
     let time_out = |id: &str| {
         let (code, v) = st.up(id);
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["sound"], "pending", "{v}");
         let first = v["pid"].as_u64().unwrap() as u32;
         assert!(!normal(first), "{id} starts from gate's own folder");
-        let w = Watch::new(first);
-        std::thread::sleep(Duration::from_millis(700));
-        st.tick();
-        assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())));
-        let s = state(id);
+        let s = timeout(id);
+        assert_eq!(s["state"], "booting", "{s}");
+        assert_eq!(s["sound"], "pending", "the first retry stays in gate's folder, muted: {s}");
+        let second = s["pid"].as_u64().unwrap() as u32;
+        assert_ne!(second, first);
+        assert!(!normal(second), "{id}'s retry starts from gate's own folder");
+        assert!(s["lastKill"].as_str().unwrap().contains("start 2, from gate's own Studio folder, muted"), "{s}");
+        let mut mixer = FakeMixer { list: vec![session_of(0, second)], ..FakeMixer::default() };
+        st.mute_pass(Ok(&mut mixer), false);
+        assert_eq!(mixer.muted, [second], "the retry is muted");
+        let s = timeout(id);
         assert_eq!(s["state"], "booting", "{s}");
         assert_eq!(s["sound"], "notMuted", "{s}");
         assert!(s["soundNote"].as_str().unwrap().contains("normal folder"), "{s}");
-        let retry = s["pid"].as_u64().unwrap() as u32;
-        assert!(normal(retry));
-        let mut mixer = FakeMixer { list: vec![session_of(0, retry)], ..FakeMixer::default() };
+        assert!(s["lastKill"].as_str().unwrap().contains("start 3, from Studio's normal folder, not muted"), "{s}");
+        let third = s["pid"].as_u64().unwrap() as u32;
+        assert!(normal(third));
+        let mut mixer = FakeMixer { list: vec![session_of(0, third)], ..FakeMixer::default() };
         st.mute_pass(Ok(&mut mixer), false);
         assert!(mixer.muted.is_empty());
-        assert!(st.copy_began(id));
+        third
     };
-    // once: a slow first boot, say; the next start still tries gate's folder
+    // never boots at all: three starts, then down for good, and no miss counted
+    time_out("z");
+    let z = timeout("z");
+    assert_eq!(z["state"], "down", "no fourth start: {z}");
+    let k = z["lastKill"].as_str().unwrap();
+    assert!(k.contains("three times (twice from gate's own Studio folder, muted, then once from Studio's normal folder, not muted)"), "{k}");
+    // once: the next start still tries gate's folder
     time_out("a");
+    assert!(st.copy_began("a"));
     // twice in a row: later starts of this Studio go the normal way, unmuted
     time_out("b");
+    assert!(st.copy_began("b"));
     let (code, v) = st.up("c");
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["sound"], "notMuted", "{v}");
@@ -1807,8 +1839,82 @@ fn a_studio_that_wont_boot_from_gates_folder_starts_unmuted_from_the_normal_one(
     assert!(normal(v["pid"].as_u64().unwrap() as u32));
     let (events, _) = st.events.since(0);
     let texts: Vec<&str> = events.iter().map(|e| e.text.as_str()).collect();
+    for part in [
+        "copy a: boot timeout after 0.6 s (start 1, from gate's own Studio folder, muted); starting it once more, from gate's own Studio folder again, so it stays muted (start 2)",
+        "copy a: Studio starting again (boot retry, start 2, from gate's own Studio folder, muted)",
+        "copy a: boot timeout after 0.6 s (start 2, from gate's own Studio folder, muted); starting it a third time, from Studio's normal folder, not muted",
+        "copy a: Studio starting again (boot retry, start 3, from Studio's normal folder, not muted)",
+    ] {
+        assert!(texts.iter().any(|t| t.contains(part)), "no event {part:?} in {texts:#?}");
+    }
     assert!(texts.iter().any(|t| t.contains("copy a:") && t.contains("tries gate's own folder again")), "{texts:#?}");
     assert!(texts.iter().any(|t| t.contains("copy b:") && t.contains("until gate serve restarts")), "{texts:#?}");
+    assert!(!texts.iter().any(|t| t.contains("copy z:") && t.contains("own folder again")), "a copy that never booted is no miss: {texts:#?}");
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// A slow first boot from gate's own Studio folder (the first start of a newly updated Studio,
+/// say) is retried from gate's folder, so the copy boots muted: no start from the normal folder,
+/// no miss counted, and nothing says it isn't muted.
+#[cfg(windows)]
+#[test]
+fn a_slow_first_boot_from_gates_folder_retries_muted_and_boots_muted() {
+    let home = tmp("own-slow").join(".gate");
+    let exe = fake_version(home.parent().unwrap());
+    let c = Copies::new(&home);
+    register(&c, "lag", None);
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(exe.clone());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.boot_timeout = Duration::from_millis(600);
+    cfg.log_dir = Some(home.join("logs"));
+    cfg.studio_root = Some(gate::studio_dir::root(&home));
+    let st = Studios::new(Copies::new(&home), cfg);
+    let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+    let normal = |pid: u32| gate::studio_dir::inside(Path::new(&gate::runner::image_path(pid, false).unwrap()), exe.parent().unwrap());
+
+    let (code, v) = st.up("lag");
+    assert_eq!(code, 200, "{v}");
+    let first = v["pid"].as_u64().unwrap() as u32;
+    assert!(!normal(first));
+    let w = Watch::new(first);
+    std::thread::sleep(Duration::from_millis(700));
+    st.tick();
+    assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the first Studio wasn't killed");
+    let s = state("lag");
+    assert_eq!(s["state"], "booting", "{s}");
+    assert_eq!(s["sound"], "pending", "{s}");
+    assert!(!s["soundNote"].as_str().unwrap_or("").contains("normal folder"), "{s}");
+    let retry = s["pid"].as_u64().unwrap() as u32;
+    assert_ne!(retry, first);
+    assert!(!normal(retry), "the retry starts from gate's own folder");
+    assert!(s["lastKill"].as_str().unwrap().contains("(start 1, from gate's own Studio folder, muted)"), "{s}");
+    assert!(s["lastKill"].as_str().unwrap().contains("start 2, from gate's own Studio folder, muted"), "{s}");
+    let mut mixer = FakeMixer { list: vec![session_of(0, retry)], ..FakeMixer::default() };
+    st.mute_pass(Ok(&mut mixer), false);
+    assert_eq!(mixer.muted, [retry]);
+    // the retry boots
+    assert!(st.copy_began("lag"));
+    let s = state("lag");
+    assert_eq!(s["state"], "up", "{s}");
+    assert_eq!(s["sound"], "muted", "{s}");
+    let rw = Watch::new(retry);
+    std::thread::sleep(Duration::from_millis(700));
+    st.tick();
+    assert!(!rw.exited_within(Duration::from_millis(100)), "an up copy was killed");
+    let (events, _) = st.events.since(0);
+    let texts: Vec<&str> = events.iter().map(|e| e.text.as_str()).collect();
+    assert!(texts.iter().any(|t| t.contains("copy lag: Studio starting again (boot retry, start 2, from gate's own Studio folder, muted)")), "{texts:#?}");
+    assert!(!texts.iter().any(|t| t.contains("normal folder")), "{texts:#?}");
+    // the next start still goes to gate's folder: no miss was counted
+    st.down("lag");
+    let (code, v) = st.up("lag");
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["sound"], "pending", "{v}");
+    assert!(!normal(v["pid"].as_u64().unwrap() as u32));
     st.stop_all();
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
