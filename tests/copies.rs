@@ -100,6 +100,8 @@ fn gate(home: &Path, cwd: &Path, args: &[&str]) -> (i32, Value) {
         .env("HOME", home)
         .env_remove("ROBLOX_API_KEY")
         .env("GATE_STUDIO_EXE", fake_studio())
+        // never Studio's own folder
+        .env("GATE_AUTOSAVES_DIR", home.join("AutoSaves"))
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -340,5 +342,51 @@ fn prune_removes_stale_copies_only() {
     // nothing left to prune
     let (code, v) = gate(&home, &home, &["copy", "prune", "--json"]);
     assert_eq!((code, v["removed"].as_array().unwrap().len()), (0, 0), "{v}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `gate copy rm` and `gate copy prune` move the copy's auto-recovery files, and nothing else in
+/// that folder, to `~/.gate/recovery-moved`; a file that stays never fails them.
+#[test]
+fn rm_and_prune_move_the_copys_auto_recovery_files() {
+    let home = tmp("recovery");
+    let c = Copies::new(&home.join(".gate"));
+    let saves = home.join("AutoSaves");
+    std::fs::create_dir_all(&saves).unwrap();
+    let base = base_of(&c, 5, &fixture());
+    // ids of this run alone: the Studios of the whole computer are asked
+    let id = format!("rm{}", std::process::id());
+    let ids = [id.clone(), format!("{id}-2"), format!("{id}-3")];
+    let gone_wt = home.join("wt-gone");
+    std::fs::create_dir_all(&gone_wt).unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        let wt = if i == 1 { &gone_wt } else { &home };
+        let req = NewCopy { id: Some(id.clone()), default_id: "x".into(), place: 5, worktree: Some(wt.clone()), commit: None, project: None };
+        let e = c.create(&req, &base).unwrap();
+        std::fs::copy(&e.file, saves.join(format!("gate-{id}_AutoRecovery_0.rbxl"))).unwrap();
+    }
+    std::fs::remove_dir_all(&gone_wt).unwrap();
+    // cut off by a kill, and the copy's lock isn't one gate can read: it moves all the same
+    let cut_off = format!("gate-{id}_AutoRecovery_1.rbxl");
+    std::fs::write(saves.join(&cut_off), b"<roblox!cut").unwrap();
+    std::fs::write(c.get(&id).unwrap().unwrap().lock_file(), b"4\nRobloxStudioBeta\nSOME-OTHER-PC-0\n\n").unwrap();
+    let persons = saves.join(format!("gate-{id}_AutoRecovery_9.rbxl"));
+    std::fs::write(&persons, fixture()).unwrap(); // no copy's mark in it
+    let there = || ids.iter().map(|id| saves.join(format!("gate-{id}_AutoRecovery_0.rbxl")).exists()).collect::<Vec<_>>();
+
+    let (code, v) = gate(&home, &home, &["copy", "rm", &id, "--json"]);
+    assert_eq!((code, &v["removed"]), (0, &Value::Bool(true)), "{v}");
+    assert_eq!(there(), [false, true, true]);
+    let to = PathBuf::from(v["recoveryMoved"].as_str().unwrap());
+    assert_eq!(to.parent().unwrap(), home.join(".gate").join("recovery-moved"));
+    assert_eq!(std::fs::read(to.join(&cut_off)).unwrap(), b"<roblox!cut");
+    assert!(to.join(format!("gate-{id}_AutoRecovery_0.rbxl")).exists() && !saves.join(&cut_off).exists());
+    assert!(v["recoveryKept"].as_str().unwrap().contains("_AutoRecovery_9.rbxl"), "{v}");
+    let (code, v) = gate(&home, &home, &["copy", "prune", "--json"]);
+    assert_eq!((code, &v["removed"]), (0, &serde_json::json!([ids[1]])), "{v}");
+    assert_eq!(there(), [false, false, true]);
+    assert!(persons.exists());
+    let moved = std::fs::read_dir(to.parent().unwrap()).unwrap().any(|d| d.unwrap().path().join(format!("gate-{}_AutoRecovery_0.rbxl", ids[1])).exists());
+    assert!(moved, "prune moves them too");
     let _ = std::fs::remove_dir_all(&home);
 }

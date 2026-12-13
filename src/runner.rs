@@ -1408,7 +1408,9 @@ mod win {
             .map_err(|e| format!("list processes: {e}"))?;
         let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut out = vec![];
-        let mut more = unsafe { Process32FirstW(snap.0, &mut entry) }.is_ok();
+        // There is always a first process: an error here isn't an empty list.
+        unsafe { Process32FirstW(snap.0, &mut entry) }.map_err(|e| format!("list processes: {e}"))?;
+        let mut more = true;
         while more {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);

@@ -54,6 +54,7 @@
 //! the person's.
 
 use crate::copies::{copy_json, CopyEntry, CopyState, Copies};
+use crate::recovery::Cleared;
 use crate::runner::{self, Budget, Handoff, LaunchOptions, Measured, Orphan, Room, Running, Stop, StudioJob};
 use crate::settings_guard::SettingsGuard;
 use serde::{Deserialize, Serialize};
@@ -915,7 +916,8 @@ impl Studios {
     /// close Studio, S3). The file stays.
     pub fn down(&self, id: &str) -> Reply {
         let stopped = self.stop(&mut self.inner(), id, None);
-        (200, json!({"id": id, "stopped": stopped}))
+        let moved = stopped.as_ref().and_then(|c| c.to.as_deref()).map(crate::copies::display_path);
+        (200, json!({"id": id, "stopped": stopped.is_some(), "recoveryMoved": moved}))
     }
 
     /// `gate copy refresh <id>`: rewrites copy `id` from the cached base `sha256` (the newer
@@ -1017,9 +1019,10 @@ impl Studios {
         (200, v)
     }
 
-    /// Kills and forgets one held Studio; true if there was one.
-    fn stop(&self, inner: &mut Inner, id: &str, why: Option<&str>) -> bool {
-        let Some(mut h) = inner.held.remove(id) else { return false };
+    /// Kills and forgets one held Studio: what became of its auto-recovery files, or None when there
+    /// was no Studio. `why` (None: someone asked) goes into `lastKill`, with where those files are.
+    fn stop(&self, inner: &mut Inner, id: &str, why: Option<&str>) -> Option<Cleared> {
+        let mut h = inner.held.remove(id)?;
         self.warn_shown(id, &mut h);
         // Exit times of Studios that closed by themselves: this one if it already had, and any
         // other held one found dead too (reaped next), so the guard judges a write against all
@@ -1035,31 +1038,73 @@ impl Studios {
         if by_itself {
             exits.push(h.job.exit_time().unwrap_or_else(SystemTime::now));
         }
+        let dead = !h.job.is_alive();
         #[cfg(target_os = "macos")]
-        let (dead, key) = (!h.job.is_alive(), h.job.key().to_string());
+        let key = h.job.key().to_string();
         // Closes the job handle (the stub off Windows has nothing to close).
         #[cfg_attr(not(windows), allow(dropping_copy_types, clippy::drop_non_drop))]
         drop(h);
         // A killed Studio leaves its lock file behind: it would block `copy rm` and the next `up`.
+        // Never the lock of a Studio that runs: the person may have opened the file since.
+        let file = self.copies.file(id);
         #[cfg(not(target_os = "macos"))]
-        let _ = std::fs::remove_file(crate::copies::lock_file(&self.copies.file(id)));
+        let lock_doubt = {
+            use crate::copies::LockState;
+            let state = crate::copies::lock_after(&file, &self.exe_name());
+            if !matches!(state, LockState::Held(_)) {
+                let _ = std::fs::remove_file(crate::copies::lock_file(&file));
+            }
+            match state {
+                LockState::Absent | LockState::Stale(_) => None,
+                LockState::Held(why) | LockState::Unsure(why) => Some(format!("its lock: {why}")),
+            }
+        };
         #[cfg(target_os = "macos")]
-        if dead {
-            gate_mac::file_lock::clear(&runner::record_dir(&self.copies.home), Some(&key), &self.copies.file(id));
+        let lock_doubt = (dead && !gate_mac::file_lock::clear(&runner::record_dir(&self.copies.home), Some(&key), &file))
+            .then(|| "something still has its file or lock".to_string());
+        let doubt = if dead { lock_doubt } else { Some("its Studio didn't end".to_string()) };
+        let cleared = self.clear_recovery(id, doubt);
+        let said = cleared.said();
+        let note = |sep: &str| said.as_ref().map(|s| format!("{sep}{s}")).unwrap_or_default();
+        if said.is_some() {
+            eprintln!("gate: {}{}", noun(id), note(": "));
         }
         match why {
             Some(w) => {
-                inner.last_kill.insert(id.to_string(), w.to_string());
-                self.events.warn(format!("{}: Studio stopped: {}", noun(id), first_line(w)));
+                inner.last_kill.insert(id.to_string(), format!("{w}{}", note("\n")));
+                self.events.warn(format!("{}: Studio stopped: {}{}", noun(id), first_line(w), note("; ")));
             }
-            None => self.events.info(format!("{}: Studio stopped", noun(id))),
+            None => self.events.info(format!("{}: Studio stopped{}", noun(id), note("; "))),
         }
         let _ = self.copies.set_state(id, CopyState::Down, None);
         let left = inner.held.len();
         for d in inner.guard.copy_exited(id, &exits, left) {
             eprintln!("gate: copy {id}'s Studio exited: Studio setting file {} {}", d["file"].as_str().unwrap_or("?"), d["action"].as_str().unwrap_or("?"));
         }
-        true
+        Some(cleared)
+    }
+
+    /// Moves the auto-recovery files copy `id`'s Studio left to `~/.gate/recovery-moved`, now that
+    /// it has ended (`crate::recovery::clear`).
+    fn clear_recovery(&self, id: &str, doubt: Option<String>) -> Cleared {
+        let Some(dir) = &self.copies.autosaves else { return Cleared::default() };
+        let cleared = crate::recovery::clear(dir, &self.copies.home, id, doubt, Some(&self.exe_name()), crate::auth::now());
+        self.say_pruned(cleared.pruned);
+        cleared
+    }
+
+    /// Serve start: deletes the moved auto-recovery files past their limits
+    /// (`crate::recovery::prune`).
+    pub fn prune_recovery(&self) {
+        if self.copies.autosaves.is_some() {
+            self.say_pruned(crate::recovery::prune(&self.copies.home, Some(&self.exe_name()), crate::auth::now()));
+        }
+    }
+
+    fn say_pruned(&self, n: usize) {
+        if n > 0 {
+            self.events.info(format!("deleted {n} old auto-recovery files from ~/.gate/recovery-moved"));
+        }
     }
 
     /// Forgets Studios that died: closed, crashed or killed from outside, or ended by gate's own
@@ -1284,6 +1329,7 @@ impl Studios {
                 if !retry {
                     continue;
                 }
+                let why = inner.last_kill.get(&id).cloned().unwrap_or(why); // with where the recovery files are
                 let entry = match self.copies.get(&id) {
                     Ok(Some(e)) => e,
                     _ => continue, // removed meanwhile: nothing to start

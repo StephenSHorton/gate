@@ -295,8 +295,9 @@ enum Cmd {
     },
     /// Is this computer ready for gate? Checks Studio, Studio's sign-in (its newest log), the Gate
     /// plugin, gate's sign-in or API key (present or not: no value is read or shown), the
-    /// hidden-Studio budget and free RAM, the serve, and the other plugins in Studio's Plugins
-    /// folder. Changes nothing without --fix. Exit 1 when a check failed; warnings don't fail it.
+    /// hidden-Studio budget and free RAM, the serve, the other plugins in Studio's Plugins
+    /// folder, and auto-recovery files ended copies left. Changes nothing without --fix. Exit 1
+    /// when a check failed; warnings don't fail it.
     #[command(after_help = DOCTOR_EXIT_CODES)]
     Doctor {
         /// Print one JSON object on stdout instead of text.
@@ -304,8 +305,9 @@ enum Cmd {
         json: bool,
         /// First move the plugins in the way (Rojo's, JestRobloxRunner) out of Studio's Plugins
         /// folder into ~/.gate/plugins-moved/<time>/ (never deleted; prints how to move each
-        /// back), and install the Gate plugin when it is missing or stale (never over a newer
-        /// gate's). Then check.
+        /// back), install the Gate plugin when it is missing or stale (never over a newer
+        /// gate's), and move the auto-recovery files ended copies left in Studio's AutoSaves folder
+        /// into ~/.gate/recovery-moved/<time>/ (kept 14 days there). Then check.
         #[arg(long)]
         fix: bool,
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
@@ -1089,7 +1091,8 @@ fn main() {
         Cmd::Doctor { json, port, fix } => {
             let home = gate_home(json);
             let plugins = gate::doctor::doctor_plugins_dir(gate::plugins_dir());
-            let (code, out) = gate::doctor::run(&plugins, &home, gate::auth::now(), fix, json, || gate::doctor::gather(&home, port));
+            let autosaves = gate::doctor::AutoSaves::here(&home);
+            let (code, out) = gate::doctor::run(&plugins, &autosaves, &home, gate::auth::now(), fix, json, || gate::doctor::gather(&home, port));
             print!("{out}");
             std::process::exit(code);
         }
@@ -3374,11 +3377,19 @@ fn copy_list(json_mode: bool, port: u16) {
     }
 }
 
+/// Where a stopped or removed copy's auto-recovery files are now.
+fn recovery_line(to: &str) -> String {
+    format!("Studio's auto-recovery files of it are in {to} (gate deletes them after {} days).", gate::recovery::KEEP_DAYS)
+}
+
 fn copy_rm(id: &str, json_mode: bool, port: u16) {
     // A Studio gate started holds the file: stop it through serve first. No serve means none runs.
-    let mut stopped = false;
+    let (mut stopped, mut recovery) = (false, None);
     match http(port, "POST", "/gate/studio/down", Some(json!({"id": id}))) {
-        Ok((200, v)) => stopped = v["stopped"] == true,
+        Ok((200, v)) => {
+            stopped = v["stopped"] == true;
+            recovery = v["recoveryMoved"].as_str().map(String::from);
+        }
         Ok((code, v)) if !old_serve(code, &v) => finish_err(
             json_mode,
             1,
@@ -3387,13 +3398,20 @@ fn copy_rm(id: &str, json_mode: bool, port: u16) {
         _ => {}
     }
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
-    match copies.remove(id) {
-        Ok(c) => {
+    match copies.remove_saying(id) {
+        Ok((c, cleared)) => {
+            let recovery = cleared.to.as_deref().map(display_path).or(recovery);
             if json_mode {
-                println!("{}", json!({"id": c.id, "removed": true, "stoppedStudio": stopped, "file": display_path(&c.file), "exitCode": 0}));
+                println!("{}", json!({"id": c.id, "removed": true, "stoppedStudio": stopped, "file": display_path(&c.file), "recoveryMoved": recovery, "recoveryKept": cleared.kept, "exitCode": 0}));
             } else {
                 let how = if stopped { "Stopped its Studio and removed" } else { "Removed" };
                 println!("{how} copy {} ({}).", c.id, display_path(&copies.dir(&c.id)));
+                if let Some(to) = recovery {
+                    println!("  {}", recovery_line(&to));
+                }
+                if let Some(kept) = cleared.kept {
+                    println!("  Its auto-recovery files stay in {kept}");
+                }
             }
         }
         Err(e) => finish_err(json_mode, 1, e),
@@ -3617,6 +3635,7 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
     for id in gate::testrun::remove_stale(&st.copies) {
         println!("  removed test place {id} an earlier gate serve left");
     }
+    st.prune_recovery();
     (Ok(Arc::new(st)), Some(owner))
 }
 
@@ -3680,6 +3699,9 @@ fn studio_down(id: &str, json_mode: bool, port: u16) {
                 println!("{v}");
             } else if v["stopped"] == true {
                 println!("Stopped copy {id}'s Studio. The copy stays (gate studio up {id} starts it again).");
+                if let Some(to) = v["recoveryMoved"].as_str() {
+                    println!("  {}", recovery_line(to));
+                }
             } else {
                 println!("Copy {id} has no Studio running.");
             }

@@ -306,6 +306,10 @@ pub fn unique_id(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
 pub struct Copies {
     /// `~/.gate`.
     pub home: PathBuf,
+    /// Studio's auto-recovery folder, from which an ended or removed copy's files are moved
+    /// (`crate::recovery`). None: off (`Copies::new`, so tests never touch the real one);
+    /// [`Copies::open`] sets it.
+    pub autosaves: Option<PathBuf>,
 }
 
 /// Writes `data` to `path` through a temp file and a rename, so readers see old or new, never half.
@@ -324,12 +328,12 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
 
 impl Copies {
     pub fn new(home: &Path) -> Copies {
-        Copies { home: home.to_path_buf() }
+        Copies { home: home.to_path_buf(), autosaves: None }
     }
 
-    /// The registry under `~/.gate`.
+    /// The registry under `~/.gate`, with Studio's auto-recovery folder.
     pub fn open() -> Result<Copies, String> {
-        crate::auth::gate_dir().map(|h| Copies::new(&h)).ok_or_else(|| "can't find your home folder (USERPROFILE/HOME isn't set)".to_string())
+        crate::auth::gate_dir().map(|h| Copies { autosaves: crate::recovery::autosaves_here(&h), ..Copies::new(&h) }).ok_or_else(|| "can't find your home folder (USERPROFILE/HOME isn't set)".to_string())
     }
 
     pub fn registry_file(&self) -> PathBuf {
@@ -513,9 +517,14 @@ impl Copies {
         })
     }
 
-    /// Deletes a copy's files and its registry entry. Refused while Studio holds the file
-    /// (`<file>.lock` exists).
+    /// [`Copies::remove_saying`] without what became of the auto-recovery files.
     pub fn remove(&self, id: &str) -> Result<CopyEntry, RemoveError> {
+        self.remove_saying(id).map(|(entry, _)| entry)
+    }
+
+    /// Deletes a copy's files and its registry entry, and moves the auto-recovery files its Studio
+    /// left to `~/.gate/recovery-moved`. Refused while Studio holds the file (`<file>.lock` exists).
+    pub fn remove_saying(&self, id: &str) -> Result<(CopyEntry, crate::recovery::Cleared), RemoveError> {
         let r = self.update(|reg| {
             let Some(entry) = reg.get(id).cloned() else {
                 return Ok(Err(RemoveError::NotFound(format!("no copy {id}. gate copy list shows the copies there are"))));
@@ -559,10 +568,14 @@ impl Copies {
             reg.remove(id);
             Ok(Ok(entry))
         });
-        match r {
-            Ok(inner) => inner,
-            Err(e) => Err(RemoveError::Failed(e)),
-        }
+        let entry = r.map_err(RemoveError::Failed)??;
+        // The copy is gone either way: what stays is in `gate doctor`. A lock gate couldn't read
+        // went with the copy, so it is no reason to leave them: they only move.
+        let cleared = match &self.autosaves {
+            Some(dir) => crate::recovery::clear(dir, &self.home, &entry.id, None, None, crate::auth::now()),
+            None => Default::default(),
+        };
+        Ok((entry, cleared))
     }
 }
 
@@ -923,6 +936,19 @@ pub fn lock_state(home: &Path, file: &Path) -> LockState {
     }
     #[cfg(not(windows))]
     LockState::Unsure("no Studio names the file, and gate checks a lock's process only on Windows".into())
+}
+
+/// What the lock of `file` says about other Studios, once the copy's own Studio (a program named
+/// `exe`) has ended: that one's lock is [`LockState::Stale`]. Command lines aren't asked.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn lock_after(file: &Path, _exe: &str) -> LockState {
+    let lock = lock_file(file);
+    match std::fs::symlink_metadata(&lock) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LockState::Absent,
+        #[cfg(windows)]
+        Ok(_) => pid_lock_state(&lock, _exe, &crate::runner::computer_names()),
+        _ => LockState::Unsure("gate couldn't read it".into()),
+    }
 }
 
 /// The Windows half of [`lock_state`], after the command-line check: the lock's own pid, for a

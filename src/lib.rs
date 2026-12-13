@@ -25,6 +25,7 @@ pub mod project;
 pub mod props;
 pub mod rbxl;
 pub mod record;
+pub mod recovery;
 pub mod runner;
 pub mod server;
 pub mod settings_guard;
