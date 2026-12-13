@@ -43,12 +43,13 @@ impl Stock<'_> {
 }
 
 /// [`Stock`] as `--assets` asks for it, on this computer's cache, sign-in and network: never
-/// in a test. Without a home folder there is nowhere to keep assets, and it is off.
-pub fn with_stock<T>(assets: Assets, run: impl FnOnce(&Stock) -> T) -> T {
+/// in a test. Without a home folder there is nowhere to keep assets, and it is off. `renew`:
+/// see [`GateSignIn`].
+pub fn with_stock<T>(assets: Assets, renew: bool, run: impl FnOnce(&Stock) -> T) -> T {
     let (Some(dir), true) = (Cache::default_dir(), assets != Assets::Off) else { return run(&Stock::Off) };
     let cache = Cache::new(dir);
     let Some(home) = gate_auth::gate_dir().filter(|_| assets == Assets::Fetch) else { return run(&Stock::Cache(&cache)) };
-    let (http, sign_in, ep) = (Web::default(), GateSignIn { dir: home }, gate_auth::Endpoints::default());
+    let (http, sign_in, ep) = (Web::default(), GateSignIn { dir: home, renew }, gate_auth::Endpoints::default());
     run(&Stock::Fetch(Fetcher { http: &http, sign_in: &sign_in, apis: &ep.apis, cache: &cache }))
 }
 
@@ -67,7 +68,7 @@ impl Loader {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         std::thread::spawn(move || {
-            with_stock(assets, |stock| {
+            with_stock(assets, true, |stock| {
                 stream(stock, &dom, kind, &stopped, Duration::from_millis(1500), &mut |s| {
                     if send.send(s).is_ok() {
                         wake();

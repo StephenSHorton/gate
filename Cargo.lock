@@ -1048,6 +1048,7 @@ dependencies = [
 name = "gate-view"
 version = "1.8.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "block2 0.6.2",
  "bytemuck",
@@ -1077,10 +1078,12 @@ dependencies = [
  "rbx_xml",
  "serde",
  "serde_json",
+ "tiny_http",
  "ureq",
  "wgpu",
  "windows-sys 0.61.2",
  "winit",
+ "xml",
  "zstd",
  "zune-jpeg",
 ]

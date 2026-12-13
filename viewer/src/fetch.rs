@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use gate_auth::TokenStore;
+
 use crate::assets::{Library, Missing};
 use crate::cache::{Cache, Facts, LIMIT};
 
@@ -104,27 +106,65 @@ pub fn settle() -> MutexGuard<'static, ()> {
     RENEWING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// gate's stored sign-in, else its API key, exactly as `gate place download` picks them.
-/// Never in a test: it reads the person's credential store.
+/// gate's stored sign-in, else its API key, as `gate place download` picks them, but never
+/// deleted ([`Kept`]). Never in a test: it reads the person's credential store.
 pub struct GateSignIn {
     /// `~/.gate`.
     pub dir: PathBuf,
+    /// Whether one that ran out may be renewed: not when this process may be stopped meanwhile.
+    pub renew: bool,
 }
 
 impl SignIn for GateSignIn {
     fn credential(&self) -> Result<Credential, NoSignIn> {
-        let _one = settle();
         let env = |k: &str| std::env::var(k).ok();
-        let store = gate_auth::SystemStore::new(&self.dir);
-        let auth = gate_auth::Auth::stored(gate_auth::Endpoints::default(), &store, &self.dir, &env);
         let keys = gate_auth::KeyLookup { env: &env, dotenv: Some(self.dir.join(".env")), credential: &gate_auth::read_key_credential };
-        match gate_auth::resolve(&auth, &keys, &|_| ()) {
+        self.from(gate_auth::Endpoints::default(), &gate_auth::SystemStore::new(&self.dir), &keys)
+    }
+}
+
+impl GateSignIn {
+    fn from(&self, ep: gate_auth::Endpoints, store: &dyn TokenStore, keys: &gate_auth::KeyLookup) -> Result<Credential, NoSignIn> {
+        let _one = settle();
+        let store = Kept(store);
+        if !self.renew {
+            if let Ok(Some(t)) = store.load() {
+                if t.expires_at <= gate_auth::now() + 90 {
+                    return Err(NoSignIn { nobody: false, message: "the sign-in needs renewing, and GATE_VIEW_TIMEOUT_SECS leaves too little time for it".into() });
+                }
+            }
+        }
+        let auth = gate_auth::Auth::stored(ep, &store, &self.dir, keys.env);
+        match gate_auth::resolve(&auth, keys, &|_| ()) {
             Ok(c) => {
                 let (name, value) = c.header();
                 Ok(Credential { name: name.into(), value })
             }
             Err(message) => Err(NoSignIn { nobody: message == gate_auth::NO_CREDENTIAL, message }),
         }
+    }
+}
+
+/// The store, minus deleting. Roblox also refuses to renew a sign-in when the client secret is
+/// missing, and a window opened from Explorer doesn't have gate's environment. A viewer never
+/// signs the person out: gate does, when Roblox refuses gate too.
+struct Kept<'a>(&'a dyn TokenStore);
+
+impl TokenStore for Kept<'_> {
+    fn load(&self) -> Result<Option<gate_auth::Tokens>, String> {
+        self.0.load()
+    }
+    fn save(&self, t: &gate_auth::Tokens) -> Result<(), String> {
+        self.0.save(t)
+    }
+    fn delete(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn location(&self) -> String {
+        self.0.location()
+    }
+    fn lock_path(&self) -> Option<PathBuf> {
+        self.0.lock_path()
     }
 }
 
@@ -194,30 +234,26 @@ impl Fetcher<'_> {
                 }
             };
             let shared = Shared { until, credential: Mutex::new(credential), quiet_until: Mutex::new(None) };
-            let (queue, running, changes) = (Mutex::new(wanted.into_iter()), AtomicUsize::new(AT_ONCE), AtomicUsize::new(0));
-            std::thread::scope(|s| {
-                for _ in 0..AT_ONCE {
-                    s.spawn(|| {
-                        loop {
-                            let Some(id) = lock(&queue).next() else { break };
-                            match self.one(id, &shared) {
-                                Ok(here) => {
-                                    lock(&fetched).extend(here.fetched.then_some(id));
-                                    match here.bytes {
-                                        Some(b) => library.put(id, Ok(b)),
-                                        None => library.arrived(id),
-                                    }
-                                }
-                                Err(why) => library.put(id, Err(why)),
-                            }
-                            changes.fetch_add(1, Ordering::Relaxed);
+            let (queue, changes) = (Mutex::new(wanted.into_iter()), AtomicUsize::new(0));
+            let work = || loop {
+                let Some(id) = lock(&queue).next() else { break };
+                match self.one(id, &shared) {
+                    Ok(here) => {
+                        lock(&fetched).extend(here.fetched.then_some(id));
+                        match here.bytes {
+                            Some(b) => library.put(id, Ok(b)),
+                            None => library.arrived(id),
                         }
-                        running.fetch_sub(1, Ordering::Relaxed);
-                    });
+                    }
+                    Err(why) => library.put(id, Err(why)),
                 }
+                changes.fetch_add(1, Ordering::Relaxed);
+            };
+            std::thread::scope(|s| {
+                let workers: Vec<_> = (0..AT_ONCE).map(|_| s.spawn(work)).collect();
                 let Some(every) = every else { return };
                 let (mut last, mut seen, mut pause) = (Instant::now(), 0, every);
-                while running.load(Ordering::Relaxed) > 0 {
+                while workers.iter().any(|w| !w.is_finished()) {
                     std::thread::sleep(Duration::from_millis(50));
                     let now = changes.load(Ordering::Relaxed);
                     if now != seen && last.elapsed() > pause && !until.over() {
@@ -526,6 +562,46 @@ pub(crate) mod tests {
         assert_eq!((lib.picture(7), fake.asked_for("assetId/7")), (Err(Missing::NoAccess), 1));
         assert_eq!(Cache::new(d.clone()).get(7), Err(Missing::NotCached), "not remembered");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Roblox refuses to renew without the client secret. gate signs the person out then; a
+    /// viewer, which may not have gate's environment, keeps the sign-in as it was.
+    #[test]
+    fn fetch_never_drops_the_sign_in_roblox_refuses_to_renew() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr());
+        let ep = gate_auth::Endpoints { oauth: url.clone(), apis: url };
+        let answers = std::thread::spawn(move || {
+            for (status, body) in [(401, r#"{"error":"invalid_client"}"#), (200, r#"{"access_token":"at2","refresh_token":"rt2","expires_in":900}"#)] {
+                server.recv().unwrap().respond(tiny_http::Response::from_string(body).with_status_code(status)).unwrap();
+            }
+        });
+        let dir = temp("kept");
+        let old = gate_auth::Tokens {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: 5,
+            refreshed_at: 1,
+            scope: String::new(),
+            client_id: "c".into(),
+            user_id: None,
+            user_name: None,
+            display_name: None,
+        };
+        let store = gate_auth::MemStore(Mutex::new(Some(old.clone())));
+        let keys = gate_auth::KeyLookup { env: &|_| None, dotenv: None, credential: &|| None };
+        let ask = |renew| GateSignIn { dir: dir.clone(), renew }.from(ep.clone(), &store, &keys);
+        // May be stopped at any moment: nothing is asked.
+        assert!(!ask(false).err().unwrap().nobody);
+        let no = ask(true).err().unwrap();
+        assert!(!no.nobody && !no.message.contains("rt"), "{}", no.message);
+        assert_eq!(store.load().unwrap(), Some(old));
+        assert!(ask(true).is_ok_and(|c| c.value == "Bearer at2"));
+        assert_eq!(store.load().unwrap().unwrap().refresh_token.as_deref(), Some("rt2"));
+        answers.join().unwrap();
+        assert!(ask(false).is_ok(), "still good: no renewing needed");
+        store.delete().unwrap();
+        assert!(ask(true).err().unwrap().nobody && ask(false).err().unwrap().nobody);
     }
 
     #[test]

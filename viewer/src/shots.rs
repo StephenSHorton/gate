@@ -50,7 +50,8 @@ pub struct Written {
 /// `associationStale` warning, which reads the user's registry, and the assets `--assets`
 /// allows, from the user's cache and sign-in (never call this in a test).
 pub fn run_for_cli(args: &Args) -> Result<Value, Failure> {
-    with_stock(args.assets, |stock| run_with(args, crate::assoc::stale_warning(), stock))
+    // Renewing the sign-in can take a minute: not when gate may stop this process in it.
+    with_stock(args.assets, run_limit() >= Duration::from_secs(180), |stock| run_with(args, crate::assoc::stale_warning(), stock))
 }
 
 /// `--shot`, `--shots` or `--info`. Without `--json` prints a short text summary to stdout.
@@ -96,11 +97,16 @@ enum Out {
     Dir(PathBuf),
 }
 
-/// The longest a headless run waits for assets: half of what `gate view` gives the whole run
-/// (`GATE_VIEW_TIMEOUT_SECS`, 300), as the pictures still have to be drawn.
+/// What `gate view` gives the whole run before it stops it, read as it reads it.
+fn run_limit() -> Duration {
+    let secs = std::env::var("GATE_VIEW_TIMEOUT_SECS").ok().and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0);
+    Duration::try_from_secs_f64(secs.unwrap_or(300.0)).unwrap_or(Duration::MAX)
+}
+
+/// The longest a headless run waits for assets: half of it, as the pictures still have to be
+/// drawn.
 fn patience() -> Duration {
-    let all = std::env::var("GATE_VIEW_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
-    Duration::from_secs(all / 2).min(Duration::from_secs(120))
+    (run_limit() / 2).min(Duration::from_secs(120))
 }
 
 /// Reads `file` and builds its scene with the assets in `stock`; the decoded DOM is dropped

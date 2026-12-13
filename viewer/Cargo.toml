@@ -43,9 +43,12 @@ zune-jpeg = "0.5"
 gate-auth = { path = "../auth" }
 ureq = "2"
 flate2 = "1"
-# Both as gate and rbx_binary take them: counts.rs unpacks chunks to check them.
+# counts.rs checks model files before their decoders see them: rbx_binary's and rbx_xml's own
+# crates to unpack chunks and read XML.
 lz4_flex = "0.13"
 zstd = "0.13"
+xml = "1"
+base64 = "0.22"
 blake3 = "1"
 pollster = "1.0.3"
 # DX12 on Windows, Metal on Mac; no gles and no vulkan: the only set that made no window at all (S2).
@@ -79,6 +82,10 @@ objc2-uniform-type-identifiers = { version = "0.3", default-features = false, fe
 [[test]]
 name = "mac_open"
 harness = false
+
+# The token endpoint a test talks to (127.0.0.1).
+[dev-dependencies]
+tiny_http = "0.12"
 
 # Icon and VERSIONINFO ("Gate Viewer" in Open with), Windows only (build.rs).
 [build-dependencies]
