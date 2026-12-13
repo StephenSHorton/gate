@@ -702,8 +702,13 @@ impl App {
         Some((path, nth))
     }
 
+    /// Runs every frame: the class alone (the path is worked out when Run is pressed).
     fn runnable(&mut self) {
-        self.ui.can_run = self.selected_code().is_some();
+        let class = || {
+            let o = self.content.objects.as_ref()?;
+            Some(o.dom.get_by_ref(self.ui.explorer.selected_ref(o)?)?.class)
+        };
+        self.ui.can_run = class().is_some_and(|c| crate::run::runnable(&c));
         self.ui.running = self.running.is_some();
     }
 
@@ -1752,6 +1757,30 @@ mod tests {
         p.st.explorer.go_to(o, scene, o.find("Workspace"));
         println!("select Workspace: {:?}", t.elapsed());
         assert!(p.st.explorer.corners().is_some());
+    }
+
+    /// The Run button looks at the selection's class each frame, cheaply; which of many
+    /// instances with one path is worked out when it is pressed.
+    #[test]
+    fn window_run_button_picks_the_selected_one_of_many_same_paths() {
+        use rbx_dom_weak::InstanceBuilder;
+        let scripts = (0..100_000).map(|_| InstanceBuilder::new("Script").with_name("S"));
+        let dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel").with_child(InstanceBuilder::new("Workspace").with_name("Workspace").with_child(InstanceBuilder::new("Model").with_name("M").with_children(scripts))));
+        let loaded = crate::load::Loaded { dom, format: crate::load::Format::Binary, kind: Kind::Place, warnings: vec![] };
+        let (scene, refs) = crate::scene::scene_with_refs(&loaded, &SceneOptions::default());
+        let objects = Objects::new(loaded, &refs);
+        let last = (objects.len() - 1) as u32;
+        let mut a = App::new(Content { title: String::new(), file_name: "big.rbxl".into(), scene: Some(scene), objects: Some(objects), error: None, select: None, notes: vec![], ran: None }, AdapterPref::Software, None);
+        assert!(!a.ui.can_run);
+        let (o, sc) = (a.content.objects.as_ref().unwrap(), a.content.scene.as_ref().unwrap());
+        a.ui.explorer.go_to(o, sc, Some(last));
+        let t = Instant::now();
+        for _ in 0..100 {
+            a.runnable();
+        }
+        println!("100 frames' checks: {:?}", t.elapsed());
+        assert!(a.ui.can_run);
+        assert_eq!(a.selected_code(), Some(("Workspace.M.S".to_string(), 99_999)));
     }
 
     /// Renders a whole frame (scene pass + egui pass) offscreen on the software adapter:
