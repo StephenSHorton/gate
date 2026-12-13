@@ -26,7 +26,8 @@
 //! removed as the link itself (folders made by an older gate held junctions), and anything else
 //! stays and stops the clean-up of the folders above it. Old version folders go ([`prune`]) only
 //! when no Studio runs from them; a Studio whose program can't be read counts as running from
-//! every folder.
+//! every folder. A `.new-` folder whose maker died half way (no notes yet) is gate's whole: it
+//! goes the same walk, every file and folder in it removed, links as links ([`remove_leftover`]).
 //!
 //! Nothing here writes into Studio's own folder: hard links share the file's data, and gate only
 //! makes and removes links.
@@ -185,8 +186,9 @@ pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
     }
     std::fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
     let tmp = root.join(format!(".new-{version}-{}", std::process::id()));
-    if tmp.exists() {
-        remove(&tmp).map_err(|e| format!("{} is left from an earlier try and couldn't be cleared: {e}", tmp.display()))?;
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        // this process's earlier try (no other build runs here: `BUSY`)
+        remove_leftover(&tmp).map_err(|e| format!("{} is left from an earlier try and couldn't be cleared: {e}", tmp.display()))?;
     }
     std::fs::create_dir(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
     let mut made = Made::default();
@@ -450,10 +452,103 @@ pub fn prune(root: &Path, keep: &Path, running: &Result<Vec<PathBuf>, String>) -
         if norm(&dir) == norm(keep) || !std::fs::symlink_metadata(&dir).is_ok_and(|m| kind(&m) == Kind::Dir) {
             continue;
         }
-        let kept = runs_from(&dir, running).or_else(|| remove(&dir).err());
+        let name = e.file_name().to_string_lossy().into_owned();
+        let kept = match leftover_pid(&name) {
+            // a `.new-` folder of a start that died half way (or this process's earlier try)
+            Some(pid) => match leftover_maker_alive(&dir, pid) {
+                Some(why) => Some(why),
+                None => runs_from(&dir, running).or_else(|| remove_leftover(&dir).err()),
+            },
+            None => runs_from(&dir, running).or_else(|| remove(&dir).err()),
+        };
         out.push(Pruned { removed: kept.is_none(), dir, kept });
     }
     out
+}
+
+/// The pid in a `.new-<version>-<pid>` folder's name (the version has `-` in it too).
+fn leftover_pid(name: &str) -> Option<u32> {
+    name.strip_prefix(".new-")?.rsplit_once('-')?.1.parse().ok()
+}
+
+/// Why the `.new-` folder `dir` of process `pid` may still be being filled, or None when its
+/// maker is gone: this process (the caller holds `BUSY`, so no build of its own runs), a pid no
+/// process has, one that exited, or one reused by a process that started after the folder was
+/// made. Anything gate can't tell keeps the folder.
+fn leftover_maker_alive(dir: &Path, pid: u32) -> Option<String> {
+    if pid == std::process::id() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use crate::runner::PidProbe;
+        match crate::runner::probe_pid(pid) {
+            PidProbe::Gone | PidProbe::Exited => None,
+            PidProbe::Alive { started, .. } => {
+                let made = std::fs::symlink_metadata(dir).and_then(|m| m.created()).ok();
+                match made {
+                    Some(made) if started > made => None, // the pid was reused
+                    _ => Some(format!("process {pid}, which may still be making it, runs")),
+                }
+            }
+            PidProbe::Unknown(why) => Some(format!("can't tell whether process {pid}, which made it, still runs ({why})")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Some(format!("can't tell whether process {pid}, which made it, still runs"))
+    }
+}
+
+/// Takes away a `.new-` folder gate was filling: everything in it is gate's (folders it made,
+/// hard links and copies of Studio's files), notes or not. Walks without following anything: a
+/// reparse point is removed as the link itself, a file is unlinked (a hard link's removal leaves
+/// Studio's file and its bytes), a folder emptied first. Attributes are never changed (a hard
+/// link's are Studio's file's too), so a file that won't go stays and is named.
+fn remove_leftover(dir: &Path) -> Result<(), String> {
+    fn wipe(path: &Path, left: &mut Vec<String>) {
+        let entries = match std::fs::read_dir(path) {
+            Ok(e) => e,
+            Err(e) => return left.push(format!("{} (unreadable: {e})", path.display())),
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            let done = match std::fs::symlink_metadata(&p) {
+                Err(e) => Err(e.to_string()),
+                Ok(m) => match kind(&m) {
+                    Kind::Junction => std::fs::remove_dir(&p).map_err(|e| e.to_string()),
+                    Kind::Other | Kind::File => std::fs::remove_file(&p).map_err(|e| e.to_string()),
+                    Kind::Dir => {
+                        let before = left.len();
+                        wipe(&p, left);
+                        if left.len() == before {
+                            std::fs::remove_dir(&p).map_err(|e| e.to_string())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                },
+            };
+            if let Err(why) = done {
+                left.push(format!("{}: {why}", p.display()));
+            }
+        }
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if kind(&m) == Kind::Dir => {}
+        Ok(m) if kind(&m) == Kind::Junction => return std::fs::remove_dir(dir).map_err(|e| format!("remove {}: {e}", dir.display())),
+        Ok(_) => return std::fs::remove_file(dir).map_err(|e| format!("remove {}: {e}", dir.display())),
+        Err(e) => return Err(format!("read {}: {e}", dir.display())),
+    }
+    let mut left = vec![];
+    wipe(dir, &mut left);
+    if !left.is_empty() {
+        let more = if left.len() > 10 { format!(" and {} more", left.len() - 10) } else { String::new() };
+        left.truncate(10);
+        return Err(format!("{} keeps {}{more}", dir.display(), left.join("; ")));
+    }
+    std::fs::remove_dir(dir).map_err(|e| format!("remove {}: {e}", dir.display()))
 }
 
 /// Why `dir` must stay because a Studio may run from it, or None. `running`: the program paths
@@ -809,6 +904,66 @@ mod tests {
         // with the program gone it is made again
         let again = prepare(&moved.join(&name), &root).unwrap();
         assert!(again.made);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A `.new-` folder a start left when its process died half way (no notes yet) goes with the
+    /// next prune: hard links, copies, folders, a junction as the link only; Studio's files and
+    /// the junction's target keep their bytes. One whose maker still runs stays.
+    #[test]
+    fn a_half_made_folder_of_a_dead_start_is_cleared_and_studios_bytes_stay() {
+        let t = scratch("leftover");
+        let exe = studio(&t, "version-abc");
+        let src = exe.parent().unwrap();
+        let root = t.join("studio-win");
+        let keep = prepare(&studio(&t, "version-new"), &root).unwrap();
+        // a dead process's pid: a child that has exited (its handle closed by wait)
+        let mut child = std::process::Command::new(r"C:\Windows\System32\PING.EXE")
+            .args(["-n", "1", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let left = root.join(format!(".new-version-abc-{dead}"));
+        std::fs::create_dir_all(left.join("content").join("sounds")).unwrap();
+        std::fs::hard_link(&exe, left.join("RobloxStudioBeta.exe")).unwrap();
+        std::fs::hard_link(src.join("content").join("sounds").join("a.ogg"), left.join("content").join("sounds").join("a.ogg")).unwrap();
+        std::fs::copy(src.join("AppSettings.xml"), left.join("AppSettings.xml")).unwrap();
+        let outside = t.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("x.txt"), b"x").unwrap();
+        make_junction(&left.join("content").join("linked"), &outside).unwrap();
+        // one whose maker still runs (a ping on 127.0.0.1, started before the folder)
+        let mut live = std::process::Command::new(r"C:\Windows\System32\PING.EXE")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let busy = root.join(format!(".new-version-xyz-{}", live.id()));
+        std::fs::create_dir_all(&busy).unwrap();
+        std::fs::write(busy.join("f"), b"f").unwrap();
+        let out = prune(&root, &keep.dir, &Ok(vec![]));
+        let _ = live.kill();
+        let _ = live.wait();
+        assert!(!left.exists(), "{out:?}");
+        assert!(out.iter().any(|p| p.dir == left && p.removed), "{out:?}");
+        assert!(busy.join("f").is_file(), "a folder another live process may be filling stays: {out:?}");
+        assert!(keep.exe.is_file());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"exe");
+        assert_eq!(std::fs::read(src.join("AppSettings.xml")).unwrap(), b"<Settings/>");
+        assert_eq!(std::fs::read(src.join("content").join("sounds").join("a.ogg")).unwrap(), b"ogg");
+        assert_eq!(std::fs::read(outside.join("x.txt")).unwrap(), b"x", "the junction's target stays");
+        // and this process's own earlier try is cleared by the next prepare
+        let mine = root.join(format!(".new-version-abc-{}", std::process::id()));
+        std::fs::create_dir_all(mine.join("content")).unwrap();
+        std::fs::hard_link(&exe, mine.join("RobloxStudioBeta.exe")).unwrap();
+        assert!(prepare(&exe, &root).unwrap().made);
+        assert!(!mine.exists());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"exe");
         let _ = std::fs::remove_dir_all(&t);
     }
 
