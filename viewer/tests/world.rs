@@ -66,7 +66,7 @@ fn unit(root: InstanceBuilder) -> Vec<u8> {
 
 const SLOTS: &str = r#"{"slots":[{"slot":2,"material":"Grass","variant":"","color":[1,0,0]},{"slot":14,"material":"Ground","variant":"","color":[0,0,1]}]}"#;
 
-/// A project whose world has three units (one inside another), one not pulled yet, two boxes
+/// A project whose world has three units, one declared inside another, one not pulled yet, two boxes
 /// and values of two services.
 fn world(name: &str) -> Dir {
     let d = Dir::new(name);
@@ -85,7 +85,8 @@ fn world(name: &str) -> Dir {
     d.json(
         "world/units.json",
         json!([
-            {"id": "crane", "path": "Workspace.Map.Harbor.Crane", "class": "Part"},
+            {"id": "quay", "path": "Workspace.Map.Harbor.Quay", "class": "Part"},
+            {"id": "crane", "path": "Workspace.Map.Dock.Crane", "class": "Part"},
             {"id": "harbor", "path": "Workspace.Map.Harbor", "class": "Model", "owned": "git", "note": "main quay"},
             {"id": "lamp", "path": "ReplicatedStorage.Kit.Lamp", "class": "Part"},
             {"id": "later", "path": "Workspace.Map.Later", "class": "Model"}
@@ -137,8 +138,8 @@ fn world_folder_is_one_tree_with_units_terrain_and_service_values() {
         path.split('.').try_fold(l.dom.root(), |at, name| at.children().iter().filter_map(|c| l.dom.get_by_ref(*c)).find(|c| c.name == name)).unwrap_or_else(|| panic!("{path}"))
     };
     let class = |path: &str| at(path).class.to_string();
-    assert_eq!(["Workspace", "Workspace.Map", "Workspace.Map.Harbor", "Workspace.Map.Harbor.Crane", "Workspace.Terrain", "ReplicatedStorage.Kit", "ReplicatedStorage.Kit.Lamp"].map(class), ["Workspace", "Model", "Model", "Part", "Terrain", "Folder", "Part"]);
-    assert_eq!(at("Workspace.Map.Harbor").children().len(), 2, "one Harbor, with the crane in it");
+    assert_eq!(["Workspace", "Workspace.Map", "Workspace.Map.Harbor", "Workspace.Map.Dock.Crane", "Workspace.Terrain", "ReplicatedStorage.Kit", "ReplicatedStorage.Kit.Lamp"].map(class), ["Workspace", "Model", "Model", "Part", "Terrain", "Folder", "Part"]);
+    assert_eq!(at("Workspace.Map.Harbor").children().len(), 1);
     let value = |path: &str, name: &str| at(path).properties.get(&ustr(name)).cloned();
     assert_eq!(value("Workspace", "Gravity"), Some(Variant::Float32(50.0)));
     assert_eq!(value("Lighting", "ClockTime"), Some(Variant::Float32(18.5)));
@@ -149,7 +150,8 @@ fn world_folder_is_one_tree_with_units_terrain_and_service_values() {
     warned("unit later (Workspace.Map.Later) isn't shown: it has no file yet");
     warned("terrain box 17_2_10 isn't shown: it has no file yet");
     warned("Workspace.Wobble in default.project.json isn't shown: Workspace has no such property");
-    assert_eq!(l.warnings.len(), 3, "{:?}", l.warnings);
+    warned("unit quay (Workspace.Map.Harbor.Quay) isn't shown by itself: it is in unit harbor");
+    assert_eq!(l.warnings.len(), 4, "{:?}", l.warnings);
 
     let s = scene_of(&l, &SceneOptions::default());
     assert_eq!((s.counts.parts, s.counts.drawn, s.counts.approximated), (2, 2, 1));
@@ -165,7 +167,7 @@ fn world_folder_is_one_tree_with_units_terrain_and_service_values() {
     // The project's folder is the same.
     let p = load_path(&d.0).unwrap();
     assert_eq!((p.kind, p.warnings), (Kind::World, l.warnings));
-    let v = run(&[d.0.to_str().unwrap(), "--info", "--json", "--focus", "Workspace.Map.Harbor.Crane"]);
+    let v = run(&[d.0.to_str().unwrap(), "--info", "--json", "--focus", "Workspace.Map.Dock.Crane"]);
     assert_eq!((v["kind"].as_str(), v["focus"]["bounds"]["min"][0].as_f64()), (Some("world"), Some(2308.0)));
     assert_eq!(all(&d.0), before, "nothing in the folder changed");
 }
@@ -182,6 +184,9 @@ fn world_folder_errors_name_what_is_wrong() {
     assert!(err("early").contains("holds no units and no terrain yet"), "{}", err("early"));
     // A project never sends the viewer to another computer or a place of its own.
     for away in ["//server/share/world", "C:/world", "/world"] {
+        if cfg!(not(windows)) && away.starts_with('C') {
+            continue; // an ordinary name there
+        }
         d.json("away/default.project.json", json!({"name": "p", "gate": {"world": away}, "tree": {}}));
         assert!(err("away").contains("names no world folder"), "{away}: {}", err("away"));
     }

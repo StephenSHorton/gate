@@ -195,8 +195,9 @@ fn units(dir: &Path, tree: &mut Tree, warnings: &mut Vec<String>) -> Result<(), 
     if units.len() > MOST_UNITS {
         return Err(bad(format!("it declares {} units, more than gate draws", units.len())));
     }
-    // Whatever another unit is in comes first.
+    // gate declares no unit inside another; by hand it can be, and then the outer one counts.
     units.sort_by_key(|u| u.path.split('.').count());
+    let mut shown: Vec<&Unit> = vec![];
     let (mut left, mut seen, mut wrong) = (UNPACKED, HashSet::new(), vec![]);
     for u in &units {
         let names: Vec<&str> = u.path.split('.').collect();
@@ -206,6 +207,11 @@ fn units(dir: &Path, tree: &mut Tree, warnings: &mut Vec<String>) -> Result<(), 
         if !(2..=DEEPEST).contains(&names.len()) || names.iter().any(|n| n.is_empty()) {
             return Err(bad(format!("unit {}: {:?} isn't a path from a service to the unit (Workspace.Map.Harbor)", u.id, u.path)));
         }
+        if let Some(outer) = shown.iter().find(|o| u.path.strip_prefix(o.path.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))) {
+            wrong.push(format!("unit {} ({}) isn't shown by itself: it is in unit {}", u.id, u.path, outer.id));
+            continue;
+        }
+        shown.push(u);
         let file = dir.join("units").join(format!("{}.rbxm", u.id));
         let bytes = match std::fs::read(&file) {
             Ok(b) => b,

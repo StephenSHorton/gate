@@ -356,6 +356,23 @@ fn golden_terrain_iso_320() {
     check("terrain", &sc, &[View::Iso], (320, 320));
 }
 
+/// A small part on ground 640 studs wide: the part fills the picture, and the ground goes on
+/// to the picture's edges, in front of it and behind it.
+#[test]
+fn golden_part_on_terrain_320() {
+    use gate_view::terrain::{encode, Chunk, Grid, Plane, N, VOXELS};
+    let mut ground = Chunk { slot: Plane::Same(2), solid: Plane::Same(255), liquid: Plane::Same(0) };
+    // Full to half way up.
+    let half = |v: u8| Plane::Each((0..VOXELS).map(|i| if i / (N * N) < N / 2 { v } else { 0 }).collect());
+    (ground.slot, ground.solid) = (half(2), half(255));
+    let blob = encode(&Grid { chunks: (0..25).map(|k| ([k % 5 - 2, 0, k / 5 - 2], ground.clone())).collect() });
+    let sc = scene(|dom, root| {
+        dom.insert(root, InstanceBuilder::new("TerrainRegion").with_property("SmoothGrid", rbx_dom_weak::types::Variant::BinaryString(blob.into())));
+        dom.insert(root, part("Part", "Hut", [64., 68., 64.], [4., 4., 4.], RED));
+    });
+    check("part_on_terrain", &sc, &[View::Iso, View::Front], (320, 320));
+}
+
 /// Mesh files: test-gate's own two (the spike stands off its middle), at their own size and
 /// stretched, with and without an image, and as a `SpecialMesh`.
 #[test]

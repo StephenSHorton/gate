@@ -779,7 +779,7 @@ impl App {
         let dt = self.input.tick.map_or(1.0 / 60.0, |t| (now - t).as_secs_f32().min(0.1));
         self.input.tick = Some(now);
         let slow = if self.input.mods.shift_key() { 0.25 } else { 1.0 };
-        let speed = fly_speed(self.content.scene.as_ref().and_then(|s| s.bounds).as_ref()) * self.ui.speed * slow;
+        let speed = fly_speed(self.content.scene.as_ref().and_then(Scene::framed).as_ref()) * self.ui.speed * slow;
         o.fly(dir * speed * dt);
         o.look(turn * dt * 1.5, 0.0);
         true
@@ -809,7 +809,7 @@ impl App {
     /// Orbit around, or pan as fast as, what is in the middle of the picture (else the model).
     fn set_pivot(&mut self) {
         let hit = self.under(false).and_then(|(_, h)| h).map(|h| h.1);
-        let centre = self.content.scene.as_ref().and_then(|s| s.bounds).map(|b| b.center());
+        let centre = self.content.scene.as_ref().and_then(Scene::framed).map(|b| b.center());
         if let Some(o) = self.orbit.as_mut() {
             let ahead = centre.map(|c| (c - o.camera().pos).dot(o.axes().2)).filter(|d| *d > 1.0);
             o.pivot_at(hit.or(ahead).unwrap_or(o.distance));

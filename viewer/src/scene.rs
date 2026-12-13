@@ -851,7 +851,7 @@ fn terrain_look(inst: &Instance, path: &str, kind: Kind, s: &mut Scene) -> Optio
     let [ground, wet] = surface.triangles();
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let mut detail = format!(
-        "drawn from its voxels ({}, {}{}) in its materials' plain colours: their textures and soft edges, Rock's rough surface, grass and the look of water aren't drawn as in Studio",
+        "drawn from its voxels ({}, {}{}) in its materials' plain colours: its shape follows Studio's as measured on a few materials (Rock is rougher there), and their textures and soft edges, grass and the look of water aren't drawn as in Studio",
         count(surface.chunks, "chunk"),
         count(ground, "triangle"),
         if wet > 0 { format!(" and {wet} of water") } else { String::new() }

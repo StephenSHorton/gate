@@ -215,7 +215,7 @@ On a Mac, `--register` copies `Gate Viewer.app` into `~/Applications` and regist
 
 **Meshes and images** live on Roblox, not in the file. The window fetches them with your sign-in (`gate login`), after it has opened, and keeps them in `~/.gate/assets` (up to 1 GB) for the next time. Until one is there, or when your account may not read it, its part is a box of the same size, and the window's top bar says how many are left, so a model of boxes isn't a broken one. `--assets off` or `--assets cache` makes no network call. `SurfaceAppearance` and materials aren't drawn.
 
-**Terrain** is drawn from its voxels in its materials' plain colours: the shape is Studio's, without its textures, grass and blended edges. Water is see-through.
+**Terrain** is drawn from its voxels in its materials' plain colours: its shape follows Studio's (Rock is rougher there), without the textures, grass and blended edges. Water is see-through.
 
 For agents, `gate view <file> --shot out.png --json` renders without a window and says what it drew and what it only approximated; add `--assets fetch` to download meshes it doesn't have yet ([docs/agents.md](docs/agents.md)).
 
