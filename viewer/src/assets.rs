@@ -128,6 +128,8 @@ struct Inner {
     meshes: HashMap<(u64, bool), Solid>,
     unions: HashMap<u64, Solid>,
     pictures: HashMap<u64, Arc<Picture>>,
+    /// The same images as numbers, not colours ([`Picture::data`]).
+    data: HashMap<u64, Arc<Picture>>,
     /// The image each decal asset names.
     images_of: HashMap<u64, u64>,
     missing: BTreeMap<u64, Missing>,
@@ -162,6 +164,7 @@ impl Library {
             meshes: HashMap::new(),
             unions: HashMap::new(),
             pictures: HashMap::new(),
+            data: HashMap::new(),
             images_of: HashMap::new(),
             missing: BTreeMap::new(),
             room: [9_000_000, PICTURE_ROOM],
@@ -289,6 +292,30 @@ impl Library {
         Ok(i.pictures[&at].clone())
     }
 
+    /// An image whose numbers aren't colours: a normal, roughness or metalness map.
+    pub fn data(&self, id: u64) -> Result<Arc<Picture>, Missing> {
+        let seen = self.picture(id)?;
+        let mut i = self.lock();
+        if let Some(p) = i.data.get(&id) {
+            return Ok(p.clone());
+        }
+        // The colours were made smaller as light; numbers are averaged as they are, so a big map
+        // is read again. Where its bytes are gone, the colours' sizes have to do.
+        let at = i.images_of.get(&id).copied().unwrap_or(id);
+        let l = &seen.levels[0];
+        let again = match (l.width.max(l.height), &self.shelf) {
+            (KEEP_SIDE | SMALL_SIDE, Shelf::Cache(c)) => c.get(at).ok().and_then(|b| Picture::read(&b, l.width.max(l.height), true).ok()),
+            _ => None,
+        };
+        let p = match again {
+            Some(p) => Arc::new(p),
+            None => Arc::new(Picture::new(l.width, l.height, l.rgba.clone(), l.width.max(l.height), true).ok_or(Missing::Unreadable)?),
+        };
+        i.room[1] = i.room[1].saturating_sub(p.bytes());
+        i.data.insert(id, p.clone());
+        Ok(p)
+    }
+
     /// Of the assets in `used`, how many are drawn, and why the others aren't.
     pub fn tally(&self, used: &BTreeSet<u64>) -> Tally {
         let i = self.lock();
@@ -314,7 +341,7 @@ fn solid(i: &mut Inner, read: Result<Solid, String>) -> Result<Solid, Missing> {
 
 fn picture(i: &mut Inner, bytes: &[u8]) -> Result<Arc<Picture>, Missing> {
     let side = if i.room[1] == 0 { SMALL_SIDE } else { KEEP_SIDE };
-    let p = Picture::read(bytes, side).map_err(|_| Missing::Unreadable)?;
+    let p = Picture::read(bytes, side, false).map_err(|_| Missing::Unreadable)?;
     i.room[1] = i.room[1].saturating_sub(p.bytes());
     Ok(Arc::new(p))
 }
@@ -333,6 +360,8 @@ fn decal_image(bytes: &[u8]) -> Option<u64> {
 pub const MESH: &[&str] = &["MeshContent", "MeshId", "MeshID"];
 pub const TEXTURE: &[&str] = &["TextureContent", "TextureID", "TextureId"];
 pub const DECAL_IMAGE: &[&str] = &["TextureContent", "Texture", "ColorMapContent", "ColorMap"];
+/// A `SurfaceAppearance`'s colour, normal, roughness and metalness maps.
+pub const SURFACE: [&[&str]; 4] = [&["ColorMapContent", "ColorMap"], &["NormalMapContent", "NormalMap"], &["RoughnessMapContent", "RoughnessMap"], &["MetalnessMapContent", "MetalnessMap"]];
 pub const UNION: &[&str] = &["Content", "AssetId"];
 
 #[cfg(test)]
@@ -409,6 +438,24 @@ pub(crate) mod tests {
         let off = Library::off();
         assert_eq!(off.picture(1), Err(Missing::NotCached));
         assert!(off.wanted().is_empty(), "nothing is fetched with --assets off");
+    }
+
+    /// A normal map larger than is kept: its numbers are averaged as numbers, not as light.
+    #[test]
+    fn assets_big_data_maps_are_made_smaller_as_numbers() {
+        let d = crate::cache::tests::temp("data-map");
+        let cache = Cache::new(d.clone());
+        // Columns of 0 and 255: as numbers they average to 128, as light to 188.
+        let side = 2 * KEEP_SIDE as u32;
+        let px: Vec<u8> = (0..side * side).flat_map(|i| if i % 2 == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }).collect();
+        cache.store(5, &crate::render::encode_png(&px, side, side), Default::default()).unwrap();
+        let l = Library::cached(cache);
+        let (colours, numbers) = (l.picture(5).unwrap(), l.data(5).unwrap());
+        assert_eq!((colours.levels[0].width, numbers.levels[0].width), (KEEP_SIDE, KEEP_SIDE));
+        assert_eq!(colours.levels[0].rgba[0], 188);
+        assert!(numbers.levels[0].rgba[0].abs_diff(128) <= 1, "{}", numbers.levels[0].rgba[0]);
+        assert!(numbers.data && Arc::ptr_eq(&numbers, &l.data(5).unwrap()));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

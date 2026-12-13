@@ -74,10 +74,13 @@ fn view_window_mode_is_detached_with_null_handles() {
     assert!(took < Duration::from_secs(9), "gate waited for the viewer ({took:?})");
     // The fake ran with the arguments unchanged.
     let start = Instant::now();
-    while !mark.exists() && start.elapsed() < Duration::from_secs(60) {
+    // The file is there a moment before its whole line is.
+    let read = || std::fs::read_to_string(&mark).unwrap_or_default();
+    while !read().ends_with('\n') && start.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let line = std::fs::read_to_string(&mark).expect("the fake ran");
+    let line = read();
+    assert!(!line.is_empty(), "the fake ran");
     let v: Value = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(v["args"], serde_json::json!(["m.rbxm", "--select", "Workspace.A"]));
 
@@ -96,5 +99,15 @@ fn view_window_mode_is_detached_with_null_handles() {
     let (code, _, err, _) = gate(&dir, &["view", "missing.rbxm"], &[("GATE_FAKE_VIEW_MARK", &mark_s)]);
     assert_eq!(code, 1);
     assert!(err.contains("isn't a file"), "{err}");
+
+    // A folder that can't hold a world is too; a world folder goes to gate-view like a file.
+    std::fs::create_dir_all(dir.join("world")).unwrap();
+    let (code, _, err, _) = gate(&dir, &["view", "world"], &[("GATE_FAKE_VIEW_MARK", &mark_s)]);
+    assert_eq!(code, 1);
+    assert!(err.contains("isn't a gate world folder"), "{err}");
+    assert!(!mark.exists());
+    std::fs::write(dir.join("world/units.json"), "[]").unwrap();
+    let (code, out, err, _) = gate(&dir, &["view", "world"], &[("GATE_FAKE_VIEW_MARK", &mark_s)]);
+    assert!(code == 0 && out.contains("opened world"), "{out}{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

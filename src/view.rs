@@ -1,7 +1,7 @@
 //! `gate view`: finds `gate-view` and runs it (design `docs/design/viewer.md` section 1).
 //!
 //! gate only routes: every argument goes to gate-view unchanged, which parses and checks them.
-//! - **Window** (a file, and no flags but `--select`, `--assets`, `--adapter`): spawned detached
+//! - **Window** (a file or a world folder, and no flags but `--select`, `--assets`, `--adapter`): spawned detached
 //!   with all three std handles null, so the viewer never writes into a pipe whose reader has
 //!   exited; gate returns at once.
 //! - **Everything else** (`--shot`, `--shots`, `--info`, `--register`, `--unregister`,
@@ -216,9 +216,9 @@ pub enum Launch {
 }
 
 /// The flags a detached window run takes; any other flag means a piped run.
-const WINDOW_FLAGS: [&str; 3] = ["--select", "--assets", "--adapter"];
+const WINDOW_FLAGS: [&str; 4] = ["--select", "--assets", "--adapter", "--run"];
 /// Flags that take a value (so the value isn't taken for the file).
-const VALUE_FLAGS: [&str; 10] = ["--select", "--shot", "--shots", "--views", "--size", "--camera", "--focus", "--hide", "--assets", "--adapter"];
+const VALUE_FLAGS: [&str; 11] = ["--select", "--shot", "--shots", "--views", "--size", "--camera", "--focus", "--hide", "--assets", "--adapter", "--run"];
 
 fn flag_is(a: &OsStr, f: &str) -> bool {
     let a = a.to_string_lossy();
@@ -320,7 +320,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     };
     if args.is_empty() {
         // Never start gate-view without arguments: that is its "double-clicked exe" window.
-        return error_out(false, 2, "gate view needs a file: gate view <file.rbxm|.rbxmx|.rbxl|.rbxlx> (gate view --help lists the flags)");
+        return error_out(false, 2, "gate view needs a file: gate view <file.rbxm|.rbxmx|.rbxl|.rbxlx, or a project's world folder> (gate view --help lists the flags)");
     }
     let gate_exe = std::env::current_exe().unwrap_or_default();
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
@@ -330,8 +330,11 @@ pub fn run(args: Vec<OsString>) -> i32 {
     };
     match classify(&args) {
         Launch::Detached { file } => {
-            if !file.is_file() {
-                return error_out(false, 1, &format!("{} isn't a file; give a .rbxm, .rbxmx, .rbxl or .rbxlx", file.display()));
+            if file.is_dir() && !may_hold_world(&file) {
+                return error_out(false, 1, &format!("{} isn't a gate world folder (no units.json or terrain/terrain.json) or the folder of a project that has one", file.display()));
+            }
+            if !file.exists() {
+                return error_out(false, 1, &format!("{} isn't a file or a folder; give a .rbxm, .rbxmx, .rbxl or .rbxlx, or a project's world folder", file.display()));
             }
             match spawn_detached(&viewer, &args) {
                 Ok(pid) => {
@@ -348,6 +351,12 @@ pub fn run(args: Vec<OsString>) -> i32 {
             relay(&viewer, &args, if person { None } else { Some(timeout()) }, json)
         }
     }
+}
+
+/// A world folder, or one with a project file that may name one: gate-view says the rest.
+fn may_hold_world(dir: &Path) -> bool {
+    let project = |e: std::io::Result<std::fs::DirEntry>| e.is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".project.json"));
+    dir.join("units.json").is_file() || dir.join("terrain/terrain.json").is_file() || std::fs::read_dir(dir).is_ok_and(|mut d| d.any(project))
 }
 
 fn spawn_detached(viewer: &Path, args: &[OsString]) -> std::io::Result<u32> {
@@ -465,6 +474,7 @@ mod tests {
         assert_eq!(c(&["m.rbxm"]), Launch::Detached { file: "m.rbxm".into() });
         assert_eq!(c(&["--select", "Workspace.A", "m.rbxl"]), Launch::Detached { file: "m.rbxl".into() });
         assert_eq!(c(&["m.rbxm", "--adapter", "software"]), Launch::Detached { file: "m.rbxm".into() });
+        assert_eq!(c(&["--run", "Model.Stairs", "m.rbxm"]), Launch::Detached { file: "m.rbxm".into() });
         assert_eq!(c(&["m.rbxm", "--wait"]), Launch::Relay { wait: true });
         for a in [
             &["m.rbxm", "--shot", "o.png"][..],
@@ -479,6 +489,7 @@ mod tests {
             &[][..],
             &["m.rbxm", "--frobnicate"][..],
             &["m.rbxm", "--camera", "top"][..],
+            &["m.rbxm", "--info", "--run", "M.S"][..],
             &["--select", "A"][..],
         ] {
             assert_eq!(c(a), Launch::Relay { wait: false }, "{a:?}");

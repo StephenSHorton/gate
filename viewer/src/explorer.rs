@@ -167,7 +167,8 @@ impl Objects {
         let first = self.draws.partition_point(|d| *d < node);
         let end = self.draws.partition_point(|d| *d < n.end);
         let draws = scene.draws.get(first..end)?;
-        if self.draws.get(first) == Some(&node) {
+        // (Terrain is many draws, and has none of its own.)
+        if self.draws.get(first) == Some(&node) && self.draws.get(first + 1) != Some(&node) {
             return draws.first().map(|d| d.corners());
         }
         Bounds::from_points(draws.iter().flat_map(|d| d.corners())).map(|b| b.corners())
@@ -297,6 +298,11 @@ impl Explorer {
     /// The selected instance's properties.
     pub fn details(&self) -> Option<&Details> {
         self.selected.as_ref()?.details.as_ref()
+    }
+
+    /// The selected instance.
+    pub fn selected_ref(&self, o: &Objects) -> Option<Ref> {
+        o.nodes.get(self.selected.as_ref()?.node as usize).map(|n| n.id)
     }
 
     /// The box around the selection, if any of it is drawn.
@@ -616,6 +622,20 @@ pub(crate) mod tests {
     fn rows(ex: &mut Explorer, o: &Objects) -> Vec<String> {
         ex.list(o);
         ex.rows.iter().map(|n| o.instance(*n).unwrap().name.clone()).collect()
+    }
+
+    #[test]
+    fn explorer_a_click_on_terrain_picks_it_and_boxes_all_of_it() {
+        use crate::terrain::{encode, tests::grid};
+        let blob = encode(&grid([[0, 0, 0], [3, 0, 0]], |[_, y, _]| if y < 4 { (2, 255, 0) } else { (0, 0, 0) }));
+        let region = InstanceBuilder::new("TerrainRegion").with_name("Ground").with_property("SmoothGrid", rbx_dom_weak::types::Variant::BinaryString(blob.into()));
+        let (o, scene) = opened(vec![part("Part", "First", 0.0), region, part("Part", "Last", 0.0)]);
+        let ground = o.find("Ground").unwrap();
+        let (hit, _) = crate::window::pick(&scene.draws, Vec3::new(450.0, 100.0, 60.0), -Vec3::Y).expect("the second chunk");
+        assert_eq!(o.of_draw(hit), Some(ground));
+        let c = o.corners(&scene, ground).unwrap();
+        let wide = c.iter().map(|p| p.x).fold(f32::MIN, f32::max) - c.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+        assert_eq!(wide, 516.0, "and 2 studs past the voxels each way");
     }
 
     #[test]

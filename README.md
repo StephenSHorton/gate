@@ -189,10 +189,11 @@ Each hidden Studio takes about 4-5 GB of RAM. Free memory decides how many run:
 
 ## Viewing models
 
-`gate view` opens a `.rbxm`, `.rbxmx`, `.rbxl` or `.rbxlx` file in gate's own viewer (`gate-view`, next to `gate` in the release zip). It only reads the file: it never writes it and never talks to Studio.
+`gate view` opens a `.rbxm`, `.rbxmx`, `.rbxl` or `.rbxlx` file in gate's own viewer (`gate-view`, next to `gate` in the release zip). It only reads the file: it never writes it and never talks to Studio. Give it a project's world folder instead (or the project's own folder) and it shows the whole world: every unit in its place, the terrain boxes as one ground, and the service values the project sets. One terrain box (`.vox`) opens too.
 
 ```sh
 gate view world/units/harbor.rbxm                        # a window; gate returns at once
+gate view world                                          # all units and terrain of a project
 gate view place.rbxl --select Workspace.Map.Harbor       # select and frame one instance
 ```
 
@@ -212,7 +213,13 @@ Windows may ask "How do you want to open this file?" the first time: pick Gate V
 
 On a Mac, `--register` copies `Gate Viewer.app` into `~/Applications` and registers that copy, so after updating gate run it again. `gate view` without `--register` uses the plain `gate-view` and changes nothing about which app opens your files; opening `Gate Viewer.app` yourself does tell macOS about it. Each file you double-click gets its own window. Places stay Studio's, with Gate Viewer in their right-click "Open With" (`--register --places --take` makes it the default). `--unregister` removes the copy and gives back any default `--take` took.
 
-**Meshes and images** live on Roblox, not in the file. The window fetches them with your sign-in (`gate login`), after it has opened, and keeps them in `~/.gate/assets` (up to 1 GB) for the next time. Until one is there, or when your account may not read it, its part is a box of the same size, and the window's top bar says how many are left, so a model of boxes isn't a broken one. `--assets off` or `--assets cache` makes no network call. `SurfaceAppearance` and materials aren't drawn.
+**Meshes and images** live on Roblox, not in the file. The window fetches them with your sign-in (`gate login`), after it has opened, and keeps them in `~/.gate/assets` (up to 1 GB) for the next time. Until one is there, or when your account may not read it, its part is a box of the same size, and the window's top bar says how many are left, so a model of boxes isn't a broken one. `--assets off` or `--assets cache` makes no network call. A `SurfaceAppearance`'s maps come the same way.
+
+**Materials** show as patterns of gate's own, so you can tell wood from brick or metal, not as Studio's exact textures; a `MaterialVariant` shows as its base material. A place is lit by its own `Lighting` (time of day, latitude, ambient, brightness) and its point, spot and surface lights, which cast no shadows; a model always has the same fixed light. A very dark place is drawn a little lighter, so you can still see it.
+
+**Terrain** is drawn from its voxels, with the same patterns: its shape follows Studio's (Rock is rougher there), without the grass and blended edges. Water is see-through.
+
+**Running a model's code:** `gate view <file> --run Stairs` (or the window's Run button, with a ProceduralModel, Script or ModuleScript selected) runs that code first and shows what it builds, so a `ProceduralModel` shows what its Generator makes now, not what Studio saved. It runs in a sandbox (no files, network or anything else on your computer; 5 seconds, 256 MB, 100,000 instances at most) and nothing is written back to the file. In a gate project, a unit's Generator comes from the project's built code: build the project first. Physics, players and solid modelling (`SubtractAsync` and the like) don't run. Nothing runs unless you ask.
 
 For agents, `gate view <file> --shot out.png --json` renders without a window and says what it drew and what it only approximated; add `--assets fetch` to download meshes it doesn't have yet ([docs/agents.md](docs/agents.md)).
 

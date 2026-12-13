@@ -46,6 +46,33 @@ append_font_notices() {
   } >>"$2"
 }
 
+# Luau (crate luau0-src, built into gate-view for --run) is MIT, but cargo-about emits only
+# the licence id: its copyright lines (Roblox Corporation, Lua.org, PUC-Rio, the crate's
+# author) never reach THIRD-PARTY-LICENSES. Append the crate's LICENSE verbatim.
+# $1 = source checkout, $2 = THIRD-PARTY-LICENSES.
+append_luau_notice() {
+  local manifest dir
+  manifest="$(cd "$1" && cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc \
+    | { grep -o '"manifest_path":"[^"]*luau0-src-[^"]*Cargo.toml"' || true; } | head -n1 \
+    | sed -e 's/^"manifest_path":"//' -e 's/"$//' -e 's/\\\\/\//g')"
+  [[ -n "$manifest" ]] || { echo "error: luau0-src isn't in the build graph; check gate-view's mlua and this script's Luau notice" >&2; exit 1; }
+  dir="$(dirname "$(cygpath -u "$manifest")")"
+  {
+    printf '\n%s\n' "--------------------------------------------------------------------------------"
+    echo "Luau's notice, from $(basename "$dir") (Luau, built into gate-view to run a model's code)"
+    printf '\n'
+    cat "$dir/LICENSE"
+  } >>"$2"
+}
+
+# The Luau notice every gate-view release must carry. $1 = THIRD-PARTY-LICENSES.
+check_luau_notice() {
+  local want
+  for want in "Roblox Corporation" "Lua.org, PUC-Rio" "luau-src crate"; do
+    grep -q "$want" "$1" || { echo "error: THIRD-PARTY-LICENSES lacks \"$want\" (Luau's notice); check luau0-src's LICENSE and append_luau_notice" >&2; exit 1; }
+  done
+}
+
 # The font licences every gate-view release must carry. $1 = THIRD-PARTY-LICENSES.
 check_font_notices() {
   local want
@@ -129,6 +156,8 @@ echo "$ref: THIRD-PARTY-LICENSES (cargo-about $(cargo about --version | awk '{pr
   -c about.toml about.hbs -o "$stage/THIRD-PARTY-LICENSES")
 append_font_notices "$wt" "$stage/THIRD-PARTY-LICENSES"
 check_font_notices "$stage/THIRD-PARTY-LICENSES"
+append_luau_notice "$wt" "$stage/THIRD-PARTY-LICENSES"
+check_luau_notice "$stage/THIRD-PARTY-LICENSES"
 
 cp "$target_dir/release/gate.exe" "$target_dir/release/gate-view.exe" "$wt/LICENSE" "$wt/README.md" "$stage/"
 rm -f "$dist/$name"

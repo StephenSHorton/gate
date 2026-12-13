@@ -14,7 +14,7 @@ use base64::Engine;
 use xml::reader::{ParserConfig, XmlEvent};
 
 const SHORT: &str = "it names more than it holds";
-const TOO_MUCH: &str = "it unpacks to more than gate reads";
+pub const TOO_MUCH: &str = "it unpacks to more than gate reads";
 /// What one instance costs in memory, about. A file may hold `most` / this of them.
 const AN_INSTANCE: usize = 1024;
 /// What a file of any size may unpack to, and how much more for each of its bytes: far over
@@ -46,8 +46,9 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// Passes when the binary file holds what its counts say and unpacks to at most `most` bytes.
-pub fn check(bytes: &[u8], most: usize) -> Result<(), String> {
+/// Passes when the binary file holds what its counts say and unpacks to at most `most` bytes;
+/// gives back how many it does, or about how many its instances take when that is more.
+pub fn check(bytes: &[u8], most: usize) -> Result<usize, String> {
     Ok(check_file(bytes, most.min(ANY_FILE + bytes.len().saturating_mul(PER_BYTE)))?)
 }
 
@@ -87,7 +88,7 @@ pub fn check_xml(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn check_file(bytes: &[u8], most: usize) -> Result<(), &'static str> {
+fn check_file(bytes: &[u8], most: usize) -> Result<usize, &'static str> {
     let mut file = Walk(bytes);
     file.take(16)?;
     let (types, named) = (file.int()?, file.int()?);
@@ -149,7 +150,7 @@ fn check_file(bytes: &[u8], most: usize) -> Result<(), &'static str> {
     }
     // The head's own two counts, which the decoder reserves by before any chunk.
     match types <= classes.len() && named <= instances {
-        true => Ok(()),
+        true => Ok(unpacked.max(instances * AN_INSTANCE)),
         false => Err(SHORT),
     }
 }
@@ -293,7 +294,7 @@ mod tests {
             let e = check(&file(1, 1, chunks), MOST).unwrap_err();
             assert_eq!(e, SHORT, "{chunks:?}");
         };
-        assert_eq!(check(&file(1, 1, &[inst(b"Part"), end()]), MOST), Ok(()));
+        assert!(check(&file(1, 1, &[inst(b"Part"), end()]), MOST).is_ok());
         refused(&[(b"INST", bytes(&[&ZERO, &HUGE]))]);
         refused(&[(b"INST", bytes(&[&ZERO, &ZERO, &[0], &HUGE]))]);
         refused(&[(b"META", HUGE.to_vec())]);
@@ -321,6 +322,8 @@ mod tests {
         ] {
             refused(&[inst(b"Part"), p]);
         }
+        // A few bytes each in the file, far more in memory.
+        assert_eq!(check(&file(1, 1, &[inst(b"Part")]), MOST), Ok(AN_INSTANCE));
         // The head's counts, a chunk that can't hold what it says, and too many instances.
         assert_eq!(check(&file(2, 1, &[inst(b"Part")]), MOST).unwrap_err(), SHORT);
         assert_eq!(check(&file(1, 2, &[inst(b"Part")]), MOST).unwrap_err(), SHORT);
@@ -416,7 +419,7 @@ mod tests {
         for how in [rbx_binary::CompressionType::Lz4, rbx_binary::CompressionType::Zstd, rbx_binary::CompressionType::None] {
             let mut out = vec![];
             rbx_binary::Serializer::new().compression_type(how).serialize(&mut out, &dom, &refs).unwrap();
-            assert_eq!(check(&out, MOST), Ok(()));
+            assert!(check(&out, MOST).is_ok());
             (0..out.len()).for_each(|n| drop(check(&out[..n], MOST)));
             for at in 0..out.len() {
                 let mut b = out.clone();
