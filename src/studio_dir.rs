@@ -130,7 +130,11 @@ pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
     }
     if dir.exists() {
         // Made for another source, half gone (Studio's folder was removed), or not gate's:
-        // only what gate made is taken away; anything else refuses.
+        // only what gate made is taken away; anything else refuses. Never while a Studio runs
+        // from it: Windows lets a running program's file be deleted, so nothing else stops it.
+        if let Some(why) = runs_from(&dir, &crate::runner::image_paths_named(&exe_name)) {
+            return Err(format!("{} is out of date but stays: {why}", dir.display()));
+        }
         remove(&dir).map_err(|e| format!("{} is out of date and couldn't be cleared: {e}", dir.display()))?;
     }
     std::fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
@@ -317,14 +321,32 @@ pub fn prune(root: &Path, keep: &Path, running: &Result<Vec<PathBuf>, String>) -
         if norm(&dir) == norm(keep) || !std::fs::symlink_metadata(&dir).is_ok_and(|m| kind(&m) == Kind::Dir) {
             continue;
         }
-        let kept = match running {
-            Err(why) => Some(format!("can't tell which Studios run from it ({why})")),
-            Ok(images) => images.iter().find(|i| inside(i, &dir)).map(|i| format!("a Studio runs from it ({})", i.display())),
-        };
-        let kept = kept.or_else(|| remove(&dir).err());
+        let kept = runs_from(&dir, running).or_else(|| remove(&dir).err());
         out.push(Pruned { removed: kept.is_none(), dir, kept });
     }
     out
+}
+
+/// Why `dir` must stay because a Studio may run from it, or None. `running`: the program paths
+/// of the running Studios (Windows names them with every junction and short name resolved), so
+/// `dir` is compared both as written and resolved, the same for each program. A folder that
+/// can't be resolved, or a list that couldn't be read, keeps the folder.
+fn runs_from(dir: &Path, running: &Result<Vec<PathBuf>, String>) -> Option<String> {
+    let images = match running {
+        Err(why) => return Some(format!("can't tell which Studios run from it ({why})")),
+        Ok(i) => i,
+    };
+    let real = match std::fs::canonicalize(dir) {
+        Ok(r) => r,
+        Err(e) => return Some(format!("can't resolve where it is ({e}), so can't tell whether a Studio runs from it")),
+    };
+    images
+        .iter()
+        .find(|i| {
+            let resolved = std::fs::canonicalize(i).ok();
+            [Some(i.to_path_buf()), resolved].iter().flatten().any(|i| inside(i, dir) || inside(i, &real))
+        })
+        .map(|i| format!("a Studio runs from it ({})", i.display()))
 }
 
 /// Whether `root` holds any folder besides `keep` (something [`prune`] would look at).
@@ -506,6 +528,65 @@ mod tests {
         assert!(b.dir.exists() && c.dir.exists());
         assert_eq!(out.iter().filter(|p| p.removed).count(), 1, "{out:?}");
         assert!(t.join("Versions").join("version-a").join("content").join("sounds").join("a.ogg").is_file());
+    }
+
+    /// gate's home reached through a junction: Windows names a running program by the real
+    /// path, so the folder it runs from must still be found and kept.
+    #[test]
+    fn a_folder_reached_through_a_junction_is_kept_while_a_studio_runs_from_it() {
+        let t = scratch("via-junction");
+        let real_home = t.join("real-home");
+        std::fs::create_dir_all(&real_home).unwrap();
+        let a = prepare(&studio(&t, "version-a"), &real_home.join("studio-win")).unwrap();
+        let link = t.join("home-link");
+        make_junction(&link, &real_home).unwrap();
+        let root = link.join("studio-win");
+        let b = prepare(&studio(&t, "version-b"), &root).unwrap();
+        // the program path as Windows reports it: through the real folder
+        let running = Ok(vec![a.exe.clone()]);
+        let out = prune(&root, &b.dir, &running);
+        assert!(out.iter().all(|p| !p.removed), "{out:?}");
+        assert!(a.exe.is_file() && a.dir.join("content").join("sounds").join("a.ogg").is_file());
+        assert!(is_junction(&a.dir.join("content")), "the junction under a running Studio stays");
+        // and once nothing runs from it, it goes
+        let out = prune(&root, &b.dir, &Ok(vec![]));
+        assert_eq!(out.iter().filter(|p| p.removed).count(), 1, "{out:?}");
+        assert!(!a.dir.exists());
+        std::fs::remove_dir(&link).unwrap();
+    }
+
+    /// A folder out of date (its Studio folder moved) is never cleared while a program runs from
+    /// it: Windows lets a running program's file be deleted, so only gate's check stops it. The
+    /// stand-in program is Windows' own ping on 127.0.0.1 (no sound, no window, no network out).
+    #[test]
+    fn an_out_of_date_folder_a_program_runs_from_is_left_alone() {
+        let t = scratch("busy");
+        let v = t.join("Versions").join("version-busy");
+        std::fs::create_dir_all(v.join("content")).unwrap();
+        let name = format!("gate-test-ping-{}.exe", std::process::id());
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", v.join(&name)).unwrap();
+        let root = t.join("studio-win");
+        let r = prepare(&v.join(&name), &root).unwrap();
+        let mut child = std::process::Command::new(&r.exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // the same version folder name, now somewhere else: gate's folder is out of date
+        let moved = t.join("Moved").join("version-busy");
+        std::fs::create_dir_all(moved.join("content")).unwrap();
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", moved.join(&name)).unwrap();
+        let e = prepare(&moved.join(&name), &root);
+        let _ = child.kill();
+        let _ = child.wait();
+        let e = e.unwrap_err();
+        assert!(e.contains("a Studio runs from it"), "{e}");
+        assert!(r.exe.is_file() && is_junction(&r.dir.join("content")), "nothing was taken away");
+        // with the program gone it is made again
+        let again = prepare(&moved.join(&name), &root).unwrap();
+        assert!(again.made);
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]
