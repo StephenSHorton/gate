@@ -507,7 +507,8 @@ fn union_look(inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Result<Look, 
         _ => (&[][..], vec![]),
     };
     if bytes.is_empty() {
-        return Err("the file doesn't hold its mesh (older unions keep it on Roblox, and gate doesn't download it yet)".into());
+        let older = if inst.class == "NegateOperation" { "" } else { " (older unions keep it on Roblox, and gate doesn't download it yet)" };
+        return Err(format!("the file doesn't hold its mesh{older}"));
     }
     let read = || solid::read(bytes).map_err(|e| format!("gate can't read its mesh: {e}"));
     let Solid { mesh, colored } = meshes.unions.entry(hash).or_insert_with(read).clone()?;

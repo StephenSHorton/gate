@@ -219,7 +219,7 @@ fn golden_mesh_children_iso_256() {
         put(1, GREEN, special("Sphere", [1.; 3]));
         put(2, BLUE, special("Cylinder", [1.; 3]));
         put(3, PURPLE, InstanceBuilder::new("CylinderMesh"));
-        put(4, YELLOW, special("Head", [0.4, 2.5, 0.5]));
+        put(4, YELLOW, special("Head", [0.2, 1.8, 0.25]));
         put(5, RED, special("Wedge", [1.; 3]));
         put(6, GREY, InstanceBuilder::new("BlockMesh").with_property("Scale", Vector3::new(0.5, 0.5, 0.5)).with_property("Offset", Vector3::new(0., 2., 0.)));
         put(7, RED, special("Pyramid", [1.; 3]));
@@ -228,8 +228,8 @@ fn golden_mesh_children_iso_256() {
     check("mesh_children", &sc, &[View::Iso], (256, 256));
 }
 
-/// A truss of each style, 8 studs tall, from iso and straight at their right sides (+X), as S8
-/// took its picture: an X in each cell, one diagonal turning halfway up, none.
+/// A truss of each style, 8 studs tall, from iso and from the right (+X): an X in each cell
+/// seen through both sides, one diagonal turning halfway up, none, as in S8's picture.
 #[test]
 fn golden_truss_styles_256() {
     let sc = scene(|dom, root| {
