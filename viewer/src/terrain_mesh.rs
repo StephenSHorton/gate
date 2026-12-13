@@ -10,9 +10,9 @@
 //! whose lower end is in it and reads three voxels past its edges, so chunks meet with no crack
 //! and no quad twice. The ground is closed; the water isn't where it runs into ground.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use glam::Vec3;
 
@@ -21,9 +21,9 @@ use crate::terrain::{self, at, Chunk, Colors, Grid, Plane, N, STUDS};
 
 /// The colour of a slot nothing names.
 const UNKNOWN: [u8; 3] = [140, 140, 140];
-/// The most triangles, and corners, of one terrain. Flat ground has 2048 a chunk, so this is
+/// The most triangles, and corners, of a scene's terrain. Flat ground has 2048 a chunk, so this is
 /// about 8000 studs each way.
-const MOST: usize = 8_000_000;
+pub const MOST: usize = 8_000_000;
 
 /// The surface of one chunk.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,24 +49,38 @@ impl Surface {
     pub fn triangles(&self) -> [usize; 2] {
         [false, true].map(|w| self.pieces.iter().filter(|p| p.water == w).map(|p| p.mesh.indices.len() / 3).sum())
     }
+
+    /// What it takes of [`MOST`].
+    pub fn size(&self) -> usize {
+        self.pieces.iter().map(|p| size(&p.mesh)).sum()
+    }
+}
+
+fn size(m: &TriMesh) -> usize {
+    m.vertices.len().max(m.indices.len() / 3)
 }
 
 /// What a `SmoothGrid` looks like, or a clause on why it can't be drawn.
 pub type Made = Result<Surface, String>;
 
-/// Reads and meshes a blob. A scene built again as its assets arrive gets the same meshes, for
-/// as long as the scene before holds them.
-pub fn made(blob: &[u8], colors: &Colors) -> Arc<Made> {
-    static MADE: Mutex<Vec<(blake3::Hash, Weak<Made>)>> = Mutex::new(vec![]);
+/// Reads and meshes a blob, up to `most` triangles. A scene built again as its assets arrive
+/// gets the same meshes, or the same refusal, for as long as the scene before holds them.
+pub fn made(blob: &[u8], colors: &Colors, most: usize) -> Arc<Made> {
+    type Held = HashMap<blake3::Hash, (usize, Weak<Made>)>;
+    static MADE: LazyLock<Mutex<Held>> = LazyLock::new(Default::default);
     let key = blake3::Hasher::new().update(blob).update(format!("{colors:?}").as_bytes()).finalize();
     let held = || MADE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(m) = held().iter().find(|m| m.0 == key).and_then(|m| m.1.upgrade()) {
+    let before = held().get(&key).and_then(|(within, m)| Some((*within, m.upgrade()?)));
+    if let Some((_, m)) = before.filter(|(within, m)| *within == most || m.is_ok()) {
         return m;
     }
-    let new = Arc::new(terrain::decode(blob).and_then(|g| surface(&g, colors)));
+    let new = Arc::new(terrain::decode(blob).and_then(|g| surface_within(&g, colors, most)));
     let mut held = held();
-    held.retain(|m| m.1.strong_count() > 0);
-    held.push((key, Arc::downgrade(&new)));
+    // Now and then, as a file can hold many.
+    if held.len().is_power_of_two() {
+        held.retain(|_, m| m.1.strong_count() > 0);
+    }
+    held.insert(key, (most, Arc::downgrade(&new)));
     new
 }
 
@@ -84,11 +98,11 @@ fn surface_within(grid: &Grid, colors: &Colors, most: usize) -> Made {
     };
     let targets: BTreeSet<[i32; 3]> = grid.chunks.keys().flat_map(|p| [*p, below(*p, 0), below(*p, 1), below(*p, 2)]).collect();
     let targets: Vec<[i32; 3]> = targets.into_iter().collect();
-    let (next, size) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (next, total) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let work = || {
         let (mut w, mut out) = (Work::new(), vec![]);
         while let Some((i, p)) = { let i = next.fetch_add(1, Ordering::Relaxed); targets.get(i).map(|p| (i, *p)) } {
-            if size.load(Ordering::Relaxed) > most {
+            if total.load(Ordering::Relaxed) > most {
                 break;
             }
             if !w.gather(grid, p) {
@@ -96,7 +110,7 @@ fn surface_within(grid: &Grid, colors: &Colors, most: usize) -> Made {
             }
             for water in [false, true] {
                 if let Some(mesh) = w.mesh(p, water, colors) {
-                    size.fetch_add(mesh.vertices.len().max(mesh.indices.len() / 3), Ordering::Relaxed);
+                    total.fetch_add(size(&mesh), Ordering::Relaxed);
                     out.push(((i, water), Piece { water, mesh: Arc::new(mesh) }));
                 }
             }
@@ -110,8 +124,8 @@ fn surface_within(grid: &Grid, colors: &Colors, most: usize) -> Made {
         let own = work();
         others.into_iter().map(|t| t.join().expect("a mesher doesn't panic")).chain([own]).collect()
     });
-    if size.into_inner() > most {
-        return Err("it has more triangles than gate draws".into());
+    if total.into_inner() > most {
+        return Err(terrain::TOO_MUCH.into());
     }
     let unknown = (2..64u8).filter(|s| colors.0[usize::from(*s)].is_none() && done.iter().any(|d| d.1[usize::from(*s)])).collect();
     let mut pieces: Vec<_> = done.into_iter().flat_map(|d| d.0).collect();
@@ -367,15 +381,19 @@ mod tests {
         let (ground, water) = (of(false), of(true));
         let (ground, water): (Vec<_>, Vec<_>) = (ground.iter().collect(), water.iter().collect());
         let c = &g.chunks[&[30, 0, 30]];
-        // Rock (and slot 40, Rock too) under or beside a ray: Studio roughens it.
-        let rock = |x: usize, z: usize| (0..N).any(|y| [x / 4, (x + 1) / 4, (x - 3) / 4].iter().any(|x| [z / 4, (z + 1) / 4, (z - 3) / 4].iter().any(|z| [8, 40].contains(&c.slot.get(at(*x, y, *z))))));
+        // Under or beside a ray.
+        let near = |x: usize, z: usize, slots: &[u8]| (0..N).any(|y| [x / 4, (x + 1) / 4, (x - 3) / 4].iter().any(|x| [z / 4, (z + 1) / 4, (z - 3) / 4].iter().any(|z| slots.contains(&c.slot.get(at(*x, y, *z))))));
+        // Rock (slot 40 is Rock too): Studio roughens it.
+        let rock = |x: usize, z: usize| near(x, z, &[8, 40]);
         let (mut n, mut cut, mut wet) = (0, 0, 0);
         for (x, z) in (5..124).step_by(2).flat_map(|x| (5..124).step_by(2).map(move |z| (x, z))) {
             let got = top(&ground, x as f32, z as f32).unwrap();
             let studio = rays.solid[z / 2][x / 2];
             if !rock(x, z) {
                 n += 1;
-                cut += usize::from((got - studio).abs() > 0.02);
+                let off = (got - studio).abs() > 0.02;
+                cut += usize::from(off);
+                assert!(!off || near(x, z, &[6]), "off without Sand at {x}, {z}: {got}, in Studio {studio}");
                 // Off by no more than the other way to cut the quad makes, and on Sand alone.
                 assert!((got - studio).abs() < 0.45, "ground at {x}, {z}: {got}, in Studio {studio}");
             }
@@ -488,7 +506,7 @@ mod tests {
         let s = surface(&g, &defaults()).unwrap();
         assert_eq!(s.triangles(), [6 * 2 * 160 * 160, 0]);
         assert_eq!(open_edges(ground(&s)), 0);
-        assert!(surface_within(&g, &defaults(), 100_000).unwrap_err().contains("more triangles"));
+        assert!(surface_within(&g, &defaults(), 100_000).unwrap_err() == terrain::TOO_MUCH);
         // A slot without a colour is named.
         let odd = grid([[0, 0, 0]], |[_, y, _]| if y < 4 { (50, 255, 0) } else { (0, 0, 0) });
         let s = surface(&odd, &defaults()).unwrap();
@@ -499,10 +517,16 @@ mod tests {
     #[test]
     fn terrain_is_made_once_while_a_scene_holds_it() {
         let blob = region("12_2_10");
-        let (a, b) = (made(&blob, &defaults()), made(&blob, &defaults()));
-        assert!(Arc::ptr_eq(&a, &b));
-        let other = made(&blob, &Colors([None; 64]));
+        let made = |blob: &[u8], most| made(blob, &defaults(), most);
+        let a = made(&blob, MOST);
+        assert!(Arc::ptr_eq(&a, &made(&blob, MOST)) && Arc::ptr_eq(&a, &made(&blob, 5)), "it is there already");
+        let other = super::made(&blob, &Colors([None; 64]), MOST);
         assert!(!Arc::ptr_eq(&a, &other), "other colours");
-        assert!(made(&blob[..50], &defaults()).is_err());
+        // A refusal is held too, but only for as much room as it had.
+        drop(a);
+        let no = made(&blob, 5);
+        assert!(no.is_err() && Arc::ptr_eq(&no, &made(&blob, 5)));
+        assert!(made(&blob, MOST).is_ok());
+        assert!(made(&blob[..50], MOST).is_err());
     }
 }

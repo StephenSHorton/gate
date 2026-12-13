@@ -235,7 +235,7 @@ pub fn text(v: &Value) -> String {
     }
     if let Some(t) = v["approximatedTotals"].as_object().filter(|t| !t.is_empty()) {
         let list: Vec<String> = t.iter().map(|(k, n)| format!("{k} {n}")).collect();
-        s += &format!("approximated: {} (drawn as boxes or simplified; --json lists them)\n", list.join(", "));
+        s += &format!("approximated: {} (drawn as boxes, simplified or left out; --json lists them)\n", list.join(", "));
     }
     if let Some(t) = v["assets"]["missingTotals"].as_object().filter(|t| !t.is_empty()) {
         let list: Vec<String> = t.iter().map(|(k, n)| format!("{k} {n}")).collect();

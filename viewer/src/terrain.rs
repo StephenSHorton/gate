@@ -37,7 +37,8 @@ const FURTHEST: i32 = 8192;
 const MOST: usize = 131_072;
 const MOST_MIXED: usize = 8192;
 
-const TOO_MUCH: &str = "it holds more terrain than gate draws";
+/// Why terrain past a limit isn't drawn.
+pub const TOO_MUCH: &str = "it holds more terrain than gate draws";
 
 /// Where a voxel is in a chunk: the blob's own order.
 pub fn at(x: usize, y: usize, z: usize) -> usize {
@@ -107,6 +108,10 @@ pub struct Grid {
 
 /// Reads a `SmoothGrid`. The error is a clause: "can't be read: ...".
 pub fn decode(b: &[u8]) -> Result<Grid, String> {
+    decode_within(b, MOST_MIXED)
+}
+
+fn decode_within(b: &[u8], most_mixed: usize) -> Result<Grid, String> {
     const SHORT: &str = "it ends in the middle of a chunk";
     let mut grid = Grid::default();
     let [version, size, rest @ ..] = b else { return if b.is_empty() { Ok(grid) } else { Err(SHORT.into()) } };
@@ -158,7 +163,7 @@ pub fn decode(b: &[u8]) -> Result<Grid, String> {
         }
         let chunk = Chunk::new(&slots, &solids, &liquids);
         mixed += usize::from(!chunk.is_even());
-        if grid.chunks.len() >= MOST || mixed > MOST_MIXED {
+        if grid.chunks.len() >= MOST || mixed > most_mixed {
             return Err(TOO_MUCH.into());
         }
         if grid.chunks.insert(pos, chunk).is_some() {
@@ -524,16 +529,13 @@ pub(crate) mod tests {
 
     #[test]
     fn terrain_past_the_limit_is_refused_before_it_fills_memory() {
-        // 8193 chunks that aren't even, 271 bytes each.
+        // Chunks that aren't even, 271 bytes each.
         let mut one = vec![0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
         one.extend([130, 254, 3]);
         one.extend([130, 255].repeat(127));
-        // The first a step back, so the last is no further than a chunk may be.
-        let mut b = [&[1u8, 5][..], &one.repeat(MOST_MIXED + 1)].concat();
-        for y in [3, 6, 9, 12] {
-            b[y] = 255;
-        }
-        assert_eq!(decode(&b).unwrap_err(), TOO_MUCH.to_string());
+        let b = [&[1u8, 5][..], &one.repeat(41)].concat();
+        assert_eq!(decode_within(&b, 41).unwrap().chunks.len(), 41);
+        assert_eq!(decode_within(&b, 40).unwrap_err(), TOO_MUCH.to_string());
     }
 
     #[test]

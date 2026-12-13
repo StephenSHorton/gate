@@ -12,7 +12,7 @@
 //! child Studio draws as nothing, empty terrain), so `drawn + approximated + notDrawn == instances`. `parts` counts the `BasePart`s in scope
 //! (Terrain excepted), drawn or not.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use glam::{Mat3, Mat4, Vec3};
@@ -27,7 +27,7 @@ use crate::load::Kind;
 use crate::mesh::{mesh_scale, truss, unit, Shape, TriMesh, TrussStyle, TRUSS_MAX_CELLS};
 use crate::solid::{self, Solid};
 use crate::terrain::{self, Colors as SlotColors};
-use crate::terrain_mesh::{made, Made};
+use crate::terrain_mesh::{self, made, Made};
 
 /// How many approximation entries, and missing assets of each reason, the report lists; the
 /// totals count all of them.
@@ -220,6 +220,9 @@ pub struct Scene {
     /// Of everything drawn; None when nothing is.
     pub bounds: Option<Bounds>,
     pub warnings: Vec<String>,
+    /// What to frame instead of `bounds`, where there is terrain: see [`Scene::framed`].
+    #[serde(skip)]
+    pub parts: Option<Bounds>,
     /// Held so the next scene of the same file needn't mesh it again (`terrain_mesh::made`).
     #[serde(skip)]
     pub terrain: Vec<Arc<Made>>,
@@ -281,9 +284,7 @@ impl Scene {
     /// only the parts, when there are any. Ground goes on far past what stands on it, and a
     /// small model on it would be a speck. A `SpawnLocation` alone isn't what a map is about.
     pub fn framed(&self) -> Option<Bounds> {
-        let part = |d: &&Draw| !matches!(d.shape, Shape::Terrain | Shape::Water) && d.class != "SpawnLocation";
-        let parts = || Bounds::from_points(self.draws.iter().filter(part).flat_map(|d| d.corners()));
-        if self.terrain.is_empty() { self.bounds } else { parts().or(self.bounds) }
+        self.parts.or(self.bounds)
     }
 
     /// Bounds of what is drawn at or under `path` (`--focus`); None when nothing is.
@@ -794,12 +795,31 @@ fn union_look(inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Result<Look, 
     Ok(Look { mesh, scale, colors: if own { Colors::Own } else { Colors::Nothing }, ..Look::unit(Shape::Mesh, size) })
 }
 
+/// What is left for terrain, of which a small file can hold any number. The first that is too
+/// big ends it: each would take as long to refuse as the most takes to draw.
+struct Room {
+    /// Of [`terrain_mesh::MOST`].
+    triangles: usize,
+    /// Bytes of `Draw`s: each chunk's holds the path.
+    draws: usize,
+    /// The surfaces drawn so far, by address: the scene holds them. One drawn again is free.
+    drawn: HashSet<*const Made>,
+}
+
 /// Terrain's draws, a chunk each, and how it is drawn other than in Studio; None when there is
 /// none. Its colours: `Terrain.Materials` by slot, else `MaterialColors`, else Studio's own.
-fn terrain_look(inst: &Instance, path: &str, kind: Kind, s: &mut Scene) -> Option<Approx> {
+fn terrain_look(inst: &Instance, path: &str, kind: Kind, s: &mut Scene, room: &mut Room) -> Option<Approx> {
     let approx = |why, detail: String| Some(Approx { why, detail, asset: None });
+    let too_much = || approx(Why::TerrainSkipped, "not drawn: the file holds more terrain than gate draws".into());
     let get = |name: &str| inst.properties.get(&rbx_dom_weak::ustr(name));
-    let Some(Variant::BinaryString(blob)) = get("SmoothGrid") else { return None };
+    let blob: &[u8] = match get("SmoothGrid") {
+        Some(Variant::BinaryString(b)) => b.as_ref(),
+        Some(Variant::SharedString(b)) => b.data(),
+        _ => return None,
+    };
+    if room.triangles == 0 && blob.len() > 2 {
+        return too_much();
+    }
     let mut colors = match get("MaterialColors") {
         Some(Variant::MaterialColors(m)) => SlotColors::of_materials(m),
         _ => SlotColors::STUDIO,
@@ -815,12 +835,26 @@ fn terrain_look(inst: &Instance, path: &str, kind: Kind, s: &mut Scene) -> Optio
             Err(e) => s.warnings.push(format!("{path}: gate can't read its material slots ({e}), so slots have their usual colours")),
         }
     }
-    let made = made(blob.as_ref(), &colors);
+    let made = made(blob, &colors, room.triangles);
+    s.terrain.push(made.clone());
     let surface = match &*made {
         Ok(surface) if surface.pieces.is_empty() => return None,
         Ok(surface) => surface,
-        Err(e) => return approx(Why::TerrainSkipped, format!("not drawn: {e}")),
+        Err(e) => {
+            if e == terrain::TOO_MUCH {
+                room.triangles = 0;
+                return too_much();
+            }
+            return approx(Why::TerrainSkipped, format!("not drawn: {e}"));
+        }
     };
+    let size = if room.drawn.insert(Arc::as_ptr(&made)) { surface.size() } else { 0 };
+    let draws = surface.pieces.len() * (std::mem::size_of::<Draw>() + path.len());
+    let (Some(triangles), Some(draws)) = (room.triangles.checked_sub(size), room.draws.checked_sub(draws)) else {
+        room.triangles = 0;
+        return too_much();
+    };
+    (room.triangles, room.draws) = (triangles, draws);
     if !surface.unknown.is_empty() {
         let list: Vec<String> = surface.unknown.iter().map(u8::to_string).collect();
         s.warnings.push(format!("{path}: no colour for material slot {}: drawn grey", list.join(", ")));
@@ -859,7 +893,6 @@ fn terrain_look(inst: &Instance, path: &str, kind: Kind, s: &mut Scene) -> Optio
     if inst.class != "Terrain" || kind == Kind::World {
         detail += if kind == Kind::World { "; it ends in a wall where the folder has no more boxes" } else { "; it ends in a wall where the region does" };
     }
-    s.terrain.push(made);
     approx(Why::TerrainApprox, detail)
 }
 
@@ -908,8 +941,10 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         assets: Tally::default(),
         bounds: None,
         warnings: vec![],
+        parts: None,
         terrain: vec![],
     };
+    let mut room = Room { triangles: terrain_mesh::MOST, draws: 64 << 20, drawn: HashSet::new() };
     let mut meshes = Meshes::new(&opts.library);
     let mut hide_hit = vec![false; opts.hide.len()];
     // (ref, path, in drawing scope, hidden)
@@ -939,7 +974,7 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         let mut drew = false;
         // Studio shows no region that lies in a place; one in a model is what was asked for.
         if scope && !hidden && (class == "Terrain" || (class == "TerrainRegion" && kind == Kind::Model)) {
-            if let Some(Approx { why, detail, .. }) = terrain_look(inst, &path, kind, &mut s) {
+            if let Some(Approx { why, detail, .. }) = terrain_look(inst, &path, kind, &mut s, &mut room) {
                 s.approximations.push(Approximation { path: path.clone(), class: class.to_string(), why, detail: Some(detail), asset: None, reason: None });
                 drew = true;
                 s.counts.approximated += 1;
@@ -1017,6 +1052,10 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
     }
     s.assets = opts.library.tally(&meshes.used);
     s.bounds = Bounds::from_points(s.draws.iter().flat_map(|d| d.corners()));
+    let ground = |d: &Draw| matches!(d.shape, Shape::Terrain | Shape::Water);
+    if s.draws.iter().any(ground) {
+        s.parts = Bounds::from_points(s.draws.iter().filter(|d| !ground(d) && d.class != "SpawnLocation").flat_map(|d| d.corners()));
+    }
     s
 }
 
@@ -1424,6 +1463,38 @@ mod tests {
         assert_eq!((hidden.draws.len(), hidden.approximations.len(), hidden.framed()), (1, 0, hidden.bounds));
     }
 
+    /// A small file can hold many terrains, and one name many chunks would each copy.
+    #[test]
+    fn scene_terrain_is_held_to_one_limit_together() {
+        use crate::terrain::{encode, tests::grid};
+        let region = |slot: u8| {
+            let blob = encode(&grid([[0, 0, 0], [1, 0, 0]], |[_, y, _]| if y < 5 { (slot, 255, 0) } else { (0, 0, 0) }));
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let r = dom.insert(dom.root_ref(), terrain("TerrainRegion", blob));
+            (dom, r)
+        };
+        let empty = || build_scene(&WeakDom::new(InstanceBuilder::new("DataModel")), Kind::Model, &SceneOptions::default());
+        let room = |triangles, draws| Room { triangles, draws, drawn: HashSet::new() };
+        let (a, b) = (region(2), region(3));
+        let look = |(dom, r): &(WeakDom, Ref), path: &str, s: &mut Scene, room: &mut Room| terrain_look(dom.get_by_ref(*r).unwrap(), path, Kind::Model, s, room).unwrap().why;
+        let mut s = empty();
+        look(&a, "A", &mut s, &mut room(terrain_mesh::MOST, 1 << 20));
+        let (one, pieces) = (s.terrain[0].as_ref().as_ref().unwrap().size(), s.draws.len());
+        assert!(one > 8000 && pieces > 1);
+
+        // Room for one and a half: the same one again is free, another is too much, and so is
+        // all that comes after.
+        let (mut s, mut left) = (empty(), room(one * 3 / 2, 1 << 20));
+        let got: Vec<Why> = [&a, &a, &b, &a].map(|r| look(r, "R", &mut s, &mut left)).to_vec();
+        assert_eq!(got, [Why::TerrainApprox, Why::TerrainApprox, Why::TerrainSkipped, Why::TerrainSkipped]);
+        assert_eq!(s.draws.len(), 2 * pieces);
+
+        let long = "n".repeat(300_000);
+        let mut s = empty();
+        assert_eq!(look(&a, &long, &mut s, &mut room(terrain_mesh::MOST, 500_000)), Why::TerrainSkipped);
+        assert!(s.draws.is_empty());
+    }
+
     #[test]
     fn scene_says_when_terrain_cant_be_drawn() {
         use crate::terrain::{encode, tests::grid};
@@ -1445,6 +1516,10 @@ mod tests {
         let s = scene_of(&l, &SceneOptions::default());
         assert_eq!((s.counts.approximated, s.approximations[0].why), (1, Why::TerrainApprox));
         assert!(s.approximations[0].detail.as_ref().unwrap().contains("ends in a wall"));
+        // Kept as a shared string, it is the same terrain.
+        let shared = InstanceBuilder::new("TerrainRegion").with_property("SmoothGrid", Variant::SharedString(rbx_dom_weak::types::SharedString::new(blob.clone())));
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(shared));
+        assert_eq!(build_scene(&dom, Kind::Model, &SceneOptions::default()).draws.len(), s.draws.len());
         // An XML file holds the same.
         let mut xml = vec![];
         rbx_xml::to_writer_default(&mut xml, &l.dom, l.dom.root().children()).unwrap();

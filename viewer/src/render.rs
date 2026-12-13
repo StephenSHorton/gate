@@ -1167,6 +1167,7 @@ mod tests {
             not_drawn_totals: BTreeMap::new(),
             bounds,
             warnings: vec![],
+            parts: None,
             terrain: vec![],
         }
     }

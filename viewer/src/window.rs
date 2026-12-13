@@ -1159,6 +1159,7 @@ mod tests {
             assets: Default::default(),
             bounds,
             warnings: vec![],
+            parts: None,
             terrain: vec![],
         }
     }

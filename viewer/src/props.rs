@@ -37,7 +37,8 @@ pub fn details(dom: &WeakDom, id: Ref) -> Option<Details> {
     let inst = dom.get_by_ref(id)?;
     let class = inst.class.as_str();
     let mut d = Details { name: one_line(&inst.name), class: class.into(), path: path_of(dom, id)?, props: vec![], attributes: vec![], tags: vec![] };
-    for (name, v) in &inst.properties {
+    // What the viewer itself keeps there isn't the file's.
+    for (name, v) in inst.properties.iter().filter(|(name, _)| name.as_str() != crate::scene::SLOTS_BESIDE) {
         match v {
             Variant::Attributes(a) => d.attributes.extend(attributes(dom, a)),
             Variant::Tags(t) => d.tags.extend(t.iter().map(str::to_string)),
@@ -390,6 +391,7 @@ mod tests {
             model,
             InstanceBuilder::new("Part")
                 .with_name("Hook")
+                .with_property(crate::scene::SLOTS_BESIDE, BinaryString::from(vec![1]))
                 .with_property("Material", Enum::from_u32(material))
                 .with_property("Color", Color3uint8::new(1, 2, 3))
                 .with_property("Anchored", true)
