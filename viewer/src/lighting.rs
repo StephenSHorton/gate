@@ -144,8 +144,9 @@ impl LightingReport {
 /// Hours in `"14:30:00"`.
 pub fn hours(time: &str) -> Option<f32> {
     let mut sum = 0.0;
-    let parts: Vec<&str> = time.trim().split(':').collect();
-    if parts.is_empty() || parts.len() > 3 {
+    // At most four pieces: a damaged file's string can be as long as the file.
+    let parts: Vec<&str> = time.trim().splitn(4, ':').collect();
+    if parts.len() > 3 {
         return None;
     }
     for (p, unit) in parts.iter().zip([1.0, 60.0, 3600.0]) {
@@ -313,12 +314,13 @@ pub fn chosen(lamps: &[Lamp], camera: &Camera, view_proj: &Mat4) -> Vec<Lamp> {
         let r = l.reach();
         l.color.max_element().min(4.0) * r * r / (l.at.distance_squared(camera.pos) + r * r)
     };
-    let mut list: Vec<&Lamp> = lamps.iter().filter(seen).collect();
+    let mut list: Vec<(f32, &Lamp)> = lamps.iter().filter(seen).map(|l| (matters(l), l)).collect();
     if list.len() > LAMPS_MOST {
-        list.sort_by(|a, b| matters(b).total_cmp(&matters(a)));
+        // Picked for every frame of the window: no sort of them all.
+        list.select_nth_unstable_by(LAMPS_MOST - 1, |a, b| b.0.total_cmp(&a.0));
         list.truncate(LAMPS_MOST);
     }
-    list.into_iter().copied().collect()
+    list.into_iter().map(|(_, l)| *l).collect()
 }
 
 /// The JSON's `lights`.
@@ -418,6 +420,8 @@ mod tests {
         for bad in ["", "noon", "1:2:3:4", "nan", "inf:0"] {
             assert_eq!(hours(bad), None, "{bad}");
         }
+        // A string as long as a damaged file: refused without a piece for every colon.
+        assert_eq!(hours(&":".repeat(1 << 20)), None);
     }
 
     #[test]
