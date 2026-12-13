@@ -456,7 +456,7 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
         let (code, v) = st.up(id);
         assert_eq!(code, 200, "{v}");
         let booting = st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
-        assert!(booting["cpuCapPercent"].is_null(), "Studio boots uncapped: {booting}");
+        assert!(booting["cpuCapPercent"].is_null() && booting["cpuWeight"].is_null(), "Studio boots unrestricted: {booting}");
         assert!(st.copy_began(id));
         watch.insert(id, Watch::new(v["pid"].as_u64().unwrap() as u32));
     }
@@ -487,7 +487,11 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     assert_eq!(p["idleSecs"], 0, "{p}");
     let t = copy(if mac { "play" } else { "test" });
     assert!(mac || (t["testProcesses"].as_u64(), t["lastActivity"].as_str()) == (Some(1), Some("multiplayer test")), "{t}");
-    assert_eq!(t["cpuCapPercent"], if cfg!(windows) { json!(12) } else { Value::Null }, "the default cap is on the job: {t}");
+    assert_eq!(
+        (&t["cpuWeight"], &t["cpuCapPercent"]),
+        (&if cfg!(windows) { json!(1) } else { Value::Null }, &Value::Null),
+        "the default weight, and no hard cap, is on the job: {t}"
+    );
     assert!(t["cpuSecs"].is_number(), "{t}");
     st.play_ended("play");
     assert_eq!(st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == "play").unwrap()["playing"], false);
@@ -1279,7 +1283,11 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     };
     let gc_w = Watch::new(gc_pid);
     let (_, v) = first.gate(&["copy", "list"]);
-    assert_eq!((copy(&v, "a")["state"].as_str(), copy(&v, "a")["cpuCapPercent"].as_u64()), (Some("up"), cfg!(windows).then_some(12)), "{v}");
+    assert_eq!(
+        (copy(&v, "a")["state"].as_str(), copy(&v, "a")["cpuWeight"].as_u64(), copy(&v, "a")["cpuCapPercent"].as_u64()),
+        (Some("up"), cfg!(windows).then_some(1), None),
+        "{v}"
+    );
     assert_eq!(copy(&v, "a")["firstPush"]["state"], "skipped", "{v}");
 
     // Stop for an upgrade: serve exits by itself, the copy and its child live on.
@@ -1293,7 +1301,8 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     assert!(dot.join("handover.json").is_file());
 
     // The next serve (same home and port) adopts it before its orphan sweep: same pid, up,
-    // under the new serve's CPU cap (not the old job's), and its plugin's next begin is welcome.
+    // under the new serve's hard CPU cap (replacing the old job's weight), and its plugin's next
+    // begin is welcome.
     std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0, "cpuCapPercent": 30}"#).unwrap();
     let mut second = start_serve_with(&home, port, &["--project", project.to_str().unwrap()]);
     let (code, v) = second.gate(&["copy", "list"]);
@@ -1301,8 +1310,8 @@ fn a_handover_lets_the_next_serve_adopt_copy_studios() {
     assert!(!dot.join("handover.json").exists(), "the handover file was left for a later serve");
     let ca = copy(&v, "a");
     assert_eq!(
-        (ca["state"].as_str(), ca["pid"].as_u64(), ca["adopted"].as_bool(), ca["cpuCapPercent"].as_u64(), ca["processes"].as_u64()),
-        (Some("up"), Some(pid), Some(true), cfg!(windows).then_some(30), Some(2)),
+        (ca["state"].as_str(), ca["pid"].as_u64(), ca["adopted"].as_bool(), ca["cpuCapPercent"].as_u64(), ca["cpuWeight"].as_u64(), ca["processes"].as_u64()),
+        (Some("up"), Some(pid), Some(true), cfg!(windows).then_some(30), None, Some(2)),
         "{v}"
     );
     assert_eq!(ca["firstPush"]["state"], "skipped", "the first push went across: {v}");
