@@ -16,7 +16,7 @@ const STAIRCASE: &str = include_str!("../../tests/fixtures/run/staircase.luau");
 const STEPS: &str = include_str!("../../tests/fixtures/run/Steps.luau");
 
 fn small() -> Limits {
-    Limits { time: Duration::from_millis(700), lua_bytes: 64 << 20, instances: 100_000, bytes: 64 << 20 }
+    Limits { time: Duration::from_millis(700), lua_bytes: 64 << 20, instances: 100_000, bytes: 64 << 20, source: 4 << 20 }
 }
 
 /// A model file: a Model `M` holding a script `S` of `class` with `src`.
@@ -752,4 +752,13 @@ fn run_check_every_method_takes_any_arguments_without_a_panic() {
     let (_, ran) = script(src, "Script", Limits { time: Duration::from_secs(60), ..small() });
     assert!(ran.ok, "{ran:?}");
     assert!(printed(&ran).contains("print: bad 0"), "{:?}", ran.notes);
+}
+
+#[test]
+fn run_check_big_sources_are_refused_before_compiling() {
+    // Luau's compiler isn't held by the memory limit or the clock.
+    let (_, ran) = script("local m = Instance.new('ModuleScript') m.Source = string.rep('a=1 ', 300000) require(m)", "Script", Limits { source: 1 << 20, ..small() });
+    assert!(message(&ran).contains("Source is 1200000 bytes, more than the 1 MB a script may be here"), "{ran:?}");
+    let (_, ran) = script("local m = Instance.new('ModuleScript') m.Source = string.rep('a=1 ', 20000) print(require(m))", "Script", Limits { source: 1 << 20, ..small() });
+    assert!(ran.ok, "{ran:?}");
 }

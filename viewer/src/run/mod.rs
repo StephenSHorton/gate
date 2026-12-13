@@ -43,13 +43,16 @@ pub struct Limits {
     pub lua_bytes: usize,
     /// Instances made (`Instance.new` and every one `Clone` copies).
     pub instances: usize,
-    /// Names, values, attributes and tags written or cloned, and a script's Source read.
+    /// Names, values, attributes and tags written or cloned.
     pub bytes: usize,
+    /// One script's Source: Luau's compiler takes about 70 times as much memory, outside
+    /// `lua_bytes`, and can't be stopped by the clock (a 200 MB one: 14 GB and 35 s).
+    pub source: usize,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { time: Duration::from_secs(5), lua_bytes: 256 << 20, instances: 100_000, bytes: 256 << 20 }
+        Limits { time: Duration::from_secs(5), lua_bytes: 256 << 20, instances: 100_000, bytes: 256 << 20, source: 4 << 20 }
     }
 }
 

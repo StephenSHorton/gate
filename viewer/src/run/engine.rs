@@ -283,23 +283,24 @@ pub fn run(world: World, job: Job, limits: &Limits) -> Ended {
 
 fn go(w: &W, names: &Rc<RefCell<Vec<Ref>>>, job: Job, limits: &Limits, clock: Clock) -> LuaResult<()> {
     let lua = vm(w.clone(), limits, clock)?;
-    let source_room = limits.bytes;
+    let source_room = limits.source;
     let (ww, nn) = (w.clone(), names.clone());
     let compile = lua.create_function(move |lua, m: LuaUserDataRef<inst::Inst>| {
         let r = m.0;
         let src = {
             let w = ww.borrow();
             let i = w.dom.get_by_ref(r).ok_or_else(|| LuaError::runtime("the script is gone"))?;
-            let src = match i.properties.get(&"Source".into()) {
-                Some(Variant::String(s)) => s.clone(),
-                Some(Variant::BinaryString(b)) => String::from_utf8_lossy(b.as_ref()).into_owned(),
-                _ => String::new(),
+            let bytes: &[u8] = match i.properties.get(&"Source".into()) {
+                Some(Variant::String(s)) => s.as_bytes(),
+                Some(Variant::BinaryString(b)) => b.as_ref(),
+                _ => &[],
             };
-            if src.len() > source_room {
+            // Luau's compiler works outside its memory limit and between its time checks.
+            if bytes.len() > source_room {
                 let path = cut(&super::path_below(&w.dom, r, w.top), 300);
-                return Err(LuaError::runtime(format!("{path}'s Source is {} bytes, more than the run may read", src.len())));
+                return Err(LuaError::runtime(format!("{path}'s Source is {} bytes, more than the {} MB a script may be here", bytes.len(), source_room >> 20)));
             }
-            src
+            String::from_utf8_lossy(bytes).into_owned()
         };
         let id = {
             let mut n = nn.borrow_mut();

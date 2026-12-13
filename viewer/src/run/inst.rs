@@ -237,8 +237,10 @@ impl World {
                 at = self.dom.get_by_ref(at).map(|i| i.parent()).unwrap_or(Ref::none());
             }
         }
+        // Listed once each time it loses its parent, not on every `Parent = nil`.
+        let had = self.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some());
         self.dom.transfer_within(r, p);
-        if p.is_none() {
+        if p.is_none() && had {
             self.loose.push(r);
         }
         Ok(())
