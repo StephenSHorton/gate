@@ -1810,3 +1810,50 @@ fn a_studio_that_wont_boot_from_gates_folder_starts_unmuted_from_the_normal_one(
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
+
+/// A Windows audio call that hangs never holds the Studios lock: while a mute pass waits on
+/// the session list, the copy list answers and a copy stops; the pass then ends as usual.
+#[cfg(windows)]
+#[test]
+fn a_hung_audio_call_never_holds_the_studios_lock() {
+    struct Hung(std::sync::mpsc::Receiver<()>);
+    impl gate::mute::Mixer for Hung {
+        fn sessions(&mut self) -> Result<Vec<gate::mute::Session>, String> {
+            let _ = self.0.recv();
+            Ok(vec![])
+        }
+        fn mute(&mut self, _: usize, _: &gate::mute::Folder) -> Result<bool, String> {
+            panic!("nothing to mute")
+        }
+    }
+    let home = tmp("hung-mixer").join(".gate");
+    let exe = fake_version(home.parent().unwrap());
+    let c = Copies::new(&home);
+    register(&c, "quiet", None);
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(exe);
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.studio_root = Some(gate::studio_dir::root(&home));
+    let st = Arc::new(Studios::new(Copies::new(&home), cfg));
+    let (code, v) = st.up("quiet");
+    assert_eq!(code, 200, "{v}");
+    let (release, rx) = std::sync::mpsc::channel();
+    let pass = {
+        let st = st.clone();
+        std::thread::spawn(move || st.mute_pass(Ok(&mut Hung(rx)), false))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!pass.is_finished(), "the stand-in audio call is still hanging");
+    let start = Instant::now();
+    let (code, list) = st.list();
+    assert_eq!(code, 200, "{list}");
+    let (code, v) = st.down("quiet");
+    assert_eq!(code, 200, "{v}");
+    assert!(start.elapsed() < Duration::from_secs(10).mul_f64(scale()), "list and down waited on the audio call");
+    drop(release);
+    pass.join().unwrap();
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}

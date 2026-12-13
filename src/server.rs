@@ -4604,13 +4604,50 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
     if let Some(w) = watchdog {
         let _ = w.join();
     }
-    #[cfg(windows)]
-    if let Some(m) = mute {
-        let _ = m.join();
-    }
     // Copies die with serve.
     if let Some(st) = &studios {
         st.stop_all();
+    }
+    // After the copies are down: an audio call that hangs must not keep them up or serve from
+    // exiting, so the mute thread gets a short while and is then left behind.
+    #[cfg(windows)]
+    if let Some(m) = mute {
+        if !join_within(m, Duration::from_secs(2)) {
+            eprintln!("gate: the mute thread didn't stop (a Windows audio call hangs); serve exits without it");
+        }
+    }
+}
+
+/// Joins `h` if it ends within `wait`; false (and the thread left running) if it doesn't.
+pub fn join_within(h: std::thread::JoinHandle<()>, wait: Duration) -> bool {
+    let start = Instant::now();
+    while !h.is_finished() {
+        if start.elapsed() >= wait {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = h.join();
+    true
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    /// A thread that hangs (an audio call that never returns) is left behind after the wait;
+    /// one that ends is joined.
+    #[test]
+    fn a_hung_thread_is_left_behind_after_a_short_wait() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let hung = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let start = Instant::now();
+        assert!(!join_within(hung, Duration::from_millis(200)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(tx); // lets it end
+        assert!(join_within(std::thread::spawn(|| {}), Duration::from_secs(5)));
     }
 }
 
