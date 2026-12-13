@@ -99,7 +99,11 @@ enum Out {
 
 /// What `gate view` gives the whole run before it stops it, read as it reads it.
 fn run_limit() -> Duration {
-    let secs = std::env::var("GATE_VIEW_TIMEOUT_SECS").ok().and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0);
+    limit_of(std::env::var("GATE_VIEW_TIMEOUT_SECS").ok().as_deref())
+}
+
+fn limit_of(set: Option<&str>) -> Duration {
+    let secs = set.and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| s.is_finite() && *s > 0.0);
     Duration::try_from_secs_f64(secs.unwrap_or(300.0)).unwrap_or(Duration::MAX)
 }
 
@@ -358,6 +362,16 @@ mod tests {
     }
 
     /// `approximated` lists at most 50; the totals and counts cover every one.
+    #[test]
+    fn shots_time_limit_is_read_as_gate_reads_it() {
+        let secs = |s| limit_of(s).as_secs_f64();
+        assert_eq!((secs(Some(" 2.5 ")), secs(Some("600"))), (2.5, 600.0));
+        for s in [None, Some(""), Some("0"), Some("-1"), Some("nan"), Some("x")] {
+            assert_eq!(secs(s), 300.0, "{s:?}");
+        }
+        assert_eq!(limit_of(Some("1e300")), Duration::MAX);
+    }
+
     #[test]
     fn shots_info_lists_50_approximations_and_counts_all() {
         use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};

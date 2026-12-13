@@ -126,20 +126,16 @@ impl SignIn for GateSignIn {
 impl GateSignIn {
     fn from(&self, ep: gate_auth::Endpoints, store: &dyn TokenStore, keys: &gate_auth::KeyLookup) -> Result<Credential, NoSignIn> {
         let _one = settle();
-        let store = Kept(store);
-        if !self.renew {
-            if let Ok(Some(t)) = store.load() {
-                if t.expires_at <= gate_auth::now() + 90 {
-                    return Err(NoSignIn { nobody: false, message: "the sign-in needs renewing, and GATE_VIEW_TIMEOUT_SECS leaves too little time for it".into() });
-                }
-            }
-        }
+        // Before gate-auth would renew it, at a minute left: then only an API key is asked for.
+        let skip = !self.renew && store.load().is_ok_and(|t| t.is_some_and(|t| t.expires_at <= gate_auth::now() + 90));
+        let store = Kept { store, skip };
         let auth = gate_auth::Auth::stored(ep, &store, &self.dir, keys.env);
         match gate_auth::resolve(&auth, keys, &|_| ()) {
             Ok(c) => {
                 let (name, value) = c.header();
                 Ok(Credential { name: name.into(), value })
             }
+            Err(_) if skip => Err(NoSignIn { nobody: false, message: "the sign-in needs renewing, and GATE_VIEW_TIMEOUT_SECS leaves too little time for it".into() }),
             Err(message) => Err(NoSignIn { nobody: message == gate_auth::NO_CREDENTIAL, message }),
         }
     }
@@ -148,23 +144,27 @@ impl GateSignIn {
 /// The store, minus deleting. Roblox also refuses to renew a sign-in when the client secret is
 /// missing, and a window opened from Explorer doesn't have gate's environment. A viewer never
 /// signs the person out: gate does, when Roblox refuses gate too.
-struct Kept<'a>(&'a dyn TokenStore);
+struct Kept<'a> {
+    store: &'a dyn TokenStore,
+    /// As if nobody were signed in.
+    skip: bool,
+}
 
 impl TokenStore for Kept<'_> {
     fn load(&self) -> Result<Option<gate_auth::Tokens>, String> {
-        self.0.load()
+        if self.skip { Ok(None) } else { self.store.load() }
     }
     fn save(&self, t: &gate_auth::Tokens) -> Result<(), String> {
-        self.0.save(t)
+        self.store.save(t)
     }
     fn delete(&self) -> Result<(), String> {
         Ok(())
     }
     fn location(&self) -> String {
-        self.0.location()
+        self.store.location()
     }
     fn lock_path(&self) -> Option<PathBuf> {
-        self.0.lock_path()
+        self.store.lock_path()
     }
 }
 
@@ -251,9 +251,8 @@ impl Fetcher<'_> {
             };
             std::thread::scope(|s| {
                 let workers: Vec<_> = (0..AT_ONCE).map(|_| s.spawn(work)).collect();
-                let Some(every) = every else { return };
-                let (mut last, mut seen, mut pause) = (Instant::now(), 0, every);
-                while workers.iter().any(|w| !w.is_finished()) {
+                let (mut last, mut seen, mut pause) = (Instant::now(), 0, every.unwrap_or_default());
+                while let Some(every) = every.filter(|_| workers.iter().any(|w| !w.is_finished())) {
                     std::thread::sleep(Duration::from_millis(50));
                     let now = changes.load(Ordering::Relaxed);
                     if now != seen && last.elapsed() > pause && !until.over() {
@@ -264,6 +263,8 @@ impl Fetcher<'_> {
                         pause = every.max(start.elapsed() * 4);
                     }
                 }
+                // Joined here, a worker that panicked costs only its own assets.
+                workers.into_iter().for_each(|w| drop(w.join()));
             });
             if !until.stop.load(Ordering::Relaxed) {
                 rebuild();
@@ -593,6 +594,10 @@ pub(crate) mod tests {
         let ask = |renew| GateSignIn { dir: dir.clone(), renew }.from(ep.clone(), &store, &keys);
         // May be stopped at any moment: nothing is asked.
         assert!(!ask(false).err().unwrap().nobody);
+        let env = |k: &str| (k == "ROBLOX_API_KEY").then(|| "key".to_string());
+        let with_key = gate_auth::KeyLookup { env: &env, dotenv: None, credential: &|| None };
+        let key = GateSignIn { dir: dir.clone(), renew: false }.from(ep.clone(), &store, &with_key).ok().unwrap();
+        assert_eq!((key.name.as_str(), key.value.as_str()), ("x-api-key", "key"));
         let no = ask(true).err().unwrap();
         assert!(!no.nobody && !no.message.contains("rt"), "{}", no.message);
         assert_eq!(store.load().unwrap(), Some(old));
