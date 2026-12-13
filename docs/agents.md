@@ -609,6 +609,7 @@ gate view --copy Workspace.Harbor.Crane --shots out --json
 | `gate view <file> --shots <dir> [--views iso,front,top,...] [--size 1024x768] [--focus <path>] [--hide <path>]... [--assets cache\|fetch\|off] [--adapter auto\|hardware\|software] [--json]` | One load, several views, `<dir>/<view>.png` each (default views `iso,front,top`). Use this for more than one picture: each process start costs seconds on a busy PC. |
 | `gate view <file> --shot <out.png> [--camera <cam>] [--size ...] [--focus/--hide/--assets/--adapter as --shots] [--json]` | One PNG. |
 | `gate view <file> --info [--focus <path>] [--hide <path>]... [--assets ...] [--json]` | No picture and no GPU: counts, bounds, what would be approximated. |
+| `... --run <path>` (with `--shots`, `--shot`, `--info` or the window) | First runs the `ProceduralModel`'s Generator, `Script` or `ModuleScript` at `<path>` (dot path from the file's root) in a sandbox, then draws the tree the code leaves. Writes nothing back. |
 
 - `<file>`: `.rbxm`, `.rbxmx`, `.rbxl`, `.rbxlx`; the format is read from the file, not the name. A model draws every part in it; a place draws its `Workspace`.
 - **A world folder is a `<file>` too:** `gate view world --shots out` (the folder with `units.json` or `terrain/`, or the folder of a project whose `gate.world` names it) draws every unit at its path and the terrain boxes as one `Terrain`, from git's files alone: no copy, no Studio. Paths are the place's (`--focus Workspace.Map.Harbor`). The project's service values are in the tree; its scripts aren't. A unit or box with no file yet, or a broken one, is a warning and the rest is drawn: read `warnings`. Another folder is exit 1. One terrain box opens as `world/terrain/<x>_<y>_<z>.vox` or `.rbxm`, in the colours of the `slots.json` beside it.
@@ -624,6 +625,8 @@ gate view --copy Workspace.Harbor.Crane --shots out --json
 **Light.** A model file always has the same fixed light, so its pictures stay comparable. A place or world folder is lit by its `Lighting` and its lamps, at its own hour; a very dark one is raised so it can be read (`lighting.raised`). Don't judge brightness or mood from it when `notes` names something that isn't drawn (Atmosphere, Bloom, ...).
 
 Not drawn at all: anything with `Transparency` 1 (its decals are), a part whose `SpecialMesh` is a Prism, Pyramid, ParallelRamp or RightAngleRamp (Studio shows nothing either), and everything that isn't a part (scripts, attachments, GUIs, effects).
+
+**Running the code** (`--run <path>`): a `ProceduralModel` runs its Generator into a new GeneratedFolder and the result is moved to the model's pivot, as Studio does, so you see what the code makes now, not what Studio last saved; a Script runs with `script`, a ModuleScript is required. The sandbox has no files, network, processes or environment; 5 s, 256 MB of Luau memory, 100,000 instances and 256 MB of names and values at most. `task.wait` returns at once, events never fire, solid modelling (`SubtractAsync` and the like) raises an error (the code's fallback runs), and physics, players and GUIs are out: see `ran[].notes`. In a gate project a unit's Generator points outside the unit; it is taken from `<unit>.refs.json` and the project's built files (`out/...`), so **build the project first**, or the run fails with "build the project" and the saved children are drawn. On the gym's generators it matched what Studio saved for 201 of 227 (the rest: solid modelling, and saves older than the code).
 
 ### `gate view --json`
 
@@ -651,6 +654,17 @@ Not drawn at all: anything with `Transparency` 1 (its decals are), a part whose 
 }
 ```
 
+With `--run` there is also `ran` (one entry):
+
+```json
+"ran": [{"script": "Stairs", "class": "ProceduralModel", "ok": false,
+         "error": {"message": "attempt to index nil with 'Size'", "script": "Code.Gen", "line": 12},
+         "ms": 3.1, "notes": ["print: steps 8", "task.wait did nothing here (3 calls)"]}]
+```
+
+- `error`: null when it ran to the end; else `message`, and the `script` (dot path) and `line` it came from when known (null for a limit, or a path that names nothing). A run that didn't end well is **exit 1**, with `error` at the top level and the same line in `warnings`; the counts, bounds and pictures are then of the file as saved.
+- `notes`: what the code printed (50 lines at most, cut at 500 characters), calls that did nothing here with how many, members the viewer doesn't have, what isn't computed (solid modelling), and why the project's code couldn't be found.
+
 - `shots[].path`: where the PNG was written (`<dir>/<view>.png`, joined with the platform's separator, so `out\iso.png` in JSON on Windows; or `--shot`'s path as given). `view`: the view's name, or null for an explicit `--camera`.
 - `kind`: `model`, `place`, or `world` for a world folder (there `instances` counts the services and folders the viewer makes to hold the units).
 - `bounds`: of everything drawn, in studs, world space (null when nothing is drawn). `framed`: only when it differs, what the views frame: the parts without the terrain.
@@ -665,7 +679,7 @@ Not drawn at all: anything with `Transparency` 1 (its decals are), a part whose 
 - `focus` (with `--focus`): `{path, bounds}` of what was framed.
 - `warnings`: properties the file holds that the decoder couldn't read (skipped, the file still loads), `--hide` paths that matched nothing, and `associationStale: ...` when the double-click association points at a gate-view that is gone or another copy (on a Mac: that the installed app is gone or another version; re-run `gate view --register`; the person's call).
 
-Exit codes: **0** ok (approximations are not failures), **1** error (the file can't be read or isn't a Roblox file, no GPU adapter at all: try `--adapter software`, a `--focus` with nothing drawn, the PNG can't be written, `gate-view` missing, or `gate view`'s time limit: a piped run, everything but the window, that takes longer than `GATE_VIEW_TIMEOUT_SECS` seconds (default 300) is stopped with "gate-view didn't finish in N s"; set it higher for a large place on `--adapter software`), **2** usage error (unknown flag, flags that don't go together such as `--camera` with `--shots`). With `--json` every path, errors included, prints one object: `{"error": "...", "exitCode": 1}`. Without `--json` it prints a short summary (what it wrote, the counts, the approximation totals) to stdout.
+Exit codes: **0** ok (approximations are not failures), **1** error (the file can't be read or isn't a Roblox file, no GPU adapter at all: try `--adapter software`, a `--focus` with nothing drawn, the PNG can't be written, `gate-view` missing, or `gate view`'s time limit: a piped run, everything but the window, that takes longer than `GATE_VIEW_TIMEOUT_SECS` seconds (default 300) is stopped with "gate-view didn't finish in N s"; set it higher for a large place on `--adapter software`), **2** usage error (unknown flag, flags that don't go together such as `--camera` with `--shots`, or `--run` with `--register`). With `--json` every path, errors included, prints one object: `{"error": "...", "exitCode": 1}`. Without `--json` it prints a short summary (what it wrote, the counts, the approximation totals) to stdout.
 
 ## Landing
 

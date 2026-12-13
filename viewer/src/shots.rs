@@ -283,7 +283,8 @@ pub fn text(v: &Value) -> String {
     if let Some(a) = v["adapter"].as_object() {
         s += &format!("adapter: {} ({}{})\n", a["name"].as_str().unwrap_or(""), a["backend"].as_str().unwrap_or(""), if a["software"] == true { ", software" } else { "" });
     }
-    for w in v["warnings"].as_array().into_iter().flatten() {
+    // A failed run's line is also the error, which the caller prints.
+    for w in v["warnings"].as_array().into_iter().flatten().filter(|w| **w != v["error"]) {
         s += &format!("warning: {}\n", w.as_str().unwrap_or(""));
     }
     s
@@ -392,7 +393,8 @@ mod tests {
         let v = run(&args(&[fs, "--info", "--json", "--run", "Stairs.Nope"])).unwrap();
         assert_eq!((v["exitCode"].as_i64(), v["counts"]["parts"].as_u64()), (Some(1), Some(1)), "{v}");
         assert!(v["error"].as_str().unwrap().contains("nothing at Stairs.Nope"), "{v}");
-        assert!(text(&v).contains("warning: Stairs.Nope didn't run to the end"), "{}", text(&v));
+        assert!(v["warnings"][0].as_str().unwrap().starts_with("Stairs.Nope didn't run to the end"), "{v}");
+        assert!(!text(&v).contains("warning: Stairs.Nope"), "said once, as the error: {}", text(&v));
         let _ = std::fs::remove_dir_all(&d);
     }
 

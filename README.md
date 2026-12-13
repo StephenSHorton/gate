@@ -219,6 +219,8 @@ On a Mac, `--register` copies `Gate Viewer.app` into `~/Applications` and regist
 
 **Terrain** is drawn from its voxels, with the same patterns: its shape follows Studio's (Rock is rougher there), without the grass and blended edges. Water is see-through.
 
+**Running a model's code:** `gate view <file> --run Stairs` (or the window's Run button, with a ProceduralModel, Script or ModuleScript selected) runs that code first and shows what it builds, so a `ProceduralModel` shows what its Generator makes now, not what Studio saved. It runs in a sandbox (no files, network or anything else on your computer; 5 seconds, 256 MB, 100,000 instances at most) and nothing is written back to the file. In a gate project, a unit's Generator comes from the project's built code: build the project first. Physics, players and solid modelling (`SubtractAsync` and the like) don't run. Nothing runs unless you ask.
+
 For agents, `gate view <file> --shot out.png --json` renders without a window and says what it drew and what it only approximated; add `--assets fetch` to download meshes it doesn't have yet ([docs/agents.md](docs/agents.md)).
 
 ## The agent skill
