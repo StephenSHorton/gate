@@ -448,6 +448,20 @@ print("tags", pcall(function() local p = Instance.new("Part", workspace) game:Ge
 }
 
 #[test]
+fn run_generated_folder_sets_its_models_primary_part() {
+    let mut file = staircase_file(true);
+    let gen = find_path(&file.dom, "Code.Gen")[0];
+    if let Some(i) = file.dom.get_by_ref_mut(gen) {
+        i.properties.insert("Source".into(), Variant::String("return { OnGenerate = function(_, target) local p = Instance.new('Part', target) p.Name = 'Body' target:SetPrimaryPart(p) end }".into()));
+    }
+    let (loaded, ran) = run(file, "Stairs", &Outside::default(), &small(), &|| Ok(staircase_file(true))).unwrap();
+    assert!(ran.ok, "{ran:?}");
+    let body = part(&loaded.dom, "Stairs.Generated.Body");
+    let stairs = loaded.dom.get_by_ref(part(&loaded.dom, "Stairs")).unwrap();
+    assert_eq!(stairs.properties.get(&"PrimaryPart".into()), Some(&Variant::Ref(body)));
+}
+
+#[test]
 fn run_check_shuffle_stops_in_time() {
     stopped("local t={} for i=1,3000000 do t[i]=i end\nlocal r=Random.new(1) while true do r:Shuffle(t) end", "stopped");
 }

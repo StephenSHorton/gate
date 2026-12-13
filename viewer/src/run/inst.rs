@@ -1060,6 +1060,26 @@ impl LuaUserData for Inst {
             list(lua, v)
         });
         m.add_method("SetPrimaryPartCFrame", |lua, i, to: LuaUserDataRef<CFrame>| pivot_to(lua, i, &to));
+        // A generator's output folder sets its ProceduralModel's PrimaryPart.
+        m.add_method("SetPrimaryPart", |lua, i, p: Option<Other>| {
+            want(lua, i, "GeneratedFolder", "SetPrimaryPart")?;
+            let w = world(lua);
+            let up = w.borrow().parent(i.0);
+            if up.is_none() {
+                return Ok(());
+            }
+            let to = match p {
+                Some(p) => {
+                    let c = w.borrow().class(p.0)?;
+                    if !is_a(&c, "BasePart") {
+                        return err(format!("SetPrimaryPart wants a BasePart, got a {c}"));
+                    }
+                    p.0
+                }
+                None => Ref::none(),
+            };
+            write(&w, up, "PrimaryPart", Variant::Ref(to))
+        });
         m.add_method("GetPivot", |lua, i, ()| pivot(&world(lua), i.0, clock(lua)));
         m.add_method("PivotTo", |lua, i, to: LuaUserDataRef<CFrame>| pivot_to(lua, i, &to));
         m.add_method("GetBoundingBox", |lua, i, ()| {
