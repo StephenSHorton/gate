@@ -24,6 +24,11 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// One make or prune at a time in this process: two starts at once must not build the same
+/// `.new-` folder, nor a prune take one being built.
+static BUSY: Mutex<()> = Mutex::new(());
 
 /// The notes file in each of gate's Studio folders.
 pub const NOTES: &str = "gate-studio.json";
@@ -107,6 +112,7 @@ fn still_good(dir: &Path, n: &Notes, source: &Path, exe_name: &str) -> bool {
 /// made now under `root`. The exe keeps its name. Err says what failed; whatever was half made
 /// is taken away again.
 pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
+    let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     if !cfg!(windows) {
         return Err("gate's own Studio folder is made only on Windows".into());
     }
@@ -303,6 +309,7 @@ fn remove_made(dir: &Path, n: &Notes) -> Result<(), String> {
 /// keeps every folder. Leftovers of a start that failed (`.new-*` of this process or a dead
 /// one) go the same way.
 pub fn prune(root: &Path, keep: &Path, running: &Result<Vec<PathBuf>, String>) -> Vec<Pruned> {
+    let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(entries) = std::fs::read_dir(root) else { return vec![] };
     let mut out = vec![];
     for e in entries.flatten() {
@@ -318,6 +325,11 @@ pub fn prune(root: &Path, keep: &Path, running: &Result<Vec<PathBuf>, String>) -
         out.push(Pruned { removed: kept.is_none(), dir, kept });
     }
     out
+}
+
+/// Whether `root` holds any folder besides `keep` (something [`prune`] would look at).
+pub fn others(root: &Path, keep: &Path) -> bool {
+    std::fs::read_dir(root).is_ok_and(|d| d.flatten().any(|e| norm(&e.path()) != norm(keep) && e.path().is_dir()))
 }
 
 /// A directory junction at `link` pointing at the folder `target` (`FSCTL_SET_REPARSE_POINT`

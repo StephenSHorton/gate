@@ -1749,16 +1749,17 @@ fn copies_start_from_gates_own_studio_folder_and_only_their_sessions_are_muted()
 }
 
 /// A Studio that doesn't boot from gate's own Studio folder boots again from the normal one,
-/// unmuted and saying so; once it boots there, later starts of that Studio go the normal way
-/// too. Never a mute on the normal path.
+/// unmuted and saying so. Once is a slow boot: the next start tries gate's folder again. Twice
+/// in a row, later starts of that Studio go the normal way too. Never a mute on the normal path.
 #[cfg(windows)]
 #[test]
 fn a_studio_that_wont_boot_from_gates_folder_starts_unmuted_from_the_normal_one() {
     let home = tmp("own-fallback").join(".gate");
     let exe = fake_version(home.parent().unwrap());
     let c = Copies::new(&home);
-    register(&c, "a", None);
-    register(&c, "b", None);
+    for id in ["a", "b", "c"] {
+        register(&c, id, None);
+    }
     let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
     let mut cfg = Config::new(Budget::default(), free_ram);
     cfg.exe = Some(exe.clone());
@@ -1768,33 +1769,43 @@ fn a_studio_that_wont_boot_from_gates_folder_starts_unmuted_from_the_normal_one(
     cfg.studio_root = Some(gate::studio_dir::root(&home));
     let st = Studios::new(Copies::new(&home), cfg);
     let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
-
-    let (code, v) = st.up("a");
-    assert_eq!(code, 200, "{v}");
-    let first = Watch::new(v["pid"].as_u64().unwrap() as u32);
-    std::thread::sleep(Duration::from_millis(700));
-    st.tick();
-    assert!(first.exited_within(Duration::from_secs(10).mul_f64(scale())));
-    let s = state("a");
-    assert_eq!(s["state"], "booting", "{s}");
-    assert_eq!(s["sound"], "notMuted", "{s}");
-    assert!(s["soundNote"].as_str().unwrap().contains("normal folder"), "{s}");
-    let retry = s["pid"].as_u64().unwrap() as u32;
-    assert!(gate::studio_dir::inside(Path::new(&gate::runner::image_path(retry, false).unwrap()), exe.parent().unwrap()));
-    // the mute never touches it, even with a session
-    let mut mixer = FakeMixer { list: vec![session_of(0, retry)], ..FakeMixer::default() };
-    st.mute_pass(Ok(&mut mixer), false);
-    assert!(mixer.muted.is_empty());
-    // it boots from there: later starts of this Studio go the normal way, unmuted
-    assert!(st.copy_began("a"));
-    let (code, v) = st.up("b");
+    let normal = |pid: u32| gate::studio_dir::inside(Path::new(&gate::runner::image_path(pid, false).unwrap()), exe.parent().unwrap());
+    // starts `id` from gate's folder, lets it time out, and checks the retry runs unmuted from
+    // the normal folder, untouched by the mute; then its plugin begins there
+    let time_out = |id: &str| {
+        let (code, v) = st.up(id);
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["sound"], "pending", "{v}");
+        let first = v["pid"].as_u64().unwrap() as u32;
+        assert!(!normal(first), "{id} starts from gate's own folder");
+        let w = Watch::new(first);
+        std::thread::sleep(Duration::from_millis(700));
+        st.tick();
+        assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())));
+        let s = state(id);
+        assert_eq!(s["state"], "booting", "{s}");
+        assert_eq!(s["sound"], "notMuted", "{s}");
+        assert!(s["soundNote"].as_str().unwrap().contains("normal folder"), "{s}");
+        let retry = s["pid"].as_u64().unwrap() as u32;
+        assert!(normal(retry));
+        let mut mixer = FakeMixer { list: vec![session_of(0, retry)], ..FakeMixer::default() };
+        st.mute_pass(Ok(&mut mixer), false);
+        assert!(mixer.muted.is_empty());
+        assert!(st.copy_began(id));
+    };
+    // once: a slow first boot, say; the next start still tries gate's folder
+    time_out("a");
+    // twice in a row: later starts of this Studio go the normal way, unmuted
+    time_out("b");
+    let (code, v) = st.up("c");
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["sound"], "notMuted", "{v}");
     assert!(v["soundNote"].as_str().unwrap().contains("until gate serve restarts"), "{v}");
-    let b = v["pid"].as_u64().unwrap() as u32;
-    assert!(gate::studio_dir::inside(Path::new(&gate::runner::image_path(b, false).unwrap()), exe.parent().unwrap()));
+    assert!(normal(v["pid"].as_u64().unwrap() as u32));
     let (events, _) = st.events.since(0);
-    assert!(events.iter().any(|e| e.text.contains("copy a:") && e.text.contains("until gate serve restarts")), "{:#?}", events.iter().map(|e| &e.text).collect::<Vec<_>>());
+    let texts: Vec<&str> = events.iter().map(|e| e.text.as_str()).collect();
+    assert!(texts.iter().any(|t| t.contains("copy a:") && t.contains("tries gate's own folder again")), "{texts:#?}");
+    assert!(texts.iter().any(|t| t.contains("copy b:") && t.contains("until gate serve restarts")), "{texts:#?}");
     st.stop_all();
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());

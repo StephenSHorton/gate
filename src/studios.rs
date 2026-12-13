@@ -360,6 +360,8 @@ struct Held {
     sound: Sound,
     /// A boot retry from Studio's normal folder after it didn't boot from gate's own: why.
     own_fallback: Option<String>,
+    /// Started from gate's own Studio folder by this serve.
+    from_own: bool,
 }
 
 /// `~/.gate/handover.json`: what a serve stopping with `--handover` left running for the next.
@@ -419,9 +421,18 @@ struct Inner {
     /// (it would die with serve, after the CLI was told every copy was handed over).
     stopping: bool,
     /// A Studio didn't boot from gate's own Studio folder but did from the normal one: that
-    /// Studio (the normal exe) and why. Later starts of that Studio go the normal way, unmuted.
+    /// Studio (the normal exe) and how often in a row, with no boot from gate's folder between.
+    own_misses: Option<(PathBuf, u32)>,
+    /// Twice in a row ([`OWN_MISSES`]): that Studio and why. Later starts of that Studio go the
+    /// normal way, unmuted, until a serve restart.
     own_broken: Option<(PathBuf, String)>,
 }
+
+/// Boots that failed from gate's own Studio folder and then worked from the normal one, in a
+/// row, before gate stops trying its folder for that Studio version. One isn't enough: the first
+/// start of a newly updated Studio often passes the boot timeout anyway (loading plugins), and
+/// that is also the first start from a new version folder.
+const OWN_MISSES: u32 = 2;
 
 pub struct Studios {
     pub copies: Copies,
@@ -586,6 +597,7 @@ impl Studios {
             live_tests: Default::default(),
             show_kills: 0,
             stopping: false,
+            own_misses: None,
             own_broken: None,
             guard: SettingsGuard::new(cfg.roblox_dir.clone()),
         };
@@ -759,6 +771,7 @@ impl Studios {
                 mute: !c.sound,
                 sound: if c.sound { Sound::On } else { Sound::Pending },
                 own_fallback: None,
+                from_own: false,
             };
             inner.seq = inner.seq.max(c.seq);
             let _ = self.copies.set_state(&id, state, Some(c.job.pid));
@@ -888,15 +901,19 @@ impl Studios {
         let Some(root) = &self.cfg.studio_root else { return };
         let Ok(normal) = self.studio_exe() else { return };
         let Ok(r) = crate::studio_dir::prepare(&normal, root) else { return };
-        if !r.made {
+        if r.made {
+            self.events.info(format!("made gate's own Studio folder {}{}", r.dir.display(), if r.copied { " (files copied: it is on another drive than Studio)" } else { "" }));
+        }
+        // Every start looks again: an old folder kept while a Studio ran from it goes once none does.
+        if !crate::studio_dir::others(root, &r.dir) {
             return;
         }
-        self.events.info(format!("made gate's own Studio folder {}{}", r.dir.display(), if r.copied { " (files copied: it is on another drive than Studio)" } else { "" }));
         let name = r.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         for p in crate::studio_dir::prune(root, &r.dir, &runner::image_paths_named(&name)) {
             match &p.kept {
                 None => self.events.info(format!("removed gate's old Studio folder {}", p.dir.display())),
-                Some(why) => eprintln!("gate: kept the old Studio folder {}: {why}", p.dir.display()),
+                Some(why) if r.made => eprintln!("gate: kept the old Studio folder {}: {why}", p.dir.display()),
+                Some(_) => {}
             }
         }
     }
@@ -1008,6 +1025,7 @@ impl Studios {
             mute,
             sound,
             own_fallback: start.normal.filter(|_| !start.hear),
+            from_own: mute,
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
@@ -1284,14 +1302,27 @@ impl Studios {
         h.seen = Some(Instant::now());
         h.boot_ms.get_or_insert(h.started.elapsed().as_millis() as u64);
         let pid = h.job.pid();
-        // Booted from the normal folder after it didn't from gate's own: that folder doesn't
-        // work for this Studio, so later starts of it go the normal way too (unmuted, saying so).
-        if let Some(why) = h.own_fallback.take() {
-            if let Ok(normal) = self.studio_exe() {
-                let why = format!("{why}. It then booted from there, so gate starts this Studio version from its normal folder, unmuted, until gate serve restarts");
+        // Booted from the normal folder after it didn't from gate's own. Twice in a row (no
+        // boot from gate's folder between): that folder doesn't work for this Studio version,
+        // so later starts of it go the normal way too (unmuted, saying so). A boot from gate's
+        // folder clears the count.
+        let fell_back = h.own_fallback.take();
+        let from_own = h.from_own;
+        if let (Some(why), Ok(normal)) = (fell_back, self.studio_exe()) {
+            let n = match &inner.own_misses {
+                Some((exe, n)) if *exe == normal => n + 1,
+                _ => 1,
+            };
+            inner.own_misses = Some((normal.clone(), n));
+            if n >= OWN_MISSES {
+                let why = format!("{why}. It then booted from there, {n} times in a row, so gate starts this Studio version from its normal folder, unmuted, until gate serve restarts");
                 self.events.warn(format!("{}: {why}", noun(id)));
                 inner.own_broken = Some((normal, why));
+            } else {
+                self.events.warn(format!("{}: {why}. It then booted from there; the next start tries gate's own folder again", noun(id)));
             }
+        } else if from_own {
+            inner.own_misses = None;
         }
         let _ = self.copies.set_state(id, CopyState::Up, Some(pid));
         true
