@@ -1633,7 +1633,9 @@ fn upload(files: Vec<PathBuf>, project: Option<PathBuf>, dir: Option<PathBuf>, a
         finish_err(json_mode, 2, format!("{}. Nothing was staged", refused.join("; ")));
     }
     let mut warnings = Vec::new();
-    if creator.is_none() {
+    // only when a call will be printed: files the ledger already has need no creator
+    let any_to_stage = checked.iter().any(|c| ledger.find(&c.sha256).is_none());
+    if creator.is_none() && any_to_stage {
         warnings.push(format!(
             "the project names no gate.assetCreator, so each call's creationContext.creator says {}: put the signed-in user's id there (or the group's, as {{\"groupId\": \"<id>\"}}, for a group-owned experience), or pass --group/--user, or add \"assetCreator\" under \"gate\" in {}",
             upload::CREATOR_PLACEHOLDER,

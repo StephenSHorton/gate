@@ -220,3 +220,17 @@ fn a_relative_project_comes_out_absolute_in_the_record_line() {
     assert!(p.join("gate-uploads.json").is_file());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn no_creator_warning_when_every_file_is_already_uploaded() {
+    let root = temp("nowarn");
+    let p = project(&root, None);
+    std::fs::write(p.join("hen.png"), b"hen").unwrap();
+    let (code, v, _) = run(&root, &p, &["upload", "record", "hen.png", "--asset-id", "9", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v, _) = run(&root, &p, &["upload", "hen.png", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["files"][0]["state"], "uploaded");
+    assert!(v["warnings"].as_array().unwrap().is_empty(), "{v}");
+    let _ = std::fs::remove_dir_all(&root);
+}

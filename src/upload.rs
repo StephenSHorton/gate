@@ -127,6 +127,9 @@ pub fn check(file: &Path, given_type: Option<&str>) -> Result<Checked, Problem> 
         return Err(Problem::Error(format!("{} isn't a file", file.display())));
     }
     let asset_type = asset_type(file, given_type).map_err(Problem::Refused)?;
+    if meta.len() == 0 {
+        return Err(Problem::Refused(format!("{} is empty (0 bytes): Roblox has nothing to upload; write the file first", file.display())));
+    }
     if meta.len() > MAX_BYTES {
         return Err(Problem::Refused(format!(
             "{} is {:.1} MB; open_cloud_invoke uploads at most 20 MB a file: make it smaller (fewer pixels, a lower bitrate, a simpler mesh)",
@@ -291,7 +294,10 @@ impl Ledger {
         }
         // write a temp file beside it and rename it over, so a crash never leaves half a ledger
         let tmp = path.with_file_name(format!(".{LEDGER}.gate-tmp-{}", std::process::id()));
-        std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::write(&tmp, text).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("write {}: {e}", tmp.display())
+        })?;
         std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("write {}: {e}", path.display())
@@ -397,6 +403,9 @@ mod tests {
         std::fs::File::create(&exact).unwrap().set_len(MAX_BYTES).unwrap();
         assert!(check(&exact, None).is_ok());
         assert!(matches!(check(&d.join("gone.png"), None), Err(Problem::Error(_))));
+        let empty = d.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(check(&empty, None), Err(Problem::Refused(w)) if w.contains("empty")));
         assert!(matches!(check(&d, None), Err(Problem::Error(_))));
         let _ = std::fs::remove_dir_all(&d);
     }
