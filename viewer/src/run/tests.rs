@@ -710,3 +710,46 @@ fn run_check_many_modules_keep_no_paths() {
     assert!(e.script.as_deref().is_some_and(|s| s.ends_with(".Bad")) && e.line == Some(1), "{e:?}");
     assert!(e.message.len() <= 1003, "{}", e.message.len());
 }
+
+#[test]
+fn run_check_every_method_takes_any_arguments_without_a_panic() {
+    // Every Instance method, with no arguments and wrong ones, on the root, a service, a
+    // destroyed part, a model holding a model with its own pivot, a GeneratedFolder and the
+    // services the API knows: plain errors or answers, never a panic (`gate bug`).
+    let src = r#"
+        local methods = {"AddTag", "ClearAllChildren", "Clone", "Create", "FindFirstAncestor", "FindFirstAncestorOfClass", "FindFirstAncestorWhichIsA", "FindFirstChild", "FindFirstChildOfClass", "FindFirstChildWhichIsA", "FindFirstDescendant", "GetAttribute", "GetAttributes", "GetBoundingBox", "GetChildren", "GetDescendants", "GetExtentsSize", "GetFullName", "GetPivot", "GetTagged", "GetTags", "HasTag", "IsA", "IsAncestorOf", "IsDescendantOf", "PivotTo", "RemoveTag", "SetAttribute", "SetPrimaryPart", "SetPrimaryPartCFrame", "WaitForChild", "Destroy", "Remove", "GetService", "FindService", "IsRunning", "IsRunMode", "IsClient", "IsStudio", "IsEdit", "IsServer", "IntersectAsync", "SubtractAsync", "UnionAsync", "GetAttributeChangedSignal", "GetPropertyChangedSignal"}
+        local function targets()
+            local outer = Instance.new("Model", workspace)
+            local inner = Instance.new("Model", outer)
+            local p = Instance.new("Part", inner)
+            inner:PivotTo(CFrame.new(1, 2, 3))
+            inner.PrimaryPart = p
+            local gone = Instance.new("Part", workspace)
+            gone:Destroy()
+            local gf = Instance.new("GeneratedFolder")
+            gf.Parent = outer
+            return {game, workspace, outer, inner, p, gone, gf, game:GetService("CollectionService"), game:GetService("RunService"), game:GetService("TweenService")}
+        end
+        local bad = 0
+        for _, args in {{}, {nil}, {1}, {"x"}, {"Part"}, {{}}, {CFrame.new()}, {true, true}, {nil, "x"}} do
+            for _, m in methods do
+                for _, t in targets() do
+                    local ok, e = pcall(function() return t[m](t, table.unpack(args)) end)
+                    local s = tostring(e)
+                    if s:find("gate bug") or s:find("borrow") or s:find("panic") then bad += 1 print(m, s) end
+                end
+            end
+            for _, t in targets() do
+                for _, k in {"Name", "Parent", "Size", "CFrame", "Position", "PrimaryPart", "WorldPivot", "Color", "Material", "Attributes", "Tags", "Source", "ClassName"} do
+                    local ok, e = pcall(function() t[k] = args[1] end)
+                    local s = tostring(e)
+                    if s:find("gate bug") or s:find("borrow") or s:find("panic") then bad += 1 print(k, s) end
+                    pcall(function() return t[k] end)
+                end
+            end
+        end
+        print("bad", bad)"#;
+    let (_, ran) = script(src, "Script", Limits { time: Duration::from_secs(60), ..small() });
+    assert!(ran.ok, "{ran:?}");
+    assert!(printed(&ran).contains("print: bad 0"), "{:?}", ran.notes);
+}
