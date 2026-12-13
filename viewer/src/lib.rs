@@ -9,6 +9,8 @@
 //! - [`assets`]: meshes and images from Roblox by id, read by [`filemesh`] and [`picture`];
 //!   [`cache`] keeps them on disk, [`fetch`] gets them. [`faces`] puts images on part shapes.
 //!   [`stock`] builds the scene again as they arrive.
+//! - [`terrain`]: terrain voxels, as a place, a region and gate's `.vox` hold them;
+//!   [`terrain_mesh`] makes triangles of them.
 //! - [`camera`]: named views, explicit cameras, orbit math. No GPU.
 //! - [`render`]: wgpu device, renderer (shared by the window and shots), offscreen + PNG.
 //! - [`explorer`]: the window's instance tree and its panels; [`props`] formats properties.
@@ -39,4 +41,6 @@ pub mod scene;
 pub mod shots;
 pub mod solid;
 pub mod stock;
+pub mod terrain;
+pub mod terrain_mesh;
 pub mod window;
