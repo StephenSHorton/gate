@@ -608,8 +608,8 @@ pub fn check_plugins(dir: &Result<PathBuf, String>) -> Check {
     check(NAME, Level::Warn, said.join("; "), Some(fix)).with(data)
 }
 
-/// The auto-recovery files copies left in Studio's AutoSaves folder: gate deletes a copy's when its
-/// Studio ends, so these are from an older gate, or from Studios that ended with their serve. The
+/// The auto-recovery files copies left in Studio's AutoSaves folder: gate moves a copy's away when
+/// its Studio ends, so these are from an older gate, or from Studios that ended with their serve. The
 /// person's own Studio may offer to recover them.
 pub fn check_recovery(a: &AutoSaves) -> Check {
     const NAME: &str = "recoveryFiles";
@@ -655,7 +655,7 @@ pub const MOVED_DIR: &str = "plugins-moved";
 /// The note `--fix` leaves in each backup folder: what came from where.
 pub const MOVED_NOTE: &str = "moved.json";
 
-/// `~/.gate/recovery-moved`, where `--fix` moves copies' auto-recovery files to, as messages name it.
+/// `~/.gate/recovery-moved`, where copies' auto-recovery files are moved to, as messages name it.
 const RECOVERY_DIR_SAID: &str = "~/.gate/recovery-moved";
 /// Its folder under `~/.gate`.
 pub const RECOVERY_DIR: &str = "recovery-moved";
@@ -709,7 +709,7 @@ pub fn fix(plugins: &Result<PathBuf, String>, home: &Path, now: u64) -> Fixed {
         Ok(names) => {
             let in_the_way: Vec<String> = names.into_iter().filter(|n| plugin_kind(n) == PluginKind::InTheWay).collect();
             if !in_the_way.is_empty() {
-                (out.moved, out.backup) = move_out(dir, &in_the_way, &home.join(MOVED_DIR), now, &mut out.errors);
+                (out.moved, out.backup) = move_out(dir, &in_the_way, &home.join(MOVED_DIR), now, false, &mut out.errors);
             }
         }
     }
@@ -740,7 +740,7 @@ pub fn fix_recovery(a: &AutoSaves, home: &Path, now: u64, out: &mut Fixed) {
         Ok(l) if l.left.is_empty() => {}
         Ok(l) => {
             let names: Vec<String> = l.left.into_iter().map(|f| f.name).collect();
-            (out.recovery, out.recovery_backup) = move_out(dir, &names, &home.join(RECOVERY_DIR), now, &mut out.errors);
+            (out.recovery, out.recovery_backup) = move_out(dir, &names, &home.join(RECOVERY_DIR), now, false, &mut out.errors);
         }
         Err(e) => out.errors.push(format!("left the auto-recovery files in {}: {e}", dir.display())),
     }
@@ -763,8 +763,9 @@ fn new_backup(root: &Path, now: u64) -> Result<PathBuf, String> {
 }
 
 /// Moves `names` out of `dir` into a new folder under `root`, with a [`MOVED_NOTE`] there. Returns
-/// what moved and that folder (none when nothing moved); what didn't is in `errors`.
-fn move_out(dir: &Path, names: &[String], root: &Path, now: u64, errors: &mut Vec<String>) -> (Vec<Moved>, Option<PathBuf>) {
+/// what moved and that folder (none when nothing moved); what didn't is in `errors`. `auto`: gate
+/// does it by itself ([`recovery::clear`]), not because someone ran `--fix`; the note says so.
+pub(crate) fn move_out(dir: &Path, names: &[String], root: &Path, now: u64, auto: bool, errors: &mut Vec<String>) -> (Vec<Moved>, Option<PathBuf>) {
     let backup = match new_backup(root, now) {
         Ok(b) => b,
         Err(e) => {
@@ -777,14 +778,14 @@ fn move_out(dir: &Path, names: &[String], root: &Path, now: u64, errors: &mut Ve
         let (from, to) = (dir.join(name), backup.join(name));
         match move_entry(&from, &to) {
             Ok(()) => moved.push(Moved { name: name.clone(), restore: restore_command(&to, &from), from, to }),
-            Err(e) => errors.push(format!("{name} stays in {}: {e}. Close Studio and run gate doctor --fix again", dir.display())),
+            Err(e) => errors.push(format!("{name} stays in {}: {e}. Close Studio and run gate doctor --fix", dir.display())),
         }
     }
     if moved.is_empty() {
         let _ = std::fs::remove_dir(&backup);
         return (moved, None);
     }
-    let note = json!({"movedAt": crate::auth::iso(now), "by": format!("gate {} doctor --fix", env!("CARGO_PKG_VERSION")), "moved": moved});
+    let note = json!({"movedAt": crate::auth::iso(now), "by": format!("gate {}{}", env!("CARGO_PKG_VERSION"), if auto { "" } else { " doctor --fix" }), "auto": auto, "moved": moved});
     if let Err(e) = std::fs::write(backup.join(MOVED_NOTE), serde_json::to_vec_pretty(&note).unwrap_or_default()) {
         errors.push(format!("moved files out of {} but couldn't write {} ({e}); they keep their names", dir.display(), backup.join(MOVED_NOTE).display()));
     }
@@ -855,11 +856,12 @@ pub fn fixed_text(f: &Fixed) -> String {
     }
     if let (Some(b), Some(dir)) = (&f.recovery_backup, f.recovery.first().and_then(|m| m.from.parent())) {
         out += &format!(
-            "moved {} auto-recovery files of ended copies\n  from {}\n  to   {}\n  move them back: {}\n  delete that folder once you don't want them\n",
+            "moved {} auto-recovery files of ended copies\n  from {}\n  to   {}\n  move them back: {}\n  gate deletes them there after {} days\n",
             f.recovery.len(),
             dir.display(),
             b.display(),
-            restore_all_command(b, dir)
+            restore_all_command(b, dir),
+            recovery::KEEP_DAYS
         );
     }
     if f.moved.is_empty() && f.plugin.is_none() && f.recovery.is_empty() && f.errors.is_empty() {

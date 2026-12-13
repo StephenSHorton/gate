@@ -943,10 +943,11 @@ fn a_boot_timeout_retries_the_boot_once() {
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
-/// Studio's auto-recovery files of a copy go when its Studio ends, however it ends, and only
-/// then; nobody else's do, nor does a copy's while any Studio has a copy of that name open.
+/// Studio's auto-recovery files of a copy move to `~/.gate/recovery-moved` when its Studio ends,
+/// however it ends, and only then; nobody else's do, nor does a copy's while a Studio has, or may
+/// have, a copy of that name open. What reports the end says where they are.
 #[test]
-fn a_copys_auto_recovery_files_go_when_its_studio_ends() {
+fn a_copys_auto_recovery_files_move_when_its_studio_ends() {
     let root = tmp("recovery");
     let home = root.join(".gate");
     let saves = root.join("AutoSaves");
@@ -969,6 +970,14 @@ fn a_copys_auto_recovery_files_go_when_its_studio_ends() {
         let marker = gate::rbxl::Marker { id: id.into(), source_place: 1 };
         std::fs::write(recovery(id, n), gate::rbxl::set_marker(&template, &marker).unwrap()).unwrap();
     };
+    // how many moved files there are called this
+    let moved = |id: &str, n: u32| {
+        let name = recovery(id, n).file_name().unwrap().to_owned();
+        let dirs = std::fs::read_dir(home.join("recovery-moved")).into_iter().flatten();
+        dirs.filter(|d| d.as_ref().unwrap().path().join(&name).exists()).count()
+    };
+    let row = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+    let pid_now = |id: &str| row(id)["pid"].as_u64().unwrap() as u32;
     let persons = saves.join("96587548194166_AutoRecovery_0.rbxl");
     std::fs::write(&persons, &template).unwrap();
     let up = |id: &str| {
@@ -985,11 +994,15 @@ fn a_copys_auto_recovery_files_go_when_its_studio_ends() {
     save(&next, 0);
     st.tick();
     assert!(recovery(&id, 0).exists(), "its Studio still runs");
-    assert_eq!(st.down(&id).1["stopped"], true);
+    let down = st.down(&id).1;
+    assert_eq!(down["stopped"], true);
     assert!(!recovery(&id, 0).exists() && !recovery(&id, 1).exists());
+    assert_eq!((moved(&id, 0), moved(&id, 1)), (1, 1));
+    let to = down["recoveryMoved"].as_str().unwrap().to_string();
+    assert!(Path::new(&to).join(recovery(&id, 1).file_name().unwrap()).exists(), "{down}");
     assert!(recovery(&next, 0).exists() && persons.exists());
     let (events, _) = st.events.since(0);
-    assert!(events.iter().any(|e| e.text.contains(&format!("copy {id}: deleted the auto-recovery files"))), "{events:?}");
+    assert!(events.iter().any(|e| e.text.contains(&format!("copy {id}: Studio stopped")) && e.text.contains(&to)), "{events:?}");
 
     // another gate home's copy of the same id is open in a Studio: they may be its files
     let elsewhere = root.join("other").join(entry.studio_name());
@@ -1001,22 +1014,62 @@ fn a_copys_auto_recovery_files_go_when_its_studio_ends() {
     other.kill().unwrap();
     other.wait().unwrap();
 
+    #[cfg(windows)]
+    let lock_by = |pid: u32| {
+        let host = std::env::var("COMPUTERNAME").unwrap();
+        std::fs::write(entry.lock_file(), format!("{pid}\nRobloxStudioBeta\n{host}\n\n")).unwrap();
+    };
+    #[cfg(windows)]
+    {
+        // the person opened the file through File > Open: a running Studio that doesn't name it
+        // wrote the lock
+        up(&id);
+        lock_by(pid_now(&next));
+        assert_eq!(st.down(&id).1["recoveryMoved"], Value::Null);
+        assert!(recovery(&id, 0).exists() && entry.lock_file().exists(), "both are that Studio's");
+        std::fs::remove_file(entry.lock_file()).unwrap();
+
+        // a lock gate can't read: another Studio may have the copy open
+        up(&id);
+        std::fs::write(entry.lock_file(), b"?").unwrap();
+        let down = st.down(&id).1;
+        assert_eq!((&down["stopped"], down["recoveryMoved"].is_null()), (&json!(true), true), "{down}");
+        assert!(recovery(&id, 0).exists() && !entry.lock_file().exists());
+    }
+    assert_eq!(moved(&id, 0), 1);
+
     // it ends by itself: the next look sees it
     let w = up(&id);
-    common::kill(st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id.as_str()).unwrap()["pid"].as_u64().unwrap() as u32);
+    common::kill(pid_now(&id));
     assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    let seen = st.events.since(0).1;
     st.tick();
-    assert!(!recovery(&id, 0).exists());
+    assert_eq!((recovery(&id, 0).exists(), moved(&id, 0)), (false, 2));
+    let k = row(&id)["lastKill"].as_str().unwrap().to_string();
+    let at = home.join("recovery-moved");
+    assert!(k.starts_with("Studio exited by itself") && k.contains(&at.display().to_string()), "{k}");
+    let (events, _) = st.events.since(seen);
+    assert!(events.iter().any(|e| e.level == "warn" && e.text.contains(&format!("copy {id}: Studio stopped")) && e.text.contains(&at.display().to_string())), "{events:?}");
 
-    // a copy removed without a Studio run: its leftovers go with it
+    // a lock its own dead Studio wrote is no doubt
+    #[cfg(windows)]
+    {
+        up(&id);
+        save(&id, 5);
+        lock_by(pid_now(&id));
+        assert_eq!(st.down(&id).1["stopped"], true);
+        assert_eq!((recovery(&id, 5).exists(), moved(&id, 5), entry.lock_file().exists()), (false, 1, false));
+    }
+
+    // a copy removed without a Studio run: its leftovers move too
     save(&id, 4);
     st.copies.remove(&id).unwrap();
-    assert!(!recovery(&id, 4).exists());
+    assert_eq!((recovery(&id, 4).exists(), moved(&id, 4)), (false, 1));
 
     // serve stops
     assert!(!next_w.exited_within(Duration::ZERO) && recovery(&next, 0).exists());
     drop(st);
-    assert!(!recovery(&next, 0).exists() && persons.exists());
+    assert!(!recovery(&next, 0).exists() && moved(&next, 0) == 1 && persons.exists());
     let _ = std::fs::remove_dir_all(&root);
 }
 

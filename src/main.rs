@@ -3377,11 +3377,19 @@ fn copy_list(json_mode: bool, port: u16) {
     }
 }
 
+/// Where a stopped or removed copy's auto-recovery files are now.
+fn recovery_line(to: &str) -> String {
+    format!("Studio's auto-recovery files of it are in {to} (gate deletes them after {} days).", gate::recovery::KEEP_DAYS)
+}
+
 fn copy_rm(id: &str, json_mode: bool, port: u16) {
     // A Studio gate started holds the file: stop it through serve first. No serve means none runs.
-    let mut stopped = false;
+    let (mut stopped, mut recovery) = (false, None);
     match http(port, "POST", "/gate/studio/down", Some(json!({"id": id}))) {
-        Ok((200, v)) => stopped = v["stopped"] == true,
+        Ok((200, v)) => {
+            stopped = v["stopped"] == true;
+            recovery = v["recoveryMoved"].as_str().map(String::from);
+        }
         Ok((code, v)) if !old_serve(code, &v) => finish_err(
             json_mode,
             1,
@@ -3390,13 +3398,20 @@ fn copy_rm(id: &str, json_mode: bool, port: u16) {
         _ => {}
     }
     let copies = gate::copies::Copies::open().unwrap_or_else(|e| finish_err(json_mode, 1, e));
-    match copies.remove(id) {
-        Ok(c) => {
+    match copies.remove_saying(id) {
+        Ok((c, cleared)) => {
+            let recovery = cleared.to.as_deref().map(display_path).or(recovery);
             if json_mode {
-                println!("{}", json!({"id": c.id, "removed": true, "stoppedStudio": stopped, "file": display_path(&c.file), "exitCode": 0}));
+                println!("{}", json!({"id": c.id, "removed": true, "stoppedStudio": stopped, "file": display_path(&c.file), "recoveryMoved": recovery, "recoveryKept": cleared.kept, "exitCode": 0}));
             } else {
                 let how = if stopped { "Stopped its Studio and removed" } else { "Removed" };
                 println!("{how} copy {} ({}).", c.id, display_path(&copies.dir(&c.id)));
+                if let Some(to) = recovery {
+                    println!("  {}", recovery_line(&to));
+                }
+                if let Some(kept) = cleared.kept {
+                    println!("  Its auto-recovery files stay in {kept}");
+                }
             }
         }
         Err(e) => finish_err(json_mode, 1, e),
@@ -3620,6 +3635,7 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
     for id in gate::testrun::remove_stale(&st.copies) {
         println!("  removed test place {id} an earlier gate serve left");
     }
+    st.prune_recovery();
     (Ok(Arc::new(st)), Some(owner))
 }
 
@@ -3683,6 +3699,9 @@ fn studio_down(id: &str, json_mode: bool, port: u16) {
                 println!("{v}");
             } else if v["stopped"] == true {
                 println!("Stopped copy {id}'s Studio. The copy stays (gate studio up {id} starts it again).");
+                if let Some(to) = v["recoveryMoved"].as_str() {
+                    println!("  {}", recovery_line(to));
+                }
             } else {
                 println!("Copy {id} has no Studio running.");
             }
