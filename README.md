@@ -189,10 +189,11 @@ Each hidden Studio takes about 4-5 GB of RAM. Free memory decides how many run:
 
 ## Viewing models
 
-`gate view` opens a `.rbxm`, `.rbxmx`, `.rbxl` or `.rbxlx` file in gate's own viewer (`gate-view`, next to `gate` in the release zip). It only reads the file: it never writes it and never talks to Studio.
+`gate view` opens a `.rbxm`, `.rbxmx`, `.rbxl` or `.rbxlx` file in gate's own viewer (`gate-view`, next to `gate` in the release zip). It only reads the file: it never writes it and never talks to Studio. Give it a project's world folder instead (or the project's own folder) and it shows the whole world: every unit in its place, the terrain boxes as one ground, and the service values the project sets. One terrain box (`.vox`) opens too.
 
 ```sh
 gate view world/units/harbor.rbxm                        # a window; gate returns at once
+gate view world                                          # all units and terrain of a project
 gate view place.rbxl --select Workspace.Map.Harbor       # select and frame one instance
 ```
 
@@ -213,6 +214,8 @@ Windows may ask "How do you want to open this file?" the first time: pick Gate V
 On a Mac, `--register` copies `Gate Viewer.app` into `~/Applications` and registers that copy, so after updating gate run it again. `gate view` without `--register` uses the plain `gate-view` and changes nothing about which app opens your files; opening `Gate Viewer.app` yourself does tell macOS about it. Each file you double-click gets its own window. Places stay Studio's, with Gate Viewer in their right-click "Open With" (`--register --places --take` makes it the default). `--unregister` removes the copy and gives back any default `--take` took.
 
 **Meshes and images** live on Roblox, not in the file. The window fetches them with your sign-in (`gate login`), after it has opened, and keeps them in `~/.gate/assets` (up to 1 GB) for the next time. Until one is there, or when your account may not read it, its part is a box of the same size, and the window's top bar says how many are left, so a model of boxes isn't a broken one. `--assets off` or `--assets cache` makes no network call. `SurfaceAppearance` and materials aren't drawn.
+
+**Terrain** is drawn from its voxels in its materials' plain colours: the shape is Studio's, without its textures, grass and blended edges. Water is see-through.
 
 For agents, `gate view <file> --shot out.png --json` renders without a window and says what it drew and what it only approximated; add `--assets fetch` to download meshes it doesn't have yet ([docs/agents.md](docs/agents.md)).
 
