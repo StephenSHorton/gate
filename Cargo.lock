@@ -1061,6 +1061,7 @@ dependencies = [
  "gate-auth",
  "glam",
  "log",
+ "lz4_flex",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -1080,6 +1081,7 @@ dependencies = [
  "wgpu",
  "windows-sys 0.61.2",
  "winit",
+ "zstd",
  "zune-jpeg",
 ]
 

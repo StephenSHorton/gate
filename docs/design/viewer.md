@@ -67,6 +67,7 @@ A GUI-subsystem process still writes to std handles it inherits. For `--shot`/`-
   "counts": {"instances": 812, "parts": 640, "drawn": 601, "approximated": 39, "notDrawn": 172},
   "approximated": [{"path": "Harbor.Crane.Hook", "class": "MeshPart", "why": "meshAsBox", "detail": "...", "asset": 1234, "reason": "notCached"}],
   "approximatedTotals": {"meshAsBox": 31, "textureMissing": 8},
+  "assets": {"drawn": 12, "fetched": 0, "missing": {"notCached": [1234]}, "missingTotals": {"notCached": 1}},
   "notDrawnTotals": {"Script": 40, "Attachment": 90, "ParticleEmitter": 2, "Terrain": 1},
   "adapter": {"name": "Microsoft Basic Render Driver", "backend": "dx12", "software": true},
   "warnings": []
@@ -164,7 +165,7 @@ Meshes, old unions, decals and textures, from Roblox or from the cache. Modules:
 - **Cache:** `~/.gate/assets/files/<2>/<blake3>` by content and `index/<id>.json`, one small file an asset rather than one index, so several viewers never write over each other; temp file + rename, the hash checked on every read. At 1 GB the least recently used go, down to 4/5. A refusal (`noAccess`, `notFound`) is believed for 6 hours. `GATE_VIEW_ASSETS_DIR` names another folder (tests always do).
 - **Sign-in:** the crate `gate-auth` finds the client secret as gate does, renews under gate's lock, and drops the sign-in only when Roblox refuses it. The window never ends while it is renewing (`fetch::settle`). On a Mac the keychain may ask the person once whether `gate-view` may read gate's entry (not seen yet).
 - **Mesh files** (S5): `rbx_mesh` for v1-v5, our own chunk reader for v6 and v7, `draco-core` (pure Rust) for v7. LOD 0 only; `LODS` of `[0, 0]` means the whole mesh. **No recentring:** a vertex is drawn at `v * Size / InitialSize` in the part's axes, off-centre meshes included.
-- **Damaged files:** counts are checked against the bytes before memory is taken, for `rbx_binary` as well (`load::check_counts`), and a reader that panics is an `unreadable` asset. 106 hostile samples: none allocates over 330 KB.
+- **Damaged files:** counts are checked against the bytes before memory is taken, and a reader that panics is an `unreadable` asset. 106 hostile mesh samples: none allocates over 330 KB. `rbx_binary` reserves by whatever a count says, and a failed reserve ends the program, so `counts.rs` first walks every chunk of a binary model file, the attributes in it included; 134 real files all pass. A model asset may unpack to 128 MB, a file the person opens to 2 GB. **Not covered:** attributes inside an XML file (`.rbxmx`), whose reader has the same habit.
 - **Images:** PNG (`png`) and JPEG (`zune-jpeg`), at most 4096 a side read and 1024 kept, mips made in linear light. An image is uploaded once and shared. Past 256 MB of them the rest are kept at 64 pixels.
 - **Faces** (S8): a decal is drawn over the part's own triangles, its place worked out for each pixel from the part's axes, so one way of drawing covers blocks, wedges, balls, cylinders and heads. A part with `Transparency` 1 shows its decals still.
 - **JSON:** `assets` counts what was drawn, fetched and is missing by reason; an approximation that comes from an asset has its id and `reason`.

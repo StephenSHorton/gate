@@ -23,6 +23,7 @@ pub mod assoc_mac;
 pub mod cache;
 pub mod camera;
 pub mod cli;
+pub mod counts;
 pub mod explorer;
 pub mod faces;
 pub mod fetch;
