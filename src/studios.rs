@@ -4,7 +4,9 @@
 //! starts. Design: docs/design/place-copies.md section 3.
 //!
 //! Endpoints (CLI):
-//! - `POST /gate/studio/up {id}` -> `{id, pid, studioName, state, file, alreadyUp, bootMs, note}`;
+//! - `POST /gate/studio/up {id, sound?}` -> `{id, pid, studioName, state, file, alreadyUp, bootMs, note,
+//!   sound, soundNote}`; `sound: true` (`gate studio up --sound`) starts it from Studio's normal
+//!   folder and never mutes it;
 //!   404 no such copy, 409 another Studio holds the file, 409 `retry: true` no slot or RAM,
 //!   with `waitingFor` (`slot`, `memory`, `serve`, or on a Mac `sign-in`) and `room` (`runner::Room`: free RAM, the
 //!   measured per-Studio size, what held Studios will still grow into) (`gate studio up --wait`
@@ -48,12 +50,20 @@
 //! (`runner::adopt`) and holds those copies as if it had started them. `gate test` places are
 //! killed, never handed over (their run lives in the old serve).
 //!
+//! Sound (design "Sound"): on Windows a Studio starts from gate's own Studio folder
+//! (`studio_dir`, `Config.studio_root`), and serve's mute thread ([`mute_loop`]) mutes the audio
+//! sessions of every process in its job (`mute`); each copy reports `sound` (`on`, `pending`,
+//! `muted`, `notMuted` with `soundNote`). A folder that can't be made, or a Studio that boots only
+//! from the normal folder (the boot retry starts it there), means no mute, never a mute on the
+//! normal path.
+//!
 //! Settings guard (`settings_guard`): before a launch serve snapshots the person's Studio
 //! settings files; when a copy's Studio closes by itself it puts back what that copy wrote as it
 //! closed (a Studio gate kills writes nothing), and each watchdog pass keeps older changes as
 //! the person's.
 
 use crate::copies::{copy_json, CopyEntry, CopyState, Copies};
+use crate::mute::{Mixer, Sound};
 use crate::recovery::Cleared;
 use crate::runner::{self, Budget, Handoff, LaunchOptions, Measured, Orphan, Room, Running, Stop, StudioJob};
 use crate::settings_guard::SettingsGuard;
@@ -118,6 +128,11 @@ pub struct Config {
     /// `settings_guard` keeps copies from changing. None: the guard is off (`Config::new`, so
     /// tests never touch the real files); `Config::load` sets it.
     pub roblox_dir: Option<PathBuf>,
+    /// gate's own Studio folder (`studio_dir::root`, `~/.gate/studio-win`): copy Studios start
+    /// from a folder of links there, and only those are muted (`mute`). None: they start from
+    /// the exe itself and nothing is muted (`Config::new`, and serves whose `GATE_STUDIO_EXE`
+    /// names a stand-in, so tests never make audio calls). `Config::load` sets it on Windows.
+    pub studio_root: Option<PathBuf>,
 }
 
 /// The timing fields `~/.gate/budget.json` may also set (seconds). `quitWaitSecs` is accepted
@@ -139,6 +154,7 @@ impl Config {
             watchdog_every: WATCHDOG_EVERY,
             log_dir: None,
             roblox_dir: None,
+            studio_root: None,
         }
     }
 
@@ -174,6 +190,8 @@ impl Config {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)).map(|l| PathBuf::from(l).join("Roblox")));
+        // Real Studio only: a stand-in (`GATE_STUDIO_EXE`) starts as it is, unmuted.
+        cfg.studio_root = (cfg!(windows) && cfg.exe.is_none()).then(|| crate::studio_dir::root(home));
         Ok(cfg)
     }
 
@@ -334,6 +352,14 @@ struct Held {
     shown: (u32, u32),
     /// Another Studio under it was warned of (macOS).
     warned_another: bool,
+    /// Started with `--sound`: from Studio's normal folder, never muted.
+    hear: bool,
+    /// Whether gate mutes it (started from gate's own Studio folder, or adopted).
+    mute: bool,
+    /// What its sound is now.
+    sound: Sound,
+    /// A boot retry from Studio's normal folder after it didn't boot from gate's own: why.
+    own_fallback: Option<String>,
 }
 
 /// `~/.gate/handover.json`: what a serve stopping with `--handover` left running for the next.
@@ -359,6 +385,9 @@ pub struct HandedOver {
     pub first_push: Option<Value>,
     pub up_secs: u64,
     pub activity: Option<String>,
+    /// Started with `--sound` (absent from older serves: false).
+    #[serde(default)]
+    pub sound: bool,
 }
 
 /// The handover file in a gate home.
@@ -389,6 +418,9 @@ struct Inner {
     /// Set once a handover went through: serve exits next, so no Studio may start any more
     /// (it would die with serve, after the CLI was told every copy was handed over).
     stopping: bool,
+    /// A Studio didn't boot from gate's own Studio folder but did from the normal one: that
+    /// Studio (the normal exe) and why. Later starts of that Studio go the normal way, unmuted.
+    own_broken: Option<(PathBuf, String)>,
 }
 
 pub struct Studios {
@@ -438,6 +470,28 @@ fn err(code: u16, msg: impl Into<String>) -> Reply {
 
 fn mb(bytes: u64) -> u64 {
     bytes.div_ceil(1024 * 1024)
+}
+
+/// How one Studio is to start.
+struct Start {
+    /// `--sound`: from Studio's normal folder, never muted.
+    hear: bool,
+    /// From Studio's normal folder, unmuted, for this reason (the boot retry after gate's own
+    /// folder didn't boot).
+    normal: Option<String>,
+}
+
+/// Why copies aren't muted on this computer, when serve has no own Studio folder.
+fn no_mute_here(cfg: &Config) -> String {
+    if cfg!(target_os = "macos") {
+        "gate has no mute on a Mac yet: a copy can be heard if its game plays sound".into()
+    } else if !cfg!(windows) {
+        "gate has no mute on this computer".into()
+    } else if let Some(exe) = &cfg.exe {
+        format!("this serve starts {} ({STUDIO_EXE_ENV}), not from gate's own Studio folder, so it mutes nothing", exe.display())
+    } else {
+        "gate's own Studio folder is off in this serve, so it mutes nothing".into()
+    }
 }
 
 /// The refusal once Studios keep showing their windows (macOS). No `retry`: waiting doesn't help.
@@ -532,6 +586,7 @@ impl Studios {
             live_tests: Default::default(),
             show_kills: 0,
             stopping: false,
+            own_broken: None,
             guard: SettingsGuard::new(cfg.roblox_dir.clone()),
         };
         Studios { copies, cfg, inner: Mutex::new(inner), events: Default::default() }
@@ -580,6 +635,7 @@ impl Studios {
                     first_push: h.first_push.clone(),
                     up_secs: h.started.elapsed().as_secs(),
                     activity: h.activity.map(String::from),
+                    sound: h.hear,
                 }),
                 Err(e) => failed.push((id.clone(), e)),
             }
@@ -697,6 +753,12 @@ impl Studios {
                 adopted: true,
                 shown,
                 warned_another: false,
+                hear: c.sound,
+                // The guard decides: a Studio an older serve started from the normal folder
+                // reads `notMuted` with that path.
+                mute: !c.sound,
+                sound: if c.sound { Sound::On } else { Sound::Pending },
+                own_fallback: None,
             };
             inner.seq = inner.seq.max(c.seq);
             let _ = self.copies.set_state(&id, state, Some(c.job.pid));
@@ -724,8 +786,17 @@ impl Studios {
         self.cfg.exe.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| runner::STUDIO_PROCESS.into())
     }
 
-    /// Starts copy `id`'s hidden Studio, or reports the one already running.
+    /// Starts copy `id`'s hidden Studio, muted, or reports the one already running.
     pub fn up(&self, id: &str) -> Reply {
+        self.up_with(id, false)
+    }
+
+    /// [`Studios::up`]; `hear` (`--sound`): from Studio's normal folder, never muted.
+    pub fn up_with(&self, id: &str, hear: bool) -> Reply {
+        // Made before the lock: the first start of a Studio version links its folder.
+        if !hear {
+            self.ready_own_folder();
+        }
         let entry = match self.copies.get(id) {
             Ok(Some(e)) => e,
             Ok(None) => return err(404, format!("no copy {id}. gate copy list shows the copies there are; gate copy new makes one")),
@@ -734,7 +805,12 @@ impl Studios {
         let mut inner = self.inner();
         self.reap(&mut inner);
         if let Some(h) = inner.held.get(id) {
-            return (200, up_reply(&entry, h, true));
+            let mut v = up_reply(&entry, h, true);
+            if h.hear != hear {
+                let (now, other) = if h.hear { ("with sound (--sound)", "muted: gate studio down {id}, then gate studio up {id}") } else { ("muted", "with sound: gate studio down {id}, then gate studio up {id} --sound") };
+                v["note"] = json!(format!("copy {id}'s Studio already runs {now}; it was left as it is. To start it {}", other.replace("{id}", id)));
+            }
+            return (200, v);
         }
         if let Some(no) = cant_hide(&inner) {
             return no;
@@ -802,7 +878,56 @@ impl Studios {
             );
             return (409, json!({"error": e, "retry": true, "waitingFor": runner::SIGN_IN}));
         }
-        self.launch(&mut inner, &entry, None)
+        self.launch(&mut inner, &entry, None, Start { hear, normal: None })
+    }
+
+    /// Makes gate's own Studio folder for the Studio to start, when it isn't there yet, and
+    /// prunes older version folders no Studio runs from. Errors are left to the launch, which
+    /// tries again and says why it starts unmuted.
+    fn ready_own_folder(&self) {
+        let Some(root) = &self.cfg.studio_root else { return };
+        let Ok(normal) = self.studio_exe() else { return };
+        let Ok(r) = crate::studio_dir::prepare(&normal, root) else { return };
+        if !r.made {
+            return;
+        }
+        self.events.info(format!("made gate's own Studio folder {}{}", r.dir.display(), if r.copied { " (files copied: it is on another drive than Studio)" } else { "" }));
+        let name = r.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        for p in crate::studio_dir::prune(root, &r.dir, &runner::image_paths_named(&name)) {
+            match &p.kept {
+                None => self.events.info(format!("removed gate's old Studio folder {}", p.dir.display())),
+                Some(why) => eprintln!("gate: kept the old Studio folder {}: {why}", p.dir.display()),
+            }
+        }
+    }
+
+    /// The program a Studio starts from, how its sound starts and whether gate mutes it.
+    /// `--sound` and fallbacks start from Studio's normal folder; else gate's own folder
+    /// (`studio_dir`), or the normal one with the reason when that can't be made (never muted).
+    fn pick_exe(&self, inner: &Inner, start: &Start) -> Result<(PathBuf, Sound, bool), String> {
+        let normal = self.studio_exe()?;
+        if start.hear {
+            return Ok((normal, Sound::On, false));
+        }
+        if let Some(why) = &start.normal {
+            return Ok((normal, Sound::NotMuted(why.clone()), false));
+        }
+        let Some(root) = &self.cfg.studio_root else {
+            return Ok((normal, Sound::NotMuted(no_mute_here(&self.cfg)), false));
+        };
+        if let Some((exe, why)) = &inner.own_broken {
+            if *exe == normal {
+                return Ok((normal, Sound::NotMuted(why.clone()), false));
+            }
+        }
+        match crate::studio_dir::prepare(&normal, root) {
+            Ok(r) => Ok((r.exe, Sound::Pending, true)),
+            Err(e) => {
+                let why = format!("gate couldn't make its own Studio folder ({e}), so this Studio started from Studio's normal folder and isn't muted; it can be heard if its game plays sound");
+                self.events.warn(why.clone());
+                Ok((normal, Sound::NotMuted(why), false))
+            }
+        }
     }
 
     /// macOS: a Studio that may still be signing in, so that no other may start (`gate_mac::sign_in`).
@@ -832,12 +957,12 @@ impl Studios {
     /// Starts a hidden Studio on `entry` and holds it (`up` checked the slot and RAM first; a
     /// boot-timeout retry takes the slot of the Studio it replaces). `retry_of`: the first
     /// launch's start, on that retry.
-    fn launch(&self, inner: &mut Inner, entry: &CopyEntry, retry_of: Option<SystemTime>) -> Reply {
+    fn launch(&self, inner: &mut Inner, entry: &CopyEntry, retry_of: Option<SystemTime>, start: Start) -> Reply {
         let id = entry.id.as_str();
         if let Some(no) = cant_start(inner, id) {
             return no;
         }
-        let exe = match self.studio_exe() {
+        let (exe, sound, mute) = match self.pick_exe(inner, &start) {
             Ok(x) => x,
             Err(e) => return err(500, e),
         };
@@ -879,6 +1004,10 @@ impl Studios {
             adopted: false,
             shown: (0, 0),
             warned_another: false,
+            hear: start.hear,
+            mute,
+            sound,
+            own_fallback: start.normal.filter(|_| !start.hear),
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
@@ -964,6 +1093,7 @@ impl Studios {
         let mut inner = self.inner();
         self.reap(&mut inner);
         let held = inner.held.contains_key(id);
+        let hear = inner.held.get(id).is_some_and(|h| h.hear);
         if held {
             self.note_test_processes(&mut inner);
             if let Some(why) = inner.held.get(id).and_then(in_use) {
@@ -1001,7 +1131,7 @@ impl Studios {
         let mut v = json!({"id": id, "changed": true, "stopped": held, "restarted": false, "up": false, "base": base_json, "previousBase": old,
                            "file": crate::copies::display_path(&now.file), "studioName": now.studio_name(), "refreshed": now.refreshed});
         if held {
-            match self.launch(&mut inner, &now, None) {
+            match self.launch(&mut inner, &now, None, Start { hear, normal: None }) {
                 (200, up) => {
                     v["restarted"] = json!(true);
                     v["up"] = json!(true);
@@ -1154,8 +1284,66 @@ impl Studios {
         h.seen = Some(Instant::now());
         h.boot_ms.get_or_insert(h.started.elapsed().as_millis() as u64);
         let pid = h.job.pid();
+        // Booted from the normal folder after it didn't from gate's own: that folder doesn't
+        // work for this Studio, so later starts of it go the normal way too (unmuted, saying so).
+        if let Some(why) = h.own_fallback.take() {
+            if let Ok(normal) = self.studio_exe() {
+                let why = format!("{why}. It then booted from there, so gate starts this Studio version from its normal folder, unmuted, until gate serve restarts");
+                self.events.warn(format!("{}: {why}", noun(id)));
+                inner.own_broken = Some((normal, why));
+            }
+        }
         let _ = self.copies.set_state(id, CopyState::Up, Some(pid));
         true
+    }
+
+    /// Whether a mute pass has anything to do: (some held Studio gate mutes, one of them still
+    /// booting). Serve's mute thread passes every 250 ms while one boots, else on the watchdog tick.
+    pub fn mute_wanted(&self) -> (bool, bool) {
+        let inner = self.inner();
+        let muted = || inner.held.values().filter(|h| h.mute);
+        (muted().next().is_some(), muted().any(|h| h.state == CopyState::Booting))
+    }
+
+    /// One mute pass (`mute::pass`) over the held Studios gate mutes (only the booting ones with
+    /// `booting_only`): every process in each one's job, on `mixer` (Windows' sessions; a fake in
+    /// tests). The Studios lock is let go while the mixer is asked. A copy whose sessions went
+    /// away stays `muted` (Windows keeps the mute for its program).
+    pub fn mute_pass(&self, mixer: Result<&mut dyn Mixer, String>, booting_only: bool) {
+        let targets: Vec<(crate::mute::Target, u64)> = {
+            let inner = self.inner();
+            inner
+                .held
+                .iter()
+                .filter(|(_, h)| h.mute && (!booting_only || h.state == CopyState::Booting))
+                .map(|(id, h)| {
+                    let pids = h.job.processes().unwrap_or_else(|_| vec![h.job.pid()]);
+                    (crate::mute::Target { id: id.clone(), pids }, h.seq)
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let folder = match &self.cfg.studio_root {
+            Some(root) => crate::mute::folder_of(root),
+            None => Err(no_mute_here(&self.cfg)),
+        };
+        let list: Vec<crate::mute::Target> = targets.iter().map(|(t, _)| t.clone()).collect();
+        let out = crate::mute::pass(mixer, folder.as_ref().map_err(Clone::clone), &list);
+        let mut inner = self.inner();
+        for ((id, sound), (_, seq)) in out.into_iter().zip(&targets) {
+            let Some(h) = inner.held.get_mut(&id).filter(|h| h.seq == *seq) else { continue };
+            let sound = if sound == Sound::Pending && h.sound == Sound::Muted { Sound::Muted } else { sound };
+            if sound != h.sound {
+                match &sound {
+                    Sound::Muted => self.events.info(format!("{}: muted", noun(&id))),
+                    Sound::NotMuted(why) if !matches!(h.sound, Sound::NotMuted(_)) => self.events.warn(format!("{}: not muted: {why}", noun(&id))),
+                    _ => {}
+                }
+            }
+            h.sound = sound;
+        }
     }
 
     /// Serve refused copy `id`'s plugin `begin` with `why` (kept for the boot timeout's message).
@@ -1312,13 +1500,15 @@ impl Studios {
             // loading plugins; the retry then boots in seconds), in the same lock hold, so
             // nothing in between sees the copy without a Studio. Not after a refused `begin`
             // (a retry meets the same refusal), and never twice: at most two timeouts in all.
-            let late: Vec<(String, SystemTime, Option<String>, Option<SystemTime>)> = inner
+            // (hear: `--sound`; own: started from gate's own Studio folder)
+            type Late = (String, SystemTime, Option<String>, Option<SystemTime>, (bool, bool));
+            let late: Vec<Late> = inner
                 .held
                 .iter()
                 .filter(|(_, h)| h.state == CopyState::Booting && h.started.elapsed() >= self.cfg.boot_timeout)
-                .map(|(id, h)| (id.clone(), h.started_at, h.refused.clone(), h.retry_of))
+                .map(|(id, h)| (id.clone(), h.started_at, h.refused.clone(), h.retry_of, (h.hear, h.mute && !h.adopted)))
                 .collect();
-            for (id, since, refused, retry_of) in late {
+            for (id, since, refused, retry_of, (hear, own)) in late {
                 let retry = refused.is_none() && retry_of.is_none();
                 if retry && self.signing_in().is_some() {
                     continue; // the retry is a start too: at a later pass
@@ -1336,7 +1526,15 @@ impl Studios {
                 };
                 self.events.warn(format!("{}: boot timeout after {} s; starting it once more", noun(&id), self.cfg.boot_timeout.as_secs_f64()));
                 eprintln!("gate: copy {id}: starting its Studio once more after the boot timeout");
-                let (code, v) = self.launch(&mut inner, &entry, Some(since));
+                // A Studio that didn't boot from gate's own folder boots again from the normal
+                // one, unmuted and saying so: never muted there.
+                let normal = own.then(|| {
+                    format!(
+                        "the copy's Studio didn't connect within {} s when started from gate's own Studio folder, so gate started it again from Studio's normal folder, not muted",
+                        self.cfg.boot_timeout.as_secs_f64()
+                    )
+                });
+                let (code, v) = self.launch(&mut inner, &entry, Some(since), Start { hear, normal });
                 if code == 200 {
                     inner.last_kill.insert(id.clone(), format!("{why}\n(gate started Studio once more after this boot timeout)"));
                 } else {
@@ -1605,7 +1803,10 @@ impl Studios {
         Some(match (method, path) {
             ("GET", "/gate/copies") => self.list(),
             ("POST", "/gate/studio/up") => match id() {
-                Ok(id) => self.up(&id),
+                Ok(id) => {
+                    let hear = serde_json::from_slice::<Value>(body).ok().is_some_and(|v| v["sound"] == true);
+                    self.up_with(&id, hear)
+                }
                 Err(e) => e,
             },
             ("POST", "/gate/studio/down") => match id() {
@@ -1641,6 +1842,36 @@ impl Studios {
 impl Drop for Studios {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+/// Serve's mute thread (Windows): every 250 ms while a muted copy boots, else on the watchdog
+/// tick, one [`Studios::mute_pass`] on Windows' own sessions, through one COM apartment on this
+/// thread. Runs only when serve has its own Studio folder (`Config.studio_root`).
+#[cfg(windows)]
+pub fn mute_loop(st: &Studios, stop: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering;
+    let mut mixer: Option<Result<crate::mute::WinMixer, String>> = None;
+    let mut last: Option<Instant> = None;
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(250));
+        let full = last.is_none_or(|t| t.elapsed() >= st.cfg.watchdog_every);
+        let (any, booting) = st.mute_wanted();
+        if full {
+            last = Some(Instant::now());
+        }
+        if !any || !(full || booting) {
+            continue;
+        }
+        if !matches!(mixer, Some(Ok(_))) {
+            mixer = Some(crate::mute::WinMixer::new());
+        }
+        let m: Result<&mut dyn Mixer, String> = match mixer.as_mut() {
+            Some(Ok(m)) => Ok(m),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err("no mixer".into()),
+        };
+        st.mute_pass(m, !full);
     }
 }
 
@@ -1741,6 +1972,8 @@ fn live_json(c: &CopyEntry, h: Option<&Held>, last_kill: Option<&String>) -> Val
             v["firstPush"] = h.first_push.clone().unwrap_or(Value::Null);
             v["note"] = json!(state_note(h));
             v["adopted"] = json!(h.adopted);
+            v["sound"] = json!(h.sound.as_str());
+            v["soundNote"] = json!(h.sound.note());
             if cfg!(target_os = "macos") {
                 let (starting, later) = runner::shown(&h.job);
                 v["shown"] = json!(starting + later);
@@ -1759,6 +1992,8 @@ fn live_json(c: &CopyEntry, h: Option<&Held>, last_kill: Option<&String>) -> Val
             v["cpuSecs"] = Value::Null;
             v["bootMs"] = Value::Null;
             v["firstPush"] = Value::Null;
+            v["sound"] = Value::Null;
+            v["soundNote"] = Value::Null;
         }
     }
     v
@@ -1769,7 +2004,7 @@ fn up_reply(c: &CopyEntry, h: &Held, already: bool) -> Value {
         "id": c.id, "pid": h.job.pid(), "studioName": c.studio_name(), "state": h.state.as_str(),
         "file": crate::copies::display_path(&c.file), "alreadyUp": already, "bootMs": h.boot_ms,
         "desktop": h.job.desktop(), "project": c.project.as_deref().map(crate::copies::display_path),
-        "note": state_note(h),
+        "note": state_note(h), "sound": h.sound.as_str(), "soundNote": h.sound.note(),
     })
 }
 
@@ -1862,6 +2097,22 @@ mod tests {
         let got = newest_log_tail(&dir, start, 1);
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(got, Some((studio, vec!["show login dialog".to_string()])));
+    }
+
+    /// A handover file from a serve older than `--sound` reads as muted copies; one with
+    /// `sound` keeps it.
+    #[test]
+    fn a_handover_carries_the_sound_choice_and_older_files_read_without_it() {
+        let old: HandedOver = serde_json::from_value(json!({
+            "id": "a", "pid": 1, "created": 2, "jobHandle": 3, "desktop": "gate-studio",
+            "state": "up", "seq": 1, "bootMs": null, "firstPush": null, "upSecs": 5, "activity": null
+        }))
+        .unwrap();
+        assert!(!old.sound);
+        let mut v = serde_json::to_value(&old).unwrap();
+        v["sound"] = json!(true);
+        let new: HandedOver = serde_json::from_value(v).unwrap();
+        assert!(new.sound);
     }
 
     #[test]

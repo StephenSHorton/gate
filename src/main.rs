@@ -243,6 +243,10 @@ enum Cmd {
         /// and file stay as they are. Give spec paths before --copy.
         #[arg(long, value_name = "ID", num_args = 0..=1)]
         copy: Option<Option<String>>,
+        /// Let the test Studio be heard: start it from Studio's normal folder, not muted
+        /// (Windows). Without it the test Studio is muted like a copy.
+        #[arg(long, conflicts_with = "copy")]
+        sound: bool,
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -696,11 +700,14 @@ enum ServeCmd {
 
 #[derive(Subcommand)]
 enum StudioCmd {
-    /// Start copy <id>'s Studio hidden (never on your screen). Studio MCP
+    /// Start copy <id>'s Studio hidden (never on your screen) and, on Windows, muted. Studio MCP
     /// lists it as gate-<id>.rbxl (the row's file, and its name once loaded).
     #[command(after_help = EXIT_CODES)]
     Up {
         id: String,
+        /// Let the copy be heard: start it from Studio's normal folder, not muted (Windows).
+        #[arg(long)]
+        sound: bool,
         /// When there's no free slot or not enough free memory, wait (up to --wait-secs) instead
         /// of failing, saying what it waits for (slot or memory) and the numbers.
         #[arg(long)]
@@ -1136,8 +1143,8 @@ fn main() {
             let project = project_or_default(project, json);
             land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, take_service_values, json, port })
         }
-        Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, json, port } => {
-            run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, copy, json, port)
+        Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, sound, json, port } => {
+            run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, copy, sound, json, port)
         }
         Cmd::Sourcemap { project, output } => {
             let project = project_or_default(project, false);
@@ -1175,7 +1182,7 @@ fn main() {
         Cmd::Copy { cmd: CopyCmd::Rm { id, json, port } } => copy_rm(&id, json, port),
         Cmd::Copy { cmd: CopyCmd::Prune { json, port } } => copy_prune(json, port),
         Cmd::Copy { cmd: CopyCmd::Refresh { id, paths, force, json, port } } => copy_refresh(&id, &paths, force, json, port),
-        Cmd::Studio { cmd: StudioCmd::Up { id, wait, wait_secs, json, port } } => studio_up(&id, wait, Duration::from_secs(wait_secs), json, port),
+        Cmd::Studio { cmd: StudioCmd::Up { id, sound, wait, wait_secs, json, port } } => studio_up(&id, sound, wait, Duration::from_secs(wait_secs), json, port),
         Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
         Cmd::View { args } => std::process::exit(gate::view::run(args)),
         Cmd::Skill { cmd: SkillCmd::Install { path, json } } => skill_install(path, json),
@@ -1848,6 +1855,9 @@ fn copies_text(s: &Value) -> String {
         out += &format!("  {}  {state}{stale}{live}{boot}  place {}{version}  {worktree}\n", c["id"].as_str().unwrap_or("?"), c["sourcePlace"]);
         if let Some(n) = c["note"].as_str().filter(|_| state == "stuck") {
             out += &format!("    {n}\n");
+        }
+        if let Some(line) = sound_line(c) {
+            out += &format!("    {line}\n");
         }
         match c["firstPush"]["state"].as_str() {
             Some("failed") | Some("skipped") => out += &format!("    first push: {}\n", c["firstPush"]["error"].as_str().unwrap_or("failed")),
@@ -3901,12 +3911,13 @@ fn sweep_dead_studios() {
     }
 }
 
-fn studio_up(id: &str, wait: bool, wait_for: Duration, json_mode: bool, port: u16) {
+fn studio_up(id: &str, sound: bool, wait: bool, wait_for: Duration, json_mode: bool, port: u16) {
     let started = Instant::now();
     // what it last said it waits for, and when
     let mut said: Option<(String, Instant)> = None;
     let mut v = loop {
-        match http(port, "POST", "/gate/studio/up", Some(json!({"id": id}))) {
+        let body = if sound { json!({"id": id, "sound": true}) } else { json!({"id": id}) };
+        match http(port, "POST", "/gate/studio/up", Some(body)) {
             Ok((200, v)) => break v,
             Ok((409, v)) if v["retry"] == true && (wait && started.elapsed() < wait_for || v["waitingFor"] == gate::runner::SIGN_IN && started.elapsed() < gate::runner::SIGN_IN_WAIT) => {
                 // Say what it waits for (a slot, memory, a serve restarting) whenever that
@@ -3934,6 +3945,21 @@ fn studio_up(id: &str, wait: bool, wait_for: Duration, json_mode: bool, port: u1
         if let Some(n) = v["note"].as_str() {
             println!("  {n}");
         }
+        if let Some(line) = sound_line(&v) {
+            println!("  {line}");
+        }
+    }
+}
+
+/// A copy's sound as one line of text, from its `sound` and `soundNote`.
+fn sound_line(c: &Value) -> Option<String> {
+    let note = c["soundNote"].as_str();
+    match c["sound"].as_str()? {
+        "muted" => Some("sound: muted".into()),
+        "on" => Some("sound: on (--sound)".into()),
+        "pending" => Some("sound: muted once Studio opens its audio".into()),
+        "notMuted" => Some(format!("sound: NOT muted: {}", note.unwrap_or("?"))),
+        other => Some(format!("sound: {other}")),
     }
 }
 
@@ -4084,7 +4110,7 @@ fn test_copy(project: &Path) -> Result<String, String> {
 /// `gate test`: checks the project here, asks serve to run it, waits, reports. `copy`: `--copy`,
 /// with the id when one was given.
 #[allow(clippy::too_many_arguments)]
-fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, timeout: Duration, wait: bool, copy: Option<Option<String>>, json_mode: bool, port: u16) {
+fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, timeout: Duration, wait: bool, copy: Option<Option<String>>, sound: bool, json_mode: bool, port: u16) {
     let started = Instant::now();
     let project = project.unwrap_or_else(|| {
         let t = PathBuf::from("test.project.json");
@@ -4120,6 +4146,7 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         "testNamePattern": name,
         "timeoutSecs": timeout.as_secs(),
         "wait": wait,
+        "sound": sound,
     });
     // its own route: a serve that doesn't know it must not start a one-shot run instead
     let route = match &copy {

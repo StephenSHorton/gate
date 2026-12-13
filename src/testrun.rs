@@ -640,6 +640,8 @@ pub struct Request {
     pub timeout: Duration,
     /// Wait for a Studio slot instead of failing at once.
     pub wait: bool,
+    /// `gate test --sound`: the test Studio starts from Studio's normal folder, not muted.
+    pub sound: bool,
 }
 
 impl Request {
@@ -659,6 +661,7 @@ impl Request {
             name_pattern: v["testNamePattern"].as_str().filter(|s| !s.is_empty()).map(String::from),
             timeout: Duration::from_secs(v["timeoutSecs"].as_u64().unwrap_or(DEFAULT_TIMEOUT.as_secs()).max(1)),
             wait: v["wait"].as_bool().unwrap_or(false),
+            sound: v["sound"].as_bool().unwrap_or(false),
         })
     }
 }
@@ -957,7 +960,7 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
     // 1. Studio, waiting for a slot when asked
     let slot_wait = Instant::now();
     loop {
-        let (code, v) = st.up(id);
+        let (code, v) = st.up_with(id, req.sound);
         if code == 200 {
             break;
         }

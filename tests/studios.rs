@@ -1636,3 +1636,166 @@ fn a_copy_refresh_is_refused_while_a_multiplayer_test_runs() {
     assert!(studio.exited_within(Duration::from_secs(10).mul_f64(scale())));
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
+
+/// A stand-in Studio version folder for gate's own Studio folder: the fake as the exe, a
+/// settings file and a subfolder (what Studio's `Versions\version-*` holds). Returns the exe.
+#[cfg(windows)]
+fn fake_version(root: &Path) -> PathBuf {
+    let v = root.join("Versions").join("version-test");
+    std::fs::create_dir_all(v.join("content").join("sounds")).unwrap();
+    let exe = v.join(fake_name());
+    std::fs::copy(fake_studio(), &exe).unwrap();
+    std::fs::write(v.join("AppSettings.xml"), b"<Settings/>").unwrap();
+    std::fs::write(v.join("content").join("sounds").join("a.ogg"), b"ogg").unwrap();
+    exe
+}
+
+/// A fake Windows session list (`gate::mute::Mixer`): never a real audio call. Records each
+/// mute it is asked for, and fails the test on one outside gate's folder.
+#[cfg(windows)]
+#[derive(Default)]
+struct FakeMixer {
+    list: Vec<gate::mute::Session>,
+    muted: Vec<u32>,
+}
+
+#[cfg(windows)]
+impl gate::mute::Mixer for FakeMixer {
+    fn sessions(&mut self) -> Result<Vec<gate::mute::Session>, String> {
+        Ok(self.list.clone())
+    }
+    fn mute(&mut self, key: usize, folder: &gate::mute::Folder) -> Result<bool, String> {
+        let s = &mut self.list[key];
+        assert!(folder.holds_session(&s.id), "asked to mute {} outside gate's folder", s.id);
+        s.muted = true;
+        self.muted.push(s.pid);
+        Ok(true)
+    }
+}
+
+/// A session as Windows names it: the process's program in the kernel's form.
+#[cfg(windows)]
+fn session_of(key: usize, pid: u32) -> gate::mute::Session {
+    let image = gate::runner::image_path(pid, true).unwrap();
+    let id = format!("{{0.0.0.00000000}}.{{8b5a7d1e-0000-0000-0000-000000000001}}|{image}%b{{00000000-0000-0000-0000-000000000000}}");
+    gate::mute::Session { key, pid, id, image: Some(image), muted: false }
+}
+
+#[cfg(windows)]
+fn command_line(pid: u32) -> String {
+    gate::runner::list_processes_named(&fake_name()).unwrap().into_iter().find(|(p, _)| *p == pid).map(|(_, l)| l).unwrap_or_default()
+}
+
+/// Copies start from gate's own Studio folder (links to Studio's version folder) and only their
+/// sessions are muted; `--sound` starts from Studio's normal folder and is never muted.
+#[cfg(windows)]
+#[test]
+fn copies_start_from_gates_own_studio_folder_and_only_their_sessions_are_muted() {
+    let home = tmp("own-folder").join(".gate");
+    let exe = fake_version(home.parent().unwrap());
+    let c = Copies::new(&home);
+    register(&c, "quiet", None);
+    register(&c, "loud", None);
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(exe.clone());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.studio_root = Some(gate::studio_dir::root(&home));
+    let st = Studios::new(Copies::new(&home), cfg);
+    let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+
+    let (code, v) = st.up("quiet");
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["sound"], "pending", "{v}");
+    let quiet = v["pid"].as_u64().unwrap() as u32;
+    let own = gate::studio_dir::root(&home).join("version-test");
+    let program = gate::runner::image_path(quiet, false).unwrap();
+    assert!(gate::studio_dir::inside(Path::new(&program), &own), "{program} isn't in {}", own.display());
+    assert!(command_line(quiet).contains("studio-win"), "{}", command_line(quiet));
+    assert!(own.join("content").join("sounds").join("a.ogg").is_file(), "the subfolder is a junction to Studio's");
+
+    let (code, v) = st.up_with("loud", true);
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["sound"], "on", "{v}");
+    let loud = v["pid"].as_u64().unwrap() as u32;
+    let program = gate::runner::image_path(loud, false).unwrap();
+    assert!(gate::studio_dir::inside(Path::new(&program), exe.parent().unwrap()), "--sound starts from the normal folder: {program}");
+
+    // no session yet: still pending
+    let mut mixer = FakeMixer::default();
+    st.mute_pass(Ok(&mut mixer), false);
+    assert_eq!(state("quiet")["sound"], "pending");
+    // both open audio (and the person's own Studio would too: the --sound one stands for a
+    // program outside gate's folder); only the copy's is muted
+    mixer.list = vec![session_of(0, quiet), session_of(1, loud)];
+    st.mute_pass(Ok(&mut mixer), false);
+    assert_eq!(mixer.muted, [quiet], "only the copy from gate's folder");
+    let q = state("quiet");
+    assert_eq!(q["sound"], "muted", "{q}");
+    assert!(q["soundNote"].is_null(), "{q}");
+    let l = state("loud");
+    assert_eq!(l["sound"], "on", "{l}");
+    assert!(l["soundNote"].as_str().unwrap().contains("--sound"), "{l}");
+    // asking again for the other choice says it was left as it is
+    let (_, v) = st.up_with("quiet", true);
+    assert!(v["note"].as_str().unwrap().contains("--sound"), "{v}");
+    assert_eq!(v["alreadyUp"], true);
+
+    st.stop_all();
+    drop(st);
+    let (_, list) = Studios::new(Copies::new(&home), Config::new(Budget::default(), Arc::new(|| Ok(64 * 1024)))).list();
+    assert!(list["copies"][0]["sound"].is_null(), "a copy with no Studio has no sound: {list}");
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// A Studio that doesn't boot from gate's own Studio folder boots again from the normal one,
+/// unmuted and saying so; once it boots there, later starts of that Studio go the normal way
+/// too. Never a mute on the normal path.
+#[cfg(windows)]
+#[test]
+fn a_studio_that_wont_boot_from_gates_folder_starts_unmuted_from_the_normal_one() {
+    let home = tmp("own-fallback").join(".gate");
+    let exe = fake_version(home.parent().unwrap());
+    let c = Copies::new(&home);
+    register(&c, "a", None);
+    register(&c, "b", None);
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(exe.clone());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.boot_timeout = Duration::from_millis(600);
+    cfg.log_dir = Some(home.join("logs"));
+    cfg.studio_root = Some(gate::studio_dir::root(&home));
+    let st = Studios::new(Copies::new(&home), cfg);
+    let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+
+    let (code, v) = st.up("a");
+    assert_eq!(code, 200, "{v}");
+    let first = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    std::thread::sleep(Duration::from_millis(700));
+    st.tick();
+    assert!(first.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    let s = state("a");
+    assert_eq!(s["state"], "booting", "{s}");
+    assert_eq!(s["sound"], "notMuted", "{s}");
+    assert!(s["soundNote"].as_str().unwrap().contains("normal folder"), "{s}");
+    let retry = s["pid"].as_u64().unwrap() as u32;
+    assert!(gate::studio_dir::inside(Path::new(&gate::runner::image_path(retry, false).unwrap()), exe.parent().unwrap()));
+    // the mute never touches it, even with a session
+    let mut mixer = FakeMixer { list: vec![session_of(0, retry)], ..FakeMixer::default() };
+    st.mute_pass(Ok(&mut mixer), false);
+    assert!(mixer.muted.is_empty());
+    // it boots from there: later starts of this Studio go the normal way, unmuted
+    assert!(st.copy_began("a"));
+    let (code, v) = st.up("b");
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["sound"], "notMuted", "{v}");
+    assert!(v["soundNote"].as_str().unwrap().contains("until gate serve restarts"), "{v}");
+    let b = v["pid"].as_u64().unwrap() as u32;
+    assert!(gate::studio_dir::inside(Path::new(&gate::runner::image_path(b, false).unwrap()), exe.parent().unwrap()));
+    let (events, _) = st.events.since(0);
+    assert!(events.iter().any(|e| e.text.contains("copy a:") && e.text.contains("until gate serve restarts")), "{:#?}", events.iter().map(|e| &e.text).collect::<Vec<_>>());
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}

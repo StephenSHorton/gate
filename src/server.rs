@@ -90,7 +90,7 @@
 //!
 //! Copies (CLI, see `studios`): `POST /gate/studio/up {id}`, `POST /gate/studio/down {id}`,
 //! `GET /gate/copies`. They run outside the Gate lock. Serve holds every copy Studio's job, runs
-//! the watchdog every 5 s, and stops them all when it stops.
+//! the watchdog every 5 s, mutes them (Windows, `studios::mute_loop`), and stops them all when it stops.
 //!
 //! Protocol 5 adds copy sessions. A session belongs to a [`Target`]: `Place(placeId)` or
 //! `Copy(id)`; sessions, in-flight jobs and push counters are keyed by it.
@@ -4420,6 +4420,14 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
             }
         })
     });
+    // The copies' mute (Windows, design "Sound"): its own thread and COM apartment, only when
+    // copies start from gate's own Studio folder (never for a stand-in Studio, so tests make no
+    // audio calls).
+    #[cfg(windows)]
+    let mute = studios.clone().filter(|st| st.cfg.studio_root.is_some()).map(|st| {
+        let stop = stop.clone();
+        std::thread::spawn(move || crate::studios::mute_loop(&st, &stop))
+    });
     let ticker = {
         let gate = gate.clone();
         let stop = stop.clone();
@@ -4595,6 +4603,10 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
     let _ = ticker.join();
     if let Some(w) = watchdog {
         let _ = w.join();
+    }
+    #[cfg(windows)]
+    if let Some(m) = mute {
+        let _ = m.join();
     }
     // Copies die with serve.
     if let Some(st) = &studios {
