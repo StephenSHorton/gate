@@ -159,6 +159,9 @@ fn box_corners(lo: Vec3, hi: Vec3) -> [Vec3; 8] {
     std::array::from_fn(|k| Vec3::select(glam::BVec3::new(k & 1 == 0, k & 2 == 0, k & 4 == 0), lo, hi))
 }
 
+/// How far from the origin, in studs, a point may be and still count for bounds and framing.
+pub const FRAME_LIMIT: f32 = 1.0e7;
+
 /// An axis-aligned box in world studs.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Bounds {
@@ -169,7 +172,9 @@ pub struct Bounds {
 
 impl Bounds {
     pub fn from_points(points: impl IntoIterator<Item = Vec3>) -> Option<Bounds> {
-        let mut it = points.into_iter().filter(|p| p.is_finite());
+        // Points past FRAME_LIMIT studs (a damaged file, or a run's 1e30) are left out: the
+        // camera's math overflows there and the picture would come out blank.
+        let mut it = points.into_iter().filter(|p| p.is_finite() && p.abs().max_element() <= FRAME_LIMIT);
         let first = it.next()?;
         let (lo, hi) = it.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
         Some(Bounds { min: lo.to_array(), max: hi.to_array(), size: (hi - lo).to_array() })
@@ -2366,5 +2371,21 @@ mod tests {
             assert!((b - a).cross(c - a).normalize().dot(n.normalize()) > 0.9999, "{n}");
         }
         assert_eq!((s.draws[1].normal_matrix() * Vec3::Y).normalize(), Vec3::Y);
+    }
+}
+
+#[cfg(test)]
+mod far_tests {
+    use super::*;
+    use crate::camera::{frame, View};
+
+    #[test]
+    fn bounds_leave_out_points_too_far_to_frame() {
+        let b = Bounds::from_points([Vec3::ZERO, Vec3::ONE, Vec3::new(1.0e30, 0.0, 0.0)]).unwrap();
+        assert_eq!((b.min, b.max), ([0.0; 3], [1.0; 3]));
+        assert_eq!(Bounds::from_points([Vec3::new(0.0, -1.0e30, 0.0)]), None);
+        let edge = Bounds::from_points([Vec3::splat(-FRAME_LIMIT), Vec3::splat(FRAME_LIMIT)]).unwrap();
+        let c = frame(View::Iso, Some(&edge), 1.0, 50.0);
+        assert!(c.pos.is_finite() && c.look.is_finite(), "{c:?}");
     }
 }
