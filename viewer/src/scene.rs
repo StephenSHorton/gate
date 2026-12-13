@@ -400,7 +400,8 @@ enum Colors {
 struct Approx {
     why: Why,
     detail: String,
-    asset: Option<(u64, Missing)>,
+    /// The asset's id, when it has one, and why it isn't drawn.
+    asset: Option<(Option<u64>, Missing)>,
 }
 
 impl Look {
@@ -421,7 +422,8 @@ impl Look {
 #[derive(Debug, PartialEq)]
 struct No {
     text: String,
-    asset: Option<(u64, Missing)>,
+    /// The asset's id, when it has one, and why it isn't drawn.
+    asset: Option<(Option<u64>, Missing)>,
 }
 
 /// The meshes made for one scene: parts that look the same share one.
@@ -448,14 +450,14 @@ impl<'a> Meshes<'a> {
 
     /// The asset a property points at, through `get`. None when the property is empty.
     fn asset<T>(&mut self, inst: &Instance, names: &[&str], what: &str, get: impl Fn(&Library, u64) -> Result<T, Missing>) -> Option<Result<T, No>> {
-        let no = |text: &str| Some(Err(No { text: text.into(), asset: None }));
+        let no = |text: &str| Some(Err(No { text: text.into(), asset: Some((None, Missing::NotFound)) }));
         match assets::source(inst, names) {
             Source::Nothing => None,
             Source::Elsewhere => no(&format!("its {what} is a file that comes with Studio, or an address gate doesn't know")),
             Source::Object => no(&format!("its {what} was made in Studio and never saved to Roblox")),
             Source::Id(id) => {
                 self.used.insert(id);
-                Some(get(self.library, id).map_err(|why| No { text: format!("{what} {id}: {}", self.library.text(why)), asset: Some((id, why)) }))
+                Some(get(self.library, id).map_err(|why| No { text: format!("{what} {id}: {}", self.library.text(why)), asset: Some((Some(id), why)) }))
             }
         }
     }
@@ -860,7 +862,7 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
                 let (position, rotation) = cframe(inst);
                 let why = look.approx.as_ref().map(|a| a.why);
                 if let Some(Approx { why, detail, asset }) = look.approx {
-                    s.approximations.push(Approximation { path: path.clone(), class: class.to_string(), why, detail: Some(detail), asset: asset.map(|a| a.0), reason: asset.map(|a| a.1) });
+                    s.approximations.push(Approximation { path: path.clone(), class: class.to_string(), why, detail: Some(detail), asset: asset.and_then(|a| a.0), reason: asset.map(|a| a.1) });
                     s.counts.approximated += 1;
                 } else {
                     s.counts.drawn += 1;
@@ -1346,6 +1348,8 @@ mod tests {
         assert!(detail("M.Handle").contains("SpecialMesh MeshType FileMesh"), "{}", detail("M.Handle"));
         assert!(detail("M.Sign").contains("Front face"), "{}", detail("M.Sign"));
         assert!(detail("M.Wall").contains("Back face") && detail("M.Wall").contains("comes with Studio"), "{}", detail("M.Wall"));
+        let wall = s.approximations.iter().find(|a| a.path == "M.Wall").unwrap();
+        assert_eq!((wall.asset, wall.reason), (None, Some(Missing::NotFound)));
         let j = serde_json::to_value(s.report("m.rbxm")).unwrap();
         assert_eq!(
             j["approximatedTotals"],
