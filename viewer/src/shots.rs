@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(v["shots"], json!([]));
         assert_eq!(v["adapter"], Value::Null);
         assert_eq!(v["counts"], json!({"instances": 5, "parts": 3, "drawn": 2, "approximated": 1, "notDrawn": 2}));
-        assert_eq!(v["approximated"], json!([{"path": "Root.Mesh", "class": "MeshPart", "why": "meshAsBox", "detail": "drawn as its bounding box: meshes aren't loaded yet"}]));
+        assert_eq!(v["approximated"], json!([{"path": "Root.Mesh", "class": "MeshPart", "why": "meshAsBox", "detail": "drawn as a box of its Size: meshes aren't loaded yet, and one that isn't centred on its part sits elsewhere"}]));
         assert_eq!(v["approximatedTotals"], json!({"meshAsBox": 1}));
         assert_eq!(v["bounds"]["min"], json!([-4.0, -0.5, -4.0]));
         assert!(v.get("focus").is_none());

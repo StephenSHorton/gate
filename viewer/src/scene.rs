@@ -6,11 +6,12 @@
 //! `Terrain` is a `BasePart` but is not drawn (phase 5). Counting rules (the design's JSON
 //! example satisfies them): `drawn` = parts drawn exactly, `approximated` = parts drawn
 //! approximately, `notDrawn` = every other instance (scripts, services, a place's parts
-//! outside `Workspace`, parts with `Transparency` 1 or under a `--hide` path), so
-//! `drawn + approximated + notDrawn == instances`. `parts` counts the `BasePart`s in scope
+//! outside `Workspace`, parts with `Transparency` 1, under a `--hide` path or with a mesh
+//! child Studio draws as nothing), so `drawn + approximated + notDrawn == instances`. `parts` counts the `BasePart`s in scope
 //! (Terrain excepted), drawn or not.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use glam::{Mat3, Mat4, Vec3};
 use rbx_dom_weak::types::{Color3uint8, Ref, Variant};
@@ -19,7 +20,8 @@ use rbx_reflection::ReflectionDatabase;
 use serde::Serialize;
 
 use crate::load::Kind;
-use crate::mesh::{mesh_scale, Shape};
+use crate::mesh::{mesh_scale, truss, unit, Shape, TriMesh, TrussStyle, TRUSS_MAX_CELLS};
+use crate::solid::{self, Solid};
 
 /// How many approximation entries the report lists; the totals count all of them.
 pub const APPROXIMATED_LISTED: usize = 50;
@@ -56,8 +58,7 @@ impl Why {
     }
 }
 
-/// One part to draw: a unit mesh of `shape`, scaled (see [`mesh_scale`]) and placed by the
-/// part's CFrame.
+/// One part to draw: a mesh, scaled and placed by the part's CFrame.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Draw {
@@ -65,15 +66,21 @@ pub struct Draw {
     pub path: String,
     pub class: String,
     pub shape: Shape,
-    /// The part's `Size` in studs.
-    pub size: [f32; 3],
-    /// CFrame position.
+    /// The shape's triangles, shared by every part drawn with them.
+    #[serde(skip)]
+    pub mesh: Arc<TriMesh>,
+    /// `mesh` -> studs, on the part's axes.
+    pub scale: [f32; 3],
+    /// Where the mesh's origin is: the CFrame's position, moved by a mesh child's `Offset`.
     pub position: [f32; 3],
     /// CFrame rotation, rows as Roblox stores them (R00 R01 R02 / R10 ... ): column k is
     /// the part's local axis k in world space (`RightVector` = column 0).
     pub rotation: [[f32; 3]; 3],
     /// sRGB, 0-255.
     pub color: [u8; 3],
+    /// The mesh's own colours are drawn instead of `color`.
+    #[serde(skip)]
+    pub vertex_colors: bool,
     /// 0 opaque .. <1; parts at 1 aren't drawn.
     pub transparency: f32,
     /// The part's `CastShadow`.
@@ -95,30 +102,31 @@ impl Draw {
         )
     }
 
-    /// Unit mesh -> world: translate * rotate * scale.
+    /// Mesh -> world: translate * rotate * scale.
     pub fn model_matrix(&self) -> Mat4 {
-        let scale = mesh_scale(self.shape, Vec3::from(self.size));
-        Mat4::from_translation(Vec3::from(self.position)) * Mat4::from_mat3(self.rotation_mat3()) * Mat4::from_scale(scale)
+        Mat4::from_translation(Vec3::from(self.position)) * Mat4::from_mat3(self.rotation_mat3()) * Mat4::from_scale(Vec3::from(self.scale))
     }
 
-    /// The eight corners of the box around what is drawn, in world space: the `Size` box
-    /// for most shapes, smaller for a Ball or Cylinder in a non-uniform `Size` (see
-    /// [`mesh_scale`]), so bounds and framing cover the drawn shape, not empty space.
-    pub fn corners(&self) -> [Vec3; 8] {
-        let rot = self.rotation_mat3();
-        let half = mesh_scale(self.shape, Vec3::from(self.size)) * 0.5;
-        let pos = Vec3::from(self.position);
-        let mut out = [Vec3::ZERO; 8];
-        for (k, c) in out.iter_mut().enumerate() {
-            let s = Vec3::new(
-                if k & 1 == 0 { -1. } else { 1. },
-                if k & 2 == 0 { -1. } else { 1. },
-                if k & 4 == 0 { -1. } else { 1. },
-            );
-            *c = pos + rot * (half * s);
-        }
-        out
+    /// Mesh normal -> world, any length: the inverse transpose of [`Draw::model_matrix`],
+    /// times its determinant, so a flat part (a scale of 0) has one too.
+    pub fn normal_matrix(&self) -> Mat3 {
+        let s = Vec3::from(self.scale);
+        // Over the largest first: the products of a big part stay small.
+        let s = s / s.max_element().max(f32::MIN_POSITIVE);
+        self.rotation_mat3() * Mat3::from_diagonal(Vec3::new(s.y * s.z, s.x * s.z, s.x * s.y))
     }
+
+    /// The eight corners, in world space, of the box around the mesh's own vertices: smaller
+    /// than the `Size` box for a Ball or Cylinder in a non-uniform `Size`, and off its centre
+    /// for a mesh that is, so bounds and framing cover what is drawn, not empty space.
+    pub fn corners(&self) -> [Vec3; 8] {
+        let (rot, pos, scale) = (self.rotation_mat3(), Vec3::from(self.position), Vec3::from(self.scale));
+        box_corners(self.mesh.min, self.mesh.max).map(|c| pos + rot * (c * scale))
+    }
+}
+
+fn box_corners(lo: Vec3, hi: Vec3) -> [Vec3; 8] {
+    std::array::from_fn(|k| Vec3::select(glam::BVec3::new(k & 1 == 0, k & 2 == 0, k & 4 == 0), lo, hi))
 }
 
 /// An axis-aligned box in world studs.
@@ -140,16 +148,7 @@ impl Bounds {
         (Vec3::from(self.min) + Vec3::from(self.max)) * 0.5
     }
     pub fn corners(&self) -> [Vec3; 8] {
-        let (lo, hi) = (Vec3::from(self.min), Vec3::from(self.max));
-        let mut out = [Vec3::ZERO; 8];
-        for (k, c) in out.iter_mut().enumerate() {
-            *c = Vec3::new(
-                if k & 1 == 0 { lo.x } else { hi.x },
-                if k & 2 == 0 { lo.y } else { hi.y },
-                if k & 4 == 0 { lo.z } else { hi.z },
-            );
-        }
-        out
+        box_corners(self.min.into(), self.max.into())
     }
 }
 
@@ -303,92 +302,224 @@ fn cframe(inst: &Instance) -> ([f32; 3], [[f32; 3]; 3]) {
     }
 }
 
-/// The name of an enum property's item (`Shape` -> `"Ball"`), by the reflection database's
-/// item names, never hard-coded numbers; the class default when the file omits it.
-fn enum_item(inst: &Instance, prop_name: &str, enum_name: &str) -> Option<&'static str> {
-    let value = match prop(inst, prop_name)? {
-        Variant::Enum(e) => e.to_u32(),
-        Variant::EnumItem(e) => e.value,
-        _ => return None,
-    };
-    db().enums.get(enum_name)?.items.iter().find(|(_, v)| **v == value).map(|(k, _)| *k)
-}
-
-/// `Part.Shape`, by the `PartType` enum's item names in the reflection database.
-fn part_shape(inst: &Instance) -> Option<Shape> {
-    if prop(inst, "Shape").is_none() {
-        return Some(Shape::Block);
-    }
-    match enum_item(inst, "Shape", "PartType")? {
-        "Block" => Some(Shape::Block),
-        "Ball" => Some(Shape::Ball),
-        "Cylinder" => Some(Shape::Cylinder),
-        "Wedge" => Some(Shape::Wedge),
-        "CornerWedge" => Some(Shape::CornerWedge),
+fn enum_value(inst: &Instance, prop_name: &str) -> Option<u32> {
+    match prop(inst, prop_name)? {
+        Variant::Enum(e) => Some(e.to_u32()),
+        Variant::EnumItem(e) => Some(e.value),
         _ => None,
     }
 }
 
-/// How a BasePart is drawn: shape and, when approximate, why and a detail. One reason per
-/// part, the first that applies: the part's class (mesh, union, truss, unsupported shape),
-/// then a mesh child (`specialMeshApprox`), then a `Decal` (`decalMissing`), then a `Texture`
-/// (`textureMissing`).
-fn classify(dom: &WeakDom, inst: &Instance) -> (Shape, Option<(Why, Option<String>)>) {
-    let (shape, approx) = classify_class(inst);
-    if approx.is_some() {
-        return (shape, approx);
-    }
-    (shape, child_approximation(dom, inst))
+/// The name of an enum property's item (`Shape` -> `"Ball"`), by the reflection database's
+/// item names, never hard-coded numbers; the class default when the file omits it.
+fn enum_item(inst: &Instance, prop_name: &str, enum_name: &str) -> Option<&'static str> {
+    let value = enum_value(inst, prop_name)?;
+    db().enums.get(enum_name)?.items.iter().find(|(_, v)| **v == value).map(|(k, _)| *k)
 }
 
-fn classify_class(inst: &Instance) -> (Shape, Option<(Why, Option<String>)>) {
+/// `Part.Shape`, or the number of one gate doesn't know.
+fn part_shape(inst: &Instance) -> Result<Shape, u32> {
+    // Newer than the reflection database: Capsule, which Studio 0.750 draws as a block (S8).
+    const CAPSULE: u32 = 5;
+    let Some(value) = enum_value(inst, "Shape") else { return Ok(Shape::Block) };
+    match enum_item(inst, "Shape", "PartType") {
+        Some("Block" | "Capsule") => Ok(Shape::Block),
+        Some("Ball") => Ok(Shape::Ball),
+        Some("Cylinder") => Ok(Shape::Cylinder),
+        Some("Wedge") => Ok(Shape::Wedge),
+        Some("CornerWedge") => Ok(Shape::CornerWedge),
+        _ if value == CAPSULE => Ok(Shape::Block),
+        _ => Err(value),
+    }
+}
+
+/// How a BasePart is drawn.
+struct Look {
+    shape: Shape,
+    mesh: Arc<TriMesh>,
+    scale: Vec3,
+    /// In studs on the part's axes.
+    offset: Vec3,
+    vertex_colors: bool,
+    /// Why it is approximate and a detail: one reason per part, the first that applies: the
+    /// part's class (mesh, union, truss, unsupported shape), then a mesh child
+    /// (`specialMeshApprox`), then a `Decal` (`decalMissing`), then a `Texture`
+    /// (`textureMissing`).
+    approx: Option<(Why, String)>,
+}
+
+impl Look {
+    /// A shape with a unit mesh, in a box of `size`.
+    fn unit(shape: Shape, size: Vec3) -> Look {
+        Look { shape, mesh: unit(shape), scale: mesh_scale(shape, size), offset: Vec3::ZERO, vertex_colors: false, approx: None }
+    }
+    fn approx(self, why: Why, detail: impl Into<String>) -> Look {
+        Look { approx: Some((why, detail.into())), ..self }
+    }
+}
+
+/// The meshes made for one scene: parts that look the same share one.
+#[derive(Default)]
+struct Meshes {
+    /// By the hash of the file's bytes: thousands of unions can share a few meshes.
+    unions: HashMap<Vec<u8>, Result<Solid, String>>,
+    trusses: HashMap<(u32, usize, TrussStyle), Arc<TriMesh>>,
+}
+
+/// How `inst` is drawn; None when Studio draws nothing for it (S8).
+fn look(dom: &WeakDom, inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Option<Look> {
     let class = inst.class.as_str();
+    let block = || Look::unit(Shape::Block, size);
     if is_a(class, "MeshPart") {
-        return (Shape::Block, Some((Why::MeshAsBox, Some("drawn as its bounding box: meshes aren't loaded yet".into()))));
+        return Some(block().approx(Why::MeshAsBox, "drawn as a box of its Size: meshes aren't loaded yet, and one that isn't centred on its part sits elsewhere"));
     }
-    if class == "NegateOperation" {
-        return (Shape::Block, Some((Why::UnionAsBox, Some("negate part drawn see-through as its bounding box, as Studio shows one not yet unioned".into()))));
+    // S8 saw no decal on a truss, so its children change nothing.
+    if class == "TrussPart" {
+        return Some(truss_look(inst, size, meshes).unwrap_or_else(|| block().approx(Why::MaterialApprox, "a truss of this Size is drawn as a solid box")));
     }
-    if is_a(class, "PartOperation") {
-        return (Shape::Block, Some((Why::UnionAsBox, Some("drawn as its bounding box: union geometry isn't loaded yet".into()))));
-    }
-    match class {
-        "WedgePart" => return (Shape::Wedge, None),
-        "CornerWedgePart" => return (Shape::CornerWedge, None),
-        "TrussPart" => return (Shape::Block, Some((Why::MaterialApprox, Some("truss drawn as a solid box".into())))),
-        // A BasePart of its own (not a Part), a box in Studio.
-        "VehicleSeat" => return (Shape::Block, None),
-        _ => {}
-    }
-    if is_a(class, "Part") {
-        return match part_shape(inst) {
-            Some(s) => (s, None),
-            None => (Shape::Block, Some((Why::UnsupportedShape, Some(format!("Shape {:?} drawn as a block", prop(inst, "Shape")))))),
-        };
-    }
-    (Shape::Block, Some((Why::UnsupportedShape, Some(format!("{class} drawn as a block")))))
+    let children: Vec<&Instance> = inst.children().iter().filter_map(|r| dom.get_by_ref(*r)).collect();
+    let mesh_child = children.iter().find(|c| is_a(c.class.as_str(), "DataModelMesh"));
+    let own = if is_a(class, "PartOperation") {
+        match union_look(inst, size, meshes) {
+            Ok(l) => l,
+            Err(why) => {
+                let see_through = if class == "NegateOperation" { "see-through " } else { "" };
+                return Some(block().approx(Why::UnionAsBox, format!("drawn as a {see_through}box of its Size: {why}")));
+            }
+        }
+    } else {
+        // A mesh child takes the place of the part's own shape.
+        match mesh_child.map(|m| child_look(m, size)) {
+            Some(ChildLook::Nothing) => return None,
+            Some(ChildLook::Drawn(l)) => return Some(with_faces(l, &children)),
+            Some(ChildLook::Unknown) | None => {}
+        }
+        match class {
+            "WedgePart" => Look::unit(Shape::Wedge, size),
+            "CornerWedgePart" => Look::unit(Shape::CornerWedge, size),
+            // A BasePart of its own (not a Part), a box in Studio.
+            "VehicleSeat" => block(),
+            _ if is_a(class, "Part") => match part_shape(inst) {
+                Ok(s) => Look::unit(s, size),
+                Err(n) => return Some(block().approx(Why::UnsupportedShape, format!("Shape {n} drawn as a block"))),
+            },
+            _ => return Some(block().approx(Why::UnsupportedShape, format!("{class} drawn as a block"))),
+        }
+    };
+    Some(match mesh_child {
+        Some(m) => {
+            let what = match enum_item(m, "MeshType", "MeshType") {
+                Some(t) => format!("{} MeshType {t}", m.class),
+                None => m.class.to_string(),
+            };
+            own.approx(Why::SpecialMeshApprox, format!("{what} not applied: drawn as the part's own shape at its Size"))
+        }
+        None => with_faces(own, &children),
+    })
 }
 
-/// A direct child that changes how the part looks and isn't drawn yet: a mesh
-/// (`SpecialMesh`, `BlockMesh`, `CylinderMesh`, `FileMesh`), else a `Decal`, else a `Texture`.
-fn child_approximation(dom: &WeakDom, inst: &Instance) -> Option<(Why, Option<String>)> {
-    let children: Vec<&Instance> = inst.children().iter().filter_map(|r| dom.get_by_ref(*r)).collect();
-    if let Some(m) = children.iter().find(|c| is_a(c.class.as_str(), "DataModelMesh")) {
-        let what = match enum_item(m, "MeshType", "MeshType") {
-            Some(t) => format!("{} MeshType {t}", m.class),
-            None => m.class.to_string(),
-        };
-        return Some((Why::SpecialMeshApprox, Some(format!("{what} not applied: drawn as the part's own shape at its Size"))));
-    }
-    // `Texture` is a `Decal` subclass: match the class exactly first.
+/// A `Decal` or `Texture` child, which isn't drawn yet, makes a part approximate.
+fn with_faces(look: Look, children: &[&Instance]) -> Look {
     let face = |c: &Instance| enum_item(c, "Face", "NormalId").unwrap_or("?");
+    // `Texture` is a `Decal` subclass: match the class exactly first.
     if let Some(d) = children.iter().find(|c| c.class != "Texture" && is_a(c.class.as_str(), "Decal")) {
-        return Some((Why::DecalMissing, Some(format!("{} on the {} face not drawn", d.class, face(d)))));
+        return look.approx(Why::DecalMissing, format!("{} on the {} face not drawn", d.class, face(d)));
     }
     if let Some(t) = children.iter().find(|c| is_a(c.class.as_str(), "Texture")) {
-        return Some((Why::TextureMissing, Some(format!("Texture on the {} face not drawn", face(t)))));
+        return look.approx(Why::TextureMissing, format!("Texture on the {} face not drawn", face(t)));
     }
-    None
+    look
+}
+
+enum ChildLook {
+    Drawn(Look),
+    Nothing,
+    /// A FileMesh, which needs its asset, or a type gate doesn't know.
+    Unknown,
+}
+
+/// What a part with the mesh child `m` looks like (S8): `Size` times the child's `Scale`,
+/// moved by its `Offset`. Measured on `Part`s.
+fn child_look(m: &Instance, size: Vec3) -> ChildLook {
+    let shape = match m.class.as_str() {
+        "BlockMesh" => Shape::Block,
+        "CylinderMesh" => Shape::UprightCylinder,
+        "SpecialMesh" => match enum_item(m, "MeshType", "MeshType") {
+            Some("Brick" | "Torso") => Shape::Block,
+            Some("Wedge") => Shape::Wedge,
+            Some("CornerWedge") => Shape::CornerWedge,
+            Some("Sphere") => Shape::Ball,
+            Some("Cylinder") => Shape::Cylinder,
+            Some("Head") => Shape::Head,
+            Some("Prism" | "Pyramid" | "ParallelRamp" | "RightAngleRamp") => return ChildLook::Nothing,
+            _ => return ChildLook::Unknown,
+        },
+        _ => return ChildLook::Unknown,
+    };
+    // A negative Scale wasn't measured; as it is, it would turn the mesh inside out.
+    let s = size * vec3(m, "Scale", Vec3::ONE).abs();
+    let mut look = match shape {
+        // An ellipsoid, not the Ball's rule.
+        Shape::Ball => Look { scale: s, ..Look::unit(shape, s) },
+        // Studio draws a tall head as a plain cylinder; it changes between 2.75 and 2.85.
+        Shape::Head if s.y > 2.8 * s.x.max(s.z) => Look::unit(Shape::UprightCylinder, s),
+        _ => Look::unit(shape, s),
+    };
+    look.offset = vec3(m, "Offset", Vec3::ZERO);
+    ChildLook::Drawn(look)
+}
+
+/// A truss as bars; None for a `Size` Studio wouldn't give one.
+fn truss_look(inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Option<Look> {
+    let axis = if size.x > size.y.max(size.z) {
+        0
+    } else if size.z > size.y {
+        2
+    } else {
+        1
+    };
+    let cells = (size[axis] / 2.0).round();
+    if !(1.0..=TRUSS_MAX_CELLS as f32).contains(&cells) {
+        return None;
+    }
+    let mut want = Vec3::splat(2.0);
+    want[axis] = cells * 2.0;
+    let scale = size / want;
+    if !scale.abs_diff_eq(Vec3::ONE, 0.01) {
+        return None;
+    }
+    let style = match enum_item(inst, "style", "Style") {
+        Some("BridgeStyleSupports") => TrussStyle::Bridge,
+        Some("NoSupports") => TrussStyle::NoSupports,
+        _ => TrussStyle::Alternating,
+    };
+    let mesh = meshes.trusses.entry((cells as u32, axis, style)).or_insert_with_key(|(n, axis, style)| Arc::new(truss(*n, *axis, *style))).clone();
+    Some(Look { mesh, scale, ..Look::unit(Shape::Truss, size) })
+}
+
+/// A union from the mesh the file holds, else why not. S5: the mesh is as it was at
+/// `InitialSize`, and holds the colours of the parts it was made of, which Studio shows only
+/// without `UsePartColor`.
+fn union_look(inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Result<Look, String> {
+    let (bytes, hash) = match prop(inst, "SolidMeshHolder") {
+        Some(Variant::NetAssetRef(r)) => (r.data(), r.hash().as_bytes().to_vec()),
+        Some(Variant::SharedString(s)) => (s.data(), s.hash().as_bytes().to_vec()),
+        _ => (&[][..], vec![]),
+    };
+    if bytes.is_empty() {
+        return Err("the file doesn't hold its mesh (older unions keep it on Roblox, and gate doesn't download it yet)".into());
+    }
+    let read = || solid::read(bytes).map_err(|e| format!("gate can't read its mesh: {e}"));
+    let Solid { mesh, colored } = meshes.unions.entry(hash).or_insert_with(read).clone()?;
+    // Not the class's default, which is no union's: without one, the mesh's own size.
+    let initial = match inst.properties.get(&rbx_dom_weak::ustr("InitialSize")) {
+        Some(Variant::Vector3(v)) if [v.x, v.y, v.z].iter().all(|k| k.is_finite() && *k > 0.0) => Vec3::new(v.x, v.y, v.z),
+        _ => mesh.max - mesh.min,
+    };
+    // A flat mesh stays flat.
+    let scale = Vec3::select(initial.cmpgt(Vec3::ZERO), size / initial, Vec3::ONE);
+    let vertex_colors = colored && !matches!(prop(inst, "UsePartColor"), Some(Variant::Bool(true)));
+    Ok(Look { shape: Shape::Mesh, mesh, scale, offset: Vec3::ZERO, vertex_colors, approx: None })
 }
 
 /// The scene of a loaded file, the decoder's warnings first in `warnings` (so they survive
@@ -430,6 +561,7 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         bounds: None,
         warnings: vec![],
     };
+    let mut meshes = Meshes::default();
     let mut hide_hit = vec![false; opts.hide.len()];
     // (ref, path, in drawing scope, hidden)
     let mut stack: Vec<(Ref, String, bool, bool)> = dom
@@ -459,33 +591,38 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         if drawable {
             s.counts.parts += 1;
             let mut transparency = float(inst, "Transparency").unwrap_or(0.0).clamp(0.0, 1.0);
-            if !hidden && transparency < 1.0 {
+            let size = vec3(inst, "Size", Vec3::new(4.0, 1.0, 2.0));
+            let look = if !hidden && transparency < 1.0 { look(dom, inst, size, &mut meshes) } else { None };
+            if let Some(look) = look {
                 if class == "NegateOperation" {
                     // Studio shows a loose negate part see-through (and it's invisible in game),
                     // never as a solid block hiding what it cuts away.
                     transparency = transparency.max(NEGATE_TRANSPARENCY);
                 }
-                let (shape, approx) = classify(dom, inst);
                 let (position, rotation) = cframe(inst);
-                let size = vec3(inst, "Size", Vec3::new(4.0, 1.0, 2.0));
-                if let Some((why, detail)) = &approx {
-                    s.approximations.push(Approximation { path: path.clone(), class: class.to_string(), why: *why, detail: detail.clone() });
+                let why = look.approx.as_ref().map(|a| a.0);
+                if let Some((why, detail)) = look.approx {
+                    s.approximations.push(Approximation { path: path.clone(), class: class.to_string(), why, detail: Some(detail) });
                     s.counts.approximated += 1;
                 } else {
                     s.counts.drawn += 1;
                 }
-                s.draws.push(Draw {
+                let mut draw = Draw {
                     path: path.clone(),
                     class: class.to_string(),
-                    shape,
-                    size: size.to_array(),
+                    shape: look.shape,
+                    mesh: look.mesh,
+                    scale: look.scale.to_array(),
                     position,
                     rotation,
                     color: color(inst),
+                    vertex_colors: look.vertex_colors,
                     transparency,
                     cast_shadow: !matches!(prop(inst, "CastShadow"), Some(Variant::Bool(false))),
-                    approximated: approx.map(|a| a.0),
-                });
+                    approximated: why,
+                };
+                draw.position = (Vec3::from(position) + draw.rotation_mat3() * look.offset).to_array();
+                s.draws.push(draw);
                 drew = true;
             }
         }
@@ -592,7 +729,7 @@ mod tests {
                 ("Root.CornerWedge", Shape::CornerWedge, None),
                 ("Root.W", Shape::Wedge, None),
                 ("Root.CW", Shape::CornerWedge, None),
-                ("Root.T", Shape::Block, Some(Why::MaterialApprox)),
+                ("Root.T", Shape::Truss, None),
                 ("Root.Nested.Inner", Shape::Block, None),
                 ("Root.Nested.Glass", Shape::Block, None),
                 ("Root.Mesh", Shape::Block, Some(Why::MeshAsBox)),
@@ -600,7 +737,7 @@ mod tests {
             ]
         );
         // Root, 8 parts, Nested, Inner, Glass, Ghost, Mesh, Union, Spin.
-        assert_eq!(s.counts, Counts { instances: 16, parts: 13, drawn: 9, approximated: 3, not_drawn: 4 });
+        assert_eq!(s.counts, Counts { instances: 16, parts: 13, drawn: 10, approximated: 2, not_drawn: 4 });
         assert_eq!(s.counts.drawn + s.counts.approximated + s.counts.not_drawn, s.counts.instances);
         let nd: Vec<(&str, u64)> = s.not_drawn_totals.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         assert_eq!(nd, vec![("Model", 2), ("Part", 1), ("Script", 1)]);
@@ -610,10 +747,11 @@ mod tests {
         let r = s.report("root.rbxm");
         let j = serde_json::to_value(&r).unwrap();
         assert_eq!(j["kind"], "model");
-        assert_eq!(j["counts"], serde_json::json!({"instances": 16, "parts": 13, "drawn": 9, "approximated": 3, "notDrawn": 4}));
-        assert_eq!(j["approximatedTotals"], serde_json::json!({"meshAsBox": 1, "unionAsBox": 1, "materialApprox": 1}));
-        assert_eq!(j["approximated"][0]["path"], "Root.T");
-        assert_eq!(j["approximated"][1]["why"], "meshAsBox");
+        assert_eq!(j["counts"], serde_json::json!({"instances": 16, "parts": 13, "drawn": 10, "approximated": 2, "notDrawn": 4}));
+        assert_eq!(j["approximatedTotals"], serde_json::json!({"meshAsBox": 1, "unionAsBox": 1}));
+        assert_eq!(j["approximated"][0]["why"], "meshAsBox");
+        assert_eq!(j["approximated"][1]["path"], "Root.Union");
+        assert!(j["approximated"][1]["detail"].as_str().unwrap().contains("the file doesn't hold its mesh"), "{j}");
         assert_eq!(j["notDrawnTotals"]["Script"], 1);
         assert!(j.get("shots").is_none() && j.get("adapter").is_none());
         // Same file, same JSON.
@@ -702,13 +840,13 @@ mod tests {
         assert_eq!(s.draws.len(), 2);
         let bare = &s.draws[0];
         assert_eq!(bare.shape, Shape::Block);
-        assert!(bare.size.iter().all(|v| *v > 0.0), "{:?}", bare.size);
+        assert!(bare.scale.iter().all(|v| *v > 0.0), "{:?}", bare.scale);
         assert_eq!(bare.position, [0.0; 3]);
         // BrickColor 21 is Bright red (196, 40, 28).
         assert_eq!(s.draws[1].color, [196, 40, 28]);
     }
 
-    fn enum_value(enum_name: &str, item: &str) -> u32 {
+    fn item(enum_name: &str, item: &str) -> u32 {
         *db().enums.get(enum_name).unwrap().items.get(item).unwrap()
     }
 
@@ -735,19 +873,17 @@ mod tests {
     }
 
     #[test]
-    fn scene_mesh_decal_and_texture_children_are_approximated() {
+    fn scene_file_mesh_decal_and_texture_children_are_approximated() {
         assert!(is_a("Texture", "Decal"), "Texture must be matched before Decal");
         let s = one_model(|dom, m| {
             let h = dom.insert(m, part("Part", "Handle", (0.0, 0.0, 0.0), (2.0, 2.0, 2.0)));
-            dom.insert(h, InstanceBuilder::new("SpecialMesh").with_property("MeshType", Enum::from_u32(enum_value("MeshType", "FileMesh"))));
-            dom.insert(h, InstanceBuilder::new("Decal").with_property("Face", Enum::from_u32(enum_value("NormalId", "Top"))));
-            let b = dom.insert(m, part("Part", "Brick", (5.0, 0.0, 0.0), (2.0, 2.0, 2.0)));
-            dom.insert(b, InstanceBuilder::new("BlockMesh"));
+            dom.insert(h, InstanceBuilder::new("SpecialMesh").with_property("MeshType", Enum::from_u32(item("MeshType", "FileMesh"))));
+            dom.insert(h, InstanceBuilder::new("Decal").with_property("Face", Enum::from_u32(item("NormalId", "Top"))));
             let sign = dom.insert(m, part("Part", "Sign", (10.0, 0.0, 0.0), (6.0, 3.0, 0.2)));
-            dom.insert(sign, InstanceBuilder::new("Decal").with_property("Face", Enum::from_u32(enum_value("NormalId", "Front"))));
+            dom.insert(sign, InstanceBuilder::new("Decal").with_property("Face", Enum::from_u32(item("NormalId", "Front"))));
             let wall = dom.insert(m, part("Part", "Wall", (20.0, 0.0, 0.0), (6.0, 3.0, 1.0)));
-            dom.insert(wall, InstanceBuilder::new("Texture").with_property("Face", Enum::from_u32(enum_value("NormalId", "Back"))));
-            // A truss keeps its class reason; a decal on it doesn't add a second entry.
+            dom.insert(wall, InstanceBuilder::new("Texture").with_property("Face", Enum::from_u32(item("NormalId", "Back"))));
+            // Studio draws no decal on a truss.
             let t = dom.insert(m, part("TrussPart", "Truss", (30.0, 0.0, 0.0), (2.0, 10.0, 2.0)));
             dom.insert(t, InstanceBuilder::new("Decal"));
             // Other children (a script, a weld) change nothing.
@@ -759,24 +895,22 @@ mod tests {
             got,
             vec![
                 ("M.Handle", Some(Why::SpecialMeshApprox)),
-                ("M.Brick", Some(Why::SpecialMeshApprox)),
                 ("M.Sign", Some(Why::DecalMissing)),
                 ("M.Wall", Some(Why::TextureMissing)),
-                ("M.Truss", Some(Why::MaterialApprox)),
+                ("M.Truss", None),
                 ("M.Plain", None),
             ]
         );
-        assert_eq!((s.counts.drawn, s.counts.approximated), (1, 5));
+        assert_eq!((s.counts.drawn, s.counts.approximated), (2, 3));
         assert_eq!(s.counts.drawn + s.counts.approximated + s.counts.not_drawn, s.counts.instances);
         let detail = |p: &str| s.approximations.iter().find(|a| a.path == p).unwrap().detail.clone().unwrap();
         assert!(detail("M.Handle").contains("SpecialMesh MeshType FileMesh"), "{}", detail("M.Handle"));
-        assert!(detail("M.Brick").contains("BlockMesh"), "{}", detail("M.Brick"));
         assert!(detail("M.Sign").contains("Front face"), "{}", detail("M.Sign"));
         assert!(detail("M.Wall").contains("Back face"), "{}", detail("M.Wall"));
         let j = serde_json::to_value(s.report("m.rbxm")).unwrap();
         assert_eq!(
             j["approximatedTotals"],
-            serde_json::json!({"specialMeshApprox": 2, "decalMissing": 1, "textureMissing": 1, "materialApprox": 1})
+            serde_json::json!({"specialMeshApprox": 1, "decalMissing": 1, "textureMissing": 1})
         );
     }
 
@@ -792,7 +926,7 @@ mod tests {
         let u = s.draws.iter().find(|d| d.path == "M.U").unwrap();
         assert_eq!(u.transparency, 0.0);
         assert!(s.draws.iter().all(|d| d.path != "M.Gone"));
-        assert!(s.approximations[0].detail.as_deref().unwrap().contains("negate"));
+        assert!(s.approximations[0].detail.as_deref().unwrap().contains("see-through"));
     }
 
     #[test]
@@ -809,5 +943,166 @@ mod tests {
         let b = s.bounds.unwrap();
         assert_eq!((b.min, b.max), ([-1.0, -0.5, -0.5], [1.0, 0.5, 0.5]));
         assert_eq!(s.bounds_under("M.C"), s.bounds);
+    }
+
+    fn mesh_child(class: &str, scale: [f32; 3], offset: [f32; 3]) -> InstanceBuilder {
+        let v = |v: [f32; 3]| Vector3::new(v[0], v[1], v[2]);
+        InstanceBuilder::new(class).with_property("Scale", v(scale)).with_property("Offset", v(offset))
+    }
+
+    fn special(mesh_type: &str, scale: [f32; 3]) -> InstanceBuilder {
+        mesh_child("SpecialMesh", scale, [0.; 3]).with_property("MeshType", Enum::from_u32(item("MeshType", mesh_type)))
+    }
+
+    /// What S8 saw in Studio, on a Part of Size (4, 6, 10).
+    #[test]
+    fn scene_mesh_children_as_studio_draws_them() {
+        let k = [0.5, 1., 1.5];
+        let cases = [
+            (special("Brick", k), Some((Shape::Block, [2., 6., 15.]))),
+            (special("Torso", [1.; 3]), Some((Shape::Block, [4., 6., 10.]))),
+            (special("Wedge", k), Some((Shape::Wedge, [2., 6., 15.]))),
+            (special("CornerWedge", k), Some((Shape::CornerWedge, [2., 6., 15.]))),
+            (special("Sphere", k), Some((Shape::Ball, [2., 6., 15.]))),
+            (special("Cylinder", [1., 2., 0.5]), Some((Shape::Cylinder, [4., 5., 5.]))),
+            (special("Head", [1.; 3]), Some((Shape::Head, [4., 6., 4.]))),
+            (special("Brick", [-1., 1., 1.]), Some((Shape::Block, [4., 6., 10.]))),
+            (mesh_child("BlockMesh", k, [0.; 3]), Some((Shape::Block, [2., 6., 15.]))),
+            (mesh_child("CylinderMesh", [3., 1., 0.3], [0.; 3]), Some((Shape::UprightCylinder, [3., 6., 3.]))),
+            (special("Prism", [1.; 3]), None),
+            (special("Pyramid", [1.; 3]), None),
+            (special("ParallelRamp", [1.; 3]), None),
+            (special("RightAngleRamp", [1.; 3]), None),
+        ];
+        for (child, want) in cases {
+            let name = format!("{child:?}");
+            let s = one_model(|dom, m| {
+                // The mesh takes the place of the part's own shape.
+                let p = dom.insert(m, part("Part", "P", (0., 0., 0.), (4., 6., 10.)).with_property("Shape", Enum::from_u32(shape_value("Ball"))));
+                dom.insert(p, child);
+            });
+            assert_eq!(s.draws.first().map(|d| (d.shape, d.scale.map(|x| (x * 1e4).round() / 1e4))), want, "{name}");
+            assert!(s.approximations.is_empty(), "{name}");
+            let n = u64::from(want.is_some());
+            assert_eq!(s.counts, Counts { instances: 3, parts: 1, drawn: n, approximated: 0, not_drawn: 3 - n }, "{name}");
+        }
+        // The Offset is along the part's axes, in studs whatever the Scale; a decal still counts.
+        let s = one_model(|dom, m| {
+            let p = dom.insert(m, part("Part", "P", (0., 0., 0.), (4., 6., 10.)).with_property("CFrame", CFrame::new(Vector3::new(100., 0., 0.), ry90())));
+            dom.insert(p, mesh_child("BlockMesh", [0.5, 1., 1.5], [1., 2., 3.]));
+            dom.insert(p, InstanceBuilder::new("Decal"));
+        });
+        let b = s.bounds.unwrap();
+        assert!((b.center() - Vec3::new(103., 2., -1.)).length() < 1e-4 && (Vec3::from(b.size) - Vec3::new(15., 6., 2.)).length() < 1e-4, "{b:?}");
+        assert_eq!(s.draws[0].approximated, Some(Why::DecalMissing));
+    }
+
+    /// The sizes S8 tried around the change from the rounded head to the plain cylinder.
+    #[test]
+    fn scene_tall_head_is_a_plain_cylinder() {
+        for (size, flat) in [((2., 5.5, 2.), false), ((2., 5.7, 2.), true), ((2., 7., 3.), false), ((2., 7., 6.), false), ((3., 7., 2.), false), ((6., 7., 2.), false)] {
+            let s = one_model(|dom, m| {
+                let p = dom.insert(m, part("Part", "P", (0., 0., 0.), size));
+                dom.insert(p, special("Head", [1.; 3]));
+            });
+            assert_eq!(s.draws[0].shape == Shape::UprightCylinder, flat, "{size:?}");
+        }
+        let s = one_model(|dom, m| {
+            let p = dom.insert(m, part("Part", "P", (0., 0., 0.), (4., 7., 2.)));
+            dom.insert(p, special("Head", [0.5, 1., 1.]));
+        });
+        assert_eq!(s.draws[0].shape, Shape::UprightCylinder, "by its scaled size");
+    }
+
+    #[test]
+    fn scene_capsule_is_a_block_and_a_new_shape_names_its_number() {
+        let s = one_model(|dom, m| {
+            dom.insert(m, part("Part", "Capsule", (0., 0., 0.), (4., 6., 10.)).with_property("Shape", Enum::from_u32(5)));
+            dom.insert(m, part("Part", "New", (9., 0., 0.), (4., 6., 10.)).with_property("Shape", Enum::from_u32(99)));
+        });
+        assert_eq!((s.draws[0].shape, s.draws[0].approximated), (Shape::Block, None));
+        assert_eq!((s.draws[1].approximated, s.approximations[0].detail.as_deref()), (Some(Why::UnsupportedShape), Some("Shape 99 drawn as a block")));
+    }
+
+    #[test]
+    fn scene_truss_by_size_and_style() {
+        use crate::mesh::truss as truss_mesh;
+        let truss = |name: &str, size| part("TrussPart", name, (0., 0., 0.), size);
+        let s = one_model(|dom, m| {
+            dom.insert(m, truss("Tall", (2., 10., 2.)));
+            dom.insert(m, truss("Same", (2., 10., 2.)));
+            dom.insert(m, truss("Long", (6., 2., 2.)));
+            dom.insert(m, truss("Bridge", (2., 2., 8.)).with_property("style", Enum::from_u32(item("Style", "BridgeStyleSupports"))));
+            dom.insert(m, truss("Fat", (4., 10., 2.)));
+            dom.insert(m, truss("Endless", (2., 1.0e9, 2.)));
+        });
+        let got: Vec<_> = s.draws.iter().map(|d| (d.shape, d.mesh.max.to_array(), d.approximated)).collect();
+        let boxed = (Shape::Block, [0.5; 3], Some(Why::MaterialApprox));
+        assert_eq!(got, [(Shape::Truss, [1., 5., 1.], None), (Shape::Truss, [1., 5., 1.], None), (Shape::Truss, [3., 1., 1.], None), (Shape::Truss, [1., 1., 4.], None), boxed, boxed]);
+        assert_eq!(s.draws[3].mesh, Arc::new(truss_mesh(4, 2, TrussStyle::Bridge)));
+        assert!(Arc::ptr_eq(&s.draws[0].mesh, &s.draws[1].mesh), "one mesh for both");
+    }
+
+    fn union(class: &str, name: &str, holder: Vec<u8>, part_color: bool) -> InstanceBuilder {
+        part(class, name, (10., 0., 0.), (2., 8., 4.))
+            .with_property("InitialSize", Vector3::new(2., 4., 4.))
+            .with_property("SolidMeshHolder", rbx_dom_weak::types::NetAssetRef::new(holder))
+            .with_property("UsePartColor", part_color)
+    }
+
+    #[test]
+    fn scene_unions_are_drawn_from_the_mesh_in_the_file() {
+        use crate::solid::holder::{cuboid, holder};
+        // Two colours; off its centre, which is kept.
+        let mut faces = cuboid([-1., -2., -2.], [1., 0., 2.], [1., 0., 0.]);
+        faces.extend(cuboid([-1., 0., -2.], [0., 2., 0.], [0., 1., 0.]));
+        let good = holder(&faces);
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let top = dom.root_ref();
+        let m = dom.insert(top, InstanceBuilder::new("Model").with_name("M"));
+        dom.insert(m, union("UnionOperation", "Part colour", good.clone(), true));
+        dom.insert(m, union("IntersectOperation", "Own colours", good.clone(), false));
+        dom.insert(m, union("NegateOperation", "Negate", good.clone(), true));
+        dom.insert(m, union("UnionOperation", "Cut", good[..good.len() - 5].to_vec(), true));
+        dom.insert(m, union("UnionOperation", "No size", good, true).with_property("InitialSize", Vector3::new(0., 0., f32::NAN)));
+        let mut xml = vec![];
+        rbx_xml::to_writer_default(&mut xml, &dom, &[m]).unwrap();
+        for bytes in [write(&dom, &[m]), xml] {
+            let l = load_bytes(&bytes).unwrap();
+            let s = build_scene(&l.dom, l.kind, &SceneOptions::default());
+            let got: Vec<_> = s.draws.iter().map(|d| (d.shape, d.scale, d.vertex_colors, d.approximated)).collect();
+            let k = [1., 2., 1.];
+            assert_eq!(
+                got,
+                [
+                    (Shape::Mesh, k, false, None),
+                    (Shape::Mesh, k, true, None),
+                    (Shape::Mesh, k, false, None),
+                    (Shape::Block, [2., 8., 4.], false, Some(Why::UnionAsBox)),
+                    (Shape::Mesh, k, false, None),
+                ]
+            );
+            assert_eq!(s.draws[2].transparency, NEGATE_TRANSPARENCY);
+            assert!(s.draws.iter().filter(|d| d.shape == Shape::Mesh).all(|d| Arc::ptr_eq(&d.mesh, &s.draws[0].mesh)), "one mesh for all");
+            assert_eq!(s.approximations[0].detail.as_deref(), Some("drawn as a box of its Size: gate can't read its mesh: it says 569 bytes and has 564"));
+            assert_eq!((s.counts.drawn, s.counts.approximated), (4, 1));
+        }
+    }
+
+    #[test]
+    fn scene_normals_of_scaled_and_flat_parts_stay_square_to_the_face() {
+        let s = one_model(|dom, m| {
+            dom.insert(m, part("WedgePart", "W", (0., 0., 0.), (2., 3., 12.)).with_property("CFrame", CFrame::new(Vector3::new(0., 0., 0.), ry90())));
+            let p = dom.insert(m, part("Part", "Flat", (0., 0., 0.), (4., 6., 10.)));
+            dom.insert(p, mesh_child("BlockMesh", [1., 0., 1.], [0.; 3]));
+        });
+        let d = &s.draws[0];
+        let (m, nm) = (d.model_matrix(), d.normal_matrix());
+        for t in d.mesh.indices.chunks(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| m.transform_point3(d.mesh.vertices[t[k] as usize].pos.into()));
+            let n = nm * Vec3::from(d.mesh.vertices[t[0] as usize].normal);
+            assert!((b - a).cross(c - a).normalize().dot(n.normalize()) > 0.9999, "{n}");
+        }
+        assert_eq!((s.draws[1].normal_matrix() * Vec3::Y).normalize(), Vec3::Y);
     }
 }

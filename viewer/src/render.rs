@@ -6,7 +6,7 @@
 //!    (WARP on Windows), reported as [`AdapterInfo`]. The window passes its surface.
 //! 2. **Drawing:** [`Renderer::new`] for a target format and sample count, [`Renderer::upload`]
 //!    a [`Scene`] once, [`Renderer::draw`] into views the caller owns (an offscreen texture or
-//!    a surface texture). Instanced unit meshes per shape; opaque first, then transparent
+//!    a surface texture). Each mesh is uploaded once and instanced; opaque first, then transparent
 //!    parts sorted back to front with blending. Lighting: a warm sun with soft shadows (one
 //!    shadow map fitted to the whole scene, so shadows don't swim as the camera moves) + a
 //!    sky/ground fill (section 4.3, model defaults; Lighting from places is phase 3).
@@ -17,12 +17,16 @@
 //! `*Srgb` formats, so the hardware converts back. A window surface without an sRGB format
 //! needs the conversion in the shader instead.
 
-use glam::{Mat3, Mat4, Vec3};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use glam::{Mat4, Vec3};
 use serde::Serialize;
 use wgpu::util::DeviceExt;
 
 use crate::camera::Camera;
-use crate::mesh::{unit_mesh, Shape, Vertex};
+use crate::mesh::{TriMesh, Vertex};
 use crate::scene::{Bounds, Scene};
 
 /// Offscreen colour format.
@@ -226,6 +230,8 @@ struct VIn {
     @location(7) n1: vec4<f32>,
     @location(8) n2: vec4<f32>,
     @location(9) color: vec4<f32>,
+    // sRGB; used where n0.w is 1
+    @location(10) vertex_color: vec4<f32>,
 };
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -238,6 +244,10 @@ struct VOut {
     return u.sun_view_proj * mat4x4<f32>(v.m0, v.m1, v.m2, v.m3) * vec4<f32>(v.pos, 1.0);
 }
 
+fn linear(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+
 @vertex fn vs(v: VIn) -> VOut {
     let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
     let nm = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
@@ -245,8 +255,8 @@ struct VOut {
     let world = model * vec4<f32>(v.pos, 1.0);
     o.clip = u.view_proj * world;
     o.world = world.xyz;
-    o.normal = nm * v.normal;
-    o.color = v.color;
+    o.normal = normalize(nm * v.normal);
+    o.color = vec4<f32>(mix(v.color.rgb, linear(v.vertex_color.rgb), v.n0.w), v.color.a);
     return o;
 }
 
@@ -288,7 +298,8 @@ struct Uniforms {
 }
 
 /// Per-part instance data: model matrix, normal matrix (inverse transpose, so slopes of
-/// scaled wedges light right), linear colour with alpha = 1 - Transparency.
+/// scaled wedges light right; its first spare number is 1 to draw the mesh's own colours),
+/// linear colour with alpha = 1 - Transparency.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct InstanceRaw {
@@ -301,14 +312,49 @@ const INSTANCE_ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
     2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4,
     6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4
 ];
-const VERTEX_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+const VERTEX_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 10 => Unorm8x4];
 
-struct MeshBuf {
-    buf: wgpu::Buffer,
-    count: u32,
+/// Meshes are packed into buffers of about this many bytes: one buffer each would cost 64 KB
+/// for the smallest, and one for all could pass the adapter's limit.
+const POOL_BYTES: usize = 32 << 20;
+
+/// Where a mesh is in a scene's buffers.
+#[derive(Debug, Clone, Copy)]
+struct MeshAt {
+    pool: usize,
+    first_index: u32,
+    end_index: u32,
+    base_vertex: i32,
 }
 
-/// Pipelines and unit meshes for one target format and sample count.
+struct Pool {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+}
+
+/// Packs `meshes`: the pools, and where each mesh went.
+fn pack(device: &wgpu::Device, meshes: &[&TriMesh]) -> (Vec<Pool>, Vec<MeshAt>) {
+    let (mut pools, mut at) = (vec![], vec![]);
+    let (mut vertices, mut indices): (Vec<Vertex>, Vec<u32>) = Default::default();
+    for (i, m) in meshes.iter().enumerate() {
+        let first = indices.len() as u32;
+        at.push(MeshAt { pool: pools.len(), first_index: first, end_index: first + m.indices.len() as u32, base_vertex: vertices.len() as i32 });
+        vertices.extend_from_slice(&m.vertices);
+        indices.extend_from_slice(&m.indices);
+        if i + 1 == meshes.len() || std::mem::size_of_val(&vertices[..]).max(std::mem::size_of_val(&indices[..])) >= POOL_BYTES {
+            let buffer = |label, contents, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+            pools.push(Pool {
+                vertices: buffer("vertices", bytemuck::cast_slice(&vertices), wgpu::BufferUsages::VERTEX),
+                indices: buffer("indices", bytemuck::cast_slice(&indices), wgpu::BufferUsages::INDEX),
+            });
+            vertices.clear();
+            indices.clear();
+        }
+    }
+    (pools, at)
+}
+
+/// Pipelines for one target format and sample count.
 pub struct Renderer {
     format: wgpu::TextureFormat,
     sample_count: u32,
@@ -319,21 +365,31 @@ pub struct Renderer {
     shadow_sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
     uniforms: wgpu::Buffer,
-    meshes: Vec<MeshBuf>,
 }
 
-/// A scene on the GPU: one instance buffer per shape for opaque parts; transparent parts are
-/// sorted per camera at draw time into their own buffer.
+/// The opaque parts that share a mesh: a run of the instance buffer.
+struct Group {
+    mesh: usize,
+    parts: Range<u32>,
+    /// Parts that cast a shadow come first, up to here.
+    casts: u32,
+}
+
+/// A scene on the GPU: its meshes, and one instance buffer for the opaque parts; transparent
+/// parts are sorted per camera at draw time into their own buffer.
 pub struct GpuScene {
-    /// Parts that cast a shadow come first in each buffer; the last number counts them.
-    opaque: Vec<(Shape, wgpu::Buffer, u32, u32)>,
+    pools: Vec<Pool>,
+    meshes: Vec<MeshAt>,
+    opaque: Vec<Group>,
+    opaque_buf: Option<wgpu::Buffer>,
     shadow_view: wgpu::TextureView,
     shadow_group: wgpu::BindGroup,
     sun_view_proj: Mat4,
     shadow_px: f32,
     /// Whether parts cast shadows.
     pub shadows: bool,
-    transparent: Vec<(Shape, Vec3, InstanceRaw)>,
+    /// (mesh, centre, instance)
+    transparent: Vec<(usize, Vec3, InstanceRaw)>,
     transparent_buf: Option<wgpu::Buffer>,
     pub bounds: Option<Bounds>,
 }
@@ -442,15 +498,7 @@ impl Renderer {
             })
         };
         let (opaque, blended) = (pipeline(false), pipeline(true));
-        let meshes = Shape::ALL
-            .iter()
-            .map(|s| {
-                let v = unit_mesh(*s);
-                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("unit mesh"), contents: bytemuck::cast_slice(&v), usage: wgpu::BufferUsages::VERTEX });
-                MeshBuf { buf, count: v.len() as u32 }
-            })
-            .collect();
-        Renderer { format, sample_count, opaque, blended, shadow, shadow_layout, shadow_sampler, bind_group, uniforms, meshes }
+        Renderer { format, sample_count, opaque, blended, shadow, shadow_layout, shadow_sampler, bind_group, uniforms }
     }
 
     pub fn format(&self) -> wgpu::TextureFormat {
@@ -463,35 +511,49 @@ impl Renderer {
 
     /// Puts a scene's parts into GPU buffers (once per scene; the scene can be dropped after).
     pub fn upload(&self, device: &wgpu::Device, scene: &Scene) -> GpuScene {
-        // per shape: casting a shadow, not casting one
-        let mut per_shape: Vec<[Vec<InstanceRaw>; 2]> = vec![Default::default(); Shape::ALL.len()];
+        // Each mesh once: the built-in shapes first, then in the order they appear.
+        let mut first: HashMap<*const TriMesh, usize> = HashMap::new();
+        for (i, d) in scene.draws.iter().enumerate() {
+            first.entry(Arc::as_ptr(&d.mesh)).or_insert(i);
+        }
+        let mut order: Vec<usize> = first.into_values().collect();
+        order.sort_unstable_by_key(|i| (scene.draws[*i].shape, *i));
+        let meshes: Vec<&TriMesh> = order.iter().map(|i| &*scene.draws[*i].mesh).collect();
+        let index: HashMap<*const TriMesh, usize> = meshes.iter().enumerate().map(|(k, m)| (*m as *const TriMesh, k)).collect();
+        // per mesh: casting a shadow, not casting one
+        let mut per_mesh: Vec<[Vec<InstanceRaw>; 2]> = vec![Default::default(); meshes.len()];
         let mut transparent = vec![];
         for d in &scene.draws {
             let model = d.model_matrix();
-            let nm = Mat3::from_mat4(model).inverse().transpose();
-            let pad = |v: Vec3| [v.x, v.y, v.z, 0.0];
+            let nm = d.normal_matrix();
             let [r, g, b] = d.color.map(srgb_to_linear);
+            let normal = [nm.x_axis.extend(f32::from(u8::from(d.vertex_colors))), nm.y_axis.extend(0.0), nm.z_axis.extend(0.0)];
             let raw = InstanceRaw {
                 model: model.to_cols_array(),
-                normal: [pad(nm.x_axis), pad(nm.y_axis), pad(nm.z_axis)].concat().try_into().expect("12 floats"),
+                normal: bytemuck::cast(normal.map(|v| v.to_array())),
                 color: [r, g, b, 1.0 - d.transparency],
             };
+            let mesh = index[&Arc::as_ptr(&d.mesh)];
             if d.transparency > 0.0 {
-                transparent.push((d.shape, Vec3::from(d.position), raw));
+                transparent.push((mesh, model.transform_point3((d.mesh.min + d.mesh.max) * 0.5), raw));
             } else {
-                per_shape[d.shape.index()][usize::from(!d.cast_shadow)].push(raw);
+                per_mesh[mesh][usize::from(!d.cast_shadow)].push(raw);
             }
         }
-        let opaque = Shape::ALL
-            .iter()
-            .zip(per_shape)
-            .map(|(s, [casts, not])| (s, casts.len() as u32, [casts, not].concat()))
-            .filter(|(_, _, v)| !v.is_empty())
-            .map(|(s, casts, v)| {
-                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("instances"), contents: bytemuck::cast_slice(&v), usage: wgpu::BufferUsages::VERTEX });
-                (*s, buf, v.len() as u32, casts)
-            })
-            .collect();
+        let (mut opaque, mut instances): (Vec<Group>, Vec<InstanceRaw>) = Default::default();
+        for (mesh, [casts, not]) in per_mesh.into_iter().enumerate() {
+            let start = instances.len() as u32;
+            instances.extend(&casts);
+            instances.extend(&not);
+            let end = instances.len() as u32;
+            if end > start {
+                opaque.push(Group { mesh, parts: start..end, casts: start + casts.len() as u32 });
+            }
+        }
+        let opaque_buf = (!instances.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("instances"), contents: bytemuck::cast_slice(&instances), usage: wgpu::BufferUsages::VERTEX })
+        });
+        let (pools, meshes) = pack(device, &meshes);
         let transparent_buf = (!transparent.is_empty()).then(|| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("transparent instances"),
@@ -522,7 +584,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
             ],
         });
-        GpuScene { opaque, shadow_view, shadow_group, sun_view_proj, shadow_px, shadows: true, transparent, transparent_buf, bounds: scene.bounds }
+        GpuScene { pools, meshes, opaque, opaque_buf, shadow_view, shadow_group, sun_view_proj, shadow_px, shadows: true, transparent, transparent_buf, bounds: scene.bounds }
     }
 
     /// Records one frame into `encoder`: clears to `clear`, draws `gs` from `camera`.
@@ -553,6 +615,14 @@ impl Renderer {
             ground: Vec3::from(GROUND).extend(0.0).to_array(),
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
+        // Some parts of one mesh, from the instance buffer set before.
+        let draw = |rp: &mut wgpu::RenderPass<'_>, mesh: usize, parts: Range<u32>| {
+            let m = gs.meshes[mesh];
+            let pool = &gs.pools[m.pool];
+            rp.set_vertex_buffer(0, pool.vertices.slice(..));
+            rp.set_index_buffer(pool.indices.slice(..), wgpu::IndexFormat::Uint32);
+            rp.draw_indexed(m.first_index..m.end_index, m.base_vertex, parts);
+        };
         // Back to front by the part's centre's distance from the camera.
         let mut order: Vec<usize> = (0..gs.transparent.len()).collect();
         let dist = |i: usize| gs.transparent[i].1.distance_squared(camera.pos);
@@ -577,11 +647,11 @@ impl Renderer {
             rp.set_bind_group(0, &self.bind_group, &[]);
             rp.set_pipeline(&self.shadow);
             // See-through parts cast none.
-            for (shape, buf, _, casts) in gs.opaque.iter().filter(|o| gs.shadows && o.3 > 0) {
-                let m = &self.meshes[shape.index()];
-                rp.set_vertex_buffer(0, m.buf.slice(..));
+            if let Some(buf) = gs.opaque_buf.as_ref().filter(|_| gs.shadows) {
                 rp.set_vertex_buffer(1, buf.slice(..));
-                rp.draw(0..m.count, 0..*casts);
+                for g in gs.opaque.iter().filter(|g| g.casts > g.parts.start) {
+                    draw(&mut rp, g.mesh, g.parts.start..g.casts);
+                }
             }
         }
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -604,26 +674,24 @@ impl Renderer {
         rp.set_bind_group(0, &self.bind_group, &[]);
         rp.set_bind_group(1, &gs.shadow_group, &[]);
         rp.set_pipeline(&self.opaque);
-        for (shape, buf, n, _) in &gs.opaque {
-            let m = &self.meshes[shape.index()];
-            rp.set_vertex_buffer(0, m.buf.slice(..));
+        if let Some(buf) = &gs.opaque_buf {
             rp.set_vertex_buffer(1, buf.slice(..));
-            rp.draw(0..m.count, 0..*n);
+            for g in &gs.opaque {
+                draw(&mut rp, g.mesh, g.parts.clone());
+            }
         }
         if let Some(buf) = &gs.transparent_buf {
             rp.set_pipeline(&self.blended);
             rp.set_vertex_buffer(1, buf.slice(..));
-            // Runs of the same shape in sorted order share a draw.
+            // Runs of the same mesh in sorted order share a draw.
             let mut k = 0;
             while k < order.len() {
-                let shape = gs.transparent[order[k]].0;
+                let mesh = gs.transparent[order[k]].0;
                 let mut end = k + 1;
-                while end < order.len() && gs.transparent[order[end]].0 == shape {
+                while end < order.len() && gs.transparent[order[end]].0 == mesh {
                     end += 1;
                 }
-                let m = &self.meshes[shape.index()];
-                rp.set_vertex_buffer(0, m.buf.slice(..));
-                rp.draw(0..m.count, k as u32..end as u32);
+                draw(&mut rp, mesh, k as u32..end as u32);
                 k = end;
             }
         }
@@ -747,6 +815,7 @@ mod tests {
     use super::*;
     use crate::camera::{frame, View};
     use crate::load::Kind;
+    use crate::mesh::{unit, Shape};
     use crate::scene::{Counts, Draw};
     use std::collections::BTreeMap;
 
@@ -755,10 +824,12 @@ mod tests {
             path: "B".into(),
             class: "Part".into(),
             shape: Shape::Block,
-            size: [4.0, 4.0, 4.0],
+            mesh: unit(Shape::Block),
+            scale: [4.0, 4.0, 4.0],
             position: [0.0; 3],
             rotation: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
             color,
+            vertex_colors: false,
             transparency: 0.0,
             cast_shadow: true,
             approximated: None,
@@ -812,9 +883,9 @@ mod tests {
         // A slab over a wider floor shades the floor's middle, not its corner; not with CastShadow off.
         for casts in [true, false] {
             let mut s = one_block(color);
-            s.draws[0].size = [20.0, 1.0, 20.0];
+            s.draws[0].scale = [20.0, 1.0, 20.0];
             let mut roof = s.draws[0].clone();
-            (roof.size, roof.position, roof.cast_shadow) = ([6.0, 1.0, 6.0], [0.0, 6.0, 0.0], casts);
+            (roof.scale, roof.position, roof.cast_shadow) = ([6.0, 1.0, 6.0], [0.0, 6.0, 0.0], casts);
             s.draws.push(roof);
             s.bounds = Bounds::from_points(s.draws.iter().flat_map(|d| d.corners()));
             // Where the sun through the roof's middle meets the floor's top (5.5 studs lower).

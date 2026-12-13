@@ -5,9 +5,8 @@
 //! them; a changed golden is looked at as an image before it is committed. A mismatch writes
 //! the actual image under the target's temp folder, never into `goldens/`.
 //!
-//! The goldens pin `mesh.rs`'s shape convention (wedge high at the back +Z, sloping down to
-//! the front -Z; corner wedge apex over (+X, -Z)), not Studio's: spike S8 compares them with
-//! Studio screenshots and re-blesses whatever differs.
+//! The shapes are as measured in Studio (spike S8): wedge high at the back +Z, sloping down to
+//! the front -Z; corner wedge apex over (+X, -Z).
 
 #![cfg(windows)]
 
@@ -19,8 +18,11 @@ use gate_view::load::load_bytes;
 use gate_view::render::{AdapterPref, Offscreen};
 use gate_view::scene::{scene_of, Scene, SceneOptions};
 use gate_view::shots::{render_views, target_bounds};
-use rbx_dom_weak::types::{CFrame, Color3uint8, Enum, Matrix3, Ref, Vector3};
+use rbx_dom_weak::types::{CFrame, Color3uint8, Enum, Matrix3, NetAssetRef, Ref, Vector3};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+#[path = "common/holder.rs"]
+mod holder;
 
 const TOLERANCE: u8 = 8;
 const MAX_OVER: f64 = 0.005;
@@ -36,9 +38,13 @@ fn offscreen() -> &'static Mutex<Offscreen> {
     })
 }
 
-fn shape(name: &str) -> Enum {
+fn item(of: &str, name: &str) -> Enum {
     let db = rbx_reflection_database::get().unwrap();
-    Enum::from_u32(*db.enums.get("PartType").unwrap().items.get(name).unwrap())
+    Enum::from_u32(*db.enums.get(of).unwrap().items.get(name).unwrap())
+}
+
+fn shape(name: &str) -> Enum {
+    item("PartType", name)
 }
 
 fn part(class: &str, name: &str, pos: [f32; 3], size: [f32; 3], color: [u8; 3]) -> InstanceBuilder {
@@ -196,4 +202,68 @@ fn golden_all_shapes_iso_256() {
         }
     });
     check("all_shapes", &sc, &[View::Iso], (256, 256));
+}
+
+/// Mesh children on parts of 4 x 2 x 3, from iso. Back row (+Z) from +X: Head, Sphere,
+/// Cylinder, CylinderMesh. Front row: a tall Head (a plain cylinder), a Wedge on a Ball part, a
+/// half-size BlockMesh moved up by its Offset, and a Pyramid, which Studio doesn't draw.
+#[test]
+fn golden_mesh_children_iso_256() {
+    let special = |t: &str, scale: [f32; 3]| InstanceBuilder::new("SpecialMesh").with_property("MeshType", item("MeshType", t)).with_property("Scale", Vector3::new(scale[0], scale[1], scale[2]));
+    let sc = scene(|dom, root| {
+        let mut put = |k: usize, color, child| {
+            let p = dom.insert(root, part("Part", "P", [(k % 4) as f32 * -5., 0., (k / 4) as f32 * -6.], [4., 2., 3.], color).with_property("Shape", shape("Ball")));
+            dom.insert(p, child);
+        };
+        put(0, YELLOW, special("Head", [1., 1.5, 1.5]));
+        put(1, GREEN, special("Sphere", [1.; 3]));
+        put(2, BLUE, special("Cylinder", [1.; 3]));
+        put(3, PURPLE, InstanceBuilder::new("CylinderMesh"));
+        put(4, YELLOW, special("Head", [0.4, 2.5, 0.5]));
+        put(5, RED, special("Wedge", [1.; 3]));
+        put(6, GREY, InstanceBuilder::new("BlockMesh").with_property("Scale", Vector3::new(0.5, 0.5, 0.5)).with_property("Offset", Vector3::new(0., 2., 0.)));
+        put(7, RED, special("Pyramid", [1.; 3]));
+    });
+    assert_eq!((sc.draws.len(), sc.approximations.len()), (7, 0));
+    check("mesh_children", &sc, &[View::Iso], (256, 256));
+}
+
+/// A truss of each style, 8 studs tall, from iso and straight at their right sides (+X), as S8
+/// took its picture: an X in each cell, one diagonal turning halfway up, none.
+#[test]
+fn golden_truss_styles_256() {
+    let sc = scene(|dom, root| {
+        for (k, (style, color)) in [("AlternatingSupports", GREY), ("BridgeStyleSupports", BLUE), ("NoSupports", RED)].into_iter().enumerate() {
+            dom.insert(root, part("TrussPart", style, [0., 0., k as f32 * -3.], [2., 8., 2.], color).with_property("style", item("Style", style)));
+        }
+    });
+    assert!(sc.approximations.is_empty());
+    check("truss", &sc, &[View::Iso, View::Right], (256, 256));
+}
+
+/// Unions from the mesh in the file: an L of two colours drawn in the part's colour, the same
+/// with its own colours, both twice as tall as they were made, and one half see-through.
+#[test]
+fn golden_unions_iso_256() {
+    let mut faces = holder::cuboid([-2., -1., -1.5], [2., 0., 1.5], [0.8, 0.25, 0.25]);
+    faces.extend(holder::cuboid([0., 0., -1.5], [2., 1., 1.5], [0.25, 0.4, 0.8]));
+    let blob = holder::holder(&faces);
+    let sc = scene(|dom, root| {
+        for (k, (own, transparency)) in [(false, 0f32), (true, 0.), (true, 0.5)].into_iter().enumerate() {
+            let u = part("UnionOperation", "U", [k as f32 * -6., 0., 0.], [4., 4., 3.], GREEN);
+            let u = u.with_property("InitialSize", Vector3::new(4., 2., 3.)).with_property("SolidMeshHolder", NetAssetRef::new(blob.clone()));
+            dom.insert(root, u.with_property("UsePartColor", !own).with_property("Transparency", transparency));
+        }
+    });
+    assert!(sc.approximations.is_empty());
+    check("unions", &sc, &[View::Iso], (256, 256));
+}
+
+/// Studio's own union (W0's `s3_union.rbxm`: a block and a ball less a post).
+#[test]
+fn golden_studio_union_iso_256() {
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/world/s3_union.rbxm");
+    let sc = scene_of(&load_bytes(&std::fs::read(file).unwrap()).unwrap(), &SceneOptions::default());
+    assert!(sc.approximations.is_empty());
+    check("studio_union", &sc, &[View::Iso], (256, 256));
 }

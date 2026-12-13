@@ -4,7 +4,8 @@
 //! - [`load`]: file bytes -> `WeakDom`, format by header, model vs place.
 //! - [`scene`]: `WeakDom` -> [`scene::Scene`] (draw list, counts, approximations, bounds) and
 //!   its JSON [`scene::Report`]. No GPU.
-//! - [`mesh`]: every part-shape geometry (unit meshes, how `Size` scales them).
+//! - [`mesh`]: triangle meshes and every part-shape geometry (unit meshes, the truss, how
+//!   `Size` scales them); [`solid`] reads a union's mesh from the file.
 //! - [`camera`]: named views, explicit cameras, orbit math. No GPU.
 //! - [`render`]: wgpu device, renderer (shared by the window and shots), offscreen + PNG.
 //! - [`explorer`]: the window's instance tree and its panels; [`props`] formats properties.
@@ -26,4 +27,5 @@ pub mod props;
 pub mod render;
 pub mod scene;
 pub mod shots;
+pub mod solid;
 pub mod window;

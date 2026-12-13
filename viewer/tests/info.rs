@@ -84,7 +84,8 @@ fn info_json_on_w0_studio_blobs() {
             seen_mesh = true;
         }
         if name == "s3_union.rbxm" {
-            assert!(v["approximatedTotals"]["unionAsBox"].as_u64().unwrap_or(0) >= 1, "{name}: {}", v["approximatedTotals"]);
+            assert_eq!(v["approximatedTotals"], serde_json::json!({}), "{name}: drawn from the mesh Studio put in the file");
+            assert!(get("drawn") >= 1, "{name}");
             seen_union = true;
         }
         // Studio's own files decode whole: nothing skipped.

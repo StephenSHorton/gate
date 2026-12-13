@@ -61,8 +61,8 @@ pub struct Raw {
     /// One JSON object on stdout.
     #[arg(long)]
     pub json: bool,
-    /// cache (default), fetch, off. Not used yet: no mode loads meshes or textures, and meshes and
-    /// unions are drawn as boxes.
+    /// cache (default), fetch, off. Not used yet: no mode loads meshes or textures, and
+    /// MeshParts are drawn as boxes.
     #[arg(long, value_name = "MODE")]
     pub assets: Option<String>,
     /// auto (default), hardware, software. Also GATE_VIEW_ADAPTER.

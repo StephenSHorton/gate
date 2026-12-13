@@ -6,8 +6,8 @@
 //!   middle drag pans, the wheel moves toward the cursor, a click selects a part, `F` goes to it
 //!   (else frames everything). Left drag orbits what is in the middle of the picture.
 //! - A top bar: buttons (reset, named views, focus, reload, shadows, speed, the side panels),
-//!   file name, kind, counts, how many parts are drawn as boxes until meshes are supported
-//!   (phase 4; a click lists them), warnings. A file that doesn't load still opens the window,
+//!   file name, kind, counts, how many parts are drawn as boxes (a click lists them),
+//!   warnings. A file that doesn't load still opens the window,
 //!   with the error in it (a double-clicked gate-view has no console). Only "no GPU at all"
 //!   falls back to a message box.
 //! - Side panels ([`crate::explorer`]): the instance tree, and the selection's properties. The
@@ -129,7 +129,7 @@ pub fn bar_text(file_name: &str, scene: &Scene) -> (String, Option<String>) {
     let other = scene.approximations.len() - boxes;
     let mut parts = vec![];
     if boxes > 0 {
-        parts.push(format!("{boxes} part{} until meshes are supported", if boxes == 1 { " drawn as a box" } else { "s drawn as boxes" }));
+        parts.push(format!("{boxes} part{}", if boxes == 1 { " drawn as a box" } else { "s drawn as boxes" }));
     }
     if other > 0 {
         parts.push(format!("{other} other approximation{}", if other == 1 { "" } else { "s" }));
@@ -167,14 +167,11 @@ pub fn fly_speed(bounds: Option<&Bounds>) -> f32 {
     (bounds.map_or(0.0, |b| Vec3::from(b.size).length()) * 0.3).clamp(8.0, 120.0)
 }
 
-/// The nearest part a ray from `from` (unit `dir`) meets, by its box: (index, distance).
+/// The nearest part a ray from `from` (unit `dir`) meets, by its triangles: (index, distance).
 pub fn pick(draws: &[Draw], from: Vec3, dir: Vec3) -> Option<(usize, f32)> {
     let hit = |d: &Draw| {
         let m = d.model_matrix().inverse();
-        let (o, v) = (m.transform_point3(from), m.transform_vector3(dir));
-        let (a, b) = ((Vec3::splat(-0.5) - o) / v, (Vec3::splat(0.5) - o) / v);
-        let (near, far) = (a.min(b).max_element(), a.max(b).min_element());
-        (near.is_finite() && near <= far && near > 0.0).then_some(near)
+        d.mesh.hit(m.transform_point3(from), m.transform_vector3(dir))
     };
     draws.iter().enumerate().filter_map(|(i, d)| hit(d).map(|t| (i, t))).min_by(|a, b| a.1.total_cmp(&b.1))
 }
@@ -1052,7 +1049,7 @@ mod tests {
     use super::*;
     use crate::explorer::tests::{opened, part};
     use crate::load::Kind;
-    use crate::mesh::Shape;
+    use crate::mesh::{unit, Shape};
     use crate::scene::{Approximation, Counts, Draw};
     use std::collections::BTreeMap;
 
@@ -1061,10 +1058,12 @@ mod tests {
             path: path.into(),
             class: if why.is_some() { "MeshPart".into() } else { "Part".into() },
             shape: Shape::Block,
-            size: [4.0, 4.0, 4.0],
+            mesh: unit(Shape::Block),
+            scale: [4.0, 4.0, 4.0],
             position: pos,
             rotation: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
             color: [200, 60, 40],
+            vertex_colors: false,
             transparency: 0.0,
             cast_shadow: true,
             approximated: why,
@@ -1090,13 +1089,13 @@ mod tests {
         let s = scene();
         let (summary, approx) = bar_text("harbor.rbxm", &s);
         assert_eq!(summary, "harbor.rbxm   model, 5 instances, 3 parts, 3 drawn");
-        assert_eq!(approx.as_deref(), Some("1 part drawn as a box until meshes are supported; 1 other approximation"));
+        assert_eq!(approx.as_deref(), Some("1 part drawn as a box; 1 other approximation"));
         let mut exact = s.clone();
         exact.approximations.clear();
         assert_eq!(bar_text("a.rbxm", &exact).1, None);
         let mut two = s.clone();
         two.approximations = vec![s.approximations[0].clone(); 2];
-        assert_eq!(bar_text("a.rbxm", &two).1.as_deref(), Some("2 parts drawn as boxes until meshes are supported"));
+        assert_eq!(bar_text("a.rbxm", &two).1.as_deref(), Some("2 parts drawn as boxes"));
     }
 
     #[test]
@@ -1356,7 +1355,7 @@ mod tests {
     #[test]
     fn window_approximations_open_from_the_bar_and_select() {
         let mut p = Panels::new(crane());
-        let count = "1 part drawn as a box until meshes are supported";
+        let count = "1 part drawn as a box";
         assert!(p.at("Approximations").is_none());
         p.click(count);
         assert!(p.at("Approximations").is_some());
