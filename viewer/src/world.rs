@@ -7,7 +7,7 @@
 //! What no file holds but the tree needs (the services, and a folder for each other name on
 //! the way to a unit) is made up with the class the project file gives it, else its usual one.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -43,10 +43,24 @@ fn fail<T>(msg: String) -> Result<T, LoadError> {
     Err(LoadError(msg))
 }
 
+/// Opens a file, and nothing else by its name: opening a pipe would wait for ever.
+fn open(path: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::metadata(path)?.is_file() {
+        true => std::fs::File::open(path),
+        false => Err(std::io::Error::other("it isn't a file")),
+    }
+}
+
+fn bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut b = vec![];
+    open(path)?.read_to_end(&mut b)?;
+    Ok(b)
+}
+
 /// A small text file; None when there is none.
 fn text(path: &Path) -> Result<Option<String>, LoadError> {
     let no = |e: std::io::Error| LoadError(format!("can't read {}: {e}", path.display()));
-    let f = match std::fs::File::open(path) {
+    let f = match open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(no(e)),
@@ -62,9 +76,9 @@ fn text(path: &Path) -> Result<Option<String>, LoadError> {
 /// A project file: where it is, and what it holds.
 type Project = (PathBuf, Value);
 
-/// The project files of a folder, `default.project.json` first. One that can't be read is left
-/// out: gate says what is wrong with it.
-fn projects(dir: &Path) -> Vec<Project> {
+/// The project files of a folder that can be read, `default.project.json` first, and one that
+/// can't.
+fn projects(dir: &Path) -> (Vec<Project>, Option<PathBuf>) {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -73,7 +87,14 @@ fn projects(dir: &Path) -> Vec<Project> {
         .take(100)
         .collect();
     files.sort_by_key(|f| (f.file_name().is_none_or(|n| n != "default.project.json"), f.clone()));
-    files.into_iter().filter_map(|f| Some((serde_json::from_str(&text(&f).ok()??).ok()?, f))).map(|(v, f)| (f, v)).collect()
+    let (mut read, mut broken) = (vec![], None);
+    for f in files {
+        match text(&f).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()) {
+            Some(v) => read.push((f, v)),
+            None => broken = broken.or(Some(f)),
+        }
+    }
+    (read, broken)
 }
 
 /// The world folder a project names, beside its file.
@@ -94,12 +115,15 @@ fn find(dir: &Path) -> Result<(PathBuf, Option<Project>), LoadError> {
     if is_world(dir) {
         let real = |p: &Path| std::fs::canonicalize(p).ok();
         let this = real(dir);
-        let above = this.iter().flat_map(|t| t.ancestors().skip(1).take(UP)).flat_map(projects);
+        let above = this.iter().flat_map(|t| t.ancestors().skip(1).take(UP)).flat_map(|d| projects(d).0);
         let project = { above }.find(|p| world_of(p).is_some_and(|w| real(&w) == this));
         return Ok((dir.to_path_buf(), project));
     }
-    let all = projects(dir);
+    let (all, broken) = projects(dir);
     let Some((world, project)) = all.iter().find_map(|p| Some((world_of(p)?, p))) else {
+        if let Some(f) = broken {
+            return fail(format!("{} can't be read as a project file, so its world folder isn't known: fix it, or give the world folder itself", f.display()));
+        }
         let why = if all.is_empty() { "no units.json, no terrain/terrain.json and no project file in it" } else { "its project file names no world folder (gate.world)" };
         return fail(format!("{} isn't a gate world folder: {why}. Give a project's world folder, the folder of a project that has one, or a .rbxm, .rbxmx, .rbxl or .rbxlx file", dir.display()));
     };
@@ -130,7 +154,7 @@ fn listed(mut lines: Vec<String>, into: &mut Vec<String>) {
 /// Reads a world folder, or the one of a project folder.
 pub fn load(dir: &Path) -> Result<Loaded, LoadError> {
     let (dir, project) = find(dir)?;
-    let mut tree = Tree { dom: WeakDom::new(InstanceBuilder::new("DataModel")), project: project.as_ref().and_then(|p| p.1.get("tree")) };
+    let mut tree = Tree { dom: WeakDom::new(InstanceBuilder::new("DataModel")), project: project.as_ref().and_then(|p| p.1.get("tree")), made: HashMap::new() };
     let mut warnings = vec![];
     let workspace = tree.at(&["Workspace"]);
     if let Some((grid, slots)) = boxes(&dir.join("terrain"), &mut warnings)? {
@@ -156,24 +180,29 @@ struct Tree<'a> {
     dom: WeakDom,
     /// The project's `tree`.
     project: Option<&'a Value>,
+    /// What [`Tree::at`] made, by what it is in and its name.
+    made: HashMap<(Ref, String), Ref>,
 }
 
 impl Tree<'_> {
-    /// The instance at these names, made when it isn't there.
+    /// The service or folder at these names, made the first time. What a unit's file holds isn't
+    /// looked through: no other unit is in one.
     fn at(&mut self, names: &[&str]) -> Ref {
         let db = rbx_reflection_database::get().ok();
         let (mut at, mut node) = (self.dom.root_ref(), self.project);
         for (depth, name) in names.iter().enumerate() {
             node = node.and_then(|n| n.get(name));
-            let child = self.dom.get_by_ref(at).and_then(|i| i.children().iter().find(|c| self.dom.get_by_ref(**c).is_some_and(|c| c.name == *name)));
-            at = match child {
+            let key = (at, name.to_string());
+            at = match self.made.get(&key) {
                 Some(c) => *c,
                 None => {
                     // A service, or what Roblox itself makes there (Terrain), has its class's name.
                     let own = |c: &str| db.and_then(|d| d.classes.get(c)).is_some_and(|c| depth == 0 || c.tags.contains(&ClassTag::Service) || c.tags.contains(&ClassTag::NotCreatable));
                     let given = node.and_then(|n| n.get("$className")).and_then(Value::as_str);
                     let class = given.unwrap_or(if own(name) { name } else { "Folder" });
-                    self.dom.insert(at, InstanceBuilder::new(class).with_name(*name))
+                    let new = self.dom.insert(at, InstanceBuilder::new(class).with_name(*name));
+                    self.made.insert(key, new);
+                    new
                 }
             };
         }
@@ -213,7 +242,7 @@ fn units(dir: &Path, tree: &mut Tree, warnings: &mut Vec<String>) -> Result<(), 
         }
         shown.push(u);
         let file = dir.join("units").join(format!("{}.rbxm", u.id));
-        let bytes = match std::fs::read(&file) {
+        let bytes = match bytes(&file) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 wrong.push(format!("unit {} ({}) isn't shown: it has no file yet (gate world pull {})", u.id, u.path, u.id));
@@ -228,14 +257,17 @@ fn units(dir: &Path, tree: &mut Tree, warnings: &mut Vec<String>) -> Result<(), 
             Ok((mut l, unpacked)) => {
                 left = left.saturating_sub(unpacked);
                 wrong.extend(l.warnings.iter().map(|w| format!("unit {}: {w}", u.id)));
+                let [root] = l.dom.root().children()[..] else {
+                    wrong.push(format!("unit {} ({}) isn't shown: a unit's file holds one instance at the top, and this one {}", u.id, u.path, l.dom.root().children().len()));
+                    continue;
+                };
+                let name = l.dom.get_by_ref(root).map_or("", |r| r.name.as_str());
+                if names.last() != Some(&name) {
+                    let name: String = name.chars().take(100).collect();
+                    wrong.push(format!("unit {} ({}) shows as {name:?}, its name in its file", u.id, u.path));
+                }
                 let parent = tree.at(&names[..names.len() - 1]);
-                let roots = l.dom.root().children().to_vec();
-                if roots.is_empty() {
-                    wrong.push(format!("unit {} ({}) is empty", u.id, u.path));
-                }
-                for r in roots {
-                    l.dom.transfer(r, &mut tree.dom, parent);
-                }
+                l.dom.transfer(root, &mut tree.dom, parent);
             }
             Err(e) => wrong.push(format!("unit {} ({}) isn't shown: {}", u.id, u.path, e.0)),
         }
@@ -292,11 +324,11 @@ fn read_box(dir: &Path, name: &str, id: [i32; 3]) -> Result<Option<Chunk>, Strin
     let file = dir.join(format!("{name}.vox"));
     match std::fs::metadata(&file) {
         Ok(m) if m.len() != VOX_LEN as u64 => return Err(format!("{name}.vox is {} bytes, not {VOX_LEN}", m.len())),
-        Ok(_) => return terrain::read_vox(&std::fs::read(&file).map_err(|e| e.to_string())?).map(Some),
+        Ok(_) => return terrain::read_vox(&bytes(&file).map_err(|e| e.to_string())?).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
-    let bytes = match std::fs::read(dir.join(format!("{name}.rbxm"))) {
+    let bytes = match bytes(&dir.join(format!("{name}.rbxm"))) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
@@ -332,12 +364,16 @@ pub(crate) fn colors_beside(file: &Path, loaded: &mut Loaded) {
     }
 }
 
+pub(crate) fn not_a_box(len: u64) -> String {
+    format!("not a terrain box of a gate world: those are {VOX_LEN} bytes (this is {len}) and named by their place, like 0_0_-1.vox")
+}
+
 /// Opens one `.vox`, as the region of the same voxels. It has no header: its length and its
 /// name, which is the only place that says where it is, are what there is to know it by.
 pub(crate) fn load_vox(file: &Path, bytes: &[u8]) -> Result<Loaded, LoadError> {
     let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let Some(id) = box_id(&name).filter(|_| bytes.len() == VOX_LEN) else {
-        return fail(format!("not a terrain box of a gate world: those are {VOX_LEN} bytes (this is {}) and named by their place, like 0_0_-1.vox", bytes.len()));
+        return fail(not_a_box(bytes.len() as u64));
     };
     let chunk = terrain::read_vox(bytes).map_err(LoadError)?;
     let blob = terrain::encode(&Grid { chunks: [(id, chunk)].into() });

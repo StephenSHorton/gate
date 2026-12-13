@@ -59,8 +59,16 @@ pub fn load_path(path: &Path) -> Result<Loaded, LoadError> {
     if path.is_dir() {
         return world::load(path);
     }
-    let bytes = std::fs::read(path).map_err(|e| LoadError(format!("can't read {}: {e}", path.display())))?;
+    let no = |e: std::io::Error| LoadError(format!("can't read {}: {e}", path.display()));
     let vox = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vox"));
+    if vox {
+        // Another program's can be any size: not read to find that out.
+        let len = std::fs::metadata(path).map_err(no)?.len();
+        if len != crate::terrain::VOX_LEN as u64 {
+            return Err(LoadError(format!("{}: {}", path.display(), world::not_a_box(len))));
+        }
+    }
+    let bytes = std::fs::read(path).map_err(no)?;
     let loaded = if vox { world::load_vox(path, &bytes) } else { load_bytes(&bytes) };
     let mut loaded = loaded.map_err(|e| LoadError(format!("{}: {}", path.display(), e.0)))?;
     if !vox {
@@ -115,7 +123,8 @@ pub(crate) fn load_counted(bytes: &[u8], most: usize) -> Result<(Loaded, usize),
         Format::Xml => {
             // Keep properties newer than rbx_xml's database rather than dropping them silently.
             let opts = rbx_xml::DecodeOptions::new().property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
-            crate::counts::check_xml(bytes).and_then(|_| crate::filemesh::guarded(|| rbx_xml::from_reader(bytes, opts).map(|d| (d, bytes.len())).map_err(|e| e.to_string())))
+            let fits = if bytes.len() > most { Err(crate::counts::TOO_MUCH.to_string()) } else { Ok(()) };
+            fits.and_then(|_| crate::counts::check_xml(bytes)).and_then(|_| crate::filemesh::guarded(|| rbx_xml::from_reader(bytes, opts).map(|d| (d, bytes.len())).map_err(|e| e.to_string())))
         }
     };
     let (dom, warnings) = match format {

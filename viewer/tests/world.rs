@@ -207,6 +207,9 @@ fn world_folder_errors_name_what_is_wrong() {
         assert!(err("world").contains(says), "{}", err("world"));
     }
 
+    d.put("torn/default.project.json", "{");
+    assert!(err("torn").contains("can't be read as a project file"), "{}", err("torn"));
+
     // One broken file never takes the rest with it.
     units(json!([{"id": "harbor", "path": "Workspace.Map.Harbor"}, {"id": "lamp", "path": "Workspace.Lamp"}]));
     d.json("world/terrain/terrain.json", json!({"ranges": ["18_2_10", "12_2_10"]}));
@@ -218,6 +221,36 @@ fn world_folder_errors_name_what_is_wrong() {
         assert!(l.warnings.iter().any(|w| w.contains(says)), "{says}: {:?}", l.warnings);
     }
     assert_eq!(scene_of(&l, &SceneOptions::default()).counts.drawn, 1);
+}
+
+#[test]
+fn world_units_are_one_instance_each_under_folders_of_their_own() {
+    let d = Dir::new("units");
+    d.json(
+        "units.json",
+        json!([
+            {"id": "two", "path": "Workspace.Two"},
+            {"id": "named", "path": "Workspace.Named"},
+            {"id": "lamp", "path": "Workspace.Dock.Lamp"},
+            {"id": "pipe", "path": "Workspace.Pipe"}
+        ]),
+    );
+    let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([part("Two", 0.0), part("Two", 9.0)]));
+    let mut two = vec![];
+    rbx_binary::to_writer(&mut two, &dom, dom.root().children()).unwrap();
+    d.put("units/two.rbxm", two);
+    // Its root has another unit's folder's name.
+    d.put("units/named.rbxm", unit(part("Dock", 0.0)));
+    d.put("units/lamp.rbxm", unit(part("Lamp", 0.0)));
+    // A folder where a file should be.
+    d.put("units/pipe.rbxm/x", "");
+    let l = load_path(&d.0).unwrap();
+    for says in ["unit two (Workspace.Two) isn't shown: a unit's file holds one instance at the top, and this one 2", "unit named (Workspace.Named) shows as \"Dock\"", "unit pipe (Workspace.Pipe) isn't shown: can't read"] {
+        assert!(l.warnings.iter().any(|w| w.contains(says)), "{says}: {:?}", l.warnings);
+    }
+    let workspace = l.dom.get_by_ref(l.dom.root().children()[0]).unwrap();
+    let tops: Vec<_> = workspace.children().iter().map(|c| l.dom.get_by_ref(*c).unwrap()).map(|i| (i.name.as_str(), i.class.as_str(), i.children().len())).collect();
+    assert_eq!(tops, [("Dock", "Part", 0), ("Dock", "Folder", 1)]);
 }
 
 #[test]
