@@ -22,7 +22,7 @@ use rbx_reflection::ReflectionDatabase;
 use serde::Serialize;
 
 use crate::assets::{self, Library, Missing, Source, Tally};
-use crate::faces::{face_map, FaceImage, Skin};
+use crate::faces::{face_map, sheet, FaceImage, Skin};
 use crate::load::Kind;
 use crate::mesh::{mesh_scale, truss, unit, Shape, TriMesh, TrussStyle, TRUSS_MAX_CELLS};
 use crate::solid::{self, Solid};
@@ -82,7 +82,8 @@ pub struct Draw {
     /// The shape's triangles, shared by every part drawn with them.
     #[serde(skip)]
     pub mesh: Arc<TriMesh>,
-    /// `mesh` -> studs, on the part's axes.
+    /// `mesh` -> studs, on the part's axes. Negative where a `FileMesh` is mirrored: with an odd
+    /// number of those only its inside is seen, as in Studio.
     pub scale: [f32; 3],
     /// Where the mesh's origin is: the CFrame's position, moved by a mesh child's `Offset`.
     pub position: [f32; 3],
@@ -130,8 +131,9 @@ impl Draw {
     /// times its determinant, so a flat part (a scale of 0) has one too.
     pub fn normal_matrix(&self) -> Mat3 {
         let s = Vec3::from(self.scale);
-        // Over the largest first: the products of a big part stay small.
-        let s = s / s.max_element().max(f32::MIN_POSITIVE);
+        // Over the largest first: the products of a big part stay small. A mirrored mesh shows its
+        // inside, and the sign of the products turns its normals to who sees that.
+        let s = s / s.abs().max_element().max(f32::MIN_POSITIVE);
         self.rotation_mat3() * Mat3::from_diagonal(Vec3::new(s.y * s.z, s.x * s.z, s.x * s.y))
     }
 
@@ -403,11 +405,25 @@ struct Look {
     colors: Colors,
     skin: Option<Skin>,
     faces: Vec<FaceImage>,
+    wrap: Wrap,
     /// Why it is approximate: one reason per part, the first that applies: the part's class
     /// (mesh, union, truss, unsupported shape), then a mesh child (`specialMeshApprox`), then
     /// its own image (`textureMissing`) or `SurfaceAppearance` (`materialApprox`), then its
     /// `Decal`s and `Texture`s from the lowest (`decalMissing`, `textureMissing`).
     approx: Option<Approx>,
+}
+
+/// How a decal lies on a look.
+#[derive(Clone, Copy, PartialEq)]
+enum Wrap {
+    /// By the shape (`face_map`).
+    Shape,
+    /// Over the bounds of the whole mesh: a MeshPart.
+    Mesh,
+    /// Over each face's own triangles: a union.
+    Union,
+    /// A `FileMesh`: not measured.
+    Unknown,
 }
 
 /// What the mesh's own colours do.
@@ -430,7 +446,7 @@ struct Approx {
 impl Look {
     /// A shape with a unit mesh, in a box of `size`.
     fn unit(shape: Shape, size: Vec3) -> Look {
-        Look { shape, mesh: unit(shape), scale: mesh_scale(shape, size), offset: Vec3::ZERO, colors: Colors::Nothing, skin: None, faces: vec![], approx: None }
+        Look { shape, mesh: unit(shape), scale: mesh_scale(shape, size), offset: Vec3::ZERO, colors: Colors::Nothing, skin: None, faces: vec![], wrap: Wrap::Shape, approx: None }
     }
     fn approx(self, why: Why, detail: impl Into<String>) -> Look {
         Look { approx: self.approx.or_else(|| Some(Approx { why, detail: detail.into(), asset: None })), ..self }
@@ -457,8 +473,12 @@ struct Meshes<'a> {
     /// By the hash of the file's bytes: thousands of unions can share a few meshes.
     unions: HashMap<Vec<u8>, Result<Solid, String>>,
     trusses: HashMap<(u32, usize, TrussStyle), Arc<TriMesh>>,
-    /// Corners of the file's union meshes still allowed in memory, and of any read mesh drawn.
-    room: [usize; 2],
+    /// The triangles of a mesh on one of its faces, for decals: by the mesh, kept so that its
+    /// address stays its own, the face, and whether the image covers the whole mesh.
+    sheets: HashMap<(*const TriMesh, &'static str, bool), (Arc<TriMesh>, Option<Arc<TriMesh>>)>,
+    /// Corners of the file's union meshes still allowed in memory, of any read mesh drawn, and
+    /// of `sheets`.
+    room: [usize; 3],
 }
 
 const TOO_MANY: &str = "the file's meshes have more triangles than gate draws";
@@ -468,7 +488,7 @@ impl<'a> Meshes<'a> {
     /// and 650 thousand): a small file can unpack to far more, or draw one big mesh thousands
     /// of times. WARP takes about 10 s to upload a million triangles.
     fn new(library: &'a Library) -> Meshes<'a> {
-        Meshes { library, used: BTreeSet::new(), unions: HashMap::new(), trusses: HashMap::new(), room: [9_000_000, 60_000_000] }
+        Meshes { library, used: BTreeSet::new(), unions: HashMap::new(), trusses: HashMap::new(), sheets: HashMap::new(), room: [9_000_000, 60_000_000, 9_000_000] }
     }
 
     /// The asset a property points at, through `get`. None when the property is empty.
@@ -494,6 +514,20 @@ impl<'a> Meshes<'a> {
         let left = self.room[1].checked_sub(mesh.indices.len());
         self.room[1] = left.unwrap_or(self.room[1]);
         left.is_some()
+    }
+
+    /// The triangles of `mesh` on `face`; Ok(None) when it has none, Err when there are too many.
+    fn sheet(&mut self, mesh: &Arc<TriMesh>, face: &'static str, whole: bool) -> Result<Option<Arc<TriMesh>>, ()> {
+        let key = (Arc::as_ptr(mesh), face, whole);
+        if !self.sheets.contains_key(&key) {
+            // Looking through a mesh costs as well, whatever is found.
+            self.room[2] = self.room[2].checked_sub(mesh.indices.len()).ok_or(())?;
+            self.sheets.insert(key, (mesh.clone(), sheet(mesh, face, whole).map(Arc::new)));
+        }
+        match self.sheets[&key].1.clone() {
+            Some(s) if !self.draws(&s) => Err(()),
+            s => Ok(s),
+        }
     }
 }
 
@@ -556,10 +590,11 @@ fn look(dom: &WeakDom, inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Opti
     })
 }
 
-/// Puts the `Decal`s and `Texture`s in `children` on a look, as S8 saw them in Studio. On a
-/// mesh read from a file they weren't measured, so they are named instead.
+/// Puts the `Decal`s and `Texture`s in `children` on a look, as S8 and S11 saw them in Studio,
+/// the lowest first: by `ZIndex`, then `Texture`s below `Decal`s, then in the file's order. On a
+/// `FileMesh` they weren't measured, so they are named instead.
 fn with_faces(mut look: Look, children: &[&Instance], meshes: &mut Meshes) -> Look {
-    let mut images: Vec<(i64, &Instance)> = children
+    let mut images: Vec<(i64, bool, &Instance)> = children
         .iter()
         .filter(|c| is_a(c.class.as_str(), "Decal"))
         .map(|c| {
@@ -568,13 +603,13 @@ fn with_faces(mut look: Look, children: &[&Instance], meshes: &mut Meshes) -> Lo
                 Some(Variant::Int64(z)) => *z,
                 _ => 1,
             };
-            (z, *c)
+            (z, !is_a(c.class.as_str(), "Texture"), *c)
         })
         .collect();
-    images.sort_by_key(|i| i.0);
-    for (_, c) in images {
+    images.sort_by_key(|i| (i.0, i.1));
+    for (_, over, c) in images {
         // `Texture` is a `Decal` subclass.
-        let tiled = is_a(c.class.as_str(), "Texture");
+        let tiled = !over;
         let why = if tiled { Why::TextureMissing } else { Why::DecalMissing };
         let transparency = float(c, "Transparency").unwrap_or(0.0);
         let Some(face) = enum_item(c, "Face", "NormalId") else { continue };
@@ -583,12 +618,13 @@ fn with_faces(mut look: Look, children: &[&Instance], meshes: &mut Meshes) -> Lo
             continue;
         }
         let what = format!("{} on the {face} face not drawn", c.class);
-        if look.shape == Shape::Mesh {
-            look = look.approx(why, format!("{what}: gate doesn't know yet where one goes on a mesh or a union"));
+        if look.wrap == Wrap::Unknown {
+            look = look.approx(why, format!("{what}: gate doesn't know yet where one goes on a FileMesh"));
             continue;
         }
+        let on_mesh = look.shape == Shape::Mesh;
         // Studio draws none there.
-        let Some(map) = face_map(look.shape, face) else { continue };
+        let Some(map) = face_map(if on_mesh { Shape::Block } else { look.shape }, face) else { continue };
         let picture = match meshes.picture(c, assets::DECAL_IMAGE) {
             Some(Ok(p)) => p,
             Some(Err(no)) => {
@@ -597,17 +633,30 @@ fn with_faces(mut look: Look, children: &[&Instance], meshes: &mut Meshes) -> Lo
             }
             None => continue,
         };
+        let sheet = match on_mesh.then(|| meshes.sheet(&look.mesh, face, look.wrap == Wrap::Mesh)) {
+            None => None,
+            // No triangle faces that way, so Studio draws none either.
+            Some(Ok(None)) => continue,
+            Some(Ok(s)) => s,
+            Some(Err(())) => {
+                look = look.approx(why, format!("{what}: {TOO_MANY}"));
+                continue;
+            }
+        };
         let number = |name: &str, or: f32| float(c, name).filter(|v| v.is_finite()).unwrap_or(or);
         let tiles = tiled.then(|| {
             let per = ["StudsPerTileU", "StudsPerTileV"].map(|n| number(n, 2.0).max(0.01));
-            let [across, down] = map.studs(look.scale);
-            [across / per[0], down / per[1], number("OffsetStudsU", 0.0) / per[0], number("OffsetStudsV", 0.0) / per[1]]
+            let [across, down] = map.studs(look.scale * if on_mesh { look.mesh.max - look.mesh.min } else { Vec3::ONE });
+            // On a mesh a tile's border runs through the middle of the image's place.
+            let start = if on_mesh { 0.5 } else { 0.0 };
+            let off = |name: &str| number(name, 0.0);
+            [across / per[0], down / per[1], (off("OffsetStudsU") - start * across) / per[0], (off("OffsetStudsV") - start * down) / per[1]]
         });
         let color = match prop(c, "Color3") {
             Some(Variant::Color3(c)) => [c.r, c.g, c.b],
             _ => [1.0; 3],
         };
-        look.faces.push(FaceImage { picture, map, color, transparency: transparency.clamp(0.0, 1.0), tiles });
+        look.faces.push(FaceImage { picture, map, sheet, color, transparency: transparency.clamp(0.0, 1.0), tiles });
         if let Some(turned) = turned(c) {
             look = look.approx(why, format!("{} on the {face} face drawn without its {turned}", c.class));
         }
@@ -660,7 +709,7 @@ fn mesh_part_look(inst: &Instance, size: Vec3, children: &[&Instance], meshes: &
         }
     };
     let colors = if colored { Colors::Times } else { Colors::Nothing };
-    let mut look = Look { mesh, scale, colors, ..Look::unit(Shape::Mesh, size) };
+    let mut look = Look { mesh, scale, colors, wrap: Wrap::Mesh, ..Look::unit(Shape::Mesh, size) };
     look = with_skin(look, inst, [1.0; 3], meshes);
     if children.iter().any(|c| c.class == "SurfaceAppearance") {
         look = look.approx(Why::MaterialApprox, "SurfaceAppearance not drawn: the part's own colour and TextureID are");
@@ -685,7 +734,7 @@ enum ChildLook {
 }
 
 /// What a part with the mesh child `m` looks like (S8): `Size` times the child's `Scale`,
-/// moved by its `Offset`. Measured on `Part`s.
+/// moved by its `Offset`, whatever the part's class and shape (S11).
 fn child_look(m: &Instance, size: Vec3, meshes: &mut Meshes) -> ChildLook {
     let shape = match m.class.as_str() {
         "BlockMesh" => Shape::Block,
@@ -704,7 +753,7 @@ fn child_look(m: &Instance, size: Vec3, meshes: &mut Meshes) -> ChildLook {
         "FileMesh" => Shape::Mesh,
         _ => return ChildLook::Unknown(None),
     };
-    // A negative Scale wasn't measured; as it is, it would turn the mesh inside out.
+    // Studio takes a negative Scale's size on its own meshes (S11), and mirrors a file's.
     let k = vec3(m, "Scale", Vec3::ONE);
     let s = size * k.abs();
     let mut look = match shape {
@@ -716,7 +765,7 @@ fn child_look(m: &Instance, size: Vec3, meshes: &mut Meshes) -> ChildLook {
             Some(Ok(read)) if !meshes.draws(&read.mesh) => return ChildLook::Unknown(Some(No { text: TOO_MANY.into(), asset: None })),
             Some(Ok(Solid { mesh, colored })) => {
                 let colors = if colored { Colors::Times } else { Colors::Nothing };
-                let look = Look { mesh, scale: k.abs(), colors, ..Look::unit(Shape::Mesh, Vec3::ONE) };
+                let look = Look { mesh, scale: k, colors, wrap: Wrap::Unknown, ..Look::unit(Shape::Mesh, Vec3::ONE) };
                 with_skin(look, m, vec3(m, "VertexColor", Vec3::ONE).to_array(), meshes)
             }
         },
@@ -727,9 +776,6 @@ fn child_look(m: &Instance, size: Vec3, meshes: &mut Meshes) -> ChildLook {
         _ => Look::unit(shape, s),
     };
     look.offset = vec3(m, "Offset", Vec3::ZERO);
-    if k.cmplt(Vec3::ZERO).any() {
-        look = look.approx(Why::SpecialMeshApprox, format!("{} with a negative Scale drawn as with a positive one", m.class));
-    }
     ChildLook::Drawn(look)
 }
 
@@ -761,9 +807,9 @@ fn truss_look(inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Option<Look> 
     Some(Look { mesh, scale, ..Look::unit(Shape::Truss, size) })
 }
 
-/// A union from the mesh the file holds, else from its asset, else why not. S5: the mesh is as it was at
-/// `InitialSize`, and holds the colours of the parts it was made of, which Studio shows only
-/// without `UsePartColor`.
+/// A union from the mesh the file holds, else from its asset, else why not. S5: the mesh is as
+/// it was at `InitialSize`, and holds the colours of the parts it was made of. Studio shows those
+/// without `UsePartColor`, and only the part's own colour with it (S11).
 fn union_look(inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Result<Look, No> {
     let no = |text: &str| No { text: text.into(), asset: None };
     let (bytes, hash) = match prop(inst, "SolidMeshHolder") {
@@ -792,7 +838,7 @@ fn union_look(inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Result<Look, 
         return Err(no(TOO_MANY));
     }
     let own = colored && !matches!(prop(inst, "UsePartColor"), Some(Variant::Bool(true)));
-    Ok(Look { mesh, scale, colors: if own { Colors::Own } else { Colors::Nothing }, ..Look::unit(Shape::Mesh, size) })
+    Ok(Look { mesh, scale, colors: if own { Colors::Own } else { Colors::Nothing }, wrap: Wrap::Union, ..Look::unit(Shape::Mesh, size) })
 }
 
 /// What is left for terrain, of which a small file can hold any number. The first that is too
@@ -1171,13 +1217,13 @@ mod tests {
                 ("M.NoMesh", Why::MeshAsBox, Some(404), no),
                 ("M.NoImage", Why::TextureMissing, Some(405), no),
                 ("M.Appearance", Why::MaterialApprox, None, None),
-                ("M.Decal", Why::DecalMissing, None, None),
+                ("M.Decal", Why::DecalMissing, Some(406), no),
                 ("M.Made", Why::MeshAsBox, None, None)
             ]
         );
         assert_eq!(s.draws[1].shape, Shape::Mesh, "the mesh is drawn without its image");
         let j = serde_json::to_value(s.report("m.rbxm")).unwrap();
-        assert_eq!(j["assets"], serde_json::json!({"drawn": 1, "fetched": 0, "missing": {"notCached": [404, 405]}, "missingTotals": {"notCached": 2}}));
+        assert_eq!(j["assets"], serde_json::json!({"drawn": 1, "fetched": 0, "missing": {"notCached": [404, 405, 406]}, "missingTotals": {"notCached": 3}}));
         assert_eq!((&j["approximated"][0]["asset"], &j["approximated"][0]["reason"]), (&404.into(), &"notCached".into()));
         assert!(j["approximated"][2].get("asset").is_none());
         assert_eq!(s.counts.drawn + s.counts.approximated + s.counts.not_drawn, s.counts.instances);
@@ -1203,8 +1249,9 @@ mod tests {
         assert_eq!(s.draws[1].skin.as_ref().unwrap().color, [1., 0.5, 2.]);
         let got: Vec<_> = s.draws.iter().map(|d| (d.shape, d.approximated)).collect();
         let approx = Some(Why::SpecialMeshApprox);
-        assert_eq!(got, [(Shape::Mesh, None), (Shape::Mesh, None), (Shape::Mesh, approx), (Shape::Block, approx), (Shape::Block, approx)]);
-        assert_eq!((s.approximations[1].asset, s.approximations[1].reason), (Some(9), Some(Missing::NotCached)));
+        assert_eq!(got, [(Shape::Mesh, None), (Shape::Mesh, None), (Shape::Mesh, None), (Shape::Block, approx), (Shape::Block, approx)]);
+        assert_eq!((s.approximations[0].asset, s.approximations[0].reason), (Some(9), Some(Missing::NotCached)));
+        assert_eq!(bounds_of(&s.draws[2]), ([-2., 1., 0.], [0., 5., 2.]), "mirrored");
         assert_eq!(bounds_of(&s.draws[3]), ([-4.5; 3], [4.5; 3]));
     }
 
@@ -1252,6 +1299,46 @@ mod tests {
         assert_eq!(s.assets.missing, BTreeMap::from([(Missing::NotCached, vec![9])]));
         assert_eq!(s.counts.drawn + s.counts.approximated + s.counts.not_drawn, s.counts.instances);
         let _: &Picture = &below.picture;
+    }
+
+    /// On a MeshPart over the whole mesh, on a union over the face's own triangles; tiles count
+    /// from the middle. And which one is on top (S11).
+    #[test]
+    fn scene_decals_on_meshes_and_their_order() {
+        use crate::solid::holder::{cuboid, holder};
+        // Two boxes side by side, one lower: their Fronts reach all edges but the top right.
+        let mut faces = cuboid([-2., -1., -1.], [0., 1., 1.], [1.; 3]);
+        faces.extend(cuboid([0., -1., 0.], [2., 0., 1.], [1.; 3]));
+        let blob = holder(&faces);
+        let texture = |image: u64| InstanceBuilder::new("Texture").with_property("TextureContent", uri(image)).with_property("Face", Enum::from_u32(item("NormalId", "Front")));
+        let s = with_assets(vec![(1, corner_box()), (7, four_corners(8)), (8, four_corners(4))], |dom, m| {
+            let p = dom.insert(m, mesh_part("Mesh", (2., 4., 6.)).with_property("InitialSize", Vector3::new(2., 4., 2.)));
+            dom.insert(p, decal("Right", 7));
+            dom.insert(p, texture(8).with_property("StudsPerTileU", 1f32).with_property("StudsPerTileV", 3f32).with_property("OffsetStudsU", 0.25f32));
+            let u = dom.insert(m, union("UnionOperation", "U", blob, true).with_property("Size", Vector3::new(4., 2., 2.)).with_property("InitialSize", Vector3::new(4., 2., 2.)));
+            dom.insert(u, decal("Left", 7));
+            dom.insert(u, decal("Front", 999));
+            let order = dom.insert(m, part("Part", "Order", (0., 0., 0.), (4., 4., 4.)));
+            for (image, z, tiled) in [(7, 1, false), (8, 1, true), (8, 1, false), (7, 2, true), (8, -1, false)] {
+                dom.insert(order, if tiled { texture(image) } else { decal("Front", image) }.with_property("ZIndex", z));
+            }
+        });
+        let [mesh, u, order] = &s.draws[..] else { panic!() };
+        let sheet = |d: &Draw, k: usize| d.faces[k].sheet.clone().unwrap();
+        assert_eq!((mesh.faces.len(), sheet(mesh, 0).indices.len()), (2, 6), "its own two triangles");
+        assert_eq!(mesh.faces[0].tiles, Some([2., 4. / 3., 0.25 - 1., -2. / 3.]), "the Texture is below");
+        assert_eq!((u.faces.len(), u.approximated), (1, Some(Why::DecalMissing)));
+        let sides: Vec<[f32; 2]> = sheet(u, 0).vertices.iter().map(|v| v.uv).collect();
+        assert!(sides.contains(&[0., 0.]) && sides.contains(&[1., 1.]), "{sides:?}");
+        let got: Vec<_> = order.faces.iter().map(|f| (f.picture.levels[0].width, f.tiles.is_some())).collect();
+        assert_eq!(got, [(4, false), (4, true), (8, false), (4, false), (8, true)]);
+        // Too many triangles: named, not drawn.
+        let library = Library::off();
+        let mut meshes = Meshes { room: [0, 100, 40], ..Meshes::new(&library) };
+        let block = unit(Shape::Block);
+        assert!(matches!(meshes.sheet(&block, "Front", true), Ok(Some(_))));
+        assert!(matches!(meshes.sheet(&block, "Front", true), Ok(Some(_))), "found again for free");
+        assert!(meshes.sheet(&block, "Back", true).is_err());
     }
 
     #[test]
@@ -1725,7 +1812,7 @@ mod tests {
         let b = s.bounds.unwrap();
         assert!((b.center() - Vec3::new(103., 2., -1.)).length() < 1e-4 && (Vec3::from(b.size) - Vec3::new(15., 6., 2.)).length() < 1e-4, "{b:?}");
         assert_eq!(s.draws[0].approximated, Some(Why::DecalMissing));
-        // Not measured: a negative Scale, and a mesh child on a truss.
+        // Of a negative Scale the size counts. A mesh child on a truss wasn't measured.
         let s = one_model(|dom, m| {
             let p = dom.insert(m, part("Part", "P", (0., 0., 0.), (4., 6., 10.)));
             dom.insert(p, special("Wedge", [-1., 1., 1.]));
@@ -1734,8 +1821,7 @@ mod tests {
         });
         let got: Vec<_> = s.draws.iter().map(|d| (d.shape, d.scale, d.approximated)).collect();
         let why = Some(Why::SpecialMeshApprox);
-        assert_eq!(got, [(Shape::Wedge, [4., 6., 10.], why), (Shape::Truss, [1.; 3], why)]);
-        assert_eq!(s.approximations[0].detail.as_deref(), Some("SpecialMesh with a negative Scale drawn as with a positive one"));
+        assert_eq!(got, [(Shape::Wedge, [4., 6., 10.], None), (Shape::Truss, [1.; 3], why)]);
     }
 
     /// The sizes S8 tried around the change from the rounded head to the plain cylinder.
@@ -1841,7 +1927,7 @@ mod tests {
         let [a, b] = [a, b].map(|u| dom.insert(top, u));
         // A box has 36 corners.
         let library = Library::off();
-        let mut meshes = Meshes { room: [36, 36 * 3], ..Meshes::new(&library) };
+        let mut meshes = Meshes { room: [36, 36 * 3, 0], ..Meshes::new(&library) };
         let mut ok = |r| union_look(dom.get_by_ref(r).unwrap(), Vec3::ONE, &mut meshes).map(|l| l.mesh.indices.len());
         let full = || Err(No { text: TOO_MANY.into(), asset: None });
         assert_eq!([ok(a), ok(b), ok(a), ok(a), ok(a)], [Ok(36), full(), Ok(36), Ok(36), full()]);

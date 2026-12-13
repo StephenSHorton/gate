@@ -1,8 +1,8 @@
 //! Triangle meshes, and every bit of part-shape geometry: the unit meshes, the truss, and how
 //! a part's `Size` scales them. Union meshes come from `solid.rs`.
 //!
-//! **Measured in Studio 0.750** (spike S8, design section 4.1), by raycasts for the part shapes
-//! and from pictures for the mesh children and the truss: Cylinder along X with its diameter
+//! **Measured in Studio 0.750** (spikes S8 and S11, design section 4.1), by raycasts for the part
+//! shapes and from pictures for the mesh children and the truss: Cylinder along X with its diameter
 //! from the smaller of Y/Z; Ball the sphere inscribed in the smallest axis; Wedge full height
 //! at the back (+Z), sloping down to the bottom-front edge (-Z, the front face); CornerWedge
 //! with its apex above the (+X, -Z) corner.
@@ -114,6 +114,12 @@ impl TriMesh {
     /// How far along `dir` (in its lengths) a ray first enters the mesh, if it does. Only
     /// faces seen from outside count, as only they are drawn.
     pub fn hit(&self, from: Vec3, dir: Vec3) -> Option<f32> {
+        self.hit_side(from, dir, 1.0)
+    }
+
+    /// [`TriMesh::hit`], or with `side` -1 only the faces seen from inside: what is drawn of a
+    /// mirrored mesh.
+    pub fn hit_side(&self, from: Vec3, dir: Vec3, side: f32) -> Option<f32> {
         // The box first: most parts end here. Padded, as a flat mesh has a box of no depth.
         let pad = Vec3::splat(1e-4) + (self.max - self.min) * 1e-4;
         let (a, b) = ((self.min - pad - from) / dir, (self.max + pad - from) / dir);
@@ -132,7 +138,7 @@ impl TriMesh {
                 let q = s.cross(e1);
                 let (u, v, t) = (s.dot(p) / det, dir.dot(q) / det, e2.dot(q) / det);
                 // A hair over the edge counts, so no ray slips between two triangles.
-                (det > 0.0 && u >= -1e-5 && v >= -1e-5 && u + v <= 1.0 + 1e-5 && t > 0.0).then_some(t)
+                (det * side > 0.0 && u >= -1e-5 && v >= -1e-5 && u + v <= 1.0 + 1e-5 && t > 0.0).then_some(t)
             })
             .min_by(f32::total_cmp)
     }
@@ -158,9 +164,9 @@ pub const TRUSS_MAX_CELLS: u32 = 64;
 /// A truss as bars of 0.25 studs: `cells` cells of 2 studs along `axis` (0 X, 1 Y, 2 Z), each
 /// framed by the 12 edges of its cube, with diagonals by `style`. In studs, centred.
 ///
-/// S8 saw it along Y, head on and see-through: the two diagonals of an `Alternating` cell
-/// cross. Here each side has one of them, turning at every cell, and the side across from it
-/// the other. Which side has which wasn't measured, nor were the diagonals along X and Z.
+/// As S11 saw them in Studio: `Alternating` has one diagonal on each side, all turning at every
+/// cell, counted from the minus end; `Bridge` only on two sides, turning once, halfway, and
+/// none in a truss of one cell.
 pub fn truss(cells: u32, axis: usize, style: TrussStyle) -> TriMesh {
     const BAR: f32 = 0.25;
     let mut m = Mesh::default();
@@ -193,10 +199,11 @@ pub fn truss(cells: u32, axis: usize, style: TrussStyle) -> TriMesh {
             // Going up toward the back on an X side, toward the right on a Z side.
             let rising = match style {
                 TrussStyle::NoSupports => continue,
-                // Only the X sides, both the same way: toward the back in the upper half.
-                TrussStyle::Bridge if side == Vec3::Z => continue,
-                TrussStyle::Bridge => k >= cells.div_ceil(2),
-                TrussStyle::Alternating => (k % 2 == 0) == (s > 0.),
+                // Upright, the X sides. Lying down, the sides that stand, so it rises to the
+                // middle like a roof.
+                TrussStyle::Bridge if cells == 1 || (side == Vec3::Z) != (axis == 2) => continue,
+                TrussStyle::Bridge => (k >= cells / 2) == (axis == 1),
+                TrussStyle::Alternating => (k % 2 == 0) == ((s > 0.) == (side == Vec3::X)),
             };
             let across = Vec3::new(side.z, 0., side.x) * if rising { 1. } else { -1. };
             // The bar from corner to corner of the opening, cut off at its frame.
@@ -433,20 +440,46 @@ mod tests {
                 assert_eq!(hit([9., 0.2, 0.], x), Some(8.0), "a bar across, as wide on both sides of a joint");
                 assert_eq!(hit([9., 1.3, 0.], x), None, "above the middle of an opening");
                 assert_eq!(hit([0., 9., 0.], [0., -1., 0.]), None, "open along its length");
-                // The middle of a cell: a diagonal on the near side.
-                let (on_x, on_z) = (style != TrussStyle::NoSupports, style == TrussStyle::Alternating);
-                assert_eq!(hit([9., 1., 0.], x), on_x.then_some(8.0), "{style:?}");
-                assert_eq!(hit([0., 1., 9.], z), on_z.then_some(8.0), "{style:?}");
-                // Off the middle, toward the back and up: which of the two sides has it.
-                let up_back = |y: f32| hit([9., y + 0.4, 0.4], x);
-                let want = match style {
-                    TrussStyle::NoSupports => [None; 4],
-                    // Both X sides the same: down toward the back below the middle, up above it.
-                    TrussStyle::Bridge => [None, None, Some(8.0), Some(8.0)],
-                    TrussStyle::Alternating => [Some(8.0), Some(9.75), Some(8.0), Some(9.75)],
-                };
-                assert_eq!([-3., -1., 1., 3.].map(up_back), want, "{axis} {style:?}");
             }
+        }
+    }
+
+    /// The directions S11 read off its pictures, in the truss's own axes.
+    #[test]
+    fn mesh_truss_diagonals_go_as_studio_has_them() {
+        let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+        // Which way the diagonal of cell `k` goes on `side`, towards + along the truss.
+        let way = |cells: u32, axis: usize, style, k: u32, side: Vec3| {
+            let (m, along) = (truss(cells, axis, style), Vec3::AXES[axis]);
+            let across = along.cross(side);
+            let at = |a: Vec3| m.hit(side * 9.0 + along * (k as f32 * 2.0 + 1.0 - cells as f32 + 0.4) + a * 0.4, -side) == Some(8.0);
+            match (at(across), at(-across)) {
+                (true, false) => Some(across),
+                (false, true) => Some(-across),
+                (false, false) => None,
+                _ => panic!("two diagonals"),
+            }
+        };
+        let even = [[(y, -z), (-y, z), (z, y), (-z, -y)], [(x, z), (-x, -z), (z, -x), (-z, x)], [(x, -y), (-x, y), (y, x), (-y, -x)]];
+        for (axis, sides) in even.into_iter().enumerate() {
+            for (side, goes) in sides {
+                for k in 0..3 {
+                    let want = if k % 2 == 0 { goes } else { -goes };
+                    assert_eq!(way(3, axis, TrussStyle::Alternating, k, side), Some(want), "{axis} {side} {k}");
+                }
+                assert_eq!(way(3, axis, TrussStyle::NoSupports, 0, side), None);
+            }
+        }
+        // Bridge: the two sides that have one, and where it goes in the lower half.
+        for (axis, (has, lower), none) in [(0, (z, y), y), (1, (x, -z), z), (2, (x, y), y)] {
+            for cells in [2, 3, 4, 5] {
+                for k in 0..cells {
+                    let want = if k < cells / 2 { lower } else { -lower };
+                    assert_eq!([has, -has].map(|s| way(cells, axis, TrussStyle::Bridge, k, s)), [Some(want); 2], "{axis} {k} of {cells}");
+                    assert_eq!(way(cells, axis, TrussStyle::Bridge, k, none), None);
+                }
+            }
+            assert_eq!(way(1, axis, TrussStyle::Bridge, 0, has), None, "a single cell has none");
         }
     }
 

@@ -342,6 +342,39 @@ fn golden_textures_iso_320() {
     check("textures", &sc, &[View::Iso, View::Front], (320, 320));
 }
 
+/// The same image on every face of a MeshPart (test-gate's spike, off its middle) and of an L
+/// shaped union, tiles on another one, and a wedge as a `FileMesh` as made and mirrored, where
+/// its inside shows, as S11 saw them.
+#[test]
+fn golden_mesh_decals_320() {
+    let mut faces = holder::cuboid([-2., -1., -1.5], [2., 0., 1.5], [0.8, 0.25, 0.25]);
+    faces.extend(holder::cuboid([0., 0., -1.5], [2., 1., 1.5], [0.25, 0.4, 0.8]));
+    let blob = holder::holder(&faces);
+    let spike = std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/spike.mesh")).unwrap();
+    // A pyramid with one steep side, in the text format.
+    let p = [[-1, 0, -1], [1, 0, -1], [1, 0, 1], [-1, 0, 1], [-1, 2, -1]];
+    let tris = [[0, 1, 2], [0, 2, 3], [0, 4, 1], [1, 4, 2], [2, 4, 3], [3, 4, 0]];
+    let corner = |i: usize, n: [i32; 3]| format!("[{},{},{}][{},{},{}][0,0,0]", p[i][0], p[i][1], p[i][2], n[0], n[1], n[2]);
+    let normal = |t: [usize; 3]| {
+        let d = |k: usize| [0, 1, 2].map(|a| p[t[k]][a] - p[t[0]][a]);
+        let (a, b) = (d(1), d(2));
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let pyramid = format!("version 1.01\n6\n{}", tris.iter().flat_map(|t| t.map(|i| corner(i, normal(*t)))).collect::<String>());
+    let sc = scene_with(stocked([(1, letter()), (3, spike), (4, pyramid.into_bytes())]), |dom, root| {
+        let union = |x: f32, kids: [InstanceBuilder; 6]| part("UnionOperation", "U", [x, 0., 0.], [4., 4., 3.], GREEN).with_property("InitialSize", Vector3::new(4., 2., 3.)).with_property("SolidMeshHolder", NetAssetRef::new(blob.clone())).with_children(kids);
+        dom.insert(root, part("MeshPart", "Spike", [0., 0., 0.], [4., 4., 4.], RED).with_property("MeshContent", uri(3)).with_property("InitialSize", Vector3::new(2., 4., 2.)).with_children(FACES.map(|f| on_face("Decal", f))));
+        dom.insert(root, union(-5., FACES.map(|f| on_face("Decal", f))));
+        dom.insert(root, union(-10., FACES.map(|f| on_face("Texture", f).with_property("StudsPerTileU", 1f32).with_property("StudsPerTileV", 1f32))));
+        for (k, scale) in [[1., 1., 1.], [-1., 1., 1.], [-1., 1., -1.]].into_iter().enumerate() {
+            let m = InstanceBuilder::new("SpecialMesh").with_property("MeshType", item("MeshType", "FileMesh")).with_property("MeshContent", uri(4)).with_property("Scale", Vector3::new(scale[0], scale[1], scale[2]));
+            dom.insert(root, part("Part", "Mirrored", [k as f32 * -4., 4., 0.], [1.; 3], YELLOW).with_child(m));
+        }
+    });
+    assert!(sc.approximations.is_empty(), "{:?}", sc.approximations);
+    check("mesh_decals", &sc, &[View::Iso, View::Front, View::Top], (320, 320));
+}
+
 /// Terrain: Studio's own capture of a scripted hill with a road cut into it and a lake (spike
 /// W8), in the colours of the slots, with a part standing in the lake.
 #[test]

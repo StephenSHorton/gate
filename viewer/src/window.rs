@@ -183,9 +183,10 @@ pub fn fly_speed(bounds: Option<&Bounds>) -> f32 {
 pub fn pick(draws: &[Draw], from: Vec3, dir: Vec3) -> Option<(usize, f32)> {
     let hit = |d: &Draw| {
         // A mesh child can flatten a part to nothing on an axis, which has no inverse.
-        let scale = Vec3::from(d.scale).max(Vec3::splat(1e-6));
+        let s = Vec3::from(d.scale);
+        let scale = Vec3::select(s.abs().cmplt(Vec3::splat(1e-6)), Vec3::splat(1e-6), s);
         let m = (Mat4::from_translation(d.position.into()) * Mat4::from_mat3(d.rotation_mat3()) * Mat4::from_scale(scale)).inverse();
-        d.mesh.hit(m.transform_point3(from), m.transform_vector3(dir))
+        d.mesh.hit_side(m.transform_point3(from), m.transform_vector3(dir), scale.x.signum() * scale.y.signum() * scale.z.signum())
     };
     draws.iter().enumerate().filter_map(|(i, d)| hit(d).map(|t| (i, t))).min_by(|a, b| a.1.total_cmp(&b.1))
 }

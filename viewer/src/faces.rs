@@ -1,16 +1,17 @@
-//! Where a `Decal` or `Texture` goes on a part's shape, measured in Studio 0.750 (spike S8,
-//! design section 4.7).
+//! Where a `Decal` or `Texture` goes on a part's shape, measured in Studio 0.750 (spikes S8 and
+//! S11, design section 4.7).
 //!
 //! An image is laid on a face by the point's place in the unit mesh, worked out for every
 //! pixel (`render.rs`), so a face needs no triangles of its own: a Wedge's slope carries both
 //! its Front and its Top image, and a round shape's faces meet inside its triangles. No image
-//! is mirrored; each covers its whole face.
+//! is mirrored; each covers its whole face. On a mesh from a file each triangle belongs to one
+//! face, so there the face's triangles are a mesh of their own ([`sheet`]).
 
 use std::sync::Arc;
 
 use glam::Vec3;
 
-use crate::mesh::Shape;
+use crate::mesh::{Shape, TriMesh, Vertex};
 use crate::picture::Picture;
 
 /// How one face maps the unit mesh to an image: across is `0.5 + right . p`, down is
@@ -40,6 +41,8 @@ pub enum Bend {
 pub struct FaceImage {
     pub picture: Arc<Picture>,
     pub map: FaceMap,
+    /// On a mesh from a file: the face's own triangles, with the image's place as their uvs.
+    pub sheet: Option<Arc<TriMesh>>,
     /// `Color3`, sRGB 0 to 1 (or more).
     pub color: [f32; 3],
     pub transparency: f32,
@@ -107,6 +110,49 @@ impl FaceMap {
     }
 }
 
+/// Which face of a mesh a triangle with normal `n` (of any length, before `Size`) belongs to:
+/// the normal's largest axis. At 45 degrees X comes before the others, then Bottom, then Front
+/// and Back, then Top.
+pub fn mesh_face(n: Vec3) -> &'static str {
+    let a = n.abs();
+    let least = a.max_element() * (1.0 - 1e-3);
+    match () {
+        _ if a.x >= least => if n.x > 0.0 { "Right" } else { "Left" },
+        _ if a.y >= least && n.y < 0.0 => "Bottom",
+        _ if a.z >= least => if n.z > 0.0 { "Back" } else { "Front" },
+        _ => "Top",
+    }
+}
+
+/// The triangles of `mesh` on one face, where the image lies straight over them: over the
+/// bounds of the whole mesh, or (a union) of these triangles alone. None when there are none.
+pub fn sheet(mesh: &TriMesh, face: &str, whole: bool) -> Option<TriMesh> {
+    let map = face_map(Shape::Block, face)?;
+    let at = |i: &u32| Vec3::from(mesh.vertices[*i as usize].pos);
+    let on = |t: &&[u32]| {
+        let n = (at(&t[1]) - at(&t[0])).cross(at(&t[2]) - at(&t[0]));
+        n != Vec3::ZERO && n.is_finite() && mesh_face(n) == face
+    };
+    let own: Vec<u32> = mesh.indices.chunks_exact(3).filter(on).flatten().copied().collect();
+    let first = at(own.first()?);
+    let (lo, hi) = match whole {
+        true => (mesh.min, mesh.max),
+        false => own.iter().map(at).fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))),
+    };
+    let size = (hi - lo).max(Vec3::splat(1e-6));
+    // One vertex for each used: a face can be a few triangles of a big mesh.
+    let (mut seen, mut vertices) = (std::collections::HashMap::new(), vec![]);
+    let indices = own.iter().map(|i| {
+        *seen.entry(*i).or_insert_with(|| {
+            let p = (at(i) - (lo + hi) * 0.5) / size;
+            vertices.push(Vertex { uv: [0.5 + p.dot(map.right), 0.5 - p.dot(map.up)], ..mesh.vertices[*i as usize] });
+            vertices.len() as u32 - 1
+        })
+    });
+    let indices = indices.collect();
+    Some(TriMesh::new(vertices, indices))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +204,47 @@ mod tests {
         assert_eq!(names(Shape::Wedge, Vec3::ZERO, Vec3::new(0., 1., -1.)), ["Front", "Top"]);
         assert_eq!(names(Shape::CornerWedge, Vec3::ZERO, Vec3::new(-1., 1., 0.)), ["Left", "Top"]);
         assert_eq!(names(Shape::CornerWedge, Vec3::ZERO, Vec3::new(0., 1., 1.)), ["Back", "Top"]);
+    }
+
+    /// S11's rules for meshes: every triangle on one face, ties at 45 degrees, and the image over
+    /// the whole mesh or over the face's own triangles.
+    #[test]
+    fn faces_of_meshes_take_triangles_by_their_normal() {
+        for (n, face) in [
+            ((1., 1., 1.), "Right"),
+            ((-1., -1., 0.), "Left"),
+            ((0., -1., 1.), "Bottom"),
+            ((0., 1., -1.), "Front"),
+            ((0., 1., 1.), "Back"),
+            ((0., 1.1, 1.), "Top"),
+            ((0.1, -2., 1.), "Bottom"),
+        ] {
+            assert_eq!(mesh_face(n.into()), face, "{n:?}");
+        }
+        // A wedge is a mesh whose slope (45 degrees) is its Front; it has no Top.
+        let wedge = crate::mesh::unit(Shape::Wedge);
+        let of = |f: &str, whole| sheet(&wedge, f, whole);
+        assert!(of("Top", true).is_none());
+        let front = of("Front", true).unwrap();
+        assert_eq!(front.indices.len(), 6);
+        let uv = |m: &TriMesh, p: [f32; 3]| m.vertices.iter().find(|v| v.pos == p).unwrap().uv;
+        // As on a Block's Front: the image's left is at +X.
+        assert_eq!((uv(&front, [0.5, 0.5, 0.5]), uv(&front, [-0.5, -0.5, -0.5])), ([0., 0.], [1., 1.]));
+        assert_eq!(FACES.iter().filter_map(|f| of(f, true)).map(|m| m.indices.len()).sum::<usize>(), wedge.indices.len(), "each triangle once");
+        // Two steps: the Top of the lower one alone, or within the whole.
+        let mut v = wedge.vertices.clone();
+        v.retain(|v| v.normal == [0., -1., 0.]);
+        v.iter_mut().for_each(|v| v.normal = [0., 1., 0.]);
+        v.iter_mut().for_each(|v| v.pos = [v.pos[0] * 0.5, 0.0, v.pos[2]]);
+        v.reverse();
+        let far = Vertex { pos: [1.5, 0., 0.], ..v[0] };
+        v.extend([far, Vertex { pos: [1.5, 0.1, 0.], ..far }, Vertex { pos: [1.5, 0., 0.1], ..far }]);
+        let n = v.len() as u32;
+        let m = TriMesh::new(v, (0..n).collect());
+        let span = |whole| sheet(&m, "Top", whole).unwrap().vertices.iter().map(|v| v.uv[0]).fold((2f32, -2f32), |(a, b), u| (a.min(u), b.max(u)));
+        assert_eq!(span(false), (0., 1.));
+        let (a, b) = span(true);
+        assert!((a - 1.25 / 1.75).abs() < 1e-5 && (b - 1.0).abs() < 1e-5, "{a} {b}");
     }
 
     #[test]

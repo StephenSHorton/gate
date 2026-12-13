@@ -354,12 +354,14 @@ struct ImageOut {
     return vec4<f32>(c * light(i.normal, i.world), i.color.a);
 }
 
-// An image on one face: `FaceMap::uv`, then tiles.
+// An image on one face: `FaceMap::uv`, or the sheet's own uvs where the map has no normal, then
+// tiles.
 @fragment fn fs_face(i: ImageOut) -> @location(0) vec4<f32> {
+    let sheet = all(i.c.xyz == vec3<f32>(0.0));
     let depth = dot(i.mesh_pos, i.c.xyz);
     let bent = max(i.d.xyz, vec3<f32>(0.0));
     let q = i.mesh_pos * (1.0 - bent) + i.mesh_pos * bent / (2.0 * max(depth, 1e-6));
-    let uv = vec2<f32>(0.5 + dot(q, i.a.xyz), 0.5 - dot(q, i.b.xyz));
+    let uv = select(vec2<f32>(0.5 + dot(q, i.a.xyz), 0.5 - dot(q, i.b.xyz)), i.uv, sheet);
     let t = textureSample(image, image_sampler, uv * vec2<f32>(i.a.w, i.b.w) + vec2<f32>(i.c.w, i.d.w));
     var off = dot(normalize(i.mesh_normal), i.c.xyz) <= 0.01;
     if (any(bent > vec3<f32>(0.0))) {
@@ -368,7 +370,7 @@ struct ImageOut {
     if (i.d.x < 0.0) {
         off = off || abs(dot(i.mesh_pos, i.a.xyz)) * 0.962 > depth;
     }
-    if (off) {
+    if (off && !sheet) {
         discard;
     }
     return vec4<f32>(t.rgb * i.color.rgb * light(i.normal, i.world), t.a * i.color.a);
@@ -421,7 +423,8 @@ impl ImageRaw {
             Bend::Quarter => Vec3::NEG_X,
         };
         let [tu, tv, ou, ov] = f.tiles.unwrap_or([1.0, 1.0, 0.0, 0.0]);
-        ImageRaw([m.right.extend(tu).to_array(), m.up.extend(tv).to_array(), m.normal.extend(ou).to_array(), bend.extend(ov).to_array()])
+        let normal = if f.sheet.is_some() { Vec3::ZERO } else { m.normal };
+        ImageRaw([m.right.extend(tu).to_array(), m.up.extend(tv).to_array(), normal.extend(ou).to_array(), bend.extend(ov).to_array()])
     }
 }
 
@@ -802,13 +805,15 @@ impl Renderer {
             })
         };
         // Each mesh once: the built-in shapes first, then in the order they appear.
-        let mut first: HashMap<*const TriMesh, usize> = HashMap::new();
+        let mut first: HashMap<*const TriMesh, (Shape, usize, usize, &TriMesh)> = HashMap::new();
         for (i, d) in scene.draws.iter().enumerate() {
-            first.entry(Arc::as_ptr(&d.mesh)).or_insert(i);
+            for (k, m) in std::iter::once(&d.mesh).chain(d.faces.iter().filter_map(|f| f.sheet.as_ref())).enumerate() {
+                first.entry(Arc::as_ptr(m)).or_insert((d.shape, i, k, m));
+            }
         }
-        let mut order: Vec<usize> = first.into_values().collect();
-        order.sort_unstable_by_key(|i| (scene.draws[*i].shape, *i));
-        let meshes: Vec<&TriMesh> = order.iter().map(|i| &*scene.draws[*i].mesh).collect();
+        let mut order: Vec<_> = first.into_values().collect();
+        order.sort_unstable_by_key(|(shape, i, k, _)| (*shape, *i, *k));
+        let meshes: Vec<&TriMesh> = order.iter().map(|m| m.3).collect();
         let index: HashMap<*const TriMesh, usize> = meshes.iter().enumerate().map(|(k, m)| (*m as *const TriMesh, k)).collect();
         let (mut opaque, mut faces, mut transparent) = ([vec![], vec![]], vec![], vec![]);
         for d in &scene.draws {
@@ -833,6 +838,7 @@ impl Renderer {
             let on_faces = d.faces.iter().enumerate().map(|(layer, f)| {
                 let [r, g, b] = tint(f.color);
                 let part = InstanceRaw { color: [r, g, b, 1.0 - f.transparency], ..part };
+                let mesh = f.sheet.as_ref().map_or(mesh, |s| index[&Arc::as_ptr(s)]);
                 (layer, Item { how: How::Face(image(&f.picture), f.tiles.is_some()), mesh, casts: false, part, image: ImageRaw::face(f) })
             });
             if d.transparency > 0.0 {
