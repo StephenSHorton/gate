@@ -78,6 +78,9 @@ pub fn sniff(bytes: &[u8]) -> Option<Format> {
 
 /// The most a file may unpack to.
 const UNPACKED: usize = 2 << 30;
+/// The most the paths of a file's instances may come to: a scene holds them, and a chain of
+/// parents, or one long name, can make them grow far past the file.
+const PATHS: usize = 256 << 20;
 
 /// Decodes a file's bytes.
 pub fn load_bytes(bytes: &[u8]) -> Result<Loaded, LoadError> {
@@ -89,21 +92,45 @@ pub fn load_bytes_within(bytes: &[u8], most: usize) -> Result<Loaded, LoadError>
     let format = sniff(bytes).ok_or_else(|| {
         LoadError("not a Roblox model or place file (no `<roblox!` or `<roblox` header); open a .rbxm, .rbxmx, .rbxl or .rbxlx".into())
     })?;
-    let (dom, warnings) = collect_warnings(|| match format {
+    let read = || match format {
         Format::Binary => crate::counts::check(bytes, most).and_then(|_| crate::filemesh::guarded(|| rbx_binary::from_reader(bytes).map_err(|e| e.to_string()))),
         Format::Xml => {
             // Keep properties newer than rbx_xml's database rather than dropping them silently.
             let opts = rbx_xml::DecodeOptions::new().property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
-            rbx_xml::from_reader(bytes, opts).map_err(|e| e.to_string())
+            crate::counts::check_xml(bytes).and_then(|_| crate::filemesh::guarded(|| rbx_xml::from_reader(bytes, opts).map_err(|e| e.to_string())))
         }
-    });
+    };
+    let (dom, warnings) = match format {
+        Format::Binary => collect_warnings(read),
+        // Its decoder calls itself for each level of the tree: a thread of its own, with room
+        // for the deepest `check_xml` lets by.
+        Format::Xml => std::thread::scope(|s| {
+            let run = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, || collect_warnings(read));
+            run.ok().and_then(|t| t.join().ok()).unwrap_or_else(|| (Err("the reader failed on it".into()), vec![]))
+        }),
+    };
     let what = match format {
         Format::Binary => "binary",
         Format::Xml => "XML",
     };
+    let dom = dom.and_then(|d| if paths_fit(&d, PATHS) { Ok(d) } else { Err("its instances are nested too deep, or their names are too long".into()) });
     let dom = dom.map_err(|e| LoadError(format!("can't decode this {what} file: {e}; check it opens in Studio")))?;
     let kind = kind_of(&dom);
     Ok(Loaded { dom, format, kind, warnings })
+}
+
+/// Whether the dot paths of all instances come to at most `most` bytes.
+fn paths_fit(dom: &WeakDom, most: usize) -> bool {
+    let (mut left, mut stack) = (most, vec![(dom.root(), 0)]);
+    while let Some((inst, length)) = stack.pop() {
+        for c in inst.children().iter().filter_map(|r| dom.get_by_ref(*r)) {
+            let length = length + 1 + c.name.len();
+            let Some(rest) = left.checked_sub(length) else { return false };
+            left = rest;
+            stack.push((c, length));
+        }
+    }
+    true
 }
 
 /// Place when any root is a service (by the reflection database's `Service` tag).
@@ -248,6 +275,21 @@ mod tests {
             }
         }
         assert!(load_bytes_within(&good, 100).err().unwrap().0.contains("unpacks to more"));
+    }
+
+    /// A chain of parents whose paths would come to gigabytes.
+    #[test]
+    fn load_refuses_paths_that_outgrow_the_file() {
+        let chain = |n: usize| {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let top = dom.insert(dom.root_ref(), InstanceBuilder::new("Folder"));
+            (0..n).fold(top, |at, _| dom.insert(at, InstanceBuilder::new("Folder")));
+            let mut out = vec![];
+            rbx_binary::to_writer(&mut out, &dom, &[top]).unwrap();
+            out
+        };
+        assert!(load_bytes(&chain(2000)).is_ok());
+        assert!(load_bytes(&chain(20_000)).err().unwrap().0.contains("nested too deep"));
     }
 
     #[test]

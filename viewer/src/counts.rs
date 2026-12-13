@@ -1,15 +1,29 @@
-//! Checks the counts in a binary model file before `rbx_binary` sees it. The decoder reserves
-//! memory by them as it meets them, and a reserve that fails ends the program: no handler can
-//! catch it. So a first pass walks every chunk and compares each count with the bytes after it.
+//! Checks the counts in a model file before its decoder sees it. The decoders reserve memory
+//! by them as they meet them, and a reserve that fails ends the program: no handler can catch
+//! it. So a first pass compares each count with the bytes after it: every chunk of a binary
+//! file ([`check`]), and in an XML one ([`check_xml`]) the attributes, its only counts, and how
+//! deep it nests, as its decoder calls itself for each level.
 //! Values are the decoder's business; what it only skips or refuses passes here.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Read;
+
+use base64::engine::{general_purpose::GeneralPurposeConfig, DecodePaddingMode, GeneralPurpose};
+use base64::Engine;
+use xml::reader::{ParserConfig, XmlEvent};
 
 const SHORT: &str = "it names more than it holds";
 const TOO_MUCH: &str = "it unpacks to more than gate reads";
 /// What one instance costs in memory, about. A file may hold `most` / this of them.
 const AN_INSTANCE: usize = 1024;
+/// What a file of any size may unpack to, and how much more for each of its bytes: far over
+/// what real ones do, and no small file can ask for gigabytes.
+const ANY_FILE: usize = 64 << 20;
+const PER_BYTE: usize = 256;
+/// How deep the elements of an XML file may nest. Its decoder takes a stack frame a level
+/// (`load.rs` gives it the room).
+const DEEPEST: usize = 2000;
 
 struct Walk<'a>(&'a [u8]);
 
@@ -32,9 +46,45 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// Passes when the file holds what its counts say and unpacks to at most `most` bytes.
+/// Passes when the binary file holds what its counts say and unpacks to at most `most` bytes.
 pub fn check(bytes: &[u8], most: usize) -> Result<(), String> {
-    Ok(check_file(bytes, most)?)
+    Ok(check_file(bytes, most.min(ANY_FILE + bytes.len().saturating_mul(PER_BYTE)))?)
+}
+
+/// Passes when the attributes in the XML file hold what their counts say, and it isn't nested
+/// deeper than its decoder can follow. Text that isn't XML is left to the decoder.
+pub fn check_xml(bytes: &[u8]) -> Result<(), String> {
+    const BASE64: GeneralPurpose =
+        GeneralPurpose::new(&base64::alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true).with_decode_padding_mode(DecodePaddingMode::Indifferent));
+    let mut depth = 0;
+    // The text of the attributes the reader is in.
+    let mut text: Option<String> = None;
+    for event in ParserConfig::new().ignore_comments(true).create_reader(bytes) {
+        match event {
+            Ok(XmlEvent::StartElement { attributes, .. }) => {
+                depth += 1;
+                if depth > DEEPEST {
+                    return Err("it is nested deeper than gate reads".into());
+                }
+                let named = attributes.iter().find(|a| a.name.local_name == "name");
+                text = named.filter(|a| holds_attributes(a.value.as_bytes())).map(|_| String::new());
+            }
+            Ok(XmlEvent::Characters(s) | XmlEvent::CData(s)) => {
+                if let Some(t) = &mut text {
+                    t.extend(s.chars().filter(|c| !c.is_whitespace()));
+                }
+            }
+            Ok(XmlEvent::EndElement { .. }) => {
+                depth -= 1;
+                if let Some(t) = text.take() {
+                    check_attributes(Walk(&BASE64.decode(t).map_err(|_| "its attributes are damaged")?))?;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 fn check_file(bytes: &[u8], most: usize) -> Result<(), &'static str> {
@@ -111,7 +161,13 @@ fn unpack(data: &[u8], len: usize) -> Result<Vec<u8>, &'static str> {
     if len / if zstd { 1 << 15 } else { 255 } > data.len() {
         return Err(SHORT);
     }
-    let out = if zstd { zstd::bulk::decompress(data, len).ok() } else { lz4_flex::block::decompress(data, len).ok() };
+    let out = if zstd {
+        // Grown as it comes: 32768 times the size of `data` is a lot to take on its word.
+        let mut out = vec![];
+        zstd::Decoder::new(data).and_then(|d| d.take(len as u64 + 1).read_to_end(&mut out)).ok().map(|_| out)
+    } else {
+        lz4_flex::block::decompress(data, len).ok()
+    };
     out.filter(|o| o.len() == len).ok_or("a chunk of it doesn't unpack")
 }
 
@@ -125,10 +181,17 @@ fn check_property(mut chunk: Walk, classes: &HashMap<usize, usize>) -> Result<()
         _ if name == b"Name" => (0..n).try_for_each(|_| chunk.list(1).map(|_| ())),
         0x01 => (0..n).try_for_each(|_| {
             let length = chunk.int()?;
-            check_attributes(Walk(chunk.take(length)?), name)
+            let value = Walk(chunk.take(length)?);
+            if holds_attributes(name) { check_attributes(value) } else { Ok(()) }
         }),
         0x15 => (0..n).try_for_each(|_| chunk.list(12).map(|_| ())),
         0x16 => (0..n).try_for_each(|_| chunk.list(20).map(|_| ())),
+        // Font: its family, weight and style, and the name of a cached file.
+        0x20 => (0..n).try_for_each(|_| {
+            chunk.list(1)?;
+            chunk.take(3)?;
+            chunk.list(1).map(|_| ())
+        }),
         // Content: a kind each, then the addresses, the objects and the external ones.
         0x22 => {
             chunk.take(4 * n)?;
@@ -142,12 +205,14 @@ fn check_property(mut chunk: Walk, classes: &HashMap<usize, usize>) -> Result<()
     }
 }
 
+/// The properties the decoders read as attributes: an instance's, and a `StyleRule`'s.
+fn holds_attributes(name: &[u8]) -> bool {
+    matches!(name, b"AttributesSerialize" | b"Attributes" | b"PropertiesSerialize" | b"Properties")
+}
+
 /// The attributes of one instance. A value cut short is left to the decoder, which keeps such
 /// attributes as bytes; a count that asks for more than there is is refused.
-fn check_attributes(mut b: Walk, name: &[u8]) -> Result<(), &'static str> {
-    if name != b"AttributesSerialize" && name != b"Attributes" {
-        return Ok(());
-    }
+fn check_attributes(mut b: Walk) -> Result<(), &'static str> {
     let Ok(n) = b.int() else { return Ok(()) };
     for _ in 0..n {
         if b.0.len() < 4 {
@@ -242,6 +307,9 @@ mod tests {
             prop(b"Source", 1, &[&HUGE]),
             prop(b"Size", 0x15, &[&HUGE]),
             prop(b"Color", 0x16, &[&HUGE]),
+            prop(b"FontFace", 0x20, &[&HUGE]),
+            prop(b"FontFace", 0x20, &[&ZERO, &[0; 3], &HUGE]),
+            prop(b"PropertiesSerialize", 1, &[&blob(&[&ONE, &HUGE])]),
             prop(b"MeshContent", 0x22, &[&ZERO, &ONE, &HUGE]),
             prop(b"MeshContent", 0x22, &[&ZERO, &ZERO, &HUGE]),
             prop(b"MeshContent", 0x22, &[&ZERO, &ZERO, &ZERO, &HUGE]),
@@ -258,6 +326,66 @@ mod tests {
         assert_eq!(check(&file(1, 2, &[inst(b"Part")]), MOST).unwrap_err(), SHORT);
         assert_eq!(check(&file(1, 1, &[inst(b"Part")]), 100).unwrap_err(), TOO_MUCH);
         assert_eq!(unpack(&[0x1f, 0, 1, 0], 1 << 20).unwrap_err(), SHORT);
+    }
+
+    /// Every property the decoders read as attributes is one `holds_attributes` knows.
+    #[test]
+    fn counts_know_every_attribute_property() {
+        use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
+        let mut n = 0;
+        for c in rbx_reflection_database::get().unwrap().classes.values() {
+            for p in c.properties.values().filter(|p| matches!(p.data_type, DataType::Value(rbx_dom_weak::types::VariantType::Attributes))) {
+                n += 1;
+                assert!(holds_attributes(p.name.as_bytes()), "{}.{}", c.name, p.name);
+                if let PropertyKind::Canonical { serialization: PropertySerialization::SerializesAs(s) } = &p.kind {
+                    assert!(holds_attributes(s.as_bytes()), "{}.{s}", c.name);
+                }
+            }
+        }
+        assert!(n > 0);
+    }
+
+    /// The same counts in an XML file, however its text is written, and its nesting.
+    #[test]
+    fn counts_in_an_xml_file_are_checked() {
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let xml = |name: &str, text: &str| {
+            format!(r#"<roblox version="4"><Item class="Folder" referent="a"><Properties><BinaryString name="{name}">{text}</BinaryString></Properties></Item></roblox>"#)
+        };
+        let huge = b64(&bytes(&[&ONE, &HUGE]));
+        let split = format!("{}\n <!-- x -->{}<![CDATA[{}]]>", &huge[..3], &huge[3..5], &huge[5..]);
+        for name in ["AttributesSerialize", "Attributes", "PropertiesSerialize", "&#65;ttributes"] {
+            for text in [&huge, huge.trim_end_matches('='), &split] {
+                assert_eq!(check_xml(xml(name, text).as_bytes()), Err(SHORT.into()), "{name} {text}");
+                assert!(crate::load::load_bytes(xml(name, text).as_bytes()).is_err());
+            }
+        }
+        let good = b64(&bytes(&[&ONE, &ONE, b"a", &[3, 1]]));
+        assert_eq!(check_xml(xml("AttributesSerialize", &good).as_bytes()), Ok(()));
+        assert_eq!(check_xml(xml("Other", &huge).as_bytes()), Ok(()), "only attributes have counts");
+        let nested = |n: usize| format!(r#"<roblox version="4">{}{}</roblox>"#, r#"<Item class="Folder" referent="a">"#.repeat(n), "</Item>".repeat(n));
+        assert!(check_xml(nested(DEEPEST).as_bytes()).unwrap_err().contains("deeper"));
+        assert!(crate::load::load_bytes(nested(DEEPEST - 1).as_bytes()).is_ok(), "the deepest one allowed fits the stack");
+        (0..60).for_each(|n| drop(check_xml(&xml("Attributes", &good).as_bytes()[..n])));
+    }
+
+    /// A small file can't unpack to the most any file may, and one that lies about its size
+    /// isn't given it.
+    #[test]
+    fn counts_bound_what_a_small_file_unpacks_to() {
+        let zeros = zstd::bulk::compress(&vec![0; 80 << 20], 0).unwrap();
+        assert!(zeros.len() < 8192);
+        let file = |len: u32| {
+            let mut b = file(0, 0, &[]);
+            b.extend_from_slice(b"XXXX");
+            b.extend([zeros.len() as u32, len, 0].iter().flat_map(|v| v.to_le_bytes()));
+            b.extend_from_slice(&zeros);
+            b
+        };
+        assert_eq!(check(&file(80 << 20), usize::MAX).unwrap_err(), TOO_MUCH);
+        assert!(check(&file(40 << 20), usize::MAX).unwrap_err().contains("unpack"));
+        assert!(unpack(&zeros, (80 << 20) + 1).unwrap_err().contains("unpack"));
+        assert_eq!(unpack(&zeros, 80 << 20).unwrap().len(), 80 << 20);
     }
 
     /// What the decoder's own writer makes passes, whatever it holds, whole; cut short it never panics.
@@ -283,6 +411,8 @@ mod tests {
             .collect();
         dom.get_by_ref_mut(refs[0]).unwrap().properties.insert("Color".into(), colors.into());
         dom.get_by_ref_mut(refs[1]).unwrap().properties.insert("MeshContent".into(), Content::from_uri("rbxassetid://1").into());
+        let label = dom.insert(root, InstanceBuilder::new("TextLabel").with_property("FontFace", rbx_dom_weak::types::Font::new("rbxasset://fonts/families/Arial.json", Default::default(), Default::default())));
+        let refs: Vec<_> = refs.into_iter().chain([label]).collect();
         for how in [rbx_binary::CompressionType::Lz4, rbx_binary::CompressionType::Zstd, rbx_binary::CompressionType::None] {
             let mut out = vec![];
             rbx_binary::Serializer::new().compression_type(how).serialize(&mut out, &dom, &refs).unwrap();
