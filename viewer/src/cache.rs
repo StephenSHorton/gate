@@ -203,7 +203,7 @@ fn refused(e: &Entry) -> Option<Missing> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub fn temp(name: &str) -> PathBuf {

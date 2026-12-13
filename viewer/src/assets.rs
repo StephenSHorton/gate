@@ -299,8 +299,18 @@ impl Library {
         if let Some(p) = i.data.get(&id) {
             return Ok(p.clone());
         }
+        // The colours were made smaller as light; numbers are averaged as they are, so a big map
+        // is read again. Where its bytes are gone, the colours' sizes have to do.
+        let at = i.images_of.get(&id).copied().unwrap_or(id);
         let l = &seen.levels[0];
-        let p = Arc::new(Picture::new(l.width, l.height, l.rgba.clone(), l.width.max(l.height), true).ok_or(Missing::Unreadable)?);
+        let again = match (l.width.max(l.height), &self.shelf) {
+            (KEEP_SIDE | SMALL_SIDE, Shelf::Cache(c)) => c.get(at).ok().and_then(|b| Picture::read(&b, l.width.max(l.height), true).ok()),
+            _ => None,
+        };
+        let p = match again {
+            Some(p) => Arc::new(p),
+            None => Arc::new(Picture::new(l.width, l.height, l.rgba.clone(), l.width.max(l.height), true).ok_or(Missing::Unreadable)?),
+        };
         i.room[1] = i.room[1].saturating_sub(p.bytes());
         i.data.insert(id, p.clone());
         Ok(p)
@@ -428,6 +438,24 @@ pub(crate) mod tests {
         let off = Library::off();
         assert_eq!(off.picture(1), Err(Missing::NotCached));
         assert!(off.wanted().is_empty(), "nothing is fetched with --assets off");
+    }
+
+    /// A normal map larger than is kept: its numbers are averaged as numbers, not as light.
+    #[test]
+    fn assets_big_data_maps_are_made_smaller_as_numbers() {
+        let d = crate::cache::tests::temp("data-map");
+        let cache = Cache::new(d.clone());
+        // Columns of 0 and 255: as numbers they average to 128, as light to 188.
+        let side = 2 * KEEP_SIDE as u32;
+        let px: Vec<u8> = (0..side * side).flat_map(|i| if i % 2 == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }).collect();
+        cache.store(5, &crate::render::encode_png(&px, side, side), Default::default()).unwrap();
+        let l = Library::cached(cache);
+        let (colours, numbers) = (l.picture(5).unwrap(), l.data(5).unwrap());
+        assert_eq!((colours.levels[0].width, numbers.levels[0].width), (KEEP_SIDE, KEEP_SIDE));
+        assert_eq!(colours.levels[0].rgba[0], 188);
+        assert!(numbers.levels[0].rgba[0].abs_diff(128) <= 1, "{}", numbers.levels[0].rgba[0]);
+        assert!(numbers.data && Arc::ptr_eq(&numbers, &l.data(5).unwrap()));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
