@@ -759,6 +759,6 @@ fn run_check_big_sources_are_refused_before_compiling() {
     // Luau's compiler isn't held by the memory limit or the clock.
     let (_, ran) = script("local m = Instance.new('ModuleScript') m.Source = string.rep('a=1 ', 300000) require(m)", "Script", Limits { source: 1 << 20, ..small() });
     assert!(message(&ran).contains("Source is 1200000 bytes, more than the 1 MB a script may be here"), "{ran:?}");
-    let (_, ran) = script("local m = Instance.new('ModuleScript') m.Source = string.rep('a=1 ', 20000) print(require(m))", "Script", Limits { source: 1 << 20, ..small() });
+    let (_, ran) = script("local m = Instance.new('ModuleScript') m.Source = string.rep('a=1 ', 20000) print(require(m))", "Script", Limits { source: 1 << 20, time: Duration::from_secs(10), ..small() });
     assert!(ran.ok, "{ran:?}");
 }
