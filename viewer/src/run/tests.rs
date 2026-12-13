@@ -586,3 +586,66 @@ fn run_project_mount_skips_ignored_files() {
     assert_eq!(find_path(&l.dom, "ReplicatedStorage.TS.gym.Gen").len(), 1);
     assert!(find_path(&l.dom, "ReplicatedStorage.TS.gym.Gen.spec").is_empty());
 }
+
+#[test]
+fn run_project_walk_stops_at_its_limit() {
+    // A `$path` that names a big folder (here, above the project) is looked through only so far.
+    let s = scratch("walk");
+    write(&s.0.join("p/default.project.json"), r#"{"name": "t", "tree": {"$className": "DataModel", "ReplicatedStorage": {"Up": {"$path": ".."}}}}"#);
+    for i in 0..(super::outside::ENTRIES + 20) {
+        std::fs::create_dir_all(s.0.join(format!("d{i}/e"))).unwrap();
+    }
+    let outside = Outside::find(&s.0.join("p/u.rbxm"));
+    assert!(outside.project.is_some());
+    let mut l = unit_file();
+    let mut notes = vec![];
+    outside.mount(&mut l.dom, &mut notes);
+    assert!(notes.iter().any(|n| n.contains("the rest weren't read")), "{notes:?}");
+    assert!(l.dom.descendants().count() < super::outside::ENTRIES + 10, "{}", l.dom.descendants().count());
+}
+
+#[test]
+fn run_check_pivot_to_a_model_holding_a_moved_model() {
+    // A model with a pivot of its own, inside one moved (also how a generator's output moves):
+    // the outer pivot is the part's centre, so both end at 5.
+    let (_, ran) = ok("local o = Instance.new('Model', workspace) local m = Instance.new('Model', o) local p = Instance.new('Part', m)\nm:PivotTo(CFrame.new(1, 0, 0)) o:PivotTo(CFrame.new(5, 0, 0)) print(p.Position, m:GetPivot().Position)");
+    assert!(printed(&ran).contains("print: 5, 0, 0 5, 0, 0"), "{:?}", ran.notes);
+}
+
+#[test]
+fn run_check_get_service_on_another_instance_is_a_plain_error() {
+    let (_, ran) = script("workspace:GetService('Lighting')", "Script", small());
+    assert!(message(&ran).contains("GetService is not a valid member of Workspace"), "{ran:?}");
+}
+
+#[test]
+fn run_check_errors_are_short_and_have_no_traceback() {
+    let (_, ran) = script("error(string.rep('x', 1000000))", "Script", small());
+    let e = ran.error.unwrap();
+    assert!(e.message.len() < 2000 && e.message.ends_with("..."), "{}", e.message.len());
+    assert_eq!((e.script.as_deref(), e.line), (Some("M.S"), Some(1)));
+    let (_, ran) = script("require(script)", "Script", small());
+    assert!(!message(&ran).contains("traceback") && message(&ran).contains("require wants a ModuleScript"), "{}", message(&ran));
+}
+
+#[test]
+fn run_check_enum_numbers_must_be_items() {
+    let (_, ran) = ok("local p = Instance.new('Part') p.Material = 512 print(p.Material) print(pcall(function() p.Material = 1e300 end)) print(pcall(function() p.Material = 3 end))");
+    let out = printed(&ran);
+    assert!(out.contains("print: Enum.Material.Wood"), "{out}");
+    assert_eq!(out.matches("print: false").count(), 2, "{out}");
+}
+
+#[test]
+fn run_check_big_sequences_read_from_the_file_are_charged() {
+    // A file's own sequence is copied out of Luau's memory on each read.
+    let keypoints: Vec<_> = (0..100_000).map(|i| rbx_dom_weak::types::NumberSequenceKeypoint::new(i as f32 / 100_000.0, 1.0, 0.0)).collect();
+    let file = || {
+        let mut l = script_file("local e = script.Parent.E local t = {} for i = 1, 100000 do t[i] = e.Size end", "Script");
+        let m = l.dom.root().children()[0];
+        l.dom.insert(m, InstanceBuilder::new("ParticleEmitter").with_name("E").with_property("Size", rbx_dom_weak::types::NumberSequence { keypoints: keypoints.clone() }));
+        l
+    };
+    let (_, ran) = run(file(), "M.S", &Outside::default(), &small(), &|| Ok(file())).unwrap();
+    assert!(message(&ran).contains("names, text and values came to more than"), "{ran:?}");
+}

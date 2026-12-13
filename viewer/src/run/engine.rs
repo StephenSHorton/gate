@@ -290,6 +290,8 @@ pub fn locate(e: &LuaError, names: &[String], limits: &Limits) -> Failed {
     if let LuaError::SyntaxError { message: s, .. } = inner {
         message = s.clone();
     }
+    // Cut before the copies below: a script chooses its message.
+    message = cut(&message, MESSAGE * 8);
     // The innermost place one of our scripts is named, in the message or the traceback.
     let all = format!("{message}\n{e}");
     let mut at: Option<(String, u32)> = None;
@@ -312,6 +314,26 @@ pub fn locate(e: &LuaError, names: &[String], limits: &Limits) -> Failed {
     for (id, n) in names.iter().enumerate() {
         message = message.replace(&mark(id), n);
     }
-    let message = message.replace('\u{1}', "");
+    let message = trim(&message.replace('\u{1}', ""));
     Failed { message, script: at.as_ref().map(|a| a.0.clone()), line: at.map(|a| a.1) }
+}
+
+/// The most of an error's message kept: a script chooses it.
+const MESSAGE: usize = 1000;
+
+/// A message without Luau's traceback, cut short.
+fn trim(m: &str) -> String {
+    let m = m.split("\nstack traceback:").next().unwrap_or(m).trim_end();
+    cut(m, MESSAGE)
+}
+
+fn cut(m: &str, most: usize) -> String {
+    if m.len() <= most {
+        return m.to_string();
+    }
+    let mut end = most;
+    while !m.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &m[..end])
 }

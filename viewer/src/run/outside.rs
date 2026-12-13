@@ -31,6 +31,9 @@ const DEEPEST: usize = 64;
 const MODEL: usize = 64 << 20;
 /// The most references read.
 const REFS: usize = 100_000;
+/// The most files and folders looked at, read or not: a `$path` can name a big folder. Small
+/// in tests, so one can reach it.
+pub(crate) const ENTRIES: usize = if cfg!(test) { 200 } else { 100_000 };
 
 /// One line of a `refs.json`.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -101,7 +104,7 @@ impl Outside {
         let mut made = vec![];
         if let Some((file, v)) = &self.project {
             let base = file.parent().unwrap_or(Path::new(".")).to_path_buf();
-            let mut m = Mount { dom, base: base.clone(), ignore: globs(v), files: 0, bytes: 0, made: &mut made, fresh: Default::default(), notes };
+            let mut m = Mount { dom, base: base.clone(), ignore: globs(v), files: 0, bytes: 0, seen: 0, made: &mut made, fresh: Default::default(), notes };
             if let Some(tree) = v.get("tree") {
                 let root = m.dom.root_ref();
                 m.merge(root, tree, &base, 0);
@@ -132,12 +135,15 @@ impl Outside {
             })
             .collect();
         let mut missing = vec![];
+        // Each target is looked for once: many references share one.
+        let mut found: HashMap<&str, Option<Ref>> = HashMap::new();
         for l in &self.links {
             let Some(at) = ids.get(&l.instance) else { continue };
-            match super::find_path(dom, &l.target).first() {
+            let target = *found.entry(l.target.as_str()).or_insert_with(|| super::find_path(dom, &l.target).first().copied());
+            match target {
                 Some(t) => {
                     if let Some(i) = dom.get_by_ref_mut(*at) {
-                        i.properties.insert(l.property.as_str().into(), Variant::Ref(*t));
+                        i.properties.insert(l.property.as_str().into(), Variant::Ref(t));
                     }
                 }
                 None => missing.push(l.target.clone()),
@@ -161,6 +167,8 @@ struct Mount<'a> {
     ignore: Vec<String>,
     files: usize,
     bytes: u64,
+    /// Files and folders looked at.
+    seen: usize,
     made: &'a mut Vec<Ref>,
     fresh: std::collections::HashSet<Ref>,
     notes: &'a mut Vec<String>,
@@ -222,6 +230,15 @@ impl Mount<'_> {
         }
         let rel = pathdiff(p, &self.base);
         self.ignore.iter().any(|g| glob(g.as_bytes(), rel.as_bytes()))
+    }
+
+    /// One more file or folder looked at; false past [`ENTRIES`].
+    fn look(&mut self) -> bool {
+        self.seen += 1;
+        if self.seen == ENTRIES + 1 {
+            self.notes.push(format!("the project names more than {ENTRIES} files and folders: the rest weren't read"));
+        }
+        self.seen <= ENTRIES
     }
 
     fn room(&mut self, len: u64) -> bool {
@@ -300,7 +317,7 @@ impl Mount<'_> {
 
     /// A file or folder on disk, as an instance named `name` under `at`.
     fn fs(&mut self, at: Ref, p: &Path, name: &str, class: Option<&str>, depth: usize) -> Option<Ref> {
-        if depth > DEEPEST || self.ignored(p) {
+        if depth > DEEPEST || !self.look() || self.ignored(p) {
             return None;
         }
         let meta = std::fs::metadata(p).ok()?;
@@ -317,6 +334,9 @@ impl Mount<'_> {
                 None => self.dom.insert(at, InstanceBuilder::new(class.filter(|c| rbx_reflection_database::get().ok().is_some_and(|d| d.classes.contains_key(c))).unwrap_or("Folder")).with_name(name)),
             };
             for e in entries {
+                if self.seen > ENTRIES {
+                    break;
+                }
                 let n = file_name(&e);
                 if n.starts_with("init.") || n.ends_with(".meta.json") || n.ends_with(".project.json") {
                     continue;
@@ -338,7 +358,7 @@ impl Mount<'_> {
     }
 
     fn file(&mut self, at: Ref, p: &Path, n: &str) -> Option<Ref> {
-        if self.ignored(p) {
+        if !self.look() || self.ignored(p) {
             return None;
         }
         if let Some((suffix, class)) = SCRIPTS.iter().find(|(s, _)| n.ends_with(s)) {

@@ -352,6 +352,7 @@ pub fn weight(v: &Variant) -> usize {
         Variant::Tags(t) => t.iter().map(|s| s.len() + 8).sum(),
         Variant::NumberSequence(s) => s.keypoints.len() * 12,
         Variant::ColorSequence(s) => s.keypoints.len() * 16,
+        Variant::Font(f) => f.family.len() + f.cached_face_id.as_ref().map_or(0, String::len),
         _ => 0,
     }
 }
@@ -435,7 +436,14 @@ pub fn to_lua(lua: &Lua, v: &Variant, ty: Option<&str>) -> LuaResult<LuaValue> {
                 LuaNil
             }
         }
-        o => Opaque(o.clone()).into_lua(lua)?,
+        o => {
+            // A copy outside Luau's memory: what it holds on the heap is charged.
+            let heap = weight(o) - 32;
+            if heap > 0 {
+                world(lua).borrow_mut().charge(heap)?;
+            }
+            Opaque(o.clone()).into_lua(lua)?
+        }
     })
 }
 
@@ -457,7 +465,8 @@ fn from_lua(v: LuaValue, ty: Option<&DataType>, store: Option<VT>, room: usize) 
         let n = match &v {
             LuaValue::UserData(u) => u.borrow::<EnumItem>().ok().filter(|i| i.ty == *e).map(|i| i.value),
             LuaValue::String(s) => db().enums.get(*e).and_then(|d| d.items.get(s.to_string_lossy().as_str()).copied()),
-            o => num(o).map(|n| n as u32),
+            // A number only when it is one of the enum's items, as in Roblox.
+            o => num(o).filter(|n| n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(n)).map(|n| n as u32).filter(|n| db().enums.get(*e).is_some_and(|d| d.items.values().any(|v| v == n))),
         };
         return match n {
             Some(n) => Ok(Variant::Enum(t::Enum::from_u32(n))),
@@ -615,8 +624,12 @@ pub fn move_all(w: &W, r: Ref, by: &CFrame, clock: Clock) -> LuaResult<()> {
         if is_a(&class, "BasePart") {
             let c = cframe(w, d, &class);
             write(w, d, "CFrame", Variant::CFrame(by.mul(&c).to_dom()))?;
-        } else if let Some(Variant::OptionalCFrame(Some(c))) = w.borrow().dom.get_by_ref(d).and_then(|i| i.properties.get(&"WorldPivotData".into()).cloned()) {
-            write(w, d, "WorldPivotData", Variant::OptionalCFrame(Some(by.mul(&CFrame::from_dom(&c)).to_dom())))?;
+        } else {
+            // Read first: the borrow ends before the write.
+            let at = w.borrow().dom.get_by_ref(d).and_then(|i| i.properties.get(&"WorldPivotData".into()).cloned());
+            if let Some(Variant::OptionalCFrame(Some(c))) = at {
+                write(w, d, "WorldPivotData", Variant::OptionalCFrame(Some(by.mul(&CFrame::from_dom(&c)).to_dom())))?;
+            }
         }
     }
     Ok(())
@@ -1137,8 +1150,9 @@ impl LuaUserData for Inst {
         for n in ["GetService", "FindService"] {
             m.add_method(n, move |lua, i, s: String| {
                 let w = world(lua);
-                if w.borrow().class(i.0)? != "DataModel" {
-                    return not_member(lua, n, &w.borrow().class(i.0)?);
+                let class = w.borrow().class(i.0)?;
+                if class != "DataModel" {
+                    return not_member(lua, n, &class);
                 }
                 if !is_service(&s) {
                     return err(format!("'{s}' is not a valid Service name"));
