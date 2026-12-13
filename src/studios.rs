@@ -1055,9 +1055,12 @@ impl Studios {
             // a retry keeps the boot timeout it follows in `lastKill`
             inner.last_kill.remove(id);
         }
+        // a folder is named only where this serve has gate's own one (none on a Mac or with a
+        // stand-in Studio)
         let again = match (start.no, mute) {
             (1, _) => String::new(),
             (n, _) if start.hear => format!(" again (boot retry, start {n}, --sound)"),
+            (n, _) if self.cfg.studio_root.is_none() => format!(" again (boot retry, start {n})"),
             (n, true) => format!(" again (boot retry, start {n}, from gate's own Studio folder, muted)"),
             (n, false) => format!(" again (boot retry, start {n}, from Studio's normal folder, not muted)"),
         };
@@ -1615,6 +1618,7 @@ impl Studios {
                 let (code, v) = self.launch(&mut inner, &entry, Some(first), Start { hear, normal, no: next_no, muted_before: muted });
                 if code == 200 {
                     let said = match v["sound"].as_str() {
+                        _ if self.cfg.studio_root.is_none() => "",
                         Some("pending") | Some("muted") => ", from gate's own Studio folder, muted",
                         Some("notMuted") => ", from Studio's normal folder, not muted",
                         Some("on") => ", from Studio's normal folder with --sound",

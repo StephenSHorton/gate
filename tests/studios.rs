@@ -947,7 +947,7 @@ fn a_boot_timeout_retries_the_boot_once() {
     // no own Studio folder in this serve: the one retry, said plainly which start it is
     for part in [
         "copy slow: boot timeout after 0.6 s (start 1); starting it once more (start 2)",
-        "copy slow: Studio starting again (boot retry, start 2, from Studio's normal folder, not muted)",
+        "copy slow: Studio starting again (boot retry, start 2)",
         "copy dead: boot timeout after 0.6 s (start 1); starting it once more (start 2)",
     ] {
         assert!(texts.iter().any(|t| t.contains(part)), "no event {part:?} in {texts:#?}");
