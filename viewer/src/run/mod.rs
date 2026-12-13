@@ -225,7 +225,7 @@ pub fn run_nth(mut loaded: Loaded, target: &str, nth: usize, outside: &Outside, 
     let found = find_path(&loaded.dom, target);
     let mut notes = vec![];
     let Some(&r) = found.get(nth) else {
-        let why = format!("nothing at {target} (a dot path from the file's root, as --info --json names them)");
+        let why = format!("nothing at {target} (a dot path from the file's root, as --focus and --select take them)");
         return Ok((loaded, Ran::failed(target, "", why, notes)));
     };
     if found.len() > 1 {
