@@ -182,6 +182,28 @@ fn the_cpu_cap_holds_a_busy_job_to_its_share() {
     assert_eq!(job.wait(Duration::from_secs(20).mul_f64(scale())), Some(0));
 }
 
+/// A running job takes a CPU weight and reads it back; a hard cap set later replaces it, and a
+/// weight set after that replaces the cap (an adopted copy from an older serve), each reading
+/// `None` while the other is on. `None` turns rate control off.
+#[test]
+#[cfg(windows)]
+fn a_cpu_weight_reads_back_and_a_hard_cap_replaces_it() {
+    let mut opts = options(fake_studio(), vec!["--sleep-ms".into(), "20000".into()]);
+    opts.process_memory_cap_mb = Some(256);
+    opts.cpu_cap_percent = None;
+    let job = runner::launch(&opts).expect("launch the fake Studio");
+    assert_eq!((job.cpu_weight().unwrap(), job.cpu_cap_percent().unwrap()), (None, None), "launched unrestricted");
+    job.set_cpu_weight(1).unwrap();
+    assert_eq!((job.cpu_weight().unwrap(), job.cpu_cap_percent().unwrap()), (Some(1), None));
+    job.set_cpu_cap(12).unwrap();
+    assert_eq!((job.cpu_weight().unwrap(), job.cpu_cap_percent().unwrap()), (None, Some(12)), "the hard cap replaced the weight");
+    job.set_cpu_limit(Some(runner::CpuLimit::Weight(3))).unwrap();
+    assert_eq!((job.cpu_weight().unwrap(), job.cpu_cap_percent().unwrap()), (Some(3), None), "a weight replaced the hard cap");
+    job.set_cpu_limit(None).unwrap();
+    assert_eq!((job.cpu_weight().unwrap(), job.cpu_cap_percent().unwrap()), (None, None), "rate control off");
+    job.kill().unwrap();
+}
+
 #[test]
 fn kill_process_only_touches_its_own_job() {
     let dir = scratch("killone");
@@ -295,6 +317,8 @@ fn a_handed_off_job_outlives_its_holder_and_is_adopted_whole() {
         assert_eq!(job.cpu_cap_percent().unwrap(), Some(7), "the CPU cap went across");
         job.set_cpu_cap(9).unwrap();
         assert_eq!(job.cpu_cap_percent().unwrap(), Some(9));
+        job.set_cpu_weight(2).unwrap();
+        assert_eq!((job.cpu_weight().unwrap(), job.cpu_cap_percent().unwrap()), (Some(2), None), "an adopted job takes a weight");
         assert_eq!(runner::priority_class(gc_pid).unwrap(), BELOW_NORMAL_PRIORITY);
     }
     // The Studio's own handle is gone: adopting twice fails.

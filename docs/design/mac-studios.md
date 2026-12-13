@@ -43,7 +43,7 @@ Run by Macbook Studio Lead: macOS 27.2, M5 Max, 128 GB, Studio 0.749.0.7491426. 
 | hidden desktop | windows can never reach the screen; "has a window here" proves a Studio is the person's (studios.rs:1091-1095 [R]) | nothing like it: hiding is a per-app state that the app may undo [S] (section 5) |
 | process handle | immune to pid reuse | pid plus start time (section 4) |
 | per-process memory cap | the kernel refuses the commit | poll and kill (section 6) |
-| hard CPU cap | 12% of the machine | none without root [S]: lower priority only |
+| CPU weight (hard cap opt-in) | lowest share while the CPU is busy | none without root [S]: lower priority only |
 | handle left inside the Studio | handover to the next serve | the holder simply lives on (section 3.3) |
 
 Two facts make the work smaller than it looks:
@@ -219,7 +219,7 @@ A way out to try in the spike only: when gate's Studio is activated, the holder 
 
 **Default budget.** Today's defaults want 12.5 GB free for a first Studio (4608 MB + 8192 MB, `Budget::default` in runner.rs [R]), so a 16 GB Mac would almost never start one. On macOS `Config::load` starts from the Mac's RAM instead: headroom = RAM / 8, kept between 2 and 8 GB; soft floor 3/4 and hard floor 1/2 of that; the rest as on Windows until M4 has numbers. A 16 GB Mac then needs 6.5 GB free. `~/.gate/budget.json` still overrides.
 
-**CPU:** nice 5 on Studio before it runs; children inherit it. `set_cpu_cap` returns `Ok` and does nothing (an `Err` would print at each connect, studios.rs `copy_began` [R]); `cpuCapPercent` reads null. macOS's background mode (`PRIO_DARWIN_BG`) is closer to a cap but also marks the process's network traffic as background [S], so it stays off unless M2 tries it and the plugin keeps up.
+**CPU:** nice 5 on Studio before it runs; children inherit it. `set_cpu_cap`, `set_cpu_weight` and `set_cpu_limit` return `Ok` and do nothing (an `Err` would print at each connect, studios.rs `copy_began` [R]); `cpuCapPercent` and `cpuWeight` read null. macOS's background mode (`PRIO_DARWIN_BG`) is closer to a cap but also marks the process's network traffic as background [S], so it stays off unless M2 tries it and the plugin keeps up.
 
 ## 7. The orphan sweep
 
@@ -424,7 +424,7 @@ The fake has no window and never registers as an app [I], so the showing test us
 
 ## 13. Docs, skill, release
 
-- **With the code:** CLAUDE.md "Copy Studios", docs/agents.md (the record folder, `shown`, null `cpuCapPercent`, the sweep's report), place-copies.md where it says the Mac has no Studio.
+- **With the code:** CLAUDE.md "Copy Studios", docs/agents.md (the record folder, `shown`, null `cpuCapPercent` and `cpuWeight`, the sweep's report), place-copies.md where it says the Mac has no Studio.
 - **Only after the live run (phase 3):** README's Windows-only notes, docs/agents.md's "Hidden Studios need Windows", and last of all skill/SKILL.md:362 ("a Mac has none" [R]). That line is what keeps leads from sending cards to the Mac.
 - **Release:** gate 1.3.0, protocol unchanged. `scripts/release-mac.sh` needs no change: the holder is inside `gate`. Install notes: hand over first (`gate serve stop --handover`), and replace the binary by rename, since macOS may kill a running program whose file is overwritten [I].
 
@@ -479,7 +479,7 @@ In this order, each a commit that builds:
 | `processes`, `cpu_time` | the same, in `Ok`. `processes` is as of the holder's last look, up to 500 ms old; `cpu_time` leaves out processes that ended |
 | `memory` | each `(pid, bytes)` as `ProcessMemory` with both numbers = `bytes`, in `Ok` |
 | `process_memory(pid)` | `sys::footprint(pid)`, the same way |
-| `set_cpu_cap`, `cpu_cap_percent` | `Ok(())`, `Ok(None)` |
+| `set_cpu_cap`, `set_cpu_weight`, `set_cpu_limit`, `cpu_cap_percent`, `cpu_weight` | `Ok(())`, `Ok(None)` |
 | `hand_off` | `job.hand_off()`, then `Handoff { pid, created: job.created(), job_handle: 0, desktop }` |
 | `take_back(&Handoff)` | `job.take_back()` |
 | `ended_why(&job)` | `job.ended_why()` |
