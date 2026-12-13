@@ -420,6 +420,9 @@ fn the_watchdog_stops_an_adopted_copy_when_ram_runs_low() {
     let second = in_process(&home, budget, free.clone());
     let adopted = second.adopt_handover();
     assert_eq!(adopted.first().map(|a| &a["adopted"]), Some(&json!(true)), "{adopted:?}");
+    // this serve has no own Studio folder (a stand-in Studio): it mutes nothing and says so
+    let aw = second.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == "aw").unwrap().clone();
+    assert_eq!(aw["sound"], "notMuted", "{aw}");
     second.tick();
     assert!(!w.exited_within(Duration::from_millis(200)), "plenty of RAM: nothing happens");
     free.store(1024, Ordering::Relaxed);

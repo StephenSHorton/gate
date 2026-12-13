@@ -767,9 +767,14 @@ impl Studios {
                 warned_another: false,
                 hear: c.sound,
                 // The guard decides: a Studio an older serve started from the normal folder
-                // reads `notMuted` with that path.
-                mute: !c.sound,
-                sound: if c.sound { Sound::On } else { Sound::Pending },
+                // reads `notMuted` with that path. A serve with no own Studio folder runs no
+                // mute thread, so it says so rather than `pending` for ever.
+                mute: !c.sound && self.cfg.studio_root.is_some(),
+                sound: match (c.sound, self.cfg.studio_root.is_some()) {
+                    (true, _) => Sound::On,
+                    (false, true) => Sound::Pending,
+                    (false, false) => Sound::NotMuted(no_mute_here(&self.cfg)),
+                },
                 own_fallback: None,
                 from_own: false,
             };
