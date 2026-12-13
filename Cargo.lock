@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "gate-auth"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
