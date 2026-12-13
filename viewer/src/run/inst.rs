@@ -897,7 +897,15 @@ impl LuaUserData for Inst {
                 (Some(d), DataType::Value(_)) => Some(d.ty()),
                 _ => None,
             };
-            let v = from_lua(v, Some(ty), store, room).map_err(|e| LuaError::runtime(format!("{class}.{name}: {e}")))?;
+            let mut v = from_lua(v, Some(ty), store, room).map_err(|e| LuaError::runtime(format!("{class}.{name}: {e}")))?;
+            // Roblox holds a part's size to 0.001-2048 studs on each axis.
+            if let (Variant::Vector3(s), "Size") = (&mut v, stored) {
+                if is_a(&class, "BasePart") {
+                    for k in [&mut s.x, &mut s.y, &mut s.z] {
+                        *k = if k.is_nan() { 0.001 } else { k.clamp(0.001, 2048.0) };
+                    }
+                }
+            }
             if let Variant::Ref(r) = v {
                 if r.is_some() {
                     w.borrow().get(r)?;

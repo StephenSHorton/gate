@@ -649,3 +649,9 @@ fn run_check_big_sequences_read_from_the_file_are_charged() {
     let (_, ran) = run(file(), "M.S", &Outside::default(), &small(), &|| Ok(file())).unwrap();
     assert!(message(&ran).contains("names, text and values came to more than"), "{ran:?}");
 }
+
+#[test]
+fn run_check_part_sizes_are_held_as_roblox_holds_them() {
+    let (_, ran) = ok("local p = Instance.new('Part') p.Size = Vector3.new(-5, 1e30, 0/0) print(p.Size) local m = Instance.new('Model') print(pcall(function() m.Size = 1 end))");
+    assert!(printed(&ran).contains("print: 0.001, 2048, 0.001"), "{:?}", ran.notes);
+}
