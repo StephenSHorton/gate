@@ -545,16 +545,16 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     up("live");
     let (code, v) = begin(&r, 0, marker("live"), "live-again");
     assert_eq!(code, 200, "{v}");
-    assert_eq!(down("live"), json!({"id": "live", "stopped": true}));
+    assert_eq!(down("live"), json!({"id": "live", "stopped": true, "recoveryMoved": null}));
 
     // down with a paused plugin and with none: the same
     q.paused.store(true, Ordering::SeqCst);
-    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": true}));
+    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": true, "recoveryMoved": null}));
     assert_eq!(q.others.load(Ordering::SeqCst), 0);
     drop(q);
     up("quiet");
-    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": true}));
-    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": false}));
+    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": true, "recoveryMoved": null}));
+    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": false, "recoveryMoved": null}));
 
     // the event log (protocol 7): the Gate's and the copy supervisor's events in one sequence
     let ev = get(&r.base, "/gate/events?since=0");
