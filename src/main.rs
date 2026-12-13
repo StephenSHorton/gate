@@ -1609,7 +1609,6 @@ fn upload(files: Vec<PathBuf>, project: Option<PathBuf>, dir: Option<PathBuf>, a
     if files.is_empty() {
         finish_err(json_mode, 1, "name the files to upload: gate upload <file>... (then gate upload record <file> --asset-id <id> after the upload)");
     }
-    let given_project = project.clone();
     let project = project_or_default(project, json_mode);
     if !project.is_file() {
         finish_err(json_mode, 1, format!("project file {} doesn't exist: pass --project <file>", project.display()));
@@ -1649,8 +1648,9 @@ fn upload(files: Vec<PathBuf>, project: Option<PathBuf>, dir: Option<PathBuf>, a
             project.display()
         ));
     }
-    // absolute, so the record line works from whatever folder the agent runs it in
-    let project_arg = given_project.map(|p| format!(" --project {}", upload::shell_word(&absolute(&p).display().to_string()))).unwrap_or_default();
+    // always, and absolute: the record line works from whatever folder the agent runs it in,
+    // also when the project was found (./default.project.json, the worktree's copy)
+    let project_arg = format!(" --project {}", upload::shell_word(&absolute(&project).display().to_string()));
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for c in &checked {
@@ -1720,9 +1720,8 @@ fn upload_record(file: PathBuf, asset_id: u64, moderation: Option<String>, asset
     let ledger_path = upload::Ledger::path(&project);
     let mut ledger = upload::Ledger::load(&ledger_path).unwrap_or_else(|e| finish_err(json_mode, 1, e));
     let dir = project.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    // the original's name: a staged copy is `<hash12>-<name>`
-    let prefix = format!("{}-", &c.sha256[..12]);
-    let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| c.name.strip_prefix(&prefix).unwrap_or(&c.name).to_string());
+    // the original's name (`check` takes a staged copy's `<hash12>-` off)
+    let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| c.name.clone());
     let entry = upload::Entry {
         sha256: c.sha256.clone(),
         asset_id,

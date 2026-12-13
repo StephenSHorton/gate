@@ -221,6 +221,36 @@ fn a_relative_project_comes_out_absolute_in_the_record_line() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Found, not given (`./default.project.json`): the record line still names the project, as an
+/// absolute path. A file gate already staged, given again, is reused as it is (no second
+/// prefix) and recorded under its own name.
+#[test]
+fn a_found_project_is_named_and_a_staged_file_is_reused_as_it_is() {
+    let root = temp("staged-again");
+    let p = project(&root, Some(r#"{"user":5}"#));
+    std::fs::write(p.join("hen.png"), b"hen again").unwrap();
+    let (code, v, err) = run(&root, &p, &["upload", "hen.png", "--json"]);
+    assert_eq!(code, 0, "{v} {err}");
+    let line = v["files"][0]["record"].as_str().unwrap().to_string();
+    let proj = line.split(" --project ").nth(1).unwrap_or_else(|| panic!("no --project in {line}")).trim_matches('\'').to_string();
+    assert!(Path::new(&proj).is_absolute(), "{line}");
+    assert_eq!(std::fs::canonicalize(&proj).unwrap(), std::fs::canonicalize(p.join("default.project.json")).unwrap(), "{line}");
+    let staged = v["files"][0]["staged"].as_str().unwrap().to_string();
+    let (code, v, err) = run(&root, &p, &["upload", &staged, "--json"]);
+    assert_eq!(code, 0, "{v} {err}");
+    let f = &v["files"][0];
+    assert_eq!((f["staged"].as_str(), f["alreadyStaged"].as_bool()), (Some(staged.as_str()), Some(true)), "{f}");
+    let up: Vec<_> = std::fs::read_dir(root.join("up")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(up.len(), 1, "nothing staged twice: {up:?}");
+    let body: Value = serde_json::from_str(f["invoke"]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["request"]["displayName"], "hen", "{body}");
+    assert!(!f["record"].as_str().unwrap().contains("--name"), "{f}");
+    let (code, v, err) = run(&root, &root, &["upload", "record", &staged, "--asset-id", "8", "--project", &proj, "--json"]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["entry"]["name"], "hen.png", "{v}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn no_creator_warning_when_every_file_is_already_uploaded() {
     let root = temp("nowarn");
