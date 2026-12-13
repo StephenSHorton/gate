@@ -14,7 +14,7 @@ use mlua::prelude::*;
 use rbx_dom_weak::types::{Ref, Variant};
 
 use super::inst::{self, Notes, World, W};
-use super::types::{self, CFrame};
+use super::types::{self, num, CFrame};
 use super::{random, Clock, Limits};
 
 /// What to run.
@@ -173,6 +173,7 @@ pub fn vm(world: W, limits: &Limits, clock: Clock) -> LuaResult<Lua> {
     .set_name("=viewer")
     .set_mode(LuaChunkMode::Text)
     .call::<()>((clean, g.get::<LuaValue>("pcall")?, g.get::<LuaValue>("xpcall")?, lua.globals().get::<LuaTable>("table")?.get::<LuaValue>("pack")?, lua.globals().get::<LuaTable>("table")?.get::<LuaValue>("unpack")?))?;
+    plain_search(&lua, clock)?;
     let root = world.borrow().dom.root_ref();
     g.set("game", inst::wrap(&lua, root)?)?;
     let ws = {
@@ -183,6 +184,71 @@ pub fn vm(world: W, limits: &Limits, clock: Clock) -> LuaResult<Lua> {
     g.set("workspace", ws.clone())?;
     g.set("Workspace", ws)?;
     Ok(lua)
+}
+
+/// `string.find` without a pattern and `string.split` in linear time. Luau's own compare at
+/// every place in turn, inside one C call where the time limit can't stop them: a long string
+/// and a long needle ("aaa...", "aa...ab") would take hours. Same answers as Luau's.
+fn plain_search(lua: &Lua, clock: Clock) -> LuaResult<()> {
+    let string: LuaTable = lua.globals().get("string")?;
+    let (own_find, own_split) = (string.get::<LuaFunction>("find")?, string.get::<LuaFunction>("split")?);
+    // Luau's own takes anything else (a pattern, numbers for strings), with its own errors.
+    let find = lua.create_function(move |lua, a: LuaMultiValue| {
+        let plain = |v: Option<&LuaValue>| v.is_some_and(|v| !matches!(v, LuaNil | LuaValue::Boolean(false)));
+        let init = match a.get(2) {
+            None | Some(LuaNil) => Some(1),
+            Some(v) => num(v).filter(|n| n.fract() == 0.0 && n.abs() < 2f64.powi(31)).map(|n| n as i64),
+        };
+        let (Some(LuaValue::String(s)), Some(LuaValue::String(p)), Some(init)) = (a.front(), a.get(1), init) else {
+            return own_find.call::<LuaMultiValue>(a);
+        };
+        let (hay, pat) = (s.as_bytes(), p.as_bytes());
+        if !plain(a.get(3)) && pat.iter().any(|b| b"^$*+?.([%-".contains(b)) {
+            return own_find.call::<LuaMultiValue>(a);
+        }
+        let len = hay.len() as i64;
+        let init = if init < 0 { (init + len + 1).max(0) } else { init }.max(1);
+        if init > len + 1 {
+            return LuaNil.into_lua_multi(lua);
+        }
+        let from = (init - 1) as usize;
+        match memchr::memmem::find(&hay[from..], &pat) {
+            Some(k) => ((from + k + 1) as i64, (from + k + pat.len()) as i64).into_lua_multi(lua),
+            None => LuaNil.into_lua_multi(lua),
+        }
+    })?;
+    let split = lua.create_function(move |lua, a: LuaMultiValue| {
+        let (s, sep) = match (a.front(), a.get(1)) {
+            (Some(LuaValue::String(s)), None | Some(LuaNil)) => (s.clone(), b",".to_vec()),
+            (Some(LuaValue::String(s)), Some(LuaValue::String(p))) => (s.clone(), p.as_bytes().to_vec()),
+            _ => return own_split.call::<LuaMultiValue>(a),
+        };
+        let hay = s.as_bytes();
+        let out = lua.create_table()?;
+        let mut k = 0usize;
+        let mut push = |piece: &[u8]| -> LuaResult<()> {
+            k += 1;
+            if k.is_multiple_of(4096) {
+                clock.check()?;
+            }
+            out.raw_push(lua.create_string(piece)?)
+        };
+        if sep.is_empty() {
+            for b in hay.chunks(1) {
+                push(b)?;
+            }
+        } else {
+            let mut start = 0;
+            for at in memchr::memmem::find_iter(&hay, &sep) {
+                push(&hay[start..at])?;
+                start = at + sep.len();
+            }
+            push(&hay[start..])?;
+        }
+        out.into_lua_multi(lua)
+    })?;
+    string.raw_set("find", find)?;
+    string.raw_set("split", split)
 }
 
 /// Runs `job` over `world` and gives the world back with what came of it.
@@ -263,10 +329,15 @@ fn mark(id: usize) -> String {
 
 /// An error's message as a script sees it in Roblox: no traceback, no "runtime error".
 fn message_of(e: &LuaError) -> String {
-    match innermost(e) {
+    let m = match innermost(e) {
         LuaError::RuntimeError(s) => s.clone(),
         LuaError::MemoryError(s) => s.clone(),
         o => o.to_string(),
+    };
+    // An error that came through a call from Rust carries mlua's traceback.
+    match m.split_once("\nstack traceback:") {
+        Some((m, _)) => m.to_string(),
+        None => m,
     }
 }
 

@@ -655,3 +655,29 @@ fn run_check_part_sizes_are_held_as_roblox_holds_them() {
     let (_, ran) = ok("local p = Instance.new('Part') p.Size = Vector3.new(-5, 1e30, 0/0) print(p.Size) local m = Instance.new('Model') print(pcall(function() m.Size = 1 end))");
     assert!(printed(&ran).contains("print: 0.001, 2048, 0.001"), "{:?}", ran.notes);
 }
+
+#[test]
+fn run_check_plain_search_stops_in_time() {
+    // Luau's own plain find and split compare at every place in one C call: hours here.
+    let src = "local s = string.rep('a', 2^25) local p = string.rep('a', 2^24) .. 'b'\nprint(s:find(p, 1, true)) print(#s:split(p)) while true do end";
+    stopped_within(src, "stopped: still running", Limits { lua_bytes: 256 << 20, ..small() });
+}
+
+#[test]
+fn run_check_plain_search_answers_as_luau_does() {
+    // Every answer, against Luau's own functions in a plain VM.
+    let src = r##"local out = {}
+        local function put(...) local t = table.pack(...) for i = 1, t.n do out[#out + 1] = tostring(t[i]) end out[#out + 1] = "/" end
+        local s = "a,b,,c"
+        put(s:find("b")) put(s:find(",", 3)) put(s:find("x")) put(s:find("", 4)) put(s:find("", 7)) put(s:find("", 8)) put(s:find("c", -1)) put(s:find("a", -100)) put(s:find("a", 10))
+        put(("a.b"):find(".", 1, true)) put(("a.b"):find("%.")) put(("a.b"):find(".")) put(("a\0b"):find("\0")) put(string.find(12345, 34)) put(("ab"):find("b", 1.0))
+        for _, sep in {",", ",,", "", "x", "a,b,,c,", nil} do local t = s:split(sep) put(#t, table.concat(t, "|")) end
+        put(#(""):split(","), #(""):split(""), table.concat(("abc"):split(""), "|"), table.concat(("aaaa"):split("aa"), "|"), table.concat(("aaa"):split("aa"), "|"))
+        put(pcall(string.find)) put(pcall(string.find, "a", "a", "x")) put((pcall(string.split, {})))
+        return table.concat(out, " ")"##;
+    let plain = mlua::Lua::new();
+    let want: String = plain.load(src).eval().unwrap();
+    let (_, ran) = ok(&format!("print((function() {src} end)())"));
+    let got = printed(&ran);
+    assert_eq!(got.trim_start_matches("print: "), want);
+}
