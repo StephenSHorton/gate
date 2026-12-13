@@ -546,8 +546,9 @@ fn union_look(inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Result<Look, 
     };
     // A flat mesh stays flat.
     let scale = Vec3::select(initial.cmpgt(Vec3::ZERO), size / initial, Vec3::ONE);
-    // A damaged InitialSize can blow the mesh up past any number.
-    if !(mesh.min * scale).is_finite() || !(mesh.max * scale).is_finite() {
+    // Every union seen fills its Size around its centre; a damaged InitialSize can blow the
+    // mesh up past any number. (Not a number fails this too.)
+    if !size.is_finite() || !(mesh.min.abs().max(mesh.max.abs()) * scale).cmple(size * 10.0).all() {
         return Err("its Size or InitialSize is damaged".into());
     }
     meshes.room[1] = meshes.room[1].checked_sub(mesh.indices.len()).ok_or(TOO_MANY)?;
@@ -1149,16 +1150,16 @@ mod tests {
     }
 
     #[test]
-    fn scene_damaged_sizes_keep_the_bounds_finite() {
+    fn scene_unions_with_damaged_sizes_are_boxes() {
         use crate::solid::holder::{cuboid, holder};
         let blob = holder(&cuboid([-1.; 3], [1.; 3], [1.; 3]));
         let s = one_model(|dom, m| {
-            for (size, initial) in [([1e3; 3], [1e-38; 3]), ([f32::NAN; 3], [2.; 3]), ([f32::INFINITY, 1., 1.], [2.; 3]), ([1e30; 3], [1e-30; 3]), ([2.; 3], [2.; 3])] {
+            for (size, initial) in [([1.; 3], [1e-38; 3]), ([-2.; 3], [2.; 3]), ([f32::NAN; 3], [2.; 3]), ([f32::INFINITY, 1., 1.], [2.; 3]), ([1e30; 3], [1e-30; 3]), ([2.; 3], [2.; 3])] {
                 let v = |v: [f32; 3]| Vector3::new(v[0], v[1], v[2]);
                 dom.insert(m, union("UnionOperation", "U", blob.clone(), true).with_property("Size", v(size)).with_property("InitialSize", v(initial)));
             }
         });
-        assert_eq!(s.draws.iter().map(|d| d.shape == Shape::Mesh).collect::<Vec<_>>(), [false, false, false, false, true]);
+        assert_eq!(s.draws.iter().map(|d| d.shape == Shape::Mesh).collect::<Vec<_>>(), [false, false, false, false, false, true]);
         assert_eq!(s.approximations[0].detail.as_deref(), Some("drawn as a box of its Size: its Size or InitialSize is damaged"));
         assert_eq!(s.counts.drawn + s.counts.approximated + s.counts.not_drawn, s.counts.instances);
         let b = s.bounds.unwrap();

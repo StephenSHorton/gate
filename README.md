@@ -212,7 +212,7 @@ Windows may ask "How do you want to open this file?" the first time: pick Gate V
 
 On a Mac, `--register` copies `Gate Viewer.app` into `~/Applications` and registers that copy, so after updating gate run it again. `gate view` without `--register` uses the plain `gate-view` and changes nothing about which app opens your files; opening `Gate Viewer.app` yourself does tell macOS about it. Each file you double-click gets its own window. Places stay Studio's, with Gate Viewer in their right-click "Open With" (`--register --places --take` makes it the default). `--unregister` removes the copy and gives back any default `--take` took.
 
-**Boxes for now:** MeshParts are drawn as boxes of their size until gate fetches their meshes (a later version); one whose mesh isn't centred sits elsewhere in Studio. Unions are drawn as they are, except old ones that keep their mesh on Roblox. The window's top bar says how many parts are boxes, so a model made of meshes reads as boxes, not as broken.
+**Boxes for now:** MeshParts are drawn as boxes of their size until gate fetches their meshes (a later version); one whose mesh isn't centred sits elsewhere in Studio. Unions are drawn from the mesh in the file; old ones that keep theirs on Roblox are boxes too. The window's top bar says how many parts are boxes, so a model made of meshes reads as boxes, not as broken.
 
 For agents, `gate view <file> --shot out.png --json` renders without a window and says what it drew and what it only approximated ([docs/agents.md](docs/agents.md)).
 
