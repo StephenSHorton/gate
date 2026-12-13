@@ -342,6 +342,20 @@ fn golden_textures_iso_320() {
     check("textures", &sc, &[View::Iso, View::Front], (320, 320));
 }
 
+/// Terrain: Studio's own capture of a scripted hill with a road cut into it and a lake (spike
+/// W8), in the colours of the slots, with a part standing in the lake.
+#[test]
+fn golden_terrain_iso_320() {
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/terrain/18_2_10.rbxm");
+    let region = rbx_binary::from_reader(&std::fs::read(file).unwrap()[..]).unwrap();
+    let blob = region.get_by_ref(region.root().children()[0]).unwrap().properties.get(&rbx_dom_weak::ustr("SmoothGrid")).unwrap().clone();
+    let sc = scene(|dom, root| {
+        dom.insert(root, InstanceBuilder::new("TerrainRegion").with_property("SmoothGrid", blob));
+    });
+    assert_eq!(sc.approximations.len(), 1, "{:?}", sc.approximations);
+    check("terrain", &sc, &[View::Iso], (320, 320));
+}
+
 /// Mesh files: test-gate's own two (the spike stands off its middle), at their own size and
 /// stretched, with and without an image, and as a `SpecialMesh`.
 #[test]

@@ -79,7 +79,7 @@ pub fn face_map(shape: Shape, face: &str) -> Option<FaceMap> {
         Shape::UprightCylinder => map(bend(y)),
         // The image is as large as the head, which is a little smaller than its box.
         Shape::Head if face == "Front" => Some(FaceMap { normal, right: right / 0.962, up: up / 0.962, bend: Bend::Quarter }),
-        Shape::Head | Shape::Truss | Shape::Mesh => None,
+        Shape::Head | Shape::Truss | Shape::Mesh | Shape::Terrain | Shape::Water => None,
     }
 }
 

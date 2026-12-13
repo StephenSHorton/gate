@@ -98,7 +98,8 @@ pub struct Content {
 
 /// Loads `file` into what the window shows; errors become content, never a failure.
 pub fn load_content(file: &Path, select: Option<&str>) -> Content {
-    let file_name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
+    let own_name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
+    let file_name = if file.is_dir() { crate::world::title(file) } else { own_name };
     let mut c = Content { title: format!("{file_name} - Gate Viewer"), file_name, scene: None, objects: None, error: None, select: None, notes: vec![] };
     match crate::load::load_path(file) {
         Ok(loaded) => {
@@ -129,6 +130,7 @@ pub fn bar_text(file_name: &str, scene: &Scene) -> (String, Option<String>) {
     let kind = match scene.kind {
         crate::load::Kind::Place => "place",
         crate::load::Kind::Model => "model",
+        crate::load::Kind::World => "world folder",
     };
     let summary = format!("{file_name}   {kind}, {} instances, {} parts, {} drawn", c.instances, c.parts, c.drawn + c.approximated);
     let boxes = scene.approximations.iter().filter(|a| matches!(a.why, Why::MeshAsBox | Why::UnionAsBox)).count();
@@ -345,7 +347,7 @@ pub fn wheel_factor(lines: f32) -> f32 {
 
 /// The orbit the window opens with: everything (or the selection) from `iso`.
 pub fn initial_orbit(content: &Content, aspect: f32) -> Orbit {
-    let bounds = content.select.or(content.scene.as_ref().and_then(|s| s.bounds));
+    let bounds = content.select.or(content.scene.as_ref().and_then(Scene::framed));
     Orbit::from_camera(&frame_centred(View::Iso, bounds.as_ref(), aspect, DEFAULT_FOV))
 }
 
@@ -816,7 +818,7 @@ impl App {
 
     fn act(&mut self, a: Action) {
         let aspect = self.clear_aspect();
-        let all = self.content.scene.as_ref().and_then(|s| s.bounds);
+        let all = self.content.scene.as_ref().and_then(Scene::framed);
         match a {
             Action::Reset => self.orbit = Some(initial_orbit(&self.content, aspect)),
             Action::Face(v) => {
@@ -1157,6 +1159,7 @@ mod tests {
             assets: Default::default(),
             bounds,
             warnings: vec![],
+            terrain: vec![],
         }
     }
 

@@ -29,6 +29,9 @@ pub enum Shape {
     Truss,
     /// Triangles from the file (a union).
     Mesh,
+    /// A chunk of terrain, in world studs (`terrain_mesh.rs`), and of its water.
+    Terrain,
+    Water,
 }
 
 impl Shape {
@@ -298,7 +301,7 @@ fn unit_mesh(shape: Shape) -> Vec<Vertex> {
             }
         }
         // Not unit meshes.
-        Shape::Truss | Shape::Mesh => {}
+        Shape::Truss | Shape::Mesh | Shape::Terrain | Shape::Water => {}
         Shape::Cylinder => {
             let segs = 32;
             let ring = |j: usize| {

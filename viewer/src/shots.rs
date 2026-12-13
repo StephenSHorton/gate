@@ -12,7 +12,8 @@
 //! every mode gives the same keys (`--info`: `shots: []`, `adapter: null`); a shot's `view` is
 //! the view's name, or null for an explicit `--camera`; `path` is where the PNG was written
 //! (`<dir>/<view>.png` for `--shots`, as given for `--shot`); `--focus` adds
-//! `focus: {path, bounds}`, and a `--focus` with nothing drawn at or under it is exit 1.
+//! `focus: {path, bounds}` (without it, `framed` is there when terrain goes on past what the
+//! views frame), and a `--focus` with nothing drawn at or under it is exit 1.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -130,10 +131,10 @@ pub fn load_scene(file: &Path, hide: &[String], stock: &Stock) -> Result<Scene, 
     Ok(scene)
 }
 
-/// What the named views frame: `--focus`'s drawn parts, else everything drawn (None when
+/// What the named views frame: `--focus`'s drawn parts, else [`Scene::framed`] (None when
 /// nothing is drawn: the camera frames a 4-stud box at the origin).
 pub fn target_bounds(scene: &Scene, focus: Option<&str>) -> Result<Option<Bounds>, Failure> {
-    let Some(path) = focus else { return Ok(scene.bounds) };
+    let Some(path) = focus else { return Ok(scene.framed()) };
     match scene.bounds_under(path) {
         Some(b) => Ok(Some(b)),
         None => Err(Failure::error(format!(
@@ -201,6 +202,8 @@ pub fn report(scene: &Scene, file: &str, focus: Option<(&str, Option<&Bounds>)>,
     o.insert("adapter".into(), serde_json::to_value(adapter).expect("adapter serializes"));
     if let Some((path, b)) = focus {
         o.insert("focus".into(), json!({"path": path, "bounds": b}));
+    } else if scene.framed() != scene.bounds {
+        o.insert("framed".into(), json!(scene.framed()));
     }
     v
 }
@@ -226,6 +229,9 @@ pub fn text(v: &Value) -> String {
     );
     if let Some(b) = v["bounds"].as_object() {
         s += &format!("bounds: min {} max {} size {}\n", b["min"], b["max"], b["size"]);
+    }
+    if v["framed"].is_object() {
+        s += "framed: the parts, not all of the terrain (--focus on the terrain's path frames it)\n";
     }
     if let Some(t) = v["approximatedTotals"].as_object().filter(|t| !t.is_empty()) {
         let list: Vec<String> = t.iter().map(|(k, n)| format!("{k} {n}")).collect();

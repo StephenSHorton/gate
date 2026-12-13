@@ -32,7 +32,7 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::Camera;
 use crate::faces::{Bend, FaceImage};
-use crate::mesh::{TriMesh, Vertex};
+use crate::mesh::{Shape, TriMesh, Vertex};
 use crate::picture::Picture;
 use crate::scene::{Bounds, Scene};
 
@@ -564,6 +564,8 @@ fn groups<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<Group> {
 
 /// A see-through part, or one that is only its images: drawn as a whole, back to front.
 struct SeeThrough {
+    /// Terrain's water goes first: it is big, and what stands in or over it is in front.
+    water: bool,
     centre: Vec3,
     items: Vec<Item>,
 }
@@ -836,7 +838,7 @@ impl Renderer {
             if d.transparency > 0.0 {
                 // At 1 there is nothing but the images.
                 let items = (d.transparency < 1.0).then_some(own).into_iter().chain(on_faces.map(|f| f.1)).collect();
-                transparent.push(SeeThrough { centre: model.transform_point3((d.mesh.min + d.mesh.max) * 0.5), items });
+                transparent.push(SeeThrough { water: d.shape == Shape::Water, centre: model.transform_point3((d.mesh.min + d.mesh.max) * 0.5), items });
             } else {
                 opaque[usize::from(d.skin.is_some())].push(own);
                 faces.extend(on_faces);
@@ -937,7 +939,7 @@ impl Renderer {
         };
         // Back to front by the part's centre's distance from the camera.
         let mut order: Vec<&SeeThrough> = gs.transparent.iter().collect();
-        order.sort_by(|a, b| b.centre.distance_squared(camera.pos).total_cmp(&a.centre.distance_squared(camera.pos)));
+        order.sort_by(|a, b| b.water.cmp(&a.water).then(b.centre.distance_squared(camera.pos).total_cmp(&a.centre.distance_squared(camera.pos))));
         let mut see_through: Vec<Group> = vec![];
         if let Some([parts, images]) = &gs.transparent_buf {
             let items = || order.iter().flat_map(|t| &t.items);
@@ -1165,6 +1167,7 @@ mod tests {
             not_drawn_totals: BTreeMap::new(),
             bounds,
             warnings: vec![],
+            terrain: vec![],
         }
     }
 

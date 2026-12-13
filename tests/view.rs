@@ -96,5 +96,15 @@ fn view_window_mode_is_detached_with_null_handles() {
     let (code, _, err, _) = gate(&dir, &["view", "missing.rbxm"], &[("GATE_FAKE_VIEW_MARK", &mark_s)]);
     assert_eq!(code, 1);
     assert!(err.contains("isn't a file"), "{err}");
+
+    // A folder that can't hold a world is too; a world folder goes to gate-view like a file.
+    std::fs::create_dir_all(dir.join("world")).unwrap();
+    let (code, _, err, _) = gate(&dir, &["view", "world"], &[("GATE_FAKE_VIEW_MARK", &mark_s)]);
+    assert_eq!(code, 1);
+    assert!(err.contains("isn't a gate world folder"), "{err}");
+    assert!(!mark.exists());
+    std::fs::write(dir.join("world/units.json"), "[]").unwrap();
+    let (code, out, err, _) = gate(&dir, &["view", "world"], &[("GATE_FAKE_VIEW_MARK", &mark_s)]);
+    assert!(code == 0 && out.contains("opened world"), "{out}{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

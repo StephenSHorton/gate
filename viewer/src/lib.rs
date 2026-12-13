@@ -2,6 +2,7 @@
 //! never writes a model or place file, and never talks to Studio, serve or a place.
 //!
 //! - [`load`]: file bytes -> `WeakDom`, format by header, model vs place.
+//! - [`world`]: a gate project's world folder -> `WeakDom`, as if it were one place file.
 //! - [`scene`]: `WeakDom` -> [`scene::Scene`] (draw list, counts, approximations, bounds) and
 //!   its JSON [`scene::Report`]. No GPU.
 //! - [`mesh`]: triangle meshes and every part-shape geometry (unit meshes, the truss, how
@@ -44,3 +45,4 @@ pub mod stock;
 pub mod terrain;
 pub mod terrain_mesh;
 pub mod window;
+pub mod world;

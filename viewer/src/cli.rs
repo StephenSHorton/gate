@@ -24,9 +24,9 @@ pub const DEFAULT_SIZE: (u32, u32) = (1024, 768);
 pub const DEFAULT_VIEWS: [View; 3] = [View::Iso, View::Front, View::Top];
 
 #[derive(Debug, Clone, Parser)]
-#[command(name = "gate-view", version, about = "View Roblox model and place files (.rbxm, .rbxmx, .rbxl, .rbxlx); read-only")]
+#[command(name = "gate-view", version, about = "View Roblox model and place files (.rbxm, .rbxmx, .rbxl, .rbxlx), a gate project's world folder or one of its terrain boxes (.vox); read-only")]
 pub struct Raw {
-    /// The file to view.
+    /// The file to view, or a gate project's world folder (or the folder of a project with one).
     pub file: Option<PathBuf>,
     /// Window: select and frame this instance (dot path, `Workspace.Map.Harbor`).
     #[arg(long)]
@@ -206,7 +206,7 @@ fn check(r: Raw, env_adapter: Option<&str>) -> Result<Args, UsageError> {
         (Some(f), true) => Some(f.clone()),
         (None, true) => {
             return Err(usage(format!(
-                "{} needs a file: gate-view <file.rbxm|.rbxmx|.rbxl|.rbxlx>{}",
+                "{} needs a file: gate-view <file.rbxm|.rbxmx|.rbxl|.rbxlx, or a world folder>{}",
                 if mode_name == "the window" { "gate-view" } else { mode_name },
                 if mode_name == "the window" { String::new() } else { format!(" {mode_name} ...") }
             )))

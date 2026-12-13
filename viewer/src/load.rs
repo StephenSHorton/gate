@@ -1,6 +1,7 @@
 //! Reading model and place files (design section 1, `<file>`): the format comes from the
 //! header (`<roblox!` binary, `<roblox` XML), never the extension; model vs place from the
-//! root's children (services or not). Read-only: nothing here ever writes a file.
+//! root's children (services or not). Two things have no header: gate's terrain boxes
+//! (`.vox`) and world folders, read by `world.rs`. Read-only: nothing here ever writes a file.
 //!
 //! Properties the decoders can't read are skipped by them and reported only through `log`;
 //! [`load_bytes`] collects those into [`Loaded::warnings`] instead of failing the file.
@@ -12,6 +13,8 @@ use std::sync::Once;
 use rbx_dom_weak::WeakDom;
 use serde::Serialize;
 
+use crate::world;
+
 /// How the file was encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -20,12 +23,13 @@ pub enum Format {
     Xml,
 }
 
-/// A model (any instances) or a place (services at the root).
+/// A model (any instances), a place (services at the root) or a gate project's world folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Model,
     Place,
+    World,
 }
 
 /// A decoded file. The `dom`'s root is rbx-dom's own placeholder; the file's roots are its
@@ -50,10 +54,19 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-/// Reads and decodes a file.
+/// Reads and decodes a file, a terrain box (`.vox`) or a world folder (`world.rs`).
 pub fn load_path(path: &Path) -> Result<Loaded, LoadError> {
+    if path.is_dir() {
+        return world::load(path);
+    }
     let bytes = std::fs::read(path).map_err(|e| LoadError(format!("can't read {}: {e}", path.display())))?;
-    load_bytes(&bytes).map_err(|e| LoadError(format!("{}: {}", path.display(), e.0)))
+    let vox = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vox"));
+    let loaded = if vox { world::load_vox(path, &bytes) } else { load_bytes(&bytes) };
+    let mut loaded = loaded.map_err(|e| LoadError(format!("{}: {}", path.display(), e.0)))?;
+    if !vox {
+        world::colors_beside(path, &mut loaded);
+    }
+    Ok(loaded)
 }
 
 /// The format from the first bytes, or None when it's no Roblox file.
@@ -77,10 +90,10 @@ pub fn sniff(bytes: &[u8]) -> Option<Format> {
 }
 
 /// The most a file may unpack to.
-const UNPACKED: usize = 2 << 30;
+pub(crate) const UNPACKED: usize = 2 << 30;
 /// The most the paths of a file's instances may come to: a scene holds them, and a chain of
 /// parents, or one long name, can make them grow far past the file.
-const PATHS: usize = 256 << 20;
+pub(crate) const PATHS: usize = 256 << 20;
 
 /// Decodes a file's bytes.
 pub fn load_bytes(bytes: &[u8]) -> Result<Loaded, LoadError> {
@@ -89,15 +102,20 @@ pub fn load_bytes(bytes: &[u8]) -> Result<Loaded, LoadError> {
 
 /// [`load_bytes`], for a file that may unpack to `most` bytes.
 pub fn load_bytes_within(bytes: &[u8], most: usize) -> Result<Loaded, LoadError> {
+    load_counted(bytes, most).map(|l| l.0)
+}
+
+/// [`load_bytes_within`], and about how many bytes it unpacked to.
+pub(crate) fn load_counted(bytes: &[u8], most: usize) -> Result<(Loaded, usize), LoadError> {
     let format = sniff(bytes).ok_or_else(|| {
-        LoadError("not a Roblox model or place file (no `<roblox!` or `<roblox` header); open a .rbxm, .rbxmx, .rbxl or .rbxlx".into())
+        LoadError("not a Roblox model or place file (no `<roblox!` or `<roblox` header); open a .rbxm, .rbxmx, .rbxl or .rbxlx, or a gate project's world folder".into())
     })?;
     let read = || match format {
-        Format::Binary => crate::counts::check(bytes, most).and_then(|_| crate::filemesh::guarded(|| rbx_binary::from_reader(bytes).map_err(|e| e.to_string()))),
+        Format::Binary => crate::counts::check(bytes, most).and_then(|n| crate::filemesh::guarded(|| rbx_binary::from_reader(bytes).map(|d| (d, n)).map_err(|e| e.to_string()))),
         Format::Xml => {
             // Keep properties newer than rbx_xml's database rather than dropping them silently.
             let opts = rbx_xml::DecodeOptions::new().property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
-            crate::counts::check_xml(bytes).and_then(|_| crate::filemesh::guarded(|| rbx_xml::from_reader(bytes, opts).map_err(|e| e.to_string())))
+            crate::counts::check_xml(bytes).and_then(|_| crate::filemesh::guarded(|| rbx_xml::from_reader(bytes, opts).map(|d| (d, bytes.len())).map_err(|e| e.to_string())))
         }
     };
     let (dom, warnings) = match format {
@@ -113,14 +131,14 @@ pub fn load_bytes_within(bytes: &[u8], most: usize) -> Result<Loaded, LoadError>
         Format::Binary => "binary",
         Format::Xml => "XML",
     };
-    let dom = dom.and_then(|d| if paths_fit(&d, PATHS) { Ok(d) } else { Err("its instances are nested too deep, or their names are too long".into()) });
-    let dom = dom.map_err(|e| LoadError(format!("can't decode this {what} file: {e}; check it opens in Studio")))?;
+    let dom = dom.and_then(|d| if paths_fit(&d.0, PATHS) { Ok(d) } else { Err("its instances are nested too deep, or their names are too long".into()) });
+    let (dom, unpacked) = dom.map_err(|e| LoadError(format!("can't decode this {what} file: {e}; check it opens in Studio")))?;
     let kind = kind_of(&dom);
-    Ok(Loaded { dom, format, kind, warnings })
+    Ok((Loaded { dom, format, kind, warnings }, unpacked))
 }
 
 /// Whether the dot paths of all instances come to at most `most` bytes.
-fn paths_fit(dom: &WeakDom, most: usize) -> bool {
+pub(crate) fn paths_fit(dom: &WeakDom, most: usize) -> bool {
     let (mut left, mut stack) = (most, vec![(dom.root(), 0)]);
     while let Some((inst, length)) = stack.pop() {
         for c in inst.children().iter().filter_map(|r| dom.get_by_ref(*r)) {

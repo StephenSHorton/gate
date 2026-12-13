@@ -2,12 +2,14 @@
 //! The `Scene` owns everything it needs, so `--shot`/`--shots`/`--info` can drop the
 //! `WeakDom` before any GPU work (S1); the window keeps the DOM for its inspector.
 //!
-//! What is drawn: every `BasePart` under the roots (model) or under `Workspace` (place).
-//! `Terrain` is a `BasePart` but is not drawn (phase 5). Counting rules (the design's JSON
+//! What is drawn: every `BasePart` under the roots (model) or under `Workspace` (place, world
+//! folder), and the voxels of `Terrain` there, or of a `TerrainRegion` in a model. Counting
+//! rules (the design's JSON
 //! example satisfies them): `drawn` = parts drawn exactly, `approximated` = parts drawn
-//! approximately (or that would be, if a clear part's only images were here), `notDrawn` = every other instance (scripts, services, a place's parts
+//! approximately (or that would be, if a clear part's only images were here) and terrain, once
+//! however many draws it takes or when it couldn't be read (`terrainSkipped`), `notDrawn` = every other instance (scripts, services, a place's parts
 //! outside `Workspace`, parts with `Transparency` 1, under a `--hide` path or with a mesh
-//! child Studio draws as nothing), so `drawn + approximated + notDrawn == instances`. `parts` counts the `BasePart`s in scope
+//! child Studio draws as nothing, empty terrain), so `drawn + approximated + notDrawn == instances`. `parts` counts the `BasePart`s in scope
 //! (Terrain excepted), drawn or not.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -24,6 +26,8 @@ use crate::faces::{face_map, FaceImage, Skin};
 use crate::load::Kind;
 use crate::mesh::{mesh_scale, truss, unit, Shape, TriMesh, TrussStyle, TRUSS_MAX_CELLS};
 use crate::solid::{self, Solid};
+use crate::terrain::{self, Colors as SlotColors};
+use crate::terrain_mesh::{made, Made};
 
 /// How many approximation entries, and missing assets of each reason, the report lists; the
 /// totals count all of them.
@@ -31,6 +35,10 @@ pub const APPROXIMATED_LISTED: usize = 50;
 
 /// The least transparency a `NegateOperation` is drawn with (blended pass).
 pub const NEGATE_TRANSPARENCY: f32 = 0.7;
+
+/// The colours of the slots of a `TerrainRegion` or a `.vox`, which hold none: what `load.rs`
+/// finds in the `slots.json` beside the file, kept on the instance under that name.
+pub const SLOTS_BESIDE: &str = "slots.json";
 
 /// Why a part is drawn other than exactly (design section 1, `why`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -42,6 +50,7 @@ pub enum Why {
     DecalMissing,
     MaterialApprox,
     SpecialMeshApprox,
+    TerrainApprox,
     TerrainSkipped,
     UnsupportedShape,
 }
@@ -55,6 +64,7 @@ impl Why {
             Why::DecalMissing => "decalMissing",
             Why::MaterialApprox => "materialApprox",
             Why::SpecialMeshApprox => "specialMeshApprox",
+            Why::TerrainApprox => "terrainApprox",
             Why::TerrainSkipped => "terrainSkipped",
             Why::UnsupportedShape => "unsupportedShape",
         }
@@ -210,6 +220,9 @@ pub struct Scene {
     /// Of everything drawn; None when nothing is.
     pub bounds: Option<Bounds>,
     pub warnings: Vec<String>,
+    /// Held so the next scene of the same file needn't mesh it again (`terrain_mesh::made`).
+    #[serde(skip)]
+    pub terrain: Vec<Arc<Made>>,
 }
 
 /// The design's JSON (section 1) minus `shots` and `adapter`, which the shot modes add.
@@ -262,6 +275,15 @@ impl Scene {
             },
             warnings: self.warnings.clone(),
         }
+    }
+
+    /// What the pictures frame when nothing says otherwise: everything drawn, but with terrain
+    /// only the parts, when there are any. Ground goes on far past what stands on it, and a
+    /// small model on it would be a speck. A `SpawnLocation` alone isn't what a map is about.
+    pub fn framed(&self) -> Option<Bounds> {
+        let part = |d: &&Draw| !matches!(d.shape, Shape::Terrain | Shape::Water) && d.class != "SpawnLocation";
+        let parts = || Bounds::from_points(self.draws.iter().filter(part).flat_map(|d| d.corners()));
+        if self.terrain.is_empty() { self.bounds } else { parts().or(self.bounds) }
     }
 
     /// Bounds of what is drawn at or under `path` (`--focus`); None when nothing is.
@@ -772,6 +794,75 @@ fn union_look(inst: &Instance, size: Vec3, meshes: &mut Meshes) -> Result<Look, 
     Ok(Look { mesh, scale, colors: if own { Colors::Own } else { Colors::Nothing }, ..Look::unit(Shape::Mesh, size) })
 }
 
+/// Terrain's draws, a chunk each, and how it is drawn other than in Studio; None when there is
+/// none. Its colours: `Terrain.Materials` by slot, else `MaterialColors`, else Studio's own.
+fn terrain_look(inst: &Instance, path: &str, kind: Kind, s: &mut Scene) -> Option<Approx> {
+    let approx = |why, detail: String| Some(Approx { why, detail, asset: None });
+    let get = |name: &str| inst.properties.get(&rbx_dom_weak::ustr(name));
+    let Some(Variant::BinaryString(blob)) = get("SmoothGrid") else { return None };
+    let mut colors = match get("MaterialColors") {
+        Some(Variant::MaterialColors(m)) => SlotColors::of_materials(m),
+        _ => SlotColors::STUDIO,
+    };
+    for name in ["Materials", SLOTS_BESIDE] {
+        let slots = match get(name) {
+            Some(Variant::SharedString(b)) => terrain::read_slots(b.data()),
+            Some(Variant::BinaryString(b)) => terrain::read_slots(b.as_ref()),
+            _ => continue,
+        };
+        match slots {
+            Ok(slots) => colors = colors.with(&slots),
+            Err(e) => s.warnings.push(format!("{path}: gate can't read its material slots ({e}), so slots have their usual colours")),
+        }
+    }
+    let made = made(blob.as_ref(), &colors);
+    let surface = match &*made {
+        Ok(surface) if surface.pieces.is_empty() => return None,
+        Ok(surface) => surface,
+        Err(e) => return approx(Why::TerrainSkipped, format!("not drawn: {e}")),
+    };
+    if !surface.unknown.is_empty() {
+        let list: Vec<String> = surface.unknown.iter().map(u8::to_string).collect();
+        s.warnings.push(format!("{path}: no colour for material slot {}: drawn grey", list.join(", ")));
+    }
+    let water = match prop(inst, "WaterColor") {
+        Some(Variant::Color3(c)) => [c.r, c.g, c.b].map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8),
+        Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
+        _ => [12, 84, 92],
+    };
+    // Studio shows the surface of the clearest water too, and the ground under the darkest.
+    let clear = float(inst, "WaterTransparency").filter(|t| t.is_finite()).unwrap_or(0.3).clamp(0.1, 0.9);
+    s.draws.extend(surface.pieces.iter().map(|p| Draw {
+        path: path.to_string(),
+        class: inst.class.to_string(),
+        shape: if p.water { Shape::Water } else { Shape::Terrain },
+        mesh: p.mesh.clone(),
+        scale: [1.0; 3],
+        position: [0.0; 3],
+        rotation: Mat3::IDENTITY.to_cols_array_2d(),
+        color: if p.water { water } else { [255; 3] },
+        vertex_colors: !p.water,
+        skin: None,
+        faces: vec![],
+        transparency: if p.water { clear } else { 0.0 },
+        cast_shadow: true,
+        approximated: Some(Why::TerrainApprox),
+    }));
+    let [ground, wet] = surface.triangles();
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let mut detail = format!(
+        "drawn from its voxels ({}, {}{}) in its materials' plain colours: their textures and soft edges, Rock's rough surface, grass and the look of water aren't drawn as in Studio",
+        count(surface.chunks, "chunk"),
+        count(ground, "triangle"),
+        if wet > 0 { format!(" and {wet} of water") } else { String::new() }
+    );
+    if inst.class != "Terrain" || kind == Kind::World {
+        detail += if kind == Kind::World { "; it ends in a wall where the folder has no more boxes" } else { "; it ends in a wall where the region does" };
+    }
+    s.terrain.push(made);
+    approx(Why::TerrainApprox, detail)
+}
+
 /// The scene of a loaded file, the decoder's warnings first in `warnings` (so they survive
 /// dropping the `Loaded`). What the modes call.
 pub fn scene_of(loaded: &crate::load::Loaded, opts: &SceneOptions) -> Scene {
@@ -817,6 +908,7 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         assets: Tally::default(),
         bounds: None,
         warnings: vec![],
+        terrain: vec![],
     };
     let mut meshes = Meshes::new(&opts.library);
     let mut hide_hit = vec![false; opts.hide.len()];
@@ -845,6 +937,14 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         let class = inst.class.as_str();
         let drawable = scope && class != "Terrain" && is_a(class, "BasePart");
         let mut drew = false;
+        // Studio shows no region that lies in a place; one in a model is what was asked for.
+        if scope && !hidden && (class == "Terrain" || (class == "TerrainRegion" && kind == Kind::Model)) {
+            if let Some(Approx { why, detail, .. }) = terrain_look(inst, &path, kind, &mut s) {
+                s.approximations.push(Approximation { path: path.clone(), class: class.to_string(), why, detail: Some(detail), asset: None, reason: None });
+                drew = true;
+                s.counts.approximated += 1;
+            }
+        }
         if drawable {
             s.counts.parts += 1;
             let mut transparency = float(inst, "Transparency").unwrap_or(0.0).clamp(0.0, 1.0);
@@ -1265,6 +1365,90 @@ mod tests {
         assert_eq!(s.counts, Counts { instances: 5, parts: 1, drawn: 1, approximated: 0, not_drawn: 4 });
         assert_eq!(s.not_drawn_totals.get("Terrain"), Some(&1));
         assert_eq!(s.not_drawn_totals.get("Part"), Some(&1));
+    }
+
+    fn terrain(class: &str, blob: Vec<u8>) -> InstanceBuilder {
+        InstanceBuilder::new(class).with_name("Terrain").with_property("SmoothGrid", Variant::BinaryString(blob.into()))
+    }
+
+    fn place(parts: Vec<InstanceBuilder>) -> crate::load::Loaded {
+        let ws = InstanceBuilder::new("Workspace").with_name("Workspace").with_children(parts);
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(ws));
+        load_bytes(&write(&dom, dom.root().children())).unwrap()
+    }
+
+    #[test]
+    fn scene_draws_terrain_as_one_approximated_thing() {
+        use crate::terrain::{encode, tests::grid, write_slots, Slot};
+        // Two chunks of ground with a pond, and a slot of the place's own.
+        let blob = encode(&grid([[0, 0, 0], [1, 0, 0]], |[x, y, z]| match y {
+            0..8 if !((8..24).contains(&x) && (8..24).contains(&z) && y > 3) => (if x < 32 { 2 } else { 30 }, 255, 0),
+            4..7 => (0, 0, 255),
+            _ => (0, 0, 0),
+        }));
+        let slots = write_slots(&[Slot { slot: 30, color: [1, 2, 3], material: 816, variant: String::new() }]);
+        let t = || {
+            terrain("Terrain", blob.clone())
+                .with_property("Materials", Variant::SharedString(rbx_dom_weak::types::SharedString::new(slots.clone())))
+                .with_property("WaterColor", Color3::new(0.0, 0.0, 1.0))
+                .with_property("WaterTransparency", 1.0f32)
+        };
+        let l = place(vec![t(), part("Part", "Hut", (20.0, 34.0, 20.0), (4.0, 4.0, 4.0))]);
+        let (s, refs) = scene_with_refs(&l, &SceneOptions::default());
+        let ground: Vec<&Draw> = s.draws.iter().filter(|d| d.shape == Shape::Terrain).collect();
+        let water: Vec<&Draw> = s.draws.iter().filter(|d| d.shape == Shape::Water).collect();
+        assert!(ground.len() >= 2 && water.len() == 1, "{} {}", ground.len(), water.len());
+        assert_eq!((water[0].color, water[0].transparency), ([0, 0, 255], 0.9));
+        let colors: std::collections::BTreeSet<[u8; 4]> = ground.iter().flat_map(|d| d.mesh.vertices.iter().map(|v| v.color)).collect();
+        assert_eq!(colors.into_iter().collect::<Vec<_>>(), [[1, 2, 3, 255], [111, 126, 62, 255]]);
+        assert_eq!(s.counts, Counts { instances: 3, parts: 1, drawn: 1, approximated: 1, not_drawn: 1 });
+        let [a] = &s.approximations[..] else { panic!("{:?}", s.approximations) };
+        assert_eq!((a.path.as_str(), a.why), ("Workspace.Terrain", Why::TerrainApprox));
+        assert!(a.detail.as_ref().unwrap().contains("2 chunks"), "{a:?}");
+        assert!(refs.draws.len() == s.draws.len() && refs.draws.iter().filter(|r| **r == refs.draws[0]).count() == s.draws.len() - 1);
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        // Its ground is in the bounds, the part alone is what is framed, and its path frames it.
+        let b = s.bounds.unwrap();
+        assert_eq!((b.max[0], b.min[1]), (258.0, -2.0));
+        assert_eq!((s.framed().unwrap().min, s.framed().unwrap().max), ([18.0, 32.0, 18.0], [22.0, 36.0, 22.0]));
+        assert!(s.bounds_under("Workspace.Terrain").unwrap().max[0] > 255.9);
+        // The next scene has the same meshes.
+        assert!(Arc::ptr_eq(&build_scene(&l.dom, l.kind, &SceneOptions::default()).draws[0].mesh, &s.draws[0].mesh));
+        // Alone, or with no more than a spawn, the ground is what there is to frame.
+        for rest in [vec![], vec![part("SpawnLocation", "Spawn", (20.0, 34.0, 20.0), (4.0, 1.0, 4.0))]] {
+            let l = place(std::iter::once(t()).chain(rest).collect());
+            let s = scene_of(&l, &SceneOptions::default());
+            assert_eq!(s.framed(), s.bounds);
+        }
+        let hidden = scene_of(&l, &SceneOptions { hide: vec!["Workspace.Terrain".into()], ..Default::default() });
+        assert_eq!((hidden.draws.len(), hidden.approximations.len(), hidden.framed()), (1, 0, hidden.bounds));
+    }
+
+    #[test]
+    fn scene_says_when_terrain_cant_be_drawn() {
+        use crate::terrain::{encode, tests::grid};
+        let of = |blob: Vec<u8>| scene_of(&place(vec![terrain("Terrain", blob)]), &SceneOptions::default());
+        for (blob, says) in [(vec![2, 5, 0], "version 2"), (vec![1, 5, 0], "ends in the middle")] {
+            let s = of(blob);
+            assert_eq!((s.draws.len(), s.approximations[0].why, s.counts.approximated), (0, Why::TerrainSkipped, 1));
+            assert!(s.approximations[0].detail.as_ref().unwrap().contains(says), "{:?}", s.approximations);
+            assert_eq!(s.counts.drawn + s.counts.approximated + s.counts.not_drawn, s.counts.instances);
+        }
+        let s = of(vec![1, 5]);
+        assert!(s.approximations.is_empty() && s.not_drawn_totals.get("Terrain") == Some(&1), "empty terrain is nothing to draw");
+        // A region: drawn from a model, not from a place, where Studio shows none.
+        let blob = encode(&grid([[0, 0, 0]], |[_, y, _]| if y < 5 { (3, 255, 0) } else { (0, 0, 0) }));
+        let region = || terrain("TerrainRegion", blob.clone());
+        assert!(scene_of(&place(vec![region()]), &SceneOptions::default()).draws.is_empty());
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(region()));
+        let l = load_bytes(&write(&dom, dom.root().children())).unwrap();
+        let s = scene_of(&l, &SceneOptions::default());
+        assert_eq!((s.counts.approximated, s.approximations[0].why), (1, Why::TerrainApprox));
+        assert!(s.approximations[0].detail.as_ref().unwrap().contains("ends in a wall"));
+        // An XML file holds the same.
+        let mut xml = vec![];
+        rbx_xml::to_writer_default(&mut xml, &l.dom, l.dom.root().children()).unwrap();
+        assert_eq!(scene_of(&load_bytes(&xml).unwrap(), &SceneOptions::default()).draws.len(), s.draws.len());
     }
 
     #[test]
