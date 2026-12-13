@@ -915,9 +915,21 @@ fn lamp_of(dom: &WeakDom, inst: &Instance) -> Option<Lamp> {
     Lamp::new(at + moved, float(inst, "Range").unwrap_or(16.0), float(inst, "Brightness").unwrap_or(1.0), color3(inst, "Color").unwrap_or([1.0; 3]), cone)
 }
 
-/// What a place holds that changes the whole picture and isn't drawn.
-fn note_of(inst: &Instance) -> Option<String> {
+/// What a place holds that changes the whole picture and isn't drawn. Studio takes the sky,
+/// haze and effects only from `Lighting` (effects from a `Camera` too) and clouds from
+/// `Terrain`: one kept elsewhere changes nothing there either.
+fn note_of(dom: &WeakDom, inst: &Instance) -> Option<String> {
     let class = inst.class.as_str();
+    let parent = dom.get_by_ref(inst.parent()).map_or("", |p| p.class.as_str());
+    let at = match class {
+        "Clouds" => parent == "Terrain",
+        "MaterialService" => true,
+        _ if is_a(class, "PostEffect") => parent == "Lighting" || parent == "Camera",
+        _ => parent == "Lighting",
+    };
+    if !at {
+        return None;
+    }
     match class {
         "Atmosphere" => Some("Atmosphere's haze isn't drawn".into()),
         "Clouds" => is_set(inst, "Enabled", true).then(|| "Clouds aren't drawn".into()),
@@ -1251,9 +1263,9 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
                 s.counts.approximated += 1;
             }
         }
-        // Everything in a model is in it; of a place, what its own services hold.
+        // A model has the fixed light: its sky and effects change nothing.
         if kind != Kind::Model && !hidden {
-            noted.extend(note_of(inst));
+            noted.extend(note_of(dom, inst));
         }
         if scope && !hidden && is_a(class, "Light") {
             if let Some(lamp) = lamp_of(dom, inst) {
@@ -1828,6 +1840,10 @@ mod tests {
         for word in ["Atmosphere", "BloomEffect", "ColorShift"] {
             assert_eq!(s.notes.iter().filter(|n| n.contains(word)).count(), 1, "{word}: {:?}", s.notes);
         }
+        // Kept anywhere but where Studio takes them from, they change nothing.
+        let stored = InstanceBuilder::new("Folder").with_child(InstanceBuilder::new("Atmosphere")).with_child(InstanceBuilder::new("BloomEffect")).with_child(InstanceBuilder::new("Sky"));
+        let s = with("Workspace", lighting().with_child(stored));
+        assert!(s.notes.is_empty(), "{:?}", s.notes);
         // Nothing said: Studio's Baseplate.
         let s = build_scene(&place(vec![]).dom, Kind::Place, &SceneOptions::default());
         assert_eq!(s.lighting.unwrap().clock_time, Some(14.5));
