@@ -456,6 +456,10 @@ pub struct Studios {
     pub copies: Copies,
     pub cfg: Config,
     inner: Mutex<Inner>,
+    /// Why gate's own Studio folder couldn't be made for that Studio, from the last
+    /// `ready_own_folder` (outside the Studios lock), for the note of a start that then goes
+    /// from the normal folder. Its own lock, never held while waiting.
+    own_err: Mutex<Option<(PathBuf, String)>>,
     /// Serve's event log (`GET /gate/events`), shared with the Gate (see `Gate::events`).
     pub events: std::sync::Arc<crate::events::Events>,
 }
@@ -623,7 +627,7 @@ impl Studios {
             own_broken: None,
             guard: SettingsGuard::new(cfg.roblox_dir.clone()),
         };
-        Studios { copies, cfg, inner: Mutex::new(inner), events: Default::default() }
+        Studios { copies, cfg, inner: Mutex::new(inner), own_err: Mutex::new(None), events: Default::default() }
     }
 
     /// Serve start: every registry state a dead serve left (booting/up/stuck) goes back to down,
@@ -921,12 +925,15 @@ impl Studios {
     }
 
     /// Makes gate's own Studio folder for the Studio to start, when it isn't there yet, and
-    /// prunes older version folders no Studio runs from. Errors are left to the launch, which
-    /// tries again and says why it starts unmuted.
+    /// prunes older version folders no Studio runs from. Never under the Studios lock (a make
+    /// takes seconds, and waits on another). An error is kept for the launch, which then starts
+    /// from the normal folder and says why it isn't muted.
     fn ready_own_folder(&self) {
         let Some(root) = &self.cfg.studio_root else { return };
         let Ok(normal) = self.studio_exe() else { return };
-        let Ok(r) = crate::studio_dir::prepare(&normal, root, self.cfg.studio_quiet) else { return };
+        let made = crate::studio_dir::prepare(&normal, root, self.cfg.studio_quiet);
+        *self.own_err.lock().unwrap_or_else(|e| e.into_inner()) = made.as_ref().err().map(|e| (normal.clone(), e.clone()));
+        let Ok(r) = made else { return };
         if r.made {
             self.events.info(format!("made gate's own Studio folder {}{}", r.dir.display(), if r.copied { " (files copied: it is on another drive than Studio)" } else { "" }));
         }
@@ -946,7 +953,10 @@ impl Studios {
 
     /// The program a Studio starts from, how its sound starts and whether gate mutes it.
     /// `--sound` and fallbacks start from Studio's normal folder; else gate's own folder
-    /// (`studio_dir`), or the normal one with the reason when that can't be made (never muted).
+    /// (`studio_dir`) when it is ready, or the normal one with the reason (never muted). Runs
+    /// under the Studios lock, so it never makes the folder or waits for one being made
+    /// (`studio_dir::ready` only reads): `ready_own_folder` makes it before the lock (`up_with`,
+    /// `refresh`); a boot retry from the watchdog uses what is there.
     fn pick_exe(&self, inner: &Inner, start: &Start) -> Result<(PathBuf, Sound, bool), String> {
         let normal = self.studio_exe()?;
         if start.hear {
@@ -963,9 +973,12 @@ impl Studios {
                 return Ok((normal, Sound::NotMuted(why.clone()), false));
             }
         }
-        match crate::studio_dir::prepare(&normal, root, self.cfg.studio_quiet) {
+        match crate::studio_dir::ready(&normal, root) {
             Ok(r) => Ok((r.exe, Sound::Pending, true)),
-            Err(e) => {
+            Err(not_ready) => {
+                // the make's own reason, when the last one for this Studio failed
+                let made_err = self.own_err.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let e = made_err.filter(|(exe, _)| *exe == normal).map(|(_, e)| e).unwrap_or(not_ready);
                 let why = format!("gate couldn't make its own Studio folder ({e}), so this Studio started from Studio's normal folder and isn't muted; it can be heard if its game plays sound");
                 self.events.warn(why.clone());
                 Ok((normal, Sound::NotMuted(why), false))

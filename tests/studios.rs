@@ -1929,6 +1929,58 @@ fn a_slow_first_boot_from_gates_folder_retries_muted_and_boots_muted() {
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
+/// The watchdog's boot retry runs under the Studios lock, so it never makes gate's own Studio
+/// folder (seconds of linking) or waits for one: a folder gone out of date meanwhile (Studio's
+/// folder gained a file) means the retry starts from the normal folder, unmuted, saying why,
+/// and the folder is made again only by the next start outside the lock.
+#[cfg(windows)]
+#[test]
+fn a_boot_retry_never_makes_gates_studio_folder_under_the_lock() {
+    let home = tmp("own-retry-ready").join(".gate");
+    let exe = fake_version(home.parent().unwrap());
+    let c = Copies::new(&home);
+    register(&c, "late", None);
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(exe.clone());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.boot_timeout = Duration::from_millis(600);
+    cfg.log_dir = Some(home.join("logs"));
+    cfg.studio_root = Some(gate::studio_dir::root(&home));
+    let st = Studios::new(Copies::new(&home), cfg);
+    let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+    let normal = |pid: u32| gate::studio_dir::inside(Path::new(&gate::runner::image_path(pid, false).unwrap()), exe.parent().unwrap());
+    let own = gate::studio_dir::root(&home).join("version-test");
+
+    let (code, v) = st.up("late");
+    assert_eq!(code, 200, "{v}");
+    let first = v["pid"].as_u64().unwrap() as u32;
+    assert!(!normal(first));
+    // Studio's folder changes under it: gate's folder is out of date now
+    std::fs::write(exe.parent().unwrap().join("added.dll"), b"dll").unwrap();
+    let w = Watch::new(first);
+    std::thread::sleep(Duration::from_millis(700));
+    st.tick();
+    assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the first Studio wasn't killed");
+    let s = state("late");
+    assert_eq!(s["state"], "booting", "{s}");
+    assert_eq!(s["sound"], "notMuted", "{s}");
+    assert!(s["soundNote"].as_str().unwrap().contains("out of date"), "{s}");
+    let retry = s["pid"].as_u64().unwrap() as u32;
+    assert!(normal(retry), "the retry starts from the normal folder");
+    assert!(!own.join("added.dll").exists(), "nothing was made under the lock");
+    // the next start, outside the lock, makes the folder again and is muted
+    st.down("late");
+    let (code, v) = st.up("late");
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["sound"], "pending", "{v}");
+    assert!(!normal(v["pid"].as_u64().unwrap() as u32));
+    assert!(own.join("added.dll").is_file(), "made again before the lock");
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
 /// A Windows audio call that hangs never holds the Studios lock: while a mute pass waits on
 /// the session list, the copy list answers and a copy stops; the pass then ends as usual.
 #[cfg(windows)]

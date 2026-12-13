@@ -280,6 +280,22 @@ pub fn prepare(exe: &Path, root: &Path, quiet: Duration) -> Result<Ready, String
     Ok(Ready { exe: dir.join(&exe_name), dir, made: true, copied })
 }
 
+/// gate's folder for the Studio at `exe` when it is ready now, else why not; never makes,
+/// removes or waits (no `BUSY`: a make holds it for seconds), only reads the notes and
+/// [`still_good`]'s few paths. For a start under serve's Studios lock: a make is
+/// [`prepare`]'s, outside it.
+pub fn ready(exe: &Path, root: &Path) -> Result<Ready, String> {
+    let source = exe.parent().ok_or_else(|| format!("{} has no folder", exe.display()))?;
+    let version = source.file_name().ok_or_else(|| format!("{} has no folder name", source.display()))?;
+    let exe_name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{} has no file name", exe.display()))?;
+    let dir = root.join(version);
+    match notes_of(&dir) {
+        Some(n) if still_good(&dir, &n, source, &exe_name) => Ok(Ready { exe: dir.join(&n.exe), dir, made: false, copied: n.copied }),
+        Some(_) => Err(format!("{} is out of date for {}", dir.display(), source.display())),
+        None => Err(format!("{} isn't made yet", dir.display())),
+    }
+}
+
 /// What gate made in one folder, by path relative to it (lower case, `\\` between parts).
 #[derive(Debug, Default)]
 struct Made {
@@ -1012,6 +1028,21 @@ mod tests {
         assert!(!root.join("version-abc").exists());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "nothing half made is left");
         assert_eq!(std::fs::read(&exe).unwrap(), b"exe");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn ready_only_finds_a_folder_and_never_makes_one() {
+        let t = scratch("ready");
+        let exe = studio(&t, "version-abc");
+        let root = t.join("studio-win");
+        assert!(ready(&exe, &root).unwrap_err().contains("isn't made yet"));
+        assert!(!root.exists(), "nothing made");
+        let r = prepare(&exe, &root).unwrap();
+        assert_eq!(ready(&exe, &root).unwrap(), Ready { made: false, ..r.clone() });
+        std::fs::write(exe.parent().unwrap().join("extra.dll"), b"dll").unwrap();
+        assert!(ready(&exe, &root).unwrap_err().contains("out of date"));
+        assert!(r.exe.is_file(), "left as it was");
         let _ = std::fs::remove_dir_all(&t);
     }
 
