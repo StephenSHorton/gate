@@ -201,7 +201,9 @@ pub fn glob(pat: &[u8], s: &[u8]) -> bool {
 
 /// Only paths relative to the project: never one that names a place of its own.
 fn relative(p: &str) -> bool {
-    !p.is_empty() && Path::new(p).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
+    // A drive (`C:`) is not relative on any system.
+    let drive = p.split('/').next().is_some_and(|f| f.ends_with(':'));
+    !p.is_empty() && !drive && Path::new(p).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir | Component::ParentDir))
 }
 
 const SCRIPTS: [(&str, &str); 7] = [
@@ -424,6 +426,6 @@ mod tests {
     #[test]
     fn run_project_paths_never_name_a_place_of_their_own() {
         assert!(relative("out/gym") && relative("../../node_modules/@rbxts"));
-        assert!(!relative("/etc") && !relative("C:/Windows") && !relative(""));
+        assert!(!relative("/etc") && !relative("C:/Windows") && !relative("C:") && !relative(""));
     }
 }
