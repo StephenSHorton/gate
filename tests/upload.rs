@@ -165,7 +165,8 @@ fn no_creator_warns_and_leaves_a_placeholder_and_flags_override() {
     assert_eq!(code, 0, "{v}");
     let staged = v["files"][0]["staged"].as_str().unwrap();
     assert!(Path::new(staged).is_absolute() && !staged.contains("..") && !staged.contains("/./"), "{staged}");
-    assert!(Path::new(staged).starts_with(std::fs::canonicalize(root.join("rel")).unwrap().join("up")), "{staged}");
+    // compared canonical on both sides (Windows gives `\\?\` paths, macOS /private/var)
+    assert!(std::fs::canonicalize(staged).unwrap().starts_with(std::fs::canonicalize(root.join("rel")).unwrap().join("up")), "{staged}");
     assert_eq!(v["files"][0]["invoke"]["files"][0]["path"], staged);
     // a name the staged file can't keep goes into the record line, and the ledger keeps it
     std::fs::write(p.join("big moo.ogg"), b"big moo").unwrap();
@@ -207,7 +208,8 @@ fn a_relative_project_comes_out_absolute_in_the_record_line() {
     assert_eq!(code, 0, "{v}");
     let line = v["files"][0]["record"].as_str().unwrap();
     let want = format!("--project {}", std::fs::canonicalize(&p).unwrap().join("default.project.json").display());
-    let got = line.split(" --project ").nth(1).map(|r| format!("--project {r}")).unwrap_or_default();
+    // a Windows path is quoted for the shell (`shell_word`): take the quotes off
+    let got = line.split(" --project ").nth(1).map(|r| format!("--project {}", r.trim_matches('\''))).unwrap_or_default();
     // the temp folder may sit behind a symlink (macOS /var -> /private/var): compare canonical paths
     let got_path = std::fs::canonicalize(got.trim_start_matches("--project ")).unwrap();
     assert!(!got.contains(".."), "{line}");
