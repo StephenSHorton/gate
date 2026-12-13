@@ -74,10 +74,13 @@ fn view_window_mode_is_detached_with_null_handles() {
     assert!(took < Duration::from_secs(9), "gate waited for the viewer ({took:?})");
     // The fake ran with the arguments unchanged.
     let start = Instant::now();
-    while !mark.exists() && start.elapsed() < Duration::from_secs(60) {
+    // The file is there a moment before its whole line is.
+    let read = || std::fs::read_to_string(&mark).unwrap_or_default();
+    while !read().ends_with('\n') && start.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let line = std::fs::read_to_string(&mark).expect("the fake ran");
+    let line = read();
+    assert!(!line.is_empty(), "the fake ran");
     let v: Value = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(v["args"], serde_json::json!(["m.rbxm", "--select", "Workspace.A"]));
 
