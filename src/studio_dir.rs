@@ -5,24 +5,34 @@
 //! started from that path (spike "Sound"). gate mutes its hidden Studios (`mute`), so they must
 //! not run from Studio's normal path, or the person's own Studio would start muted too. A Studio
 //! started through a hard link in another folder gets that folder's path (measured), so gate
-//! builds a folder of its own per Studio version:
+//! builds a folder of its own per Studio version, a real tree with no reparse point in it:
 //!
-//! - a hard link for every top-level file (a copy only when the folder is on another drive,
-//!   where hard links can't go), with the exe's name unchanged (`RobloxStudioBeta.exe`), so the
-//!   orphan sweep and `copies::studio_has_file`, which go by that name, still find them;
-//! - a junction for every subfolder (junctions work across drives).
+//! - a real directory for every subfolder of Studio's version folder, however deep;
+//! - a hard link for every file (a copy only when the folder is on another drive, where hard
+//!   links can't go), with the exe's name unchanged (`RobloxStudioBeta.exe`), so the orphan sweep
+//!   and `copies::studio_has_file`, which go by that name, still find them.
 //!
-//! The folder is made under `.new-<version>-<pid>` with notes ([`NOTES`]) naming what gate made,
-//! then renamed into place. Clean-up ([`remove`]) takes away only what the notes name: links with
-//! `remove_file`, junctions with `remove_dir` (which removes the junction, never what it points
-//! at). It never recurses into anything, and stops at anything it didn't make, leaving it. Old
-//! version folders go ([`prune`]) only when no Studio runs from them; a Studio whose program
-//! can't be read counts as running from every folder.
+//! No junctions (2026-12-13): Studio started from a folder whose `content` was a junction logged
+//! `Asset folder path C:/Users/.../.gate/studio-win/.../content doesn't exist` and never loaded
+//! its plugin, though PowerShell followed the junction fine; Windows' redirection guard most
+//! likely ignores junctions a non-admin user made. A reparse point inside Studio's own version
+//! folder is never followed: the folder is refused, and the Studio starts from the normal one.
+//!
+//! The folder is made under `.new-<version>-<pid>`, then renamed into place. Beside it gate
+//! writes [`NOTES`] (source, counts) and [`MADE`] (every folder and file it made, one per line).
+//! A start checks only the notes and a few paths ([`still_good`]), never the 20,000 files.
+//! Clean-up ([`remove`]) walks gate's folder without following anything: a file or folder
+//! [`MADE`] names is removed (a hard link's removal leaves Studio's file), a reparse point is
+//! removed as the link itself (folders made by an older gate held junctions), and anything else
+//! stays and stops the clean-up of the folders above it. Old version folders go ([`prune`]) only
+//! when no Studio runs from them; a Studio whose program can't be read counts as running from
+//! every folder.
 //!
 //! Nothing here writes into Studio's own folder: hard links share the file's data, and gate only
 //! makes and removes links.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -32,6 +42,14 @@ static BUSY: Mutex<()> = Mutex::new(());
 
 /// The notes file in each of gate's Studio folders.
 pub const NOTES: &str = "gate-studio.json";
+
+/// The list of what gate made in a folder: `d <path>` per folder, `f <path>` per file, paths
+/// relative to the folder with `\\` between parts.
+pub const MADE: &str = "gate-studio-made.txt";
+
+/// The layout [`Notes::layout`] names: a real tree of folders and hard links. Folders without it
+/// (top-level links and junctions, before 2026-12-13) are out of date.
+const LAYOUT: u32 = 2;
 
 /// Where gate keeps its own Studio folders in a gate home.
 pub fn root(home: &Path) -> PathBuf {
@@ -48,9 +66,22 @@ pub struct Notes {
     pub version: String,
     /// The exe's file name.
     pub exe: String,
-    /// Top-level files gate linked (or copied, see `copied`).
+    /// 2: a real tree ([`MADE`] lists it). Missing (0) in folders an older gate made.
+    #[serde(default)]
+    pub layout: u32,
+    /// How many files and folders gate made (what [`MADE`] lists).
+    #[serde(default)]
+    pub file_count: u64,
+    #[serde(default)]
+    pub dir_count: u64,
+    /// Top-level subfolders (a start checks each is a real folder).
+    #[serde(default)]
+    pub top_dirs: Vec<String>,
+    /// Older layout only: top-level files gate linked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
-    /// Subfolders gate made junctions for.
+    /// Older layout only: subfolders gate made junctions for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub junctions: Vec<String>,
     /// The files are copies, not hard links (the folder is on another drive).
     #[serde(default)]
@@ -68,7 +99,7 @@ pub struct Ready {
     pub dir: PathBuf,
     /// Made just now (not found ready).
     pub made: bool,
-    /// The top-level files are copies (another drive).
+    /// The files are copies (another drive).
     pub copied: bool,
 }
 
@@ -99,13 +130,27 @@ pub fn inside(path: &Path, dir: &Path) -> bool {
     p == d || p.starts_with(&format!("{d}\\"))
 }
 
-/// Whether `dir` (with notes) still stands for `source`: same source, the exe there, every
-/// junction still a junction that leads somewhere.
+/// Whether `dir` (with notes) still stands for `source`, from the notes and a few paths only (a
+/// start must not walk 20,000 files): the tree layout and the same source and exe; the exe a
+/// plain file the size of Studio's; [`MADE`] there; every top-level entry free of reparse points
+/// (an older folder's junctions), and every top-level folder the notes name a real folder
+/// (`content` among them, what Studio looks for first).
 fn still_good(dir: &Path, n: &Notes, source: &Path, exe_name: &str) -> bool {
-    norm(&n.source) == norm(source)
+    let plain = |p: &Path, want: Kind| std::fs::symlink_metadata(p).is_ok_and(|m| kind(&m) == want);
+    let same_size = |a: &Path, b: &Path| match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.len() == b.len(),
+        _ => false,
+    };
+    n.layout == LAYOUT
+        && norm(&n.source) == norm(source)
         && n.exe.eq_ignore_ascii_case(exe_name)
-        && dir.join(&n.exe).is_file()
-        && n.junctions.iter().all(|j| is_junction(&dir.join(j)) && dir.join(j).is_dir())
+        && plain(&dir.join(&n.exe), Kind::File)
+        && same_size(&dir.join(&n.exe), &source.join(exe_name))
+        && dir.join(MADE).is_file()
+        && n.top_dirs.iter().all(|d| plain(&dir.join(d), Kind::Dir))
+        && std::fs::read_dir(dir).is_ok_and(|es| {
+            es.flatten().all(|e| std::fs::symlink_metadata(e.path()).is_ok_and(|m| matches!(kind(&m), Kind::File | Kind::Dir)))
+        })
 }
 
 /// gate's folder for the Studio at `exe` (`...\<version>\RobloxStudioBeta.exe`): found ready, or
@@ -129,9 +174,10 @@ pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
         }
     }
     if dir.exists() {
-        // Made for another source, half gone (Studio's folder was removed), or not gate's:
-        // only what gate made is taken away; anything else refuses. Never while a Studio runs
-        // from it: Windows lets a running program's file be deleted, so nothing else stops it.
+        // Made for another source, half gone (Studio's folder was removed), an older layout
+        // (junctions), or not gate's: only what gate made is taken away; anything else refuses.
+        // Never while a Studio runs from it: Windows lets a running program's file be deleted,
+        // so nothing else stops it.
         if let Some(why) = runs_from(&dir, &crate::runner::image_paths_named(&exe_name)) {
             return Err(format!("{} is out of date but stays: {why}", dir.display()));
         }
@@ -143,75 +189,139 @@ pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
         remove(&tmp).map_err(|e| format!("{} is left from an earlier try and couldn't be cleared: {e}", tmp.display()))?;
     }
     std::fs::create_dir(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-    let mut n = Notes {
-        source: source.to_path_buf(),
-        version: version.clone(),
-        exe: exe_name.clone(),
-        files: vec![],
-        junctions: vec![],
-        copied: false,
-        made: crate::auth::iso(crate::auth::now()),
-        gate: env!("CARGO_PKG_VERSION").into(),
-    };
-    let built = fill(&tmp, source, &mut n);
+    let mut made = Made::default();
+    let mut copied = false;
+    let built = fill(&tmp, source, "", &mut made, &mut copied);
     let built = built.and_then(|()| {
-        if n.files.iter().any(|f| f.eq_ignore_ascii_case(&exe_name)) {
+        if made.files.contains(&exe_name.to_lowercase()) {
             Ok(())
         } else {
             Err(format!("{} has no {exe_name}", source.display()))
         }
     });
+    let n = Notes {
+        source: source.to_path_buf(),
+        version: version.clone(),
+        exe: exe_name.clone(),
+        layout: LAYOUT,
+        file_count: made.files.len() as u64,
+        dir_count: made.dirs.len() as u64,
+        top_dirs: made.top_dirs.clone(),
+        files: vec![],
+        junctions: vec![],
+        copied,
+        made: crate::auth::iso(crate::auth::now()),
+        gate: env!("CARGO_PKG_VERSION").into(),
+    };
+    // The list first, then the notes: a folder with notes always has its list.
+    let built = built.and_then(|()| std::fs::write(tmp.join(MADE), made.lines()).map_err(|e| format!("write {}: {e}", tmp.join(MADE).display())));
     let built = built.and_then(|()| {
         let bytes = serde_json::to_vec_pretty(&n).map_err(|e| e.to_string())?;
         std::fs::write(tmp.join(NOTES), bytes).map_err(|e| format!("write {}: {e}", tmp.join(NOTES).display()))
     });
     if let Err(e) = built {
-        let left = remove_made(&tmp, &n).err().map(|l| format!(" (and {l})")).unwrap_or_default();
+        let left = remove_made(&tmp, &made).err().map(|l| format!(" (and {l})")).unwrap_or_default();
         return Err(format!("couldn't make gate's Studio folder from {}: {e}{left}", source.display()));
     }
     if let Err(e) = std::fs::rename(&tmp, &dir) {
-        let _ = remove_made(&tmp, &n);
+        let _ = remove_made(&tmp, &made);
         // Another start made it meanwhile: use that one.
         if let Some(theirs) = notes_of(&dir).filter(|t| still_good(&dir, t, source, &exe_name)) {
             return Ok(Ready { exe: dir.join(&theirs.exe), dir, made: false, copied: theirs.copied });
         }
         return Err(format!("couldn't move {} to {}: {e}", tmp.display(), dir.display()));
     }
-    Ok(Ready { exe: dir.join(&exe_name), dir, made: true, copied: n.copied })
+    Ok(Ready { exe: dir.join(&exe_name), dir, made: true, copied })
 }
 
-/// Links every top-level entry of `source` into `dir`, noting each in `n` as it goes (so a
-/// failure half way can be taken back exactly).
-fn fill(dir: &Path, source: &Path, n: &mut Notes) -> Result<(), String> {
+/// What gate made in one folder, by path relative to it (lower case, `\\` between parts).
+#[derive(Debug, Default)]
+struct Made {
+    dirs: HashSet<String>,
+    files: HashSet<String>,
+    /// Top-level folders, as named.
+    top_dirs: Vec<String>,
+}
+
+impl Made {
+    fn lines(&self) -> String {
+        let mut dirs: Vec<_> = self.dirs.iter().collect();
+        let mut files: Vec<_> = self.files.iter().collect();
+        dirs.sort();
+        files.sort();
+        dirs.iter().map(|d| format!("d {d}\n")).chain(files.iter().map(|f| format!("f {f}\n"))).collect()
+    }
+
+    /// What `dir`'s notes and list say gate made there; an older folder's notes name only
+    /// top-level files (its junctions, like any reparse point, go as links).
+    fn of(dir: &Path, n: &Notes) -> Result<Made, String> {
+        let mut m = Made::default();
+        m.files.extend(n.files.iter().map(|f| f.to_lowercase()));
+        if n.layout >= LAYOUT {
+            let list = std::fs::read_to_string(dir.join(MADE)).map_err(|e| format!("read {}: {e}", dir.join(MADE).display()))?;
+            for l in list.lines() {
+                match l.split_once(' ') {
+                    Some(("d", p)) => drop(m.dirs.insert(p.to_lowercase())),
+                    Some(("f", p)) => drop(m.files.insert(p.to_lowercase())),
+                    _ => {}
+                }
+            }
+        }
+        Ok(m)
+    }
+}
+
+fn join_rel(rel: &str, name: &str) -> String {
+    if rel.is_empty() {
+        name.to_string()
+    } else {
+        format!("{rel}\\{name}")
+    }
+}
+
+/// Makes in `dir` a real folder for every folder of `source` and a hard link (or a copy, on
+/// another drive) for every file, however deep, noting each in `made` as it goes (so a failure
+/// half way can be taken back exactly). A reparse point anywhere in `source` refuses the whole
+/// folder: gate never follows one, and its own folder must hold none.
+fn fill(dir: &Path, source: &Path, rel: &str, made: &mut Made, copied: &mut bool) -> Result<(), String> {
     let entries = std::fs::read_dir(source).map_err(|e| format!("read {}: {e}", source.display()))?;
     let mut names: Vec<_> = entries.flatten().collect();
     names.sort_by_key(|e| e.file_name());
     for e in names {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.eq_ignore_ascii_case(NOTES) {
+        if rel.is_empty() && (name.eq_ignore_ascii_case(NOTES) || name.eq_ignore_ascii_case(MADE)) {
             continue;
         }
         let from = e.path();
         let to = dir.join(&name);
+        let r = join_rel(rel, &name);
         let meta = std::fs::symlink_metadata(&from).map_err(|e| format!("read {}: {e}", from.display()))?;
         match kind(&meta) {
             Kind::Dir => {
-                make_junction(&to, &from)?;
-                n.junctions.push(name);
+                std::fs::create_dir(&to).map_err(|e| format!("create {}: {e}", to.display()))?;
+                made.dirs.insert(r.to_lowercase());
+                if rel.is_empty() {
+                    made.top_dirs.push(name);
+                }
+                fill(&to, &from, &r, made, copied)?;
             }
             Kind::File => {
                 match std::fs::hard_link(&from, &to) {
                     Ok(()) => {}
                     Err(e) if other_drive(&e) => {
                         std::fs::copy(&from, &to).map_err(|e| format!("copy {} to {}: {e}", from.display(), to.display()))?;
-                        n.copied = true;
+                        *copied = true;
                     }
                     Err(e) => return Err(format!("link {} to {}: {e}", to.display(), from.display())),
                 }
-                n.files.push(name);
+                made.files.insert(r.to_lowercase());
             }
-            // Studio's folder has no links of its own; one gate doesn't know is left out.
-            Kind::Junction | Kind::Other => {}
+            Kind::Junction | Kind::Other => {
+                return Err(format!(
+                    "{} is a link (a reparse point); gate doesn't follow links in Studio's folder, and its own folder must hold none",
+                    from.display()
+                ))
+            }
         }
     }
     Ok(())
@@ -259,16 +369,13 @@ fn kind(meta: &std::fs::Metadata) -> Kind {
     }
 }
 
-fn is_junction(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| kind(&m) == Kind::Junction)
-}
-
-/// Takes away gate's Studio folder `dir`: the links and junctions its notes name, then the notes
-/// and the folder. Never recurses, never follows a junction, never changes a file's attributes
-/// (they belong to Studio's own file too). Err names what was left and why.
+/// Takes away gate's Studio folder `dir`: what its notes and [`MADE`] name, then the notes and
+/// the folder. Never follows a reparse point (one found is removed as the link itself), never
+/// changes a file's attributes (they belong to Studio's own file too). Err names what was left
+/// and why.
 pub fn remove(dir: &Path) -> Result<(), String> {
     match notes_of(dir) {
-        Some(n) => remove_made(dir, &n),
+        Some(n) => remove_made(dir, &Made::of(dir, &n)?),
         None => {
             // A folder with no notes is gate's only when it is empty.
             std::fs::remove_dir(dir).map_err(|e| format!("{} has no {NOTES}, so gate leaves what is in it ({e})", dir.display()))
@@ -276,36 +383,58 @@ pub fn remove(dir: &Path) -> Result<(), String> {
     }
 }
 
-fn remove_made(dir: &Path, n: &Notes) -> Result<(), String> {
+fn remove_made(dir: &Path, made: &Made) -> Result<(), String> {
     let mut left = vec![];
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let p = e.path();
-        let Ok(meta) = std::fs::symlink_metadata(&p) else {
-            left.push(format!("{name} (unreadable)"));
-            continue;
-        };
-        let named = |list: &[String]| list.iter().any(|x| x == &name);
-        let done = match kind(&meta) {
-            // `remove_dir` on a junction removes the junction only.
-            Kind::Junction if named(&n.junctions) => std::fs::remove_dir(&p).map_err(|e| e.to_string()),
-            Kind::File if named(&n.files) => std::fs::remove_file(&p).map_err(|e| e.to_string()),
-            Kind::File if name == NOTES => Ok(()), // last of all
-            Kind::Junction => Err("a junction gate didn't make".into()),
-            Kind::Dir => Err("a folder gate didn't make".into()),
-            Kind::File => Err("a file gate didn't make".into()),
-            Kind::Other => Err("a link gate didn't make".into()),
-        };
-        if let Err(why) = done {
-            left.push(format!("{name}: {why}"));
-        }
-    }
+    clear(dir, "", made, &mut left);
     if !left.is_empty() {
-        return Err(format!("{} keeps {}", dir.display(), left.join("; ")));
+        let more = if left.len() > 10 { format!(" and {} more", left.len() - 10) } else { String::new() };
+        left.truncate(10);
+        return Err(format!("{} keeps {}{more}", dir.display(), left.join("; ")));
     }
+    let _ = std::fs::remove_file(dir.join(MADE));
     let _ = std::fs::remove_file(dir.join(NOTES));
     std::fs::remove_dir(dir).map_err(|e| format!("remove {}: {e}", dir.display()))
+}
+
+/// Removes what `made` names inside `path` (`rel` from gate's folder), deepest first, and notes
+/// in `left` what stays. A folder gate didn't make is never entered.
+fn clear(path: &Path, rel: &str, made: &Made, left: &mut Vec<String>) {
+    let entries = match std::fs::read_dir(path) {
+        Ok(e) => e,
+        Err(e) => return left.push(format!("{} (unreadable: {e})", if rel.is_empty() { "." } else { rel })),
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let r = join_rel(rel, &name);
+        let key = r.to_lowercase();
+        let p = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            left.push(format!("{r} (unreadable)"));
+            continue;
+        };
+        let done = match kind(&meta) {
+            // A reparse point is removed as the link itself, never followed: `remove_dir` on a
+            // junction removes the junction, `remove_file` on a file link the link.
+            Kind::Junction => std::fs::remove_dir(&p).map_err(|e| e.to_string()),
+            Kind::Other => std::fs::remove_file(&p).map_err(|e| e.to_string()),
+            Kind::File if rel.is_empty() && (name == NOTES || name == MADE) => Ok(()), // last of all
+            Kind::File if made.files.contains(&key) => std::fs::remove_file(&p).map_err(|e| e.to_string()),
+            Kind::File => Err("a file gate didn't make".into()),
+            Kind::Dir if made.dirs.contains(&key) => {
+                let before = left.len();
+                clear(&p, &r, made, left);
+                if left.len() == before {
+                    std::fs::remove_dir(&p).map_err(|e| e.to_string())
+                } else {
+                    Ok(()) // what stays inside is already named
+                }
+            }
+            Kind::Dir => Err("a folder gate didn't make".into()),
+        };
+        if let Err(why) = done {
+            left.push(format!("{r}: {why}"));
+        }
+    }
 }
 
 /// Removes gate's Studio folders under `root` other than `keep` that no Studio runs from.
@@ -354,85 +483,95 @@ pub fn others(root: &Path, keep: &Path) -> bool {
     std::fs::read_dir(root).is_ok_and(|d| d.flatten().any(|e| norm(&e.path()) != norm(keep) && e.path().is_dir()))
 }
 
-/// A directory junction at `link` pointing at the folder `target` (`FSCTL_SET_REPARSE_POINT`
-/// with a mount-point buffer; no privilege needed, unlike a directory symlink).
-#[cfg(windows)]
-fn make_junction(link: &Path, target: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE};
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_NONE, OPEN_EXISTING,
-    };
-    use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
-    use windows::Win32::System::IO::DeviceIoControl;
-    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-
-    let abs = std::path::absolute(target).map_err(|e| format!("{}: {e}", target.display()))?;
-    let plain = abs.to_string_lossy().replace('/', "\\");
-    let plain = plain.strip_prefix(r"\\?\").unwrap_or(&plain).to_string();
-    if plain.starts_with(r"\\") {
-        return Err(format!("{} is a network path: a junction can't point there", target.display()));
-    }
-    let sub: Vec<u16> = format!(r"\??\{plain}").encode_utf16().collect();
-    let print: Vec<u16> = plain.encode_utf16().collect();
-    // Mount point buffer: tag, data length, reserved, then four u16 offsets/lengths, then the
-    // two names, each followed by a NUL.
-    let path_bytes = (sub.len() + 1 + print.len() + 1) * 2;
-    let data_len = 8 + path_bytes;
-    if data_len > 16 * 1024 - 8 {
-        return Err(format!("{} is too long for a junction", target.display()));
-    }
-    let mut buf: Vec<u8> = Vec::with_capacity(8 + data_len);
-    buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
-    buf.extend_from_slice(&(data_len as u16).to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes()); // substitute name offset
-    buf.extend_from_slice(&((sub.len() * 2) as u16).to_le_bytes());
-    buf.extend_from_slice(&(((sub.len() + 1) * 2) as u16).to_le_bytes()); // print name offset
-    buf.extend_from_slice(&((print.len() * 2) as u16).to_le_bytes());
-    for w in sub.iter().chain([0u16].iter()).chain(print.iter()).chain([0u16].iter()) {
-        buf.extend_from_slice(&w.to_le_bytes());
-    }
-
-    std::fs::create_dir(link).map_err(|e| format!("create {}: {e}", link.display()))?;
-    let wide: Vec<u16> = link.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let set = unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            GENERIC_WRITE.0,
-            FILE_SHARE_NONE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
-        )
-    }
-    .map_err(|e| format!("open {}: {e}", link.display()))
-    .and_then(|h| {
-        let r = unsafe { DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, Some(buf.as_ptr() as *const _), buf.len() as u32, None, 0, None, None) };
-        unsafe {
-            let _ = CloseHandle(h);
-        }
-        r.map_err(|e| format!("make {} a junction to {}: {e}", link.display(), target.display()))
-    });
-    if set.is_err() {
-        let _ = std::fs::remove_dir(link); // still a plain empty folder
-    }
-    set
-}
-
-#[cfg(not(windows))]
-fn make_junction(_link: &Path, _target: &Path) -> Result<(), String> {
-    Err("junctions are Windows only".into())
-}
-
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static N: AtomicU32 = AtomicU32::new(0);
+
+    /// Every reparse point under `dir`, not following any.
+    fn reparse_points(dir: &Path) -> Vec<PathBuf> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let m = std::fs::symlink_metadata(e.path()).unwrap();
+            match kind(&m) {
+                Kind::Dir => out.extend(reparse_points(&e.path())),
+                Kind::File => {}
+                _ => out.push(e.path()),
+            }
+        }
+        out
+    }
+
+    /// A directory junction at `link` pointing at the folder `target` (`FSCTL_SET_REPARSE_POINT`
+    /// with a mount-point buffer; no privilege needed, unlike a directory symlink).
+    fn make_junction(link: &Path, target: &Path) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_NONE, OPEN_EXISTING,
+        };
+        use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+        use windows::Win32::System::IO::DeviceIoControl;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+        let abs = std::path::absolute(target).map_err(|e| format!("{}: {e}", target.display()))?;
+        let plain = abs.to_string_lossy().replace('/', "\\");
+        let plain = plain.strip_prefix(r"\\?\").unwrap_or(&plain).to_string();
+        if plain.starts_with(r"\\") {
+            return Err(format!("{} is a network path: a junction can't point there", target.display()));
+        }
+        let sub: Vec<u16> = format!(r"\??\{plain}").encode_utf16().collect();
+        let print: Vec<u16> = plain.encode_utf16().collect();
+        // Mount point buffer: tag, data length, reserved, then four u16 offsets/lengths, then the
+        // two names, each followed by a NUL.
+        let path_bytes = (sub.len() + 1 + print.len() + 1) * 2;
+        let data_len = 8 + path_bytes;
+        if data_len > 16 * 1024 - 8 {
+            return Err(format!("{} is too long for a junction", target.display()));
+        }
+        let mut buf: Vec<u8> = Vec::with_capacity(8 + data_len);
+        buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        buf.extend_from_slice(&(data_len as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // substitute name offset
+        buf.extend_from_slice(&((sub.len() * 2) as u16).to_le_bytes());
+        buf.extend_from_slice(&(((sub.len() + 1) * 2) as u16).to_le_bytes()); // print name offset
+        buf.extend_from_slice(&((print.len() * 2) as u16).to_le_bytes());
+        for w in sub.iter().chain([0u16].iter()).chain(print.iter()).chain([0u16].iter()) {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+
+        std::fs::create_dir(link).map_err(|e| format!("create {}: {e}", link.display()))?;
+        let wide: Vec<u16> = link.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let set = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .map_err(|e| format!("open {}: {e}", link.display()))
+        .and_then(|h| {
+            let r = unsafe { DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, Some(buf.as_ptr() as *const _), buf.len() as u32, None, 0, None, None) };
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            r.map_err(|e| format!("make {} a junction to {}: {e}", link.display(), target.display()))
+        });
+        if set.is_err() {
+            let _ = std::fs::remove_dir(link); // still a plain empty folder
+        }
+        set
+    }
+
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("gate-studio-dir-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
@@ -452,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn the_folder_links_files_and_junctions_subfolders_and_is_found_ready_again() {
+    fn the_folder_is_a_real_tree_of_hard_links_and_is_found_ready_again() {
         let t = scratch("make");
         let exe = studio(&t, "version-abc");
         let root = t.join("studio-win");
@@ -460,32 +599,112 @@ mod tests {
         assert!(r.made && !r.copied);
         assert_eq!(r.exe, root.join("version-abc").join("RobloxStudioBeta.exe"));
         assert_eq!(std::fs::read(&r.exe).unwrap(), b"exe");
-        assert!(is_junction(&r.dir.join("content")));
+        let content = std::fs::symlink_metadata(r.dir.join("content")).unwrap();
+        assert_eq!(kind(&content), Kind::Dir, "content is a real folder");
         assert_eq!(std::fs::read(r.dir.join("content").join("sounds").join("a.ogg")).unwrap(), b"ogg");
-        // a hard link: the same file's data
-        std::fs::write(exe.parent().unwrap().join("AppSettings.xml"), b"<Changed/>").unwrap();
+        // hard links, top level and deep: the same file's data
+        let src = exe.parent().unwrap();
+        std::fs::write(src.join("AppSettings.xml"), b"<Changed/>").unwrap();
         assert_eq!(std::fs::read(r.dir.join("AppSettings.xml")).unwrap(), b"<Changed/>");
+        std::fs::write(src.join("content").join("sounds").join("a.ogg"), b"ogg2").unwrap();
+        assert_eq!(std::fs::read(r.dir.join("content").join("sounds").join("a.ogg")).unwrap(), b"ogg2");
         let n = notes_of(&r.dir).unwrap();
-        assert_eq!(n.files, ["AppSettings.xml", "RobloxStudioBeta.exe"]);
-        assert_eq!(n.junctions, ["content"]);
+        assert_eq!((n.layout, n.file_count, n.dir_count), (LAYOUT, 3, 2));
+        assert_eq!(n.top_dirs, ["content"]);
+        assert!(n.files.is_empty() && n.junctions.is_empty());
+        let list = std::fs::read_to_string(r.dir.join(MADE)).unwrap();
+        assert_eq!(list, "d content\nd content\\sounds\nf appsettings.xml\nf content\\sounds\\a.ogg\nf robloxstudiobeta.exe\n");
         let again = prepare(&exe, &root).unwrap();
         assert!(!again.made);
         assert_eq!(again.exe, r.exe);
         let _ = std::fs::remove_dir_all(&t);
     }
 
+    /// No reparse point anywhere in gate's folder (Studio won't follow a junction a non-admin
+    /// user made), and removing it leaves every file of Studio's own folder as it was.
     #[test]
-    fn removing_the_folder_takes_links_only_and_never_what_a_junction_points_at() {
+    fn no_reparse_point_is_made_and_removal_leaves_studios_files_untouched() {
         let t = scratch("remove");
         let exe = studio(&t, "version-abc");
+        let src = exe.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(src.join("content").join("fonts").join("deep")).unwrap();
+        std::fs::write(src.join("content").join("fonts").join("deep").join("f.ttf"), b"ttf").unwrap();
+        std::fs::create_dir_all(src.join("empty")).unwrap();
+        let snapshot = |d: &Path| {
+            fn walk(d: &Path, base: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+                for e in std::fs::read_dir(d).unwrap().flatten() {
+                    let rel = e.path().strip_prefix(base).unwrap().to_string_lossy().into_owned();
+                    if e.path().is_dir() {
+                        out.push((rel + "\\", vec![]));
+                        walk(&e.path(), base, out);
+                    } else {
+                        out.push((rel, std::fs::read(e.path()).unwrap()));
+                    }
+                }
+            }
+            let mut out = vec![];
+            walk(d, d, &mut out);
+            out.sort();
+            out
+        };
+        let before = snapshot(&src);
         let root = t.join("studio-win");
         let r = prepare(&exe, &root).unwrap();
+        assert_eq!(reparse_points(&r.dir), Vec::<PathBuf>::new());
+        assert!(r.dir.join("empty").is_dir() && r.dir.join("content").join("fonts").join("deep").join("f.ttf").is_file());
         remove(&r.dir).unwrap();
         assert!(!r.dir.exists());
+        assert_eq!(snapshot(&src), before, "Studio's own folder is as it was");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A folder an older gate made (top-level links, a junction for each subfolder) is out of
+    /// date: it is cleared, the junction removed as a link only, and made again as a tree.
+    #[test]
+    fn an_old_folder_with_junctions_is_noticed_and_made_again() {
+        let t = scratch("old-layout");
+        let exe = studio(&t, "version-abc");
         let src = exe.parent().unwrap();
-        assert_eq!(std::fs::read(src.join("content").join("sounds").join("a.ogg")).unwrap(), b"ogg");
-        assert_eq!(std::fs::read(src.join("RobloxStudioBeta.exe")).unwrap(), b"exe");
-        assert!(src.join("AppSettings.xml").is_file());
+        let root = t.join("studio-win");
+        let old = root.join("version-abc");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::hard_link(&exe, old.join("RobloxStudioBeta.exe")).unwrap();
+        std::fs::hard_link(src.join("AppSettings.xml"), old.join("AppSettings.xml")).unwrap();
+        make_junction(&old.join("content"), &src.join("content")).unwrap();
+        let notes = json!({"source": src, "version": "version-abc", "exe": "RobloxStudioBeta.exe",
+            "files": ["AppSettings.xml", "RobloxStudioBeta.exe"], "junctions": ["content"], "copied": false,
+            "made": "2026-12-12T00:00:00Z", "gate": "1.8.0"});
+        std::fs::write(old.join(NOTES), serde_json::to_vec(&notes).unwrap()).unwrap();
+        let n = notes_of(&old).unwrap();
+        assert!(!still_good(&old, &n, src, "RobloxStudioBeta.exe"), "the old layout is out of date");
+        let r = prepare(&exe, &root).unwrap();
+        assert!(r.made, "made again");
+        assert_eq!(reparse_points(&r.dir), Vec::<PathBuf>::new());
+        assert_eq!(std::fs::read(r.dir.join("content").join("sounds").join("a.ogg")).unwrap(), b"ogg");
+        assert_eq!(std::fs::read(src.join("content").join("sounds").join("a.ogg")).unwrap(), b"ogg", "the junction's target stays");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"exe");
+        assert!(!prepare(&exe, &root).unwrap().made);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A reparse point inside Studio's own folder is never followed: the folder is refused (so
+    /// the Studio starts from the normal one) and nothing half made is left.
+    #[test]
+    fn a_reparse_point_in_studios_folder_refuses_the_folder() {
+        let t = scratch("source-link");
+        let exe = studio(&t, "version-abc");
+        let elsewhere = t.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("x.txt"), b"x").unwrap();
+        make_junction(&exe.parent().unwrap().join("content").join("linked"), &elsewhere).unwrap();
+        let root = t.join("studio-win");
+        let e = prepare(&exe, &root).unwrap_err();
+        assert!(e.contains("reparse point") && e.contains("linked"), "{e}");
+        assert!(!root.join("version-abc").exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "nothing half made is left");
+        assert!(elsewhere.join("x.txt").is_file());
+        std::fs::remove_dir(exe.parent().unwrap().join("content").join("linked")).unwrap();
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]
@@ -496,11 +715,15 @@ mod tests {
         let r = prepare(&exe, &root).unwrap();
         std::fs::write(r.dir.join("crash.dmp"), b"x").unwrap();
         std::fs::create_dir(r.dir.join("logs")).unwrap();
+        std::fs::write(r.dir.join("logs").join("a.log"), b"x").unwrap();
+        std::fs::write(r.dir.join("content").join("cache.bin"), b"x").unwrap();
         let e = remove(&r.dir).unwrap_err();
-        assert!(e.contains("crash.dmp") && e.contains("logs"), "{e}");
-        assert!(r.dir.join("crash.dmp").is_file() && r.dir.join("logs").is_dir());
+        assert!(e.contains("crash.dmp") && e.contains("logs") && e.contains("content\\cache.bin"), "{e}");
+        assert!(r.dir.join("crash.dmp").is_file() && r.dir.join("logs").join("a.log").is_file());
+        assert!(r.dir.join("content").join("cache.bin").is_file(), "a file gate didn't make deep inside stays");
         // what gate made went; the source is whole
-        assert!(!r.dir.join("content").exists());
+        assert!(!r.dir.join("content").join("sounds").exists());
+        assert!(!r.dir.join("RobloxStudioBeta.exe").exists());
         assert!(exe.parent().unwrap().join("content").join("sounds").join("a.ogg").is_file());
         // a folder with no notes and something in it is never gate's
         let stray = root.join("version-old");
@@ -547,7 +770,7 @@ mod tests {
         let out = prune(&root, &b.dir, &running);
         assert!(out.iter().all(|p| !p.removed), "{out:?}");
         assert!(a.exe.is_file() && a.dir.join("content").join("sounds").join("a.ogg").is_file());
-        assert!(is_junction(&a.dir.join("content")), "the junction under a running Studio stays");
+        assert!(a.dir.join("content").is_dir(), "the folder under a running Studio stays");
         // and once nothing runs from it, it goes
         let out = prune(&root, &b.dir, &Ok(vec![]));
         assert_eq!(out.iter().filter(|p| p.removed).count(), 1, "{out:?}");
@@ -582,7 +805,7 @@ mod tests {
         let _ = child.wait();
         let e = e.unwrap_err();
         assert!(e.contains("a Studio runs from it"), "{e}");
-        assert!(r.exe.is_file() && is_junction(&r.dir.join("content")), "nothing was taken away");
+        assert!(r.exe.is_file() && r.dir.join("content").is_dir(), "nothing was taken away");
         // with the program gone it is made again
         let again = prepare(&moved.join(&name), &root).unwrap();
         assert!(again.made);

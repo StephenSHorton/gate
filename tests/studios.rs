@@ -1721,7 +1721,7 @@ fn copies_start_from_gates_own_studio_folder_and_only_their_sessions_are_muted()
     let program = gate::runner::image_path(quiet, false).unwrap();
     assert!(gate::studio_dir::inside(Path::new(&program), &own), "{program} isn't in {}", own.display());
     assert!(command_line(quiet).contains("studio-win"), "{}", command_line(quiet));
-    assert!(own.join("content").join("sounds").join("a.ogg").is_file(), "the subfolder is a junction to Studio's");
+    assert!(own.join("content").join("sounds").join("a.ogg").is_file(), "the subfolder's files are linked into a real folder");
 
     let (code, v) = st.up_with("loud", true);
     assert_eq!(code, 200, "{v}");
