@@ -273,6 +273,16 @@ impl World {
 pub struct Inst(pub Ref);
 type Other = LuaUserDataRef<Inst>;
 
+/// Charges `n` bytes a script made outside Luau's own memory (a copy, a name kept in a
+/// userdata) to the run's byte budget; nothing when there is no run (the datatypes' tests).
+pub fn heap(lua: &Lua, n: usize) -> LuaResult<()> {
+    let w = lua.app_data_ref::<W>().map(|w| w.clone());
+    match w {
+        Some(w) => w.borrow_mut().charge(n),
+        None => Ok(()),
+    }
+}
+
 fn world(lua: &Lua) -> W {
     lua.app_data_ref::<W>().expect("the run's world is set").clone()
 }
@@ -710,11 +720,12 @@ impl LuaUserData for Connection {
 pub struct Nothing(pub String);
 impl LuaUserData for Nothing {
     fn add_methods<M: LuaUserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_method(LuaMetaMethod::Index, |lua, n, k: String| {
-            if EVENTS.contains(&k.as_str()) {
+        m.add_meta_method(LuaMetaMethod::Index, |lua, n, k: Name| {
+            if EVENTS.contains(&&*k) {
                 return Signal(format!("{}.{k}", n.0)).into_lua(lua);
             }
             let what = format!("{}:{k}", n.0);
+            heap(lua, what.len())?;
             lua.create_function(move |lua, _: LuaMultiValue| {
                 world(lua).borrow_mut().notes.quiet(&what);
                 Ok(())
@@ -914,7 +925,7 @@ impl LuaUserData for Inst {
             write(&w, i.0, stored, v)
         });
 
-        m.add_method("IsA", |lua, i, c: String| Ok(is_a(&class_of(lua, i)?, &c)));
+        m.add_method("IsA", |lua, i, c: Name| Ok(is_a(&class_of(lua, i)?, &c)));
         m.add_method("GetChildren", |lua, i, ()| {
             let v = world(lua).borrow().children(i.0);
             list(lua, v)
@@ -923,38 +934,38 @@ impl LuaUserData for Inst {
             let v = world(lua).borrow().descendants(i.0, clock(lua))?;
             list(lua, v)
         });
-        m.add_method("FindFirstChild", |lua, i, (n, d): (String, Option<bool>)| {
-            let r = find(&world(lua), i.0, d == Some(true), |c| c.name == n, clock(lua))?;
+        m.add_method("FindFirstChild", |lua, i, (n, d): (Name, Option<bool>)| {
+            let r = find(&world(lua), i.0, d == Some(true), |c| c.name == *n, clock(lua))?;
             wrap(lua, r)
         });
-        m.add_method("WaitForChild", |lua, i, (n, t): (String, Option<f64>)| {
-            let r = find(&world(lua), i.0, false, |c| c.name == n, clock(lua))?;
+        m.add_method("WaitForChild", |lua, i, (n, t): (Name, Option<f64>)| {
+            let r = find(&world(lua), i.0, false, |c| c.name == *n, clock(lua))?;
             if r.is_none() && t.is_none() {
                 return err(format!("WaitForChild(\"{n}\") would wait forever: no child of that name, and the viewer runs nothing else"));
             }
             wrap(lua, r)
         });
-        m.add_method("FindFirstChildOfClass", |lua, i, n: String| {
-            let r = find(&world(lua), i.0, false, |c| c.class == n, clock(lua))?;
+        m.add_method("FindFirstChildOfClass", |lua, i, n: Name| {
+            let r = find(&world(lua), i.0, false, |c| c.class == *n, clock(lua))?;
             wrap(lua, r)
         });
-        m.add_method("FindFirstChildWhichIsA", |lua, i, (n, d): (String, Option<bool>)| {
+        m.add_method("FindFirstChildWhichIsA", |lua, i, (n, d): (Name, Option<bool>)| {
             let r = find(&world(lua), i.0, d == Some(true), |c| is_a(&c.class, &n), clock(lua))?;
             wrap(lua, r)
         });
-        m.add_method("FindFirstDescendant", |lua, i, n: String| {
-            let r = find(&world(lua), i.0, true, |c| c.name == n, clock(lua))?;
+        m.add_method("FindFirstDescendant", |lua, i, n: Name| {
+            let r = find(&world(lua), i.0, true, |c| c.name == *n, clock(lua))?;
             wrap(lua, r)
         });
-        m.add_method("FindFirstAncestor", |lua, i, n: String| {
-            let r = up(&world(lua), i.0, |c| c.name == n, clock(lua))?;
+        m.add_method("FindFirstAncestor", |lua, i, n: Name| {
+            let r = up(&world(lua), i.0, |c| c.name == *n, clock(lua))?;
             wrap(lua, r)
         });
-        m.add_method("FindFirstAncestorOfClass", |lua, i, n: String| {
-            let r = up(&world(lua), i.0, |c| c.class == n, clock(lua))?;
+        m.add_method("FindFirstAncestorOfClass", |lua, i, n: Name| {
+            let r = up(&world(lua), i.0, |c| c.class == *n, clock(lua))?;
             wrap(lua, r)
         });
-        m.add_method("FindFirstAncestorWhichIsA", |lua, i, n: String| {
+        m.add_method("FindFirstAncestorWhichIsA", |lua, i, n: Name| {
             let r = up(&world(lua), i.0, |c| is_a(&c.class, &n), clock(lua))?;
             wrap(lua, r)
         });
@@ -1027,9 +1038,9 @@ impl LuaUserData for Inst {
             }
             Ok(())
         });
-        m.add_method("GetAttribute", |lua, i, n: String| {
+        m.add_method("GetAttribute", |lua, i, n: Name| {
             let v = match world(lua).borrow().dom.get_by_ref(i.0).and_then(|x| x.properties.get(&"Attributes".into())) {
-                Some(Variant::Attributes(a)) => a.get(n.as_str()).cloned(),
+                Some(Variant::Attributes(a)) => a.get(&*n).cloned(),
                 _ => None,
             };
             match v {
@@ -1044,7 +1055,7 @@ impl LuaUserData for Inst {
             }
             Ok(t)
         });
-        m.add_method("SetAttribute", |lua, i, (n, v): (String, LuaValue)| {
+        m.add_method("SetAttribute", |lua, i, (n, v): (Name, LuaValue)| {
             attribute_name(&n)?;
             let w = world(lua);
             let new = if v.is_nil() {
@@ -1060,7 +1071,7 @@ impl LuaUserData for Inst {
             w.get(i.0)?;
             // Changed in place: copying the whole map for each would take time in square.
             let old = match w.dom.get_by_ref(i.0).and_then(|x| x.properties.get(&"Attributes".into())) {
-                Some(Variant::Attributes(a)) => a.get(n.as_str()).map(|o| n.len() + weight(o)).unwrap_or(0),
+                Some(Variant::Attributes(a)) => a.get(&*n).map(|o| n.len() + weight(o)).unwrap_or(0),
                 _ => 0,
             };
             if let Some(v) = &new {
@@ -1074,17 +1085,22 @@ impl LuaUserData for Inst {
             if let Variant::Attributes(a) = slot {
                 match new {
                     Some(v) => {
-                        a.insert(n, v);
+                        a.insert(n.0, v);
                     }
                     None => {
-                        a.remove(n.as_str());
+                        a.remove(&*n);
                     }
                 }
             }
             Ok(())
         });
-        m.add_method("GetAttributeChangedSignal", |_, _, n: LuaString| Ok(Signal(format!("AttributeChanged {}", short_lua(&n)))));
-        m.add_method("GetPropertyChangedSignal", |_, _, n: LuaString| Ok(Signal(format!("Changed {}", short_lua(&n)))));
+        for (m_name, what) in [("GetAttributeChangedSignal", "AttributeChanged"), ("GetPropertyChangedSignal", "Changed")] {
+            m.add_method(m_name, move |lua, _, n: LuaString| {
+                let s = format!("{what} {}", short_lua(&n));
+                heap(lua, s.len())?;
+                Ok(Signal(s))
+            });
+        }
         // Instance:AddTag(tag), and CollectionService:AddTag(instance, tag).
         m.add_method("AddTag", |lua, i, (a, b): (LuaValue, Option<LuaString>)| {
             let (r, n) = tag_args(lua, i, a, b)?;
@@ -1108,7 +1124,7 @@ impl LuaUserData for Inst {
             Ok(tags(&world(lua), r).contains(&n))
         });
         m.add_method("GetTags", |lua, i, a: Option<Other>| Ok(tags(&world(lua), a.map(|a| a.0).unwrap_or(i.0))));
-        m.add_method("GetTagged", |lua, i, n: String| {
+        m.add_method("GetTagged", |lua, i, n: Name| {
             want(lua, i, "CollectionService", "GetTagged")?;
             let w = world(lua);
             let v = {
@@ -1116,7 +1132,7 @@ impl LuaUserData for Inst {
                 let root = w.dom.root_ref();
                 let all = w.descendants(root, clock(lua))?;
                 all.into_iter()
-                    .filter(|r| matches!(w.dom.get_by_ref(*r).and_then(|i| i.properties.get(&"Tags".into())), Some(Variant::Tags(t)) if t.iter().any(|x| x == n)))
+                    .filter(|r| matches!(w.dom.get_by_ref(*r).and_then(|i| i.properties.get(&"Tags".into())), Some(Variant::Tags(t)) if t.iter().any(|x| x == &*n)))
                     .collect()
             };
             list(lua, v)
@@ -1156,7 +1172,7 @@ impl LuaUserData for Inst {
             Ok(lv(if lo.x > hi.x { Vec3::ZERO } else { hi - lo }))
         });
         for n in ["GetService", "FindService"] {
-            m.add_method(n, move |lua, i, s: String| {
+            m.add_method(n, move |lua, i, s: Name| {
                 let w = world(lua);
                 let class = w.borrow().class(i.0)?;
                 if class != "DataModel" {
@@ -1165,10 +1181,10 @@ impl LuaUserData for Inst {
                 if !is_service(&s) {
                     return err(format!("'{s}' is not a valid Service name"));
                 }
-                let mut r = find(&w, i.0, false, |c| c.class == s, clock(lua))?;
+                let mut r = find(&w, i.0, false, |c| c.class == *s, clock(lua))?;
                 if r.is_none() && n == "GetService" {
                     let mut w = w.borrow_mut();
-                    r = w.dom.insert(i.0, InstanceBuilder::new(s.as_str()));
+                    r = w.dom.insert(i.0, InstanceBuilder::new(&*s));
                     w.locked.insert(r);
                     w.services_made.push(r);
                 }
@@ -1231,8 +1247,8 @@ pub fn install(lua: &Lua, world: W) -> LuaResult<()> {
     let t = lua.create_table()?;
     t.set(
         "new",
-        lua.create_function(|lua, (c, p): (String, Option<Other>)| {
-            let creatable = db().classes.get(c.as_str()).is_some_and(|d| !d.tags.contains(&ClassTag::NotCreatable) && !d.tags.contains(&ClassTag::Service));
+        lua.create_function(|lua, (c, p): (Name, Option<Other>)| {
+            let creatable = db().classes.get(&*c).is_some_and(|d| !d.tags.contains(&ClassTag::NotCreatable) && !d.tags.contains(&ClassTag::Service));
             if !creatable {
                 return err(format!("Unable to create an Instance of type \"{c}\""));
             }
@@ -1240,7 +1256,7 @@ pub fn install(lua: &Lua, world: W) -> LuaResult<()> {
             let r = {
                 let mut w = w.borrow_mut();
                 w.count(1)?;
-                w.insert(Ref::none(), InstanceBuilder::new(c.as_str()))
+                w.insert(Ref::none(), InstanceBuilder::new(&*c))
             };
             if let Some(p) = p {
                 w.borrow_mut().set_parent(r, p.0, clock(lua))?;

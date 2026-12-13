@@ -255,10 +255,15 @@ fn plain_search(lua: &Lua, clock: Clock) -> LuaResult<()> {
 pub fn run(world: World, job: Job, limits: &Limits) -> Ended {
     let clock = Clock::new(limits.time);
     let w: W = Rc::new(RefCell::new(world));
-    let names: Rc<RefCell<Vec<String>>> = Rc::default();
+    // The scripts compiled, by chunk number: paths are worked out only for an error.
+    let names: Rc<RefCell<Vec<Ref>>> = Rc::default();
     let error = match go(&w, &names, job, limits, clock) {
         Ok(()) => None,
-        Err(e) => Some(locate(&e, &names.borrow(), limits)),
+        Err(e) => {
+            let (names, w) = (names.borrow(), w.borrow());
+            let name_of = |id: usize| names.get(id).map(|r| super::path_below(&w.dom, *r, w.top));
+            Some(locate(&e, &name_of, limits))
+        }
     };
     let world = match Rc::try_unwrap(w) {
         Ok(c) => c.into_inner(),
@@ -276,13 +281,13 @@ pub fn run(world: World, job: Job, limits: &Limits) -> Ended {
     Ended { error, notes: world.notes.clone(), world }
 }
 
-fn go(w: &W, names: &Rc<RefCell<Vec<String>>>, job: Job, limits: &Limits, clock: Clock) -> LuaResult<()> {
+fn go(w: &W, names: &Rc<RefCell<Vec<Ref>>>, job: Job, limits: &Limits, clock: Clock) -> LuaResult<()> {
     let lua = vm(w.clone(), limits, clock)?;
     let source_room = limits.bytes;
     let (ww, nn) = (w.clone(), names.clone());
     let compile = lua.create_function(move |lua, m: LuaUserDataRef<inst::Inst>| {
         let r = m.0;
-        let (src, path) = {
+        let src = {
             let w = ww.borrow();
             let i = w.dom.get_by_ref(r).ok_or_else(|| LuaError::runtime("the script is gone"))?;
             let src = match i.properties.get(&"Source".into()) {
@@ -290,14 +295,15 @@ fn go(w: &W, names: &Rc<RefCell<Vec<String>>>, job: Job, limits: &Limits, clock:
                 Some(Variant::BinaryString(b)) => String::from_utf8_lossy(b.as_ref()).into_owned(),
                 _ => String::new(),
             };
-            (src, super::path_below(&w.dom, r, w.top))
+            if src.len() > source_room {
+                let path = cut(&super::path_below(&w.dom, r, w.top), 300);
+                return Err(LuaError::runtime(format!("{path}'s Source is {} bytes, more than the run may read", src.len())));
+            }
+            src
         };
-        if src.len() > source_room {
-            return Err(LuaError::runtime(format!("{path}'s Source is {} bytes, more than the run may read", src.len())));
-        }
         let id = {
             let mut n = nn.borrow_mut();
-            n.push(path);
+            n.push(r);
             n.len() - 1
         };
         // `script` is the chunk's first argument; on the first line, so lines stay as written.
@@ -351,20 +357,33 @@ fn innermost(e: &LuaError) -> &LuaError {
 }
 
 /// The message, with the script and line it came from.
-pub fn locate(e: &LuaError, names: &[String], limits: &Limits) -> Failed {
+pub fn locate(e: &LuaError, name_of: &dyn Fn(usize) -> Option<String>, limits: &Limits) -> Failed {
     let inner = innermost(e);
-    let mut message = match inner {
-        LuaError::RuntimeError(s) | LuaError::SyntaxError { message: s, .. } => s.clone(),
-        LuaError::MemoryError(_) => format!("stopped: the code took more than {} MB of memory", limits.lua_bytes >> 20),
-        o => o.to_string(),
+    let message = match inner {
+        LuaError::RuntimeError(s) | LuaError::SyntaxError { message: s, .. } => s.as_str(),
+        _ => "",
     };
-    if let LuaError::SyntaxError { message: s, .. } = inner {
-        message = s.clone();
+    // Cut before any copy: a script chooses its message.
+    let message = match inner {
+        LuaError::MemoryError(_) => format!("stopped: the code took more than {} MB of memory", limits.lua_bytes >> 20),
+        LuaError::RuntimeError(_) | LuaError::SyntaxError { .. } => cut(message, MESSAGE * 8),
+        o => cut(&o.to_string(), MESSAGE * 8),
+    };
+    // The innermost place one of our scripts is named: in the message, else in the tracebacks
+    // of the calls from Rust it came through.
+    let mut all = message.clone();
+    let mut at_e = e;
+    loop {
+        match at_e {
+            LuaError::CallbackError { traceback, cause } => {
+                all.push('\n');
+                all.push_str(&cut(traceback, 64 << 10));
+                at_e = cause;
+            }
+            LuaError::WithContext { cause, .. } => at_e = cause,
+            _ => break,
+        }
     }
-    // Cut before the copies below: a script chooses its message.
-    message = cut(&message, MESSAGE * 8);
-    // The innermost place one of our scripts is named, in the message or the traceback.
-    let all = format!("{message}\n{e}");
     let mut at: Option<(String, u32)> = None;
     let mut rest = all.as_str();
     while let Some(k) = rest.find('\u{1}') {
@@ -374,19 +393,29 @@ pub fn locate(e: &LuaError, names: &[String], limits: &Limits) -> Failed {
         let after = &tail[end + 1..];
         let line = after.strip_prefix(':').and_then(|s| s.split(':').next()).and_then(|n| n.parse::<u32>().ok());
         if let (Some(id), Some(line)) = (id, line) {
-            if let Some(n) = names.get(id) {
-                at = Some((n.clone(), line));
+            if let Some(n) = name_of(id) {
+                at = Some((n, line));
                 break;
             }
         }
         rest = after;
     }
     // Chunk marks in the text read as the scripts' paths.
-    for (id, n) in names.iter().enumerate() {
-        message = message.replace(&mark(id), n);
+    let mut text = String::new();
+    let mut parts = message.split('\u{1}');
+    text.push_str(parts.next().unwrap_or(""));
+    let mut marks = 0;
+    while let Some(p) = parts.next() {
+        match p.parse::<usize>().ok().filter(|_| marks < 20).and_then(name_of) {
+            Some(n) => {
+                marks += 1;
+                text.push_str(&cut(&n, 300));
+                text.push_str(parts.next().unwrap_or(""));
+            }
+            None => text.push_str(p),
+        }
     }
-    let message = trim(&message.replace('\u{1}', ""));
-    Failed { message, script: at.as_ref().map(|a| a.0.clone()), line: at.map(|a| a.1) }
+    Failed { message: trim(&text), script: at.as_ref().map(|a| a.0.clone()), line: at.map(|a| a.1) }
 }
 
 /// The most of an error's message kept: a script chooses it.

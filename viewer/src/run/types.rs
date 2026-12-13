@@ -23,6 +23,41 @@ pub fn byte(v: f32) -> u8 {
 }
 
 /// A Luau number: mlua hands over whole ones as Integer, the rest as Number.
+/// A name a script passes (a child's, a class, a service, an attribute, a key): at most
+/// [`NAME`] bytes are copied out of Luau, and it prints short, so an error that names it stays
+/// small however long the script made it.
+pub struct Name(pub String);
+
+/// The most of a name copied out of Luau.
+pub const NAME: usize = 64 << 10;
+
+impl FromLua for Name {
+    fn from_lua(v: LuaValue, _: &Lua) -> LuaResult<Name> {
+        match v {
+            LuaValue::String(s) => {
+                let b = s.as_bytes();
+                Ok(Name(String::from_utf8_lossy(&b[..b.len().min(NAME)]).into_owned()))
+            }
+            LuaValue::Integer(i) => Ok(Name(i.to_string())),
+            LuaValue::Number(n) => Ok(Name(n.to_string())),
+            o => Err(LuaError::runtime(format!("a string expected, got {}", o.type_name()))),
+        }
+    }
+}
+
+impl std::ops::Deref for Name {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&super::inst::short(&self.0))
+    }
+}
+
 pub fn num(v: &LuaValue) -> Option<f64> {
     match v {
         LuaValue::Integer(i) => Some(*i as f64),
@@ -298,7 +333,7 @@ impl LuaUserData for EnumItem {
         f.add_field_method_get("EnumType", |_, c| Ok(EnumType(c.ty)));
     }
     fn add_methods<M: LuaUserDataMethods<Self>>(m: &mut M) {
-        m.add_method("IsA", |_, c, n: String| Ok(c.ty == n));
+        m.add_method("IsA", |_, c, n: Name| Ok(c.ty == &*n));
         m.add_meta_method(LuaMetaMethod::Eq, |_, a, b: LuaUserDataRef<EnumItem>| Ok(*a == *b));
         m.add_meta_method(LuaMetaMethod::ToString, |_, c, ()| Ok(format!("Enum.{}.{}", c.ty, c.name)));
     }
@@ -314,9 +349,9 @@ impl LuaUserData for EnumType {
             v.sort_by_key(|(_, n)| **n);
             v.into_iter().map(|(n, x)| enum_item(lua, e.0, n, *x)).collect::<LuaResult<Vec<_>>>()
         });
-        m.add_method("FromName", |lua, e, n: String| item_named(lua, e.0, &n));
+        m.add_method("FromName", |lua, e, n: Name| item_named(lua, e.0, &n));
         m.add_method("FromValue", |lua, e, v: u32| enum_value(lua, e.0, v));
-        m.add_meta_method(LuaMetaMethod::Index, |lua, e, n: String| match item_named(lua, e.0, &n)? {
+        m.add_meta_method(LuaMetaMethod::Index, |lua, e, n: Name| match item_named(lua, e.0, &n)? {
             LuaNil => Err(LuaError::runtime(format!("{n} is not a valid member of \"Enum.{}\"", e.0))),
             v => Ok(v),
         });
@@ -326,7 +361,7 @@ impl LuaUserData for EnumType {
 
 impl LuaUserData for Enums {
     fn add_methods<M: LuaUserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_method(LuaMetaMethod::Index, |_, _, n: String| match db().enums.get_key_value(n.as_str()) {
+        m.add_meta_method(LuaMetaMethod::Index, |_, _, n: Name| match db().enums.get_key_value(&*n) {
             Some((k, _)) => Ok(EnumType(k)),
             None => Err(LuaError::runtime(format!("{n} is not a valid member of \"Enum\""))),
         });
@@ -349,6 +384,7 @@ fn number_sequence(lua: &Lua, a: LuaMultiValue) -> LuaResult<t::NumberSequence> 
             _ => return Err(LuaError::runtime("NumberSequence.new wants NumberSequenceKeypoints")),
         }
     }
+    super::inst::heap(lua, 12 * out.len().max(2))?;
     Ok(t::NumberSequence { keypoints: out })
 }
 
@@ -366,6 +402,7 @@ fn color_sequence(lua: &Lua, a: LuaMultiValue) -> LuaResult<t::ColorSequence> {
             _ => return Err(LuaError::runtime("ColorSequence.new wants ColorSequenceKeypoints")),
         }
     }
+    super::inst::heap(lua, 16 * out.len().max(2))?;
     Ok(t::ColorSequence { keypoints: out })
 }
 
@@ -404,13 +441,13 @@ pub fn install(lua: &Lua) -> LuaResult<()> {
     let m = lua.create_table()?;
     m.set(
         "__index",
-        lua.create_function(move |_, (v, k): (LuaVector, String)| match k.as_str() {
+        lua.create_function(move |_, (v, k): (LuaVector, Name)| match &*k {
             "Magnitude" => Ok(LuaValue::Number(v3(v).length() as f64)),
             "Unit" => Ok(LuaValue::Vector(lv(v3(v).normalize()))),
             k => {
                 let h: LuaValue = f.raw_get(k)?;
                 if h.is_nil() {
-                    Err(LuaError::runtime(format!("{k} is not a valid member of Vector3")))
+                    Err(LuaError::runtime(format!("{} is not a valid member of Vector3", super::inst::short(k))))
                 } else {
                     Ok(h)
                 }
@@ -478,8 +515,8 @@ pub fn install(lua: &Lua) -> LuaResult<()> {
     )?;
     t.set(
         "fromHex",
-        lua.create_function(|_, h: String| {
-            let n = u32::from_str_radix(h.trim_start_matches('#'), 16).map_err(|_| LuaError::runtime(format!("Color3.fromHex: {h:?} isn't a hex colour")))?;
+        lua.create_function(|_, h: Name| {
+            let n = u32::from_str_radix(h.trim_start_matches('#'), 16).map_err(|_| LuaError::runtime(format!("Color3.fromHex: {h:?} isn't a hex colour", h = &*super::inst::short(&h))))?;
             Ok(Color3((n >> 16 & 255) as f32 / 255., (n >> 8 & 255) as f32 / 255., (n & 255) as f32 / 255.))
         })?,
     )?;
@@ -520,7 +557,10 @@ pub fn install(lua: &Lua) -> LuaResult<()> {
     let t = lua.create_table()?;
     t.set(
         "new",
-        lua.create_function(|_, (time, value, env): (f32, f32, Option<f32>)| Ok(Opaque(t::Variant::NumberSequence(t::NumberSequence { keypoints: vec![t::NumberSequenceKeypoint::new(time, value, env.unwrap_or(0.0))] }))))?,
+        lua.create_function(|lua, (time, value, env): (f32, f32, Option<f32>)| {
+            super::inst::heap(lua, 12)?;
+            Ok(Opaque(t::Variant::NumberSequence(t::NumberSequence { keypoints: vec![t::NumberSequenceKeypoint::new(time, value, env.unwrap_or(0.0))] })))
+        })?,
     )?;
     g.set("NumberSequenceKeypoint", t)?;
     let t = lua.create_table()?;
@@ -529,7 +569,8 @@ pub fn install(lua: &Lua) -> LuaResult<()> {
     let t = lua.create_table()?;
     t.set(
         "new",
-        lua.create_function(|_, (time, c): (f32, LuaUserDataRef<Color3>)| {
+        lua.create_function(|lua, (time, c): (f32, LuaUserDataRef<Color3>)| {
+            super::inst::heap(lua, 16)?;
             Ok(Opaque(t::Variant::ColorSequence(t::ColorSequence { keypoints: vec![t::ColorSequenceKeypoint::new(time, t::Color3::new(c.0, c.1, c.2))] })))
         })?,
     )?;

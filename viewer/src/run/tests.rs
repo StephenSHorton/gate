@@ -681,3 +681,32 @@ fn run_check_plain_search_answers_as_luau_does() {
     let got = printed(&ran);
     assert_eq!(got.trim_start_matches("print: "), want);
 }
+
+#[test]
+fn run_check_errors_that_name_a_long_string_stay_small() {
+    // An error object a script keeps holds its message outside Luau's memory.
+    let (_, ran) = ok("local big = string.rep('x', 1000000)\nfor _, f in {function() game:GetService(big) end, function() Instance.new(big) end, function() workspace:SetAttribute(big, 1) end, function() return Enum[big] end, function() return Vector3.zero[big] end, function() workspace:WaitForChild(big) end} do local co = coroutine.create(f) local _, e = coroutine.resume(co) print(#tostring(e)) end");
+    let sizes: Vec<usize> = ran.notes.iter().filter_map(|n| n.strip_prefix("print: ")?.parse().ok()).collect();
+    assert!(sizes.len() == 6 && sizes.iter().all(|s| *s < 1000), "{:?}", ran.notes);
+}
+
+#[test]
+fn run_check_values_kept_outside_luau_are_charged() {
+    let tight = Limits { bytes: 1 << 20, ..small() };
+    for src in [
+        "local k = {} for i = 1, 20 do k[i] = NumberSequenceKeypoint.new((i - 1) / 19, i) end local keep = {} for i = 1, 100000 do keep[i] = NumberSequence.new(k) end",
+        "local n = string.rep('a', 120) local keep = {} for i = 1, 100000 do keep[i] = workspace:GetPropertyChangedSignal(n) end",
+    ] {
+        stopped_within(src, "names, text and values came to more than", tight);
+    }
+}
+
+#[test]
+fn run_check_many_modules_keep_no_paths() {
+    // A chunk's path is worked out only for an error, not kept for each module required.
+    let src = "local c = script.Parent for i = 1, 20 do local f = Instance.new('Folder', c) f.Name = string.rep('n', 1000) c = f end\nfor i = 1, 2000 do local m = Instance.new('ModuleScript', c) m.Source = 'return 1' require(m) end\nlocal m = Instance.new('ModuleScript', c) m.Name = 'Bad' m.Source = 'error(\"boom\")' require(m)";
+    let (_, ran) = script(src, "Script", Limits { time: Duration::from_secs(30), ..small() });
+    let e = ran.error.unwrap();
+    assert!(e.script.as_deref().is_some_and(|s| s.ends_with(".Bad")) && e.line == Some(1), "{e:?}");
+    assert!(e.message.len() <= 1003, "{}", e.message.len());
+}
