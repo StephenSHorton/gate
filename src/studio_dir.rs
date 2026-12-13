@@ -217,6 +217,13 @@ pub fn prepare(exe: &Path, root: &Path, quiet: Duration) -> Result<Ready, String
         }
         remove(&dir).map_err(|e| format!("{} is out of date and couldn't be cleared: {e}", dir.display()))?;
     }
+    // Changed lately: refused before anything is made (Studio's folder and its top level), and
+    // again by `fill` at the first entry deeper down.
+    let quiet = Quiet::new(quiet);
+    quiet.check(source)?;
+    for e in std::fs::read_dir(source).map_err(|e| format!("read {}: {e}", source.display()))?.flatten() {
+        quiet.check(&e.path())?;
+    }
     std::fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
     let tmp = root.join(format!(".new-{version}-{}", std::process::id()));
     if std::fs::symlink_metadata(&tmp).is_ok() {
@@ -224,19 +231,9 @@ pub fn prepare(exe: &Path, root: &Path, quiet: Duration) -> Result<Ready, String
         remove_leftover(&tmp).map_err(|e| format!("{} is left from an earlier try and couldn't be cleared: {e}", tmp.display()))?;
     }
     std::fs::create_dir(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-    let mut made = Made::default();
+    let mut made = Made { quiet, ..Made::default() };
     let mut copied = false;
-    made.newest = std::fs::symlink_metadata(source).and_then(|m| m.modified()).ok();
     let built = fill(&tmp, source, "", &mut made, &mut copied);
-    let built = built.and_then(|()| match made.newest.and_then(|t| SystemTime::now().duration_since(t).ok()) {
-        Some(age) if age < quiet => Err(format!(
-            "something in {} changed {} s ago (Roblox may still be installing it); gate makes its own folder once it has been left alone for {} s",
-            source.display(),
-            age.as_secs(),
-            quiet.as_secs()
-        )),
-        _ => Ok(()),
-    });
     let built = built.and_then(|()| {
         if made.files.contains(&exe_name.to_lowercase()) {
             Ok(())
@@ -305,8 +302,35 @@ struct Made {
     top_dirs: Vec<String>,
     /// Entries seen in Studio's folder: `""` the top level, each top-level folder by name.
     counts: BTreeMap<String, u64>,
-    /// When anything [`fill`] saw in Studio's folder last changed.
-    newest: Option<SystemTime>,
+    /// Refuses an entry changed lately.
+    quiet: Quiet,
+}
+
+/// The quiet time ([`QUIET`]) a Studio folder must have had before gate makes its own.
+#[derive(Debug, Default, Clone, Copy)]
+struct Quiet(Duration);
+
+impl Quiet {
+    fn new(d: Duration) -> Quiet {
+        Quiet(d)
+    }
+
+    /// Err when `path` (not followed) changed less than the quiet time ago.
+    fn check(&self, path: &Path) -> Result<(), String> {
+        if self.0.is_zero() {
+            return Ok(());
+        }
+        let changed = std::fs::symlink_metadata(path).and_then(|m| m.modified()).map_err(|e| format!("read {}: {e}", path.display()))?;
+        match SystemTime::now().duration_since(changed) {
+            Ok(age) if age >= self.0 => Ok(()),
+            age => Err(format!(
+                "{} changed {} s ago (Roblox may still be installing Studio); gate makes its own folder once Studio's has been left alone for {} s",
+                path.display(),
+                age.map(|a| a.as_secs()).unwrap_or(0),
+                self.0.as_secs()
+            )),
+        }
+    }
 }
 
 impl Made {
@@ -363,9 +387,7 @@ fn fill(dir: &Path, source: &Path, rel: &str, made: &mut Made, copied: &mut bool
         let to = dir.join(&name);
         let r = join_rel(rel, &name);
         let meta = std::fs::symlink_metadata(&from).map_err(|e| format!("read {}: {e}", from.display()))?;
-        if let Ok(t) = meta.modified() {
-            made.newest = Some(made.newest.map_or(t, |n| n.max(t)));
-        }
+        made.quiet.check(&from)?;
         match kind(&meta) {
             Kind::Dir => {
                 std::fs::create_dir(&to).map_err(|e| format!("create {}: {e}", to.display()))?;
@@ -1025,6 +1047,29 @@ mod tests {
         let root = t.join("studio-win");
         let e = super::prepare(&exe, &root, QUIET).unwrap_err();
         assert!(e.contains("changed") && e.contains("left alone"), "{e}");
+        assert!(!root.exists(), "refused before anything is made");
+        // left alone for an hour: made
+        fn age(p: &Path) {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let f = std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+            if p.is_dir() {
+                for e in std::fs::read_dir(p).unwrap().flatten() {
+                    age(&e.path());
+                }
+            }
+        }
+        let src = exe.parent().unwrap();
+        age(src);
+        let r = super::prepare(&exe, &root, QUIET).unwrap();
+        assert!(r.made);
+        // then only something deep down changes: refused part way, nothing left
+        std::fs::write(src.join("content").join("sounds").join("b.ogg"), b"b").unwrap();
+        remove(&r.dir).unwrap();
+        let e = super::prepare(&exe, &root, QUIET).unwrap_err();
+        assert!(e.contains("sounds") && e.contains("left alone"), "{e}");
         assert!(!root.join("version-abc").exists());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "nothing half made is left");
         assert_eq!(std::fs::read(&exe).unwrap(), b"exe");
