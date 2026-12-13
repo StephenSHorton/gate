@@ -288,9 +288,7 @@ impl Mount<'_> {
                 let db = rbx_reflection_database::get().ok();
                 let own = db.and_then(|d| d.classes.get(name)).is_some_and(|c| c.tags.contains(&rbx_reflection::ClassTag::Service));
                 let class = class.unwrap_or(if depth == 1 && own { name } else { "Folder" });
-                if db.and_then(|d| d.classes.get(class)).is_none() {
-                    return None;
-                }
+                db.and_then(|d| d.classes.get(class))?;
                 Some(self.dom.insert(at, InstanceBuilder::new(class).with_name(name)))
             }
         }?;

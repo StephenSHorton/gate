@@ -26,6 +26,7 @@ use crate::cli::{Args, Failure, Mode};
 use crate::fetch::Until;
 use crate::load::load_path;
 use crate::render::{encode_png, AdapterInfo, Offscreen};
+use crate::run::Ran;
 use crate::scene::{scene_of, Bounds, Scene};
 use crate::stock::{with_stock, Stock};
 
@@ -68,7 +69,7 @@ fn run_with(args: &Args, stale: Option<String>, stock: &Stock) -> Result<Value, 
         Mode::Info { file } => (file, vec![], Out::None),
         _ => unreachable!("shots::run takes --shot, --shots or --info"),
     };
-    let scene = load_scene(file, &args.hide, stock)?;
+    let (scene, ran) = load_scene_run(file, &args.hide, stock, args.run.as_deref())?;
     let bounds = target_bounds(&scene, args.focus.as_deref())?;
     let file_s = file.display().to_string();
     let (written, adapter) = if matches!(out, Out::None) {
@@ -85,6 +86,9 @@ fn run_with(args: &Args, stale: Option<String>, stock: &Stock) -> Result<Value, 
     // `associationStale` (design section 2): nothing when gate-view isn't registered.
     if let (Some(w), Some(ws)) = (stale, v["warnings"].as_array_mut()) {
         ws.push(Value::String(w));
+    }
+    if let Some(ran) = ran {
+        add_ran(&mut v, &ran);
     }
     if !args.json {
         print!("{}", text(&v));
@@ -114,10 +118,33 @@ fn patience() -> Duration {
     (run_limit() / 2).min(Duration::from_secs(120))
 }
 
+/// `ran` in the JSON (`--run`). A run that didn't end well is exit 1, with the line in
+/// `warnings` and `error`: the pictures and counts are then of the file as saved.
+pub fn add_ran(v: &mut Value, ran: &Ran) {
+    let o = v.as_object_mut().expect("the report is an object");
+    o.insert("ran".into(), json!([ran]));
+    if !ran.ok {
+        if let Some(ws) = o.get_mut("warnings").and_then(Value::as_array_mut) {
+            ws.push(Value::String(ran.line()));
+        }
+        o.insert("error".into(), Value::String(ran.line()));
+        o.insert("exitCode".into(), json!(crate::cli::EXIT_ERROR));
+    }
+}
+
 /// Reads `file` and builds its scene with the assets in `stock`; the decoded DOM is dropped
 /// before this returns.
 pub fn load_scene(file: &Path, hide: &[String], stock: &Stock) -> Result<Scene, Failure> {
-    let loaded = load_path(file).map_err(|e| Failure::error(e.0))?;
+    load_scene_run(file, hide, stock, None).map(|s| s.0)
+}
+
+/// [`load_scene`], after running what `run` names (`--run`) when given.
+pub fn load_scene_run(file: &Path, hide: &[String], stock: &Stock, run: Option<&str>) -> Result<(Scene, Option<Ran>), Failure> {
+    let (loaded, ran) = match run {
+        Some(target) => crate::run::run_path(file, target, 0).map(|(l, r)| (l, Some(r))),
+        None => load_path(file).map(|l| (l, None)),
+    }
+    .map_err(|e| Failure::error(e.0))?;
     let (mut scene, stop) = (None, AtomicBool::new(false));
     let until = Until { deadline: Some(Instant::now() + patience()), stop: &stop };
     let fetched = stock.run(hide, &until, None, &mut |opts| scene = Some(scene_of(&loaded, opts)));
@@ -128,7 +155,7 @@ pub fn load_scene(file: &Path, hide: &[String], stock: &Stock) -> Result<Scene, 
         Err(e) if e.nobody => scene.warnings.push("assets weren't fetched: nobody is signed in; run gate login, then this again".into()),
         Err(e) => scene.warnings.push(format!("assets weren't fetched: {}", e.message)),
     }
-    Ok(scene)
+    Ok((scene, ran))
 }
 
 /// What the named views frame: `--focus`'s drawn parts, else [`Scene::framed`] (None when
@@ -242,6 +269,14 @@ pub fn text(v: &Value) -> String {
         let hint = if t.contains_key("notCached") { " (--assets fetch downloads what isn't cached)" } else { "" };
         s += &format!("assets missing: {}{hint}\n", list.join(", "));
     }
+    for r in v["ran"].as_array().into_iter().flatten() {
+        if r["error"].is_null() {
+            s += &format!("ran {} in {:.0} ms\n", r["script"].as_str().unwrap_or(""), r["ms"].as_f64().unwrap_or(0.0));
+        }
+        for n in r["notes"].as_array().into_iter().flatten().take(20) {
+            s += &format!("run note: {}\n", n.as_str().unwrap_or(""));
+        }
+    }
     for n in v["notes"].as_array().into_iter().flatten() {
         s += &format!("note: {}\n", n.as_str().unwrap_or(""));
     }
@@ -330,6 +365,34 @@ mod tests {
         assert_eq!(e.code, 1);
         let e = run(&args(&[d.join("missing.rbxm").to_str().unwrap(), "--info"])).unwrap_err();
         assert!(e.code == 1 && e.message.contains("can't read"), "{}", e.message);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shots_info_runs_the_code_only_when_asked() {
+        let d = scratch("run");
+        let f = d.join("stairs.rbxm");
+        let l = crate::run::tests::staircase_file(true);
+        let mut bytes = vec![];
+        rbx_binary::to_writer(&mut bytes, &l.dom, l.dom.root().children()).unwrap();
+        std::fs::write(&f, bytes).unwrap();
+        let fs = f.to_str().unwrap();
+        // No flag, no code: the saved part alone, and no `ran`.
+        let v = run(&args(&[fs, "--info", "--json"])).unwrap();
+        assert_eq!((v["counts"]["parts"].as_u64(), v.get("ran")), (Some(1), None));
+        let v = run(&args(&[fs, "--info", "--json", "--run", "Stairs"])).unwrap();
+        assert_eq!(v["counts"]["parts"], 4, "{v}");
+        assert_eq!(v["ran"][0]["ok"], true);
+        assert_eq!(v["ran"][0]["script"], "Stairs");
+        assert!(v.get("exitCode").is_none() && v.get("error").is_none());
+        assert!(text(&v).contains("ran Stairs in"), "{}", text(&v));
+        // A failed run is exit 1 and shows the file as saved.
+        let v = run(&args(&[fs, "--info", "--json", "--run", "Code.Steps"])).unwrap();
+        assert_eq!(v["ran"][0]["ok"], true, "a module that returns a table runs: {v}");
+        let v = run(&args(&[fs, "--info", "--json", "--run", "Stairs.Nope"])).unwrap();
+        assert_eq!((v["exitCode"].as_i64(), v["counts"]["parts"].as_u64()), (Some(1), Some(1)), "{v}");
+        assert!(v["error"].as_str().unwrap().contains("nothing at Stairs.Nope"), "{v}");
+        assert!(text(&v).contains("warning: Stairs.Nope didn't run to the end"), "{}", text(&v));
         let _ = std::fs::remove_dir_all(&d);
     }
 

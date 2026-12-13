@@ -300,6 +300,11 @@ impl Explorer {
         self.selected.as_ref()?.details.as_ref()
     }
 
+    /// The selected instance.
+    pub fn selected_ref(&self, o: &Objects) -> Option<Ref> {
+        o.nodes.get(self.selected.as_ref()?.node as usize).map(|n| n.id)
+    }
+
     /// The box around the selection, if any of it is drawn.
     pub fn corners(&self) -> Option<[Vec3; 8]> {
         self.selected.as_ref()?.corners

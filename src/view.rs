@@ -216,9 +216,9 @@ pub enum Launch {
 }
 
 /// The flags a detached window run takes; any other flag means a piped run.
-const WINDOW_FLAGS: [&str; 3] = ["--select", "--assets", "--adapter"];
+const WINDOW_FLAGS: [&str; 4] = ["--select", "--assets", "--adapter", "--run"];
 /// Flags that take a value (so the value isn't taken for the file).
-const VALUE_FLAGS: [&str; 10] = ["--select", "--shot", "--shots", "--views", "--size", "--camera", "--focus", "--hide", "--assets", "--adapter"];
+const VALUE_FLAGS: [&str; 11] = ["--select", "--shot", "--shots", "--views", "--size", "--camera", "--focus", "--hide", "--assets", "--adapter", "--run"];
 
 fn flag_is(a: &OsStr, f: &str) -> bool {
     let a = a.to_string_lossy();
@@ -474,6 +474,7 @@ mod tests {
         assert_eq!(c(&["m.rbxm"]), Launch::Detached { file: "m.rbxm".into() });
         assert_eq!(c(&["--select", "Workspace.A", "m.rbxl"]), Launch::Detached { file: "m.rbxl".into() });
         assert_eq!(c(&["m.rbxm", "--adapter", "software"]), Launch::Detached { file: "m.rbxm".into() });
+        assert_eq!(c(&["--run", "Model.Stairs", "m.rbxm"]), Launch::Detached { file: "m.rbxm".into() });
         assert_eq!(c(&["m.rbxm", "--wait"]), Launch::Relay { wait: true });
         for a in [
             &["m.rbxm", "--shot", "o.png"][..],
@@ -488,6 +489,7 @@ mod tests {
             &[][..],
             &["m.rbxm", "--frobnicate"][..],
             &["m.rbxm", "--camera", "top"][..],
+            &["m.rbxm", "--info", "--run", "M.S"][..],
             &["--select", "A"][..],
         ] {
             assert_eq!(c(a), Launch::Relay { wait: false }, "{a:?}");

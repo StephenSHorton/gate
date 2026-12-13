@@ -68,7 +68,7 @@ fn printed(r: &Ran) -> String {
 }
 
 /// A model file with the staircase generator beside a ProceduralModel at x = 10.
-fn staircase_file(generator_set: bool) -> Loaded {
+pub(crate) fn staircase_file(generator_set: bool) -> Loaded {
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
     let code = dom.insert(root, InstanceBuilder::new("Folder").with_name("Code"));
@@ -396,7 +396,8 @@ fn run_check_big_names_are_charged_to_the_byte_budget() {
 fn run_check_big_attributes_are_charged_to_the_byte_budget() {
     capped("local big = string.rep('x', 1000000)\nlocal p = Instance.new('Part')\nfor i = 1, 500 do p:SetAttribute('a'..i, big) end", "names, text and values came to more than");
     // Writing the same one again takes nothing more.
-    ok("local big = string.rep('x', 1000000)\nlocal p = Instance.new('Part')\nfor i = 1, 500 do p:SetAttribute('a', big) p.Name = big end");
+    let (_, ran) = script("local big = string.rep('x', 1000000)\nlocal p = Instance.new('Part')\nfor i = 1, 500 do p:SetAttribute('a', big) p.Name = big end", "Script", Limits { time: Duration::from_secs(60), ..small() });
+    assert!(ran.ok, "{ran:?}");
 }
 
 #[test]

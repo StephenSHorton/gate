@@ -9,28 +9,28 @@ pub struct Random(u64);
 impl Random {
     pub fn new(seed: i64) -> Self {
         let mut r = Random(0);
-        r.next();
+        r.step();
         r.0 = r.0.wrapping_add(seed as u64);
-        r.next();
+        r.step();
         r
     }
-    pub fn next(&mut self) -> u32 {
+    pub fn step(&mut self) -> u32 {
         let old = self.0;
         self.0 = old.wrapping_mul(6364136223846793005).wrapping_add(105 | 1);
         let x = (((old >> 18) ^ old) >> 27) as u32;
         x.rotate_right((old >> 59) as u32)
     }
     pub fn number(&mut self) -> f64 {
-        let (lo, hi) = (self.next() as u64, self.next() as u64);
+        let (lo, hi) = (self.step() as u64, self.step() as u64);
         (lo | (hi << 32)) as f64 * 2f64.powi(-64)
     }
     pub fn integer(&mut self, a: i64, b: i64) -> i64 {
         let (a, b) = if a > b { (b, a) } else { (a, b) };
         let span = (b as u64).wrapping_sub(a as u64);
         if span < u32::MAX as u64 {
-            a + (((span + 1) * self.next() as u64) >> 32) as i64
+            a + (((span + 1) * self.step() as u64) >> 32) as i64
         } else {
-            let (lo, hi) = (self.next() as u64, self.next() as u64);
+            let (lo, hi) = (self.step() as u64, self.step() as u64);
             let x = lo | (hi << 32);
             a.wrapping_add((((span as u128 + 1) * x as u128) >> 64) as i64)
         }

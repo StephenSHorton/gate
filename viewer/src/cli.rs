@@ -68,6 +68,10 @@ pub struct Raw {
     /// auto (default), hardware, software. Also GATE_VIEW_ADAPTER.
     #[arg(long, value_name = "WHICH")]
     pub adapter: Option<String>,
+    /// Run this ProceduralModel's Generator, Script or ModuleScript (dot path) in a sandbox
+    /// first, and show the tree it leaves. Nothing is written back.
+    #[arg(long, value_name = "PATH")]
+    pub run: Option<String>,
     /// Make gate-view the viewer for .rbxm/.rbxmx (opt-in file association).
     #[arg(long)]
     pub register: bool,
@@ -115,6 +119,8 @@ pub struct Args {
     pub hide: Vec<String>,
     pub assets: Assets,
     pub adapter: AdapterPref,
+    /// `--run`: what to run before showing the file.
+    pub run: Option<String>,
 }
 
 /// A usage error: exit 2, message says what to do.
@@ -197,6 +203,7 @@ fn check(r: Raw, env_adapter: Option<&str>) -> Result<Args, UsageError> {
     only(r.adapter.is_some(), "--adapter", &["--shot", "--shots", "the window"])?;
     only(r.focus.is_some(), "--focus", &["--shot", "--shots", "--info"])?;
     only(!r.hide.is_empty(), "--hide", &["--shot", "--shots", "--info"])?;
+    only(r.run.is_some(), "--run", &["--shot", "--shots", "--info", "the window"])?;
     only(r.places, "--places", &["--register"])?;
     only(r.take, "--take", &["--register"])?;
     only(r.json, "--json", &["--shot", "--shots", "--info", "--register", "--unregister", "--status"])?;
@@ -254,7 +261,10 @@ fn check(r: Raw, env_adapter: Option<&str>) -> Result<Args, UsageError> {
         "--status" => Mode::Status,
         _ => Mode::Window { file: file.expect("checked"), select: r.select.clone(), wait: r.wait },
     };
-    Ok(Args { mode, json: r.json, size, focus: r.focus, hide: r.hide, assets, adapter })
+    if r.run.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        return Err(usage("--run needs a dot path, e.g. --run Model.Stairs"));
+    }
+    Ok(Args { mode, json: r.json, size, focus: r.focus, hide: r.hide, assets, adapter, run: r.run })
 }
 
 /// A failure of a mode: message (what to do next) and exit code.
@@ -372,6 +382,10 @@ mod tests {
         assert_eq!(p(&["--register", "--places", "--take", "--json"]).unwrap().mode, Mode::Register { places: true, take: true });
         assert_eq!(p(&["--unregister"]).unwrap().mode, Mode::Unregister);
         assert_eq!(p(&["--status", "--json"]).unwrap().mode, Mode::Status);
+        for mode in [&[][..], &["--shot", "o.png"], &["--shots", "out"], &["--info"]] {
+            assert_eq!(p(&[&["m.rbxm", "--run", "M.Gen"], mode].concat()).unwrap().run.as_deref(), Some("M.Gen"), "{mode:?}");
+        }
+        assert_eq!(p(&["m.rbxm"]).unwrap().run, None, "no flag, no code");
         // GATE_VIEW_ADAPTER, the flag wins over it.
         let env = parse(["gate-view", "m.rbxm", "--shot", "o.png"], Some("software")).unwrap();
         assert_eq!(env.adapter, AdapterPref::Software);
@@ -399,6 +413,8 @@ mod tests {
             (&["--status", "--assets", "off"], "--assets works only with"),
             (&["m.rbxm", "--shot", "a.png", "--adapter", "quantum"][..], "auto, hardware or software"),
             (&["m.rbxm", "--frobnicate"][..], "--frobnicate"),
+            (&["--status", "--run", "M"][..], "--run works only"),
+            (&["m.rbxm", "--info", "--run", " "][..], "--run needs a dot path"),
         ] {
             let e = p(args).expect_err(&format!("{args:?}"));
             assert!(!e.display_only && e.message.contains(needle), "{args:?}: {}", e.message);

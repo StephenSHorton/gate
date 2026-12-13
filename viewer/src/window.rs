@@ -54,7 +54,7 @@ use crate::stock::Loader;
 /// `gate-view <file> [--select <path>] [--wait]`. Returns when the window closes.
 pub fn run(args: &Args) -> Result<serde_json::Value, Failure> {
     let Mode::Window { file, select, .. } = &args.mode else { unreachable!("window::run takes the window mode") };
-    let mut content = load_content(file, select.as_deref());
+    let mut content = load_content_run(file, select.as_deref(), args.run.as_deref().map(|p| (p, 0)));
     // Reads the registry only (never in tests: they call load_content).
     if let Some(w) = crate::assoc::stale_warning() {
         content.notes.push(w);
@@ -73,6 +73,7 @@ pub fn run_without_file() -> i32 {
         error: Some("No file to show. Open a .rbxm or .rbxmx: run `gate view --register` once, then double-click the file; or `gate view <file>`.".into()),
         select: None,
         notes: vec![],
+        ran: None,
     };
     match open(c, AdapterPref::Auto, Assets::Fetch, None) {
         Ok(()) => EXIT_OK,
@@ -94,14 +95,30 @@ pub struct Content {
     pub select: Option<Bounds>,
     /// Warnings for the bar (`--select` matched nothing, a stale association, ...).
     pub notes: Vec<String>,
+    /// How the last run of code went (`--run`, the Run button): the line, and whether it ran.
+    pub ran: Option<(String, bool)>,
 }
 
 /// Loads `file` into what the window shows; errors become content, never a failure.
 pub fn load_content(file: &Path, select: Option<&str>) -> Content {
+    load_content_run(file, select, None)
+}
+
+/// [`load_content`], after running the code at `run` (a path, and which of the instances
+/// with that path) in a sandbox. Nothing is written back to the file.
+pub fn load_content_run(file: &Path, select: Option<&str>, run: Option<(&str, usize)>) -> Content {
     let own_name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
     let file_name = if file.is_dir() { crate::world::title(file) } else { own_name };
-    let mut c = Content { title: format!("{file_name} - Gate Viewer"), file_name, scene: None, objects: None, error: None, select: None, notes: vec![] };
-    match crate::load::load_path(file) {
+    let mut c = Content { title: format!("{file_name} - Gate Viewer"), file_name, scene: None, objects: None, error: None, select: None, notes: vec![], ran: None };
+    let read = match run {
+        Some((path, nth)) => crate::run::run_path(file, path, nth).map(|(l, ran)| {
+            c.ran = Some((ran.line(), ran.ok));
+            c.notes.extend(ran.notes.iter().take(20).cloned());
+            l
+        }),
+        None => crate::load::load_path(file),
+    };
+    match read {
         Ok(loaded) => {
             let (scene, refs) = crate::scene::scene_with_refs(&loaded, &SceneOptions::default());
             c.objects = Some(Objects::new(loaded, &refs));
@@ -232,6 +249,8 @@ pub enum Action {
     Face(View),
     Focus,
     Reload,
+    /// Runs the selected ProceduralModel, Script or ModuleScript.
+    Run,
 }
 
 /// The window's own state that the bar shows and changes.
@@ -251,6 +270,9 @@ pub struct UiState {
     pub outline: Vec<[(f32, f32); 2]>,
     /// Whether there is a file to reload.
     pub can_reload: bool,
+    /// Whether the selection is code that can be run, and whether a run is going.
+    pub can_run: bool,
+    pub running: bool,
     pub action: Option<Action>,
 }
 
@@ -266,6 +288,8 @@ impl Default for UiState {
             sides: SIDES,
             outline: vec![],
             can_reload: false,
+            can_run: false,
+            running: false,
             action: None,
         }
     }
@@ -326,6 +350,11 @@ fn buttons(ui: &mut egui::Ui, st: &mut UiState, has_scene: bool) {
         if st.can_reload && ui.button("Reload").on_hover_text("Read the file again").clicked() {
             st.action = Some(Action::Reload);
         }
+        if st.running {
+            ui.add_enabled(false, egui::Button::new("Running..."));
+        } else if st.can_reload && st.can_run && ui.button("Run").on_hover_text("Run the selected code in a sandbox and show what it makes. The file isn't changed").clicked() {
+            st.action = Some(Action::Run);
+        }
         if has_scene {
             ui.checkbox(&mut st.shadows, "Shadows");
             ui.label("Speed");
@@ -378,6 +407,10 @@ pub fn ui(ctx: &egui::Context, input: egui::RawInput, content: &Content, st: &mu
                 None => {
                     ui.label(egui::RichText::new(if content.file_name.is_empty() { "Gate Viewer".to_string() } else { content.file_name.clone() }).strong());
                 }
+            }
+            if let Some((line, ok)) = &content.ran {
+                let colour = if *ok { egui::Color32::from_rgb(40, 110, 40) } else { egui::Color32::from_rgb(170, 40, 30) };
+                ui.label(egui::RichText::new(line).color(colour));
             }
             for n in content.notes.iter().take(5) {
                 ui.label(egui::RichText::new(n).color(egui::Color32::from_rgb(150, 90, 0)));
@@ -569,6 +602,8 @@ struct App {
     ui: UiState,
     /// The file and `--select`, to reload.
     source: Option<(PathBuf, Option<String>)>,
+    /// A run of code on its own thread: what it shows when done.
+    running: Option<std::sync::mpsc::Receiver<Content>>,
 }
 
 /// Every open window of this process: one, and on a Mac one more per file Finder opens.
@@ -636,7 +671,9 @@ impl App {
             let select = source.as_ref().and_then(|s| s.1.as_deref());
             ui.explorer.go_to(o, scene, select.and_then(|p| o.find(p)));
         }
-        App { content, adapter, assets: None, loader: None, live: None, orbit: None, input: Input::default(), ui, source }
+        let mut a = App { content, adapter, assets: None, loader: None, live: None, orbit: None, input: Input::default(), ui, source, running: None };
+        a.runnable();
+        a
     }
 
     /// Starts reading and fetching the file's assets, instead of any such work before.
@@ -652,8 +689,72 @@ impl App {
         };
     }
 
+    /// Whether the selection is code the Run button runs: (path, which of that path).
+    fn selected_code(&self) -> Option<(String, usize)> {
+        let o = self.content.objects.as_ref()?;
+        let r = self.ui.explorer.selected_ref(o)?;
+        let class = o.dom.get_by_ref(r)?.class;
+        if !crate::run::runnable(&class) {
+            return None;
+        }
+        let path = crate::run::path_of(&o.dom, r);
+        let nth = crate::run::find_path(&o.dom, &path).iter().position(|x| *x == r)?;
+        Some((path, nth))
+    }
+
+    fn runnable(&mut self) {
+        self.ui.can_run = self.selected_code().is_some();
+        self.ui.running = self.running.is_some();
+    }
+
+    /// Takes in what the file shows now (read again, or after a run): the camera, open rows
+    /// and selection stay where they can.
+    fn take(&mut self, content: Content) {
+        let aspect = self.clear_aspect();
+        let had = self.content.scene.is_some();
+        let before = std::mem::take(&mut self.ui.explorer);
+        let kept = self.content.objects.take().map(|o| before.keep(&o));
+        self.content = content;
+        if let (Some(o), Some(scene)) = (&self.content.objects, &self.content.scene) {
+            self.ui.explorer = kept.map_or_else(|| Explorer::new(o), |k| Explorer::reloaded(k, o, scene));
+        }
+        self.load_assets();
+        // A moment for what is on this computer, so nothing turns to boxes and back.
+        if let Some((scene, refs)) = self.loader.as_ref().and_then(|l| l.first(Duration::from_millis(300))) {
+            self.swap(scene, &refs);
+        } else if let Some(l) = self.live.as_mut() {
+            l.gs = self.content.scene.as_ref().map(|s| l.renderer.upload(&l.device, &l.queue, s));
+        }
+        if !had {
+            self.orbit = Some(initial_orbit(&self.content, aspect));
+        }
+        self.runnable();
+    }
+
+    /// Takes a finished run in.
+    fn poll_run(&mut self) -> bool {
+        let Some(got) = self.running.as_ref().map(|r| r.try_recv()) else { return false };
+        match got {
+            Ok(content) => {
+                self.running = None;
+                self.take(content);
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.running = None;
+                self.content.ran = Some(("The run stopped without an answer. Shown as saved".into(), false));
+                self.runnable();
+                true
+            }
+        }
+    }
+
     /// Shows the newest scene the loader has, if any.
     fn poll(&mut self) {
+        if self.poll_run() {
+            self.request_redraw();
+        }
         if let Some((scene, refs)) = self.loader.as_ref().and_then(Loader::newest) {
             self.swap(scene, &refs);
         }
@@ -769,6 +870,12 @@ impl App {
         if let Some(a) = self.ui.action.take() {
             self.act(a);
         }
+        // The Run button follows the selection.
+        let could = self.ui.can_run;
+        self.runnable();
+        if could != self.ui.can_run {
+            self.request_redraw();
+        }
     }
 
     /// Moves the camera for the keys held since the last frame; whether any is.
@@ -838,23 +945,25 @@ impl App {
             }
             Action::Reload => {
                 if let Some((file, select)) = &self.source {
-                    let had = self.content.scene.is_some();
-                    let before = std::mem::take(&mut self.ui.explorer);
-                    let kept = self.content.objects.take().map(|o| before.keep(&o));
-                    self.content = load_content(file, select.as_deref());
-                    if let (Some(o), Some(scene)) = (&self.content.objects, &self.content.scene) {
-                        self.ui.explorer = kept.map_or_else(|| Explorer::new(o), |k| Explorer::reloaded(k, o, scene));
+                    let c = load_content(file, select.as_deref());
+                    self.take(c);
+                }
+            }
+            Action::Run => {
+                if let (Some((file, select)), Some((path, nth)), None) = (self.source.clone(), self.selected_code(), &self.running) {
+                    // The file is read again and run on its own thread; the window stays live.
+                    let (send, got) = std::sync::mpsc::channel();
+                    let wake = self.assets.as_ref().map(|a| a.1.clone());
+                    let started = std::thread::Builder::new().name("gate-view run".into()).spawn(move || {
+                        let _ = send.send(load_content_run(&file, select.as_deref(), Some((&path, nth))));
+                        if let Some(w) = wake {
+                            let _ = w.send_event(());
+                        }
+                    });
+                    if started.is_ok() {
+                        self.running = Some(got);
                     }
-                    self.load_assets();
-                    // A moment for what is on this computer, so nothing turns to boxes and back.
-                    if let Some((scene, refs)) = self.loader.as_ref().and_then(|l| l.first(Duration::from_millis(300))) {
-                        self.swap(scene, &refs);
-                    } else if let Some(l) = self.live.as_mut() {
-                        l.gs = self.content.scene.as_ref().map(|s| l.renderer.upload(&l.device, &l.queue, s));
-                    }
-                    if !had {
-                        self.orbit = Some(initial_orbit(&self.content, aspect));
-                    }
+                    self.runnable();
                 }
             }
         }
@@ -1242,7 +1351,7 @@ mod tests {
         assert!(select_bounds(&s, "M.Nope").unwrap_err().contains("--select M.Nope"));
         assert!(select_bounds(&s, "M.Su").is_err(), "a prefix of a name isn't a path");
 
-        let c = Content { title: String::new(), file_name: "m.rbxm".into(), scene: Some(s.clone()), objects: None, error: None, select: Some(b), notes: vec![] };
+        let c = Content { title: String::new(), file_name: "m.rbxm".into(), scene: Some(s.clone()), objects: None, error: None, select: Some(b), notes: vec![], ran: None };
         let o = initial_orbit(&c, 1.5);
         assert!((o.target - b.center()).length() < 1e-3, "frames the selection: {:?}", o.target);
         let all = initial_orbit(&Content { select: None, ..c }, 1.5);
@@ -1290,7 +1399,7 @@ mod tests {
     #[test]
     fn window_files_from_finder_replace_the_no_file_window() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/world");
-        let empty = || App::new(Content { title: String::new(), file_name: String::new(), scene: None, objects: None, error: Some("No file".into()), select: None, notes: vec![] }, AdapterPref::Auto, None);
+        let empty = || App::new(Content { title: String::new(), file_name: String::new(), scene: None, objects: None, error: Some("No file".into()), select: None, notes: vec![], ran: None }, AdapterPref::Auto, None);
         let mut w = Windows { open: vec![empty()], adapter: AdapterPref::Software, assets: Assets::Off, proxy: None, failed: None };
         w.open_files(vec![]);
         assert_eq!(w.open.len(), 1, "no file asked for: the window that says how to open one stays");
@@ -1313,6 +1422,39 @@ mod tests {
         a.act(Action::Reload);
         assert_eq!(selected(&a), Some(path));
         assert!(a.ui.explorer.corners().is_some());
+    }
+
+    #[test]
+    fn window_run_button_runs_the_selected_code_on_a_thread() {
+        let dir = std::env::temp_dir().join(format!("gate-view-window-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("stairs.rbxm");
+        let l = crate::run::tests::staircase_file(true);
+        let mut bytes = vec![];
+        rbx_binary::to_writer(&mut bytes, &l.dom, l.dom.root().children()).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        let mut a = App::new(load_content(&file, Some("Code")), AdapterPref::Software, Some((file.clone(), Some("Code".into()))));
+        assert!(!a.ui.can_run, "a Folder isn't code");
+        let mut a2 = App::new(load_content(&file, Some("Stairs")), AdapterPref::Software, Some((file.clone(), Some("Stairs".into()))));
+        assert!(a2.ui.can_run && a2.content.ran.is_none(), "nothing runs until asked");
+        assert_eq!(a2.content.scene.as_ref().unwrap().counts.parts, 1);
+        a2.act(Action::Run);
+        assert!(a2.ui.running);
+        let start = std::time::Instant::now();
+        while a2.running.is_some() && start.elapsed() < Duration::from_secs(30) {
+            a2.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (line, ok) = a2.content.ran.clone().expect("the run answered");
+        assert!(ok && line.starts_with("Ran Stairs in"), "{line}");
+        assert_eq!(a2.content.scene.as_ref().unwrap().counts.parts, 4);
+        assert_eq!(a2.ui.explorer.details().map(|d| d.path.clone()).as_deref(), Some("Stairs"), "the selection stays");
+        // Reload shows the file as saved again.
+        a2.act(Action::Reload);
+        assert_eq!((a2.content.scene.as_ref().unwrap().counts.parts, a2.content.ran.is_none()), (1, true));
+        a.act(Action::Run);
+        assert!(a.running.is_none(), "the button does nothing for a Folder");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1352,7 +1494,7 @@ mod tests {
             .with_property("Attributes", Attributes::new().with("Weight", 5.5f64));
         let dock = InstanceBuilder::new("Model").with_name("Dock").with_children(planks);
         let (objects, scene) = opened(vec![InstanceBuilder::new("Model").with_name("Harbor").with_children([dock, hook, InstanceBuilder::new("Script").with_name("Spin")])]);
-        Content { title: String::new(), file_name: "harbor.rbxm".into(), scene: Some(scene), objects: Some(objects), error: None, select: None, notes: vec![] }
+        Content { title: String::new(), file_name: "harbor.rbxm".into(), scene: Some(scene), objects: Some(objects), error: None, select: None, notes: vec![], ran: None }
     }
 
     fn input(size: (u32, u32), events: Vec<egui::Event>) -> egui::RawInput {
@@ -1488,7 +1630,7 @@ mod tests {
         let deep = (0..40).rev().fold(part("Part", "Bottom", 0.0), |b, i| InstanceBuilder::new("Model").with_name(format!("Level {i}")).with_child(b));
         let rest = (0..200).map(|i| InstanceBuilder::new("Folder").with_name(format!("Folder {i}")));
         let (objects, scene) = opened(vec![InstanceBuilder::new("Model").with_name("Top").with_children(rest.chain([deep]))]);
-        let mut p = Panels::new(Content { title: String::new(), file_name: "deep.rbxm".into(), scene: Some(scene), objects: Some(objects), error: None, select: None, notes: vec![] });
+        let mut p = Panels::new(Content { title: String::new(), file_name: "deep.rbxm".into(), scene: Some(scene), objects: Some(objects), error: None, select: None, notes: vec![], ran: None });
         assert!(p.row("Folder 0"));
         let (o, scene) = (p.content.objects.as_ref().unwrap(), p.content.scene.as_ref().unwrap());
         p.st.explorer.go_to(o, scene, o.of_draw(0));
@@ -1581,7 +1723,7 @@ mod tests {
         let objects = Objects::new(loaded, &refs);
         println!("index {} instances: {:?}", objects.len(), t.elapsed());
         assert_eq!(objects.len(), 100_101);
-        let mut p = Panels::new(Content { title: String::new(), file_name: "big.rbxl".into(), scene: Some(scene), objects: Some(objects), error: None, select: None, notes: vec![] });
+        let mut p = Panels::new(Content { title: String::new(), file_name: "big.rbxl".into(), scene: Some(scene), objects: Some(objects), error: None, select: None, notes: vec![], ran: None });
         let timed = |what: &str, p: &mut Panels, events: Vec<egui::Event>| {
             let t = Instant::now();
             p.frame(events);
@@ -1705,7 +1847,7 @@ mod tests {
         let mut s = scene();
         s.draws.truncate(1);
         s.bounds = Bounds::from_points(s.draws[0].corners());
-        let content = Content { title: String::new(), file_name: "m.rbxm".into(), scene: Some(s), objects: None, error: None, select: None, notes: vec![] };
+        let content = Content { title: String::new(), file_name: "m.rbxm".into(), scene: Some(s), objects: None, error: None, select: None, notes: vec![], ran: None };
         let size = (400u32, 300u32);
         let (data, errors) = render_test_frame(&content, size, &mut UiState::default());
         assert_eq!(errors, Vec::<String>::new());
@@ -1725,7 +1867,7 @@ mod tests {
         assert!(dark(&data, size.0, 0..20) > 10, "no text in the bar");
 
         // A file that didn't open: background plus the error text in the middle.
-        let err = Content { title: String::new(), file_name: "bad.rbxm".into(), scene: None, objects: None, error: Some("Couldn't open bad.rbxm: not a Roblox file".into()), select: None, notes: vec![] };
+        let err = Content { title: String::new(), file_name: "bad.rbxm".into(), scene: None, objects: None, error: Some("Couldn't open bad.rbxm: not a Roblox file".into()), select: None, notes: vec![], ran: None };
         let (data, errors) = render_test_frame(&err, size, &mut UiState::default());
         assert_eq!(errors, Vec::<String>::new());
         let reddish = (size.1 / 3..size.1 * 2 / 3).flat_map(|y| (0..size.0).map(move |x| (x, y))).filter(|(x, y)| {

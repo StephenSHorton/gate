@@ -327,4 +327,4 @@ pub fn run_path(file: &Path, target: &str, nth: usize) -> Result<(Loaded, Ran), 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

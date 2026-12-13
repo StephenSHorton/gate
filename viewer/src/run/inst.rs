@@ -209,7 +209,7 @@ impl World {
                     return err(format!("Attempt to set parent of {name} to {} would result in circular reference", self.name(p)));
                 }
                 k += 1;
-                if k % 4096 == 0 {
+                if k.is_multiple_of(4096) {
                     clock.check()?;
                 }
                 at = self.dom.get_by_ref(at).map(|i| i.parent()).unwrap_or(Ref::none());
@@ -334,7 +334,7 @@ pub fn weight(v: &Variant) -> usize {
     }
 }
 fn instance_weight(i: &rbx_dom_weak::Instance) -> usize {
-    64 + i.name.len() + i.properties.iter().map(|(_, v)| 16 + weight(v)).sum::<usize>()
+    64 + i.name.len() + i.properties.values().map(|v| 16 + weight(v)).sum::<usize>()
 }
 
 /// The property a script's name means on a class: (stored name, type). None when it isn't one.
@@ -797,7 +797,7 @@ impl LuaUserData for Inst {
                     };
                     return w.borrow_mut().set_parent(i.0, p, clock(lua));
                 }
-                "ClassName" => return err(format!("Unable to assign property ClassName. Property is read only")),
+                "ClassName" => return err("Unable to assign property ClassName. Property is read only".into()),
                 _ => {}
             }
             if spatial(&class, &name) {
