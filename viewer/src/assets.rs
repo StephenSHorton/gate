@@ -321,7 +321,7 @@ fn picture(i: &mut Inner, bytes: &[u8]) -> Result<Arc<Picture>, Missing> {
 
 /// The image a decal asset (a model file holding one `Decal`) names.
 fn decal_image(bytes: &[u8]) -> Option<u64> {
-    let file = crate::filemesh::guarded(|| crate::load::load_bytes(bytes).map_err(|e| e.0)).ok()?;
+    let file = crate::filemesh::guarded(|| crate::load::load_bytes_within(bytes, crate::filemesh::UNPACKED).map_err(|e| e.0)).ok()?;
     let id = file.dom.descendants().filter(|i| i.class == "Decal").find_map(|i| match source(i, DECAL_IMAGE) {
         Source::Id(id) => Some(id),
         _ => None,

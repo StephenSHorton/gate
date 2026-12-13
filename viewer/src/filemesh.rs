@@ -22,6 +22,9 @@ const TOO_SHORT: &str = "it names more than it holds";
 const TOO_BIG: &str = "it has more triangles than gate draws";
 const NEW: &str = "a newer format than gate knows";
 
+/// The most an asset that is a model file (an old union, a decal) may unpack to.
+pub(crate) const UNPACKED: usize = 128 << 20;
+
 /// What the readers fill in: normals, uvs and colours may be empty.
 #[derive(Default)]
 struct Raw {
@@ -52,7 +55,7 @@ pub fn read(bytes: &[u8]) -> Result<Solid, String> {
 
 /// Reads the model file an old union's asset is: its mesh is in a `PartOperationAsset`.
 pub fn read_union(bytes: &[u8]) -> Result<Solid, String> {
-    let file = guarded(|| crate::load::load_bytes(bytes).map_err(|_| "it isn't a Roblox model".into()))?;
+    let file = guarded(|| crate::load::load_bytes_within(bytes, UNPACKED).map_err(|_| "it isn't a Roblox model".into()))?;
     let data = file.dom.descendants().find_map(|i| match i.properties.get(&rbx_dom_weak::ustr("MeshData")) {
         Some(Variant::BinaryString(b)) if i.class == "PartOperationAsset" => Some(b.clone().into_vec()),
         _ => None,

@@ -76,13 +76,52 @@ pub fn sniff(bytes: &[u8]) -> Option<Format> {
     }
 }
 
+/// The most a file may unpack to.
+const UNPACKED: usize = 2 << 30;
+
 /// Decodes a file's bytes.
 pub fn load_bytes(bytes: &[u8]) -> Result<Loaded, LoadError> {
+    load_bytes_within(bytes, UNPACKED)
+}
+
+/// `rbx_binary` reserves what the counts in a file's head and in each chunk's head ask for, so
+/// they are checked first: the file must hold the chunks, they may unpack to `most` bytes
+/// together, and an instance takes at least four of those, a class a chunk.
+fn check_counts(bytes: &[u8], most: usize) -> Result<(), String> {
+    const SHORT: &str = "it names more than it holds";
+    let int = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize).ok_or(SHORT);
+    let (types, instances) = (int(16)?, int(20)?);
+    let (mut at, mut chunks, mut unpacked) = (32, 0, 0);
+    while !bytes.get(at..).unwrap_or_default().is_empty() {
+        let (packed, len, unused) = (int(at + 4)?, int(at + 8)?, int(at + 12)?);
+        let held = if packed == 0 { len } else { packed };
+        // A packed chunk starts with four bytes that say how; the rest of its head is zero.
+        if held > bytes.len() - at - 16 || (1..4).contains(&packed) || unused != 0 {
+            return Err(SHORT.into());
+        }
+        chunks += 1;
+        unpacked += len;
+        if unpacked > most {
+            return Err("it unpacks to more than gate reads".into());
+        }
+        if &bytes[at..at + 4] == b"END\0" {
+            break;
+        }
+        at += 16 + held;
+    }
+    match types <= chunks && instances <= unpacked / 4 {
+        true => Ok(()),
+        false => Err(SHORT.into()),
+    }
+}
+
+/// [`load_bytes`], for a file that may unpack to `most` bytes.
+pub fn load_bytes_within(bytes: &[u8], most: usize) -> Result<Loaded, LoadError> {
     let format = sniff(bytes).ok_or_else(|| {
         LoadError("not a Roblox model or place file (no `<roblox!` or `<roblox` header); open a .rbxm, .rbxmx, .rbxl or .rbxlx".into())
     })?;
     let (dom, warnings) = collect_warnings(|| match format {
-        Format::Binary => rbx_binary::from_reader(bytes).map_err(|e| e.to_string()),
+        Format::Binary => check_counts(bytes, most).and_then(|_| crate::filemesh::guarded(|| rbx_binary::from_reader(bytes).map_err(|e| e.to_string()))),
         Format::Xml => {
             // Keep properties newer than rbx_xml's database rather than dropping them silently.
             let opts = rbx_xml::DecodeOptions::new().property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
@@ -221,6 +260,28 @@ mod tests {
         let b = binary(&["Model"]);
         let err = load_bytes(&b[..b.len() / 2]).err().unwrap();
         assert!(err.0.contains("can't decode this binary file"), "{err}");
+    }
+
+    #[test]
+    fn load_counts_the_file_cannot_hold_are_refused_first() {
+        let good = binary(&["Model", "Part"]);
+        assert!(load_bytes(&good).is_ok());
+        let put = |at: usize, v: u32| {
+            let mut b = good.clone();
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            load_bytes(&b).err().map(|e| e.0).unwrap_or_default()
+        };
+        // Classes, instances, then the first chunk's packed and unpacked sizes.
+        for at in [16, 20, 36, 40] {
+            for v in [0x00ff_ffff, 0x7fff_ffff, u32::MAX] {
+                let e = put(at, v);
+                assert!(e.contains("names more") || e.contains("unpacks to more") || e.contains("can't decode"), "{at} {v}: {e}");
+            }
+        }
+        assert!(load_bytes_within(&good, 100).err().unwrap().0.contains("unpacks to more"));
+        for n in 0..good.len() {
+            let _ = check_counts(&good[..n], UNPACKED);
+        }
     }
 
     #[test]
