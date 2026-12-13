@@ -1260,7 +1260,7 @@ mod tests {
         // A mesh off its own middle is hit where it is drawn, not in its part's box.
         let up = crate::mesh::TriMesh::new(unit(Shape::Block).vertices.iter().map(|v| crate::mesh::Vertex { pos: [v.pos[0], v.pos[1] + 5.0, v.pos[2]], ..*v }).collect(), unit(Shape::Block).indices.clone());
         let off = Draw { mesh: Arc::new(up), scale: [2.0, 3.0, 2.0], position: [0.0; 3], ..s.draws[0].clone() };
-        assert_eq!(pick(&[off.clone()], Vec3::new(9.0, 15.0, 0.0), -Vec3::X), Some((0, 8.0)));
+        assert_eq!(pick(std::slice::from_ref(&off), Vec3::new(9.0, 15.0, 0.0), -Vec3::X), Some((0, 8.0)));
         assert_eq!(pick(&[off], Vec3::new(9.0, 0.0, 0.0), -Vec3::X), None);
         // A part as flat as a sheet of paper, and flatter.
         let mut flat = s.draws[0].clone();
