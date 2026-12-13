@@ -1,0 +1,523 @@
+//! gate's own Studio folder on Windows: `~/.gate/studio-win/<version>/`, the folder copy Studios
+//! and `gate test` Studios start from (design `docs/design/place-copies.md`, "Sound").
+//!
+//! Why: Windows keeps a program's audio mute per exe path and gives it to the next Studio
+//! started from that path (spike "Sound"). gate mutes its hidden Studios (`mute`), so they must
+//! not run from Studio's normal path, or the person's own Studio would start muted too. A Studio
+//! started through a hard link in another folder gets that folder's path (measured), so gate
+//! builds a folder of its own per Studio version:
+//!
+//! - a hard link for every top-level file (a copy only when the folder is on another drive,
+//!   where hard links can't go), with the exe's name unchanged (`RobloxStudioBeta.exe`), so the
+//!   orphan sweep and `copies::studio_has_file`, which go by that name, still find them;
+//! - a junction for every subfolder (junctions work across drives).
+//!
+//! The folder is made under `.new-<version>-<pid>` with notes ([`NOTES`]) naming what gate made,
+//! then renamed into place. Clean-up ([`remove`]) takes away only what the notes name: links with
+//! `remove_file`, junctions with `remove_dir` (which removes the junction, never what it points
+//! at). It never recurses into anything, and stops at anything it didn't make, leaving it. Old
+//! version folders go ([`prune`]) only when no Studio runs from them; a Studio whose program
+//! can't be read counts as running from every folder.
+//!
+//! Nothing here writes into Studio's own folder: hard links share the file's data, and gate only
+//! makes and removes links.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// The notes file in each of gate's Studio folders.
+pub const NOTES: &str = "gate-studio.json";
+
+/// Where gate keeps its own Studio folders in a gate home.
+pub fn root(home: &Path) -> PathBuf {
+    home.join("studio-win")
+}
+
+/// What gate made in one version folder.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Notes {
+    /// Studio's own version folder the links point at.
+    pub source: PathBuf,
+    /// The folder's name (`version-...`).
+    pub version: String,
+    /// The exe's file name.
+    pub exe: String,
+    /// Top-level files gate linked (or copied, see `copied`).
+    pub files: Vec<String>,
+    /// Subfolders gate made junctions for.
+    pub junctions: Vec<String>,
+    /// The files are copies, not hard links (the folder is on another drive).
+    #[serde(default)]
+    pub copied: bool,
+    pub made: String,
+    pub gate: String,
+}
+
+/// A Studio folder ready to start from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ready {
+    /// The exe in gate's folder.
+    pub exe: PathBuf,
+    /// gate's folder for this version.
+    pub dir: PathBuf,
+    /// Made just now (not found ready).
+    pub made: bool,
+    /// The top-level files are copies (another drive).
+    pub copied: bool,
+}
+
+/// What [`prune`] did with one folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pruned {
+    pub dir: PathBuf,
+    pub removed: bool,
+    /// Why it stays (a Studio runs from it, something gate didn't make is in it, ...).
+    pub kept: Option<String>,
+}
+
+fn notes_of(dir: &Path) -> Option<Notes> {
+    serde_json::from_slice(&std::fs::read(dir.join(NOTES)).ok()?).ok()
+}
+
+/// Paths compared as Windows does: separators, case, the `\\?\` prefix.
+fn norm(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+    s.trim_end_matches('\\').to_string()
+}
+
+/// Whether `path` is `dir` or inside it (lexically, as [`norm`] compares).
+pub fn inside(path: &Path, dir: &Path) -> bool {
+    let (p, d) = (norm(path), norm(dir));
+    p == d || p.starts_with(&format!("{d}\\"))
+}
+
+/// Whether `dir` (with notes) still stands for `source`: same source, the exe there, every
+/// junction still a junction that leads somewhere.
+fn still_good(dir: &Path, n: &Notes, source: &Path, exe_name: &str) -> bool {
+    norm(&n.source) == norm(source)
+        && n.exe.eq_ignore_ascii_case(exe_name)
+        && dir.join(&n.exe).is_file()
+        && n.junctions.iter().all(|j| is_junction(&dir.join(j)) && dir.join(j).is_dir())
+}
+
+/// gate's folder for the Studio at `exe` (`...\<version>\RobloxStudioBeta.exe`): found ready, or
+/// made now under `root`. The exe keeps its name. Err says what failed; whatever was half made
+/// is taken away again.
+pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
+    if !cfg!(windows) {
+        return Err("gate's own Studio folder is made only on Windows".into());
+    }
+    let source = exe.parent().ok_or_else(|| format!("{} has no folder", exe.display()))?;
+    let version = source.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{} has no folder name", source.display()))?;
+    let exe_name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{} has no file name", exe.display()))?;
+    if inside(source, root) {
+        return Err(format!("{} is already inside gate's own Studio folder {}", exe.display(), root.display()));
+    }
+    let dir = root.join(&version);
+    if let Some(n) = notes_of(&dir) {
+        if still_good(&dir, &n, source, &exe_name) {
+            return Ok(Ready { exe: dir.join(&n.exe), dir, made: false, copied: n.copied });
+        }
+    }
+    if dir.exists() {
+        // Made for another source, half gone (Studio's folder was removed), or not gate's:
+        // only what gate made is taken away; anything else refuses.
+        remove(&dir).map_err(|e| format!("{} is out of date and couldn't be cleared: {e}", dir.display()))?;
+    }
+    std::fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
+    let tmp = root.join(format!(".new-{version}-{}", std::process::id()));
+    if tmp.exists() {
+        remove(&tmp).map_err(|e| format!("{} is left from an earlier try and couldn't be cleared: {e}", tmp.display()))?;
+    }
+    std::fs::create_dir(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    let mut n = Notes {
+        source: source.to_path_buf(),
+        version: version.clone(),
+        exe: exe_name.clone(),
+        files: vec![],
+        junctions: vec![],
+        copied: false,
+        made: crate::auth::iso(crate::auth::now()),
+        gate: env!("CARGO_PKG_VERSION").into(),
+    };
+    let built = fill(&tmp, source, &mut n);
+    let built = built.and_then(|()| {
+        if n.files.iter().any(|f| f.eq_ignore_ascii_case(&exe_name)) {
+            Ok(())
+        } else {
+            Err(format!("{} has no {exe_name}", source.display()))
+        }
+    });
+    let built = built.and_then(|()| {
+        let bytes = serde_json::to_vec_pretty(&n).map_err(|e| e.to_string())?;
+        std::fs::write(tmp.join(NOTES), bytes).map_err(|e| format!("write {}: {e}", tmp.join(NOTES).display()))
+    });
+    if let Err(e) = built {
+        let left = remove_made(&tmp, &n).err().map(|l| format!(" (and {l})")).unwrap_or_default();
+        return Err(format!("couldn't make gate's Studio folder from {}: {e}{left}", source.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dir) {
+        let _ = remove_made(&tmp, &n);
+        // Another start made it meanwhile: use that one.
+        if let Some(theirs) = notes_of(&dir).filter(|t| still_good(&dir, t, source, &exe_name)) {
+            return Ok(Ready { exe: dir.join(&theirs.exe), dir, made: false, copied: theirs.copied });
+        }
+        return Err(format!("couldn't move {} to {}: {e}", tmp.display(), dir.display()));
+    }
+    Ok(Ready { exe: dir.join(&exe_name), dir, made: true, copied: n.copied })
+}
+
+/// Links every top-level entry of `source` into `dir`, noting each in `n` as it goes (so a
+/// failure half way can be taken back exactly).
+fn fill(dir: &Path, source: &Path, n: &mut Notes) -> Result<(), String> {
+    let entries = std::fs::read_dir(source).map_err(|e| format!("read {}: {e}", source.display()))?;
+    let mut names: Vec<_> = entries.flatten().collect();
+    names.sort_by_key(|e| e.file_name());
+    for e in names {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.eq_ignore_ascii_case(NOTES) {
+            continue;
+        }
+        let from = e.path();
+        let to = dir.join(&name);
+        let meta = std::fs::symlink_metadata(&from).map_err(|e| format!("read {}: {e}", from.display()))?;
+        match kind(&meta) {
+            Kind::Dir => {
+                make_junction(&to, &from)?;
+                n.junctions.push(name);
+            }
+            Kind::File => {
+                match std::fs::hard_link(&from, &to) {
+                    Ok(()) => {}
+                    Err(e) if other_drive(&e) => {
+                        std::fs::copy(&from, &to).map_err(|e| format!("copy {} to {}: {e}", from.display(), to.display()))?;
+                        n.copied = true;
+                    }
+                    Err(e) => return Err(format!("link {} to {}: {e}", to.display(), from.display())),
+                }
+                n.files.push(name);
+            }
+            // Studio's folder has no links of its own; one gate doesn't know is left out.
+            Kind::Junction | Kind::Other => {}
+        }
+    }
+    Ok(())
+}
+
+/// `ERROR_NOT_SAME_DEVICE`: a hard link across drives.
+fn other_drive(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(17)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    File,
+    Dir,
+    /// A directory junction (or another directory reparse point).
+    Junction,
+    /// A file symlink or anything else.
+    Other,
+}
+
+fn kind(meta: &std::fs::Metadata) -> Kind {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE: u32 = 0x400;
+        const DIRECTORY: u32 = 0x10;
+        let a = meta.file_attributes();
+        match (a & REPARSE != 0, a & DIRECTORY != 0) {
+            (true, true) => Kind::Junction,
+            (true, false) => Kind::Other,
+            (false, true) => Kind::Dir,
+            (false, false) => Kind::File,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let t = meta.file_type();
+        if t.is_symlink() {
+            Kind::Other
+        } else if t.is_dir() {
+            Kind::Dir
+        } else {
+            Kind::File
+        }
+    }
+}
+
+fn is_junction(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| kind(&m) == Kind::Junction)
+}
+
+/// Takes away gate's Studio folder `dir`: the links and junctions its notes name, then the notes
+/// and the folder. Never recurses, never follows a junction, never changes a file's attributes
+/// (they belong to Studio's own file too). Err names what was left and why.
+pub fn remove(dir: &Path) -> Result<(), String> {
+    match notes_of(dir) {
+        Some(n) => remove_made(dir, &n),
+        None => {
+            // A folder with no notes is gate's only when it is empty.
+            std::fs::remove_dir(dir).map_err(|e| format!("{} has no {NOTES}, so gate leaves what is in it ({e})", dir.display()))
+        }
+    }
+}
+
+fn remove_made(dir: &Path, n: &Notes) -> Result<(), String> {
+    let mut left = vec![];
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let p = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            left.push(format!("{name} (unreadable)"));
+            continue;
+        };
+        let named = |list: &[String]| list.iter().any(|x| x == &name);
+        let done = match kind(&meta) {
+            // `remove_dir` on a junction removes the junction only.
+            Kind::Junction if named(&n.junctions) => std::fs::remove_dir(&p).map_err(|e| e.to_string()),
+            Kind::File if named(&n.files) => std::fs::remove_file(&p).map_err(|e| e.to_string()),
+            Kind::File if name == NOTES => Ok(()), // last of all
+            Kind::Junction => Err("a junction gate didn't make".into()),
+            Kind::Dir => Err("a folder gate didn't make".into()),
+            Kind::File => Err("a file gate didn't make".into()),
+            Kind::Other => Err("a link gate didn't make".into()),
+        };
+        if let Err(why) = done {
+            left.push(format!("{name}: {why}"));
+        }
+    }
+    if !left.is_empty() {
+        return Err(format!("{} keeps {}", dir.display(), left.join("; ")));
+    }
+    let _ = std::fs::remove_file(dir.join(NOTES));
+    std::fs::remove_dir(dir).map_err(|e| format!("remove {}: {e}", dir.display()))
+}
+
+/// Removes gate's Studio folders under `root` other than `keep` that no Studio runs from.
+/// `running`: the program path of every Studio process running now; Err (one couldn't be read)
+/// keeps every folder. Leftovers of a start that failed (`.new-*` of this process or a dead
+/// one) go the same way.
+pub fn prune(root: &Path, keep: &Path, running: &Result<Vec<PathBuf>, String>) -> Vec<Pruned> {
+    let Ok(entries) = std::fs::read_dir(root) else { return vec![] };
+    let mut out = vec![];
+    for e in entries.flatten() {
+        let dir = e.path();
+        if norm(&dir) == norm(keep) || !std::fs::symlink_metadata(&dir).is_ok_and(|m| kind(&m) == Kind::Dir) {
+            continue;
+        }
+        let kept = match running {
+            Err(why) => Some(format!("can't tell which Studios run from it ({why})")),
+            Ok(images) => images.iter().find(|i| inside(i, &dir)).map(|i| format!("a Studio runs from it ({})", i.display())),
+        };
+        let kept = kept.or_else(|| remove(&dir).err());
+        out.push(Pruned { removed: kept.is_none(), dir, kept });
+    }
+    out
+}
+
+/// A directory junction at `link` pointing at the folder `target` (`FSCTL_SET_REPARSE_POINT`
+/// with a mount-point buffer; no privilege needed, unlike a directory symlink).
+#[cfg(windows)]
+fn make_junction(link: &Path, target: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_NONE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows::Win32::System::IO::DeviceIoControl;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    let abs = std::path::absolute(target).map_err(|e| format!("{}: {e}", target.display()))?;
+    let plain = abs.to_string_lossy().replace('/', "\\");
+    let plain = plain.strip_prefix(r"\\?\").unwrap_or(&plain).to_string();
+    if plain.starts_with(r"\\") {
+        return Err(format!("{} is a network path: a junction can't point there", target.display()));
+    }
+    let sub: Vec<u16> = format!(r"\??\{plain}").encode_utf16().collect();
+    let print: Vec<u16> = plain.encode_utf16().collect();
+    // Mount point buffer: tag, data length, reserved, then four u16 offsets/lengths, then the
+    // two names, each followed by a NUL.
+    let path_bytes = (sub.len() + 1 + print.len() + 1) * 2;
+    let data_len = 8 + path_bytes;
+    if data_len > 16 * 1024 - 8 {
+        return Err(format!("{} is too long for a junction", target.display()));
+    }
+    let mut buf: Vec<u8> = Vec::with_capacity(8 + data_len);
+    buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buf.extend_from_slice(&(data_len as u16).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes()); // substitute name offset
+    buf.extend_from_slice(&((sub.len() * 2) as u16).to_le_bytes());
+    buf.extend_from_slice(&(((sub.len() + 1) * 2) as u16).to_le_bytes()); // print name offset
+    buf.extend_from_slice(&((print.len() * 2) as u16).to_le_bytes());
+    for w in sub.iter().chain([0u16].iter()).chain(print.iter()).chain([0u16].iter()) {
+        buf.extend_from_slice(&w.to_le_bytes());
+    }
+
+    std::fs::create_dir(link).map_err(|e| format!("create {}: {e}", link.display()))?;
+    let wide: Vec<u16> = link.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let set = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|e| format!("open {}: {e}", link.display()))
+    .and_then(|h| {
+        let r = unsafe { DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, Some(buf.as_ptr() as *const _), buf.len() as u32, None, 0, None, None) };
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        r.map_err(|e| format!("make {} a junction to {}: {e}", link.display(), target.display()))
+    });
+    if set.is_err() {
+        let _ = std::fs::remove_dir(link); // still a plain empty folder
+    }
+    set
+}
+
+#[cfg(not(windows))]
+fn make_junction(_link: &Path, _target: &Path) -> Result<(), String> {
+    Err("junctions are Windows only".into())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static N: AtomicU32 = AtomicU32::new(0);
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("gate-studio-dir-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A stand-in Studio version folder: the exe, two files, a subfolder with a file.
+    fn studio(root: &Path, version: &str) -> PathBuf {
+        let v = root.join("Versions").join(version);
+        std::fs::create_dir_all(v.join("content").join("sounds")).unwrap();
+        std::fs::write(v.join("RobloxStudioBeta.exe"), b"exe").unwrap();
+        std::fs::write(v.join("AppSettings.xml"), b"<Settings/>").unwrap();
+        std::fs::write(v.join("content").join("sounds").join("a.ogg"), b"ogg").unwrap();
+        v.join("RobloxStudioBeta.exe")
+    }
+
+    #[test]
+    fn the_folder_links_files_and_junctions_subfolders_and_is_found_ready_again() {
+        let t = scratch("make");
+        let exe = studio(&t, "version-abc");
+        let root = t.join("studio-win");
+        let r = prepare(&exe, &root).unwrap();
+        assert!(r.made && !r.copied);
+        assert_eq!(r.exe, root.join("version-abc").join("RobloxStudioBeta.exe"));
+        assert_eq!(std::fs::read(&r.exe).unwrap(), b"exe");
+        assert!(is_junction(&r.dir.join("content")));
+        assert_eq!(std::fs::read(r.dir.join("content").join("sounds").join("a.ogg")).unwrap(), b"ogg");
+        // a hard link: the same file's data
+        std::fs::write(exe.parent().unwrap().join("AppSettings.xml"), b"<Changed/>").unwrap();
+        assert_eq!(std::fs::read(r.dir.join("AppSettings.xml")).unwrap(), b"<Changed/>");
+        let n = notes_of(&r.dir).unwrap();
+        assert_eq!(n.files, ["AppSettings.xml", "RobloxStudioBeta.exe"]);
+        assert_eq!(n.junctions, ["content"]);
+        let again = prepare(&exe, &root).unwrap();
+        assert!(!again.made);
+        assert_eq!(again.exe, r.exe);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn removing_the_folder_takes_links_only_and_never_what_a_junction_points_at() {
+        let t = scratch("remove");
+        let exe = studio(&t, "version-abc");
+        let root = t.join("studio-win");
+        let r = prepare(&exe, &root).unwrap();
+        remove(&r.dir).unwrap();
+        assert!(!r.dir.exists());
+        let src = exe.parent().unwrap();
+        assert_eq!(std::fs::read(src.join("content").join("sounds").join("a.ogg")).unwrap(), b"ogg");
+        assert_eq!(std::fs::read(src.join("RobloxStudioBeta.exe")).unwrap(), b"exe");
+        assert!(src.join("AppSettings.xml").is_file());
+    }
+
+    #[test]
+    fn anything_gate_didnt_make_stops_the_clean_up_and_stays() {
+        let t = scratch("foreign");
+        let exe = studio(&t, "version-abc");
+        let root = t.join("studio-win");
+        let r = prepare(&exe, &root).unwrap();
+        std::fs::write(r.dir.join("crash.dmp"), b"x").unwrap();
+        std::fs::create_dir(r.dir.join("logs")).unwrap();
+        let e = remove(&r.dir).unwrap_err();
+        assert!(e.contains("crash.dmp") && e.contains("logs"), "{e}");
+        assert!(r.dir.join("crash.dmp").is_file() && r.dir.join("logs").is_dir());
+        // what gate made went; the source is whole
+        assert!(!r.dir.join("content").exists());
+        assert!(exe.parent().unwrap().join("content").join("sounds").join("a.ogg").is_file());
+        // a folder with no notes and something in it is never gate's
+        let stray = root.join("version-old");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("x"), b"x").unwrap();
+        assert!(remove(&stray).is_err());
+        assert!(stray.join("x").is_file());
+    }
+
+    #[test]
+    fn old_folders_go_only_when_no_studio_runs_from_them() {
+        let t = scratch("prune");
+        let root = t.join("studio-win");
+        let a = prepare(&studio(&t, "version-a"), &root).unwrap();
+        let b = prepare(&studio(&t, "version-b"), &root).unwrap();
+        let c = prepare(&studio(&t, "version-c"), &root).unwrap();
+        // can't read every Studio: nothing goes
+        let none = prune(&root, &c.dir, &Err("access denied".into()));
+        assert!(none.iter().all(|p| !p.removed), "{none:?}");
+        assert!(a.dir.exists() && b.dir.exists());
+        // a Studio runs from b: only a goes (never c, the one to keep)
+        let running = Ok(vec![PathBuf::from(b.exe.to_string_lossy().to_uppercase())]);
+        let out = prune(&root, &c.dir, &running);
+        assert!(!a.dir.exists());
+        assert!(b.dir.exists() && c.dir.exists());
+        assert_eq!(out.iter().filter(|p| p.removed).count(), 1, "{out:?}");
+        assert!(t.join("Versions").join("version-a").join("content").join("sounds").join("a.ogg").is_file());
+    }
+
+    #[test]
+    fn a_folder_made_for_a_studio_that_moved_on_is_made_again() {
+        let t = scratch("stale");
+        let exe = studio(&t, "version-abc");
+        let root = t.join("studio-win");
+        let r = prepare(&exe, &root).unwrap();
+        // Studio's own folder went (an update) and came back elsewhere under the same name
+        let other = t.join("Other").join("version-abc");
+        std::fs::create_dir_all(other.join("content")).unwrap();
+        std::fs::write(other.join("RobloxStudioBeta.exe"), b"exe2").unwrap();
+        let r2 = prepare(&other.join("RobloxStudioBeta.exe"), &root).unwrap();
+        assert!(r2.made);
+        assert_eq!(r2.dir, r.dir);
+        assert_eq!(std::fs::read(&r2.exe).unwrap(), b"exe2");
+        assert_eq!(norm(&notes_of(&r2.dir).unwrap().source), norm(&other));
+    }
+
+    #[test]
+    fn a_studio_already_inside_gates_folder_is_refused() {
+        let t = scratch("inside");
+        let root = t.join("studio-win");
+        let exe = studio(&root, "version-abc");
+        assert!(prepare(&exe, &root).unwrap_err().contains("already inside"));
+    }
+}
