@@ -360,6 +360,76 @@ enum Cmd {
         #[command(subcommand)]
         cmd: WorldCmd,
     },
+    /// Stage asset files (images, models, audio, video) for Roblox Studio MCP's open_cloud_invoke
+    /// in the one folder the person approved (~/RobloxUploads; --dir or GATE_UPLOAD_DIR move it),
+    /// and print the exact call. A file whose sha256 the project's gate-uploads.json already
+    /// records prints its asset id and stages nothing (Roblox assets can't be deleted). After the
+    /// upload, `gate upload record <file> --asset-id <id>` writes the ledger; commit it.
+    #[command(args_conflicts_with_subcommands = true, after_help = UPLOAD_EXIT_CODES)]
+    Upload {
+        #[command(subcommand)]
+        cmd: Option<UploadCmd>,
+        /// The files: ase, aseprite, bmp, fbx, flac, glb, gltf, jpeg, jpg, mov, mp3, mp4, ogg,
+        /// png, rbxm, rbxmx, tga, wav, each at most 20 MB.
+        files: Vec<PathBuf>,
+        /// The project file whose folder holds gate-uploads.json. Default: ./default.project.json,
+        /// else the project this worktree's copy was made with.
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Stage here instead of ~/RobloxUploads (or GATE_UPLOAD_DIR). It must be a folder Studio's
+        /// MCP Permissions approve.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Image, Model, Audio or Video: needed for .ase/.aseprite, else it must match the extension.
+        #[arg(long)]
+        asset_type: Option<String>,
+        /// Upload as this group (a group-owned experience). Default: the project's gate.assetCreator.
+        #[arg(long, conflicts_with = "user")]
+        group: Option<u64>,
+        /// Upload as this user. Default: the project's gate.assetCreator.
+        #[arg(long)]
+        user: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+const UPLOAD_EXIT_CODES: &str = "\
+Exit codes:
+  0  ok: every file staged or already uploaded (upload), or recorded (record)
+  1  error: no project file, a file that can't be read, a staging folder that can't be written,
+     a ledger gate can't read or write
+  2  refused: a file Roblox can't upload (its type, over 20 MB, an .ase/.aseprite without
+     --asset-type), nothing staged; or record of a file whose sha256 the ledger already
+     records with another asset id
+
+`--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
+Guide for AI agents: docs/agents.md";
+
+#[derive(Subcommand)]
+enum UploadCmd {
+    /// Record an uploaded file in the project's gate-uploads.json: its sha256 -> the asset id
+    /// Roblox gave it, type, name, date and who uploaded it. Commit the ledger after.
+    #[command(after_help = UPLOAD_EXIT_CODES)]
+    Record {
+        /// The file uploaded (the original or the staged copy: the same bytes).
+        file: PathBuf,
+        #[arg(long)]
+        asset_id: u64,
+        /// The moderation state the upload's operation reported (e.g. Approved, Reviewing).
+        #[arg(long)]
+        moderation: Option<String>,
+        /// Image, Model, Audio or Video: needed for .ase/.aseprite.
+        #[arg(long)]
+        asset_type: Option<String>,
+        /// Who uploaded (default: GATE_UPLOADER, else git user.name, else this computer's name).
+        #[arg(long)]
+        by: Option<String>,
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 const WORLD_EXIT_CODES: &str = "\
@@ -1107,6 +1177,8 @@ fn main() {
         Cmd::View { args } => std::process::exit(gate::view::run(args)),
         Cmd::Skill { cmd: SkillCmd::Install { path, json } } => skill_install(path, json),
         Cmd::World { cmd } => world(cmd),
+        Cmd::Upload { cmd: Some(UploadCmd::Record { file, asset_id, moderation, asset_type, by, project, json }), .. } => upload_record(file, asset_id, moderation, asset_type, by, project, json),
+        Cmd::Upload { cmd: None, files, project, dir, asset_type, group, user, json } => upload(files, project, dir, asset_type, group, user, json),
         Cmd::Plugin { cmd: PluginCmd::Install { path } } => {
             let dir = path.map(Ok).unwrap_or_else(gate::plugins_dir).unwrap_or_else(|e| fail(e));
             let (file, what) = gate::install_plugin(&dir).unwrap_or_else(|e| fail(e));
@@ -1493,6 +1565,179 @@ fn skill_install(path: Option<PathBuf>, json_mode: bool) {
             }
         }
         println!("installed the {} skill in {}. Claude Code sessions started from now on can use it", gate::SKILL_NAME, dir.display());
+    }
+}
+
+/// The home folder, as `gate skill install` finds it.
+fn home_dir() -> Option<PathBuf> {
+    let home = if cfg!(windows) { std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) } else { std::env::var_os("HOME") };
+    home.filter(|h| !h.is_empty()).map(PathBuf::from)
+}
+
+/// `p` made absolute against the current folder, never canonicalized (the staged path must
+/// start with the folder the person approved, as written).
+fn absolute(p: &Path) -> PathBuf {
+    let full = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().map(|c| c.join(p)).unwrap_or_else(|_| p.to_path_buf()) };
+    // lexically: `.` dropped, `..` takes off the name before it (no symlinks followed)
+    let mut out = PathBuf::new();
+    for part in full.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if matches!(out.components().next_back(), Some(std::path::Component::Normal(_))) => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// `gate upload FILE...`: check every file, then stage the ones the ledger doesn't hold and print
+/// the `open_cloud_invoke` call for each (`src/upload.rs`).
+fn upload(files: Vec<PathBuf>, project: Option<PathBuf>, dir: Option<PathBuf>, asset_type: Option<String>, group: Option<u64>, user: Option<u64>, json_mode: bool) {
+    use gate::upload;
+    if files.is_empty() {
+        finish_err(json_mode, 1, "name the files to upload: gate upload <file>... (then gate upload record <file> --asset-id <id> after the upload)");
+    }
+    let given_project = project.clone();
+    let project = project_or_default(project, json_mode);
+    if !project.is_file() {
+        finish_err(json_mode, 1, format!("project file {} doesn't exist: pass --project <file>", project.display()));
+    }
+    let ledger_path = upload::Ledger::path(&project);
+    let ledger = upload::Ledger::load(&ledger_path).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let creator = match (group, user) {
+        (Some(g), _) => Some(gate::world::assets::Creator::Group(g)),
+        (_, Some(u)) => Some(gate::world::assets::Creator::User(u)),
+        _ => gate::world::assets::project_creator(&project).unwrap_or_else(|e| finish_err(json_mode, 1, e)),
+    };
+    let dir = upload::upload_dir(dir.as_deref(), env_var(upload::DIR_ENV).as_deref(), home_dir().as_deref()).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let dir = absolute(&dir);
+    // every file first: one refused file stages nothing
+    let mut checked = Vec::new();
+    let (mut refused, mut errors) = (Vec::new(), Vec::new());
+    for f in &files {
+        match upload::check(f, asset_type.as_deref()) {
+            Ok(c) => checked.push(c),
+            Err(upload::Problem::Refused(w)) => refused.push(w),
+            Err(upload::Problem::Error(w)) => errors.push(w),
+        }
+    }
+    if !errors.is_empty() {
+        finish_err(json_mode, 1, format!("{}. Nothing was staged", errors.join("; ")));
+    }
+    if !refused.is_empty() {
+        finish_err(json_mode, 2, format!("{}. Nothing was staged", refused.join("; ")));
+    }
+    let mut warnings = Vec::new();
+    if creator.is_none() {
+        warnings.push(format!(
+            "the project names no gate.assetCreator, so each call's creationContext.creator says {}: put the signed-in user's id there (or the group's, as {{\"groupId\": \"<id>\"}}, for a group-owned experience), or pass --group/--user, or add \"assetCreator\" under \"gate\" in {}",
+            upload::CREATOR_PLACEHOLDER,
+            project.display()
+        ));
+    }
+    let project_arg = given_project.map(|p| format!(" --project {}", upload::shell_word(&p.display().to_string()))).unwrap_or_default();
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for c in &checked {
+        let mut v = json!({"file": c.file.display().to_string(), "sha256": c.sha256, "bytes": c.bytes, "assetType": c.asset_type});
+        if let Some(e) = ledger.find(&c.sha256) {
+            v["state"] = json!("uploaded");
+            v["assetId"] = json!(e.asset_id);
+            v["content"] = json!(format!("rbxassetid://{}", e.asset_id));
+            v["recorded"] = serde_json::to_value(e).unwrap();
+        } else if !seen.insert(c.sha256.clone()) {
+            v["state"] = json!("duplicate");
+        } else {
+            let (staged, already) = upload::stage(c, &dir).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+            let type_arg = if asset_type.is_some() && upload::type_of_ext(&c.file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()).ok().flatten().is_none() { format!(" --asset-type {}", c.asset_type) } else { String::new() };
+            v["state"] = json!("staged");
+            v["staged"] = json!(staged.display().to_string());
+            v["alreadyStaged"] = json!(already);
+            v["invoke"] = upload::invoke(c, &staged, creator);
+            v["poll"] = json!(upload::POLL);
+            v["record"] = json!(format!("gate upload record {} --asset-id <assetId>{type_arg}{project_arg}", upload::shell_word(&staged.display().to_string())));
+        }
+        out.push(v);
+    }
+    if json_mode {
+        println!(
+            "{}",
+            json!({"dir": dir.display().to_string(), "ledger": ledger_path.display().to_string(), "creator": creator.map(|c| c.json()), "files": out, "warnings": warnings, "exitCode": 0})
+        );
+        return;
+    }
+    for w in &warnings {
+        eprintln!("gate: warning: {w}");
+    }
+    for v in &out {
+        let file = v["file"].as_str().unwrap_or("?");
+        match v["state"].as_str() {
+            Some("uploaded") => println!("{file}: already uploaded as {} ({}); nothing staged", v["content"].as_str().unwrap_or("?"), v["assetType"].as_str().unwrap_or("?")),
+            Some("duplicate") => println!("{file}: the same bytes as a file above; nothing more staged"),
+            _ => {
+                println!("{file}: staged as {}", v["staged"].as_str().unwrap_or("?"));
+                println!("  open_cloud_invoke {}", v["invoke"]);
+                println!("  then poll {}", upload::POLL);
+                println!("  then {}", v["record"].as_str().unwrap_or("?"));
+            }
+        }
+    }
+}
+
+/// `gate upload record FILE --asset-id N`: writes the ledger entry.
+fn upload_record(file: PathBuf, asset_id: u64, moderation: Option<String>, asset_type: Option<String>, by: Option<String>, project: Option<PathBuf>, json_mode: bool) {
+    use gate::upload;
+    if asset_id == 0 {
+        finish_err(json_mode, 1, "--asset-id must be the id Roblox gave the upload (the operation's response, once done is true)");
+    }
+    let project = project_or_default(project, json_mode);
+    if !project.is_file() {
+        finish_err(json_mode, 1, format!("project file {} doesn't exist: pass --project <file>", project.display()));
+    }
+    let c = match upload::check(&file, asset_type.as_deref()) {
+        Ok(c) => c,
+        Err(upload::Problem::Refused(w)) => finish_err(json_mode, 2, w),
+        Err(upload::Problem::Error(w)) => finish_err(json_mode, 1, w),
+    };
+    let ledger_path = upload::Ledger::path(&project);
+    let mut ledger = upload::Ledger::load(&ledger_path).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let dir = project.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // the original's name: a staged copy is `<hash12>-<name>`
+    let prefix = format!("{}-", &c.sha256[..12]);
+    let name = c.name.strip_prefix(&prefix).unwrap_or(&c.name).to_string();
+    let entry = upload::Entry {
+        sha256: c.sha256.clone(),
+        asset_id,
+        asset_type: c.asset_type.clone(),
+        name,
+        date: gate::auth::iso(gate::auth::now()),
+        uploader: upload::uploader(by.as_deref(), env_var("GATE_UPLOADER").as_deref(), dir),
+        moderation,
+    };
+    let state = match ledger.put(entry) {
+        upload::Put::Clash(had) => finish_err(
+            json_mode,
+            2,
+            format!(
+                "{} (sha256 {}) is already recorded as asset {had} in {}: use rbxassetid://{had}. If {asset_id} is a second upload of the same bytes, it stays on Roblox unrecorded (assets can't be deleted)",
+                file.display(),
+                c.sha256,
+                ledger_path.display()
+            ),
+        ),
+        upload::Put::Added => "recorded",
+        upload::Put::Same => "alreadyRecorded",
+    };
+    ledger.save(&ledger_path).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let e = ledger.find(&c.sha256).unwrap();
+    if json_mode {
+        println!("{}", json!({"state": state, "ledger": ledger_path.display().to_string(), "entry": e, "content": format!("rbxassetid://{asset_id}"), "exitCode": 0}));
+    } else if state == "recorded" {
+        println!("recorded {} as rbxassetid://{asset_id} in {}: commit it", file.display(), ledger_path.display());
+    } else {
+        println!("{} was already recorded as rbxassetid://{asset_id} in {}", file.display(), ledger_path.display());
     }
 }
 

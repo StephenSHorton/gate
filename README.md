@@ -223,6 +223,10 @@ On a Mac, `--register` copies `Gate Viewer.app` into `~/Applications` and regist
 
 For agents, `gate view <file> --shot out.png --json` renders without a window and says what it drew and what it only approximated; add `--assets fetch` to download meshes it doesn't have yet ([docs/agents.md](docs/agents.md)).
 
+## Uploading images, models and sounds
+
+Roblox Studio's MCP (`open_cloud_invoke`) uploads only from folders you approve in Assistant Settings -> MCP Permissions. Approve `~/RobloxUploads` once (per place, if Studio asks again); `gate upload <file>...` copies files there and tells the agent the exact upload call, and `gate upload record <file> --asset-id <id>` keeps `gate-uploads.json` beside the project file, so the same file is never uploaded twice. Details in [docs/agents.md](docs/agents.md) ("Uploading files").
+
 ## The agent skill
 
 How agents work on a gate place (branch and worktree, copy, push, playtest, test, merge, land, resource limits, live world edits under claims) is a Claude Code skill built into gate:
