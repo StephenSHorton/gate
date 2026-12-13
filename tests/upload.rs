@@ -195,3 +195,28 @@ fn without_a_project_upload_says_to_pass_one() {
     assert!(v["error"].as_str().unwrap().contains("gate upload <file>"), "{v}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_relative_project_comes_out_absolute_in_the_record_line() {
+    let root = temp("relproj");
+    let p = project(&root, Some(r#"{"user":5}"#));
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("hen.png"), b"hen").unwrap();
+    let (code, v, _) = run(&root, &work, &["upload", "hen.png", "--project", "../proj/default.project.json", "--json"]);
+    assert_eq!(code, 0, "{v}");
+    let line = v["files"][0]["record"].as_str().unwrap();
+    let want = format!("--project {}", std::fs::canonicalize(&p).unwrap().join("default.project.json").display());
+    let got = line.split(" --project ").nth(1).map(|r| format!("--project {r}")).unwrap_or_default();
+    // the temp folder may sit behind a symlink (macOS /var -> /private/var): compare canonical paths
+    let got_path = std::fs::canonicalize(got.trim_start_matches("--project ")).unwrap();
+    assert!(!got.contains(".."), "{line}");
+    assert_eq!(format!("--project {}", got_path.display()), want, "{line}");
+    // and it runs from another folder
+    let staged = v["files"][0]["staged"].as_str().unwrap().to_string();
+    let proj = got.trim_start_matches("--project ").to_string();
+    let (code, v, _) = run(&root, &root, &["upload", "record", &staged, "--asset-id", "3", "--project", &proj, "--json"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(p.join("gate-uploads.json").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}

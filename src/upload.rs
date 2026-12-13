@@ -139,15 +139,22 @@ pub fn check(file: &Path, given_type: Option<&str>) -> Result<Checked, Problem> 
     Ok(Checked { file: file.to_path_buf(), name, sha256, bytes: meta.len(), asset_type })
 }
 
-/// The staging folder: `flag`, else `env` (`GATE_UPLOAD_DIR`), else `<home>/RobloxUploads`.
+/// The staging folder: `flag`, else `env` (`GATE_UPLOAD_DIR`), else `<home>/RobloxUploads`. A
+/// leading `~` (`~` or `~/...`) in the flag or env is the home folder: settings files and
+/// `--dir=~/...` hand it over unexpanded, and a literal `~` folder would not be the approved one.
 pub fn upload_dir(flag: Option<&Path>, env: Option<&str>, home: Option<&Path>) -> Result<PathBuf, String> {
+    let no_home = || format!("can't find your home folder (HOME/USERPROFILE isn't set): pass --dir or set {DIR_ENV}");
+    let tilde = |p: PathBuf| -> Result<PathBuf, String> {
+        let Ok(rest) = p.strip_prefix("~") else { return Ok(p) };
+        home.map(|h| if rest.as_os_str().is_empty() { h.to_path_buf() } else { h.join(rest) }).ok_or_else(no_home)
+    };
     if let Some(f) = flag {
-        return Ok(f.to_path_buf());
+        return tilde(f.to_path_buf());
     }
     if let Some(e) = env.filter(|e| !e.trim().is_empty()) {
-        return Ok(PathBuf::from(e));
+        return tilde(PathBuf::from(e));
     }
-    home.map(|h| h.join(DEFAULT_DIR)).ok_or_else(|| format!("can't find your home folder (HOME/USERPROFILE isn't set): pass --dir or set {DIR_ENV}"))
+    home.map(|h| h.join(DEFAULT_DIR)).ok_or_else(no_home)
 }
 
 /// The staged file's name: `<first 12 of the hash>-<name>`, the name kept to letters, digits,
@@ -282,7 +289,13 @@ impl Ledger {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
-        std::fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))
+        // write a temp file beside it and rename it over, so a crash never leaves half a ledger
+        let tmp = path.with_file_name(format!(".{LEDGER}.gate-tmp-{}", std::process::id()));
+        std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("write {}: {e}", path.display())
+        })
     }
 
     pub fn find(&self, sha256: &str) -> Option<&Entry> {
@@ -396,6 +409,13 @@ mod tests {
         assert_eq!(upload_dir(None, Some(" "), Some(home)).unwrap(), Path::new("/h/RobloxUploads"));
         assert_eq!(upload_dir(Some(Path::new("/f")), Some("/e"), Some(home)).unwrap(), Path::new("/f"));
         assert!(upload_dir(None, None, None).unwrap_err().contains(DIR_ENV));
+        // a leading ~ is home, from the env or the flag; ~name and a ~ further in are left alone
+        assert_eq!(upload_dir(None, Some("~/RobloxUploads"), Some(home)).unwrap(), Path::new("/h/RobloxUploads"));
+        assert_eq!(upload_dir(Some(Path::new("~/up")), None, Some(home)).unwrap(), Path::new("/h/up"));
+        assert_eq!(upload_dir(None, Some("~"), Some(home)).unwrap(), Path::new("/h"));
+        assert_eq!(upload_dir(None, Some("~bob/x"), Some(home)).unwrap(), Path::new("~bob/x"));
+        assert_eq!(upload_dir(None, Some("/a/~/b"), Some(home)).unwrap(), Path::new("/a/~/b"));
+        assert!(upload_dir(None, Some("~/x"), None).unwrap_err().contains(DIR_ENV));
     }
 
     #[test]

@@ -1640,7 +1640,8 @@ fn upload(files: Vec<PathBuf>, project: Option<PathBuf>, dir: Option<PathBuf>, a
             project.display()
         ));
     }
-    let project_arg = given_project.map(|p| format!(" --project {}", upload::shell_word(&p.display().to_string()))).unwrap_or_default();
+    // absolute, so the record line works from whatever folder the agent runs it in
+    let project_arg = given_project.map(|p| format!(" --project {}", upload::shell_word(&absolute(&p).display().to_string()))).unwrap_or_default();
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for c in &checked {
