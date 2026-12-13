@@ -1108,6 +1108,9 @@ impl Studios {
             let held = self.inner().held.contains_key(id);
             return (200, json!({"id": id, "changed": false, "stopped": false, "restarted": false, "up": held, "base": old, "previousBase": old, "studioName": entry.studio_name()}));
         }
+        // gate's own Studio folder too (a Studio update since the copy started means a new one,
+        // and across drives that is a copy of Studio's files): never under the Studios lock.
+        self.ready_own_folder();
         // the marked file is made before the lock: a place can be tens of MB
         let marked = match Copies::marked_base(id, entry.source_place, &base, crate::copies::for_tests(&entry)) {
             Ok(m) => m,
