@@ -97,10 +97,12 @@ impl Folder {
         Folder { shown: shown.into(), forms }
     }
 
-    /// Whether the program path `path` is inside the folder.
+    /// Whether the program path `path` is inside the folder. A path with a `.` or `..` part, or
+    /// an empty one (`\\`), never is: Windows writes neither, and `..` could lead back out.
     pub fn holds(&self, path: &str) -> bool {
         let p = lower(path);
-        self.forms.iter().any(|f| p.starts_with(f.as_str()))
+        let odd = p.split('\\').skip(1).any(|part| part.is_empty() || part == "." || part == "..");
+        !odd && self.forms.iter().any(|f| p.starts_with(f.as_str()))
     }
 
     /// Whether the session identifier `id` names a program inside the folder.
@@ -232,6 +234,9 @@ mod win {
     };
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
 
+    /// `AUDCLNT_S_NO_SINGLE_PROCESS` (audioclient.h): `AUDCLNT_SUCCESS(0x00d)`.
+    const AUDCLNT_S_NO_SINGLE_PROCESS: windows::core::HRESULT = windows::core::HRESULT(0x0889_000D);
+
     /// Windows' audio sessions through Core Audio, on the thread that made it (COM, one
     /// multithreaded apartment). Only `SetMute(true)` is ever called, never on a session outside
     /// the folder [`Mixer::mute`] is given.
@@ -285,8 +290,14 @@ mod win {
                     for i in 0..count {
                         let Ok(c) = list.GetSession(i) else { continue };
                         let (Ok(c2), Ok(vol)) = (c.cast::<IAudioSessionControl2>(), c.cast::<ISimpleAudioVolume>()) else { continue };
-                        // a session of several processes has no single pid: never one of a copy's
-                        let Ok(pid) = c2.GetProcessId() else { continue };
+                        // A session of several processes has no single pid: Windows still gives
+                        // the first one, with the success code AUDCLNT_S_NO_SINGLE_PROCESS,
+                        // which the wrapper reads as Ok. Such a session is never a copy's alone.
+                        let mut pid = 0u32;
+                        let hr = (Interface::vtable(&c2).GetProcessId)(Interface::as_raw(&c2), &mut pid);
+                        if hr.is_err() || hr == AUDCLNT_S_NO_SINGLE_PROCESS {
+                            continue;
+                        }
                         let Ok(id) = Self::identifier(&c2) else { continue };
                         let Ok(muted) = vol.GetMute() else { continue };
                         let image = if pid == 0 { None } else { crate::runner::image_path(pid, true).ok() };
@@ -374,6 +385,39 @@ mod tests {
         // a folder whose name only starts the same isn't inside
         assert!(!f.holds_session(&id(r"\Device\HarddiskVolume3\Users\p\.gate\studio-win2\x.exe")));
         assert!(!f.holds_session("no bar here"));
+    }
+
+    /// Path tricks that could lead a mute out of gate's folder all read "outside": a `..` back
+    /// out, `.` and doubled separators, the `\\?\` and `\??\` prefixes, a drive letter, a short
+    /// (8.3) name of the folder. Windows names programs in none of these forms, so nothing real
+    /// is lost.
+    #[test]
+    fn path_tricks_never_count_as_inside_gates_folder() {
+        let f = folder();
+        let normal = r"\Device\HarddiskVolume3\Users\p\AppData\Local\Roblox\Versions\version-1\RobloxStudioBeta.exe";
+        for tricky in [
+            format!(r"{OURS}\..\..\AppData\Local\Roblox\Versions\version-1\RobloxStudioBeta.exe"),
+            format!(r"{OURS}\version-1\..\..\..\AppData\Local\Roblox\Versions\version-1\RobloxStudioBeta.exe"),
+            format!(r"{OURS}\.\version-1\RobloxStudioBeta.exe"),
+            format!(r"{OURS}\\version-1\RobloxStudioBeta.exe"),
+            format!(r"\\?\{OURS}\version-1\RobloxStudioBeta.exe"),
+            format!(r"\??\{OURS}\version-1\RobloxStudioBeta.exe"),
+            r"\\?\C:\Users\p\.gate\studio-win\version-1\RobloxStudioBeta.exe".to_string(),
+            r"\Device\HarddiskVolume3\Users\p\.gate\STUDIO~1\version-1\RobloxStudioBeta.exe".to_string(),
+            r"\Device\HarddiskVolume3\Users\p\.gate\studio-win".to_string(),
+            r"\Device\HarddiskVolume4\Users\p\.gate\studio-win\version-1\RobloxStudioBeta.exe".to_string(),
+            normal.to_string(),
+        ] {
+            assert!(!f.holds(&tricky), "{tricky}");
+            assert!(!f.holds_session(&id(&tricky)), "{tricky}");
+        }
+        // forward slashes and case are the same path, still inside
+        assert!(f.holds(&OUR_EXE.replace('\\', "/").to_uppercase()));
+        let mut m = Fake { keeps: true, ..Fake::default() };
+        m.list = vec![session(0, 10, &format!(r"{OURS}\..\..\AppData\Local\Roblox\Versions\version-1\RobloxStudioBeta.exe"), false)];
+        let out = pass(Ok(&mut m), Ok(&f), &[target("a", &[10])]);
+        assert!(matches!(&out[0].1, Sound::NotMuted(_)), "{out:?}");
+        assert!(m.muted.is_empty());
     }
 
     #[test]
