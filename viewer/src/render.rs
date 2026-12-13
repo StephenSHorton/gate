@@ -889,10 +889,12 @@ mod tests {
             s.draws.push(roof);
             s.bounds = Bounds::from_points(s.draws.iter().flat_map(|d| d.corners()));
             // Where the sun through the roof's middle meets the floor's top (5.5 studs lower).
+            let gs = off.upload(&s);
+            assert_eq!((gs.meshes.len(), gs.opaque.len(), gs.opaque[0].parts.clone()), (1, 1, 0..2), "one mesh, one draw");
             let hit = Vec3::new(0.0, 0.5, 0.0) - Vec3::new(SUN_DIR[0], 0.0, SUN_DIR[2]) * 5.5;
             let at = |p: Vec3| {
                 let cam = Camera::looking(p + Vec3::new(4.0, 3.0, 4.0), p, 20.0);
-                px(&off.render_rgba(&off.upload(&s), &cam, 32, 32).unwrap(), 32, 16, 16)
+                px(&off.render_rgba(&gs, &cam, 32, 32).unwrap(), 32, 16, 16)
             };
             let (under, open) = (at(hit), at(Vec3::new(-9.0, 0.5, -9.0)));
             assert!(close(open, lit(color, Vec3::Y), 2), "open floor {open:?}");

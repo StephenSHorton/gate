@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::{Vec3, Vec4Swizzles};
+use glam::{Mat4, Vec3, Vec4Swizzles};
 
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -170,7 +170,9 @@ pub fn fly_speed(bounds: Option<&Bounds>) -> f32 {
 /// The nearest part a ray from `from` (unit `dir`) meets, by its triangles: (index, distance).
 pub fn pick(draws: &[Draw], from: Vec3, dir: Vec3) -> Option<(usize, f32)> {
     let hit = |d: &Draw| {
-        let m = d.model_matrix().inverse();
+        // A mesh child can flatten a part to nothing on an axis, which has no inverse.
+        let scale = Vec3::from(d.scale).max(Vec3::splat(1e-6));
+        let m = (Mat4::from_translation(d.position.into()) * Mat4::from_mat3(d.rotation_mat3()) * Mat4::from_scale(scale)).inverse();
         d.mesh.hit(m.transform_point3(from), m.transform_vector3(dir))
     };
     draws.iter().enumerate().filter_map(|(i, d)| hit(d).map(|t| (i, t))).min_by(|a, b| a.1.total_cmp(&b.1))
@@ -1131,6 +1133,11 @@ mod tests {
         assert_eq!(pick(&s.draws, Vec3::new(50.0, 0.0, 0.0), -Vec3::X), Some((2, 18.0)));
         assert_eq!(pick(&s.draws, Vec3::new(10.0, 0.0, 0.0), -Vec3::X), Some((0, 8.0)));
         assert_eq!(pick(&s.draws, Vec3::new(50.0, 0.0, 0.0), Vec3::X), None);
+        // A part as flat as a sheet of paper, and flatter.
+        let mut flat = s.draws[0].clone();
+        flat.scale = [4.0, 0.0, 4.0];
+        let (i, t) = pick(&[flat], Vec3::new(0.5, 10.0, 1.0), -Vec3::Y).unwrap();
+        assert!(i == 0 && (t - 10.0).abs() < 1e-3, "{t}");
         let mut o = all;
         o.frame(&Bounds::from_points(s.draws[0].corners()).unwrap(), 1.5);
         let lines = outline(s.draws[0].corners(), &o, (300.0, 200.0));
