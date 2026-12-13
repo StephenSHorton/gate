@@ -93,6 +93,10 @@ pub struct Ran {
     pub ms: f64,
     /// Calls that did nothing here, what isn't computed, what was printed.
     pub notes: Vec<String>,
+    /// What the code asked for that isn't computed (also in `notes`): it changes the picture,
+    /// so the modes put it in the report's `notes` too.
+    #[serde(skip)]
+    pub approx: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -110,7 +114,7 @@ impl From<Failed> for RunError {
 
 impl Ran {
     fn failed(script: &str, class: &str, message: String, notes: Vec<String>) -> Ran {
-        Ran { script: script.into(), class: class.into(), ok: false, error: Some(RunError { message, script: None, line: None }), ms: 0.0, notes }
+        Ran { script: script.into(), class: class.into(), ok: false, error: Some(RunError { message, script: None, line: None }), ms: 0.0, notes, approx: vec![] }
     }
     /// One line for the window's bar and the text summary.
     pub fn line(&self) -> String {
@@ -269,7 +273,7 @@ pub fn run_nth(mut loaded: Loaded, target: &str, nth: usize, outside: &Outside, 
     let outcome = execute(std::mem::replace(&mut loaded.dom, WeakDom::new(InstanceBuilder::new("DataModel"))), job, limits, top);
     let ms = start.elapsed().as_secs_f64() * 1e3;
     let failed = |message: String, notes: Vec<String>| -> Result<(Loaded, Ran), LoadError> {
-        let ran = Ran { script: target.into(), class: class.clone(), ok: false, error: Some(RunError { message, script: None, line: None }), ms, notes };
+        let ran = Ran { script: target.into(), class: class.clone(), ok: false, error: Some(RunError { message, script: None, line: None }), ms, notes, approx: vec![] };
         Ok((reload()?, ran))
     };
     let ended = match outcome {
@@ -277,8 +281,9 @@ pub fn run_nth(mut loaded: Loaded, target: &str, nth: usize, outside: &Outside, 
         Err(why) => return failed(why, notes),
     };
     notes.extend(ended.notes.lines());
+    let approx: Vec<String> = ended.notes.approx.iter().cloned().collect();
     if let Some(e) = ended.error {
-        let ran = Ran { script: target.into(), class: class.clone(), ok: false, error: Some(e.into()), ms, notes };
+        let ran = Ran { script: target.into(), class: class.clone(), ok: false, error: Some(e.into()), ms, notes, approx: vec![] };
         return Ok((reload()?, ran));
     }
     let mut world = ended.world;
@@ -291,7 +296,7 @@ pub fn run_nth(mut loaded: Loaded, target: &str, nth: usize, outside: &Outside, 
         return failed("the code's instances are nested too deep, or their names are too long, to show".into(), notes);
     }
     loaded.dom = dom;
-    Ok((loaded, Ran { script: target.into(), class, ok: true, error: None, ms, notes }))
+    Ok((loaded, Ran { script: target.into(), class, ok: true, error: None, ms, notes, approx }))
 }
 
 /// The run on its own thread (room for deep trees, and the window stays live), inside

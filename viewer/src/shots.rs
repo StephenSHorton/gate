@@ -123,6 +123,10 @@ fn patience() -> Duration {
 pub fn add_ran(v: &mut Value, ran: &Ran) {
     let o = v.as_object_mut().expect("the report is an object");
     o.insert("ran".into(), json!([ran]));
+    // What the code's run didn't compute changes the picture.
+    if let Some(ns) = o.get_mut("notes").and_then(Value::as_array_mut) {
+        ns.extend(ran.approx.iter().cloned().map(Value::String));
+    }
     if !ran.ok {
         if let Some(ws) = o.get_mut("warnings").and_then(Value::as_array_mut) {
             ws.push(Value::String(ran.line()));
@@ -396,6 +400,18 @@ mod tests {
         assert!(v["warnings"][0].as_str().unwrap().starts_with("Stairs.Nope didn't run to the end"), "{v}");
         assert!(!text(&v).contains("warning: Stairs.Nope"), "said once, as the error: {}", text(&v));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shots_run_puts_what_isnt_computed_in_the_notes() {
+        let ran = |approx: Vec<String>, ok: bool| crate::run::Ran { script: "M".into(), class: "ProceduralModel".into(), ok, error: None, ms: 1.0, notes: approx.clone(), approx };
+        let mut v = json!({"notes": [], "warnings": []});
+        add_ran(&mut v, &ran(vec!["SubtractAsync: solid modelling isn't computed".into()], true));
+        assert_eq!(v["notes"], json!(["SubtractAsync: solid modelling isn't computed"]));
+        assert!(v.get("error").is_none());
+        let mut v = json!({"notes": [], "warnings": []});
+        add_ran(&mut v, &ran(vec![], true));
+        assert_eq!(v["notes"], json!([]));
     }
 
     /// `--assets cache` asks nobody, `--assets fetch` gets what is missing, once.
