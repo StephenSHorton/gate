@@ -212,6 +212,8 @@ pub struct LaunchOptions {
     pub process_memory_cap_mb: Option<u64>,
     /// Hard CPU cap for the whole job, in percent of the whole machine (every logical
     /// processor together), 1-100 (`JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP`). `None` = no cap.
+    /// Serve leaves it off at launch (boot runs unrestricted) and sets the budget's
+    /// [`cpu_limit`] once the plugin begins.
     pub cpu_cap_percent: Option<u32>,
     /// macOS: the folder of the Studio's record ([`record_dir`]); a launch without one is to be
     /// refused there, so nothing falls back to the real `~/.gate`. Windows ignores it.
@@ -397,10 +399,36 @@ pub struct Budget {
     pub hard_floor_mb: u64,
     /// A copy with no push, test, play or edit for this long is "idle" to the watchdog.
     pub idle_after_secs: u64,
-    /// Hard CPU cap per copy (its job: the Studio and any multiplayer-test children
-    /// together), in percent of the whole machine. 12 is about 2 of 16 logical processors.
-    /// 0 = no cap. See [`cpu_cap`].
+    /// Opt-in hard CPU cap per copy (its job: the Studio and any multiplayer-test children
+    /// together), in percent of the whole machine. 0 (the default) = no cap. A hard cap stops
+    /// the whole job each time its share for the interval is spent (measured: 0.3 s stalls
+    /// every 0.6 s at 12%), so it is off unless asked for; when on, it wins over `cpu_weight`.
+    /// See [`cpu_cap`].
     pub cpu_cap_percent: u64,
+    /// CPU weight per copy's job, 1-9 (`JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED`): its share
+    /// only while the CPU is contended, no limit while it is free. 1 (the default) is the
+    /// lowest share. 0 = none. See [`cpu_limit`].
+    pub cpu_weight: u64,
+}
+
+/// What a copy's job is held to on the CPU (Windows job CPU rate control; the two can't be
+/// combined on one job).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuLimit {
+    /// Hard cap in percent of the whole machine, 1-100.
+    Cap(u32),
+    /// Weight-based share while the CPU is contended, 1-9.
+    Weight(u32),
+}
+
+/// The CPU limit a budget puts on a copy's job: the hard cap when `cpuCapPercent` > 0, else
+/// the weight when `cpuWeight` > 0, else `None` (no rate control at all).
+pub fn cpu_limit(b: &Budget) -> Option<CpuLimit> {
+    match (cpu_cap(b.cpu_cap_percent), b.cpu_weight) {
+        (Some(pct), _) => Some(CpuLimit::Cap(pct)),
+        (None, 0) => None,
+        (None, w) => Some(CpuLimit::Weight(w.min(9) as u32)),
+    }
 }
 
 /// The job's CPU cap for a budget's `cpuCapPercent`: `None` for 0 (no cap), else clamped to
@@ -424,7 +452,8 @@ impl Default for Budget {
             watchdog_floor_mb: 6 * 1024,
             hard_floor_mb: 4 * 1024,
             idle_after_secs: 120,
-            cpu_cap_percent: 12,
+            cpu_cap_percent: 0,
+            cpu_weight: 1,
         }
     }
 }
@@ -781,7 +810,7 @@ pub enum PidProbe {
 
 #[cfg(windows)]
 mod win {
-    use super::{check_desktop_name, command_line, Handoff, LaunchOptions, ProcessMemory, MB};
+    use super::{check_desktop_name, command_line, CpuLimit, Handoff, LaunchOptions, ProcessMemory, MB};
     use std::path::PathBuf;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Mutex;
@@ -800,7 +829,8 @@ mod win {
         JobObjectBasicProcessIdList, JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
         QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
         JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT,
+        JOB_OBJECT_CPU_RATE_CONTROL, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+        JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED, JOB_OBJECT_LIMIT,
         JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
         JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
@@ -879,15 +909,28 @@ mod win {
         }
     }
 
-    /// Sets a hard CPU cap of `pct` percent of the whole machine (clamped to 1-100) on `job`.
-    /// Windows takes the rate in 1/100 of a percent (`CpuRate` 1-10000). Works on a job whose
-    /// processes already run.
-    fn set_job_cpu_cap(job: HANDLE, pct: u32) -> Result<(), String> {
-        let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
-            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
-            ..Default::default()
+    /// Sets `job`'s CPU rate control, replacing whatever it held: a hard cap of `pct` percent
+    /// of the whole machine (clamped to 1-100; Windows takes the rate in 1/100 of a percent,
+    /// `CpuRate` 1-10000), a weight (clamped to 1-9), or none. Works on a job whose processes
+    /// already run.
+    fn set_job_cpu_limit(job: HANDLE, limit: Option<CpuLimit>) -> Result<(), String> {
+        let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+        let what = match limit {
+            Some(CpuLimit::Cap(pct)) => {
+                rate.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+                rate.Anonymous.CpuRate = pct.clamp(1, 100) * 100;
+                format!("CPU cap ({pct}%)")
+            }
+            Some(CpuLimit::Weight(w)) => {
+                rate.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED;
+                rate.Anonymous.Weight = w.clamp(1, 9);
+                format!("CPU weight ({w})")
+            }
+            None => {
+                rate.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL(0);
+                "CPU limit off".to_string()
+            }
         };
-        rate.Anonymous.CpuRate = pct.clamp(1, 100) * 100;
         unsafe {
             SetInformationJobObject(
                 job,
@@ -896,7 +939,7 @@ mod win {
                 std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
             )
         }
-        .map_err(|e| format!("set the job's CPU cap ({pct}%): {e}"))
+        .map_err(|e| format!("set the job's {what}: {e}"))
     }
 
     /// Start `opts.exe` hidden: on `WinSta0\<desktop>`, created suspended, below-normal
@@ -934,7 +977,7 @@ mod win {
         // it is resumed). Its own info class: JOB_OBJECT_LIMIT_CPU_RATE_CONTROL is not a
         // LimitFlags bit for this.
         if let Some(pct) = opts.cpu_cap_percent {
-            set_job_cpu_cap(job.0, pct)?;
+            set_job_cpu_limit(job.0, Some(CpuLimit::Cap(pct)))?;
         }
 
         let mut desktop = wide(std::ffi::OsStr::new(&format!("WinSta0\\{}", opts.desktop)));
@@ -1000,10 +1043,21 @@ mod win {
             &self.desktop
         }
 
-        /// Puts a hard CPU cap of `pct` percent of the whole machine on the running job (serve
-        /// does it once the copy's plugin connected, so Studio boots uncapped).
+        /// Puts a hard CPU cap of `pct` percent of the whole machine on the running job,
+        /// replacing any weight.
         pub fn set_cpu_cap(&self, pct: u32) -> Result<(), String> {
-            set_job_cpu_cap(self.job, pct)
+            set_job_cpu_limit(self.job, Some(CpuLimit::Cap(pct)))
+        }
+
+        /// Puts a CPU weight (1-9) on the running job, replacing any hard cap.
+        pub fn set_cpu_weight(&self, weight: u32) -> Result<(), String> {
+            set_job_cpu_limit(self.job, Some(CpuLimit::Weight(weight)))
+        }
+
+        /// Sets the running job's CPU limit, replacing what it held (`None` turns rate control
+        /// off). Serve does it once the copy's plugin connected, so Studio boots unrestricted.
+        pub fn set_cpu_limit(&self, limit: Option<CpuLimit>) -> Result<(), String> {
+            set_job_cpu_limit(self.job, limit)
         }
 
         /// Every live process in the job: the Studio and everything it started (multiplayer
@@ -1046,9 +1100,7 @@ mod win {
             Ok(self.processes()?.into_iter().filter_map(|pid| process_memory(pid).ok()).collect())
         }
 
-        /// The job's hard CPU cap in percent of the whole machine, as Windows holds it; `None`
-        /// when it has none.
-        pub fn cpu_cap_percent(&self) -> Result<Option<u32>, String> {
+        fn cpu_rate(&self) -> Result<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, String> {
             let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
             unsafe {
                 QueryInformationJobObject(
@@ -1059,12 +1111,30 @@ mod win {
                     None,
                 )
             }
-            .map_err(|e| format!("read the job's CPU cap: {e}"))?;
+            .map_err(|e| format!("read the job's CPU limit: {e}"))?;
+            Ok(rate)
+        }
+
+        /// The job's hard CPU cap in percent of the whole machine, as Windows holds it; `None`
+        /// when it has none (also while it holds a weight instead).
+        pub fn cpu_cap_percent(&self) -> Result<Option<u32>, String> {
+            let rate = self.cpu_rate()?;
             let on = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
             if rate.ControlFlags & on != on {
                 return Ok(None);
             }
             Ok(Some(unsafe { rate.Anonymous.CpuRate } / 100))
+        }
+
+        /// The job's CPU weight (1-9), as Windows holds it; `None` when it has none (also
+        /// while it holds a hard cap instead).
+        pub fn cpu_weight(&self) -> Result<Option<u32>, String> {
+            let rate = self.cpu_rate()?;
+            let on = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED;
+            if rate.ControlFlags & on != on {
+                return Ok(None);
+            }
+            Ok(Some(unsafe { rate.Anonymous.Weight }))
         }
 
         /// CPU time every process of the job has used so far, exited ones included.
@@ -1479,7 +1549,7 @@ pub use stub::{
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod stub {
-    use super::{Handoff, LaunchOptions, ProcessMemory, NEEDS_WINDOWS};
+    use super::{CpuLimit, Handoff, LaunchOptions, ProcessMemory, NEEDS_WINDOWS};
     use std::time::Duration;
 
     /// Never constructed off Windows.
@@ -1512,6 +1582,15 @@ mod stub {
             match self.never {}
         }
         pub fn set_cpu_cap(&self, _pct: u32) -> Result<(), String> {
+            match self.never {}
+        }
+        pub fn set_cpu_weight(&self, _weight: u32) -> Result<(), String> {
+            match self.never {}
+        }
+        pub fn set_cpu_limit(&self, _limit: Option<CpuLimit>) -> Result<(), String> {
+            match self.never {}
+        }
+        pub fn cpu_weight(&self) -> Result<Option<u32>, String> {
             match self.never {}
         }
         pub fn cpu_time(&self) -> Result<Duration, String> {
@@ -1685,7 +1764,17 @@ mod tests {
         assert_eq!(cpu_cap(12), Some(12));
         assert_eq!(cpu_cap(100), Some(100));
         assert_eq!(cpu_cap(250), Some(100));
-        assert_eq!(LaunchOptions::new("x", vec![]).cpu_cap_percent, Some(12), "the default budget's cap");
+        assert_eq!(LaunchOptions::new("x", vec![]).cpu_cap_percent, None, "the default budget has no hard cap");
+    }
+
+    #[test]
+    fn cpu_limit_is_a_weight_unless_a_hard_cap_is_asked_for() {
+        assert_eq!(cpu_limit(&Budget::default()), Some(CpuLimit::Weight(1)), "the default: lowest weight, no cap");
+        let b = |cap, weight| Budget { cpu_cap_percent: cap, cpu_weight: weight, ..Budget::default() };
+        assert_eq!(cpu_limit(&b(0, 9)), Some(CpuLimit::Weight(9)));
+        assert_eq!(cpu_limit(&b(12, 1)), Some(CpuLimit::Cap(12)), "a hard cap wins over the weight");
+        assert_eq!(cpu_limit(&b(250, 0)), Some(CpuLimit::Cap(100)));
+        assert_eq!(cpu_limit(&b(0, 0)), None, "both 0: no limit at all");
     }
 
     /// The old floors (soft 4 GB), so the plans below read in round numbers.

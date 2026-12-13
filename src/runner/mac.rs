@@ -145,6 +145,18 @@ impl StudioJob {
     pub fn set_cpu_cap(&self, _pct: u32) -> Result<(), String> {
         Ok(())
     }
+    /// macOS has no CPU weight either.
+    pub fn cpu_weight(&self) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
+    /// Does nothing (see [`StudioJob::cpu_weight`]).
+    pub fn set_cpu_weight(&self, _weight: u32) -> Result<(), String> {
+        Ok(())
+    }
+    /// Does nothing (see [`StudioJob::cpu_cap_percent`]).
+    pub fn set_cpu_limit(&self, _limit: Option<super::CpuLimit>) -> Result<(), String> {
+        Ok(())
+    }
     /// Of the processes that still run.
     pub fn cpu_time(&self) -> Result<Duration, String> {
         Ok(self.job.cpu_time())

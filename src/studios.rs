@@ -252,6 +252,10 @@ pub fn apply_budget(out: &mut Budget, v: &Value) -> Result<(), String> {
                 return Err(format!("cpuCapPercent is a share of the whole machine: 1-100, or 0 for no cap (got {n})"))
             }
             "cpuCapPercent" => b.cpu_cap_percent = n,
+            "cpuWeight" if n > 9 => {
+                return Err(format!("cpuWeight is a job's share while the CPU is busy: 1 (lowest) to 9, or 0 for none (got {n})"))
+            }
+            "cpuWeight" => b.cpu_weight = n,
             _ => return Err(format!("unknown budget field {k}")),
         }
     }
@@ -742,11 +746,8 @@ impl Studios {
             let shown = runner::shown(&job);
             let booting = c.state == CopyState::Booting;
             if !booting {
-                if let Some(pct) = runner::cpu_cap(self.cfg.budget.cpu_cap_percent) {
-                    if let Err(e) = job.set_cpu_cap(pct) {
-                        eprintln!("gate: copy {id}: {e}");
-                    }
-                }
+                // Replaces whatever the old serve set (an old hard cap included), or clears it.
+                limit_cpu(&job, &self.cfg.budget, &id);
             }
             let held = inner.held.len();
             inner.guard.before_launch(held);
@@ -1005,8 +1006,8 @@ impl Studios {
         let mut opts = LaunchOptions::new(exe, runner::interactive_args(&entry.file));
         opts.desktop = self.cfg.desktop.clone();
         opts.process_memory_cap_mb = Some(self.cfg.budget.process_memory_cap_mb);
-        // The CPU cap goes on once the plugin connected (`copy_began`): Studio boots uncapped,
-        // so a slow capped boot can never run into the boot timeout.
+        // The CPU limit goes on once the plugin connected (`copy_began`): Studio boots
+        // unrestricted, so a slow limited boot can never run into the boot timeout.
         opts.cpu_cap_percent = None;
         opts.cwd = entry.file.parent().map(Path::to_path_buf);
         opts.record_dir = Some(runner::record_dir(&self.copies.home));
@@ -1323,11 +1324,7 @@ impl Studios {
         let mut inner = self.inner();
         let Some(h) = inner.held.get_mut(id) else { return false };
         if h.state == CopyState::Booting {
-            if let Some(pct) = runner::cpu_cap(self.cfg.budget.cpu_cap_percent) {
-                if let Err(e) = h.job.set_cpu_cap(pct) {
-                    eprintln!("gate: copy {id}: {e}");
-                }
-            }
+            limit_cpu(&h.job, &self.cfg.budget, id);
         }
         h.refused = None;
         h.state = CopyState::Up;
@@ -2011,8 +2008,19 @@ pub fn budget_json(b: &Budget, studios: usize, test_studios: usize, room: Option
         "fits": room.map(|r| r.fit_copies(b, studios)), "fitsTests": room.map(|r| r.fit_ram),
         "minFreeAfterLaunchMb": b.min_free_after_launch_mb, "launchEstimateMb": b.launch_estimate_mb,
         "processMemoryCapMb": b.process_memory_cap_mb, "watchdogFloorMb": b.watchdog_floor_mb,
-        "hardFloorMb": b.hard_floor_mb, "idleAfterSecs": b.idle_after_secs, "cpuCapPercent": b.cpu_cap_percent,
+        "hardFloorMb": b.hard_floor_mb, "idleAfterSecs": b.idle_after_secs,
+        // What a copy's job gets: a hard cap wins, so the weight reads null then.
+        "cpuCapPercent": match runner::cpu_limit(b) { Some(runner::CpuLimit::Cap(p)) => json!(p), _ => Value::Null },
+        "cpuWeight": match runner::cpu_limit(b) { Some(runner::CpuLimit::Weight(w)) => json!(w), _ => Value::Null },
     })
+}
+
+/// Puts the budget's CPU limit ([`runner::cpu_limit`]) on a copy's running job, replacing what
+/// it held; with none in the budget, turns rate control off. A failure is only logged.
+fn limit_cpu(job: &StudioJob, b: &Budget, id: &str) {
+    if let Err(e) = job.set_cpu_limit(runner::cpu_limit(b)) {
+        eprintln!("gate: copy {id}: {e}");
+    }
 }
 
 /// Whether a copy serve holds no Studio for is left over, for `gate copy prune`: its worktree
@@ -2058,6 +2066,7 @@ fn live_json(c: &CopyEntry, h: Option<&Held>, last_kill: Option<&String>) -> Val
             v["lastActivity"] = json!(h.activity);
             v["testProcesses"] = json!(h.test_processes);
             v["cpuCapPercent"] = json!(h.job.cpu_cap_percent().ok().flatten());
+            v["cpuWeight"] = json!(h.job.cpu_weight().ok().flatten());
             v["cpuSecs"] = json!(h.job.cpu_time().ok().map(|d| (d.as_secs_f64() * 10.0).round() / 10.0));
             v["upSecs"] = json!(h.started.elapsed().as_secs());
             v["bootMs"] = json!(h.boot_ms);
@@ -2082,6 +2091,7 @@ fn live_json(c: &CopyEntry, h: Option<&Held>, last_kill: Option<&String>) -> Val
             v["lastActivity"] = Value::Null;
             v["testProcesses"] = Value::Null;
             v["cpuCapPercent"] = Value::Null;
+            v["cpuWeight"] = Value::Null;
             v["cpuSecs"] = Value::Null;
             v["bootMs"] = Value::Null;
             v["firstPush"] = Value::Null;
@@ -2238,15 +2248,38 @@ mod tests {
     #[test]
     fn cpu_cap_budget_is_a_share_of_the_machine() {
         let mut b = Budget::default();
-        assert_eq!(b.cpu_cap_percent, 12);
-        assert_eq!(budget_json(&b, 0, 0, None)["cpuCapPercent"], 12);
+        assert_eq!(b.cpu_cap_percent, 0, "no hard cap unless asked for");
+        assert_eq!(budget_json(&b, 0, 0, None)["cpuCapPercent"], Value::Null);
         apply_budget(&mut b, &json!({"cpuCapPercent": 25})).unwrap();
         assert_eq!(b.cpu_cap_percent, 25);
+        assert_eq!(budget_json(&b, 0, 0, None)["cpuCapPercent"], 25);
         apply_budget(&mut b, &json!({"cpuCapPercent": 0})).unwrap();
         assert_eq!(runner::cpu_cap(b.cpu_cap_percent), None, "0 = no cap");
         let e = apply_budget(&mut b, &json!({"cpuCapPercent": 101})).unwrap_err();
         assert!(e.contains("1-100"), "{e}");
         assert_eq!(b.cpu_cap_percent, 0, "a refused value changes nothing");
+    }
+
+    #[test]
+    fn cpu_weight_budget_is_a_share_while_busy() {
+        let mut b = Budget::default();
+        assert_eq!(b.cpu_weight, 1, "the lowest weight by default");
+        let j = budget_json(&b, 0, 0, None);
+        assert_eq!((&j["cpuWeight"], &j["cpuCapPercent"]), (&json!(1), &Value::Null), "{j}");
+        apply_budget(&mut b, &json!({"cpuWeight": 9})).unwrap();
+        assert_eq!(runner::cpu_limit(&b), Some(runner::CpuLimit::Weight(9)));
+        let e = apply_budget(&mut b, &json!({"cpuWeight": 10})).unwrap_err();
+        assert!(e.contains("1 (lowest) to 9") && e.contains("0 for none"), "{e}");
+        assert_eq!(b.cpu_weight, 9, "a refused value changes nothing");
+        let e = apply_budget(&mut b, &json!({"cpuWeight": 0, "cpuCapPercent": 101})).unwrap_err();
+        assert!(e.contains("1-100"), "{e}");
+        assert_eq!(b.cpu_weight, 9, "a refused object changes nothing");
+        apply_budget(&mut b, &json!({"cpuCapPercent": 20})).unwrap();
+        let j = budget_json(&b, 0, 0, None);
+        assert_eq!((&j["cpuWeight"], &j["cpuCapPercent"]), (&Value::Null, &json!(20)), "a hard cap wins: {j}");
+        apply_budget(&mut b, &json!({"cpuCapPercent": 0, "cpuWeight": 0})).unwrap();
+        assert_eq!(runner::cpu_limit(&b), None, "both 0: no limit");
+        assert!(budget_json(&b, 0, 0, None)["cpuWeight"].is_null());
     }
 
     #[test]
