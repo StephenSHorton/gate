@@ -1232,4 +1232,43 @@ mod tests {
         let info = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap().info().clone();
         assert_eq!((info.width, info.height), (32, 32));
     }
+
+    /// Many parts with one mesh and one image: each is uploaded once, and drawn in one go. And a
+    /// mesh read from a file looks as the same shape of gate's own does, stretched and turned.
+    #[test]
+    fn render_read_meshes_share_an_upload_and_are_lit_like_gates_own() {
+        use crate::assets::Library;
+        use crate::scene::{build_scene, SceneOptions};
+        use rbx_dom_weak::types::{CFrame, Content, Matrix3, Vector3};
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let library = Arc::new(Library::by_hand());
+        library.put(1, Ok(crate::filemesh::files::v2(&unit(Shape::Wedge))));
+        library.put(2, Ok(crate::picture::tests::four_corners(64)));
+        let opts = SceneOptions { library, ..Default::default() };
+        let scene = |parts: Vec<InstanceBuilder>| {
+            let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(InstanceBuilder::new("Model").with_children(parts)));
+            build_scene(&dom, Kind::Model, &opts)
+        };
+        // A third of a turn about the diagonal.
+        let turned = Matrix3::new(Vector3::new(0., 0., 1.), Vector3::new(1., 0., 0.), Vector3::new(0., 1., 0.));
+        let part = |class: &str, x: f32| {
+            InstanceBuilder::new(class).with_property("Size", Vector3::new(2., 6., 3.)).with_property("CFrame", CFrame::new(Vector3::new(x, 0., 0.), turned))
+        };
+        let mesh = |x: f32| part("MeshPart", x).with_property("MeshContent", Content::from("rbxassetid://1")).with_property("InitialSize", Vector3::new(1., 1., 1.));
+        let off = Offscreen::new(AdapterPref::Software).expect("software adapter (WARP)");
+
+        let many = scene((0..500).map(|i| mesh(i as f32).with_property("TextureContent", Content::from("rbxassetid://2"))).collect());
+        assert!(many.approximations.is_empty());
+        for _ in 0..2 {
+            let gs = off.upload(&many);
+            assert_eq!((gs.meshes.len(), gs.images.len(), gs.opaque[1].groups.len(), gs.opaque[1].groups[0].parts.clone()), (1, 1, 1, 0..500));
+            assert_eq!(off.renderer.images.lock().unwrap().len(), 1, "the next scene has it already");
+        }
+
+        let picture = |s: &Scene, view| off.render_rgba(&off.upload(s), &frame(view, s.bounds.as_ref(), 1.0, 70.0), 64, 64).unwrap();
+        let (read, own) = (scene(vec![mesh(0.)]), scene(vec![part("WedgePart", 0.)]));
+        for view in [View::Iso, View::Front, View::Back, View::Left, View::Right, View::Top, View::Bottom] {
+            assert!(picture(&read, view) == picture(&own, view), "{view:?}");
+        }
+    }
 }

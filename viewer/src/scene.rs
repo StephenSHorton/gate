@@ -5,7 +5,7 @@
 //! What is drawn: every `BasePart` under the roots (model) or under `Workspace` (place).
 //! `Terrain` is a `BasePart` but is not drawn (phase 5). Counting rules (the design's JSON
 //! example satisfies them): `drawn` = parts drawn exactly, `approximated` = parts drawn
-//! approximately, `notDrawn` = every other instance (scripts, services, a place's parts
+//! approximately (or that would be, if a clear part's only images were here), `notDrawn` = every other instance (scripts, services, a place's parts
 //! outside `Workspace`, parts with `Transparency` 1, under a `--hide` path or with a mesh
 //! child Studio draws as nothing), so `drawn + approximated + notDrawn == instances`. `parts` counts the `BasePart`s in scope
 //! (Terrain excepted), drawn or not.
@@ -853,7 +853,17 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
             // A clear part's images still show.
             let seen = !hidden && (!clear || inst.children().iter().filter_map(|c| dom.get_by_ref(*c)).any(|c| is_a(c.class.as_str(), "Decal")));
             let look = if seen { look(dom, inst, size, &mut meshes) } else { None };
-            if let Some(look) = look.filter(|l| !clear || !l.faces.is_empty()) {
+            let (look, bare) = match look {
+                Some(l) if clear && l.faces.is_empty() => (None, l.approx.filter(|a| a.why == Why::DecalMissing || (a.why == Why::TextureMissing && l.shape != Shape::Mesh))),
+                l => (l, None),
+            };
+            if let Some(Approx { why, detail, asset }) = bare {
+                // Nothing to draw, but Studio shows an image here.
+                s.approximations.push(Approximation { path: path.clone(), class: class.to_string(), why, detail: Some(detail), asset: asset.and_then(|a| a.0), reason: asset.map(|a| a.1) });
+                s.counts.approximated += 1;
+                drew = true;
+            }
+            if let Some(look) = look {
                 if class == "NegateOperation" {
                     // Studio shows a loose negate part see-through (and it's invisible in game),
                     // never as a solid block hiding what it cuts away.
@@ -1087,6 +1097,8 @@ mod tests {
         assert_eq!(s.draws[1].faces[0].tiles, Some([2., 2., 0.5, 0.5 / 3.]), "4 by 6 studs");
         assert!(Arc::ptr_eq(&s.draws[1].faces[0].picture, &above.picture), "one image, however often it is used");
         assert_eq!(s.draws[3].transparency, 1.0);
+        let got: Vec<_> = s.approximations.iter().map(|a| (a.path.as_str(), a.why, a.asset)).collect();
+        assert_eq!(got, [("M.Gone", Why::DecalMissing, Some(9)), ("M.Turned", Why::DecalMissing, None)]);
         assert_eq!(s.assets.missing, BTreeMap::from([(Missing::NotCached, vec![9])]));
         assert_eq!(s.counts.drawn + s.counts.approximated + s.counts.not_drawn, s.counts.instances);
         let _: &Picture = &below.picture;
