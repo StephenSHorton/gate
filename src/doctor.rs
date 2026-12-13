@@ -126,6 +126,9 @@ pub struct Inputs {
     pub port: u16,
     /// `GET /gate/status` on `port`: the answer's status and body, or why nothing answered.
     pub serve: Result<(u16, Value), String>,
+    /// gate's own Studio folder (`studio_dir::root`) and the version folders in it: None where
+    /// copies aren't muted (not Windows, or `GATE_STUDIO_EXE` names a stand-in).
+    pub studio_folder: Option<(PathBuf, Result<Vec<String>, String>)>,
 }
 
 /// Every check, in the order `gate doctor` prints them.
@@ -140,6 +143,7 @@ pub fn checks(i: &Inputs) -> Vec<Check> {
         check_serve(i.port, &i.serve),
         check_plugins(&i.plugins_dir),
         check_recovery(&i.autosaves),
+        check_sound(i.studio_folder.as_ref(), serve.and_then(|v| v.get("copies"))),
     ]
 }
 
@@ -635,6 +639,63 @@ pub fn check_recovery(a: &AutoSaves) -> Check {
     check(NAME, Level::Warn, detail, Some(fix)).with(data)
 }
 
+/// Whether hidden copies are muted (design "Sound"): on Windows they start from gate's own Studio
+/// folder and serve mutes them; a running copy that isn't muted warns, with serve's reason.
+/// `copies`: the running serve's copies (`gate status`), when one answered.
+pub fn check_sound(folder: Option<&(PathBuf, Result<Vec<String>, String>)>, copies: Option<&Value>) -> Check {
+    const NAME: &str = "sound";
+    let Some((root, versions)) = folder else {
+        let why = if cfg!(windows) { "GATE_STUDIO_EXE names a stand-in Studio" } else { "gate mutes copies on Windows only" };
+        return check(NAME, Level::Ok, format!("copies aren't muted here ({why}): a copy can be heard if its game plays sound"), None);
+    };
+    let versions = match versions {
+        Ok(v) => v.clone(),
+        Err(e) => return check(NAME, Level::Warn, format!("can't read gate's own Studio folder {} ({e})", root.display()), None),
+    };
+    let rows: Vec<&Value> = copies.and_then(Value::as_array).into_iter().flatten().filter(|c| c["sound"].is_string()).collect();
+    let data = json!({
+        "folder": root.display().to_string(), "versions": versions,
+        "copies": rows.iter().map(|c| json!({"id": c["id"], "sound": c["sound"], "soundNote": c["soundNote"]})).collect::<Vec<_>>(),
+    });
+    let made = if versions.is_empty() { "made at the next copy start".to_string() } else { format!("for {}", versions.join(", ")) };
+    let count = |s: &str| rows.iter().filter(|c| c["sound"] == s).count();
+    let loud: Vec<String> = rows
+        .iter()
+        .filter(|c| c["sound"] == "notMuted")
+        .map(|c| format!("{}: {}", c["id"].as_str().unwrap_or("?"), c["soundNote"].as_str().unwrap_or("?")))
+        .collect();
+    let running = match rows.len() {
+        0 => String::new(),
+        _ => format!("; running: {} muted, {} not muted yet (no audio), {} with sound (--sound), {} NOT muted", count("muted"), count("pending"), count("on"), loud.len()),
+    };
+    let detail = format!("copies start muted from gate's own Studio folder {} ({made}){running}", root.display());
+    if loud.is_empty() {
+        return check(NAME, Level::Ok, detail, None).with(data);
+    }
+    let fix = format!(
+        "{}. gate studio down <id>, then gate studio up <id> starts it again; serve's log says more (gate status)",
+        loud.join("; ")
+    );
+    check(NAME, Level::Warn, detail, Some(fix)).with(data)
+}
+
+/// The version folders in gate's own Studio folder `root` that hold gate's notes; none when it
+/// isn't there yet.
+pub fn studio_versions(root: &Path) -> Result<Vec<String>, String> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut out: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().join(crate::studio_dir::NOTES).is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
 /// The entries of Studio's Plugins folder `dir`, sorted; none when it isn't there.
 fn plugin_names(dir: &Path) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = match std::fs::read_dir(dir) {
@@ -959,6 +1020,11 @@ pub fn gather(home: &Path, port: u16) -> Inputs {
         free_ram_mb: runner::free_ram_mb(),
         port,
         serve,
+        studio_folder: (cfg!(windows) && set(&env, crate::studios::STUDIO_EXE_ENV).is_none()).then(|| {
+            let root = crate::studio_dir::root(home);
+            let versions = studio_versions(&root);
+            (root, versions)
+        }),
     }
 }
 
@@ -1008,9 +1074,38 @@ mod tests {
             serve: Ok((
                 200,
                 json!({"gate": env!("CARGO_PKG_VERSION"), "protocol": crate::PROTOCOL, "connected": true,
-                    "budget": {"studios": 1, "maxStudios": 3, "testStudios": 0, "freeRamMb": 40000, "fitsTests": 2, "ramAlarm": null}}),
+                    "budget": {"studios": 1, "maxStudios": 3, "testStudios": 0, "freeRamMb": 40000, "fitsTests": 2, "ramAlarm": null},
+                    "copies": [{"id": "gym", "sound": "muted", "soundNote": null}]}),
             )),
+            studio_folder: Some((root.join("studio-win"), Ok(vec!["version-abc".into()]))),
         }
+    }
+
+    /// A copy serve couldn't mute warns with serve's reason; muted, pending and --sound copies
+    /// don't; where copies aren't muted at all it says so without a warning.
+    #[test]
+    fn doctor_warns_of_a_copy_that_isnt_muted() {
+        let root = scratch("sound");
+        let mut i = ready(&root);
+        let cs = checks(&i);
+        let ok = by(&cs, "sound");
+        assert_eq!(ok.level, Level::Ok, "{ok:?}");
+        assert!(ok.detail.contains("version-abc") && ok.detail.contains("1 muted"), "{ok:?}");
+        let why = "gate couldn't make its own Studio folder (disk full)";
+        i.serve.as_mut().unwrap().1["copies"] = json!([
+            {"id": "gym", "sound": "notMuted", "soundNote": why},
+            {"id": "s8", "sound": "on", "soundNote": "started with --sound"},
+            {"id": "down", "sound": null}
+        ]);
+        let cs = checks(&i);
+        let w = by(&cs, "sound");
+        assert_eq!(w.level, Level::Warn, "{w:?}");
+        assert!(w.detail.contains("1 NOT muted") && w.detail.contains("1 with sound"), "{w:?}");
+        assert!(w.fix.as_deref().unwrap().contains(&format!("gym: {why}")), "{w:?}");
+        assert!(w.ok, "a warning doesn't fail doctor");
+        let none = check_sound(None, None);
+        assert_eq!(none.level, Level::Ok);
+        assert!(none.detail.contains("aren't muted"), "{none:?}");
     }
 
     #[test]
@@ -1018,7 +1113,7 @@ mod tests {
         let root = scratch("ready");
         let cs = checks(&ready(&root));
         let names: Vec<&str> = cs.iter().map(|c| c.name).collect();
-        assert_eq!(names, ["studio", "studioSignIn", "gatePlugin", "signIn", "budget", "serve", "plugins", "recoveryFiles"]);
+        assert_eq!(names, ["studio", "studioSignIn", "gatePlugin", "signIn", "budget", "serve", "plugins", "recoveryFiles", "sound"]);
         for c in &cs {
             assert_eq!(c.level, Level::Ok, "{c:?}");
             assert!(c.fix.is_none(), "{c:?}");
