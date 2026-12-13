@@ -159,10 +159,16 @@ fn world_folder_is_one_tree_with_units_terrain_and_service_values() {
     assert!(triangles(&hill, Shape::Terrain) > 5000);
     let ground = scene_of(&load_path(&d.0.join("world/terrain/12_2_10.rbxm")).unwrap(), &SceneOptions::default());
     assert_eq!(triangles(&s, Shape::Terrain), triangles(&hill, Shape::Terrain) + triangles(&ground, Shape::Terrain));
-    // Grass and Ground as slots.json has them, in the two files too.
-    for (s, color) in [(&s, [255, 0, 0, 255]), (&s, [0, 0, 255, 255]), (&hill, [255, 0, 0, 255]), (&ground, [0, 0, 255, 255])] {
-        assert!(s.draws.iter().filter(|d| d.shape == Shape::Terrain).flat_map(|d| &d.mesh.vertices).any(|v| v.color == color));
+    // Grass and Ground as slots.json has them, in the two files too; a vertex's alpha is the
+    // material's pattern.
+    let [grass, earth] = ["Grass", "Ground"].map(|m| gate_view::materials::named(m).unwrap());
+    for (s, color) in [(&s, [255, 0, 0, grass]), (&s, [0, 0, 255, earth]), (&hill, [255, 0, 0, grass]), (&ground, [0, 0, 255, earth])] {
+        assert!(s.draws.iter().filter(|d| d.shape == Shape::Terrain).flat_map(|d| &d.mesh.vertices).any(|v| v.color == color), "{color:?}");
     }
+    // Lit by the project's Lighting values.
+    let lit = serde_json::to_value(s.report("world")).unwrap()["lighting"].clone();
+    assert_eq!((lit["from"].as_str(), lit["clockTime"].as_f64()), (Some("place"), Some(18.5)));
+    assert!(!s.notes.iter().any(|n| n.contains("Baseplate")), "{:?}", s.notes);
 
     // The project's folder is the same.
     let p = load_path(&d.0).unwrap();

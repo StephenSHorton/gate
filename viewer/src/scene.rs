@@ -9,8 +9,8 @@
 //! approximately (or that would be, if a clear part's only images were here) and terrain, once
 //! however many draws it takes or when it couldn't be read (`terrainSkipped`), `notDrawn` = every other instance (scripts, services, a place's parts
 //! outside `Workspace`, parts with `Transparency` 1, under a `--hide` path or with a mesh
-//! child Studio draws as nothing, empty terrain, and lights, which shine on the rest but aren't
-//! in `not_drawn_totals`), so `drawn + approximated + notDrawn == instances`. `parts` counts the `BasePart`s in scope
+//! child Studio draws as nothing, empty terrain, and lights, which shine on the rest), and
+//! `not_drawn_totals` sums to it, so `drawn + approximated + notDrawn == instances`. `parts` counts the `BasePart`s in scope
 //! (Terrain excepted), drawn or not.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -831,11 +831,14 @@ fn with_material(look: Look, inst: &Instance) -> (Look, u8) {
 /// The light of a place: what its `Lighting` says, and for what it doesn't, Studio's Baseplate.
 fn lighting_of(inst: Option<&Instance>) -> (Light, LightingReport, Vec<String>) {
     let mut s = lighting::Settings::default();
+    // A world folder's project often gives Lighting nothing; the place's own light is then unknown.
+    const BASEPLATE: &str = "the file gives Lighting no time, sun or ambient: lit as a new Baseplate, which may not be the place's own light";
     let Some(inst) = inst else {
         let (l, r) = lighting::of_place(&s);
-        return (l, r, vec![]);
+        return (l, r, vec![BASEPLATE.to_string()]);
     };
     let own = |name: &str| inst.properties.get(&rbx_dom_weak::ustr(name));
+    let said = ["ClockTime", "TimeOfDay", "GeographicLatitude", "Brightness", "Ambient", "OutdoorAmbient"].iter().any(|n| own(n).is_some());
     let number = |name: &str, or: f32| own(name).and_then(|_| float(inst, name)).unwrap_or(or);
     let tint = |name: &str, or: [f32; 3]| own(name).and_then(|_| color3(inst, name)).unwrap_or(or);
     let time = match own("TimeOfDay") {
@@ -855,6 +858,9 @@ fn lighting_of(inst: Option<&Instance>) -> (Light, LightingReport, Vec<String>) 
     }
     let (light, report) = lighting::of_place(&s);
     let mut notes = vec![];
+    if !said {
+        notes.push(BASEPLATE.to_string());
+    }
     if s.shift_top != [0.0; 3] || s.shift_bottom != [0.0; 3] {
         notes.push("Lighting's ColorShift is drawn by guess: how strong it is in Studio wasn't measured".to_string());
     }
@@ -1254,7 +1260,7 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         s.counts.instances += 1;
         let class = inst.class.as_str();
         let drawable = scope && class != "Terrain" && is_a(class, "BasePart");
-        let (mut drew, mut shines) = (false, false);
+        let mut drew = false;
         // Studio shows no region that lies in a place; one in a model is what was asked for.
         if scope && !hidden && (class == "Terrain" || (class == "TerrainRegion" && kind == Kind::Model)) {
             if let Some(Approx { why, detail, .. }) = terrain_look(inst, &path, kind, &mut s, &mut room) {
@@ -1270,7 +1276,6 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         if scope && !hidden && is_a(class, "Light") {
             if let Some(lamp) = lamp_of(dom, inst) {
                 s.lamps.push(lamp);
-                shines = true;
             }
         }
         if drawable {
@@ -1336,9 +1341,7 @@ fn build(dom: &WeakDom, kind: Kind, opts: &SceneOptions, refs: &mut SceneRefs) -
         refs.approximations.resize(s.approximations.len(), r);
         if !drew {
             s.counts.not_drawn += 1;
-            if !shines {
-                *s.not_drawn_totals.entry(class.to_string()).or_insert(0) += 1;
-            }
+            *s.not_drawn_totals.entry(class.to_string()).or_insert(0) += 1;
         }
         for c in inst.children().iter().rev() {
             if let Some(ci) = dom.get_by_ref(*c) {
@@ -1814,7 +1817,9 @@ mod tests {
         let l = place(vec![unseen, InstanceBuilder::new("Folder").with_child(spot())]);
         let s = build_scene(&l.dom, l.kind, &SceneOptions::default());
         assert_eq!(s.lamps.iter().map(|l| l.at.y).collect::<Vec<_>>(), [1., 6.]);
-        assert_eq!(s.not_drawn_totals.get("PointLight"), Some(&1), "only the one that gives no light");
+        // Lights are no shape: counted as not drawn, shining or not, so the totals add up.
+        assert_eq!(s.not_drawn_totals.get("PointLight"), Some(&3));
+        assert_eq!(s.not_drawn_totals.values().sum::<u64>(), s.counts.not_drawn);
         assert!(s.notes.iter().any(|n| n.contains("shine through walls")));
         let j = serde_json::to_value(s.report("p.rbxl")).unwrap();
         assert_eq!(j["lights"], serde_json::json!({"count": 2, "atOnce": 64, "over": 0, "shadows": false}));
@@ -1847,6 +1852,10 @@ mod tests {
         // Nothing said: Studio's Baseplate.
         let s = build_scene(&place(vec![]).dom, Kind::Place, &SceneOptions::default());
         assert_eq!(s.lighting.unwrap().clock_time, Some(14.5));
+        assert_eq!(s.notes.iter().filter(|n| n.contains("new Baseplate")).count(), 1, "{:?}", s.notes);
+        let s = with("Workspace", InstanceBuilder::new("Lighting"));
+        assert!(s.notes.iter().any(|n| n.contains("new Baseplate")), "{:?}", s.notes);
+        assert!(!with("Workspace", lighting()).notes.iter().any(|n| n.contains("Baseplate")));
         let s = with_assets(vec![], |dom, m| {
             dom.insert(m, part("Part", "P", (0., 0., 0.), (1., 1., 1.)));
         });
