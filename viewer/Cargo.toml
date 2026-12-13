@@ -61,6 +61,9 @@ egui = { version = "0.38.0", features = ["default_fonts"] }
 egui-wgpu = { version = "0.38.0", default-features = false, features = ["winit"] }
 # clipboard: copy in the side panels, paste in the search field.
 egui-winit = { version = "0.38.0", default-features = false, features = ["clipboard"] }
+# Running a model's code (run/, phase 6): Luau, built from its C++ by luau0-src, under our own
+# Instance API (spike S10, route B). No async, no JIT.
+mlua = { version = "0.12.3", features = ["luau"] }
 
 # File association (assoc.rs: registry, SHChangeNotify) and the window's last-resort error box.
 # 0.61 is already in the lock through other crates.

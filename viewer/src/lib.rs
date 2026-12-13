@@ -42,6 +42,7 @@ pub mod mesh;
 pub mod picture;
 pub mod props;
 pub mod render;
+pub mod run;
 pub mod scene;
 pub mod shots;
 pub mod solid;

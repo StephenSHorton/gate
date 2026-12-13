@@ -29,7 +29,7 @@ const DEEPEST: usize = 64;
 /// The most terrain boxes a world declares (`MAX_BOXES` in gate).
 const MOST_BOXES: usize = 1024;
 /// How many folders up from a world folder its project file is looked for.
-const UP: usize = 5;
+pub(crate) const UP: usize = 5;
 /// How many warnings of one sort are listed.
 const LISTED: usize = 20;
 
@@ -44,7 +44,7 @@ fn fail<T>(msg: String) -> Result<T, LoadError> {
 }
 
 /// Opens a file, and nothing else by its name: opening a pipe would wait for ever.
-fn open(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open(path: &Path) -> std::io::Result<std::fs::File> {
     match std::fs::metadata(path)?.is_file() {
         true => std::fs::File::open(path),
         false => Err(std::io::Error::other("it isn't a file")),
@@ -58,7 +58,7 @@ fn bytes(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// A small text file; None when there is none.
-fn text(path: &Path) -> Result<Option<String>, LoadError> {
+pub(crate) fn text(path: &Path) -> Result<Option<String>, LoadError> {
     let no = |e: std::io::Error| LoadError(format!("can't read {}: {e}", path.display()));
     let f = match open(path) {
         Ok(f) => f,
@@ -74,11 +74,11 @@ fn text(path: &Path) -> Result<Option<String>, LoadError> {
 }
 
 /// A project file: where it is, and what it holds.
-type Project = (PathBuf, Value);
+pub(crate) type Project = (PathBuf, Value);
 
 /// The project files of a folder that can be read, `default.project.json` first, and one that
 /// can't.
-fn projects(dir: &Path) -> (Vec<Project>, Option<PathBuf>) {
+pub(crate) fn projects(dir: &Path) -> (Vec<Project>, Option<PathBuf>) {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -111,7 +111,7 @@ fn is_world(dir: &Path) -> bool {
 }
 
 /// The world folder `dir` is or has, and its project when one is found.
-fn find(dir: &Path) -> Result<(PathBuf, Option<Project>), LoadError> {
+pub(crate) fn find(dir: &Path) -> Result<(PathBuf, Option<Project>), LoadError> {
     if is_world(dir) {
         let real = |p: &Path| std::fs::canonicalize(p).ok();
         let this = real(dir);
@@ -211,7 +211,7 @@ impl Tree<'_> {
 }
 
 /// 1-40 of `a-z 0-9 _ -`, a letter or digit first (gate's `valid_unit_id`): it names a file.
-fn unit_id(id: &str) -> bool {
+pub(crate) fn unit_id(id: &str) -> bool {
     (1..=40).contains(&id.len()) && id.as_bytes()[0].is_ascii_alphanumeric() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
