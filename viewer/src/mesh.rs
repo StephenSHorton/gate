@@ -59,7 +59,10 @@ pub fn mesh_scale(shape: Shape, size: Vec3) -> Vec3 {
 pub struct Vertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
-    /// sRGB; drawn only for a part with `Draw::vertex_colors`.
+    /// Where an image goes on a mesh from a file, from its top left; 0 on the others
+    /// (`faces.rs` puts decals on them).
+    pub uv: [f32; 2],
+    /// sRGB; counts only in a part with `Draw::vertex_colors`.
     pub color: [u8; 4],
 }
 
@@ -91,6 +94,18 @@ impl TriMesh {
             (min, max) = (Vec3::ZERO, Vec3::ZERO);
         }
         TriMesh { vertices, indices, min, max }
+    }
+
+    /// The mesh seen from both sides (`DoubleSided`): every triangle again, turned round.
+    pub fn both_sides(&self) -> TriMesh {
+        let n = self.vertices.len() as u32;
+        let back = self.vertices.iter().map(|v| Vertex { normal: v.normal.map(|c| -c), ..*v });
+        let turned = self.indices.chunks_exact(3).flat_map(|t| [t[0] + n, t[2] + n, t[1] + n]);
+        TriMesh {
+            vertices: self.vertices.iter().copied().chain(back).collect(),
+            indices: self.indices.iter().copied().chain(turned).collect(),
+            ..*self
+        }
     }
 
     /// How far along `dir` (in its lengths) a ray first enters the mesh, if it does. Only
@@ -324,7 +339,7 @@ impl Mesh {
             n.swap(1, 2);
         }
         for k in 0..3 {
-            self.0.push(Vertex { pos: p[k].to_array(), normal: n[k].normalize().to_array(), color: [255; 4] });
+            self.0.push(Vertex { pos: p[k].to_array(), normal: n[k].normalize().to_array(), uv: [0.0; 2], color: [255; 4] });
         }
     }
     fn flat_tri(&mut self, p: [Vec3; 3], n: Vec3) {

@@ -24,26 +24,38 @@ use crate::mesh::{TriMesh, Vertex};
 /// More corners than this isn't drawn. Studio's own limit for a union is far lower.
 pub const MAX_CORNERS: usize = 3_000_000;
 
-/// A union's mesh, and whether it holds colours.
+/// A mesh from a file, and whether it holds colours.
 #[derive(Debug, Clone)]
 pub struct Solid {
     pub mesh: Arc<TriMesh>,
     pub colored: bool,
 }
 
-struct Reader<'a>(&'a [u8]);
+/// Reads from the front of the bytes that are left.
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let (a, b) = self.0.split_at_checked(n).ok_or_else(|| "it ends too soon".to_string())?;
         self.0 = b;
         Ok(a)
     }
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], String> {
         Ok(self.take(N)?.try_into().expect("N bytes"))
     }
-    fn u32(&mut self) -> Result<u32, String> {
+    pub(crate) fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.array()?))
+    }
+    pub(crate) fn u32(&mut self) -> Result<u32, String> {
         Ok(u32::from_le_bytes(self.array()?))
+    }
+    /// A `u32` count of things of `size` bytes each, all of which must still be there.
+    pub(crate) fn count32(&mut self, size: usize) -> Result<usize, String> {
+        let n = self.u32()? as usize;
+        match n <= self.0.len() / size {
+            true => Ok(n),
+            false => Err(format!("it names {n} entries and is too short for them")),
+        }
     }
     /// A count of things of at least `size` bytes each, all of which must still be there.
     fn count(&mut self, size: usize) -> Result<usize, String> {
@@ -131,7 +143,7 @@ pub fn read(bytes: &[u8]) -> Result<Solid, String> {
             let normal = normal.to_array();
             let key = (at[c], normal.map(f32::to_bits), color);
             indices.push(*seen.entry(key).or_insert_with(|| {
-                vertices.push(Vertex { pos: p[k].to_array(), normal, color });
+                vertices.push(Vertex { pos: p[k].to_array(), normal, uv: [0.0; 2], color });
                 vertices.len() as u32 - 1
             }));
         }
