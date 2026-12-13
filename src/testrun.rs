@@ -640,6 +640,8 @@ pub struct Request {
     pub timeout: Duration,
     /// Wait for a Studio slot instead of failing at once.
     pub wait: bool,
+    /// `gate test --sound`: the test Studio starts from Studio's normal folder, not muted.
+    pub sound: bool,
 }
 
 impl Request {
@@ -659,6 +661,7 @@ impl Request {
             name_pattern: v["testNamePattern"].as_str().filter(|s| !s.is_empty()).map(String::from),
             timeout: Duration::from_secs(v["timeoutSecs"].as_u64().unwrap_or(DEFAULT_TIMEOUT.as_secs()).max(1)),
             wait: v["wait"].as_bool().unwrap_or(false),
+            sound: v["sound"].as_bool().unwrap_or(false),
         })
     }
 }
@@ -957,7 +960,7 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
     // 1. Studio, waiting for a slot when asked
     let slot_wait = Instant::now();
     loop {
-        let (code, v) = st.up(id);
+        let (code, v) = st.up_with(id, req.sound);
         if code == 200 {
             break;
         }
@@ -982,8 +985,9 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
     let booted = Instant::now();
     let target = crate::server::Target::Copy(id.to_string());
     // 2. the plugin begins and finishes its first upload (the watchdog's boot timeout kills a
-    //    Studio whose plugin never begins, after one retry: two boot timeouts at most)
-    let boot_wait = st.cfg.boot_timeout * 2 + Duration::from_secs(60);
+    //    Studio whose plugin never begins, after its retries: three boot timeouts at most, two
+    //    muted starts from gate's own Studio folder and one from the normal folder)
+    let boot_wait = st.cfg.boot_timeout * 3 + Duration::from_secs(60);
     let up = wait_for(boot_wait, || {
         if st.hold(id) == crate::studios::Hold::NotHeld {
             return Some(Err(gone(st, id)));
