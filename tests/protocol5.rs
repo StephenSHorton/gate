@@ -533,7 +533,7 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     std::fs::write(&lock, b"").unwrap();
     let t = Instant::now();
     let v = down("live");
-    assert_eq!(v, json!({"id": "live", "stopped": true}));
+    assert_eq!(v, json!({"id": "live", "stopped": true, "recoveryMoved": null}));
     // "at once": well under the 15 s a Studio gets to close by itself, however busy the PC
     assert!(t.elapsed() < Duration::from_secs(3).mul_f64(scale().min(4.0)), "{:?}", t.elapsed());
     assert!(!lock.exists());
