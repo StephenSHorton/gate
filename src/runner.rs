@@ -757,6 +757,13 @@ pub use win::{
     launch, list_processes_named, pids_named, priority_class, probe_pid, process_created, process_memory, wait_exit, StudioJob,
 };
 
+/// The program path of every running process named `exe_name`: Windows only (gate's own Studio
+/// folder, `studio_dir`, is too).
+#[cfg(not(windows))]
+pub fn image_paths_named(_exe_name: &str) -> Result<Vec<PathBuf>, String> {
+    Err(NEEDS_WINDOWS.into())
+}
+
 /// What [`probe_pid`] found out about a process id, all through one handle (so a reused pid
 /// can't answer half the questions).
 #[cfg(windows)]
