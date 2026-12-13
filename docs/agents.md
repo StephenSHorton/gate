@@ -610,7 +610,7 @@ gate view --copy Workspace.Harbor.Crane --shots out --json
 - `--focus Harbor.Crane`: frame only what is drawn at or under that dot path (from the file's root; in a place `Workspace.Map.Harbor`). Nothing drawn there is exit 1. `--hide <path>` (repeatable) leaves a subtree out of the picture and the bounds; a path that matches nothing is a warning.
 - `--adapter`: `auto` (default; the GPU, else the software adapter), `hardware`, `software` (Windows' WARP: slower on big scenes, uses no VRAM; use it when VRAM is short). Also `GATE_VIEW_ADAPTER`; the flag wins.
 
-**Read `approximated` before you trust the picture.** This gate-view loads no assets, with `--assets fetch` neither: MeshParts and unions are always drawn as their bounding boxes (`meshAsBox`, `unionAsBox`), trusses as solid boxes, and materials and textures aren't drawn. A model made of MeshParts is a set of boxes of the right size in the right places: check layout, size and placement from it, and looks with Studio MCP's `screen_capture` of your copy. Not drawn at all: anything with `Transparency` 1, terrain, and everything that isn't a part (scripts, attachments, GUIs, effects).
+**Read `approximated` before you trust the picture.** This gate-view loads no assets, with `--assets fetch` neither: MeshParts are always drawn as boxes of their `Size` (`meshAsBox`), and materials and textures aren't drawn. Unions, trusses and parts with a `SpecialMesh`, `BlockMesh` or `CylinderMesh` are drawn as Studio draws them, from the file alone. A model made of MeshParts is a set of boxes of the right size, in the right place unless a mesh isn't centred on its part: check layout and size from it, and looks with Studio MCP's `screen_capture` of your copy. Not drawn at all: anything with `Transparency` 1, a part whose `SpecialMesh` is a Prism, Pyramid, ParallelRamp or RightAngleRamp (Studio shows nothing either), terrain, and everything that isn't a part (scripts, attachments, GUIs, effects).
 
 ### `gate view --json`
 
@@ -624,8 +624,8 @@ gate view --copy Workspace.Harbor.Crane --shots out --json
              "camera": {"pos": [41.2, 30.5, -38.0], "look": [0.0, 4.0, 0.0], "fov": 70.0}}],
   "bounds": {"min": [-20.0, 0.0, -14.0], "max": [20.0, 8.0, 14.0], "size": [40.0, 8.0, 28.0]},
   "counts": {"instances": 812, "parts": 640, "drawn": 601, "approximated": 39, "notDrawn": 172},
-  "approximated": [{"path": "Harbor.Crane.Hook", "class": "MeshPart", "why": "meshAsBox", "detail": "drawn as its bounding box: meshes aren't loaded yet"}],
-  "approximatedTotals": {"meshAsBox": 31, "unionAsBox": 8},
+  "approximated": [{"path": "Harbor.Crane.Hook", "class": "MeshPart", "why": "meshAsBox", "detail": "drawn as a box of its Size: meshes aren't loaded yet, and one that isn't centred on its part sits elsewhere"}],
+  "approximatedTotals": {"meshAsBox": 31, "decalMissing": 8},
   "notDrawnTotals": {"Model": 42, "Script": 40, "Attachment": 90},
   "adapter": {"name": "NVIDIA GeForce RTX 5080", "backend": "dx12", "software": false},
   "warnings": [],
@@ -635,8 +635,8 @@ gate view --copy Workspace.Harbor.Crane --shots out --json
 
 - `shots[].path`: where the PNG was written (`<dir>/<view>.png`, joined with the platform's separator, so `out\iso.png` in JSON on Windows; or `--shot`'s path as given). `view`: the view's name, or null for an explicit `--camera`.
 - `bounds`: of everything drawn, in studs, world space (null when nothing is drawn).
-- `counts`: `drawn + approximated + notDrawn == instances`. `parts` are the parts in scope, drawn or not (a hidden or fully transparent part counts in `parts` and `notDrawn`).
-- `approximated`: at most 50 entries; `approximatedTotals` counts all of them by `why`: `meshAsBox`, `unionAsBox`, `materialApprox` (a truss as a box), `unsupportedShape` (a part class or shape drawn as a block), `specialMeshApprox` (a `SpecialMesh`, `BlockMesh`, `CylinderMesh` or `FileMesh` child isn't applied: the part's own shape is drawn at its `Size`), `decalMissing` / `textureMissing` (a `Decal` / `Texture` child isn't drawn; `detail` names the face); one entry per part, the first that applies in that order (class, mesh child, decal, texture). A `NegateOperation` is `unionAsBox`, drawn see-through as Studio shows it; later phases add `terrainSkipped`.
+- `counts`: `drawn + approximated + notDrawn == instances`. `parts` are the parts in scope, drawn or not (a hidden or fully transparent part, or one Studio draws as nothing, counts in `parts` and `notDrawn`).
+- `approximated`: at most 50 entries; `approximatedTotals` counts all of them by `why`: `meshAsBox`, `unionAsBox` (a union whose mesh isn't in the file, as old ones, or can't be read: `detail` says which), `materialApprox` (a truss of a `Size` Studio doesn't make, as a box), `unsupportedShape` (a part class or shape drawn as a block), `specialMeshApprox` (a `SpecialMesh` of type FileMesh isn't applied: the part's own shape is drawn at its `Size`), `decalMissing` / `textureMissing` (a `Decal` / `Texture` child isn't drawn; `detail` names the face); one entry per part, the first that applies in that order (class, mesh child, decal, texture). A `NegateOperation` is drawn see-through, as Studio shows it; later phases add `terrainSkipped`.
 - `notDrawnTotals`: instances not drawn, by class.
 - `focus` (with `--focus`): `{path, bounds}` of what was framed.
 - `warnings`: properties the file holds that the decoder couldn't read (skipped, the file still loads), `--hide` paths that matched nothing, and `associationStale: ...` when the double-click association points at a gate-view that is gone or another copy (on a Mac: that the installed app is gone or another version; re-run `gate view --register`; the person's call).
