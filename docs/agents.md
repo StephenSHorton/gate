@@ -641,7 +641,7 @@ Not drawn at all: anything with `Transparency` 1 (its decals are), a part whose 
   "approximatedTotals": {"meshAsBox": 31, "decalMissing": 8},
   "notDrawnTotals": {"Model": 42, "Script": 40, "Attachment": 90},
   "assets": {"drawn": 12, "fetched": 3, "missing": {"noAccess": [1234567]}, "missingTotals": {"noAccess": 1}},
-  "lighting": {"from": "fixed"},
+  "lighting": {"from": "fixed", "raised": false},
   "lights": {"count": 2, "atOnce": 64, "over": 0, "shadows": false},
   "materials": {"Brick": 12, "Neon": 2, "WoodPlanks": 40},
   "notes": ["Neon's glow around it isn't drawn"],
