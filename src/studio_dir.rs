@@ -20,7 +20,10 @@
 //!
 //! The folder is made under `.new-<version>-<pid>`, then renamed into place. Beside it gate
 //! writes [`NOTES`] (source, counts) and [`MADE`] (every folder and file it made, one per line).
-//! A start checks only the notes and a few paths ([`still_good`]), never the 20,000 files.
+//! A start checks only the notes and a few paths ([`still_good`]), never the 20,000 files: among
+//! them how many entries Studio's folder and each of its top-level folders hold, so a folder made
+//! while Roblox was still extracting is made again. Nor is one made from a Studio folder changed in
+//! the last minute ([`QUIET`]): that start goes from the normal folder, unmuted.
 //! Clean-up ([`remove`]) walks gate's folder without following anything: a file or folder
 //! [`MADE`] names is removed (a hard link's removal leaves Studio's file), a reparse point is
 //! removed as the link itself (folders made by an older gate held junctions), and anything else
@@ -33,9 +36,10 @@
 //! makes and removes links.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 /// One make or prune at a time in this process: two starts at once must not build the same
 /// `.new-` folder, nor a prune take one being built.
@@ -78,6 +82,13 @@ pub struct Notes {
     /// Top-level subfolders (a start checks each is a real folder).
     #[serde(default)]
     pub top_dirs: Vec<String>,
+    /// How many entries Studio's folder held when gate made this one: `""` the top level, each
+    /// top-level subfolder by name its direct entries. A start counts them again (a few dozen
+    /// `read_dir` calls); more there now means gate's folder was made while Roblox was still
+    /// putting files in, so it is made again. Missing in folders made before 1.9.0's fix: no
+    /// count is checked for those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_counts: Option<BTreeMap<String, u64>>,
     /// Older layout only: top-level files gate linked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
@@ -135,7 +146,9 @@ pub fn inside(path: &Path, dir: &Path) -> bool {
 /// start must not walk 20,000 files): the tree layout and the same source and exe; the exe a
 /// plain file the size of Studio's; [`MADE`] there; every top-level entry free of reparse points
 /// (an older folder's junctions), and every top-level folder the notes name a real folder
-/// (`content` among them, what Studio looks for first).
+/// (`content` among them, what Studio looks for first); and Studio's folder holding no more
+/// entries at the top and directly in each top-level folder than when gate made its own
+/// ([`Notes::source_counts`]: a folder made while Roblox was still extracting is made again).
 fn still_good(dir: &Path, n: &Notes, source: &Path, exe_name: &str) -> bool {
     let plain = |p: &Path, want: Kind| std::fs::symlink_metadata(p).is_ok_and(|m| kind(&m) == want);
     let same_size = |a: &Path, b: &Path| match (std::fs::metadata(a), std::fs::metadata(b)) {
@@ -152,12 +165,32 @@ fn still_good(dir: &Path, n: &Notes, source: &Path, exe_name: &str) -> bool {
         && std::fs::read_dir(dir).is_ok_and(|es| {
             es.flatten().all(|e| std::fs::symlink_metadata(e.path()).is_ok_and(|m| matches!(kind(&m), Kind::File | Kind::Dir)))
         })
+        && n.source_counts.as_ref().is_none_or(|counts| counts.iter().all(|(sub, had)| entries_in(source, sub).is_some_and(|now| now <= *had)))
 }
+
+/// How many entries `source` (`sub` empty) or its top-level folder `sub` holds, as [`fill`]
+/// counts them; None when it can't be read.
+fn entries_in(source: &Path, sub: &str) -> Option<u64> {
+    let dir = if sub.is_empty() { source.to_path_buf() } else { source.join(sub) };
+    let es = std::fs::read_dir(dir).ok()?;
+    Some(es.flatten().filter(|e| !(sub.is_empty() && skipped(&e.file_name().to_string_lossy()))).count() as u64)
+}
+
+/// gate's own files, never taken from Studio's folder's top level.
+fn skipped(name: &str) -> bool {
+    name.eq_ignore_ascii_case(NOTES) || name.eq_ignore_ascii_case(MADE)
+}
+
+/// How long Studio's folder must have been left alone before gate makes its own from it: a
+/// newer change means Roblox may still be putting files in (an install or update), so the start
+/// goes from the normal folder, unmuted, and a later one makes gate's.
+pub const QUIET: Duration = Duration::from_secs(60);
 
 /// gate's folder for the Studio at `exe` (`...\<version>\RobloxStudioBeta.exe`): found ready, or
 /// made now under `root`. The exe keeps its name. Err says what failed; whatever was half made
-/// is taken away again.
-pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
+/// is taken away again. `quiet` ([`QUIET`] in serve, zero in tests): a folder or file in Studio's
+/// folder changed more recently than that refuses the make (Roblox may still be extracting).
+pub fn prepare(exe: &Path, root: &Path, quiet: Duration) -> Result<Ready, String> {
     let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     if !cfg!(windows) {
         return Err("gate's own Studio folder is made only on Windows".into());
@@ -193,7 +226,17 @@ pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
     std::fs::create_dir(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
     let mut made = Made::default();
     let mut copied = false;
+    made.newest = std::fs::symlink_metadata(source).and_then(|m| m.modified()).ok();
     let built = fill(&tmp, source, "", &mut made, &mut copied);
+    let built = built.and_then(|()| match made.newest.and_then(|t| SystemTime::now().duration_since(t).ok()) {
+        Some(age) if age < quiet => Err(format!(
+            "something in {} changed {} s ago (Roblox may still be installing it); gate makes its own folder once it has been left alone for {} s",
+            source.display(),
+            age.as_secs(),
+            quiet.as_secs()
+        )),
+        _ => Ok(()),
+    });
     let built = built.and_then(|()| {
         if made.files.contains(&exe_name.to_lowercase()) {
             Ok(())
@@ -209,6 +252,7 @@ pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
         file_count: made.files.len() as u64,
         dir_count: made.dirs.len() as u64,
         top_dirs: made.top_dirs.clone(),
+        source_counts: Some(made.counts.clone()),
         files: vec![],
         junctions: vec![],
         copied,
@@ -243,6 +287,10 @@ struct Made {
     files: HashSet<String>,
     /// Top-level folders, as named.
     top_dirs: Vec<String>,
+    /// Entries seen in Studio's folder: `""` the top level, each top-level folder by name.
+    counts: BTreeMap<String, u64>,
+    /// When anything [`fill`] saw in Studio's folder last changed.
+    newest: Option<SystemTime>,
 }
 
 impl Made {
@@ -287,17 +335,21 @@ fn join_rel(rel: &str, name: &str) -> String {
 /// folder: gate never follows one, and its own folder must hold none.
 fn fill(dir: &Path, source: &Path, rel: &str, made: &mut Made, copied: &mut bool) -> Result<(), String> {
     let entries = std::fs::read_dir(source).map_err(|e| format!("read {}: {e}", source.display()))?;
-    let mut names: Vec<_> = entries.flatten().collect();
+    let mut names: Vec<_> = entries.flatten().filter(|e| !(rel.is_empty() && skipped(&e.file_name().to_string_lossy()))).collect();
     names.sort_by_key(|e| e.file_name());
+    // the top level and each top-level folder: what a start counts again (`still_good`)
+    if !rel.contains('\\') {
+        made.counts.insert(rel.to_string(), names.len() as u64);
+    }
     for e in names {
         let name = e.file_name().to_string_lossy().into_owned();
-        if rel.is_empty() && (name.eq_ignore_ascii_case(NOTES) || name.eq_ignore_ascii_case(MADE)) {
-            continue;
-        }
         let from = e.path();
         let to = dir.join(&name);
         let r = join_rel(rel, &name);
         let meta = std::fs::symlink_metadata(&from).map_err(|e| format!("read {}: {e}", from.display()))?;
+        if let Ok(t) = meta.modified() {
+            made.newest = Some(made.newest.map_or(t, |n| n.max(t)));
+        }
         match kind(&meta) {
             Kind::Dir => {
                 std::fs::create_dir(&to).map_err(|e| format!("create {}: {e}", to.display()))?;
@@ -585,6 +637,11 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static N: AtomicU32 = AtomicU32::new(0);
+
+    /// Tests make Studio's stand-in folder just before: no quiet time.
+    fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
+        super::prepare(exe, root, Duration::ZERO)
+    }
 
     /// Every reparse point under `dir`, not following any.
     fn reparse_points(dir: &Path) -> Vec<PathBuf> {
@@ -904,6 +961,57 @@ mod tests {
         // with the program gone it is made again
         let again = prepare(&moved.join(&name), &root).unwrap();
         assert!(again.made);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A folder made while Roblox was still putting files into Studio's folder is noticed by
+    /// the counts alone (no walk): an entry more at the top, or directly in a top-level folder,
+    /// makes it again; one deeper down isn't counted.
+    #[test]
+    fn a_folder_made_before_studios_folder_was_complete_is_made_again() {
+        let t = scratch("incomplete");
+        let exe = studio(&t, "version-abc");
+        let src = exe.parent().unwrap();
+        let root = t.join("studio-win");
+        let r = prepare(&exe, &root).unwrap();
+        let n = notes_of(&r.dir).unwrap();
+        let counts = n.source_counts.clone().unwrap();
+        assert_eq!(counts, BTreeMap::from([(String::new(), 3), ("content".to_string(), 1)]));
+        assert!(still_good(&r.dir, &n, src, "RobloxStudioBeta.exe"));
+        // an entry more inside a top-level folder
+        std::fs::create_dir_all(src.join("content").join("fonts")).unwrap();
+        std::fs::write(src.join("content").join("fonts").join("f.ttf"), b"ttf").unwrap();
+        assert!(!still_good(&r.dir, &n, src, "RobloxStudioBeta.exe"));
+        let again = prepare(&exe, &root).unwrap();
+        assert!(again.made, "made again");
+        assert_eq!(std::fs::read(again.dir.join("content").join("fonts").join("f.ttf")).unwrap(), b"ttf");
+        // an entry more at the top
+        std::fs::write(src.join("extra.dll"), b"dll").unwrap();
+        let again = prepare(&exe, &root).unwrap();
+        assert!(again.made, "made again");
+        assert!(again.dir.join("extra.dll").is_file());
+        assert!(!prepare(&exe, &root).unwrap().made, "then found ready");
+        // notes from before the counts: no count is checked
+        let mut old = notes_of(&again.dir).unwrap();
+        old.source_counts = None;
+        std::fs::write(src.join("later.dll"), b"dll").unwrap();
+        assert!(still_good(&again.dir, &old, src, "RobloxStudioBeta.exe"));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"exe");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// Studio's folder changed moments ago (an install may be running): nothing is made, nothing
+    /// left behind, and the start goes the normal way.
+    #[test]
+    fn a_studio_folder_changed_just_now_isnt_made_into_gates() {
+        let t = scratch("quiet");
+        let exe = studio(&t, "version-abc");
+        let root = t.join("studio-win");
+        let e = super::prepare(&exe, &root, QUIET).unwrap_err();
+        assert!(e.contains("changed") && e.contains("left alone"), "{e}");
+        assert!(!root.join("version-abc").exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "nothing half made is left");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"exe");
         let _ = std::fs::remove_dir_all(&t);
     }
 

@@ -136,6 +136,10 @@ pub struct Config {
     /// the exe itself and nothing is muted (`Config::new`, and serves whose `GATE_STUDIO_EXE`
     /// names a stand-in, so tests never make audio calls). `Config::load` sets it on Windows.
     pub studio_root: Option<PathBuf>,
+    /// How long Studio's own folder must have been left alone before gate makes its folder from
+    /// it (`studio_dir::QUIET`, set by `Config::load`; zero in `Config::new`, as tests make their
+    /// stand-in Studio just before).
+    pub studio_quiet: Duration,
 }
 
 /// The timing fields `~/.gate/budget.json` may also set (seconds). `quitWaitSecs` is accepted
@@ -158,6 +162,7 @@ impl Config {
             log_dir: None,
             roblox_dir: None,
             studio_root: None,
+            studio_quiet: Duration::ZERO,
         }
     }
 
@@ -195,6 +200,7 @@ impl Config {
             .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows)).map(|l| PathBuf::from(l).join("Roblox")));
         // Real Studio only: a stand-in (`GATE_STUDIO_EXE`) starts as it is, unmuted.
         cfg.studio_root = (cfg!(windows) && cfg.exe.is_none()).then(|| crate::studio_dir::root(home));
+        cfg.studio_quiet = crate::studio_dir::QUIET;
         Ok(cfg)
     }
 
@@ -920,7 +926,7 @@ impl Studios {
     fn ready_own_folder(&self) {
         let Some(root) = &self.cfg.studio_root else { return };
         let Ok(normal) = self.studio_exe() else { return };
-        let Ok(r) = crate::studio_dir::prepare(&normal, root) else { return };
+        let Ok(r) = crate::studio_dir::prepare(&normal, root, self.cfg.studio_quiet) else { return };
         if r.made {
             self.events.info(format!("made gate's own Studio folder {}{}", r.dir.display(), if r.copied { " (files copied: it is on another drive than Studio)" } else { "" }));
         }
@@ -957,7 +963,7 @@ impl Studios {
                 return Ok((normal, Sound::NotMuted(why.clone()), false));
             }
         }
-        match crate::studio_dir::prepare(&normal, root) {
+        match crate::studio_dir::prepare(&normal, root, self.cfg.studio_quiet) {
             Ok(r) => Ok((r.exe, Sound::Pending, true)),
             Err(e) => {
                 let why = format!("gate couldn't make its own Studio folder ({e}), so this Studio started from Studio's normal folder and isn't muted; it can be heard if its game plays sound");
