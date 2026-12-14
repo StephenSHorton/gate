@@ -81,12 +81,13 @@ const SECRET: [&str; 12] = [
 
 /// Whether `line` may hold a sign-in code, token or key.
 fn secret(line: &str) -> bool {
-    let low = line.to_ascii_lowercase();
-    // `code=ABCDEF`, `ticket=...`, `token: ...`; not `exit code=5` or `statusCode=401`
+    // JSON inside a JSON string comes with its quotes escaped
+    let low = line.to_ascii_lowercase().replace('\\', "");
+    // `code=ABCDEF`, `"code":"ABCDEF"`, `ticket=...`, `authToken: ...`; not `exit code=5` or `statusCode=401`
     let named = ["code", "ticket", "token"].iter().any(|k| {
         low.match_indices(k).any(|(at, _)| {
-            let word = !low[..at].ends_with(|c: char| c.is_ascii_alphanumeric());
-            let rest = low[at + k.len()..].trim_start();
+            let word = *k != "code" || !low[..at].ends_with(|c: char| c.is_ascii_alphanumeric());
+            let rest = low[at + k.len()..].trim_start_matches(['"', '\'']).trim_start();
             let value = rest.strip_prefix(['=', ':']).map(|v| v.trim_start().trim_start_matches(['"', '\'']));
             let long = value.map_or(0, |v| v.chars().take_while(char::is_ascii_alphanumeric).count());
             word && long >= 4
@@ -99,12 +100,16 @@ fn secret(line: &str) -> bool {
 /// ([`secret`]), nor what such a line ran on into (lines with no time of their own). Everything
 /// gate prints or keeps of a Studio log goes through here.
 pub fn scrub(text: &str) -> Vec<String> {
+    scrub_from(text, false)
+}
+
+/// [`scrub`]; `within`: `text` may start inside what such a line ran on into.
+fn scrub_from(text: &str, mut within: bool) -> Vec<String> {
     let mut out = vec![];
-    let mut within = false;
     for l in text.lines().filter(|l| !l.trim().is_empty()) {
         let timed = line_ms(l).is_some();
         if secret(l) {
-            within = timed;
+            within = true;
         } else if timed || !within {
             within = false;
             out.push(l.to_string());
@@ -203,7 +208,7 @@ pub fn tail(dir: &Path, file: &Path, since: SystemTime, n: usize) -> Option<(Pat
         // starts inside a line, which may be one to scrub
         t = t.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default();
     }
-    let lines = scrub(&t);
+    let lines = scrub_from(&t, from > 0);
     Some((path, lines[lines.len().saturating_sub(n)..].to_vec()))
 }
 
@@ -294,6 +299,10 @@ pub(crate) mod tests {
         let file = dir.join("gate-a.rbxl");
         let since = SystemTime::now();
         let more = "ran on into not-a-real-key-2\n\
+            \"privateKey\": \"-----BEGIN\n\
+            not-a-real-key-3\n\
+            2026-12-14T03:00:04.900Z,4.9,c3b8,6,Info [FLog::Http] body={\\\"code\\\":\\\"MADEUP4\\\"}\n\
+            2026-12-14T03:00:04.950Z,4.9,c3b8,6,Info [FLog::Http] authToken=MADEUP5\n\
             2026-12-14T03:00:05.000Z,5.0,c3b8,6,Info [FLog::LoginController] external login code MADEUP2\n\
             2026-12-14T03:00:05.100Z,5.1,c3b8,6,Info [FLog::Http] GET /x?ticket=MADEUP3\n\
             2026-12-14T03:00:06.000Z,6.0,c3b8,6,Info [FLog::Http] statusCode=4010, exit code=5, kept\n";
@@ -304,7 +313,7 @@ pub(crate) mod tests {
         assert!(all.contains("category 'Local'") && lines.last().unwrap().ends_with("kept"), "{all}");
 
         // the part read starts inside a line to scrub: what is left of it says nothing of it
-        let long = format!("2026-12-14T03:00:04.100Z,4.1,c5e0,6,Info [FLog::QuickSignInUtil] body={}MADEUPEND\n", "z".repeat(70 * 1024));
+        let long = format!("2026-12-14T03:00:04.100Z,4.1,c5e0,6,Info [FLog::QuickSignInUtil] body={}MADEUPEND\nnot-a-real-key-4\n", "z".repeat(70 * 1024));
         std::fs::write(dir.join("1_Studio_a_last.log"), [&head(&file), START, &long, YES].concat()).unwrap();
         let (_, lines) = tail(&dir, &file, since, 15).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
