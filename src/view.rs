@@ -153,7 +153,7 @@ fn read_copy(c: &CopyArgs) -> Result<(PathBuf, Vec<String>), String> {
         })?,
     };
     let body = serde_json::json!({"copy": copy, "path": c.path, "gate": env!("CARGO_PKG_VERSION")});
-    let started = Instant::now();
+    let mut busy = crate::BusyWait::new();
     let mut backoff = Duration::from_millis(250);
     let queued = loop {
         let (code, out) = cli::http(c.port, "POST", "/gate/world/subtree", body.to_string().as_bytes())?;
@@ -165,7 +165,7 @@ fn read_copy(c: &CopyArgs) -> Result<(PathBuf, Vec<String>), String> {
         if code == 404 && msg.contains("no route") {
             return Err(format!("the gate serve on 127.0.0.1:{} is older than this gate and can't read a copy's subtree: stop it and start gate serve again with this gate", c.port));
         }
-        if code == 409 && v["retry"] == true && started.elapsed() < crate::busy_patience(&v, COPY_BUSY_WAIT) {
+        if code == 409 && v["retry"] == true && busy.again(&v, COPY_BUSY_WAIT) {
             if backoff == Duration::from_millis(250) {
                 eprintln!("waiting: {msg}");
             }

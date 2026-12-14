@@ -140,7 +140,7 @@ pub fn release_holds() {
 /// Queues a world job (waiting while the place is busy). Returns serve's answer.
 fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
     let refused = |error: String| JobError { error, may_have_run: false };
-    let started = Instant::now();
+    let mut busy = crate::BusyWait::new();
     let mut backoff = Duration::from_millis(250);
     let body = &with_hold(body);
     loop {
@@ -173,7 +173,7 @@ fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
                 super::NO_TERRAIN_LAND
             )));
         }
-        if code == 409 && v["retry"] == true && started.elapsed() < crate::busy_patience(&v, BUSY_WAIT) {
+        if code == 409 && v["retry"] == true && busy.again(&v, BUSY_WAIT) {
             if backoff == Duration::from_millis(250) {
                 eprintln!("waiting: {msg}");
             }

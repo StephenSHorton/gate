@@ -67,10 +67,55 @@ pub fn patience(d: std::time::Duration) -> std::time::Duration {
     d.mul_f64(time_scale())
 }
 
-/// How long a command keeps asking serve again after its `retry` answer `v`: `busy`, or while the
-/// copy's Studio boots as long as serve gives it (`waitSecs`), so no command gives up first.
-pub fn busy_patience(v: &serde_json::Value, busy: std::time::Duration) -> std::time::Duration {
-    patience(busy.max(std::time::Duration::from_secs(v["waitSecs"].as_u64().unwrap_or(0))))
+/// How long a command keeps asking serve again while it answers `retry`: while the copy's Studio
+/// boots as long as serve gives it (`waitSecs` in the answer), so no command gives up before serve
+/// does, and the usual time for a busy copy counts only from when it had booted.
+pub struct BusyWait {
+    began: std::time::Instant,
+    booted: std::time::Instant,
+}
+
+impl BusyWait {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> BusyWait {
+        let now = std::time::Instant::now();
+        BusyWait { began: now, booted: now }
+    }
+
+    /// Whether to ask again after the `retry` answer `v`; `busy`: the usual time.
+    pub fn again(&mut self, v: &serde_json::Value, busy: std::time::Duration) -> bool {
+        self.again_at(v, busy, std::time::Instant::now())
+    }
+
+    fn again_at(&mut self, v: &serde_json::Value, busy: std::time::Duration, now: std::time::Instant) -> bool {
+        let Some(secs) = v["waitSecs"].as_u64() else { return now.duration_since(self.booted) < patience(busy) };
+        self.booted = now;
+        now.duration_since(self.began) < patience(busy.max(std::time::Duration::from_secs(secs)))
+    }
+}
+
+#[cfg(test)]
+mod busy_wait_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_slow_boot_doesnt_use_up_the_wait_for_a_busy_copy() {
+        let s = |n: u64| patience(Duration::from_secs(n));
+        let busy = Duration::from_secs(120);
+        let (boots, plain) = (serde_json::json!({"retry": true, "waitSecs": 480}), serde_json::json!({"retry": true}));
+        let mut w = BusyWait::new();
+        let t = w.began;
+        assert!(w.again_at(&boots, busy, t + s(1)) && w.again_at(&boots, busy, t + s(170)));
+        // up after 170 s: its first upload and push get their own time
+        assert!(w.again_at(&plain, busy, t + s(171)) && w.again_at(&plain, busy, t + s(289)));
+        assert!(!w.again_at(&plain, busy, t + s(290)));
+        assert!(!w.again_at(&boots, busy, t + s(480)), "serve has given it up by then");
+        // no boot at all: as ever
+        let mut w = BusyWait::new();
+        let t = w.began;
+        assert!(w.again_at(&plain, busy, t + s(119)) && !w.again_at(&plain, busy, t + s(120)));
+    }
 }
 
 /// Wire protocol version shared with `plugin/Gate.server.luau`.

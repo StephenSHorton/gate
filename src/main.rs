@@ -1909,10 +1909,13 @@ fn audible_lines(s: &Value) -> String {
 /// How long `gate push` waits for an earlier push to finish before giving up.
 const BUSY_WAIT: Duration = Duration::from_secs(120);
 
-/// `BUSY_WAIT`, longer while a copy boots (`gate::busy_patience` of serve's answer `v`), or
-/// `GATE_BUSY_WAIT_SECS` (tests).
-fn busy_wait(v: &Value) -> Duration {
-    std::env::var("GATE_BUSY_WAIT_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or_else(|| gate::busy_patience(v, BUSY_WAIT))
+/// Whether to ask serve again after its `retry` answer `v`, for a command that began at `started`:
+/// for `BUSY_WAIT`, longer while a copy boots (`gate::BusyWait`), or `GATE_BUSY_WAIT_SECS` (tests).
+fn busy_again(w: &mut gate::BusyWait, v: &Value, started: Instant) -> bool {
+    match std::env::var("GATE_BUSY_WAIT_SECS").ok().and_then(|v| v.parse().ok()) {
+        Some(secs) => started.elapsed() < Duration::from_secs(secs),
+        None => w.again(v, BUSY_WAIT),
+    }
 }
 /// Safety cap on waiting for Studio; the serve fails a job itself after 120 s without a report.
 const APPLY_WAIT: Duration = Duration::from_secs(600);
@@ -2048,13 +2051,14 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
         body["copy"] = json!(c);
     }
     let mut backoff = Duration::from_millis(250);
+    let mut busy = gate::BusyWait::new();
     let v = loop {
         let (code, v) = http(port, "POST", "/gate/push", Some(body.clone())).unwrap_or_else(|e| finish_err(json_mode, 1, no_serve(port, e)));
         if code == 200 {
             break v;
         }
         let msg = v.get("error").and_then(Value::as_str).unwrap_or("push refused");
-        if code == 409 && v["retry"] == true && started.elapsed() < busy_wait(&v) {
+        if code == 409 && v["retry"] == true && busy_again(&mut busy, &v, started) {
             if backoff == Duration::from_millis(250) {
                 eprintln!("waiting: {msg}");
             }
@@ -2200,6 +2204,7 @@ fn record_job(port: u16, place: u64, ops: &Value) -> Result<Vec<Value>, String> 
     let body = json!({"place": place, "ops": ops, "gate": env!("CARGO_PKG_VERSION")});
     let mut backoff = Duration::from_millis(100);
     let mut said = false;
+    let mut busy = gate::BusyWait::new();
     let mut report = loop {
         let (code, v) = http(port, "POST", "/gate/record", Some(body.clone())).map_err(|e| no_serve(port, e))?;
         if code == 200 {
@@ -2209,7 +2214,7 @@ fn record_job(port: u16, place: u64, ops: &Value) -> Result<Vec<Value>, String> 
             return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't read the place's landed record. Stop it and start gate serve again with this gate (and run gate plugin install, then restart Studio)"));
         }
         let msg = v.get("error").and_then(Value::as_str).unwrap_or("record request refused").to_string();
-        if code == 409 && v["retry"] == true && started.elapsed() < busy_wait(&v) {
+        if code == 409 && v["retry"] == true && busy_again(&mut busy, &v, started) {
             if !said {
                 eprintln!("waiting: {msg}");
                 said = true;
@@ -2358,6 +2363,7 @@ fn regen_job(port: u16, place: u64, settle: f64) -> Result<Value, String> {
     let started = Instant::now();
     let body = json!({"place": place, "settle": settle, "gate": env!("CARGO_PKG_VERSION")});
     let mut backoff = Duration::from_millis(100);
+    let mut busy = gate::BusyWait::new();
     let mut report = loop {
         let (code, v) = http(port, "POST", "/gate/regen", Some(body.clone())).map_err(|e| no_serve(port, e))?;
         if code == 200 {
@@ -2367,7 +2373,7 @@ fn regen_job(port: u16, place: u64, settle: f64) -> Result<Value, String> {
             return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate. Stop it and start gate serve again with this gate (and run gate plugin install, then restart Studio)"));
         }
         let msg = v.get("error").and_then(Value::as_str).unwrap_or("regen request refused").to_string();
-        if code == 409 && v["retry"] == true && started.elapsed() < busy_wait(&v) {
+        if code == 409 && v["retry"] == true && busy_again(&mut busy, &v, started) {
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_secs(2));
             continue;
@@ -4235,6 +4241,7 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         None => "/gate/test",
     };
     let mut said_busy = false;
+    let mut busy = gate::BusyWait::new();
     let v = loop {
         match http(port, "POST", route, Some(body.clone())) {
             Ok((200, v)) => break v,
@@ -4249,7 +4256,7 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
                 format!("the gate serve on 127.0.0.1:{port} is older than gate test. Stop it and start gate serve again with this gate"),
             ),
             // a push or world job is still going into the copy, or it is booting: as gate push
-            Ok((409, v)) if copy.is_some() && v["retry"] == true && started.elapsed() < busy_wait(&v) => {
+            Ok((409, v)) if copy.is_some() && v["retry"] == true && busy_again(&mut busy, &v, started) => {
                 if !said_busy {
                     eprintln!("waiting: {}", v["error"].as_str().unwrap_or("the copy is busy"));
                     said_busy = true;

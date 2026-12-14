@@ -54,7 +54,7 @@ Rules of thumb:
 - **One Studio per place.** A second Studio for a place that already has a live connection is refused. Team Create brings everyone's edits to that one Studio anyway.
 - **Never touch the person's Studio to test.** Read `gate status` instead.
 - **Commands find their project** in `./default.project.json`, else (no such file in the folder) in the project the worktree's copy was made with (`gate copy new --project`, kept in `~/.gate/copies.json`). With neither, the error says to pass `--project <file>`. This covers `push`, `land`, `sourcemap` and `gate world ...`.
-- **Give gate time.** A push waits up to 2 minutes for a busy copy, and for a still-booting one as long as serve gives it (usually about 8 s; 8 minutes at most, two slow starts) (`waiting: ...` on stderr), then for Studio to apply. Run gate with a shell timeout of 10 minutes: a gate killed by its caller's timeout prints nothing, and whether the push happened is then unknown (`gate status` says).
+- **Give gate time.** A push waits up to 2 minutes for a busy copy, and for a still-booting one as long as serve gives it (usually about 8 s; 8 minutes at most, two slow starts; its 2 minutes then begin) (`waiting: ...` on stderr), then for Studio to apply. Run gate with a shell timeout of 10 minutes: a gate killed by its caller's timeout prints nothing, and whether the push happened is then unknown (`gate status` says).
 
 ## Exit codes
 
