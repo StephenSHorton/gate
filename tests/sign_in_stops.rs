@@ -207,6 +207,89 @@ fn down_waits_for_a_sign_in_without_the_studios_lock() {
     assert!(w.exited_within(GONE));
 }
 
+/// `gate studio up` while a `down` still waits for that copy's sign-in: it starts a new Studio once
+/// the old one is stopped, and the `down` leaves the new one alone.
+#[test]
+fn an_up_during_a_waiting_down_starts_a_new_studio_after_it() {
+    let rig = Rig::new("down-up");
+    rig.copy("c", false);
+    let st = rig.start();
+    let old = up(&st, "c");
+    let log = rig.log("c", "1", &[STARTING, LOGIN]);
+    let (_, v) = std::thread::scope(|s| {
+        let down = s.spawn(|| st.down("c"));
+        assert!(!old.exited_within(ALIVE), "killed while it signed in");
+        let again = s.spawn(|| st.up("c"));
+        std::thread::sleep(ALIVE);
+        assert!(!again.is_finished() && !down.is_finished(), "answered though the Studio is about to be stopped");
+        log.add(SIGNED_IN);
+        assert_eq!(down.join().unwrap().1["stopped"], true);
+        again.join().unwrap()
+    });
+    assert_eq!(v["alreadyUp"], false, "{v}");
+    assert!(old.exited_within(GONE));
+    let new = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    assert!(!new.exited_within(ALIVE), "the down stopped the new Studio");
+    assert_eq!(row(&st, "c")["pid"], v["pid"]);
+}
+
+/// The watchdog leaves a Studio someone stops to that stop: a boot timeout due meanwhile doesn't
+/// start it once more, and a serve that stops refuses the `up` that waits for it.
+#[test]
+fn a_waiting_down_gets_no_boot_retry_and_a_stopping_serve_starts_nothing_after_it() {
+    let mut rig = Rig::new("down-late");
+    rig.cfg.boot_timeout = Duration::from_millis(100);
+    rig.cfg.sign_in_cap = Duration::from_secs(6);
+    rig.copy("c", false);
+    let st = rig.start();
+    let w = up(&st, "c");
+    rig.log("c", "1", &[LOGIN]);
+    std::thread::scope(|s| {
+        let down = s.spawn(|| st.down("c"));
+        while !down.is_finished() {
+            st.tick();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(down.join().unwrap().1["stopped"], true);
+    });
+    assert!(w.exited_within(GONE));
+    let c = row(&st, "c");
+    assert_eq!((&c["state"], &c["lastKill"]), (&json!("down"), &Value::Null), "{c}");
+
+    up(&st, "c");
+    rig.log("c", "2", &[LOGIN]);
+    std::thread::scope(|s| {
+        let down = s.spawn(|| st.down("c"));
+        std::thread::sleep(ALIVE);
+        let again = s.spawn(|| st.up("c"));
+        std::thread::sleep(ALIVE);
+        st.stop_all();
+        let (code, v) = again.join().unwrap();
+        assert_eq!((code, &v["waitingFor"]), (409, &json!("serve")), "{v}");
+        down.join().unwrap();
+    });
+}
+
+/// A copy someone stops isn't handed over, though that stop still waits.
+#[test]
+fn a_handover_stops_the_copy_a_waiting_down_is_for() {
+    let rig = Rig::new("down-handover");
+    rig.copy("c", false);
+    let st = rig.start();
+    let w = up(&st, "c");
+    let log = rig.log("c", "1", &[LOGIN]);
+    std::thread::scope(|s| {
+        let down = s.spawn(|| st.down("c"));
+        assert!(!w.exited_within(ALIVE), "killed while it signed in");
+        let over = s.spawn(|| st.hand_over());
+        std::thread::sleep(ALIVE);
+        log.add(SIGNED_IN);
+        assert_eq!(over.join().unwrap().unwrap()["handedOver"], json!([]));
+        down.join().unwrap();
+    });
+    assert!(w.exited_within(GONE), "it lives on");
+}
+
 /// A login that has only just gone through gets `sign_in_settle` for its token to be saved, counted
 /// by the age of the process.
 #[test]

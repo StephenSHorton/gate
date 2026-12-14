@@ -60,7 +60,8 @@
 //! one with a multiplayer test's server or client that logs in. It waits at most `Config.sign_in_cap`
 //! (15 s) from when the stop was first wanted, below the hard RAM floor [`CRITICAL_CAP`] (5 s). What
 //! someone asked for ([`Studios::stop_these`], refresh, serve stopping) waits without the Studios
-//! lock; the watchdog puts the stop off to a later pass ([`Studios::put_off`]). A Studio without a log
+//! lock, and an `up` meanwhile waits for it and starts a new Studio; the watchdog puts the stop off to a
+//! later pass ([`Studios::put_off`]). A Studio without a log
 //! is stopped at once. Handed over copies aren't stopped. Nothing can guard a serve that is itself
 //! killed (Ctrl-C, its window closed): Windows ends its jobs with it.
 //!
@@ -135,6 +136,9 @@ const CRITICAL_CAP: Duration = Duration::from_secs(5);
 
 /// How often a stop someone asked for looks whether the sign-in it waits for is over.
 const SIGN_IN_POLL: Duration = Duration::from_millis(100);
+
+/// How long past the longest sign-in wait a stop may take (the kill itself gets 10 s).
+const STOP_GRACE: Duration = Duration::from_secs(15);
 
 /// A search for a Studio's log that found none holds this long.
 const LOOK_HOLDS: Duration = Duration::from_secs(1);
@@ -443,6 +447,8 @@ struct Held {
     looked: Option<Instant>,
     /// A stop the watchdog put off.
     put_off: Option<PutOff>,
+    /// A stop someone asked for waits for its sign-in ([`Studios::stop_these`]): it ends for certain.
+    stopping: bool,
 }
 
 /// A stop the watchdog wants but puts off while the Studio signs in ([`Studios::put_off`]).
@@ -805,9 +811,11 @@ impl Studios {
         let mut inner = self.inner();
         self.reap(&mut inner);
         let tests: Vec<String> = inner.held.iter().filter(|(_, h)| h.test).map(|(id, _)| id.clone()).collect();
+        // what a `gate studio down` still waits for is stopped all the same
+        let ending: Vec<String> = inner.held.iter().filter(|(_, h)| !h.test && h.stopping).map(|(id, _)| id.clone()).collect();
         let mut copies = vec![];
         let mut failed = vec![];
-        for (id, h) in inner.held.iter().filter(|(_, h)| !h.test) {
+        for (id, h) in inner.held.iter().filter(|(_, h)| !h.test && !h.stopping) {
             match h.job.hand_off() {
                 Ok(job) => copies.push(HandedOver {
                     id: id.clone(),
@@ -843,7 +851,7 @@ impl Studios {
         let test = |id: &String| (id.clone(), Some("serve was handed over (gate serve stop --handover): a gate test run can't move to the next serve".to_string()));
         // A copy whose handle couldn't be handed over dies with this serve, as before.
         let left = failed.iter().map(|(id, e)| (id.clone(), Some(format!("couldn't hand it over to the next serve: {e}"))));
-        self.stop_these(tests.iter().map(test).chain(left).collect());
+        self.stop_these(tests.iter().map(test).chain(left).chain(ending.into_iter().map(|id| (id, None))).collect());
         self.events.info(format!("handed {} copy Studio(s) over to the next serve", doc.copies.len()));
         Ok(json!({
             "handedOver": doc.copies.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
@@ -950,6 +958,7 @@ impl Studios {
                 test_logs: vec![],
                 looked: None,
                 put_off: None,
+                stopping: false,
             };
             inner.seq = inner.seq.max(c.seq);
             let _ = self.copies.set_state(&id, state, Some(c.job.pid));
@@ -989,12 +998,15 @@ impl Studios {
         if !hear {
             self.ready_own_folder();
         }
+        let mut inner = match self.once_stopped(id) {
+            Ok(i) => i,
+            Err(no) => return no,
+        };
         let entry = match self.copies.get(id) {
             Ok(Some(e)) => e,
             Ok(None) => return err(404, format!("no copy {id}. gate copy list shows the copies there are; gate copy new makes one")),
             Err(e) => return err(500, e),
         };
-        let mut inner = self.inner();
         self.reap(&mut inner);
         if let Some(h) = inner.held.get(id) {
             let mut v = self.up_reply(&entry, h, true);
@@ -1189,19 +1201,51 @@ impl Studios {
         true
     }
 
-    /// Stops these Studios (each with its `why`, as [`Studios::stop`]): at once, but one that signs in
-    /// only once that is over, `sign_in_cap` at most in all. Waits without the Studios lock. What
-    /// became of the ones that ran.
-    fn stop_these(&self, mut left: Vec<(String, Option<String>)>) -> BTreeMap<String, Cleared> {
+    /// The Studios lock, once copy `id` has no Studio any more that a stop waits for
+    /// ([`Studios::stop_these`]): whoever comes after a `down` finds the copy without it. Waits without
+    /// the lock. Err: serve is stopping, or (no such stop takes that long) the Studio is still there.
+    fn once_stopped(&self, id: &str) -> Result<std::sync::MutexGuard<'_, Inner>, Reply> {
         let asked = Instant::now();
+        loop {
+            let inner = self.inner();
+            if !inner.held.get(id).is_some_and(|h| h.stopping) {
+                return Ok(inner);
+            }
+            if let Some(no) = cant_start(&inner, id) {
+                return Err(no);
+            }
+            if asked.elapsed() >= self.cfg.sign_in_cap + STOP_GRACE {
+                return Err((409, json!({"error": format!("copy {id}'s Studio is still being stopped. Run this again in a moment"), "retry": true, "waitingFor": "stop"})));
+            }
+            drop(inner);
+            std::thread::sleep(SIGN_IN_POLL);
+        }
+    }
+
+    /// Stops these Studios (each with its `why`, as [`Studios::stop`]): at once, but one that signs in
+    /// only once that is over, `sign_in_cap` at most in all. Waits without the Studios lock; they are
+    /// marked `stopping` from the start, and one started on a copy later is left alone. What became of
+    /// the ones that ran.
+    fn stop_these(&self, which: Vec<(String, Option<String>)>) -> BTreeMap<String, Cleared> {
+        let asked = Instant::now();
+        let mut left: Vec<(String, u64, Option<String>)> = {
+            let mut inner = self.inner();
+            let mark = |(id, why): (String, Option<String>)| {
+                let h = inner.held.get_mut(&id)?;
+                h.stopping = true;
+                Some((id, h.seq, why))
+            };
+            which.into_iter().filter_map(mark).collect()
+        };
         let mut out = BTreeMap::new();
         let mut said = false;
         loop {
-            self.find_logs(|id, _| left.iter().any(|(l, _)| l == id));
+            self.find_logs(|id, _| left.iter().any(|(l, ..)| l == id));
             let mut inner = self.inner();
             let mut signing: Vec<String> = vec![];
-            left.retain(|(id, why)| {
-                let signs = inner.held.get(id).map_or(Signs::No, |h| self.signs_in(h));
+            left.retain(|(id, seq, why)| {
+                let Some(h) = inner.held.get(id).filter(|h| h.seq == *seq) else { return false };
+                let signs = self.signs_in(h);
                 if asked.elapsed() < self.cfg.sign_in_cap && signs != Signs::No {
                     signing.extend((signs == Signs::Yes).then(|| id.clone()));
                     return true;
@@ -1476,6 +1520,7 @@ impl Studios {
             test_logs: vec![],
             looked: None,
             put_off: None,
+            stopping: false,
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
@@ -1572,10 +1617,15 @@ impl Studios {
             Ok(m) => m,
             Err(e) => return err(500, e),
         };
-        let asked = Instant::now();
+        // when this first wanted to stop the Studio there is now (`Held::seq`)
+        let mut asked = (0, Instant::now());
         let (mut inner, held, hear) = loop {
             self.find_logs(|i, _| i == id);
-            let mut inner = self.inner();
+            // (one a `down` stops isn't started again: the copy is refreshed without)
+            let mut inner = match self.once_stopped(id) {
+                Ok(i) => i,
+                Err(no) => return no,
+            };
             self.reap(&mut inner);
             let held = inner.held.contains_key(id);
             let hear = inner.held.get(id).is_some_and(|h| h.hear);
@@ -1604,7 +1654,11 @@ impl Studios {
                     return err(500, format!("{e}. Nothing was changed: copy {id}'s Studio keeps running on the old file"));
                 }
                 // a Studio that signs in gets its time, and then everything is checked again
-                if asked.elapsed() < self.cfg.sign_in_cap && inner.held.get(id).is_some_and(|h| self.signs_in(h) != Signs::No) {
+                let seq = inner.held.get(id).map_or(0, |h| h.seq);
+                if asked.0 != seq {
+                    asked = (seq, Instant::now());
+                }
+                if asked.1.elapsed() < self.cfg.sign_in_cap && inner.held.get(id).is_some_and(|h| self.signs_in(h) != Signs::No) {
                     drop(inner);
                     std::thread::sleep(SIGN_IN_POLL);
                     continue;
@@ -1979,7 +2033,8 @@ impl Studios {
     fn late_boots(&self, inner: &mut Inner) -> Vec<Late> {
         let (limits, now) = (self.cfg.boot_limits(), Instant::now());
         let mut out = vec![];
-        for (id, h) in inner.held.iter_mut().filter(|(_, h)| h.state == CopyState::Booting) {
+        // (one that a `down` waits for ends by that, with no retry)
+        for (id, h) in inner.held.iter_mut().filter(|(_, h)| h.state == CopyState::Booting && !h.stopping) {
             let elapsed = h.started.elapsed();
             let verdict = match h.boot.judge(elapsed, now, &limits) {
                 // its plugin came and was refused: more time changes nothing
@@ -2033,8 +2088,8 @@ impl Studios {
         for l in late {
             let id = &l.id;
             inner = self.look_again(inner, id);
-            // it may have connected, or gone, while gate looked at its folder
-            if !inner.held.get(id).is_some_and(|h| h.seq == l.seq && h.state == CopyState::Booting) {
+            // it may have connected, or gone, or been stopped, while gate looked at its folder
+            if !inner.held.get(id).is_some_and(|h| h.seq == l.seq && h.state == CopyState::Booting && !h.stopping) {
                 continue;
             }
             if self.put_off(&mut inner, id, self.cfg.sign_in_cap) {
