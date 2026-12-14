@@ -7,7 +7,7 @@
 //! window and takes a core or more.
 //!
 //! Measured on the PC's 1,617 hidden starts that came through (12-13): half took 9 s, 5% over 33 s,
-//! the slowest 140 s (a full CPU); all but a few said something new at least every 15 s. One that
+//! the slowest 140 s (a full CPU); all but 8 said something new at least every 20 s. One that
 //! hung (a broken Studio folder, 3 starts) said nothing new from 26 s on.
 
 use std::time::{Duration, Instant};
