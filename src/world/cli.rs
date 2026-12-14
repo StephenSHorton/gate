@@ -173,7 +173,7 @@ fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
                 super::NO_TERRAIN_LAND
             )));
         }
-        if code == 409 && v["retry"] == true && started.elapsed() < crate::patience(BUSY_WAIT) {
+        if code == 409 && v["retry"] == true && started.elapsed() < crate::busy_patience(&v, BUSY_WAIT) {
             if backoff == Duration::from_millis(250) {
                 eprintln!("waiting: {msg}");
             }

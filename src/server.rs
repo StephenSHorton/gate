@@ -108,7 +108,8 @@
 //!   it, once per launch (`firstPush` in `gate copy list`).
 //! - `POST /gate/push` gains `copy: "<id>"`: plan against that copy's session instead of a place.
 //!   The project's `servePlaceIds` must list the copy's source place; it needn't be a served
-//!   project. 409 `retry: true` while the copy's Studio is still booting. Reports gain
+//!   project. 409 `retry: true` while the copy's Studio is still booting (`waitSecs`: the most
+//!   seconds that can take, for how long the client asks again). Reports gain
 //!   `target` (`"copy:<id>"` or `"place:<id>"`) and `copy`; `placeId` is null for a copy.
 //! - No `quit`: serve stops a copy's Studio by killing its job, since a plugin can't close
 //!   Studio (`game:Shutdown()` lacks the LocalUser capability, S3). The earlier outbox op
@@ -1166,6 +1167,8 @@ struct CopyView {
     connected: bool,
     /// Its Studio is starting, or its plugin is still uploading: worth waiting for.
     starting: bool,
+    /// While its Studio boots ([`Gate::boot_wait`]).
+    boot_wait: Option<u64>,
     /// A `gate test` place.
     test: bool,
     /// It has no Studio because Studio is signed out: why (`Studios::signed_out`).
@@ -1212,6 +1215,15 @@ fn refuse(code: u16, msg: impl Into<String>) -> (u16, Value) {
 
 fn retry(msg: impl Into<String>) -> (u16, Value) {
     (409, json!({"error": msg.into(), "retry": true}))
+}
+
+/// [`retry`] for a copy that boots: `waitSecs` says how long that can take ([`Gate::boot_wait`]).
+fn retry_boot(msg: impl Into<String>, wait: Option<u64>) -> (u16, Value) {
+    let (code, mut v) = retry(msg);
+    if let Some(secs) = wait {
+        v["waitSecs"] = json!(secs);
+    }
+    (code, v)
 }
 
 fn push_request(body: &[u8]) -> Result<PushRequest, (u16, Value)> {
@@ -1270,7 +1282,7 @@ fn route_copy(view: &PushView, requested: &Path, id: &str) -> Result<Route, (u16
     let Some(c) = view.copy.as_ref() else { return Err(not_up()) };
     if !c.connected {
         if c.starting {
-            return Err(retry(format!("copy {id}'s Studio is still starting; the push goes in once its Gate plugin has connected")));
+            return Err(retry_boot(format!("copy {id}'s Studio is still starting; the push goes in once its Gate plugin has connected"), c.boot_wait));
         }
         return Err(c.signed_out.as_ref().map_or_else(not_up, |why| refuse(409, format!("copy {id} has no Studio connected. {why}"))));
     }
@@ -3134,19 +3146,26 @@ impl Gate {
     fn no_plugin(&self, id: &str) -> (u16, Value) {
         match self.signed_out(id) {
             Some(why) => refuse(409, format!("copy {id} has no Studio connected. {why}")),
-            None => retry(format!("copy {id} has no live Gate plugin: it is booting, or down (gate studio up {id})")),
+            None => retry_boot(format!("copy {id} has no live Gate plugin: it is booting, or down (gate studio up {id})"), self.boot_wait(id)),
         }
+    }
+
+    /// While copy `id`'s Studio boots: the most seconds serve takes to bring it up or give it up.
+    fn boot_wait(&self, id: &str) -> Option<u64> {
+        let st = self.studios.as_ref().filter(|st| st.hold(id) == crate::studios::Hold::Booting)?;
+        Some(st.cfg.boot_wait().as_secs())
     }
 
     fn push_view(&self, copy: Option<&str>) -> PushView {
         let copy = copy.map(|id| {
             let t = Target::Copy(id.to_string());
             let s = self.sessions.get(&t).filter(|s| s.live());
-            let booting = self.studios.as_ref().is_some_and(|st| st.hold(id) == crate::studios::Hold::Booting);
+            let boot_wait = self.boot_wait(id);
             CopyView {
                 source: s.and_then(|s| s.source_place),
                 connected: s.is_some_and(|s| s.initial_done),
-                starting: booting || s.is_some_and(|s| !s.initial_done),
+                starting: boot_wait.is_some() || s.is_some_and(|s| !s.initial_done),
+                boot_wait,
                 test: s.is_some_and(|s| s.test),
                 signed_out: self.signed_out(id),
             }
@@ -4010,7 +4029,7 @@ impl Gate {
         }
         let (hold, refusal) = self.studios.as_ref().map_or((Hold::NotHeld, None), |st| (st.hold(id), st.test_refusal(id)));
         if hold == Hold::Booting {
-            return Err(retry(format!("copy {id}'s Studio is still starting")));
+            return Err(retry_boot(format!("copy {id}'s Studio is still starting"), self.boot_wait(id)));
         }
         let Some(s) = self.sessions.get(&target).filter(|s| s.live() && hold == Hold::Running) else {
             if let Some(why) = self.signed_out(id) {

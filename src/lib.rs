@@ -67,6 +67,12 @@ pub fn patience(d: std::time::Duration) -> std::time::Duration {
     d.mul_f64(time_scale())
 }
 
+/// How long a command keeps asking serve again after its `retry` answer `v`: `busy`, or while the
+/// copy's Studio boots as long as serve gives it (`waitSecs`), so no command gives up first.
+pub fn busy_patience(v: &serde_json::Value, busy: std::time::Duration) -> std::time::Duration {
+    patience(busy.max(std::time::Duration::from_secs(v["waitSecs"].as_u64().unwrap_or(0))))
+}
+
 /// Wire protocol version shared with `plugin/Gate.server.luau`.
 pub const PROTOCOL: u64 = 11;
 
