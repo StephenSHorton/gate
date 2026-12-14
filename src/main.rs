@@ -3818,6 +3818,9 @@ fn copy_refresh(id: &str, paths: &[String], force: bool, json_mode: bool, port: 
     println!("Refreshed copy {id} from place {place}'s newest save: version {} -> {}.", ver(&v["previousBase"]["version"]), ver(&v["base"]["version"]));
     if v["restarted"] == true {
         println!("  Its Studio restarted (pid {}); the first push on connect puts your branch back. gate copy list shows firstPush.", v["pid"]);
+        for w in v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            eprintln!("gate: WARNING: {w}");
+        }
     } else if let Some(n) = v["note"].as_str() {
         println!("  {n}");
     } else {

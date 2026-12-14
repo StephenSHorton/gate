@@ -555,10 +555,11 @@ impl Late {
 }
 
 /// Why no Studio was started: gate couldn't start it muted, and never starts one with sound unasked.
-fn cant_mute(e: &str) -> String {
+fn cant_mute(root: &Path, e: &str) -> String {
     format!(
         "gate can't start this hidden Studio muted, so it started none (its game could play into the person's speakers): gate's own Studio folder couldn't be made: {e}. \
-         Nothing is remembered: start it again once that is fixed (gate doctor says more). Only if the person asks to hear it: --sound"
+         Nothing is remembered: start it again once that is fixed. {} holds only what gate made (links to Studio's files), so with no copy running it can be moved away: the next start makes it anew. Only if the person asks to hear it: --sound",
+        root.display()
     )
 }
 
@@ -1038,7 +1039,7 @@ impl Studios {
         let Some(root) = &self.cfg.studio_root else {
             return Ok((normal, Sound::NotMuted(no_mute_here(&self.cfg)), None));
         };
-        let r = crate::studio_dir::prepare(&normal, root).map_err(|e| cant_mute(&e))?;
+        let r = crate::studio_dir::prepare(&normal, root).map_err(|e| cant_mute(root, &e))?;
         Ok((r.exe, Sound::Pending, Some(r.dir)))
     }
 
@@ -1387,6 +1388,7 @@ impl Studios {
                     v["up"] = json!(true);
                     v["pid"] = up["pid"].clone();
                     v["state"] = up["state"].clone();
+                    v["warnings"] = up["warnings"].clone();
                 }
                 (_, e) => {
                     v["note"] = json!(format!(
@@ -1953,7 +1955,10 @@ impl Studios {
         let didnt = format!("boot timeout: the Gate plugin in the copy didn't connect within {secs} s");
         let tail = format!("Usually a dialog is waiting {HIDDEN}, Studio isn't signed in, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission: gate doctor checks what it can");
         // what nobody should read as "start it with sound then"
-        let muted = if l.muted { ". gate never starts it with sound by itself" } else { "" };
+        let muted = match self.cfg.studio_root.as_deref().filter(|_| l.muted) {
+            Some(root) => format!(". gate never starts it with sound by itself (its own Studio folder in {} is made again when it doesn't match Studio's; if no copy starts though Studio opens fine by hand, move that folder away with no copy running and start one again)", root.display()),
+            None => String::new(),
+        };
         let from = if l.muted { ", from gate's own Studio folder, muted" } else { "" };
         let mut why = match (&l.refused, l.too_slow) {
             (Some(r), _) => format!("boot timeout: the Gate plugin in the copy connected within {secs} s but gate serve refused it, so gate killed its Studio: {r}"),

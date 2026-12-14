@@ -1739,6 +1739,7 @@ fn copy_refresh_rebuilds_from_a_newer_base_and_restarts_for_the_first_push() {
     assert_eq!(code, 200, "{v}");
     assert_eq!((v["changed"].as_bool(), v["stopped"].as_bool(), v["restarted"].as_bool()), (Some(true), Some(true), Some(true)), "{v}");
     assert_eq!((v["previousBase"]["version"].as_u64(), v["base"]["version"].as_u64()), (Some(7), Some(8)), "{v}");
+    assert!(v["warnings"][0].as_str().unwrap().contains("can be heard on this computer"), "a stand-in Studio has no mute, and the restart says so: {v}");
     let second_pid = v["pid"].as_u64().unwrap();
     assert_ne!(second_pid, first_pid, "{v}");
     assert!(first.exited_within(Duration::from_secs(10).mul_f64(scale())), "the old Studio still runs");
@@ -2177,7 +2178,7 @@ fn a_start_that_cant_be_muted_fails_and_only_sound_asked_for_is_heard() {
     let (code, v) = st.up("a");
     assert_eq!(code, 500, "{v}");
     let e = v["error"].as_str().unwrap();
-    assert!(e.contains("can't start this hidden Studio muted, so it started none") && e.contains("studio-win") && e.contains("--sound"), "{e}");
+    assert!(e.contains("can't start this hidden Studio muted, so it started none") && e.contains("studio-win") && e.contains("moved away") && e.contains("--sound"), "{e}");
     assert_eq!((&state_of(&st, "a")["state"], &st.list().1["audible"]), (&json!("down"), &json!([])));
 
     let (code, v) = st.up_with("loud", true, false);

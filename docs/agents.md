@@ -357,7 +357,7 @@ Serve also keeps an event log for the Gate panel in Studio: `GET /gate/events?si
 ```
 
 - `changed: false`: the copy already has the newest save (the shared place hasn't autosaved since): nothing was stopped or rewritten. Run it again after the next autosave (about every 4 minutes).
-- `stopped`/`restarted`: serve held the copy's Studio, stopped it and started it again on the new file (a new `pid`; pick the new Studio MCP row). `restarted: false` with `stopped: true` comes with a `note` (no room to start it again): `gate studio up <id> --wait`.
+- `stopped`/`restarted`: serve held the copy's Studio, stopped it and started it again on the new file (a new `pid`; pick the new Studio MCP row); `warnings` then says when it can be heard (a `--sound` copy stays one), else `[]`. `restarted: false` with `stopped: true` comes with a `note` (no room to start it again): `gate studio up <id> --wait`.
 - `serve: false`: no gate serve answered, so the file was rewritten by the CLI (no Studio of gate's ran).
 
 ### `gate copy refresh --paths --json`
