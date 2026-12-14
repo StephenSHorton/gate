@@ -9,7 +9,7 @@
 //!   folder and never mutes it;
 //!   409 `signedOut: true` while Studio is known to be signed out (see below; `force: true` tries
 //!   anyway), 404 no such copy, 409 another Studio holds the file, 409 `retry: true` no slot or RAM,
-//!   with `waitingFor` (`slot`, `memory`, `serve`, or on a Mac `sign-in`) and `room` (`runner::Room`: free RAM, the
+//!   with `waitingFor` (`slot`, `memory`, `serve`, `install`: Studio's folder changed in the last minute, `stop`: the copy's Studio is being stopped, or on a Mac `sign-in`) and `room` (`runner::Room`: free RAM, the
 //!   measured per-Studio size, what held Studios will still grow into) (`gate studio up --wait`
 //!   retries), 500 the launch failed.
 //! - `POST /gate/studio/down {id}` -> `{id, stopped}` (stopped false: it wasn't running). Serve
@@ -1287,7 +1287,7 @@ impl Studios {
             return;
         }
         let name = r.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        for p in crate::studio_dir::prune(root, &r.dir, &runner::image_paths_named(&name)) {
+        for p in crate::studio_dir::prune(root, &r.dir, || runner::image_paths_named(&name)) {
             match &p.kept {
                 None => self.events.info(format!("removed gate's old Studio folder {}", p.dir.display())),
                 Some(why) if r.made => eprintln!("gate: kept the old Studio folder {}: {why}", p.dir.display()),
@@ -1335,10 +1335,7 @@ impl Studios {
                 *why = Some("Studio's log says it didn't find its files there".into());
             }
             let Some(why) = why else { continue };
-            let Ok(exe) = self.studio_exe() else { continue };
-            let made = crate::studio_dir::renew(&exe, root, dir, why, self.cfg.studio_quiet);
-            // (for the retry, should it be refused)
-            *self.own_err.lock().unwrap_or_else(|e| e.into_inner()) = made.as_ref().err().map(|e| (exe, e.clone()));
+            let made = self.studio_exe().and_then(|exe| crate::studio_dir::renew(&exe, root, dir, why, self.cfg.studio_quiet));
             match made {
                 Ok(r) => self.events.warn(format!("gate's own Studio folder {} was broken ({why}); {} {}", dir.display(), if r.made { "made a new one," } else { "using" }, r.dir.display())),
                 // `ready_own_folder` tries again before a retry, which says why it can't start
@@ -1465,6 +1462,7 @@ impl Studios {
         }
         let (exe, sound, own_dir) = match self.pick_exe(&start) {
             Ok(x) => x,
+            Err(e) if crate::studio_dir::settling(&e) => return (409, json!({"error": e, "retry": true, "waitingFor": "install"})),
             Err(e) => return err(500, e),
         };
         let mut opts = LaunchOptions::new(exe, runner::interactive_args(&entry.file));

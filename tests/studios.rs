@@ -2342,7 +2342,7 @@ fn a_boot_retry_never_makes_gates_studio_folder_under_the_lock() {
     assert!(!root.join("version-test").join("added.dll").exists() && !root.join("version-test.2").exists(), "nothing was made");
     // the next start says the same, at once
     let (code, v) = st.up("late");
-    assert_eq!(code, 500, "{v}");
+    assert_eq!((code, &v["retry"], &v["waitingFor"]), (409, &json!(true), &json!("install")), "{v}");
     assert!(v["error"].as_str().unwrap().contains("may still be installing Studio"), "{v}");
     st.stop_all();
     drop(st);
