@@ -383,6 +383,14 @@ struct Made {
     quiet: Quiet,
 }
 
+/// In the Err of a folder that isn't made only because Studio's own changed lately.
+const SETTLING: &str = "Roblox may still be installing Studio";
+
+/// Whether this Err of [`prepare`] goes away by itself within [`QUIET`].
+pub fn settling(e: &str) -> bool {
+    e.contains(SETTLING)
+}
+
 /// The quiet time ([`QUIET`]) a Studio folder must have had before gate makes its own.
 #[derive(Debug, Default, Clone, Copy)]
 struct Quiet(Duration);
@@ -400,8 +408,10 @@ impl Quiet {
         let changed = std::fs::symlink_metadata(path).and_then(|m| m.modified()).map_err(|e| format!("read {}: {e}", path.display()))?;
         match SystemTime::now().duration_since(changed) {
             Ok(age) if age >= self.0 => Ok(()),
+            // dated well after now (a clock that was wrong): no sign of an install
+            Err(ahead) if ahead.duration() >= self.0 => Ok(()),
             age => Err(format!(
-                "{} changed {} s ago (Roblox may still be installing Studio); gate makes its own folder once Studio's has been left alone for {} s",
+                "{} changed {} s ago ({SETTLING}); gate makes its own folder once Studio's has been left alone for {} s",
                 path.display(),
                 age.map(|a| a.as_secs()).unwrap_or(0),
                 self.0.as_secs()
@@ -610,8 +620,14 @@ fn clear(path: &Path, rel: &str, made: &Made, left: &mut Vec<String>) {
 /// `running`: the program path of every Studio process running now; Err (one couldn't be read)
 /// keeps every folder. Leftovers of a start that failed (`.new-*` of this process or a dead
 /// one) go the same way.
-pub fn prune(root: &Path, keep: &Path, running: &Result<Vec<PathBuf>, String>) -> Vec<Pruned> {
+pub fn prune(root: &Path, keep: &Path, running: impl FnOnce() -> Result<Vec<PathBuf>, String>) -> Vec<Pruned> {
     let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    // Put out of use since the caller found it ([`renew`]): the one to keep is another now.
+    if notes_of(keep).is_some_and(|n| n.broken.is_some()) {
+        return vec![];
+    }
+    // Asked under `BUSY`: a Studio started from a folder made while this waited is seen.
+    let running = &running();
     let Ok(entries) = std::fs::read_dir(root) else { return vec![] };
     let mut out = vec![];
     for e in entries.flatten() {
@@ -1008,12 +1024,12 @@ mod tests {
         let b = prepare(&studio(&t, "version-b"), &root).unwrap();
         let c = prepare(&studio(&t, "version-c"), &root).unwrap();
         // can't read every Studio: nothing goes
-        let none = prune(&root, &c.dir, &Err("access denied".into()));
+        let none = prune(&root, &c.dir, || Err("access denied".into()));
         assert!(none.iter().all(|p| !p.removed), "{none:?}");
         assert!(a.dir.exists() && b.dir.exists());
         // a Studio runs from b: only a goes (never c, the one to keep)
         let running = Ok(vec![PathBuf::from(b.exe.to_string_lossy().to_uppercase())]);
-        let out = prune(&root, &c.dir, &running);
+        let out = prune(&root, &c.dir, || running.clone());
         assert!(!a.dir.exists());
         assert!(b.dir.exists() && c.dir.exists());
         assert_eq!(out.iter().filter(|p| p.removed).count(), 1, "{out:?}");
@@ -1034,12 +1050,12 @@ mod tests {
         let b = prepare(&studio(&t, "version-b"), &root).unwrap();
         // the program path as Windows reports it: through the real folder
         let running = Ok(vec![a.exe.clone()]);
-        let out = prune(&root, &b.dir, &running);
+        let out = prune(&root, &b.dir, || running.clone());
         assert!(out.iter().all(|p| !p.removed), "{out:?}");
         assert!(a.exe.is_file() && a.dir.join("content").join("sounds").join("a.ogg").is_file());
         assert!(a.dir.join("content").is_dir(), "the folder under a running Studio stays");
         // and once nothing runs from it, it goes
-        let out = prune(&root, &b.dir, &Ok(vec![]));
+        let out = prune(&root, &b.dir, || Ok(vec![]));
         assert_eq!(out.iter().filter(|p| p.removed).count(), 1, "{out:?}");
         assert!(!a.dir.exists());
         std::fs::remove_dir(&link).unwrap();
@@ -1069,7 +1085,7 @@ mod tests {
         std::fs::copy(r"C:\Windows\System32\PING.EXE", moved.join(&name)).unwrap();
         let beside = prepare(&moved.join(&name), &root);
         let running = crate::runner::image_paths_named(&name);
-        let kept = beside.as_ref().map(|b| prune(&root, &b.dir, &running));
+        let kept = beside.as_ref().map(|b| prune(&root, &b.dir, || running.clone()));
         let _ = child.kill();
         let _ = child.wait();
         let beside = beside.clone().unwrap();
@@ -1077,7 +1093,7 @@ mod tests {
         assert!(r.exe.is_file() && r.dir.join("content").is_dir(), "nothing was taken away");
         assert!(beside.made && beside.dir == root.join("version-busy.2"), "{beside:?}");
         // with the program gone the old one goes, and the new one stays in use
-        assert!(prune(&root, &beside.dir, &Ok(vec![]))[0].removed);
+        assert!(prune(&root, &beside.dir, || Ok(vec![]))[0].removed);
         let again = prepare(&moved.join(&name), &root).unwrap();
         assert!(!again.made && again.dir == beside.dir);
         let _ = std::fs::remove_dir_all(&t);
@@ -1211,7 +1227,7 @@ mod tests {
         let busy = root.join(format!(".new-version-xyz-{}", live.id()));
         std::fs::create_dir_all(&busy).unwrap();
         std::fs::write(busy.join("f"), b"f").unwrap();
-        let out = prune(&root, &keep.dir, &Ok(vec![]));
+        let out = prune(&root, &keep.dir, || Ok(vec![]));
         let _ = live.kill();
         let _ = live.wait();
         assert!(!left.exists(), "{out:?}");

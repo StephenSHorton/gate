@@ -2215,9 +2215,10 @@ fn a_slow_boot_on_a_busy_pc_gets_more_time_up_to_a_hard_limit() {
         c.log_dir = Some(dot.join("logs"));
     });
     // a: the CPU is full
-    let began = Instant::now();
     let (code, v) = st.up("a");
     assert_eq!(code, 200, "{v}");
+    // after the start: making the folder counts for nothing
+    let began = Instant::now();
     let pid = v["pid"].clone();
     std::thread::sleep(Duration::from_millis(700));
     st.tick();
@@ -2341,10 +2342,34 @@ fn a_boot_retry_never_makes_gates_studio_folder_under_the_lock() {
     assert!(!root.join("version-test").join("added.dll").exists() && !root.join("version-test.2").exists(), "nothing was made");
     // the next start says the same, at once
     let (code, v) = st.up("late");
-    assert_eq!(code, 500, "{v}");
+    assert_eq!((code, &v["retry"], &v["waitingFor"]), (409, &json!(true), &json!("install")), "{v}");
     assert!(v["error"].as_str().unwrap().contains("may still be installing Studio"), "{v}");
     st.stop_all();
     drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// A copy taken over while it boots, from a serve that had no Studio folder of gate's own: its
+/// retry gets one, made before the lock, and is muted.
+#[cfg(windows)]
+#[test]
+fn an_adopted_copy_that_hangs_at_boot_is_retried_muted() {
+    let home = tmp("own-adopt").join(".gate");
+    let (old, exe) = muted_serve(&home, &["a"], |c| c.studio_root = None);
+    let (new, _) = muted_serve(&home, &[], |_| ());
+    let root = gate::studio_dir::root(&home);
+    let (code, v) = old.up("a");
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(runs_in(pid_of(&v)), exe.parent().unwrap());
+    old.hand_over().unwrap();
+    let out = new.adopt_handover();
+    assert_eq!(out[0]["adopted"], true, "{out:?}");
+    assert!(!root.exists(), "no folder of gate's yet");
+    let s = time_out(&new, "a");
+    assert_eq!((&s["state"], &s["sound"]), (&json!("booting"), &json!("pending")), "{s}");
+    assert_eq!(runs_in(pid_of(&s)), root.join("version-test"));
+    new.stop_all();
+    drop((old, new));
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
