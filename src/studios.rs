@@ -4,10 +4,11 @@
 //! starts. Design: docs/design/place-copies.md section 3.
 //!
 //! Endpoints (CLI):
-//! - `POST /gate/studio/up {id, sound?}` -> `{id, pid, studioName, state, file, alreadyUp, bootMs, note,
+//! - `POST /gate/studio/up {id, sound?, force?}` -> `{id, pid, studioName, state, file, alreadyUp, bootMs, note,
 //!   sound, soundNote}`; `sound: true` (`gate studio up --sound`) starts it from Studio's normal
 //!   folder and never mutes it;
-//!   404 no such copy, 409 another Studio holds the file, 409 `retry: true` no slot or RAM,
+//!   409 `signedOut: true` while Studio is known to be signed out (see below; `force: true` tries
+//!   anyway), 404 no such copy, 409 another Studio holds the file, 409 `retry: true` no slot or RAM,
 //!   with `waitingFor` (`slot`, `memory`, `serve`, or on a Mac `sign-in`) and `room` (`runner::Room`: free RAM, the
 //!   measured per-Studio size, what held Studios will still grow into) (`gate studio up --wait`
 //!   retries), 500 the launch failed.
@@ -45,6 +46,13 @@
 //! copy whose plugin went quiet for `stuckAfterSecs` (30)
 //! while Studio lives is `stuck` until the plugin is heard again.
 //!
+//! Signed out: each pass reads every booting Studio's own log (`studio_log::own`). One that shows
+//! the sign-in page is stopped, with no retry, and serve remembers it ([`SignedOut`]): it starts no
+//! Studio, and says why at once ([`SIGNED_OUT`]), until a Studio log shows a later sign-in, a
+//! copy started later connects, or `sign_in_probe` has gone by since the last try (then the next
+//! `up` may try once). Only in memory: a new serve finds out at its first boot. On a Mac such a
+//! boot is stopped too (`gate_mac::sign_in`), without the memory.
+//!
 //! Handover (design "Serve without restarts"): `gate serve stop --handover` calls
 //! [`Studios::hand_over`], which leaves every copy's job handle inside its own Studio
 //! (`runner::StudioJob::hand_off`) and writes `~/.gate/handover.json`; the next serve calls
@@ -70,6 +78,7 @@ use crate::mute::{Mixer, Sound};
 use crate::recovery::Cleared;
 use crate::runner::{self, Budget, Handoff, LaunchOptions, Measured, Orphan, Room, Running, Stop, StudioJob};
 use crate::settings_guard::SettingsGuard;
+use crate::studio_log::{self, SignIn};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -90,6 +99,13 @@ pub const STUDIO_LOGS_ENV: &str = "GATE_STUDIO_LOGS";
 /// Env var naming the folder of the person's Studio settings files the guard keeps (default
 /// `%LOCALAPPDATA%\Roblox`). Tests that start serve set it to a temporary folder.
 pub const ROBLOX_DIR_ENV: &str = "GATE_ROBLOX_DIR";
+
+/// What gate says wherever a Studio didn't start because nobody is signed in to Studio.
+pub const SIGNED_OUT: &str = if cfg!(target_os = "macos") {
+    "Studio is signed out: sign in to Roblox Studio on this Mac"
+} else {
+    "Studio is signed out: sign in to Roblox Studio on this PC"
+};
 
 /// Lines of Studio's log a boot timeout reports.
 const LOG_TAIL_LINES: usize = 15;
@@ -125,7 +141,10 @@ pub struct Config {
     pub stuck_after: Duration,
     /// How often serve runs [`Studios::tick`].
     pub watchdog_every: Duration,
-    /// Studio's log folder, for the boot-timeout report. None = [`default_logs`].
+    /// While Studio is known to be signed out, how long after the last try the next `up` may try
+    /// again without a sign-in seen in a log.
+    pub sign_in_probe: Duration,
+    /// Studio's log folder, for the sign-in and the boot-timeout report. None = [`default_logs`].
     pub log_dir: Option<PathBuf>,
     /// Folder of the person's Studio settings files (`%LOCALAPPDATA%\Roblox`) that
     /// `settings_guard` keeps copies from changing. None: the guard is off (`Config::new`, so
@@ -155,6 +174,7 @@ impl Config {
             boot_timeout: Duration::from_secs(45),
             stuck_after: Duration::from_secs(30),
             watchdog_every: WATCHDOG_EVERY,
+            sign_in_probe: Duration::from_secs(300),
             log_dir: None,
             roblox_dir: None,
             studio_root: None,
@@ -290,32 +310,6 @@ pub fn studio_logs_dir() -> Option<PathBuf> {
     std::env::var_os(STUDIO_LOGS_ENV).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| default_logs(cfg!(target_os = "macos"), |k| std::env::var_os(k)))
 }
 
-/// The last `n` non-blank lines of the newest `*.log` in `dir` written since `since` (Studio
-/// writes one log per start). The Roblox player logs there too (`..._Player_...`): not its. None when there is none. With several Studios starting at once
-/// the newest log may be another one's; the report says which file it read.
-pub fn newest_log_tail(dir: &Path, since: SystemTime, n: usize) -> Option<(PathBuf, Vec<String>)> {
-    use std::io::{Read, Seek, SeekFrom};
-    let since = since.checked_sub(Duration::from_secs(2)).unwrap_or(since);
-    let newest = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("log")))
-        .filter(|e| !e.file_name().to_string_lossy().contains("_Player_"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .filter(|(m, _)| *m >= since)
-        .max_by_key(|(m, _)| *m)?
-        .1;
-    let mut f = std::fs::File::open(&newest).ok()?;
-    let len = f.metadata().ok()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(64 * 1024))).ok()?;
-    let mut buf = vec![];
-    f.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let lines: Vec<String> = text.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect();
-    let tail = lines[lines.len().saturating_sub(n)..].to_vec();
-    Some((newest, tail))
-}
-
 /// `lastActivity` for a `POST /gate/activity` (the plugin in Play's server DataModel).
 pub const PLAY_FROM_TEST_SERVER: &str = "play (test server)";
 
@@ -374,6 +368,24 @@ struct Held {
     own_fallback: Option<String>,
     /// Started from gate's own Studio folder by this serve.
     from_own: bool,
+    /// While it boots: its own log, once found, and what that said of its sign-in at the last pass.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    log: Option<PathBuf>,
+    sign_in: SignIn,
+}
+
+/// A hidden Studio stopped at the sign-in page, and no sign-in seen since.
+struct SignedOut {
+    /// When the latest Studio that was stopped so had started: only a later sign-in counts (it may
+    /// have come while that Studio booted, too late for it).
+    since: SystemTime,
+    /// When serve first noticed (ISO), and at which copy.
+    at: String,
+    copy: String,
+    /// The last such stop, or the last try since ([`Config::sign_in_probe`]).
+    tried: Instant,
+    /// Looks for that sign-in in Studio's logs.
+    watch: studio_log::Watch,
 }
 
 /// `~/.gate/handover.json`: what a serve stopping with `--handover` left running for the next.
@@ -439,6 +451,8 @@ struct Inner {
     /// Twice in a row ([`OWN_MISSES`]): that Studio and why. Later starts of that Studio go the
     /// normal way, unmuted, until a serve restart.
     own_broken: Option<(PathBuf, String)>,
+    /// Set while Studio is known to be signed out: no Studio starts ([`Studios::signed_out`]).
+    signed_out: Option<SignedOut>,
 }
 
 /// Copies whose two muted starts from gate's own Studio folder both timed out and that then
@@ -615,6 +629,7 @@ impl Studios {
             stopping: false,
             own_misses: None,
             own_broken: None,
+            signed_out: None,
             guard: SettingsGuard::new(cfg.roblox_dir.clone()),
         };
         Studios { copies, cfg, inner: Mutex::new(inner), events: Default::default() }
@@ -792,6 +807,8 @@ impl Studios {
                 },
                 own_fallback: None,
                 from_own: false,
+                log: None,
+                sign_in: SignIn::Unknown,
             };
             inner.seq = inner.seq.max(c.seq);
             let _ = self.copies.set_state(&id, state, Some(c.job.pid));
@@ -821,11 +838,12 @@ impl Studios {
 
     /// Starts copy `id`'s hidden Studio, muted, or reports the one already running.
     pub fn up(&self, id: &str) -> Reply {
-        self.up_with(id, false)
+        self.up_with(id, false, false)
     }
 
-    /// [`Studios::up`]; `hear` (`--sound`): from Studio's normal folder, never muted.
-    pub fn up_with(&self, id: &str, hear: bool) -> Reply {
+    /// [`Studios::up`]; `hear` (`--sound`): from Studio's normal folder, never muted. `force`: even
+    /// while Studio is known to be signed out.
+    pub fn up_with(&self, id: &str, hear: bool, force: bool) -> Reply {
         // Made before the lock: the first start of a Studio version links its folder.
         if !hear {
             self.ready_own_folder();
@@ -838,12 +856,15 @@ impl Studios {
         let mut inner = self.inner();
         self.reap(&mut inner);
         if let Some(h) = inner.held.get(id) {
-            let mut v = up_reply(&entry, h, true);
+            let mut v = self.up_reply(&entry, h, true);
             if h.hear != hear {
                 let (now, other) = if h.hear { ("with sound (--sound)", "muted: gate studio down {id}, then gate studio up {id}") } else { ("muted", "with sound: gate studio down {id}, then gate studio up {id} --sound") };
                 v["note"] = json!(format!("copy {id}'s Studio already runs {now}; it was left as it is. To start it {}", other.replace("{id}", id)));
             }
             return (200, v);
+        }
+        if let Some(no) = self.refuse_signed_out(&mut inner, force) {
+            return no;
         }
         if let Some(no) = cant_hide(&inner) {
             return no;
@@ -914,6 +935,23 @@ impl Studios {
         self.launch(&mut inner, &entry, None, Start { hear, normal: None, no: 1, muted_before: 0 })
     }
 
+    fn up_reply(&self, c: &CopyEntry, h: &Held, already: bool) -> Value {
+        json!({
+            "id": c.id, "pid": h.job.pid(), "studioName": c.studio_name(), "state": h.state.as_str(),
+            "file": crate::copies::display_path(&c.file), "alreadyUp": already, "bootMs": h.boot_ms,
+            "desktop": h.job.desktop(), "project": c.project.as_deref().map(crate::copies::display_path),
+            "note": state_note(h), "sound": h.sound.as_str(), "soundNote": h.sound.note(), "signIn": self.sign_in_word(h),
+        })
+    }
+
+    /// How a held Studio's sign-in goes: `checking` while it boots and its log says nothing yet,
+    /// `signedIn` from then on; None where no log is read for it (a stand-in Studio, a Mac).
+    fn sign_in_word(&self, h: &Held) -> Option<&'static str> {
+        let reads = !cfg!(target_os = "macos") && (self.cfg.exe.is_none() || self.cfg.log_dir.is_some());
+        let done = h.state != CopyState::Booting || h.sign_in == SignIn::Yes;
+        reads.then_some(if done { "signedIn" } else { "checking" })
+    }
+
     /// Makes gate's own Studio folder for the Studio to start, when it isn't there yet, and
     /// prunes older version folders no Studio runs from. Errors are left to the launch, which
     /// tries again and says why it starts unmuted.
@@ -975,20 +1013,92 @@ impl Studios {
         None
     }
 
-    /// macOS: stops the booting Studios that show the login dialog, which a retry would meet too.
+    /// Stops the booting Studios that show the sign-in page, which a retry would meet too. Each is
+    /// judged by its own log: others may be booting, and a slow one isn't signed out.
+    #[cfg(not(target_os = "macos"))]
     fn stop_signed_out(&self, inner: &mut Inner) {
-        #[cfg(target_os = "macos")]
-        {
-            let out = |h: &Held| h.state == CopyState::Booting && gate_mac::sign_in::at_login(h.job.pid());
-            let ids: Vec<String> = inner.held.iter().filter(|(_, h)| out(h)).map(|(id, _)| id.clone()).collect();
-            for id in ids {
-                let why = "Studio is signed out of Roblox, so gate stopped the copy's hidden Studio. Ask the person to open Roblox Studio themselves and sign in; then start the copy again";
-                eprintln!("gate: copy {id}: {why}");
-                self.stop(inner, &id, Some(why));
+        let booting = |h: &&mut Held| h.state == CopyState::Booting;
+        let dir = if inner.held.values_mut().any(|h| booting(&h)) { self.cfg.logs() } else { None };
+        let Some(dir) = dir else { return };
+        let mut out = vec![];
+        for (id, h) in inner.held.iter_mut().filter(|(_, h)| booting(h)) {
+            if h.log.is_none() {
+                h.log = studio_log::own(&dir, &self.copies.file(id), h.started_at);
+            }
+            let Some(text) = h.log.as_deref().and_then(studio_log::read) else { continue };
+            h.sign_in = studio_log::sign_in_of(&text);
+            if h.sign_in == SignIn::SignedOut {
+                out.push((id.clone(), h.started_at));
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = inner;
+        for (id, started) in out {
+            let why = format!("{SIGNED_OUT}. gate stopped this hidden Studio at the sign-in page and doesn't start it again by itself");
+            eprintln!("gate: {}: {why}", noun(&id));
+            self.stop(inner, &id, Some(&why));
+            let now = Instant::now();
+            match &mut inner.signed_out {
+                Some(s) => {
+                    s.since = s.since.max(started);
+                    s.tried = now;
+                }
+                None => inner.signed_out = Some(SignedOut { since: started, at: crate::auth::iso(crate::auth::now()), copy: id, tried: now, watch: Default::default() }),
+            }
+        }
+    }
+
+    /// macOS: stops the booting Studios that show the login dialog, which a retry would meet too.
+    #[cfg(target_os = "macos")]
+    fn stop_signed_out(&self, inner: &mut Inner) {
+        let out = |h: &Held| h.state == CopyState::Booting && gate_mac::sign_in::at_login(h.job.pid());
+        let ids: Vec<String> = inner.held.iter().filter(|(_, h)| out(h)).map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            let why = "Studio is signed out of Roblox, so gate stopped the copy's hidden Studio. Ask the person to open Roblox Studio themselves and sign in; then start the copy again";
+            eprintln!("gate: copy {id}: {why}");
+            self.stop(inner, &id, Some(why));
+        }
+    }
+
+    /// Forgets that Studio is signed out once some Studio's log shows a later sign-in.
+    fn note_sign_in(&self, inner: &mut Inner) {
+        let Some(s) = &mut inner.signed_out else { return };
+        if self.cfg.logs().is_some_and(|dir| s.watch.signed_in_since(&dir, s.since)) {
+            self.signed_in_again(inner);
+        }
+    }
+
+    fn signed_in_again(&self, inner: &mut Inner) {
+        if inner.signed_out.take().is_some() {
+            // nobody should read that Studio "is" signed out any more
+            for why in inner.last_kill.values_mut().filter(|w| w.starts_with(SIGNED_OUT)) {
+                *why = format!("Studio was signed out when this Studio started. It is signed in now: start it again. (gate said then: {})", why.replacen(SIGNED_OUT, "signed out", 1));
+            }
+            self.events.info("Studio is signed in again: hidden Studios may start");
+        }
+    }
+
+    /// The refusal to start a Studio while Studio is known to be signed out. None: it may start
+    /// (signed in since, `force`, or the last try is `sign_in_probe` ago).
+    fn refuse_signed_out(&self, inner: &mut Inner, force: bool) -> Option<Reply> {
+        self.note_sign_in(inner);
+        let s = inner.signed_out.as_ref()?;
+        let left = self.cfg.sign_in_probe.saturating_sub(s.tried.elapsed());
+        (!force && !left.is_zero()).then(|| (409, json!({"error": self.signed_out_words(s), "signedOut": true})))
+    }
+
+    fn signed_out_words(&self, s: &SignedOut) -> String {
+        let left = self.cfg.sign_in_probe.saturating_sub(s.tried.elapsed()).as_secs();
+        let next = if left == 0 { "the next start may try once".to_string() } else { format!("without one the next try is allowed in {left} s") };
+        format!(
+            "{SIGNED_OUT}. {}'s hidden Studio stopped at the sign-in page, so gate starts no Studio until a Studio log shows a sign-in (gate sees it by itself; {next}; --force tries now)",
+            noun(&s.copy)
+        )
+    }
+
+    /// Why copy `id` has no Studio, when that is because Studio is signed out (as of the last
+    /// watchdog pass): for what needs one, instead of "start it".
+    pub fn signed_out(&self, id: &str) -> Option<String> {
+        let inner = self.inner();
+        inner.signed_out.as_ref().filter(|_| !inner.held.contains_key(id)).map(|s| self.signed_out_words(s))
     }
 
     /// Starts a hidden Studio on `entry` and holds it (`up` checked the slot and RAM first; a
@@ -1022,6 +1132,9 @@ impl Studios {
         };
         inner.seq += 1;
         let now = Instant::now();
+        if let Some(s) = &mut inner.signed_out {
+            s.tried = now; // one try at a time
+        }
         let h = Held {
             job,
             seq: inner.seq,
@@ -1048,6 +1161,8 @@ impl Studios {
             sound,
             own_fallback: start.normal.filter(|_| !start.hear),
             from_own: mute,
+            log: None,
+            sign_in: SignIn::Unknown,
         };
         if let Err(e) = self.copies.set_state(id, CopyState::Booting, Some(h.job.pid())) {
             eprintln!("gate: copy {id}: couldn't record its state: {e}");
@@ -1066,7 +1181,7 @@ impl Studios {
             (n, false) => format!(" again (boot retry, start {n}, from Studio's normal folder, not muted)"),
         };
         self.events.info(format!("{}: Studio starting{again}", noun(id)));
-        let reply = up_reply(entry, &h, false);
+        let reply = self.up_reply(entry, &h, false);
         inner.held.insert(id.to_string(), h);
         (200, reply)
     }
@@ -1160,6 +1275,12 @@ impl Studios {
             if let Some((code, mut no)) = cant_start(&inner, id) {
                 no["error"] = json!(format!("{}. Nothing was changed: copy {id}'s Studio keeps running on the old file", no["error"].as_str().unwrap_or("?")));
                 return (code, no);
+            }
+            // (not even as the spaced try: that would end a Studio that works)
+            self.note_sign_in(&mut inner);
+            if let Some(s) = &inner.signed_out {
+                let e = format!("{}. Nothing was changed: copy {id}'s Studio keeps running on the old file", self.signed_out_words(s));
+                return (409, json!({"error": e, "signedOut": true}));
             }
             if let Err(e) = self.studio_exe() {
                 return err(500, format!("{e}. Nothing was changed: copy {id}'s Studio keeps running on the old file"));
@@ -1332,6 +1453,7 @@ impl Studios {
         h.seen = Some(Instant::now());
         h.boot_ms.get_or_insert(h.started.elapsed().as_millis() as u64);
         let pid = h.job.pid();
+        let started_at = h.started_at;
         // Booted from the normal folder (the third start) after both muted starts from gate's
         // own didn't. Twice in a row (no boot from gate's folder between): that folder doesn't
         // work for this Studio version, so later starts of it go the normal way too (unmuted,
@@ -1353,6 +1475,10 @@ impl Studios {
             }
         } else if from_own {
             inner.own_misses = None;
+        }
+        // Its place opens only once Studio is signed in.
+        if inner.signed_out.as_ref().is_some_and(|s| started_at > s.since) {
+            self.signed_in_again(&mut inner);
         }
         let _ = self.copies.set_state(id, CopyState::Up, Some(pid));
         true
@@ -1556,6 +1682,7 @@ impl Studios {
                 eprintln!("gate: Studio setting file {} changed outside any copy's exit: kept", d["file"].as_str().unwrap_or("?"));
             }
             self.stop_signed_out(&mut inner);
+            self.note_sign_in(&mut inner);
             // Boot timeout: Studio started but the plugin never began. Killed, and started once
             // more (the first start of a newly updated Studio can spend longer than the timeout
             // loading plugins; the retry then boots in seconds), in the same lock hold, so
@@ -1565,7 +1692,7 @@ impl Studios {
             // unmuted and saying so. `--sound` copies and copies already started from the normal
             // folder get the one retry. Not after a refused `begin` (a retry meets the same
             // refusal). (no: which start; muted: how many of them were from gate's own folder;
-            // hear: `--sound`; own: this one was)
+            // hear: `--sound`; own: this one was) Nor while Studio is known to be signed out.
             type Late = (String, SystemTime, Option<String>, Option<SystemTime>, (u8, u8), (bool, bool));
             let late: Vec<Late> = inner
                 .held
@@ -1579,6 +1706,7 @@ impl Studios {
                 // the next start, if any: its number and whether it goes to the normal folder
                 let next = match (refused.is_some(), no) {
                     (true, _) => None,
+                    _ if inner.signed_out.is_some() => None,
                     (false, 1) => Some((2u8, false)),
                     (false, 2) if muted == 2 => Some((3, true)),
                     _ => None,
@@ -1586,7 +1714,10 @@ impl Studios {
                 if next.is_some() && self.signing_in().is_some() {
                     continue; // the retry is a start too: at a later pass
                 }
-                let why = self.boot_timeout_message(first, refused.as_deref(), no, own, next.is_some());
+                let mut why = self.boot_timeout_message(&id, first, refused.as_deref(), no, own, next.is_some());
+                if let Some(s) = inner.signed_out.as_ref().filter(|_| refused.is_none()) {
+                    why = format!("{SIGNED_OUT} ({}'s hidden Studio stopped at the sign-in page), so gate doesn't start this one again. {why}", noun(&s.copy));
+                }
                 eprintln!("gate: copy {id}: {why}");
                 self.stop(&mut inner, &id, Some(&why));
                 let Some((next_no, normal)) = next else { continue };
@@ -1717,9 +1848,9 @@ impl Studios {
     }
 
     /// `since`: the first launch of this boot (a retry's message reads Studio's log from there).
-    fn boot_timeout_message(&self, since: SystemTime, refused: Option<&str>, no: u8, own: bool, more: bool) -> String {
+    fn boot_timeout_message(&self, id: &str, since: SystemTime, refused: Option<&str>, no: u8, own: bool, more: bool) -> String {
         let secs = self.cfg.boot_timeout.as_secs_f64();
-        let tail = format!("Usually Studio isn't signed in, a dialog is waiting {HIDDEN}, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission");
+        let tail = format!("Usually a dialog is waiting {HIDDEN}, Studio isn't signed in, or the Gate plugin isn't installed (gate plugin install) or lacks HTTP permission");
         let mut why = match refused {
             Some(r) => format!("boot timeout: the Gate plugin in the copy connected within {secs} s but gate serve refused it, so gate killed its Studio: {r}"),
             // a retry follows: what this start was, without the advice for a final kill
@@ -1733,8 +1864,8 @@ impl Studios {
             ),
             None => format!("boot timeout: the Gate plugin in the copy didn't connect within {secs} s, so gate killed its Studio. {tail}"),
         };
-        match self.cfg.logs().and_then(|d| newest_log_tail(&d, since, LOG_TAIL_LINES)) {
-            Some((file, lines)) => why += &format!(". Last lines of Studio's newest log ({}):\n{}", file.display(), lines.join("\n")),
+        match self.cfg.logs().and_then(|d| studio_log::tail(&d, &self.copies.file(id), since, LOG_TAIL_LINES)) {
+            Some((file, lines)) => why += &format!(". Last lines of its Studio's newest log ({}):\n{}", file.display(), lines.join("\n")),
             None => why += ". No Studio log written since the launch was found",
         }
         why
@@ -1865,6 +1996,7 @@ impl Studios {
             .map(|c| {
                 let h = inner.held.get(&c.id);
                 let mut v = live_json(c, h, inner.last_kill.get(&c.id));
+                v["signIn"] = json!(h.and_then(|h| self.sign_in_word(h)));
                 v["stale"] = json!(h.is_none() && is_stale(c, inner.live_tests.contains(&c.id)));
                 v
             })
@@ -1876,6 +2008,10 @@ impl Studios {
         }
         if let Some(w) = &inner.last_watchdog {
             v["lastWatchdog"] = w.clone();
+        }
+        if let Some(s) = &inner.signed_out {
+            let next = self.cfg.sign_in_probe.saturating_sub(s.tried.elapsed()).as_secs();
+            v["signedOut"] = json!({"message": self.signed_out_words(s), "since": s.at, "copy": s.copy, "nextTrySecs": next});
         }
         let guard = inner.guard.status();
         if !guard.is_null() {
@@ -1894,8 +2030,8 @@ impl Studios {
             ("GET", "/gate/copies") => self.list(),
             ("POST", "/gate/studio/up") => match id() {
                 Ok(id) => {
-                    let hear = serde_json::from_slice::<Value>(body).ok().is_some_and(|v| v["sound"] == true);
-                    self.up_with(&id, hear)
+                    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+                    self.up_with(&id, v["sound"] == true, v["force"] == true)
                 }
                 Err(e) => e,
             },
@@ -2102,21 +2238,12 @@ fn live_json(c: &CopyEntry, h: Option<&Held>, last_kill: Option<&String>) -> Val
     v
 }
 
-fn up_reply(c: &CopyEntry, h: &Held, already: bool) -> Value {
-    json!({
-        "id": c.id, "pid": h.job.pid(), "studioName": c.studio_name(), "state": h.state.as_str(),
-        "file": crate::copies::display_path(&c.file), "alreadyUp": already, "bootMs": h.boot_ms,
-        "desktop": h.job.desktop(), "project": c.project.as_deref().map(crate::copies::display_path),
-        "note": state_note(h), "sound": h.sound.as_str(), "soundNote": h.sound.note(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// `gate copy refresh` on a copy whose Studio couldn't start again (serve stopping for a
-    /// handover, or Studios that won't stay hidden): refused before anything is stopped or
+    /// handover, Studios that won't stay hidden, or Studio signed out): refused before anything is stopped or
     /// written, so the copy keeps its running Studio and its old file. Uses the fake Studio the
     /// examples build, on a private desktop; never Studio.
     #[cfg(windows)]
@@ -2152,6 +2279,8 @@ mod tests {
         let mut cfg = Config::new(Budget::default(), Arc::new(|| Ok(64 * 1024)));
         cfg.exe = Some(fake);
         cfg.desktop = "gate-studios-unit-test".into();
+        cfg.log_dir = Some(home.join("logs"));
+        cfg.sign_in_probe = Duration::ZERO; // due, but never on a Studio that works
         let st = Studios::new(Copies::new(&home), cfg);
         let (code, v) = st.up("c");
         assert_eq!(code, 200, "{v}");
@@ -2173,7 +2302,13 @@ mod tests {
         assert_eq!((code, &v["retry"], &v["waitingFor"]), (409, &json!(true), &json!("serve")), "{v}");
         unchanged("stopping");
         st.inner().stopping = false;
-        // with both cleared the refresh goes through
+        st.inner().signed_out = Some(SignedOut { since: SystemTime::now(), at: String::new(), copy: "x".into(), tried: Instant::now(), watch: Default::default() });
+        let (code, v) = st.refresh("c", &newer.sha256, Some(8));
+        assert_eq!((code, &v["signedOut"]), (409, &json!(true)), "{v}");
+        assert!(v["error"].as_str().unwrap().starts_with(SIGNED_OUT) && v["error"].as_str().unwrap().contains("Nothing was changed"), "{v}");
+        unchanged("signed out");
+        st.inner().signed_out = None;
+        // with all cleared the refresh goes through
         let (code, v) = st.refresh_saved("c", &newer.sha256, Some(8), Some("2026-12-01T00:00:00Z".into()));
         assert_eq!((code, v["restarted"].as_bool()), (200, Some(true)), "{v}");
         let saved = copies.get("c").unwrap().unwrap().base_saved.unwrap();
@@ -2197,7 +2332,7 @@ mod tests {
         let player = dir.join("0.749.0.7491426_20261207T162928Z_Player_2962f_last.log");
         std::fs::write(&player, "player\n").unwrap();
         std::fs::File::options().write(true).open(&player).unwrap().set_modified(start + Duration::from_secs(60)).unwrap();
-        let got = newest_log_tail(&dir, start, 1);
+        let got = studio_log::tail(&dir, Path::new("gate-a.rbxl"), start, 1);
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(got, Some((studio, vec!["show login dialog".to_string()])));
     }

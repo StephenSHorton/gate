@@ -642,6 +642,8 @@ pub struct Request {
     pub wait: bool,
     /// `gate test --sound`: the test Studio starts from Studio's normal folder, not muted.
     pub sound: bool,
+    /// `gate test --force`: start the test Studio even while Studio is known to be signed out.
+    pub force: bool,
 }
 
 impl Request {
@@ -662,6 +664,7 @@ impl Request {
             timeout: Duration::from_secs(v["timeoutSecs"].as_u64().unwrap_or(DEFAULT_TIMEOUT.as_secs()).max(1)),
             wait: v["wait"].as_bool().unwrap_or(false),
             sound: v["sound"].as_bool().unwrap_or(false),
+            force: v["force"].as_bool().unwrap_or(false),
         })
     }
 }
@@ -960,7 +963,7 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
     // 1. Studio, waiting for a slot when asked
     let slot_wait = Instant::now();
     loop {
-        let (code, v) = st.up_with(id, req.sound);
+        let (code, v) = st.up_with(id, req.sound, req.force);
         if code == 200 {
             break;
         }

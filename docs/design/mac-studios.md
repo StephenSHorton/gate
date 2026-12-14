@@ -660,7 +660,7 @@ At 15:57:38 two cards started hidden Studios in the same second (gate 1.3.1). Th
 
 - **Studio renews only as it starts**, if the token has run out. In the logs kept, the only saves were in the first 2 s, but for one when the person signed in; two Studios that ran 36 and 8 hours, overlapping, never saved again. So taking turns to start is enough; running together is safe.
 - **The rule** (`sign_in::starting`): no Studio starts while another one on the Mac, gate's or the person's, may be signing in. That is until its log says `Authenticated : YES` or shows the login dialog, at most 30 s from its start, and 5 s after it saves a token. `studio up` then answers 409 `waitingFor: "sign-in"`; the command and `gate test` wait for that without `--wait`, up to 2 minutes. A boot retry waits too.
-- **A booting Studio at the login dialog** is stopped at the next watchdog pass, saying Studio is signed out, and isn't retried.
+- **A booting Studio at the login dialog** is stopped at the next watchdog pass, saying Studio is signed out, and isn't retried. (Windows since 12-13 does the same and also remembers it, see "Signed out" in [place-copies.md](place-copies.md). Not on the Mac yet: that memory, and the newer sign-in page's `[FLog::QuickSignInUtil]` lines, which Studio 0.750 logs on the PC instead of `LoginDialog`.)
 - **Known costs:** gate can't hold back a person who opens Studio while a hidden one signs in, nor Studio's own multiplayer tests. Two gate serves with different homes can pick the same instant. A first start of a Studio slower than 30 s to sign in no longer holds up the next.
 
 ## 24. A spec that doesn't yield (12-08)

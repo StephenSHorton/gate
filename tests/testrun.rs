@@ -413,6 +413,48 @@ fn boot_timeout_and_full_budget_exit_1() {
     assert_cleaned(&r, v["id"].as_str().unwrap());
 }
 
+/// A test Studio at the sign-in page ends the run with that reason, not at its boot timeouts; the
+/// next run fails at once, and `--force` starts one all the same.
+#[test]
+#[cfg(windows)] // starts hidden Studios
+fn a_signed_out_test_studio_ends_the_run_and_the_next_fails_at_once() {
+    let home = temp_home("signedout");
+    let proj = project(&home, RUNTIME);
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let r = start(&home, |_| ());
+    // plays Studio: for each test place that boots, a log with its command line and the sign-in
+    // page (a made-up line)
+    let (base, dot, stop) = (r.base.clone(), home.join(".gate"), Arc::new(AtomicBool::new(false)));
+    let s2 = stop.clone();
+    let writer = std::thread::spawn(move || {
+        let mut seen: Vec<String> = vec![];
+        while !s2.load(Ordering::SeqCst) {
+            let list = get(&base, "/gate/copies");
+            for id in list["copies"].as_array().unwrap().iter().filter(|c| c["state"] == "booting").filter_map(|c| c["id"].as_str()) {
+                if !seen.iter().any(|s| s == id) {
+                    let file = Copies::new(&dot).file(id);
+                    let log = format!("Command line:\nX.exe {}\n\n[FLog::QuickSignInUtil] Starting awaitQuickSignIn: code=MADEUP\n", file.display());
+                    std::fs::write(logs.join(format!("1_Studio_{id}_last.log")), log).unwrap();
+                    seen.push(id.to_string());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        seen.len()
+    });
+    let words = "Studio is signed out: sign in to Roblox Studio on this PC";
+    for (args, started) in [(&[][..], "the test Studio stopped: "), (&[], ""), (&["--force"], "the test Studio stopped: ")] {
+        let (code, v) = cli(r.port, &proj, &home, args);
+        assert_eq!(code, 1, "{v}");
+        let e = v["error"].as_str().unwrap();
+        assert!(e.starts_with(&format!("{started}{words}")) && !e.contains("MADEUP"), "{args:?}: {e}");
+        assert_cleaned(&r, v["id"].as_str().unwrap());
+    }
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(writer.join().unwrap(), 2, "the refused run started a Studio, or one was retried");
+}
+
 /// Below the hard floor the watchdog stops a `gate test` Studio mid-run (12-05: the PC ran out
 /// with test Studios nobody could stop): the run ends at once, exit 1, with the reason and what
 /// to do, not at its --timeout.
