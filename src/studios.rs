@@ -1257,7 +1257,8 @@ impl Studios {
     /// from gate's own (`studio_dir`) or not at all: Err when that isn't ready. (A serve with no
     /// own folder, a Mac or a stand-in Studio, has no mute: the normal one, saying so.) Runs under
     /// the Studios lock, so it never makes the folder or waits for one being made
-    /// (`studio_dir::ready` only reads): `ready_own_folder` and `mend` make it before the lock.
+    /// (`studio_dir::ready` only reads): `ready_own_folder` makes it before the lock, for a boot retry
+    /// in `pass`.
     fn pick_exe(&self, start: &Start) -> Result<(PathBuf, Sound, Option<PathBuf>), String> {
         let normal = self.studio_exe()?;
         if start.hear {
@@ -1296,7 +1297,7 @@ impl Studios {
             *self.own_err.lock().unwrap_or_else(|e| e.into_inner()) = made.as_ref().err().map(|e| (exe, e.clone()));
             match made {
                 Ok(r) => self.events.warn(format!("gate's own Studio folder {} was broken ({why}); {} {}", dir.display(), if r.made { "made a new one," } else { "using" }, r.dir.display())),
-                // the retry tries again and says why it can't start
+                // `ready_own_folder` tries again before a retry, which says why it can't start
                 Err(e) => {
                     self.events.warn(format!("gate's own Studio folder {} is broken ({why}) and no new one could be made: {e}", dir.display()));
                     continue;
@@ -2126,9 +2127,15 @@ impl Studios {
             }
             late.retain(|l| !self.put_off(&mut inner, &l.id, self.cfg.sign_in_cap));
             // Looking at gate's Studio folder takes a while: not under the lock.
-            if inner.signed_out.is_none() && late.iter().any(|l| l.refused.is_none() && l.own.is_some()) {
+            // A muted retry needs the folder of the Studio that is current now: the first start may have
+            // been an older one's, or an earlier serve's that had none (adopted).
+            let retry = self.cfg.studio_root.is_some() && late.iter().any(|l| l.again() && !l.hear);
+            if inner.signed_out.is_none() && (retry || late.iter().any(|l| l.refused.is_none() && l.own.is_some())) {
                 drop(inner);
                 let mended = self.mend(&late);
+                if retry {
+                    self.ready_own_folder();
+                }
                 inner = self.inner();
                 self.reap(&mut inner);
                 inner = self.end_boots(inner, late, &mended);

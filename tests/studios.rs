@@ -2349,6 +2349,53 @@ fn a_boot_retry_never_makes_gates_studio_folder_under_the_lock() {
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
+/// The watchdog makes gate's own Studio folder for a boot retry when the Studio that is current then
+/// has none that will do, though nothing is wrong with the one the hung Studio ran from: for a copy
+/// adopted from a serve that had no such folder, and for one whose folder is whole but out of date.
+#[cfg(windows)]
+#[test]
+fn a_boot_retry_gets_gates_studio_folder_made_when_there_is_none() {
+    let home = tmp("own-retry-made").join(".gate");
+    let (old, _) = muted_serve(&home, &["late", "old"], |c| c.studio_root = None);
+    let (code, v) = old.up("late");
+    assert_eq!(code, 200, "{v}");
+    let first = pid_of(&v);
+    old.hand_over().unwrap();
+    drop(old);
+    let (st, _) = {
+        let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+        let exe = runs_in(first).join(fake_name());
+        let mut cfg = Config::new(Budget::default(), free_ram);
+        cfg.exe = Some(exe.clone());
+        cfg.desktop = TEST_DESKTOP.into();
+        cfg.boot_timeout = Duration::from_millis(600);
+        cfg.log_dir = Some(home.join("logs"));
+        cfg.studio_root = Some(gate::studio_dir::root(&home));
+        (Studios::new(Copies::new(&home), cfg), exe)
+    };
+    let root = gate::studio_dir::root(&home);
+    let v = st.adopt_handover();
+    assert_eq!((&v[0]["adopted"], &v[0]["state"]), (&json!(true), &json!("booting")), "{v:?}");
+    assert!(!root.exists());
+    let s = time_out(&st, "late");
+    assert_eq!((&s["state"], &s["sound"]), (&json!("booting"), &json!("pending")), "{s}");
+    assert_ne!(pid_of(&s), first);
+    assert_eq!(runs_in(pid_of(&s)), root.join("version-test"));
+    assert!(st.copy_began("late"));
+
+    // every file of Studio's is there, so `studio_dir::check` finds nothing, but no start takes it
+    let (code, v) = st.up("old");
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(runs_in(pid_of(&v)), root.join("version-test"));
+    std::fs::remove_file(root.join("version-test").join(gate::studio_dir::MADE)).unwrap();
+    let s = time_out(&st, "old");
+    assert_eq!((&s["state"], &s["sound"]), (&json!("booting"), &json!("pending")), "{s}");
+    assert_eq!(runs_in(pid_of(&s)), root.join("version-test.2"));
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
 /// A Windows audio call that hangs never holds the Studios lock: while a mute pass waits on
 /// the session list, the copy list answers and a copy stops; the pass then ends as usual.
 #[cfg(windows)]
