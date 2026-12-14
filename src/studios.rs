@@ -1178,10 +1178,11 @@ impl Studios {
         let Some(h) = inner.held.get_mut(id) else { return false };
         let now = Instant::now();
         let since = h.put_off.as_ref().map_or(now, |p| p.since);
-        if now.duration_since(since) >= cap || self.signs_in(h) == Signs::No {
+        let signs = self.signs_in(h);
+        if now.duration_since(since) >= cap || signs == Signs::No {
             return false;
         }
-        if h.put_off.is_none() {
+        if h.put_off.is_none() && signs == Signs::Yes {
             self.events.info(format!("{}: its Studio is signing in, so gate stops it only after that (within {} s)", noun(id), cap.as_secs_f64()));
         }
         h.put_off = Some(PutOff { since, until: since + cap, wanted: true });
@@ -1198,8 +1199,11 @@ impl Studios {
         loop {
             self.find_logs(|id, _| left.iter().any(|(l, _)| l == id));
             let mut inner = self.inner();
+            let mut signing: Vec<String> = vec![];
             left.retain(|(id, why)| {
-                if self.must_wait(&inner, id, asked) {
+                let signs = inner.held.get(id).map_or(Signs::No, |h| self.signs_in(h));
+                if asked.elapsed() < self.cfg.sign_in_cap && signs != Signs::No {
+                    signing.extend((signs == Signs::Yes).then(|| id.clone()));
                     return true;
                 }
                 if let Some(c) = self.stop(&mut inner, id, why.as_deref()) {
@@ -1211,18 +1215,14 @@ impl Studios {
             if left.is_empty() {
                 return out;
             }
-            if !std::mem::replace(&mut said, true) {
-                for (id, _) in &left {
+            if !said {
+                said = !signing.is_empty();
+                for id in &signing {
                     self.events.info(format!("{}: its Studio is signing in, so gate stops it only after that (within {} s)", noun(id), self.cfg.sign_in_cap.as_secs_f64()));
                 }
             }
             std::thread::sleep(SIGN_IN_POLL);
         }
-    }
-
-    /// Whether a stop of copy `id` that was asked for at `asked` waits: it signs in.
-    fn must_wait(&self, inner: &Inner, id: &str, asked: Instant) -> bool {
-        asked.elapsed() < self.cfg.sign_in_cap && inner.held.get(id).is_some_and(|h| self.signs_in(h) != Signs::No)
     }
 
     /// Makes gate's own Studio folder for the Studio to start, when it isn't there yet, and
@@ -1603,7 +1603,7 @@ impl Studios {
                     return err(500, format!("{e}. Nothing was changed: copy {id}'s Studio keeps running on the old file"));
                 }
                 // a Studio that signs in gets its time, and then everything is checked again
-                if self.must_wait(&inner, id, asked) {
+                if asked.elapsed() < self.cfg.sign_in_cap && inner.held.get(id).is_some_and(|h| self.signs_in(h) != Signs::No) {
                     drop(inner);
                     std::thread::sleep(SIGN_IN_POLL);
                     continue;
@@ -2121,6 +2121,9 @@ impl Studios {
             self.stop_signed_out(&mut inner);
             self.note_sign_in(&mut inner);
             let mut late = self.late_boots(&mut inner);
+            for l in &late {
+                inner = self.look_again(inner, &l.id);
+            }
             late.retain(|l| !self.put_off(&mut inner, &l.id, self.cfg.sign_in_cap));
             // Looking at gate's Studio folder takes a while: not under the lock.
             if inner.signed_out.is_none() && late.iter().any(|l| l.refused.is_none() && l.own.is_some()) {

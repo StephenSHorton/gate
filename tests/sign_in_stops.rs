@@ -92,7 +92,12 @@ struct Log(PathBuf);
 impl Log {
     /// One more line, its process 0.1 s old.
     fn add(&self, line: &str) {
-        let line = format!("{},0.1,aa,6,Info {line}\n", gate::auth::iso(gate::auth::now()));
+        self.add_at(0.1, line);
+    }
+
+    /// One more line, its process `age` seconds old.
+    fn add_at(&self, age: f64, line: &str) {
+        let line = format!("{},{age},aa,6,Info {line}\n", gate::auth::iso(gate::auth::now()));
         std::fs::File::options().append(true).open(&self.0).unwrap().write_all(line.as_bytes()).unwrap();
     }
 }
@@ -199,6 +204,27 @@ fn down_waits_for_a_sign_in_without_the_studios_lock() {
         log.add(SIGNED_IN);
         assert_eq!(down.join().unwrap().1["stopped"], true);
     });
+    assert!(w.exited_within(GONE));
+}
+
+/// A login that has only just gone through gets `sign_in_settle` for its token to be saved, counted
+/// by the age of the process.
+#[test]
+fn a_stop_waits_a_moment_after_the_login_went_through() {
+    let mut rig = Rig::new("settle");
+    rig.cfg.sign_in_settle = Duration::from_secs(4);
+    rig.copy("c", false);
+    let st = rig.start();
+    let w = up(&st, "c");
+    let started = Instant::now();
+    std::thread::sleep(Duration::from_secs(1));
+    let log = rig.log("c", "1", &[LOGIN]);
+    let age = started.elapsed().as_secs_f64();
+    log.add_at(age, SIGNED_IN);
+    assert_eq!(st.down("c").1["stopped"], true);
+    // (the process is a little older than `started`)
+    let after = started.elapsed().as_secs_f64() - age;
+    assert!(after > 2.5 && after < AT_ONCE.as_secs_f64(), "stopped {after} s after its login");
     assert!(w.exited_within(GONE));
 }
 
