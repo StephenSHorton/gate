@@ -2211,6 +2211,7 @@ fn a_slow_boot_on_a_busy_pc_gets_more_time_up_to_a_hard_limit() {
     let (st, _) = muted_serve(&home, &["a", "b"], move |c| {
         c.cpu_load = Arc::new(move || Some(l2.load(Ordering::Relaxed) as f64));
         c.boot_max = Duration::from_secs(3);
+        c.sign_in_settle = Duration::ZERO; // its login just through puts no stop off here
         c.roblox_dir = None;
         c.log_dir = Some(dot.join("logs"));
     });

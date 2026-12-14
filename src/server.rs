@@ -4437,7 +4437,7 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
             let mut last = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
-                if last.elapsed() >= st.cfg.watchdog_every {
+                if st.pass_due(last) {
                     last = Instant::now();
                     st.tick();
                 }
