@@ -4236,6 +4236,7 @@ impl Gate {
             }
             v["copies"] = copies;
             v["budget"] = list.get("budget").cloned().unwrap_or(Value::Null);
+            v["audible"] = list.get("audible").cloned().unwrap_or(json!([]));
             if let Some(out) = list.get("signedOut") {
                 v["signedOut"] = out.clone();
             }

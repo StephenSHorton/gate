@@ -10,6 +10,9 @@
 //! 20 s and more on a busy PC); older Studios logged `RBX::Studio::LoginDialog`. When the person
 //! then signs in there, `login [end][success]` follows in the same log, so the last sign counts.
 //!
+//! The same log says whether a start still moves ([`steps`]) and whether Studio found its own files
+//! ([`files_missing`]).
+//!
 //! **The QuickSignIn lines hold a live sign-in code and a private key.** No line of a log leaves
 //! this module but through [`scrub`].
 
@@ -51,6 +54,23 @@ pub fn sign_in_of(log: &str) -> SignIn {
         _ if auth.is_some() => SignIn::No,
         _ => SignIn::Unknown,
     }
+}
+
+/// How many different things `log` says: its lines without their times and without every word that
+/// holds a digit, each counted once. A start that moves adds to it; a Studio that hangs only
+/// repeats itself (its session heartbeat, every few seconds). Pure.
+pub fn steps(log: &str) -> usize {
+    let what = |l: &str| l.find('[').map(|at| l[at..].split_whitespace().filter(|w| !w.contains(|c: char| c.is_ascii_digit())).collect::<Vec<_>>().join(" "));
+    log.lines().filter_map(what).collect::<std::collections::HashSet<_>>().len()
+}
+
+/// Whether `log` says Studio didn't find its own files: what a broken own Studio folder looks like
+/// (12-13: `[FLog::Error] Asset folder path .../content doesn't exist`, then only heartbeats).
+/// Only about files under `gates`, gate's Studio folders. Pure.
+pub fn files_missing(log: &str, gates: &Path) -> bool {
+    let plain = |s: &str| s.replace('\\', "/").to_lowercase();
+    let gates = plain(&gates.to_string_lossy());
+    log.lines().filter(|l| l.contains("Asset folder path") && l.contains("doesn't exist")).any(|l| plain(l).contains(&gates))
 }
 
 /// When `log` says its Studio last signed in, in ms since 1970, if it still is signed in by the
@@ -291,6 +311,23 @@ pub(crate) mod tests {
         assert_eq!(of(&[START, DONE, YES, PAGE]), SignIn::SignedOut);
         // another QuickSignIn line alone will do
         assert_eq!(of(&[START, "a [FLog::QuickSignInUtil] something new\n"]), SignIn::SignedOut);
+    }
+
+    #[test]
+    fn a_hanging_studio_says_nothing_new() {
+        let beat = |n: u32| format!("2026-12-14T03:00:{n:02}.000Z,{n}.0,c218,6 [FLog::SessionL2ValidationHelper] onSessionHeartbeat sc{n} count {n}\n");
+        let first = [START, DONE, &beat(10)].concat();
+        let n = steps(&first);
+        assert_eq!(n, 4);
+        assert_eq!(steps(&[&first, &*beat(13), &*beat(16)].concat()), n, "heartbeats are no step");
+        assert_eq!(steps(&[&first, &*beat(13), YES].concat()), n + 1);
+        assert_eq!(steps("no tag\n\n"), 0);
+
+        let gates = Path::new(r"C:\Users\me\.gate\studio-win");
+        let gone = "x [FLog::Error] Asset folder path C:/Users/Me/.gate/studio-win/version-a/content doesn't exist\n";
+        assert!(files_missing(&[START, gone].concat(), gates));
+        assert!(!files_missing(START, gates));
+        assert!(!files_missing(&gone.replace("/.gate/studio-win", "/AppData/Local/Roblox/Versions"), gates));
     }
 
     #[test]

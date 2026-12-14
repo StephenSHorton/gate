@@ -10,6 +10,7 @@
 //!   `copies`, and `rbxl` for the marker).
 
 pub mod auth;
+pub mod boot;
 pub mod copies;
 pub mod copytest;
 pub mod deliver;

@@ -390,10 +390,12 @@ fn boot_timeout_and_full_budget_exit_1() {
         std::thread::sleep(Duration::from_millis(500));
         std::fs::write(logs.join("studio_test.log"), "starting\nsign-in dialog is up\n").unwrap();
     });
-    let (code, v) = cli(r.port, &proj, &home, &[]);
+    let (code, v) = cli(r.port, &proj, &home, &["--sound"]);
     writer.join().unwrap();
     assert_eq!(code, 1, "{v}");
     let e = v["error"].as_str().unwrap();
+    // `--sound` was asked for, and is said loudly
+    assert!(v["warnings"][0].as_str().unwrap().contains("starts with sound, as asked"), "{v}");
     // serve retried the boot once (the run survived the kill and relaunch) before giving up
     assert!(e.contains("boot timeout") && e.contains("twice") && e.contains("sign-in dialog is up"), "{e}");
     assert_cleaned(&r, v["id"].as_str().unwrap());
