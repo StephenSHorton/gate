@@ -75,8 +75,8 @@ fn ms_of(t: SystemTime) -> u64 {
 }
 
 /// Words of a line that holds, or may hold, a sign-in code, token or key (lower case).
-const SECRET: [&str; 12] = [
-    "quicksignin", "privatekey", "private key", "private_key", "access token", "accesstoken", "refresh token", "refreshtoken", "login code", "authticket", "roblosecurity", "\"code\"",
+const SECRET: [&str; 15] = [
+    "quicksignin", "privatekey", "private key", "private_key", "access token", "accesstoken", "refresh token", "refreshtoken", "login code", "authticket", "roblosecurity", "authorization:", "bearer ", "cookie:", "\"code\"",
 ];
 
 /// Whether `line` may hold a sign-in code, token or key.
@@ -89,7 +89,7 @@ fn secret(line: &str) -> bool {
             let word = *k != "code" || !low[..at].ends_with(|c: char| c.is_ascii_alphanumeric());
             let rest = low[at + k.len()..].trim_start_matches(['"', '\'']).trim_start();
             let value = rest.strip_prefix(['=', ':']).map(|v| v.trim_start().trim_start_matches(['"', '\'']));
-            let long = value.map_or(0, |v| v.chars().take_while(char::is_ascii_alphanumeric).count());
+            let long = value.map_or(0, |v| v.chars().take_while(|c| !c.is_whitespace() && !"\"',;)}&".contains(*c)).count());
             word && long >= 4
         })
     });
@@ -304,7 +304,7 @@ pub(crate) mod tests {
             2026-12-14T03:00:04.900Z,4.9,c3b8,6,Info [FLog::Http] body={\\\"code\\\":\\\"MADEUP4\\\"}\n\
             2026-12-14T03:00:04.950Z,4.9,c3b8,6,Info [FLog::Http] authToken=MADEUP5\n\
             2026-12-14T03:00:05.000Z,5.0,c3b8,6,Info [FLog::LoginController] external login code MADEUP2\n\
-            2026-12-14T03:00:05.100Z,5.1,c3b8,6,Info [FLog::Http] GET /x?ticket=MADEUP3\n\
+            2026-12-14T03:00:05.100Z,5.1,c3b8,6,Info [FLog::Http] GET /x?ticket=%2FMADEUP3\n\
             2026-12-14T03:00:06.000Z,6.0,c3b8,6,Info [FLog::Http] statusCode=4010, exit code=5, kept\n";
         std::fs::write(dir.join("1_Studio_a_last.log"), [&head(&file), START, PAGE, more].concat()).unwrap();
         let (_, lines) = tail(&dir, &file, since, 15).unwrap();

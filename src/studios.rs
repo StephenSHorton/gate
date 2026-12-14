@@ -1089,7 +1089,7 @@ impl Studios {
         let left = self.cfg.sign_in_probe.saturating_sub(s.tried.elapsed()).as_secs();
         let next = if left == 0 { "the next start may try once".to_string() } else { format!("without one the next try is allowed in {left} s") };
         format!(
-            "{SIGNED_OUT}. {}'s hidden Studio stopped at the sign-in page, so gate starts no Studio until a Studio log shows a sign-in (gate sees it by itself; {next}; --force tries now)",
+            "{SIGNED_OUT}. {}'s hidden Studio stopped at the sign-in page, so gate starts no Studio until a Studio log shows a sign-in (gate sees it by itself; {next}; gate studio up <copy> --force or gate test --force tries now)",
             noun(&s.copy)
         )
     }
