@@ -247,6 +247,10 @@ enum Cmd {
         /// (Windows). Without it the test Studio is muted like a copy.
         #[arg(long, conflicts_with = "copy")]
         sound: bool,
+        /// Start the test Studio even though gate knows Studio is signed out (it fails at once
+        /// otherwise, until it sees a sign-in).
+        #[arg(long, conflicts_with = "copy")]
+        force: bool,
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -708,8 +712,13 @@ enum StudioCmd {
         /// Let the copy be heard: start it from Studio's normal folder, not muted (Windows).
         #[arg(long)]
         sound: bool,
+        /// Start it even though gate knows Studio is signed out (it fails at once otherwise, until
+        /// it sees a sign-in).
+        #[arg(long)]
+        force: bool,
         /// When there's no free slot or not enough free memory, wait (up to --wait-secs) instead
-        /// of failing, saying what it waits for (slot or memory) and the numbers.
+        /// of failing, saying what it waits for (slot or memory) and the numbers. Once started,
+        /// wait until Studio has signed in (Windows), so a signed-out Studio is an error here.
         #[arg(long)]
         wait: bool,
         #[arg(long, default_value_t = 600)]
@@ -1143,8 +1152,8 @@ fn main() {
             let project = project_or_default(project, json);
             land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, take_service_values, json, port })
         }
-        Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, sound, json, port } => {
-            run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, copy, sound, json, port)
+        Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, sound, force, json, port } => {
+            run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, copy, (sound, force), json, port)
         }
         Cmd::Sourcemap { project, output } => {
             let project = project_or_default(project, false);
@@ -1182,7 +1191,7 @@ fn main() {
         Cmd::Copy { cmd: CopyCmd::Rm { id, json, port } } => copy_rm(&id, json, port),
         Cmd::Copy { cmd: CopyCmd::Prune { json, port } } => copy_prune(json, port),
         Cmd::Copy { cmd: CopyCmd::Refresh { id, paths, force, json, port } } => copy_refresh(&id, &paths, force, json, port),
-        Cmd::Studio { cmd: StudioCmd::Up { id, sound, wait, wait_secs, json, port } } => studio_up(&id, sound, wait, Duration::from_secs(wait_secs), json, port),
+        Cmd::Studio { cmd: StudioCmd::Up { id, sound, force, wait, wait_secs, json, port } } => studio_up(&id, sound, force, wait, Duration::from_secs(wait_secs), json, port),
         Cmd::Studio { cmd: StudioCmd::Down { id, json, port } } => studio_down(&id, json, port),
         Cmd::View { args } => std::process::exit(gate::view::run(args)),
         Cmd::Skill { cmd: SkillCmd::Install { path, json } } => skill_install(path, json),
@@ -1842,6 +1851,7 @@ fn copies_text(s: &Value) -> String {
     if let Some(m) = b["ramAlarm"]["message"].as_str() {
         out += &format!("  {m}\n");
     }
+    out += &signed_out_line(s);
     for c in s["copies"].as_array().into_iter().flatten() {
         let state = c["state"].as_str().unwrap_or("?");
         let live = match c["pid"].as_u64() {
@@ -1864,11 +1874,18 @@ fn copies_text(s: &Value) -> String {
             Some("pushed") => out += &format!("    first push: job {}, {} ops\n", c["firstPush"]["job"], c["firstPush"]["ops"]),
             _ => {}
         }
-        if let Some(k) = c["lastKill"].as_str() {
+        // said once, above, while it lasts
+        let said = |k: &str| s["signedOut"].is_object() && k.starts_with(gate::studios::SIGNED_OUT);
+        if let Some(k) = c["lastKill"].as_str().filter(|k| !said(k)) {
             out += &format!("    last stopped: {k}\n");
         }
     }
     out
+}
+
+/// Studio is signed out, so serve starts none (`signedOut`): the line that says so.
+fn signed_out_line(s: &Value) -> String {
+    s["signedOut"]["message"].as_str().map(|m| format!("  {m}\n")).unwrap_or_default()
 }
 
 /// How long `gate push` waits for an earlier push to finish before giving up.
@@ -3625,6 +3642,7 @@ fn copy_list(json_mode: bool, port: u16) {
     }
     if v["copies"].as_array().is_none_or(Vec::is_empty) {
         println!("No copies. gate copy new makes one (from a worktree whose project lists the place, or with --place).");
+        print!("{}", signed_out_line(&v));
         return;
     }
     print!("{}", copies_text(&v));
@@ -3911,12 +3929,39 @@ fn sweep_dead_studios() {
     }
 }
 
-fn studio_up(id: &str, sound: bool, wait: bool, wait_for: Duration, json_mode: bool, port: u16) {
+/// How long `gate studio up --wait` follows a started Studio until it has signed in: as long as
+/// its first start and one retry may take.
+const SIGN_IN_LOOK: Duration = Duration::from_secs(90);
+
+/// After `--wait` started copy `id`: follows it until serve has read in Studio's log how its
+/// sign-in went (`signIn`; null where serve reads none). A Studio stopped meanwhile is the error.
+fn follow_sign_in(id: &str, v: &mut Value, json_mode: bool, port: u16) {
+    let started = Instant::now();
+    while v["signIn"] == "checking" && started.elapsed() < SIGN_IN_LOOK {
+        std::thread::sleep(Duration::from_secs(1));
+        let Ok((200, list)) = http(port, "GET", "/gate/copies", None) else { return };
+        let Some(c) = list["copies"].as_array().into_iter().flatten().find(|c| c["id"] == id) else { return };
+        if c["pid"].is_null() {
+            let why = c["lastKill"].as_str().unwrap_or("its Studio was stopped");
+            finish_err(json_mode, 1, if why.starts_with(gate::studios::SIGNED_OUT) { why.to_string() } else { format!("copy {id}'s Studio stopped while it started: {why}") });
+        }
+        for k in ["pid", "state", "bootMs", "note", "sound", "soundNote", "signIn"] {
+            v[k] = c[k].clone();
+        }
+    }
+}
+
+fn studio_up(id: &str, sound: bool, force: bool, wait: bool, wait_for: Duration, json_mode: bool, port: u16) {
     let started = Instant::now();
     // what it last said it waits for, and when
     let mut said: Option<(String, Instant)> = None;
     let mut v = loop {
-        let body = if sound { json!({"id": id, "sound": true}) } else { json!({"id": id}) };
+        let mut body = json!({"id": id});
+        for (k, on) in [("sound", sound), ("force", force)] {
+            if on {
+                body[k] = json!(true);
+            }
+        }
         match http(port, "POST", "/gate/studio/up", Some(body)) {
             Ok((200, v)) => break v,
             Ok((409, v)) if v["retry"] == true && (wait && started.elapsed() < wait_for || v["waitingFor"] == gate::runner::SIGN_IN && started.elapsed() < gate::runner::SIGN_IN_WAIT) => {
@@ -3935,6 +3980,9 @@ fn studio_up(id: &str, sound: bool, wait: bool, wait_for: Duration, json_mode: b
             Err(e) => finish_err(json_mode, 1, no_serve(port, e)),
         }
     };
+    if wait {
+        follow_sign_in(id, &mut v, json_mode, port);
+    }
     if json_mode {
         v["exitCode"] = json!(0);
         v["ms"] = json!(started.elapsed().as_millis() as u64);
@@ -4110,7 +4158,7 @@ fn test_copy(project: &Path) -> Result<String, String> {
 /// `gate test`: checks the project here, asks serve to run it, waits, reports. `copy`: `--copy`,
 /// with the id when one was given.
 #[allow(clippy::too_many_arguments)]
-fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, timeout: Duration, wait: bool, copy: Option<Option<String>>, sound: bool, json_mode: bool, port: u16) {
+fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, timeout: Duration, wait: bool, copy: Option<Option<String>>, (sound, force): (bool, bool), json_mode: bool, port: u16) {
     let started = Instant::now();
     let project = project.unwrap_or_else(|| {
         let t = PathBuf::from("test.project.json");
@@ -4147,6 +4195,7 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         "timeoutSecs": timeout.as_secs(),
         "wait": wait,
         "sound": sound,
+        "force": force,
     });
     // its own route: a serve that doesn't know it must not start a one-shot run instead
     let route = match &copy {

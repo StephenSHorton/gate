@@ -962,6 +962,249 @@ fn a_boot_timeout_retries_the_boot_once() {
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
+/// Writes the log of a Studio started on `file` the way Studio does (made-up lines): its command
+/// line, then `lines`.
+#[cfg(windows)]
+fn studio_log(logs: &Path, name: &str, file: &Path, lines: &[&str]) {
+    let head = format!("terms\nCommand line:\nC:\\x\\RobloxStudioBeta.exe {}\n\n", file.display());
+    let stamp = gate::auth::iso(gate::auth::now() + 1); // whole seconds: never before the launch
+    let text: String = lines.iter().map(|l| format!("{stamp},1.0,aa,6,Info {l}\n")).collect();
+    std::fs::write(logs.join(format!("{name}_Studio_x_last.log")), head + &text).unwrap();
+}
+
+#[cfg(windows)]
+const STARTING: [&str; 2] = ["[FLog::StudioTimingLog] Authenticated : NO", "[FLog::LoginController] LoginController::login with category 'Local'"];
+#[cfg(windows)]
+const SIGN_IN_PAGE: &str = "[FLog::QuickSignInUtil] Starting awaitQuickSignIn via polling: code=MADEUP";
+#[cfg(windows)]
+const SIGNED_IN: &str = "[FLog::StudioKeyEvents] login [end][success]";
+
+/// Two copies boot at once, one at the sign-in page: only that one is stopped, with no retry;
+/// serve then starts no Studio and says why, until the person's own Studio shows a sign-in. The
+/// other's slow boot is retried as ever after that.
+#[cfg(windows)]
+#[test]
+fn a_signed_out_studio_is_stopped_once_and_remembered_until_a_sign_in() {
+    let home = tmp("signedout").join(".gate");
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let c = Copies::new(&home);
+    let [out, late, next] = ["out", "late", "next"].map(|id| register(&c, id, None).file);
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(supervised_fake());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.boot_timeout = Duration::from_secs(8);
+    cfg.log_dir = Some(logs.clone());
+    let st = Studios::new(Copies::new(&home), cfg);
+    let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+
+    let began = Instant::now();
+    let (code, v) = st.up("out");
+    assert_eq!((code, &v["signIn"]), (200, &json!("checking")), "{v}");
+    let w = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    let (code, v) = st.up("late");
+    assert_eq!(code, 200, "{v}");
+    let late_pid = v["pid"].clone();
+    // both starting: nothing to see yet
+    studio_log(&logs, "1", &out, &STARTING);
+    studio_log(&logs, "2", &late, &STARTING);
+    st.tick();
+    assert_eq!((&state("out")["state"], &state("late")["state"]), (&json!("booting"), &json!("booting")));
+    studio_log(&logs, "1", &out, &[STARTING[0], STARTING[1], SIGN_IN_PAGE]);
+    // the newest log is the other's
+    studio_log(&logs, "2", &late, &STARTING);
+    st.tick();
+    assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the signed-out Studio wasn't stopped");
+    let o = state("out");
+    assert_eq!(o["state"], "down", "{o}");
+    let k = o["lastKill"].as_str().unwrap();
+    assert!(k.starts_with("Studio is signed out: sign in to Roblox Studio on this PC") && !k.contains("MADEUP") && !k.contains("boot timeout"), "{k}");
+    let s = state("late");
+    assert_eq!((&s["state"], &s["pid"]), (&json!("booting"), &late_pid), "a Studio still booting was stopped for another's sign-in page: {s}");
+
+    // remembered: no start, at once, and nothing to wait for
+    let (code, v) = st.up("next");
+    assert_eq!((code, &v["signedOut"]), (409, &json!(true)), "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.starts_with(gate::studios::SIGNED_OUT) && e.contains("--force"), "{e}");
+    assert!(v["retry"].is_null(), "{v}");
+    let list = st.list().1;
+    assert!(list["signedOut"]["message"].as_str().unwrap().starts_with(gate::studios::SIGNED_OUT) && list["signedOut"]["copy"] == "out", "{list}");
+
+    // the person signs in, in a Studio of their own
+    studio_log(&logs, "3", Path::new(""), &[STARTING[0], SIGN_IN_PAGE, SIGNED_IN]);
+    let (code, v) = st.up("next");
+    assert_eq!(code, 200, "{v}");
+    assert!(st.list().1["signedOut"].is_null());
+    let o = state("out");
+    assert!(o["lastKill"].as_str().unwrap().contains("signed in now: start it again") && !o.to_string().contains(gate::studios::SIGNED_OUT), "{o}");
+    studio_log(&logs, "4", &next, &[STARTING[0], STARTING[1], SIGNED_IN]);
+    st.tick();
+    assert_eq!(state("next")["signIn"], "signedIn");
+
+    // late is only slow: killed at its boot timeout and started once more
+    std::thread::sleep(Duration::from_secs(8).saturating_sub(began.elapsed()) + Duration::from_millis(200));
+    st.copy_began("next");
+    st.tick();
+    let s = state("late");
+    assert_eq!(s["state"], "booting", "{s}");
+    assert_ne!(s["pid"], late_pid, "{s}");
+    assert!(s["lastKill"].as_str().unwrap().contains("started Studio once more after this boot timeout: start 2"), "{s}");
+
+    let (events, _) = st.events.since(0);
+    let texts: Vec<&str> = events.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts.iter().filter(|t| t.contains("copy out: Studio starting")).count(), 1, "{texts:#?}");
+    assert!(texts.iter().any(|t| t.contains("signed in again")) && !texts.iter().any(|t| t.contains("MADEUP")), "{texts:#?}");
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// With no sign-in to be seen in any log, gate still never refuses for good: `force` starts a
+/// Studio at once, and after `sign_in_probe` one start is let through; a copy that then connects
+/// ends it. A start that is signed out too isn't retried, nor is one that times out meanwhile.
+#[cfg(windows)]
+#[test]
+fn a_signed_out_studio_never_blocks_starts_for_good() {
+    let home = tmp("signedprobe").join(".gate");
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let c = Copies::new(&home);
+    let [a, _b] = ["a", "b"].map(|id| register(&c, id, None).file);
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(supervised_fake());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.boot_timeout = Duration::from_secs(3);
+    cfg.sign_in_probe = Duration::from_secs(5);
+    cfg.log_dir = Some(logs.clone());
+    let st = Studios::new(Copies::new(&home), cfg);
+    let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+    let sign_out = |n: &str| {
+        studio_log(&logs, n, &a, &[STARTING[0], SIGN_IN_PAGE]);
+        st.tick();
+        assert_eq!(state("a")["state"], "down");
+    };
+    assert_eq!(st.up("a").0, 200);
+    sign_out("1");
+    assert_eq!(st.up("a").0, 409);
+    // forced: started, its own log judged afresh (the first start's doesn't count)
+    std::thread::sleep(Duration::from_millis(200)); // a real log is made a second and more after its start
+    let (code, v) = st.up_with("a", false, true);
+    assert_eq!(code, 200, "{v}");
+    st.tick();
+    assert_eq!(state("a")["state"], "booting");
+    sign_out("2");
+    let refused = st.up("b");
+    assert_eq!(refused.0, 409, "{}", refused.1);
+
+    // the spaced try: one start, the next waits its turn; no log says anything, so it times out
+    std::thread::sleep(Duration::from_millis(5100));
+    let (code, v) = st.up("b");
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(st.up("a").0, 409, "one try at a time");
+    std::thread::sleep(Duration::from_millis(3100));
+    st.tick();
+    let b = state("b");
+    assert_eq!(b["state"], "down", "started again while signed out: {b}");
+    let k = b["lastKill"].as_str().unwrap();
+    assert!(k.starts_with(gate::studios::SIGNED_OUT) && k.contains("boot timeout"), "{k}");
+
+    // the next try connects: Studio is signed in
+    std::thread::sleep(Duration::from_millis(2100));
+    let (code, v) = st.up("b");
+    assert_eq!(code, 200, "{v}");
+    assert!(st.copy_began("b"));
+    assert!(st.list().1["signedOut"].is_null());
+    assert_eq!(st.up("a").0, 200);
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// What the person and the agents see of it: `gate studio up --wait` fails with the reason at the
+/// first such boot, `gate push` and the next `up` at once, and `gate copy list`, `gate status` and
+/// `gate doctor` say it once.
+#[cfg(windows)]
+#[test]
+fn every_command_says_studio_is_signed_out() {
+    let home = tmp("signedcli");
+    let dot = home.join(".gate");
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let file = register(&Copies::new(&dot), "a", None).file;
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(supervised_fake());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.watchdog_every = Duration::from_millis(100);
+    cfg.log_dir = Some(logs.clone());
+    let st = Arc::new(Studios::new(Copies::new(&dot), cfg));
+    gate::set_time_scale(scale());
+    let mut g = gate::server::Gate::new(None, vec![], vec![], Duration::from_millis(100), false);
+    g.studios = Some(st.clone());
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s2 = stop.clone();
+    let serving = std::thread::spawn(move || gate::server::serve(server, Arc::new(std::sync::Mutex::new(g)), s2));
+    std::fs::write(home.join("default.project.json"), "{\"name\":\"x\",\"servePlaceIds\":[1],\"tree\":{\"$className\":\"DataModel\"}}").unwrap();
+    let gate = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_gate"))
+            .args(args)
+            .args(["--port", &port.to_string()])
+            .current_dir(&home)
+            .env("USERPROFILE", &home)
+            .env("HOME", &home)
+            .env("GATE_STUDIO_LOGS", &logs)
+            .env("GATE_TIME_SCALE", scale().to_string())
+            .env_remove("ROBLOX_API_KEY")
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let words = "Studio is signed out: sign in to Roblox Studio on this PC";
+
+    let (st2, logs2) = (st.clone(), logs.clone());
+    let page = std::thread::spawn(move || {
+        let t = Instant::now();
+        while st2.hold("a") != gate::studios::Hold::Booting {
+            assert!(t.elapsed() < Duration::from_secs(30).mul_f64(scale()), "copy a never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        studio_log(&logs2, "1", &file, &[STARTING[0], SIGN_IN_PAGE]);
+    });
+    let (code, out, err) = gate(&["studio", "up", "a", "--wait", "--json"]);
+    page.join().unwrap();
+    let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("{out:?} {err}"));
+    assert_eq!(code, Some(1), "{v}");
+    assert!(v["error"].as_str().unwrap().starts_with(words), "{v}");
+    for args in [&["studio", "up", "a", "--wait", "--json"][..], &["push", "--copy", "a", "--json"]] {
+        let (code, out, err) = gate(args);
+        assert_eq!(code, Some(1), "{args:?}: {out} {err}");
+        let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("{out:?} {err}"));
+        assert!(v["error"].as_str().unwrap().contains(words), "{args:?}: {v}");
+    }
+    for args in [["copy", "list"], ["status", ""], ["doctor", ""]] {
+        let args: Vec<&str> = args.into_iter().filter(|a| !a.is_empty()).collect();
+        let (_, out, err) = gate(&args);
+        assert_eq!(out.matches(words).count(), 1, "{args:?}: {out} {err}");
+        let (_, out, _) = gate(&[&args[..], &["--json"]].concat());
+        assert!(out.contains(words) && !out.contains("MADEUP"), "{args:?}: {out}");
+    }
+    let t = Instant::now();
+    let (_, out, _) = gate(&["status", "--json"]);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert!(v["signedOut"]["message"].as_str().unwrap().starts_with(words), "{v}");
+    assert!(t.elapsed() < Duration::from_secs(30).mul_f64(scale()));
+    stop.store(true, Ordering::SeqCst);
+    serving.join().unwrap();
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Studio's auto-recovery files of a copy move to `~/.gate/recovery-moved` when its Studio ends,
 /// however it ends, and only then; nobody else's do, nor does a copy's while a Studio has, or may
 /// have, a copy of that name open. What reports the end says where they are.
@@ -1732,7 +1975,7 @@ fn copies_start_from_gates_own_studio_folder_and_only_their_sessions_are_muted()
     assert!(command_line(quiet).contains("studio-win"), "{}", command_line(quiet));
     assert!(own.join("content").join("sounds").join("a.ogg").is_file(), "the subfolder's files are linked into a real folder");
 
-    let (code, v) = st.up_with("loud", true);
+    let (code, v) = st.up_with("loud", true, false);
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["sound"], "on", "{v}");
     let loud = v["pid"].as_u64().unwrap() as u32;
@@ -1755,7 +1998,7 @@ fn copies_start_from_gates_own_studio_folder_and_only_their_sessions_are_muted()
     assert_eq!(l["sound"], "on", "{l}");
     assert!(l["soundNote"].as_str().unwrap().contains("--sound"), "{l}");
     // asking again for the other choice says it was left as it is
-    let (_, v) = st.up_with("quiet", true);
+    let (_, v) = st.up_with("quiet", true, false);
     assert!(v["note"].as_str().unwrap().contains("--sound"), "{v}");
     assert_eq!(v["alreadyUp"], true);
 

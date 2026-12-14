@@ -22,6 +22,7 @@
 
 use crate::recovery::{self, Leftovers};
 use crate::runner::{self, Budget};
+use crate::studio_log::{self, sign_in_of, SignIn};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -136,7 +137,7 @@ pub fn checks(i: &Inputs) -> Vec<Check> {
     let serve = serve_status(i);
     vec![
         check_studio(&i.studio_exe, i.app_copies.as_ref()),
-        check_studio_sign_in(i.logs_dir.as_deref()),
+        check_studio_sign_in(i.logs_dir.as_deref(), serve),
         check_gate_plugin(&i.plugins_dir),
         check_credentials(&i.creds),
         check_budget(&i.budget, &i.free_ram_mb, serve.as_ref().and_then(|v| v.get("budget")).filter(|b| !b.is_null())),
@@ -274,39 +275,6 @@ pub fn check_studio(exe: &Result<PathBuf, String>, copies: Option<&Result<Vec<Ap
     }
 }
 
-/// What a Studio log says about its sign-in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignIn {
-    /// The last `Authenticated :` line says YES and no login dialog came after it.
-    Yes,
-    /// The login dialog showed after the last `Authenticated : YES` (or with none).
-    LoginDialog,
-    /// The last `Authenticated :` line says NO: still starting, or signed out.
-    No,
-    /// Neither line.
-    Unknown,
-}
-
-/// Studio's log line for its sign-in (`[FLog::StudioTimingLog] Authenticated : YES`; every
-/// start logs NO first, then YES once signed in).
-const AUTHENTICATED: &str = "Authenticated : ";
-/// Studio's login dialog in its log (as `gate_mac::sign_in::signed_out` reads it).
-const LOGIN_DIALOG: &str = "RBX::Studio::LoginDialog";
-
-/// What `log` (a Studio log's text) says about its sign-in. Pure.
-pub fn sign_in_of(log: &str) -> SignIn {
-    let auth = log.rfind(AUTHENTICATED);
-    let dialog = log.rfind(LOGIN_DIALOG);
-    if dialog.is_some() && dialog > auth {
-        return SignIn::LoginDialog;
-    }
-    match auth {
-        Some(at) if log[at + AUTHENTICATED.len()..].starts_with("YES") => SignIn::Yes,
-        Some(_) => SignIn::No,
-        None => SignIn::Unknown,
-    }
-}
-
 /// The newest Studio log in `dir` (not the player's `_Player_` ones), by modified time.
 pub fn newest_studio_log(dir: &Path) -> Option<(PathBuf, SystemTime)> {
     std::fs::read_dir(dir)
@@ -319,35 +287,32 @@ pub fn newest_studio_log(dir: &Path) -> Option<(PathBuf, SystemTime)> {
         .map(|(m, p)| (p, m))
 }
 
-/// Read at most this much of a log: the sign-in lines come in its first few seconds.
-const LOG_READ_MAX: u64 = 32 * 1024 * 1024;
-
-/// Whether the newest Studio log shows a signed-in Studio. Only two markers are looked for in
-/// it; no line of it is printed.
-pub fn check_studio_sign_in(logs: Option<&Path>) -> Check {
+/// Whether the newest Studio log shows a signed-in Studio. A serve that stopped a hidden
+/// Studio at the sign-in page (`signedOut` in its status) says so first. Only the sign-in markers
+/// are looked for in the log (`studio_log::sign_in_of`); no line of it is printed.
+pub fn check_studio_sign_in(logs: Option<&Path>, serve: Option<&Value>) -> Check {
     const NAME: &str = "studioSignIn";
+    let sign_in = "open Roblox Studio yourself and sign in (hidden Studios share that sign-in)".to_string();
+    // The serve saw a hidden Studio at the sign-in page and no sign-in since.
+    if let Some(out) = serve.map(|v| &v["signedOut"]).filter(|o| o.is_object()) {
+        return check(NAME, Level::Fail, out["message"].as_str().unwrap_or(crate::studios::SIGNED_OUT), Some(sign_in)).with(json!({"signedOut": out}));
+    }
     let Some(dir) = logs else {
         return check(NAME, Level::Warn, "can't tell: no Studio log folder (LOCALAPPDATA isn't set)", Some(format!("set {} to Studio's log folder", crate::studios::STUDIO_LOGS_ENV)));
     };
     let Some((log, modified)) = newest_studio_log(dir) else {
         return check(NAME, Level::Warn, format!("can't tell: no Studio log in {}", dir.display()), Some("open Roblox Studio once and sign in".into()));
     };
-    let text = {
-        use std::io::Read;
-        let mut buf = vec![];
-        match std::fs::File::open(&log).and_then(|f| f.take(LOG_READ_MAX).read_to_end(&mut buf)) {
-            Ok(_) => String::from_utf8_lossy(&buf).into_owned(),
-            Err(e) => return check(NAME, Level::Warn, format!("can't tell: can't read {} ({e})", log.display()), None),
-        }
+    let Some(text) = studio_log::read(&log) else {
+        return check(NAME, Level::Warn, format!("can't tell: can't read {}", log.display()), None);
     };
     let age = SystemTime::now().duration_since(modified).unwrap_or(Duration::ZERO).as_secs();
     let name = log.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let data = json!({"log": log.display().to_string(), "ageSecs": age});
     let said = format!("the newest Studio log ({name}, written {} ago)", ago(age));
-    let sign_in = "open Roblox Studio yourself and sign in (hidden Studios share that sign-in)".to_string();
     match sign_in_of(&text) {
         SignIn::Yes => check(NAME, Level::Ok, format!("{said} shows Studio signed in"), None),
-        SignIn::LoginDialog => check(NAME, Level::Fail, format!("{said} shows the login dialog: Studio is signed out"), Some(sign_in)),
+        SignIn::SignedOut => check(NAME, Level::Fail, format!("{}: {said} shows the sign-in page", crate::studios::SIGNED_OUT), Some(sign_in)),
         SignIn::No => check(NAME, Level::Warn, format!("{said} shows no sign-in yet (a Studio still starting, or signed out)"), Some(sign_in)),
         SignIn::Unknown => check(NAME, Level::Warn, format!("can't tell: {said} has no sign-in line"), None),
     }
@@ -1193,13 +1158,13 @@ mod tests {
     fn doctor_reads_studio_sign_in_from_the_last_line_of_the_newest_studio_log() {
         assert_eq!(sign_in_of("Authenticated : NO\nx\nAuthenticated : YES\n"), SignIn::Yes);
         assert_eq!(sign_in_of("Authenticated : NO\n"), SignIn::No);
-        assert_eq!(sign_in_of("Authenticated : NO\nRBX::Studio::LoginDialog show\n"), SignIn::LoginDialog);
-        assert_eq!(sign_in_of("Authenticated : YES\nRBX::Studio::LoginDialog show\n"), SignIn::LoginDialog);
+        assert_eq!(sign_in_of("Authenticated : NO\nRBX::Studio::LoginDialog show\n"), SignIn::SignedOut);
+        assert_eq!(sign_in_of("Authenticated : YES\nRBX::Studio::LoginDialog show\n"), SignIn::SignedOut);
         assert_eq!(sign_in_of("RBX::Studio::LoginDialog\nAuthenticated : YES\n"), SignIn::Yes);
         assert_eq!(sign_in_of("nothing\n"), SignIn::Unknown);
 
         let logs = scratch("logs");
-        assert_eq!(check_studio_sign_in(Some(&logs)).level, Level::Warn, "no log: can't tell");
+        assert_eq!(check_studio_sign_in(Some(&logs), None).level, Level::Warn, "no log: can't tell");
         let old = logs.join("0.749_20261210T100000Z_Studio_aaaa_last.log");
         std::fs::write(&old, "Authenticated : YES\n").unwrap();
         std::fs::File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() - Duration::from_secs(600)).unwrap();
@@ -1209,10 +1174,20 @@ mod tests {
         let player = logs.join("0.750_20261211T110000Z_Player_cccc_last.log");
         std::fs::write(&player, "Authenticated : YES\n").unwrap();
         std::fs::File::options().write(true).open(&player).unwrap().set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
-        let c = check_studio_sign_in(Some(&logs));
+        let c = check_studio_sign_in(Some(&logs), None);
         assert_eq!(c.level, Level::Fail, "{c:?}");
         assert!(c.detail.contains("bbbb") && c.fix.as_deref().unwrap().contains("sign in"), "{c:?}");
         assert_eq!(c.data["log"], newer.display().to_string());
+        // the newer Studio's sign-in page (made-up line)
+        std::fs::write(&newer, "Authenticated : NO\n[FLog::QuickSignInUtil] Starting awaitQuickSignIn: code=MADEUP\n").unwrap();
+        let c = check_studio_sign_in(Some(&logs), None);
+        assert!(c.level == Level::Fail && c.detail.starts_with(crate::studios::SIGNED_OUT) && !format!("{c:?}").contains("MADEUP"), "{c:?}");
+        // a serve that knows says it, whatever the newest log is; one that knows nothing doesn't
+        std::fs::write(&newer, "Authenticated : YES\n").unwrap();
+        let told = json!({"signedOut": {"message": "Studio is signed out: x", "copy": "a"}});
+        let c = check_studio_sign_in(Some(&logs), Some(&told));
+        assert!(c.level == Level::Fail && c.detail == "Studio is signed out: x" && c.fix.is_some(), "{c:?}");
+        assert_eq!(check_studio_sign_in(Some(&logs), Some(&json!({"copies": []}))).level, Level::Ok);
         let _ = std::fs::remove_dir_all(&logs);
     }
 

@@ -31,6 +31,7 @@ pub mod runner;
 pub mod server;
 pub mod settings_guard;
 pub mod studio_dir;
+pub mod studio_log;
 pub mod studios;
 pub mod testrun;
 pub mod trace;
