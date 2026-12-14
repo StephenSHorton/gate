@@ -2216,8 +2216,8 @@ fn a_slow_boot_on_a_busy_pc_gets_more_time_up_to_a_hard_limit() {
         c.log_dir = Some(dot.join("logs"));
     });
     // a: the CPU is full
-    let began = Instant::now();
     let (code, v) = st.up("a");
+    let began = Instant::now(); // its boot began before this
     assert_eq!(code, 200, "{v}");
     let pid = v["pid"].clone();
     std::thread::sleep(Duration::from_millis(700));
