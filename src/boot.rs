@@ -3,8 +3,9 @@
 //!
 //! The signs that a start still moves ([`Sign`]), looked for at each watchdog pass: its own log says
 //! something it hasn't said before (`studio_log::steps`), or the PC's CPU is [`BUSY`], so that a
-//! start may crawl without a word. Its own CPU time is no sign: a Studio that only waits draws its
-//! window and takes a core or more.
+//! start may crawl without a word. Its own CPU time isn't used: a Studio draws its window whether it
+//! gets on or not (a copy that was up had used more than a core on average; not measured on one
+//! that hangs). A log that says Studio's files are missing outweighs every sign: that start is stuck.
 //!
 //! Measured on the PC's 1,617 hidden starts that came through (12-13): half took 9 s, 5% over 33 s,
 //! the slowest 140 s (a full CPU); all but 8 said something new at least every 20 s. One that
@@ -94,6 +95,9 @@ impl Boot {
         if elapsed < l.timeout {
             return Verdict::Wait;
         }
+        if self.files_missing {
+            return Verdict::Stuck;
+        }
         match self.last.filter(|(at, _)| now.saturating_duration_since(*at) < l.quiet) {
             Some((_, s)) if elapsed >= l.max => Verdict::TooSlow(s),
             Some((_, s)) => Verdict::Slow(s),
@@ -131,6 +135,11 @@ mod tests {
         b.look(12, Some(99.0), t0 + S(179));
         assert_eq!(b.judge(S(180), t0 + S(180), &l), Verdict::TooSlow(Sign::Log));
         assert_eq!(b.judge(S(200), t0 + S(200), &l), Verdict::Stuck);
+        // its files are missing: a full CPU doesn't hide that
+        b.look(13, Some(99.0), t0 + S(45));
+        b.files_missing = true;
+        assert_eq!(b.judge(S(44), t0 + S(45), &l), Verdict::Wait);
+        assert_eq!(b.judge(S(45), t0 + S(45), &l), Verdict::Stuck);
     }
 
     #[test]

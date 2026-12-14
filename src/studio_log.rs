@@ -58,8 +58,12 @@ pub fn sign_in_of(log: &str) -> SignIn {
 
 /// How many different things `log` says: its lines without their times and without every word that
 /// holds a digit, each counted once. A start that moves adds to it; a Studio that hangs only
-/// repeats itself (its session heartbeat, every few seconds). Pure.
+/// repeats itself (its session heartbeat, every few seconds). Only up to where its place opened
+/// (`Authenticated : YES`): from then on a Studio at work goes on saying new things, whether or not
+/// the Gate plugin in it ever connects. Pure.
 pub fn steps(log: &str) -> usize {
+    let opened = log.find(&format!("{AUTHENTICATED}YES")).and_then(|at| log[at..].find('\n').map(|n| at + n));
+    let log = &log[..opened.unwrap_or(log.len())];
     let what = |l: &str| l.find('[').map(|at| l[at..].split_whitespace().filter(|w| !w.contains(|c: char| c.is_ascii_digit())).collect::<Vec<_>>().join(" "));
     log.lines().filter_map(what).collect::<std::collections::HashSet<_>>().len()
 }
@@ -321,6 +325,7 @@ pub(crate) mod tests {
         assert_eq!(n, 4);
         assert_eq!(steps(&[&first, &*beat(13), &*beat(16)].concat()), n, "heartbeats are no step");
         assert_eq!(steps(&[&first, &*beat(13), YES].concat()), n + 1);
+        assert_eq!(steps(&[&first, YES, "x [FLog::Output] a plugin talks\n"].concat()), n + 1, "what comes after its place opened is no step of the boot");
         assert_eq!(steps("no tag\n\n"), 0);
 
         let gates = Path::new(r"C:\Users\me\.gate\studio-win");

@@ -2104,7 +2104,12 @@ fn muted_starts_that_keep_failing_never_end_in_one_with_sound() {
 #[test]
 fn a_broken_studio_folder_is_made_again_and_the_retry_is_muted() {
     let home = tmp("own-mend").join(".gate");
-    let (st, _) = muted_serve(&home, &["a", "b"], |_| ());
+    let load = Arc::new(AtomicU64::new(10));
+    let l2 = load.clone();
+    let (st, _) = muted_serve(&home, &["a", "b", "c"], move |c| {
+        c.cpu_load = Arc::new(move || Some(l2.load(Ordering::Relaxed) as f64));
+        c.boot_max = Duration::from_millis(1300);
+    });
     let root = gate::studio_dir::root(&home);
     let sound = |dir: &str| root.join(dir).join("content").join("sounds").join("a.ogg");
     let (code, v) = st.up("a");
@@ -2120,7 +2125,8 @@ fn a_broken_studio_folder_is_made_again_and_the_retry_is_muted() {
     assert!(k.contains("a.ogg is missing") && k.contains("made a new one") && k.contains("start 2, from gate's own Studio folder, muted"), "{k}");
     assert!(st.copy_began("a"));
 
-    // the folder holds every file, but Studio says it doesn't find them
+    // the folder holds every file, but Studio says it doesn't find them: a full CPU doesn't hide it
+    load.store(99, Ordering::Relaxed);
     let (code, v) = st.up("b");
     assert_eq!(code, 200, "{v}");
     let dir = runs_in(pid_of(&v));
@@ -2135,6 +2141,25 @@ fn a_broken_studio_folder_is_made_again_and_the_retry_is_muted() {
     assert!(now != dir && gate::studio_dir::inside(&now, &root), "{}", now.display());
     assert!(s["lastKill"].as_str().unwrap().contains("didn't find its files"), "{s}");
     assert_eq!(state_of(&st, "a")["state"], "up", "a copy that runs from the old folder stays");
+    assert!(st.copy_began("b"));
+
+    // a file gone while the CPU is full, and Studio's log says nothing: no retry at the hard
+    // limit, but the next start gets a whole folder
+    let (code, v) = st.up("c");
+    assert_eq!(code, 200, "{v}");
+    let dir = runs_in(pid_of(&v));
+    std::fs::remove_file(dir.join("content").join("sounds").join("a.ogg")).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    st.tick();
+    assert_eq!(state_of(&st, "c")["state"], "booting");
+    let s = time_out(&st, "c");
+    assert_eq!(s["state"], "down", "{s}");
+    let k = s["lastKill"].as_str().unwrap();
+    assert!(k.contains("slow rather than stuck") && k.contains("a.ogg is missing") && k.contains("made a new one"), "{k}");
+    let (code, v) = st.up("c");
+    assert_eq!((code, &v["sound"]), (200, &json!("pending")), "{v}");
+    let now = runs_in(pid_of(&v));
+    assert!(now != dir && now.join("content").join("sounds").join("a.ogg").is_file(), "{}", now.display());
     st.stop_all();
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
@@ -2204,8 +2229,8 @@ fn a_slow_boot_on_a_busy_pc_gets_more_time_up_to_a_hard_limit() {
     let s = state_of(&st, "a");
     assert_eq!(s["state"], "down", "no retry at the hard limit: {s}");
     let k = s["lastKill"].as_str().unwrap();
-    assert!(k.starts_with("boot timeout:") && k.contains("99% busy") && k.contains("slow, not broken") && k.contains("bootMaxSecs"), "{k}");
-    assert!(!k.contains("sound"), "{k}");
+    assert!(k.starts_with("boot timeout:") && k.contains("99% busy") && k.contains("slow rather than stuck") && k.contains("gate doctor") && k.contains("bootMaxSecs"), "{k}");
+    assert!(!k.contains("sound") && !k.contains("was broken"), "{k}");
 
     // b: the CPU is free, its log goes on, then stops
     load.store(10, Ordering::Relaxed);

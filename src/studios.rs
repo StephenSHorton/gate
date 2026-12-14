@@ -1042,18 +1042,19 @@ impl Studios {
         Ok((r.exe, Sound::Pending, Some(r.dir)))
     }
 
-    /// Looks whether gate's own Studio folder is why these boots hang (Studio's log says its files
+    /// Looks whether gate's own Studio folder is why these boots failed (Studio's log says its files
     /// aren't there, or the folder isn't what Studio's own holds any more) and if so makes a new one
-    /// for the retry: what was wrong, per copy. Walks and links 20,000 files, so never under the
+    /// for the retry, or for the next start: what was wrong, per copy. Walks and links 20,000 files, so never under the
     /// Studios lock; the old Studios are still held meanwhile, and the new folder goes beside theirs.
     fn mend(&self, late: &[Late]) -> BTreeMap<String, String> {
         let mut looked: BTreeMap<&Path, Option<String>> = BTreeMap::new();
         let mut out = BTreeMap::new();
         let Some(root) = &self.cfg.studio_root else { return out };
-        for l in late.iter().filter(|l| l.again()) {
+        for l in late.iter().filter(|l| l.refused.is_none()) {
             let Some(dir) = l.own.as_deref() else { continue };
             let why = looked.entry(dir).or_insert_with(|| crate::studio_dir::check(dir).err());
-            if why.is_none() && l.files_missing {
+            // (not after the retry too: a new folder didn't help then)
+            if why.is_none() && l.files_missing && l.again() {
                 *why = Some("Studio's log says it didn't find its files there".into());
             }
             let Some(why) = why else { continue };
@@ -1061,7 +1062,10 @@ impl Studios {
             match made {
                 Ok(r) => self.events.warn(format!("gate's own Studio folder {} was broken ({why}); {} {}", dir.display(), if r.made { "made a new one," } else { "using" }, r.dir.display())),
                 // the retry tries again and says why it can't start
-                Err(e) => self.events.warn(format!("gate's own Studio folder {} is broken ({why}) and no new one could be made: {e}", dir.display())),
+                Err(e) => {
+                    self.events.warn(format!("gate's own Studio folder {} is broken ({why}) and no new one could be made: {e}", dir.display()));
+                    continue;
+                }
             }
             out.insert(l.id.clone(), why.clone());
         }
@@ -1845,7 +1849,7 @@ impl Studios {
             self.note_sign_in(&mut inner);
             let late = self.late_boots(&mut inner);
             // Looking at gate's Studio folder takes a while: not under the lock.
-            if inner.signed_out.is_none() && late.iter().any(|l| l.again() && l.own.is_some()) {
+            if inner.signed_out.is_none() && late.iter().any(|l| l.refused.is_none() && l.own.is_some()) {
                 drop(inner);
                 let mended = self.mend(&late);
                 inner = self.inner();
@@ -1959,8 +1963,9 @@ impl Studios {
                     _ => String::new(),
                 };
                 format!(
-                    "{didnt}, the most one start gets (bootMaxSecs), though {}{load}, so gate killed its Studio. It was slow, not broken, so gate doesn't start it again by itself: start it again when the PC is less busy, or raise bootMaxSecs in ~/.gate/budget.json",
-                    sign.say()
+                    "{didnt}, the most one start gets (bootMaxSecs), though {}{load}, so gate killed its Studio. It was slow rather than stuck, so gate doesn't start it again by itself: start it again when the PC is less busy, or raise bootMaxSecs in ~/.gate/budget.json. If the PC wasn't busy: {}",
+                    sign.say(),
+                    tail.replacen("Usually", "usually", 1)
                 )
             }
             (None, None) if more => format!("{didnt} (start {no}{from}), so gate killed its Studio"),
