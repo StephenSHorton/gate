@@ -471,7 +471,11 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
         assert_eq!(code, 200, "{v}");
         v
     };
-    let down = |id: &str| post(&r.base, "/gate/studio/down", json!({"id": id})).1;
+    let down = |id: &str| {
+        let mut v = post(&r.base, "/gate/studio/down", json!({"id": id})).1;
+        assert_eq!(v.as_object_mut().unwrap().remove("recoveryMoved"), Some(Value::Null), "the fake leaves no auto-recovery files");
+        v
+    };
     let marker = |id: &str| Some(json!({"id": id, "sourcePlace": 1}));
 
     // boot timeout: the plugin never begins, so the job is killed and the log's tail reported
@@ -533,7 +537,7 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     std::fs::write(&lock, b"").unwrap();
     let t = Instant::now();
     let v = down("live");
-    assert_eq!(v, json!({"id": "live", "stopped": true, "recoveryMoved": null}));
+    assert_eq!(v, json!({"id": "live", "stopped": true}));
     // "at once": well under the 15 s a Studio gets to close by itself, however busy the PC
     assert!(t.elapsed() < Duration::from_secs(3).mul_f64(scale().min(4.0)), "{:?}", t.elapsed());
     assert!(!lock.exists());
@@ -545,16 +549,16 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     up("live");
     let (code, v) = begin(&r, 0, marker("live"), "live-again");
     assert_eq!(code, 200, "{v}");
-    assert_eq!(down("live"), json!({"id": "live", "stopped": true, "recoveryMoved": null}));
+    assert_eq!(down("live"), json!({"id": "live", "stopped": true}));
 
     // down with a paused plugin and with none: the same
     q.paused.store(true, Ordering::SeqCst);
-    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": true, "recoveryMoved": null}));
+    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": true}));
     assert_eq!(q.others.load(Ordering::SeqCst), 0);
     drop(q);
     up("quiet");
-    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": true, "recoveryMoved": null}));
-    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": false, "recoveryMoved": null}));
+    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": true}));
+    assert_eq!(down("quiet"), json!({"id": "quiet", "stopped": false}));
 
     // the event log (protocol 7): the Gate's and the copy supervisor's events in one sequence
     let ev = get(&r.base, "/gate/events?since=0");

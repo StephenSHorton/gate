@@ -1168,6 +1168,8 @@ struct CopyView {
     starting: bool,
     /// A `gate test` place.
     test: bool,
+    /// It has no Studio because Studio is signed out: why (`Studios::signed_out`).
+    signed_out: Option<String>,
 }
 
 /// What routing a push needs from the Gate, taken under the lock.
@@ -1270,7 +1272,7 @@ fn route_copy(view: &PushView, requested: &Path, id: &str) -> Result<Route, (u16
         if c.starting {
             return Err(retry(format!("copy {id}'s Studio is still starting; the push goes in once its Gate plugin has connected")));
         }
-        return Err(not_up());
+        return Err(c.signed_out.as_ref().map_or_else(not_up, |why| refuse(409, format!("copy {id} has no Studio connected. {why}"))));
     }
     let ids = crate::project::serve_place_ids(&project).map_err(|e| refuse(400, e))?;
     if let Some(src) = c.source {
@@ -3122,6 +3124,20 @@ impl Gate {
             .or_else(|| self.history.values().rev().find(|j| &j.target == target && j.is_push()))
     }
 
+    /// Why copy `id` has no Studio, when that is because Studio is signed out.
+    fn signed_out(&self, id: &str) -> Option<String> {
+        self.studios.as_ref().and_then(|st| st.signed_out(id))
+    }
+
+    /// The answer for a job in copy `id` with no live plugin: it may be booting, so ask again,
+    /// unless it can't start because Studio is signed out.
+    fn no_plugin(&self, id: &str) -> (u16, Value) {
+        match self.signed_out(id) {
+            Some(why) => refuse(409, format!("copy {id} has no Studio connected. {why}")),
+            None => retry(format!("copy {id} has no live Gate plugin: it is booting, or down (gate studio up {id})")),
+        }
+    }
+
     fn push_view(&self, copy: Option<&str>) -> PushView {
         let copy = copy.map(|id| {
             let t = Target::Copy(id.to_string());
@@ -3132,6 +3148,7 @@ impl Gate {
                 connected: s.is_some_and(|s| s.initial_done),
                 starting: booting || s.is_some_and(|s| !s.initial_done),
                 test: s.is_some_and(|s| s.test),
+                signed_out: self.signed_out(id),
             }
         });
         PushView {
@@ -3413,7 +3430,7 @@ impl Gate {
         }
         let Some(s) = self.sessions.get(&target).filter(|s| s.live()) else {
             return match &target {
-                Target::Copy(copy) => retry(format!("copy {copy} has no live Gate plugin: it is booting, or down (gate studio up {copy})")),
+                Target::Copy(copy) => self.no_plugin(copy),
                 _ => refuse(409, format!("{target} isn't connected to this gate serve: {NO_STUDIO}")),
             };
         };
@@ -3604,7 +3621,7 @@ impl Gate {
         }
         let target = Target::Copy(copy.to_string());
         let Some(s) = self.sessions.get(&target).filter(|s| s.live()) else {
-            return retry(format!("copy {copy} has no live Gate plugin: it is booting, or down (gate studio up {copy})"));
+            return self.no_plugin(copy);
         };
         if !s.features.iter().any(|f| f == crate::view::COPY_READ_FEATURE) {
             return refuse(
@@ -3996,6 +4013,9 @@ impl Gate {
             return Err(retry(format!("copy {id}'s Studio is still starting")));
         }
         let Some(s) = self.sessions.get(&target).filter(|s| s.live() && hold == Hold::Running) else {
+            if let Some(why) = self.signed_out(id) {
+                return Err(refuse(409, format!("copy {id} has no Studio connected. {why}")));
+            }
             return Err(refuse(409, format!("copy {id} has no Studio connected: start it with gate studio up {id} (gate copy list shows its state), or run gate test without --copy")));
         };
         if !s.features.iter().any(|f| f == crate::copytest::FEATURE) {
@@ -4216,6 +4236,10 @@ impl Gate {
             }
             v["copies"] = copies;
             v["budget"] = list.get("budget").cloned().unwrap_or(Value::Null);
+            v["audible"] = list.get("audible").cloned().unwrap_or(json!([]));
+            if let Some(out) = list.get("signedOut") {
+                v["signedOut"] = out.clone();
+            }
         }
         v
     }

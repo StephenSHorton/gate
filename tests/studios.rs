@@ -962,6 +962,249 @@ fn a_boot_timeout_retries_the_boot_once() {
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
+/// Writes the log of a Studio started on `file` the way Studio does (made-up lines): its command
+/// line, then `lines`.
+#[cfg(windows)]
+fn studio_log(logs: &Path, name: &str, file: &Path, lines: &[&str]) {
+    let head = format!("terms\nCommand line:\nC:\\x\\RobloxStudioBeta.exe {}\n\n", file.display());
+    let stamp = gate::auth::iso(gate::auth::now() + 1); // whole seconds: never before the launch
+    let text: String = lines.iter().map(|l| format!("{stamp},1.0,aa,6,Info {l}\n")).collect();
+    std::fs::write(logs.join(format!("{name}_Studio_x_last.log")), head + &text).unwrap();
+}
+
+#[cfg(windows)]
+const STARTING: [&str; 2] = ["[FLog::StudioTimingLog] Authenticated : NO", "[FLog::LoginController] LoginController::login with category 'Local'"];
+#[cfg(windows)]
+const SIGN_IN_PAGE: &str = "[FLog::QuickSignInUtil] Starting awaitQuickSignIn via polling: code=MADEUP";
+#[cfg(windows)]
+const SIGNED_IN: &str = "[FLog::StudioKeyEvents] login [end][success]";
+
+/// Two copies boot at once, one at the sign-in page: only that one is stopped, with no retry;
+/// serve then starts no Studio and says why, until the person's own Studio shows a sign-in. The
+/// other's slow boot is retried as ever after that.
+#[cfg(windows)]
+#[test]
+fn a_signed_out_studio_is_stopped_once_and_remembered_until_a_sign_in() {
+    let home = tmp("signedout").join(".gate");
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let c = Copies::new(&home);
+    let [out, late, next] = ["out", "late", "next"].map(|id| register(&c, id, None).file);
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(supervised_fake());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.boot_timeout = Duration::from_secs(8);
+    cfg.log_dir = Some(logs.clone());
+    let st = Studios::new(Copies::new(&home), cfg);
+    let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+
+    let began = Instant::now();
+    let (code, v) = st.up("out");
+    assert_eq!((code, &v["signIn"]), (200, &json!("checking")), "{v}");
+    let w = Watch::new(v["pid"].as_u64().unwrap() as u32);
+    let (code, v) = st.up("late");
+    assert_eq!(code, 200, "{v}");
+    let late_pid = v["pid"].clone();
+    // both starting: nothing to see yet
+    studio_log(&logs, "1", &out, &STARTING);
+    studio_log(&logs, "2", &late, &STARTING);
+    st.tick();
+    assert_eq!((&state("out")["state"], &state("late")["state"]), (&json!("booting"), &json!("booting")));
+    studio_log(&logs, "1", &out, &[STARTING[0], STARTING[1], SIGN_IN_PAGE]);
+    // the newest log is the other's
+    studio_log(&logs, "2", &late, &STARTING);
+    st.tick();
+    assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the signed-out Studio wasn't stopped");
+    let o = state("out");
+    assert_eq!(o["state"], "down", "{o}");
+    let k = o["lastKill"].as_str().unwrap();
+    assert!(k.starts_with("Studio is signed out: sign in to Roblox Studio on this PC") && !k.contains("MADEUP") && !k.contains("boot timeout"), "{k}");
+    let s = state("late");
+    assert_eq!((&s["state"], &s["pid"]), (&json!("booting"), &late_pid), "a Studio still booting was stopped for another's sign-in page: {s}");
+
+    // remembered: no start, at once, and nothing to wait for
+    let (code, v) = st.up("next");
+    assert_eq!((code, &v["signedOut"]), (409, &json!(true)), "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.starts_with(gate::studios::SIGNED_OUT) && e.contains("--force"), "{e}");
+    assert!(v["retry"].is_null(), "{v}");
+    let list = st.list().1;
+    assert!(list["signedOut"]["message"].as_str().unwrap().starts_with(gate::studios::SIGNED_OUT) && list["signedOut"]["copy"] == "out", "{list}");
+
+    // the person signs in, in a Studio of their own
+    studio_log(&logs, "3", Path::new(""), &[STARTING[0], SIGN_IN_PAGE, SIGNED_IN]);
+    let (code, v) = st.up("next");
+    assert_eq!(code, 200, "{v}");
+    assert!(st.list().1["signedOut"].is_null());
+    let o = state("out");
+    assert!(o["lastKill"].as_str().unwrap().contains("signed in now: start it again") && !o.to_string().contains(gate::studios::SIGNED_OUT), "{o}");
+    studio_log(&logs, "4", &next, &[STARTING[0], STARTING[1], SIGNED_IN]);
+    st.tick();
+    assert_eq!(state("next")["signIn"], "signedIn");
+
+    // late is only slow: killed at its boot timeout and started once more
+    std::thread::sleep(Duration::from_secs(8).saturating_sub(began.elapsed()) + Duration::from_millis(200));
+    st.copy_began("next");
+    st.tick();
+    let s = state("late");
+    assert_eq!(s["state"], "booting", "{s}");
+    assert_ne!(s["pid"], late_pid, "{s}");
+    assert!(s["lastKill"].as_str().unwrap().contains("started Studio once more after this boot timeout: start 2"), "{s}");
+
+    let (events, _) = st.events.since(0);
+    let texts: Vec<&str> = events.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts.iter().filter(|t| t.contains("copy out: Studio starting")).count(), 1, "{texts:#?}");
+    assert!(texts.iter().any(|t| t.contains("signed in again")) && !texts.iter().any(|t| t.contains("MADEUP")), "{texts:#?}");
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// With no sign-in to be seen in any log, gate still never refuses for good: `force` starts a
+/// Studio at once, and after `sign_in_probe` one start is let through; a copy that then connects
+/// ends it. A start that is signed out too isn't retried, nor is one that times out meanwhile.
+#[cfg(windows)]
+#[test]
+fn a_signed_out_studio_never_blocks_starts_for_good() {
+    let home = tmp("signedprobe").join(".gate");
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let c = Copies::new(&home);
+    let [a, _b] = ["a", "b"].map(|id| register(&c, id, None).file);
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(supervised_fake());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.boot_timeout = Duration::from_secs(3);
+    cfg.sign_in_probe = Duration::from_secs(5);
+    cfg.log_dir = Some(logs.clone());
+    let st = Studios::new(Copies::new(&home), cfg);
+    let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+    let sign_out = |n: &str| {
+        studio_log(&logs, n, &a, &[STARTING[0], SIGN_IN_PAGE]);
+        st.tick();
+        assert_eq!(state("a")["state"], "down");
+    };
+    assert_eq!(st.up("a").0, 200);
+    sign_out("1");
+    assert_eq!(st.up("a").0, 409);
+    // forced: started, its own log judged afresh (the first start's doesn't count)
+    std::thread::sleep(Duration::from_millis(200)); // a real log is made a second and more after its start
+    let (code, v) = st.up_with("a", false, true);
+    assert_eq!(code, 200, "{v}");
+    st.tick();
+    assert_eq!(state("a")["state"], "booting");
+    sign_out("2");
+    let refused = st.up("b");
+    assert_eq!(refused.0, 409, "{}", refused.1);
+
+    // the spaced try: one start, the next waits its turn; no log says anything, so it times out
+    std::thread::sleep(Duration::from_millis(5100));
+    let (code, v) = st.up("b");
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(st.up("a").0, 409, "one try at a time");
+    std::thread::sleep(Duration::from_millis(3100));
+    st.tick();
+    let b = state("b");
+    assert_eq!(b["state"], "down", "started again while signed out: {b}");
+    let k = b["lastKill"].as_str().unwrap();
+    assert!(k.starts_with(gate::studios::SIGNED_OUT) && k.contains("boot timeout"), "{k}");
+
+    // the next try connects: Studio is signed in
+    std::thread::sleep(Duration::from_millis(2100));
+    let (code, v) = st.up("b");
+    assert_eq!(code, 200, "{v}");
+    assert!(st.copy_began("b"));
+    assert!(st.list().1["signedOut"].is_null());
+    assert_eq!(st.up("a").0, 200);
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// What the person and the agents see of it: `gate studio up --wait` fails with the reason at the
+/// first such boot, `gate push` and the next `up` at once, and `gate copy list`, `gate status` and
+/// `gate doctor` say it once.
+#[cfg(windows)]
+#[test]
+fn every_command_says_studio_is_signed_out() {
+    let home = tmp("signedcli");
+    let dot = home.join(".gate");
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let file = register(&Copies::new(&dot), "a", None).file;
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(Budget::default(), free_ram);
+    cfg.exe = Some(supervised_fake());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.watchdog_every = Duration::from_millis(100);
+    cfg.log_dir = Some(logs.clone());
+    let st = Arc::new(Studios::new(Copies::new(&dot), cfg));
+    gate::set_time_scale(scale());
+    let mut g = gate::server::Gate::new(None, vec![], vec![], Duration::from_millis(100), false);
+    g.studios = Some(st.clone());
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s2 = stop.clone();
+    let serving = std::thread::spawn(move || gate::server::serve(server, Arc::new(std::sync::Mutex::new(g)), s2));
+    std::fs::write(home.join("default.project.json"), "{\"name\":\"x\",\"servePlaceIds\":[1],\"tree\":{\"$className\":\"DataModel\"}}").unwrap();
+    let gate = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_gate"))
+            .args(args)
+            .args(["--port", &port.to_string()])
+            .current_dir(&home)
+            .env("USERPROFILE", &home)
+            .env("HOME", &home)
+            .env("GATE_STUDIO_LOGS", &logs)
+            .env("GATE_TIME_SCALE", scale().to_string())
+            .env_remove("ROBLOX_API_KEY")
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let words = "Studio is signed out: sign in to Roblox Studio on this PC";
+
+    let (st2, logs2) = (st.clone(), logs.clone());
+    let page = std::thread::spawn(move || {
+        let t = Instant::now();
+        while st2.hold("a") != gate::studios::Hold::Booting {
+            assert!(t.elapsed() < Duration::from_secs(30).mul_f64(scale()), "copy a never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        studio_log(&logs2, "1", &file, &[STARTING[0], SIGN_IN_PAGE]);
+    });
+    let (code, out, err) = gate(&["studio", "up", "a", "--wait", "--json"]);
+    page.join().unwrap();
+    let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("{out:?} {err}"));
+    assert_eq!(code, Some(1), "{v}");
+    assert!(v["error"].as_str().unwrap().starts_with(words), "{v}");
+    for args in [&["studio", "up", "a", "--wait", "--json"][..], &["push", "--copy", "a", "--json"]] {
+        let (code, out, err) = gate(args);
+        assert_eq!(code, Some(1), "{args:?}: {out} {err}");
+        let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("{out:?} {err}"));
+        assert!(v["error"].as_str().unwrap().contains(words), "{args:?}: {v}");
+    }
+    for args in [["copy", "list"], ["status", ""], ["doctor", ""]] {
+        let args: Vec<&str> = args.into_iter().filter(|a| !a.is_empty()).collect();
+        let (_, out, err) = gate(&args);
+        assert_eq!(out.matches(words).count(), 1, "{args:?}: {out} {err}");
+        let (_, out, _) = gate(&[&args[..], &["--json"]].concat());
+        assert!(out.contains(words) && !out.contains("MADEUP"), "{args:?}: {out}");
+    }
+    let t = Instant::now();
+    let (_, out, _) = gate(&["status", "--json"]);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert!(v["signedOut"]["message"].as_str().unwrap().starts_with(words), "{v}");
+    assert!(t.elapsed() < Duration::from_secs(30).mul_f64(scale()));
+    stop.store(true, Ordering::SeqCst);
+    serving.join().unwrap();
+    drop(st);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Studio's auto-recovery files of a copy move to `~/.gate/recovery-moved` when its Studio ends,
 /// however it ends, and only then; nobody else's do, nor does a copy's while a Studio has, or may
 /// have, a copy of that name open. What reports the end says where they are.
@@ -1496,6 +1739,7 @@ fn copy_refresh_rebuilds_from_a_newer_base_and_restarts_for_the_first_push() {
     assert_eq!(code, 200, "{v}");
     assert_eq!((v["changed"].as_bool(), v["stopped"].as_bool(), v["restarted"].as_bool()), (Some(true), Some(true), Some(true)), "{v}");
     assert_eq!((v["previousBase"]["version"].as_u64(), v["base"]["version"].as_u64()), (Some(7), Some(8)), "{v}");
+    assert!(v["warnings"][0].as_str().unwrap().contains("can be heard on this computer"), "a stand-in Studio has no mute, and the restart says so: {v}");
     let second_pid = v["pid"].as_u64().unwrap();
     assert_ne!(second_pid, first_pid, "{v}");
     assert!(first.exited_within(Duration::from_secs(10).mul_f64(scale())), "the old Studio still runs");
@@ -1732,7 +1976,7 @@ fn copies_start_from_gates_own_studio_folder_and_only_their_sessions_are_muted()
     assert!(command_line(quiet).contains("studio-win"), "{}", command_line(quiet));
     assert!(own.join("content").join("sounds").join("a.ogg").is_file(), "the subfolder's files are linked into a real folder");
 
-    let (code, v) = st.up_with("loud", true);
+    let (code, v) = st.up_with("loud", true, false);
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["sound"], "on", "{v}");
     let loud = v["pid"].as_u64().unwrap() as u32;
@@ -1755,7 +1999,7 @@ fn copies_start_from_gates_own_studio_folder_and_only_their_sessions_are_muted()
     assert_eq!(l["sound"], "on", "{l}");
     assert!(l["soundNote"].as_str().unwrap().contains("--sound"), "{l}");
     // asking again for the other choice says it was left as it is
-    let (_, v) = st.up_with("quiet", true);
+    let (_, v) = st.up_with("quiet", true, false);
     assert!(v["note"].as_str().unwrap().contains("--sound"), "{v}");
     assert_eq!(v["alreadyUp"], true);
 
@@ -1766,99 +2010,246 @@ fn copies_start_from_gates_own_studio_folder_and_only_their_sessions_are_muted()
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
-/// A Studio that doesn't boot from gate's own Studio folder is started there once more, still
-/// muted; only when that retry times out too does it start a third time from the normal folder,
-/// unmuted and saying so. Once is taken as a slow boot: the next start tries gate's folder again.
-/// Twice in a row, later starts of that Studio go the normal way too. Never a mute on the normal
-/// path, and a third start that doesn't boot either is the end.
+/// A serve in this process whose Studios start from gate's own folder, made from a stand-in
+/// version folder; `change` sets what else its test needs.
 #[cfg(windows)]
-#[test]
-fn a_studio_that_wont_boot_from_gates_folder_starts_unmuted_from_the_normal_one() {
-    let home = tmp("own-fallback").join(".gate");
+fn muted_serve(home: &Path, ids: &[&str], change: impl FnOnce(&mut Config)) -> (Studios, PathBuf) {
     let exe = fake_version(home.parent().unwrap());
-    let c = Copies::new(&home);
-    for id in ["a", "b", "c", "z"] {
+    let c = Copies::new(home);
+    for id in ids {
         register(&c, id, None);
     }
+    std::fs::create_dir_all(home.join("logs")).unwrap();
     let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
     let mut cfg = Config::new(Budget::default(), free_ram);
     cfg.exe = Some(exe.clone());
     cfg.desktop = TEST_DESKTOP.into();
     cfg.boot_timeout = Duration::from_millis(600);
     cfg.log_dir = Some(home.join("logs"));
-    cfg.studio_root = Some(gate::studio_dir::root(&home));
-    let st = Studios::new(Copies::new(&home), cfg);
-    let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
-    let normal = |pid: u32| gate::studio_dir::inside(Path::new(&gate::runner::image_path(pid, false).unwrap()), exe.parent().unwrap());
-    // lets the Studio held for `id` time out; returns the next one's state
-    let timeout = |id: &str| {
-        let w = Watch::new(state(id)["pid"].as_u64().unwrap() as u32);
-        std::thread::sleep(Duration::from_millis(700));
-        st.tick();
-        assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())));
-        state(id)
-    };
-    // starts `id` from gate's folder, lets it time out twice there (the retry is muted from gate's
-    // folder too), then checks the third start runs unmuted from the normal folder, untouched by
-    // the mute; then its plugin begins there
-    let time_out = |id: &str| {
+    cfg.studio_root = Some(gate::studio_dir::root(home));
+    change(&mut cfg);
+    (Studios::new(Copies::new(home), cfg), exe)
+}
+
+#[cfg(windows)]
+fn state_of(st: &Studios, id: &str) -> Value {
+    st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone()
+}
+
+#[cfg(windows)]
+fn pid_of(v: &Value) -> u32 {
+    v["pid"].as_u64().unwrap_or_else(|| panic!("no pid: {v}")) as u32
+}
+
+/// The folder a Studio runs from.
+#[cfg(windows)]
+fn runs_in(pid: u32) -> PathBuf {
+    Path::new(&gate::runner::image_path(pid, false).unwrap()).parent().unwrap().to_path_buf()
+}
+
+/// Lets the Studio held for `id` run into its boot timeout; returns the copy as it is then.
+#[cfg(windows)]
+fn time_out(st: &Studios, id: &str) -> Value {
+    let w = Watch::new(pid_of(&state_of(st, id)));
+    std::thread::sleep(Duration::from_millis(700));
+    st.tick();
+    assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())), "{id}'s Studio wasn't killed");
+    state_of(st, id)
+}
+
+/// Muted starts that keep hanging never end in one with sound: each boot is two starts from gate's
+/// own folder, then it fails and says so. However often that happens, the next start is muted again.
+#[cfg(windows)]
+#[test]
+fn muted_starts_that_keep_failing_never_end_in_one_with_sound() {
+    let home = tmp("own-never").join(".gate");
+    let (st, _) = muted_serve(&home, &["a", "b", "c"], |_| ());
+    let own = gate::studio_dir::root(&home).join("version-test");
+    for id in ["a", "b", "c"] {
         let (code, v) = st.up(id);
         assert_eq!(code, 200, "{v}");
-        assert_eq!(v["sound"], "pending", "{v}");
-        let first = v["pid"].as_u64().unwrap() as u32;
-        assert!(!normal(first), "{id} starts from gate's own folder");
-        let s = timeout(id);
-        assert_eq!(s["state"], "booting", "{s}");
-        assert_eq!(s["sound"], "pending", "the first retry stays in gate's folder, muted: {s}");
-        let second = s["pid"].as_u64().unwrap() as u32;
+        assert_eq!((&v["sound"], &v["warnings"]), (&json!("pending"), &json!([])), "{v}");
+        let first = pid_of(&v);
+        assert_eq!(runs_in(first), own);
+        let s = time_out(&st, id);
+        assert_eq!((&s["state"], &s["sound"]), (&json!("booting"), &json!("pending")), "{s}");
+        let second = pid_of(&s);
         assert_ne!(second, first);
-        assert!(!normal(second), "{id}'s retry starts from gate's own folder");
-        assert!(s["lastKill"].as_str().unwrap().contains("start 2, from gate's own Studio folder, muted"), "{s}");
+        assert_eq!(runs_in(second), own, "nothing is wrong with the folder, so it stays");
         let mut mixer = FakeMixer { list: vec![session_of(0, second)], ..FakeMixer::default() };
         st.mute_pass(Ok(&mut mixer), false);
         assert_eq!(mixer.muted, [second], "the retry is muted");
-        let s = timeout(id);
-        assert_eq!(s["state"], "booting", "{s}");
-        assert_eq!(s["sound"], "notMuted", "{s}");
-        assert!(s["soundNote"].as_str().unwrap().contains("normal folder"), "{s}");
-        assert!(s["lastKill"].as_str().unwrap().contains("start 3, from Studio's normal folder, not muted"), "{s}");
-        let third = s["pid"].as_u64().unwrap() as u32;
-        assert!(normal(third));
-        let mut mixer = FakeMixer { list: vec![session_of(0, third)], ..FakeMixer::default() };
-        st.mute_pass(Ok(&mut mixer), false);
-        assert!(mixer.muted.is_empty());
-        third
-    };
-    // never boots at all: three starts, then down for good, and no miss counted
-    time_out("z");
-    let z = timeout("z");
-    assert_eq!(z["state"], "down", "no fourth start: {z}");
-    let k = z["lastKill"].as_str().unwrap();
-    assert!(k.contains("three times (twice from gate's own Studio folder, muted, then once from Studio's normal folder, not muted)"), "{k}");
-    // once: the next start still tries gate's folder
-    time_out("a");
-    assert!(st.copy_began("a"));
-    // twice in a row: later starts of this Studio go the normal way, unmuted
-    time_out("b");
-    assert!(st.copy_began("b"));
-    let (code, v) = st.up("c");
-    assert_eq!(code, 200, "{v}");
-    assert_eq!(v["sound"], "notMuted", "{v}");
-    assert!(v["soundNote"].as_str().unwrap().contains("until gate serve restarts"), "{v}");
-    assert!(normal(v["pid"].as_u64().unwrap() as u32));
+        let s = time_out(&st, id);
+        assert_eq!(s["state"], "down", "no third start: {s}");
+        let k = s["lastKill"].as_str().unwrap();
+        assert!(k.contains("twice") && k.contains("gate never starts it with sound by itself") && k.contains("gate doctor"), "{k}");
+    }
+    assert_eq!(st.list().1["audible"], json!([]));
     let (events, _) = st.events.since(0);
     let texts: Vec<&str> = events.iter().map(|e| e.text.as_str()).collect();
     for part in [
         "copy a: boot timeout after 0.6 s (start 1, from gate's own Studio folder, muted); starting it once more, from gate's own Studio folder again, so it stays muted (start 2)",
         "copy a: Studio starting again (boot retry, start 2, from gate's own Studio folder, muted)",
-        "copy a: boot timeout after 0.6 s (start 2, from gate's own Studio folder, muted); starting it a third time, from Studio's normal folder, not muted",
-        "copy a: Studio starting again (boot retry, start 3, from Studio's normal folder, not muted)",
     ] {
         assert!(texts.iter().any(|t| t.contains(part)), "no event {part:?} in {texts:#?}");
     }
-    assert!(texts.iter().any(|t| t.contains("copy a:") && t.contains("tries gate's own folder again")), "{texts:#?}");
-    assert!(texts.iter().any(|t| t.contains("copy b:") && t.contains("until gate serve restarts")), "{texts:#?}");
-    assert!(!texts.iter().any(|t| t.contains("copy z:") && t.contains("own folder again")), "a copy that never booted is no miss: {texts:#?}");
+    assert!(!texts.iter().any(|t| t.contains("normal folder") || t.contains("start 3")), "{texts:#?}");
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// A boot that hangs because gate's own Studio folder is broken (a file went missing, or Studio's
+/// log says it doesn't find its files) is retried from a new folder, muted.
+#[cfg(windows)]
+#[test]
+fn a_broken_studio_folder_is_made_again_and_the_retry_is_muted() {
+    let home = tmp("own-mend").join(".gate");
+    let load = Arc::new(AtomicU64::new(10));
+    let l2 = load.clone();
+    let (st, _) = muted_serve(&home, &["a", "b", "c"], move |c| {
+        c.cpu_load = Arc::new(move || Some(l2.load(Ordering::Relaxed) as f64));
+        c.boot_max = Duration::from_millis(1300);
+    });
+    let root = gate::studio_dir::root(&home);
+    let sound = |dir: &str| root.join(dir).join("content").join("sounds").join("a.ogg");
+    let (code, v) = st.up("a");
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(runs_in(pid_of(&v)), root.join("version-test"));
+    std::fs::remove_file(sound("version-test")).unwrap();
+    let s = time_out(&st, "a");
+    assert_eq!((&s["state"], &s["sound"]), (&json!("booting"), &json!("pending")), "{s}");
+    // beside the old one, which the hanging Studio still ran from
+    assert_eq!(runs_in(pid_of(&s)), root.join("version-test.2"));
+    assert!(sound("version-test.2").is_file());
+    let k = s["lastKill"].as_str().unwrap();
+    assert!(k.contains("a.ogg is missing") && k.contains("made a new one") && k.contains("start 2, from gate's own Studio folder, muted"), "{k}");
+    assert!(st.copy_began("a"));
+
+    // the folder holds every file, but Studio says it doesn't find them: a full CPU doesn't hide it
+    load.store(99, Ordering::Relaxed);
+    let (code, v) = st.up("b");
+    assert_eq!(code, 200, "{v}");
+    let dir = runs_in(pid_of(&v));
+    assert_eq!(dir, root.join("version-test.2"), "the new folder is the one in use");
+    let gone = format!("[FLog::Error] Asset folder path {}/content doesn't exist", dir.display().to_string().replace('\\', "/"));
+    studio_log(&home.join("logs"), "1", &Copies::new(&home).file("b"), &[STARTING[0], &gone]);
+    // the log is seen, then nothing new comes
+    st.tick();
+    let s = time_out(&st, "b");
+    assert_eq!(s["state"], "booting", "{s}");
+    let now = runs_in(pid_of(&s));
+    assert!(now != dir && gate::studio_dir::inside(&now, &root), "{}", now.display());
+    assert!(s["lastKill"].as_str().unwrap().contains("didn't find its files"), "{s}");
+    assert_eq!(state_of(&st, "a")["state"], "up", "a copy that runs from the old folder stays");
+    assert!(st.copy_began("b"));
+
+    // a file gone while the CPU is full, and Studio's log says nothing: no retry at the hard
+    // limit, but the next start gets a whole folder
+    let (code, v) = st.up("c");
+    assert_eq!(code, 200, "{v}");
+    let dir = runs_in(pid_of(&v));
+    std::fs::remove_file(dir.join("content").join("sounds").join("a.ogg")).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    st.tick();
+    assert_eq!(state_of(&st, "c")["state"], "booting");
+    let s = time_out(&st, "c");
+    assert_eq!(s["state"], "down", "{s}");
+    let k = s["lastKill"].as_str().unwrap();
+    assert!(k.contains("slow rather than stuck") && k.contains("a.ogg is missing") && k.contains("made a new one"), "{k}");
+    let (code, v) = st.up("c");
+    assert_eq!((code, &v["sound"]), (200, &json!("pending")), "{v}");
+    let now = runs_in(pid_of(&v));
+    assert!(now != dir && now.join("content").join("sounds").join("a.ogg").is_file(), "{}", now.display());
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// With no own Studio folder to be had a start fails, with the reason, and nothing runs; it works
+/// again as soon as the cause is gone. Only `--sound` starts one with sound, and says so loudly.
+#[cfg(windows)]
+#[test]
+fn a_start_that_cant_be_muted_fails_and_only_sound_asked_for_is_heard() {
+    let home = tmp("own-none").join(".gate");
+    let (st, exe) = muted_serve(&home, &["a", "loud"], |_| ());
+    let root = gate::studio_dir::root(&home);
+    std::fs::write(&root, b"in the way").unwrap();
+    let (code, v) = st.up("a");
+    assert_eq!(code, 500, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("can't start this hidden Studio muted, so it started none") && e.contains("studio-win") && e.contains("moved away") && e.contains("--sound"), "{e}");
+    assert_eq!((&state_of(&st, "a")["state"], &st.list().1["audible"]), (&json!("down"), &json!([])));
+
+    let (code, v) = st.up_with("loud", true, false);
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(runs_in(pid_of(&v)), exe.parent().unwrap());
+    assert_eq!(v["sound"], "on", "{v}");
+    assert!(v["warnings"][0].as_str().unwrap().contains("can be heard on this computer"), "{v}");
+    let a = &st.list().1["audible"];
+    assert_eq!((a.as_array().unwrap().len(), &a[0]["id"], &a[0]["sound"]), (1, &json!("loud"), &json!("on")), "{a}");
+    let (events, _) = st.events.since(0);
+    assert!(events.iter().any(|e| e.text.contains("copy loud's hidden Studio starts with sound")), "serve's log says so too");
+
+    std::fs::remove_file(&root).unwrap();
+    let (code, v) = st.up("a");
+    assert_eq!((code, &v["sound"]), (200, &json!("pending")), "nothing is remembered: {v}");
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// A boot past its timeout gets more time while the PC's CPU is full or its log says new things;
+/// at the hard limit it ends, with no retry, and the next start is muted as ever. The person's
+/// full CPU says nothing about gate's folder.
+#[cfg(windows)]
+#[test]
+fn a_slow_boot_on_a_busy_pc_gets_more_time_up_to_a_hard_limit() {
+    let home = tmp("own-busy").join(".gate");
+    let load = Arc::new(AtomicU64::new(99));
+    let (l2, dot) = (load.clone(), home.clone());
+    let (st, _) = muted_serve(&home, &["a", "b"], move |c| {
+        c.cpu_load = Arc::new(move || Some(l2.load(Ordering::Relaxed) as f64));
+        c.boot_max = Duration::from_secs(3);
+        c.roblox_dir = None;
+        c.log_dir = Some(dot.join("logs"));
+    });
+    // a: the CPU is full
+    let began = Instant::now();
+    let (code, v) = st.up("a");
+    assert_eq!(code, 200, "{v}");
+    let pid = v["pid"].clone();
+    std::thread::sleep(Duration::from_millis(700));
+    st.tick();
+    let s = state_of(&st, "a");
+    assert_eq!((&s["pid"], &s["state"]), (&pid, &json!("booting")), "{s}");
+    let n = s["note"].as_str().unwrap();
+    assert!(n.starts_with("still booting after 0.6 s") && n.contains("99% busy") && n.contains("up to 3 s"), "{n}");
+    std::thread::sleep(Duration::from_millis(3100).saturating_sub(began.elapsed()));
+    st.tick();
+    let s = state_of(&st, "a");
+    assert_eq!(s["state"], "down", "no retry at the hard limit: {s}");
+    let k = s["lastKill"].as_str().unwrap();
+    assert!(k.starts_with("boot timeout:") && k.contains("99% busy") && k.contains("slow rather than stuck") && k.contains("gate doctor") && k.contains("bootMaxSecs"), "{k}");
+    assert!(!k.contains("sound") && !k.contains("was broken"), "{k}");
+
+    // b: the CPU is free, its log goes on, then stops
+    load.store(10, Ordering::Relaxed);
+    let (code, v) = st.up("b");
+    assert_eq!((code, &v["sound"]), (200, &json!("pending")), "{v}");
+    let pid = v["pid"].clone();
+    let file = Copies::new(&home).file("b");
+    studio_log(&home.join("logs"), "1", &file, &STARTING);
+    st.tick();
+    std::thread::sleep(Duration::from_millis(700));
+    studio_log(&home.join("logs"), "1", &file, &[STARTING[0], STARTING[1], SIGNED_IN]);
+    st.tick();
+    let s = state_of(&st, "b");
+    assert_eq!((&s["pid"], &s["state"]), (&pid, &json!("booting")), "{s}");
+    assert!(s["note"].as_str().unwrap().contains("log still showed new steps"), "{s}");
+    let s = time_out(&st, "b");
+    assert_eq!((&s["state"], &s["sound"]), (&json!("booting"), &json!("pending")), "stuck: started once more, muted: {s}");
+    assert_ne!(s["pid"], pid);
     st.stop_all();
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
@@ -1866,7 +2257,7 @@ fn a_studio_that_wont_boot_from_gates_folder_starts_unmuted_from_the_normal_one(
 
 /// A slow first boot from gate's own Studio folder (the first start of a newly updated Studio,
 /// say) is retried from gate's folder, so the copy boots muted: no start from the normal folder,
-/// no miss counted, and nothing says it isn't muted.
+/// and nothing says it isn't muted.
 #[cfg(windows)]
 #[test]
 fn a_slow_first_boot_from_gates_folder_retries_muted_and_boots_muted() {
@@ -1918,7 +2309,7 @@ fn a_slow_first_boot_from_gates_folder_retries_muted_and_boots_muted() {
     let texts: Vec<&str> = events.iter().map(|e| e.text.as_str()).collect();
     assert!(texts.iter().any(|t| t.contains("copy lag: Studio starting again (boot retry, start 2, from gate's own Studio folder, muted)")), "{texts:#?}");
     assert!(!texts.iter().any(|t| t.contains("normal folder")), "{texts:#?}");
-    // the next start still goes to gate's folder: no miss was counted
+    // the next start still goes to gate's folder
     st.down("lag");
     let (code, v) = st.up("lag");
     assert_eq!(code, 200, "{v}");
@@ -1929,53 +2320,29 @@ fn a_slow_first_boot_from_gates_folder_retries_muted_and_boots_muted() {
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
-/// The watchdog's boot retry runs under the Studios lock, so it never makes gate's own Studio
-/// folder (seconds of linking) or waits for one: a folder gone out of date meanwhile (Studio's
-/// folder gained a file) means the retry starts from the normal folder, unmuted, saying why,
-/// and the folder is made again only by the next start outside the lock.
+/// A start under the Studios lock never makes gate's own Studio folder (seconds of linking): the
+/// watchdog makes it before the retry, outside the lock. When it can't (Roblox is still putting
+/// files into Studio's own folder), the retry is refused with the reason: never one with sound.
 #[cfg(windows)]
 #[test]
 fn a_boot_retry_never_makes_gates_studio_folder_under_the_lock() {
     let home = tmp("own-retry-ready").join(".gate");
-    let exe = fake_version(home.parent().unwrap());
-    let c = Copies::new(&home);
-    register(&c, "late", None);
-    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
-    let mut cfg = Config::new(Budget::default(), free_ram);
-    cfg.exe = Some(exe.clone());
-    cfg.desktop = TEST_DESKTOP.into();
-    cfg.boot_timeout = Duration::from_millis(600);
-    cfg.log_dir = Some(home.join("logs"));
-    cfg.studio_root = Some(gate::studio_dir::root(&home));
-    let st = Studios::new(Copies::new(&home), cfg);
-    let state = |id: &str| st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
-    let normal = |pid: u32| gate::studio_dir::inside(Path::new(&gate::runner::image_path(pid, false).unwrap()), exe.parent().unwrap());
-    let own = gate::studio_dir::root(&home).join("version-test");
-
+    let (st, exe) = muted_serve(&home, &["late"], |c| c.studio_quiet = Duration::from_secs(3600));
+    let root = gate::studio_dir::root(&home);
+    // made before Studio's folder changed
+    gate::studio_dir::prepare(&exe, &root, Duration::ZERO).unwrap();
     let (code, v) = st.up("late");
-    assert_eq!(code, 200, "{v}");
-    let first = v["pid"].as_u64().unwrap() as u32;
-    assert!(!normal(first));
-    // Studio's folder changes under it: gate's folder is out of date now
+    assert_eq!((code, &v["sound"]), (200, &json!("pending")), "{v}");
     std::fs::write(exe.parent().unwrap().join("added.dll"), b"dll").unwrap();
-    let w = Watch::new(first);
-    std::thread::sleep(Duration::from_millis(700));
-    st.tick();
-    assert!(w.exited_within(Duration::from_secs(10).mul_f64(scale())), "the first Studio wasn't killed");
-    let s = state("late");
-    assert_eq!(s["state"], "booting", "{s}");
-    assert_eq!(s["sound"], "notMuted", "{s}");
-    assert!(s["soundNote"].as_str().unwrap().contains("out of date"), "{s}");
-    let retry = s["pid"].as_u64().unwrap() as u32;
-    assert!(normal(retry), "the retry starts from the normal folder");
-    assert!(!own.join("added.dll").exists(), "nothing was made under the lock");
-    // the next start, outside the lock, makes the folder again and is muted
-    st.down("late");
+    let s = time_out(&st, "late");
+    assert_eq!(s["state"], "down", "{s}");
+    let k = s["lastKill"].as_str().unwrap();
+    assert!(k.contains("couldn't start") && k.contains("muted, so it started none") && k.contains("may still be installing Studio"), "{k}");
+    assert!(!root.join("version-test").join("added.dll").exists() && !root.join("version-test.2").exists(), "nothing was made");
+    // the next start says the same, at once
     let (code, v) = st.up("late");
-    assert_eq!(code, 200, "{v}");
-    assert_eq!(v["sound"], "pending", "{v}");
-    assert!(!normal(v["pid"].as_u64().unwrap() as u32));
-    assert!(own.join("added.dll").is_file(), "made again before the lock");
+    assert_eq!(code, 500, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("may still be installing Studio"), "{v}");
     st.stop_all();
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());

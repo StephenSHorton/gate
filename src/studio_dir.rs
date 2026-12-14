@@ -16,14 +16,14 @@
 //! `Asset folder path C:/Users/.../.gate/studio-win/.../content doesn't exist` and never loaded
 //! its plugin, though PowerShell followed the junction fine; Windows' redirection guard most
 //! likely ignores junctions a non-admin user made. A reparse point inside Studio's own version
-//! folder is never followed: the folder is refused, and the Studio starts from the normal one.
+//! folder is never followed: the folder is refused, and no muted Studio starts.
 //!
 //! The folder is made under `.new-<version>-<pid>`, then renamed into place. Beside it gate
 //! writes [`NOTES`] (source, counts) and [`MADE`] (every folder and file it made, one per line).
 //! A start checks only the notes and a few paths ([`still_good`]), never the 20,000 files: among
 //! them how many entries Studio's folder and each of its top-level folders hold, so a folder made
 //! while Roblox was still extracting is made again. Nor is one made from a Studio folder changed in
-//! the last minute ([`QUIET`]): that start goes from the normal folder, unmuted.
+//! the last minute ([`QUIET`]): a muted start is refused until then.
 //! Clean-up ([`remove`]) walks gate's folder without following anything: a file or folder
 //! [`MADE`] names is removed (a hard link's removal leaves Studio's file), a reparse point is
 //! removed as the link itself (folders made by an older gate held junctions), and anything else
@@ -31,6 +31,11 @@
 //! when no Studio runs from them; a Studio whose program can't be read counts as running from
 //! every folder. A `.new-` folder whose maker died half way (no notes yet) is gate's whole: it
 //! goes the same walk, every file and folder in it removed, links as links ([`remove_leftover`]).
+//!
+//! A folder that is out of date or broken while a Studio still runs from it is left alone, and the
+//! next one is made beside it (`<version>.2`, ...), so a new start never waits for the old Studio
+//! and never goes to Studio's normal folder. [`check`] compares a folder with Studio's own, file by
+//! file (after a boot that failed, never at a start), and [`renew`] puts a broken one out of use.
 //!
 //! Nothing here writes into Studio's own folder: hard links share the file's data, and gate only
 //! makes and removes links.
@@ -100,6 +105,9 @@ pub struct Notes {
     pub copied: bool,
     pub made: String,
     pub gate: String,
+    /// Why this folder is out of use ([`renew`]): no start takes it, and [`prune`] removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken: Option<String>,
 }
 
 /// A Studio folder ready to start from.
@@ -155,7 +163,8 @@ fn still_good(dir: &Path, n: &Notes, source: &Path, exe_name: &str) -> bool {
         (Ok(a), Ok(b)) => a.len() == b.len(),
         _ => false,
     };
-    n.layout == LAYOUT
+    n.broken.is_none()
+        && n.layout == LAYOUT
         && norm(&n.source) == norm(source)
         && n.exe.eq_ignore_ascii_case(exe_name)
         && plain(&dir.join(&n.exe), Kind::File)
@@ -182,48 +191,73 @@ fn skipped(name: &str) -> bool {
 }
 
 /// How long Studio's folder must have been left alone before gate makes its own from it: a
-/// newer change means Roblox may still be putting files in (an install or update), so the start
-/// goes from the normal folder, unmuted, and a later one makes gate's.
+/// newer change means Roblox may still be putting files in (an install or update), so a muted
+/// start is refused until then and a later one makes gate's.
 pub const QUIET: Duration = Duration::from_secs(60);
 
+/// How many folders of one version may stand side by side: more means old Studios keep them all.
+const BESIDE: u32 = 5;
+
+/// What names gate's folders for one Studio: Studio's own version folder, its name and the exe's.
+fn parts(exe: &Path) -> Result<(&Path, String, String), String> {
+    let source = exe.parent().ok_or_else(|| format!("{} has no folder", exe.display()))?;
+    let version = source.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{} has no folder name", source.display()))?;
+    let exe_name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{} has no file name", exe.display()))?;
+    Ok((source, version, exe_name))
+}
+
+/// Where gate's folders for `version` may stand: `<version>`, `<version>.2`, ...
+fn places(root: &Path, version: &str) -> Vec<PathBuf> {
+    (1..=BESIDE).map(|n| root.join(if n == 1 { version.to_string() } else { format!("{version}.{n}") })).collect()
+}
+
+/// The first of `dirs` a start may use now. Only reads ([`still_good`]).
+fn ready_in(dirs: &[PathBuf], source: &Path, exe_name: &str) -> Option<Ready> {
+    dirs.iter().find_map(|dir| {
+        let n = notes_of(dir).filter(|n| still_good(dir, n, source, exe_name))?;
+        Some(Ready { exe: dir.join(&n.exe), dir: dir.clone(), made: false, copied: n.copied })
+    })
+}
+
 /// gate's folder for the Studio at `exe` (`...\<version>\RobloxStudioBeta.exe`): found ready, or
-/// made now under `root`. The exe keeps its name. Err says what failed; whatever was half made
-/// is taken away again. `quiet` ([`QUIET`] in serve, zero in tests): a folder or file in Studio's
-/// folder changed more recently than that refuses the make (Roblox may still be extracting).
+/// made now under `root` (beside one that is out of date but can't go yet). The exe keeps its name.
+/// Err says what failed; whatever was half made is taken away again. `quiet` ([`QUIET`] in serve,
+/// zero in tests): a folder or file in Studio's folder changed more recently than that refuses the
+/// make (Roblox may still be extracting).
 pub fn prepare(exe: &Path, root: &Path, quiet: Duration) -> Result<Ready, String> {
     let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     if !cfg!(windows) {
         return Err("gate's own Studio folder is made only on Windows".into());
     }
-    let source = exe.parent().ok_or_else(|| format!("{} has no folder", exe.display()))?;
-    let version = source.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{} has no folder name", source.display()))?;
-    let exe_name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{} has no file name", exe.display()))?;
+    let (source, version, exe_name) = parts(exe)?;
     if inside(source, root) {
         return Err(format!("{} is already inside gate's own Studio folder {}", exe.display(), root.display()));
     }
-    let dir = root.join(&version);
-    if let Some(n) = notes_of(&dir) {
-        if still_good(&dir, &n, source, &exe_name) {
-            return Ok(Ready { exe: dir.join(&n.exe), dir, made: false, copied: n.copied });
-        }
+    let dirs = places(root, &version);
+    if let Some(r) = ready_in(&dirs, source, &exe_name) {
+        return Ok(r);
     }
-    if dir.exists() {
-        // Made for another source, half gone (Studio's folder was removed), an older layout
-        // (junctions), or not gate's: only what gate made is taken away; anything else refuses.
-        // Never while a Studio runs from it: Windows lets a running program's file be deleted,
-        // so nothing else stops it.
-        if let Some(why) = runs_from(&dir, &crate::runner::image_paths_named(&exe_name)) {
-            return Err(format!("{} is out of date but stays: {why}", dir.display()));
-        }
-        remove(&dir).map_err(|e| format!("{} is out of date and couldn't be cleared: {e}", dir.display()))?;
-    }
-    // Changed lately: refused before anything is made (Studio's folder and its top level), and
-    // again by `fill` at the first entry deeper down.
-    let quiet = Quiet::new(quiet);
-    quiet.check(source)?;
+    // Changed lately: refused before anything is taken away or made (Studio's folder and its top
+    // level), and again by `fill` at the first entry deeper down.
+    let still = Quiet::new(quiet);
+    still.check(source)?;
     for e in std::fs::read_dir(source).map_err(|e| format!("read {}: {e}", source.display()))?.flatten() {
-        quiet.check(&e.path())?;
+        still.check(&e.path())?;
     }
+    // What is there was made for another source, is half gone (Studio's folder was removed), has an
+    // older layout (junctions), is out of use ([`renew`]), or isn't gate's: only what gate made is
+    // taken away. Never while a Studio runs from it: Windows lets a running program's file be
+    // deleted, so nothing else stops it. What has to stay stays, and the new folder goes beside it.
+    let mut stays = vec![];
+    let free = dirs.iter().find(|dir| {
+        if !dir.exists() {
+            return true;
+        }
+        let why = runs_from(dir, &crate::runner::image_paths_named(&exe_name)).or_else(|| remove(dir).err());
+        stays.extend(why.iter().map(|w| format!("{} is out of date but stays: {w}", dir.display())));
+        why.is_none()
+    });
+    let Some(dir) = free.cloned() else { return Err(stays.join("; ")) };
     std::fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
     let tmp = root.join(format!(".new-{version}-{}", std::process::id()));
     if std::fs::symlink_metadata(&tmp).is_ok() {
@@ -231,7 +265,7 @@ pub fn prepare(exe: &Path, root: &Path, quiet: Duration) -> Result<Ready, String
         remove_leftover(&tmp).map_err(|e| format!("{} is left from an earlier try and couldn't be cleared: {e}", tmp.display()))?;
     }
     std::fs::create_dir(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-    let mut made = Made { quiet, ..Made::default() };
+    let mut made = Made { quiet: still, ..Made::default() };
     let mut copied = false;
     let built = fill(&tmp, source, "", &mut made, &mut copied);
     let built = built.and_then(|()| {
@@ -255,6 +289,7 @@ pub fn prepare(exe: &Path, root: &Path, quiet: Duration) -> Result<Ready, String
         copied,
         made: crate::auth::iso(crate::auth::now()),
         gate: env!("CARGO_PKG_VERSION").into(),
+        broken: None,
     };
     // The list first, then the notes: a folder with notes always has its list.
     let built = built.and_then(|()| std::fs::write(tmp.join(MADE), made.lines()).map_err(|e| format!("write {}: {e}", tmp.join(MADE).display())));
@@ -269,8 +304,8 @@ pub fn prepare(exe: &Path, root: &Path, quiet: Duration) -> Result<Ready, String
     if let Err(e) = std::fs::rename(&tmp, &dir) {
         let _ = remove_made(&tmp, &made);
         // Another start made it meanwhile: use that one.
-        if let Some(theirs) = notes_of(&dir).filter(|t| still_good(&dir, t, source, &exe_name)) {
-            return Ok(Ready { exe: dir.join(&theirs.exe), dir, made: false, copied: theirs.copied });
+        if let Some(theirs) = ready_in(&dirs, source, &exe_name) {
+            return Ok(theirs);
         }
         return Err(format!("couldn't move {} to {}: {e}", tmp.display(), dir.display()));
     }
@@ -282,15 +317,57 @@ pub fn prepare(exe: &Path, root: &Path, quiet: Duration) -> Result<Ready, String
 /// [`still_good`]'s few paths. For a start under serve's Studios lock: a make is
 /// [`prepare`]'s, outside it.
 pub fn ready(exe: &Path, root: &Path) -> Result<Ready, String> {
-    let source = exe.parent().ok_or_else(|| format!("{} has no folder", exe.display()))?;
-    let version = source.file_name().ok_or_else(|| format!("{} has no folder name", source.display()))?;
-    let exe_name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{} has no file name", exe.display()))?;
-    let dir = root.join(version);
-    match notes_of(&dir) {
-        Some(n) if still_good(&dir, &n, source, &exe_name) => Ok(Ready { exe: dir.join(&n.exe), dir, made: false, copied: n.copied }),
-        Some(_) => Err(format!("{} is out of date for {}", dir.display(), source.display())),
-        None => Err(format!("{} isn't made yet", dir.display())),
+    let (source, version, exe_name) = parts(exe)?;
+    let dirs = places(root, &version);
+    ready_in(&dirs, source, &exe_name).ok_or_else(|| {
+        if dirs.iter().any(|d| notes_of(d).is_some()) {
+            format!("{} is out of date for {}", dirs[0].display(), source.display())
+        } else {
+            format!("{} isn't made yet", dirs[0].display())
+        }
+    })
+}
+
+/// Compares gate's folder `dir` with the Studio folder it was made from: every file there must be
+/// here, the same size and age. Err names the first difference: a file that went missing, or
+/// Studio's own folder changed since (an update still unpacking when gate linked it, a repair).
+/// Walks the whole tree (20,000 files), so only after a boot that failed, and never under a lock.
+pub fn check(dir: &Path) -> Result<(), String> {
+    let n = notes_of(dir).ok_or_else(|| format!("{} has no readable {NOTES}", dir.display()))?;
+    same_tree(&n.source, dir, true)
+}
+
+fn same_tree(source: &Path, dir: &Path, top: bool) -> Result<(), String> {
+    let entries = std::fs::read_dir(source).map_err(|e| format!("Studio's own folder {} can't be read any more ({e})", source.display()))?;
+    for e in entries {
+        let e = e.map_err(|e| format!("read {}: {e}", source.display()))?;
+        if top && [NOTES, MADE].iter().any(|n| e.file_name().eq_ignore_ascii_case(n)) {
+            continue;
+        }
+        let (from, to) = (e.path(), dir.join(e.file_name()));
+        let theirs = std::fs::symlink_metadata(&from).map_err(|e| format!("read {}: {e}", from.display()))?;
+        let Ok(ours) = std::fs::symlink_metadata(&to) else { return Err(format!("{} is missing", to.display())) };
+        if kind(&theirs) != kind(&ours) {
+            return Err(format!("{} isn't what {} is", to.display(), from.display()));
+        }
+        if kind(&theirs) == Kind::Dir {
+            same_tree(&from, &to, false)?;
+        } else if theirs.len() != ours.len() || theirs.modified().ok() != ours.modified().ok() {
+            return Err(format!("{} changed since gate linked it", from.display()));
+        }
     }
+    Ok(())
+}
+
+/// Puts gate's folder `dir` out of use, for `why`, and makes the one that replaces it
+/// ([`prepare`]), beside it while a Studio runs from `dir`.
+pub fn renew(exe: &Path, root: &Path, dir: &Path, why: &str, quiet: Duration) -> Result<Ready, String> {
+    if let Some(mut n) = notes_of(dir).filter(|n| n.broken.is_none()) {
+        n.broken = Some(why.to_string());
+        let bytes = serde_json::to_vec_pretty(&n).map_err(|e| e.to_string())?;
+        crate::copies::write_atomic(&dir.join(NOTES), &bytes).map_err(|e| format!("write {}: {e}", dir.join(NOTES).display()))?;
+    }
+    prepare(exe, root, quiet)
 }
 
 /// What gate made in one folder, by path relative to it (lower case, `\\` between parts).
@@ -972,7 +1049,7 @@ mod tests {
     /// it: Windows lets a running program's file be deleted, so only gate's check stops it. The
     /// stand-in program is Windows' own ping on 127.0.0.1 (no sound, no window, no network out).
     #[test]
-    fn an_out_of_date_folder_a_program_runs_from_is_left_alone() {
+    fn an_out_of_date_folder_a_program_runs_from_is_left_alone_and_the_next_goes_beside_it() {
         let t = scratch("busy");
         let v = t.join("Versions").join("version-busy");
         std::fs::create_dir_all(v.join("content")).unwrap();
@@ -990,15 +1067,19 @@ mod tests {
         let moved = t.join("Moved").join("version-busy");
         std::fs::create_dir_all(moved.join("content")).unwrap();
         std::fs::copy(r"C:\Windows\System32\PING.EXE", moved.join(&name)).unwrap();
-        let e = prepare(&moved.join(&name), &root);
+        let beside = prepare(&moved.join(&name), &root);
+        let running = crate::runner::image_paths_named(&name);
+        let kept = beside.as_ref().map(|b| prune(&root, &b.dir, &running));
         let _ = child.kill();
         let _ = child.wait();
-        let e = e.unwrap_err();
-        assert!(e.contains("a Studio runs from it"), "{e}");
+        let beside = beside.clone().unwrap();
+        assert!(kept.unwrap()[0].kept.as_deref().unwrap().contains("a Studio runs from it"));
         assert!(r.exe.is_file() && r.dir.join("content").is_dir(), "nothing was taken away");
-        // with the program gone it is made again
+        assert!(beside.made && beside.dir == root.join("version-busy.2"), "{beside:?}");
+        // with the program gone the old one goes, and the new one stays in use
+        assert!(prune(&root, &beside.dir, &Ok(vec![]))[0].removed);
         let again = prepare(&moved.join(&name), &root).unwrap();
-        assert!(again.made);
+        assert!(!again.made && again.dir == beside.dir);
         let _ = std::fs::remove_dir_all(&t);
     }
 
@@ -1166,6 +1247,32 @@ mod tests {
         assert_eq!(r2.dir, r.dir);
         assert_eq!(std::fs::read(&r2.exe).unwrap(), b"exe2");
         assert_eq!(norm(&notes_of(&r2.dir).unwrap().source), norm(&other));
+    }
+
+    /// A folder that lost a file, or whose Studio changed since it was linked, is found by `check`
+    /// and replaced by `renew`; a sound one passes.
+    #[test]
+    fn a_broken_or_stale_folder_is_found_and_made_again() {
+        let t = scratch("broken");
+        let exe = studio(&t, "version-abc");
+        let root = t.join("studio-win");
+        let r = prepare(&exe, &root).unwrap();
+        assert_eq!(check(&r.dir), Ok(()));
+        // deep, where a start doesn't look
+        std::fs::remove_file(r.dir.join("content").join("sounds").join("a.ogg")).unwrap();
+        assert!(!prepare(&exe, &root).unwrap().made, "a start doesn't walk the tree");
+        let why = check(&r.dir).unwrap_err();
+        assert!(why.contains("a.ogg is missing"), "{why}");
+        let r = renew(&exe, &root, &r.dir, &why, Duration::ZERO).unwrap();
+        assert!(r.made);
+        assert_eq!(check(&r.dir), Ok(()));
+        // a file Studio's installer wrote only after gate linked the folder
+        std::fs::write(exe.parent().unwrap().join("content").join("late.txt"), b"late").unwrap();
+        assert!(check(&r.dir).unwrap_err().contains("late.txt is missing"));
+        // a file it replaced (a new file: gate's link still holds the old one)
+        std::fs::write(r.dir.join("content").join("late.txt"), b"old one").unwrap();
+        assert!(check(&r.dir).unwrap_err().contains("late.txt changed"));
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]

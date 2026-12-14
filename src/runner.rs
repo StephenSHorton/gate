@@ -353,6 +353,24 @@ pub fn memory_pressure() -> bool {
     false
 }
 
+/// Tells how busy the whole computer's CPU was since it was last asked, in percent. None at the
+/// first call, and where gate can't read it (only Windows says).
+pub fn cpu_meter() -> impl Fn() -> Option<f64> + Send + Sync {
+    let last = std::sync::Mutex::new(None::<(u64, u64)>);
+    move || {
+        let now = cpu_times()?;
+        let (idle, all) = last.lock().unwrap_or_else(|e| e.into_inner()).replace(now)?;
+        let (idle, all) = (now.0.saturating_sub(idle), now.1.saturating_sub(all));
+        (all > 0).then(|| 100.0 * (all.saturating_sub(idle)) as f64 / all as f64)
+    }
+}
+
+/// The computer's CPU time so far: idle, and all of it.
+#[cfg(not(windows))]
+fn cpu_times() -> Option<(u64, u64)> {
+    None
+}
+
 /// The budget before `~/.gate/budget.json`: [`Budget::default`], or on a Mac [`Budget::for_mac`]
 /// of its RAM.
 pub fn default_budget() -> Budget {
@@ -782,7 +800,7 @@ pub fn sweep_orphans_named(exe_name: &str, held_pids: &[u32]) -> Result<Vec<Orph
 
 #[cfg(windows)]
 pub use win::{
-    adopt, computer_names, current_desktop_name, free_ram_mb, has_window_on_this_desktop, image_path, image_paths_named, kill_pid,
+    adopt, computer_names, cpu_times, current_desktop_name, free_ram_mb, has_window_on_this_desktop, image_path, image_paths_named, kill_pid,
     launch, list_processes_named, pids_named, priority_class, probe_pid, process_created, process_memory, wait_exit, StudioJob,
 };
 
@@ -842,7 +860,7 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::System::Threading::{
-        CreateProcessW, GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass, GetProcessTimes, OpenProcess, ResumeThread,
+        CreateProcessW, GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass, GetProcessTimes, GetSystemTimes, OpenProcess, ResumeThread,
         TerminateProcess, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED,
         PROCESS_ACCESS_RIGHTS, PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
@@ -1307,6 +1325,15 @@ mod win {
             0 => Err(format!("priority of process {pid}: {}", windows::core::Error::from_thread())),
             p => Ok(p),
         }
+    }
+
+    /// The computer's CPU time so far (`GetSystemTimes`): idle, and all of it (kernel time
+    /// includes idle).
+    pub fn cpu_times() -> Option<(u64, u64)> {
+        let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
+        let n = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+        Some((n(idle), n(kernel) + n(user)))
     }
 
     /// Free physical RAM in MB (`GlobalMemoryStatusEx`'s `ullAvailPhys`).

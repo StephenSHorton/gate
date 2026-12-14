@@ -137,7 +137,7 @@ gate copy rm boxes-7            # when the work is done
 - From a worktree with a copy, `gate push` always goes into the copy. `--shared` pushes into the shared place instead, with a warning.
 - `gate test` builds nothing: build first (`bun run build && gate test`). It needs `gate serve` but not the place, a copy or a sign-in.
 - Never publish a copy or save it over the real place.
-- On Windows copies and test Studios are muted, so their games never play into your speakers. They start from gate's own Studio folder (`~/.gate/studio-win`, links to your installed Studio's files), and only that folder's Studios are muted: Windows remembers the mute per program path, so your own Studio is never muted by it. Windows may ask once to let that path through the firewall. `gate studio up <id> --sound` (or `gate test --sound`) starts one from your normal Studio folder, unmuted, when you want to hear it. `gate copy list` and `gate doctor` show each copy's sound. On a Mac copies aren't muted yet.
+- On Windows copies and test Studios are muted, so their games never play into your speakers. They start from gate's own Studio folder (`~/.gate/studio-win`, links to your installed Studio's files), and only that folder's Studios are muted: Windows remembers the mute per program path, so your own Studio is never muted by it. Windows may ask once to let that path through the firewall. `gate studio up <id> --sound` (or `gate test --sound`) starts one from your normal Studio folder, unmuted, when you want to hear it. gate never does that by itself: a start it can't mute fails and says why. `gate copy list` and `gate doctor` show each copy's sound. On a Mac copies aren't muted yet.
 
 ## 7. Land main
 

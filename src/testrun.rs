@@ -560,7 +560,7 @@ pub struct Run {
     pub files: Option<Arc<String>>,
     /// The edit-mode plugin reported too: run mode has ended.
     pub edit_back: bool,
-    /// `--copy` only: said with the result.
+    /// Said with the result: what `--copy` left out, a test Studio that could be heard.
     pub warnings: Vec<String>,
 }
 
@@ -596,14 +596,13 @@ impl Run {
             "id": self.id, "studioName": crate::copies::studio_name(place), "target": format!("copy:{place}"),
             "state": self.state, "project": crate::copies::display_path(&self.project),
             "bootMs": self.boot_ms, "pushMs": self.push_ms, "runMs": self.run_ms,
-            "ms": self.started.elapsed().as_millis() as u64, "error": self.error,
+            "ms": self.started.elapsed().as_millis() as u64, "error": self.error, "warnings": self.warnings,
         });
         if let Some(w) = &self.waiting {
             v["waiting"] = json!(w);
         }
         if self.copy.is_some() {
             v["copy"] = json!(self.copy);
-            v["warnings"] = json!(self.warnings);
         }
         if let Some(p) = &self.push {
             v["push"] = p.clone();
@@ -642,6 +641,8 @@ pub struct Request {
     pub wait: bool,
     /// `gate test --sound`: the test Studio starts from Studio's normal folder, not muted.
     pub sound: bool,
+    /// `gate test --force`: start the test Studio even while Studio is known to be signed out.
+    pub force: bool,
 }
 
 impl Request {
@@ -662,6 +663,7 @@ impl Request {
             timeout: Duration::from_secs(v["timeoutSecs"].as_u64().unwrap_or(DEFAULT_TIMEOUT.as_secs()).max(1)),
             wait: v["wait"].as_bool().unwrap_or(false),
             sound: v["sound"].as_bool().unwrap_or(false),
+            force: v["force"].as_bool().unwrap_or(false),
         })
     }
 }
@@ -896,6 +898,7 @@ pub fn start(gate: &Arc<Mutex<Gate>>, body: &[u8]) -> (u16, Value) {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drive(&gate, &st, &runs, &id, &req)))
             .unwrap_or_else(|_| Err("gate serve hit an internal error during the test run (see serve's output); run gate test again".into()));
         // Every path ends here: Studio killed, copy and session gone.
+        say_audible(&st, &runs, &id);
         st.down(&id);
         if let Err(e) = remove_test_copy(&st.copies, &id, REMOVE_TRIES) {
             eprintln!("gate: test {id}: couldn't remove its copy: {e} (gate copy prune removes it later)");
@@ -955,13 +958,26 @@ fn gone(st: &Studios, id: &str) -> String {
     }
 }
 
+/// Puts into the run's warnings that its test Studio can be heard, while it can (`--sound`, or
+/// Windows wouldn't mute it).
+fn say_audible(st: &Studios, runs: &Runs, id: &str) {
+    if let Some(w) = st.audible(id) {
+        runs.update(id, |r| {
+            if !r.warnings.contains(&w) {
+                r.warnings.push(w);
+            }
+        });
+    }
+}
+
 /// One run, start to result. Err is what went wrong (exit 1).
 fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Request) -> Result<(), String> {
     // 1. Studio, waiting for a slot when asked
     let slot_wait = Instant::now();
     loop {
-        let (code, v) = st.up_with(id, req.sound);
+        let (code, v) = st.up_with(id, req.sound, req.force);
         if code == 200 {
+            say_audible(st, runs, id);
             break;
         }
         let msg = v["error"].as_str().unwrap_or("couldn't start the test Studio").to_string();
@@ -985,9 +1001,9 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
     let booted = Instant::now();
     let target = crate::server::Target::Copy(id.to_string());
     // 2. the plugin begins and finishes its first upload (the watchdog's boot timeout kills a
-    //    Studio whose plugin never begins, after its retries: three boot timeouts at most, two
-    //    muted starts from gate's own Studio folder and one from the normal folder)
-    let boot_wait = st.cfg.boot_timeout * 3 + Duration::from_secs(60);
+    //    Studio whose plugin never begins: two starts at most, each up to the hard limit, and a new
+    //    Studio folder of gate's own in between when that was broken)
+    let boot_wait = st.cfg.boot_limits().max * 2 + Duration::from_secs(120);
     let up = wait_for(boot_wait, || {
         if st.hold(id) == crate::studios::Hold::NotHeld {
             return Some(Err(gone(st, id)));
