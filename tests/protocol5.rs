@@ -471,7 +471,11 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
         assert_eq!(code, 200, "{v}");
         v
     };
-    let down = |id: &str| post(&r.base, "/gate/studio/down", json!({"id": id})).1;
+    let down = |id: &str| {
+        let mut v = post(&r.base, "/gate/studio/down", json!({"id": id})).1;
+        assert_eq!(v.as_object_mut().unwrap().remove("recoveryMoved"), Some(Value::Null), "the fake leaves no auto-recovery files");
+        v
+    };
     let marker = |id: &str| Some(json!({"id": id, "sourcePlace": 1}));
 
     // boot timeout: the plugin never begins, so the job is killed and the log's tail reported

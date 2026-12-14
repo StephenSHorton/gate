@@ -244,7 +244,8 @@ enum Cmd {
         #[arg(long, value_name = "ID", num_args = 0..=1)]
         copy: Option<Option<String>>,
         /// Let the test Studio be heard: start it from Studio's normal folder, not muted
-        /// (Windows). Without it the test Studio is muted like a copy.
+        /// (Windows). Only when the person asks to hear it: without it the test Studio is muted
+        /// like a copy, or doesn't start.
         #[arg(long, conflicts_with = "copy")]
         sound: bool,
         /// Start the test Studio even though gate knows Studio is signed out (it fails at once
@@ -709,7 +710,8 @@ enum StudioCmd {
     #[command(after_help = EXIT_CODES)]
     Up {
         id: String,
-        /// Let the copy be heard: start it from Studio's normal folder, not muted (Windows).
+        /// Let the copy be heard: start it from Studio's normal folder, not muted (Windows). Only
+        /// when the person asks to hear it: gate never starts a copy with sound by itself.
         #[arg(long)]
         sound: bool,
         /// Start it even though gate knows Studio is signed out (it fails at once otherwise, until
@@ -1852,6 +1854,7 @@ fn copies_text(s: &Value) -> String {
         out += &format!("  {m}\n");
     }
     out += &signed_out_line(s);
+    out += &audible_lines(s);
     for c in s["copies"].as_array().into_iter().flatten() {
         let state = c["state"].as_str().unwrap_or("?");
         let live = match c["pid"].as_u64() {
@@ -1863,7 +1866,7 @@ fn copies_text(s: &Value) -> String {
         let boot = c["bootMs"].as_u64().map(|b| format!(", booted in {:.1} s", b as f64 / 1000.0)).unwrap_or_default();
         let stale = if c["stale"] == true { " (stale: gate copy prune removes it)" } else { "" };
         out += &format!("  {}  {state}{stale}{live}{boot}  place {}{version}  {worktree}\n", c["id"].as_str().unwrap_or("?"), c["sourcePlace"]);
-        if let Some(n) = c["note"].as_str().filter(|_| state == "stuck") {
+        if let Some(n) = c["note"].as_str().filter(|n| state == "stuck" || n.starts_with("still booting")) {
             out += &format!("    {n}\n");
         }
         if let Some(line) = sound_line(c) {
@@ -1886,6 +1889,22 @@ fn copies_text(s: &Value) -> String {
 /// Studio is signed out, so serve starts none (`signedOut`): the line that says so.
 fn signed_out_line(s: &Value) -> String {
     s["signedOut"]["message"].as_str().map(|m| format!("  {m}\n")).unwrap_or_default()
+}
+
+/// The running copies that can be heard (`--sound`, or not muted), each on its own line, so nobody
+/// has to find it under the copy. Read from the copies' `sound`, which an older serve sends too.
+fn audible_lines(s: &Value) -> String {
+    let mut out = String::new();
+    for c in s["copies"].as_array().into_iter().flatten() {
+        let how = match c["sound"].as_str() {
+            Some("on") => "started with --sound".to_string(),
+            Some("notMuted") => c["soundNote"].as_str().unwrap_or("?").to_string(),
+            _ => continue,
+        };
+        let id = c["id"].as_str().unwrap_or("?");
+        out += &format!("  NOT MUTED: {id}'s hidden Studio can be heard on this computer ({how}). gate studio down {id} stops it\n");
+    }
+    out
 }
 
 /// How long `gate push` waits for an earlier push to finish before giving up.
@@ -3799,6 +3818,9 @@ fn copy_refresh(id: &str, paths: &[String], force: bool, json_mode: bool, port: 
     println!("Refreshed copy {id} from place {place}'s newest save: version {} -> {}.", ver(&v["previousBase"]["version"]), ver(&v["base"]["version"]));
     if v["restarted"] == true {
         println!("  Its Studio restarted (pid {}); the first push on connect puts your branch back. gate copy list shows firstPush.", v["pid"]);
+        for w in v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            eprintln!("gate: WARNING: {w}");
+        }
     } else if let Some(n) = v["note"].as_str() {
         println!("  {n}");
     } else {
@@ -3930,8 +3952,8 @@ fn sweep_dead_studios() {
 }
 
 /// How long `gate studio up --wait` follows a started Studio until it has signed in: as long as
-/// its first start and one retry may take.
-const SIGN_IN_LOOK: Duration = Duration::from_secs(90);
+/// its first start and one retry may take (`Config::boot_max` each).
+const SIGN_IN_LOOK: Duration = Duration::from_secs(360);
 
 /// After `--wait` started copy `id`: follows it until serve has read in Studio's log how its
 /// sign-in went (`signIn`; null where serve reads none). A Studio stopped meanwhile is the error.
@@ -3947,6 +3969,9 @@ fn follow_sign_in(id: &str, v: &mut Value, json_mode: bool, port: u16) {
         }
         for k in ["pid", "state", "bootMs", "note", "sound", "soundNote", "signIn"] {
             v[k] = c[k].clone();
+        }
+        if let Some(a) = list["audible"].as_array() {
+            v["warnings"] = a.iter().filter(|a| a["id"] == id).map(|a| a["message"].clone()).collect();
         }
     }
 }
@@ -3996,6 +4021,9 @@ fn studio_up(id: &str, sound: bool, force: bool, wait: bool, wait_for: Duration,
         if let Some(line) = sound_line(&v) {
             println!("  {line}");
         }
+        for w in v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            eprintln!("gate: WARNING: {w}");
+        }
     }
 }
 
@@ -4004,7 +4032,7 @@ fn sound_line(c: &Value) -> Option<String> {
     let note = c["soundNote"].as_str();
     match c["sound"].as_str()? {
         "muted" => Some("sound: muted".into()),
-        "on" => Some("sound: on (--sound)".into()),
+        "on" => Some("sound: NOT muted: started with --sound".into()),
         "pending" => Some("sound: muted once Studio opens its audio".into()),
         "notMuted" => Some(format!("sound: NOT muted: {}", note.unwrap_or("?"))),
         other => Some(format!("sound: {other}")),
@@ -4240,6 +4268,16 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
     // against a serve that stopped answering.
     let limit = timeout + Duration::from_secs(1200);
     let mut said = String::new();
+    // warnings as soon as serve has them (a test Studio that can be heard), each once
+    let mut warned: Vec<String> = vec![];
+    let mut warn = |v: &Value| {
+        for w in v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if !json_mode && !warned.iter().any(|s| s == w) {
+                eprintln!("gate: WARNING: {w}");
+                warned.push(w.to_string());
+            }
+        }
+    };
     let run = loop {
         std::thread::sleep(Duration::from_millis(200));
         let v = match http(port, "GET", &format!("/gate/test?id={id}"), None) {
@@ -4247,6 +4285,7 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
             Ok((_, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).unwrap_or("the test run was lost; run gate test again")),
             Err(e) => finish_err(json_mode, 1, need_serve(&e)),
         };
+        warn(&v);
         let state = v["state"].as_str().unwrap_or("").to_string();
         if state == "done" {
             break v;
@@ -4275,9 +4314,6 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         run["ms"] = json!(started.elapsed().as_millis() as u64);
         println!("{run}");
     } else {
-        for w in run["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            eprintln!("gate: WARNING: {w}");
-        }
         print!("{}", test_text(&run, code));
     }
     std::process::exit(code);
@@ -4324,6 +4360,23 @@ fn test_text(r: &Value, code: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who can be heard is said above the copies, from what an older serve sends too.
+    #[test]
+    fn the_copy_list_says_which_studios_can_be_heard() {
+        let s = json!({"budget": {"studios": 3, "maxStudios": 3}, "copies": [
+            {"id": "quiet", "state": "up", "pid": 1, "sound": "muted", "soundNote": null, "sourcePlace": 1},
+            {"id": "loud", "state": "up", "pid": 2, "sound": "notMuted", "soundNote": "it runs from elsewhere", "sourcePlace": 1},
+            {"id": "asked", "state": "up", "pid": 3, "sound": "on", "soundNote": "started with --sound", "sourcePlace": 1},
+            {"id": "down", "state": "down", "pid": null, "sound": null, "sourcePlace": 1},
+        ]});
+        let t = copies_text(&s);
+        let said: Vec<&str> = t.lines().take_while(|l| !l.contains("quiet  up")).filter(|l| l.starts_with("  NOT MUTED: ")).collect();
+        assert_eq!(said.len(), 2, "{t}");
+        assert!(said[0].contains("loud's hidden Studio can be heard") && said[0].contains("it runs from elsewhere") && said[0].contains("gate studio down loud"), "{t}");
+        assert!(said[1].contains("asked's") && said[1].contains("--sound"), "{t}");
+        assert!(t.contains("    sound: muted\n"), "{t}");
+    }
 
     /// `gate copy refresh` rewrites the file itself only when no serve listens: a serve that
     /// took the request and didn't answer in time may have refreshed the copy already.
