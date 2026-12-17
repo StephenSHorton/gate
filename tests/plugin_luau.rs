@@ -243,3 +243,20 @@ fn plugin_reports_studio_version_in_begin() {
     let begin = &begin[..begin.find("request(\"POST\", \"begin\"").unwrap()];
     assert!(begin.contains("pcall(function()") && begin.contains("local v = version()") && begin.contains("body.studioVersion = v"), "{begin}");
 }
+
+/// Studio refuses plugin requests to raw IP addresses ("Request to private/reserved IP addresses
+/// is not allowed", rolled out 2026-12-16): every request goes to `localhost`.
+#[test]
+fn plugin_calls_serve_by_name_never_by_ip() {
+    let plugin = include_str!("../plugin/Gate.server.luau");
+    assert!(!plugin.contains("http://127.") && !plugin.contains("http://[::1]"), "a request to a raw IP address");
+    assert_eq!(plugin.matches("\"http://localhost:\"").count(), 4, "BASE, the activity report, the test files and the test result");
+}
+
+/// A copy that can't reach serve says why, though it never connected: the boot timeout quotes
+/// Studio's log. A real place without a serve stays quiet (that is its normal state).
+#[test]
+fn plugin_copy_names_a_failed_first_connection() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/no_serve.luau")).unwrap();
+    run(&body, "no-serve");
+}

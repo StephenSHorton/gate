@@ -142,7 +142,7 @@ end
 function CopyTest.fetch(g: any): any
 	local port = tonumber(plugin:GetSetting("GatePort")) or 34880
 	local res = HttpService:RequestAsync({
-		Url = "http://127.0.0.1:" .. port .. "/gate/test/files?id=" .. g.id .. "&nonce=" .. g.nonce,
+		Url = "http://localhost:" .. port .. "/gate/test/files?id=" .. g.id .. "&nonce=" .. g.nonce,
 		Method = "GET",
 	})
 	if not res.Success then
@@ -325,7 +325,7 @@ local function sendGateTest(g: any, result: any)
 		encoded = HttpService:JSONEncode({ id = g.id, nonce = g.nonce, result = result, via = "run" })
 	end
 	local posted, err = pcall(HttpService.RequestAsync, HttpService, {
-		Url = "http://127.0.0.1:" .. port .. "/gate/test/result",
+		Url = "http://localhost:" .. port .. "/gate/test/result",
 		Method = "POST",
 		Headers = { ["Content-Type"] = "application/json" },
 		Body = encoded,
@@ -396,7 +396,7 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 		and copyId ~= ""
 		and plugin:GetSetting("GateCopy_" .. copyId) ~= false
 	then
-		local url = "http://127.0.0.1:" .. (tonumber(plugin:GetSetting("GatePort")) or 34880) .. "/gate/activity"
+		local url = "http://localhost:" .. (tonumber(plugin:GetSetting("GatePort")) or 34880) .. "/gate/activity"
 		local body = HttpService:JSONEncode({ id = copyId })
 		task.spawn(CopyTest.run, copyId)
 		task.spawn(function()
@@ -427,7 +427,9 @@ local PROPS = "GateProps"
 local MODEL, TABLE = "GateModel", "GateTable"
 local POLL_SECONDS = 0.5
 local PORT = tonumber(plugin:GetSetting("GatePort")) or 34880
-local BASE = "http://127.0.0.1:" .. PORT .. "/gate/"
+-- `localhost`, never 127.0.0.1: since 2026-12-16 Studio refuses plugin requests to raw IP addresses
+-- ("Request to private/reserved IP addresses is not allowed"). Serve still listens on 127.0.0.1 only.
+local BASE = "http://localhost:" .. PORT .. "/gate/"
 local SWEEP_SECONDS = 3
 local HEARTBEAT_SECONDS = 10
 local CHUNK_BYTES = 1000000
@@ -1241,8 +1243,10 @@ local function begin(): boolean
 	local ok, code, v = request("POST", "begin", body)
 	if not ok then
 		if code == 0 then
-			-- No gate serve running is the normal state: only say so after losing one.
-			if everConnected then
+			-- No gate serve running is the normal state in a real place: only say so after losing one.
+			-- A copy's Studio is started by a running serve, so there it is always a fault: name it, and
+			-- the boot timeout shows it (it quotes the last lines of Studio's log).
+			if everConnected or IS_COPY then
 				problem("can't reach gate serve on 127.0.0.1:" .. PORT .. " (" .. tostring(v) .. ")")
 			end
 		else
