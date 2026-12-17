@@ -60,7 +60,7 @@ On the consent page, allow access for the place's owner: you, or the group that 
 gate plugin install
 ```
 
-This writes `Gate.lua` into Studio's Plugins folder (`%LOCALAPPDATA%\Roblox\Plugins` on Windows, `~/Documents/Roblox/Plugins` on a Mac; `--path <dir>` writes elsewhere). **Restart Studio** so it loads the plugin. The first time the plugin talks to gate, Studio asks for permission to reach `127.0.0.1`: allow it.
+This writes `Gate.lua` into Studio's Plugins folder (`%LOCALAPPDATA%\Roblox\Plugins` on Windows, `~/Documents/Roblox/Plugins` on a Mac; `--path <dir>` writes elsewhere). **Restart Studio** so it loads the plugin. If Studio asks for permission to reach `localhost`, allow it: that is how the plugin talks to gate.
 
 The plugin is on by default and connects by itself whenever `gate serve` runs. The Gate button on the Plugins tab opens the Gate panel: connection, last push, what was landed and by whom, who else is in the place, the agents' copies and a log. Its switch turns Gate off for that place. Only one Studio per place needs the plugin connected: Team Create brings everyone's edits to it.
 

@@ -31,7 +31,7 @@ Download the zip for your computer from the [latest release](https://github.com/
 gate --version
 gate login            # Roblox's sign-in opens in the browser: click Allow, for the place's owner (you or the group)
 gate whoami
-gate plugin install   # then restart Studio; allow it to reach 127.0.0.1 the first time
+gate plugin install   # then restart Studio; if it asks to reach localhost, allow it
 gate skill install    # the roblox-gate skill, for Claude Code agents
 ```
 
