@@ -10,6 +10,15 @@
 //! 20 s and more on a busy PC); older Studios logged `RBX::Studio::LoginDialog`. When the person
 //! then signs in there, `login [end][success]` follows in the same log, so the last sign counts.
 //!
+//! The login itself runs from `login (automatic) [start]` to `login [end][success]` or `[failure]`
+//! (1,686 of them: half under 0.4 s, the slowest 10 s). In 8% Studio renews its refresh token then,
+//! which uses the old one up, so a Studio killed in between can sign the person out of every Studio
+//! ([`signing_in`], [`busy`]). A multiplayer test's server and clients log in too, each in a log of
+//! its own that names the copy's file.
+//!
+//! **A line's time of day runs ahead** by as long as Studio took to its first line (18 s on a full
+//! CPU); its second field is the process's age in seconds, and right.
+//!
 //! The same log says whether a start still moves ([`steps`]) and whether Studio found its own files
 //! ([`files_missing`]).
 //!
@@ -54,6 +63,49 @@ pub fn sign_in_of(log: &str) -> SignIn {
         _ if auth.is_some() => SignIn::No,
         _ => SignIn::Unknown,
     }
+}
+
+/// A login begins (`[FLog::StudioKeyEvents] login (automatic) [start]`) and ends.
+const LOGIN_START: (&str, &str) = ("login (", "[start]");
+const LOGIN_END: &str = "login [end]";
+
+/// Whether a sign-in is under way at the end of `log`: begun, not ended, and no sign-in page shown
+/// since. Pure.
+pub fn signing_in(log: &str) -> bool {
+    let line = |at: usize| log[at..].lines().next().unwrap_or_default();
+    let Some(start) = log.rmatch_indices(LOGIN_START.0).map(|(at, _)| at).find(|at| line(*at).contains(LOGIN_START.1)) else { return false };
+    let since = &log[start..];
+    !since.contains(LOGIN_END) && !SIGNED_OUT.iter().any(|m| since.contains(m))
+}
+
+/// Whether the Studio that wrote `log`, `age` after its process started, must not be stopped yet:
+/// it is [`signing_in`], or its login went through less than `settle` ago, so the new token may not
+/// be saved. Pure.
+pub fn busy(log: &str, age: Duration, settle: Duration) -> bool {
+    if signing_in(log) {
+        return true;
+    }
+    if sign_in_of(log) != SignIn::Yes {
+        return false;
+    }
+    let Some(done) = log.rfind(LOGIN_DONE) else { return false };
+    let begin = log[..done].rfind('\n').map_or(0, |n| n + 1);
+    let Some(end) = log[begin..].lines().next().and_then(line_age) else { return false };
+    // the age, or what it wrote since
+    let last = log.lines().rev().find_map(line_age).unwrap_or(end);
+    age.max(last).saturating_sub(end) < settle
+}
+
+/// How old its process was when Studio wrote `line` (its second field). None: no line of a log.
+fn line_age(line: &str) -> Option<Duration> {
+    line_ms(line)?;
+    Duration::try_from_secs_f64(line.split(',').nth(1)?.trim().parse().ok()?).ok()
+}
+
+/// The process that wrote `log` (`Constructing UIThreadNotifier for process '<pid>'`, written
+/// before any login). Pure.
+pub fn pid_of(log: &str) -> Option<u32> {
+    log.split_once("UIThreadNotifier for process '")?.1.split('\'').next()?.parse().ok()
 }
 
 /// How many different things `log` says: its lines without their times and without every word that
@@ -201,10 +253,17 @@ const GRAIN: Duration = Duration::from_millis(100);
 /// The log of the Studio started on the place `file` at `started`: the newest one made since then
 /// whose command line names that file. Other Studios that start at the same time have their own.
 pub fn own(dir: &Path, file: &Path, started: SystemTime) -> Option<PathBuf> {
+    named(dir, file, started).next()
+}
+
+/// The logs made since `started` whose command line names the place `file`, newest first: its
+/// Studio's, and those of the servers and clients of a multiplayer test in it.
+pub fn named(dir: &Path, file: &Path, started: SystemTime) -> impl Iterator<Item = PathBuf> {
+    let file = file.to_path_buf();
     let since = started.checked_sub(GRAIN).unwrap_or(started);
     let mut all: Vec<Found> = logs_in(dir).into_iter().filter(|f| f.made >= since).collect();
     all.sort_by_key(|f| std::cmp::Reverse(f.made));
-    all.into_iter().map(|f| f.path).find(|p| text(p, 0, HEAD).is_some_and(|t| whose(&t, file) == Whose::Own))
+    all.into_iter().map(|f| f.path).filter(move |p| text(p, 0, HEAD).is_some_and(|t| whose(&t, &file) == Whose::Own))
 }
 
 /// Read at most this much of a log: the sign-in lines come in its first few seconds.
@@ -213,6 +272,12 @@ const READ_MAX: u64 = 32 * 1024 * 1024;
 /// A whole log's text.
 pub fn read(path: &Path) -> Option<String> {
     text(path, 0, READ_MAX)
+}
+
+/// The start of a log, for [`busy`] and [`pid_of`]: a login begins within the first 30 KB (1,766
+/// logs). Short enough to read while others wait.
+pub fn read_start(path: &Path) -> Option<String> {
+    text(path, 0, 256 * 1024)
 }
 
 /// The last `n` lines ([`scrub`]bed) of the log of the Studio started on `file` since `since`:
@@ -315,6 +380,74 @@ pub(crate) mod tests {
         assert_eq!(of(&[START, DONE, YES, PAGE]), SignIn::SignedOut);
         // another QuickSignIn line alone will do
         assert_eq!(of(&[START, "a [FLog::QuickSignInUtil] something new\n"]), SignIn::SignedOut);
+    }
+
+    const LOGIN: &str = "2026-12-14T03:00:03.000Z,3.0,c218,6,Info [FLog::StudioKeyEvents] login (automatic) [start]\n";
+    const FAILED: &str = "2026-12-14T03:00:04.000Z,4.0,c218,6,Error [FLog::StudioKeyEvents] login [end][failure]\n";
+
+    #[test]
+    fn a_sign_in_is_under_way_from_its_start_to_its_end_or_the_sign_in_page() {
+        let of = |parts: &[&str]| signing_in(&parts.concat());
+        assert!(!of(&[""]) && !of(&[START]) && !of(&[START, DONE]));
+        assert!(of(&[START, LOGIN]));
+        // as the one killed on 12-14 ended
+        assert!(of(&[START, LOGIN, "2026-12-14T03:00:03.400Z,3.4,ad88,6 [FLog::AuthTokenManager] Parsing user id from id token\n"]));
+        assert!(!of(&[START, LOGIN, DONE]) && !of(&[START, LOGIN, FAILED]));
+        assert!(!of(&[START, LOGIN, PAGE]) && !of(&[START, LOGIN, "x falling back to className: RBX::Studio::LoginDialog\n"]));
+        // a later one counts
+        assert!(of(&[START, LOGIN, FAILED, PAGE, LOGIN]));
+        assert!(!of(&[START, "x login (automatic) [sta"]));
+    }
+
+    #[test]
+    fn a_login_just_through_gets_a_moment_to_be_saved() {
+        let s = Duration::from_secs_f64;
+        let of = |parts: &[&str], age: f64| busy(&parts.concat(), s(age), s(2.0));
+        assert!(of(&[START, LOGIN], 500.0), "under way, however old");
+        // DONE is at 9.5 s
+        assert!(of(&[START, LOGIN, DONE], 9.6) && of(&[START, LOGIN, DONE], 11.4));
+        assert!(!of(&[START, LOGIN, DONE], 11.6));
+        // its own later lines tell too (YES is at 12 s)
+        assert!(!of(&[START, LOGIN, DONE, YES], 9.6));
+        // nothing was saved
+        assert!(!of(&[START, LOGIN, FAILED], 4.1) && !of(&[START, LOGIN, PAGE], 4.3) && !of(&[START], 2.1));
+        // a line with no age
+        assert!(!of(&["login [end][success]\n"], 1.0));
+    }
+
+    #[test]
+    fn a_log_names_its_process() {
+        assert_eq!(pid_of("x\nt,0.8,x,6 [FLog::UIThreadNotifier] Constructing UIThreadNotifier for process '4711' with id 'x'\n"), Some(4711));
+        assert_eq!(pid_of(START), None);
+    }
+
+    /// Reads this PC's real logs (`GATE_STUDIO_LOGS` or Studio's folder) and prints counts and the
+    /// ids of the logs that end inside a sign-in, never a line of one.
+    #[test]
+    #[ignore = "reads the real Studio logs of this computer"]
+    fn how_the_real_logs_end() {
+        let dir = crate::studios::studio_logs_dir().unwrap();
+        let t = std::time::Instant::now();
+        let all = logs_in(&dir);
+        println!("{} logs listed in {:?}", all.len(), t.elapsed());
+        let (mut signing, mut late_pid, mut no_pid, mut differs) = (vec![], 0, 0, 0);
+        for f in &all {
+            let Some(whole) = read(&f.path) else { continue };
+            if signing_in(&whole) {
+                let name = f.path.file_stem().unwrap().to_string_lossy().into_owned();
+                signing.push(name.trim_end_matches("_last").rsplit('_').next().unwrap_or("?").to_string());
+            }
+            differs += usize::from(signing_in(&whole) != signing_in(&read_start(&f.path).unwrap_or_default()));
+            if let Some(at) = whole.find("login (automatic) [start]") {
+                match whole.find("UIThreadNotifier for process '") {
+                    None => no_pid += 1,
+                    Some(p) if p > at => late_pid += 1,
+                    _ => {}
+                }
+            }
+        }
+        println!("{} end signing in: {signing:?}", signing.len());
+        println!("read_start says otherwise: {differs}; login before the process is named: {late_pid}; process never named: {no_pid}");
     }
 
     #[test]

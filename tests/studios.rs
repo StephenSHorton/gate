@@ -2211,12 +2211,13 @@ fn a_slow_boot_on_a_busy_pc_gets_more_time_up_to_a_hard_limit() {
     let (st, _) = muted_serve(&home, &["a", "b"], move |c| {
         c.cpu_load = Arc::new(move || Some(l2.load(Ordering::Relaxed) as f64));
         c.boot_max = Duration::from_secs(3);
+        c.sign_in_settle = Duration::ZERO; // its login just through puts no stop off here
         c.roblox_dir = None;
         c.log_dir = Some(dot.join("logs"));
     });
     // a: the CPU is full
-    let began = Instant::now();
     let (code, v) = st.up("a");
+    let began = Instant::now(); // its boot began before this
     assert_eq!(code, 200, "{v}");
     let pid = v["pid"].clone();
     std::thread::sleep(Duration::from_millis(700));
@@ -2315,6 +2316,81 @@ fn a_slow_first_boot_from_gates_folder_retries_muted_and_boots_muted() {
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["sound"], "pending", "{v}");
     assert!(!normal(v["pid"].as_u64().unwrap() as u32));
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// A start under the Studios lock never makes gate's own Studio folder (seconds of linking): the
+/// watchdog makes it before the retry, outside the lock. When it can't (Roblox is still putting
+/// files into Studio's own folder), the retry is refused with the reason: never one with sound.
+#[cfg(windows)]
+#[test]
+fn a_boot_retry_never_makes_gates_studio_folder_under_the_lock() {
+    let home = tmp("own-retry-ready").join(".gate");
+    let (st, exe) = muted_serve(&home, &["late"], |c| c.studio_quiet = Duration::from_secs(3600));
+    let root = gate::studio_dir::root(&home);
+    // made before Studio's folder changed
+    gate::studio_dir::prepare(&exe, &root, Duration::ZERO).unwrap();
+    let (code, v) = st.up("late");
+    assert_eq!((code, &v["sound"]), (200, &json!("pending")), "{v}");
+    std::fs::write(exe.parent().unwrap().join("added.dll"), b"dll").unwrap();
+    let s = time_out(&st, "late");
+    assert_eq!(s["state"], "down", "{s}");
+    let k = s["lastKill"].as_str().unwrap();
+    assert!(k.contains("couldn't start") && k.contains("muted, so it started none") && k.contains("may still be installing Studio"), "{k}");
+    assert!(!root.join("version-test").join("added.dll").exists() && !root.join("version-test.2").exists(), "nothing was made");
+    // the next start says the same, at once
+    let (code, v) = st.up("late");
+    assert_eq!((code, &v["retry"], &v["waitingFor"]), (409, &json!(true), &json!("install")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("may still be installing Studio"), "{v}");
+    st.stop_all();
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// The watchdog makes gate's own Studio folder for a boot retry when the Studio that is current then
+/// has none that will do, though nothing is wrong with the one the hung Studio ran from: for a copy
+/// adopted from a serve that had no such folder, and for one whose folder is whole but out of date.
+#[cfg(windows)]
+#[test]
+fn a_boot_retry_gets_gates_studio_folder_made_when_there_is_none() {
+    let home = tmp("own-retry-made").join(".gate");
+    let (old, _) = muted_serve(&home, &["late", "old"], |c| c.studio_root = None);
+    let (code, v) = old.up("late");
+    assert_eq!(code, 200, "{v}");
+    let first = pid_of(&v);
+    old.hand_over().unwrap();
+    drop(old);
+    let (st, _) = {
+        let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+        let exe = runs_in(first).join(fake_name());
+        let mut cfg = Config::new(Budget::default(), free_ram);
+        cfg.exe = Some(exe.clone());
+        cfg.desktop = TEST_DESKTOP.into();
+        cfg.boot_timeout = Duration::from_millis(600);
+        cfg.log_dir = Some(home.join("logs"));
+        cfg.studio_root = Some(gate::studio_dir::root(&home));
+        (Studios::new(Copies::new(&home), cfg), exe)
+    };
+    let root = gate::studio_dir::root(&home);
+    let v = st.adopt_handover();
+    assert_eq!((&v[0]["adopted"], &v[0]["state"]), (&json!(true), &json!("booting")), "{v:?}");
+    assert!(!root.exists());
+    let s = time_out(&st, "late");
+    assert_eq!((&s["state"], &s["sound"]), (&json!("booting"), &json!("pending")), "{s}");
+    assert_ne!(pid_of(&s), first);
+    assert_eq!(runs_in(pid_of(&s)), root.join("version-test"));
+    assert!(st.copy_began("late"));
+
+    // every file of Studio's is there, so `studio_dir::check` finds nothing, but no start takes it
+    let (code, v) = st.up("old");
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(runs_in(pid_of(&v)), root.join("version-test"));
+    std::fs::remove_file(root.join("version-test").join(gate::studio_dir::MADE)).unwrap();
+    let s = time_out(&st, "old");
+    assert_eq!((&s["state"], &s["sound"]), (&json!("booting"), &json!("pending")), "{s}");
+    assert_eq!(runs_in(pid_of(&s)), root.join("version-test.2"));
     st.stop_all();
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());

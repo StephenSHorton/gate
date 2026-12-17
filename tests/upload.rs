@@ -165,7 +165,8 @@ fn no_creator_warns_and_leaves_a_placeholder_and_flags_override() {
     assert_eq!(code, 0, "{v}");
     let staged = v["files"][0]["staged"].as_str().unwrap();
     assert!(Path::new(staged).is_absolute() && !staged.contains("..") && !staged.contains("/./"), "{staged}");
-    assert!(Path::new(staged).starts_with(std::fs::canonicalize(root.join("rel")).unwrap().join("up")), "{staged}");
+    // compared canonical on both sides (Windows gives `\\?\` paths, macOS /private/var)
+    assert!(std::fs::canonicalize(staged).unwrap().starts_with(std::fs::canonicalize(root.join("rel")).unwrap().join("up")), "{staged}");
     assert_eq!(v["files"][0]["invoke"]["files"][0]["path"], staged);
     // a name the staged file can't keep goes into the record line, and the ledger keeps it
     std::fs::write(p.join("big moo.ogg"), b"big moo").unwrap();
@@ -207,7 +208,8 @@ fn a_relative_project_comes_out_absolute_in_the_record_line() {
     assert_eq!(code, 0, "{v}");
     let line = v["files"][0]["record"].as_str().unwrap();
     let want = format!("--project {}", std::fs::canonicalize(&p).unwrap().join("default.project.json").display());
-    let got = line.split(" --project ").nth(1).map(|r| format!("--project {r}")).unwrap_or_default();
+    // a Windows path is quoted for the shell (`shell_word`): take the quotes off
+    let got = line.split(" --project ").nth(1).map(|r| format!("--project {}", r.trim_matches('\''))).unwrap_or_default();
     // the temp folder may sit behind a symlink (macOS /var -> /private/var): compare canonical paths
     let got_path = std::fs::canonicalize(got.trim_start_matches("--project ")).unwrap();
     assert!(!got.contains(".."), "{line}");
@@ -218,6 +220,36 @@ fn a_relative_project_comes_out_absolute_in_the_record_line() {
     let (code, v, _) = run(&root, &root, &["upload", "record", &staged, "--asset-id", "3", "--project", &proj, "--json"]);
     assert_eq!(code, 0, "{v}");
     assert!(p.join("gate-uploads.json").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Found, not given (`./default.project.json`): the record line still names the project, as an
+/// absolute path. A file gate already staged, given again, is reused as it is (no second
+/// prefix) and recorded under its own name.
+#[test]
+fn a_found_project_is_named_and_a_staged_file_is_reused_as_it_is() {
+    let root = temp("staged-again");
+    let p = project(&root, Some(r#"{"user":5}"#));
+    std::fs::write(p.join("hen.png"), b"hen again").unwrap();
+    let (code, v, err) = run(&root, &p, &["upload", "hen.png", "--json"]);
+    assert_eq!(code, 0, "{v} {err}");
+    let line = v["files"][0]["record"].as_str().unwrap().to_string();
+    let proj = line.split(" --project ").nth(1).unwrap_or_else(|| panic!("no --project in {line}")).trim_matches('\'').to_string();
+    assert!(Path::new(&proj).is_absolute(), "{line}");
+    assert_eq!(std::fs::canonicalize(&proj).unwrap(), std::fs::canonicalize(p.join("default.project.json")).unwrap(), "{line}");
+    let staged = v["files"][0]["staged"].as_str().unwrap().to_string();
+    let (code, v, err) = run(&root, &p, &["upload", &staged, "--json"]);
+    assert_eq!(code, 0, "{v} {err}");
+    let f = &v["files"][0];
+    assert_eq!((f["staged"].as_str(), f["alreadyStaged"].as_bool()), (Some(staged.as_str()), Some(true)), "{f}");
+    let up: Vec<_> = std::fs::read_dir(root.join("up")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(up.len(), 1, "nothing staged twice: {up:?}");
+    let body: Value = serde_json::from_str(f["invoke"]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["request"]["displayName"], "hen", "{body}");
+    assert!(!f["record"].as_str().unwrap().contains("--name"), "{f}");
+    let (code, v, err) = run(&root, &root, &["upload", "record", &staged, "--asset-id", "8", "--project", &proj, "--json"]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["entry"]["name"], "hen.png", "{v}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -1003,7 +1003,7 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
     // 2. the plugin begins and finishes its first upload (the watchdog's boot timeout kills a
     //    Studio whose plugin never begins: two starts at most, each up to the hard limit, and a new
     //    Studio folder of gate's own in between when that was broken)
-    let boot_wait = st.cfg.boot_limits().max * 2 + Duration::from_secs(120);
+    let boot_wait = st.cfg.boot_wait();
     let up = wait_for(boot_wait, || {
         if st.hold(id) == crate::studios::Hold::NotHeld {
             return Some(Err(gone(st, id)));

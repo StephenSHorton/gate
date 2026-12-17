@@ -184,7 +184,7 @@ Each hidden Studio takes about 4-5 GB of RAM. Free memory decides how many run:
 - Not enough memory: `gate studio up` and `gate test` fail, or with `--wait` they wait and say what for.
 - Below 6 GB free, serve stops idle copies (no push, edit or play for 2 minutes), then multiplayer-test processes. Below 4 GB it stops `gate test` Studios, newest first.
 - It never stops a copy that is in use. If memory stays low anyway, serve warns loudly (`RAM LOW` / `RAM CRITICALLY LOW` in `gate copy list` and `gate status`): close something.
-- Each copy Studio gets at most 12% of the machine's CPU once it has booted.
+- Once it has booted, each copy Studio runs at the lowest CPU weight (`cpuWeight` 1): full speed while the CPU is free, the smallest share while it is busy, so your own apps win. A hard cap is opt-in (`cpuCapPercent`, default 0, off); it freezes the copy each time its share runs out.
 
 `gate copy list` shows free RAM, each copy's size and how many more fit. Change the limits in `~/.gate/budget.json`, for example `{"maxStudios": 2}`.
 

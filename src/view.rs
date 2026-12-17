@@ -153,7 +153,7 @@ fn read_copy(c: &CopyArgs) -> Result<(PathBuf, Vec<String>), String> {
         })?,
     };
     let body = serde_json::json!({"copy": copy, "path": c.path, "gate": env!("CARGO_PKG_VERSION")});
-    let started = Instant::now();
+    let mut busy = crate::BusyWait::new();
     let mut backoff = Duration::from_millis(250);
     let queued = loop {
         let (code, out) = cli::http(c.port, "POST", "/gate/world/subtree", body.to_string().as_bytes())?;
@@ -165,7 +165,7 @@ fn read_copy(c: &CopyArgs) -> Result<(PathBuf, Vec<String>), String> {
         if code == 404 && msg.contains("no route") {
             return Err(format!("the gate serve on 127.0.0.1:{} is older than this gate and can't read a copy's subtree: stop it and start gate serve again with this gate", c.port));
         }
-        if code == 409 && v["retry"] == true && started.elapsed() < crate::patience(COPY_BUSY_WAIT) {
+        if code == 409 && v["retry"] == true && busy.again(&v, COPY_BUSY_WAIT) {
             if backoff == Duration::from_millis(250) {
                 eprintln!("waiting: {msg}");
             }
@@ -345,12 +345,17 @@ pub fn run(args: Vec<OsString>) -> i32 {
             }
         }
         Launch::Relay { wait } => {
-            // --register may wait for a person (macOS can ask before a default changes); it has
-            // its own limits.
-            let person = wait || args.iter().any(|a| flag_is(a, "--register"));
+            // --register and --unregister may wait for a person (macOS can ask before each
+            // extension's default changes); they have their own limits.
+            let person = wait || waits_for_person(&args);
             relay(&viewer, &args, if person { None } else { Some(timeout()) }, json)
         }
     }
+}
+
+/// Whether gate-view may wait on the person (a macOS prompt per extension): no timeout then.
+fn waits_for_person(args: &[OsString]) -> bool {
+    args.iter().any(|a| flag_is(a, "--register") || flag_is(a, "--unregister"))
 }
 
 /// A world folder, or one with a project file that may name one: gate-view says the rest.
@@ -494,6 +499,16 @@ mod tests {
         ] {
             assert_eq!(c(a), Launch::Relay { wait: false }, "{a:?}");
         }
+    }
+
+    #[test]
+    fn register_and_unregister_wait_without_a_timeout() {
+        let w = |a: &[&str]| waits_for_person(&a.iter().map(OsString::from).collect::<Vec<_>>());
+        assert!(w(&["--register", "--places", "--take"]));
+        assert!(w(&["--unregister"]));
+        assert!(w(&["--unregister", "--json"]));
+        assert!(!w(&["--status", "--json"]));
+        assert!(!w(&["m.rbxm", "--info"]));
     }
 
     fn split(args: &[&str]) -> Result<Option<CopyArgs>, String> {

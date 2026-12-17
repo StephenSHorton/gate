@@ -20,13 +20,17 @@
 //!
 //! The folder is made under `.new-<version>-<pid>`, then renamed into place. Beside it gate
 //! writes [`NOTES`] (source, counts) and [`MADE`] (every folder and file it made, one per line).
-//! A start checks only the notes and a few paths ([`still_good`]), never the 20,000 files.
+//! A start checks only the notes and a few paths ([`still_good`]), never the 20,000 files: among
+//! them how many entries Studio's folder and each of its top-level folders hold, so a folder made
+//! while Roblox was still extracting is made again. Nor is one made from a Studio folder changed in
+//! the last minute ([`QUIET`]): a muted start is refused until then.
 //! Clean-up ([`remove`]) walks gate's folder without following anything: a file or folder
 //! [`MADE`] names is removed (a hard link's removal leaves Studio's file), a reparse point is
 //! removed as the link itself (folders made by an older gate held junctions), and anything else
 //! stays and stops the clean-up of the folders above it. Old version folders go ([`prune`]) only
 //! when no Studio runs from them; a Studio whose program can't be read counts as running from
-//! every folder.
+//! every folder. A `.new-` folder whose maker died half way (no notes yet) is gate's whole: it
+//! goes the same walk, every file and folder in it removed, links as links ([`remove_leftover`]).
 //!
 //! A folder that is out of date or broken while a Studio still runs from it is left alone, and the
 //! next one is made beside it (`<version>.2`, ...), so a new start never waits for the old Studio
@@ -37,9 +41,10 @@
 //! makes and removes links.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 /// One make or prune at a time in this process: two starts at once must not build the same
 /// `.new-` folder, nor a prune take one being built.
@@ -82,6 +87,13 @@ pub struct Notes {
     /// Top-level subfolders (a start checks each is a real folder).
     #[serde(default)]
     pub top_dirs: Vec<String>,
+    /// How many entries Studio's folder held when gate made this one: `""` the top level, each
+    /// top-level subfolder by name its direct entries. A start counts them again (a few dozen
+    /// `read_dir` calls); more there now means gate's folder was made while Roblox was still
+    /// putting files in, so it is made again. Missing in folders made before 1.9.0's fix: no
+    /// count is checked for those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_counts: Option<BTreeMap<String, u64>>,
     /// Older layout only: top-level files gate linked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
@@ -142,7 +154,9 @@ pub fn inside(path: &Path, dir: &Path) -> bool {
 /// start must not walk 20,000 files): the tree layout and the same source and exe; the exe a
 /// plain file the size of Studio's; [`MADE`] there; every top-level entry free of reparse points
 /// (an older folder's junctions), and every top-level folder the notes name a real folder
-/// (`content` among them, what Studio looks for first).
+/// (`content` among them, what Studio looks for first); and Studio's folder holding no more
+/// entries at the top and directly in each top-level folder than when gate made its own
+/// ([`Notes::source_counts`]: a folder made while Roblox was still extracting is made again).
 fn still_good(dir: &Path, n: &Notes, source: &Path, exe_name: &str) -> bool {
     let plain = |p: &Path, want: Kind| std::fs::symlink_metadata(p).is_ok_and(|m| kind(&m) == want);
     let same_size = |a: &Path, b: &Path| match (std::fs::metadata(a), std::fs::metadata(b)) {
@@ -160,32 +174,75 @@ fn still_good(dir: &Path, n: &Notes, source: &Path, exe_name: &str) -> bool {
         && std::fs::read_dir(dir).is_ok_and(|es| {
             es.flatten().all(|e| std::fs::symlink_metadata(e.path()).is_ok_and(|m| matches!(kind(&m), Kind::File | Kind::Dir)))
         })
+        && n.source_counts.as_ref().is_none_or(|counts| counts.iter().all(|(sub, had)| entries_in(source, sub).is_some_and(|now| now <= *had)))
 }
+
+/// How many entries `source` (`sub` empty) or its top-level folder `sub` holds, as [`fill`]
+/// counts them; None when it can't be read.
+fn entries_in(source: &Path, sub: &str) -> Option<u64> {
+    let dir = if sub.is_empty() { source.to_path_buf() } else { source.join(sub) };
+    let es = std::fs::read_dir(dir).ok()?;
+    Some(es.flatten().filter(|e| !(sub.is_empty() && skipped(&e.file_name().to_string_lossy()))).count() as u64)
+}
+
+/// gate's own files, never taken from Studio's folder's top level.
+fn skipped(name: &str) -> bool {
+    name.eq_ignore_ascii_case(NOTES) || name.eq_ignore_ascii_case(MADE)
+}
+
+/// How long Studio's folder must have been left alone before gate makes its own from it: a
+/// newer change means Roblox may still be putting files in (an install or update), so a muted
+/// start is refused until then and a later one makes gate's.
+pub const QUIET: Duration = Duration::from_secs(60);
 
 /// How many folders of one version may stand side by side: more means old Studios keep them all.
 const BESIDE: u32 = 5;
 
+/// What names gate's folders for one Studio: Studio's own version folder, its name and the exe's.
+fn parts(exe: &Path) -> Result<(&Path, String, String), String> {
+    let source = exe.parent().ok_or_else(|| format!("{} has no folder", exe.display()))?;
+    let version = source.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{} has no folder name", source.display()))?;
+    let exe_name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{} has no file name", exe.display()))?;
+    Ok((source, version, exe_name))
+}
+
+/// Where gate's folders for `version` may stand: `<version>`, `<version>.2`, ...
+fn places(root: &Path, version: &str) -> Vec<PathBuf> {
+    (1..=BESIDE).map(|n| root.join(if n == 1 { version.to_string() } else { format!("{version}.{n}") })).collect()
+}
+
+/// The first of `dirs` a start may use now. Only reads ([`still_good`]).
+fn ready_in(dirs: &[PathBuf], source: &Path, exe_name: &str) -> Option<Ready> {
+    dirs.iter().find_map(|dir| {
+        let n = notes_of(dir).filter(|n| still_good(dir, n, source, exe_name))?;
+        Some(Ready { exe: dir.join(&n.exe), dir: dir.clone(), made: false, copied: n.copied })
+    })
+}
+
 /// gate's folder for the Studio at `exe` (`...\<version>\RobloxStudioBeta.exe`): found ready, or
 /// made now under `root` (beside one that is out of date but can't go yet). The exe keeps its name.
-/// Err says what failed; whatever was half made is taken away again.
-pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
+/// Err says what failed; whatever was half made is taken away again. `quiet` ([`QUIET`] in serve,
+/// zero in tests): a folder or file in Studio's folder changed more recently than that refuses the
+/// make (Roblox may still be extracting).
+pub fn prepare(exe: &Path, root: &Path, quiet: Duration) -> Result<Ready, String> {
     let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     if !cfg!(windows) {
         return Err("gate's own Studio folder is made only on Windows".into());
     }
-    let source = exe.parent().ok_or_else(|| format!("{} has no folder", exe.display()))?;
-    let version = source.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{} has no folder name", source.display()))?;
-    let exe_name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or_else(|| format!("{} has no file name", exe.display()))?;
+    let (source, version, exe_name) = parts(exe)?;
     if inside(source, root) {
         return Err(format!("{} is already inside gate's own Studio folder {}", exe.display(), root.display()));
     }
-    let dirs: Vec<PathBuf> = (1..=BESIDE).map(|n| root.join(if n == 1 { version.clone() } else { format!("{version}.{n}") })).collect();
-    let ready = || {
-        let good = |dir: &PathBuf| notes_of(dir).filter(|n| still_good(dir, n, source, &exe_name)).map(|n| Ready { exe: dir.join(&n.exe), dir: dir.clone(), made: false, copied: n.copied });
-        dirs.iter().find_map(good)
-    };
-    if let Some(r) = ready() {
+    let dirs = places(root, &version);
+    if let Some(r) = ready_in(&dirs, source, &exe_name) {
         return Ok(r);
+    }
+    // Changed lately: refused before anything is taken away or made (Studio's folder and its top
+    // level), and again by `fill` at the first entry deeper down.
+    let still = Quiet::new(quiet);
+    still.check(source)?;
+    for e in std::fs::read_dir(source).map_err(|e| format!("read {}: {e}", source.display()))?.flatten() {
+        still.check(&e.path())?;
     }
     // What is there was made for another source, is half gone (Studio's folder was removed), has an
     // older layout (junctions), is out of use ([`renew`]), or isn't gate's: only what gate made is
@@ -203,11 +260,12 @@ pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
     let Some(dir) = free.cloned() else { return Err(stays.join("; ")) };
     std::fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
     let tmp = root.join(format!(".new-{version}-{}", std::process::id()));
-    if tmp.exists() {
-        remove(&tmp).map_err(|e| format!("{} is left from an earlier try and couldn't be cleared: {e}", tmp.display()))?;
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        // this process's earlier try (no other build runs here: `BUSY`)
+        remove_leftover(&tmp).map_err(|e| format!("{} is left from an earlier try and couldn't be cleared: {e}", tmp.display()))?;
     }
     std::fs::create_dir(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-    let mut made = Made::default();
+    let mut made = Made { quiet: still, ..Made::default() };
     let mut copied = false;
     let built = fill(&tmp, source, "", &mut made, &mut copied);
     let built = built.and_then(|()| {
@@ -225,6 +283,7 @@ pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
         file_count: made.files.len() as u64,
         dir_count: made.dirs.len() as u64,
         top_dirs: made.top_dirs.clone(),
+        source_counts: Some(made.counts.clone()),
         files: vec![],
         junctions: vec![],
         copied,
@@ -245,12 +304,28 @@ pub fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
     if let Err(e) = std::fs::rename(&tmp, &dir) {
         let _ = remove_made(&tmp, &made);
         // Another start made it meanwhile: use that one.
-        if let Some(theirs) = ready() {
+        if let Some(theirs) = ready_in(&dirs, source, &exe_name) {
             return Ok(theirs);
         }
         return Err(format!("couldn't move {} to {}: {e}", tmp.display(), dir.display()));
     }
     Ok(Ready { exe: dir.join(&exe_name), dir, made: true, copied })
+}
+
+/// gate's folder for the Studio at `exe` when it is ready now, else why not; never makes,
+/// removes or waits (no `BUSY`: a make holds it for seconds), only reads the notes and
+/// [`still_good`]'s few paths. For a start under serve's Studios lock: a make is
+/// [`prepare`]'s, outside it.
+pub fn ready(exe: &Path, root: &Path) -> Result<Ready, String> {
+    let (source, version, exe_name) = parts(exe)?;
+    let dirs = places(root, &version);
+    ready_in(&dirs, source, &exe_name).ok_or_else(|| {
+        if dirs.iter().any(|d| notes_of(d).is_some()) {
+            format!("{} is out of date for {}", dirs[0].display(), source.display())
+        } else {
+            format!("{} isn't made yet", dirs[0].display())
+        }
+    })
 }
 
 /// Compares gate's folder `dir` with the Studio folder it was made from: every file there must be
@@ -286,13 +361,13 @@ fn same_tree(source: &Path, dir: &Path, top: bool) -> Result<(), String> {
 
 /// Puts gate's folder `dir` out of use, for `why`, and makes the one that replaces it
 /// ([`prepare`]), beside it while a Studio runs from `dir`.
-pub fn renew(exe: &Path, root: &Path, dir: &Path, why: &str) -> Result<Ready, String> {
+pub fn renew(exe: &Path, root: &Path, dir: &Path, why: &str, quiet: Duration) -> Result<Ready, String> {
     if let Some(mut n) = notes_of(dir).filter(|n| n.broken.is_none()) {
         n.broken = Some(why.to_string());
         let bytes = serde_json::to_vec_pretty(&n).map_err(|e| e.to_string())?;
         crate::copies::write_atomic(&dir.join(NOTES), &bytes).map_err(|e| format!("write {}: {e}", dir.join(NOTES).display()))?;
     }
-    prepare(exe, root)
+    prepare(exe, root, quiet)
 }
 
 /// What gate made in one folder, by path relative to it (lower case, `\\` between parts).
@@ -302,6 +377,47 @@ struct Made {
     files: HashSet<String>,
     /// Top-level folders, as named.
     top_dirs: Vec<String>,
+    /// Entries seen in Studio's folder: `""` the top level, each top-level folder by name.
+    counts: BTreeMap<String, u64>,
+    /// Refuses an entry changed lately.
+    quiet: Quiet,
+}
+
+/// In the Err of a folder that isn't made only because Studio's own changed lately.
+const SETTLING: &str = "Roblox may still be installing Studio";
+
+/// Whether this Err of [`prepare`] goes away by itself within [`QUIET`].
+pub fn settling(e: &str) -> bool {
+    e.contains(SETTLING)
+}
+
+/// The quiet time ([`QUIET`]) a Studio folder must have had before gate makes its own.
+#[derive(Debug, Default, Clone, Copy)]
+struct Quiet(Duration);
+
+impl Quiet {
+    fn new(d: Duration) -> Quiet {
+        Quiet(d)
+    }
+
+    /// Err when `path` (not followed) changed less than the quiet time ago.
+    fn check(&self, path: &Path) -> Result<(), String> {
+        if self.0.is_zero() {
+            return Ok(());
+        }
+        let changed = std::fs::symlink_metadata(path).and_then(|m| m.modified()).map_err(|e| format!("read {}: {e}", path.display()))?;
+        match SystemTime::now().duration_since(changed) {
+            Ok(age) if age >= self.0 => Ok(()),
+            // dated well after now (a clock that was wrong): no sign of an install
+            Err(ahead) if ahead.duration() >= self.0 => Ok(()),
+            age => Err(format!(
+                "{} changed {} s ago ({SETTLING}); gate makes its own folder once Studio's has been left alone for {} s",
+                path.display(),
+                age.map(|a| a.as_secs()).unwrap_or(0),
+                self.0.as_secs()
+            )),
+        }
+    }
 }
 
 impl Made {
@@ -346,17 +462,19 @@ fn join_rel(rel: &str, name: &str) -> String {
 /// folder: gate never follows one, and its own folder must hold none.
 fn fill(dir: &Path, source: &Path, rel: &str, made: &mut Made, copied: &mut bool) -> Result<(), String> {
     let entries = std::fs::read_dir(source).map_err(|e| format!("read {}: {e}", source.display()))?;
-    let mut names: Vec<_> = entries.flatten().collect();
+    let mut names: Vec<_> = entries.flatten().filter(|e| !(rel.is_empty() && skipped(&e.file_name().to_string_lossy()))).collect();
     names.sort_by_key(|e| e.file_name());
+    // the top level and each top-level folder: what a start counts again (`still_good`)
+    if !rel.contains('\\') {
+        made.counts.insert(rel.to_string(), names.len() as u64);
+    }
     for e in names {
         let name = e.file_name().to_string_lossy().into_owned();
-        if rel.is_empty() && (name.eq_ignore_ascii_case(NOTES) || name.eq_ignore_ascii_case(MADE)) {
-            continue;
-        }
         let from = e.path();
         let to = dir.join(&name);
         let r = join_rel(rel, &name);
         let meta = std::fs::symlink_metadata(&from).map_err(|e| format!("read {}: {e}", from.display()))?;
+        made.quiet.check(&from)?;
         match kind(&meta) {
             Kind::Dir => {
                 std::fs::create_dir(&to).map_err(|e| format!("create {}: {e}", to.display()))?;
@@ -502,8 +620,14 @@ fn clear(path: &Path, rel: &str, made: &Made, left: &mut Vec<String>) {
 /// `running`: the program path of every Studio process running now; Err (one couldn't be read)
 /// keeps every folder. Leftovers of a start that failed (`.new-*` of this process or a dead
 /// one) go the same way.
-pub fn prune(root: &Path, keep: &Path, running: &Result<Vec<PathBuf>, String>) -> Vec<Pruned> {
+pub fn prune(root: &Path, keep: &Path, running: impl FnOnce() -> Result<Vec<PathBuf>, String>) -> Vec<Pruned> {
     let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    // Put out of use since the caller found it ([`renew`]): the one to keep is another now.
+    if notes_of(keep).is_some_and(|n| n.broken.is_some()) {
+        return vec![];
+    }
+    // Asked under `BUSY`: a Studio started from a folder made while this waited is seen.
+    let running = &running();
     let Ok(entries) = std::fs::read_dir(root) else { return vec![] };
     let mut out = vec![];
     for e in entries.flatten() {
@@ -511,10 +635,103 @@ pub fn prune(root: &Path, keep: &Path, running: &Result<Vec<PathBuf>, String>) -
         if norm(&dir) == norm(keep) || !std::fs::symlink_metadata(&dir).is_ok_and(|m| kind(&m) == Kind::Dir) {
             continue;
         }
-        let kept = runs_from(&dir, running).or_else(|| remove(&dir).err());
+        let name = e.file_name().to_string_lossy().into_owned();
+        let kept = match leftover_pid(&name) {
+            // a `.new-` folder of a start that died half way (or this process's earlier try)
+            Some(pid) => match leftover_maker_alive(&dir, pid) {
+                Some(why) => Some(why),
+                None => runs_from(&dir, running).or_else(|| remove_leftover(&dir).err()),
+            },
+            None => runs_from(&dir, running).or_else(|| remove(&dir).err()),
+        };
         out.push(Pruned { removed: kept.is_none(), dir, kept });
     }
     out
+}
+
+/// The pid in a `.new-<version>-<pid>` folder's name (the version has `-` in it too).
+fn leftover_pid(name: &str) -> Option<u32> {
+    name.strip_prefix(".new-")?.rsplit_once('-')?.1.parse().ok()
+}
+
+/// Why the `.new-` folder `dir` of process `pid` may still be being filled, or None when its
+/// maker is gone: this process (the caller holds `BUSY`, so no build of its own runs), a pid no
+/// process has, one that exited, or one reused by a process that started after the folder was
+/// made. Anything gate can't tell keeps the folder.
+fn leftover_maker_alive(dir: &Path, pid: u32) -> Option<String> {
+    if pid == std::process::id() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use crate::runner::PidProbe;
+        match crate::runner::probe_pid(pid) {
+            PidProbe::Gone | PidProbe::Exited => None,
+            PidProbe::Alive { started, .. } => {
+                let made = std::fs::symlink_metadata(dir).and_then(|m| m.created()).ok();
+                match made {
+                    Some(made) if started > made => None, // the pid was reused
+                    _ => Some(format!("process {pid}, which may still be making it, runs")),
+                }
+            }
+            PidProbe::Unknown(why) => Some(format!("can't tell whether process {pid}, which made it, still runs ({why})")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Some(format!("can't tell whether process {pid}, which made it, still runs"))
+    }
+}
+
+/// Takes away a `.new-` folder gate was filling: everything in it is gate's (folders it made,
+/// hard links and copies of Studio's files), notes or not. Walks without following anything: a
+/// reparse point is removed as the link itself, a file is unlinked (a hard link's removal leaves
+/// Studio's file and its bytes), a folder emptied first. Attributes are never changed (a hard
+/// link's are Studio's file's too), so a file that won't go stays and is named.
+fn remove_leftover(dir: &Path) -> Result<(), String> {
+    fn wipe(path: &Path, left: &mut Vec<String>) {
+        let entries = match std::fs::read_dir(path) {
+            Ok(e) => e,
+            Err(e) => return left.push(format!("{} (unreadable: {e})", path.display())),
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            let done = match std::fs::symlink_metadata(&p) {
+                Err(e) => Err(e.to_string()),
+                Ok(m) => match kind(&m) {
+                    Kind::Junction => std::fs::remove_dir(&p).map_err(|e| e.to_string()),
+                    Kind::Other | Kind::File => std::fs::remove_file(&p).map_err(|e| e.to_string()),
+                    Kind::Dir => {
+                        let before = left.len();
+                        wipe(&p, left);
+                        if left.len() == before {
+                            std::fs::remove_dir(&p).map_err(|e| e.to_string())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                },
+            };
+            if let Err(why) = done {
+                left.push(format!("{}: {why}", p.display()));
+            }
+        }
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if kind(&m) == Kind::Dir => {}
+        Ok(m) if kind(&m) == Kind::Junction => return std::fs::remove_dir(dir).map_err(|e| format!("remove {}: {e}", dir.display())),
+        Ok(_) => return std::fs::remove_file(dir).map_err(|e| format!("remove {}: {e}", dir.display())),
+        Err(e) => return Err(format!("read {}: {e}", dir.display())),
+    }
+    let mut left = vec![];
+    wipe(dir, &mut left);
+    if !left.is_empty() {
+        let more = if left.len() > 10 { format!(" and {} more", left.len() - 10) } else { String::new() };
+        left.truncate(10);
+        return Err(format!("{} keeps {}{more}", dir.display(), left.join("; ")));
+    }
+    std::fs::remove_dir(dir).map_err(|e| format!("remove {}: {e}", dir.display()))
 }
 
 /// Why `dir` must stay because a Studio may run from it, or None. `running`: the program paths
@@ -551,6 +768,11 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static N: AtomicU32 = AtomicU32::new(0);
+
+    /// Tests make Studio's stand-in folder just before: no quiet time.
+    fn prepare(exe: &Path, root: &Path) -> Result<Ready, String> {
+        super::prepare(exe, root, Duration::ZERO)
+    }
 
     /// Every reparse point under `dir`, not following any.
     fn reparse_points(dir: &Path) -> Vec<PathBuf> {
@@ -802,12 +1024,12 @@ mod tests {
         let b = prepare(&studio(&t, "version-b"), &root).unwrap();
         let c = prepare(&studio(&t, "version-c"), &root).unwrap();
         // can't read every Studio: nothing goes
-        let none = prune(&root, &c.dir, &Err("access denied".into()));
+        let none = prune(&root, &c.dir, || Err("access denied".into()));
         assert!(none.iter().all(|p| !p.removed), "{none:?}");
         assert!(a.dir.exists() && b.dir.exists());
         // a Studio runs from b: only a goes (never c, the one to keep)
         let running = Ok(vec![PathBuf::from(b.exe.to_string_lossy().to_uppercase())]);
-        let out = prune(&root, &c.dir, &running);
+        let out = prune(&root, &c.dir, || running.clone());
         assert!(!a.dir.exists());
         assert!(b.dir.exists() && c.dir.exists());
         assert_eq!(out.iter().filter(|p| p.removed).count(), 1, "{out:?}");
@@ -828,12 +1050,12 @@ mod tests {
         let b = prepare(&studio(&t, "version-b"), &root).unwrap();
         // the program path as Windows reports it: through the real folder
         let running = Ok(vec![a.exe.clone()]);
-        let out = prune(&root, &b.dir, &running);
+        let out = prune(&root, &b.dir, || running.clone());
         assert!(out.iter().all(|p| !p.removed), "{out:?}");
         assert!(a.exe.is_file() && a.dir.join("content").join("sounds").join("a.ogg").is_file());
         assert!(a.dir.join("content").is_dir(), "the folder under a running Studio stays");
         // and once nothing runs from it, it goes
-        let out = prune(&root, &b.dir, &Ok(vec![]));
+        let out = prune(&root, &b.dir, || Ok(vec![]));
         assert_eq!(out.iter().filter(|p| p.removed).count(), 1, "{out:?}");
         assert!(!a.dir.exists());
         std::fs::remove_dir(&link).unwrap();
@@ -863,7 +1085,7 @@ mod tests {
         std::fs::copy(r"C:\Windows\System32\PING.EXE", moved.join(&name)).unwrap();
         let beside = prepare(&moved.join(&name), &root);
         let running = crate::runner::image_paths_named(&name);
-        let kept = beside.as_ref().map(|b| prune(&root, &b.dir, &running));
+        let kept = beside.as_ref().map(|b| prune(&root, &b.dir, || running.clone()));
         let _ = child.kill();
         let _ = child.wait();
         let beside = beside.clone().unwrap();
@@ -871,9 +1093,158 @@ mod tests {
         assert!(r.exe.is_file() && r.dir.join("content").is_dir(), "nothing was taken away");
         assert!(beside.made && beside.dir == root.join("version-busy.2"), "{beside:?}");
         // with the program gone the old one goes, and the new one stays in use
-        assert!(prune(&root, &beside.dir, &Ok(vec![]))[0].removed);
+        assert!(prune(&root, &beside.dir, || Ok(vec![]))[0].removed);
         let again = prepare(&moved.join(&name), &root).unwrap();
         assert!(!again.made && again.dir == beside.dir);
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A folder made while Roblox was still putting files into Studio's folder is noticed by
+    /// the counts alone (no walk): an entry more at the top, or directly in a top-level folder,
+    /// makes it again; one deeper down isn't counted.
+    #[test]
+    fn a_folder_made_before_studios_folder_was_complete_is_made_again() {
+        let t = scratch("incomplete");
+        let exe = studio(&t, "version-abc");
+        let src = exe.parent().unwrap();
+        let root = t.join("studio-win");
+        let r = prepare(&exe, &root).unwrap();
+        let n = notes_of(&r.dir).unwrap();
+        let counts = n.source_counts.clone().unwrap();
+        assert_eq!(counts, BTreeMap::from([(String::new(), 3), ("content".to_string(), 1)]));
+        assert!(still_good(&r.dir, &n, src, "RobloxStudioBeta.exe"));
+        // an entry more inside a top-level folder
+        std::fs::create_dir_all(src.join("content").join("fonts")).unwrap();
+        std::fs::write(src.join("content").join("fonts").join("f.ttf"), b"ttf").unwrap();
+        assert!(!still_good(&r.dir, &n, src, "RobloxStudioBeta.exe"));
+        let again = prepare(&exe, &root).unwrap();
+        assert!(again.made, "made again");
+        assert_eq!(std::fs::read(again.dir.join("content").join("fonts").join("f.ttf")).unwrap(), b"ttf");
+        // an entry more at the top
+        std::fs::write(src.join("extra.dll"), b"dll").unwrap();
+        let again = prepare(&exe, &root).unwrap();
+        assert!(again.made, "made again");
+        assert!(again.dir.join("extra.dll").is_file());
+        assert!(!prepare(&exe, &root).unwrap().made, "then found ready");
+        // notes from before the counts: no count is checked
+        let mut old = notes_of(&again.dir).unwrap();
+        old.source_counts = None;
+        std::fs::write(src.join("later.dll"), b"dll").unwrap();
+        assert!(still_good(&again.dir, &old, src, "RobloxStudioBeta.exe"));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"exe");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// Studio's folder changed moments ago (an install may be running): nothing is made, nothing
+    /// left behind, and the start goes the normal way.
+    #[test]
+    fn a_studio_folder_changed_just_now_isnt_made_into_gates() {
+        let t = scratch("quiet");
+        let exe = studio(&t, "version-abc");
+        let root = t.join("studio-win");
+        let e = super::prepare(&exe, &root, QUIET).unwrap_err();
+        assert!(e.contains("changed") && e.contains("left alone"), "{e}");
+        assert!(!root.exists(), "refused before anything is made");
+        // left alone for an hour: made
+        fn age(p: &Path) {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let f = std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+            if p.is_dir() {
+                for e in std::fs::read_dir(p).unwrap().flatten() {
+                    age(&e.path());
+                }
+            }
+        }
+        let src = exe.parent().unwrap();
+        age(src);
+        let r = super::prepare(&exe, &root, QUIET).unwrap();
+        assert!(r.made);
+        // then only something deep down changes: refused part way, nothing left
+        std::fs::write(src.join("content").join("sounds").join("b.ogg"), b"b").unwrap();
+        remove(&r.dir).unwrap();
+        let e = super::prepare(&exe, &root, QUIET).unwrap_err();
+        assert!(e.contains("sounds") && e.contains("left alone"), "{e}");
+        assert!(!root.join("version-abc").exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "nothing half made is left");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"exe");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn ready_only_finds_a_folder_and_never_makes_one() {
+        let t = scratch("ready");
+        let exe = studio(&t, "version-abc");
+        let root = t.join("studio-win");
+        assert!(ready(&exe, &root).unwrap_err().contains("isn't made yet"));
+        assert!(!root.exists(), "nothing made");
+        let r = prepare(&exe, &root).unwrap();
+        assert_eq!(ready(&exe, &root).unwrap(), Ready { made: false, ..r.clone() });
+        std::fs::write(exe.parent().unwrap().join("extra.dll"), b"dll").unwrap();
+        assert!(ready(&exe, &root).unwrap_err().contains("out of date"));
+        assert!(r.exe.is_file(), "left as it was");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// A `.new-` folder a start left when its process died half way (no notes yet) goes with the
+    /// next prune: hard links, copies, folders, a junction as the link only; Studio's files and
+    /// the junction's target keep their bytes. One whose maker still runs stays.
+    #[test]
+    fn a_half_made_folder_of_a_dead_start_is_cleared_and_studios_bytes_stay() {
+        let t = scratch("leftover");
+        let exe = studio(&t, "version-abc");
+        let src = exe.parent().unwrap();
+        let root = t.join("studio-win");
+        let keep = prepare(&studio(&t, "version-new"), &root).unwrap();
+        // a dead process's pid: a child that has exited (its handle closed by wait)
+        let mut child = std::process::Command::new(r"C:\Windows\System32\PING.EXE")
+            .args(["-n", "1", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let left = root.join(format!(".new-version-abc-{dead}"));
+        std::fs::create_dir_all(left.join("content").join("sounds")).unwrap();
+        std::fs::hard_link(&exe, left.join("RobloxStudioBeta.exe")).unwrap();
+        std::fs::hard_link(src.join("content").join("sounds").join("a.ogg"), left.join("content").join("sounds").join("a.ogg")).unwrap();
+        std::fs::copy(src.join("AppSettings.xml"), left.join("AppSettings.xml")).unwrap();
+        let outside = t.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("x.txt"), b"x").unwrap();
+        make_junction(&left.join("content").join("linked"), &outside).unwrap();
+        // one whose maker still runs (a ping on 127.0.0.1, started before the folder)
+        let mut live = std::process::Command::new(r"C:\Windows\System32\PING.EXE")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let busy = root.join(format!(".new-version-xyz-{}", live.id()));
+        std::fs::create_dir_all(&busy).unwrap();
+        std::fs::write(busy.join("f"), b"f").unwrap();
+        let out = prune(&root, &keep.dir, || Ok(vec![]));
+        let _ = live.kill();
+        let _ = live.wait();
+        assert!(!left.exists(), "{out:?}");
+        assert!(out.iter().any(|p| p.dir == left && p.removed), "{out:?}");
+        assert!(busy.join("f").is_file(), "a folder another live process may be filling stays: {out:?}");
+        assert!(keep.exe.is_file());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"exe");
+        assert_eq!(std::fs::read(src.join("AppSettings.xml")).unwrap(), b"<Settings/>");
+        assert_eq!(std::fs::read(src.join("content").join("sounds").join("a.ogg")).unwrap(), b"ogg");
+        assert_eq!(std::fs::read(outside.join("x.txt")).unwrap(), b"x", "the junction's target stays");
+        // and this process's own earlier try is cleared by the next prepare
+        let mine = root.join(format!(".new-version-abc-{}", std::process::id()));
+        std::fs::create_dir_all(mine.join("content")).unwrap();
+        std::fs::hard_link(&exe, mine.join("RobloxStudioBeta.exe")).unwrap();
+        assert!(prepare(&exe, &root).unwrap().made);
+        assert!(!mine.exists());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"exe");
         let _ = std::fs::remove_dir_all(&t);
     }
 
@@ -908,7 +1279,7 @@ mod tests {
         assert!(!prepare(&exe, &root).unwrap().made, "a start doesn't walk the tree");
         let why = check(&r.dir).unwrap_err();
         assert!(why.contains("a.ogg is missing"), "{why}");
-        let r = renew(&exe, &root, &r.dir, &why).unwrap();
+        let r = renew(&exe, &root, &r.dir, &why, Duration::ZERO).unwrap();
         assert!(r.made);
         assert_eq!(check(&r.dir), Ok(()));
         // a file Studio's installer wrote only after gate linked the folder

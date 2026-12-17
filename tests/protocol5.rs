@@ -497,6 +497,8 @@ fn copy_studios_boot_get_their_project_go_stuck_and_stop_at_once() {
     let pf = project.to_string_lossy().to_string();
     let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "live"}));
     assert_eq!((code, v["retry"].as_bool()), (409, Some(true)), "{v}");
+    // how long the client asks again: two starts at the hard limit, and then some
+    assert!(v["waitSecs"].as_u64() >= Some(2 * 180), "{v}");
     let (code, v) = begin(&r, 0, marker("live"), "live");
     assert_eq!((code, v["held"].as_bool()), (200, Some(true)), "{v}");
     let s = v["session"].as_str().unwrap().to_string();

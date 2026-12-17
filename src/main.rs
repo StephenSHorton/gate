@@ -1620,7 +1620,6 @@ fn upload(files: Vec<PathBuf>, project: Option<PathBuf>, dir: Option<PathBuf>, a
     if files.is_empty() {
         finish_err(json_mode, 1, "name the files to upload: gate upload <file>... (then gate upload record <file> --asset-id <id> after the upload)");
     }
-    let given_project = project.clone();
     let project = project_or_default(project, json_mode);
     if !project.is_file() {
         finish_err(json_mode, 1, format!("project file {} doesn't exist: pass --project <file>", project.display()));
@@ -1660,8 +1659,9 @@ fn upload(files: Vec<PathBuf>, project: Option<PathBuf>, dir: Option<PathBuf>, a
             project.display()
         ));
     }
-    // absolute, so the record line works from whatever folder the agent runs it in
-    let project_arg = given_project.map(|p| format!(" --project {}", upload::shell_word(&absolute(&p).display().to_string()))).unwrap_or_default();
+    // always, and absolute: the record line works from whatever folder the agent runs it in,
+    // also when the project was found (./default.project.json, the worktree's copy)
+    let project_arg = format!(" --project {}", upload::shell_word(&absolute(&project).display().to_string()));
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for c in &checked {
@@ -1731,9 +1731,8 @@ fn upload_record(file: PathBuf, asset_id: u64, moderation: Option<String>, asset
     let ledger_path = upload::Ledger::path(&project);
     let mut ledger = upload::Ledger::load(&ledger_path).unwrap_or_else(|e| finish_err(json_mode, 1, e));
     let dir = project.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    // the original's name: a staged copy is `<hash12>-<name>`
-    let prefix = format!("{}-", &c.sha256[..12]);
-    let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| c.name.strip_prefix(&prefix).unwrap_or(&c.name).to_string());
+    // the original's name (`check` takes a staged copy's `<hash12>-` off)
+    let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| c.name.clone());
     let entry = upload::Entry {
         sha256: c.sha256.clone(),
         asset_id,
@@ -1910,9 +1909,13 @@ fn audible_lines(s: &Value) -> String {
 /// How long `gate push` waits for an earlier push to finish before giving up.
 const BUSY_WAIT: Duration = Duration::from_secs(120);
 
-/// `BUSY_WAIT`, or `GATE_BUSY_WAIT_SECS` (tests).
-fn busy_wait() -> Duration {
-    std::env::var("GATE_BUSY_WAIT_SECS").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or_else(|| gate::patience(BUSY_WAIT))
+/// Whether to ask serve again after its `retry` answer `v`, for a command that began at `started`:
+/// for `BUSY_WAIT`, longer while a copy boots (`gate::BusyWait`), or `GATE_BUSY_WAIT_SECS` (tests).
+fn busy_again(w: &mut gate::BusyWait, v: &Value, started: Instant) -> bool {
+    match std::env::var("GATE_BUSY_WAIT_SECS").ok().and_then(|v| v.parse().ok()) {
+        Some(secs) => started.elapsed() < Duration::from_secs(secs),
+        None => w.again(v, BUSY_WAIT),
+    }
 }
 /// Safety cap on waiting for Studio; the serve fails a job itself after 120 s without a report.
 const APPLY_WAIT: Duration = Duration::from_secs(600);
@@ -2048,13 +2051,14 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
         body["copy"] = json!(c);
     }
     let mut backoff = Duration::from_millis(250);
+    let mut busy = gate::BusyWait::new();
     let v = loop {
         let (code, v) = http(port, "POST", "/gate/push", Some(body.clone())).unwrap_or_else(|e| finish_err(json_mode, 1, no_serve(port, e)));
         if code == 200 {
             break v;
         }
         let msg = v.get("error").and_then(Value::as_str).unwrap_or("push refused");
-        if code == 409 && v["retry"] == true && started.elapsed() < busy_wait() {
+        if code == 409 && v["retry"] == true && busy_again(&mut busy, &v, started) {
             if backoff == Duration::from_millis(250) {
                 eprintln!("waiting: {msg}");
             }
@@ -2200,6 +2204,7 @@ fn record_job(port: u16, place: u64, ops: &Value) -> Result<Vec<Value>, String> 
     let body = json!({"place": place, "ops": ops, "gate": env!("CARGO_PKG_VERSION")});
     let mut backoff = Duration::from_millis(100);
     let mut said = false;
+    let mut busy = gate::BusyWait::new();
     let mut report = loop {
         let (code, v) = http(port, "POST", "/gate/record", Some(body.clone())).map_err(|e| no_serve(port, e))?;
         if code == 200 {
@@ -2209,7 +2214,7 @@ fn record_job(port: u16, place: u64, ops: &Value) -> Result<Vec<Value>, String> 
             return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate and can't read the place's landed record. Stop it and start gate serve again with this gate (and run gate plugin install, then restart Studio)"));
         }
         let msg = v.get("error").and_then(Value::as_str).unwrap_or("record request refused").to_string();
-        if code == 409 && v["retry"] == true && started.elapsed() < busy_wait() {
+        if code == 409 && v["retry"] == true && busy_again(&mut busy, &v, started) {
             if !said {
                 eprintln!("waiting: {msg}");
                 said = true;
@@ -2358,6 +2363,7 @@ fn regen_job(port: u16, place: u64, settle: f64) -> Result<Value, String> {
     let started = Instant::now();
     let body = json!({"place": place, "settle": settle, "gate": env!("CARGO_PKG_VERSION")});
     let mut backoff = Duration::from_millis(100);
+    let mut busy = gate::BusyWait::new();
     let mut report = loop {
         let (code, v) = http(port, "POST", "/gate/regen", Some(body.clone())).map_err(|e| no_serve(port, e))?;
         if code == 200 {
@@ -2367,7 +2373,7 @@ fn regen_job(port: u16, place: u64, settle: f64) -> Result<Value, String> {
             return Err(format!("the gate serve on 127.0.0.1:{port} is older than this gate. Stop it and start gate serve again with this gate (and run gate plugin install, then restart Studio)"));
         }
         let msg = v.get("error").and_then(Value::as_str).unwrap_or("regen request refused").to_string();
-        if code == 409 && v["retry"] == true && started.elapsed() < busy_wait() {
+        if code == 409 && v["retry"] == true && busy_again(&mut busy, &v, started) {
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_secs(2));
             continue;
@@ -3325,7 +3331,7 @@ fn conflicts_text(x: &Value) -> String {
 
 /// A tiny HTTP/1.1 client for 127.0.0.1, so the CLI needs no client crate.
 fn http(port: u16, method: &str, path: &str, body: Option<Value>) -> std::io::Result<(u16, Value)> {
-    // a studio down can wait 15 s for Studio to close, then up to 10 s for the kill
+    // a studio down can wait 15 s for Studio to sign in, then up to 10 s for the kill
     let body = body.map(|b| b.to_string()).unwrap_or_default();
     let (code, rest) = gate::http1::request(port, method, path, body.as_bytes(), gate::patience(Duration::from_secs(60)))?;
     Ok((code, serde_json::from_slice(&rest).unwrap_or(Value::Null)))
@@ -4129,7 +4135,8 @@ fn serve_stop(handover: bool, json_mode: bool, port: u16) {
         Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
         Err(e) => finish_err(json_mode, 1, no_serve(port, e)),
     };
-    let limit = gate::patience(Duration::from_secs(30));
+    // (a Studio that signs in is stopped only after that, `Config::sign_in_cap`)
+    let limit = gate::patience(Duration::from_secs(45));
     let pid = v["pid"].as_u64().unwrap_or(0) as u32;
     let exited = pid == 0 || gate::runner::wait_exit(pid, limit);
     while started.elapsed() < limit && std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).is_ok() {
@@ -4234,6 +4241,7 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         None => "/gate/test",
     };
     let mut said_busy = false;
+    let mut busy = gate::BusyWait::new();
     let v = loop {
         match http(port, "POST", route, Some(body.clone())) {
             Ok((200, v)) => break v,
@@ -4248,7 +4256,7 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
                 format!("the gate serve on 127.0.0.1:{port} is older than gate test. Stop it and start gate serve again with this gate"),
             ),
             // a push or world job is still going into the copy, or it is booting: as gate push
-            Ok((409, v)) if copy.is_some() && v["retry"] == true && started.elapsed() < busy_wait() => {
+            Ok((409, v)) if copy.is_some() && v["retry"] == true && busy_again(&mut busy, &v, started) => {
                 if !said_busy {
                     eprintln!("waiting: {}", v["error"].as_str().unwrap_or("the copy is busy"));
                     said_busy = true;
@@ -4265,8 +4273,9 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         eprintln!("gate: {what} {} ({})", v["studioName"].as_str().unwrap_or("?"), display_path(&project));
     }
     // Serve ends every run itself (boot timeout, push wait, --timeout); this only guards
-    // against a serve that stopped answering.
-    let limit = timeout + Duration::from_secs(1200);
+    // against a serve that stopped answering. Its longest without that: 600 s for a slot (--wait),
+    // 480 s for two slow starts, 120 + 300 s for the push, half a minute to stop the Studio.
+    let limit = timeout + Duration::from_secs(1800);
     let mut said = String::new();
     // warnings as soon as serve has them (a test Studio that can be heard), each once
     let mut warned: Vec<String> = vec![];

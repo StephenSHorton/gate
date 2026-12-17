@@ -19,7 +19,11 @@
 //!   sha256 -> asset id, type, name, date, uploader (and moderation when given). Roblox assets
 //!   are permanent (the API can't delete one), so a file whose hash is recorded prints its asset
 //!   id and stages nothing. No ledger yet reads as empty; `record` creates it. Entries are sorted
-//!   by hash, one per line, so worktrees that each add one merge cleanly.
+//!   by hash, one per line, so two branches' new entries usually land on different lines; two
+//!   that add entries at the same spot (neighbours by hash), or that both create the file, give an
+//!   ordinary git conflict, resolved by keeping both entries (in hash order).
+//! - A file given that gate already staged (`<hash12>-<name>` with its own hash) is reused as it
+//!   is, and recorded under `<name>`.
 
 use crate::world::assets::Creator;
 use serde::{Deserialize, Serialize};
@@ -98,7 +102,8 @@ pub fn sha256_file(file: &Path) -> Result<String, String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checked {
     pub file: PathBuf,
-    /// The file's own name, as given.
+    /// The file's own name, as given; for a file gate already staged (`<hash12>-<name>`, the
+    /// prefix its own hash's), the name after the prefix.
     pub name: String,
     pub sha256: String,
     pub bytes: u64,
@@ -139,7 +144,18 @@ pub fn check(file: &Path, given_type: Option<&str>) -> Result<Checked, Problem> 
     }
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let sha256 = sha256_file(file).map_err(Problem::Error)?;
+    let name = unstaged_name(&name, &sha256).to_string();
     Ok(Checked { file: file.to_path_buf(), name, sha256, bytes: meta.len(), asset_type })
+}
+
+/// `name` without the `<hash12>-` a staged file carries, when those are its own hash's first 12
+/// characters (a staged file given again stages as itself, not `<hash12>-<hash12>-<name>`).
+pub fn unstaged_name<'a>(name: &'a str, sha256: &str) -> &'a str {
+    let prefix = &sha256[..12.min(sha256.len())];
+    match name.get(..prefix.len()).zip(name.get(prefix.len()..)) {
+        Some((head, rest)) if head.eq_ignore_ascii_case(prefix) => rest.strip_prefix('-').filter(|r| !r.is_empty()).unwrap_or(name),
+        _ => name,
+    }
 }
 
 /// The staging folder: `flag`, else `env` (`GATE_UPLOAD_DIR`), else `<home>/RobloxUploads`. A
@@ -445,7 +461,24 @@ mod tests {
         assert_eq!(std::fs::read(&to).unwrap(), b"hen");
         // no temp files left
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // the staged file given again is itself: no `<hash12>-<hash12>-` copy, the name kept
+        let again = check(&to, None).unwrap();
+        assert_eq!(again.name, "My_Hen__1_.png");
+        assert_eq!(stage(&again, &dir).unwrap(), (to.clone(), true));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_a_files_own_hash_prefix_comes_off() {
+        let sha = "abcdef0123456789ffff";
+        assert_eq!(unstaged_name("abcdef012345-hen.png", sha), "hen.png");
+        assert_eq!(unstaged_name("ABCDEF012345-hen.png", sha), "hen.png");
+        assert_eq!(unstaged_name("000000000000-hen.png", sha), "000000000000-hen.png");
+        assert_eq!(unstaged_name("abcdef012345-", sha), "abcdef012345-");
+        assert_eq!(unstaged_name("abcdef012345.png", sha), "abcdef012345.png");
+        assert_eq!(unstaged_name("hen.png", sha), "hen.png");
+        assert_eq!(unstaged_name("abé.png", sha), "abé.png");
     }
 
     #[test]

@@ -429,7 +429,9 @@ pub fn status(store: &dyn AssocStore, book: Option<&Book>, current_exe: &str, ex
         let taken = book.and_then(|b| b.taken.iter().find(|t| t.ext.eq_ignore_ascii_case(ext)));
         let taken_back = taken.is_some() && !is_default;
         if taken_back {
-            warnings.push(format!("{ext}: gate took its default with --take, and {} has it again (a Studio update rewrites it); gate view --register --places --take to take it back", effective.as_deref().unwrap_or("nobody")));
+            // models are taken with --take alone; places need --places too
+            let flags = if PLACE_EXTS.contains(&ext) { "--places --take" } else { "--take" };
+            warnings.push(format!("{ext}: gate took its default with --take, and {} has it again (a Studio update rewrites it); gate view --register {flags} to take it back", effective.as_deref().unwrap_or("nobody")));
         }
         exts.insert(
             ext.into(),
@@ -926,6 +928,7 @@ mod tests {
         let st = status(&s, Some(&r.book), EXE, &|_| true).unwrap();
         assert_eq!(st["extensions"][".rbxl"]["takenBack"], true, "{st}");
         assert_eq!(st["extensions"][".rbxlx"]["takenBack"], false);
+        assert!(st["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(".rbxl: ") && w.as_str().unwrap().ends_with("gate view --register --places --take to take it back")), "{st}");
         let u = unregister(&mut s, Some(&r.book)).unwrap();
         assert_eq!(u["leftAlone"].as_array().unwrap().len(), 1, "the .rbxl Studio took back is left alone: {u}");
         assert_eq!(values_of(&s, ".rbxlx", ""), Some(RegValue::sz("Roblox.Place")));
@@ -957,6 +960,14 @@ mod tests {
         // A second --take keeps the first previous.
         let r2 = register(&mut s, Some(r.book.clone()), EXE, false, true).unwrap();
         assert_eq!(r2.book.taken, r.book.taken);
+        // Taken back: status says to take it with --take alone (--places is for places).
+        s.set(".rbxm", "", &RegValue::sz("Other.Viewer")).unwrap();
+        let st = status(&s, Some(&r2.book), EXE, &|_| true).unwrap();
+        assert_eq!(st["extensions"][".rbxm"]["takenBack"], true, "{st}");
+        let w: Vec<&str> = st["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.starts_with(".rbxm: ")).collect();
+        assert_eq!(w.len(), 1, "{st}");
+        assert!(w[0].ends_with("gate view --register --take to take it back") && !w[0].contains("--places"), "{st}");
+        s.set(".rbxm", "", &RegValue::sz(MODEL_PROGID)).unwrap();
 
         unregister(&mut s, Some(&r2.book)).unwrap();
         assert_eq!(values_of(&s, ".rbxm", ""), Some(RegValue::sz("Other.Viewer")));
