@@ -144,6 +144,12 @@ const QUEUE_LOOK: Duration = Duration::from_secs(1);
 /// it has gone; its place lapses at `queue_keep`).
 const RECLAIM_DETACHED: Duration = Duration::from_secs(2);
 
+/// A place in line nobody waits on and nobody renewed for [`RECLAIM_DETACHED`]: its CLI went
+/// away (a CLI asks again at once). It neither holds back those behind it nor gets a reclaim.
+fn detached(e: &Entry) -> bool {
+    e.attached == 0 && e.renewed.elapsed() >= RECLAIM_DETACHED
+}
+
 /// A `waitingFor` word as a `&'static str` for the queue.
 fn waiting_word(w: &str) -> &'static str {
     match w {
@@ -205,6 +211,62 @@ pub struct ReclaimMark {
 impl Drop for ReclaimMark {
     fn drop(&mut self) {
         self.gate.release(&self.ids, &self.stopped);
+    }
+}
+
+/// The end of a reclaim round's stops (its thread, [`Studios::reclaim_round`]): dropped, even by
+/// a panic, it ends the round, takes the waiter's `reclaiming` off, opens the victims it didn't
+/// stop again (`stopping` off, same Studio only) and wakes the waiters. Takes the Studios lock:
+/// never dropped while a Studios guard is alive.
+struct RoundEnd {
+    st: Arc<Studios>,
+    waiter: String,
+    victims: Vec<(String, u64)>,
+}
+
+impl Drop for RoundEnd {
+    fn drop(&mut self) {
+        let mut inner = self.st.inner();
+        for (id, seq) in &self.victims {
+            if let Some(h) = inner.held.get_mut(id).filter(|h| h.seq == *seq) {
+                h.stopping = false;
+            }
+        }
+        if let Some(e) = inner.queue.get_mut(&self.waiter) {
+            e.reclaiming = None;
+        }
+        if let Some(r) = inner.round.as_mut() {
+            r.ended = true;
+        }
+        drop(inner);
+        self.st.queue_cv.notify_all();
+    }
+}
+
+/// What a sign-in-safe stop does with a Studio still signing in once `sign_in_cap` is up: an
+/// asked-for stop ([`Studios::stop_these`]) stops it anyway; gate's own choice (a reclaim) leaves
+/// it running, as the watchdog's [`Studios::put_off`] does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtCap {
+    Stop,
+    Leave,
+}
+
+/// One waiter on a place in line ([`Studios::wait_in_line`]): dropped, even by a panic, it counts
+/// itself off the place (`attached`) and renews it, so a place nobody waits on lapses at
+/// `queue_keep`. Takes the Studios lock: never dropped while a Studios guard is alive.
+struct Attached<'a> {
+    st: &'a Studios,
+    id: String,
+}
+
+impl Drop for Attached<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.st.inner();
+        if let Some(e) = inner.queue.get_mut(&self.id) {
+            e.attached = e.attached.saturating_sub(1);
+            e.renewed = Instant::now();
+        }
     }
 }
 
@@ -628,6 +690,16 @@ pub struct HandedOver {
     /// Started with `--sound` (absent from older serves: false).
     #[serde(default)]
     pub sound: bool,
+    /// Reclaim's clocks, in seconds before the handover: since the last sign of use
+    /// (`active`), of work (`worked`) and of world work or edits (`world_seen`; None: none). An
+    /// older serve's file has none of them: the copy then counts as worked and edited at
+    /// adoption, so the next serve never reclaims it for edits it can't know about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worked_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_secs: Option<u64>,
 }
 
 /// The handover file in a gate home.
@@ -976,6 +1048,9 @@ impl Studios {
                     up_secs: h.started.elapsed().as_secs(),
                     activity: h.activity.map(String::from),
                     sound: h.hear,
+                    idle_secs: Some(h.active.elapsed().as_secs()),
+                    worked_secs: Some(h.worked.elapsed().as_secs()),
+                    world_secs: h.world_seen.map(|t| t.elapsed().as_secs()),
                 }),
                 Err(e) => failed.push((id.clone(), e)),
             }
@@ -1069,16 +1144,23 @@ impl Studios {
                 other => other,
             };
             let state = if booting { CopyState::Booting } else { CopyState::Up };
+            // reclaim's clocks go on from the old serve's; an older serve's file has none, so
+            // the copy counts as worked and edited now (never reclaimed for edits unseen here)
+            let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs)).unwrap_or(now);
+            let (active, worked, world_seen) = match c.worked_secs {
+                Some(w) => (ago(c.idle_secs.unwrap_or(0)), ago(w), c.world_secs.map(ago)),
+                None => (now, now, Some(now)),
+            };
             let h = Held {
                 job,
-                worked: now,
-                world_seen: None,
+                worked,
+                world_seen,
                 touched_by: None,
                 seq: c.seq,
                 // A booting copy gets a fresh boot timeout; `upSecs` goes on from the old serve.
                 started: if booting { now } else { now.checked_sub(up_for).unwrap_or(now) },
                 started_at: SystemTime::now().checked_sub(up_for).unwrap_or_else(SystemTime::now),
-                active: now,
+                active,
                 activity: Some("adopted"),
                 play_seen: None,
                 test_processes: 0,
@@ -1257,8 +1339,11 @@ impl Studios {
         // moment don't all see the same free RAM.
         let room = runner::room(&self.cfg.budget, free, &measure(&inner.held));
         let need = if crate::testrun::is_test(&entry) { Need::Test } else { Need::Copy };
-        let mut needs: Vec<Need> = inner.queue.entries.iter().map(|e| e.need).collect();
-        let at = match inner.queue.position(id).filter(|_| in_line) {
+        // a place whose CLI went away holds no slot or RAM from those behind it (it lapses at
+        // `queue_keep`); the asker's own place always counts
+        let live: Vec<usize> = inner.queue.entries.iter().enumerate().filter(|(_, e)| e.id == id || !detached(e)).map(|(i, _)| i).collect();
+        let mut needs: Vec<Need> = live.iter().map(|&i| inner.queue.entries[i].need).collect();
+        let at = match inner.queue.position(id).filter(|_| in_line).and_then(|p| live.iter().position(|&i| i == p)) {
             Some(i) => i,
             None => {
                 needs.push(need);
@@ -1331,6 +1416,9 @@ impl Studios {
             self.ready_own_folder();
         }
         let asked = Instant::now();
+        // Declared before `inner`, so it drops after it (it takes the Studios lock): the place
+        // counts this waiter off however the wait ends, a panic included, and lapses later.
+        let mut _attached: Option<Attached> = None;
         let mut inner = match self.once_stopped(id) {
             Ok(i) => i,
             Err(no) => return no,
@@ -1346,6 +1434,7 @@ impl Studios {
         if let Some(e) = inner.queue.get_mut(id) {
             e.attached += 1;
             e.renewed = Instant::now();
+            _attached = Some(Attached { st: self, id: id.to_string() });
         }
         self.queue_cv.notify_all();
         // (reason, position) as first judged: a change is answered at once
@@ -1435,10 +1524,7 @@ impl Studios {
             let left = hold.map_or(QUEUE_LOOK, |h| h.saturating_sub(asked.elapsed()).min(QUEUE_LOOK)).max(Duration::from_millis(10));
             inner = self.queue_cv.wait_timeout(inner, left).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0);
         };
-        if let Some(e) = inner.queue.get_mut(id) {
-            e.attached = e.attached.saturating_sub(1);
-            e.renewed = Instant::now();
-        }
+        drop(inner);
         out
     }
 
@@ -1597,8 +1683,16 @@ impl Studios {
     /// The waiting half of [`Studios::stop_these`], for Studios already marked `stopping` (with
     /// the `seq` they were marked at): each stops at once, or once its sign-in is over,
     /// `sign_in_cap` from `asked` at most. Never under the Studios lock.
-    fn stop_marked(&self, mut left: Vec<(String, u64, Option<String>)>, asked: Instant) -> BTreeMap<String, Cleared> {
+    fn stop_marked(&self, left: Vec<(String, u64, Option<String>)>, asked: Instant) -> BTreeMap<String, Cleared> {
+        self.stop_marked_as(left, asked, AtCap::Stop).0
+    }
+
+    /// [`Studios::stop_marked`], with what becomes of a Studio still not known to be done signing
+    /// in at the cap (`at_cap`): with [`AtCap::Leave`] it isn't stopped, and its `stopping` mark
+    /// comes off (it is open again). What became of the ones stopped, and the ids left running.
+    fn stop_marked_as(&self, mut left: Vec<(String, u64, Option<String>)>, asked: Instant, at_cap: AtCap) -> (BTreeMap<String, Cleared>, Vec<String>) {
         let mut out = BTreeMap::new();
+        let mut kept = vec![];
         let mut said = false;
         loop {
             self.find_logs(|id, _| left.iter().any(|(l, ..)| l == id));
@@ -1607,9 +1701,18 @@ impl Studios {
             left.retain(|(id, seq, why)| {
                 let Some(h) = inner.held.get(id).filter(|h| h.seq == *seq) else { return false };
                 let signs = self.signs_in(h);
-                if asked.elapsed() < self.cfg.sign_in_cap && signs != Signs::No {
-                    signing.extend((signs == Signs::Yes).then(|| id.clone()));
-                    return true;
+                if signs != Signs::No {
+                    if asked.elapsed() < self.cfg.sign_in_cap {
+                        signing.extend((signs == Signs::Yes).then(|| id.clone()));
+                        return true;
+                    }
+                    if at_cap == AtCap::Leave {
+                        if let Some(h) = inner.held.get_mut(id) {
+                            h.stopping = false;
+                        }
+                        kept.push(id.clone());
+                        return false;
+                    }
                 }
                 if let Some(c) = self.stop(&mut inner, id, why.as_deref()) {
                     out.insert(id.clone(), c);
@@ -1618,12 +1721,13 @@ impl Studios {
             });
             drop(inner);
             if left.is_empty() {
-                return out;
+                return (out, kept);
             }
             if !said {
                 said = !signing.is_empty();
                 for id in &signing {
-                    self.events.info(format!("{}: its Studio is signing in, so gate stops it only after that (within {} s)", noun(id), self.cfg.sign_in_cap.as_secs_f64()));
+                    let then = if at_cap == AtCap::Leave { ", else it leaves it running" } else { "" };
+                    self.events.info(format!("{}: its Studio is signing in, so gate stops it only after that (within {} s{then})", noun(id), self.cfg.sign_in_cap.as_secs_f64()));
                 }
             }
             std::thread::sleep(SIGN_IN_POLL);
@@ -3000,6 +3104,10 @@ impl Studios {
             c.sort_by_key(|i| (std::cmp::Reverse(if i.playing { i.worked_ms } else { i.idle_ms }), i.seq));
             c.into_iter().map(|i| i.id.clone()).collect()
         };
+        // Studio's job holds its crash handler too, so `may_sign_in` holds for every up copy and
+        // `signs_in` needs the logs looked at lately: looked for here, outside the lock, before
+        // the mark (`mark_reclaim` refuses on `Unknown`)
+        self.find_logs(|id, _| order.iter().any(|o| o == id));
         let mut pick = |left: &[String]| -> Vec<String> {
             let rest: Vec<runner::Idle> = want.idle.iter().filter(|i| left.contains(&i.id)).cloned().collect();
             runner::reclaim(&cfg, &self.cfg.budget, want.copy_studios, &want.room, want.need, want.waiting_for, &rest)
@@ -3020,30 +3128,43 @@ impl Studios {
             let mut inner = self.inner();
             self.mark_reclaim(&mut inner, &want, &claimed)
         };
-        if victims.is_empty() {
-            return None; // `mark` comes off as it drops
-        }
+        let victims = match victims {
+            Ok(v) => v,
+            Err(why) => {
+                // said once a minute per waiter: a copy may stay unsure for many rounds
+                let text = format!("reclaim for {} ({} {}) stopped nothing: {why}", want.label, want.need.as_str(), want.id);
+                self.events.record("info", "reclaimSkipped", text, json!({"id": want.id, "candidates": claimed, "why": why}), Some(format!("reclaimSkipped {}", want.id)));
+                return None; // `mark` comes off as it drops
+            }
+        };
         let st = self.clone();
         Some(std::thread::spawn(move || {
+            // Declared before any Studios guard of this thread, so they drop after it: the round
+            // ends (and the waiter's mark comes off, victims not stopped are open again) however
+            // this thread ends, a panic included; then the Gate marks come off (`mark`, the Gate
+            // lock: never while a Studios guard is alive).
+            let _end = RoundEnd { st: st.clone(), waiter: want.id.clone(), victims: victims.iter().map(|(id, seq, _)| (id.clone(), *seq)).collect() };
             let asked = Instant::now();
             let left: Vec<(String, u64, Option<String>)> = victims.iter().map(|(id, seq, why)| (id.clone(), *seq, Some(why.clone()))).collect();
-            let stopped = st.stop_marked(left, asked);
+            let (stopped, signing) = st.stop_marked_as(left, asked, AtCap::Leave);
             mark.stopped = stopped.keys().cloned().collect();
             drop(mark);
             let mut inner = st.inner();
             for (id, _, why) in &victims {
+                if signing.contains(id) {
+                    let text = format!("reclaim for {} left {} running: its Studio was still signing in when the wait for it ran out ({} s); a later round may take it", want.label, noun(id), st.cfg.sign_in_cap.as_secs_f64());
+                    let fields = st.log_fields(&inner, &want.id, want.by.as_ref(), json!({"victim": id, "why": "still signing in"}));
+                    st.events.record("warn", "reclaimSkipped", text, fields, None);
+                    if let Some(e) = inner.queue.get_mut(&want.id) {
+                        e.reclaims.retain(|r| r != id);
+                    }
+                    continue;
+                }
                 let idle = why.split("idle ").nth(1).map(|t| t.split(" s").next().unwrap_or("?")).unwrap_or("?");
                 let text = format!("reclaimed {} (idle {idle} s) for {} waiting {} s for {}", noun(id), want.label, want.waited.as_secs(), want.waiting_for);
                 let fields = st.log_fields(&inner, &want.id, want.by.as_ref(), json!({"victim": id, "waitingFor": want.waiting_for, "why": why, "stopped": stopped.contains_key(id)}));
                 st.events.record("warn", "reclaim", text, fields, None);
             }
-            if let Some(e) = inner.queue.get_mut(&want.id) {
-                e.reclaiming = None;
-            }
-            if let Some(r) = inner.round.as_mut() {
-                r.ended = true;
-            }
-            st.queue_cv.notify_all();
         }))
     }
 
@@ -3062,20 +3183,24 @@ impl Studios {
             return None;
         }
         self.reap(inner);
+        // a Studio being stopped (a `gate studio down`, a refresh) gives its slot and RAM back
+        // in a moment: nobody's idle copy is stopped for a slot about to free
+        if inner.held.values().any(|h| h.stopping) {
+            return None;
+        }
         let free = (self.cfg.free_ram)().ok()?;
         let room = runner::room(&self.cfg.budget, free, &measure(&inner.held));
         let studios = copy_studios(&inner.held);
-        let needs: Vec<Need> = inner.queue.entries.iter().map(|e| e.need).collect();
+        // a waiter whose CLI went away holds no place for this (its entry lapses at `queue_keep`)
+        let live: Vec<usize> = inner.queue.entries.iter().enumerate().filter(|(_, e)| !detached(e)).map(|(i, _)| i).collect();
+        let needs: Vec<Need> = live.iter().map(|&i| inner.queue.entries[i].need).collect();
         let verdicts = runner::admit_queue(&self.cfg.budget, studios, &room, &needs);
         let at = verdicts.iter().position(|v| *v != runner::QueueVerdict::Admit)?;
         let runner::QueueVerdict::Wait { waiting_for } = verdicts[at] else { return None };
-        let e = &inner.queue.entries[at];
-        if !matches!(waiting_for, "slot" | "memory") || e.passes < 1 {
-            return None;
-        }
-        // nobody stops a copy for a waiter whose CLI went away (its place lapses at `queue_keep`):
-        // a CLI asks again at once, so detached this long means gone
-        if e.attached == 0 && e.renewed.elapsed() >= RECLAIM_DETACHED {
+        let e = &inner.queue.entries[live[at]];
+        // waited a whole pass: one that joined just before this pass's tick hasn't (two ticks,
+        // or a watchdog interval since it joined)
+        if !matches!(waiting_for, "slot" | "memory") || (e.passes < 2 && e.since.elapsed() < self.cfg.watchdog_every) {
             return None;
         }
         let idle = inner.held.iter().filter_map(|(id, h)| self.idle_of(id, h, room.per_studio_mb)).collect();
@@ -3116,15 +3241,26 @@ impl Studios {
     /// they are now (an MCP touch or edit may have come in), that it is the same Studio, and that
     /// it doesn't sign in; only when all pass are they marked `stopping` (the round's stops) and
     /// noted on the waiter. `(id, seq, why)` per victim, or none.
-    fn mark_reclaim(&self, inner: &mut Inner, want: &Want, ids: &[String]) -> Vec<(String, u64, String)> {
+    fn mark_reclaim(&self, inner: &mut Inner, want: &Want, ids: &[String]) -> Result<Vec<(String, u64, String)>, String> {
+        if inner.stopping {
+            return Err("gate serve is stopping or handing over".into());
+        }
         let per = want.room.per_studio_mb;
         let mut out = vec![];
         for id in ids {
-            let Some(h) = inner.held.get(id) else { return vec![] };
+            let Some(h) = inner.held.get(id) else { return Err(format!("{} has no Studio any more", noun(id))) };
             let seq = want.idle.iter().find(|i| i.id == *id).map(|i| i.seq);
+            if seq != Some(h.seq) {
+                return Err(format!("{} has another Studio now", noun(id)));
+            }
             let now = self.idle_of(id, h, per);
-            if seq != Some(h.seq) || !now.as_ref().is_some_and(|i| runner::reclaimable(&self.cfg.reclaim, i)) || self.signs_in(h) != Signs::No {
-                return vec![];
+            if !now.as_ref().is_some_and(|i| runner::reclaimable(&self.cfg.reclaim, i)) {
+                return Err(format!("{} is in use again", noun(id)));
+            }
+            match self.signs_in(h) {
+                Signs::No => {}
+                Signs::Yes => return Err(format!("{}'s Studio is signing in; a later round may take it", noun(id))),
+                Signs::Unknown => return Err(format!("gate couldn't tell whether {}'s Studio is signing in (its logs weren't read in time); a later round tries again", noun(id))),
             }
             let idle = now.map_or(0, |i| if i.playing { i.worked_ms } else { i.idle_ms }) / 1000;
             let since = h.activity.unwrap_or("its start");
@@ -3146,7 +3282,7 @@ impl Studios {
             e.reclaiming = out.first().map(|(id, ..)| id.clone());
         }
         inner.round = Some(Round { ended: false, passes_after: 0 });
-        out
+        Ok(out)
     }
 
     /// Routes a CLI request; None if `path` isn't one of the supervisor's.

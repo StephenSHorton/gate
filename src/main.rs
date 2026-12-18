@@ -4044,6 +4044,9 @@ fn studio_up(id: &str, sound: bool, force: bool, wait: bool, wait_for: Duration,
     // what it last said it waits for, and when
     let mut said: Option<(String, Instant)> = None;
     let mut said_line = String::new();
+    // the last answer said serve is stopping or handing over: until the next serve listens, a
+    // failed connection is a wait too
+    let mut serve_gone = false;
     let mut v = loop {
         let mut body = json!({"id": id, "requester": requester()});
         for (k, on) in [("sound", sound), ("force", force), ("wait", wait)] {
@@ -4058,6 +4061,7 @@ fn studio_up(id: &str, sound: bool, force: bool, wait: bool, wait_for: Duration,
         match http(port, "POST", "/gate/studio/up", Some(body)) {
             Ok((200, v)) => break v,
             Ok((409, v)) if v["retry"] == true && (wait && started.elapsed() < wait_for || v["waitingFor"] == gate::runner::SIGN_IN && started.elapsed() < gate::runner::SIGN_IN_WAIT) => {
+                serve_gone = v["waitingFor"] == "serve";
                 // Say what it waits for (a slot, memory, a serve restarting) whenever that
                 // changes, and the numbers again every 30 s while it waits for memory.
                 let what = v["waitingFor"].as_str().unwrap_or("a slot or memory").to_string();
@@ -4083,6 +4087,8 @@ fn studio_up(id: &str, sound: bool, force: bool, wait: bool, wait_for: Duration,
             }
             Ok((code, v)) if old_serve(code, &v) => finish_err(json_mode, 1, OLD_SERVE),
             Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
+            // a handover: the next serve isn't listening yet; ask it again (its queue is new)
+            Err(_) if wait && serve_gone && started.elapsed() < wait_for => std::thread::sleep(Duration::from_secs(1)),
             Err(e) => finish_err(json_mode, 1, no_serve(port, e)),
         }
     };

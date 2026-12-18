@@ -3227,6 +3227,11 @@ impl Gate {
         let Some(s) = self.sessions.get(target).filter(|s| s.initial_done && s.live()) else {
             return Err(retry(format!("Studio for {target} disconnected while gate looked; push again")));
         };
+        if !dry_run {
+            // a push that plans is use: no reclaim takes the copy meanwhile (`mark_reclaim`
+            // re-checks the clocks; a claim made before this was refused just above)
+            self.touched(target, "push");
+        }
         // GateMinGate: a real place can demand a newer gate (a copy is the agent's own). Both
         // this serve and the CLI that asked must be new enough.
         if target.place().is_some() {
@@ -4461,6 +4466,16 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 /// How long the first push into a copy keeps retrying a busy target.
 const FIRST_PUSH_PATIENCE: Duration = Duration::from_secs(120);
 
+/// Sets its flag back to false when dropped, a panic included (serve's one reclaim round start
+/// in flight).
+struct Clear(Arc<AtomicBool>);
+
+impl Drop for Clear {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Serve's [`crate::studios::ReclaimGate`]: the Gate side of a reclaim round. `claim` drops the
 /// copies with gate work in them (a job queued or sent, a `gate test --copy` run, a `gate world`
 /// hold, a refresh, a reclaim already) and marks the chosen ones in `Gate.reclaiming`, check and
@@ -4568,6 +4583,9 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
     let watchdog = studios.clone().map(|st| {
         let stop = stop.clone();
         let reclaim: Arc<dyn crate::studios::ReclaimGate> = Arc::new(GateReclaim(gate.clone()));
+        // one reclaim round's start at a time, off this thread: it takes the Gate lock (mirror
+        // commits run git under it), which must never hold up low-RAM stops and boot timeouts
+        let starting = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || {
             let mut last = Instant::now();
             while !stop.load(Ordering::Relaxed) {
@@ -4575,8 +4593,14 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
                 if st.pass_due(last) {
                     last = Instant::now();
                     st.tick();
-                    // its stops run on a thread of their own: never a sleep on this one
-                    let _ = st.reclaim_round(reclaim.clone());
+                    if !starting.swap(true, Ordering::SeqCst) {
+                        let (st, reclaim, flag) = (st.clone(), reclaim.clone(), Clear(starting.clone()));
+                        // its stops run on a thread of their own too: never a sleep here
+                        std::thread::spawn(move || {
+                            let _flag = flag;
+                            let _ = st.reclaim_round(reclaim);
+                        });
+                    }
                 }
             }
         })
@@ -4816,7 +4840,7 @@ mod join_tests {
 mod model_read_tests {
     use super::*;
 
-    fn session(target: &Target, id: &str) -> Session {
+    pub(super) fn session(target: &Target, id: &str) -> Session {
         Session {
             id: id.into(),
             client: String::new(),
@@ -5164,6 +5188,26 @@ mod tests {
         assert!(v["retry"] == true && v["error"].as_str().unwrap().contains("being refreshed"), "{v}");
         g.refreshing.clear();
         assert_eq!(g.copy_closed(&t).unwrap().1["playing"], json!(true));
+        g.studios = None;
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A push that plans into a copy is use: reclaim's idle clock starts again then, not only
+    /// once the plan is installed (a reclaim mid-plan cost the push). A dry run is no use.
+    #[cfg(windows)]
+    #[test]
+    fn a_push_that_plans_into_a_copy_counts_as_use() {
+        let (st, root) = studios_with_c("plan-touch");
+        let mut g = Gate::new(None, vec![], vec![], Duration::from_millis(100), false);
+        g.studios = Some(st.clone());
+        let t = Target::Copy("c".into());
+        g.sessions.insert(t.clone(), crate::server::model_read_tests::session(&t, "s1"));
+        let activity = || st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == "c").unwrap()["lastActivity"].clone();
+        assert!(g.push_snapshot(&t, true, None).is_ok());
+        assert_ne!(activity(), json!("push"), "a dry run touches nothing");
+        assert!(g.push_snapshot(&t, false, None).is_ok());
+        assert_eq!(activity(), json!("push"));
         g.studios = None;
         drop(st);
         let _ = std::fs::remove_dir_all(&root);

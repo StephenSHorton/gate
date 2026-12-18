@@ -313,3 +313,51 @@ fn gate_touch_with_no_serve_prints_nothing_and_exits_0() {
     run(&["--hook"], Some(b""));
     run(&["--no-such-flag"], None);
 }
+
+/// One answer on `l`: reads the request, writes `code` with `body`, closes.
+fn answer_once(l: &std::net::TcpListener, code: u16, body: &Value) {
+    let (mut s, _) = l.accept().unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(2000))).unwrap();
+    // the whole request first: closing with bytes unread resets the connection on Windows
+    let mut got: Vec<u8> = vec![];
+    let mut buf = [0u8; 65536];
+    loop {
+        if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+            let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            if got.len() >= end + 4 + len {
+                break;
+            }
+        }
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    let b = body.to_string();
+    let _ = s.write_all(format!("HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len()).as_bytes());
+}
+
+/// `gate studio up --wait` across a handover: serve answers `waitingFor: serve` and goes away;
+/// the CLI keeps asking until the next serve on that port listens, then starts the copy there.
+#[test]
+fn studio_up_wait_asks_the_next_serve_after_a_handover() {
+    let home = temp_home("handover-wait");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        answer_once(&l, 409, &json!({"error": "gate serve is stopping, so it starts no Studio for gym. Run this again once the next gate serve is up", "retry": true, "waitingFor": "serve"}));
+        drop(l);
+        // the next serve comes up a while later (the CLI's asks meanwhile find nothing)
+        std::thread::sleep(Duration::from_millis(3500));
+        let l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        answer_once(&l, 200, &json!({"id": "gym", "pid": 1, "studioName": "gate-gym.rbxl", "state": "up", "alreadyUp": false, "signIn": null}));
+    });
+    let (code, v, err) = run(&home, &home, &["studio", "up", "gym", "--wait", "--wait-secs", "60", "--json", "--port", &port.to_string()], &[]);
+    assert_eq!((code, v["pid"].as_u64()), (0, Some(1)), "{v} {err}");
+    server.join().unwrap();
+    // without --wait a serve that isn't there is an error at once, as before
+    let (code, v, _) = run(&home, &home, &["studio", "up", "gym", "--json", "--port", &dead_port().to_string()], &[]);
+    assert_eq!(code, 1, "{v}");
+    let _ = std::fs::remove_dir_all(&home);
+}

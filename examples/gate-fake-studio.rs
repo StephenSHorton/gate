@@ -13,6 +13,9 @@
 //!   program isn't gate's.
 //! - `--studio-child <file> <mb>`: start itself under its own name, as the hidden Studio starts the
 //!   person's on a Mac, with `--report <file>`, `--grandchild <file>.child` and `--alloc-mb <mb>`.
+//! - `--helper <file>`: start a copy of itself under another program name (`<file>`, a path
+//!   ending in `.exe` on Windows) with `--report <file>.txt` and the same sleep, as Studio starts
+//!   its crash handler: a process in the job that isn't a Studio.
 //! - `--sleep-ms <n>`: then sleep this long (default 60 s) and exit 0.
 //! - `--spin-threads <n>`: keep n threads busy (pure CPU) for the whole sleep, so tests can see
 //!   the job's CPU cap hold it back.
@@ -30,6 +33,7 @@ fn main() {
     let mut report: Option<PathBuf> = None;
     let mut grandchild: Option<PathBuf> = None;
     let mut studio_child: Option<(String, String)> = None;
+    let mut helper: Option<PathBuf> = None;
     let mut alloc_mb = 0usize;
     let mut sleep_ms = 60_000u64;
     let mut spin_threads = 0usize;
@@ -55,6 +59,7 @@ fn main() {
             "--report" => report = args.next().map(PathBuf::from),
             "--grandchild" => grandchild = args.next().map(PathBuf::from),
             "--studio-child" => studio_child = args.next().zip(args.next()),
+            "--helper" => helper = args.next().map(PathBuf::from),
             "--alloc-mb" => alloc_mb = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--spin-threads" => spin_threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--sleep-ms" => sleep_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(sleep_ms),
@@ -97,6 +102,22 @@ fn main() {
         match cmd.spawn() {
             Ok(child) => lines.push(format!("grandchild={}", child.id())),
             Err(e) => lines.push(format!("grandchild=error: {e}")),
+        }
+    }
+
+    if let Some(file) = &helper {
+        let exe = std::env::current_exe().expect("own path");
+        let _ = std::fs::copy(&exe, file);
+        let mut cmd = std::process::Command::new(file);
+        cmd.arg("--report").arg(format!("{}.txt", file.display())).arg("--sleep-ms").arg(sleep_ms.to_string());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, belt and braces
+        }
+        match cmd.spawn() {
+            Ok(child) => lines.push(format!("helper={}", child.id())),
+            Err(e) => lines.push(format!("helper=error: {e}")),
         }
     }
 

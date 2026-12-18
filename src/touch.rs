@@ -92,9 +92,11 @@ fn strings(v: &Value, f: &mut dyn FnMut(&str)) {
     walk(v, 0, f);
 }
 
-/// `list_roblox_studios`' answer as `{studioId, name}` pairs for copies' Studios: every object
-/// with an `id` and a `name` holding `gate-<id>.rbxl`; text content items are read as JSON
-/// first. Best effort: the shape is Studio MCP's.
+/// `list_roblox_studios`' answer as `{studioId, name}` pairs, one per Studio: every object with
+/// an `id` and a `name`; text content items are read as JSON first. Studios that aren't
+/// copies are sent too: serve learns their ids as no copy's, so an MCP call to the person's own
+/// Studio touches nothing (not the caller's copy by `cwd`). Best effort: the shape is Studio
+/// MCP's.
 pub fn learn_pairs(resp: &Value) -> Vec<Value> {
     let mut out = vec![];
     fn walk(v: &Value, depth: u32, out: &mut Vec<Value>) {
@@ -115,10 +117,8 @@ pub fn learn_pairs(resp: &Value) -> Vec<Value> {
                 let id = o.get("id").and_then(|i| i.as_str().map(String::from).or_else(|| i.as_u64().map(|n| n.to_string())));
                 let name = o.get("name").and_then(Value::as_str);
                 if let (Some(id), Some(name)) = (id, name) {
-                    if crate::copies::copy_of_name(name).is_some() {
-                        out.push(json!({"studioId": id, "name": cut(name)}));
-                        return;
-                    }
+                    out.push(json!({"studioId": id, "name": cut(name)}));
+                    return;
                 }
                 o.values().for_each(|x| walk(x, depth + 1, out));
             }
@@ -191,7 +191,7 @@ mod tests {
             "tool_response": [{"type": "text", "text": json!({"studios": [{"id": "S1", "name": "gate-gym.rbxl"}, {"id": "S2", "name": "MyPlace"}]}).to_string()}],
         });
         let b = hook_body(post.to_string().as_bytes(), &env).unwrap();
-        assert_eq!(b["learn"], json!([{"studioId": "S1", "name": "gate-gym.rbxl"}]));
+        assert_eq!(b["learn"], json!([{"studioId": "S1", "name": "gate-gym.rbxl"}, {"studioId": "S2", "name": "MyPlace"}]), "the person's own Studio is learned too");
         assert!(hook_body(b"not json", &env).is_none());
         assert!(hook_body(b"[1]", &env).is_none());
     }

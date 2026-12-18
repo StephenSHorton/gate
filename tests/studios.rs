@@ -2456,6 +2456,8 @@ fn queued(home: &Path, budget: Budget, reclaim: gate::runner::ReclaimLimits, kee
     cfg.reclaim = reclaim;
     cfg.queue_keep = keep;
     cfg.queue_poll = Duration::from_millis(300);
+    // a waiter has waited a whole pass (reclaim's due) once in line this long
+    cfg.watchdog_every = Duration::from_millis(300);
     Arc::new(Studios::new(Copies::new(home), cfg))
 }
 
@@ -2618,6 +2620,7 @@ fn a_waiting_request_reclaims_the_copy_idle_longest_and_its_owner_gets_it_back()
     st.touch("b", "push"); // b worked just now; a has been idle longest
     let cw = waiter(&st, "c", "agent-c");
     until("c waits for a slot", || queue_ids(&st) == ["c"]);
+    assert!(!reclaim_pass(&st), "a waiter that only just joined has waited no whole pass yet");
     assert!(reclaim_pass(&st), "a round ran");
     assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())), "the copy idle longest was stopped");
     assert!(!wb.exited_within(Duration::from_millis(100)), "the busy copy lives");
@@ -2773,6 +2776,150 @@ fn the_queue_and_reclaims_show_in_the_copy_list_and_the_studio_log() {
     let a = of("admit");
     assert!(a["id"] == "c" && a["waitedMs"].is_u64(), "{a}");
     assert!(lines.iter().all(|l| l["at"].is_string()), "{log}");
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// A handover keeps reclaim's clocks: a copy edited before `gate serve stop --handover` isn't
+/// reclaimable by the next serve until its world-quiet time is up; a handover file from an
+/// older serve (no clocks) counts the copy as edited at adoption.
+#[test]
+fn a_handover_keeps_reclaims_clocks_and_an_older_file_counts_as_edited() {
+    let home = tmp("q-handover").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "c"] {
+        register(&c, id, None);
+    }
+    std::fs::write(format!("{}.fake-args", c.file("a").display()), "--sleep-ms\n600000\n").unwrap();
+    let first = queued(&home, one_slot(1), limits(200, 60_000, 60_000), Duration::from_secs(60));
+    let wa = up_began(&first, "a");
+    first.touch("a", "edit");
+    assert_eq!(first.hand_over().unwrap()["handedOver"], json!(["a"]));
+    let file = gate::studios::handover_file(&home);
+    let written: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let a = &written["copies"][0];
+    assert!(a["workedSecs"].is_u64() && a["worldSecs"].is_u64() && a["idleSecs"].is_u64(), "{a}");
+    drop(first);
+    // as written, then as an older serve writes it: no clocks (from the last handover's file,
+    // whose job handle is the one in the Studio now)
+    for older in [false, true] {
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        if older {
+            for k in ["workedSecs", "worldSecs", "idleSecs"] {
+                doc["copies"][0].as_object_mut().unwrap().remove(k);
+            }
+        }
+        std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let st = queued(&home, one_slot(1), limits(200, 60_000, 60_000), Duration::from_secs(60));
+        let adopted = st.adopt_handover();
+        assert_eq!(adopted[0]["adopted"], true, "{adopted:?}");
+        let cw = waiter(&st, "c", "agent-c");
+        until("c waits", || queue_ids(&st) == ["c"]);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!reclaim_pass(&st) && !reclaim_pass(&st), "edited before the handover: not reclaimable ({doc})");
+        assert!(!wa.exited_within(Duration::from_millis(50)));
+        // hand it on again for the next round (its process lives on)
+        assert_eq!(st.hand_over().unwrap()["handedOver"], json!(["a"]));
+        let next: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(next["copies"][0]["worldSecs"].is_u64(), "{next}");
+        drop(st);
+        let _ = cw.join();
+    }
+    // adopted once more and dropped: kill-on-close ends it
+    let st = queued(&home, one_slot(1), limits(0, 0, 0), Duration::from_secs(60));
+    assert_eq!(st.adopt_handover()[0]["adopted"], true);
+    drop(st);
+    assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// A waiter that panics while it waits (here its `on_wait`) still counts itself off its place,
+/// so the place lapses at `queue_keep` instead of blocking the line for good.
+#[test]
+fn a_waiter_that_panics_leaves_no_place_held_for_ever() {
+    let home = tmp("q-panic").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "c"] {
+        register(&c, id, None);
+    }
+    let st = queued(&home, one_slot(1), limits(0, 0, 0), Duration::from_millis(300));
+    up_began(&st, "a");
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| st.up_in_line("c", false, false, Some(agent("agent-c")), &|| true, &|_| panic!("on_wait panics"))));
+    assert!(r.is_err());
+    assert_eq!(queue_ids(&st), ["c"]);
+    std::thread::sleep(Duration::from_millis(500));
+    st.tick();
+    assert!(queue_ids(&st).is_empty(), "nobody waits on it: the place lapsed");
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// The Gate half of a round whose `release` panics.
+struct PanicRelease;
+
+impl gate::studios::ReclaimGate for PanicRelease {
+    fn claim(&self, candidates: &[String], pick: &mut dyn FnMut(&[String]) -> Vec<String>) -> Vec<String> {
+        pick(candidates)
+    }
+    fn release(&self, _: &[String], _: &[String]) {
+        panic!("release panics");
+    }
+}
+
+/// A round's stop thread that panics still ends the round: the next waiter gets its reclaim.
+#[test]
+fn a_reclaim_round_that_panics_still_ends_and_the_next_one_runs() {
+    let home = tmp("q-round-panic").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "b", "c", "d"] {
+        register(&c, id, None);
+    }
+    let st = queued(&home, one_slot(2), limits(300, 60_000, 60_000), Duration::from_secs(60));
+    let wa = up_began(&st, "a");
+    let wb = up_began(&st, "b");
+    std::thread::sleep(Duration::from_millis(400));
+    st.touch("b", "push");
+    let cw = waiter(&st, "c", "agent-c");
+    until("c waits", || queue_ids(&st) == ["c"]);
+    std::thread::sleep(Duration::from_millis(400));
+    st.tick();
+    let round = st.reclaim_round(Arc::new(PanicRelease)).expect("a round");
+    assert!(round.join().is_err(), "its thread panicked");
+    assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    assert_eq!(cw.join().unwrap().0, 200);
+    std::thread::sleep(Duration::from_millis(400));
+    let dw = waiter(&st, "d", "agent-d");
+    until("d waits", || queue_ids(&st) == ["d"]);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(reclaim_pass(&st), "the panicked round ended: the next one runs");
+    assert!(wb.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    assert_eq!(dw.join().unwrap().0, 200);
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// A place whose CLI went away (asked once, then nobody asks again) holds nothing from those
+/// behind it until it lapses: the waiter behind it gets the reclaim and the slot.
+#[test]
+fn a_waiter_whose_cli_went_away_holds_back_nobody_behind_it() {
+    let home = tmp("q-detached").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "b", "c"] {
+        register(&c, id, None);
+    }
+    let st = queued(&home, one_slot(1), limits(200, 60_000, 60_000), Duration::from_secs(60));
+    let wa = up_began(&st, "a");
+    let (code, v) = st.up_wait("b", false, false, Some(agent("agent-b")));
+    assert_eq!((code, v["queue"]["position"].as_u64()), (409, Some(1)), "{v}");
+    std::thread::sleep(Duration::from_millis(2200));
+    let cw = waiter(&st, "c", "agent-c");
+    until("c waits behind b", || queue_ids(&st) == ["b", "c"]);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(reclaim_pass(&st), "reclaimed for c, the first waiter still asking");
+    assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    let (code, v) = cw.join().unwrap();
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(queue_ids(&st), ["b"], "b's place lapses later, at queue_keep");
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
