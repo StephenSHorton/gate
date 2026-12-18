@@ -2094,21 +2094,6 @@ fn land_reads_mains_record_not_an_uncommitted_fix_in_the_worktree() {
     assert_eq!(landed(&repo), None);
 }
 
-/// A fresh built unit passes the land's check without --allow-stale, whatever the worktree
-/// holds (an input edited and not committed). The fixture's unit has no file in main, so the
-/// world planning after the check refuses it: reaching that refusal is the check passing.
-#[test]
-fn land_of_a_fresh_built_unit_needs_no_allow_stale_and_ignores_a_dirty_worktree() {
-    let repo = built_repo(true);
-    std::fs::write(repo.join("out/A.luau"), "return 'edited, not committed'\n").unwrap();
-    let r = rig(repo.clone());
-    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
-    let e = v["error"].as_str().unwrap_or("");
-    assert!(code == 2 && e.contains("world unit(s) refused") && !e.contains("built unit"), "{v}");
-    assert_eq!((v["built"]["stale"].clone(), v["built"]["otherPlaces"].clone()), (json!([]), json!([])), "{v}");
-    assert!(!v["warnings"].to_string().contains("built"), "{v}");
-}
-
 /// A build declaration of this place that can't be checked: exit 1 with built.error, before a
 /// wrong --allow-stale name, said as a dry run in one; --code-only only warns and lands (D14).
 #[test]

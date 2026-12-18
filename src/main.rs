@@ -2711,6 +2711,8 @@ fn land(a: &LandArgs) {
             land_end(jm, out, 1, Some(&why), started);
         }
     };
+    // the check's own warnings (orphan records, ignored declarations) go out on every exit below
+    warnings.extend(built.warnings.iter().cloned());
     let dry = if a.dry_run { "dry run: " } else { "" };
     let this_error = built.this.as_ref().filter(|p| !p.errors.is_empty()).map(|p| (p.project_rel.clone(), p.errors.join("; ")));
     if let Some((project, err)) = &this_error {
@@ -2731,7 +2733,6 @@ fn land(a: &LandArgs) {
         let why = format!("{dry}--allow-stale {bad}: {bad} isn't a built unit of this place in {} (its builds: {have}); nothing was written", a.branch);
         land_end(jm, out, 1, Some(&why), started);
     }
-    warnings.extend(built.warnings.iter().cloned());
     let mut other_places = vec![];
     for p in &built.others {
         for e in &p.errors {

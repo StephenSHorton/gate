@@ -850,7 +850,7 @@ pub struct Place {
 /// whose `gate.world` names a folder, one per world folder (`default.project.json` first; another
 /// project file of the same folder that declares builds is a warning, its builds ignored).
 /// `own`: the project file being landed or checked, whatever its name; it counts, and owns its
-/// world folder.
+/// world folder unless a `default.project.json` there does.
 pub fn places_in(listing: &Listing, read: &dyn Fn(&str) -> Option<Vec<u8>>, own: Option<&str>) -> (Vec<Place>, Vec<String>) {
     let mut warnings = vec![];
     let mut by_world: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
@@ -868,7 +868,8 @@ pub fn places_in(listing: &Listing, read: &dyn Fn(&str) -> Option<Vec<u8>>, own:
     }
     let mut places = vec![];
     for (world_rel, mut files) in by_world {
-        files.sort_by_key(|(p, _)| (Some(p.as_str()) != own, p.rsplit('/').next() != Some("default.project.json"), p.clone()));
+        // default.project.json owns its folder; the landed or checked file comes next
+        files.sort_by_key(|(p, _)| (p.rsplit('/').next() != Some("default.project.json"), Some(p.as_str()) != own, p.clone()));
         let (project_rel, v) = files.remove(0);
         for (other, ov) in files {
             if ov.pointer("/gate/builds").is_some_and(|b| b.as_object().is_some_and(|o| !o.is_empty())) {
@@ -1246,7 +1247,10 @@ impl Prepared {
         for p in &gone {
             listing.files.remove(p);
         }
-        let made: Vec<&String> = now.iter().filter(|p| !self.listing.has(p)).collect();
+        // only what the command writes: unit files and sidecars, units.json (never an ignored
+        // `.DS_Store` or editor backup git won't add)
+        let ours = |p: &str| p == units_json || [".rbxm", ".refs.json", ".joints.json"].iter().any(|x| p.ends_with(x));
+        let made: Vec<&String> = now.iter().filter(|p| !self.listing.has(p) && ours(p)).collect();
         for p in &made {
             listing.files.insert((*p).clone(), None);
         }
@@ -1704,6 +1708,9 @@ mod tests {
         std::fs::write(d.join("tools/p.luau"), "return 1\n").unwrap();
         std::fs::write(d.join("world/units/yard.rbxm"), "yard").unwrap();
         std::fs::write(d.join("world/units/yard.refs.json"), "[1]").unwrap();
+        // an ignored file in the units folder is never an input
+        std::fs::write(d.join(".gitignore"), ".DS_Store\n").unwrap();
+        std::fs::write(d.join("world/units/.DS_Store"), "x").unwrap();
         let builds = json!({"people": {"builder": "tools/p.luau", "inputs": ["world/**"]}});
         std::fs::write(d.join("default.project.json"), json!({"gate": {"world": "world", "builds": builds}}).to_string()).unwrap();
         std::fs::write(d.join("world/units.json"), r#"[{"id":"people","path":"Workspace.People","class":"Model"},{"id":"yard","path":"Workspace.Yard","class":"Model"}]"#).unwrap();
@@ -1794,6 +1801,51 @@ mod tests {
         let this = b.this.expect("the landed place is found");
         assert!(b.any);
         assert_eq!(this.units.iter().map(|u| (u.id.as_str(), u.state)).collect::<Vec<_>>(), vec![("people", State::NeverBuilt)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A landed project that shares its world folder with `default.project.json`: default's
+    /// builds are checked, not the landed file's (none).
+    #[test]
+    fn the_land_check_keeps_default_project_json_as_owner_of_its_world_folder() {
+        let l = Listing::of(&[("p/default.project.json", A), ("p/other.project.json", A)]);
+        let files: BTreeMap<&str, &str> = BTreeMap::from([
+            ("p/default.project.json", r#"{"gate":{"world":"world","builds":{"a":{"builder":"x.luau"}}}}"#),
+            ("p/other.project.json", r#"{"gate":{"world":"world"}}"#),
+        ]);
+        let read = |p: &str| files.get(p).map(|s| s.as_bytes().to_vec());
+        let (places, _) = places_in(&l, &read, Some("p/other.project.json"));
+        assert_eq!(places.len(), 1);
+        assert_eq!(places[0].project_rel, "p/default.project.json");
+        assert!(places[0].builds.as_ref().unwrap().contains_key("a"));
+    }
+
+    /// Agents work in linked worktrees (`.git` is a file): the scratch index comes from that
+    /// worktree's own index, and none is left behind.
+    #[test]
+    fn dirty_inputs_hash_in_a_linked_worktree() {
+        let d = scratch_repo("linked");
+        crate::land::git(&d, &["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::write(d.join("a.luau"), "return 1\n").unwrap();
+        commit_all(&d);
+        let wt = d.with_file_name(format!("{}-wt", d.file_name().unwrap().to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&wt);
+        crate::land::git(&d, &["worktree", "add", "-q", "-b", "side", &wt.to_string_lossy()]).unwrap();
+        let wt = crate::server::canonical(&wt).unwrap();
+        assert!(wt.join(".git").is_file());
+        std::fs::write(wt.join("a.luau"), "return 2\n").unwrap();
+        std::fs::write(wt.join("b.luau"), "return 3\n").unwrap();
+        let l = Listing::worktree(&wt).unwrap();
+        let got = l.fill(&BTreeSet::from(["a.luau".to_string(), "b.luau".to_string()]), &|_| false).unwrap();
+        assert_eq!(got["a.luau"], crate::land::git(&wt, &["hash-object", "a.luau"]).unwrap());
+        assert_eq!(got["b.luau"], crate::land::git(&wt, &["hash-object", "b.luau"]).unwrap());
+        // the real index of the worktree is untouched: b.luau still untracked
+        assert_eq!(crate::land::git(&wt, &["ls-files", "b.luau"]).unwrap(), "");
+        let gitdir = d.join(".git/worktrees");
+        let left: Vec<String> = std::fs::read_dir(gitdir.join(wt.file_name().unwrap())).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("gate-built")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = crate::land::git(&d, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
+        let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -8893,7 +8893,9 @@ fn land_allow_stale_lands_it_and_lists_it() {
     assert_eq!(code, 0, "{v}");
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "record"]);
-    // now fresh in main: it lands with no --allow-stale
+    // now fresh in main: it lands with no --allow-stale, whatever the worktree holds (an input
+    // edited and not committed: the land reads main)
+    std::fs::write(repo.join("out/A.luau"), "return 'edited, not committed'\n").unwrap();
     let (code, v, _) = land(&r, &repo, "PC-A", &["--again"]);
     assert_eq!((code, v["state"].as_str(), v["built"]["stale"].clone(), v["built"]["allowedStale"].clone()), (0, Some("done"), json!([]), json!([])), "{v}");
     let rec = repo.join("world/units/shelf.built.json");
