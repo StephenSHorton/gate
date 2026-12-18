@@ -43,6 +43,8 @@
 //! `--adopt` sets it anyway). One `props` op per instance, after every create and swap.
 //! Services too (`desired.services`, plugin feature `serviceProps`): the op goes on the service
 //! itself, and a property key with no base is taken over (`any`, [`plan_service_props`]).
+//! `Workspace.Terrain` ([`SINGLETONS`]) is planned the same way on its own path: it always
+//! exists and the plugin can't make a fresh one for a default.
 //!
 //! Model files and tables (protocol 11, design section 4): a model file (`.rbxm`/`.rbxmx`) is
 //! delivered whole by a `model` op (the plugin deserializes the file's bytes) and stamped
@@ -1367,6 +1369,30 @@ fn plan_service_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, op
     Ok((op, held))
 }
 
+/// The `skipped` line for property keys [`plan_service_props`] held back on `what` (a service's
+/// name, or a singleton's dotted path).
+fn held_words(what: &str, held: &[String]) -> String {
+    format!(
+        "{what} ($properties {}: gate never set {} here, so this place's own value stays. Check it in Studio and ask the person; with their yes, gate push --adopt (a land: gate land --again --take-service-values) takes it over)",
+        held.join(", "),
+        if held.len() == 1 { "it" } else { "them" }
+    )
+}
+
+/// Instances below a service that always exist, like a service: Studio makes them with the place
+/// and `Instance.new` can't make another, so the plugin has no fresh one to read a property's
+/// default from, and a key gate has no base for there can't be checked as `new` (it would always
+/// refuse as "already set"). Their `$properties` go per key like a service's
+/// ([`plan_service_props`]): taken over with `take_service_keys`, otherwise held back and listed
+/// under `skipped`. Only `Workspace.Terrain`: `Workspace.Camera` is the edit camera, not a value
+/// a project owns.
+const SINGLETONS: &[(&str, &str)] = &[("Workspace.Terrain", "Terrain")];
+
+/// Whether the project instance at `path` of `class` is one of the [`SINGLETONS`].
+fn singleton(path: &[String], class: &str) -> bool {
+    SINGLETONS.iter().any(|(p, c)| *c == class && p.split('.').eq(path.iter().map(String::as_str)))
+}
+
 fn names(s: &ScriptMsg) -> Vec<String> {
     s.chain.iter().map(|l| l.name.clone()).collect()
 }
@@ -1682,6 +1708,8 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
         })
         .collect();
     let mut prop_ops = vec![];
+    // service (and singleton) property keys held back: listed under `skipped`
+    let mut held_back: Vec<String> = vec![];
     for (path, want) in &desired.insts {
         let dotted = path.join(".");
         if refused_now.contains(&dotted) {
@@ -1706,7 +1734,17 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             by_path.get(path).and_then(|s| s.props.as_ref()).or_else(|| folders.get(path).and_then(|f| f.props.as_ref()))
         };
         if !want.props.is_empty() || live.is_some() {
-            match plan_props(path, want, live, opts) {
+            let planned = if singleton(path, &want.class) {
+                plan_service_props(path, want, live, opts).map(|(op, held)| {
+                    if !held.is_empty() {
+                        held_back.push(held_words(&dotted, &held));
+                    }
+                    op
+                })
+            } else {
+                plan_props(path, want, live, opts)
+            };
+            match planned {
                 Ok(Some(op)) => prop_ops.push(op),
                 Ok(None) => {}
                 Err(why) => {
@@ -1735,7 +1773,6 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
     }
 
     // owned service values (plugin feature `serviceProps`): one props op on the service itself
-    let mut held_back: Vec<String> = vec![];
     for (name, want) in &desired.services {
         let path = vec![name.clone()];
         let reported = live.services.get(name);
@@ -1747,11 +1784,7 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             Ok((op, held)) => {
                 prop_ops.extend(op);
                 if !held.is_empty() {
-                    held_back.push(format!(
-                        "{name} ($properties {}: gate never set {} here, so this place's own value stays. Check it in Studio and ask the person; with their yes, gate push --adopt (a land: gate land --again --take-service-values) takes it over)",
-                        held.join(", "),
-                        if held.len() == 1 { "it" } else { "them" }
-                    ));
+                    held_back.push(held_words(name, &held));
                 }
             }
             Err(why) => out.refused.push(Refusal { path: name.clone(), reason: why, ..Default::default() }),
@@ -2299,6 +2332,75 @@ mod tests {
         assert!(unset.is_empty());
         assert_eq!(stamp["Value"], s("hi"));
         assert!(matches!(&p.ops[2], Op::Props { class, adopt: false, .. } if class == "StringValue"));
+    }
+
+    /// Workspace.Terrain always exists like a service (and the plugin can't make a fresh one for a
+    /// default), so a `$properties` key gate has no base for there is held back in a real place
+    /// and taken over with `take_service_keys`, never planned as `new` (which always refused).
+    #[test]
+    fn terrain_props_are_held_or_taken_like_a_services() {
+        let o = objects();
+        let c3 = |r: f64, g: f64, b: f64| serde_json::json!({"t": "C3", "v": [r, g, b]});
+        let mut d = desired(&[]);
+        with_props(&mut d, "Workspace.Terrain", "Terrain", &[("WaterColor", c3(0.047, 0.329, 0.361)), ("WaterWaveSize", n(0.15)), ("@Sea", s("calm"))]);
+        let live = |stamp: Option<&Props>| {
+            let mut l = with_folders(Place::default(), &[(2, "Workspace.Terrain", true, false)]);
+            match stamp {
+                Some(b) => stamped(&mut l, 2, "Terrain", b, &[], &[]),
+                None => l.folders.get_mut(&2).unwrap().chain.last_mut().unwrap().class = "Terrain".into(),
+            }
+            l
+        };
+
+        // a real place, no flag: the properties stay the place's and are named under skipped;
+        // the attribute is checked as `new` like anywhere; nothing is refused
+        let p = plan(&d, &live(None), &o, PushOpts::default());
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        assert_eq!(kinds(&p), vec!["props Workspace.Terrain"]);
+        let (set, _, stamp) = props_op(&p);
+        assert_eq!(set.iter().map(|s| (s.key.as_str(), s.expect.clone())).collect::<Vec<_>>(), vec![("@Sea", serde_json::json!({"t": "new"}))]);
+        assert!(!stamp.contains_key("WaterColor"), "a held key isn't gate's: {stamp:?}");
+        assert_eq!(p.skipped.len(), 1, "{:?}", p.skipped);
+        assert!(
+            p.skipped[0].starts_with("Workspace.Terrain ($properties WaterColor, WaterWaveSize: gate never set them here") && p.skipped[0].contains("gate land --again --take-service-values"),
+            "{:?}",
+            p.skipped
+        );
+        // not reported yet (the first land made it a gate folder): the same, after the dir op
+        let p = plan(&d, &Place::default(), &o, PushOpts::default());
+        assert!(p.refused.is_empty() && p.skipped.len() == 1, "{:?} {:?}", p.refused, p.skipped);
+
+        // taken over (a copy, push --adopt, land --take-service-values): `any`, stamped
+        let take = PushOpts { take_service_keys: true, ..Default::default() };
+        let p = plan(&d, &live(None), &o, take);
+        assert!(p.refused.is_empty() && p.skipped.is_empty(), "{:?} {:?}", p.refused, p.skipped);
+        let (set, _, stamp) = props_op(&p);
+        let expect = |k: &str| set.iter().find(|x| x.key == k).unwrap().expect.clone();
+        assert_eq!(expect("WaterColor"), serde_json::json!({"t": "any"}));
+        assert_eq!(expect("WaterWaveSize"), serde_json::json!({"t": "any"}));
+        assert_eq!(expect("@Sea"), serde_json::json!({"t": "new"}));
+        assert_eq!(stamp["WaterColor"], c3(0.047, 0.329, 0.361));
+
+        // from then on per key: unedited and unchanged is nothing; a project change is a
+        // compare-and-swap against gate's value
+        let base: Props = [("WaterColor".to_string(), c3(0.047, 0.329, 0.361)), ("WaterWaveSize".to_string(), n(0.15)), ("@Sea".to_string(), s("calm"))].into();
+        let p = plan(&d, &live(Some(&base)), &o, PushOpts::default());
+        assert!(p.ops.is_empty() && p.refused.is_empty() && p.skipped.is_empty(), "{:?} {:?} {:?}", p.ops, p.refused, p.skipped);
+        let mut d2 = desired(&[]);
+        with_props(&mut d2, "Workspace.Terrain", "Terrain", &[("WaterColor", c3(0.1, 0.329, 0.361)), ("WaterWaveSize", n(0.15)), ("@Sea", s("calm"))]);
+        let p = plan(&d2, &live(Some(&base)), &o, PushOpts::default());
+        let (set, _, _) = props_op(&p);
+        assert_eq!(set.len(), 1);
+        assert_eq!((set[0].key.as_str(), &set[0].expect), ("WaterColor", &c3(0.047, 0.329, 0.361)));
+
+        // only Workspace.Terrain: a Terrain-class node elsewhere, or another class there, plans as
+        // any instance (`new`)
+        let mut d3 = desired(&[]);
+        with_props(&mut d3, "Workspace.Map.Terrain", "Terrain", &[("WaterWaveSize", n(0.15))]);
+        assert!(!singleton(&v("Workspace.Map.Terrain"), "Terrain") && !singleton(&v("Workspace.Terrain"), "Folder") && singleton(&v("Workspace.Terrain"), "Terrain"));
+        let p = plan(&d3, &Place::default(), &o, PushOpts::default());
+        let (set, _, _) = props_op(&p);
+        assert_eq!(set[0].expect, serde_json::json!({"t": "new"}));
     }
 
     #[test]

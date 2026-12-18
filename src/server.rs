@@ -412,7 +412,8 @@
 //!   (a service's properties always hold something, and the plugin can't make a fresh service
 //!   for a default) only in a copy, or in a real place with `adopt` or the land's
 //!   `takeServiceValues`; otherwise the key is left alone and listed in `skipped`. Attributes
-//!   and tags keep `new`. A service reported with `GateProps` that the project still names but
+//!   and tags keep `new`. `Workspace.Terrain`'s `$properties` (a project node, not a service:
+//!   its op is on `["Workspace", "Terrain"]`) follow the same rule. A service reported with `GateProps` that the project still names but
 //!   gives no values gets a props op taking gate's attributes and the stamp off; one it doesn't
 //!   name is left and listed under `kept`.
 //! - `begin` gains `"serviceProps"` in `features`. A target whose plugin lacks it gets no

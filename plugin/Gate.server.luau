@@ -13,7 +13,8 @@
 -- which of those Studio now holds differently, so gate serve keeps or refuses a person's edit.
 -- Owned service values (feature "serviceProps", no protocol bump): the same props op on a
 -- service itself (Lighting.ClockTime from the project's $properties); a service carrying
--- GateProps is reported in the post's own `services` list, never as a folder.
+-- GateProps is reported in the post's own `services` list, never as a folder. Workspace.Terrain
+-- gets the same treatment from serve (a key with no base comes as `any` or not at all).
 --
 -- On by default: it connects whenever a gate serve is running, and stays quiet when none is.
 -- In the real place the Gate toolbar button (Plugins tab) opens the Gate panel, whose switch
@@ -646,6 +647,16 @@ local function sameAs(cur: any, tv: any, want: any): boolean
 		return true
 	elseif t == "C3u8" then
 		return typeof(cur) == "Color3" and math.round(cur.R * 255) == tv.v[1] and math.round(cur.G * 255) == tv.v[2] and math.round(cur.B * 255) == tv.v[3]
+	elseif t == "C3" then
+		-- Equal as floats, or in each channel's 0-255 byte: Studio stores some Color3 properties
+		-- 8-bit (Terrain.WaterColor) though the reflection database types them Color3, so a live
+		-- value reads back as n/255 and a project value written from Studio may be rounded.
+		-- This only decides "already holds the project's value"; a write still sets the floats.
+		if typeof(cur) ~= "Color3" or typeof(want) ~= "Color3" then
+			return false
+		end
+		return cur == want
+			or (math.round(cur.R * 255) == math.round(want.R * 255) and math.round(cur.G * 255) == math.round(want.G * 255) and math.round(cur.B * 255) == math.round(want.B * 255))
 	elseif t == "enum" then
 		return typeof(cur) == "EnumItem" and cur.Value == tv.v
 	elseif t == "num" then

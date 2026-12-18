@@ -187,6 +187,8 @@ fn services_of(world: &World) -> Value {
     let services = world.services.lock().unwrap();
     let list: Vec<Value> = services
         .iter()
+        // (Workspace.Terrain is kept here too, but it isn't a service)
+        .filter(|(name, _)| !name.contains('.'))
         .filter_map(|(name, (stamp, live))| {
             let raw = stamp.as_ref()?;
             let base: BTreeMap<String, Value> = serde_json::from_str(raw).unwrap();
@@ -416,7 +418,7 @@ fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>
                         place.remove(&path);
                         json!({"ok": true})
                     }
-                    "props" if !path.contains('.') => service_props(&world, &path, op),
+                    "props" if !path.contains('.') || path == "Workspace.Terrain" => service_props(&world, &path, op),
                     other => panic!("{other}"),
                 };
                 results.push(res);
@@ -1950,6 +1952,38 @@ fn services_clocktime_lands() {
     assert!(refused.iter().any(|x| x["path"] == "Lighting" && x["reason"].as_str().unwrap().contains("ClockTime edited in Studio and changed in the project")), "{v}");
     assert_eq!(lighting(&r, "ClockTime"), Some(tagged("ClockTime", json!(9))), "the person's value stays");
     assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "refused whole: the code waits too");
+}
+
+/// Workspace.Terrain's `$properties` (the water) land like a service's: a key gate never set is
+/// the place's until `--take-service-values`, never a failed op.
+#[test]
+fn terrain_water_lands_like_service_values() {
+    let tree = json!({"tree": {"$className": "DataModel",
+        "Workspace": {"$className": "Workspace", "Terrain": {"$className": "Terrain", "$properties": {"WaterColor": [0.047, 0.329, 0.361], "WaterWaveSize": 0.15}}},
+        "ReplicatedStorage": {"$className": "ReplicatedStorage", "TS": {"$path": "out"}}}});
+    let repo = project_repo(tree);
+    let water = |k: &str, v: Value| gate::props::property("Terrain", k, &v).unwrap().1;
+    let world = World::new();
+    // the shared place's water as Studio holds it (WaterColor in 8 bits)
+    world.services.lock().unwrap().insert(
+        "Workspace.Terrain".into(),
+        (None, [("WaterColor".to_string(), water("WaterColor", json!([12.0 / 255.0, 84.0 / 255.0, 92.0 / 255.0]))), ("WaterWaveSize".to_string(), water("WaterWaveSize", json!(0.3)))].into()),
+    );
+    let r = rig_with(repo.clone(), world, "PC-A", 7, &["regen", "serviceProps"]);
+    let live = |k: &str| r.world.services.lock().unwrap()["Workspace.Terrain"].1.get(k).cloned();
+
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    let skipped: Vec<&str> = v["skipped"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(skipped.iter().any(|x| x.starts_with("Workspace.Terrain ($properties WaterColor, WaterWaveSize: gate never set them here") && x.contains("gate land --again --take-service-values")), "{v}");
+    assert_eq!(live("WaterWaveSize"), Some(water("WaterWaveSize", json!(0.3))), "the place's value stays");
+    assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "the code landed");
+
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--again", "--take-service-values"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    assert!(v["skipped"].as_array().unwrap().iter().all(|x| !x.as_str().unwrap().starts_with("Workspace.Terrain")), "{v}");
+    assert_eq!(live("WaterWaveSize"), Some(water("WaterWaveSize", json!(0.15))));
+    assert_eq!(live("WaterColor"), Some(water("WaterColor", json!([0.047, 0.329, 0.361]))));
 }
 
 #[test]

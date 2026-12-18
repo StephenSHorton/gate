@@ -178,6 +178,14 @@ fn plugin_service_props_set_owned_keys_and_report_the_service() {
     run(&body, "services");
 }
 
+/// A Color3 property Studio stores 8-bit (Terrain.WaterColor) holds the project's value when every
+/// channel rounds to the same byte: a `new` key passes, gate's own write isn't an edit.
+#[test]
+fn plugin_color3_stored_8_bit_holds_the_projects_value() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/color8.luau")).unwrap();
+    run(&body, "color8");
+}
+
 /// The plugin's terrain boxes in a copy: the `.vox` pack order (the sample's fingerprint is
 /// `world::terrain::tests::SAMPLE_FP`, the same voxels packed by Rust), pull, read, slots set
 /// before boxes, compare-and-swaps, refusals outside copies.
