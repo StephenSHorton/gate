@@ -159,7 +159,8 @@ fn engine_failures_exit_2_with_tier_on_each_test() {
     assert!(r.v["tests"].as_array().unwrap().iter().all(|t| t["tier"] == "engine"), "{}", r.v);
     assert_eq!(r.v["failures"][0], json!({"file": "TS/b.spec", "test": "it fails", "message": "Expected: 1\nReceived: 2", "tier": "engine", "unconfirmed": true}));
     let b = file(&r.v, "TS/b.spec");
-    assert_eq!((b["tier"].as_str(), b["unconfirmed"].as_bool(), b["studio"].as_str()), (Some("engine"), Some(true), Some("notRun")), "{}", r.v);
+    // the file row keeps tier "none" (no trusted verdict); its tests carry "engine"
+    assert_eq!((b["tier"].as_str(), b["unconfirmed"].as_bool(), b["studio"].as_str()), (Some("none"), Some(true), Some("notRun")), "{}", r.v);
     assert_eq!(reasons(b), vec!["engineFail"]);
     assert_eq!((r.v["unconfirmed"].clone(), r.v["numUnconfirmedFailed"].as_u64(), r.v["complete"].as_bool()), (json!(["TS/b.spec"]), Some(1), Some(false)));
     assert!(file(&r.v, "TS/a.spec")["unconfirmed"].is_null());
@@ -182,9 +183,11 @@ fn blocked_and_unemulated_files_are_routed_not_counted() {
         "TS/u.spec": {"kind": "blocked"}, "TS/h.spec": {"kind": "hiddenUnemulated"}, "TS/t.spec": {"kind": "code", "code": 124},
         "TS/n.spec": {"kind": "noResult"}, "TS/s.spec": {"kind": "suites2"},
     });
-    let r = cli(&home, &proj, plan, &json_engine(&[]), &[]);
-    assert_eq!(r.code, 0, "{}", r.v);
-    assert_eq!((r.v["numTotal"].as_u64(), r.v["complete"].as_bool()), (Some(1), Some(false)), "{}", r.v);
+    let r = cli(&home, &proj, plan.clone(), &json_engine(&[]), &[]);
+    // the wall-cap kill (t) and the hang past virtual time (n) aren't passes: unconfirmed, exit 2
+    assert_eq!(r.code, 2, "{}", r.v);
+    assert_eq!((r.v["numTotal"].as_u64(), r.v["complete"].as_bool(), r.v["numFailedSuites"].as_u64()), (Some(1), Some(false), Some(2)), "{}", r.v);
+    assert_eq!((r.v["unconfirmed"].clone(), r.v["numUnconfirmedFailed"].as_u64()), (json!(["TS/n.spec", "TS/t.spec"]), Some(2)), "{}", r.v);
     assert_eq!(reasons(file(&r.v, "TS/u.spec")), vec!["blocked", "unemulated"]);
     assert_eq!(reasons(file(&r.v, "TS/h.spec")), vec!["unemulated"]);
     assert_eq!(reasons(file(&r.v, "TS/t.spec")), vec!["engineError"]);
@@ -196,6 +199,10 @@ fn blocked_and_unemulated_files_are_routed_not_counted() {
     assert_eq!(u["engine"]["unemulated"][0]["member"], "BasePart.UnionAsync");
     assert!(u["routed"]["detail"].as_str().unwrap().contains("BasePart.UnionAsync is not emulated"));
     assert_eq!(r.v["routed"].as_array().unwrap().len(), 5);
+    // the routed files that only aren't trusted (blocked, unemulated, two suites) stay exit 0
+    let plan: Value = plan.as_object().unwrap().iter().filter(|(k, _)| !["TS/t.spec", "TS/n.spec"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect::<serde_json::Map<_, _>>().into();
+    let r = cli(&home, &proj, plan, &json_engine(&[]), &[]);
+    assert_eq!((r.code, r.v["unconfirmed"].clone(), r.v["complete"].as_bool()), (0, json!([]), Some(false)), "{}", r.v);
 }
 
 #[test]
@@ -565,11 +572,13 @@ fn every_root_reaches_r_engine_and_an_old_trust_roots_only_warns() {
     // -t: no test in a file is expected, not routed
     let r = cli(&home, &proj, plan, &json_engine(&["-t", "works"]), &[]);
     assert!(file(&r.v, "TS/e.spec")["routed"].is_null(), "{}", r.v);
-    // an older config that trusted roots one by one still runs, with a warning
-    let proj = project(&temp_home("trusted"), &[("server/a", SPEC), ("shared/c", SPEC)], json!({"test": {"engine": {"trustRoots": ["ReplicatedStorage/*"]}}}));
-    let r = cli(&home, &proj, json!({}), &json_engine(&["--strict"]), &[]);
-    assert_eq!((r.code, r.v["complete"].as_bool()), (0, Some(true)), "{}", r.v);
-    assert!(r.v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("trustRootsIgnored:")), "{}", r.v);
+    // an older config that trusted roots one by one still runs, with a warning, malformed too
+    for roots in [json!(["ReplicatedStorage/*"]), json!("ReplicatedStorage/*")] {
+        let proj = project(&temp_home("trusted"), &[("server/a", SPEC), ("shared/c", SPEC)], json!({"test": {"engine": {"trustRoots": roots}}}));
+        let r = cli(&home, &proj, json!({}), &json_engine(&["--strict"]), &[]);
+        assert_eq!((r.code, r.v["complete"].as_bool()), (0, Some(true)), "{}", r.v);
+        assert!(r.v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("trustRootsIgnored:")), "{}", r.v);
+    }
 }
 
 #[test]
@@ -590,6 +599,15 @@ fn a_file_past_the_frames_threshold_is_routed_even_when_it_passed() {
     let proj = project(&temp_home("frames3"), &[("server/a", SPEC), ("server/b", SPEC), ("shared/c", SPEC)], json!({"test": {"engine": {"maxFrames": false}}}));
     let r = cli(&home, &proj, plan, &json_engine(&["--strict"]), &[]);
     assert_eq!((r.code, r.v["complete"].as_bool(), r.v["numTotal"].as_u64()), (0, Some(true), Some(3)), "{}", r.v);
+    // a float count is read; no count routes the file, with one warning
+    let proj = project(&temp_home("frames5"), &[("server/a", SPEC), ("server/b", SPEC), ("server/c", SPEC)], Value::Null);
+    let r = cli(&home, &proj, json!({"TS/a.spec": {"frames": 61.0}, "TS/b.spec": {"frames": "missing"}}), &json_engine(&[]), &[]);
+    assert_eq!((r.code, r.v["numTotal"].as_u64()), (0, Some(1)), "{}", r.v);
+    assert_eq!((reasons(file(&r.v, "TS/a.spec")), file(&r.v, "TS/a.spec")["engine"]["frames"].as_u64()), (vec!["virtualTime".to_string()], Some(61)), "{}", r.v);
+    assert_eq!(reasons(file(&r.v, "TS/b.spec")), vec!["virtualTime"]);
+    assert!(file(&r.v, "TS/b.spec")["routed"]["detail"].as_str().unwrap().contains("no frames"), "{}", r.v);
+    let w: Vec<&str> = r.v["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.starts_with("framesMissing:")).collect();
+    assert!(w.len() == 1 && w[0].contains("for 1 spec files"), "{}", r.v);
     // a bad value is exit 1
     let proj = project(&temp_home("frames4"), &[("server/a", SPEC)], json!({"test": {"engine": {"maxFrames": 0}}}));
     let r = cli(&home, &proj, json!({}), &json_engine(&[]), &[]);
@@ -702,6 +720,75 @@ fn a_blink_load_error_in_studio_runs_that_file_again_alone() {
     stop.store(true, Ordering::SeqCst);
     assert_eq!(h.join().unwrap().len(), 1);
     assert_eq!((r.code, file(&r.v, "TS/b.spec")["studio"].as_str()), (2, Some("failed")), "{}", r.v);
+}
+
+#[test]
+fn a_failed_solo_rerun_loses_only_that_files_verdict() {
+    let home = temp_home("solo");
+    let proj = project(&home, &[("server/a", SPEC), ("server/b", SPEC), ("server/c", SPEC)], Value::Null);
+    let clash = "ServerScriptService.TS.net:9: [Blink]: An instance of blink is already running with the remote scope \"BASE\"";
+    // b fails in r-engine, c too; Studio fails c for real and b clashes; b's solo run is lost
+    // (the stand-in serve has no second run)
+    let plan = json!({"TS/b.spec": {"kind": "fail"}, "TS/c.spec": {"kind": "fail"}});
+    let (port, stop, h) = studio_serve(vec![studio_value(&[("TS/c.spec", "it fails", "failed")], &[("TS/b.spec", clash)])]);
+    let r = cli(&home, &proj, plan, &json_engine(&["--then-studio", "--port", &port.to_string()]), &[]);
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(h.join().unwrap().len(), 2);
+    // c's Studio failure stands; b is not run by Studio, so its r-engine failure counts unconfirmed
+    assert_eq!((r.code, r.v["error"].is_null()), (2, true), "{} {}", r.v, r.stderr);
+    assert_eq!((file(&r.v, "TS/c.spec")["studio"].as_str(), file(&r.v, "TS/b.spec")["studio"].as_str()), (Some("failed"), Some("notRun")), "{}", r.v);
+    assert_eq!(r.v["unconfirmed"], json!(["TS/b.spec"]), "{}", r.v);
+    assert!(r.v["studio"]["rerunAlone"][0]["error"].is_string(), "{}", r.v);
+    // b routed only for virtual time (it passed in r-engine): nothing else fails, so the lost
+    // solo run is the run's error, never a green exit
+    let plan = json!({"TS/b.spec": {"frames": 400}, "TS/c.spec": {"kind": "fail"}});
+    let (port, stop, h) = studio_serve(vec![studio_value(&[("TS/c.spec", "it fails", "passed")], &[("TS/b.spec", clash)])]);
+    let r = cli(&home, &proj, plan, &json_engine(&["--then-studio", "--port", &port.to_string()]), &[]);
+    stop.store(true, Ordering::SeqCst);
+    let _ = h.join();
+    assert_eq!(r.code, 1, "{}", r.v);
+    assert!(r.v["error"].as_str().unwrap().contains("TS/b.spec alone failed"), "{}", r.v);
+    assert_eq!(file(&r.v, "TS/c.spec")["studio"], "passed", "{}", r.v);
+}
+
+#[test]
+fn the_rerun_alone_cap_counts_across_studio_groups() {
+    let home = temp_home("cap");
+    // six names under both TS roots: the shared Jest paths split the follow-up into two groups
+    let names: Vec<String> = (0..6).map(|k| format!("x{k}")).collect();
+    let mut specs: Vec<(String, &str)> = vec![];
+    for n in &names {
+        specs.push((format!("server/{n}"), SPEC));
+        specs.push((format!("shared/{n}"), SPEC));
+    }
+    let specs_ref: Vec<(&str, &str)> = specs.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+    let proj = project(&home, &specs_ref, Value::Null);
+    let pf = proj.join("test.project.json");
+    let mut pj: Value = serde_json::from_slice(&std::fs::read(&pf).unwrap()).unwrap();
+    pj["tree"]["ReplicatedStorage"]["TS"] = json!({"$path": "out/shared"});
+    pj["tree"]["ReplicatedStorage"].as_object_mut().unwrap().remove("common");
+    std::fs::write(&pf, pj.to_string()).unwrap();
+    let plan: Value = names.iter().map(|n| (format!("TS/{n}.spec"), json!({"kind": "fail"}))).collect::<serde_json::Map<_, _>>().into();
+    let clash = "[Blink]: An instance of blink is already running with the remote scope \"BASE\"";
+    let errs: Vec<(String, &str)> = names.iter().map(|n| (format!("TS/{n}.spec"), clash)).collect();
+    let errs_ref: Vec<(&str, &str)> = errs.iter().map(|(f, m)| (f.as_str(), *m)).collect();
+    let group = studio_value(&[], &errs_ref);
+    let alone = |n: &str| studio_value(&[(&format!("TS/{n}.spec"), "it fails", "passed")], &[]);
+    // group 1, its six alone, group 2, its first four alone (the cap is 10 for the follow-up)
+    let mut runs = vec![group.clone()];
+    runs.extend(names.iter().map(|n| alone(n)));
+    runs.push(group);
+    runs.extend(names[..4].iter().map(|n| alone(n)));
+    let (port, stop, h) = studio_serve(runs);
+    let r = cli(&home, &proj, plan, &json_engine(&["--then-studio", "--port", &port.to_string()]), &[]);
+    stop.store(true, Ordering::SeqCst);
+    let bodies = h.join().unwrap();
+    assert_eq!(bodies.len(), 12, "{bodies:?} {}", r.v);
+    let capped: Vec<&str> = r.v["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.starts_with("sharedDataModel:")).collect();
+    assert_eq!(capped.len(), 2, "{}", r.v);
+    assert!(capped[0].contains("TS/x4.spec") && capped[0].contains("10 at most"), "{capped:?}");
+    // the two left as Studio reported them: load errors, so the run fails
+    assert_eq!(r.code, 2, "{}", r.v);
 }
 
 #[test]

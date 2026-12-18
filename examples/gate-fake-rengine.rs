@@ -12,7 +12,8 @@
 //!   job's `Pattern` names (`TS/a.spec`) to `{"kind": ..., "tests": [[name, status, message]]}`.
 //!   Kinds: `pass` (default), `fail`, `blocked`, `hiddenUnemulated`, `code` (with `"code": n`),
 //!   `noResult`, `suites2`, `jestError`, `loadError` (the suite failed to load, no tests), `hang`
-//!   (sleeps until killed). `"frames": n` sets `summary.frames` (default 5, as most real jobs). The
+//!   (sleeps until killed). `"frames": n` sets `summary.frames` (default 5, as most real jobs;
+//!   a float stays a float, `"missing"` leaves it null). The
 //!   result line carries the job's own nonce from `--context`, as gate's runner prints it.
 
 use serde_json::{json, Value};
@@ -99,7 +100,11 @@ fn answer(job: &Value, plan: &Value) -> Value {
             _ => vec![("it works".into(), "passed".into(), String::new())],
         },
     };
-    let frames = p["frames"].as_u64().unwrap_or(5);
+    let frames = match &p["frames"] {
+        Value::Null => json!(5),
+        Value::String(m) if m == "missing" => Value::Null,
+        f => f.clone(),
+    };
     let summary = |output: Vec<Value>, status: &str| json!({"status": status, "output": output, "errors": 0, "frames": frames, "fps": 60.0});
     let result = |suites: u64| {
         let failed = tests.iter().filter(|t| t.1 == "failed").count();

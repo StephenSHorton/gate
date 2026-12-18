@@ -158,7 +158,8 @@ pub struct TestConfig {
     pub workers: Option<u32>,
     pub file_timeout_secs: Option<u64>,
     /// `gate.test.engine.trustRoots`, still read so older configs parse; it does nothing now that
-    /// every root is trusted (whole-suite parity), and a run warns that it is set.
+    /// every root is trusted (whole-suite parity), and a run warns that it is set (a malformed
+    /// value too: its JSON text is kept).
     pub trust_roots: Vec<String>,
     /// `gate.test.engine.maxFrames`: None = [`MAX_FRAMES`]; Some(None) = `false`, never route by
     /// frames; Some(Some(n)) = route files whose r-engine job ran more than n frames.
@@ -183,7 +184,12 @@ pub const MAX_FRAMES: u64 = 60;
 /// refuses a second instance of a remote scope (parity: 7 files, all 64 tests pass alone).
 pub const SHARED_DATAMODEL_ERRORS: [&str; 1] = ["instance of blink is already running"];
 
-/// At most this many files of one follow-up are run again alone (each is one more Studio run).
+/// The routing reasons that are an r-engine non-pass, not only distrust: with no Studio verdict
+/// such a file counts as an unconfirmed failure (exit 2).
+pub const FAILING: [&str; 3] = ["engineFail", "engineError", "noResult"];
+
+/// At most this many files of one follow-up (one `gate test` run, across all its Studio groups)
+/// are run again alone (each is one more Studio run).
 pub const ALONE_CAP: usize = 10;
 
 /// Reads `gate.test` from the project file's JSON. Absent: the defaults.
@@ -208,11 +214,11 @@ pub fn test_config(project: &Value, label: &str) -> Result<TestConfig, String> {
             let n = f.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("{label}: gate.test.engine.fileTimeoutSecs must be a whole number of seconds, at least 1"))?;
             cfg.file_timeout_secs = Some(n);
         }
+        // a no-op now: any value, well formed or not, only warns
         if let Some(r) = e.get("trustRoots").filter(|r| !r.is_null()) {
-            let a = r.as_array().ok_or_else(|| format!("{label}: gate.test.engine.trustRoots must be a list of globs of test roots"))?;
-            for g in a {
-                let g = g.as_str().ok_or_else(|| format!("{label}: gate.test.engine.trustRoots holds {g}, not a glob (a string)"))?;
-                cfg.trust_roots.push(g.to_string());
+            match r.as_array() {
+                Some(a) => cfg.trust_roots.extend(a.iter().map(|g| g.as_str().map_or_else(|| g.to_string(), String::from))),
+                None => cfg.trust_roots.push(r.to_string()),
             }
         }
         if let Some(m) = e.get("maxFrames").filter(|m| !m.is_null()) {
@@ -464,7 +470,8 @@ pub fn read_job(job: &Value, nonce: &str, name_given: bool, max_frames: Option<u
     if let Some(u) = summary["unemulated"].as_array().filter(|u| !u.is_empty()) {
         engine["unemulated"] = json!(u);
     }
-    let frames = summary["frames"].as_u64();
+    // a whole number, or a float one (61.0) from an r-engine that writes it so
+    let frames = summary["frames"].as_u64().or_else(|| summary["frames"].as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.ceil() as u64));
     if let Some(f) = frames {
         engine["frames"] = json!(f);
     }
@@ -540,10 +547,14 @@ pub fn read_job(job: &Value, nonce: &str, name_given: bool, max_frames: Option<u
         tests.push(json!({"name": t["name"], "status": t["status"], "blocked": blocked, "failureMessages": msgs.iter().map(|m| crate::testrun::strip_ansi(m)).collect::<Vec<_>>()}));
     }
     let mut load_errors = 0u64;
+    let mut blocked_suites = 0u64;
     for s in result["suites"].as_array().into_iter().flatten() {
         let found = s["error"].as_str().filter(|e| !e.is_empty()).map(blocked_members);
         if found.as_ref().is_some_and(Vec::is_empty) {
             load_errors += 1;
+        }
+        if found.as_ref().is_some_and(|f| !f.is_empty()) {
+            blocked_suites += 1;
         }
         for m in found.unwrap_or_default() {
             if !members.contains(&m) {
@@ -555,9 +566,13 @@ pub fn read_job(job: &Value, nonce: &str, name_given: bool, max_frames: Option<u
     engine["failed"] = json!(n("numFailed").saturating_sub(blocked_tests));
     engine["blocked"] = json!(blocked_tests);
     engine["skipped"] = json!(n("numPending") + n("numTodo"));
-    // r-engine saw a real failure (not a Blocked one): never final, Studio decides
-    let plain_failed = n("numFailed").saturating_sub(blocked_tests);
-    if plain_failed > 0 || load_errors > 0 {
+    // r-engine saw a real failure (not a Blocked one): never final, Studio decides. A failed
+    // test is one by its count or by its status; a failed suite nothing Blocked explains (a hook
+    // Jest counts at suite level with no error text) is one too
+    let failed_listed = tests.iter().filter(|t| t["status"] == "failed" && t["blocked"] == false).count() as u64;
+    let plain_failed = n("numFailed").saturating_sub(blocked_tests).max(failed_listed);
+    let bare_suite_fail = n("numFailedSuites") > 0 && plain_failed == 0 && load_errors == 0 && blocked_tests == 0 && blocked_suites == 0;
+    if plain_failed > 0 || load_errors > 0 || bare_suite_fail {
         o.reasons.push("engineFail");
         let mut what = vec![];
         if plain_failed > 0 {
@@ -565,6 +580,9 @@ pub fn read_job(job: &Value, nonce: &str, name_given: bool, max_frames: Option<u
         }
         if load_errors > 0 {
             what.push("the file failed to load".to_string());
+        }
+        if bare_suite_fail {
+            what.push("Jest failed the file with no failed test or error text (a hook?)".to_string());
         }
         o.detail.push(format!("r-engine: {} (unconfirmed: most r-engine failures pass in Studio; Studio's verdict decides)", what.join(", ")));
     }
@@ -591,12 +609,19 @@ pub fn read_job(job: &Value, nonce: &str, name_given: bool, max_frames: Option<u
             o.detail.push(format!("used unemulated {}", names.join(", ")));
         }
     }
-    // 7. it ran past the frames threshold: waits, physics and movement aren't trusted
-    if let (Some(f), Some(max)) = (frames, max_frames) {
-        if f > max {
+    // 7. it ran past the frames threshold: waits, physics and movement aren't trusted. No frame
+    // count with the rule on: the rule can't be applied, so the file isn't trusted either
+    match (frames, max_frames) {
+        (Some(f), Some(max)) if f > max => {
             o.reasons.push("virtualTime");
             o.detail.push(format!("ran {f} frames of virtual time, over gate.test.engine.maxFrames {max}: waits, physics and movement aren't trusted in r-engine"));
         }
+        (None, Some(_)) => {
+            o.reasons.push("virtualTime");
+            o.detail.push("no frames in r-engine's summary, so gate.test.engine.maxFrames can't be applied (a newer r-engine?)".to_string());
+            engine["framesMissing"] = json!(true);
+        }
+        _ => {}
     }
     if !o.reasons.is_empty() {
         engine["tests"] = json!(tests);
@@ -756,10 +781,22 @@ pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Out
             row["tier"] = json!(if status == "notRun" { "none" } else { "studio" });
             if status == "notRun" {
                 not_run += 1;
-                // r-engine failed it and Studio never said: its engine results count, marked
-                // unconfirmed, so an engine-only run is never green over an r-engine failure
-                if let Some(r) = o.filter(|o| o.reasons.contains(&"engineFail")).and_then(|o| o.result.as_ref()) {
-                    let r = unblocked(&crate::testrun::report(r));
+                // r-engine failed it, crashed, hung or gave no result, and Studio never said: its
+                // engine results count, marked unconfirmed, so an engine-only run is never green
+                // over it. Every such file fails at least its suite (a synthetic suite error when
+                // nothing else of it failed). Blocked, unemulated, virtualTime, noTests and
+                // suiteMismatch alone aren't failures: those files are only routed
+                let failing = p.is_none() && o.is_none_or(|o| o.reasons.iter().any(|r| FAILING.contains(r)));
+                if failing {
+                    let mut r = match o.filter(|o| o.reasons.contains(&"engineFail")).and_then(|o| o.result.as_ref()) {
+                        Some(r) => unblocked(&crate::testrun::report(r), &s.file),
+                        None => json!({"numPassed": 0, "numFailed": 0, "numSkipped": 0, "numTotal": 0, "numSuites": 0, "numFailedSuites": 0, "tests": [], "failures": [], "suiteErrors": []}),
+                    };
+                    if r["numFailed"] == 0 && r["suiteErrors"].as_array().is_none_or(Vec::is_empty) {
+                        r["suiteErrors"] = json!([{"file": s.file, "message": format!("r-engine: {}", detail.join("; "))}]);
+                        r["numSuites"] = json!(1);
+                        r["numFailedSuites"] = json!(1);
+                    }
                     let nn = |k: &str| r[k].as_u64().unwrap_or(0);
                     for (k, key) in ["numPassed", "numFailed", "numSkipped", "numTotal", "numSuites", "numFailedSuites"].iter().enumerate() {
                         counts[k] += nn(key);
@@ -772,7 +809,7 @@ pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Out
                             list.push(t);
                         }
                     }
-                    row["tier"] = json!("engine");
+                    // the row keeps tier "none" (no verdict was trusted); its tests say "engine"
                     row["unconfirmed"] = json!(true);
                     unconfirmed.push(json!(s.file));
                 }
@@ -824,12 +861,16 @@ pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Out
 }
 
 /// A one-file report without its Blocked tests and Blocked load errors (those say nothing about
-/// the code), counts recomputed: what an unconfirmed file counts.
-fn unblocked(r: &Value) -> Value {
+/// the code) and without anything of another file (a job that ran two, `suiteMismatch`: that
+/// file's own job counts it), counts recomputed: what an unconfirmed file counts.
+fn unblocked(r: &Value, file: &str) -> Value {
     let is_blocked = |m: &str| !blocked_members(m).is_empty();
-    let tests: Vec<Value> = r["tests"].as_array().into_iter().flatten().filter(|t| !t["failureMessages"].as_array().into_iter().flatten().filter_map(Value::as_str).any(is_blocked)).cloned().collect();
-    let failures: Vec<Value> = r["failures"].as_array().into_iter().flatten().filter(|f| !f["message"].as_str().is_some_and(is_blocked)).cloned().collect();
-    let suite_errors: Vec<Value> = r["suiteErrors"].as_array().into_iter().flatten().filter(|f| !f["message"].as_str().is_some_and(is_blocked)).cloned().collect();
+    // a job of one suite is all this file's (whatever form its Jest path takes there)
+    let one = r["numSuites"].as_u64() == Some(1);
+    let mine = |t: &Value| one || t["file"].as_str().is_none_or(|f| f == file);
+    let tests: Vec<Value> = r["tests"].as_array().into_iter().flatten().filter(|t| mine(t) && !t["failureMessages"].as_array().into_iter().flatten().filter_map(Value::as_str).any(is_blocked)).cloned().collect();
+    let failures: Vec<Value> = r["failures"].as_array().into_iter().flatten().filter(|f| mine(f) && !f["message"].as_str().is_some_and(is_blocked)).cloned().collect();
+    let suite_errors: Vec<Value> = r["suiteErrors"].as_array().into_iter().flatten().filter(|f| mine(f) && !f["message"].as_str().is_some_and(is_blocked)).cloned().collect();
     let by = |st: &str| tests.iter().filter(|t| t["status"] == st).count() as u64;
     let (passed, failed) = (by("passed"), by("failed"));
     let total = tests.len() as u64;

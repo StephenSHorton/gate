@@ -8,7 +8,7 @@ fn spec(instance: &str, root: &str, tag: Option<&str>) -> Spec {
 }
 
 fn job(code: i64, output: Vec<Value>, unemulated: Option<Value>) -> Value {
-    let mut summary = json!({"status": "ok", "output": output});
+    let mut summary = json!({"status": "ok", "output": output, "frames": 5});
     if let Some(u) = unemulated {
         summary["unemulated"] = u;
     }
@@ -168,12 +168,13 @@ fn jest_errors_in_every_file_are_one_run_error() {
     let v = assemble(&specs, &[None, None], &[o(), o()], &Studio::NotAsked);
     assert!(v["error"].as_str().unwrap().contains("Jest couldn't run in r-engine") && v["error"].as_str().unwrap().contains("jest isn't"), "{v}");
     assert_eq!(crate::testrun::exit_code(&v), 1);
-    // one file only: that file is routed, the rest counts
+    // one file only: that file is routed, the rest counts, and with no Studio verdict the file
+    // is an unconfirmed failure (Jest not running in it is no pass)
     let ok = Some(read_job(&job(0, vec![line("n", &result("TS/b.spec", &[("b", "passed", "")]))], None), "n", false, Some(MAX_FRAMES)));
     let v = assemble(&specs, &[None, None], &[o(), ok], &Studio::NotAsked);
     assert!(v["error"].is_null(), "{v}");
     assert_eq!(reasons_of(&v["files"][0]), vec!["engineError"]);
-    assert_eq!(crate::testrun::exit_code(&v), 0);
+    assert_eq!((crate::testrun::exit_code(&v), v["unconfirmed"].clone()), (2, json!(["TS/a.spec"])), "{v}");
 }
 
 #[test]
@@ -243,14 +244,16 @@ fn unmatched_globs_warn_and_bad_globs_refuse() {
         (json!({"engine": {"workers": 0}}), "workers"),
         (json!({"engine": {"workers": 17}}), "workers"),
         (json!({"engine": {"fileTimeoutSecs": 0}}), "fileTimeoutSecs"),
-        (json!({"engine": {"trustRoots": "ReplicatedStorage/**"}}), "trustRoots"),
-        (json!({"engine": {"trustRoots": [2]}}), "trustRoots"),
         (json!({"engine": {"maxFrames": 0}}), "maxFrames"),
         (json!({"engine": {"maxFrames": true}}), "maxFrames"),
         (json!({"engine": {"maxFrames": "60"}}), "maxFrames"),
     ] {
         let e = test_config(&json!({"gate": {"test": bad}}), "p.json").unwrap_err();
         assert!(e.contains(says) && e.contains("p.json"), "{e}");
+    }
+    // a malformed trustRoots does nothing either: kept as text, so the run only warns
+    for (bad, kept) in [(json!("ReplicatedStorage/**"), vec!["\"ReplicatedStorage/**\"".to_string()]), (json!([2, "a"]), vec!["2".into(), "a".into()]), (json!(false), vec!["false".into()])] {
+        assert_eq!(test_config(&json!({"gate": {"test": {"engine": {"trustRoots": bad}}}}), "p.json").unwrap().trust_roots, kept);
     }
 }
 
@@ -583,7 +586,7 @@ fn an_engine_fail_is_routed_and_studio_decides_else_it_counts_unconfirmed() {
         assert_eq!((v["numPassed"].as_u64(), v["numFailed"].as_u64(), v["numTotal"].as_u64()), (Some(2), Some(1), Some(3)), "{v}");
         assert_eq!((v["unconfirmed"].clone(), v["numUnconfirmedFailed"].as_u64(), v["complete"].as_bool()), (json!(["common/x.spec"]), Some(1), Some(false)));
         let f = &v["files"][1];
-        assert_eq!((f["tier"].as_str(), f["studio"].as_str(), f["unconfirmed"].as_bool()), (Some("engine"), Some("notRun"), Some(true)));
+        assert_eq!((f["tier"].as_str(), f["studio"].as_str(), f["unconfirmed"].as_bool()), (Some("none"), Some("notRun"), Some(true)));
         assert_eq!(v["failures"].as_array().unwrap().len(), 1);
         assert_eq!((v["failures"][0]["test"].as_str(), v["failures"][0]["unconfirmed"].as_bool()), (Some("doors swing"), Some(true)));
         let t = text(&v, 2);
@@ -615,11 +618,112 @@ fn a_job_past_the_frames_threshold_is_routed_even_when_it_passed() {
     assert_eq!(o.reasons, vec!["virtualTime"]);
     assert!(o.detail[0].contains("61 frames") && o.detail[0].contains("maxFrames 60"), "{:?}", o.detail);
     assert_eq!(o.engine["frames"], 61);
-    // at the threshold, or with it off, or with no frames in the summary: trusted
+    // at the threshold, or with it off: trusted
     assert!(read_job(&framed(60), "n", false, Some(MAX_FRAMES)).trusted());
     assert!(read_job(&framed(5000), "n", false, None).trusted());
     assert!(read_job(&framed(200), "n", false, Some(300)).trusted());
-    assert!(read_job(&job(0, vec![line("n", &pass)], None), "n", false, Some(1)).trusted());
+}
+
+#[test]
+fn a_job_with_no_whole_frame_count_is_read_as_a_float_or_routed() {
+    let pass = result("TS/a.spec", &[("walks", "passed", "")]);
+    let with = |frames: Value| {
+        let mut j = job(0, vec![line("n", &pass)], None);
+        j["summary"]["frames"] = frames;
+        j
+    };
+    // a float count is read as one
+    let o = read_job(&with(json!(61.0)), "n", false, Some(MAX_FRAMES));
+    assert_eq!((o.reasons.clone(), o.engine["frames"].as_u64()), (vec!["virtualTime"], Some(61)));
+    assert!(read_job(&with(json!(12.0)), "n", false, Some(MAX_FRAMES)).trusted());
+    // no count (missing, renamed, not a number) with the rule on: routed, never trusted silently
+    for f in [Value::Null, json!("61"), json!(-1.0)] {
+        let o = read_job(&with(f.clone()), "n", false, Some(MAX_FRAMES));
+        assert_eq!((o.reasons.clone(), o.engine["framesMissing"].as_bool()), (vec!["virtualTime"], Some(true)), "{f}");
+        assert!(o.detail[0].contains("no frames in r-engine's summary"), "{:?}", o.detail);
+    }
+    // with the rule off, a missing count doesn't matter
+    assert!(read_job(&with(Value::Null), "n", false, None).trusted());
+}
+
+#[test]
+fn a_crash_hang_or_missing_job_with_no_studio_verdict_is_an_unconfirmed_failure() {
+    let specs = [spec("ServerScriptService/TS/a.spec", "ServerScriptService/TS", None), spec("ServerScriptService/TS/b.spec", "ServerScriptService/TS", None)];
+    let pass = Some(read_job(&job(0, vec![line("n", &result("TS/a.spec", &[("t", "passed", "")]))], None), "n", false, Some(MAX_FRAMES)));
+    let mut crashed = job(101, vec![], None);
+    crashed["summary"]["failure"] = json!("boom");
+    let mut hung = job(0, vec![json!({"kind": "print", "message": "waiting"})], None);
+    hung["summary"]["status"] = json!("yielded");
+    for (b, says) in [
+        (Some(read_job(&crashed, "n", false, Some(MAX_FRAMES))), "panicked"),
+        (Some(read_job(&job(124, vec![], None), "n", false, Some(MAX_FRAMES))), "--file-timeout"),
+        (Some(read_job(&hung, "n", false, Some(MAX_FRAMES))), "no result line"),
+        (None, "no result for this job"),
+    ] {
+        for studio in [Studio::NotAsked, Studio::Skipped("serve not running".into())] {
+            let v = assemble(&specs, &[None, None], &[pass.clone(), b.clone()], &studio);
+            assert_eq!(crate::testrun::exit_code(&v), 2, "{says}: {v}");
+            assert_eq!((v["unconfirmed"].clone(), v["numUnconfirmedFailed"].as_u64(), v["complete"].as_bool()), (json!(["TS/b.spec"]), Some(1), Some(false)), "{v}");
+            assert_eq!((v["numTotal"].as_u64(), v["numSuites"].as_u64(), v["numFailedSuites"].as_u64()), (Some(1), Some(2), Some(1)), "{v}");
+            let e = &v["suiteErrors"][0];
+            assert_eq!((e["file"].as_str(), e["tier"].as_str(), e["unconfirmed"].as_bool()), (Some("TS/b.spec"), Some("engine"), Some(true)), "{v}");
+            assert!(e["message"].as_str().unwrap().contains(says), "{v}");
+            let f = &v["files"][1];
+            assert_eq!((f["tier"].as_str(), f["studio"].as_str(), f["unconfirmed"].as_bool()), (Some("none"), Some("notRun"), Some(true)));
+        }
+        // Studio's verdict replaces it
+        let run = StudioRun { roots: vec!["ServerScriptService/TS".into()], value: json!({"numPassed": 1, "numFailed": 0, "numSkipped": 0, "numTotal": 1, "numSuites": 1, "numFailedSuites": 0,
+            "tests": [{"file": "TS/b.spec", "name": "t", "status": "passed", "failureMessages": []}], "failures": [], "suiteErrors": [], "error": null}) };
+        let v = assemble(&specs, &[None, None], &[pass.clone(), b], &Studio::Ran(vec![run]));
+        assert_eq!((crate::testrun::exit_code(&v), v["unconfirmed"].clone()), (0, json!([])), "{v}");
+    }
+    // distrust alone (virtualTime, suiteMismatch, noTests, a studioOnly glob) stays exit 0, incomplete
+    let mut framed = job(0, vec![line("n", &result("TS/b.spec", &[("t", "passed", "")]))], None);
+    framed["summary"]["frames"] = json!(400);
+    let v = assemble(&specs, &[None, None], &[pass.clone(), Some(read_job(&framed, "n", false, Some(MAX_FRAMES)))], &Studio::NotAsked);
+    assert_eq!((crate::testrun::exit_code(&v), v["complete"].as_bool(), v["unconfirmed"].clone()), (0, Some(false), json!([])), "{v}");
+    let v = assemble(&specs, &[None, Some(PreRoute { reason: "studioOnly", detail: "x".into() })], &[pass, None], &Studio::NotAsked);
+    assert_eq!((crate::testrun::exit_code(&v), v["unconfirmed"].clone()), (0, json!([])), "{v}");
+}
+
+#[test]
+fn a_failed_suite_with_no_failed_test_or_error_text_is_an_engine_fail() {
+    let specs = [spec("ServerScriptService/TS/a.spec", "ServerScriptService/TS", None)];
+    // Jest failed the suite (a hook) with every test passed and no testExecError
+    let mut r = result("TS/a.spec", &[("t", "passed", "")]);
+    r["numFailedSuites"] = json!(1);
+    let o = read_job(&job(0, vec![line("n", &r)], None), "n", false, Some(MAX_FRAMES));
+    assert_eq!(o.reasons, vec!["engineFail"]);
+    assert!(o.detail[0].contains("no failed test or error text"), "{:?}", o.detail);
+    let v = assemble(&specs, &[None], &[Some(o)], &Studio::NotAsked);
+    assert_eq!((crate::testrun::exit_code(&v), v["numUnconfirmedFailed"].as_u64(), v["numPassed"].as_u64()), (2, Some(1), Some(1)), "{v}");
+    assert_eq!(v["suiteErrors"][0]["unconfirmed"], true, "{v}");
+    // a failed status with numFailed 0 counts too
+    let mut r = result("TS/a.spec", &[("t", "failed", "Expected: 1")]);
+    r["numFailed"] = json!(0);
+    r["numFailedSuites"] = json!(0);
+    assert_eq!(read_job(&job(0, vec![line("n", &r)], None), "n", false, Some(MAX_FRAMES)).reasons, vec!["engineFail"]);
+    // a suite failed only by a Blocked test stays routed, not failed
+    let r = result("TS/a.spec", &[("unions", "failed", "BasePart.UnionAsync is not emulated")]);
+    assert_eq!(read_job(&job(0, vec![line("n", &r)], None), "n", false, Some(MAX_FRAMES)).reasons, vec!["blocked"]);
+}
+
+#[test]
+fn an_unconfirmed_job_that_ran_two_files_counts_only_its_own() {
+    let specs = [spec("ServerScriptService/TS/a.spec", "ServerScriptService/TS", None)];
+    // a's job also ran b (suiteMismatch); b's test failed, a's passed
+    let mut r = result("TS/a.spec", &[("a1", "passed", "")]);
+    r["tests"].as_array_mut().unwrap().push(json!({"file": "TS/b.spec", "name": "b1", "status": "failed", "failureMessages": ["Expected: 1"], "durationMs": 1}));
+    r["numFailed"] = json!(1);
+    r["numTotal"] = json!(2);
+    r["numSuites"] = json!(2);
+    r["numFailedSuites"] = json!(1);
+    let o = read_job(&job(0, vec![line("n", &r)], None), "n", false, Some(MAX_FRAMES));
+    assert_eq!(o.reasons, vec!["engineFail", "suiteMismatch"]);
+    let v = assemble(&specs, &[None], &[Some(o)], &Studio::NotAsked);
+    // b1 isn't counted here (b's own job counts it); a still fails, by its synthetic suite error
+    assert!(v["tests"].as_array().unwrap().iter().all(|t| t["file"] == "TS/a.spec"), "{v}");
+    assert_eq!((crate::testrun::exit_code(&v), v["numTotal"].as_u64(), v["numFailed"].as_u64(), v["numFailedSuites"].as_u64()), (2, Some(1), Some(0), Some(1)), "{v}");
 }
 
 #[test]
