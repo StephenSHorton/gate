@@ -2031,6 +2031,24 @@ fn land_refuses_a_stale_built_unit_and_writes_nothing() {
     assert!(err.contains("people (default.project.json): stale") && err.contains("fix: rebuild people"), "{err}");
 }
 
+/// A record gate world stamp wrote, fresh against main: the built check passes it and lists
+/// it under built.stamped (this fixture has no unit file, so the world stage would refuse the
+/// unit itself: --code-only keeps the land to the built check and the code; the same record
+/// not stamped and stale refuses even a dry run, `land_dry_run_says_it_would_refuse_a_stale_unit`).
+#[test]
+fn land_passes_a_stamped_fresh_unit_and_lists_it() {
+    let repo = built_repo(true);
+    let rec = std::fs::read_to_string(repo.join("world/units/people.built.json")).unwrap();
+    commit(&repo, "world/units/people.built.json", &rec.replace("\"dirty\": false}", "\"dirty\": false, \"stamped\": true}"));
+    let main = g(&repo, &["rev-parse", "main"]);
+    let r = rig(repo.clone());
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init", "--code-only"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    assert_eq!(landed(&repo).as_deref(), Some(main.as_str()));
+    assert_eq!((v["built"]["stale"].clone(), v["built"]["stamped"].clone()), (json!([]), json!(["people"])), "{v}");
+    assert!(!v["warnings"].to_string().contains("stale or never built"), "fresh: no --code-only warning {v}");
+}
+
 #[test]
 fn land_dry_run_says_it_would_refuse_a_stale_unit() {
     let repo = stale_built_repo();

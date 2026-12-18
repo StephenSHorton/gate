@@ -581,6 +581,9 @@ pub struct Record {
     pub inputs: BTreeMap<String, String>,
     pub commit: Option<String>,
     pub dirty: bool,
+    /// Written by `gate world stamp` from `HEAD`'s blobs, not by a pull after a build: it vouches
+    /// for a unit nobody rebuilt. Written only when true, last.
+    pub stamped: bool,
 }
 
 /// The record's exact bytes (design 4.3): fixed key order, two-space indent, one step and one
@@ -600,7 +603,12 @@ pub fn record_bytes(r: &Record) -> Vec<u8> {
         t.push_str(&format!("  \"inputs\": {{\n{}\n  }},\n", lines.join(",\n")));
     }
     t.push_str(&format!("  \"commit\": {},\n", json!(r.commit)));
-    t.push_str(&format!("  \"dirty\": {}\n", r.dirty));
+    if r.stamped {
+        t.push_str(&format!("  \"dirty\": {},\n", r.dirty));
+        t.push_str("  \"stamped\": true\n");
+    } else {
+        t.push_str(&format!("  \"dirty\": {}\n", r.dirty));
+    }
     t.push_str("}\n");
     t.into_bytes()
 }
@@ -649,7 +657,12 @@ pub fn parse_record(bytes: &[u8]) -> Result<Record, String> {
     };
     let dirty = v["dirty"].as_bool().ok_or("its dirty isn't true or false")?;
     let tracked = v.get("tracked").filter(|t| !t.is_null()).cloned();
-    Ok(Record { version, steps, tracked, inputs, commit, dirty })
+    let stamped = match &v["stamped"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return Err("its stamped isn't true or false".into()),
+    };
+    Ok(Record { version, steps, tracked, inputs, commit, dirty, stamped })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -682,6 +695,8 @@ pub struct UnitStale {
     pub steps: Vec<Step>,
     pub built_at: Option<String>,
     pub dirty: bool,
+    /// The record was written by `gate world stamp`, not by a pull after a build.
+    pub stamped: bool,
     pub steps_changed: bool,
     /// (path, was, now)
     pub changed: Vec<(String, String, String)>,
@@ -704,6 +719,9 @@ impl UnitStale {
             "added": self.added.iter().map(|(p, n)| json!({"path": p, "now": n})).collect::<Vec<_>>(),
             "removed": self.removed.iter().map(|(p, w)| json!({"path": p, "was": w})).collect::<Vec<_>>(),
         });
+        if self.stamped {
+            v["stamped"] = json!(true);
+        }
         if let Some(e) = &self.error {
             v["error"] = json!(e);
         }
@@ -718,7 +736,8 @@ impl UnitStale {
         let short = |s: &str| s[..s.len().min(7)].to_string();
         let mut t = format!("{} ({project}): {}", self.id, self.state.word());
         if let Some(c) = &self.built_at {
-            t.push_str(&format!(", built at {}", short(c)));
+            let how = if self.stamped { "stamped" } else { "built" };
+            t.push_str(&format!(", {how} at {}", short(c)));
         }
         if self.dirty {
             t.push_str(", built from uncommitted files");
@@ -768,6 +787,7 @@ pub fn compare(id: &str, expected: &BTreeMap<String, String>, record: Option<Res
         steps: steps.to_vec(),
         built_at: None,
         dirty: false,
+        stamped: false,
         steps_changed: false,
         changed: vec![],
         added: vec![],
@@ -784,6 +804,7 @@ pub fn compare(id: &str, expected: &BTreeMap<String, String>, record: Option<Res
         Some(Ok(r)) => {
             u.built_at = r.commit.clone();
             u.dirty = r.dirty;
+            u.stamped = r.stamped;
             u.steps_changed = r.steps != steps;
             for (p, now) in expected {
                 match r.inputs.get(p) {
@@ -942,10 +963,16 @@ impl Report {
         }
     }
 
+    /// Units whose record `gate world stamp` wrote (any state): (project, id).
+    pub fn stamped(&self) -> Vec<(&str, &str)> {
+        self.places.iter().flat_map(|p| p.units.iter().filter(|u| u.stamped).map(|u| (p.project_rel.as_str(), u.id.as_str()))).collect()
+    }
+
     pub fn json(&self) -> Value {
         json!({
             "places": self.places.iter().map(PlaceReport::json).collect::<Vec<_>>(),
             "counts": {"fresh": self.count(State::Fresh), "stale": self.count(State::Stale), "neverBuilt": self.count(State::NeverBuilt), "badRecord": self.count(State::BadRecord)},
+            "stamped": self.stamped().len(),
             "warnings": self.warnings,
             "exitCode": self.exit_code(),
         })
@@ -973,6 +1000,11 @@ impl Report {
         } else {
             let bad = if bad > 0 { format!(", {bad} with a record that doesn't read") } else { String::new() };
             t.push_str(&format!("{stale} stale, {never} never built{bad}, {fresh} fresh\n"));
+        }
+        let stamped = self.stamped();
+        if !stamped.is_empty() {
+            let ids: Vec<&str> = stamped.iter().map(|(_, id)| *id).collect();
+            t.push_str(&format!("{} stamped (gate world stamp vouched for them; not rebuilt in Studio since): {}\n", ids.len(), ids.join(", ")));
         }
         for w in &self.warnings {
             t.push_str(&format!("WARNING: {w}\n"));
@@ -1161,6 +1193,238 @@ pub fn stale_at(dir: &Path, tip: &str, landing_rel: &str) -> Result<LandBuilt, S
 }
 
 // ---------------------------------------------------------------------------------------------
+// gate world stamp
+
+/// One record `gate world stamp` wrote.
+#[derive(Clone, Debug)]
+pub struct StampedUnit {
+    pub project_rel: String,
+    pub id: String,
+    /// The record's path, repo-relative.
+    pub file: String,
+    pub inputs: usize,
+    /// What was there before: `stamped` (an earlier stamp), `built` (a real record, `--force`),
+    /// `unreadable` (`--force`), or None.
+    pub replaced: Option<&'static str>,
+}
+
+/// What `gate world stamp` did.
+#[derive(Clone, Debug)]
+pub struct StampReport {
+    pub commit: String,
+    pub units: Vec<StampedUnit>,
+    pub warnings: Vec<String>,
+}
+
+impl StampReport {
+    pub fn json(&self) -> Value {
+        json!({
+            "commit": self.commit,
+            "stamped": self.units.iter().map(|u| json!({"project": u.project_rel, "id": u.id, "file": u.file, "inputs": u.inputs, "replaced": u.replaced})).collect::<Vec<_>>(),
+            "warnings": self.warnings,
+            "exitCode": 0,
+        })
+    }
+
+    pub fn text(&self) -> String {
+        let mut t = String::new();
+        for u in &self.units {
+            let was = match u.replaced {
+                Some("built") => " (over a real build's record: --force)",
+                Some("unreadable") => " (over a record that didn't read: --force)",
+                Some(_) => " (stamped again)",
+                None => "",
+            };
+            t.push_str(&format!("stamped {} ({}) from HEAD {}: {} inputs, {}{was}\n", u.id, u.project_rel, &self.commit[..self.commit.len().min(7)], u.inputs, u.file));
+        }
+        if !self.units.is_empty() {
+            t.push_str("commit the records; gate world stale and gate land list these units as stamped until a real build and gate world pull <unit> replaces each\n");
+        }
+        for w in &self.warnings {
+            t.push_str(&format!("WARNING: {w}\n"));
+        }
+        t
+    }
+}
+
+/// Whether `path` is one unit `id`'s build reads: a builder, or matched by its inputs or sets
+/// (what [`expand`] would list, on any listing).
+fn reads(id: &str, build: &Build, sets: &Sets, world_rel: &str, path: &str) -> bool {
+    if build.steps.iter().any(|s| s.builder == path) {
+        return true;
+    }
+    if excluded(path, world_rel, id) {
+        return false;
+    }
+    let globs = build.inputs.iter().chain(build.sets.iter().filter_map(|n| sets.get(n)).flatten());
+    globs.into_iter().any(|g| if has_glob_meta(g) { matcher(g).is_ok_and(|m| m.is_match(path)) } else { g == path })
+}
+
+/// `gate world stamp`: writes a record for built units from `HEAD`'s tree (blobs from git, not
+/// the worktree's files), commit = `HEAD`, `dirty: false`, `stamped: true`, for units audited
+/// as current that nobody rebuilt in Studio. `ids` of the current project, or every build of it
+/// (`all`), or of every place in the repo (`all_places`). Refuses (exit 2, nothing written) when
+/// anything it reads has uncommitted changes (every input and builder, the unit's own files, the
+/// project file, `units.json`, `gate-inputs.json`), when a unit file isn't at `HEAD`, or over a
+/// real build's record unless `force`. A declaration that doesn't read is exit 1, in the words
+/// `gate world stale` uses. Every unit is checked before any record is written.
+pub fn stamp(project: &Path, cwd: &Path, ids: &[String], all: bool, all_places: bool, force: bool) -> Result<StampReport, (i32, String)> {
+    let e1 = |e: String| (1, e);
+    if all_places && !ids.is_empty() {
+        return Err((1, "--all-places stamps every built unit of every place: give no unit ids with it (or drop it and name the units of one place, with --project <file>)".into()));
+    }
+    if all && !ids.is_empty() {
+        return Err((1, "give unit ids or --all, not both".into()));
+    }
+    if !all && !all_places && ids.is_empty() {
+        return Err((1, "name the built units to stamp (gate world stamp <unit>...), or --all for every built unit of this place, or --all-places for every place's".into()));
+    }
+    let start = project.parent().filter(|p| !p.as_os_str().is_empty() && p.is_dir()).map(Path::to_path_buf).unwrap_or(cwd.to_path_buf());
+    let top = top_of(&start).map_err(e1)?;
+    let wt = Listing::worktree(&top).map_err(e1)?;
+    let head = wt.head.clone().ok_or((1, "this branch has no commit yet: gate world stamp records HEAD's files, so commit first".to_string()))?;
+    let tree = Listing::at(&top, &head).map_err(e1)?;
+    let current = if project.is_file() { Some(rel_to(&top, project).map_err(e1)?) } else { None };
+    let mut refusals: Vec<String> = vec![];
+    let dirty_of = |paths: &mut dyn Iterator<Item = &str>| -> Vec<String> { paths.filter(|p| wt.is_dirty(p)).map(String::from).collect() };
+    // the declarations, from HEAD, once they are clean
+    let mut decl_files: Vec<String> = vec![INPUTS_FILE.to_string()];
+    if !all_places {
+        let Some(cur) = &current else {
+            return Err((1, format!("project file {} not found. Run in the project folder or pass --project <file> (or --all-places for every place in the repo)", project.display())));
+        };
+        decl_files.push(cur.clone());
+    }
+    let dirty_decl = dirty_of(&mut decl_files.iter().map(String::as_str));
+    if !dirty_decl.is_empty() {
+        return Err((2, format!("not stamped, nothing written: {} {} uncommitted changes (modified, staged or untracked), and a stamp reads the declarations from HEAD: commit them first", dirty_decl.join(", "), if dirty_decl.len() == 1 { "has" } else { "have" })));
+    }
+    let wanted: BTreeSet<String> = tree.paths().filter(|p| is_project_file(p) || Some(p.as_str()) == current.as_deref() || *p == INPUTS_FILE || p.ends_with("/units.json") || *p == "units.json").cloned().collect();
+    let files = tree.read_many(&wanted).map_err(e1)?;
+    let read = |p: &str| files.get(p).cloned();
+    let mut warnings = vec![];
+    let places: Vec<Place> = if all_places {
+        let (places, w) = places_in(&tree, &read, current.as_deref());
+        warnings.extend(w);
+        let places: Vec<Place> = places.into_iter().filter(|p| p.builds.as_ref().map_or(true, |b| !b.is_empty())).collect();
+        if places.is_empty() {
+            return Err((1, format!("no place in HEAD {} declares built units (gate.builds in a project file that names a world folder): nothing to stamp", &head[..7.min(head.len())])));
+        }
+        // their project files are read too
+        let dirty = dirty_of(&mut places.iter().map(|p| p.project_rel.as_str()));
+        if !dirty.is_empty() {
+            return Err((2, format!("not stamped, nothing written: {} {} uncommitted changes, and a stamp reads the declarations from HEAD: commit them first", dirty.join(", "), if dirty.len() == 1 { "has" } else { "have" })));
+        }
+        places
+    } else {
+        let cur = current.clone().unwrap_or_default();
+        let bytes = read(&cur).ok_or_else(|| (1, format!("{cur} isn't in HEAD: commit it first")))?;
+        let v: Value = serde_json::from_slice(&bytes).map_err(|e| (1, format!("{cur} isn't JSON: {e}")))?;
+        let Some(world_rel) = world_rel_of(&cur, &v) else {
+            return Err((1, format!("{cur} has no world folder (gate.world), so it has no units to build; pass --project <file> of a place that has one, or --all-places")));
+        };
+        let builds = parse_builds(&v, &cur).map(|(b, w)| {
+            warnings.extend(w);
+            b
+        });
+        vec![Place { project_rel: cur, world_rel, builds }]
+    };
+    let sets = sets_from(&tree, &read, &mut warnings).map_err(e1)?;
+    struct Todo {
+        place: usize,
+        id: String,
+        record: Record,
+        file: String,
+        replaced: Option<&'static str>,
+    }
+    let mut todo: Vec<Todo> = vec![];
+    for (i, pl) in places.iter().enumerate() {
+        let builds = pl.builds.clone().map_err(e1)?;
+        if builds.is_empty() {
+            return Err((1, format!("{} declares no built units (gate.builds): nothing to stamp", pl.project_rel)));
+        }
+        if !all && !all_places {
+            if let Some(bad) = ids.iter().find(|id| !builds.contains_key(*id)) {
+                let have = if builds.is_empty() { "none".to_string() } else { builds.keys().cloned().collect::<Vec<_>>().join(", ") };
+                return Err((1, format!("{bad} isn't a built unit of {} (its builds: {have}): only units with a gate.builds entry have records", pl.project_rel)));
+            }
+        }
+        let chosen: Vec<&String> = if all || all_places { builds.keys().collect() } else { builds.keys().filter(|k| ids.contains(k)).collect() };
+        let units_path = join_rel(&pl.world_rel, "units.json");
+        if wt.is_dirty(&units_path) {
+            refusals.push(format!("{units_path} has uncommitted changes: commit it first"));
+            continue;
+        }
+        let decls: Vec<UnitDecl> = match read(&units_path).filter(|_| tree.has(&units_path)) {
+            None => vec![],
+            Some(b) => parse_units(&String::from_utf8_lossy(&b), &units_path).map_err(e1)?,
+        };
+        let units_dir = join_rel(&pl.world_rel, "units");
+        for id in chosen {
+            let b = &builds[id];
+            if !decls.iter().any(|d| &d.id == id) {
+                refusals.push(format!("unit {id} ({}): {units_path} at HEAD doesn't declare it: gate world add it in your copy and commit first", pl.project_rel));
+                continue;
+            }
+            let paths = expand(id, b, &sets, &pl.world_rel, &tree, Some(&top)).map_err(e1)?;
+            // every dirty file the unit reads, at HEAD or only in the worktree, and its own files
+            let own = [".rbxm", ".refs.json", ".joints.json"].map(|x| format!("{units_dir}/{id}{x}"));
+            let dirty: Vec<String> = wt.dirty.iter().filter(|p| own.contains(p) || reads(id, b, &sets, &pl.world_rel, p)).cloned().collect();
+            if !dirty.is_empty() {
+                refusals.push(format!("unit {id} ({}) reads files with uncommitted changes (modified, staged, deleted or untracked): {}: commit them (or put them back) first, since a stamp records HEAD's files", pl.project_rel, dirty.join(", ")));
+                continue;
+            }
+            let rbxm = format!("{units_dir}/{id}.rbxm");
+            if !tree.has(&rbxm) {
+                refusals.push(format!("unit {id} ({}): {rbxm} isn't at HEAD, and a stamp vouches for a unit file that is: build it in your copy, gate world pull {id}, and commit (that writes a real record)", pl.project_rel));
+                continue;
+            }
+            let file = format!("{units_dir}/{id}.built.json");
+            let replaced = match std::fs::read(top.join(&file)) {
+                Err(_) => None,
+                Ok(bytes) => match parse_record(&bytes) {
+                    Ok(r) if r.stamped => Some("stamped"),
+                    Ok(_) if force => Some("built"),
+                    Ok(_) => {
+                        refusals.push(format!("unit {id} ({}): {file} is a real build's record (pulled after a build): a stamp would replace it with one nobody built; --force if that is what you want", pl.project_rel));
+                        continue;
+                    }
+                    Err(_) if force => Some("unreadable"),
+                    Err(e) => {
+                        refusals.push(format!("unit {id} ({}): {file} doesn't read ({e}), so gate can't tell it isn't a real build's: --force replaces it", pl.project_rel));
+                        continue;
+                    }
+                },
+            };
+            let inputs = tree.fill(&paths, &|_| false).map_err(e1)?;
+            let record = Record { version: RECORD_VERSION, steps: b.steps.clone(), tracked: None, inputs, commit: Some(head.clone()), dirty: false, stamped: true };
+            todo.push(Todo { place: i, id: id.clone(), record, file, replaced });
+        }
+    }
+    if !refusals.is_empty() {
+        return Err((2, format!("not stamped, nothing written: {}", refusals.join("; "))));
+    }
+    let mut units = vec![];
+    let mut worlds: BTreeSet<usize> = BTreeSet::new();
+    for t in todo {
+        let f = top.join(&t.file);
+        std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| (1, format!("create {}: {e}", f.parent().unwrap().display())))?;
+        std::fs::write(&f, record_bytes(&t.record)).map_err(|e| (1, format!("write {}: {e}", f.display())))?;
+        worlds.insert(t.place);
+        units.push(StampedUnit { project_rel: places[t.place].project_rel.clone(), id: t.id, file: t.file, inputs: t.record.inputs.len(), replaced: t.replaced });
+    }
+    // records are -merge for git, as a pull marks them
+    for i in worlds {
+        let w = super::files::World { project: top.join(&places[i].project_rel), dir: top.join(&places[i].world_rel) };
+        match w.ensure_git() {
+            Ok(done) => warnings.extend(done.into_iter().map(|d| format!("git: {d}"))),
+            Err(e) => warnings.push(format!("git: {e}")),
+        }
+    }
+    Ok(StampReport { commit: head, units, warnings })
+}
+
+// ---------------------------------------------------------------------------------------------
 // writing records at pull
 
 /// Units a pull will record, checked before the copy job ([`record_for`]).
@@ -1271,7 +1535,7 @@ impl Prepared {
         for (u, paths) in mine.into_iter().zip(inputs_of) {
             let inputs: BTreeMap<String, String> = paths.iter().filter_map(|p| blobs.get(p).map(|b| (p.clone(), b.clone()))).collect();
             let dirty = paths.iter().any(|p| self.listing.is_dirty(p) || (written(p) && self.listing.listed_blob(p) != blobs.get(p).map(String::as_str)));
-            let rec = Record { version: RECORD_VERSION, steps: u.steps.clone(), tracked: None, inputs, commit: self.listing.head.clone(), dirty };
+            let rec = Record { version: RECORD_VERSION, steps: u.steps.clone(), tracked: None, inputs, commit: self.listing.head.clone(), dirty, stamped: false };
             let f = world.built_file(&u.id);
             std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| format!("create {}: {e}", f.parent().unwrap().display()))?;
             std::fs::write(&f, record_bytes(&rec)).map_err(|e| format!("write {}: {e}", f.display()))?;
@@ -1427,7 +1691,7 @@ mod tests {
     }
 
     fn record(inputs: &[(&str, &str)]) -> Record {
-        Record { version: 1, steps: one("tools/surface/People.luau"), tracked: None, inputs: inputs.iter().map(|(p, b)| (p.to_string(), b.to_string())).collect(), commit: Some(C.into()), dirty: false }
+        Record { version: 1, steps: one("tools/surface/People.luau"), tracked: None, inputs: inputs.iter().map(|(p, b)| (p.to_string(), b.to_string())).collect(), commit: Some(C.into()), dirty: false, stamped: false }
     }
 
     #[test]
@@ -1515,7 +1779,7 @@ mod tests {
             ("world/units/old.built.json", A),
             ("default.project.json", A),
         ]);
-        let rec_a = String::from_utf8(record_bytes(&Record { version: 1, steps: one("p.luau"), tracked: None, inputs: BTreeMap::from([("p.luau".to_string(), A.to_string())]), commit: None, dirty: false })).unwrap();
+        let rec_a = String::from_utf8(record_bytes(&Record { version: 1, steps: one("p.luau"), tracked: None, inputs: BTreeMap::from([("p.luau".to_string(), A.to_string())]), commit: None, dirty: false, stamped: false })).unwrap();
         let files: BTreeMap<&str, String> = BTreeMap::from([
             ("world/units.json", r#"[{"id":"a","path":"Workspace.A","class":"Model"},{"id":"b","path":"Workspace.B","class":"Model"}]"#.to_string()),
             ("world/units/a.built.json", rec_a),
@@ -1818,6 +2082,158 @@ mod tests {
         assert_eq!(places.len(), 1);
         assert_eq!(places[0].project_rel, "p/default.project.json");
         assert!(places[0].builds.as_ref().unwrap().contains_key("a"));
+    }
+
+    #[test]
+    fn a_stamped_record_writes_stamped_last_and_reads_back() {
+        let mut r = record(&[("a.ts", A)]);
+        r.stamped = true;
+        let t = String::from_utf8(record_bytes(&r)).unwrap();
+        assert!(t.ends_with(&format!("  \"commit\": \"{C}\",\n  \"dirty\": false,\n  \"stamped\": true\n}}\n")), "{t}");
+        assert_eq!(parse_record(t.as_bytes()).unwrap(), r);
+        // a real record has no stamped key at all, and reads as not stamped
+        r.stamped = false;
+        assert!(!String::from_utf8(record_bytes(&r)).unwrap().contains("stamped"));
+        assert!(!parse_record(&record_bytes(&r)).unwrap().stamped);
+        assert!(parse_record(t.replace("true\n}", "\"yes\"\n}").as_bytes()).unwrap_err().contains("stamped isn't true or false"));
+        // fresh, and said so
+        r.stamped = true;
+        let u = compare("people", &BTreeMap::from([("a.ts".to_string(), A.to_string())]), Some(Ok(r)), &one("tools/surface/People.luau"), None);
+        assert_eq!((u.state, u.stamped, u.json()["stamped"].as_bool()), (State::Fresh, true, Some(true)));
+        let rep = Report { places: vec![PlaceReport { project_rel: "p.json".into(), world_rel: "world".into(), units: vec![u], orphans: vec![], undeclared: vec![], errors: vec![] }], warnings: vec![] };
+        assert_eq!((rep.json()["stamped"].as_u64(), rep.exit_code()), (Some(1), 0));
+        assert!(rep.text().contains("1 stamped (gate world stamp vouched for them; not rebuilt in Studio since): people"), "{}", rep.text());
+        // a real record isn't
+        let u = compare("people", &BTreeMap::new(), Some(Ok(record(&[]))), &one("tools/surface/People.luau"), None);
+        assert!(!u.stamped && u.json().get("stamped").is_none());
+    }
+
+    /// A repo with units `people` (built by tools/p.luau from tools/*.luau) and `hall`, both
+    /// with unit files, committed; autocrlf true and the inputs checked out with CRLF.
+    fn stamp_repo(name: &str) -> PathBuf {
+        let d = scratch_repo(name);
+        crate::land::git(&d, &["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::create_dir_all(d.join("tools")).unwrap();
+        std::fs::create_dir_all(d.join("world/units")).unwrap();
+        std::fs::write(d.join("tools/p.luau"), "return 1\n").unwrap();
+        std::fs::write(d.join("tools/q.luau"), "return 2\n").unwrap();
+        std::fs::write(d.join("world/units/people.rbxm"), "people").unwrap();
+        std::fs::write(d.join("world/units/hall.rbxm"), "hall").unwrap();
+        let builds = json!({"people": {"builder": "tools/p.luau", "inputs": ["tools/*.luau"]}, "hall": {"builder": "tools/q.luau"}});
+        std::fs::write(d.join("default.project.json"), json!({"gate": {"world": "world", "builds": builds}}).to_string()).unwrap();
+        std::fs::write(d.join("world/units.json"), r#"[{"id":"people","path":"Workspace.People","class":"Model"},{"id":"hall","path":"Workspace.Hall","class":"Model"}]"#).unwrap();
+        commit_all(&d);
+        // a CRLF checkout git made itself: the worktree's bytes differ from HEAD's blobs, yet
+        // git calls them clean
+        crate::land::git(&d, &["config", "core.autocrlf", "true"]).unwrap();
+        for f in ["tools/p.luau", "tools/q.luau"] {
+            std::fs::remove_file(d.join(f)).unwrap();
+        }
+        crate::land::git(&d, &["checkout", "--", "tools"]).unwrap();
+        assert!(std::fs::read_to_string(d.join("tools/p.luau")).unwrap().contains('\r'));
+        d
+    }
+
+    #[test]
+    fn stamp_records_heads_blobs_and_reads_fresh() {
+        let d = stamp_repo("stamp-head");
+        let project = d.join("default.project.json");
+        assert!(!Listing::worktree(&d).unwrap().is_dirty("tools/p.luau"), "the CRLF checkout is clean");
+        let r = stamp(&project, &d, &["people".to_string()], false, false, false).unwrap();
+        let head = crate::land::git(&d, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!((r.units.len(), r.units[0].inputs, r.units[0].replaced, r.commit.as_str()), (1, 2, None, head.as_str()));
+        let bytes = std::fs::read(d.join("world/units/people.built.json")).unwrap();
+        let rec = parse_record(&bytes).unwrap();
+        let p = crate::land::git(&d, &["rev-parse", "HEAD:tools/p.luau"]).unwrap();
+        let q = crate::land::git(&d, &["rev-parse", "HEAD:tools/q.luau"]).unwrap();
+        let want = Record { version: 1, steps: one("tools/p.luau"), tracked: None, inputs: BTreeMap::from([("tools/p.luau".to_string(), p), ("tools/q.luau".to_string(), q)]), commit: Some(head), dirty: false, stamped: true };
+        assert_eq!(bytes, record_bytes(&want), "exact bytes, HEAD's blobs");
+        assert_ne!(rec.inputs["tools/p.luau"], crate::land::git(&d, &["hash-object", "--no-filters", "tools/p.luau"]).unwrap(), "not the worktree's bytes");
+        // the record is -merge for git, as after a pull
+        assert!(std::fs::read_to_string(d.join(".gitattributes")).unwrap().contains("world/units/*.built.json -merge"));
+        let st = stale_worktree(&project, &d, false).unwrap();
+        let people = st.places[0].units.iter().find(|u| u.id == "people").unwrap();
+        assert_eq!((people.state, people.stamped), (State::Fresh, true));
+        // stamping again is fine; --all takes hall too
+        let r = stamp(&project, &d, &[], true, false, false).unwrap();
+        let got: Vec<(&str, Option<&str>)> = r.units.iter().map(|u| (u.id.as_str(), u.replaced)).collect();
+        assert_eq!(got, vec![("hall", None), ("people", Some("stamped"))]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stamp_refuses_dirty_or_missing_files_and_real_records_and_writes_nothing() {
+        let d = stamp_repo("stamp-refuse");
+        let project = d.join("default.project.json");
+        let rec = d.join("world/units/people.built.json");
+        let people = || vec!["people".to_string()];
+        // a modified input
+        std::fs::write(d.join("tools/q.luau"), "return 3\n").unwrap();
+        let (code, e) = stamp(&project, &d, &people(), false, false, false).unwrap_err();
+        assert!(code == 2 && e.contains("unit people") && e.contains("tools/q.luau") && e.contains("nothing written"), "{e}");
+        assert!(!rec.exists());
+        // hall reads only q: --all refuses whole
+        let (code, e) = stamp(&project, &d, &[], true, false, false).unwrap_err();
+        assert!(code == 2 && e.contains("unit hall") && e.contains("unit people"), "{e}");
+        assert!(!d.join("world/units/hall.built.json").exists());
+        crate::land::git(&d, &["checkout", "--", "tools/q.luau"]).unwrap();
+        // an untracked file the glob matches: an input the worktree would add
+        std::fs::write(d.join("tools/new.luau"), "x").unwrap();
+        let (code, e) = stamp(&project, &d, &people(), false, false, false).unwrap_err();
+        assert!(code == 2 && e.contains("tools/new.luau"), "{e}");
+        std::fs::remove_file(d.join("tools/new.luau")).unwrap();
+        // the unit's own file, and the project file
+        std::fs::write(d.join("world/units/people.rbxm"), "edited").unwrap();
+        let (code, e) = stamp(&project, &d, &people(), false, false, false).unwrap_err();
+        assert!(code == 2 && e.contains("world/units/people.rbxm"), "{e}");
+        crate::land::git(&d, &["checkout", "--", "world/units/people.rbxm"]).unwrap();
+        let text = std::fs::read_to_string(&project).unwrap();
+        std::fs::write(&project, format!("{text}\n")).unwrap();
+        let (code, e) = stamp(&project, &d, &people(), false, false, false).unwrap_err();
+        assert!(code == 2 && e.contains("default.project.json has uncommitted changes"), "{e}");
+        std::fs::write(&project, text).unwrap();
+        // a unit file not at HEAD
+        crate::land::git(&d, &["rm", "-q", "world/units/hall.rbxm"]).unwrap();
+        commit_all(&d);
+        let (code, e) = stamp(&project, &d, &["hall".to_string()], false, false, false).unwrap_err();
+        assert!(code == 2 && e.contains("world/units/hall.rbxm isn't at HEAD"), "{e}");
+        // over a real build's record: refused without --force, replaced with it
+        let real = Record { version: 1, steps: one("tools/p.luau"), tracked: None, inputs: BTreeMap::new(), commit: None, dirty: false, stamped: false };
+        std::fs::write(&rec, record_bytes(&real)).unwrap();
+        commit_all(&d);
+        let (code, e) = stamp(&project, &d, &people(), false, false, false).unwrap_err();
+        assert!(code == 2 && e.contains("real build's record") && e.contains("--force"), "{e}");
+        assert_eq!(parse_record(&std::fs::read(&rec).unwrap()).unwrap(), real);
+        let r = stamp(&project, &d, &people(), false, false, true).unwrap();
+        assert_eq!(r.units[0].replaced, Some("built"));
+        assert!(parse_record(&std::fs::read(&rec).unwrap()).unwrap().stamped);
+        // declaration errors are exit 1, in stale's words
+        let (code, e) = stamp(&project, &d, &["nobody".to_string()], false, false, false).unwrap_err();
+        assert!(code == 1 && e.contains("nobody isn't a built unit") && e.contains("hall, people"), "{e}");
+        std::fs::write(&project, json!({"gate": {"world": "world", "builds": {"people": {"builder": "tools/p.luau", "inputs": ["tools/none/**"]}}}}).to_string()).unwrap();
+        commit_all(&d);
+        let (code, e) = stamp(&project, &d, &people(), false, false, true).unwrap_err();
+        assert!(code == 1 && e.contains("\"tools/none/**\" matches no file git carries"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stamp_all_places_takes_every_place_with_builds() {
+        let d = stamp_repo("stamp-all");
+        std::fs::create_dir_all(d.join("b/world/units")).unwrap();
+        std::fs::write(d.join("b/default.project.json"), json!({"gate": {"world": "world", "builds": {"yard": {"builder": "tools/q.luau"}}}}).to_string()).unwrap();
+        std::fs::write(d.join("b/world/units.json"), r#"[{"id":"yard","path":"Workspace.Yard","class":"Model"}]"#).unwrap();
+        std::fs::write(d.join("b/world/units/yard.rbxm"), "yard").unwrap();
+        std::fs::write(d.join("c.project.json"), json!({"gate": {"world": "cworld"}}).to_string()).unwrap();
+        commit_all(&d);
+        let r = stamp(&d.join("none.project.json"), &d, &[], false, true, false).unwrap();
+        let got: Vec<(&str, &str)> = r.units.iter().map(|u| (u.project_rel.as_str(), u.id.as_str())).collect();
+        assert_eq!(got, vec![("b/default.project.json", "yard"), ("default.project.json", "hall"), ("default.project.json", "people")]);
+        assert_eq!(r.json()["stamped"][0]["file"], "b/world/units/yard.built.json");
+        let st = stale_worktree(&d.join("none.project.json"), &d, true).unwrap();
+        assert_eq!((st.count(State::Fresh), st.stamped().len()), (3, 3), "{}", st.text());
+        assert!(stamp(&d.join("none.project.json"), &d, &["yard".to_string()], false, true, false).unwrap_err().1.contains("give no unit ids"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Agents work in linked worktrees (`.git` is a file): the scratch index comes from that

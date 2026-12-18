@@ -468,7 +468,8 @@ Exit codes:
      past --wait, a unit no land stamped, a GateId held twice live), or a pull or adopt of a
      unit holding meshes or images made in that Studio and not uploaded, or gate world assets with a
      failed upload or swap, or no creator it can tell, or gate world stale with a built unit
-     stale or never built
+     stale or never built, or gate world stamp refused (uncommitted files it reads, a unit
+     file not at HEAD, a real build's record without --force; nothing written)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -658,6 +659,30 @@ enum WorldCmd {
         /// this project's.
         #[arg(long)]
         all_places: bool,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Record built units as current at HEAD without rebuilding them: writes
+    /// units/<id>.built.json from HEAD's blobs (not the worktree's), marked "stamped": true. For
+    /// adopting builds once, after the units were audited as current; it vouches for units nobody
+    /// rebuilt, so it needs the person's yes. Refuses (exit 2, nothing written) when a file it
+    /// reads (inputs, builders, the unit's own files, the project file, units.json,
+    /// gate-inputs.json) has uncommitted changes, when a unit file isn't at HEAD, or over a real
+    /// build's record without --force. Git and files only: no copy, serve or Studio.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Stamp {
+        /// Built units of this project to stamp.
+        units: Vec<String>,
+        /// Every built unit of this project.
+        #[arg(long)]
+        all: bool,
+        /// Every built unit of every place in the repo (each *.project.json at HEAD that names a
+        /// world folder and declares builds).
+        #[arg(long)]
+        all_places: bool,
+        /// Replace a real build's record (one a pull wrote) too.
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -1315,6 +1340,14 @@ fn world(cmd: WorldCmd) {
                 ctx(common)
             };
             (cli::stale(&ctx, *all_places), common.json)
+        }
+        WorldCmd::Stamp { units, all, all_places, force, common } => {
+            let ctx = if *all_places && common.project.is_none() && !Path::new("default.project.json").exists() {
+                cli::Ctx { port: common.port, project: PathBuf::from("default.project.json"), copy: None, cwd: std::env::current_dir().unwrap_or_default() }
+            } else {
+                ctx(common)
+            };
+            (cli::stamp(&ctx, units, *all, *all_places, *force), common.json)
         }
     };
     // the copy is free for gate test --copy again (its jobs kept it between them)
@@ -2759,7 +2792,9 @@ fn land(a: &LandArgs) {
     }
     let stale_here: Vec<&gate::world::built::UnitStale> = built.this.as_ref().map(|p| p.not_fresh().collect()).unwrap_or_default();
     out["built"] = if built.any {
-        let mut b = json!({"stale": stale_here.iter().map(|u| u.json()).collect::<Vec<_>>(), "allowedStale": a.allow_stale, "otherPlaces": other_places});
+        // units of this place whose record gate world stamp wrote (any state): never rebuilt
+        let stamped: Vec<&str> = built.this.as_ref().map(|p| p.units.iter().filter(|u| u.stamped).map(|u| u.id.as_str()).collect()).unwrap_or_default();
+        let mut b = json!({"stale": stale_here.iter().map(|u| u.json()).collect::<Vec<_>>(), "allowedStale": a.allow_stale, "otherPlaces": other_places, "stamped": stamped});
         if let Some((_, err)) = &this_error {
             b["error"] = json!(err);
         }
