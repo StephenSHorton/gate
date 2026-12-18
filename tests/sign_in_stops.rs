@@ -562,8 +562,20 @@ fn a_reclaim_never_stops_a_studio_that_signs_in() {
     let w = up(&st, "a");
     assert!(st.copy_began("a"));
     let log = rig.log("a", "1", &[STARTING, LOGIN]);
-    let (code, v) = st.up_wait("c", false, false, None);
-    assert_eq!((code, v["queue"]["position"].as_u64()), (409, Some(1)), "{v}");
+    // c waits as the CLI does, asking again while serve answers with its place in line
+    let st2 = st.clone();
+    let waiter = std::thread::spawn(move || loop {
+        let r = st2.up_wait("c", false, false, None);
+        if r.0 == 409 && r.1["queue"].is_object() {
+            continue;
+        }
+        return r;
+    });
+    let t = Instant::now();
+    while st.list().1["queue"].as_array().unwrap().is_empty() {
+        assert!(t.elapsed() < AT_ONCE, "c never queued");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     std::thread::sleep(Duration::from_millis(400));
     let round = |st: &Arc<Studios>| {
         st.tick();
@@ -577,6 +589,6 @@ fn a_reclaim_never_stops_a_studio_that_signs_in() {
     assert!(round(&st), "through the sign-in: reclaimed");
     assert!(w.exited_within(GONE));
     assert!(row(&st, "a")["lastKill"].as_str().unwrap_or("").starts_with("reclaimed for"), "{}", row(&st, "a"));
-    let (code, v) = st.up_wait("c", false, false, None);
+    let (code, v) = waiter.join().unwrap();
     assert_eq!(code, 200, "{v}");
 }

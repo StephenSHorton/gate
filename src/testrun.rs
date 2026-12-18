@@ -993,12 +993,24 @@ fn say_audible(st: &Studios, runs: &Runs, id: &str) {
     }
 }
 
+/// The longest `gate test --wait` waits in serve's queue (10 minutes, as before the queue).
+const WAIT_LIMIT: Duration = Duration::from_secs(600);
+
 /// One run, start to result. Err is what went wrong (exit 1).
 fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Request) -> Result<(), String> {
     // 1. Studio, waiting in serve's queue when asked (the CLI's polls keep its place: a CLI that
     //    stops asking for `queue_keep` cancels it), else judged behind everyone in line
     if req.wait {
-        let alive = || runs.since_polled(id).is_none_or(|d| d < st.cfg.queue_keep);
+        // at most WAIT_LIMIT in line, as before the queue
+        let asked = Instant::now();
+        let over = std::cell::Cell::new(false);
+        let alive = || {
+            if asked.elapsed() >= WAIT_LIMIT {
+                over.set(true);
+                return false;
+            }
+            runs.since_polled(id).is_none_or(|d| d < st.cfg.queue_keep)
+        };
         let on_wait = |v: &Value| {
             let what = format!("waiting for {}: {}", v["waitingFor"].as_str().unwrap_or("memory"), v["error"].as_str().unwrap_or("?"));
             let place = v["queue"].clone();
@@ -1015,6 +1027,9 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
         });
         if code != 200 {
             let msg = v["error"].as_str().unwrap_or("couldn't start the test Studio").to_string();
+            if v["cancelled"] == true && over.get() {
+                return Err(format!("waited {} s in line for {} and gave up; nothing ran. Run gate test --wait again later, or free a copy (gate studio down <id>)", WAIT_LIMIT.as_secs(), v["waitingFor"].as_str().unwrap_or("a Studio")));
+            }
             if v["cancelled"] == true {
                 return Err(format!("the gate test CLI stopped asking while the run waited for {}; nothing ran", v["waitingFor"].as_str().unwrap_or("a Studio")));
             }

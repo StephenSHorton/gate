@@ -140,6 +140,10 @@ const CRITICAL_CAP: Duration = Duration::from_secs(5);
 /// sooner by every stop, launch, queue change and watchdog pass).
 const QUEUE_LOOK: Duration = Duration::from_secs(1);
 
+/// A waiter no request has held for this long gets no reclaim (its CLI asks again at once, so
+/// it has gone; its place lapses at `queue_keep`).
+const RECLAIM_DETACHED: Duration = Duration::from_secs(2);
+
 /// A `waitingFor` word as a `&'static str` for the queue.
 fn waiting_word(w: &str) -> &'static str {
     match w {
@@ -3067,6 +3071,11 @@ impl Studios {
         let runner::QueueVerdict::Wait { waiting_for } = verdicts[at] else { return None };
         let e = &inner.queue.entries[at];
         if !matches!(waiting_for, "slot" | "memory") || e.passes < 1 {
+            return None;
+        }
+        // nobody stops a copy for a waiter whose CLI went away (its place lapses at `queue_keep`):
+        // a CLI asks again at once, so detached this long means gone
+        if e.attached == 0 && e.renewed.elapsed() >= RECLAIM_DETACHED {
             return None;
         }
         let idle = inner.held.iter().filter_map(|(id, h)| self.idle_of(id, h, room.per_studio_mb)).collect();
