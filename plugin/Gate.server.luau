@@ -1079,9 +1079,9 @@ end
 local WorldMirror: { [string]: any } = { units = {}, dirty = {}, key = nil }
 -- Reclaim's world check (feature worldCheck, src/world/unpulled.rs), in this table since the
 -- chunk is near Luau's 200 locals: `base` is the baseline of the declared units, boxes and
--- slots, taken once per Studio launch (never again after a lost session: edits made since would
--- read as the copy's file). Defined further down.
-WorldMirror.check = { base = nil } :: { [string]: any }
+-- slots, taken at the Studio launch's first begin (`begun`) and never later: after a lost session,
+-- edits made since would read as the copy's file. Defined further down.
+WorldMirror.check = { base = nil, begun = false } :: { [string]: any }
 
 local session: string? = nil
 local running = false
@@ -1264,11 +1264,15 @@ local function begin(): boolean
 	end
 	session = v.session
 	everConnected = true
-	-- the world baseline: before the first sweep, so before any job, once per Studio launch
-	if IS_COPY and WorldMirror.check.base == nil and type(v.worldBase) == "table" then
-		local okBase, errBase = pcall(WorldMirror.check.takeBase, v.worldBase, v.session)
-		if not okBase then
-			problem("couldn't take the world baseline (reclaim then goes by the files alone): " .. cleanMessage(errBase))
+	-- the world baseline: at the launch's first begin only (a later one, after a lost session,
+	-- would take the agent's edits for the file), before the first sweep, so before any job
+	if IS_COPY and not WorldMirror.check.begun then
+		WorldMirror.check.begun = true
+		if type(v.worldBase) == "table" then
+			local okBase, errBase = pcall(WorldMirror.check.takeBase, v.worldBase, v.session)
+			if not okBase then
+				problem("couldn't take the world baseline (reclaim then goes by the files alone): " .. cleanMessage(errBase))
+			end
 		end
 	end
 	table.clear(sentSource)

@@ -3,8 +3,8 @@
 //! terrain (copy `read` jobs: they write, mark and stamp nothing) and keeps the copy running when
 //! any of them holds edits that aren't on disk yet.
 //!
-//! The plugin (feature [`CHECK_FEATURE`]) takes a **baseline** once per Studio launch, when its
-//! first session begins and before it takes any job: each declared unit's fingerprint and its
+//! The plugin (feature [`CHECK_FEATURE`]) takes a **baseline** at its Studio launch's first
+//! `begin` (never at a later one) and before it takes any job: each declared unit's fingerprint and its
 //! outside references and joints, each declared box's `.vox` fingerprint, and the slot table
 //! ([`Plan::base_spec`], sent with `begin`'s answer). That is what the copy's file holds, which
 //! `gate studio up` opens again, so what still reads as its baseline loses nothing when stopped.
@@ -322,6 +322,34 @@ mod tests {
         assert_eq!(unit_look(&json!({"unit": "u", "found": false}), None, none, true), Ok(Look::Fine), "nothing there");
         assert_eq!(unit_look(&json!({"unit": "u", "found": false, "why": "marked twice"}), None, none, true), Ok(Look::Unpulled), "two roots");
         assert!(unit_look(&json!({"unit": "u", "error": "boom"}), None, none, true).is_err());
+    }
+
+    /// A box is fine when it reads as its file, its baseline or a trusted stamp; the slot table
+    /// when each slot agrees with the file, the baseline or a trusted stamp.
+    #[test]
+    fn terrain_is_fine_by_file_baseline_or_trusted_stamp() {
+        let dir = std::env::temp_dir().join(format!("gate-unpulled-terrain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let world = World { project: dir.join("default.project.json"), dir: dir.join("world") };
+        let files = Files::of(&world.dir);
+        std::fs::create_dir_all(&files.dir).unwrap();
+        let b = BoxId { x: 0, y: 0, z: 0 };
+        std::fs::write(files.vox_file(b), b"file-vox").unwrap();
+        std::fs::write(files.slots_file(), serde_json::to_string(&json!([{"slot": 2, "material": "Grass", "variant": "", "color": [0.5, 0.5, 0.5]}])).unwrap()).unwrap();
+        let plan = Plan { world, units: vec![], boxes: vec![b], files };
+        let file_fp = fp(b"file-vox");
+        let grass = json!([{"slot": 2, "material": "Grass", "variant": "", "color": [0.5, 0.5, 0.5]}]);
+        let rock = json!([{"slot": 2, "material": "Rock", "variant": "", "color": [0.5, 0.5, 0.5]}]);
+        let read = |live: &str, base: Option<&str>, stamp: Option<&str>, slots: &Value, slots_base: Option<&Value>| {
+            vec![json!({"unit": "0_0_0", "fp": live, "base": base, "stamp": stamp}), json!({"unit": SLOTS, "slots": slots, "base": slots_base, "stamp": stamp.map(|_| slots.to_string())})]
+        };
+        let none: Vec<String> = vec![];
+        assert_eq!(plan.terrain_unpulled(&read(&file_fp, None, None, &grass, None), false).unwrap(), none, "the files'");
+        assert_eq!(plan.terrain_unpulled(&read("live", Some("live"), None, &rock, Some(&rock)), false).unwrap(), none, "as the copy opened");
+        assert_eq!(plan.terrain_unpulled(&read("live", Some("old"), Some("live"), &rock, None), true).unwrap(), none, "stamped after the write");
+        assert_eq!(plan.terrain_unpulled(&read("live", Some("old"), Some("live"), &rock, None), false).unwrap(), ["terrain:0_0_0", "terrain:slots"], "a stamp set before the write proves nothing");
+        assert_eq!(plan.terrain_unpulled(&read("live", None, None, &rock, Some(&grass)), true).unwrap(), ["terrain:0_0_0", "terrain:slots"], "edited since it opened");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn slot(n: u8, m: &str) -> Slot {

@@ -2536,11 +2536,12 @@ impl Studios {
         inner.last_kill.get(id).filter(|k| k.starts_with("reclaimed for ")).cloned()
     }
 
-    /// Copy `id`'s Studio launch (`seq`) and when a world job or a plugin-reported edit last
-    /// touched it (None: never): reclaim's world check reuses a clean verdict only while both
-    /// hold. None when serve holds no Studio for it.
+    /// Copy `id`'s Studio launch (`seq`) and when it was last worked in: a world job, a
+    /// plugin-reported edit, a push, an MCP touch or a multiplayer test (the later of the world
+    /// and work clocks). Reclaim's world check reuses a clean verdict only while both hold. None
+    /// when serve holds no Studio for it.
     pub fn world_clock(&self, id: &str) -> Option<(u64, Option<Instant>)> {
-        self.inner().held.get(id).map(|h| (h.seq, h.world_seen))
+        self.inner().held.get(id).map(|h| (h.seq, Some(h.world_seen.map_or(h.worked, |w| w.max(h.worked)))))
     }
 
     pub fn in_use(&self, id: &str) -> Option<String> {

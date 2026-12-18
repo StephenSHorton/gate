@@ -256,7 +256,7 @@ fn plugin_world_check_reads_against_a_baseline_and_stamps_pulls_after_the_write(
     );
     let begin = &plugin[plugin.find("local function begin()").unwrap()..];
     let begin = &begin[..begin.find("\nend").unwrap()];
-    assert!(begin.contains("IS_COPY and WorldMirror.check.base == nil and type(v.worldBase) == \"table\""), "begin takes the baseline once, in copies: {begin}");
+    assert!(begin.contains("IS_COPY and not WorldMirror.check.begun"), "begin takes the baseline once, in copies: {begin}");
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/world_check.luau")).unwrap();
     run(&body, "world_check");
 }

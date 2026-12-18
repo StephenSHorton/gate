@@ -4677,7 +4677,7 @@ impl GateReclaim {
         let started = Instant::now();
         let clock = st.world_clock(id);
         // a copy that plays isn't read (the outbox would give the read up): clean only when it was
-        // found clean in this Studio and no world job or edit came since
+        // found clean in this Studio and nobody worked in it since (world job, edit, push, touch)
         if let Some(why) = st.in_use(id) {
             let g = self.0.lock().unwrap_or_else(|p| p.into_inner());
             let reuse = match (g.reclaim_clean.get(id), clock) {
@@ -4690,7 +4690,7 @@ impl GateReclaim {
             let g = self.0.lock().unwrap_or_else(|p| p.into_inner());
             let s = g.sessions.get(&Target::Copy(id.to_string())).filter(|s| s.live());
             if s.is_some_and(|s| !s.features.iter().any(|f| f == crate::world::unpulled::CHECK_FEATURE)) {
-                return WorldCheck::Unknown(format!("its Gate plugin is older than this gate (no `{}` feature), so it can't say what is unpulled", crate::world::unpulled::CHECK_FEATURE));
+                return WorldCheck::Unknown(format!("its Gate plugin is older than this gate (no `{}` feature), so it can't say what is unpulled: run gate plugin install, then gate studio down {id} and gate studio up {id}", crate::world::unpulled::CHECK_FEATURE));
             }
             s.is_some_and(|s| s.features.iter().any(|f| f == crate::world::unpulled::STAMP_AFTER_FEATURE))
         };
@@ -4775,7 +4775,7 @@ impl Gate {
         let s = self.sessions.get(target).filter(|s| s.live()).ok_or("its Studio's Gate plugin isn't connected")?;
         let feature = crate::world::unpulled::CHECK_FEATURE;
         if !s.features.iter().any(|f| f == feature) {
-            return Err(format!("its Gate plugin is older than this gate (no `{feature}` feature), so it can't say what is unpulled"));
+            return Err(format!("its Gate plugin is older than this gate (no `{feature}` feature), so it can't say what is unpulled: run gate plugin install, then restart its Studio"));
         }
         if !s.initial_done {
             return Err("its plugin is still uploading its scripts".into());

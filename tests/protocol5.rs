@@ -1175,6 +1175,8 @@ struct WorldPlugin {
     live: Arc<Mutex<Live>>,
     checks: Arc<AtomicUsize>,
     settled: Arc<AtomicUsize>,
+    /// How long it takes to answer a check read (ms).
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1183,7 +1185,8 @@ impl WorldPlugin {
         let stop = Arc::new(AtomicBool::new(false));
         let live = Arc::new(Mutex::new(live));
         let (checks, settled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let (base, session, st, lv, ck, sd) = (base.to_string(), session.to_string(), stop.clone(), live.clone(), checks.clone(), settled.clone());
+        let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (base, session, st, lv, ck, sd, dl) = (base.to_string(), session.to_string(), stop.clone(), live.clone(), checks.clone(), settled.clone(), delay_ms.clone());
         let handle = std::thread::spawn(move || {
             while !st.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(50));
@@ -1192,6 +1195,9 @@ impl WorldPlugin {
                 let w = &out["world"];
                 let units = w["units"].as_array().cloned().unwrap_or_default();
                 let check = w["check"] == true;
+                if check {
+                    std::thread::sleep(Duration::from_millis(dl.load(Ordering::SeqCst)));
+                }
                 let results: Vec<Value> = if w["kind"] == "read" && !units.is_empty() {
                     let l = lv.lock().unwrap().clone();
                     units
@@ -1219,7 +1225,7 @@ impl WorldPlugin {
                 post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
             }
         });
-        WorldPlugin { stop, live, checks, settled, handle: Some(handle) }
+        WorldPlugin { stop, live, checks, settled, delay_ms, handle: Some(handle) }
     }
 }
 
@@ -1423,7 +1429,8 @@ fn reclaim_trusts_the_baseline_and_a_stamp_set_after_the_write() {
 }
 
 /// A request into a copy while a reclaim round checks its world counts as use: told to try again,
-/// and the round leaves the copy up.
+/// and though the check then finds the copy clean, the round's mark finds it in use and leaves it
+/// up.
 #[test]
 #[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
 fn a_push_during_reclaims_world_check_keeps_the_copy_up() {
@@ -1434,16 +1441,15 @@ fn a_push_during_reclaims_world_check_keeps_the_copy_up() {
     register(&c, "w", None, None);
     let r = start(&home, None, true, |cfg| {
         cfg.budget.max_studios = 1;
-        cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 200, play_idle_ms: 60_000, world_quiet_ms: 0 };
+        cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 2_000, play_idle_ms: 60_000, world_quiet_ms: 0 };
         cfg.queue_keep = Duration::from_secs(600);
-        cfg.reclaim_check_wait = Duration::from_secs(4);
     });
     let sa = held_session(&r, "a", &["world", "worldCheck", "stampAfter"]);
-    // the plugin stops answering after the first push: the round waits in its check
-    let pa = Plugin::run(&r.base, &sa);
-    wait_until("the first push", Duration::from_secs(10), || pa.jobs.load(Ordering::SeqCst) >= 1);
-    pa.paused.store(true, Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(300));
+    // clean (it reads as its baseline), but slow to say so
+    let pa = WorldPlugin::run(&r.base, &sa, live(world_fixture("s2_oursA.rbxm"), "fp-1", "", "fp-1"));
+    pa.delay_ms.store(1_500, Ordering::SeqCst);
+    wait_until("the first push", Duration::from_secs(10), || events(&r).iter().any(|t| t.contains("applied in copy:a")));
+    std::thread::sleep(Duration::from_millis(2_300));
     let waiter = wait_for_slot(&r, "w");
     // (bad base ids: refused before any job is queued, so nothing but the round fills the slot)
     wait_until("the round's check", Duration::from_secs(20), || {
@@ -1451,11 +1457,11 @@ fn a_push_during_reclaims_world_check_keeps_the_copy_up() {
         assert!(code == 400 || code == 409, "{v}");
         code == 409 && v["error"].as_str().is_some_and(|e| e.contains("being checked by a reclaim"))
     });
-    let l = get(&r.base, "/gate/copies");
-    assert_eq!(copy_of(&l, "a")["lastActivity"].as_str(), Some("request during a reclaim"), "{l}");
-    wait_until("the round ends", Duration::from_secs(30), || events(&r).iter().any(|t| t.contains("left copy a running")));
+    wait_until("the mark refuses", Duration::from_secs(20), || events(&r).iter().any(|t| t.contains("stopped nothing: copy a is in use again")));
     let l = get(&r.base, "/gate/copies");
     assert_eq!(copy_of(&l, "a")["state"].as_str(), Some("up"), "{l}");
+    assert_eq!(copy_of(&l, "a")["lastActivity"].as_str(), Some("request during a reclaim"), "{l}");
+    assert!(pa.checks.load(Ordering::SeqCst) >= 1);
     drop(waiter);
     drop(pa);
 }

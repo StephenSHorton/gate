@@ -26,9 +26,30 @@ do
 	local other = make("Part", "Other", WS)
 	local units = { { id = "shelf", path = "Workspace.Shelf" }, { id = "bare", path = "Workspace.Bare" }, { id = "gone", path = "Workspace.Gone" } }
 
-	-- the baseline: units marked or at their path, once
-	check(WorldMirror.check.base == nil, "check: no baseline before begin")
-	WorldMirror.check.takeBase({ units = units }, "s")
+	-- serve's begin answers, from the test
+	local http = game:GetService("HttpService")
+	local inner = http._extra.RequestAsync
+	local BEGIN = nil
+	http._extra.RequestAsync = function(self, req)
+		if string.find(req.Url, "/gate/begin", 1, true) then
+			return { Success = true, StatusCode = 200, Body = BEGIN }
+		end
+		return inner(self, req)
+	end
+	local worldBase = { units = units, terrain = { boxes = {} } }
+
+	-- the launch's first begin carried no worldBase (serve found no world then): no baseline, and
+	-- none later either, since edits made meanwhile would read as the copy's file
+	check(WorldMirror.check.base == nil and not WorldMirror.check.begun, "check: no baseline before begin")
+	BEGIN = encodeJson({ session = "s1" })
+	check(begin() == true and WorldMirror.check.begun == true and WorldMirror.check.base == nil, "check: a begin without worldBase takes none")
+	BEGIN = encodeJson({ session = "s2", worldBase = worldBase })
+	check(begin() == true and WorldMirror.check.base == nil, "check: a later begin never takes the baseline")
+
+	-- a new launch: its first begin takes it, of units marked or at their path
+	WorldMirror.check.begun = false
+	BEGIN = encodeJson({ session = "s", worldBase = worldBase })
+	check(begin() == true, "check: begun")
 	local base = WorldMirror.check.base
 	check(base and base.units.shelf and base.units.bare and base.units.gone == nil, "check: the baseline holds what is there")
 	check(bare:GetAttribute("GateUnit") == nil, "check: the baseline marks nothing")
@@ -50,6 +71,36 @@ do
 	got = runWorld("s", 1, { kind = "read", check = true, units = { units[1] } })
 	check(got[1].side ~= got[1].baseSide and #got[1].refs == 1 and got[1].refs[1].target == "Workspace.Other", "check: an outside reference changes its side " .. encodeJson(got[1].refs))
 	link:Destroy()
+
+	-- a session lost and begun again in the same Studio: the baseline stays the launch's
+	local edit = make("Part", "Edit", unit, nil, { GateId = "edit" })
+	check(begin() == true and WorldMirror.check.base == base and base.units.shelf.fp == got[1].base, "check: a second begin keeps the launch's baseline")
+	edit:Destroy()
+
+	-- terrain: each box's and the slot table's baseline comes back with the read
+	local box = { id = "0_0_0", corner = { 0, 0, 0 } }
+	TERRAIN_VOXELS = {}
+	TERRAIN_SET(1, 1, 1, 2, 1, 0)
+	WorldMirror.check.base = nil
+	WorldMirror.check.takeBase({ units = {}, terrain = { boxes = { box } } }, "s")
+	local tb = WorldMirror.check.base
+	check(type(tb.boxes["0_0_0"]) == "string" and type(tb.slots) == "table", "check: the baseline holds the box and the slots")
+	UPLOADS = {}
+	local rs = runWorld("s", 9, { kind = "read", units = {}, terrain = { boxes = { { id = box.id, corner = box.corner, have = true } }, slots = true } })
+	local boxR, slotsR = nil, nil
+	for _, x in rs do
+		if x.unit == "0_0_0" then
+			boxR = x
+		elseif x.unit == TerrainBoxes.SLOTS then
+			slotsR = x
+		end
+	end
+	check(boxR and boxR.fp == tb.boxes["0_0_0"] and boxR.base == boxR.fp and boxR.blob == nil and next(UPLOADS) == nil, "check: a box reads as its baseline, nothing uploaded " .. encodeJson(boxR))
+	check(slotsR and slotsR.base == tb.slots, "check: the slot table comes with its baseline")
+	TERRAIN_SET(2, 1, 1, 2, 1, 0)
+	rs = runWorld("s", 10, { kind = "read", units = {}, terrain = { boxes = { { id = box.id, corner = box.corner, have = true } } } })
+	check(rs[1].fp ~= rs[1].base, "check: a box painted since reads as changed")
+	WorldMirror.check.base = base
 
 	-- a pull with stampAfter: serialized and uploaded, but the stamp waits for the CLI
 	local r = { unit = "shelf" }
