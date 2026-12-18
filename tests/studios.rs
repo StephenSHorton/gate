@@ -2442,3 +2442,337 @@ fn a_hung_audio_call_never_holds_the_studios_lock() {
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
+
+// ---------------------------------------------------------------------------------------------
+// The queue and idle reclaim (design shared-studios.md, "Built: queue and idle reclaim")
+
+/// In-process Studios with the queue's and reclaim's clocks in milliseconds: serve holds a
+/// waiter at most `poll`, forgets an entry nobody renews after `keep`.
+fn queued(home: &Path, budget: Budget, reclaim: gate::runner::ReclaimLimits, keep: Duration) -> Arc<Studios> {
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(budget, free_ram);
+    cfg.exe = Some(supervised_fake());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.reclaim = reclaim;
+    cfg.queue_keep = keep;
+    cfg.queue_poll = Duration::from_millis(300);
+    Arc::new(Studios::new(Copies::new(home), cfg))
+}
+
+fn limits(linger: u64, play_idle: u64, world_quiet: u64) -> gate::runner::ReclaimLimits {
+    gate::runner::ReclaimLimits { linger_ms: linger, play_idle_ms: play_idle, world_quiet_ms: world_quiet }
+}
+
+/// One slot, the watchdog's floors off.
+fn one_slot(max: usize) -> Budget {
+    Budget { max_studios: max, launch_estimate_mb: 100, min_free_after_launch_mb: 0, watchdog_floor_mb: 0, hard_floor_mb: 0, ..Budget::default() }
+}
+
+fn agent(name: &str) -> gate::requester::Requester {
+    gate::requester::Requester { agent: Some(name.into()), ..Default::default() }
+}
+
+/// `gate studio up <id> --wait` as the CLI does it: asks again while serve answers with its
+/// place in line.
+fn waiter(st: &Arc<Studios>, id: &str, who: &str) -> std::thread::JoinHandle<(u16, Value)> {
+    let (st, id, by) = (st.clone(), id.to_string(), agent(who));
+    std::thread::spawn(move || loop {
+        let r = st.up_wait(&id, false, false, Some(by.clone()));
+        if r.0 == 409 && r.1["retry"] == true && r.1["queue"].is_object() {
+            continue;
+        }
+        return r;
+    })
+}
+
+fn queue_ids(st: &Studios) -> Vec<String> {
+    st.list().1["queue"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect()
+}
+
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < Duration::from_secs(20).mul_f64(scale()), "never: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn up_began(st: &Studios, id: &str) -> Watch {
+    let (code, v) = st.up(id);
+    assert_eq!(code, 200, "{v}");
+    assert!(st.copy_began(id));
+    Watch::new(v["pid"].as_u64().unwrap() as u32)
+}
+
+fn copy_row(st: &Studios, id: &str) -> Value {
+    st.list().1["copies"].as_array().unwrap().iter().find(|c| c["id"] == id).cloned().unwrap_or(Value::Null)
+}
+
+/// Runs one watchdog pass and one reclaim round, and waits for its stops.
+fn reclaim_pass(st: &Arc<Studios>) -> bool {
+    st.tick();
+    match st.reclaim_round(Arc::new(gate::studios::NoGate)) {
+        Some(h) => {
+            h.join().unwrap();
+            true
+        }
+        None => false,
+    }
+}
+
+#[test]
+fn studio_up_wait_queues_in_order_and_admits_when_a_slot_frees() {
+    let home = tmp("q-order").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "b", "c"] {
+        register(&c, id, None);
+    }
+    let st = queued(&home, one_slot(1), limits(0, 0, 0), Duration::from_secs(60));
+    up_began(&st, "a");
+    let b = waiter(&st, "b", "agent-b");
+    until("b is in line", || queue_ids(&st) == ["b"]);
+    let cw = waiter(&st, "c", "agent-c");
+    until("c is in line behind b", || queue_ids(&st) == ["b", "c"]);
+    let q = st.list().1["queue"].clone();
+    assert_eq!((q[0]["position"].as_u64(), q[1]["position"].as_u64(), q[1]["waitingFor"].as_str(), q[1]["requester"]["label"].as_str()), (Some(1), Some(2), Some("slot"), Some("agent-c")), "{q}");
+    assert_eq!(st.list().1["budget"]["queued"].as_u64(), Some(2));
+    assert_eq!(st.down("a").0, 200);
+    let (code, v) = b.join().unwrap();
+    assert_eq!(code, 200, "the first in line gets the slot: {v}");
+    assert!(v["waitedMs"].as_u64().is_some() && v["queuedAt"].is_string(), "{v}");
+    until("c is first now", || queue_ids(&st) == ["c"]);
+    assert_eq!(st.down("b").0, 200);
+    let (code, v) = cw.join().unwrap();
+    assert_eq!(code, 200, "{v}");
+    assert!(queue_ids(&st).is_empty());
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+#[test]
+fn a_waiting_studio_up_whose_cli_went_away_leaves_the_queue() {
+    let home = tmp("q-gone").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "b", "c"] {
+        register(&c, id, None);
+    }
+    let st = queued(&home, one_slot(1), limits(0, 0, 0), Duration::from_millis(300));
+    up_began(&st, "a");
+    // one ask, then the CLI is gone: nobody renews the place
+    let (code, v) = st.up_wait("b", false, false, Some(agent("agent-b")));
+    assert_eq!((code, v["queue"]["position"].as_u64()), (409, Some(1)), "{v}");
+    assert_eq!(queue_ids(&st), ["b"]);
+    std::thread::sleep(Duration::from_millis(500));
+    st.tick();
+    assert!(queue_ids(&st).is_empty(), "the place lapsed");
+    // a gate test run whose CLI stopped polling: cancelled at once
+    let (code, v) = st.up_in_line("c", false, false, Some(agent("agent-c")), &|| false, &|_| {});
+    assert_eq!((code, &v["cancelled"]), (409, &json!(true)), "{v}");
+    assert!(queue_ids(&st).is_empty());
+    let (ev, _) = st.events.since(0);
+    let texts: Vec<String> = ev.iter().map(|e| e.text.clone()).collect();
+    assert!(texts.iter().any(|t| t.starts_with("cancelled copy b for agent-b")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("cancelled copy c for agent-c") && t.contains("the CLI went away")), "{texts:?}");
+    // the freed slot goes to whoever asks now
+    assert_eq!(st.down("a").0, 200);
+    assert_eq!(st.up("b").0, 200);
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+#[test]
+fn an_old_cli_without_a_place_in_line_gets_409_retry_and_never_jumps_the_queue() {
+    let home = tmp("q-old").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "b", "c"] {
+        register(&c, id, None);
+    }
+    let st = queued(&home, one_slot(1), limits(0, 0, 0), Duration::from_secs(60));
+    up_began(&st, "a");
+    let (code, _) = st.up_wait("b", false, false, Some(agent("agent-b")));
+    assert_eq!(code, 409);
+    assert_eq!(st.down("a").0, 200);
+    // a slot is free, but b is in line: an older CLI (no `wait`, no requester) waits behind it
+    let (code, v) = st.up("c");
+    assert_eq!((code, &v["retry"], v["waitingFor"].as_str()), (409, &json!(true), Some("slot")), "{v}");
+    assert_eq!(v["queue"]["ahead"][0]["id"], "b", "{v}");
+    assert!(v["error"].as_str().unwrap().contains("ahead"), "{v}");
+    assert_eq!(queue_ids(&st), ["b"], "the older CLI takes no place");
+    let (code, v) = st.up_wait("b", false, false, Some(agent("agent-b")));
+    assert_eq!(code, 200, "{v}");
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+#[test]
+fn a_waiting_request_reclaims_the_copy_idle_longest_and_its_owner_gets_it_back() {
+    let home = tmp("q-reclaim").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "b", "c"] {
+        register(&c, id, None);
+    }
+    let st = queued(&home, one_slot(2), limits(300, 60_000, 60_000), Duration::from_secs(60));
+    let wa = up_began(&st, "a");
+    let wb = up_began(&st, "b");
+    std::thread::sleep(Duration::from_millis(400));
+    st.touch("b", "push"); // b worked just now; a has been idle longest
+    let cw = waiter(&st, "c", "agent-c");
+    until("c waits for a slot", || queue_ids(&st) == ["c"]);
+    assert!(reclaim_pass(&st), "a round ran");
+    assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())), "the copy idle longest was stopped");
+    assert!(!wb.exited_within(Duration::from_millis(100)), "the busy copy lives");
+    let (code, v) = cw.join().unwrap();
+    assert_eq!(code, 200, "the waiter got the freed slot: {v}");
+    let a = copy_row(&st, "a");
+    let kill = a["lastKill"].as_str().unwrap_or("");
+    assert!(kill.starts_with("reclaimed for agent-c (waiting") && kill.contains("gate studio up a --wait"), "{a}");
+    assert_eq!(copy_row(&st, "a")["state"], "down");
+    // its owner brings it back: in line until a slot frees
+    let back = waiter(&st, "a", "agent-a");
+    until("a waits", || queue_ids(&st) == ["a"]);
+    assert_eq!(st.down("b").0, 200);
+    let (code, v) = back.join().unwrap();
+    assert_eq!(code, 200, "{v}");
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+#[test]
+fn reclaim_never_takes_a_playing_copy_until_the_play_is_stale() {
+    let home = tmp("q-play").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "c"] {
+        register(&c, id, None);
+    }
+    let st = queued(&home, one_slot(1), limits(200, 1500, 60_000), Duration::from_secs(60));
+    let wa = up_began(&st, "a");
+    let cw = waiter(&st, "c", "agent-c");
+    until("c waits", || queue_ids(&st) == ["c"]);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(st.playing("a", gate::studios::PLAY_FROM_TEST_SERVER));
+    assert!(!reclaim_pass(&st), "a fresh play is in use");
+    assert!(!wa.exited_within(Duration::from_millis(100)));
+    // the play goes on, nobody works in it: past the play limit it counts idle
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(1700) {
+        assert!(st.playing("a", gate::studios::PLAY_FROM_TEST_SERVER));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(reclaim_pass(&st), "a stale play is reclaimed");
+    assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    assert_eq!(cw.join().unwrap().0, 200);
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn reclaim_never_takes_a_copy_with_a_multiplayer_test() {
+    let home = tmp("q-multi").join(".gate");
+    let c = Copies::new(&home);
+    let a = register(&c, "a", None);
+    register(&c, "c", None);
+    let gc_report = home.join("gc.txt");
+    std::fs::write(PathBuf::from(format!("{}.fake-args", a.file.display())), format!("--grandchild\n{}\n", gc_report.display())).unwrap();
+    let st = queued(&home, one_slot(1), limits(200, 200, 200), Duration::from_secs(60));
+    let wa = up_began(&st, "a");
+    until("the multiplayer test's Studio started", || gc_report.exists());
+    let (code, _) = st.up_wait("c", false, false, Some(agent("agent-c")));
+    assert_eq!(code, 409);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!reclaim_pass(&st), "a copy with a multiplayer test is in use");
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!reclaim_pass(&st));
+    assert!(!wa.exited_within(Duration::from_millis(100)));
+    assert_eq!(copy_row(&st, "a")["testProcesses"].as_u64(), Some(1));
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+#[test]
+fn reclaim_never_takes_a_copy_with_recent_world_work_or_edits() {
+    let home = tmp("q-world").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "c"] {
+        register(&c, id, None);
+    }
+    let st = queued(&home, one_slot(1), limits(200, 60_000, 1500), Duration::from_secs(60));
+    let wa = up_began(&st, "a");
+    let cw = waiter(&st, "c", "agent-c");
+    until("c waits", || queue_ids(&st) == ["c"]);
+    st.touch("a", "world");
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!reclaim_pass(&st), "idle, but a world job came in lately");
+    st.touch("a", "edit");
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!reclaim_pass(&st), "idle, but edited lately");
+    assert!(!wa.exited_within(Duration::from_millis(50)));
+    std::thread::sleep(Duration::from_millis(1300));
+    assert!(reclaim_pass(&st), "quiet long enough");
+    assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    assert_eq!(cw.join().unwrap().0, 200);
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+#[test]
+fn an_mcp_touch_keeps_a_copy_from_being_reclaimed() {
+    let home = tmp("q-touch").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "c"] {
+        register(&c, id, None);
+    }
+    let st = queued(&home, one_slot(1), limits(600, 60_000, 60_000), Duration::from_secs(60));
+    let wa = up_began(&st, "a");
+    let cw = waiter(&st, "c", "agent-c");
+    until("c waits", || queue_ids(&st) == ["c"]);
+    for _ in 0..10 {
+        let (code, v) = st.touch_request(&json!({"names": ["gate-a.rbxl"], "tool": "mcp__Roblox_Studio__execute_luau", "requester": {"agent": "agent-a"}}));
+        assert_eq!((code, v["touched"][0].as_str()), (200, Some("a")), "{v}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!reclaim_pass(&st), "touched by MCP calls: in use");
+    assert!(!wa.exited_within(Duration::from_millis(50)));
+    assert_eq!(copy_row(&st, "a")["lastActivity"], "mcp");
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(reclaim_pass(&st), "no touch since: idle");
+    assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    assert_eq!(cw.join().unwrap().0, 200);
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+#[test]
+fn the_queue_and_reclaims_show_in_the_copy_list_and_the_studio_log() {
+    let home = tmp("q-log").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "c"] {
+        register(&c, id, None);
+    }
+    let st = queued(&home, one_slot(1), limits(300, 60_000, 60_000), Duration::from_secs(60));
+    st.events.log_to(&home);
+    let wa = up_began(&st, "a");
+    let cw = waiter(&st, "c", "agent-c");
+    until("c waits", || queue_ids(&st) == ["c"]);
+    let (_, list) = st.list();
+    let e = &list["queue"][0];
+    assert_eq!((e["id"].as_str(), e["kind"].as_str(), e["waitingFor"].as_str(), e["requester"]["agent"].as_str()), (Some("c"), Some("copy"), Some("slot"), Some("agent-c")), "{list}");
+    assert_eq!(list["budget"]["queued"].as_u64(), Some(1), "{list}");
+    assert_eq!(list["budget"]["reclaimLingerSecs"].as_u64(), Some(0), "{list}"); // 300 ms, in whole seconds
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(reclaim_pass(&st));
+    assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    assert_eq!(cw.join().unwrap().0, 200);
+    assert!(st.list().1["queue"].as_array().unwrap().is_empty());
+    let log = std::fs::read_to_string(home.join(gate::events::STUDIO_LOG)).unwrap();
+    let lines: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let of = |kind: &str| lines.iter().find(|l| l["event"] == kind).cloned().unwrap_or_else(|| panic!("no {kind} line in {log}"));
+    assert_eq!(of("enqueue")["id"], "c", "{log}");
+    let r = of("reclaim");
+    assert!(r["victim"] == "a" && r["id"] == "c" && r["text"].as_str().unwrap().contains("agent-c"), "{r}");
+    let a = of("admit");
+    assert!(a["id"] == "c" && a["waitedMs"].is_u64(), "{a}");
+    assert!(lines.iter().all(|l| l["at"].is_string()), "{log}");
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
