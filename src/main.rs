@@ -4971,10 +4971,12 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
     }
     let code = gate::testrun::exit_code(&v);
     // engine results are never recorded as tested; a Studio follow-up records as partial
+    // one record for the whole follow-up: a failing root's run is never overwritten by a pass
     let mut tested = Value::Null;
-    for run in &studio_runs {
-        if gate::testrun::exit_code(run) != 1 {
-            tested = gate::copies::Copies::open().ok().and_then(|c| gate::testrun::record_tested(&c, &project, copy.as_deref(), head.clone(), true, run)).unwrap_or(Value::Null);
+    if !studio_runs.is_empty() {
+        let run = engine::combined(&studio_runs);
+        if gate::testrun::exit_code(&run) != 1 {
+            tested = gate::copies::Copies::open().ok().and_then(|c| gate::testrun::record_tested(&c, &project, copy.as_deref(), head, true, &run)).unwrap_or(Value::Null);
             if let Some(e) = tested["error"].as_str() {
                 eprintln!("gate: WARNING: {e}");
             }

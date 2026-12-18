@@ -535,3 +535,13 @@ fn routed_files_sharing_a_jest_path_run_in_studio_one_root_at_a_time() {
     assert!(v["error"].is_null(), "{v}");
     assert_eq!((v["files"][0]["studio"].as_str(), v["complete"].as_bool()), (Some("notRun"), Some(false)));
 }
+
+#[test]
+fn a_split_follow_up_records_as_one_run_that_fails_if_any_failed() {
+    let run = |status: &str, n: u64| json!({"numPassed": u64::from(status == "passed") * n, "numFailed": u64::from(status == "failed"), "numSkipped": 0, "numTotal": n, "numSuites": 1, "numFailedSuites": u64::from(status == "failed"),
+        "tests": [{"file": "TS/x.spec", "name": "t", "status": status}], "failures": [], "suiteErrors": [], "error": null});
+    let v = combined(&[run("failed", 1), run("passed", 2)]);
+    assert_eq!((v["numTotal"].as_u64(), v["numFailed"].as_u64(), v["tests"].as_array().unwrap().len()), (Some(3), Some(1), 2));
+    assert_eq!(crate::testrun::exit_code(&v), 2);
+    assert_eq!(crate::testrun::exit_code(&combined(&[run("passed", 1), run("passed", 1)])), 0);
+}

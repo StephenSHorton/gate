@@ -621,6 +621,26 @@ pub fn studio_groups(specs: &[Spec], routed: &[usize]) -> Vec<(Vec<String>, Vec<
     roots.into_iter().map(|r| group(&want.iter().copied().filter(|&i| specs[i].root == r).collect::<Vec<_>>())).collect()
 }
 
+/// Several Studio runs' values as one (counts summed, lists joined, the first `error`): what
+/// a split follow-up records as `tested`, so a failing run is never hidden by a later pass.
+pub fn combined(runs: &[Value]) -> Value {
+    let mut v = json!({"numPassed": 0, "numFailed": 0, "numSkipped": 0, "numTotal": 0, "numSuites": 0, "numFailedSuites": 0, "tests": [], "failures": [], "suiteErrors": [], "error": null});
+    for r in runs {
+        for k in ["numPassed", "numFailed", "numSkipped", "numTotal", "numSuites", "numFailedSuites"] {
+            v[k] = json!(v[k].as_u64().unwrap_or(0) + r[k].as_u64().unwrap_or(0));
+        }
+        for k in ["tests", "failures", "suiteErrors"] {
+            let mut list = v[k].as_array().cloned().unwrap_or_default();
+            list.extend(r[k].as_array().cloned().unwrap_or_default());
+            v[k] = json!(list);
+        }
+        if v["error"].is_null() && r["error"].is_string() {
+            v["error"] = r["error"].clone();
+        }
+    }
+    v
+}
+
 /// Merges the engine outcomes (one per spec, None where it never reached r-engine) and a Studio
 /// follow-up into `gate test --tier engine --json`'s shape. `exitCode`, `ms`, `engine`, `tier`
 /// and `tested` are the caller's.

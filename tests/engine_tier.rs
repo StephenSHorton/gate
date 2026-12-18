@@ -614,6 +614,11 @@ fn r_engine_gets_no_r_settings_and_dies_with_a_killed_gate() {
             assert_eq!(w, WAIT_OBJECT_0, "r-engine (pid {pid}) outlived the killed gate");
         }
     }
+    // elsewhere only r-engine's own parent watch ends it, which the stand-in hasn't: end it here
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill").args(["-9", &v["pid"].to_string()]).status();
+    }
 }
 
 #[test]

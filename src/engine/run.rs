@@ -312,7 +312,10 @@ pub fn batch(exe: &Path, batch: &Value, state_dir: &Path, backstop: Duration, mu
         tail.drain(..tail.len() - 20);
     }
     // its helpers too, if any outlived it
+    #[cfg(windows)]
     drop(job);
+    #[cfg(not(windows))]
+    let _ = job;
     let out = reader.join().unwrap_or_default();
     let results = out.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(|v| v["results"].is_array()));
     match results {
