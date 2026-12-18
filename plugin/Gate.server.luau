@@ -1110,6 +1110,8 @@ local function playingNow(): boolean?
 	end
 	return nil
 end
+-- What a copy that plays answers a push or world job (feature playGuard).
+local PLAY_REFUSAL = "playing: the copy is playing; gate doesn't push or run world jobs into it until the play stops"
 -- The play state the last successful scripts post reported (a change posts at once).
 local reportedPlaying: boolean? = nil
 local everConnected = false
@@ -1231,7 +1233,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared", "worldMirror", "refreshPaths", "copyRead", "studioVersion", "assets" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared", "worldMirror", "refreshPaths", "copyRead", "studioVersion", "assets", "playGuard" }
 	-- feature "studioVersion" (no protocol bump): Studio's version(), which serve records per copy
 	-- for gate world status --shared and shows in gate status for a place.
 	pcall(function()
@@ -5622,6 +5624,21 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 	local results = {}
 	local units = if type(w.units) == "table" then w.units else {}
 	local shared = w.shared == true
+	-- play guard (feature playGuard): a copy that plays takes no world job; serve refuses them
+	-- too, this closes the gap after its hand-out
+	if IS_COPY and not shared and playingNow() == true then
+		for _, u in units do
+			table.insert(results, { unit = u.id, error = PLAY_REFUSAL })
+		end
+		local spec = if type(w.terrain) == "table" then w.terrain else nil
+		for _, b in (if spec and type(spec.boxes) == "table" then spec.boxes else {}) do
+			table.insert(results, { unit = b.id, error = PLAY_REFUSAL })
+		end
+		if spec and spec.slots ~= nil then
+			table.insert(results, { unit = TerrainBoxes.SLOTS, error = PLAY_REFUSAL })
+		end
+		return results
+	end
 	if w.copyRead == true then
 		return Models.copyRead(forSession, job, w)
 	end
@@ -5990,6 +6007,14 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 	local results = {}
 	local applied, failed = 0, 0
 	local stopped = false
+	-- play guard (feature playGuard): checked once, before the first op
+	if IS_COPY and playingNow() == true then
+		for i in v.ops do
+			results[i] = { ok = false, reason = PLAY_REFUSAL }
+		end
+		say(string.format("push %d refused: the copy is playing", v.job), true)
+		return v.job, results, true
+	end
 	Models.session, Models.job = forSession, v.job
 	recorded("Gate push", function()
 		for i, op in v.ops do

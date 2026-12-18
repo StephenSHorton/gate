@@ -443,7 +443,7 @@ fn a_refresh_waits_for_a_sign_in_before_it_restarts_the_studio() {
         rig.copies.ensure_base(1, None, &|| Some(version), &write).unwrap()
     };
     let older = save("A", 7);
-    let e = rig.copies.create(&NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None }, &older).unwrap();
+    let e = rig.copies.create(&NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None, made_by: None }, &older).unwrap();
     let newer = save("B", 8);
     let before = std::fs::read(&e.file).unwrap();
     let st = rig.start();

@@ -1883,6 +1883,7 @@ fn copies_text(s: &Value) -> String {
     }
     out += &signed_out_line(s);
     out += &audible_lines(s);
+    out += &queue_lines(s);
     for c in s["copies"].as_array().into_iter().flatten() {
         let state = c["state"].as_str().unwrap_or("?");
         let live = match c["pid"].as_u64() {
@@ -1900,6 +1901,9 @@ fn copies_text(s: &Value) -> String {
         if let Some(line) = sound_line(c) {
             out += &format!("    {line}\n");
         }
+        if let Some(by) = serde_json::from_value::<gate::requester::Requester>(c["madeBy"].clone()).ok().filter(|_| c["madeBy"].is_object()) {
+            out += &format!("    made by {}\n", by.label());
+        }
         match c["firstPush"]["state"].as_str() {
             Some("failed") | Some("skipped") => out += &format!("    first push: {}\n", c["firstPush"]["error"].as_str().unwrap_or("failed")),
             Some("pushed") => out += &format!("    first push: job {}, {} ops\n", c["firstPush"]["job"], c["firstPush"]["ops"]),
@@ -1910,6 +1914,21 @@ fn copies_text(s: &Value) -> String {
         if let Some(k) = c["lastKill"].as_str().filter(|k| !said(k)) {
             out += &format!("    last stopped: {k}\n");
         }
+    }
+    out
+}
+
+/// Serve's queue (`queue`: copy starts and `gate test` Studios waiting for a slot or memory),
+/// one line per waiter, first in line first. Nothing when nobody waits or the serve is older.
+fn queue_lines(s: &Value) -> String {
+    let q = s["queue"].as_array().filter(|q| !q.is_empty());
+    let Some(q) = q else { return String::new() };
+    let mut out = format!("  queue: {} waiting\n", q.len());
+    for e in q {
+        let who = e["requester"]["label"].as_str().map(String::from).or_else(|| serde_json::from_value::<gate::requester::Requester>(e["requester"].clone()).ok().filter(|_| e["requester"].is_object()).map(|r| r.label())).unwrap_or_else(|| gate::requester::OLDER_CLI.to_string());
+        let what = e["waitingFor"].as_str().unwrap_or("?");
+        let reclaiming = e["reclaiming"].as_str().map(|r| format!(", stopping idle {r} for it")).unwrap_or_default();
+        out += &format!("    {}. {} {} for {who}: waiting {} s for {what}{reclaiming}\n", e["position"], e["kind"].as_str().unwrap_or("?"), e["id"].as_str().unwrap_or("?"), e["waitedSecs"]);
     }
     out
 }
@@ -3634,7 +3653,7 @@ fn copy_new(id: Option<String>, place: Option<u64>, project: Option<PathBuf>, ve
     let base = base_for(&copies, &ep, &cred, place, version).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
     // The project serve pushes into the copy when its Studio first connects.
     let first_project = project.clone().or_else(|| Some(PathBuf::from("default.project.json"))).filter(|p| p.is_file()).and_then(|p| gate::server::canonical(&p).ok());
-    let req = gate::copies::NewCopy { id, default_id: gate::copies::sanitize_id(&folder), place, worktree, commit, project: first_project };
+    let req = gate::copies::NewCopy { id, default_id: gate::copies::sanitize_id(&folder), place, worktree, commit, project: first_project, made_by: Some(gate::requester::Requester::from_env(std::env::current_dir().ok().as_deref())) };
     let c = copies.create_with(&req, &base, tests).unwrap_or_else(|e| finish_err(json_mode, 1, e));
     if json_mode {
         let mut v = copy_json(&c);

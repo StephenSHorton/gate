@@ -4847,7 +4847,7 @@ mod model_read_tests {
         let t = Target::Copy("c".into());
         g.sessions.insert(t.clone(), session(&t, "s1"));
         assert_eq!(g.copy_job("c"), None);
-        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new(), features: vec![], serve_no: 0 };
+        let snap = PushSnapshot { by: None, share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new(), features: vec![], serve_no: 0 };
         let job = g.queue_model_read(&snap, &[vec!["ReplicatedStorage".to_string(), "A".to_string()]]).unwrap();
         let why = g.copy_job("c").expect("a job in flight in copy c");
         assert!(why.contains(&format!(" {job} is still running in it")) && why.contains("gate copy refresh c again"), "{why}");
@@ -4972,7 +4972,7 @@ mod model_read_tests {
         let mut g = Gate::new(None, vec![], vec![], Duration::from_secs(1), false);
         let t = Target::Place(7);
         g.sessions.insert(t.clone(), session(&t, "s1"));
-        let snap = PushSnapshot { share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new(), features: vec![], serve_no: 0 };
+        let snap = PushSnapshot { by: None, share: false, session: "s1".into(), target: t.clone(), place: Place::default(), landed: 0, attrs: BTreeMap::new(), features: vec![], serve_no: 0 };
         let p = |n: &str| vec!["ReplicatedStorage".to_string(), n.to_string()];
         let paths = vec![p("A"), p("B")];
         let first = g.queue_model_read(&snap, &paths).unwrap();

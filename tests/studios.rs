@@ -1705,7 +1705,7 @@ fn copy_refresh_rebuilds_from_a_newer_base_and_restarts_for_the_first_push() {
     let c = Copies::new(&home);
     let place = 1;
     let older = cache_save(&c, place, &save("Save7"), 7);
-    let new = |id: &str| gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place, worktree: None, commit: None, project: None };
+    let new = |id: &str| gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place, worktree: None, commit: None, project: None, made_by: None };
     let up_copy = c.create(&new("refresh-up"), &older).unwrap();
     let down_copy = c.create(&new("refresh-down"), &older).unwrap();
     assert_eq!(holds(&up_copy.file).0, "Save7");
@@ -1788,7 +1788,7 @@ fn a_refreshed_copys_new_studio_may_begin_at_once() {
     std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0}"#).unwrap();
     let older = cache_save(&c, 1, &save("Save7"), 7);
     let id = "refresh-serve";
-    let e = c.create(&gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None }, &older).unwrap();
+    let e = c.create(&gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None, made_by: None }, &older).unwrap();
     let newer = cache_save(&c, 1, &save("Save8"), 8);
     let serve = start_serve(&home);
     let (code, v) = serve.gate(&["studio", "up", id]);
@@ -1830,7 +1830,7 @@ fn a_copy_refresh_is_refused_while_a_job_runs_in_the_copy() {
     std::fs::write(dot.join("budget.json"), r#"{"maxStudios": 2, "minFreeAfterLaunchMb": 0, "launchEstimateMb": 0}"#).unwrap();
     let older = cache_save(&c, 1, &save("Save7"), 7);
     let id = "refresh-busy";
-    let e = c.create(&gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None }, &older).unwrap();
+    let e = c.create(&gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None, made_by: None }, &older).unwrap();
     let newer = cache_save(&c, 1, &save("Save8"), 8);
     let serve = start_serve(&home);
     let (code, v) = serve.gate(&["studio", "up", id]);
@@ -1873,7 +1873,7 @@ fn a_copy_refresh_is_refused_while_a_multiplayer_test_runs() {
     let c = Copies::new(&home);
     let older = cache_save(&c, 1, &save("Save7"), 7);
     let id = "refresh-mp";
-    let e = c.create(&gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None }, &older).unwrap();
+    let e = c.create(&gate::copies::NewCopy { id: Some(id.into()), default_id: id.into(), place: 1, worktree: None, commit: None, project: None, made_by: None }, &older).unwrap();
     let newer = cache_save(&c, 1, &save("Save8"), 8);
     let gc_report = home.join("gc.txt");
     std::fs::write(PathBuf::from(format!("{}.fake-args", e.file.display())), format!("--grandchild\n{}\n", gc_report.display())).unwrap();

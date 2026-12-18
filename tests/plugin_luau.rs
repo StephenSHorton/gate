@@ -260,3 +260,14 @@ fn plugin_copy_names_a_failed_first_connection() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/no_serve.luau")).unwrap();
     run(&body, "no-serve");
 }
+
+#[test]
+fn plugin_copy_jobs_refuse_while_playing() {
+    let plugin = include_str!("../plugin/Gate.server.luau");
+    assert!(
+        plugin.lines().any(|l| l.trim_start().starts_with("body.features = {") && l.contains(r#""playGuard""#)),
+        "the plugin says playGuard in begin's features"
+    );
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/play_guard.luau")).unwrap();
+    run(&body, "play_guard");
+}

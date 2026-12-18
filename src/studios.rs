@@ -3399,7 +3399,7 @@ mod tests {
             copies.ensure_base(1, None, &|| Some(version), &write).unwrap()
         };
         let older = cache(save("Save7"), 7);
-        let req = crate::copies::NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None };
+        let req = crate::copies::NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None, made_by: None };
         let entry = copies.create(&req, &older).unwrap();
         let newer = cache(save("Save8"), 8);
         let before = std::fs::read(&entry.file).unwrap();
