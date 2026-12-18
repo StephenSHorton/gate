@@ -636,9 +636,13 @@ fn an_r_engine_whose_version_never_answers_is_stopped() {
 fn auto_takes_a_refused_studio_start_like_serve_down() {
     let home = temp_home("autorefused");
     let proj = project(&home, &[("server/a", SPEC), ("server/u", SPEC)], Value::Null);
+    // as the real serve: the POST is taken (200 with an id), and the refusal comes back as the
+    // run's error, the run marked refused
     let (port, stop, h) = mini_serve(|method, url| match (method, url) {
         ("GET", "/gate/status") => (200, json!({})),
-        _ => (409, json!({"error": "not enough free RAM for a test Studio", "retry": true, "waitingFor": "memory"})),
+        ("POST", "/gate/test") => (200, json!({"id": "test-1", "studioName": "gate-test-1.rbxl", "state": "starting"})),
+        ("GET", u) if u.starts_with("/gate/test?id=test-1") => (200, json!({"id": "test-1", "state": "done", "refused": true, "error": "not enough free RAM for a test Studio", "bootMs": null})),
+        _ => (404, json!({"error": "no"})),
     });
     let r = cli(&home, &proj, json!({"TS/u.spec": {"kind": "blocked"}}), &["--tier", "auto", "--json", "--port", &port.to_string()], &[]);
     // --then-studio: the same refusal is an error

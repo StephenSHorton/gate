@@ -522,6 +522,10 @@ pub struct PushOpts {
     /// --take-values`. Without it a service's (or singleton's) key is left alone and listed in
     /// `skipped`; another instance's keeps `new`.
     pub take_values: bool,
+    /// [`take_values`](Self::take_values) for services' (and singletons') keys alone: what a
+    /// 1.9.0 `gate land --take-service-values` asked for (wire `takeServiceValues` without
+    /// `takeValues`), so a yes given for services never takes over a template instance.
+    pub take_service_values: bool,
 }
 
 /// The stamp: the git blob id of the text (what `git hash-object` prints).
@@ -1382,7 +1386,7 @@ type ServicePlan = (Option<Op>, Vec<String>, Vec<String>);
 fn plan_service_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, opts: PushOpts) -> Result<ServicePlan, String> {
     let base = live.and_then(|l| props::parse_stamp(&l.stamp)).unwrap_or_default();
     let fresh = |k: &str| !base.contains_key(k) && is_property_key(k);
-    let held: Vec<String> = if opts.take_values { vec![] } else { want.props.keys().filter(|k| fresh(k)).cloned().collect() };
+    let held: Vec<String> = if opts.take_values || opts.take_service_values { vec![] } else { want.props.keys().filter(|k| fresh(k)).cloned().collect() };
     let mut want = want.clone();
     want.props.retain(|k, _| !held.contains(k));
     let mut op = plan_props(path, &want, live, opts)?;
@@ -2326,6 +2330,9 @@ mod tests {
         assert!(unset.is_empty());
         assert_eq!(stamp["ClockTime"], n(12.0));
         assert!(matches!(&p.ops[0], Op::Props { class, path, adopt: false, .. } if class == "Lighting" && path == &v("Lighting")));
+        // a 1.9.0 `--take-service-values` (services only) takes a service's keys the same way
+        let services = PushOpts { take_service_values: true, ..Default::default() };
+        assert_eq!(props_op(&plan(&d, &Place::default(), &o, services)).0, set);
 
         // stamped and unedited: nothing to do
         let base: Props = [("ClockTime".to_string(), n(12.0)), ("@Mood".to_string(), s("dusk"))].into();
@@ -2532,6 +2539,13 @@ mod tests {
         let takeable = |p: &PlanOut, path: &str| p.ops.iter().any(|o| matches!(o, Op::Props { takeable: true, .. }) && o.path().join(".") == path);
         assert!(takeable(&p, "Lighting.Atmosphere") && !takeable(&p, "ReplicatedStorage.Note") && !takeable(&p, "ServerScriptService.Main"));
         assert!(p.ops.iter().any(|o| matches!(o, Op::Put { expect: None, path, .. } if path == &v("ServerScriptService.Main"))));
+
+        // a 1.9.0 `--take-service-values` (wire `takeServiceValues` alone): services only, so a
+        // template instance's keys keep `new` and nothing is taken
+        let services = PushOpts { take_service_values: true, ..Default::default() };
+        let p = plan(&d, &place, &o, services);
+        assert_eq!(expects(&p, "Lighting.Atmosphere"), vec![("@Look".into(), new.clone()), ("Density".into(), new.clone()), ("Haze".into(), new.clone())]);
+        assert!(p.taken.is_empty(), "{:?}", p.taken);
 
         // once stamped, per key under the flag too: a key gate set keeps its compare-and-swap
         // (a person's edit the project changed still clashes); only a key added later is taken
@@ -3592,8 +3606,8 @@ mod tests {
         plan_with(d, l, o, opts, None, r)
     }
 
-    const FORCE: PushOpts = PushOpts { force: true, adopt: false, take_values: false };
-    const ADOPT: PushOpts = PushOpts { force: false, adopt: true, take_values: false };
+    const FORCE: PushOpts = PushOpts { force: true, adopt: false, take_values: false, take_service_values: false };
+    const ADOPT: PushOpts = PushOpts { force: false, adopt: true, take_values: false, take_service_values: false };
 
     #[test]
     fn model_reads_are_only_the_models_that_may_change() {

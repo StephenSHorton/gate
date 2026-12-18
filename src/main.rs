@@ -2272,7 +2272,7 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
         if code == 409 && v["retry"] == true {
             finish_err(
                 json_mode,
-                1,
+                if v["playing"] == true { 2 } else { 1 },
                 format!("{msg} (gate waited {} s and gave up; nothing was pushed). Push again; `gate copy list` or `gate status` shows whether the Studio is up and busy", started.elapsed().as_secs()),
             );
         }
@@ -3177,7 +3177,7 @@ fn land(a: &LandArgs) {
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
-        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts, "takeServiceValues": a.take_values});
+        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts, "takeValues": a.take_values, "takeServiceValues": a.take_values});
         let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
         // the push's own warnings (a model written but not fingerprinted) join the land's
@@ -4969,7 +4969,13 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
                     }
                 }
                 let body = test_body(&project, roots.clone(), &jest, patterns, name.clone(), o.timeout, o.wait, (o.sound, o.force));
-                let value = match studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout) {
+                // serve answers the POST before it judges the start: a refusal (no slot, no memory,
+                // others in line) comes back as a done run marked `refused`
+                let started = studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout).and_then(|v| match v["refused"] == true {
+                    true => Err(StudioErr::NotStarted(v["error"].as_str().unwrap_or("serve didn't start the test Studio").to_string())),
+                    false => Ok(v),
+                });
+                let value = match started {
                     Ok(v) => {
                         studio_runs.push(v.clone());
                         v

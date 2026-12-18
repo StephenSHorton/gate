@@ -2548,6 +2548,20 @@ impl Studios {
         self.inner().held.get(id).and_then(in_use)
     }
 
+    /// How long ago copy `id`'s last play report came, while it still counts as playing. None:
+    /// no play report counts (or serve holds no Studio for it).
+    pub fn play_age(&self, id: &str) -> Option<Duration> {
+        self.inner().held.get(id).and_then(|h| h.play_seen).map(|t| t.elapsed()).filter(|a| *a < PLAYING_FRESH)
+    }
+
+    /// Tests: dates copy `id`'s last play report `ago`.
+    #[cfg(test)]
+    pub(crate) fn play_seen_ago(&self, id: &str, ago: Duration) {
+        if let Some(h) = self.inner().held.get_mut(id) {
+            h.play_seen = Instant::now().checked_sub(ago);
+        }
+    }
+
     /// Why `gate test --copy` can't start in copy `id`'s Studio now, as an error: another
     /// session plays in it, or (`retry`) its first push is still being planned.
     pub fn test_refusal(&self, id: &str) -> Option<Reply> {

@@ -1097,7 +1097,11 @@ local WorldMirror: { [string]: any } = { units = {}, dirty = {}, key = nil }
 -- chunk is near Luau's 200 locals: `base` is the baseline of the declared units, boxes and
 -- slots, taken at the Studio launch's first begin (`begun`) and never later: after a lost session,
 -- edits made since would read as the copy's file. Defined further down.
-WorldMirror.check = { base = nil, begun = false } :: { [string]: any }
+-- untrusted: units whose stamp this Studio set when a pull or adopt read them, before any file
+-- was written (a CLI without stampAfter asked): the files may never have been written (another
+-- unit failed), so check reads say `stampTrusted = false` and reclaim doesn't take the stamp as
+-- pulled. Any other stamp (a push, an apply, stampUnits after the files are written) clears it.
+WorldMirror.check = { base = nil, begun = false, untrusted = {} } :: { [string]: any }
 
 local session: string? = nil
 local running = false
@@ -2606,6 +2610,7 @@ local function stamps(): { [string]: string }
 end
 
 local function setStamp(unit: string, fp: string)
+	WorldMirror.check.untrusted[unit] = nil
 	local f = ServerStorage:FindFirstChild(WORLD_FOLDER)
 	if not f then
 		f = Instance.new("Configuration")
@@ -4876,6 +4881,10 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 			r.stampAfter = true
 		else
 			setStamp(u.id, fp)
+			if kind == "pull" or kind == "adopt" then
+				-- stamped at read time by an older CLI's pull: not proof the files were written
+				WorldMirror.check.untrusted[tostring(u.id)] = true
+			end
 		end
 	end
 end
@@ -5778,6 +5787,7 @@ function WorldMirror.check.read(units: { any }): { any }
 				joints = look.joints,
 				unmarked = if unmarked then true else nil,
 				stamp = if unmarked then nil else stamps()[u.id],
+				stampTrusted = if WorldMirror.check.untrusted[tostring(u.id)] then false else nil,
 				base = if rec then rec.fp else nil,
 				baseSide = if rec then rec.side else nil,
 			}

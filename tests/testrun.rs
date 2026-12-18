@@ -532,6 +532,8 @@ fn boot_timeout_and_full_budget_exit_1() {
     assert!(v["warnings"][0].as_str().unwrap().contains("starts with sound, as asked"), "{v}");
     // serve retried the boot once (the run survived the kill and relaunch) before giving up
     assert!(e.contains("boot timeout") && e.contains("twice") && e.contains("sign-in dialog is up"), "{e}");
+    // its Studio started: not a refusal
+    assert!(v["refused"].is_null(), "{v}");
     assert_cleaned(&r, v["id"].as_str().unwrap());
     drop(r);
 
@@ -546,6 +548,8 @@ fn boot_timeout_and_full_budget_exit_1() {
     let (code, v) = cli(r.port, &proj, &home, &[]);
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("not enough free RAM"), "{v}");
+    // marked as never started, for --tier auto's follow-up
+    assert_eq!(v["refused"], true, "{v}");
     assert_cleaned(&r, v["id"].as_str().unwrap());
 }
 
@@ -716,6 +720,7 @@ fn a_gate_test_waiting_for_memory_queues_and_ends_when_its_cli_stops_polling() {
     let v = get(&r.base, &format!("/gate/test?id={id}"));
     assert_eq!(v["state"], "done", "{v}");
     assert!(v["error"].as_str().unwrap_or("").contains("stopped asking"), "{v}");
+    assert_eq!(v["refused"], true, "{v}");
     let t = Instant::now();
     while Copies::new(&r.home.join(".gate")).dir(&id).exists() && t.elapsed() < Duration::from_secs(30).mul_f64(scale()) {
         std::thread::sleep(Duration::from_millis(50));
