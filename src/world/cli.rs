@@ -872,10 +872,26 @@ pub fn pull(ctx: &Ctx, ids: &[String]) -> Out {
     let run = || -> Result<Out, String> {
         let (world, mut decls) = world_of(ctx)?;
         let p = pick_both(&world, &decls, ids)?;
+        // built units (D7): records only for units named; a bad declaration stops here, before
+        // any copy job
+        let named: Vec<String> = p.units.iter().map(|u| u.id.clone()).collect();
+        let prepared = if ids.is_empty() { None } else { super::built::record_for(&world, &named)? };
         let copy = copy_for(ctx)?;
-        let (units, mut warnings) = if p.units.is_empty() { (vec![], vec![]) } else { pull_units(ctx.port, &copy, &world, &mut decls, &p.units, false)? };
+        let (mut units, mut warnings) = if p.units.is_empty() { (vec![], vec![]) } else { pull_units(ctx.port, &copy, &world, &mut decls, &p.units, false)? };
         if !p.units.is_empty() && !units.iter().any(|u| u["state"] == "failed") {
             world.save_units(&decls)?;
+            if let Some(prep) = &prepared {
+                write_records(prep, &world, &mut units)?;
+            }
+        }
+        if ids.is_empty() && !p.units.is_empty() {
+            let builds = super::built::declared_builds(&world.project);
+            if !builds.is_empty() {
+                warnings.push(format!(
+                    "a pull of everything records no builds, so these built units still read as stale or never built: {}. Rebuild each in your copy with its builder, then pull it by name (gate world pull <unit>) to record what it was built from",
+                    builds.join(", ")
+                ));
+            }
         }
         let mut code = exit_of(&units);
         let mut v = json!({"copy": copy, "units": units});
@@ -970,6 +986,29 @@ pub fn pull_shared_text(units: &[Value], warnings: &[String]) -> String {
     units_text("pull", units, warnings)
 }
 
+/// Writes the build records of the pulled units `prep` covers (state `pulled` or `unchanged`:
+/// a rebuild that gives the same bytes still records its new inputs, D7) and notes each in its
+/// unit's JSON (`built`).
+fn write_records(prep: &super::built::Prepared, world: &World, units: &mut [Value]) -> Result<(), String> {
+    let pulled: Vec<String> = units.iter().filter(|u| matches!(u["state"].as_str(), Some("pulled" | "unchanged"))).filter_map(|u| u["id"].as_str().map(String::from)).collect();
+    for (id, n, dirty) in prep.write(world, &pulled)? {
+        if let Some(u) = units.iter_mut().find(|u| u["id"] == id.as_str()) {
+            u["built"] = json!({"written": true, "inputs": n, "dirty": dirty});
+        }
+    }
+    Ok(())
+}
+
+/// `gate world stale [--all-places]`: built units whose recorded inputs differ from the
+/// worktree's files (design `docs/design/built-units.md`). Git and files only: no copy, serve
+/// or Studio. Exit 0 all fresh, 2 any stale or never built, 1 an error.
+pub fn stale(ctx: &Ctx, all_places: bool) -> Out {
+    match super::built::stale_worktree(&ctx.project, &ctx.cwd, all_places) {
+        Ok(r) => Out { code: r.exit_code(), v: r.json(), text: r.text() },
+        Err(e) => Out::err(1, e),
+    }
+}
+
 /// The exit code of a pull's units (1 a failure, 2 refused or missing, else 0).
 pub fn pull_exit(units: &[Value]) -> i32 {
     exit_of(units)
@@ -1056,8 +1095,10 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>, owned: 
             None => decls.push(decl.clone()),
         }
         let mut units = vec![];
+        // a declared build (gate.builds): checked before the copy job, recorded once pulled
+        let prepared = if copy.is_some() { super::built::record_for(&world, std::slice::from_ref(&id))? } else { None };
         if let Some(copy) = &copy {
-            let (u, w) = pull_units(ctx.port, copy, &world, &mut decls, std::slice::from_ref(&decl), true)?;
+            let (mut u, w) = pull_units(ctx.port, copy, &world, &mut decls, std::slice::from_ref(&decl), true)?;
             warnings.extend(w);
             if u[0]["state"] == "missing" {
                 if class.is_none() {
@@ -1080,6 +1121,9 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>, owned: 
                 let code = exit_of(&u);
                 let text = units_text("add", &u, &warnings);
                 return Ok(Out { code, v: json!({"copy": copy, "units": u, "warnings": warnings, "exitCode": code}), text });
+            }
+            if let Some(prep) = &prepared {
+                write_records(prep, &world, &mut u)?;
             }
             units = u;
         }

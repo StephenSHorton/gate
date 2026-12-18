@@ -205,6 +205,11 @@ enum Cmd {
         /// Land only the code: leave every world unit and terrain box as it is (and its stamp).
         #[arg(long)]
         code_only: bool,
+        /// Land this built unit although main's inputs changed since it was built, or it was
+        /// never built (gate world stale lists them). Without it such a land refuses whole. Only
+        /// with the person's yes. Repeat it or separate with commas.
+        #[arg(long, value_delimiter = ',', value_name = "UNIT")]
+        allow_stale: Vec<String>,
         /// Take over the service property keys main names that gate never set in this place
         /// (`$properties` on a service node, Lighting.ClockTime): main's value replaces whatever
         /// the place holds. Without it such a key is left alone and listed as not delivered. Only with the person's yes,
@@ -460,7 +465,8 @@ Exit codes:
      gate world pull --from shared refused (uncommitted world files, a land holding the lease
      past --wait, a unit no land stamped, a GateId held twice live), or a pull or adopt of a
      unit holding meshes or images made in that Studio and not uploaded, or gate world assets with a
-     failed upload or swap, or no creator it can tell
+     failed upload or swap, or no creator it can tell, or gate world stale with a built unit
+     stale or never built
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -636,6 +642,20 @@ enum WorldCmd {
     /// Reads only the project file.
     #[command(after_help = WORLD_EXIT_CODES)]
     Coord {
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Built units (the project's "gate": {"builds": {...}}) whose recorded inputs
+    /// (units/<id>.built.json, written by gate world pull <unit> and gate world add) differ from
+    /// the worktree's files, or that were never built. Each says how to fix it: rebuild with its
+    /// builder in your copy, then gate world pull <unit>. Git and files only: no copy, serve or
+    /// Studio. Exit 0 all fresh, 2 any stale, 1 an error.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Stale {
+        /// Every place in the repo (each *.project.json that names a world folder), not just
+        /// this project's.
+        #[arg(long)]
+        all_places: bool,
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -1150,9 +1170,9 @@ fn main() {
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
-        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, take_service_values, json, port } => {
+        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, allow_stale, take_service_values, json, port } => {
             let project = project_or_default(project, json);
-            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, take_service_values, json, port })
+            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, allow_stale, take_service_values, json, port })
         }
         Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, sound, force, json, port } => {
             run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, copy, (sound, force), json, port)
@@ -1285,6 +1305,15 @@ fn world(cmd: WorldCmd) {
         WorldCmd::Status { units, shared: false, common } => (cli::status(&ctx(common), units), common.json),
         WorldCmd::Diff { args, common } => (cli::diff(&ctx(common), args), common.json),
         WorldCmd::Coord { common } => (cli::coord(&ctx(common)), common.json),
+        WorldCmd::Stale { all_places, common } => {
+            // every place in the repo needs no project here (a repo's top often has none)
+            let ctx = if *all_places && common.project.is_none() && !Path::new("default.project.json").exists() {
+                cli::Ctx { port: common.port, project: PathBuf::from("default.project.json"), copy: None, cwd: std::env::current_dir().unwrap_or_default() }
+            } else {
+                ctx(common)
+            };
+            (cli::stale(&ctx, *all_places), common.json)
+        }
     };
     // the copy is free for gate test --copy again (its jobs kept it between them)
     cli::release_holds();
@@ -2135,6 +2164,8 @@ struct LandArgs {
     replace: Option<Vec<String>>,
     take_ours: Vec<String>,
     code_only: bool,
+    /// `--allow-stale`: built units of this place that land although stale or never built.
+    allow_stale: Vec<String>,
     take_service_values: bool,
     json: bool,
     port: u16,
@@ -2667,6 +2698,77 @@ fn land(a: &LandArgs) {
         out["record"] = raw_record.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).unwrap_or(Value::Null);
         out["landed"] = json!(p.sha);
         land_end(jm, out, 0, None, started);
+    }
+    // 3a. Built units (design built-units.md D11-D15): main's tree at the tip, before anything is
+    // planned or written. A stale or never-built unit of this place refuses the whole land
+    // unless --allow-stale names it; other places' only warn (Stephen's decision).
+    let built = match gate::world::built::stale_at(&repo.here, &main, &rel_s) {
+        Ok(b) => b,
+        Err(e) => {
+            let why = format!("checking the built units at {} {}: {e}. Nothing was written; fix it and land again", a.branch, short(&main));
+            land_end(jm, out, 1, Some(&why), started);
+        }
+    };
+    let this_builds: Vec<String> = built.this.as_ref().map(|p| p.units.iter().map(|u| u.id.clone()).collect()).unwrap_or_default();
+    if let Some(bad) = a.allow_stale.iter().find(|n| !this_builds.contains(n)) {
+        let have = if this_builds.is_empty() { "none".to_string() } else { this_builds.join(", ") };
+        let why = format!("--allow-stale {bad}: {bad} isn't a built unit of this place in {} (its builds: {have}); nothing was written", a.branch);
+        land_end(jm, out, 1, Some(&why), started);
+    }
+    if let Some(p) = built.this.as_ref().filter(|p| !p.errors.is_empty()) {
+        out["built"] = json!({"stale": [], "allowedStale": a.allow_stale, "otherPlaces": [], "error": p.errors.join("; ")});
+        let why = format!("the built units of {} in {} {} can't be checked: {}. Nothing was written (code included): fix gate.builds or gate-inputs.json, merge it to {} and land again", p.project_rel, a.branch, short(&main), p.errors.join("; "), a.branch);
+        land_end(jm, out, 1, Some(&why), started);
+    }
+    warnings.extend(built.warnings.iter().cloned());
+    let mut other_places = vec![];
+    for p in &built.others {
+        for e in &p.errors {
+            warnings.push(format!("{} in {}: its built units can't be checked ({e}); it isn't the place being landed, so this land goes on", p.project_rel, a.branch));
+        }
+        let ns: Vec<&gate::world::built::UnitStale> = p.not_fresh().collect();
+        if !ns.is_empty() {
+            let ids: Vec<&str> = ns.iter().map(|u| u.id.as_str()).collect();
+            warnings.push(format!(
+                "{} has {} built unit(s) stale or never built in {} ({}): not landed here, but rebuild them before that place lands (gate world stale --all-places lists what changed)",
+                p.project_rel,
+                ns.len(),
+                a.branch,
+                ids.join(", ")
+            ));
+            other_places.push(json!({"project": p.project_rel, "units": ns.iter().map(|u| u.json()).collect::<Vec<_>>()}));
+        }
+    }
+    let stale_here: Vec<&gate::world::built::UnitStale> = built.this.as_ref().map(|p| p.not_fresh().collect()).unwrap_or_default();
+    out["built"] = if built.any {
+        json!({"stale": stale_here.iter().map(|u| u.json()).collect::<Vec<_>>(), "allowedStale": a.allow_stale, "otherPlaces": other_places})
+    } else {
+        Value::Null
+    };
+    let blocking: Vec<&&gate::world::built::UnitStale> = stale_here.iter().filter(|u| !a.allow_stale.contains(&u.id)).collect();
+    for u in stale_here.iter().filter(|u| a.allow_stale.contains(&u.id)) {
+        warnings.push(format!("--allow-stale: {} lands as built, though it is {} against {} (listed under built.stale)", u.id, u.state.word(), a.branch));
+    }
+    if !blocking.is_empty() {
+        let ids: Vec<&str> = blocking.iter().map(|u| u.id.as_str()).collect();
+        if a.code_only {
+            warnings.push(format!("--code-only: built unit(s) {} are stale or never built in {}; no unit lands now, but rebuild them before the next land", ids.join(", "), a.branch));
+        } else {
+            out["warnings"] = json!(warnings);
+            if !jm {
+                let project = built.this.as_ref().map(|p| p.project_rel.clone()).unwrap_or_default();
+                for u in &blocking {
+                    eprint!("{}", u.text(&project));
+                }
+            }
+            let n = blocking.len();
+            let why = if a.dry_run {
+                format!("dry run: a land would refuse: {n} built unit(s) ({}) are stale or never built (listed under built.stale with what changed): rebuild each in your copy with its builder, gate world pull <unit>, commit, merge to {} and land again; --allow-stale <unit> lands one as it is", ids.join(", "), a.branch)
+            } else {
+                format!("not landed, and nothing written (code included): {n} built unit(s) ({}) are stale (built from inputs {} has changed since) or never built, listed under built.stale with what changed: rebuild each in your copy with its builder, gate world pull <unit>, commit, merge to {} and land again; --allow-stale <unit> lands one as it is", ids.join(", "), a.branch, a.branch)
+            };
+            land_end(jm, out, 2, Some(&why), started);
+        }
     }
     if verdict == Verdict::Forced {
         let w = format!(
