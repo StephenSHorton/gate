@@ -1286,7 +1286,10 @@ pub fn stamp(project: &Path, cwd: &Path, ids: &[String], all: bool, all_places: 
     let tree = Listing::at(&top, &head).map_err(e1)?;
     let current = if project.is_file() { Some(rel_to(&top, project).map_err(e1)?) } else { None };
     let mut refusals: Vec<String> = vec![];
-    let dirty_of = |paths: &mut dyn Iterator<Item = &str>| -> Vec<String> { paths.filter(|p| wt.is_dirty(p)).map(String::from).collect() };
+    // changed since HEAD: dirty in status, or HEAD's file isn't the index's (a staged rename's
+    // origin is in neither the status records nor the index)
+    let changed = |p: &str| wt.is_dirty(p) || tree.listed_blob(p).is_some_and(|b| wt.listed_blob(p) != Some(b));
+    let dirty_of = |paths: &mut dyn Iterator<Item = &str>| -> Vec<String> { paths.filter(|p| changed(p)).map(String::from).collect() };
     // the declarations, from HEAD, once they are clean
     let mut decl_files: Vec<String> = vec![INPUTS_FILE.to_string()];
     if !all_places {
@@ -1351,7 +1354,7 @@ pub fn stamp(project: &Path, cwd: &Path, ids: &[String], all: bool, all_places: 
         }
         let chosen: Vec<&String> = if all || all_places { builds.keys().collect() } else { builds.keys().filter(|k| ids.contains(k)).collect() };
         let units_path = join_rel(&pl.world_rel, "units.json");
-        if wt.is_dirty(&units_path) {
+        if changed(&units_path) {
             refusals.push(format!("{units_path} has uncommitted changes: commit it first"));
             continue;
         }
@@ -1366,14 +1369,19 @@ pub fn stamp(project: &Path, cwd: &Path, ids: &[String], all: bool, all_places: 
                 refusals.push(format!("unit {id} ({}): {units_path} at HEAD doesn't declare it: gate world add it in your copy and commit first", pl.project_rel));
                 continue;
             }
-            let paths = expand(id, b, &sets, &pl.world_rel, &tree, Some(&top)).map_err(e1)?;
-            // every dirty file the unit reads, at HEAD or only in the worktree, and its own files
+            // every changed file the unit reads, at HEAD or only in the worktree, and its own
+            // files: before expanding HEAD's tree, so an input only the worktree has is named as
+            // uncommitted, not as missing or ignored
             let own = [".rbxm", ".refs.json", ".joints.json"].map(|x| format!("{units_dir}/{id}{x}"));
-            let dirty: Vec<String> = wt.dirty.iter().filter(|p| own.contains(p) || reads(id, b, &sets, &pl.world_rel, p)).cloned().collect();
+            let wanted = |p: &String| own.contains(p) || reads(id, b, &sets, &pl.world_rel, p);
+            let mut dirty: BTreeSet<String> = wt.dirty.iter().filter(|p| wanted(p)).cloned().collect();
+            dirty.extend(tree.paths().filter(|p| wanted(p) && changed(p)).cloned());
+            let dirty: Vec<String> = dirty.into_iter().collect();
             if !dirty.is_empty() {
-                refusals.push(format!("unit {id} ({}) reads files with uncommitted changes (modified, staged, deleted or untracked): {}: commit them (or put them back) first, since a stamp records HEAD's files", pl.project_rel, dirty.join(", ")));
+                refusals.push(format!("unit {id} ({}) reads files with uncommitted changes (modified, staged, moved, deleted or untracked): {}: commit them (or put them back) first, since a stamp records HEAD's files", pl.project_rel, dirty.join(", ")));
                 continue;
             }
+            let paths = expand(id, b, &sets, &pl.world_rel, &tree, Some(&top)).map_err(e1)?;
             let rbxm = format!("{units_dir}/{id}.rbxm");
             if !tree.has(&rbxm) {
                 refusals.push(format!("unit {id} ({}): {rbxm} isn't at HEAD, and a stamp vouches for a unit file that is: build it in your copy, gate world pull {id}, and commit (that writes a real record)", pl.project_rel));
@@ -2207,6 +2215,25 @@ mod tests {
         let r = stamp(&project, &d, &people(), false, false, true).unwrap();
         assert_eq!(r.units[0].replaced, Some("built"));
         assert!(parse_record(&std::fs::read(&rec).unwrap()).unwrap().stamped);
+        // an input glob matching only a file the worktree has: named as uncommitted (exit 2),
+        // not as missing or ignored
+        let text = std::fs::read_to_string(&project).unwrap();
+        std::fs::write(&project, json!({"gate": {"world": "world", "builds": {"people": {"builder": "tools/p.luau"}, "hall": {"builder": "tools/q.luau", "inputs": ["extra/*.luau"]}}}}).to_string()).unwrap();
+        std::fs::write(d.join("world/units/hall.rbxm"), "hall").unwrap();
+        commit_all(&d);
+        std::fs::create_dir_all(d.join("extra")).unwrap();
+        std::fs::write(d.join("extra/x.luau"), "x").unwrap();
+        let (code, e) = stamp(&project, &d, &["hall".to_string()], false, false, true).unwrap_err();
+        assert!(code == 2 && e.contains("extra/x.luau") && e.contains("uncommitted") && !e.contains("ignore"), "{e}");
+        std::fs::remove_file(d.join("extra/x.luau")).unwrap();
+        std::fs::write(&project, &text).unwrap();
+        commit_all(&d);
+        // a staged move of a builder: HEAD's file is gone from the index, so it is changed
+        std::fs::create_dir_all(d.join("moved")).unwrap();
+        crate::land::git(&d, &["mv", "tools/q.luau", "moved/q.luau"]).unwrap();
+        let (code, e) = stamp(&project, &d, &["hall".to_string()], false, false, true).unwrap_err();
+        assert!(code == 2 && e.contains("tools/q.luau"), "{e}");
+        crate::land::git(&d, &["mv", "moved/q.luau", "tools/q.luau"]).unwrap();
         // declaration errors are exit 1, in stale's words
         let (code, e) = stamp(&project, &d, &["nobody".to_string()], false, false, false).unwrap_err();
         assert!(code == 1 && e.contains("nobody isn't a built unit") && e.contains("hall, people"), "{e}");

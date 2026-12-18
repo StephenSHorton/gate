@@ -2047,6 +2047,7 @@ fn land_passes_a_stamped_fresh_unit_and_lists_it() {
     assert_eq!(landed(&repo).as_deref(), Some(main.as_str()));
     assert_eq!((v["built"]["stale"].clone(), v["built"]["stamped"].clone()), (json!([]), json!(["people"])), "{v}");
     assert!(!v["warnings"].to_string().contains("stale or never built"), "fresh: no --code-only warning {v}");
+    assert!(v["warnings"].to_string().contains("1 built unit(s) of this place stand on a record gate world stamp wrote, not on a build (people)"), "{v}");
 }
 
 #[test]

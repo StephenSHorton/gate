@@ -2794,6 +2794,13 @@ fn land(a: &LandArgs) {
     out["built"] = if built.any {
         // units of this place whose record gate world stamp wrote (any state): never rebuilt
         let stamped: Vec<&str> = built.this.as_ref().map(|p| p.units.iter().filter(|u| u.stamped).map(|u| u.id.as_str()).collect()).unwrap_or_default();
+        if !stamped.is_empty() {
+            warnings.push(format!(
+                "{} built unit(s) of this place stand on a record gate world stamp wrote, not on a build ({}): they count as fresh, but nobody rebuilt them; a rebuild in a copy and gate world pull <unit> replaces each stamp",
+                stamped.len(),
+                stamped.join(", ")
+            ));
+        }
         let mut b = json!({"stale": stale_here.iter().map(|u| u.json()).collect::<Vec<_>>(), "allowedStale": a.allow_stale, "otherPlaces": other_places, "stamped": stamped});
         if let Some((_, err)) = &this_error {
             b["error"] = json!(err);

@@ -8904,6 +8904,7 @@ fn land_of_a_stamped_unit_lands_it_and_lists_it() {
     let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
     assert_eq!((code, v["state"].as_str(), world_units(&v)[0]["state"].as_str()), (0, Some("done"), Some("inserted")), "{v}");
     assert_eq!((v["built"]["stale"].clone(), v["built"]["stamped"].clone()), (json!([]), json!(["shelf"])), "{v}");
+    assert!(v["warnings"].to_string().contains("stand on a record gate world stamp wrote, not on a build (shelf)"), "{v}");
 }
 
 #[test]
