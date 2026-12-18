@@ -123,8 +123,18 @@ pub(crate) fn with_hold(body: &Value) -> Value {
     let mut b = body.clone();
     if b.get("place").is_none() && b.get("copy").and_then(Value::as_str).is_some() {
         b["hold"] = json!(hold_token());
+        b["requester"] = json!(crate::requester::Requester::from_env(std::env::current_dir().ok().as_deref()));
     }
     b
+}
+
+/// Set when serve refused a world job because the copy plays (`playing`): the command exits 2
+/// (refused, nothing applied).
+static PLAY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a world job of this run was refused because its copy plays.
+pub fn play_refused() -> bool {
+    PLAY_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Ends this run's hold on every copy its jobs went into, so `gate test --copy` may start
@@ -172,6 +182,9 @@ fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
                 "the gate serve on 127.0.0.1:{port} is older than this gate and {}: stop it and start gate serve again with this gate (then gate plugin install, and restart Studio)",
                 super::NO_TERRAIN_LAND
             )));
+        }
+        if v["playing"] == true {
+            PLAY_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if code == 409 && v["retry"] == true && busy.again(&v, BUSY_WAIT) {
             if backoff == Duration::from_millis(250) {

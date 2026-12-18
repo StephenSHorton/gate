@@ -26,6 +26,7 @@ pub mod place;
 pub mod project;
 pub mod props;
 pub mod queue;
+pub mod touch;
 pub mod rbxl;
 pub mod record;
 pub mod recovery;

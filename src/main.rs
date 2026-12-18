@@ -343,6 +343,21 @@ enum Cmd {
         #[command(subcommand)]
         cmd: StudioCmd,
     },
+    /// Tell gate serve a copy is in use, so it isn't stopped as idle while others wait. Prints
+    /// nothing and always exits 0. `--hook` reads a Claude Code hook's input from stdin (the
+    /// hook is documented in docs/agents.md; gate never installs it).
+    Touch {
+        /// The copy (default: found by serve from the studio id, names or this folder).
+        copy: Option<String>,
+        /// Studio MCP's id of the Studio.
+        #[arg(long)]
+        studio_id: Option<String>,
+        /// Read Claude Code's hook input (JSON) from stdin.
+        #[arg(long)]
+        hook: bool,
+        #[arg(long, default_value_t = gate::DEFAULT_PORT)]
+        port: u16,
+    },
     /// View a model or place file (.rbxm, .rbxmx, .rbxl, .rbxlx) in gate-view, read-only: a
     /// window (returns at once unless --wait), or headless for agents (--shot, --shots, --info).
     /// --register makes double-click open models in it. Every flag goes to gate-view unchanged:
@@ -985,6 +1000,8 @@ fn main() {
     }
     let cli = match Cli::try_parse() {
         Ok(c) => c,
+        // gate touch never fails, not even on flags it doesn't know (a hook from a newer gate)
+        Err(e) if std::env::args().nth(1).as_deref() == Some("touch") && !matches!(e.kind(), clap::error::ErrorKind::DisplayHelp) => std::process::exit(0),
         Err(e) if json_mode && !matches!(e.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion) => {
             let msg = e.to_string();
             let first = msg.lines().next().unwrap_or("").trim_start_matches("error: ").to_string();
@@ -998,6 +1015,10 @@ fn main() {
         sweep_dead_studios();
     }
     match cli.cmd {
+        Cmd::Touch { copy, studio_id, hook, port } => {
+            gate::touch::run(copy.as_deref(), studio_id.as_deref(), hook, port);
+            std::process::exit(0)
+        }
         Cmd::Serve { cmd: Some(ServeCmd::Add { project, place, json, port }), .. } => serve_add(&project, &place, json, port),
         Cmd::Serve { cmd: Some(ServeCmd::Remove { project, json, port }), .. } => serve_remove(&project, json, port),
         Cmd::Serve { cmd: Some(ServeCmd::Stop { handover, json, port }), .. } => serve_stop(handover, json, port),
@@ -1288,6 +1309,14 @@ fn world(cmd: WorldCmd) {
     };
     // the copy is free for gate test --copy again (its jobs kept it between them)
     cli::release_holds();
+    // a job refused because the copy plays: refused, nothing applied (exit 2)
+    let mut out = out;
+    if out.code == 1 && cli::play_refused() {
+        out.code = 2;
+        if out.v.get("exitCode").is_some() {
+            out.v["exitCode"] = json!(2);
+        }
+    }
     if json_mode {
         println!("{}", out.v);
     } else if out.code == 0 {
@@ -2029,7 +2058,7 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
         finish_err(json_mode, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", project.display()))
     });
     // `gate`: the serve checks it against the place's GateMinGate too.
-    let mut body = json!({"project": project.to_string_lossy(), "adopt": adopt, "force": force, "dryRun": dry_run, "gate": env!("CARGO_PKG_VERSION")});
+    let mut body = json!({"project": project.to_string_lossy(), "adopt": adopt, "force": force, "dryRun": dry_run, "gate": env!("CARGO_PKG_VERSION"), "requester": requester()});
     if let Some(p) = place {
         body["place"] = json!(p);
     }
@@ -2073,7 +2102,8 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
                 format!("{msg} (gate waited {} s and gave up; nothing was pushed). Push again; `gate copy list` or `gate status` shows whether the Studio is up and busy", started.elapsed().as_secs()),
             );
         }
-        finish_err(json_mode, 1, msg);
+        // the play guard: refused, nothing applied
+        finish_err(json_mode, if v["playing"] == true { 2 } else { 1 }, msg);
     };
     let unreadable = |what: &str| -> ! {
         finish_err(
@@ -3330,6 +3360,12 @@ fn conflicts_text(x: &Value) -> String {
 }
 
 /// A tiny HTTP/1.1 client for 127.0.0.1, so the CLI needs no client crate.
+/// Who this CLI is, for serve (`requester`: worktree, session, agent, card; design
+/// shared-studios.md part 1).
+fn requester() -> Value {
+    json!(gate::requester::Requester::from_env(std::env::current_dir().ok().as_deref()))
+}
+
 fn http(port: u16, method: &str, path: &str, body: Option<Value>) -> std::io::Result<(u16, Value)> {
     // a studio down can wait 15 s for Studio to sign in, then up to 10 s for the kill
     let body = body.map(|b| b.to_string()).unwrap_or_default();
@@ -3684,7 +3720,7 @@ fn recovery_line(to: &str) -> String {
 fn copy_rm(id: &str, json_mode: bool, port: u16) {
     // A Studio gate started holds the file: stop it through serve first. No serve means none runs.
     let (mut stopped, mut recovery) = (false, None);
-    match http(port, "POST", "/gate/studio/down", Some(json!({"id": id}))) {
+    match http(port, "POST", "/gate/studio/down", Some(json!({"id": id, "requester": requester()}))) {
         Ok((200, v)) => {
             stopped = v["stopped"] == true;
             recovery = v["recoveryMoved"].as_str().map(String::from);
@@ -3765,7 +3801,7 @@ fn copy_refresh(id: &str, paths: &[String], force: bool, json_mode: bool, port: 
     let (ep, cred) = credential(json_mode);
     let base = base_for(&copies, &ep, &cred, place, None).unwrap_or_else(|e| finish_err(json_mode, e.exit_code(), e));
     let ver = |v: &Value| v.as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
-    let body = json!({"id": id, "sha256": base.sha256, "version": base.version, "saved": base.saved});
+    let body = json!({"id": id, "sha256": base.sha256, "version": base.version, "saved": base.saved, "requester": requester()});
     // A held Studio is stopped (up to about 10 s) and the place, tens of MB, written: more time
     // than other calls get.
     let sent = gate::http1::request(port, "POST", "/gate/copy/refresh", body.to_string().as_bytes(), gate::patience(Duration::from_secs(180)))
@@ -3894,6 +3930,8 @@ fn start_studios(port: u16) -> (Result<Arc<gate::studios::Studios>, String>, Opt
         }
     };
     let st = gate::studios::Studios::new(copies, cfg);
+    // The queue's and reclaim's facts, one JSON line each (design shared-studios.md part 6).
+    st.events.log_to(&st.copies.home);
     // First the Studios a `gate serve stop --handover` left: held, they aren't reset or swept.
     for a in st.adopt_handover() {
         match (a["adopted"] == true, a["id"].as_str()) {
@@ -3986,12 +4024,17 @@ fn studio_up(id: &str, sound: bool, force: bool, wait: bool, wait_for: Duration,
     let started = Instant::now();
     // what it last said it waits for, and when
     let mut said: Option<(String, Instant)> = None;
+    let mut said_line = String::new();
     let mut v = loop {
-        let mut body = json!({"id": id});
-        for (k, on) in [("sound", sound), ("force", force)] {
+        let mut body = json!({"id": id, "requester": requester()});
+        for (k, on) in [("sound", sound), ("force", force), ("wait", wait)] {
             if on {
                 body[k] = json!(true);
             }
+        }
+        if wait {
+            // serve holds the request no longer than this (it waits in its queue meanwhile)
+            body["holdMs"] = json!(wait_for.saturating_sub(started.elapsed()).as_millis() as u64);
         }
         match http(port, "POST", "/gate/studio/up", Some(body)) {
             Ok((200, v)) => break v,
@@ -4004,7 +4047,20 @@ fn studio_up(id: &str, sound: bool, force: bool, wait: bool, wait_for: Duration,
                     eprintln!("waiting for {what}: {}", v["error"].as_str().unwrap_or("no slot"));
                     said = Some((what, Instant::now()));
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                // serve's queue (this gate's serve): its place, whenever it or the line ahead changes
+                let q = &v["queue"];
+                if q.is_object() {
+                    let line = queue_line(q);
+                    if !q["ahead"].as_array().is_none_or(Vec::is_empty) && line != said_line {
+                        eprintln!("{line}");
+                    }
+                    said_line = line;
+                }
+                // serve held the request while it waited: ask again at once (an older serve
+                // answers at once, so the CLI waits 2 s between tries as before)
+                if !q.is_object() || q["position"].is_null() {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
             }
             Ok((code, v)) if old_serve(code, &v) => finish_err(json_mode, 1, OLD_SERVE),
             Ok((code, v)) => finish_err(json_mode, 1, v.get("error").and_then(Value::as_str).map(String::from).unwrap_or(format!("gate serve answered {code}"))),
@@ -4033,6 +4089,24 @@ fn studio_up(id: &str, sound: bool, force: bool, wait: bool, wait_for: Duration,
     }
 }
 
+/// A waiter's place in serve's queue as one line: `waiting in line: 2 of 3, for a slot (since
+/// 10:01:03); ahead: copy gym (card horton#1412)`.
+fn queue_line(q: &Value) -> String {
+    let what = match q["waitingFor"].as_str().unwrap_or("?") {
+        "slot" => "a slot".to_string(),
+        w => w.to_string(),
+    };
+    let since = q["since"].as_str().and_then(|s| s.split('T').nth(1)).map(|t| t.trim_end_matches('Z').to_string()).unwrap_or_default();
+    let ahead: Vec<String> = q["ahead"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| format!("{} {} ({})", a["kind"].as_str().unwrap_or("?"), a["id"].as_str().unwrap_or("?"), a["label"].as_str().unwrap_or("?")))
+        .collect();
+    let ahead = if ahead.is_empty() { String::new() } else { format!("; ahead: {}", ahead.join(", ")) };
+    format!("waiting in line: {} of {}, for {what} (since {since} UTC){ahead}", q["position"], q["of"])
+}
+
 /// A copy's sound as one line of text, from its `sound` and `soundNote`.
 fn sound_line(c: &Value) -> Option<String> {
     let note = c["soundNote"].as_str();
@@ -4046,7 +4120,7 @@ fn sound_line(c: &Value) -> Option<String> {
 }
 
 fn studio_down(id: &str, json_mode: bool, port: u16) {
-    match http(port, "POST", "/gate/studio/down", Some(json!({"id": id}))) {
+    match http(port, "POST", "/gate/studio/down", Some(json!({"id": id, "requester": requester()}))) {
         Ok((200, mut v)) => {
             if json_mode {
                 v["exitCode"] = json!(0);
@@ -4231,6 +4305,7 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
         "wait": wait,
         "sound": sound,
         "force": force,
+        "requester": requester(),
     });
     // its own route: a serve that doesn't know it must not start a one-shot run instead
     let route = match &copy {

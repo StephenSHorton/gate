@@ -152,7 +152,7 @@ fn read_copy(c: &CopyArgs) -> Result<(PathBuf, Vec<String>), String> {
             }
         })?,
     };
-    let body = serde_json::json!({"copy": copy, "path": c.path, "gate": env!("CARGO_PKG_VERSION")});
+    let body = serde_json::json!({"copy": copy, "path": c.path, "gate": env!("CARGO_PKG_VERSION"), "requester": crate::requester::Requester::from_env(std::env::current_dir().ok().as_deref())});
     let mut busy = crate::BusyWait::new();
     let mut backoff = Duration::from_millis(250);
     let queued = loop {

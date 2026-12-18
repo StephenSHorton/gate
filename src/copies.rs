@@ -159,6 +159,22 @@ pub fn studio_name(id: &str) -> String {
 }
 
 /// A path as people read it (no `\\?\` prefix).
+/// The copy id in a text holding a copy's file name `gate-<id>.rbxl` (Studio MCP lists a copy's
+/// Studio by it), or None. The id is what `gate copy new` allows: letters, digits, `-` and `_`.
+pub fn copy_of_name(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("gate-").map(|i| i + from) {
+        let rest = &text[i + 5..];
+        let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+        if !id.is_empty() && rest[id.len()..].to_ascii_lowercase().starts_with(".rbxl") && (i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric()) {
+            return Some(id);
+        }
+        from = i + 5;
+    }
+    None
+}
+
 pub fn display_path(p: &Path) -> String {
     p.to_string_lossy().trim_start_matches(r"\\?\").to_string()
 }

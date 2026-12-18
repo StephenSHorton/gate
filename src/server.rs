@@ -706,6 +706,9 @@ pub struct Job {
     pub files: Option<Box<WorldWork>>,
     /// How many models serve read in Studio to plan this push (`modelReads`).
     pub model_reads: usize,
+    /// Who asked for it (the CLI's `requester`; None from the plugin, serve itself or an older
+    /// CLI). Reports show its label as `by`.
+    pub by: Option<crate::requester::Requester>,
 }
 
 /// "push" or what else a job is, for the event log.
@@ -886,6 +889,7 @@ impl Job {
             late: false,
             queued_at: SystemTime::now(),
             finished_at: None,
+            by: None,
             files: None,
             model_reads: 0,
         }
@@ -902,6 +906,14 @@ impl Job {
     }
 
     fn report(&self) -> Value {
+        let mut v = self.report_body();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("by".into(), json!(self.by.as_ref().map(crate::requester::Requester::label)));
+        }
+        v
+    }
+
+    fn report_body(&self) -> Value {
         let mut failed = vec![];
         let mut applied = 0;
         let mut existed = 0;
@@ -1139,6 +1151,8 @@ struct PushRequest {
     gate: Option<String>,
     /// Set by `gate land` only: Layer 3 provenance (protocol 9).
     land: Option<LandPush>,
+    /// Who asked (`requester`).
+    by: Option<crate::requester::Requester>,
 }
 
 /// `land` of a push request: who lands what, and how the provenance check runs.
@@ -1195,6 +1209,8 @@ struct Route {
 
 /// What planning needs from the Gate, taken under the lock so planning can run without it.
 struct PushSnapshot {
+    /// Who asked for the push (set by `push_planned` from the request).
+    by: Option<crate::requester::Requester>,
     share: bool,
     session: String,
     target: Target,
@@ -1246,6 +1262,7 @@ fn push_request(body: &[u8]) -> Result<PushRequest, (u16, Value)> {
         copy: v.get("copy").and_then(Value::as_str).filter(|c| !c.is_empty()).map(String::from),
         gate: v.get("gate").and_then(Value::as_str).map(String::from),
         land: land_push(v.get("land"))?,
+        by: crate::requester::Requester::of(&v),
     })
 }
 
@@ -1672,10 +1689,11 @@ fn push_planned(gate: &Mutex<Gate>, body: &[u8]) -> (u16, Value) {
         Ok(t) => t,
         Err(e) => return e,
     };
-    let snap = match gate.lock().unwrap().push_snapshot(&target.target, req.dry_run, req.gate.as_deref()) {
+    let mut snap = match gate.lock().unwrap().push_snapshot(&target.target, req.dry_run, req.gate.as_deref()) {
         Ok(s) => s,
         Err(e) => return e,
     };
+    snap.by = req.by.clone();
     let loaded = match load_push(&snap, &target, req.land.as_ref()) {
         Ok(l) => l,
         Err(e) => return e,
@@ -1748,6 +1766,9 @@ pub struct Gate {
     /// Copies a `gate copy refresh` is restarting: no job may start in them until it ends
     /// ([`Gate::begin_refresh`]).
     refreshing: BTreeSet<String>,
+    /// Copies a reclaim round is stopping (`GateReclaim`): no job may start in them until the
+    /// round's mark comes off.
+    reclaiming: BTreeSet<String>,
     /// Finished jobs by id, the last `HISTORY` of them.
     history: BTreeMap<u64, Job>,
     next_job: u64,
@@ -2022,6 +2043,7 @@ impl Gate {
             },
             jobs: BTreeMap::new(),
             refreshing: BTreeSet::new(),
+            reclaiming: BTreeSet::new(),
             history: BTreeMap::new(),
             next_job: 0,
             landed: BTreeMap::new(),
@@ -2598,8 +2620,13 @@ impl Gate {
 
     /// A push or an edit in a copy: not idle.
     fn touched(&self, target: &Target, what: &'static str) {
+        self.touched_by(target, what, None);
+    }
+
+    /// [`Gate::touched`] noting who asked.
+    fn touched_by(&self, target: &Target, what: &'static str, by: Option<&crate::requester::Requester>) {
         if let (Some(id), Some(st)) = (target.copy(), &self.studios) {
-            st.touch(id, what);
+            st.touch_by(id, what, by.map(crate::requester::Requester::label));
         }
     }
 
@@ -3179,7 +3206,7 @@ impl Gate {
 
     fn push_snapshot(&self, target: &Target, dry_run: bool, client_gate: Option<&str>) -> Result<PushSnapshot, (u16, Value)> {
         if !dry_run {
-            if let Some(r) = self.refreshing(target) {
+            if let Some(r) = self.copy_closed(target) {
                 return Err(r);
             }
             // a models read in the slot lets the push plan: `queue_model_read` waits on the same
@@ -3203,6 +3230,7 @@ impl Gate {
             }
         }
         Ok(PushSnapshot {
+            by: None,
             share: self.share_bases,
             session: s.id.clone(),
             target: target.clone(),
@@ -3224,14 +3252,14 @@ impl Gate {
         if let Some(j) = self.jobs.get(&target) {
             return retry(format!("push {} to {target} is still being applied", j.id));
         }
-        if let Some(r) = self.refreshing(&target) {
+        if let Some(r) = self.copy_closed(&target) {
             return r;
         }
         if self.landed.get(&target).copied().unwrap_or(0) != snap.landed {
             return retry("another push to this place landed while this one was planned; push again");
         }
         *self.landed.entry(target.clone()).or_default() += 1;
-        self.touched(&target, "push");
+        self.touched_by(&target, "push", snap.by.as_ref());
         self.next_job += 1;
         let state = if plan.ops.is_empty() { JobState::Done } else { JobState::Queued };
         let files = (!plan.files.is_empty()).then(|| {
@@ -3273,16 +3301,21 @@ impl Gate {
             model_reads,
             queued_at: SystemTime::now(),
             finished_at: None,
+            by: snap.by.clone(),
         };
         let report = job.report();
+        let who = match (&target, &job.by) {
+            (Target::Copy(_), Some(b)) => format!(" for {}", b.label()),
+            _ => String::new(),
+        };
         let from = job.project.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         let parent = job.project.parent().and_then(Path::file_name).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         let refused = if job.refused.is_empty() { String::new() } else { format!(", {} refused", job.refused.len()) };
         if job.state == JobState::Done {
-            self.events().info(format!("push {} to {target} from {parent}/{from}: nothing to change{refused}", job.id));
+            self.events().info(format!("push {} to {target}{who} from {parent}/{from}: nothing to change{refused}", job.id));
             self.archive(job);
         } else {
-            self.events().info(format!("push {} to {target} from {parent}/{from}: {} ops queued{refused}", job.id, job.ops.len()));
+            self.events().info(format!("push {} to {target}{who} from {parent}/{from}: {} ops queued{refused}", job.id, job.ops.len()));
             self.jobs.insert(target, job);
         }
         (200, report)
@@ -3360,6 +3393,7 @@ impl Gate {
             model_reads: 0,
             queued_at: SystemTime::now(),
             finished_at: None,
+            by: None,
         };
         let report = job.report();
         self.jobs.insert(target, job);
@@ -3510,7 +3544,7 @@ impl Gate {
         if !s.initial_done {
             return retry(format!("{target}'s Studio is still uploading its scripts"));
         }
-        if let Some(r) = self.refreshing(&target) {
+        if let Some(r) = self.copy_closed(&target) {
             return r;
         }
         // GateMinGate: a gate the place keeps out writes nothing into it.
@@ -3550,7 +3584,8 @@ impl Gate {
                 }
             }
         }
-        self.touched(&target, "push");
+        let by = crate::requester::Requester::of(&v);
+        self.touched_by(&target, "world", by.as_ref());
         self.next_job += 1;
         let job = Job {
             id: self.next_job,
@@ -3600,6 +3635,7 @@ impl Gate {
             model_reads: 0,
             queued_at: SystemTime::now(),
             finished_at: None,
+            by: by.clone(),
         };
         let mut report = job.report();
         // the CLI of copy refresh --paths checks this serve took `refresh` (an older one ignores it)
@@ -3651,13 +3687,14 @@ impl Gate {
         if !s.initial_done {
             return retry(format!("{target}'s Studio is still uploading its scripts"));
         }
-        if let Some(r) = self.refreshing(&target) {
+        if let Some(r) = self.copy_closed(&target) {
             return r;
         }
         if let Some(j) = self.jobs.get(&target) {
             return retry(format!("job {} to {target} is still being applied", j.id));
         }
-        self.touched(&target, "push");
+        let by = crate::requester::Requester::of(&v);
+        self.touched_by(&target, "world", by.as_ref());
         self.next_job += 1;
         let job = Job {
             id: self.next_job,
@@ -3694,6 +3731,7 @@ impl Gate {
             model_reads: 0,
             queued_at: SystemTime::now(),
             finished_at: None,
+            by: by.clone(),
         };
         let report = job.report();
         self.jobs.insert(target, job);
@@ -3785,6 +3823,7 @@ impl Gate {
             model_reads: 0,
             queued_at: SystemTime::now(),
             finished_at: None,
+            by: None,
         };
         let report = job.report();
         self.jobs.insert(target, job);
@@ -3809,7 +3848,7 @@ impl Gate {
         if self.sessions.get(&target).is_none_or(|s| s.id != snap.session || !s.live()) {
             return Err(retry("Studio reconnected while gate planned the push; push again"));
         }
-        if let Some(r) = self.refreshing(&target) {
+        if let Some(r) = self.copy_closed(&target) {
             return Err(r);
         }
         let units: Vec<Value> = paths.iter().enumerate().map(|(k, p)| json!({"id": format!("m{k}"), "modelPath": p})).collect();
@@ -3861,6 +3900,7 @@ impl Gate {
             model_reads: 0,
             queued_at: SystemTime::now(),
             finished_at: None,
+            by: None,
         };
         let id = job.id;
         self.jobs.insert(target, job);
@@ -3974,6 +4014,20 @@ impl Gate {
             let what = session_noun(s);
             self.events().info(format!("{what} back"));
         }
+        // The play guard at the hand-out: a push or world job queued before the copy started
+        // playing is given up unsent (design shared-studios.md part 5).
+        if let (Some(id), Some(st)) = (target.copy(), &self.studios) {
+            let queued = self.jobs.get(&target).is_some_and(|j| j.state == JobState::Queued && j.regen.is_none() && j.record.is_empty());
+            if let Some(why) = queued.then(|| st.in_use(id)).flatten() {
+                let mut j = self.jobs.remove(&target).unwrap();
+                let noun = job_noun(&j);
+                j.give_up(&format!("copy {id} started playing ({why}) before the {noun} was sent: nothing was applied; run it again once the play ends"));
+                let label = crate::requester::label_of(j.by.as_ref());
+                self.events().record("warn", "playRefuse", format!("refused {noun} {} into copy {id} for {label}: it is playing", j.id), json!({"id": id, "job": j.id, "requester": j.by.as_ref().map(crate::requester::Requester::json), "why": why}), None);
+                self.archive(j);
+                return (200, json!({"job": null}));
+            }
+        }
         match self.jobs.get_mut(&target).filter(|j| j.state == JobState::Queued) {
             Some(j) => {
                 j.state = JobState::Sent;
@@ -4049,7 +4103,7 @@ impl Gate {
         if !s.initial_done {
             return Err(retry(format!("copy {id}'s Studio is still uploading its scripts")));
         }
-        if let Some(r) = self.refreshing(&target) {
+        if let Some(r) = self.copy_closed(&target) {
             return Err(r);
         }
         if let Some(j) = self.jobs.get(&target) {
@@ -4086,6 +4140,9 @@ impl Gate {
         if let Some(why) = self.copy_job(id) {
             return Err(why);
         }
+        if self.reclaiming.contains(id) {
+            return Err(format!("copy {id} is being stopped (reclaimed: idle while others waited). gate studio up {id} --wait starts it again"));
+        }
         if !self.refreshing.insert(id.to_string()) {
             return Err(format!("copy {id} is in use: another gate copy refresh of it is running. Run gate copy refresh {id} again once it is done"));
         }
@@ -4102,16 +4159,33 @@ impl Gate {
         self.refreshing.remove(id);
     }
 
-    /// The refusal of a push or world job into `target` while `gate copy refresh` restarts it or
-    /// `gate test --copy` runs in it (`retry`: the CLI and the first push on connect try again).
-    fn refreshing(&self, target: &Target) -> Option<(u16, Value)> {
+    /// The refusal of a push or world job into `target`, in this order: `gate test --copy` runs
+    /// in it (first: the run puts the copy in run mode, which its plugin reports as playing, and
+    /// the agent must be told to wait for its run, not to stop a play), `gate copy refresh`
+    /// restarts it, a reclaim stops it (all `retry`: the CLI and the first push on connect try
+    /// again), or it plays (design shared-studios.md part 5: 409 `playing`, no `retry`; the CLI
+    /// exits 2). Lock order Gate -> Studios.
+    pub fn copy_closed(&self, target: &Target) -> Option<(u16, Value)> {
         let id = target.copy()?;
         if let Some(run) = self.copy_tests.get(id) {
             return Some(retry(format!("gate test --copy ({run}) is running in copy {id}")));
         }
-        self.refreshing
-            .contains(id)
-            .then(|| retry(format!("copy {id} is being refreshed (gate copy refresh restarts its Studio); push again once it is back up")))
+        if self.refreshing.contains(id) {
+            return Some(retry(format!("copy {id} is being refreshed (gate copy refresh restarts its Studio); push again once it is back up")));
+        }
+        if self.reclaiming.contains(id) {
+            return Some(retry(format!("copy {id} is being stopped (reclaimed: idle while others waited). gate studio up {id} --wait starts it again")));
+        }
+        let why = self.studios.as_ref().and_then(|st| st.in_use(id))?;
+        Some((
+            409,
+            json!({"error": format!("copy {id} is playing ({why}): gate doesn't push or run world jobs into a copy while it plays. Stop the play (start_stop_play, or EndTest), then run it again"), "playing": true}),
+        ))
+    }
+
+    /// Copies a reclaim round is stopping ([`crate::studios::ReclaimGate`]).
+    pub fn reclaiming(&self) -> &BTreeSet<String> {
+        &self.reclaiming
     }
 
     /// Ends copy `id`'s session (its Studio was stopped, or a new one is starting), so the next
@@ -4255,6 +4329,7 @@ impl Gate {
             }
             v["copies"] = copies;
             v["budget"] = list.get("budget").cloned().unwrap_or(Value::Null);
+            v["queue"] = list.get("queue").cloned().unwrap_or(json!([]));
             v["audible"] = list.get("audible").cloned().unwrap_or(json!([]));
             if let Some(out) = list.get("signedOut") {
                 v["signedOut"] = out.clone();
@@ -4377,6 +4452,37 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 /// How long the first push into a copy keeps retrying a busy target.
 const FIRST_PUSH_PATIENCE: Duration = Duration::from_secs(120);
 
+/// Serve's [`crate::studios::ReclaimGate`]: the Gate side of a reclaim round. `claim` drops the
+/// copies with gate work in them (a job queued or sent, a `gate test --copy` run, a `gate world`
+/// hold, a refresh, a reclaim already) and marks the chosen ones in `Gate.reclaiming`, check and
+/// mark in one hold (as `begin_refresh` does); from then on every job into them is refused with
+/// `retry` ([`Gate::copy_closed`]). Never called under the Studios lock.
+pub struct GateReclaim(pub Arc<Mutex<Gate>>);
+
+impl crate::studios::ReclaimGate for GateReclaim {
+    fn claim(&self, candidates: &[String], pick: &mut dyn FnMut(&[String]) -> Vec<String>) -> Vec<String> {
+        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let free: Vec<String> = candidates
+            .iter()
+            .filter(|id| g.copy_job(id).is_none() && g.world_command(id).is_none() && !g.refreshing.contains(*id) && !g.reclaiming.contains(*id))
+            .cloned()
+            .collect();
+        let chosen = pick(&free);
+        g.reclaiming.extend(chosen.iter().cloned());
+        chosen
+    }
+
+    fn release(&self, ids: &[String], stopped: &[String]) {
+        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        for id in stopped {
+            g.end_copy_session(id);
+        }
+        for id in ids {
+            g.reclaiming.remove(id);
+        }
+    }
+}
+
 /// A `gate copy refresh` in flight ([`Gate::begin_refresh`]): dropped, even by a panicking
 /// handler, it ends the refresh ([`Gate::end_refresh`]) so the copy never stays closed to jobs.
 struct RefreshMark<'a> {
@@ -4452,6 +4558,7 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
     // The copy watchdog: its own thread, so a slow process query never stalls the plugins.
     let watchdog = studios.clone().map(|st| {
         let stop = stop.clone();
+        let reclaim: Arc<dyn crate::studios::ReclaimGate> = Arc::new(GateReclaim(gate.clone()));
         std::thread::spawn(move || {
             let mut last = Instant::now();
             while !stop.load(Ordering::Relaxed) {
@@ -4459,6 +4566,8 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
                 if st.pass_due(last) {
                     last = Instant::now();
                     st.tick();
+                    // its stops run on a thread of their own: never a sleep on this one
+                    let _ = st.reclaim_round(reclaim.clone());
                 }
             }
         })
