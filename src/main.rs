@@ -219,12 +219,18 @@ enum Cmd {
         /// with the person's yes. Repeat it or separate with commas.
         #[arg(long, value_delimiter = ',', value_name = "UNIT")]
         allow_stale: Vec<String>,
-        /// Take over the service property keys main names that gate never set in this place
-        /// (`$properties` on a service node, Lighting.ClockTime): main's value replaces whatever
-        /// the place holds. Without it such a key is left alone and listed as not delivered. Only with the person's yes,
-        /// after checking the place's value.
-        #[arg(long)]
-        take_service_values: bool,
+        /// Take over the property keys main names that gate never set in this place, on
+        /// instances that already exist: a service (Lighting.ClockTime), Workspace.Terrain (the
+        /// water) and instances the place template made (Lighting.Atmosphere, Lighting.Sky):
+        /// main's value replaces whatever the place holds. Never scripts, models, tables, a
+        /// .txt file's text or attributes (those keep --adopt). Without it a service or Terrain
+        /// key is left alone and listed under skipped, and another instance's key fails if Studio
+        /// holds neither main's value nor the class default. A key gate already set keeps the
+        /// per-key rule. Only with the person's yes, after checking the place's value. Needs a
+        /// serve from this gate. Was --take-service-values (services only); that name still works
+        /// and now means all of this.
+        #[arg(long, alias = "take-service-values")]
+        take_values: bool,
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -1281,9 +1287,9 @@ fn main() {
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
-        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, allow_stale, take_service_values, json, port } => {
+        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, allow_stale, take_values, json, port } => {
             let project = project_or_default(project, json);
-            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, allow_stale, take_service_values, json, port })
+            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, allow_stale, take_values, json, port })
         }
         Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, sound, force, tier, workers, file_timeout, then_studio, strict, json, port } => {
             let timeout = Duration::from_secs(timeout.max(1));
@@ -2335,7 +2341,7 @@ struct LandArgs {
     code_only: bool,
     /// `--allow-stale`: built units of this place that land although stale or never built.
     allow_stale: Vec<String>,
-    take_service_values: bool,
+    take_values: bool,
     json: bool,
     port: u16,
 }
@@ -2656,6 +2662,15 @@ fn land(a: &LandArgs) {
         "repoId": repo_id, "repoIdFrom": repo_id_from, "record": null, "minGate": null, "regenerated": null, "refPush": null,
     });
     let mut warnings: Vec<String> = vec![];
+
+    // 0. --take-values means more than it did under the same wire field: an older serve would
+    // take only services' keys and fail the rest with no word why, after the code applied
+    if a.take_values {
+        let (_, hello) = http(a.port, "GET", "/gate/hello", None).unwrap_or_else(|e| finish_err(jm, 1, no_serve(a.port, e)));
+        if !serve_takes_values(&hello) {
+            finish_err(jm, 1, format!("{}; nothing was landed", old_serve_for("gate land --take-values (it would take over only services' values)")));
+        }
+    }
 
     // 1. Read the place's record, taking the lease in the same step (a dry run only reads).
     let read = json!({"op": "landRead", "names": [&landed_name, &lease_name, record::MIN_GATE_ATTR]});
@@ -3162,7 +3177,7 @@ fn land(a: &LandArgs) {
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
-        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts, "takeServiceValues": a.take_service_values});
+        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts, "takeServiceValues": a.take_values});
         let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
         // the push's own warnings (a model written but not fingerprinted) join the land's
@@ -3607,6 +3622,15 @@ fn push_text(r: &Value, took: Duration) -> String {
     let skipped: Vec<&str> = r["skipped"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !skipped.is_empty() {
         out += &format!("  not delivered: {}\n", skipped.join(", "));
+    }
+    let dry = r["dryRun"] == true;
+    // a props op that wasn't applied took nothing over (its keys are under not applied)
+    let failed: Vec<&str> = r["failed"].as_array().into_iter().flatten().filter_map(|x| x["path"].as_str()).collect();
+    for t in r["taken"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if failed.contains(&t.split(" ($properties").next().unwrap_or(t)) {
+            continue;
+        }
+        out += &format!("  {} {t}\n", if dry { "would take over" } else { "took over" });
     }
     if !refused.is_empty() {
         out += "  Refused scripts keep Studio's text, refused instances Studio's values. Take Studio's edit into the project (see the mirror, branch studio/<placeId>), build and push again; --force overwrites Studio and needs the person's yes.\n";
@@ -4433,6 +4457,12 @@ fn old_serve_for(what: &str) -> String {
     format!("the running gate serve is older than {what}. Restart it once with this gate (its copy Studios die with that restart; later upgrades can hand them over: gate serve stop --handover)")
 }
 
+/// Whether the serve that said `hello` takes over template instances' values under
+/// `takeServiceValues` (hello's `features` has `takeValues`); an older one takes only services'.
+fn serve_takes_values(hello: &Value) -> bool {
+    hello["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "takeValues"))
+}
+
 /// A project path as serve should read it: absolute (serve's folder may be another).
 fn abs_path(p: &Path) -> PathBuf {
     gate::server::canonical(p).unwrap_or_else(|_| gate::server::lexical_abs(p, &std::env::current_dir().unwrap_or_default()))
@@ -5147,6 +5177,15 @@ fn test_text(r: &Value, code: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `gate land --take-values` lands only through a serve whose hello says `takeValues`: an
+    /// older one (no `features`, or without it) takes only services' values.
+    #[test]
+    fn take_values_needs_a_serve_that_says_so() {
+        assert!(serve_takes_values(&json!({"gate": "1.10.0", "protocol": 12, "places": [], "features": gate::server::SERVE_FEATURES})));
+        assert!(!serve_takes_values(&json!({"gate": "1.9.0", "protocol": 12, "places": []})));
+        assert!(!serve_takes_values(&json!({"features": []})));
+    }
 
     /// Who can be heard is said above the copies, from what an older serve sends too.
     #[test]

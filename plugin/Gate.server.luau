@@ -13,7 +13,8 @@
 -- which of those Studio now holds differently, so gate serve keeps or refuses a person's edit.
 -- Owned service values (feature "serviceProps", no protocol bump): the same props op on a
 -- service itself (Lighting.ClockTime from the project's $properties); a service carrying
--- GateProps is reported in the post's own `services` list, never as a folder.
+-- GateProps is reported in the post's own `services` list, never as a folder. Workspace.Terrain
+-- gets the same treatment from serve (a key with no base comes as `any` or not at all).
 --
 -- On by default: it connects whenever a gate serve is running, and stays quiet when none is.
 -- In the real place the Gate toolbar button (Plugins tab) opens the Gate panel, whose switch
@@ -721,10 +722,25 @@ local function writeKey(i: Instance, key: string, value: any)
 	end
 end
 
--- Whether `cur` is what the tagged `tv` describes; anything that can't be compared isn't.
+-- Whether `cur` is what the tagged `tv` describes, for a delivered key (the props op and its
+-- report); anything that can't be compared isn't. sameAs, and a Color3 also counts as the
+-- project's value when each channel rounds to the same 0-255 step: a colour picked or typed in
+-- Studio's colour fields is n/255 and a project's decimals round to it (0.047 for 12/255). This
+-- only decides "already holds the project's value"; a write still sets the project's numbers.
+-- World ops keep sameAs, exact like the Rust world diff (src/world/value.rs). (No local of its
+-- own for the step compare: the plugin's top level is at Luau's 200-local limit in tests.)
 local function sameTagged(cur: any, tv: any): boolean
 	local ok, same = pcall(function()
-		return sameAs(cur, tv, decodeValue(tv, {}))
+		local want = decodeValue(tv, {})
+		if sameAs(cur, tv, want) then
+			return true
+		end
+		if tv.t ~= "C3" or typeof(cur) ~= "Color3" or typeof(want) ~= "Color3" then
+			return false
+		end
+		return math.round(cur.R * 255) == math.round(want.R * 255)
+			and math.round(cur.G * 255) == math.round(want.G * 255)
+			and math.round(cur.B * 255) == math.round(want.B * 255)
 	end)
 	return ok and same == true
 end
@@ -2249,9 +2265,11 @@ local function applyOp(op: any): (string?, boolean?, any?)
 			end
 			return readKey(fresh :: Instance, key)
 		end
-		-- check every key first; nothing is written unless all pass
+		-- check every key first; nothing is written unless all pass. Every `new` key Studio
+		-- already holds another value of is named, not only the first.
 		local writes = {}
 		local blocked: string? = nil
+		local alreadySet = {}
 		for _, s in op.set do
 			local okRead, cur = readKey(inst, s.key)
 			if not okRead then
@@ -2261,11 +2279,11 @@ local function applyOp(op: any): (string?, boolean?, any?)
 			local want = decodeValue(s.value, {})
 			local e = s.expect
 			if e.t == "new" then
-				if not op.adopt and not sameAs(cur, s.value, want) then
+				if not op.adopt and not sameTagged(cur, s.value) then
 					local okDef, def = default(s.key)
 					if not okDef or not sameLuau(cur, def) then
-						blocked = s.key .. " is already set in Studio and gate didn't set it (gate push --adopt sets it)"
-						break
+						table.insert(alreadySet, s.key)
+						continue
 					end
 				end
 			elseif e.t ~= "any" and not sameTagged(cur, e) then
@@ -2273,6 +2291,11 @@ local function applyOp(op: any): (string?, boolean?, any?)
 				break
 			end
 			table.insert(writes, { key = s.key, value = want, old = cur })
+		end
+		if not blocked and #alreadySet > 0 then
+			blocked = if #alreadySet == 1
+				then alreadySet[1] .. " is already set in Studio and gate didn't set it (gate push --adopt sets it)"
+				else table.concat(alreadySet, ", ") .. " are already set in Studio and gate didn't set them (gate push --adopt sets them)"
 		end
 		if not blocked then
 			for _, u in op.unset do

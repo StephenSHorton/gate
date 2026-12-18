@@ -187,6 +187,8 @@ fn services_of(world: &World) -> Value {
     let services = world.services.lock().unwrap();
     let list: Vec<Value> = services
         .iter()
+        // (Workspace.Terrain is kept here too, but it isn't a service)
+        .filter(|(name, _)| !name.contains('.'))
         .filter_map(|(name, (stamp, live))| {
             let raw = stamp.as_ref()?;
             let base: BTreeMap<String, Value> = serde_json::from_str(raw).unwrap();
@@ -197,22 +199,56 @@ fn services_of(world: &World) -> Value {
     Value::Array(list)
 }
 
+/// The instances right under a service kept in `world.services` (`Workspace.Terrain`,
+/// `Lighting.Atmosphere`) as the plugin's sweep reports them once they carry a stamp: a folder
+/// (their service is a scan root) with no `GateFolder` mark, its props `{stamp, edited}` like a
+/// service's. Named after their class, as Studio names them. Ids from 9000 up, clear of scripts'.
+fn child_folders(world: &World) -> Value {
+    let services = world.services.lock().unwrap();
+    let list: Vec<Value> = services
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (name, (stamp, live)))| {
+            let (svc, child) = name.split_once('.')?;
+            let raw = stamp.as_ref()?;
+            let base: BTreeMap<String, Value> = serde_json::from_str(raw).unwrap();
+            let edited: Vec<&String> = base.iter().filter(|(k, v)| live.get(*k) != Some(*v)).map(|(k, _)| k).collect();
+            let (sid, id) = (9000 + 2 * i as u64, 9001 + 2 * i as u64);
+            let chain = json!([{"id": sid, "name": svc, "class": svc}, {"id": id, "name": child, "class": child}]);
+            Some(json!({"id": id, "chain": chain, "gate": false, "props": {"stamp": raw, "edited": edited}}))
+        })
+        .collect();
+    Value::Array(list)
+}
+
 /// A props op on a service, as the plugin runs it: every expect checked, then every key written
 /// and the stamp set.
 fn service_props(world: &World, name: &str, op: &Value) -> Value {
     let mut services = world.services.lock().unwrap();
     let (stamp, live) = services.entry(name.to_string()).or_default();
+    // `new` keys Studio holds another value of are all named, as the plugin does
+    let mut already = vec![];
     for s in op["set"].as_array().unwrap() {
         let (key, value, expect) = (s["key"].as_str().unwrap(), &s["value"], &s["expect"]);
         let cur = live.get(key);
         let ok = match expect["t"].as_str() {
             Some("any") => true,
-            Some("new") => cur.is_none() || cur == Some(value) || op["adopt"] == true,
+            Some("new") => {
+                if !(cur.is_none() || cur == Some(value) || op["adopt"] == true) {
+                    already.push(key.to_string());
+                }
+                true
+            }
             _ => cur == Some(expect),
         };
         if !ok {
             return json!({"ok": false, "reason": format!("{key} changed in Studio since gate looked")});
         }
+    }
+    match already.len() {
+        0 => {}
+        1 => return json!({"ok": false, "reason": format!("{} is already set in Studio and gate didn't set it (gate push --adopt sets it)", already[0])}),
+        _ => return json!({"ok": false, "reason": format!("{} are already set in Studio and gate didn't set them (gate push --adopt sets them)", already.join(", "))}),
     }
     for s in op["set"].as_array().unwrap() {
         live.insert(s["key"].as_str().unwrap().to_string(), s["value"].clone());
@@ -364,7 +400,7 @@ fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>
     let mut seen = world.version.load(Ordering::SeqCst);
     let sync = |ids: &mut BTreeMap<String, u64>, next: &mut u64| {
         let (scripts, removed) = scripts_of(&world.place.lock().unwrap(), ids, next);
-        let (code, v) = post(&base, "/gate/scripts", json!({"session": session, "scripts": scripts, "removed": removed, "gateAttrs": attrs_json(&world), "services": services_of(&world)}));
+        let (code, v) = post(&base, "/gate/scripts", json!({"session": session, "scripts": scripts, "removed": removed, "gateAttrs": attrs_json(&world), "services": services_of(&world), "folders": child_folders(&world)}));
         assert_eq!(code, 200, "{v}");
     };
     while !stop.load(Ordering::SeqCst) {
@@ -396,6 +432,9 @@ fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>
             for op in out["ops"].as_array().unwrap() {
                 let path = op["path"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect::<Vec<_>>().join(".");
                 let res = match op["op"].as_str().unwrap() {
+                    // like the plugin: a dir that is already there (a template's Lighting.Sky,
+                    // kept in `services`) says so
+                    "dir" if world.services.lock().unwrap().contains_key(&path) => json!({"ok": true, "existed": true}),
                     "dir" | "rmdir" => json!({"ok": true}),
                     "put" => {
                         let cur = place.get(&path).map(|(src, _, _)| src.clone());
@@ -416,7 +455,7 @@ fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>
                         place.remove(&path);
                         json!({"ok": true})
                     }
-                    "props" if !path.contains('.') => service_props(&world, &path, op),
+                    "props" if !path.contains('.') || world.services.lock().unwrap().contains_key(&path) => service_props(&world, &path, op),
                     other => panic!("{other}"),
                 };
                 results.push(res);
@@ -1926,7 +1965,7 @@ fn services_clocktime_lands() {
     let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
     assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
     let said = v["skipped"][0].as_str().unwrap_or_default();
-    assert!(said.starts_with("Lighting ($properties ClockTime: ") && said.contains("gate land --again --take-service-values"), "{v}");
+    assert!(said.starts_with("Lighting ($properties ClockTime: ") && said.contains("gate land --again --take-values"), "{v}");
     assert_eq!(lighting(&r, "ClockTime"), Some(tagged("ClockTime", json!(14.5))), "the place's value stays");
     assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "the code landed");
 
@@ -1950,6 +1989,153 @@ fn services_clocktime_lands() {
     assert!(refused.iter().any(|x| x["path"] == "Lighting" && x["reason"].as_str().unwrap().contains("ClockTime edited in Studio and changed in the project")), "{v}");
     assert_eq!(lighting(&r, "ClockTime"), Some(tagged("ClockTime", json!(9))), "the person's value stays");
     assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "refused whole: the code waits too");
+}
+
+/// Workspace.Terrain's `$properties` (the water) land like a service's: a key gate never set is
+/// the place's until `--take-values`, never a failed op.
+#[test]
+fn terrain_water_lands_like_service_values() {
+    let tree = json!({"tree": {"$className": "DataModel",
+        "Workspace": {"$className": "Workspace", "Terrain": {"$className": "Terrain", "$properties": {"WaterColor": [0.047, 0.329, 0.361], "WaterWaveSize": 0.15}}},
+        "ReplicatedStorage": {"$className": "ReplicatedStorage", "TS": {"$path": "out"}}}});
+    let repo = project_repo(tree);
+    let water = |k: &str, v: Value| gate::props::property("Terrain", k, &v).unwrap().1;
+    let world = World::new();
+    // the shared place's water as set in Studio's 0-255 colour fields (WaterColor n/255)
+    world.services.lock().unwrap().insert(
+        "Workspace.Terrain".into(),
+        (None, [("WaterColor".to_string(), water("WaterColor", json!([12.0 / 255.0, 84.0 / 255.0, 92.0 / 255.0]))), ("WaterWaveSize".to_string(), water("WaterWaveSize", json!(0.3)))].into()),
+    );
+    let r = rig_with(repo.clone(), world, "PC-A", 7, &["regen", "serviceProps"]);
+    let live = |k: &str| r.world.services.lock().unwrap()["Workspace.Terrain"].1.get(k).cloned();
+
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    let skipped: Vec<&str> = v["skipped"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(skipped.iter().any(|x| x.starts_with("Workspace.Terrain ($properties WaterColor, WaterWaveSize: gate never set them here") && x.contains("gate land --again --take-values")), "{v}");
+    assert_eq!(live("WaterWaveSize"), Some(water("WaterWaveSize", json!(0.3))), "the place's value stays");
+    assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "the code landed");
+
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--again", "--take-values"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    assert!(v["skipped"].as_array().unwrap().iter().all(|x| !x.as_str().unwrap().starts_with("Workspace.Terrain")), "{v}");
+    assert_eq!(live("WaterWaveSize"), Some(water("WaterWaveSize", json!(0.15))));
+    assert_eq!(live("WaterColor"), Some(water("WaterColor", json!([0.047, 0.329, 0.361]))));
+
+    // the sweep reports the stamped Terrain, so a plain land has a base per key: nothing held back
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--again"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    assert!(v["skipped"].as_array().is_none_or(|s| s.iter().all(|x| !x.as_str().unwrap().starts_with("Workspace.Terrain"))), "{v}");
+    assert_eq!(live("WaterWaveSize"), Some(water("WaterWaveSize", json!(0.15))));
+
+    // from then on a person's edit is checked per key like any delivered value: tuned live while
+    // main changes it too, the land refuses and the person's value stays
+    r.world.services.lock().unwrap().get_mut("Workspace.Terrain").unwrap().1.insert("WaterWaveSize".into(), water("WaterWaveSize", json!(0.5)));
+    r.world.version.fetch_add(1, Ordering::SeqCst);
+    let mut project: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("default.project.json")).unwrap()).unwrap();
+    project["tree"]["Workspace"]["Terrain"]["$properties"]["WaterWaveSize"] = json!(0.2);
+    commit(&repo, "default.project.json", &project.to_string());
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    let refused = v["refused"].as_array().unwrap();
+    assert!(refused.iter().any(|x| x["path"] == "Workspace.Terrain" && x["reason"].as_str().unwrap().contains("WaterWaveSize edited in Studio and changed in the project")), "{v}");
+    assert_eq!(live("WaterWaveSize"), Some(water("WaterWaveSize", json!(0.5))), "the person's edit stays");
+}
+
+/// Lighting children every new place has from its template (Atmosphere, Sky), holding stock
+/// values: a `$properties` key gate never set fails the land while Studio holds another value,
+/// every such key named with the flag; the dry run with `--take-values` lists what it would take;
+/// the land with it takes them over and stamps them, and later lands go per key.
+#[test]
+fn template_lighting_children_take_values_lands() {
+    let tree = json!({"tree": {"$className": "DataModel",
+        "Lighting": {"$className": "Lighting",
+            "Atmosphere": {"$className": "Atmosphere", "$properties": {"Density": 0.3, "Haze": 1}},
+            "Sky": {"$className": "Sky", "$properties": {"SunAngularSize": 11}}},
+        "ReplicatedStorage": {"$className": "ReplicatedStorage", "TS": {"$path": "out"}}}});
+    let repo = project_repo(tree);
+    let typed = |class: &str, k: &str, v: Value| gate::props::property(class, k, &v).unwrap().1;
+    let world = World::new();
+    // the new place's template values: neither the class defaults nor the project's
+    world.services.lock().unwrap().insert("Lighting.Atmosphere".into(), (None, [("Density".to_string(), typed("Atmosphere", "Density", json!(0.395))), ("Haze".to_string(), typed("Atmosphere", "Haze", json!(0)))].into()));
+    world.services.lock().unwrap().insert("Lighting.Sky".into(), (None, [("SunAngularSize".to_string(), typed("Sky", "SunAngularSize", json!(21)))].into()));
+    let r = rig_with(repo.clone(), world, "PC-A", 7, &["regen", "serviceProps"]);
+    let live = |name: &str, k: &str| r.world.services.lock().unwrap().get(name).and_then(|(_, l)| l.get(k).cloned());
+
+    // without the flag: not applied, every key named, with how a land takes them; those values
+    // stay (the code went: ops apply one by one) and the land isn't recorded
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!(code, 2, "{v}");
+    let failed = v["failed"].as_array().unwrap();
+    let why = |path: &str| failed.iter().find(|x| x["path"] == path).and_then(|x| x["reason"].as_str()).unwrap_or_default().to_string();
+    assert!(why("Lighting.Atmosphere").starts_with("Density, Haze are already set in Studio and gate didn't set them") && why("Lighting.Atmosphere").contains("with --take-values added to the same gate land command"), "{v}");
+    assert!(why("Lighting.Sky").starts_with("SunAngularSize is already set in Studio") && why("Lighting.Sky").contains("with --take-values added to the same gate land command"), "{v}");
+    assert_eq!(live("Lighting.Atmosphere", "Density"), Some(typed("Atmosphere", "Density", json!(0.395))));
+    assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "the code's op applied");
+
+    // the dry run with the flag lists what it would take over
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init", "--dry-run", "--take-values"]);
+    assert_eq!(code, 0, "{v}");
+    let taken: Vec<&str> = v["taken"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(taken.iter().any(|t| t.starts_with("Lighting.Atmosphere ($properties Density, Haze: gate never set them here")), "{v}");
+    assert!(taken.iter().any(|t| t.starts_with("Lighting.Sky ($properties SunAngularSize: ")), "{v}");
+    assert_eq!(live("Lighting.Sky", "SunAngularSize"), Some(typed("Sky", "SunAngularSize", json!(21))), "a dry run writes nothing");
+
+    // with the person's yes: taken over and stamped
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init", "--take-values"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    let taken: Vec<&str> = v["taken"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(taken.iter().any(|t| t.starts_with("Lighting.Atmosphere ($properties Density, Haze: ")) && taken.iter().any(|t| t.starts_with("Lighting.Sky ($properties SunAngularSize: ")), "{v}");
+    assert_eq!(live("Lighting.Atmosphere", "Density"), Some(typed("Atmosphere", "Density", json!(0.3))));
+    assert_eq!(live("Lighting.Atmosphere", "Haze"), Some(typed("Atmosphere", "Haze", json!(1))));
+    assert_eq!(live("Lighting.Sky", "SunAngularSize"), Some(typed("Sky", "SunAngularSize", json!(11))));
+    assert!(r.world.services.lock().unwrap()["Lighting.Sky"].0.as_deref().is_some_and(|s| s.contains("SunAngularSize")), "Sky carries GateProps");
+
+    // from then on per key, flag or not: a person tunes Density live while main changes it
+    // too, so the land refuses whole and the person's value stays
+    r.world.services.lock().unwrap().get_mut("Lighting.Atmosphere").unwrap().1.insert("Density".into(), typed("Atmosphere", "Density", json!(0.5)));
+    r.world.version.fetch_add(1, Ordering::SeqCst);
+    let mut project: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("default.project.json")).unwrap()).unwrap();
+    project["tree"]["Lighting"]["Atmosphere"]["$properties"]["Density"] = json!(0.2);
+    commit(&repo, "default.project.json", &project.to_string());
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--take-values"]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    assert!(v["refused"].as_array().unwrap().iter().any(|x| x["path"] == "Lighting.Atmosphere" && x["reason"].as_str().unwrap().contains("Density edited in Studio and changed in the project")), "{v}");
+    assert_eq!(v["taken"], json!([]), "refused whole: nothing taken over");
+    assert_eq!(live("Lighting.Atmosphere", "Density"), Some(typed("Atmosphere", "Density", json!(0.5))), "the person's edit stays");
+}
+
+/// `--take-values` through a serve from before it took template instances' values (its hello
+/// has no `features`): refused before the land asks anything else, so nothing is written.
+#[test]
+fn take_values_refuses_an_older_serve_before_writing() {
+    let repo = project_repo(lighting_tree(json!({"ClockTime": 12})));
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port().to_string();
+    let others = Arc::new(AtomicU32::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let (others, stop) = (others.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(50)) else { continue };
+                let body = if req.url().starts_with("/gate/hello") {
+                    json!({"gate": "1.9.0", "protocol": gate::PROTOCOL, "places": [3]})
+                } else {
+                    others.fetch_add(1, Ordering::SeqCst);
+                    json!({"error": "the test serve answers only hello"})
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body.to_string()));
+            }
+        })
+    };
+    let out = gate_cmd(&repo, &["land", "--init", "--take-values", "--json", "--port", &port]).output().unwrap();
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("older than gate land --take-values") && stdout.contains("Restart it once with this gate"), "{stdout}");
+    assert_eq!(others.load(Ordering::SeqCst), 0, "only hello was asked: {stdout}");
 }
 
 #[test]
