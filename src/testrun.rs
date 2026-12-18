@@ -1023,25 +1023,27 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
         say_audible(st, runs, id);
     }
     let slot_wait = Instant::now();
-    while !req.wait {
-        let (code, v) = st.up_as(id, req.sound, req.force, req.by.as_ref());
-        if code == 200 {
-            say_audible(st, runs, id);
-            break;
+    if !req.wait {
+        loop {
+            let (code, v) = st.up_as(id, req.sound, req.force, req.by.as_ref());
+            if code == 200 {
+                say_audible(st, runs, id);
+                break;
+            }
+            let msg = v["error"].as_str().unwrap_or("couldn't start the test Studio").to_string();
+            let turn = v["waitingFor"] == crate::runner::SIGN_IN && slot_wait.elapsed() < crate::runner::SIGN_IN_WAIT;
+            if v["retry"] == true && turn {
+                let what = format!("waiting for {}: {msg}", v["waitingFor"].as_str().unwrap_or("memory"));
+                runs.update(id, |r| {
+                    r.state = "waiting";
+                    r.waiting = Some(what);
+                });
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            runs.update(id, |r| r.waiting = None);
+            return Err(msg);
         }
-        let msg = v["error"].as_str().unwrap_or("couldn't start the test Studio").to_string();
-        let turn = v["waitingFor"] == crate::runner::SIGN_IN && slot_wait.elapsed() < crate::runner::SIGN_IN_WAIT;
-        if v["retry"] == true && turn {
-            let what = format!("waiting for {}: {msg}", v["waitingFor"].as_str().unwrap_or("memory"));
-            runs.update(id, |r| {
-                r.state = "waiting";
-                r.waiting = Some(what);
-            });
-            std::thread::sleep(Duration::from_secs(2));
-            continue;
-        }
-        runs.update(id, |r| r.waiting = None);
-        return Err(msg);
     }
     runs.update(id, |r| {
         r.state = "booting";

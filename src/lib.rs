@@ -260,6 +260,18 @@ mod skill_tests {
         assert!(crate::record::min_gate_refusal(Some(MODELS_MIN_GATE), "1.0.0").is_some());
     }
 
+    /// The skill keeps `gate studio up --wait` (the queue) and warns that an idle copy may be
+    /// reclaimed, of the play guard, and that the MCP hook is the person's to install.
+    #[test]
+    fn skill_keeps_wait_and_warns_of_reclaim() {
+        let skill = SKILL_FILES[0].1.replace("\r\n", "\n");
+        assert!(skill.contains("gate studio up <card> --wait"), "the skill keeps --wait");
+        assert!(skill.contains("reclaimed for <who>") && skill.contains("pull world edits early"), "the skill warns of reclaim");
+        assert!(skill.contains("Don't push while your copy plays"), "the skill names the play guard");
+        assert!(skill.contains("GATE_AGENT") && skill.contains("GATE_CARD"), "the skill names the identity variables");
+        assert!(skill.contains("gate touch --hook") && skill.contains("Never install it"), "the hook is opt-in");
+    }
+
     #[test]
     fn skill_frontmatter_names_it() {
         // a checkout may have turned the file's line ends into CRLF

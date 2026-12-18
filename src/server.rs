@@ -1187,6 +1187,8 @@ struct CopyView {
     test: bool,
     /// It has no Studio because Studio is signed out: why (`Studios::signed_out`).
     signed_out: Option<String>,
+    /// It is down because a reclaim stopped it for a waiter: the `lastKill` text.
+    reclaimed: Option<String>,
 }
 
 /// What routing a push needs from the Gate, taken under the lock.
@@ -1300,6 +1302,9 @@ fn route_copy(view: &PushView, requested: &Path, id: &str) -> Result<Route, (u16
     if !c.connected {
         if c.starting {
             return Err(retry_boot(format!("copy {id}'s Studio is still starting; the push goes in once its Gate plugin has connected"), c.boot_wait));
+        }
+        if let Some(why) = &c.reclaimed {
+            return Err(refuse(409, format!("copy {id} has no Studio connected: it was {why}")));
         }
         return Err(c.signed_out.as_ref().map_or_else(not_up, |why| refuse(409, format!("copy {id} has no Studio connected. {why}"))));
     }
@@ -3171,6 +3176,9 @@ impl Gate {
     /// The answer for a job in copy `id` with no live plugin: it may be booting, so ask again,
     /// unless it can't start because Studio is signed out.
     fn no_plugin(&self, id: &str) -> (u16, Value) {
+        if let Some(why) = self.studios.as_ref().and_then(|st| st.reclaimed(id)) {
+            return refuse(409, format!("copy {id} has no Studio connected: it was {why}"));
+        }
         match self.signed_out(id) {
             Some(why) => refuse(409, format!("copy {id} has no Studio connected. {why}")),
             None => retry_boot(format!("copy {id} has no live Gate plugin: it is booting, or down (gate studio up {id})"), self.boot_wait(id)),
@@ -3195,6 +3203,7 @@ impl Gate {
                 boot_wait,
                 test: s.is_some_and(|s| s.test),
                 signed_out: self.signed_out(id),
+                reclaimed: self.studios.as_ref().and_then(|st| st.reclaimed(id)),
             }
         });
         PushView {
@@ -5166,14 +5175,20 @@ mod tests {
     fn a_reclaim_mark_comes_off_when_the_round_ends_early() {
         use crate::studios::ReclaimGate;
         let gate = Arc::new(Mutex::new(Gate::new(None, vec![], vec![], Duration::from_millis(100), false)));
-        gate.lock().unwrap().refreshing.insert("b".into());
+        {
+            let mut g = gate.lock().unwrap();
+            g.refreshing.insert("b".into());
+            g.copy_tests.insert("t".into(), "run-1".into());
+            g.world_holds.insert("h".into(), ("cmd-1".into(), Instant::now()));
+        }
         let rg: Arc<dyn ReclaimGate> = Arc::new(GateReclaim(gate.clone()));
         let mut offered = vec![];
-        let got = rg.claim(&["a".to_string(), "b".to_string(), "c".to_string()], &mut |free: &[String]| {
+        let all: Vec<String> = ["a", "b", "c", "t", "h"].iter().map(|s| s.to_string()).collect();
+        let got = rg.claim(&all, &mut |free: &[String]| {
             offered = free.to_vec();
             vec!["a".to_string()]
         });
-        assert_eq!(offered, vec!["a".to_string(), "c".to_string()], "a copy being refreshed is never offered");
+        assert_eq!(offered, vec!["a".to_string(), "c".to_string()], "a copy being refreshed, running gate test --copy or held by gate world is never offered");
         assert_eq!(got, vec!["a".to_string()]);
         assert!(gate.lock().unwrap().reclaiming.contains("a"));
         let (code, v) = gate.lock().unwrap().copy_closed(&Target::Copy("a".into())).unwrap();

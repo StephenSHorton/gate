@@ -922,16 +922,21 @@ fn copy_tests_take_turns_and_a_hung_run_never_stops_the_copy() {
         let e = v["error"].as_str().unwrap();
         assert!(e.contains("didn't finish within 1 s") && e.contains("left the copy running"), "{e}");
         rig.untouched();
-        // free again: the push goes in, and so does the next run
-        let (code, v) = post(&rig.r.base, "/gate/push", push);
-        assert_eq!(code, 200, "{v}");
+        // run mode never said it ended: the copy counts as playing until its last report is old,
+        // and the play guard refuses pushes meanwhile (exit 2, nothing applied)
+        if rig.row()["playing"] == true {
+            let (code, v) = post(&rig.r.base, "/gate/push", push.clone());
+            assert_eq!((code, &v["playing"]), (409, &json!(true)), "{v}");
+        }
         *rig.answer.lock().unwrap() = Answer::Result(passing());
-        // run mode never said it ended: the copy counts as playing until its last report is old
         let t = Instant::now();
         while rig.row()["playing"] == true {
             assert!(t.elapsed() < Duration::from_secs(60).mul_f64(scale()), "still playing: {}", rig.row());
             std::thread::sleep(Duration::from_millis(200));
         }
+        // free again: the push goes in, and so does the next run
+        let (code, v) = post(&rig.r.base, "/gate/push", push);
+        assert_eq!(code, 200, "{v}");
         let (code, v) = rig.test(&["--copy"]);
         assert_eq!(code, 0, "{v}");
     });

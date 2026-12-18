@@ -855,3 +855,272 @@ fn world_status_shared_shows_tested_commit_lag_and_studio_versions_per_copy() {
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("takes no unit ids"), "{v}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// The play guard, reclaim and requester identity with a Gate (design shared-studios.md, "Built:
+// queue and idle reclaim")
+
+/// Starts copy `id`'s Studio through serve and connects a fake plugin session for it with
+/// `features`; returns the session.
+fn held_session(r: &Running, id: &str, features: &[&str]) -> String {
+    let (code, v) = post(&r.base, "/gate/studio/up", json!({"id": id}));
+    assert_eq!(code, 200, "{v}");
+    let b = json!({"protocol": gate::PROTOCOL, "placeId": 0, "placeName": "P", "client": id, "copy": {"id": id, "sourcePlace": 1}, "features": features});
+    let (code, v) = post(&r.base, "/gate/begin", b);
+    assert_eq!((code, v["held"].as_bool()), (200, Some(true)), "{v}");
+    let s = v["session"].as_str().unwrap().to_string();
+    let (code, v) = post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    assert_eq!(code, 200, "{v}");
+    s
+}
+
+fn play(r: &Running, session: &str, playing: bool) {
+    let (code, v) = post(&r.base, "/gate/scripts", json!({"session": session, "scripts": [], "activity": {"playing": playing, "edits": 0}}));
+    assert_eq!(code, 200, "{v}");
+}
+
+/// `gate <args>` from `cwd` with `env`, against `r`.
+fn cli_env(r: &Running, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_gate"));
+    cmd.args(args).args(["--json", "--port", &r.port.to_string()]).current_dir(cwd).env("USERPROFILE", &r.home).env("HOME", &r.home).env_remove("ROBLOX_API_KEY");
+    for k in ["GATE_AGENT", "GATE_CARD", "GATE_SESSION", "CLAUDE_CODE_SESSION_ID"] {
+        cmd.env_remove(k);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let v: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(text.trim()).unwrap_or_else(|_| panic!("not one JSON object: {text:?}")) };
+    (out.status.code().unwrap(), v, String::from_utf8_lossy(&out.stderr).to_string())
+}
+
+fn events(r: &Running) -> Vec<String> {
+    get(&r.base, "/gate/events?since=0")["events"].as_array().unwrap().iter().map(|e| e["text"].as_str().unwrap_or("").to_string()).collect()
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn pushes_and_world_jobs_into_a_playing_copy_are_refused() {
+    let home = temp_home("playguard");
+    let (wt, project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), None);
+    let r = start(&home, Some(&project), true, |_| {});
+    let pf = project.to_string_lossy().to_string();
+    let s = held_session(&r, "a", &["world"]);
+    let plugin = Plugin::run(&r.base, &s);
+    // the first push on connect (the worktree's branch) goes in first
+    wait_until("the first push", Duration::from_secs(10), || plugin.jobs.load(Ordering::SeqCst) == 1);
+    play(&r, &s, true);
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "a"}));
+    assert_eq!((code, &v["playing"], &v["retry"]), (409, &json!(true), &Value::Null), "{v}");
+    assert!(v["error"].as_str().unwrap().starts_with("copy a is playing (") && v["error"].as_str().unwrap().contains("start_stop_play"), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["push"]);
+    assert_eq!(code, 2, "refused, nothing applied: {v}");
+    assert!(v["error"].as_str().unwrap().contains("is playing"), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["push", "--dry-run"]);
+    assert_eq!((code, v["dryRun"].as_bool()), (0, Some(true)), "a dry run still plans: {v}");
+    let (code, v) = post(&r.base, "/gate/world", json!({"copy": "a", "kind": "read", "units": []}));
+    assert_eq!((code, &v["playing"]), (409, &json!(true)), "{v}");
+    let (code, v) = post(&r.base, "/gate/world/subtree", json!({"copy": "a", "path": "Workspace"}));
+    assert_eq!(code, 409, "{v}");
+    assert_eq!(plugin.jobs.load(Ordering::SeqCst), 1, "nothing more was sent");
+    // the play ends: the push goes in
+    play(&r, &s, false);
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "a"}));
+    assert_eq!(code, 200, "{v}");
+    wait_until("the copy took the push", Duration::from_secs(10), || plugin.jobs.load(Ordering::SeqCst) == 2);
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn a_job_queued_before_play_started_is_never_sent() {
+    let home = temp_home("playqueued");
+    let (_wt, project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", None, None);
+    let r = start(&home, Some(&project), true, |_| {});
+    let s = held_session(&r, "a", &[]);
+    let plugin = Plugin::run(&r.base, &s);
+    plugin.paused.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(100));
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": project.to_string_lossy(), "copy": "a", "requester": {"agent": "agent-a"}}));
+    assert_eq!((code, v["state"].as_str()), (200, Some("queued")), "{v}");
+    let id = v["job"].as_u64().unwrap();
+    play(&r, &s, true);
+    plugin.paused.store(false, Ordering::SeqCst);
+    wait_until("the job was given up", Duration::from_secs(10), || get(&r.base, &format!("/gate/push?id={id}"))["state"] == "failed");
+    let rep = get(&r.base, &format!("/gate/push?id={id}"));
+    assert!(rep["error"].as_str().unwrap().contains("started playing") && rep["error"].as_str().unwrap().contains("nothing was applied"), "{rep}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(plugin.jobs.load(Ordering::SeqCst), 0, "never sent");
+    assert!(events(&r).iter().any(|t| t.starts_with(&format!("refused push {id} into copy a for agent-a"))), "{:?}", events(&r));
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn reclaim_never_takes_a_copy_with_a_job_in_flight_a_world_hold_or_a_copy_test() {
+    let home = temp_home("reclaimgate");
+    let (_wt, project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", None, None);
+    register(&c, "b", None, None);
+    register(&c, "w", None, None);
+    let r = start(&home, Some(&project), true, |cfg| {
+        cfg.budget.max_studios = 2;
+        cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 200, play_idle_ms: 60_000, world_quiet_ms: 0 };
+        cfg.queue_keep = Duration::from_secs(600);
+    });
+    // a: a push queued, its plugin not taking it
+    let sa = held_session(&r, "a", &[]);
+    let pa = Plugin::run(&r.base, &sa);
+    pa.paused.store(true, Ordering::SeqCst);
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": project.to_string_lossy(), "copy": "a"}));
+    assert_eq!(code, 200, "{v}");
+    // b: a gate world command's job done, its hold kept until the command releases it
+    let sb = held_session(&r, "b", &["world"]);
+    let (code, v) = post(&r.base, "/gate/world", json!({"copy": "b", "kind": "read", "units": [], "hold": "cmd-1"}));
+    assert_eq!(code, 200, "{v}");
+    let job = v["job"].as_u64().unwrap();
+    let out = get(&r.base, &format!("/gate/outbox?session={sb}"));
+    assert_eq!(out["job"].as_u64(), Some(job), "{out}");
+    post(&r.base, "/gate/applied", json!({"session": sb, "job": job, "results": []}));
+    wait_until("b's job is done", Duration::from_secs(10), || get(&r.base, &format!("/gate/push?id={job}"))["state"] == "done");
+    // w waits for a slot; serve's watchdog runs reclaim rounds
+    let base = r.base.clone();
+    let waiter = std::thread::spawn(move || loop {
+        let (code, v) = post(&base, "/gate/studio/up", json!({"id": "w", "wait": true, "requester": {"agent": "agent-w"}}));
+        if code == 409 && v["queue"].is_object() {
+            continue;
+        }
+        return (code, v);
+    });
+    wait_until("w is in line", Duration::from_secs(10), || get(&r.base, "/gate/copies")["queue"].as_array().is_some_and(|q| q.len() == 1));
+    std::thread::sleep(Duration::from_millis(1500));
+    let l = get(&r.base, "/gate/copies");
+    assert_eq!((copy_of(&l, "a")["state"].as_str(), copy_of(&l, "b")["state"].as_str()), (Some("up"), Some("up")), "{l}");
+    assert!(events(&r).iter().any(|t| t.starts_with("reclaim wouldn't make room for agent-w")), "{:?}", events(&r));
+    // the push goes in: a is free of gate work and is reclaimed; b keeps its hold
+    pa.paused.store(false, Ordering::SeqCst);
+    let (code, v) = waiter.join().unwrap();
+    assert_eq!(code, 200, "{v}");
+    let l = get(&r.base, "/gate/copies");
+    assert_eq!((copy_of(&l, "a")["state"].as_str(), copy_of(&l, "b")["state"].as_str()), (Some("down"), Some("up")), "{l}");
+    assert!(copy_of(&l, "a")["lastKill"].as_str().unwrap().starts_with("reclaimed for agent-w"), "{l}");
+    let st = get(&r.base, "/gate/status");
+    assert!(copy_of(&st, "a")["session"].is_null(), "the reclaimed copy's session ended: {st}");
+    drop(pa);
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn a_push_into_a_reclaimed_copy_says_how_to_bring_it_back() {
+    let home = temp_home("reclaimpush");
+    let (wt, project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), None);
+    register(&c, "w", None, None);
+    let r = start(&home, Some(&project), true, |cfg| {
+        cfg.budget.max_studios = 1;
+        cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 200, play_idle_ms: 60_000, world_quiet_ms: 60_000 };
+    });
+    let sa = held_session(&r, "a", &[]);
+    let pa = Plugin::run(&r.base, &sa);
+    wait_until("the first push", Duration::from_secs(10), || pa.jobs.load(Ordering::SeqCst) == 1);
+    let (code, v) = loop {
+        let (code, v) = post(&r.base, "/gate/studio/up", json!({"id": "w", "wait": true, "requester": {"card": "horton#7"}}));
+        if !(code == 409 && v["queue"].is_object()) {
+            break (code, v);
+        }
+    };
+    assert_eq!(code, 200, "{v}");
+    drop(pa);
+    let (code, v, err) = cli(&r, &wt, &["push"]);
+    assert_eq!(code, 1, "{v} {err}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.starts_with("copy a has no Studio connected: it was reclaimed for card horton#7") && e.contains("gate studio up a --wait"), "{e}");
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn requester_identity_reaches_job_reports_and_events() {
+    let home = temp_home("requester");
+    let (wt, project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), None);
+    let r = start(&home, Some(&project), true, |_| {});
+    let s = held_session(&r, "a", &[]);
+    let plugin = Plugin::run(&r.base, &s);
+    let (code, v, _) = cli_env(&r, &wt, &["push"], &[("GATE_AGENT", "Copy Lead"), ("GATE_CARD", "horton#9")]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["by"], "Copy Lead", "{v}");
+    let (code, v, _) = cli_env(&r, &wt, &["push"], &[("GATE_CARD", "horton#9")]);
+    assert_eq!((code, v["by"].as_str()), (0, Some("card horton#9")), "{v}");
+    let (code, v, _) = cli_env(&r, &wt, &["push"], &[("CLAUDE_CODE_SESSION_ID", "0123456789abcdef")]);
+    assert_eq!((code, v["by"].as_str()), (0, Some("session 01234567")), "{v}");
+    let (code, v, _) = cli_env(&r, &wt, &["push"], &[]);
+    assert_eq!((code, v["by"].as_str()), (0, Some("wt")), "the worktree's name: {v}");
+    // an older CLI sends none
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": project.to_string_lossy(), "copy": "a"}));
+    assert_eq!((code, &v["by"]), (200, &Value::Null), "{v}");
+    let ev = events(&r);
+    assert!(ev.iter().any(|t| t.contains("to copy:a for Copy Lead from")), "{ev:?}");
+    let st = get(&r.base, "/gate/status");
+    assert_eq!(copy_of(&st, "a")["push"]["by"], Value::Null, "the latest push is the older CLI's: {st}");
+    let (code, v) = post(&r.base, "/gate/studio/down", json!({"id": "a", "requester": {"agent": "Copy Lead"}}));
+    assert_eq!(code, 200, "{v}");
+    drop(plugin);
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn gate_touch_hook_input_touches_the_worktrees_copy() {
+    use std::io::Write;
+    let home = temp_home("touch");
+    let (wt, _project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), None);
+    register(&c, "b", None, None);
+    let r = start(&home, None, true, |_| {});
+    for id in ["a", "b"] {
+        let (code, v) = post(&r.base, "/gate/studio/up", json!({"id": id}));
+        assert_eq!(code, 200, "{v}");
+    }
+    let touch = |input: Value| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+            .args(["touch", "--hook", "--port", &r.port.to_string()])
+            .current_dir(&home)
+            .env("USERPROFILE", &r.home)
+            .env("HOME", &r.home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!((out.status.code(), out.stdout.len(), out.stderr.len()), (Some(0), 0, 0), "prints nothing, exits 0");
+    };
+    let last = |id: &str| copy_of(&get(&r.base, "/gate/copies"), id)["lastActivity"].as_str().map(String::from);
+    assert_eq!(last("a"), None);
+    // PreToolUse from a session in the worktree: its copy
+    touch(json!({"session_id": "s-1", "cwd": wt.join("out"), "hook_event_name": "PreToolUse", "tool_name": "mcp__Roblox_Studio__execute_luau", "tool_input": {"code": "print(1)"}}));
+    assert_eq!(last("a").as_deref(), Some("mcp"));
+    assert_eq!(last("b"), None);
+    // PostToolUse of list_roblox_studios teaches serve the ids; then an id finds b from anywhere
+    let listed = json!({"studios": [{"id": "S-B", "name": "gate-b.rbxl"}, {"id": "S-X", "name": "MyPlace"}]}).to_string();
+    touch(json!({"hook_event_name": "PostToolUse", "tool_name": "mcp__Roblox_Studio__list_roblox_studios", "tool_input": {}, "tool_response": [{"type": "text", "text": listed}], "cwd": home}));
+    touch(json!({"hook_event_name": "PreToolUse", "tool_name": "mcp__Roblox_Studio__screen_capture", "tool_input": {"studio_id": "S-B"}, "cwd": home}));
+    assert_eq!(last("b").as_deref(), Some("mcp"));
+    // input it can't read: still nothing printed and exit 0
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .args(["touch", "--hook", "--port", &r.port.to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"not json").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!((out.status.code(), out.stdout.len()), (Some(0), 0));
+}

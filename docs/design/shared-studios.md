@@ -1,6 +1,6 @@
 # More agents per Studio
 
-Status: research and proposal, 2026-12-17. 2026-12-18: section 2 (queue, identity, heartbeat, idle reclaim, play guard, logging) is being built on branch `serve-queue`, to the design in "Built: queue and idle reclaim" at the end; leases (section 5) are not built (spike 0 failed them).
+Status: research and proposal, 2026-12-17. 2026-12-18: section 2 (queue, identity, heartbeat, idle reclaim, play guard, logging) is built on branch `serve-queue`, to the design in "Built: queue and idle reclaim" at the end, with its tests (fakes only; not run live yet); leases (section 5) are not built (spike 0 failed them).
 
 ## The question
 

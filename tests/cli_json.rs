@@ -279,3 +279,37 @@ fn world_coord_reports_the_places_coord_switch() {
     assert!(v["error"].as_str().unwrap().contains("gate.coordRetired must be true or false"), "{v}");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// `gate touch` with no serve on its port, by hand and as a hook (with input it can read and
+/// input it can't, and a flag it doesn't know): prints nothing and exits 0 every time.
+#[test]
+fn gate_touch_with_no_serve_prints_nothing_and_exits_0() {
+    use std::io::Write;
+    let port = dead_port();
+    let run = |args: &[&str], input: Option<&[u8]>| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+            .arg("touch")
+            .args(args)
+            .args(["--port", &port.to_string()])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        if let Some(i) = input {
+            stdin.write_all(i).unwrap();
+        }
+        drop(stdin);
+        let t = std::time::Instant::now();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string()), (Some(0), String::new(), String::new()), "{args:?}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(30), "{args:?} took {:?}", t.elapsed());
+    };
+    run(&[], None);
+    run(&["gym", "--studio-id", "S1"], None);
+    run(&["--hook"], Some(br#"{"session_id": "s", "cwd": "C:/nowhere", "hook_event_name": "PreToolUse", "tool_name": "mcp__Roblox_Studio__execute_luau", "tool_input": {"code": "gate-gym.rbxl"}}"#));
+    run(&["--hook"], Some(b"not json at all"));
+    run(&["--hook"], Some(b""));
+    run(&["--no-such-flag"], None);
+}

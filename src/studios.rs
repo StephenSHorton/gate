@@ -207,7 +207,7 @@ impl Drop for ReclaimMark {
 /// What [`Studios::judge`] says: answer this, or start that.
 enum Judged {
     Reply(Reply),
-    Start(CopyEntry),
+    Start(Box<CopyEntry>),
 }
 
 /// How often a stop someone asked for looks whether the sign-in it waits for is over.
@@ -1293,7 +1293,7 @@ impl Studios {
             );
             return Judged::Reply((409, json!({"error": e, "retry": true, "waitingFor": runner::SIGN_IN})));
         }
-        Judged::Start(entry)
+        Judged::Start(Box::new(entry))
     }
 
     /// `gate studio up --wait` (`POST /gate/studio/up {wait: true}`): takes a place in the queue
@@ -2383,6 +2383,15 @@ impl Studios {
 
     /// Why copy `id`'s Studio is in use (a play session, a multiplayer test), as plain `gate copy
     /// refresh` refuses it; `None` when it isn't held or isn't in use.
+    /// Why copy `id` was last stopped by a reclaim (its `lastKill`), while it is down.
+    pub fn reclaimed(&self, id: &str) -> Option<String> {
+        let inner = self.inner();
+        if inner.held.contains_key(id) {
+            return None;
+        }
+        inner.last_kill.get(id).filter(|k| k.starts_with("reclaimed for ")).cloned()
+    }
+
     pub fn in_use(&self, id: &str) -> Option<String> {
         self.inner().held.get(id).and_then(in_use)
     }
