@@ -122,8 +122,20 @@ pub enum Op {
     /// `expect` is checked first (a tagged value Studio must hold, `{"t":"new"}`: Studio holds
     /// `value` or the class default, unless `adopt`; `{"t":"any"}`: `--force`), then every key is
     /// written with no yield between, then `GateProps` is set to `stamp` (removed when `{}`).
-    /// `unset` removes attributes the project no longer has.
-    Props { path: Vec<String>, class: String, set: Vec<PropSet>, unset: Vec<PropUnset>, stamp: String, adopt: bool },
+    /// `unset` removes attributes the project no longer has. `takeable` (never sent): the
+    /// instance may already exist and isn't a script or a file's (a `.txt` StringValue, a csv's
+    /// table, a model), so `take_values` would take its property keys gate never set over; serve
+    /// names the flag only in such an op's failure.
+    Props {
+        path: Vec<String>,
+        class: String,
+        set: Vec<PropSet>,
+        unset: Vec<PropUnset>,
+        stamp: String,
+        adopt: bool,
+        #[serde(skip)]
+        takeable: bool,
+    },
     /// Deliver a model file whole (protocol 11): the plugin fetches the file (the push job's
     /// `key`), deserializes its one root, names it, stamps it `GateModel {blob, fp}` and puts it
     /// at `path`. `expect` null: nothing may be there; `{"fp": <fnv>}`: the instance there must
@@ -1349,6 +1361,7 @@ fn plan_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, opts: Push
         unset,
         stamp: serde_json::to_string(&stamp).expect("tagged values serialize"),
         adopt: opts.adopt || opts.force,
+        takeable: false,
     }))
 }
 
@@ -1374,6 +1387,7 @@ fn plan_service_props(path: &[String], want: &DInst, live: Option<&PropsMsg>, op
     want.props.retain(|k, _| !held.contains(k));
     let mut op = plan_props(path, &want, live, opts)?;
     let taken = take_new_keys(&mut op);
+    set_takeable(&mut op, true);
     Ok((op, held, taken))
 }
 
@@ -1395,6 +1409,13 @@ fn take_new_keys(op: &mut Option<Op>) -> Vec<String> {
         }
     }
     taken
+}
+
+/// Marks a props op [`Op::Props`] `takeable`.
+fn set_takeable(op: &mut Option<Op>, yes: bool) {
+    if let Some(Op::Props { takeable, .. }) = op {
+        *takeable = yes;
+    }
 }
 
 /// The `taken` line for property keys a push takes over on `what` ([`take_new_keys`]).
@@ -1784,9 +1805,13 @@ pub fn plan_with(desired: &Desired, live: &Place, objects: &Objects, opts: PushO
             } else {
                 // `take_values`: a property key gate has no base for on an instance this push
                 // doesn't create (one the place template made: Lighting.Atmosphere) takes over
-                // Studio's value; a script's (its text, its values) keeps the normal rules
+                // Studio's value; a script's (its text, its values) and a file's (a `.txt`
+                // StringValue's text, a csv table's values: data files keep --adopt) keep the
+                // normal rules
+                let takeable = !fresh.contains(path) && !crate::world::cli::SCRIPT_CLASSES.contains(&want.class.as_str()) && want.file.is_none();
                 plan_props(path, want, live, opts).map(|mut op| {
-                    if opts.take_values && !fresh.contains(path) && !crate::world::cli::SCRIPT_CLASSES.contains(&want.class.as_str()) {
+                    set_takeable(&mut op, takeable);
+                    if opts.take_values && takeable {
                         let taken = take_new_keys(&mut op);
                         if !taken.is_empty() {
                             out.taken.push(taken_words(&dotted, &taken));
@@ -2470,6 +2495,10 @@ mod tests {
         let mut d = desired(&[("Lighting.Atmosphere.Fx", "ModuleScript", Some("return 1")), ("ServerScriptService.Main", "Script", Some("print(1)"))]);
         with_props(&mut d, "Lighting.Atmosphere", "Atmosphere", &[("Density", n(0.25)), ("Haze", n(1.0)), ("@Look", s("gate"))]);
         with_props(&mut d, "ServerScriptService.Main", "Script", &[("Disabled", serde_json::json!({"t": "bool", "v": true}))]);
+        // a `.txt` file's StringValue: a data file, its text is never taken over (a person's
+        // StringValue there keeps its text until --adopt)
+        with_props(&mut d, "ReplicatedStorage.Note", "StringValue", &[("Value", s("from the file"))]);
+        d.insts.get_mut(&v("ReplicatedStorage.Note")).unwrap().file = Some(PathBuf::from("src/Note.txt"));
         // Studio: Lighting.Atmosphere (no GateProps, so not reported as a folder) with a script
         // under it that gate didn't write
         let mut place = live(&[(7, "Lighting.Atmosphere.Fx", "ModuleScript", "return 'theirs'", None)]);
@@ -2499,6 +2528,9 @@ mod tests {
         assert_eq!(p.taken, vec!["Lighting.Atmosphere ($properties Density, Haze: gate never set them here; the project's value replaces whatever the place holds there, if it has the instance)".to_string()]);
         assert!(script_refused(&p), "the script under it isn't adopted: {:?}", p.refused);
         assert_eq!(expects(&p, "ServerScriptService.Main"), vec![("Disabled".into(), new.clone())], "a script's values keep `new`");
+        assert_eq!(expects(&p, "ReplicatedStorage.Note"), vec![("Value".into(), new.clone())], "a .txt file's text keeps `new`");
+        let takeable = |p: &PlanOut, path: &str| p.ops.iter().any(|o| matches!(o, Op::Props { takeable: true, .. }) && o.path().join(".") == path);
+        assert!(takeable(&p, "Lighting.Atmosphere") && !takeable(&p, "ReplicatedStorage.Note") && !takeable(&p, "ServerScriptService.Main"));
         assert!(p.ops.iter().any(|o| matches!(o, Op::Put { expect: None, path, .. } if path == &v("ServerScriptService.Main"))));
 
         // once stamped, per key under the flag too: a key gate set keeps its compare-and-swap

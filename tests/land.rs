@@ -2065,8 +2065,8 @@ fn template_lighting_children_take_values_lands() {
     assert_eq!(code, 2, "{v}");
     let failed = v["failed"].as_array().unwrap();
     let why = |path: &str| failed.iter().find(|x| x["path"] == path).and_then(|x| x["reason"].as_str()).unwrap_or_default().to_string();
-    assert!(why("Lighting.Atmosphere").starts_with("Density, Haze are already set in Studio and gate didn't set them") && why("Lighting.Atmosphere").contains("gate land --take-values"), "{v}");
-    assert!(why("Lighting.Sky").starts_with("SunAngularSize is already set in Studio") && why("Lighting.Sky").contains("gate land --take-values"), "{v}");
+    assert!(why("Lighting.Atmosphere").starts_with("Density, Haze are already set in Studio and gate didn't set them") && why("Lighting.Atmosphere").contains("the same gate land again with --take-values"), "{v}");
+    assert!(why("Lighting.Sky").starts_with("SunAngularSize is already set in Studio") && why("Lighting.Sky").contains("the same gate land again with --take-values"), "{v}");
     assert_eq!(live("Lighting.Atmosphere", "Density"), Some(typed("Atmosphere", "Density", json!(0.395))));
     assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "the code's op applied");
 
@@ -2096,6 +2096,7 @@ fn template_lighting_children_take_values_lands() {
     let (code, v, _) = gate_json(&r, &repo, &["land", "--take-values"]);
     assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
     assert!(v["refused"].as_array().unwrap().iter().any(|x| x["path"] == "Lighting.Atmosphere" && x["reason"].as_str().unwrap().contains("Density edited in Studio and changed in the project")), "{v}");
+    assert_eq!(v["taken"], json!([]), "refused whole: nothing taken over");
     assert_eq!(live("Lighting.Atmosphere", "Density"), Some(typed("Atmosphere", "Density", json!(0.5))), "the person's edit stays");
 }
 
