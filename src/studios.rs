@@ -89,6 +89,8 @@
 use crate::boot::{Boot, Limits, Sign, Verdict};
 use crate::copies::{copy_json, CopyEntry, CopyState, Copies};
 use crate::mute::{Mixer, Sound};
+use crate::queue::{Entry, Need};
+use crate::requester::Requester;
 use crate::recovery::Cleared;
 use crate::runner::{self, Budget, Handoff, LaunchOptions, Measured, Orphan, Room, Running, Stop, StudioJob};
 use crate::settings_guard::SettingsGuard;
@@ -97,7 +99,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// How often serve runs the watchdog, by default.
@@ -133,6 +135,178 @@ const HIDDEN: &str = if cfg!(target_os = "macos") { "in the hidden Studio" } els
 /// Studio down, so it waits less than elsewhere, but it still waits: 99% of 1,687 logins took under
 /// 5 s, and a Studio at its login holds little yet.
 const CRITICAL_CAP: Duration = Duration::from_secs(5);
+
+/// The longest a waiter in the queue sleeps before it judges again by itself (it is woken
+/// sooner by every stop, launch, queue change and watchdog pass).
+const QUEUE_LOOK: Duration = Duration::from_secs(1);
+
+/// A waiter no request has held for this long gets no reclaim (its CLI asks again at once, so
+/// it has gone; its place lapses at `queue_keep`).
+const RECLAIM_DETACHED: Duration = Duration::from_secs(2);
+
+/// A place in line nobody waits on and nobody renewed for [`RECLAIM_DETACHED`]: its CLI went
+/// away (a CLI asks again at once). It neither holds back those behind it nor gets a reclaim.
+fn detached(e: &Entry) -> bool {
+    e.attached == 0 && e.renewed.elapsed() >= RECLAIM_DETACHED
+}
+
+/// A `waitingFor` word as a `&'static str` for the queue.
+fn waiting_word(w: &str) -> &'static str {
+    match w {
+        "slot" => "slot",
+        "memory" => "memory",
+        "sign-in" => "sign-in",
+        "serve" => "serve",
+        "install" => "install",
+        "stop" => "stop",
+        _ => "other",
+    }
+}
+
+/// A reclaim round's snapshot ([`Studios::reclaim_wanted`]).
+struct Want {
+    /// The waiter it is for.
+    id: String,
+    need: Need,
+    by: Option<Requester>,
+    label: String,
+    waiting_for: &'static str,
+    waited: Duration,
+    idle: Vec<runner::Idle>,
+    copy_studios: usize,
+    room: Room,
+}
+
+/// The Gate's half of a reclaim round (lock order Gate -> Studios: neither half is ever called
+/// under the Studios lock). Serve's is `server::GateReclaim`; [`NoGate`] has no gate work.
+pub trait ReclaimGate: Send + Sync {
+    /// In one hold of the Gate lock: drops the `candidates` (in reclaim order) with gate work in
+    /// them (a job queued or sent, a `gate test --copy` run, a `gate world` hold, a refresh, a
+    /// reclaim already), lets `pick` choose from the rest, and marks what it chose as being
+    /// reclaimed (every job into those copies is refused with `retry` until [`ReclaimGate::release`]).
+    fn claim(&self, candidates: &[String], pick: &mut dyn FnMut(&[String]) -> Vec<String>) -> Vec<String>;
+    /// Takes the marks off `ids` and ends the sessions of the ones `stopped`, in one hold.
+    fn release(&self, ids: &[String], stopped: &[String]);
+    /// Whether stopping claimed copy `id` would lose world edits not pulled to disk (design
+    /// shared-studios.md, "After review"): its plugin reads the worktree's declared units and
+    /// terrain, waiting at most `wait` for the answer, never under the Studios lock. A verdict that
+    /// isn't [`WorldCheck::Clean`] is remembered, so `claim` passes the copy over until a world job
+    /// goes into it, its Studio starts again, or the verdict ages out.
+    fn world_check(&self, id: &str, wait: Duration) -> WorldCheck;
+}
+
+/// A claimed copy's world as reclaim's check found it ([`ReclaimGate::world_check`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorldCheck {
+    /// Nothing unpulled, or no world folder to look at: may be stopped.
+    Clean,
+    /// These units (`terrain:<box>`, `terrain:slots`) hold edits not pulled to disk.
+    Unpulled(Vec<String>),
+    /// Couldn't tell (no answer in time, a plugin without world jobs, a job in the way, a world
+    /// that doesn't read): kept running.
+    Unknown(String),
+}
+
+impl WorldCheck {
+    /// Why it keeps the copy running (`reclaimSkipped`'s `why`), or None when clean.
+    pub fn why(&self) -> Option<String> {
+        match self {
+            WorldCheck::Clean => None,
+            WorldCheck::Unpulled(u) => Some(format!("unpulled world: {}", u.join(", "))),
+            WorldCheck::Unknown(w) => Some(format!("world unknown: {w}")),
+        }
+    }
+}
+
+/// A [`ReclaimGate`] with no gate work (tests of the Studios half alone).
+pub struct NoGate;
+
+impl ReclaimGate for NoGate {
+    fn claim(&self, candidates: &[String], pick: &mut dyn FnMut(&[String]) -> Vec<String>) -> Vec<String> {
+        pick(candidates)
+    }
+    fn release(&self, _: &[String], _: &[String]) {}
+    fn world_check(&self, _: &str, _: Duration) -> WorldCheck {
+        WorldCheck::Clean
+    }
+}
+
+/// A reclaim round's marks ([`ReclaimGate::claim`]): dropped, even by a panic or an early
+/// return, it takes them off and ends the sessions of the copies it stopped, so a copy never
+/// stays closed to jobs.
+pub struct ReclaimMark {
+    pub gate: Arc<dyn ReclaimGate>,
+    pub ids: Vec<String>,
+    pub stopped: Vec<String>,
+}
+
+impl Drop for ReclaimMark {
+    fn drop(&mut self) {
+        self.gate.release(&self.ids, &self.stopped);
+    }
+}
+
+/// The end of a reclaim round's stops (its thread, [`Studios::reclaim_round`]): dropped, even by
+/// a panic, it ends the round, takes the waiter's `reclaiming` off, opens the victims it didn't
+/// stop again (`stopping` off, same Studio only) and wakes the waiters. Takes the Studios lock:
+/// never dropped while a Studios guard is alive.
+struct RoundEnd {
+    st: Arc<Studios>,
+    waiter: String,
+    victims: Vec<(String, u64)>,
+}
+
+impl Drop for RoundEnd {
+    fn drop(&mut self) {
+        let mut inner = self.st.inner();
+        for (id, seq) in &self.victims {
+            if let Some(h) = inner.held.get_mut(id).filter(|h| h.seq == *seq) {
+                h.stopping = false;
+            }
+        }
+        if let Some(e) = inner.queue.get_mut(&self.waiter) {
+            e.reclaiming = None;
+        }
+        if let Some(r) = inner.round.as_mut() {
+            r.ended = true;
+        }
+        drop(inner);
+        self.st.queue_cv.notify_all();
+    }
+}
+
+/// What a sign-in-safe stop does with a Studio still signing in once `sign_in_cap` is up: an
+/// asked-for stop ([`Studios::stop_these`]) stops it anyway; gate's own choice (a reclaim) leaves
+/// it running, as the watchdog's [`Studios::put_off`] does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtCap {
+    Stop,
+    Leave,
+}
+
+/// One waiter on a place in line ([`Studios::wait_in_line`]): dropped, even by a panic, it counts
+/// itself off the place (`attached`) and renews it, so a place nobody waits on lapses at
+/// `queue_keep`. Takes the Studios lock: never dropped while a Studios guard is alive.
+struct Attached<'a> {
+    st: &'a Studios,
+    id: String,
+}
+
+impl Drop for Attached<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.st.inner();
+        if let Some(e) = inner.queue.get_mut(&self.id) {
+            e.attached = e.attached.saturating_sub(1);
+            e.renewed = Instant::now();
+        }
+    }
+}
+
+/// What [`Studios::judge`] says: answer this, or start that.
+enum Judged {
+    Reply(Reply),
+    Start(Box<CopyEntry>),
+}
 
 /// How often a stop someone asked for looks whether the sign-in it waits for is over.
 const SIGN_IN_POLL: Duration = Duration::from_millis(100);
@@ -206,11 +380,41 @@ pub struct Config {
     /// it (`studio_dir::QUIET`, set by `Config::load`; zero in `Config::new`, as tests make their
     /// stand-in Studio just before).
     pub studio_quiet: Duration,
+    /// When an idle copy may be stopped for a waiter (`reclaim*` in `~/.gate/budget.json`, in
+    /// seconds; kept here in milliseconds so tests run fast). `linger_ms` 0: reclaim off.
+    pub reclaim: runner::ReclaimLimits,
+    /// A queue entry nobody waits on and nobody renewed for this long is cancelled (its CLI went
+    /// away).
+    pub queue_keep: Duration,
+    /// The longest serve holds a `gate studio up --wait` request before it answers (the CLI then
+    /// asks again at once).
+    pub queue_poll: Duration,
+    /// How long a reclaim round waits for a claimed copy's plugin to answer the world check
+    /// ([`ReclaimGate::world_check`]); no answer by then keeps the copy running.
+    pub reclaim_check_wait: Duration,
 }
 
 /// The timing fields `~/.gate/budget.json` may also set (seconds). `quitWaitSecs` is accepted
 /// and ignored: stops no longer wait for the plugin (S3).
 const TIMING_FIELDS: [&str; 4] = ["bootTimeoutSecs", "bootMaxSecs", "stuckAfterSecs", "quitWaitSecs"];
+
+/// The reclaim fields `~/.gate/budget.json` may set (seconds; design shared-studios.md part 4).
+/// A gate older than this refuses them (`unknown budget field`).
+pub const RECLAIM_FIELDS: [&str; 3] = ["reclaimLingerSecs", "reclaimPlayIdleSecs", "reclaimWorldQuietSecs"];
+
+/// Takes the `reclaim*` fields out of a budget object into `out` (milliseconds).
+pub fn apply_reclaim(out: &mut runner::ReclaimLimits, o: &mut serde_json::Map<String, Value>) -> Result<(), String> {
+    for k in RECLAIM_FIELDS {
+        let Some(x) = o.remove(k) else { continue };
+        let n = x.as_u64().ok_or_else(|| format!("{k} must be a whole number of seconds"))?.saturating_mul(1000);
+        match k {
+            "reclaimLingerSecs" => out.linger_ms = n,
+            "reclaimPlayIdleSecs" => out.play_idle_ms = n,
+            _ => out.world_quiet_ms = n,
+        }
+    }
+    Ok(())
+}
 
 impl Config {
     /// Defaults: no exe override, the `gate-studio` desktop, boot timeout 45 s (at most
@@ -234,6 +438,10 @@ impl Config {
             roblox_dir: None,
             studio_root: None,
             studio_quiet: Duration::ZERO,
+            reclaim: runner::ReclaimLimits::default(),
+            queue_keep: Duration::from_secs(10),
+            queue_poll: Duration::from_secs(15),
+            reclaim_check_wait: Duration::from_secs(60),
         }
     }
 
@@ -259,6 +467,7 @@ impl Config {
                         _ => {} // quitWaitSecs: no longer used
                     }
                 }
+                apply_reclaim(&mut cfg.reclaim, o).map_err(|e| format!("{}: {e}", f.display()))?;
             }
             apply_budget(&mut cfg.budget, &v).map_err(|e| format!("{}: {e}", f.display()))?;
         }
@@ -397,6 +606,14 @@ struct Held {
     active: Instant,
     /// What that last sign of use was (`push`, `edit`, `play`, `multiplayer test`).
     activity: Option<&'static str>,
+    /// Last sign of work: pushes, world jobs, plugin-reported edits, MCP touches, a multiplayer
+    /// test, `gate test --copy`; never a play report, so a play nobody touches ages (reclaim).
+    worked: Instant,
+    /// Last world job into the copy or edit its plugin reported: state that may not be in git
+    /// (reclaim waits `reclaim.world_quiet_ms` after it).
+    world_seen: Option<Instant>,
+    /// Who touched it last ([`Studios::touch_by`]), for the log.
+    touched_by: Option<String>,
     /// Last report that the copy is in a play session (from its plugin).
     play_seen: Option<Instant>,
     /// Other Studio processes in the job at the last watchdog pass (multiplayer test server
@@ -509,6 +726,16 @@ pub struct HandedOver {
     /// Started with `--sound` (absent from older serves: false).
     #[serde(default)]
     pub sound: bool,
+    /// Reclaim's clocks, in seconds before the handover: since the last sign of use
+    /// (`active`), of work (`worked`) and of world work or edits (`world_seen`; None: none). An
+    /// older serve's file has none of them: the copy then counts as worked and edited at
+    /// adoption, so the next serve never reclaims it for edits it can't know about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worked_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_secs: Option<u64>,
 }
 
 /// The handover file in a gate home.
@@ -541,12 +768,31 @@ struct Inner {
     stopping: bool,
     /// Set while Studio is known to be signed out: no Studio starts ([`Studios::signed_out`]).
     signed_out: Option<SignedOut>,
+    /// Who waits for a Studio, in arrival order ([`crate::queue`]).
+    queue: crate::queue::Queue,
+    /// Studio MCP's studio ids as `gate touch --hook` learned them: id -> copy id, or "" for a
+    /// Studio that isn't a copy. Not kept across serves.
+    studio_ids: BTreeMap<String, String>,
+    /// The reclaim round in flight or just ended ([`Studios::reclaim_round`]).
+    round: Option<Round>,
+}
+
+/// A reclaim round: the copies it stops, and how far it got.
+struct Round {
+    /// Its stops are over.
+    ended: bool,
+    /// Watchdog passes since it ended: the next round waits for one (RAM measured after it).
+    passes_after: u32,
 }
 
 pub struct Studios {
     pub copies: Copies,
     pub cfg: Config,
     inner: Mutex<Inner>,
+    /// Paired with `inner`: waiters in the queue sleep on it (`wait_timeout` lets the lock go, so
+    /// nobody holds the Studios lock while waiting); stops, launches, queue changes and every
+    /// watchdog pass wake them.
+    queue_cv: Condvar,
     /// Why gate's own Studio folder couldn't be made for that Studio, from the last
     /// `ready_own_folder` (outside the Studios lock), for the refusal of the muted start that
     /// follows. Its own lock, never held while waiting.
@@ -777,8 +1023,19 @@ impl Studios {
             stopping: false,
             signed_out: None,
             guard: SettingsGuard::new(cfg.roblox_dir.clone()),
+            queue: Default::default(),
+            studio_ids: BTreeMap::new(),
+            round: None,
         };
-        Studios { copies, cfg, inner: Mutex::new(inner), own_err: Mutex::new(None), pass_by: Mutex::new(None), events: Default::default() }
+        Studios {
+            copies,
+            cfg,
+            inner: Mutex::new(inner),
+            queue_cv: Condvar::new(),
+            own_err: Mutex::new(None),
+            pass_by: Mutex::new(None),
+            events: Default::default(),
+        }
     }
 
     /// Serve start: every registry state a dead serve left (booting/up/stuck) goes back to down,
@@ -827,6 +1084,9 @@ impl Studios {
                     up_secs: h.started.elapsed().as_secs(),
                     activity: h.activity.map(String::from),
                     sound: h.hear,
+                    idle_secs: Some(h.active.elapsed().as_secs()),
+                    worked_secs: Some(h.worked.elapsed().as_secs()),
+                    world_secs: h.world_seen.map(|t| t.elapsed().as_secs()),
                 }),
                 Err(e) => failed.push((id.clone(), e)),
             }
@@ -843,6 +1103,7 @@ impl Studios {
             return Err(format!("couldn't write {}: {e}. Nothing was handed over; serve keeps running", file.display()));
         }
         inner.stopping = true;
+        self.end_queue(&mut inner);
         // Let go: closing this serve's handles no longer ends the jobs.
         for c in &doc.copies {
             inner.held.remove(&c.id);
@@ -919,13 +1180,23 @@ impl Studios {
                 other => other,
             };
             let state = if booting { CopyState::Booting } else { CopyState::Up };
+            // reclaim's clocks go on from the old serve's; an older serve's file has none, so
+            // the copy counts as worked and edited now (never reclaimed for edits unseen here)
+            let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs)).unwrap_or(now);
+            let (active, worked, world_seen) = match c.worked_secs {
+                Some(w) => (ago(c.idle_secs.unwrap_or(0)), ago(w), c.world_secs.map(ago)),
+                None => (now, now, Some(now)),
+            };
             let h = Held {
                 job,
+                worked,
+                world_seen,
+                touched_by: None,
                 seq: c.seq,
                 // A booting copy gets a fresh boot timeout; `upSecs` goes on from the old serve.
                 started: if booting { now } else { now.checked_sub(up_for).unwrap_or(now) },
                 started_at: SystemTime::now().checked_sub(up_for).unwrap_or_else(SystemTime::now),
-                active: now,
+                active,
                 activity: Some("adopted"),
                 play_seen: None,
                 test_processes: 0,
@@ -992,8 +1263,15 @@ impl Studios {
     }
 
     /// [`Studios::up`]; `hear` (`--sound`): from Studio's normal folder, never muted. `force`: even
-    /// while Studio is known to be signed out.
+    /// while Studio is known to be signed out. With no place in line: judged behind everyone
+    /// waiting ([`runner::admit_queue`]), and refused with the old `409 retry` when it doesn't fit.
     pub fn up_with(&self, id: &str, hear: bool, force: bool) -> Reply {
+        self.up_as(id, hear, force, None)
+    }
+
+    /// [`Studios::up_with`] for a requester (`POST /gate/studio/up` without `wait`, an older CLI's
+    /// `--wait` poll, `gate test` without `--wait`). Every refusal goes to the studio log.
+    pub fn up_as(&self, id: &str, hear: bool, force: bool, by: Option<&Requester>) -> Reply {
         // Made before the lock: the first start of a Studio version links its folder.
         if !hear {
             self.ready_own_folder();
@@ -1002,72 +1280,127 @@ impl Studios {
             Ok(i) => i,
             Err(no) => return no,
         };
+        self.reap(&mut inner);
+        let r = match self.judge(&mut inner, id, hear, force, false) {
+            Judged::Reply(r) => r,
+            Judged::Start(entry) => self.launch(&mut inner, &entry, None, Start { hear, no: 1 }),
+        };
+        if r.0 != 200 {
+            self.note_refusal(&inner, id, by, &r);
+        }
+        r
+    }
+
+    /// Logs a refused start (`refuse`): every one to the studio log, the ring and stderr once a
+    /// minute per copy and reason, so an older CLI's 2 s polls don't flood the panel.
+    fn note_refusal(&self, inner: &Inner, id: &str, by: Option<&Requester>, r: &Reply) {
+        let why = r.1["waitingFor"].as_str().unwrap_or(if r.1["signedOut"] == true { "signedOut" } else { "error" }).to_string();
+        let label = crate::requester::label_of(by);
+        let text = format!("refused studio up {id} for {label}: {why} ({})", first_line(r.1["error"].as_str().unwrap_or("?")));
+        let fields = self.log_fields(inner, id, by, json!({"status": r.0, "waitingFor": why, "retry": r.1["retry"] == true}));
+        self.events.record("info", "refuse", text, fields, Some(format!("{id} {why}")));
+    }
+
+    /// The fields every studio-log line carries: the requester, the RAM numbers and the counts.
+    fn log_fields(&self, inner: &Inner, id: &str, by: Option<&Requester>, extra: Value) -> Value {
+        let studios = copy_studios(&inner.held);
+        let room = (self.cfg.free_ram)().ok().map(|f| runner::room(&self.cfg.budget, f, &measure(&inner.held)));
+        let mut v = json!({
+            "id": id, "requester": by.map(Requester::json).unwrap_or_else(|| json!({"label": crate::requester::OLDER_CLI})),
+            "freeRamMb": room.map(|r| r.free_mb), "perStudioMb": room.map(|r| r.per_studio_mb),
+            "studios": studios, "testStudios": inner.held.len() - studios, "queued": inner.queue.entries.len(),
+        });
+        if let (Some(o), Some(x)) = (v.as_object_mut(), extra.as_object()) {
+            o.extend(x.clone());
+        }
+        v
+    }
+
+    /// Whether copy `id` may start now, under the Studios lock (the caller waited for a stop and
+    /// reaped): what to answer, or the entry to launch. `in_line`: `id` has a place in the queue
+    /// and is judged there; else as if appended last, so it never passes anyone waiting.
+    fn judge(&self, inner: &mut Inner, id: &str, hear: bool, force: bool, in_line: bool) -> Judged {
         let entry = match self.copies.get(id) {
             Ok(Some(e)) => e,
-            Ok(None) => return err(404, format!("no copy {id}. gate copy list shows the copies there are; gate copy new makes one")),
-            Err(e) => return err(500, e),
+            Ok(None) => return Judged::Reply(err(404, format!("no copy {id}. gate copy list shows the copies there are; gate copy new makes one"))),
+            Err(e) => return Judged::Reply(err(500, e)),
         };
-        self.reap(&mut inner);
         if let Some(h) = inner.held.get(id) {
+            if h.stopping {
+                return Judged::Reply((409, json!({"error": format!("copy {id}'s Studio is still being stopped. Run this again in a moment"), "retry": true, "waitingFor": "stop"})));
+            }
             let mut v = self.up_reply(&entry, h, true);
             if h.hear != hear {
                 let (now, other) = if h.hear { ("with sound (--sound)", "muted: gate studio down {id}, then gate studio up {id}") } else { ("muted", "with sound: gate studio down {id}, then gate studio up {id} --sound") };
                 v["note"] = json!(format!("copy {id}'s Studio already runs {now}; it was left as it is. To start it {}", other.replace("{id}", id)));
             }
-            return (200, v);
+            return Judged::Reply((200, v));
         }
-        if let Some(no) = self.refuse_signed_out(&mut inner, force) {
-            return no;
+        if let Some(no) = cant_start(inner, id) {
+            return Judged::Reply(no);
         }
-        if let Some(no) = cant_hide(&inner) {
-            return no;
+        if let Some(no) = self.refuse_signed_out(inner, force) {
+            return Judged::Reply(no);
         }
         if !entry.file.is_file() {
-            return err(409, format!("{} is missing. Remove the copy (gate copy rm {id}) and make it again (gate copy new)", entry.file.display()));
+            return Judged::Reply(err(409, format!("{} is missing. Remove the copy (gate copy rm {id}) and make it again (gate copy new)", entry.file.display())));
         }
         // On a Mac a lock nothing holds, left by a killed Studio, is removed instead.
         #[cfg(target_os = "macos")]
         {
             let free = || !crate::copies::studio_has_file(&self.copies.home, &entry.file) && gate_mac::file_lock::clear(&runner::record_dir(&self.copies.home), None, &entry.file);
             if entry.lock_file().exists() && !free() {
-                return err(
+                return Judged::Reply(err(
                     409,
                     format!(
                         "another Studio has {} open ({} exists), not one gate started. Close it first; one Studio per copy",
                         entry.file.display(),
                         entry.lock_file().display()
                     ),
-                );
+                ));
             }
         }
         // Elsewhere a lock whose Studio is gone (a killed serve's) is removed; one gate can't
         // prove stale still refuses (`copies::lock_state`).
         #[cfg(not(target_os = "macos"))]
         if let Err(why) = crate::copies::clear_stale_lock(&self.copies.home, &entry.file) {
-            return err(
-                409,
-                format!(
-                    "another Studio may have {} open, not one gate started: {why}. One Studio per copy",
-                    entry.file.display()
-                ),
-            );
+            return Judged::Reply(err(409, format!("another Studio may have {} open, not one gate started: {why}. One Studio per copy", entry.file.display())));
         }
         let free = match (self.cfg.free_ram)() {
             Ok(f) => f,
-            Err(e) => return err(500, e),
+            Err(e) => return Judged::Reply(err(500, e)),
         };
         // Sizes are measured from the Studios running now, and every held Studio (booting or
         // not yet grown into Play) keeps what it will still grow into, so several starts in one
         // moment don't all see the same free RAM.
         let room = runner::room(&self.cfg.budget, free, &measure(&inner.held));
-        // `gate test` Studios take no copy slot (maxStudios), only RAM; copy slots count copies.
-        let admitted = if crate::testrun::is_test(&entry) {
-            runner::admit_ram(&room)
-        } else {
-            runner::admit(&self.cfg.budget, copy_studios(&inner.held), &room)
+        let need = if crate::testrun::is_test(&entry) { Need::Test } else { Need::Copy };
+        // a place whose CLI went away holds no slot or RAM from those behind it (it lapses at
+        // `queue_keep`); the asker's own place always counts
+        let live: Vec<usize> = inner.queue.entries.iter().enumerate().filter(|(_, e)| e.id == id || !detached(e)).map(|(i, _)| i).collect();
+        let mut needs: Vec<Need> = live.iter().map(|&i| inner.queue.entries[i].need).collect();
+        let at = match inner.queue.position(id).filter(|_| in_line).and_then(|p| live.iter().position(|&i| i == p)) {
+            Some(i) => i,
+            None => {
+                needs.push(need);
+                needs.len() - 1
+            }
         };
-        if let Err(r) = admitted {
-            return (409, json!({"error": r.error, "retry": true, "waitingFor": r.waiting_for, "room": room}));
+        let studios = copy_studios(&inner.held);
+        if let runner::QueueVerdict::Wait { waiting_for } = runner::admit_queue(&self.cfg.budget, studios, &room, &needs)[at] {
+            // the budget's own words when it refuses by itself; else the line is why
+            let own = if need == Need::Test { runner::admit_ram(&room) } else { runner::admit(&self.cfg.budget, studios, &room) };
+            let error = match own {
+                Err(r) => r.error,
+                Ok(()) => {
+                    let what = if waiting_for == "slot" { "a copy slot" } else { "memory" };
+                    format!(
+                        "{at} request(s) ahead of this one wait for a Studio and get {what} first (gate copy list shows the line). gate studio up --wait and gate test --wait wait in line; or stop a copy you're done with (gate studio down <id>)"
+                    )
+                }
+            };
+            let queue = if in_line { inner.queue.place_json(id) } else { inner.queue.behind_json() };
+            return Judged::Reply((409, json!({"error": error, "retry": true, "waitingFor": waiting_for, "room": room, "queue": queue})));
         }
         // Off with the RAM check (both 0).
         let ram_check = self.cfg.budget.min_free_after_launch_mb > 0 || self.cfg.budget.launch_estimate_mb > 0;
@@ -1076,16 +1409,159 @@ impl Studios {
                 "the system reports memory pressure, so gate starts no hidden Studio now ({free} MB read as free). \
                  Stop a copy you're done with (gate studio down <id>) or close something, or wait for memory (--wait)."
             );
-            return (409, json!({"error": e, "retry": true, "waitingFor": "memory", "room": room}));
+            return Judged::Reply((409, json!({"error": e, "retry": true, "waitingFor": "memory", "room": room})));
         }
         if let Some(pid) = self.signing_in() {
             let e = format!(
                 "another Studio (pid {pid}) is still signing in to Roblox. Two that sign in at once can sign the person out, \
                  so gate starts {id} in a moment (at most about 30 s after the other started). Run this again, or use --wait."
             );
-            return (409, json!({"error": e, "retry": true, "waitingFor": runner::SIGN_IN}));
+            return Judged::Reply((409, json!({"error": e, "retry": true, "waitingFor": runner::SIGN_IN})));
         }
-        self.launch(&mut inner, &entry, None, Start { hear, no: 1 })
+        Judged::Start(Box::new(entry))
+    }
+
+    /// `gate studio up --wait` (`POST /gate/studio/up {wait: true}`): takes a place in the queue
+    /// (or joins the copy's place there) and waits on it for at most `queue_poll`, answering as
+    /// soon as the copy starts, its place or reason changes, or a refusal that isn't worth waiting
+    /// for comes. A `409 retry` carries `queue` (`{position, of, waitingFor, since, ahead}`); the
+    /// CLI asks again at once, which renews the place. A place nobody asks for again is cancelled
+    /// after `queue_keep` ([`Studios::tick`]).
+    pub fn up_wait(&self, id: &str, hear: bool, force: bool, by: Option<Requester>) -> Reply {
+        self.up_wait_for(id, hear, force, by, None)
+    }
+
+    /// [`Studios::up_wait`] held at most `hold` (the CLI's `holdMs`: what is left of its
+    /// `--wait-secs`), and never more than `queue_poll`.
+    pub fn up_wait_for(&self, id: &str, hear: bool, force: bool, by: Option<Requester>, hold: Option<Duration>) -> Reply {
+        let hold = hold.map_or(self.cfg.queue_poll, |h| h.min(self.cfg.queue_poll));
+        self.wait_in_line(id, hear, force, by, Some(hold), &|| true, &|_| {})
+    }
+
+    /// A `gate test --wait` place's Studio (`testrun::drive`'s own thread): waits in line until it
+    /// starts, a refusal not worth waiting for comes, or `alive` says the CLI stopped asking
+    /// (then the place is cancelled and the answer is `409 {cancelled: true}`). `on_wait` gets
+    /// each `409 retry` with its `queue`, for the run's JSON.
+    pub fn up_in_line(&self, id: &str, hear: bool, force: bool, by: Option<Requester>, alive: &dyn Fn() -> bool, on_wait: &dyn Fn(&Value)) -> Reply {
+        self.wait_in_line(id, hear, force, by, None, alive, on_wait)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wait_in_line(&self, id: &str, hear: bool, force: bool, by: Option<Requester>, hold: Option<Duration>, alive: &dyn Fn() -> bool, on_wait: &dyn Fn(&Value)) -> Reply {
+        if !hear {
+            self.ready_own_folder();
+        }
+        let asked = Instant::now();
+        // Declared before `inner`, so it drops after it (it takes the Studios lock): the place
+        // counts this waiter off however the wait ends, a panic included, and lapses later.
+        let mut _attached: Option<Attached> = None;
+        let mut inner = match self.once_stopped(id) {
+            Ok(i) => i,
+            Err(no) => return no,
+        };
+        self.reap(&mut inner);
+        let need = match self.copies.get(id) {
+            Ok(Some(e)) if crate::testrun::is_test(&e) => Need::Test,
+            Ok(Some(_)) => Need::Copy,
+            Ok(None) => return err(404, format!("no copy {id}. gate copy list shows the copies there are; gate copy new makes one")),
+            Err(e) => return err(500, e),
+        };
+        let new = inner.queue.add(Entry::new(id, need, by.clone(), hear, force));
+        if let Some(e) = inner.queue.get_mut(id) {
+            e.attached += 1;
+            e.renewed = Instant::now();
+            _attached = Some(Attached { st: self, id: id.to_string() });
+        }
+        self.queue_cv.notify_all();
+        // (reason, position) as first judged: a change is answered at once
+        let mut first: Option<(&'static str, usize)> = None;
+        let out: Reply = loop {
+            self.reap(&mut inner);
+            let judged = self.judge(&mut inner, id, hear, force, true);
+            let r = match judged {
+                Judged::Start(entry) => self.launch(&mut inner, &entry, None, Start { hear, no: 1 }),
+                Judged::Reply(r) => r,
+            };
+            if r.0 == 200 {
+                let mut v = r.1;
+                if let Some(e) = inner.queue.remove(id) {
+                    let waited = e.since.elapsed();
+                    v["waitedMs"] = json!(waited.as_millis() as u64);
+                    v["queuedAt"] = json!(crate::auth::iso(e.since_at.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)));
+                    if v["alreadyUp"] != true {
+                        let was = first.map(|(_, p)| format!(" (was {} in line)", p + 1)).unwrap_or_default();
+                        let text = format!("admitted {} for {} after {:.1} s{was}", noun(id), e.label(), waited.as_secs_f64());
+                        let fields = self.log_fields(&inner, id, e.by.as_ref(), json!({"waitedMs": waited.as_millis() as u64, "kind": e.need.as_str(), "reclaims": e.reclaims}));
+                        self.events.record("info", "admit", text, fields, None);
+                    }
+                }
+                self.queue_cv.notify_all();
+                break (200, v);
+            }
+            if r.0 != 409 || r.1["retry"] != true || inner.stopping {
+                // not worth waiting for: the place goes
+                if let Some(e) = inner.queue.remove(id) {
+                    let why = first_line(r.1["error"].as_str().unwrap_or("?"));
+                    let text = format!("cancelled {} for {} after {:.0} s: {why}", noun(id), e.label(), e.since.elapsed().as_secs_f64());
+                    let fields = self.log_fields(&inner, id, e.by.as_ref(), json!({"kind": e.need.as_str(), "why": why, "waitedMs": e.since.elapsed().as_millis() as u64}));
+                    self.events.record("warn", "cancel", text, fields, None);
+                }
+                self.queue_cv.notify_all();
+                break r;
+            }
+            let Some(pos) = inner.queue.position(id) else {
+                // taken out meanwhile: serve is stopping its Studios
+                break (409, json!({"error": format!("gate serve is stopping, so it starts no Studio for {id}. Run this again once the next gate serve is up"), "retry": true, "waitingFor": "serve"}));
+            };
+            let waiting_for = waiting_word(r.1["waitingFor"].as_str().unwrap_or("memory"));
+            {
+                let e = &mut inner.queue.entries[pos];
+                e.waiting_for = waiting_for;
+                e.error = r.1["error"].as_str().unwrap_or("").to_string();
+            }
+            let mut v = r.1;
+            v["queue"] = inner.queue.place_json(id);
+            match first {
+                None => {
+                    first = Some((waiting_for, pos));
+                    if new {
+                        let e = &inner.queue.entries[pos];
+                        let text = format!("queued {} for {} at {} of {}: {waiting_for}", noun(id), e.label(), pos + 1, inner.queue.entries.len());
+                        let fields = self.log_fields(&inner, id, e.by.as_ref(), json!({"kind": e.need.as_str(), "waitingFor": waiting_for, "position": pos + 1}));
+                        self.events.record("info", "enqueue", text, fields, None);
+                    }
+                    on_wait(&v);
+                    // a new place in line is answered at once, so the CLI says what it waits
+                    // for; its next ask is held
+                    if new && hold.is_some() {
+                        break (409, v);
+                    }
+                }
+                Some(f) if f != (waiting_for, pos) => {
+                    on_wait(&v);
+                    if hold.is_some() {
+                        break (409, v);
+                    }
+                    first = Some((waiting_for, pos));
+                }
+                Some(_) => {}
+            }
+            if hold.is_some_and(|h| asked.elapsed() >= h) {
+                break (409, v);
+            }
+            if !alive() {
+                let (label, kind, since) = inner.queue.remove(id).map(|e| (e.label(), e.need.as_str(), e.since)).unwrap_or_else(|| (crate::requester::label_of(by.as_ref()), need.as_str(), asked));
+                let text = format!("cancelled {} for {label} after {:.0} s: the CLI went away", noun(id), since.elapsed().as_secs_f64());
+                let fields = self.log_fields(&inner, id, by.as_ref(), json!({"kind": kind, "why": "the CLI went away", "waitedMs": since.elapsed().as_millis() as u64}));
+                self.events.record("warn", "cancel", text, fields, None);
+                self.queue_cv.notify_all();
+                return (409, json!({"error": format!("the CLI stopped asking while {} waited for {waiting_for}", noun(id)), "cancelled": true, "waitingFor": waiting_for}));
+            }
+            let left = hold.map_or(QUEUE_LOOK, |h| h.saturating_sub(asked.elapsed()).min(QUEUE_LOOK)).max(Duration::from_millis(10));
+            inner = self.queue_cv.wait_timeout(inner, left).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0);
+        };
+        drop(inner);
+        out
     }
 
     fn up_reply(&self, c: &CopyEntry, h: &Held, already: bool) -> Value {
@@ -1228,7 +1704,7 @@ impl Studios {
     /// the ones that ran.
     fn stop_these(&self, which: Vec<(String, Option<String>)>) -> BTreeMap<String, Cleared> {
         let asked = Instant::now();
-        let mut left: Vec<(String, u64, Option<String>)> = {
+        let left: Vec<(String, u64, Option<String>)> = {
             let mut inner = self.inner();
             let mark = |(id, why): (String, Option<String>)| {
                 let h = inner.held.get_mut(&id)?;
@@ -1237,7 +1713,22 @@ impl Studios {
             };
             which.into_iter().filter_map(mark).collect()
         };
+        self.stop_marked(left, asked)
+    }
+
+    /// The waiting half of [`Studios::stop_these`], for Studios already marked `stopping` (with
+    /// the `seq` they were marked at): each stops at once, or once its sign-in is over,
+    /// `sign_in_cap` from `asked` at most. Never under the Studios lock.
+    fn stop_marked(&self, left: Vec<(String, u64, Option<String>)>, asked: Instant) -> BTreeMap<String, Cleared> {
+        self.stop_marked_as(left, asked, AtCap::Stop).0
+    }
+
+    /// [`Studios::stop_marked`], with what becomes of a Studio still not known to be done signing
+    /// in at the cap (`at_cap`): with [`AtCap::Leave`] it isn't stopped, and its `stopping` mark
+    /// comes off (it is open again). What became of the ones stopped, and the ids left running.
+    fn stop_marked_as(&self, mut left: Vec<(String, u64, Option<String>)>, asked: Instant, at_cap: AtCap) -> (BTreeMap<String, Cleared>, Vec<String>) {
         let mut out = BTreeMap::new();
+        let mut kept = vec![];
         let mut said = false;
         loop {
             self.find_logs(|id, _| left.iter().any(|(l, ..)| l == id));
@@ -1246,9 +1737,18 @@ impl Studios {
             left.retain(|(id, seq, why)| {
                 let Some(h) = inner.held.get(id).filter(|h| h.seq == *seq) else { return false };
                 let signs = self.signs_in(h);
-                if asked.elapsed() < self.cfg.sign_in_cap && signs != Signs::No {
-                    signing.extend((signs == Signs::Yes).then(|| id.clone()));
-                    return true;
+                if signs != Signs::No {
+                    if asked.elapsed() < self.cfg.sign_in_cap {
+                        signing.extend((signs == Signs::Yes).then(|| id.clone()));
+                        return true;
+                    }
+                    if at_cap == AtCap::Leave {
+                        if let Some(h) = inner.held.get_mut(id) {
+                            h.stopping = false;
+                        }
+                        kept.push(id.clone());
+                        return false;
+                    }
                 }
                 if let Some(c) = self.stop(&mut inner, id, why.as_deref()) {
                     out.insert(id.clone(), c);
@@ -1257,12 +1757,13 @@ impl Studios {
             });
             drop(inner);
             if left.is_empty() {
-                return out;
+                return (out, kept);
             }
             if !said {
                 said = !signing.is_empty();
                 for id in &signing {
-                    self.events.info(format!("{}: its Studio is signing in, so gate stops it only after that (within {} s)", noun(id), self.cfg.sign_in_cap.as_secs_f64()));
+                    let then = if at_cap == AtCap::Leave { ", else it leaves it running" } else { "" };
+                    self.events.info(format!("{}: its Studio is signing in, so gate stops it only after that (within {} s{then})", noun(id), self.cfg.sign_in_cap.as_secs_f64()));
                 }
             }
             std::thread::sleep(SIGN_IN_POLL);
@@ -1489,6 +1990,9 @@ impl Studios {
         }
         let h = Held {
             job,
+            worked: now,
+            world_seen: None,
+            touched_by: None,
             seq: inner.seq,
             started: now,
             started_at,
@@ -1541,6 +2045,7 @@ impl Studios {
         }
         let reply = self.up_reply(entry, &h, false);
         inner.held.insert(id.to_string(), h);
+        self.queue_cv.notify_all();
         (200, reply)
     }
 
@@ -1759,6 +2264,8 @@ impl Studios {
             None => self.events.info(format!("{}: Studio stopped{}", noun(id), note("; "))),
         }
         let _ = self.copies.set_state(id, CopyState::Down, None);
+        // a slot and RAM are free: the queue judges again
+        self.queue_cv.notify_all();
         let left = inner.held.len();
         for d in inner.guard.copy_exited(id, &exits, left) {
             eprintln!("gate: copy {id}'s Studio exited: Studio setting file {} {}", d["file"].as_str().unwrap_or("?"), d["action"].as_str().unwrap_or("?"));
@@ -1912,10 +2419,26 @@ impl Studios {
     /// A push, test, play or edit in copy `id` (resets its idle time); `what` is shown as
     /// `lastActivity`.
     pub fn touch(&self, id: &str, what: &'static str) {
-        if let Some(h) = self.inner().held.get_mut(id) {
-            h.active = Instant::now();
-            h.activity = Some(what);
+        self.touch_by(id, what, None);
+    }
+
+    /// [`Studios::touch`], noting who (`by`, a requester's label). Sets the idle clock and the
+    /// work clock; a `world` job or a plugin-reported `edit` also the world clock (state that may
+    /// not be in git, which reclaim leaves alone for `reclaim.world_quiet_ms`). False: not held.
+    pub fn touch_by(&self, id: &str, what: &'static str, by: Option<String>) -> bool {
+        let mut inner = self.inner();
+        let Some(h) = inner.held.get_mut(id) else { return false };
+        let now = Instant::now();
+        h.active = now;
+        h.activity = Some(what);
+        h.worked = now;
+        if matches!(what, "world" | "edit") {
+            h.world_seen = Some(now);
         }
+        if by.is_some() {
+            h.touched_by = by;
+        }
+        true
     }
 
     /// Copy `id`'s plugin says it is in a play session (Play, Run or a test): in use. `from`
@@ -1953,6 +2476,7 @@ impl Studios {
             h.test_processes = n;
             if n > 0 {
                 h.active = now;
+                h.worked = now;
                 h.activity = Some("multiplayer test");
             }
         }
@@ -2003,6 +2527,23 @@ impl Studios {
 
     /// Why copy `id`'s Studio is in use (a play session, a multiplayer test), as plain `gate copy
     /// refresh` refuses it; `None` when it isn't held or isn't in use.
+    /// Why copy `id` was last stopped by a reclaim (its `lastKill`), while it is down.
+    pub fn reclaimed(&self, id: &str) -> Option<String> {
+        let inner = self.inner();
+        if inner.held.contains_key(id) {
+            return None;
+        }
+        inner.last_kill.get(id).filter(|k| k.starts_with("reclaimed for ")).cloned()
+    }
+
+    /// Copy `id`'s Studio launch (`seq`) and when it was last worked in: a world job, a
+    /// plugin-reported edit, a push, an MCP touch or a multiplayer test (the later of the world
+    /// and work clocks). Reclaim's world check reuses a clean verdict only while both hold. None
+    /// when serve holds no Studio for it.
+    pub fn world_clock(&self, id: &str) -> Option<(u64, Option<Instant>)> {
+        self.inner().held.get(id).map(|h| (h.seq, Some(h.world_seen.map_or(h.worked, |w| w.max(h.worked)))))
+    }
+
     pub fn in_use(&self, id: &str) -> Option<String> {
         self.inner().held.get(id).and_then(in_use)
     }
@@ -2153,6 +2694,41 @@ impl Studios {
             h.put_off = h.put_off.take().filter(|p| p.wanted).map(|p| PutOff { wanted: false, ..p });
         }
         *self.pass_by.lock().unwrap_or_else(|e| e.into_inner()) = inner.held.values().filter_map(|h| h.put_off.as_ref()).map(|p| p.until).min();
+        self.queue_pass(&mut inner);
+    }
+
+    /// The queue's part of a watchdog pass: cancels places whose CLI went away (nobody waits on
+    /// them and nobody asked again for `queue_keep`), counts the pass for every waiter (reclaim
+    /// waits for one) and for an ended reclaim round, and wakes the waiters (RAM moves by itself).
+    fn queue_pass(&self, inner: &mut Inner) {
+        for e in inner.queue.expire(self.cfg.queue_keep) {
+            let text = format!("cancelled {} for {} after {:.0} s: the CLI went away", noun(&e.id), e.label(), e.since.elapsed().as_secs_f64());
+            let fields = self.log_fields(inner, &e.id, e.by.as_ref(), json!({"kind": e.need.as_str(), "why": "the CLI went away", "waitedMs": e.since.elapsed().as_millis() as u64, "waitingFor": e.waiting_for}));
+            self.events.record("warn", "cancel", text, fields, None);
+        }
+        for e in &mut inner.queue.entries {
+            e.passes = e.passes.saturating_add(1);
+        }
+        if let Some(r) = inner.round.as_mut().filter(|r| r.ended) {
+            r.passes_after += 1;
+        }
+        self.queue_cv.notify_all();
+    }
+
+    /// Ends every place in the queue (serve is stopping or handed over): each waiter is answered
+    /// `409 {retry, waitingFor: "serve"}` and asks the next serve.
+    fn end_queue(&self, inner: &mut Inner) {
+        let gone = std::mem::take(&mut inner.queue.entries);
+        for e in gone {
+            let text = format!("cancelled {} for {} after {:.0} s: gate serve is stopping", noun(&e.id), e.label(), e.since.elapsed().as_secs_f64());
+            self.events.record("warn", "cancel", text, json!({"id": e.id, "kind": e.need.as_str(), "why": "serve stopping"}), None);
+        }
+        self.queue_cv.notify_all();
+    }
+
+    /// The queue as `gate copy list` / `gate status` show it (`queue`).
+    pub fn queue_json(&self) -> Value {
+        self.inner().queue.json()
     }
 
     /// Whether the next watchdog pass is due, the last one having begun at `last`: every
@@ -2444,6 +3020,7 @@ impl Studios {
     pub fn stop_all(&self) {
         let mut inner = self.inner();
         inner.stopping = true;
+        self.end_queue(&mut inner);
         // On a Mac each kill may wait some seconds (`gate_mac::sign_in`): all at once.
         #[cfg(target_os = "macos")]
         std::thread::scope(|s| {
@@ -2460,7 +3037,7 @@ impl Studios {
     /// The budget now: `{studios, testStudios, maxStudios, freeRamMb, ...the limits}`.
     pub fn budget(&self) -> Value {
         let inner = self.inner();
-        budget_with_tests(&self.cfg.budget, &inner, (self.cfg.free_ram)().ok())
+        budget_with_tests(&self.cfg, &inner, (self.cfg.free_ram)().ok())
     }
 
     /// What to tell of the Studio held for `id` while it can be heard: started with `--sound`, or
@@ -2488,8 +3065,8 @@ impl Studios {
                 v
             })
             .collect();
-        let budget = budget_with_tests(&self.cfg.budget, &inner, (self.cfg.free_ram)().ok());
-        let mut v = json!({"copies": copies, "budget": budget, "serve": true});
+        let budget = budget_with_tests(&self.cfg, &inner, (self.cfg.free_ram)().ok());
+        let mut v = json!({"copies": copies, "budget": budget, "serve": true, "queue": inner.queue.json()});
         v["audible"] = inner.held.iter().filter_map(|(id, h)| loud(id, &h.sound).map(|w| json!({"id": id, "sound": h.sound.as_str(), "message": w}))).collect();
         if !inner.orphans.is_empty() {
             v["orphans"] = json!(inner.orphans);
@@ -2508,6 +3085,279 @@ impl Studios {
         (200, v)
     }
 
+    /// `POST /gate/activity/touch` (`gate touch`, the opt-in Claude Code hook): a Studio MCP call
+    /// counts as use of the copy it went to. The copy is found by, in order, `copy`, `studioId`
+    /// (learned from earlier `learn` pairs; one known not to be a copy touches nothing), a `names`
+    /// entry `gate-<id>.rbxl`, then `cwd` (the held copy whose registered worktree holds it,
+    /// longest first). `{touched: [ids], via: copy|studioId|name|cwd|none}`.
+    pub fn touch_request(&self, v: &Value) -> Reply {
+        let by = Requester::of(v);
+        let label = by.as_ref().map(Requester::label);
+        let studio_id = v["studioId"].as_str().filter(|s| !s.is_empty());
+        let names: Vec<String> = v["names"].as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(crate::copies::copy_of_name).take(8).collect();
+        {
+            let mut inner = self.inner();
+            for l in v["learn"].as_array().into_iter().flatten().take(64) {
+                let (Some(sid), Some(name)) = (l["studioId"].as_str().filter(|s| !s.is_empty()), l["name"].as_str()) else { continue };
+                let copy = crate::copies::copy_of_name(name).unwrap_or_default();
+                inner.studio_ids.insert(sid.chars().take(200).collect(), copy);
+            }
+            if inner.studio_ids.len() > 1024 {
+                inner.studio_ids.clear(); // ids of Studios long gone: `cwd` covers until learned again
+            }
+        }
+        let (ids, via): (Vec<String>, &str) = if let Some(c) = v["copy"].as_str().filter(|c| !c.is_empty()) {
+            (vec![c.to_string()], "copy")
+        } else if let Some(known) = studio_id.and_then(|sid| self.inner().studio_ids.get(sid).cloned()) {
+            (if known.is_empty() { vec![] } else { vec![known] }, "studioId")
+        } else if !names.is_empty() {
+            if let (Some(sid), [one]) = (studio_id, names.as_slice()) {
+                self.inner().studio_ids.insert(sid.to_string(), one.clone());
+            }
+            (names, "name")
+        } else if let Some(cwd) = v["cwd"].as_str().filter(|c| !c.is_empty()).map(PathBuf::from).or_else(|| by.as_ref().and_then(|b| b.cwd.clone())) {
+            let held: Vec<String> = self.inner().held.iter().filter(|(_, h)| !h.test).map(|(id, _)| id.clone()).collect();
+            // the registry is read outside the Studios lock
+            let reg = self.copies.load().map(|r| r.copies).unwrap_or_default();
+            let trees: Vec<(&str, &Path)> = reg.iter().filter(|c| held.contains(&c.id)).filter_map(|c| Some((c.id.as_str(), c.worktree.as_deref()?))).collect();
+            match crate::requester::by_cwd(&cwd, trees) {
+                Some(id) => (vec![id], "cwd"),
+                None => (vec![], "none"),
+            }
+        } else {
+            (vec![], "none")
+        };
+        let touched: Vec<String> = ids.into_iter().filter(|id| self.touch_by(id, "mcp", label.clone())).collect();
+        (200, json!({"touched": touched, "via": via}))
+    }
+
+    /// One reclaim round (design shared-studios.md part 4), after a watchdog pass: when the first
+    /// waiter the queue doesn't admit has waited a pass for a slot or memory, the copies idle
+    /// longest that are safe to stop and make it fit are stopped, sign-in safe, on a thread of
+    /// their own (the returned handle). `gate` drops copies with gate work in flight and marks the
+    /// rest closed to jobs until the round ends (serve's [`ReclaimGate`]; tests without a Gate pass
+    /// [`NoGate`]). One round at a time; the next only after a pass measured RAM after it.
+    pub fn reclaim_round(self: &Arc<Self>, gate: Arc<dyn ReclaimGate>) -> Option<std::thread::JoinHandle<()>> {
+        let want = {
+            let mut inner = self.inner();
+            self.reclaim_wanted(&mut inner)?
+        };
+        let cfg = self.cfg.reclaim;
+        let order: Vec<String> = {
+            let mut c: Vec<&runner::Idle> = want.idle.iter().filter(|i| runner::reclaimable(&cfg, i)).collect();
+            c.sort_by_key(|i| (std::cmp::Reverse(if i.playing { i.worked_ms } else { i.idle_ms }), i.seq));
+            c.into_iter().map(|i| i.id.clone()).collect()
+        };
+        // Studio's job holds its crash handler too, so `may_sign_in` holds for every up copy and
+        // `signs_in` needs the logs looked at lately: looked for here, outside the lock, before
+        // the mark (`mark_reclaim` refuses on `Unknown`)
+        self.find_logs(|id, _| order.iter().any(|o| o == id));
+        let mut pick = |left: &[String]| -> Vec<String> {
+            let rest: Vec<runner::Idle> = want.idle.iter().filter(|i| left.contains(&i.id)).cloned().collect();
+            runner::reclaim(&cfg, &self.cfg.budget, want.copy_studios, &want.room, want.need, want.waiting_for, &rest)
+        };
+        let claimed = gate.claim(&order, &mut pick);
+        // the claim may have waited on the Gate lock: a look that has aged is taken again for
+        // the claimed (`signs_in` trusts one for `LOOK_HOLDS`)
+        self.find_logs(|id, h| claimed.iter().any(|c| c == id) && h.looked.is_none_or(|t| t.elapsed() >= LOOK_HOLDS / 2));
+        if claimed.is_empty() {
+            let r = &want.room;
+            let text = format!(
+                "reclaim wouldn't make room for {} ({} {}, waiting {} s for {}): {} MB free, {} MB held for growth, a Studio takes {} MB and {} MB stay free; {} idle copies may be stopped",
+                want.label, want.need.as_str(), want.id, want.waited.as_secs(), want.waiting_for, r.free_mb, r.reserve_mb, r.per_studio_mb, r.keep_free_mb, order.len()
+            );
+            let fields = json!({"id": want.id, "waitingFor": want.waiting_for, "freeRamMb": r.free_mb, "perStudioMb": r.per_studio_mb, "candidates": order});
+            self.events.record("info", "noRoom", text, fields, Some(want.id.clone()));
+            return None;
+        }
+        let mut mark = ReclaimMark { gate: gate.clone(), ids: claimed.clone(), stopped: vec![] };
+        // world edits not pulled to disk: the claimed copies' plugins read the declared units and
+        // terrain (jobs into them are refused meanwhile, so nothing gate does changes them); one
+        // that holds unpulled edits, or can't say, is kept, and `claim` passes it over next time
+        // (side by side: the waiter waits for the slowest copy, not for their sum)
+        let wait = self.cfg.reclaim_check_wait;
+        let kept: Vec<(String, String)> = std::thread::scope(|s| {
+            let checks: Vec<_> = claimed.iter().map(|id| (id, s.spawn(|| gate.world_check(id, wait)))).collect();
+            checks
+                .into_iter()
+                .filter_map(|(id, h)| {
+                    let verdict = h.join().unwrap_or_else(|_| WorldCheck::Unknown("its world check panicked".into()));
+                    verdict.why().map(|w| (id.clone(), w))
+                })
+                .collect()
+        });
+        if !kept.is_empty() {
+            for (id, why) in &kept {
+                let text = format!("reclaim for {} ({} {}) left {} running: {why}", want.label, want.need.as_str(), want.id, noun(id));
+                let fields = json!({"id": want.id, "victim": id, "why": why});
+                self.events.record("info", "reclaimSkipped", text, fields, Some(format!("reclaimSkipped {id} {why}")));
+            }
+            return None; // `mark` comes off as it drops
+        }
+        // the check took its time (a settled serialization per unit): `signs_in` trusts a look
+        // for `LOOK_HOLDS` only, so a claimed copy's look that has aged is taken again
+        self.find_logs(|id, h| claimed.iter().any(|c| c == id) && h.looked.is_none_or(|t| t.elapsed() >= LOOK_HOLDS / 2));
+        let victims = {
+            let mut inner = self.inner();
+            self.mark_reclaim(&mut inner, &want, &claimed)
+        };
+        let victims = match victims {
+            Ok(v) => v,
+            Err(why) => {
+                // said once a minute per waiter: a copy may stay unsure for many rounds
+                let text = format!("reclaim for {} ({} {}) stopped nothing: {why}", want.label, want.need.as_str(), want.id);
+                self.events.record("info", "reclaimSkipped", text, json!({"id": want.id, "candidates": claimed, "why": why}), Some(format!("reclaimSkipped {}", want.id)));
+                return None; // `mark` comes off as it drops
+            }
+        };
+        let st = self.clone();
+        Some(std::thread::spawn(move || {
+            // Declared before any Studios guard of this thread, so they drop after it: the round
+            // ends (and the waiter's mark comes off, victims not stopped are open again) however
+            // this thread ends, a panic included; then the Gate marks come off (`mark`, the Gate
+            // lock: never while a Studios guard is alive).
+            let _end = RoundEnd { st: st.clone(), waiter: want.id.clone(), victims: victims.iter().map(|(id, seq, _)| (id.clone(), *seq)).collect() };
+            let asked = Instant::now();
+            let left: Vec<(String, u64, Option<String>)> = victims.iter().map(|(id, seq, why)| (id.clone(), *seq, Some(why.clone()))).collect();
+            let (stopped, signing) = st.stop_marked_as(left, asked, AtCap::Leave);
+            mark.stopped = stopped.keys().cloned().collect();
+            drop(mark);
+            let mut inner = st.inner();
+            for (id, _, why) in &victims {
+                if signing.contains(id) {
+                    let text = format!("reclaim for {} left {} running: its Studio was still signing in when the wait for it ran out ({} s); a later round may take it", want.label, noun(id), st.cfg.sign_in_cap.as_secs_f64());
+                    let fields = st.log_fields(&inner, &want.id, want.by.as_ref(), json!({"victim": id, "why": "still signing in"}));
+                    st.events.record("warn", "reclaimSkipped", text, fields, None);
+                    if let Some(e) = inner.queue.get_mut(&want.id) {
+                        e.reclaims.retain(|r| r != id);
+                    }
+                    continue;
+                }
+                let idle = why.split("idle ").nth(1).map(|t| t.split(" s").next().unwrap_or("?")).unwrap_or("?");
+                let text = format!("reclaimed {} (idle {idle} s) for {} waiting {} s for {}", noun(id), want.label, want.waited.as_secs(), want.waiting_for);
+                let fields = st.log_fields(&inner, &want.id, want.by.as_ref(), json!({"victim": id, "waitingFor": want.waiting_for, "why": why, "stopped": stopped.contains_key(id)}));
+                st.events.record("warn", "reclaim", text, fields, None);
+            }
+        }))
+    }
+
+    /// Under the Studios lock: what a reclaim round needs to know, when one is due (see
+    /// [`Studios::reclaim_round`]).
+    fn reclaim_wanted(&self, inner: &mut Inner) -> Option<Want> {
+        if self.cfg.reclaim.linger_ms == 0 || inner.stopping {
+            return None;
+        }
+        match &inner.round {
+            Some(r) if !r.ended || r.passes_after < 1 => return None,
+            Some(_) => inner.round = None,
+            None => {}
+        }
+        if inner.queue.entries.is_empty() {
+            return None;
+        }
+        self.reap(inner);
+        // a Studio being stopped (a `gate studio down`, a refresh) gives its slot and RAM back
+        // in a moment: nobody's idle copy is stopped for a slot about to free
+        if inner.held.values().any(|h| h.stopping) {
+            return None;
+        }
+        let free = (self.cfg.free_ram)().ok()?;
+        let room = runner::room(&self.cfg.budget, free, &measure(&inner.held));
+        let studios = copy_studios(&inner.held);
+        // a waiter whose CLI went away holds no place for this (its entry lapses at `queue_keep`)
+        let live: Vec<usize> = inner.queue.entries.iter().enumerate().filter(|(_, e)| !detached(e)).map(|(i, _)| i).collect();
+        let needs: Vec<Need> = live.iter().map(|&i| inner.queue.entries[i].need).collect();
+        let verdicts = runner::admit_queue(&self.cfg.budget, studios, &room, &needs);
+        let at = verdicts.iter().position(|v| *v != runner::QueueVerdict::Admit)?;
+        let runner::QueueVerdict::Wait { waiting_for } = verdicts[at] else { return None };
+        let e = &inner.queue.entries[live[at]];
+        // waited a whole pass: one that joined just before this pass's tick hasn't (two ticks,
+        // or a watchdog interval since it joined)
+        if !matches!(waiting_for, "slot" | "memory") || (e.passes < 2 && e.since.elapsed() < self.cfg.watchdog_every) {
+            return None;
+        }
+        let idle = inner.held.iter().filter_map(|(id, h)| self.idle_of(id, h, room.per_studio_mb)).collect();
+        Some(Want {
+            id: e.id.clone(),
+            need: e.need,
+            by: e.by.clone(),
+            label: e.label(),
+            waiting_for,
+            waited: e.since.elapsed(),
+            idle,
+            copy_studios: studios,
+            room,
+        })
+    }
+
+    /// A held copy Studio as reclaim judges it: None for test places and Studios that boot or
+    /// are being stopped.
+    fn idle_of(&self, id: &str, h: &Held, per_studio_mb: u64) -> Option<runner::Idle> {
+        if h.test || h.stopping || !matches!(h.state, CopyState::Up | CopyState::Stuck) {
+            return None;
+        }
+        let m = Measured::of(h.job.pid(), &h.job.memory().unwrap_or_default(), false);
+        Some(runner::Idle {
+            id: id.to_string(),
+            seq: h.seq,
+            idle_ms: h.active.elapsed().as_millis() as u64,
+            worked_ms: h.worked.elapsed().as_millis() as u64,
+            playing: h.play_seen.is_some_and(|t| t.elapsed() < PLAYING_FRESH),
+            test_processes: h.test_processes,
+            world_ms: h.world_seen.map(|t| t.elapsed().as_millis() as u64),
+            job_mb: m.job_mb,
+            reserve_mb: per_studio_mb.saturating_sub(m.job_mb),
+        })
+    }
+
+    /// Under the Studios lock, in one hold: checks each claimed copy again with the clocks as
+    /// they are now (an MCP touch or edit may have come in), that it is the same Studio, and that
+    /// it doesn't sign in; only when all pass are they marked `stopping` (the round's stops) and
+    /// noted on the waiter. `(id, seq, why)` per victim, or none.
+    fn mark_reclaim(&self, inner: &mut Inner, want: &Want, ids: &[String]) -> Result<Vec<(String, u64, String)>, String> {
+        if inner.stopping {
+            return Err("gate serve is stopping or handing over".into());
+        }
+        let per = want.room.per_studio_mb;
+        let mut out = vec![];
+        for id in ids {
+            let Some(h) = inner.held.get(id) else { return Err(format!("{} has no Studio any more", noun(id))) };
+            let seq = want.idle.iter().find(|i| i.id == *id).map(|i| i.seq);
+            if seq != Some(h.seq) {
+                return Err(format!("{} has another Studio now", noun(id)));
+            }
+            let now = self.idle_of(id, h, per);
+            if !now.as_ref().is_some_and(|i| runner::reclaimable(&self.cfg.reclaim, i)) {
+                return Err(format!("{} is in use again", noun(id)));
+            }
+            match self.signs_in(h) {
+                Signs::No => {}
+                Signs::Yes => return Err(format!("{}'s Studio is signing in; a later round may take it", noun(id))),
+                Signs::Unknown => return Err(format!("gate couldn't tell whether {}'s Studio is signing in (its logs weren't read in time); a later round tries again", noun(id))),
+            }
+            let idle = now.map_or(0, |i| if i.playing { i.worked_ms } else { i.idle_ms }) / 1000;
+            let since = h.activity.unwrap_or("its start");
+            let why = format!(
+                "reclaimed for {} (waiting {} s for {}): idle {idle} s since {since}. The file is kept: gate studio up {id} --wait starts it again, and the first push puts the worktree's branch back",
+                want.label,
+                want.waited.as_secs(),
+                if want.waiting_for == "slot" { "a slot" } else { "memory" },
+            );
+            out.push((id.clone(), h.seq, why));
+        }
+        for (id, ..) in &out {
+            if let Some(h) = inner.held.get_mut(id) {
+                h.stopping = true;
+            }
+        }
+        if let Some(e) = inner.queue.get_mut(&want.id) {
+            e.reclaims.extend(out.iter().map(|(id, ..)| id.clone()));
+            e.reclaiming = out.first().map(|(id, ..)| id.clone());
+        }
+        inner.round = Some(Round { ended: false, passes_after: 0 });
+        Ok(out)
+    }
+
     /// Routes a CLI request; None if `path` isn't one of the supervisor's.
     pub fn handle(&self, method: &str, path: &str, body: &[u8]) -> Option<Reply> {
         let id = || -> Result<String, Reply> {
@@ -2519,9 +3369,19 @@ impl Studios {
             ("POST", "/gate/studio/up") => match id() {
                 Ok(id) => {
                     let v: Value = serde_json::from_slice(body).unwrap_or_default();
-                    self.up_with(&id, v["sound"] == true, v["force"] == true)
+                    let by = Requester::of(&v);
+                    if v["wait"] == true {
+                        let hold = v["holdMs"].as_u64().map(Duration::from_millis);
+                        self.up_wait_for(&id, v["sound"] == true, v["force"] == true, by, hold)
+                    } else {
+                        self.up_as(&id, v["sound"] == true, v["force"] == true, by.as_ref())
+                    }
                 }
                 Err(e) => e,
+            },
+            ("POST", "/gate/activity/touch") => match serde_json::from_slice::<Value>(body) {
+                Ok(v) => self.touch_request(&v),
+                Err(e) => err(400, format!("bad request: {e}")),
             },
             ("POST", "/gate/studio/down") => match id() {
                 Ok(id) => self.down(&id),
@@ -2594,7 +3454,12 @@ pub fn mute_loop(st: &Studios, stop: &std::sync::atomic::AtomicBool) {
 pub fn is_route(method: &str, path: &str) -> bool {
     matches!(
         (method, path),
-        ("GET", "/gate/copies") | ("POST", "/gate/studio/up") | ("POST", "/gate/studio/down") | ("POST", "/gate/copy/refresh") | ("POST", "/gate/activity")
+        ("GET", "/gate/copies")
+            | ("POST", "/gate/studio/up")
+            | ("POST", "/gate/studio/down")
+            | ("POST", "/gate/copy/refresh")
+            | ("POST", "/gate/activity")
+            | ("POST", "/gate/activity/touch")
     )
 }
 
@@ -2611,11 +3476,17 @@ fn names_file_under(o: &Orphan, root: &Path) -> bool {
 /// running now (RAM only, no slot).
 /// `ramAlarm`: RAM below the watchdog floor with nothing more gate may stop (`{level, since,
 /// freeRamMb, message}`), null when clear.
-fn budget_with_tests(b: &Budget, inner: &Inner, free: Option<u64>) -> Value {
-    let held = &inner.held;
+/// `queued`: places in the queue; `reclaimLingerSecs`, `reclaimPlayIdleSecs`,
+/// `reclaimWorldQuietSecs`: when an idle copy may be reclaimed (linger 0: off).
+fn budget_with_tests(cfg: &Config, inner: &Inner, free: Option<u64>) -> Value {
+    let (b, held) = (&cfg.budget, &inner.held);
     let studios = copy_studios(held);
     let mut v = budget_json(b, studios, held.len() - studios, free.map(|f| runner::room(b, f, &measure(held))));
     v["ramAlarm"] = inner.ram_alarm.as_ref().map(RamAlarm::json).unwrap_or(Value::Null);
+    v["queued"] = json!(inner.queue.entries.len());
+    v["reclaimLingerSecs"] = json!(cfg.reclaim.linger_ms / 1000);
+    v["reclaimPlayIdleSecs"] = json!(cfg.reclaim.play_idle_ms / 1000);
+    v["reclaimWorldQuietSecs"] = json!(cfg.reclaim.world_quiet_ms / 1000);
     v
 }
 
@@ -2760,7 +3631,7 @@ mod tests {
             copies.ensure_base(1, None, &|| Some(version), &write).unwrap()
         };
         let older = cache(save("Save7"), 7);
-        let req = crate::copies::NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None };
+        let req = crate::copies::NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None, made_by: None };
         let entry = copies.create(&req, &older).unwrap();
         let newer = cache(save("Save8"), 8);
         let before = std::fs::read(&entry.file).unwrap();
@@ -2803,6 +3674,93 @@ mod tests {
         assert_eq!((saved.base, saved.at.as_str()), (newer.sha256.clone(), "2026-12-01T00:00:00Z"), "the refresh records the base's save time");
         drop(st);
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// The `reclaim*` keys of `~/.gate/budget.json`, in seconds, become the limits (ms) and
+    /// show in the copy list's `budget`; a value that isn't a whole number is refused by name.
+    #[test]
+    fn reclaim_settings_load_from_budget_json_and_show_in_the_budget() {
+        let home = std::env::temp_dir().join(format!("gate-reclaim-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let cfg = Config::new(Budget::default(), Arc::new(|| Ok(64 * 1024)));
+        assert_eq!((cfg.reclaim.linger_ms, cfg.reclaim.play_idle_ms, cfg.reclaim.world_quiet_ms), (90_000, 900_000, 600_000), "the defaults");
+        std::fs::write(home.join("budget.json"), r#"{"reclaimLingerSecs": 30, "reclaimPlayIdleSecs": 120, "reclaimWorldQuietSecs": 0, "maxStudios": 2}"#).unwrap();
+        let cfg = Config::load(&home).unwrap();
+        assert_eq!((cfg.reclaim.linger_ms, cfg.reclaim.play_idle_ms, cfg.reclaim.world_quiet_ms), (30_000, 120_000, 0));
+        assert_eq!(cfg.budget.max_studios, 2, "the budget's own keys still load");
+        let mut cfg = cfg;
+        cfg.free_ram = Arc::new(|| Ok(64 * 1024));
+        let st = Studios::new(Copies::new(&home), cfg);
+        let (_, list) = st.list();
+        let b = &list["budget"];
+        assert_eq!((b["reclaimLingerSecs"].as_u64(), b["reclaimPlayIdleSecs"].as_u64(), b["reclaimWorldQuietSecs"].as_u64(), b["queued"].as_u64()), (Some(30), Some(120), Some(0), Some(0)), "{list}");
+        assert_eq!(list["queue"], json!([]), "{list}");
+        drop(st);
+        std::fs::write(home.join("budget.json"), r#"{"reclaimLingerSecs": "soon"}"#).unwrap();
+        let e = Config::load(&home).err().unwrap();
+        assert!(e.contains("reclaimLingerSecs must be a whole number"), "{e}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `POST /gate/activity/touch` finds the copy by its id, then a learned Studio MCP id (one
+    /// learned as not a copy's touches nothing), then a `gate-<id>.rbxl` name, then the
+    /// worktree the call came from. Uses the fake Studio on a private desktop; never Studio.
+    #[cfg(windows)]
+    #[test]
+    fn touch_resolves_a_copy_by_id_studio_id_name_then_cwd() {
+        let fake = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples").join("gate-fake-studio.exe");
+        assert!(fake.is_file(), "{} is missing: build the examples (cargo test builds them)", fake.display());
+        let root = std::env::temp_dir().join(format!("gate-touch-resolve-{}", std::process::id()));
+        let home = root.join(".gate");
+        let copies = Copies::new(&home);
+        let (wa, wb) = (root.join("wt").join("a"), root.join("wt").join("ab"));
+        for (id, wt) in [("a", &wa), ("b", &wb)] {
+            let file = copies.file(id);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"").unwrap();
+            let e: CopyEntry = serde_json::from_value(json!({"id": id, "file": file, "sourcePlace": 1, "version": 7, "base": "00", "worktree": wt, "commit": null, "created": "2026-12-03T00:00:00Z"})).unwrap();
+            copies.update(move |reg| {
+                reg.copies.push(e);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let mut cfg = Config::new(Budget { min_free_after_launch_mb: 0, ..Budget::default() }, Arc::new(|| Ok(64 * 1024)));
+        cfg.exe = Some(fake);
+        cfg.desktop = "gate-studios-unit-test".into();
+        cfg.log_dir = Some(home.join("logs"));
+        let st = Studios::new(Copies::new(&home), cfg);
+        for id in ["a", "b"] {
+            let (code, v) = st.up(id);
+            assert_eq!(code, 200, "{v}");
+        }
+        let worked = |id: &str| st.inner().held.get(id).map(|h| h.worked).unwrap();
+        let touch = |v: Value| {
+            let (code, r) = st.touch_request(&v);
+            assert_eq!(code, 200, "{r}");
+            (r["touched"].as_array().unwrap().iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>(), r["via"].as_str().unwrap().to_string())
+        };
+        // the copy named
+        let before = worked("b");
+        assert_eq!(touch(json!({"copy": "b", "studioId": "S9", "cwd": wa})), (vec!["b".to_string()], "copy".to_string()));
+        assert!(worked("b") > before, "a touch counts as work");
+        assert_eq!(st.inner().held["b"].activity, Some("mcp"));
+        // learned ids: a copy's, and one that isn't a copy's (no fallback to the names or cwd)
+        let learn = json!([{"studioId": "S1", "name": "gate-a.rbxl"}, {"studioId": "S2", "name": "MyPlace"}]);
+        assert_eq!(touch(json!({"learn": learn, "studioId": "S1", "cwd": wb})), (vec!["a".to_string()], "studioId".to_string()));
+        assert_eq!(touch(json!({"studioId": "S2", "names": ["gate-b.rbxl"], "cwd": wb})), (vec![], "studioId".to_string()));
+        // an unknown id: the names, and the id is learned when there is one name
+        assert_eq!(touch(json!({"studioId": "S3", "names": ["open gate-b.rbxl now"]})), (vec!["b".to_string()], "name".to_string()));
+        assert_eq!(st.inner().studio_ids.get("S3").map(String::as_str), Some("b"));
+        // then the worktree, longest match (wt/ab is not under wt/a)
+        assert_eq!(touch(json!({"cwd": wb.join("src")})), (vec!["b".to_string()], "cwd".to_string()));
+        assert_eq!(touch(json!({"requester": {"cwd": wa.to_string_lossy()}})), (vec!["a".to_string()], "cwd".to_string()));
+        assert_eq!(touch(json!({"cwd": root.join("elsewhere")})), (vec![], "none".to_string()));
+        assert_eq!(touch(json!({})), (vec![], "none".to_string()));
+        // a copy that isn't up is never touched
+        assert_eq!(touch(json!({"copy": "nope"})), (vec![], "copy".to_string()));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

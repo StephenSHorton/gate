@@ -85,6 +85,10 @@ pub struct CopyEntry {
     /// The Studio version the copy's Studio last reported (plugin feature `studioVersion`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub studio: Option<StudioSeen>,
+    /// Who made the copy (`gate copy new`'s requester: session, agent, card; absent from older
+    /// gates, and kept by an older gate through `extra`). `gate copy list` shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<crate::requester::Requester>,
     /// Fields a newer gate wrote, kept when this one rewrites the registry.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -159,6 +163,22 @@ pub fn studio_name(id: &str) -> String {
 }
 
 /// A path as people read it (no `\\?\` prefix).
+/// The copy id in a text holding a copy's file name `gate-<id>.rbxl` (Studio MCP lists a copy's
+/// Studio by it), or None. The id is what `gate copy new` allows: letters, digits, `-` and `_`.
+pub fn copy_of_name(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("gate-").map(|i| i + from) {
+        let rest = &text[i + 5..];
+        let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+        if !id.is_empty() && rest[id.len()..].to_ascii_lowercase().starts_with(".rbxl") && (i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric()) {
+            return Some(id);
+        }
+        from = i + 5;
+    }
+    None
+}
+
 pub fn display_path(p: &Path) -> String {
     p.to_string_lossy().trim_start_matches(r"\\?\").to_string()
 }
@@ -510,6 +530,7 @@ impl Copies {
                 tested: None,
                 base_saved: base.saved.clone().map(|at| BaseSaved { base: base.sha256.clone(), at }),
                 studio: None,
+                made_by: req.made_by.clone(),
                 extra: if tests { Map::from_iter([(TESTS.to_string(), Value::Bool(true))]) } else { Map::new() },
             };
             reg.copies.push(entry.clone());
@@ -680,6 +701,8 @@ pub struct NewCopy {
     pub commit: Option<String>,
     /// The project file to push into the copy when its Studio first connects.
     pub project: Option<PathBuf>,
+    /// Who asks (session, agent, card; written as the entry's `madeBy`).
+    pub made_by: Option<crate::requester::Requester>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1297,7 +1320,7 @@ mod tests {
             Base { file, sha256: name.repeat(64)[..64].to_string(), version: Some(3), cached: false, saved: saved.map(String::from) }
         };
         let old = base("a", Some("2026-12-01T00:00:00Z"));
-        let req = NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None };
+        let req = NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None, made_by: None };
         let e = c.create(&req, &old).unwrap();
         assert_eq!(e.base_saved, Some(BaseSaved { base: old.sha256.clone(), at: "2026-12-01T00:00:00Z".into() }));
         assert_eq!(e.behind_secs(crate::auth::parse_iso("2026-12-01T00:10:00Z").unwrap()), Some(600));

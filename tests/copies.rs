@@ -120,7 +120,7 @@ fn copy_carries_the_marker_and_nothing_else_changes() {
     assert_eq!((base.version, base.cached), (Some(3), false));
     assert_eq!(std::fs::read(&base.file).unwrap(), original, "the cached base is the download, byte for byte");
 
-    let req = NewCopy { id: None, default_id: "my-wt".into(), place, worktree: Some(home.clone()), commit: Some("abc".into()), project: None };
+    let req = NewCopy { id: None, default_id: "my-wt".into(), place, worktree: Some(home.clone()), commit: Some("abc".into()), project: None, made_by: None };
     let a = c.create(&req, &base).unwrap();
     assert_eq!(a.id, "my-wt");
     assert_eq!(a.file, dot.join("copies").join("my-wt").join("gate-my-wt.rbxl"));
@@ -156,10 +156,10 @@ fn copy_carries_the_marker_and_nothing_else_changes() {
     // an explicit id that's taken is refused, a bad one too
     let taken = NewCopy { id: Some("my-wt".into()), ..req };
     assert!(c.create(&taken, &again).unwrap_err().contains("already exists"));
-    let bad = NewCopy { id: Some("My_WT".into()), default_id: "x".into(), place, worktree: None, commit: None, project: None };
+    let bad = NewCopy { id: Some("My_WT".into()), default_id: "x".into(), place, worktree: None, commit: None, project: None, made_by: None };
     assert!(c.create(&bad, &again).unwrap_err().contains("isn't valid"));
     // `test-*` ids belong to gate test's places (the plugin runs Jest in those)
-    let reserved = NewCopy { id: Some("test-1".into()), default_id: "x".into(), place, worktree: None, commit: None, project: None };
+    let reserved = NewCopy { id: Some("test-1".into()), default_id: "x".into(), place, worktree: None, commit: None, project: None, made_by: None };
     assert!(c.create(&reserved, &again).unwrap_err().contains("gate test"));
     assert_eq!(c.load().unwrap().copies.len(), 2);
 
@@ -208,7 +208,7 @@ fn rm_refuses_a_lock_whose_pid_is_a_live_studio_not_naming_the_file() {
     let home = tmp("rmpid");
     let c = Copies::new(&home.join(".gate"));
     let base = base_of(&c, 5, &fixture());
-    let req = NewCopy { id: Some("held".into()), default_id: "x".into(), place: 5, worktree: Some(home.clone()), commit: None, project: None };
+    let req = NewCopy { id: Some("held".into()), default_id: "x".into(), place: 5, worktree: Some(home.clone()), commit: None, project: None, made_by: None };
     let a = c.create(&req, &base).unwrap();
     let mut studio = Command::new(fake_studio())
         .args(["--sleep-ms", "60000"])
@@ -286,7 +286,7 @@ fn a_copy_for_tests_has_loadstring_on_and_a_refresh_keeps_it() {
         s.properties.get(&"LoadStringEnabled".into()) == Some(&rbx_dom_weak::types::Variant::Bool(true))
     };
     let base = base_of(&c, 5, &save("one"));
-    let req = |id: &str| NewCopy { id: Some(id.into()), default_id: "x".into(), place: 5, worktree: Some(home.clone()), commit: None, project: None };
+    let req = |id: &str| NewCopy { id: Some(id.into()), default_id: "x".into(), place: 5, worktree: Some(home.clone()), commit: None, project: None, made_by: None };
     let plain = c.create(&req("plain"), &base).unwrap();
     let t = c.create_with(&req("t"), &base, true).unwrap();
     assert_eq!((on(&plain.file), on(&t.file)), (false, true));
@@ -315,7 +315,7 @@ fn prune_removes_stale_copies_only() {
     let gone_wt = home.join("wt-gone");
     std::fs::create_dir_all(&live_wt).unwrap();
     std::fs::create_dir_all(&gone_wt).unwrap();
-    let req = |id: &str, wt: &Path| NewCopy { id: Some(id.into()), default_id: "x".into(), place, worktree: Some(wt.to_path_buf()), commit: None, project: None };
+    let req = |id: &str, wt: &Path| NewCopy { id: Some(id.into()), default_id: "x".into(), place, worktree: Some(wt.to_path_buf()), commit: None, project: None, made_by: None };
     c.create(&req("keep", &live_wt), &base).unwrap();
     c.create(&req("gone", &gone_wt), &base).unwrap();
     std::fs::remove_dir_all(&gone_wt).unwrap();
@@ -361,7 +361,7 @@ fn rm_and_prune_move_the_copys_auto_recovery_files() {
     std::fs::create_dir_all(&gone_wt).unwrap();
     for (i, id) in ids.iter().enumerate() {
         let wt = if i == 1 { &gone_wt } else { &home };
-        let req = NewCopy { id: Some(id.clone()), default_id: "x".into(), place: 5, worktree: Some(wt.clone()), commit: None, project: None };
+        let req = NewCopy { id: Some(id.clone()), default_id: "x".into(), place: 5, worktree: Some(wt.clone()), commit: None, project: None, made_by: None };
         let e = c.create(&req, &base).unwrap();
         std::fs::copy(&e.file, saves.join(format!("gate-{id}_AutoRecovery_0.rbxl"))).unwrap();
     }

@@ -562,6 +562,11 @@ pub struct Run {
     pub edit_back: bool,
     /// Said with the result: what `--copy` left out, a test Studio that could be heard.
     pub warnings: Vec<String>,
+    /// The last `GET /gate/test?id=` (every gate test CLI polls every 200 ms): a run waiting in
+    /// the queue whose CLI stopped asking for `queue_keep` is cancelled.
+    pub polled: Instant,
+    /// While it waits in the queue: its place (`{position, of, waitingFor, since, ahead}`).
+    pub queue: Option<Value>,
 }
 
 impl Run {
@@ -587,6 +592,8 @@ impl Run {
             files: None,
             edit_back: false,
             warnings: vec![],
+            polled: Instant::now(),
+            queue: None,
         }
     }
 
@@ -600,6 +607,9 @@ impl Run {
         });
         if let Some(w) = &self.waiting {
             v["waiting"] = json!(w);
+        }
+        if let Some(q) = &self.queue {
+            v["queue"] = q.clone();
         }
         if self.copy.is_some() {
             v["copy"] = json!(self.copy);
@@ -643,6 +653,8 @@ pub struct Request {
     pub sound: bool,
     /// `gate test --force`: start the test Studio even while Studio is known to be signed out.
     pub force: bool,
+    /// Who asked (`requester`; None from an older CLI).
+    pub by: Option<crate::requester::Requester>,
 }
 
 impl Request {
@@ -664,6 +676,7 @@ impl Request {
             wait: v["wait"].as_bool().unwrap_or(false),
             sound: v["sound"].as_bool().unwrap_or(false),
             force: v["force"].as_bool().unwrap_or(false),
+            by: crate::requester::Requester::of(&v),
         })
     }
 }
@@ -673,8 +686,17 @@ impl Runs {
         self.runs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The run's JSON (`GET /gate/test?id=`), noting that its CLI still asks (`Run::polled`).
     pub fn get(&self, id: &str) -> Option<Value> {
-        self.lock().get(id).map(Run::json)
+        self.lock().get_mut(id).map(|r| {
+            r.polled = Instant::now();
+            r.json()
+        })
+    }
+
+    /// How long ago the run's CLI last asked for it.
+    pub fn since_polled(&self, id: &str) -> Option<Duration> {
+        self.lock().get(id).map(|r| r.polled.elapsed())
     }
 
     /// Registers a run, dropping the oldest finished ones (their ids are never handed out again).
@@ -804,6 +826,7 @@ pub fn create_copy(copies: &Copies, project: &Path, from: u64) -> Result<CopyEnt
             tested: None,
             base_saved: None,
             studio: None,
+            made_by: None,
             extra,
         };
         reg.copies.push(entry.clone());
@@ -970,29 +993,72 @@ fn say_audible(st: &Studios, runs: &Runs, id: &str) {
     }
 }
 
+/// The longest `gate test --wait` waits in serve's queue (10 minutes, as before the queue).
+const WAIT_LIMIT: Duration = Duration::from_secs(600);
+
 /// One run, start to result. Err is what went wrong (exit 1).
 fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Request) -> Result<(), String> {
-    // 1. Studio, waiting for a slot when asked
-    let slot_wait = Instant::now();
-    loop {
-        let (code, v) = st.up_with(id, req.sound, req.force);
-        if code == 200 {
-            say_audible(st, runs, id);
-            break;
-        }
-        let msg = v["error"].as_str().unwrap_or("couldn't start the test Studio").to_string();
-        let turn = v["waitingFor"] == crate::runner::SIGN_IN && slot_wait.elapsed() < crate::runner::SIGN_IN_WAIT;
-        if v["retry"] == true && (req.wait && slot_wait.elapsed() < Duration::from_secs(600) || turn) {
-            let what = format!("waiting for {}: {msg}", v["waitingFor"].as_str().unwrap_or("memory"));
+    // 1. Studio, waiting in serve's queue when asked (the CLI's polls keep its place: a CLI that
+    //    stops asking for `queue_keep` cancels it), else judged behind everyone in line
+    if req.wait {
+        // at most WAIT_LIMIT in line, as before the queue
+        let asked = Instant::now();
+        let over = std::cell::Cell::new(false);
+        let alive = || {
+            if asked.elapsed() >= WAIT_LIMIT {
+                over.set(true);
+                return false;
+            }
+            runs.since_polled(id).is_none_or(|d| d < st.cfg.queue_keep)
+        };
+        let on_wait = |v: &Value| {
+            let what = format!("waiting for {}: {}", v["waitingFor"].as_str().unwrap_or("memory"), v["error"].as_str().unwrap_or("?"));
+            let place = v["queue"].clone();
             runs.update(id, |r| {
                 r.state = "waiting";
                 r.waiting = Some(what);
+                r.queue = Some(place);
             });
-            std::thread::sleep(Duration::from_secs(2));
-            continue;
+        };
+        let (code, v) = st.up_in_line(id, req.sound, req.force, req.by.clone(), &alive, &on_wait);
+        runs.update(id, |r| {
+            r.waiting = None;
+            r.queue = None;
+        });
+        if code != 200 {
+            let msg = v["error"].as_str().unwrap_or("couldn't start the test Studio").to_string();
+            if v["cancelled"] == true && over.get() {
+                return Err(format!("waited {} s in line for {} and gave up; nothing ran. Run gate test --wait again later, or free a copy (gate studio down <id>)", WAIT_LIMIT.as_secs(), v["waitingFor"].as_str().unwrap_or("a Studio")));
+            }
+            if v["cancelled"] == true {
+                return Err(format!("the gate test CLI stopped asking while the run waited for {}; nothing ran", v["waitingFor"].as_str().unwrap_or("a Studio")));
+            }
+            return Err(msg);
         }
-        runs.update(id, |r| r.waiting = None);
-        return Err(msg);
+        say_audible(st, runs, id);
+    }
+    let slot_wait = Instant::now();
+    if !req.wait {
+        loop {
+            let (code, v) = st.up_as(id, req.sound, req.force, req.by.as_ref());
+            if code == 200 {
+                say_audible(st, runs, id);
+                break;
+            }
+            let msg = v["error"].as_str().unwrap_or("couldn't start the test Studio").to_string();
+            let turn = v["waitingFor"] == crate::runner::SIGN_IN && slot_wait.elapsed() < crate::runner::SIGN_IN_WAIT;
+            if v["retry"] == true && turn {
+                let what = format!("waiting for {}: {msg}", v["waitingFor"].as_str().unwrap_or("memory"));
+                runs.update(id, |r| {
+                    r.state = "waiting";
+                    r.waiting = Some(what);
+                });
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            runs.update(id, |r| r.waiting = None);
+            return Err(msg);
+        }
     }
     runs.update(id, |r| {
         r.state = "booting";

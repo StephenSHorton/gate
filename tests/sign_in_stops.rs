@@ -443,7 +443,7 @@ fn a_refresh_waits_for_a_sign_in_before_it_restarts_the_studio() {
         rig.copies.ensure_base(1, None, &|| Some(version), &write).unwrap()
     };
     let older = save("A", 7);
-    let e = rig.copies.create(&NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None }, &older).unwrap();
+    let e = rig.copies.create(&NewCopy { id: Some("c".into()), default_id: "c".into(), place: 1, worktree: None, commit: None, project: None, made_by: None }, &older).unwrap();
     let newer = save("B", 8);
     let before = std::fs::read(&e.file).unwrap();
     let st = rig.start();
@@ -544,4 +544,225 @@ fn the_orphan_sweep_waits_for_a_sign_in() {
     });
     assert!(w.exited_within(GONE));
     let _ = child.wait();
+}
+
+/// A reclaim (an idle copy stopped for a waiter) never stops a Studio while it signs in: the
+/// round leaves it, and takes it once the sign-in is through.
+#[test]
+fn a_reclaim_never_stops_a_studio_that_signs_in() {
+    let mut rig = Rig::new("reclaim");
+    rig.cfg.budget = Budget { max_studios: 1, launch_estimate_mb: 100, min_free_after_launch_mb: 0, watchdog_floor_mb: 0, hard_floor_mb: 0, ..Budget::default() };
+    rig.cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 200, play_idle_ms: 60_000, world_quiet_ms: 60_000 };
+    rig.cfg.queue_keep = Duration::from_secs(600);
+    // a Studio just up may still renew its sign-in (`may_sign_in`): long enough to be idle then
+    rig.cfg.sign_in_settle = Duration::from_secs(3);
+    rig.cfg.watchdog_every = Duration::from_millis(300);
+    rig.copy("a", false);
+    rig.copy("c", false);
+    let st = Arc::new(rig.start());
+    let w = up(&st, "a");
+    assert!(st.copy_began("a"));
+    let log = rig.log("a", "1", &[STARTING, LOGIN]);
+    // c waits as the CLI does, asking again while serve answers with its place in line
+    let st2 = st.clone();
+    let waiter = std::thread::spawn(move || loop {
+        let r = st2.up_wait("c", false, false, None);
+        if r.0 == 409 && r.1["queue"].is_object() {
+            continue;
+        }
+        return r;
+    });
+    let t = Instant::now();
+    while st.list().1["queue"].as_array().unwrap().is_empty() {
+        assert!(t.elapsed() < AT_ONCE, "c never queued");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let round = |st: &Arc<Studios>| {
+        st.tick();
+        st.reclaim_round(Arc::new(gate::studios::NoGate)).map(|h| h.join().unwrap()).is_some()
+    };
+    assert!(!round(&st), "no round while it signs in");
+    assert!(!round(&st));
+    assert!(!w.exited_within(ALIVE), "reclaimed while it signed in");
+    log.add(SIGNED_IN);
+    std::thread::sleep(Duration::from_millis(3300));
+    assert!(round(&st), "through the sign-in: reclaimed");
+    assert!(w.exited_within(GONE));
+    assert!(row(&st, "a")["lastKill"].as_str().unwrap_or("").starts_with("reclaimed for"), "{}", row(&st, "a"));
+    let (code, v) = waiter.join().unwrap();
+    assert_eq!(code, 200, "{v}");
+}
+
+/// A Rig for reclaim: one slot, copy `a` up and idle with a helper process in its job (Studio's
+/// crash handler: not a Studio, so no multiplayer test, but `may_sign_in` looks at its logs),
+/// and copy `c` waiting in line for the slot. Returns the Studios, `a`'s watch and the waiter.
+fn reclaim_rig(rig: &mut Rig) -> (Arc<Studios>, Watch, std::thread::JoinHandle<(u16, Value)>) {
+    rig.cfg.budget = Budget { max_studios: 1, launch_estimate_mb: 100, min_free_after_launch_mb: 0, watchdog_floor_mb: 0, hard_floor_mb: 0, ..Budget::default() };
+    rig.cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 200, play_idle_ms: 60_000, world_quiet_ms: 60_000 };
+    rig.cfg.queue_keep = Duration::from_secs(600);
+    rig.cfg.watchdog_every = Duration::from_millis(300);
+    let e = rig.copy("a", false);
+    rig.copy("c", false);
+    let helper = rig.home.join("crash-handler.exe");
+    std::fs::write(format!("{}.fake-args", e.file.display()), format!("--helper\n{}\n", helper.display())).unwrap();
+    let st = Arc::new(rig.start());
+    let w = up(&st, "a");
+    assert!(st.copy_began("a"));
+    let t = Instant::now();
+    while !rig.home.join("crash-handler.exe.txt").exists() {
+        assert!(t.elapsed() < AT_ONCE, "the helper never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let st2 = st.clone();
+    let waiter = std::thread::spawn(move || loop {
+        let r = st2.up_wait("c", false, false, None);
+        if r.0 == 409 && r.1["queue"].is_object() {
+            continue;
+        }
+        return r;
+    });
+    let t = Instant::now();
+    while st.list().1["queue"].as_array().unwrap().is_empty() {
+        assert!(t.elapsed() < AT_ONCE, "c never queued");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // idle past the linger, the sign-in settle and a watchdog interval
+    std::thread::sleep(Duration::from_millis(600));
+    (st, w, waiter)
+}
+
+/// Real Studio's job holds its crash handler too, so serve can't tell from the process count
+/// alone that no sign-in runs: the round reads the copy's logs before it marks, and reclaims an
+/// idle copy whose logs show none (before, the round gave up on `Unknown` every time, silently).
+#[test]
+fn a_reclaim_takes_an_idle_copy_whose_job_holds_a_helper() {
+    let mut rig = Rig::new("reclaim-helper");
+    let (st, w, waiter) = reclaim_rig(&mut rig);
+    st.tick();
+    let ran = st.reclaim_round(Arc::new(gate::studios::NoGate)).map(|h| h.join().unwrap()).is_some();
+    assert!(ran, "reclaimed: {}", st.events.json_since(0));
+    assert!(w.exited_within(GONE));
+    assert!(row(&st, "a")["lastKill"].as_str().unwrap_or("").starts_with("reclaimed for"), "{}", row(&st, "a"));
+    assert_eq!(waiter.join().unwrap().0, 200);
+}
+
+/// The Gate half of a reclaim round whose world check takes longer than a log look holds.
+struct SlowCheck;
+
+impl gate::studios::ReclaimGate for SlowCheck {
+    fn claim(&self, candidates: &[String], pick: &mut dyn FnMut(&[String]) -> Vec<String>) -> Vec<String> {
+        pick(candidates)
+    }
+    fn release(&self, _: &[String], _: &[String]) {}
+    fn world_check(&self, _: &str, _: std::time::Duration) -> gate::studios::WorldCheck {
+        std::thread::sleep(Duration::from_millis(1500));
+        gate::studios::WorldCheck::Clean
+    }
+}
+
+/// A world check slower than a log look holds (a settled read per unit) still ends in a reclaim:
+/// the round looks at the claimed copies' logs again after it, before the mark.
+#[test]
+fn a_reclaim_whose_world_check_is_slow_looks_at_the_logs_again() {
+    let mut rig = Rig::new("reclaim-slow-check");
+    let (st, w, waiter) = reclaim_rig(&mut rig);
+    st.tick();
+    let ran = st.reclaim_round(Arc::new(SlowCheck)).map(|h| h.join().unwrap()).is_some();
+    assert!(ran, "reclaimed: {}", st.events.json_since(0));
+    assert!(w.exited_within(GONE));
+    assert_eq!(waiter.join().unwrap().0, 200);
+}
+
+/// The Gate half of a reclaim round that runs `then` once, just before it picks (a sign-in that
+/// begins after the round looked at the logs and before its stop).
+struct ThenPick(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl gate::studios::ReclaimGate for ThenPick {
+    fn claim(&self, candidates: &[String], pick: &mut dyn FnMut(&[String]) -> Vec<String>) -> Vec<String> {
+        if let Some(f) = self.0.lock().unwrap().take() {
+            f();
+        }
+        pick(candidates)
+    }
+    fn release(&self, _: &[String], _: &[String]) {}
+    fn world_check(&self, _: &str, _: std::time::Duration) -> gate::studios::WorldCheck {
+        gate::studios::WorldCheck::Clean
+    }
+}
+
+/// A reclaim is gate's own choice: a victim that begins to sign in after the mark is left
+/// running when the sign-in wait runs out, never stopped mid-sign-in as an asked-for stop is.
+#[test]
+fn a_reclaim_leaves_a_studio_still_signing_in_at_the_cap() {
+    let mut rig = Rig::new("reclaim-cap");
+    rig.cfg.sign_in_cap = Duration::from_millis(1500);
+    let (st, w, waiter) = reclaim_rig(&mut rig);
+    st.tick();
+    let (home, file) = (rig.home.clone(), rig.copies.file("a"));
+    let begins = move || {
+        let path = home.join("logs").join("1_Studio_x_last.log");
+        std::fs::write(&path, format!("terms\nCommand line:\nC:\\x\\RobloxStudioBeta.exe {}\n\n", file.display())).unwrap();
+        Log(path).add(LOGIN);
+    };
+    let gate = Arc::new(ThenPick(Mutex::new(Some(Box::new(begins)))));
+    let round = st.reclaim_round(gate).expect("marked: no sign-in when it looked");
+    round.join().unwrap();
+    assert!(!w.exited_within(ALIVE), "stopped while it signed in");
+    let a = row(&st, "a");
+    assert_eq!(a["state"], "up", "{a}");
+    assert!(a["lastKill"].is_null(), "{a}");
+    let ev = st.events.json_since(0).to_string();
+    assert!(ev.contains("left copy a running: its Studio was still signing in"), "{ev}");
+    // open again: stopping it is allowed once more (asked for here), and the waiter gets the slot
+    Log(rig.home.join("logs").join("1_Studio_x_last.log")).add(SIGNED_IN);
+    assert_eq!(st.down("a").0, 200);
+    assert!(w.exited_within(GONE));
+    assert_eq!(waiter.join().unwrap().0, 200);
+}
+
+/// A `gate studio down` that waits for a sign-in frees its slot in a moment: no reclaim stops
+/// someone's idle copy for a waiter meanwhile, and the waiter gets that slot.
+#[test]
+fn no_reclaim_while_a_studio_is_being_stopped() {
+    let mut rig = Rig::new("reclaim-stopping");
+    rig.cfg.budget = Budget { max_studios: 2, launch_estimate_mb: 100, min_free_after_launch_mb: 0, watchdog_floor_mb: 0, hard_floor_mb: 0, ..Budget::default() };
+    rig.cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 200, play_idle_ms: 60_000, world_quiet_ms: 60_000 };
+    rig.cfg.queue_keep = Duration::from_secs(600);
+    rig.cfg.watchdog_every = Duration::from_millis(300);
+    for id in ["a", "b", "c"] {
+        rig.copy(id, false);
+    }
+    let st = Arc::new(rig.start());
+    let wa = up(&st, "a");
+    let wb = up(&st, "b");
+    assert!(st.copy_began("b"));
+    let log = rig.log("a", "1", &[STARTING, LOGIN]);
+    let st2 = st.clone();
+    let waiter = std::thread::spawn(move || loop {
+        let r = st2.up_wait("c", false, false, None);
+        if r.0 == 409 && r.1["queue"].is_object() {
+            continue;
+        }
+        return r;
+    });
+    std::thread::scope(|s| {
+        let down = s.spawn(|| st.down("a"));
+        let t = Instant::now();
+        while st.list().1["queue"].as_array().unwrap().is_empty() {
+            assert!(t.elapsed() < AT_ONCE, "c never queued");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        st.tick();
+        let ran = st.reclaim_round(Arc::new(gate::studios::NoGate)).map(|h| h.join().unwrap()).is_some();
+        assert!(!ran, "a slot is about to free: nothing reclaimed");
+        assert!(!wb.exited_within(ALIVE), "the idle copy lives");
+        assert!(!wa.exited_within(Duration::from_millis(50)), "killed while it signed in");
+        log.add(SIGNED_IN);
+        assert_eq!(down.join().unwrap().1["stopped"], true);
+    });
+    assert!(wa.exited_within(GONE));
+    assert_eq!(waiter.join().unwrap().0, 200);
+    assert!(!wb.exited_within(Duration::from_millis(50)));
 }

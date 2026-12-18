@@ -183,7 +183,9 @@ Team Create can leave a `ProceduralModel` with every generated part twice, after
 Each hidden Studio takes about 4-5 GB of RAM. Free memory decides how many run:
 
 - A Studio starts only if 8 GB stays free after it, counting what the running Studios will still grow into. At most 3 copy Studios run at once; `gate test` Studios don't count against that, only against RAM.
-- Not enough memory: `gate studio up` and `gate test` fail, or with `--wait` they wait and say what for.
+- Not enough memory or no free slot: `gate studio up` and `gate test` fail, or with `--wait` they wait in serve's queue, first come, first served, and say what for and who is ahead (`gate copy list` shows the `queue:`).
+- While someone waits, serve stops the copy idle longest to make room (reclaim): no push, world job, edit or Studio MCP call for 90 s (`reclaimLingerSecs`; 0 turns it off), or a play nobody works in for 15 minutes (`reclaimPlayIdleSecs` 900). Never within 10 minutes of a world job or edit (`reclaimWorldQuietSecs` 600), never during a job, a multiplayer test or a sign-in, and never while the copy's world units or terrain hold edits not pulled to disk (`gate world pull` them). `gate studio up <id> --wait` brings it back. A gate older than this refuses a `budget.json` with these keys in it.
+- Pushes and world jobs into a copy that plays are refused (exit 2): stop the play first.
 - Below 6 GB free, serve stops idle copies (no push, edit or play for 2 minutes), then multiplayer-test processes. Below 4 GB it stops `gate test` Studios, newest first.
 - It never stops a copy that is in use. If memory stays low anyway, serve warns loudly (`RAM LOW` / `RAM CRITICALLY LOW` in `gate copy list` and `gate status`): close something.
 - Once it has booted, each copy Studio runs at the lowest CPU weight (`cpuWeight` 1): full speed while the CPU is free, the smallest share while it is busy, so your own apps win. A hard cap is opt-in (`cpuCapPercent`, default 0, off); it freezes the copy each time its share runs out.

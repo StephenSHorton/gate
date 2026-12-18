@@ -855,3 +855,613 @@ fn world_status_shared_shows_tested_commit_lag_and_studio_versions_per_copy() {
     assert_eq!(code, 1, "{v}");
     assert!(v["error"].as_str().unwrap().contains("takes no unit ids"), "{v}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// The play guard, reclaim and requester identity with a Gate (design shared-studios.md, "Built:
+// queue and idle reclaim")
+
+/// Starts copy `id`'s Studio through serve and connects a fake plugin session for it with
+/// `features`; returns the session.
+fn held_session(r: &Running, id: &str, features: &[&str]) -> String {
+    held_begin(r, id, features).0
+}
+
+/// [`held_session`], with `begin`'s answer.
+fn held_begin(r: &Running, id: &str, features: &[&str]) -> (String, Value) {
+    let (code, v) = post(&r.base, "/gate/studio/up", json!({"id": id}));
+    assert_eq!(code, 200, "{v}");
+    let b = json!({"protocol": gate::PROTOCOL, "placeId": 0, "placeName": "P", "client": id, "copy": {"id": id, "sourcePlace": 1}, "features": features});
+    let (code, v) = post(&r.base, "/gate/begin", b);
+    assert_eq!((code, v["held"].as_bool()), (200, Some(true)), "{v}");
+    let s = v["session"].as_str().unwrap().to_string();
+    let (code, answer) = post(&r.base, "/gate/scripts", json!({"session": s, "scripts": [], "initialDone": true}));
+    assert_eq!(code, 200, "{answer}");
+    (s, v)
+}
+
+fn play(r: &Running, session: &str, playing: bool) {
+    let (code, v) = post(&r.base, "/gate/scripts", json!({"session": session, "scripts": [], "activity": {"playing": playing, "edits": 0}}));
+    assert_eq!(code, 200, "{v}");
+}
+
+/// `gate <args>` from `cwd` with `env`, against `r`.
+fn cli_env(r: &Running, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_gate"));
+    cmd.args(args).args(["--json", "--port", &r.port.to_string()]).current_dir(cwd).env("USERPROFILE", &r.home).env("HOME", &r.home).env_remove("ROBLOX_API_KEY");
+    for k in ["GATE_AGENT", "GATE_CARD", "GATE_SESSION", "CLAUDE_CODE_SESSION_ID"] {
+        cmd.env_remove(k);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let v: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(text.trim()).unwrap_or_else(|_| panic!("not one JSON object: {text:?}")) };
+    (out.status.code().unwrap(), v, String::from_utf8_lossy(&out.stderr).to_string())
+}
+
+fn events(r: &Running) -> Vec<String> {
+    get(&r.base, "/gate/events?since=0")["events"].as_array().unwrap().iter().map(|e| e["text"].as_str().unwrap_or("").to_string()).collect()
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn pushes_and_world_jobs_into_a_playing_copy_are_refused() {
+    let home = temp_home("playguard");
+    let (wt, project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), None);
+    let r = start(&home, Some(&project), true, |_| {});
+    let pf = project.to_string_lossy().to_string();
+    let s = held_session(&r, "a", &["world"]);
+    let plugin = Plugin::run(&r.base, &s);
+    // the first push on connect (the worktree's branch) goes in first
+    wait_until("the first push", Duration::from_secs(10), || plugin.jobs.load(Ordering::SeqCst) == 1);
+    play(&r, &s, true);
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "a"}));
+    assert_eq!((code, &v["playing"], &v["retry"]), (409, &json!(true), &Value::Null), "{v}");
+    assert!(v["error"].as_str().unwrap().starts_with("copy a is playing (") && v["error"].as_str().unwrap().contains("start_stop_play"), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["push"]);
+    assert_eq!(code, 2, "refused, nothing applied: {v}");
+    assert!(v["error"].as_str().unwrap().contains("is playing"), "{v}");
+    let (code, v, _) = cli(&r, &wt, &["push", "--dry-run"]);
+    assert_eq!((code, v["dryRun"].as_bool()), (0, Some(true)), "a dry run still plans: {v}");
+    let (code, v) = post(&r.base, "/gate/world", json!({"copy": "a", "kind": "read", "units": []}));
+    assert_eq!((code, &v["playing"]), (409, &json!(true)), "{v}");
+    let (code, v) = post(&r.base, "/gate/world/subtree", json!({"copy": "a", "path": "Workspace"}));
+    assert_eq!(code, 409, "{v}");
+    assert_eq!(plugin.jobs.load(Ordering::SeqCst), 1, "nothing more was sent");
+    // the play ends: the push goes in
+    play(&r, &s, false);
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "a"}));
+    assert_eq!(code, 200, "{v}");
+    wait_until("the copy took the push", Duration::from_secs(10), || plugin.jobs.load(Ordering::SeqCst) == 2);
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn a_job_queued_before_play_started_is_never_sent() {
+    let home = temp_home("playqueued");
+    let (_wt, project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", None, None);
+    let r = start(&home, Some(&project), true, |_| {});
+    let s = held_session(&r, "a", &[]);
+    let plugin = Plugin::run(&r.base, &s);
+    plugin.paused.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(100));
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": project.to_string_lossy(), "copy": "a", "requester": {"agent": "agent-a"}}));
+    assert_eq!((code, v["state"].as_str()), (200, Some("queued")), "{v}");
+    let id = v["job"].as_u64().unwrap();
+    play(&r, &s, true);
+    plugin.paused.store(false, Ordering::SeqCst);
+    wait_until("the job was given up", Duration::from_secs(10), || get(&r.base, &format!("/gate/push?id={id}"))["state"] == "failed");
+    let rep = get(&r.base, &format!("/gate/push?id={id}"));
+    assert!(rep["error"].as_str().unwrap().contains("started playing") && rep["error"].as_str().unwrap().contains("nothing was applied"), "{rep}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(plugin.jobs.load(Ordering::SeqCst), 0, "never sent");
+    assert!(events(&r).iter().any(|t| t.starts_with(&format!("refused push {id} into copy a for agent-a"))), "{:?}", events(&r));
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn reclaim_never_takes_a_copy_with_a_job_in_flight_a_world_hold_or_a_copy_test() {
+    let home = temp_home("reclaimgate");
+    let (_wt, project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", None, None);
+    register(&c, "b", None, None);
+    register(&c, "w", None, None);
+    let r = start(&home, Some(&project), true, |cfg| {
+        cfg.budget.max_studios = 2;
+        cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 200, play_idle_ms: 60_000, world_quiet_ms: 0 };
+        cfg.queue_keep = Duration::from_secs(600);
+    });
+    // a: a push queued, its plugin not taking it
+    let sa = held_session(&r, "a", &[]);
+    let pa = Plugin::run(&r.base, &sa);
+    pa.paused.store(true, Ordering::SeqCst);
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": project.to_string_lossy(), "copy": "a"}));
+    assert_eq!(code, 200, "{v}");
+    // b: a gate world command's job done, its hold kept until the command releases it
+    let sb = held_session(&r, "b", &["world"]);
+    let (code, v) = post(&r.base, "/gate/world", json!({"copy": "b", "kind": "read", "units": [], "hold": "cmd-1"}));
+    assert_eq!(code, 200, "{v}");
+    let job = v["job"].as_u64().unwrap();
+    let out = get(&r.base, &format!("/gate/outbox?session={sb}"));
+    assert_eq!(out["job"].as_u64(), Some(job), "{out}");
+    post(&r.base, "/gate/applied", json!({"session": sb, "job": job, "results": []}));
+    wait_until("b's job is done", Duration::from_secs(10), || get(&r.base, &format!("/gate/push?id={job}"))["state"] == "done");
+    // w waits for a slot; serve's watchdog runs reclaim rounds
+    let base = r.base.clone();
+    let waiter = std::thread::spawn(move || loop {
+        let (code, v) = post(&base, "/gate/studio/up", json!({"id": "w", "wait": true, "requester": {"agent": "agent-w"}}));
+        if code == 409 && v["queue"].is_object() {
+            continue;
+        }
+        return (code, v);
+    });
+    wait_until("w is in line", Duration::from_secs(10), || get(&r.base, "/gate/copies")["queue"].as_array().is_some_and(|q| q.len() == 1));
+    std::thread::sleep(Duration::from_millis(1500));
+    let l = get(&r.base, "/gate/copies");
+    assert_eq!((copy_of(&l, "a")["state"].as_str(), copy_of(&l, "b")["state"].as_str()), (Some("up"), Some("up")), "{l}");
+    assert!(events(&r).iter().any(|t| t.starts_with("reclaim wouldn't make room for agent-w")), "{:?}", events(&r));
+    // the push goes in: a is free of gate work and is reclaimed; b keeps its hold
+    pa.paused.store(false, Ordering::SeqCst);
+    let (code, v) = waiter.join().unwrap();
+    assert_eq!(code, 200, "{v}");
+    let l = get(&r.base, "/gate/copies");
+    assert_eq!((copy_of(&l, "a")["state"].as_str(), copy_of(&l, "b")["state"].as_str()), (Some("down"), Some("up")), "{l}");
+    assert!(copy_of(&l, "a")["lastKill"].as_str().unwrap().starts_with("reclaimed for agent-w"), "{l}");
+    let st = get(&r.base, "/gate/status");
+    assert!(copy_of(&st, "a")["session"].is_null(), "the reclaimed copy's session ended: {st}");
+    drop(pa);
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn a_push_into_a_reclaimed_copy_says_how_to_bring_it_back() {
+    let home = temp_home("reclaimpush");
+    let (wt, project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), None);
+    register(&c, "w", None, None);
+    let r = start(&home, Some(&project), true, |cfg| {
+        cfg.budget.max_studios = 1;
+        cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 200, play_idle_ms: 60_000, world_quiet_ms: 60_000 };
+    });
+    let sa = held_session(&r, "a", &[]);
+    let pa = Plugin::run(&r.base, &sa);
+    wait_until("the first push", Duration::from_secs(10), || pa.jobs.load(Ordering::SeqCst) == 1);
+    let (code, v) = loop {
+        let (code, v) = post(&r.base, "/gate/studio/up", json!({"id": "w", "wait": true, "requester": {"card": "horton#7"}}));
+        if !(code == 409 && v["queue"].is_object()) {
+            break (code, v);
+        }
+    };
+    assert_eq!(code, 200, "{v}");
+    drop(pa);
+    let (code, v, err) = cli(&r, &wt, &["push"]);
+    assert_eq!(code, 1, "{v} {err}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.starts_with("copy a has no Studio connected: it was reclaimed for card horton#7") && e.contains("gate studio up a --wait"), "{e}");
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn requester_identity_reaches_job_reports_and_events() {
+    let home = temp_home("requester");
+    let (wt, project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), None);
+    let r = start(&home, Some(&project), true, |_| {});
+    let s = held_session(&r, "a", &[]);
+    let plugin = Plugin::run(&r.base, &s);
+    let (code, v, _) = cli_env(&r, &wt, &["push"], &[("GATE_AGENT", "Copy Lead"), ("GATE_CARD", "horton#9")]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["by"], "Copy Lead", "{v}");
+    let (code, v, _) = cli_env(&r, &wt, &["push"], &[("GATE_CARD", "horton#9")]);
+    assert_eq!((code, v["by"].as_str()), (0, Some("card horton#9")), "{v}");
+    let (code, v, _) = cli_env(&r, &wt, &["push"], &[("CLAUDE_CODE_SESSION_ID", "0123456789abcdef")]);
+    assert_eq!((code, v["by"].as_str()), (0, Some("session 01234567")), "{v}");
+    let (code, v, _) = cli_env(&r, &wt, &["push"], &[]);
+    assert_eq!((code, v["by"].as_str()), (0, Some("wt")), "the worktree's name: {v}");
+    // an older CLI sends none
+    let (code, v) = post(&r.base, "/gate/push", json!({"project": project.to_string_lossy(), "copy": "a"}));
+    assert_eq!((code, &v["by"]), (200, &Value::Null), "{v}");
+    let ev = events(&r);
+    assert!(ev.iter().any(|t| t.contains("to copy:a for Copy Lead from")), "{ev:?}");
+    let st = get(&r.base, "/gate/status");
+    assert_eq!(copy_of(&st, "a")["push"]["by"], Value::Null, "the latest push is the older CLI's: {st}");
+    let (code, v) = post(&r.base, "/gate/studio/down", json!({"id": "a", "requester": {"agent": "Copy Lead"}}));
+    assert_eq!(code, 200, "{v}");
+    drop(plugin);
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn gate_touch_hook_input_touches_the_worktrees_copy() {
+    use std::io::Write;
+    let home = temp_home("touch");
+    let (wt, _project) = worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), None);
+    register(&c, "b", None, None);
+    let r = start(&home, None, true, |_| {});
+    for id in ["a", "b"] {
+        let (code, v) = post(&r.base, "/gate/studio/up", json!({"id": id}));
+        assert_eq!(code, 200, "{v}");
+    }
+    let touch = |input: Value| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+            .args(["touch", "--hook", "--port", &r.port.to_string()])
+            .current_dir(&home)
+            .env("USERPROFILE", &r.home)
+            .env("HOME", &r.home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!((out.status.code(), out.stdout.len(), out.stderr.len()), (Some(0), 0, 0), "prints nothing, exits 0");
+    };
+    let last = |id: &str| copy_of(&get(&r.base, "/gate/copies"), id)["lastActivity"].as_str().map(String::from);
+    assert_eq!(last("a"), None);
+    // PreToolUse from a session in the worktree: its copy
+    touch(json!({"session_id": "s-1", "cwd": wt.join("out"), "hook_event_name": "PreToolUse", "tool_name": "mcp__Roblox_Studio__execute_luau", "tool_input": {"code": "print(1)"}}));
+    assert_eq!(last("a").as_deref(), Some("mcp"));
+    assert_eq!(last("b"), None);
+    // PostToolUse of list_roblox_studios teaches serve the ids; then an id finds b from anywhere
+    let listed = json!({"studios": [{"id": "S-B", "name": "gate-b.rbxl"}, {"id": "S-X", "name": "MyPlace"}]}).to_string();
+    touch(json!({"hook_event_name": "PostToolUse", "tool_name": "mcp__Roblox_Studio__list_roblox_studios", "tool_input": {}, "tool_response": [{"type": "text", "text": listed}], "cwd": home}));
+    touch(json!({"hook_event_name": "PreToolUse", "tool_name": "mcp__Roblox_Studio__screen_capture", "tool_input": {"studio_id": "S-B"}, "cwd": home}));
+    assert_eq!(last("b").as_deref(), Some("mcp"));
+    // input it can't read: still nothing printed and exit 0
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .args(["touch", "--hook", "--port", &r.port.to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"not json").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!((out.status.code(), out.stdout.len()), (Some(0), 0));
+}
+
+// Reclaim's world check (design shared-studios.md, "After review"): a copy whose world units
+// hold edits not pulled to disk, or whose plugin can't say, is never reclaimed.
+
+/// A worktree like [`worktree`] whose project has a world folder with unit `ruins` (file: the
+/// W0 fixture `s2_base.rbxm`).
+fn world_worktree(home: &Path) -> (PathBuf, PathBuf) {
+    let (wt, project) = worktree(home);
+    std::fs::write(
+        &project,
+        r#"{"name":"t","servePlaceIds":[1],"gate":{"world":"world"},"tree":{"$className":"DataModel","ReplicatedStorage":{"$className":"ReplicatedStorage","TS":{"$path":"out"}}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(wt.join("world/units")).unwrap();
+    std::fs::write(wt.join("world/units.json"), r#"[{"id":"ruins","path":"Workspace.Ruins","class":"Model"}]"#).unwrap();
+    std::fs::write(wt.join("world/units/ruins.rbxm"), world_fixture("s2_base.rbxm")).unwrap();
+    (wt, project)
+}
+
+fn world_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/world").join(name)).unwrap()
+}
+
+/// What a fake copy plugin's unit holds: its settled bytes, and what its check read says
+/// (fingerprint, stamp, baseline; an empty fingerprint: two roots the plugin won't take).
+#[derive(Clone)]
+struct Live {
+    bytes: Vec<u8>,
+    fp: String,
+    stamp: String,
+    base: String,
+}
+
+fn live(bytes: Vec<u8>, fp: &str, stamp: &str, base: &str) -> Live {
+    Live { bytes, fp: fp.into(), stamp: stamp.into(), base: base.into() }
+}
+
+/// A fake copy plugin as the real one answers (feature worldCheck): a check read gives each
+/// unit's fingerprint, stamp and baseline and uploads nothing; a settled read uploads the bytes;
+/// no answer carries record attributes (a copy has none). Every other job is ok. Counts check
+/// reads and settled reads.
+struct WorldPlugin {
+    stop: Arc<AtomicBool>,
+    live: Arc<Mutex<Live>>,
+    checks: Arc<AtomicUsize>,
+    settled: Arc<AtomicUsize>,
+    /// How long it takes to answer a check read (ms).
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WorldPlugin {
+    fn run(base: &str, session: &str, live: Live) -> WorldPlugin {
+        let stop = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(Mutex::new(live));
+        let (checks, settled) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (base, session, st, lv, ck, sd, dl) = (base.to_string(), session.to_string(), stop.clone(), live.clone(), checks.clone(), settled.clone(), delay_ms.clone());
+        let handle = std::thread::spawn(move || {
+            while !st.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+                let out = get(&base, &format!("/gate/outbox?session={session}"));
+                let Some(job) = out["job"].as_u64() else { continue };
+                let w = &out["world"];
+                let units = w["units"].as_array().cloned().unwrap_or_default();
+                let check = w["check"] == true;
+                if check {
+                    std::thread::sleep(Duration::from_millis(dl.load(Ordering::SeqCst)));
+                }
+                let results: Vec<Value> = if w["kind"] == "read" && !units.is_empty() {
+                    let l = lv.lock().unwrap().clone();
+                    units
+                        .iter()
+                        .map(|u| {
+                            let unit = u["id"].as_str().unwrap();
+                            if l.fp.is_empty() {
+                                return json!({"unit": unit, "found": false, "why": format!("several instances are marked as unit {unit}")});
+                            }
+                            if check {
+                                let base = (!l.base.is_empty()).then(|| l.base.clone());
+                                return json!({"unit": unit, "found": true, "fp": l.fp, "stamp": l.stamp, "base": base, "side": "s", "baseSide": base.as_ref().map(|_| "s"), "refs": [], "joints": [], "path": u["path"]});
+                            }
+                            let url = format!("{base}/gate/world/blob?session={session}&job={job}&unit={unit}&part=0&parts=1");
+                            ureq::post(&url).send_bytes(&l.bytes).unwrap();
+                            json!({"unit": unit, "found": true, "blob": true, "fp": l.fp, "stamp": l.stamp, "path": u["path"]})
+                        })
+                        .collect()
+                } else {
+                    out["ops"].as_array().into_iter().flatten().map(|_| json!({"ok": true})).collect()
+                };
+                if w["kind"] == "read" {
+                    (if check { &ck } else { &sd }).fetch_add(1, Ordering::SeqCst);
+                }
+                post(&base, "/gate/applied", json!({"session": session, "job": job, "results": results}));
+            }
+        });
+        WorldPlugin { stop, live, checks, settled, delay_ms, handle: Some(handle) }
+    }
+}
+
+impl Drop for WorldPlugin {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// `w` waits for a slot until serve admits it (its CLI asking again after each 409 in line).
+fn wait_for_slot(r: &Running, id: &str) -> std::thread::JoinHandle<(u16, Value)> {
+    let (base, id) = (r.base.clone(), id.to_string());
+    std::thread::spawn(move || loop {
+        let (code, v) = post(&base, "/gate/studio/up", json!({"id": id, "wait": true, "requester": {"agent": "agent-w"}}));
+        if code == 409 && v["queue"].is_object() {
+            continue;
+        }
+        return (code, v);
+    })
+}
+
+/// A copy whose unit holds edits nobody pulled is kept (reclaimSkipped `unpulled world: ruins`);
+/// a world job that writes into it (a pull) makes reclaim look again, and once the copy holds what
+/// the file holds it is reclaimed. Nothing the check does counts as use of the copy.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn reclaim_keeps_a_copy_with_unpulled_world_edits_until_they_are_pulled() {
+    let home = temp_home("reclaimworld");
+    let (wt, _project) = world_worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), None);
+    register(&c, "w", None, None);
+    let r = start(&home, None, true, |cfg| {
+        cfg.budget.max_studios = 1;
+        cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 200, play_idle_ms: 60_000, world_quiet_ms: 0 };
+        cfg.queue_keep = Duration::from_secs(600);
+    });
+    let sa = held_session(&r, "a", &["world", "worldCheck", "stampAfter"]);
+    let pa = WorldPlugin::run(&r.base, &sa, live(world_fixture("s2_oursA.rbxm"), "fp-edited", "fp-pulled", "fp-opened"));
+    let waiter = wait_for_slot(&r, "w");
+    wait_until("the unpulled unit keeps copy a", Duration::from_secs(20), || events(&r).iter().any(|t| t.contains("left copy a running: unpulled world: ruins")));
+    let l = get(&r.base, "/gate/copies");
+    assert_eq!(copy_of(&l, "a")["state"].as_str(), Some("up"), "{l}");
+    assert!(pa.settled.load(Ordering::SeqCst) >= 1, "bytes that match nothing cheap are read settled");
+    // the root rebuilt by hand (marked twice): still kept, after a world job made reclaim look again
+    let reads = pa.checks.load(Ordering::SeqCst);
+    *pa.live.lock().unwrap() = live(vec![], "", "", "");
+    let (code, v) = post(&r.base, "/gate/world", json!({"copy": "a", "kind": "apply", "units": []}));
+    assert_eq!(code, 200, "{v}");
+    wait_until("another check", Duration::from_secs(20), || pa.checks.load(Ordering::SeqCst) > reads);
+    std::thread::sleep(Duration::from_millis(500));
+    let l = get(&r.base, "/gate/copies");
+    assert_eq!(copy_of(&l, "a")["state"].as_str(), Some("up"), "{l}");
+    // a pull: the copy's edits are on disk now, and the copy holds what the file holds
+    *pa.live.lock().unwrap() = live(world_fixture("s2_base.rbxm"), "fp-now", "fp-pulled", "fp-opened");
+    let (code, v) = post(&r.base, "/gate/world", json!({"copy": "a", "kind": "pull", "units": []}));
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = waiter.join().unwrap();
+    assert_eq!(code, 200, "{v}");
+    let l = get(&r.base, "/gate/copies");
+    assert_eq!(copy_of(&l, "a")["state"].as_str(), Some("down"), "{l}");
+    assert!(copy_of(&l, "a")["lastKill"].as_str().unwrap().starts_with("reclaimed for agent-w"), "{l}");
+    assert!(pa.checks.load(Ordering::SeqCst) >= 2, "checked before the skip and again after the pull");
+    drop(pa);
+}
+
+/// A copy whose plugin can't run world jobs, and one whose plugin doesn't answer the read in
+/// time, are kept (`world unknown`); a copy of a project without a world folder is reclaimed as
+/// before.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn reclaim_keeps_copies_that_cant_say_and_takes_one_without_a_world() {
+    let home = temp_home("reclaimworldunknown");
+    let (wt, _project) = world_worktree(&home);
+    let (plain, _) = {
+        let other = home.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        worktree(&other)
+    };
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "old", Some(&wt), None);
+    register(&c, "mute", Some(&wt), None);
+    register(&c, "plain", Some(&plain), None);
+    register(&c, "w", None, None);
+    let r = start(&home, None, true, |cfg| {
+        cfg.budget.max_studios = 3;
+        cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 200, play_idle_ms: 60_000, world_quiet_ms: 0 };
+        cfg.queue_keep = Duration::from_secs(600);
+        cfg.reclaim_check_wait = Duration::from_millis(500);
+    });
+    // idle longest first: old (no world feature), then mute (never answers), then plain
+    let so = held_session(&r, "old", &[]);
+    let po = Plugin::run(&r.base, &so);
+    let sm = held_session(&r, "mute", &["world", "worldCheck"]);
+    let pm = Plugin::run(&r.base, &sm);
+    let sp = held_session(&r, "plain", &[]);
+    let pp = Plugin::run(&r.base, &sp);
+    wait_until("the first pushes", Duration::from_secs(10), || [&po, &pm, &pp].iter().all(|p| p.jobs.load(Ordering::SeqCst) >= 1));
+    pm.paused.store(true, Ordering::SeqCst);
+    // the idle order the test wants, whatever order the first pushes landed in
+    for id in ["old", "mute", "plain"] {
+        let (code, v) = post(&r.base, "/gate/activity/touch", json!({"copy": id}));
+        assert_eq!((code, v["touched"][0].as_str()), (200, Some(id)), "{v}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let waiter = wait_for_slot(&r, "w");
+    let (code, v) = waiter.join().unwrap();
+    assert_eq!(code, 200, "{v}");
+    let l = get(&r.base, "/gate/copies");
+    let states: Vec<Option<&str>> = ["old", "mute", "plain"].iter().map(|id| copy_of(&l, id)["state"].as_str()).collect();
+    assert_eq!(states, [Some("up"), Some("up"), Some("down")], "{l}");
+    let ev = events(&r);
+    assert!(ev.iter().any(|t| t.contains("left copy old running: world unknown: its Gate plugin is older")), "{ev:?}");
+    assert!(ev.iter().any(|t| t.contains("left copy mute running: world unknown: its plugin didn't answer")), "{ev:?}");
+    drop((po, pm, pp));
+}
+
+/// A worktree whose world project isn't at its top: `places/p/default.project.json` serves place
+/// 1 with world folder `places/p/world` (unit `ruins`, file `s2_base.rbxm`); the top's
+/// `default.project.json` has no world, as in a repo with several places.
+fn nested_world_worktree(home: &Path) -> PathBuf {
+    let (wt, _) = worktree(home);
+    let p = wt.join("places/p");
+    std::fs::create_dir_all(p.join("world/units")).unwrap();
+    std::fs::write(
+        p.join("default.project.json"),
+        r#"{"name":"p","servePlaceIds":[1],"gate":{"world":"world"},"tree":{"$className":"DataModel"}}"#,
+    )
+    .unwrap();
+    std::fs::write(p.join("world/units.json"), r#"[{"id":"ruins","path":"Workspace.Ruins","class":"Model"}]"#).unwrap();
+    std::fs::write(p.join("world/units/ruins.rbxm"), world_fixture("s2_base.rbxm")).unwrap();
+    wt
+}
+
+/// The plugin's baseline and stamps decide without a settled read: a copy whose unit still reads
+/// as when its Studio opened is reclaimed, and so is one holding what a pull stamped after writing
+/// the files (feature stampAfter); a stamp from a plugin that stamps before the write proves
+/// nothing, so that copy's edited unit is kept. `begin` hands the plugin what to take its
+/// baseline of, the world project found under the worktree when the copy recorded none.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn reclaim_trusts_the_baseline_and_a_stamp_set_after_the_write() {
+    let home = temp_home("reclaimbase");
+    let (wt, _project) = world_worktree(&home);
+    let nested = {
+        let other = home.join("nested");
+        std::fs::create_dir_all(&other).unwrap();
+        nested_world_worktree(&other)
+    };
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "untrusted", Some(&wt), None);
+    register(&c, "opened", Some(&wt), None);
+    register(&c, "stamped", Some(&nested), None);
+    for w in ["w1", "w2"] {
+        register(&c, w, None, None);
+    }
+    let r = start(&home, None, true, |cfg| {
+        cfg.budget.max_studios = 3;
+        cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 200, play_idle_ms: 60_000, world_quiet_ms: 0 };
+        cfg.queue_keep = Duration::from_secs(600);
+    });
+    let edited = world_fixture("s2_oursA.rbxm");
+    let su = held_session(&r, "untrusted", &["world", "worldCheck"]);
+    let pu = WorldPlugin::run(&r.base, &su, live(edited.clone(), "fp-1", "fp-1", "fp-0"));
+    let so = held_session(&r, "opened", &["world", "worldCheck", "stampAfter"]);
+    let po = WorldPlugin::run(&r.base, &so, live(edited.clone(), "fp-2", "", "fp-2"));
+    let (ss, begun) = held_begin(&r, "stamped", &["world", "worldCheck", "stampAfter"]);
+    assert_eq!(begun["worldBase"]["units"], json!([{"id": "ruins", "path": "Workspace.Ruins"}]), "{begun}");
+    assert_eq!(begun["worldBase"]["terrain"]["boxes"], json!([]), "{begun}");
+    let ps = WorldPlugin::run(&r.base, &ss, live(edited, "fp-3", "fp-3", "fp-0"));
+    wait_until("the first pushes", Duration::from_secs(10), || {
+        let ev = events(&r);
+        ["untrusted", "opened", "stamped"].iter().all(|id| ev.iter().any(|t| t.contains(&format!("applied in copy:{id}"))))
+    });
+    // idle longest first: untrusted, opened, stamped
+    for id in ["untrusted", "opened", "stamped"] {
+        let (code, v) = post(&r.base, "/gate/activity/touch", json!({"copy": id}));
+        assert_eq!((code, v["touched"][0].as_str()), (200, Some(id)), "{v}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let (code, v) = wait_for_slot(&r, "w1").join().unwrap();
+    assert_eq!(code, 200, "{v}");
+    let l = get(&r.base, "/gate/copies");
+    let states: Vec<Option<&str>> = ["untrusted", "opened", "stamped"].iter().map(|id| copy_of(&l, id)["state"].as_str()).collect();
+    assert_eq!(states, [Some("up"), Some("down"), Some("up")], "{l}");
+    assert!(events(&r).iter().any(|t| t.contains("left copy untrusted running: unpulled world: ruins")), "{:?}", events(&r));
+    assert!(pu.settled.load(Ordering::SeqCst) >= 1, "an untrusted stamp sends the unit to a settled read");
+    assert_eq!(po.settled.load(Ordering::SeqCst), 0, "the baseline needs no settled read");
+    let (code, v) = wait_for_slot(&r, "w2").join().unwrap();
+    assert_eq!(code, 200, "{v}");
+    let l = get(&r.base, "/gate/copies");
+    assert_eq!(copy_of(&l, "stamped")["state"].as_str(), Some("down"), "{l}");
+    assert_eq!(copy_of(&l, "untrusted")["state"].as_str(), Some("up"), "{l}");
+    assert!(ps.checks.load(Ordering::SeqCst) >= 1 && ps.settled.load(Ordering::SeqCst) == 0, "a stamp set after the write needs no settled read");
+    drop((pu, po, ps));
+}
+
+/// A request into a copy while a reclaim round checks its world counts as use: told to try again,
+/// and though the check then finds the copy clean, the round's mark finds it in use and leaves it
+/// up.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn a_push_during_reclaims_world_check_keeps_the_copy_up() {
+    let home = temp_home("reclaimchecktouch");
+    let (wt, _project) = world_worktree(&home);
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt), None);
+    register(&c, "w", None, None);
+    let r = start(&home, None, true, |cfg| {
+        cfg.budget.max_studios = 1;
+        cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 2_000, play_idle_ms: 60_000, world_quiet_ms: 0 };
+        cfg.queue_keep = Duration::from_secs(600);
+    });
+    let sa = held_session(&r, "a", &["world", "worldCheck", "stampAfter"]);
+    // clean (it reads as its baseline), but slow to say so
+    let pa = WorldPlugin::run(&r.base, &sa, live(world_fixture("s2_oursA.rbxm"), "fp-1", "", "fp-1"));
+    pa.delay_ms.store(1_500, Ordering::SeqCst);
+    wait_until("the first push", Duration::from_secs(10), || events(&r).iter().any(|t| t.contains("applied in copy:a")));
+    std::thread::sleep(Duration::from_millis(2_300));
+    let waiter = wait_for_slot(&r, "w");
+    // (bad base ids: refused before any job is queued, so nothing but the round fills the slot)
+    wait_until("the round's check", Duration::from_secs(20), || {
+        let (code, v) = post(&r.base, "/gate/world", json!({"copy": "a", "kind": "read", "units": [], "bases": {"ruins": "bad"}}));
+        assert!(code == 400 || code == 409, "{v}");
+        code == 409 && v["error"].as_str().is_some_and(|e| e.contains("being checked by a reclaim"))
+    });
+    wait_until("the mark refuses", Duration::from_secs(20), || events(&r).iter().any(|t| t.contains("stopped nothing: copy a is in use again")));
+    let l = get(&r.base, "/gate/copies");
+    assert_eq!(copy_of(&l, "a")["state"].as_str(), Some("up"), "{l}");
+    assert_eq!(copy_of(&l, "a")["lastActivity"].as_str(), Some("request during a reclaim"), "{l}");
+    assert!(pa.checks.load(Ordering::SeqCst) >= 1);
+    drop(waiter);
+    drop(pa);
+}

@@ -123,8 +123,18 @@ pub(crate) fn with_hold(body: &Value) -> Value {
     let mut b = body.clone();
     if b.get("place").is_none() && b.get("copy").and_then(Value::as_str).is_some() {
         b["hold"] = json!(hold_token());
+        b["requester"] = json!(crate::requester::Requester::from_env(std::env::current_dir().ok().as_deref()));
     }
     b
+}
+
+/// Set when serve refused a world job because the copy plays (`playing`): the command exits 2
+/// (refused, nothing applied).
+static PLAY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a world job of this run was refused because its copy plays.
+pub fn play_refused() -> bool {
+    PLAY_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Ends this run's hold on every copy its jobs went into, so `gate test --copy` may start
@@ -172,6 +182,9 @@ fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
                 "the gate serve on 127.0.0.1:{port} is older than this gate and {}: stop it and start gate serve again with this gate (then gate plugin install, and restart Studio)",
                 super::NO_TERRAIN_LAND
             )));
+        }
+        if v["playing"] == true {
+            PLAY_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if code == 409 && v["retry"] == true && busy.again(&v, BUSY_WAIT) {
             if backoff == Duration::from_millis(250) {
@@ -500,7 +513,12 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
     let mut spec: Vec<Value> = vec![];
     for u in picked {
         // the recorded references and joints: one whose other end this place lacks is kept (plugin)
-        spec.push(json!({"id": u.id, "path": u.path, "adopt": adopt, "oldRefs": world.load_refs(&u.id)?, "oldJoints": world.load_joints(&u.id)?}));
+        let mut one = json!({"id": u.id, "path": u.path, "adopt": adopt, "oldRefs": world.load_refs(&u.id)?, "oldJoints": world.load_joints(&u.id)?});
+        if target["copy"].is_string() {
+            // a plugin with `stampAfter` stamps the copy only once the files below are written
+            one["stampAfter"] = json!(true);
+        }
+        spec.push(one);
     }
     let mut body = target.clone();
     body["units"] = json!(spec);
@@ -680,7 +698,38 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         world.save_refs(&w.id, &w.refs)?;
         world.save_joints(&w.id, &w.joints)?;
     }
+    if let Some(copy) = target["copy"].as_str() {
+        warnings.extend(stamp_written(port, copy, picked, &out, &rs));
+    }
     Ok((out, warnings))
+}
+
+/// After a pull from `copy` wrote its files: the units whose plugin left the stamp to the CLI
+/// (`stampAfter` in their result) are stamped with the fingerprint the pull read, where the copy
+/// still holds it (one stamp-only apply). Returns warnings: a unit that couldn't be stamped still
+/// reads as edited in the copy until it is pulled again.
+fn stamp_written(port: u16, copy: &str, picked: &[UnitDecl], out: &[Value], rs: &[Value]) -> Vec<String> {
+    let units: Vec<Value> = picked
+        .iter()
+        .filter(|u| out.iter().any(|o| o["id"] == u.id.as_str() && matches!(o["state"].as_str(), Some("pulled" | "unchanged"))))
+        .filter_map(|u| {
+            let r = result_for(rs, &u.id).filter(|r| r["stampAfter"] == true)?;
+            Some(json!({"id": u.id, "path": u.path, "stamp": r["fp"].as_str()?}))
+        })
+        .collect();
+    if units.is_empty() {
+        return vec![];
+    }
+    let report = match run_job(port, &json!({"copy": copy, "kind": "apply", "units": units})) {
+        Ok(r) => r,
+        Err(e) => return vec![format!("the units were pulled, but marking them in copy {copy} failed ({}): gate world status may say editedInCopy; pull them again", String::from(e))],
+    };
+    let got = results(&report);
+    let not: Vec<&str> = units.iter().filter_map(|u| u["id"].as_str()).filter(|id| result_for(&got, id).is_none_or(|r| r["stamped"] != true)).collect();
+    if not.is_empty() {
+        return vec![];
+    }
+    vec![format!("unit(s) {} changed in copy {copy} during the pull (or couldn't be marked): pull them again", not.join(", "))]
 }
 
 /// What a plugin whose adopts, pulls and live reads list content that isn't uploaded says in a
@@ -749,7 +798,7 @@ pub(super) fn sidecar_changes(old: (&[OutRef], &[super::files::Joint]), new: (&[
 /// that differs (Studio lists a Team Create place's children in another order once it was saved or
 /// opened again, so it is rarely anyone's edit). `None`: nothing differs, or something else does
 /// too; a duplicate with its source's `GateId`, which `changes` can't tell apart, as well.
-fn order_only(file: &Tree, copy: &Tree) -> Option<Vec<String>> {
+pub(crate) fn order_only(file: &Tree, copy: &Tree) -> Option<Vec<String>> {
     let c = changes(&file.pruned(), &copy.pruned());
     let only = !c.is_empty() && c.iter().all(|x| x["kind"] == "order") && file.same_content_any_order(copy);
     only.then(|| c.iter().filter_map(|x| x["path"].as_str().map(String::from)).collect())

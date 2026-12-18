@@ -1077,6 +1077,11 @@ end
 
 -- The world mirror (src/world/mirror.rs, feature "worldMirror"): filled in below, next to findUnit.
 local WorldMirror: { [string]: any } = { units = {}, dirty = {}, key = nil }
+-- Reclaim's world check (feature worldCheck, src/world/unpulled.rs), in this table since the
+-- chunk is near Luau's 200 locals: `base` is the baseline of the declared units, boxes and
+-- slots, taken at the Studio launch's first begin (`begun`) and never later: after a lost session,
+-- edits made since would read as the copy's file. Defined further down.
+WorldMirror.check = { base = nil, begun = false } :: { [string]: any }
 
 local session: string? = nil
 local running = false
@@ -1110,6 +1115,8 @@ local function playingNow(): boolean?
 	end
 	return nil
 end
+-- What a copy that plays answers a push or world job (feature playGuard).
+local PLAY_REFUSAL = "playing: the copy is playing; gate doesn't push or run world jobs into it until the play stops"
 -- The play state the last successful scripts post reported (a change posts at once).
 local reportedPlaying: boolean? = nil
 local everConnected = false
@@ -1127,6 +1134,7 @@ local function isRecordAttr(name: string): boolean
 	end
 	return false
 end
+
 
 -- The record attributes as text, for gate serve; nil in a copy (a copy has no landed record).
 local function gateAttrs(): { [string]: string }?
@@ -1231,7 +1239,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared", "worldMirror", "refreshPaths", "copyRead", "studioVersion", "assets" }
+	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared", "worldMirror", "refreshPaths", "copyRead", "studioVersion", "assets", "playGuard", "worldCheck", "stampAfter" }
 	-- feature "studioVersion" (no protocol bump): Studio's version(), which serve records per copy
 	-- for gate world status --shared and shows in gate status for a place.
 	pcall(function()
@@ -1256,6 +1264,17 @@ local function begin(): boolean
 	end
 	session = v.session
 	everConnected = true
+	-- the world baseline: at the launch's first begin only (a later one, after a lost session,
+	-- would take the agent's edits for the file), before the first sweep, so before any job
+	if IS_COPY and not WorldMirror.check.begun then
+		WorldMirror.check.begun = true
+		if type(v.worldBase) == "table" then
+			local okBase, errBase = pcall(WorldMirror.check.takeBase, v.worldBase, v.session)
+			if not okBase then
+				problem("couldn't take the world baseline (reclaim then goes by the files alone): " .. cleanMessage(errBase))
+			end
+		end
+	end
 	table.clear(sentSource)
 	table.clear(sentKey)
 	table.clear(sentStamp)
@@ -4829,7 +4848,12 @@ local function finishUnit(forSession: string, job: number, kind: string, u: any,
 		r.stamp = stamps()[u.id]
 	elseif clean and u.noStamp ~= true then
 		-- (noStamp: a refreshed subtree that isn't a unit; its id is only the job's key)
-		setStamp(u.id, fp)
+		if (kind == "pull" or kind == "adopt") and u.stampAfter == true then
+			-- (feature stampAfter) the CLI stamps once it has written the files (WorldMirror.check.stampUnits)
+			r.stampAfter = true
+		else
+			setStamp(u.id, fp)
+		end
 	end
 end
 
@@ -5191,7 +5215,8 @@ function TerrainBoxes.box(forSession: string, job: number, kind: string, t: any,
 	if kind == "read" then
 		local vox = TerrainBoxes.read(t, b)
 		local fp = fingerprint(vox)
-		local r = { unit = id, fp = fp, stamp = if IS_COPY then stamps()["terrain:" .. id] else nil }
+		local base = if IS_COPY and WorldMirror.check.base then WorldMirror.check.base.boxes[id] else nil
+		local r = { unit = id, fp = fp, stamp = if IS_COPY then stamps()["terrain:" .. id] else nil, base = base }
 		if not (b.have == true or fp == b.have or type(b.have) == "table" and table.find(b.have, fp)) then
 			upload(forSession, job, id .. ".vox", vox)
 			r.blob = true
@@ -5595,7 +5620,8 @@ function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 			local list = TerrainBoxes.slots(t)
 			-- `features`: what this plugin does in a land, read before the plan (an older serve
 			-- passes it through)
-			table.insert(results, { unit = TerrainBoxes.SLOTS, slots = list, stamp = if IS_COPY then stamps()["terrain:slots"] else nil, features = if shared then { "terrainMerge" } else nil })
+			local base = if IS_COPY and WorldMirror.check.base then WorldMirror.check.base.slots else nil
+			table.insert(results, { unit = TerrainBoxes.SLOTS, slots = list, stamp = if IS_COPY then stamps()["terrain:slots"] else nil, base = base, features = if shared then { "terrainMerge" } else nil })
 		end
 		if kind == "apply" and (type(spec.stamp) == "table" or type(spec.slotsStamp) == "table") then
 			TerrainBoxes.stamp(t, spec, results)
@@ -5618,10 +5644,186 @@ function TerrainBoxes.run(forSession: string, job: number, w: any): { any }
 	return results
 end
 
+-- Reclaim's world check (WorldMirror.check: feature worldCheck, src/world/unpulled.rs) ----------
+
+-- A declared unit's root here: the one marked with its id, else the instance at its path
+-- (`unmarked`). Nil with why when something there isn't one root it can take.
+function WorldMirror.check.root(u: any): (Instance?, string?, boolean)
+	local root, why = findUnit(u, false)
+	if not root and why and string.find(why, "isn't marked as unit", 1, true) then
+		local at, atWhy = resolveUnitPath(tostring(u.path))
+		return at, atWhy, at ~= nil
+	end
+	return root, why, false
+end
+
+-- A value as text with its keys in order, so the same references and joints read the same.
+function WorldMirror.check.canon(v: any): string
+	if type(v) ~= "table" then
+		return typeof(v) .. ":" .. tostring(v)
+	end
+	local keys = {}
+	for k in v do
+		table.insert(keys, k)
+	end
+	table.sort(keys, function(a, b)
+		return tostring(a) < tostring(b)
+	end)
+	local parts = {}
+	for _, k in keys do
+		table.insert(parts, tostring(k) .. "=" .. WorldMirror.check.canon(v[k]))
+	end
+	return "{" .. table.concat(parts, ",") .. "}"
+end
+
+-- One unsettled look at a unit: its fingerprint, its outside references and joints (which
+-- serialize as nil) and their fingerprint (`side`).
+function WorldMirror.check.look(root: Instance): { [string]: any }
+	local b = SerializationService:SerializeInstancesAsync({ root })
+	local _, insts = scan(root)
+	local refs = outsideRefs(root, insts)
+	local joints = outsideJoints(root, insts, {})
+	return { fp = fingerprint(b), refs = refs, joints = joints, side = fingerprint(buffer.fromstring(WorldMirror.check.canon({ refs, joints }))) }
+end
+
+-- The baseline (`spec` = serve's worldBase: {units = {id, path}, terrain = {boxes}}): what the
+-- copy's file holds, which a stop loses nothing of. Set first, so a failure part way never
+-- leads to a second one. Says it is alive to serve every few seconds (the poll loop waits).
+function WorldMirror.check.takeBase(spec: any, forSession: string)
+	local base = { units = {}, boxes = {}, slots = nil }
+	WorldMirror.check.base = base
+	local beat = os.clock()
+	local function alive()
+		task.wait()
+		if os.clock() - beat >= 5 then
+			beat = os.clock()
+			request("POST", "scripts", { session = forSession })
+		end
+	end
+	for _, u in if type(spec.units) == "table" then spec.units else {} do
+		local root = WorldMirror.check.root(u)
+		if root then
+			local ok, look = pcall(WorldMirror.check.look, root :: Instance)
+			if ok then
+				base.units[tostring(u.id)] = { fp = look.fp, side = look.side }
+			end
+		end
+		alive()
+	end
+	if type(spec.terrain) == "table" then
+		local okT, t = pcall(TerrainBoxes.terrain)
+		if okT then
+			for _, b in if type(spec.terrain.boxes) == "table" then spec.terrain.boxes else {} do
+				local ok, fp = pcall(function()
+					return fingerprint(TerrainBoxes.read(t, b))
+				end)
+				if ok then
+					base.boxes[tostring(b.id)] = fp
+				end
+				alive()
+			end
+			local ok, list = pcall(TerrainBoxes.slots, t)
+			if ok then
+				base.slots = list
+			end
+		end
+	end
+end
+
+-- A check read: per unit one unsettled serialization, nothing uploaded, written or marked.
+function WorldMirror.check.read(units: { any }): { any }
+	local results = {}
+	local base = WorldMirror.check.base
+	for k, u in units do
+		if k > 1 then
+			task.wait()
+		end
+		local ok, r = pcall(function()
+			local root, why, unmarked = WorldMirror.check.root(u)
+			if not root then
+				return { unit = u.id, found = false, why = why }
+			end
+			local look = WorldMirror.check.look(root :: Instance)
+			local rec = if base then base.units[tostring(u.id)] else nil
+			return {
+				unit = u.id,
+				found = true,
+				path = pathOf(root :: Instance),
+				fp = look.fp,
+				side = look.side,
+				refs = look.refs,
+				joints = look.joints,
+				unmarked = if unmarked then true else nil,
+				stamp = if unmarked then nil else stamps()[u.id],
+				base = if rec then rec.fp else nil,
+				baseSide = if rec then rec.side else nil,
+			}
+		end)
+		results[k] = if ok then r else { unit = u.id, error = cleanMessage(r) }
+	end
+	return results
+end
+
+-- Whether an apply only stamps (every unit carries `stamp`, the fingerprint a pull read).
+function WorldMirror.check.stampsOnly(units: { any }): boolean
+	if #units == 0 then
+		return false
+	end
+	for _, u in units do
+		if type(u.stamp) ~= "string" then
+			return false
+		end
+	end
+	return true
+end
+
+-- After a pull wrote its files (feature stampAfter): stamps each unit that still holds the
+-- fingerprint the pull read. A unit changed meanwhile keeps its old stamp, so its edits still
+-- read as made in the copy.
+function WorldMirror.check.stampUnits(units: { any }): { any }
+	local results = {}
+	for k, u in units do
+		if k > 1 then
+			task.wait()
+		end
+		local ok, r = pcall(function()
+			local root, why = findUnit(u, false)
+			if not root then
+				return { unit = u.id, stamped = false, why = why or ("unit " .. tostring(u.id) .. " isn't in the copy") }
+			end
+			local same = fingerprint(SerializationService:SerializeInstancesAsync({ root })) == u.stamp
+			if not same then
+				same = fingerprint(serializeSettled(root :: Instance)) == u.stamp
+			end
+			if same then
+				setStamp(u.id, u.stamp)
+			end
+			return { unit = u.id, stamped = same }
+		end)
+		results[k] = if ok then r else { unit = u.id, stamped = false, why = cleanMessage(r) }
+	end
+	return results
+end
+
 local function runWorld(forSession: string, job: number, w: any): { any }
 	local results = {}
 	local units = if type(w.units) == "table" then w.units else {}
 	local shared = w.shared == true
+	-- play guard (feature playGuard): a copy that plays takes no world job; serve refuses them
+	-- too, this closes the gap after its hand-out
+	if IS_COPY and not shared and playingNow() == true then
+		for _, u in units do
+			table.insert(results, { unit = u.id, error = PLAY_REFUSAL })
+		end
+		local spec = if type(w.terrain) == "table" then w.terrain else nil
+		for _, b in (if spec and type(spec.boxes) == "table" then spec.boxes else {}) do
+			table.insert(results, { unit = b.id, error = PLAY_REFUSAL })
+		end
+		if spec and spec.slots ~= nil then
+			table.insert(results, { unit = TerrainBoxes.SLOTS, error = PLAY_REFUSAL })
+		end
+		return results
+	end
 	if w.copyRead == true then
 		return Models.copyRead(forSession, job, w)
 	end
@@ -5651,6 +5853,12 @@ local function runWorld(forSession: string, job: number, w: any): { any }
 		return results
 	end
 	local kind = tostring(w.kind)
+	if not shared and kind == "read" and w.check == true then
+		return WorldMirror.check.read(units)
+	end
+	if not shared and kind == "apply" and WorldMirror.check.stampsOnly(units) then
+		return WorldMirror.check.stampUnits(units)
+	end
 	-- a world mirror read (serve's own, src/world/mirror.rs) never runs beside a land
 	local mirrorRead = shared and kind == "read" and type(w.live) == "table" and w.live.mirror == true
 	if mirrorRead and WorldMirror.leaseHeld() then
@@ -5990,6 +6198,14 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 	local results = {}
 	local applied, failed = 0, 0
 	local stopped = false
+	-- play guard (feature playGuard): checked once, before the first op
+	if IS_COPY and playingNow() == true then
+		for i in v.ops do
+			results[i] = { ok = false, reason = PLAY_REFUSAL }
+		end
+		say(string.format("push %d refused: the copy is playing", v.job), true)
+		return v.job, results, true
+	end
 	Models.session, Models.job = forSession, v.job
 	recorded("Gate push", function()
 		for i, op in v.ops do
