@@ -8694,3 +8694,183 @@ fn world_land_warns_unknown_asset_id() {
     assert_eq!((code, world_units(&v)[0]["state"].as_str()), (0, Some("inserted")), "{v}");
     assert!(!v["warnings"].to_string().contains("new asset ids"), "{v}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// built units (design docs/design/built-units.md, B1): records at pull and add, the land check
+
+/// Sets `gate.builds` in the project file at `top`, writes the builder files they name, commits.
+fn declare_builds(top: &Path, builds: Value, builders: &[&str]) {
+    let f = top.join("default.project.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    v["gate"]["builds"] = builds;
+    std::fs::write(&f, v.to_string()).unwrap();
+    for b in builders {
+        let p = top.join(b);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "return function() end\n").unwrap();
+    }
+    git(top, &["add", "-A"]);
+    git(top, &["commit", "-q", "-m", "builds"]);
+}
+
+fn stale(r: &Running, cwd: &Path) -> (i32, Value) {
+    let (code, v, _) = cli(r, cwd, &["world", "stale"]);
+    (code, v)
+}
+
+/// A worktree with the plinth declared and pulled, its build declared (builder
+/// tools/Plinth.luau, inputs out/*.luau) and committed; no record yet.
+fn built_plinth(home: &Path) -> (PathBuf, Running, Arc<Mutex<Place>>, Plugin) {
+    let (wt, _project) = worktree(home, "wt");
+    register(&Copies::new(&home.join(".gate")), "a", Some(&wt));
+    let r = start(home, &wt.join("default.project.json"));
+    let place = Arc::new(Mutex::new(Place::new()));
+    build_plinth(&mut place.lock().unwrap());
+    let p = Plugin::run(&r.base, &connect(&r, "a", &["world"]), place.clone());
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(units(&v)[0].get("built").is_none(), "no build declared, no record: {v}");
+    declare_builds(&wt, json!({"plinth": {"builder": "tools/Plinth.luau", "inputs": ["out/*.luau"]}}), &["tools/Plinth.luau"]);
+    (wt, r, place, p)
+}
+
+#[test]
+fn world_pull_named_writes_a_build_record_and_a_bare_pull_only_warns() {
+    let home = temp_home("built-pull");
+    let (wt, r, place, _p) = built_plinth(&home);
+    let rec = wt.join("world/units/plinth.built.json");
+    assert_eq!(stale(&r, &wt).0, 2, "never built");
+    // a bare pull writes the copy's edit but no record, and says which builds it skipped
+    place.lock().unwrap().set("Workspace.Plinth.Base", "Anchored", Variant::Bool(false));
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!rec.exists() && units(&v)[0].get("built").is_none(), "{v}");
+    assert!(v["warnings"].to_string().contains("records no builds") && v["warnings"].to_string().contains("plinth"), "{v}");
+    // a named pull records every input's blob, HEAD and whether they were committed
+    git(&wt, &["commit", "-qam", "pulled"]);
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "plinth"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(units(&v)[0]["built"], json!({"written": true, "inputs": 2, "dirty": false}), "{v}");
+    let text = std::fs::read_to_string(&rec).unwrap();
+    let head = git(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+    let blob = git(&wt, &["rev-parse", "HEAD:out/A.luau"]).trim().to_string();
+    assert!(text.starts_with("{\n  \"version\": 1,\n  \"steps\": [\n    {\"builder\":\"tools/Plinth.luau\"}\n  ],\n  \"inputs\": {\n"), "{text}");
+    assert!(text.contains(&format!("    \"out/A.luau\": \"{blob}\",\n")) && text.contains(&format!("\"commit\": \"{head}\"")) && text.ends_with("\"dirty\": false\n}\n"), "{text}");
+    let (code, v) = stale(&r, &wt);
+    assert_eq!((code, v["counts"]["fresh"].as_u64()), (0, Some(1)), "{v}");
+    // the record is marked -merge for git
+    assert!(std::fs::read_to_string(wt.join(".gitattributes")).unwrap().contains("world/units/*.built.json -merge"));
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "record"]);
+    // an input changes: stale, saying what and how to fix it
+    std::fs::write(wt.join("out/A.luau"), "return 'b'\n").unwrap();
+    let (code, v) = stale(&r, &wt);
+    let u = &v["places"][0]["units"][0];
+    assert_eq!((code, u["state"].as_str(), u["changed"][0]["path"].as_str()), (2, Some("stale"), Some("out/A.luau")), "{v}");
+    assert_eq!(u["fix"], "rebuild plinth in your copy (run tools/Plinth.luau there), then gate world pull plinth", "{v}");
+    // a bare pull never stamps it fresh
+    let before = std::fs::read(&rec).unwrap();
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(std::fs::read(&rec).unwrap(), before);
+    assert_eq!(stale(&r, &wt).0, 2);
+}
+
+#[test]
+fn world_pull_of_an_unchanged_rebuild_still_writes_its_record() {
+    let home = temp_home("built-unchanged");
+    let (wt, r, _place, _p) = built_plinth(&home);
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "plinth"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+    assert_eq!(units(&v)[0]["built"]["written"], true, "{v}");
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "record"]);
+    // new inputs, the same output: the pull is `unchanged`, and the record takes the new inputs
+    std::fs::write(wt.join("out/A.luau"), "return 'b'\n").unwrap();
+    assert_eq!(stale(&r, &wt).0, 2);
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "plinth"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("unchanged")), "{v}");
+    assert_eq!(units(&v)[0]["built"], json!({"written": true, "inputs": 2, "dirty": true}), "uncommitted input: {v}");
+    let (code, v) = stale(&r, &wt);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["places"][0]["units"][0]["dirty"], true, "{v}");
+    assert!(v["warnings"].to_string().contains("uncommitted files"), "{v}");
+}
+
+#[test]
+fn world_pull_refuses_a_bad_build_declaration_before_the_copy_job() {
+    let home = temp_home("built-bad");
+    let (wt, r, place, _p) = built_plinth(&home);
+    declare_builds(&wt, json!({"plinth": {"builder": "tools/Gone.luau"}}), &[]);
+    place.lock().unwrap().set("Workspace.Plinth.Base", "Anchored", Variant::Bool(false));
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "plinth"]);
+    assert_eq!(code, 1, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("builder tools/Gone.luau") && e.contains("Nothing was pulled"), "{e}");
+    assert_eq!(git(&wt, &["status", "--porcelain"]), "", "the copy's edit wasn't pulled: {v}");
+    // a glob matching nothing, and both builder and steps, too
+    for builds in [json!({"plinth": {"builder": "tools/Plinth.luau", "inputs": ["src/**"]}}), json!({"plinth": {"builder": "tools/Plinth.luau", "steps": [{"builder": "tools/Plinth.luau"}]}})] {
+        declare_builds(&wt, builds, &["tools/Plinth.luau"]);
+        let (code, v, _) = cli(&r, &wt, &["world", "pull", "plinth"]);
+        assert_eq!(code, 1, "{v}");
+        assert_eq!(git(&wt, &["status", "--porcelain"]), "", "{v}");
+    }
+}
+
+#[test]
+fn world_add_of_a_declared_build_writes_its_record() {
+    let home = temp_home("built-add");
+    let (wt, _project) = worktree(&home, "wt");
+    register(&Copies::new(&home.join(".gate")), "a", Some(&wt));
+    let r = start(&home, &wt.join("default.project.json"));
+    let place = Arc::new(Mutex::new(Place::new()));
+    build_plinth(&mut place.lock().unwrap());
+    let _p = Plugin::run(&r.base, &connect(&r, "a", &["world"]), place.clone());
+    // the build is declared first, then the unit added: the add records it
+    declare_builds(&wt, json!({"plinth": {"builder": "tools/Plinth.luau"}}), &["tools/Plinth.luau"]);
+    assert_eq!(stale(&r, &wt).1["places"][0]["undeclared"], json!(["plinth"]));
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(units(&v)[0]["built"], json!({"written": true, "inputs": 1, "dirty": false}), "{v}");
+    assert!(wt.join("world/units/plinth.built.json").is_file());
+    let (code, v) = stale(&r, &wt);
+    assert_eq!((code, v["counts"]["fresh"].as_u64()), (0, Some(1)), "{v}");
+}
+
+/// `--allow-stale` lands a stale built unit and lists it; a pull from the shared place (not a
+/// build) leaves its record alone.
+#[test]
+fn land_allow_stale_lands_it_and_lists_it() {
+    let home = temp_home("built-land");
+    let (repo, r, _copy, _pa) = owned_shelf_with(&home, SHARED_FEATURES);
+    declare_builds(&repo, json!({"shelf": {"builder": "tools/Shelf.luau", "inputs": ["out/A.luau"]}}), &["tools/Shelf.luau"]);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    // never built: refused whole, nothing written
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    assert_eq!(v["built"]["stale"][0]["state"], "neverBuilt", "{v}");
+    assert!(shared.lock().unwrap().unit_root("shelf").is_empty() && attrs.lock().unwrap().keys().all(|k| !k.starts_with("GateLanded_")), "{v}");
+    // --allow-stale shelf lands it and says so
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init", "--allow-stale", "shelf"]);
+    assert_eq!((code, v["state"].as_str(), world_units(&v)[0]["state"].as_str()), (0, Some("done"), Some("inserted")), "{v}");
+    assert_eq!((v["built"]["allowedStale"].clone(), v["built"]["stale"][0]["id"].as_str()), (json!(["shelf"]), Some("shelf")), "{v}");
+    assert!(v["warnings"].to_string().contains("--allow-stale: shelf lands as built"), "{v}");
+    // a name that isn't a build here is an error
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--allow-stale", "nope", "--again"]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("--allow-stale nope"), "{v}");
+    // a record, then a pull from the shared place: the record stays as it was
+    let (code, v, _) = cli(&r, &repo, &["world", "pull", "shelf"]);
+    assert_eq!(code, 0, "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "record"]);
+    let rec = repo.join("world/units/shelf.built.json");
+    let before = std::fs::read(&rec).unwrap();
+    shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(9, 9, 9)));
+    let (code, v, _) = cli_env(&r, &repo, &["world", "pull", "shelf", "--from", "shared"], &[("GATE_MACHINE", "PC-A")]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    assert!(units(&v)[0].get("built").is_none(), "{v}");
+    assert_eq!(std::fs::read(&rec).unwrap(), before, "a pull from the shared place isn't a build");
+}

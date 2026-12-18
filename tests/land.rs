@@ -1975,3 +1975,96 @@ fn services_land_through_an_older_plugin_names_again() {
     assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
     assert_eq!(lighting(&new, "ClockTime"), Some(tagged("ClockTime", json!(12))));
 }
+
+// ---------------------------------------------------------------------------------------------
+// built units (design docs/design/built-units.md, B1): the land checks main's tree
+
+/// A repo whose place declares unit `people`, built by tools/People.luau from out/A.luau, with
+/// a record whose blob for out/A.luau is old (stale), committed on main.
+fn stale_built_repo() -> PathBuf {
+    let repo = project_repo(json!({"gate": {"world": "world", "builds": {"people": {"builder": "tools/People.luau", "inputs": ["out/A.luau"]}}}}));
+    let w = |rel: &str, text: &str| {
+        let f = repo.join(rel);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    };
+    w("tools/People.luau", "return function() end\n");
+    w("world/units.json", r#"[{"id":"people","path":"Workspace.People","class":"Model"}]"#);
+    g(&repo, &["add", "-A"]);
+    g(&repo, &["commit", "-q", "-m", "builds"]);
+    let blob = g(&repo, &["rev-parse", "HEAD:tools/People.luau"]);
+    let old = "0".repeat(40);
+    commit(&repo, "world/units/people.built.json", &format!(r#"{{"version": 1, "steps": [{{"builder": "tools/People.luau"}}], "inputs": {{"out/A.luau": "{old}", "tools/People.luau": "{blob}"}}, "commit": null, "dirty": false}}"#));
+    repo
+}
+
+#[test]
+fn land_refuses_a_stale_built_unit_and_writes_nothing() {
+    let repo = stale_built_repo();
+    let r = rig(repo.clone());
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("nothing written (code included)") && e.contains("(people)") && e.contains("--allow-stale <unit>"), "{e}");
+    let u = &v["built"]["stale"][0];
+    assert_eq!((u["id"].as_str(), u["state"].as_str(), u["changed"][0]["path"].as_str()), (Some("people"), Some("stale"), Some("out/A.luau")), "{v}");
+    assert!(u["fix"].as_str().unwrap().starts_with("rebuild people in your copy"), "{v}");
+    assert_eq!(landed(&repo), None);
+    assert_eq!(r.jobs.load(Ordering::SeqCst), 0, "nothing pushed");
+    assert!(src(&r, "ReplicatedStorage.TS.A").is_none());
+    assert_eq!(r.world.attr(&gate::record::lease_attr(&repo_id(&repo))), None, "the lease is given back");
+    // text mode lists the unit and its fix on stderr
+    let out = gate_cmd(&repo, &["land", "--init", "--port", &r.port]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("people (default.project.json): stale") && err.contains("fix: rebuild people"), "{err}");
+}
+
+#[test]
+fn land_dry_run_says_it_would_refuse_a_stale_unit() {
+    let repo = stale_built_repo();
+    let r = rig(repo.clone());
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init", "--dry-run"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().starts_with("dry run: a land would refuse: 1 built unit(s) (people)"), "{v}");
+    assert_eq!((v["dryRun"].as_bool(), v["built"]["stale"][0]["id"].as_str()), (Some(true), Some("people")), "{v}");
+    assert_eq!(landed(&repo), None);
+}
+
+#[test]
+fn land_code_only_warns_of_stale_units_without_refusing() {
+    let repo = stale_built_repo();
+    let r = rig(repo.clone());
+    let main = g(&repo, &["rev-parse", "main"]);
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init", "--code-only"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    assert_eq!(landed(&repo).as_deref(), Some(main.as_str()));
+    assert!(v["warnings"].to_string().contains("--code-only: built unit(s) people are stale or never built"), "{v}");
+    assert_eq!(v["built"]["stale"][0]["id"], "people", "{v}");
+}
+
+#[test]
+fn land_warns_of_stale_units_in_other_places() {
+    // this place declares no builds; another place of the repo has a stale one
+    let repo = project_repo(json!({}));
+    let w = |rel: &str, text: &str| {
+        let f = repo.join(rel);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    };
+    w("places/other/default.project.json", r#"{"name":"other","tree":{"$className":"DataModel"},"gate":{"world":"world","builds":{"hall":{"builder":"tools/Hall.luau"}}}}"#);
+    w("places/other/world/units.json", r#"[{"id":"hall","path":"Workspace.Hall","class":"Model"}]"#);
+    w("tools/Hall.luau", "return function() end\n");
+    g(&repo, &["add", "-A"]);
+    g(&repo, &["commit", "-q", "-m", "other place"]);
+    let main = g(&repo, &["rev-parse", "main"]);
+    let r = rig(repo.clone());
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    assert_eq!(landed(&repo).as_deref(), Some(main.as_str()));
+    assert_eq!(v["built"]["stale"], json!([]), "{v}");
+    let other = &v["built"]["otherPlaces"][0];
+    assert_eq!((other["project"].as_str(), other["units"][0]["id"].as_str(), other["units"][0]["state"].as_str()), (Some("places/other/default.project.json"), Some("hall"), Some("neverBuilt")), "{v}");
+    assert!(other["units"][0]["fix"].as_str().unwrap().ends_with("gate world pull hall --project places/other/default.project.json"), "{v}");
+    assert!(v["warnings"].to_string().contains("places/other/default.project.json has 1 built unit(s) stale or never built"), "{v}");
+}
