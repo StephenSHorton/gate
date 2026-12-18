@@ -2620,8 +2620,8 @@ fn a_waiting_request_reclaims_the_copy_idle_longest_and_its_owner_gets_it_back()
     st.touch("b", "push"); // b worked just now; a has been idle longest
     let cw = waiter(&st, "c", "agent-c");
     until("c waits for a slot", || queue_ids(&st) == ["c"]);
-    assert!(!reclaim_pass(&st), "a waiter that only just joined has waited no whole pass yet");
-    assert!(reclaim_pass(&st), "a round ran");
+    // (a waiter has waited a whole pass after two ticks or `watchdog_every` in line)
+    assert!(reclaim_pass(&st) || reclaim_pass(&st), "a round ran");
     assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())), "the copy idle longest was stopped");
     assert!(!wb.exited_within(Duration::from_millis(100)), "the busy copy lives");
     let (code, v) = cw.join().unwrap();
@@ -2920,6 +2920,37 @@ fn a_waiter_whose_cli_went_away_holds_back_nobody_behind_it() {
     let (code, v) = cw.join().unwrap();
     assert_eq!(code, 200, "{v}");
     assert_eq!(queue_ids(&st), ["b"], "b's place lapses later, at queue_keep");
+    drop(st);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// A waiter is due a reclaim only once it has waited a whole watchdog pass: the tick right after
+/// it joined counts as none (two ticks, or `watchdog_every` in line).
+#[test]
+fn a_waiter_that_just_joined_waits_a_whole_pass_before_a_reclaim() {
+    let home = tmp("q-whole-pass").join(".gate");
+    let c = Copies::new(&home);
+    for id in ["a", "c"] {
+        register(&c, id, None);
+    }
+    let free_ram: gate::studios::FreeRam = Arc::new(|| Ok(64 * 1024));
+    let mut cfg = Config::new(one_slot(1), free_ram);
+    cfg.exe = Some(supervised_fake());
+    cfg.desktop = TEST_DESKTOP.into();
+    cfg.reclaim = limits(200, 60_000, 60_000);
+    cfg.queue_keep = Duration::from_secs(60);
+    cfg.queue_poll = Duration::from_millis(300);
+    cfg.watchdog_every = Duration::from_secs(600);
+    let st = Arc::new(Studios::new(Copies::new(&home), cfg));
+    let wa = up_began(&st, "a");
+    std::thread::sleep(Duration::from_millis(400));
+    let cw = waiter(&st, "c", "agent-c");
+    until("c waits", || queue_ids(&st) == ["c"]);
+    assert!(!reclaim_pass(&st), "one tick since it joined: no whole pass yet");
+    assert!(!wa.exited_within(Duration::from_millis(50)));
+    assert!(reclaim_pass(&st), "the second tick: reclaimed");
+    assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())));
+    assert_eq!(cw.join().unwrap().0, 200);
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }

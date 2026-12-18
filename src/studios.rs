@@ -3113,6 +3113,9 @@ impl Studios {
             runner::reclaim(&cfg, &self.cfg.budget, want.copy_studios, &want.room, want.need, want.waiting_for, &rest)
         };
         let claimed = gate.claim(&order, &mut pick);
+        // the claim may have waited on the Gate lock: a look that has aged is taken again for
+        // the claimed (`signs_in` trusts one for `LOOK_HOLDS`)
+        self.find_logs(|id, h| claimed.iter().any(|c| c == id) && h.looked.is_none_or(|t| t.elapsed() >= LOOK_HOLDS / 2));
         if claimed.is_empty() {
             let r = &want.room;
             let text = format!(

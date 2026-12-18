@@ -92,11 +92,14 @@ fn strings(v: &Value, f: &mut dyn FnMut(&str)) {
     walk(v, 0, f);
 }
 
-/// `list_roblox_studios`' answer as `{studioId, name}` pairs, one per Studio: every object with
-/// an `id` and a `name`; text content items are read as JSON first. Studios that aren't
-/// copies are sent too: serve learns their ids as no copy's, so an MCP call to the person's own
-/// Studio touches nothing (not the caller's copy by `cwd`). Best effort: the shape is Studio
-/// MCP's.
+/// `list_roblox_studios`' answer as `{studioId, name}` pairs: every object with an `id` whose
+/// `name` or `file` holds `gate-<id>.rbxl` (a copy's Studio; `name` is the one that does), and
+/// every one with no such name that shows it is a place of Roblox's (`placeId`, or
+/// `persistedToCloud: true`: the person's own Studio), which serve learns as no copy's, so an MCP
+/// call to it touches nothing. A row that shows neither is skipped (serve keeps its `cwd`
+/// fallback for it). Text content items are read as JSON first. Best effort: the shape is
+/// Studio MCP's (seen 12-17: `{"studios": [{"id", "name", "file"?, "placeId"?,
+/// "persistedToCloud", ...}]}` in a text item).
 pub fn learn_pairs(resp: &Value) -> Vec<Value> {
     let mut out = vec![];
     fn walk(v: &Value, depth: u32, out: &mut Vec<Value>) {
@@ -115,10 +118,18 @@ pub fn learn_pairs(resp: &Value) -> Vec<Value> {
             Value::Array(a) => a.iter().for_each(|x| walk(x, depth + 1, out)),
             Value::Object(o) => {
                 let id = o.get("id").and_then(|i| i.as_str().map(String::from).or_else(|| i.as_u64().map(|n| n.to_string())));
-                let name = o.get("name").and_then(Value::as_str);
-                if let (Some(id), Some(name)) = (id, name) {
-                    out.push(json!({"studioId": id, "name": cut(name)}));
-                    return;
+                if let Some(id) = id {
+                    let s = |k: &str| o.get(k).and_then(Value::as_str);
+                    let copy = [s("name"), s("file")].into_iter().flatten().find(|n| crate::copies::copy_of_name(n).is_some());
+                    let roblox = o.get("placeId").is_some_and(|p| !p.is_null()) || o.get("persistedToCloud") == Some(&Value::Bool(true));
+                    if let Some(name) = copy {
+                        out.push(json!({"studioId": id, "name": cut(name)}));
+                        return;
+                    }
+                    if roblox && s("name").is_some() {
+                        out.push(json!({"studioId": id, "name": cut(s("name").unwrap_or_default())}));
+                        return;
+                    }
                 }
                 o.values().for_each(|x| walk(x, depth + 1, out));
             }
@@ -186,12 +197,28 @@ mod tests {
         assert_eq!(b["studioId"], "S1");
         assert_eq!(b["names"].as_array().unwrap().len(), 2);
         assert!(b.get("learn").is_none());
+        // the shapes Studio MCP answered with (12-17): a copy's row, the person's Team Create
+        // Studio, plus a copy named only by its file and a row that shows neither
+        let studios = json!({"studios": [
+            {"id": "S1", "mode": "Edit", "name": "gate-gym.rbxl", "file": "C:/x/gate-gym.rbxl", "persistedToCloud": false},
+            {"id": "S2", "mode": "Edit", "name": "Gateway Extraction (placeId: 105514483281054)", "persistedToCloud": true, "placeId": 105514483281054u64},
+            {"id": "S3", "name": "Copy", "file": "C:/y/gate-arena.rbxl"},
+            {"id": "S4", "name": "Untitled"},
+        ]});
         let post = json!({
             "hook_event_name": "PostToolUse", "tool_name": "mcp__Roblox_Studio__list_roblox_studios",
-            "tool_response": [{"type": "text", "text": json!({"studios": [{"id": "S1", "name": "gate-gym.rbxl"}, {"id": "S2", "name": "MyPlace"}]}).to_string()}],
+            "tool_response": [{"type": "text", "text": studios.to_string()}],
         });
         let b = hook_body(post.to_string().as_bytes(), &env).unwrap();
-        assert_eq!(b["learn"], json!([{"studioId": "S1", "name": "gate-gym.rbxl"}, {"studioId": "S2", "name": "MyPlace"}]), "the person's own Studio is learned too");
+        assert_eq!(
+            b["learn"],
+            json!([
+                {"studioId": "S1", "name": "gate-gym.rbxl"},
+                {"studioId": "S2", "name": "Gateway Extraction (placeId: 105514483281054)"},
+                {"studioId": "S3", "name": "C:/y/gate-arena.rbxl"},
+            ]),
+            "the person's own Studio is learned as no copy's; a row that shows neither is left to cwd"
+        );
         assert!(hook_body(b"not json", &env).is_none());
         assert!(hook_body(b"[1]", &env).is_none());
     }
