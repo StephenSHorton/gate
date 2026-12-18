@@ -498,7 +498,7 @@ pub struct PushOpts {
     /// Replace Studio edits instead of merging or refusing.
     pub force: bool,
     /// Take over a service property key gate has no base for yet (`expect any`), whatever the
-    /// service holds: serve sets it for copies, and for a real place on `gate push --adopt` or
+    /// service holds (`Workspace.Terrain`'s too, [`SINGLETONS`]): serve sets it for copies, and for a real place on `gate push --adopt` or
     /// `gate land --take-service-values`. Without it such a key is left alone and listed in `skipped`.
     pub take_service_keys: bool,
 }
@@ -2344,7 +2344,8 @@ mod tests {
         let mut d = desired(&[]);
         with_props(&mut d, "Workspace.Terrain", "Terrain", &[("WaterColor", c3(0.047, 0.329, 0.361)), ("WaterWaveSize", n(0.15)), ("@Sea", s("calm"))]);
         let live = |stamp: Option<&Props>| {
-            let mut l = with_folders(Place::default(), &[(2, "Workspace.Terrain", true, false)]);
+            // as the plugin reports it: a folder that isn't gate's (no GateFolder), carrying GateProps
+            let mut l = with_folders(Place::default(), &[(2, "Workspace.Terrain", false, false)]);
             match stamp {
                 Some(b) => stamped(&mut l, 2, "Terrain", b, &[], &[]),
                 None => l.folders.get_mut(&2).unwrap().chain.last_mut().unwrap().class = "Terrain".into(),

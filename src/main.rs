@@ -213,7 +213,8 @@ enum Cmd {
         #[arg(long, value_delimiter = ',', value_name = "UNIT")]
         allow_stale: Vec<String>,
         /// Take over the service property keys main names that gate never set in this place
-        /// (`$properties` on a service node, Lighting.ClockTime): main's value replaces whatever
+        /// (`$properties` on a service node, Lighting.ClockTime, or on Workspace.Terrain, the
+        /// water): main's value replaces whatever
         /// the place holds. Without it such a key is left alone and listed as not delivered. Only with the person's yes,
         /// after checking the place's value.
         #[arg(long)]

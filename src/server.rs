@@ -1175,8 +1175,8 @@ struct LandPush {
     prev_roots: Vec<Vec<String>>,
     /// Which of them were `$path` mounts (`prevRootMounts`).
     prev_mounts: Vec<Vec<String>>,
-    /// `gate land --take-service-values`: take over service property keys gate has no base for
-    /// (`takeServiceValues`).
+    /// `gate land --take-service-values`: take over service (and `Workspace.Terrain`) property
+    /// keys gate has no base for (`takeServiceValues`).
     take_service_values: bool,
 }
 
@@ -1478,7 +1478,8 @@ struct Loaded {
     desired: crate::project::Desired,
     objects: Objects,
     prov: Option<deliver::Provenance>,
-    /// Take over service property keys with no base (a copy, or `gate land --take-service-values`).
+    /// Take over service (and `Workspace.Terrain`) property keys with no base (a copy, or
+    /// `gate land --take-service-values`).
     take_service_keys: bool,
 }
 

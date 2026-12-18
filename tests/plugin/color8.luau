@@ -84,6 +84,45 @@ why = applyOp(op({
 }))
 check(has(why, "WaterColor is already set in Studio"), "terrain: another colour refuses (" .. tostring(why) .. ")")
 
+-- 5. As a land plans it: the dir op finds the Terrain (never makes one), the props op takes the
+-- keys over (`any`) and stamps it, and the sweep reports it as a folder with that stamp, so the
+-- next land has a base per key.
+start()
+session = "s"
+why = applyOp(op({ op = "dir", path = { "Workspace", "Terrain" }, class = "Terrain" }))
+check(why == nil and T.Parent == game:GetService("Workspace"), "dir: the Terrain is found (" .. tostring(why) .. ")")
+local terrains = 0
+for _, c in game:GetService("Workspace"):GetChildren() do
+	if c.ClassName == "Terrain" then
+		terrains += 1
+	end
+end
+check(terrains == 1, "dir: no second Terrain")
+why = applyOp(op({
+	op = "props",
+	path = { "Workspace", "Terrain" },
+	class = "Terrain",
+	set = { { key = "WaterColor", value = C3(0.047, 0.329, 0.361), expect = { t = "any" } } },
+	unset = {},
+	stamp = stamp,
+	adopt = false,
+}))
+check(why == nil and T:GetAttribute("GateProps") == stamp, "taken: written and stamped (" .. tostring(why) .. ")")
+T.WaterColor = Color3.new(12 / 255, 84 / 255, 92 / 255) -- Studio's 8-bit read of it
+local from = #POSTS
+sweep(generation, true)
+local reported = nil
+for n = from + 1, #POSTS do
+	for _, f in POSTS[n].folders or {} do
+		if f.chain[#f.chain].name == "Terrain" then
+			reported = f
+		end
+	end
+end
+check(reported ~= nil and reported.chain[#reported.chain].class == "Terrain", "report: Workspace.Terrain is a reported folder")
+check(reported and reported.props and reported.props.stamp == stamp and #reported.props.edited == 0, "report: with its stamp, nothing edited")
+stop()
+
 typeof = plainTypeof
 CLASS_PROPS.Terrain.WaterColor = nil
 NOT_CREATABLE.Terrain = nil
