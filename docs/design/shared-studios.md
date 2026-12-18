@@ -173,7 +173,6 @@ pub struct Entry {
     pub renewed: Instant,                  // last sign the waiter is still there
     pub attached: u32,                     // serve threads waiting on it right now
     pub waiting_for: &'static str,         // as last judged: slot | memory | sign-in | serve
-    pub reserved: bool,                    // holds one Studio of RAM while it waits for a slot
     pub reclaims: Vec<String>,             // copies stopped for it so far
     pub hear: bool, pub force: bool,       // as `up_with`
 }
@@ -195,7 +194,7 @@ pub struct Queue { pub entries: Vec<Entry> } // arrival order; keyed by `id`, so
 `runner::admit_queue`, pure, beside `admit`:
 
 ```rust
-pub enum Verdict { Admit, Wait { waiting_for: &'static str, reserved: bool } }
+pub enum Verdict { Admit, Wait { waiting_for: &'static str } }
 pub fn admit_queue(budget: &Budget, copy_studios: usize, room: &Room, needs: &[Need]) -> Vec<Verdict>
 ```
 
@@ -204,12 +203,12 @@ slots = maxStudios - copy_studios;  ram = room.fit_ram      // fit_ram is in Stu
 for each need, in arrival order:
     if ram == 0:                    Wait{memory}                       (every later one too)
     Copy and slots > 0:             Admit;  slots -= 1; ram -= 1
-    Copy and slots == 0:            Wait{slot, reserved};   ram -= 1   (its Studio of RAM is kept)
+    Copy and slots == 0:            Wait{slot}                         (takes no RAM: it can't use it)
     Test:                           Admit;  ram -= 1
 ```
 
-- **No starvation.** Every waiter ahead in line holds the RAM it will need. A copy blocked only by a slot keeps one Studio of RAM reserved, so a stream of tests behind it can't use the RAM it needs when its slot frees. Every Studio is priced at the same `per_studio_mb`, so a waiter blocked by memory blocks everyone behind it, and no later waiter can pass it.
-- **No idle resource held back.** A test behind a slot-blocked copy goes ahead when RAM fits both: the copy can't use a free Studio of RAM without a slot. The only skip is a `Test` past a slot-blocked `Copy`, and only with RAM to spare beyond the copy's reservation. No aging is needed. A copy blocked on its slot is what reclaim (part 4) frees.
+- **No starvation.** A waiter blocked by memory blocks everyone behind it: every Studio is priced at the same `per_studio_mb`, so nothing later can fit where it doesn't. A copy blocked only by a slot lets tests behind it start on RAM it couldn't use anyway. It still can't be starved by them: a slot frees only when a copy Studio ends, which gives back that Studio's RAM in the same moment, and the copy is judged first. If the freed RAM is less than `per_studio_mb` (the stopped copy was smaller than the biggest Studio running), the copy becomes memory-blocked at the head and nothing behind it passes.
+- **No idle resource held back.** The only skip is a `Test` past a slot-blocked `Copy`, on RAM that copy can't use without a slot; nothing else passes anyone. No aging and no reservation are needed. A copy blocked on its slot is what reclaim (part 4) frees.
 - **Requests with no place in line** (no `wait`, an older CLI's `studio up`, a `gate test` without `--wait`) are judged as if appended last: `admit_queue(.., [queue.., this])`. Admitted only if the verdict is `Admit`, else the old `409 {retry: true, waitingFor, error}` plus `queue: {ahead}`. They never pass anyone in line. Older CLIs keep their 2 s poll and work as before, without a place in line.
 - **Queue empty:** `admit_queue(b, n, room, [x]) == admit/admit_ram(x)`, the behaviour today, exactly.
 - **Global checks after the rule:** macOS memory pressure, another Studio signing in, signed out, and serve stopping. A waiter the rule admits still goes through them. A refusal there leaves it at its place: `waiting_for` = `memory`, `sign-in` or `serve`.
@@ -218,12 +217,13 @@ Worked examples (each becomes a unit test). The cap is 3 copy slots.
 
 | Held copies | `fit_ram` | Line | Result |
 |---|---|---|---|
-| 3 | 1 | Copy A, Test B | A waits for a slot (reserved); B waits for memory; reclaim for A |
-| 3 | 2 | Copy A, Test B | A waits for a slot (reserved); B starts |
+| 3 | 1 | Copy A, Test B | A waits for a slot; B starts; reclaim for A |
+| 3 | 0 | Copy A, Test B | A waits for a slot, B for memory; reclaim for A (one victim frees a slot and RAM) |
 | 2 | 1 | Test B, Copy A | B starts; A waits for memory |
 | 2 | 0 | Copy A | A waits for memory; reclaim for A only if stopping idle copies frees enough (part 4) |
 | 2 | 2 | Copy A, then a no-wait `studio up` C | A starts; C is judged after A and starts too (1 slot, 1 Studio of RAM left) |
-| 3 | 2 | Copy A, then a no-wait `gate test` X | X starts (RAM fits A's reservation and X) |
+| 3 | 1 | Copy A, then a no-wait `gate test` X | X starts (A can't use the RAM without a slot) |
+| 2 | 1 | Copy A then Copy C, a slot frees in a reclaim | A starts; C waits for a slot (C never passes A) |
 
 #### Who waits, and how a waiter goes away
 
@@ -265,7 +265,7 @@ Worked examples (each becomes a unit test). The cap is 3 copy slots.
 
 ```json
 "queue": [
-  {"position": 1, "id": "gym", "kind": "copy", "waitingFor": "slot", "reserved": true,
+  {"position": 1, "id": "gym", "kind": "copy", "waitingFor": "slot",
    "since": "2026-12-18T10:01:03Z", "waitedSecs": 41,
    "requester": {"label": "card horton#1412", "worktree": "C:/.../gym", "session": "816c7a50-...", "agent": null, "card": "horton#1412"},
    "also": 0, "reclaims": ["drive"], "reclaiming": null}
@@ -302,7 +302,7 @@ It touches each copy found with `what = "mcp"` and answers `{touched: [ids], via
 
 **CLI: `gate touch [<copy>] [--studio-id <id>] [--hook] [--port]`.** One HTTP POST with a 1 s connect-and-read timeout. **It prints nothing and always exits 0**, even with no serve, an older serve (404), or input it can't read. A hook must never fail or slow a tool call more than it has to.
 
-With `--hook` it reads the hook's stdin JSON (`session_id`, `cwd`, `hook_event_name`, `tool_name`, `tool_input`, and on PostToolUse `tool_response`), at most 1 MB. It sends only:
+With `--hook` it reads the hook's stdin JSON, at most 1 MB. The fields are `session_id`, `cwd`, `hook_event_name`, `tool_name`, `tool_input`, and on PostToolUse `tool_response`, as Claude Code's hooks reference names them; check them against that reference before `docs/agents.md` is written, and read every field as optional. It sends only:
 
 - `session` as the requester's session;
 - `cwd`;
@@ -338,8 +338,7 @@ The cost is one `gate.exe` start per MCP call; on a busy PC a process start has 
 
 ```rust
 pub struct Idle { pub id: String, pub seq: u64, pub idle_secs: u64, pub worked_secs: u64, pub playing: bool,
-                  pub test_processes: usize, pub world_secs: Option<u64>, pub job_mb: u64, pub reserve_mb: u64,
-                  pub requesters_own: bool }
+                  pub test_processes: usize, pub world_secs: Option<u64>, pub job_mb: u64, pub reserve_mb: u64 }
 pub fn reclaim(cfg: &ReclaimLimits, budget: &Budget, copy_studios: usize, room: &Room, blocked: Need, waiting_for: &str, idle: &[Idle]) -> Vec<String>
 ```
 
@@ -351,7 +350,7 @@ A held copy is a candidate only if all of these hold:
 - if it plays now (`play_seen` fresh): `worked_secs >= play_idle`, else `idle_secs >= linger`;
 - `world_secs` is none or at least `world_quiet`.
 
-Order: other agents' copies before the waiter's own worktree's copies (a `gate test` from a worktree whose copy sits idle is common, and that agent will usually be back). Then longest idle first (worked time for a stale play), then oldest launch.
+Order: longest idle first (worked time for a stale play), then oldest launch. The waiter's own worktree's copy gets no exemption and no lower rank: a `gate test` from a worktree whose copy has sat idle longest stops that copy first.
 
 How many: the shortest prefix that makes the blocked waiter fit.
 
@@ -371,12 +370,14 @@ How many: the shortest prefix that makes the blocked waiter fit.
 3. **Studios lock:** `st.mark_reclaim(&[(id, seq)])`, in one hold:
    - re-check each against the same rule with the clocks as they are now, since an MCP touch or edit may have come in;
    - check `seq` is unchanged;
-   - check `signs_in == No` (one that signs in is left for a later round and its mark taken off);
-   - set `stopping = true` on the ones that pass.
+   - check `signs_in == No` (one that signs in is left for a later round);
+   - set `stopping = true` on the ones that pass, and return their ids.
 
-   Then the lock is released.
+   Then the lock is released. The ids that didn't pass have their `reclaiming` mark taken off in a Gate hold after this, never under the Studios lock (that would be Studios → Gate).
 4. **No lock:** a thread spawned for it runs `stop_these_marked(ids, why)`, the waiting half of `stop_these` for Studios already marked. It keeps the sign-in wait (`sign_in_cap`), so a reclaim is a sign-in-safe stop (CLAUDE.md: `stop_these` or `put_off` only). It never sleeps on the watchdog thread.
-5. **Gate lock:** `end_copy_session(id)` and `reclaiming.remove(id)` for each victim, in one hold, as `RefreshMark` does. Then `queue_cv.notify_all()`.
+5. **Gate lock:** `end_copy_session(id)` and `reclaiming.remove(id)` for each victim, in one hold. Then `queue_cv.notify_all()`.
+
+The marks from step 2 live in a drop guard `ReclaimMark {gate, ids, stopped}`, shaped like `RefreshMark`: its `Drop` takes every mark off and ends the sessions of the ones stopped, in one Gate hold. A panic or early return anywhere from step 2 to step 5 can't leave a copy refusing pushes for good. The guard moves into the stop thread in step 4.
 
 Lock order stays Gate → Studios. No step holds both, and no step waits under either.
 
@@ -398,14 +399,30 @@ Lock order stays Gate → Studios. No step holds both, and no step waits under e
 
 The low-RAM watchdog is unchanged and runs as before.
 
+**Rollout decision for Stephen: reclaim without the hook.** Reclaim is on by default (linger 90 s), and the MCP hook (part 3) is opt-in. Without the hook, serve can't see a copy driven only through Studio MCP.
+
+- `screen_capture`, `inspect_instance` and reads leave no trace.
+- `execute_luau` changes made outside an undo recording (`check.md`: 2,680 mapped `execute_luau` calls in the window) never reach serve either.
+- So such a copy is stopped 90 s after the last thing gate saw, and the in-place changes nobody pulled or pushed are lost with its Studio. The file holds only the base and what gate wrote.
+
+The choices:
+
+- **(a)** Roll out the hook together with this build. Spike 0's gain assumes it.
+- **(b)** Ship with a long linger in `budget.json` (`reclaimLingerSecs` 600, say) until the hook is in, giving up most of the gain.
+- **(c)** Ship with reclaim off (`reclaimLingerSecs` 0), so only the queue and the play guard are live.
+
+The build keeps the default at 90 s, as asked. The README, skill and `docs/agents.md` say the hook is what makes that safe for MCP-only work.
+
 ### 5. Play guard
 
 `Studios::in_use` (a fresh play report, or a multiplayer test) already refuses refresh, `refresh --paths` and `gate test --copy`. It now also refuses pushes and every world job into a copy, the agent's own included. Dry runs still plan.
 
-**`Gate::copy_closed(target)`**, today's `refreshing()` under a wider name, now also answers for:
+**`Gate::copy_closed(target)`**, today's `refreshing()` under a wider name, answers in this order:
 
-- `reclaiming`: `retry`, `copy <id> is being stopped (reclaimed: idle while others waited)`;
-- `in_use`: 409 without `retry`, plus `playing: true`, with the message: `copy <id> is playing (<why>): gate doesn't push or run world jobs into a copy while it plays. Stop the play (start_stop_play, or EndTest), then run it again`.
+1. a `gate test --copy` run (`copy_tests`): `retry`, as today. This comes first because the run puts the copy in run mode, which its plugin reports as playing; a push during the agent's own run must be told to wait for the run, not to stop a play;
+2. a refresh: `retry`, as today;
+3. `reclaiming`: `retry`, `copy <id> is being stopped (reclaimed: idle while others waited)`;
+4. `in_use`: 409 without `retry`, plus `playing: true`, with the message: `copy <id> is playing (<why>): gate doesn't push or run world jobs into a copy while it plays. Stop the play (start_stop_play, or EndTest), then run it again`.
 
 It is checked where `refreshing()` is checked now: `push_snapshot` (not for dry runs), `install`, `world_job`, `copy_read_job`, `queue_model_read` and `begin_copy_test`. The CLI turns `playing` into exit 2 (refused, nothing applied).
 
@@ -424,13 +441,16 @@ It is checked where `refreshing()` is checked now: `push_snapshot` (not for dry 
 
 - pushes a ring event with readable text, at `info`, or `warn` for reclaims and cancels;
 - prints `gate: <ISO time> <text>` to serve's stderr;
-- appends a JSON line to `~/.gate/studio-log.jsonl`: `{at, event, kind, id, requester, waitingFor, position, waitedMs, freeRamMb, perStudioMb, studios, testStudios, victim?, idleSecs?, why?}`.
+- appends a JSON line to `studio-log.jsonl` in the gate home: `{at, event, kind, id, requester, waitingFor, position, waitedMs, freeRamMb, perStudioMb, studios, testStudios, victim?, idleSecs?, why?}`.
 
-The file goes to `.1` once it reaches 16 MB. Its mutex is a leaf like the ring's: taken under the Studios lock, never the other way round.
+The file goes to `.1` once it reaches 16 MB.
+
+- **The file is off by default.** `Events.log_file: Option<PathBuf>` is `None` in `Events::default()`, which `Studios::new` and every in-process test use. Only serve's start sets it, from the gate home it runs in (as `Copies::open` sets `autosaves`). Tests that check the file set a temporary path. No test can write to the real `~/.gate`.
+- **Its mutex is a leaf** like the ring's: taken under the Studios lock, never the other way round.
 
 | Event | Text |
 |---|---|
-| `refuse` | `refused studio up gym for <label>: memory (<numbers>)`. Once per id and reason a minute, so old CLIs' 2 s polls don't flood it |
+| `refuse` | `refused studio up gym for <label>: memory (<numbers>)`. Every refusal goes to the JSONL file. The ring and stderr say it once per id and reason a minute, so old CLIs' 2 s polls don't flood the panel |
 | `enqueue` | `queued copy gym for <label> at 2 of 3: slot` |
 | `admit` | `admitted copy gym for <label> after 41.2 s (was 2 of 3)` |
 | `reclaim` | `reclaimed copy drive (idle 312 s since edit) for <label> waiting 18 s for a slot` |
@@ -445,7 +465,7 @@ The play guard's refusals and every push or world job into a copy also name the 
 | Mix | Behaviour |
 |---|---|
 | Old CLI → new serve | `studio up --wait` polls every 2 s with no place in line, judged after everyone in line, and gets the old 409. `gate test --wait` gets a place (its run waits in serve and its 200 ms polls keep it alive). No requester shows as `an older gate CLI` |
-| New CLI → old serve | Old serve ignores `wait` and `requester` and answers 409 at once. With no `queue` in the reply, the CLI sleeps 2 s as today. `gate touch` gets 404 and still exits 0 |
+| New CLI → old serve | Old serve ignores `wait` and `requester` (every route reads its body as a `serde_json::Value` or by named keys; nothing uses `deny_unknown_fields`) and answers 409 at once. With no `queue` in the reply, the CLI sleeps 2 s as today. `gate touch` gets 404 and still exits 0 |
 | Old plugin | No `playGuard`; serve's three checks stay |
 | `budget.json` with `reclaim*` keys read by an older gate | Refused at serve start (`unknown budget field`). The README says to add them only once serve is this gate or newer |
 | Registry `madeBy` | Kept by older gates through `extra` |
@@ -466,11 +486,12 @@ The play guard's refusals and every push or world job into a copy also name the 
 ### Tests (fakes only: `GATE_STUDIO_EXE` fake Studio, own home, port, desktop; dead `--port` in CLI tests; run by exact name)
 
 Unit tests, `runner::tests`:
-- `queue_admits_in_order_and_a_later_test_never_takes_a_waiting_copys_ram`
+- `queue_admits_in_order_and_nothing_passes_a_memory_blocked_waiter`
 - `queue_lets_a_later_test_use_ram_a_slot_blocked_copy_cant`
+- `a_slot_freed_by_a_stop_goes_to_the_copy_first_in_line`
 - `queue_of_one_admits_exactly_as_admit_does`
 - `a_request_without_a_place_in_line_is_judged_behind_everyone`
-- `reclaim_picks_the_longest_idle_copy_and_others_before_the_requesters_own`
+- `reclaim_picks_the_longest_idle_copy_even_the_requesters_own`
 - `reclaim_skips_plays_multiplayer_tests_world_work_and_fresh_activity`
 - `a_play_with_no_work_for_the_play_limit_counts_idle`
 - `reclaim_stops_nothing_that_wouldnt_make_room`
@@ -481,6 +502,9 @@ Unit tests elsewhere:
 - `studios::tests::reclaim_settings_load_from_budget_json_and_show_in_the_budget`
 - `studios::tests::touch_resolves_a_copy_by_id_studio_id_name_then_cwd`
 - `server::tests::copy_closed_refuses_a_playing_or_reclaiming_copy_and_lets_dry_runs_plan`
+- `server::tests::copy_closed_says_wait_for_the_copy_test_before_it_says_playing`
+- `server::tests::a_reclaim_mark_comes_off_when_the_round_ends_early`
+- `events::tests::the_studio_log_is_written_only_where_serve_points_it`
 
 `tests/studios.rs` (in-process `Studios`):
 - `studio_up_wait_queues_in_order_and_admits_when_a_slot_frees`
