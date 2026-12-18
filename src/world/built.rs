@@ -2400,6 +2400,23 @@ mod tests {
         // one without builds is no reason to refuse
         std::fs::write(d.join("e/default.project.json"), json!({"gate": {"world": "world"}}).to_string()).unwrap();
         stamp(&d.join("none.project.json"), &d, &[], false, true, false).unwrap();
+        std::fs::remove_dir_all(d.join("e")).unwrap();
+        // another place's committed project file, modified and not committed: refused, named
+        commit_all(&d);
+        let b_project = d.join("b/default.project.json");
+        let text = std::fs::read_to_string(&b_project).unwrap();
+        std::fs::write(&b_project, format!("{text}\n")).unwrap();
+        let (code, e) = stamp(&d.join("none.project.json"), &d, &[], false, true, false).unwrap_err();
+        assert!(code == 2 && e.contains("b/default.project.json") && e.contains("uncommitted"), "{e}");
+        std::fs::write(&b_project, text).unwrap();
+        // every unit skipped: exit 0, nothing written, said so
+        let real = Record { version: 1, steps: one("tools/q.luau"), tracked: None, inputs: BTreeMap::new(), commit: None, dirty: false, stamped: false };
+        let yard = d.join("b/world/units/yard.built.json");
+        std::fs::write(&yard, record_bytes(&real)).unwrap();
+        commit_all(&d);
+        let r = stamp(&b_project, &d, &[], true, false, false).unwrap();
+        assert!(r.units.is_empty() && r.skipped.len() == 1 && r.text().contains("nothing stamped"), "{}", r.text());
+        assert_eq!(parse_record(&std::fs::read(&yard).unwrap()).unwrap(), real);
         let _ = std::fs::remove_dir_all(&d);
     }
 
