@@ -39,4 +39,4 @@ gate 1.10.0: agents share a PC's hidden Studios through a queue, built units can
 - `gate test --tier engine` ran live on Windows against r-engine 0.32.0 set through `GATE_RENGINE`. `gate engine install`'s real download, the Mac and Linux r-engine zips, `--then-studio` against a real Studio, and the engine tier on a Mac were not run.
 - On a Mac: both zips build, a hidden copy connected on Studio 0.750.0.7502041 and took two pushes, and the Mac Studio, plugin and engine-tier tests passed (the engine tier against a fake r-engine). The Intel build was built but not run.
 
-**Checks:** every test file passed on Windows, with the viewer's tests and clippy. The engine, test-run and skill tests and clippy ran again after the last code merge. On a Mac: `plugin_luau`, `mac_studios`, `studios` and `engine_tier`..
+**Checks:** every test file passed on Windows, with the viewer's tests and clippy. The engine, test-run and skill tests and clippy ran again after the last code merge. On a Mac: `plugin_luau`, `mac_studios`, `studios` and `engine_tier`.
