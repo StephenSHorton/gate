@@ -44,7 +44,10 @@ With --tier engine|auto (r-engine, no Studio, no serve needed):
   1  r-engine missing or too old, a bad project or studioOnly glob, the r-engine process failed,
      --then-studio couldn't run the routed files, or no test was counted (every file routed
      and none run in Studio, or -t matched nothing)
-  2  a counted test failed, or a counted spec file failed to load (engine or Studio: `tier`)
+  2  a counted test failed, or a counted spec file failed to load (engine or Studio: `tier`).
+     A file r-engine failed, crashed or hung on is always routed and Studio's verdict decides;
+     with no Studio verdict it still counts as a failure but is `unconfirmed` (most r-engine
+     test failures pass in Studio; a crash or hang is more likely real)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -273,8 +276,9 @@ enum Cmd {
         #[arg(long, conflicts_with = "copy")]
         force: bool,
         /// Where the specs run: studio (a hidden test Studio through serve), engine (r-engine,
-        /// no Studio, no serve: the inner loop; files it can't be trusted for are reported as
-        /// routed), auto (engine, then the routed files in Studio when serve answers).
+        /// no Studio, no serve: the inner loop; files it can't be trusted for, and every file it
+        /// failed, are reported as routed; its failures with no Studio verdict count as
+        /// unconfirmed), auto (engine, then the routed files in Studio when serve answers).
         #[arg(long, value_enum, default_value_t = Tier::Studio)]
         tier: Tier,
         /// r-engine workers (1-16; default: free cores and RAM, at most 4). Engine tier only.
@@ -4809,8 +4813,11 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
     let jest = gate::testrun::jest_path(&d).unwrap_or_else(|e| finish_err(json_mode, 1, e));
     // checks the RuntimeLib patch applies before r-engine starts (the runner patches in r-engine)
     gate::testrun::prepare(&mut d).unwrap_or_else(|e| finish_err(json_mode, 1, e));
-    let (pre, unmatched) = engine::pre_route(&specs, &cfg.studio_only, &cfg.trust_roots).unwrap_or_else(|e| finish_err(json_mode, 1, format!("{}: {e}", display_path(&project))));
+    let (pre, unmatched) = engine::pre_route(&specs, &cfg.studio_only).unwrap_or_else(|e| finish_err(json_mode, 1, format!("{}: {e}", display_path(&project))));
     let mut warnings: Vec<String> = vec![];
+    if !cfg.trust_roots.is_empty() {
+        warnings.push(engine::TRUST_ROOTS_IGNORED.to_string());
+    }
     if paths.is_empty() {
         for g in unmatched {
             warnings.push(format!("studioOnlyUnmatched: gate.test.studioOnly glob {g:?} matches no spec file (renamed?)"));
@@ -4925,7 +4932,7 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
             Ok(b) => {
                 for job in b.results["results"].as_array().into_iter().flatten() {
                     if let Some(i) = job["id"].as_str().and_then(|i| i.parse::<usize>().ok()).filter(|i| *i < specs.len()) {
-                        outcomes[i] = Some(engine::read_job(job, &nonce, name.is_some()));
+                        outcomes[i] = Some(engine::read_job(job, &nonce, name.is_some(), cfg.frames_threshold()));
                     }
                 }
             }
@@ -4943,11 +4950,21 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
     }
     let engine_ms = engine_started.elapsed().as_millis() as u64;
     drop(slots);
+    let frameless = outcomes.iter().flatten().filter(|o| o.engine["framesMissing"] == true).count();
+    if frameless > 0 {
+        let w = format!("framesMissing: r-engine {version} gave no frame count for {frameless} spec files, so they were routed (virtualTime); gate.test.engine.maxFrames false turns the rule off");
+        if !json_mode {
+            eprintln!("gate: WARNING: {w}");
+        }
+        warnings.push(w);
+    }
     let ran = outcomes.iter().filter(|o| o.is_some()).count();
     // the follow-up: routed files in Studio, one run unless two roots share a Jest path
     let routed: Vec<usize> = (0..specs.len()).filter(|&i| pre[i].is_some() || !outcomes[i].as_ref().is_some_and(engine::Outcome::trusted)).collect();
     let mut studio = engine::Studio::NotAsked;
     let mut studio_runs: Vec<Value> = vec![];
+    // solo reruns that started and failed: (file, error)
+    let mut alone_failed: Vec<(String, String)> = vec![];
     if !routed.is_empty() && o.follow != Follow::No {
         let up = o.follow == Follow::Required || matches!(http(port, "GET", "/gate/status", None), Ok((200, _)));
         if !up {
@@ -4959,6 +4976,8 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
             let groups = engine::studio_groups(&specs, &routed);
             let many = groups.len() > 1;
             let mut runs = vec![];
+            // solo reruns made so far, across every group: ALONE_CAP is per follow-up
+            let mut alone_runs = 0usize;
             for (roots, patterns) in groups {
                 if !json_mode {
                     let n = routed.iter().filter(|&&i| roots.contains(&specs[i].root)).count();
@@ -4975,11 +4994,8 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
                     true => Err(StudioErr::NotStarted(v["error"].as_str().unwrap_or("serve didn't start the test Studio").to_string())),
                     false => Ok(v),
                 });
-                let value = match started {
-                    Ok(v) => {
-                        studio_runs.push(v.clone());
-                        v
-                    }
+                let mut value = match started {
+                    Ok(v) => v,
                     // auto: serve answered but didn't start it (memory, busy, another project)
                     // counts as serve down: the engine results stand
                     Err(StudioErr::NotStarted(e)) if o.follow == Follow::IfServe => {
@@ -4990,7 +5006,57 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
                     }
                     Err(e) => json!({"error": e.to_string()}),
                 };
-                let stop = value["error"].is_string() || value["ran"] == false;
+                let mut stop = value["error"].is_string() || value["ran"] == false;
+                // a load error from sharing one DataModel (Blink): those files again, each alone
+                let in_run: Vec<usize> = routed.iter().copied().filter(|&i| roots.contains(&specs[i].root)).collect();
+                if !stop && in_run.len() > 1 {
+                    let clashed = engine::clashed(&value);
+                    for file in &clashed {
+                        let Some(&i) = in_run.iter().find(|&&i| specs[i].file == *file) else { continue };
+                        // past the cap, or after a solo run failed: left as Studio reported it
+                        let skip = if alone_runs >= engine::ALONE_CAP {
+                            Some(format!("{} at most are run again alone", engine::ALONE_CAP))
+                        } else {
+                            alone_failed.last().map(|(f, _)| format!("running {f} alone failed first"))
+                        };
+                        if let Some(why) = skip {
+                            let w = format!("sharedDataModel: {file} failed to load beside other spec files ({why}); run it alone: gate test {file}");
+                            if !json_mode {
+                                eprintln!("gate: WARNING: {w}");
+                            }
+                            warnings.push(w);
+                            continue;
+                        }
+                        alone_runs += 1;
+                        if !json_mode {
+                            eprintln!("gate: {file} failed to load beside other spec files (shared DataModel): running it alone in Studio");
+                        }
+                        let (r, p) = engine::studio_groups(&specs, &[i]).remove(0);
+                        let body = test_body(&project, r, &jest, p, name.clone(), o.timeout, o.wait, (o.sound, o.force));
+                        let alone = studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout).and_then(|v| match v["refused"] == true {
+                            true => Err(StudioErr::NotStarted(v["error"].as_str().unwrap_or("serve didn't start the test Studio").to_string())),
+                            false => Ok(v),
+                        });
+                        let alone = match alone {
+                            Ok(v) => v,
+                            Err(StudioErr::NotStarted(e)) if o.follow == Follow::IfServe => json!({"ran": false, "reason": e}),
+                            Err(e) => json!({"error": e.to_string()}),
+                        };
+                        // only this file loses its verdict (notRun, so an r-engine fail of it counts
+                        // unconfirmed); the group's other verdicts stand
+                        value = engine::rerun_merged(&value, file, &alone);
+                        if let Some(e) = alone["error"].as_str() {
+                            if !json_mode {
+                                eprintln!("gate: running {file} alone in Studio failed: {e}");
+                            }
+                            alone_failed.push((file.clone(), e.to_string()));
+                        }
+                    }
+                }
+                stop = stop || value["error"].is_string();
+                if !stop {
+                    studio_runs.push(value.clone());
+                }
                 runs.push(engine::StudioRun { roots, value });
                 if stop {
                     break;
@@ -5000,6 +5066,12 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
         }
     }
     let mut v = engine::assemble(&specs, &pre, &outcomes, &studio);
+    // a solo rerun that started and failed never leaves the run green
+    if let Some((file, e)) = alone_failed.first() {
+        if gate::testrun::exit_code(&v) == 0 {
+            v["error"] = json!(format!("the Studio run of {file} alone failed: {e}"));
+        }
+    }
     // --strict: routed files not run fail an otherwise green run
     if o.strict && v["complete"] == false && gate::testrun::exit_code(&v) == 0 {
         let n = v["files"].as_array().into_iter().flatten().filter(|f| f["tier"] == "none").count();

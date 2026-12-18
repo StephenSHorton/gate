@@ -314,11 +314,7 @@ fn a_passing_run_builds_the_test_place_and_cleans_up() {
 fn then_studio_runs_routed_files_in_one_test_place_and_merges_results() {
     let home = temp_home("thenstudio");
     let proj = project(&home, RUNTIME);
-    // trust the ReplicatedStorage root here, so only the blocked file is routed
-    let pf = proj.join("test.project.json");
-    let mut t: Value = serde_json::from_slice(&std::fs::read(&pf).unwrap()).unwrap();
-    t["gate"] = json!({"test": {"engine": {"trustRoots": ["ReplicatedStorage/TS"]}}});
-    std::fs::write(&pf, t.to_string()).unwrap();
+    // every root is trusted, so only the blocked file is routed
     let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&proj).output().unwrap().status.success(), "git {args:?}");
     git(&["init", "-q"]);
     git(&["config", "user.name", "test"]);
@@ -384,7 +380,7 @@ fn then_studio_runs_roots_sharing_a_jest_path_apart_and_records_one_tested() {
     let fake_engine = fake_studio().parent().unwrap().join(format!("gate-fake-rengine{}", std::env::consts::EXE_SUFFIX));
     assert!(fake_engine.is_file(), "cargo build --example gate-fake-rengine");
     let plan = home.join("plan.json");
-    // the server one is blocked; the ReplicatedStorage one is routed as an unmeasured root
+    // the fake answers by Jest path: both roots' TS/ecs/spin.spec come back blocked
     std::fs::write(&plan, json!({"TS/ecs/spin.spec": {"kind": "blocked"}}).to_string()).unwrap();
     let r = start(&home, |_| {});
     let result = |status: &str| json!({

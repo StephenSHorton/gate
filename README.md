@@ -151,10 +151,10 @@ gate test --tier engine --then-studio     # then the files r-engine can't be tru
 ```
 
 - r-engine is GPL and separately installed: gate doesn't ship, bundle or link it and only runs it as its own program. `gate engine install` downloads it from its upstream release and keeps its `LICENSE`, `NOTICE` and `SOURCE.md` (which names the source commit) beside it. Or set `GATE_RENGINE` to an r-engine you installed yourself.
-- Files whose r-engine results can't be trusted (a member r-engine doesn't emulate, a crash or time-out, physics) are listed as **routed** and don't count; `--then-studio` runs them in Studio. Exit 0 with `complete: false` means some files weren't run anywhere (`--strict` makes that exit 1). Only ServerScriptService roots are trusted by default, since r-engine's parity with Studio was measured only there: client and ReplicatedStorage specs are routed until the project lists their roots in `trustRoots`. List more in the test project file:
+- Files whose r-engine results can't be trusted (a member r-engine doesn't emulate, a crash or time-out, long virtual time such as physics) are listed as **routed** and don't count; `--then-studio` runs them in Studio. Exit 0 with `complete: false` means some files weren't run anywhere (`--strict` makes that exit 1). Every root is trusted (parity was measured on a whole suite). A file r-engine fails, crashes or hangs on is routed too, and Studio's verdict decides; without a Studio run it still gives exit 2 but is marked **unconfirmed**, since most r-engine test failures pass in Studio (a crash or hang is more likely real). Keep files on Studio in the test project file:
 
   ```json
-  "gate": {"test": {"studioOnly": ["common/move/**"], "engine": {"workers": 4, "fileTimeoutSecs": 120, "trustRoots": ["ReplicatedStorage/common"]}}}
+  "gate": {"test": {"studioOnly": ["common/move/**"], "engine": {"workers": 4, "fileTimeoutSecs": 120, "maxFrames": 60}}}
   ```
 
   or put `// gate-test: studio-only (why)` at the top of a spec. Details, limits (virtual time, one DataModel per file, no physics) and the JSON are in [docs/agents.md](docs/agents.md) ("Fast tests without Studio").
