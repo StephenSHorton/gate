@@ -212,13 +212,16 @@ enum Cmd {
         /// with the person's yes. Repeat it or separate with commas.
         #[arg(long, value_delimiter = ',', value_name = "UNIT")]
         allow_stale: Vec<String>,
-        /// Take over the service property keys main names that gate never set in this place
-        /// (`$properties` on a service node, Lighting.ClockTime, or on Workspace.Terrain, the
-        /// water): main's value replaces whatever
-        /// the place holds. Without it such a key is left alone and listed as not delivered. Only with the person's yes,
-        /// after checking the place's value.
-        #[arg(long)]
-        take_service_values: bool,
+        /// Take over the property keys main names that gate never set in this place, on
+        /// instances that already exist: a service (Lighting.ClockTime), Workspace.Terrain (the
+        /// water) and instances the place template made (Lighting.Atmosphere, Lighting.Sky):
+        /// main's value replaces whatever the place holds. Never scripts, models, tables or
+        /// attributes (those keep --adopt). Without it a service or Terrain key is left alone and
+        /// listed under skipped, and another instance's key fails if Studio holds neither main's
+        /// value nor the class default. A key gate already set keeps the per-key rule. Only with
+        /// the person's yes, after checking the place's value. Was --take-service-values.
+        #[arg(long, alias = "take-service-values")]
+        take_values: bool,
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -1224,9 +1227,9 @@ fn main() {
             let to = PushTo { place, shared, copy };
             push(port, &project, &to, dry_run, json, adopt, force)
         }
-        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, allow_stale, take_service_values, json, port } => {
+        Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, allow_stale, take_values, json, port } => {
             let project = project_or_default(project, json);
-            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, allow_stale, take_service_values, json, port })
+            land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, allow_stale, take_values, json, port })
         }
         Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, sound, force, json, port } => {
             run_tests(&paths, test_name_pattern, project, Duration::from_secs(timeout.max(1)), wait, copy, (sound, force), json, port)
@@ -2256,7 +2259,7 @@ struct LandArgs {
     code_only: bool,
     /// `--allow-stale`: built units of this place that land although stale or never built.
     allow_stale: Vec<String>,
-    take_service_values: bool,
+    take_values: bool,
     json: bool,
     port: u16,
 }
@@ -3083,7 +3086,7 @@ fn land(a: &LandArgs) {
     let (mut merged, code) = if world_only {
         (out.clone(), 0)
     } else {
-        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts, "takeServiceValues": a.take_service_values});
+        let land = json!({"repoId": repo_id, "sha": main, "branch": a.branch, "check": verdict != Verdict::Forced, "partial": a.partial, "prevRoots": prev_roots, "prevRootMounts": prev_root_mounts, "takeServiceValues": a.take_values});
         let report = push_report(a.port, &in_land, Some(place), None, a.dry_run, jm, false, false, Some(land));
         let code = push_exit(&report);
         // the push's own warnings (a model written but not fingerprinted) join the land's
@@ -3528,6 +3531,15 @@ fn push_text(r: &Value, took: Duration) -> String {
     let skipped: Vec<&str> = r["skipped"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !skipped.is_empty() {
         out += &format!("  not delivered: {}\n", skipped.join(", "));
+    }
+    let dry = r["dryRun"] == true;
+    // a props op that wasn't applied took nothing over (its keys are under not applied)
+    let failed: Vec<&str> = r["failed"].as_array().into_iter().flatten().filter_map(|x| x["path"].as_str()).collect();
+    for t in r["taken"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if failed.contains(&t.split(" ($properties").next().unwrap_or(t)) {
+            continue;
+        }
+        out += &format!("  {} {t}\n", if dry { "would take over" } else { "took over" });
     }
     if !refused.is_empty() {
         out += "  Refused scripts keep Studio's text, refused instances Studio's values. Take Studio's edit into the project (see the mirror, branch studio/<placeId>), build and push again; --force overwrites Studio and needs the person's yes.\n";

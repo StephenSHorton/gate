@@ -137,6 +137,44 @@ from = #POSTS
 sweep(generation, false)
 check(#posted(from) == 0, "dropped: and not again")
 
+-- 8. A Lighting child the place template made (Atmosphere, stock values that are neither the
+-- class default nor the project's): `new` keys refuse, naming every one; taken over (`any`,
+-- gate land --take-values) they are written and stamped, and Atmosphere is reported as a folder
+-- from then on. An attribute a person set there still refuses as `new`.
+local atmo = Instance.new("Atmosphere")
+atmo.Density = 0.3
+atmo.Haze = 2
+atmo.Parent = Lighting
+local stampA = json({ Density = num(0.25), Haze = num(1) })
+local function atmoOp(expect)
+	return op({
+		op = "props",
+		path = { "Lighting", "Atmosphere" },
+		class = "Atmosphere",
+		set = { { key = "Density", value = num(0.25), expect = expect }, { key = "Haze", value = num(1), expect = expect } },
+		unset = {},
+		stamp = stampA,
+		adopt = false,
+	})
+end
+why = applyOp(atmoOp({ t = "new" }))
+check(has(why, "Density, Haze are already set in Studio and gate didn't set them"), "template child: every stock key named (" .. tostring(why) .. ")")
+check(atmo.Density == 0.3 and atmo.Haze == 2 and atmo:GetAttribute("GateProps") == nil, "template child: nothing written")
+why = applyOp(atmoOp({ t = "any" }))
+check(why == nil and atmo.Density == 0.25 and atmo.Haze == 1 and atmo:GetAttribute("GateProps") == stampA, "template child: taken over and stamped (" .. tostring(why) .. ")")
+check(folders[atmo] == true, "template child: a folder from then on (its stamp is reported)")
+atmo:SetAttribute("Look", "mine")
+why = applyOp(op({
+	op = "props",
+	path = { "Lighting", "Atmosphere" },
+	class = "Atmosphere",
+	set = { { key = "@Look", value = { t = "str", v = "gate" }, expect = { t = "new" } } },
+	unset = {},
+	stamp = stampA,
+	adopt = false,
+}))
+check(has(why, "@Look is already set in Studio and gate didn't set it"), "template child: a person's attribute still refuses (" .. tostring(why) .. ")")
+
 stop()
 
 if FAILS > 0 then

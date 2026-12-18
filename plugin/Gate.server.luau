@@ -2267,9 +2267,11 @@ local function applyOp(op: any): (string?, boolean?, any?)
 			end
 			return readKey(fresh :: Instance, key)
 		end
-		-- check every key first; nothing is written unless all pass
+		-- check every key first; nothing is written unless all pass. Every `new` key Studio
+		-- already holds another value of is named, not only the first.
 		local writes = {}
 		local blocked: string? = nil
+		local alreadySet = {}
 		for _, s in op.set do
 			local okRead, cur = readKey(inst, s.key)
 			if not okRead then
@@ -2282,8 +2284,8 @@ local function applyOp(op: any): (string?, boolean?, any?)
 				if not op.adopt and not sameProp(cur, s.value, want) then
 					local okDef, def = default(s.key)
 					if not okDef or not sameLuau(cur, def) then
-						blocked = s.key .. " is already set in Studio and gate didn't set it (gate push --adopt sets it)"
-						break
+						table.insert(alreadySet, s.key)
+						continue
 					end
 				end
 			elseif e.t ~= "any" and not sameTagged(cur, e) then
@@ -2291,6 +2293,11 @@ local function applyOp(op: any): (string?, boolean?, any?)
 				break
 			end
 			table.insert(writes, { key = s.key, value = want, old = cur })
+		end
+		if not blocked and #alreadySet > 0 then
+			blocked = if #alreadySet == 1
+				then alreadySet[1] .. " is already set in Studio and gate didn't set it (gate push --adopt sets it)"
+				else table.concat(alreadySet, ", ") .. " are already set in Studio and gate didn't set them (gate push --adopt sets them)"
 		end
 		if not blocked then
 			for _, u in op.unset do
