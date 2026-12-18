@@ -172,7 +172,7 @@ gate world diff                       # what changed, in words
 
 Add `"gate": {"world": "world"}` to the project file. `git diff` shows units as text. `gate land` lands every unit that changed, merged per property with live edits in the shared place. A property changed both in `main` and live is a clash, and the land is refused. See "World" and "World lands" in [docs/agents.md](docs/agents.md).
 
-Units a builder script makes can declare what they are built from: `"gate": {"builds": {"people": {"builder": "tools/People.luau", "inputs": ["src/shared/people/**"]}}}` in the project file, and shared globs in `gate-inputs.json` at the repo's top. `gate world pull people` then records the inputs' git blob ids in `world/units/people.built.json`, `gate world stale` lists units whose inputs changed since, and `gate land` refuses to land a stale one (`--allow-stale <unit>` lands it anyway). See "Built units" in [docs/agents.md](docs/agents.md).
+Units a builder script makes can declare what they are built from: `"gate": {"builds": {"people": {"builder": "tools/People.luau", "inputs": ["src/shared/people/**"]}}}` in the project file, and shared globs in `gate-inputs.json` at the repo's top. `gate world pull people` then records the inputs' git blob ids in `world/units/people.built.json`, `gate world stale` lists units whose inputs changed since, and `gate land` refuses to land a stale one (`--allow-stale <unit>` lands it anyway). A place adopting builds whose units are already current can say so once with `gate world stamp <unit>...` (or `--all`, `--all-places`): records from `HEAD`, marked `stamped`, with no rebuild. See "Built units" in [docs/agents.md](docs/agents.md).
 
 ### Doubled procedural models
 

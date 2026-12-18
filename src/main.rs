@@ -483,7 +483,9 @@ Exit codes:
      past --wait, a unit no land stamped, a GateId held twice live), or a pull or adopt of a
      unit holding meshes or images made in that Studio and not uploaded, or gate world assets with a
      failed upload or swap, or no creator it can tell, or gate world stale with a built unit
-     stale or never built
+     stale or never built, or gate world stamp refused (uncommitted files it reads, a unit
+     file not at HEAD, a unit units.json at HEAD doesn't declare, a real build's record or one
+     that doesn't read without --force, a newer gate's record; nothing written)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -673,6 +675,34 @@ enum WorldCmd {
         /// this project's.
         #[arg(long)]
         all_places: bool,
+        #[command(flatten)]
+        common: WorldCommon,
+    },
+    /// Record built units as current at HEAD without rebuilding them: writes
+    /// units/<id>.built.json from HEAD's blobs (not the worktree's), marked "stamped": true. For
+    /// adopting builds once, after the units were audited as current; it vouches for units nobody
+    /// rebuilt, so it needs the person's yes. Refuses (exit 2, nothing written) when a file it
+    /// reads (inputs, builders, the unit's own files, the project file, units.json,
+    /// gate-inputs.json) has uncommitted changes, when a unit file isn't at HEAD, when units.json
+    /// at HEAD doesn't declare the unit, over a real build's record or one that doesn't read (at
+    /// HEAD or in the worktree) without --force, and over a newer gate's record even with it.
+    /// --all and --all-places skip (and list) units not declared or with such a record instead.
+    /// Git and files only: no copy, serve or Studio.
+    #[command(after_help = WORLD_EXIT_CODES)]
+    Stamp {
+        /// Built units of this project to stamp.
+        units: Vec<String>,
+        /// Every built unit of this project (not with --all-places).
+        #[arg(long)]
+        all: bool,
+        /// Every built unit of every place in the repo (each *.project.json at HEAD that names a
+        /// world folder and declares builds).
+        #[arg(long)]
+        all_places: bool,
+        /// Replace a real build's record (one a pull wrote), or one that doesn't read, too (never
+        /// a newer gate's).
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         common: WorldCommon,
     },
@@ -1336,6 +1366,14 @@ fn world(cmd: WorldCmd) {
                 ctx(common)
             };
             (cli::stale(&ctx, *all_places), common.json)
+        }
+        WorldCmd::Stamp { units, all, all_places, force, common } => {
+            let ctx = if *all_places && common.project.is_none() && !Path::new("default.project.json").exists() {
+                cli::Ctx { port: common.port, project: PathBuf::from("default.project.json"), copy: None, cwd: std::env::current_dir().unwrap_or_default() }
+            } else {
+                ctx(common)
+            };
+            (cli::stamp(&ctx, units, *all, *all_places, *force), common.json)
         }
     };
     // the copy is free for gate test --copy again (its jobs kept it between them)
@@ -2808,7 +2846,26 @@ fn land(a: &LandArgs) {
     }
     let stale_here: Vec<&gate::world::built::UnitStale> = built.this.as_ref().map(|p| p.not_fresh().collect()).unwrap_or_default();
     out["built"] = if built.any {
-        let mut b = json!({"stale": stale_here.iter().map(|u| u.json()).collect::<Vec<_>>(), "allowedStale": a.allow_stale, "otherPlaces": other_places});
+        // units of this place whose record gate world stamp wrote (any state): never rebuilt
+        let stamped_units: Vec<&gate::world::built::UnitStale> = built.this.as_ref().map(|p| p.units.iter().filter(|u| u.stamped).collect()).unwrap_or_default();
+        let stamped: Vec<&str> = stamped_units.iter().map(|u| u.id.as_str()).collect();
+        let fresh: Vec<&str> = stamped_units.iter().filter(|u| u.state == gate::world::built::State::Fresh).map(|u| u.id.as_str()).collect();
+        let not_fresh: Vec<String> = stamped_units.iter().filter(|u| u.state != gate::world::built::State::Fresh).map(|u| format!("{} {}", u.id, u.state.word())).collect();
+        if !fresh.is_empty() {
+            warnings.push(format!(
+                "{} built unit(s) of this place stand on a record gate world stamp wrote, not on a build ({}): they count as fresh, but nobody rebuilt them; a rebuild in a copy and gate world pull <unit> replaces each stamp",
+                fresh.len(),
+                fresh.join(", ")
+            ));
+        }
+        if !not_fresh.is_empty() {
+            warnings.push(format!(
+                "{} built unit(s) of this place have a record gate world stamp wrote and are no longer fresh against it ({}): listed under built.stale like any other; rebuild in a copy and gate world pull <unit>",
+                not_fresh.len(),
+                not_fresh.join(", ")
+            ));
+        }
+        let mut b = json!({"stale": stale_here.iter().map(|u| u.json()).collect::<Vec<_>>(), "allowedStale": a.allow_stale, "otherPlaces": other_places, "stamped": stamped});
         if let Some((_, err)) = &this_error {
             b["error"] = json!(err);
         }

@@ -1076,6 +1076,17 @@ pub fn stale(ctx: &Ctx, all_places: bool) -> Out {
     }
 }
 
+/// `gate world stamp <unit>... | --all | --all-places [--force]`: records built units as current
+/// at `HEAD` without a build (`built::stamp`). Git and files only: no copy, serve or Studio.
+/// Exit 0 written, 2 refused (uncommitted files it reads, a unit file not at `HEAD`, a real
+/// build's record without `--force`; nothing written), 1 an error.
+pub fn stamp(ctx: &Ctx, ids: &[String], all: bool, all_places: bool, force: bool) -> Out {
+    match super::built::stamp(&ctx.project, &ctx.cwd, ids, all, all_places, force) {
+        Ok(r) => Out { code: 0, v: r.json(), text: r.text() },
+        Err((code, e)) => Out::err(code, e),
+    }
+}
+
 /// The exit code of a pull's units (1 a failure, 2 refused or missing, else 0).
 pub fn pull_exit(units: &[Value]) -> i32 {
     exit_of(units)

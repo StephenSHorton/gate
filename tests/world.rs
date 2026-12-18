@@ -8832,6 +8832,32 @@ fn world_pull_named_writes_a_build_record_and_a_bare_pull_only_warns() {
     assert_eq!(stale(&r, &wt).0, 2);
 }
 
+/// A stamped record (gate world stamp) is replaced by a real one when the unit is pulled.
+#[test]
+fn world_pull_replaces_a_stamped_record_with_a_real_one() {
+    let home = temp_home("built-stamp");
+    let (wt, r, _place, _p) = built_plinth(&home);
+    let rec = wt.join("world/units/plinth.built.json");
+    let (code, v, _) = cli(&r, &wt, &["world", "stamp", "plinth"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(std::fs::read_to_string(&rec).unwrap().ends_with("\"dirty\": false,\n  \"stamped\": true\n}\n"));
+    let (code, v) = stale(&r, &wt);
+    assert_eq!((code, v["places"][0]["units"][0]["stamped"].as_bool()), (0, Some(true)), "{v}");
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "stamp"]);
+    let stamped: Value = serde_json::from_slice(&std::fs::read(&rec).unwrap()).unwrap();
+    let (code, v, _) = cli(&r, &wt, &["world", "pull", "plinth"]);
+    assert_eq!((code, units(&v)[0]["built"]["written"].as_bool()), (0, Some(true)), "{v}");
+    assert!(!std::fs::read_to_string(&rec).unwrap().contains("stamped"));
+    // the spec's point: a stamp records what a real pull of the same inputs records
+    let real: Value = serde_json::from_slice(&std::fs::read(&rec).unwrap()).unwrap();
+    assert_eq!((&stamped["inputs"], &stamped["steps"]), (&real["inputs"], &real["steps"]), "stamped {stamped}, pulled {real}");
+    assert!(stamped["inputs"].as_object().is_some_and(|o| !o.is_empty()), "{stamped}");
+    let (code, v) = stale(&r, &wt);
+    assert_eq!((code, v["stamped"].as_u64()), (0, Some(0)), "{v}");
+    assert!(v["places"][0]["units"][0].get("stamped").is_none(), "{v}");
+}
+
 #[test]
 fn world_pull_of_an_unchanged_rebuild_still_writes_its_record() {
     let home = temp_home("built-unchanged");
@@ -8918,6 +8944,26 @@ fn world_add_of_a_build_reading_the_world_folder_records_units_json_as_written()
     assert_eq!(units(&v)[0]["built"], json!({"written": true, "inputs": 2, "dirty": true}), "{v}");
     let (code, v) = stale(&r, &wt);
     assert_eq!((code, v["counts"]["fresh"].as_u64()), (0, Some(1)), "{v}");
+}
+
+/// A unit gate world stamp vouched for lands with no --allow-stale, listed under built.stamped.
+#[test]
+fn land_of_a_stamped_unit_lands_it_and_lists_it() {
+    let home = temp_home("built-stamp-land");
+    let (repo, r, _copy, _pa) = owned_shelf_with(&home, SHARED_FEATURES);
+    declare_builds(&repo, json!({"shelf": {"builder": "tools/Shelf.luau", "inputs": ["out/A.luau"]}}), &["tools/Shelf.luau"]);
+    let shared = Arc::new(Mutex::new(Place::new()));
+    add_generator(&mut shared.lock().unwrap());
+    let attrs: Attrs = Arc::default();
+    let _ps = Plugin::shared(&r.base, &connect_place(&r, &attrs, "PC-A"), shared.clone(), attrs.clone());
+    let (code, v, _) = cli(&r, &repo, &["world", "stamp", "--all"]);
+    assert_eq!((code, v["stamped"][0]["id"].as_str()), (0, Some("shelf")), "{v}");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "stamp"]);
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, v["state"].as_str(), world_units(&v)[0]["state"].as_str()), (0, Some("done"), Some("inserted")), "{v}");
+    assert_eq!((v["built"]["stale"].clone(), v["built"]["stamped"].clone()), (json!([]), json!(["shelf"])), "{v}");
+    assert!(v["warnings"].to_string().contains("stand on a record gate world stamp wrote, not on a build (shelf)"), "{v}");
 }
 
 /// `--allow-stale` lands a stale built unit and lists it; a pull from the shared place (not a
