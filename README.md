@@ -139,6 +139,25 @@ gate copy rm boxes-7            # when the work is done
 - Never publish a copy or save it over the real place.
 - On Windows copies and test Studios are muted, so their games never play into your speakers. They start from gate's own Studio folder (`~/.gate/studio-win`, links to your installed Studio's files), and only that folder's Studios are muted: Windows remembers the mute per program path, so your own Studio is never muted by it. Windows may ask once to let that path through the firewall. `gate studio up <id> --sound` (or `gate test --sound`) starts one from your normal Studio folder, unmuted, when you want to hear it. gate never does that by itself: a start it can't mute fails and says why. `gate copy list` and `gate doctor` show each copy's sound. On a Mac copies aren't muted yet.
 
+### Fast tests without Studio (r-engine)
+
+`gate test --tier engine` runs the specs in [r-engine](https://github.com/Anime-Vanguards/r-engine), a local Roblox engine emulator, instead of a Studio: no Studio, no `gate serve`, about 300 MB a worker and a few seconds per spec file. It is for the inner loop; **plain `gate test` in Studio stays the check before landing.**
+
+```sh
+gate engine install                       # once: the pinned r-engine 0.32.0, SHA-256 checked, into ~/.gate/engine
+gate test src/shared/ecs --tier engine    # those specs in r-engine, one fresh DataModel per file
+gate test --tier engine --then-studio     # then the files r-engine can't be trusted for, in one Studio test place
+```
+
+- r-engine is GPL and separately installed: gate doesn't ship, bundle or link it and only runs it as its own program. `gate engine install` downloads it from its upstream release and keeps its `LICENSE`, `NOTICE` and `SOURCE.md` (which names the source commit) beside it. Or set `GATE_RENGINE` to an r-engine you installed yourself.
+- Files whose r-engine results can't be trusted (a member r-engine doesn't emulate, a crash or time-out, physics) are listed as **routed** and don't count; `--then-studio` runs them in Studio. List more in the test project file:
+
+  ```json
+  "gate": {"test": {"studioOnly": ["common/move/**", "StarterPlayer/**"], "engine": {"workers": 4, "fileTimeoutSecs": 120}}}
+  ```
+
+  or put `// gate-test: studio-only (why)` at the top of a spec. Details, limits (virtual time, one DataModel per file, no physics) and the JSON are in [docs/agents.md](docs/agents.md) ("Fast tests without Studio").
+
 ## 7. Land main
 
 `main` is what goes into the shared place, and `gate land` is how. It never lands your working tree or your branch, so first get your work into `main`:

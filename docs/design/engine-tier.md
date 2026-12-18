@@ -1,6 +1,7 @@
 # `gate test --tier engine`: specs in r-engine, no Studio
 
-Status: design only. Nothing here is built yet.
+Status: built on branch `engine-tier` (fakes, plus one live run of the real r-engine 0.32.0 on a
+scratch fixture: see "Built" at the end). Deviations from this design are listed there.
 
 r-engine is a separate local Roblox engine emulator (Anime-Vanguards/r-engine, v0.32.0). It runs
 a Rojo project's Luau headless with Roblox's services, without Studio. This tier runs a project's
