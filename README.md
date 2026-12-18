@@ -172,6 +172,8 @@ gate world diff                       # what changed, in words
 
 Add `"gate": {"world": "world"}` to the project file. `git diff` shows units as text. `gate land` lands every unit that changed, merged per property with live edits in the shared place. A property changed both in `main` and live is a clash, and the land is refused. See "World" and "World lands" in [docs/agents.md](docs/agents.md).
 
+Units a builder script makes can declare what they are built from: `"gate": {"builds": {"people": {"builder": "tools/People.luau", "inputs": ["src/shared/people/**"]}}}` in the project file, and shared globs in `gate-inputs.json` at the repo's top. `gate world pull people` then records the inputs' git blob ids in `world/units/people.built.json`, `gate world stale` lists units whose inputs changed since, and `gate land` refuses to land a stale one (`--allow-stale <unit>` lands it anyway). See "Built units" in [docs/agents.md](docs/agents.md).
+
 ### Doubled procedural models
 
 Team Create can leave a `ProceduralModel` with every generated part twice, after a land changed its `Generator` module (more than one Studio regenerated it). After every land that wrote something, gate waits a few seconds, finds such models, and points their `Generator` away and back to the same module, so they regenerate once. It touches nothing else. The land JSON reports this under `regenerated`. Models it couldn't fix are warnings and never fail the land.

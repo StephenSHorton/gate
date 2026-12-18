@@ -9,6 +9,8 @@
 //!   units/<id>.joints.json  [{class, name, parent, part0, part1, c0, c1, enabled}]: Weld and
 //!                         Motor6D joints to a part outside the unit, which serialization drops
 //!                         whole (design 5.4); recorded at pull, made again after a land writes
+//!   units/<id>.built.json  what a builder made the unit from (`world::built`: the inputs' blob
+//!                         ids at pull), only for units the project declares a build for
 //!   terrain/              terrain boxes (`world::terrain`: terrain.json, slots.json, <box>.rbxm,
 //!                         <box>.vox)
 //! ```
@@ -247,6 +249,11 @@ impl World {
         std::fs::write(&f, format!("[\n{}\n]\n", lines.join(",\n"))).map_err(|e| format!("write {}: {e}", f.display()))
     }
 
+    /// The unit's build record (`world::built`).
+    pub fn built_file(&self, id: &str) -> PathBuf {
+        self.dir.join("units").join(format!("{id}.built.json"))
+    }
+
     pub fn joints_file(&self, id: &str) -> PathBuf {
         self.dir.join("units").join(format!("{id}.joints.json"))
     }
@@ -323,7 +330,13 @@ impl World {
         // units and terrain regions, and terrain voxels (design 6). terrain.json and slots.json
         // stay plain text, so git merges them by line: two branches that each add a range (or a
         // slot) at the same place conflict there, with markers a person or agent can resolve
-        let lines = [format!("{rel}/**/*.rbxm -text diff={ATTR_DRIVER} -merge"), format!("{rel}/terrain/*.vox -text diff={ATTR_DRIVER} -merge")];
+        // build records (`world::built`, design D9): any change on both sides conflicts, never a
+        // text merge that could call a stale unit fresh; they keep git's text diff
+        let lines = [
+            format!("{rel}/**/*.rbxm -text diff={ATTR_DRIVER} -merge"),
+            format!("{rel}/terrain/*.vox -text diff={ATTR_DRIVER} -merge"),
+            format!("{rel}/units/*.built.json -merge"),
+        ];
         let ga = top.join(".gitattributes");
         for line in lines {
             let old = std::fs::read_to_string(&ga).unwrap_or_default();
@@ -398,6 +411,26 @@ mod tests {
         // anything but a bool is an error naming the key
         assert!(p(r#"{"gate":{"world":"world","coordRetired":"yes"}}"#).unwrap_err().contains("gate.coordRetired must be true or false"));
         assert!(p("not json").is_err());
+    }
+
+    #[test]
+    fn ensure_git_marks_build_records_no_merge() {
+        let d = std::env::temp_dir().join(format!("gate-files-ensure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("place/world")).unwrap();
+        crate::land::git(&d, &["init", "-q"]).unwrap();
+        let w = World { project: d.join("place/default.project.json"), dir: d.join("place/world") };
+        let done = w.ensure_git().unwrap();
+        assert!(done.iter().any(|l| l.contains("place/world/units/*.built.json -merge")), "{done:?}");
+        let ga = std::fs::read_to_string(d.join(".gitattributes")).unwrap();
+        assert!(ga.lines().any(|l| l == "place/world/units/*.built.json -merge"), "{ga}");
+        // git reads it: no merge driver for records, a text diff kept
+        let attrs = crate::land::git(&d, &["check-attr", "merge", "diff", "--", "place/world/units/a.built.json"]).unwrap();
+        assert!(attrs.contains("merge: unset") && attrs.contains("diff: unspecified"), "{attrs}");
+        // a second run adds nothing
+        assert!(w.ensure_git().unwrap().iter().all(|l| !l.contains(".gitattributes")));
+        assert_eq!(w.built_file("a"), d.join("place/world/units/a.built.json"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

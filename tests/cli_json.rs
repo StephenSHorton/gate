@@ -279,3 +279,148 @@ fn world_coord_reports_the_places_coord_switch() {
     assert!(v["error"].as_str().unwrap().contains("gate.coordRetired must be true or false"), "{v}");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ---------------------------------------------------------------------------------------------
+// gate world stale: git and files only, no serve (a dead port all the same)
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A repo like Gateway's: `places/surface` (unit `people`, built by tools/People.luau from
+/// base's looks and the `bodies` set) and `places/base` (unit `hall`, never built), sets in
+/// `gate-inputs.json` at the top, nothing at the top that is a project. `people`'s record is
+/// written from the committed files, so it starts fresh.
+fn built_repo(home: &Path) -> PathBuf {
+    let wt = home.join("repo");
+    let w = |rel: &str, text: &str| {
+        let f = wt.join(rel);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, text).unwrap();
+    };
+    w("tools/People.luau", "return function() end\n");
+    w("tools/Hall.luau", "return function() end\n");
+    w("tools/gym/soldierbodies.luau", "return {}\n");
+    w("places/base/src/looks.ts", "export const looks = 1;\n");
+    w("gate-inputs.json", r#"{"sets": {"bodies": ["tools/gym/*.luau"]}}"#);
+    w(
+        "places/surface/default.project.json",
+        r#"{"name":"surface","tree":{"$className":"DataModel"},"gate":{"world":"world","builds":{"people":{"builder":"tools/People.luau","inputs":["places/base/src/**/*.ts"],"sets":["bodies"]}}}}"#,
+    );
+    w("places/surface/world/units.json", r#"[{"id":"people","path":"Workspace.People","class":"Model"}]"#);
+    w("places/surface/world/units/people.rbxm", "x");
+    w("places/surface/test.project.json", r#"{"name":"surface-test","tree":{"$className":"DataModel"}}"#);
+    w("places/base/default.project.json", r#"{"name":"base","tree":{"$className":"DataModel"},"gate":{"world":"world","builds":{"hall":{"builder":"tools/Hall.luau"}}}}"#);
+    w("places/base/world/units.json", r#"[{"id":"hall","path":"Workspace.Hall","class":"Model"}]"#);
+    git(&wt, &["init", "-q"]);
+    git(&wt, &["config", "user.name", "test"]);
+    git(&wt, &["config", "user.email", "test@localhost"]);
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "init"]);
+    let head = git_out(&wt, &["rev-parse", "HEAD"]);
+    let blob = |rel: &str| git_out(&wt, &["rev-parse", &format!("HEAD:{rel}")]);
+    let inputs: serde_json::Map<String, Value> =
+        ["places/base/src/looks.ts", "tools/People.luau", "tools/gym/soldierbodies.luau"].iter().map(|p| (p.to_string(), json!(blob(p)))).collect();
+    let rec = json!({"version": 1, "steps": [{"builder": "tools/People.luau"}], "inputs": inputs, "commit": head, "dirty": false});
+    w("places/surface/world/units/people.built.json", &rec.to_string());
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "record"]);
+    gate::server::canonical(&wt).unwrap()
+}
+
+#[test]
+fn world_stale_is_0_when_every_build_is_fresh() {
+    let home = temp_home("stale-fresh");
+    let wt = built_repo(&home);
+    let surface = wt.join("places/surface");
+    let port = dead_port().to_string();
+    let (code, v, _) = run(&home, &surface, &["world", "stale", "--json", "--port", &port], &[]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["counts"], json!({"fresh": 1, "stale": 0, "neverBuilt": 0, "badRecord": 0}), "{v}");
+    let u = &v["places"][0]["units"][0];
+    assert_eq!((v["places"][0]["project"].as_str(), u["id"].as_str(), u["state"].as_str()), (Some("places/surface/default.project.json"), Some("people"), Some("fresh")), "{v}");
+    assert!(u.get("fix").is_none() && u["changed"] == json!([]), "{v}");
+    // text mode, and a CRLF checkout of the inputs (autocrlf on, set here, not left to the
+    // machine's gitconfig) still reads fresh
+    git(&wt, &["config", "core.autocrlf", "true"]);
+    for f in ["places/base/src/looks.ts", "tools/People.luau", "tools/gym/soldierbodies.luau"] {
+        let text = std::fs::read_to_string(wt.join(f)).unwrap();
+        assert!(!text.contains('\r'));
+        std::fs::write(wt.join(f), text.replace('\n', "\r\n")).unwrap();
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate")).args(["world", "stale", "--port", &port]).current_dir(&surface).env("USERPROFILE", &home).env("HOME", &home).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("all 1 built units are fresh"), "{out:?}");
+    // an input committed with CRLF (autocrlf off then), edited with autocrlf on: a commit keeps
+    // its CRLF, and the record holding that commit's blob reads fresh while it is uncommitted
+    let soldier = "tools/gym/soldierbodies.luau";
+    git(&wt, &["config", "core.autocrlf", "false"]);
+    std::fs::write(wt.join(soldier), "return {1}\r\n").unwrap();
+    git(&wt, &["commit", "-q", "-m", "crlf", "--", soldier]);
+    git(&wt, &["config", "core.autocrlf", "true"]);
+    std::fs::write(wt.join(soldier), "return {2}\r\n").unwrap();
+    git(&wt, &["add", soldier]);
+    let stored = git_out(&wt, &["rev-parse", &format!(":{soldier}")]);
+    git(&wt, &["reset", "-q"]);
+    let rec_file = wt.join("places/surface/world/units/people.built.json");
+    let mut rec: Value = serde_json::from_slice(&std::fs::read(&rec_file).unwrap()).unwrap();
+    rec["inputs"][soldier] = json!(stored);
+    std::fs::write(&rec_file, rec.to_string()).unwrap();
+    let (code, v, _) = run(&home, &surface, &["world", "stale", "--json", "--port", &port], &[]);
+    assert_eq!((code, v["places"][0]["units"][0]["state"].as_str()), (0, Some("fresh")), "{v}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn world_stale_reports_changed_inputs_and_exits_2() {
+    let home = temp_home("stale-changed");
+    let wt = built_repo(&home);
+    let surface = wt.join("places/surface");
+    let port = dead_port().to_string();
+    // base's looks change (another place's source), and a new file joins the glob
+    std::fs::write(wt.join("places/base/src/looks.ts"), "export const looks = 2;\n").unwrap();
+    std::fs::write(wt.join("places/base/src/hair.ts"), "export const hair = 1;\n").unwrap();
+    let (code, v, _) = run(&home, &surface, &["world", "stale", "--json", "--port", &port], &[]);
+    assert_eq!(code, 2, "{v}");
+    let u = &v["places"][0]["units"][0];
+    assert_eq!(u["state"], "stale", "{v}");
+    assert_eq!(u["changed"][0]["path"], "places/base/src/looks.ts", "{v}");
+    assert_eq!(u["added"][0]["path"], "places/base/src/hair.ts", "{v}");
+    assert_eq!(u["fix"], "rebuild people in your copy (run tools/People.luau there), then gate world pull people", "{v}");
+    assert_eq!((v["counts"]["stale"].as_u64(), v["exitCode"].as_i64()), (Some(1), Some(2)), "{v}");
+    // a builder that is gone is an error naming it: exit 1
+    std::fs::remove_file(wt.join("tools/People.luau")).unwrap();
+    let (code, v, _) = run(&home, &surface, &["world", "stale", "--json", "--port", &port], &[]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v["places"][0]["error"].as_str().unwrap().contains("builder tools/People.luau"), "{v}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn world_stale_all_places_reads_every_project_with_a_world() {
+    let home = temp_home("stale-all");
+    let wt = built_repo(&home);
+    let port = dead_port().to_string();
+    // from the repo's top, which holds no project file
+    let (code, v, _) = run(&home, &wt, &["world", "stale", "--all-places", "--json", "--port", &port], &[]);
+    assert_eq!(code, 2, "{v}");
+    let places: Vec<&str> = v["places"].as_array().unwrap().iter().map(|p| p["project"].as_str().unwrap()).collect();
+    assert_eq!(places, vec!["places/base/default.project.json", "places/surface/default.project.json"], "test.project.json names no world: {v}");
+    let hall = &v["places"][0]["units"][0];
+    assert_eq!((hall["id"].as_str(), hall["state"].as_str(), hall["builtAt"].is_null()), (Some("hall"), Some("neverBuilt"), true), "{v}");
+    assert_eq!(hall["fix"], "rebuild hall in your copy (run tools/Hall.luau there), then gate world pull hall --project places/base/default.project.json", "{v}");
+    assert_eq!(v["places"][1]["units"][0]["state"], "fresh", "{v}");
+    // a record nobody declares is an orphan: a warning, never a stale unit
+    std::fs::create_dir_all(wt.join("places/base/world/units")).unwrap();
+    std::fs::write(wt.join("places/base/world/units/old.built.json"), "{}").unwrap();
+    let (code, v, _) = run(&home, &wt, &["world", "stale", "--all-places", "--json", "--port", &port], &[]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["places"][0]["orphans"], json!(["old"]), "{v}");
+    assert!(v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("old.built.json has no build declared")), "{v}");
+    // without --all-places at the top: no project, an error that says what to pass
+    let (code, v, _) = run(&home, &wt, &["world", "stale", "--json", "--port", &port], &[]);
+    assert_eq!(code, 1, "{v}");
+    let _ = std::fs::remove_dir_all(&home);
+}
