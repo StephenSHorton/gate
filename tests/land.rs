@@ -2048,6 +2048,12 @@ fn land_passes_a_stamped_fresh_unit_and_lists_it() {
     assert_eq!((v["built"]["stale"].clone(), v["built"]["stamped"].clone()), (json!([]), json!(["people"])), "{v}");
     assert!(!v["warnings"].to_string().contains("stale or never built"), "fresh: no --code-only warning {v}");
     assert!(v["warnings"].to_string().contains("1 built unit(s) of this place stand on a record gate world stamp wrote, not on a build (people)"), "{v}");
+    // an input changed since the stamp: the warning says stale, never "count as fresh"
+    commit(&repo, "out/A.luau", "return 'changed since the stamp'\n");
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--code-only", "--again"]);
+    assert_eq!((code, v["built"]["stamped"].clone(), v["built"]["stale"][0]["id"].as_str()), (0, json!(["people"]), Some("people")), "{v}");
+    let w = v["warnings"].to_string();
+    assert!(w.contains("have a record gate world stamp wrote and are no longer fresh against it (people stale)") && !w.contains("count as fresh"), "{v}");
 }
 
 #[test]
