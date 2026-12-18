@@ -178,6 +178,15 @@ fn plugin_service_props_set_owned_keys_and_report_the_service() {
     run(&body, "services");
 }
 
+/// A delivered Color3 (Terrain.WaterColor set in Studio's 0-255 fields, n/255) holds the project's
+/// decimals when every channel rounds to the same 0-255 step: a `new` key passes, a value within
+/// the same steps isn't an edit. World ops' sameAs stays exact.
+#[test]
+fn plugin_color3_in_the_same_0_255_steps_holds_the_projects_value() {
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/color8.luau")).unwrap();
+    run(&body, "color8");
+}
+
 /// The plugin's terrain boxes in a copy: the `.vox` pack order (the sample's fingerprint is
 /// `world::terrain::tests::SAMPLE_FP`, the same voxels packed by Rust), pull, read, slots set
 /// before boxes, compare-and-swaps, refusals outside copies.

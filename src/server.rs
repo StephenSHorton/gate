@@ -6,7 +6,7 @@
 //! is refused.
 //!
 //! Protocol (mirror part):
-//! - `GET  /gate/hello`   -> `{gate, protocol, places}`
+//! - `GET  /gate/hello`   -> `{gate, protocol, places, features}` (`features`: [`SERVE_FEATURES`])
 //! - `POST /gate/begin`   `{protocol, placeId, placeName, userId, client}` -> `{ok, session}`;
 //!   starts a fresh copy of that place. 409 if the place isn't one this gate serves, or another
 //!   Studio (a different `client`) holds a live session for the same place.
@@ -412,9 +412,19 @@
 //!   (a service's properties always hold something, and the plugin can't make a fresh service
 //!   for a default) only in a copy, or in a real place with `adopt` or the land's
 //!   `takeServiceValues`; otherwise the key is left alone and listed in `skipped`. Attributes
-//!   and tags keep `new`. A service reported with `GateProps` that the project still names but
+//!   and tags keep `new`. `Workspace.Terrain`'s `$properties` (a project node, not a service:
+//!   its op is on `["Workspace", "Terrain"]`) follow the same rule. A service reported with `GateProps` that the project still names but
 //!   gives no values gets a props op taking gate's attributes and the stamp off; one it doesn't
-//!   name is left and listed under `kept`.
+//!   name is left and listed under `kept`. With `takeServiceValues` (`gate land --take-values`;
+//!   always in a copy) a property key with no base on any other non-script instance the push
+//!   doesn't create (one the place template made: `Lighting.Atmosphere`) goes with `any` too,
+//!   instead of `new`; such keys are listed in the report's `taken` (a job's: not those of a
+//!   props op that failed or of an instance the push's own `dir` made; a land refused whole:
+//!   none). Never on a file's instance (a `.txt` StringValue, a csv's table, a model): data files
+//!   keep `--adopt`. A `new` key that fails because Studio holds another value comes back in
+//!   `failed` with that hint added (only where the flag would take it). Serve says it does this
+//!   with `"takeValues"` in hello's `features`; an older serve takes only services' keys, and
+//!   `gate land --take-values` refuses one before it writes anything.
 //! - `begin` gains `"serviceProps"` in `features`. A target whose plugin lacks it gets no
 //!   service op: each such service is listed in `skipped` as `Name ($properties: <what to do>)`
 //!   (in a land, `gate land --again`: the land records main without them).
@@ -685,6 +695,8 @@ pub struct Job {
     pub merged: Vec<String>,
     /// Project files (and service `$properties`) the push didn't deliver.
     pub skipped: Vec<String>,
+    /// The plan's `taken`: property keys gate never set that the push takes over.
+    pub taken: Vec<String>,
     pub state: JobState,
     pub sent_at: Option<Instant>,
     /// The plugin session the ops went to; its report is accepted even after gate gave up.
@@ -847,6 +859,34 @@ fn code_refusals(nodes: &[crate::world::ids::ScanNode], root: &str, code: &BTree
     out
 }
 
+/// A props op's failure for property keys gate never set that Studio holds another value of
+/// ("Color is already set in Studio and gate didn't set it", "Color, Density are ..."), on an
+/// instance `take_values` would take keys over on (`takeable`: not a script, not a file's like a
+/// `.txt` StringValue): the reason gains how a land takes the properties among them over, and
+/// that attributes among them still need moving or --adopt. Anything else (only attributes or
+/// tags, a script, a file's, another failure) stays as the plugin said it.
+fn take_hint(op: &Op, why: &str) -> String {
+    let Op::Props { takeable: true, .. } = op else { return why.to_string() };
+    let keys = ["is", "are"].iter().find_map(|v| why.split_once(&format!(" {v} already set in Studio and gate didn't set "))).map(|(k, _)| k);
+    let Some(keys) = keys else { return why.to_string() };
+    if keys.split(", ").any(|k| k.is_empty() || k.contains(' ')) {
+        return why.to_string();
+    }
+    let (props, rest): (Vec<&str>, Vec<&str>) = keys.split(", ").partition(|k| !k.starts_with('@') && *k != "Tags");
+    if props.is_empty() {
+        return why.to_string();
+    }
+    let rest = if rest.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} still {} it: the flag never takes attributes or tags, so move them in Studio or, with the person's yes, gate push --adopt)", rest.join(", "), if rest.len() == 1 { "blocks" } else { "block" })
+    };
+    format!(
+        "{why}. The place has its own value of {} there (a place template's Lighting.Sky, a person's): a land takes the properties over with --take-values added to the same gate land command, only with the person's yes after checking the value{rest}",
+        props.join(", ")
+    )
+}
+
 fn op_path(op: &Op) -> String {
     op.path().join(".")
 }
@@ -884,6 +924,7 @@ impl Job {
             unchanged: 0,
             merged: vec![],
             skipped: vec![],
+            taken: vec![],
             state: JobState::Queued,
             sent_at: None,
             sent_session: None,
@@ -929,7 +970,11 @@ impl Job {
                 applied += 1;
             } else {
                 let path = self.ops.get(i).map(op_path).unwrap_or_else(|| format!("op {i}"));
-                failed.push(json!({"path": path, "reason": r.get("reason").cloned().unwrap_or(Value::Null)}));
+                let reason = match (r.get("reason").and_then(Value::as_str), self.ops.get(i)) {
+                    (Some(why), Some(op)) => json!(take_hint(op, why)),
+                    _ => r.get("reason").cloned().unwrap_or(Value::Null),
+                };
+                failed.push(json!({"path": path, "reason": reason}));
             }
         }
         if let Some(w) = &self.world {
@@ -964,9 +1009,31 @@ impl Job {
             "target": self.target.to_string(), "copy": self.target.copy(),
             "ops": self.ops.len(), "applied": applied, "warnings": self.warnings(), "modelReads": self.model_reads,
             "failed": failed, "refused": self.refused, "kept": self.kept, "pendingRoots": self.pending_roots, "unchanged": self.unchanged + existed,
-            "merged": self.merged, "skipped": self.skipped, "error": self.error, "project": self.project, "late": self.late,
+            "merged": self.merged, "skipped": self.skipped, "taken": self.took(), "error": self.error, "project": self.project, "late": self.late,
             "queuedAt": unix(self.queued_at), "finishedAt": self.finished_at.map(unix),
         })
+    }
+
+    /// The plan's `taken` lines the push really took: not those of a props op that failed
+    /// (nothing written), nor those of an instance this push's own `dir` made (Studio had none
+    /// to take over). Before results come back, the plan's.
+    fn took(&self) -> Vec<String> {
+        let mut gone: BTreeSet<String> = BTreeSet::new();
+        for (i, r) in self.results.iter().enumerate() {
+            let Some(op) = self.ops.get(i) else { continue };
+            let ok = r.get("ok").and_then(Value::as_bool) == Some(true);
+            let existed = r.get("existed").and_then(Value::as_bool) == Some(true);
+            match op {
+                Op::Props { .. } if !ok && !existed => {
+                    gone.insert(op_path(op));
+                }
+                Op::Dir { .. } if ok && !existed => {
+                    gone.insert(op_path(op));
+                }
+                _ => {}
+            }
+        }
+        self.taken.iter().filter(|t| !gone.contains(t.split(" ($properties").next().unwrap_or(t))).cloned().collect()
     }
 
     /// Op results' warnings (a model written but not fingerprinted): `"<path>: <warning>"`.
@@ -1174,9 +1241,9 @@ struct LandPush {
     prev_roots: Vec<Vec<String>>,
     /// Which of them were `$path` mounts (`prevRootMounts`).
     prev_mounts: Vec<Vec<String>>,
-    /// `gate land --take-service-values`: take over service property keys gate has no base for
-    /// (`takeServiceValues`).
-    take_service_values: bool,
+    /// `gate land --take-values` (wire name `takeServiceValues`): take over property keys gate
+    /// has no base for on instances that may already exist (services, Terrain, Lighting.Sky).
+    take_values: bool,
 }
 
 /// A copy as push routing sees it.
@@ -1288,7 +1355,7 @@ fn land_push(v: Option<&Value>) -> Result<Option<LandPush>, (u16, Value)> {
         partial: l.get("partial").and_then(Value::as_bool).unwrap_or(false),
         prev_roots: l.get("prevRoots").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default(),
         prev_mounts: l.get("prevRootMounts").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default(),
-        take_service_values: l.get("takeServiceValues").and_then(Value::as_bool).unwrap_or(false),
+        take_values: l.get("takeServiceValues").and_then(Value::as_bool).unwrap_or(false),
     }))
 }
 
@@ -1477,9 +1544,15 @@ struct Loaded {
     desired: crate::project::Desired,
     objects: Objects,
     prov: Option<deliver::Provenance>,
-    /// Take over service property keys with no base (a copy, or `gate land --take-service-values`).
-    take_service_keys: bool,
+    /// Take over service (and `Workspace.Terrain`) property keys with no base (a copy, or
+    /// `gate land --take-values`).
+    take_values: bool,
 }
+
+/// What this serve does that the wire doesn't show, in hello's `features`: `takeValues`, the
+/// land's `takeServiceValues` takes over instances the place template made too (an older serve
+/// took only services' keys under the same field).
+pub const SERVE_FEATURES: &[&str] = &["takeValues"];
 
 /// Plugin feature for owned service values (`$properties`/`$attributes` on a service node).
 pub const SERVICE_PROPS_FEATURE: &str = "serviceProps";
@@ -1523,16 +1596,20 @@ fn load_push(snap: &PushSnapshot, target: &Route, land: Option<&LandPush>) -> Re
     };
     let prov = land.map(|l| land_provenance(snap, target, l));
     // a service property key gate has no base for is taken over in a copy (the agent's own),
-    // and in a real place only when asked (push --adopt below, land --take-service-values)
-    let take_service_keys = target.target.place().is_none() || land.is_some_and(|l| l.take_service_values);
-    Ok(Loaded { desired, objects, prov, take_service_keys })
+    // and in a real place only when asked (push --adopt below, land --take-values)
+    let take_values = target.target.place().is_none() || land.is_some_and(|l| l.take_values);
+    Ok(Loaded { desired, objects, prov, take_values })
 }
 
 /// Plans a loaded push with the models serve read for it. Runs git (possibly a network fetch
 /// for a missing base), so never call it with the Gate lock held.
 fn plan_loaded(l: &Loaded, snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool, reads: &deliver::ModelReads) -> deliver::PlanOut {
-    let opts = PushOpts { take_service_keys: opts.take_service_keys || opts.adopt || l.take_service_keys, ..opts };
-    let plan = deliver::plan_with(&l.desired, &snap.place, &l.objects, opts, l.prov.as_ref(), reads);
+    let opts = PushOpts { take_values: opts.take_values || opts.adopt || l.take_values, ..opts };
+    let mut plan = deliver::plan_with(&l.desired, &snap.place, &l.objects, opts, l.prov.as_ref(), reads);
+    // a copy is the agent's own and takes every such key: nothing worth listing
+    if target.target.place().is_none() {
+        plan.taken.clear();
+    }
     // A one-shot test place leaves no merge bases in the project's repo.
     if !dry_run && !target.test {
         if let Err(e) = l.objects.keep(&plan.keep) {
@@ -1633,6 +1710,8 @@ fn whole_refusal(route: &Route, plan: &deliver::PlanOut) -> Value {
     let mut v = dry_report(route, plan);
     v["dryRun"] = json!(false);
     v["state"] = json!("refused");
+    // nothing was written, so nothing was taken over
+    v["taken"] = json!([]);
     v["wholeRefused"] = json!(true);
     v["provenanceRefused"] = json!(plan.provenance);
     v
@@ -1667,7 +1746,7 @@ fn dry_report(route: &Route, plan: &deliver::PlanOut) -> Value {
         "dryRun": true, "job": null, "state": "planned", "placeId": route.target.place(),
         "target": route.target.to_string(), "copy": route.target.copy(),
         "ops": plan.ops.len(), "plan": ops, "applied": 0, "failed": [], "warnings": [], "modelReads": plan.model_reads, "refused": plan.refused, "kept": plan.kept, "pendingRoots": plan.pending_roots,
-        "unchanged": plan.unchanged, "merged": plan.merged, "skipped": plan.skipped, "error": null, "project": route.project, "late": false,
+        "unchanged": plan.unchanged, "merged": plan.merged, "skipped": plan.skipped, "taken": plan.taken, "error": null, "project": route.project, "late": false,
     })
 }
 
@@ -2579,7 +2658,7 @@ impl Gate {
         match (method, path) {
             ("GET", "/gate/hello") => (
                 200,
-                json!({"gate": env!("CARGO_PKG_VERSION"), "protocol": crate::PROTOCOL, "places": self.places}),
+                json!({"gate": env!("CARGO_PKG_VERSION"), "protocol": crate::PROTOCOL, "places": self.places, "features": SERVE_FEATURES}),
             ),
             ("GET", "/gate/status") => (200, self.status()),
             ("GET", "/gate/projects") => (200, self.projects_json()),
@@ -3350,6 +3429,7 @@ impl Gate {
             unchanged: plan.unchanged,
             merged: plan.merged,
             skipped: plan.skipped,
+            taken: plan.taken,
             state,
             sent_at: None,
             sent_session: None,
@@ -3442,6 +3522,7 @@ impl Gate {
             unchanged: 0,
             merged: vec![],
             skipped: vec![],
+            taken: vec![],
             state: JobState::Queued,
             sent_at: None,
             sent_session: None,
@@ -3692,6 +3773,7 @@ impl Gate {
             unchanged: 0,
             merged: vec![],
             skipped: vec![],
+            taken: vec![],
             state: JobState::Queued,
             sent_at: None,
             sent_session: None,
@@ -3789,6 +3871,7 @@ impl Gate {
             unchanged: 0,
             merged: vec![],
             skipped: vec![],
+            taken: vec![],
             state: JobState::Queued,
             sent_at: None,
             sent_session: None,
@@ -3881,6 +3964,7 @@ impl Gate {
             unchanged: 0,
             merged: vec![],
             skipped: vec![],
+            taken: vec![],
             state: JobState::Queued,
             sent_at: None,
             sent_session: None,
@@ -3959,6 +4043,7 @@ impl Gate {
             unchanged: 0,
             merged: vec![],
             skipped: vec![],
+            taken: vec![],
             state: JobState::Queued,
             sent_at: None,
             sent_session: None,
@@ -5404,6 +5489,81 @@ mod project_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A props op's "already set" failure gains the land's take-over flag for the properties
+    /// among its keys, on instances the flag would take keys over on (`takeable`), and says the
+    /// attributes among them still block; attributes alone, scripts, a file's instance (a `.txt`
+    /// StringValue) and other failures keep the plugin's words.
+    #[test]
+    fn take_hint_names_the_flag_only_for_properties_off_scripts() {
+        let op = |class: &str, takeable: bool| Op::Props { path: vec!["Lighting".into(), "Sky".into()], class: class.into(), set: vec![], unset: vec![], stamp: "{}".into(), adopt: false, takeable };
+        let one = "SunAngularSize is already set in Studio and gate didn't set it (gate push --adopt sets it)";
+        let h = take_hint(&op("Sky", true), one);
+        assert!(h.starts_with(one) && h.contains("of SunAngularSize there") && h.contains("with --take-values added to the same gate land command") && !h.contains("still block"), "{h}");
+        let mixed = "@Look, Density are already set in Studio and gate didn't set them (gate push --adopt sets them)";
+        let h = take_hint(&op("Atmosphere", true), mixed);
+        assert!(h.contains("of Density there") && h.contains("--take-values") && h.contains("(@Look still blocks it: the flag never takes attributes"), "{h}");
+        for (class, takeable, why) in [
+            ("Atmosphere", true, "@Look is already set in Studio and gate didn't set it (gate push --adopt sets it)"),
+            ("Script", false, "Disabled is already set in Studio and gate didn't set it (gate push --adopt sets it)"),
+            ("StringValue", false, "Value is already set in Studio and gate didn't set it (gate push --adopt sets it)"),
+            ("Sky", true, "SunAngularSize changed in Studio since gate looked"),
+        ] {
+            assert_eq!(take_hint(&op(class, takeable), why), why);
+        }
+    }
+
+    /// A job's `taken` lists only what was taken: not the keys of a props op that failed (an
+    /// attribute blocked it, nothing written) nor of an instance the push's own `dir` made.
+    #[test]
+    fn a_jobs_taken_leaves_out_failed_props_and_instances_it_made() {
+        let path = |p: &str| p.split('.').map(String::from).collect::<Vec<_>>();
+        let props = |p: &str| Op::Props { path: path(p), class: "Atmosphere".into(), set: vec![], unset: vec![], stamp: "{}".into(), adopt: false, takeable: true };
+        let dir = |p: &str| Op::Dir { path: path(p), class: "Sky".into() };
+        let line = |p: &str| format!("{p} ($properties Density: gate never set it here; ...)");
+        let mut job = Job::world_only(1, Target::Place(7), WorldWork {
+            kind: "push".into(),
+            models: false,
+            spec: Value::Null,
+            bases: BTreeMap::new(),
+            code: BTreeMap::new(),
+            outgoing: BTreeMap::new(),
+            incoming: BTreeMap::new(),
+            parts: BTreeMap::new(),
+            mirror: None,
+            check: false,
+        });
+        job.world = None;
+        job.ops = vec![dir("Lighting.Atmosphere"), props("Lighting.Atmosphere"), dir("Lighting.Sky"), props("Lighting.Sky"), dir("Lighting.Bloom"), props("Lighting.Bloom")];
+        job.taken = vec![line("Lighting.Atmosphere"), line("Lighting.Sky"), line("Lighting.Bloom")];
+        assert_eq!(job.report_body()["taken"], json!(job.taken), "before results: the plan's");
+        job.results = vec![
+            json!({"ok": true, "existed": true}),
+            json!({"ok": true}),
+            json!({"ok": true, "existed": true}),
+            json!({"ok": false, "reason": "@Look, Density are already set in Studio and gate didn't set them"}),
+            json!({"ok": true}),
+            json!({"ok": true}),
+        ];
+        assert_eq!(job.report_body()["taken"], json!([line("Lighting.Atmosphere")]));
+    }
+
+    /// A land refused whole wrote nothing, so it took nothing over.
+    #[test]
+    fn a_whole_refusal_takes_nothing_over() {
+        let route = Route { target: Target::Place(7), project: PathBuf::new(), test: false };
+        let plan = deliver::PlanOut { taken: vec!["Lighting.Sky ($properties SunAngularSize: ...)".into()], ..Default::default() };
+        assert_eq!(dry_report(&route, &plan)["taken"], json!(plan.taken));
+        let v = whole_refusal(&route, &plan);
+        assert_eq!((v["state"].as_str(), v["taken"].clone()), (Some("refused"), json!([])));
+    }
+
+    /// Hello says this serve takes template instances' values over (`gate land --take-values`
+    /// refuses a serve that doesn't).
+    #[test]
+    fn hello_says_take_values() {
+        assert!(SERVE_FEATURES.contains(&"takeValues"));
+    }
 
     /// Serve's Studios with copy `c` up in the fake Studio (`examples/gate-fake-studio`), on a
     /// private desktop and a temporary home; never Studio.
