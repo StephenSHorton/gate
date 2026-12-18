@@ -183,9 +183,6 @@ fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
                 super::NO_TERRAIN_LAND
             )));
         }
-        if v["playing"] == true {
-            PLAY_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
         if code == 409 && v["retry"] == true && busy.again(&v, BUSY_WAIT) {
             if backoff == Duration::from_millis(250) {
                 eprintln!("waiting: {msg}");
@@ -193,6 +190,10 @@ fn queue_job(port: u16, body: &Value) -> Result<Value, JobError> {
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_secs(4));
             continue;
+        }
+        // only a refusal that stands: a play that ended while it asked again doesn't exit 2
+        if v["playing"] == true {
+            PLAY_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         return Err(refused(msg));
     }

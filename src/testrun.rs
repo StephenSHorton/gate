@@ -638,6 +638,9 @@ pub struct Run {
     pub polled: Instant,
     /// While it waits in the queue: its place (`{position, of, waitingFor, since, ahead}`).
     pub queue: Option<Value>,
+    /// Serve refused or gave up starting its Studio (no slot, no memory, others in line): it
+    /// ended before any Studio ran (`refused: true` in its JSON, with `error` saying why).
+    pub refused: bool,
 }
 
 impl Run {
@@ -665,6 +668,7 @@ impl Run {
             warnings: vec![],
             polled: Instant::now(),
             queue: None,
+            refused: false,
         }
     }
 
@@ -681,6 +685,9 @@ impl Run {
         }
         if let Some(q) = &self.queue {
             v["queue"] = q.clone();
+        }
+        if self.refused {
+            v["refused"] = json!(true);
         }
         if self.copy.is_some() {
             v["copy"] = json!(self.copy);
@@ -1097,6 +1104,7 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
             r.queue = None;
         });
         if code != 200 {
+            runs.update(id, |r| r.refused = true);
             let msg = v["error"].as_str().unwrap_or("couldn't start the test Studio").to_string();
             if v["cancelled"] == true && over.get() {
                 return Err(format!("waited {} s in line for {} and gave up; nothing ran. Run gate test --wait again later, or free a copy (gate studio down <id>)", WAIT_LIMIT.as_secs(), v["waitingFor"].as_str().unwrap_or("a Studio")));
@@ -1127,7 +1135,10 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
             }
-            runs.update(id, |r| r.waiting = None);
+            runs.update(id, |r| {
+                r.waiting = None;
+                r.refused = true;
+            });
             return Err(msg);
         }
     }

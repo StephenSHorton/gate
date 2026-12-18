@@ -1,6 +1,7 @@
 //! Spawning r-engine: `--version` (cached), and one `run --batch -` per `gate test --tier
 //! engine`, with the jobs on stdin, progress from stderr and the results line from stdout.
-//! No console window, below-normal priority, gate's own state folder, never `--service` (no
+//! No console window and below-normal priority (both Windows only: elsewhere r-engine runs at
+//! normal priority, with no CPU limit on the worker count), gate's own state folder, never `--service` (no
 //! daemon, no listener, nothing left running); r-engine's parent watch ends it if gate dies, and
 //! on Windows a job object (kill on close) ends it and every helper it started even with that
 //! watch off. Workers come from machine-wide slots ([`take_slots`]), so several `gate test

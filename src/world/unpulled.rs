@@ -15,7 +15,8 @@
 //! - it reads as its baseline;
 //! - its fingerprint is the copy's stamp (`GateWorld.Stamps`), which a plugin with
 //!   [`STAMP_AFTER_FEATURE`] sets only once the CLI has written the files (a pull) or from the
-//!   file itself (a push);
+//!   file itself (a push); a stamp it set when a CLI without `stampAfter` pulled (at read time,
+//!   before any file was written) comes back with `stampTrusted: false` and doesn't count;
 //! - it reads as the worktree's file (`gate world status`'s `clean`, a reorder of children
 //!   included); for references and joints, the copy holds none the sidecar files lack.
 //!
@@ -237,7 +238,9 @@ fn unit_look(r: &Value, file: Option<&str>, sides: (&[OutRef], &[Joint]), trust_
             return Ok(Look::Unpulled);
         }
     }
-    let stamp = r["stamp"].as_str().filter(|_| trust_stamp && r["unmarked"] != true);
+    // `stampTrusted: false`: the plugin stamped it when an older CLI's pull read it, before any
+    // file was written (and maybe none was)
+    let stamp = r["stamp"].as_str().filter(|_| trust_stamp && r["unmarked"] != true && r["stampTrusted"] != false);
     if base == Some(live) || stamp == Some(live) || file == Some(live) {
         return Ok(Look::Fine);
     }
@@ -307,6 +310,7 @@ mod tests {
         assert_eq!(unit_look(&r(json!({"base": "live", "baseSide": "s1"})), Some("f"), none, true), Ok(Look::Fine), "its baseline");
         assert_eq!(unit_look(&r(json!({"stamp": "live"})), Some("f"), none, true), Ok(Look::Fine), "stamped after the write");
         assert_eq!(unit_look(&r(json!({"stamp": "live"})), Some("f"), none, false), Ok(Look::Settle), "a stamp set before the write proves nothing");
+        assert_eq!(unit_look(&r(json!({"stamp": "live", "stampTrusted": false})), Some("f"), none, true), Ok(Look::Settle), "stamped when an older CLI's pull read it: no proof the files were written");
         assert_eq!(unit_look(&r(json!({"stamp": "live", "unmarked": true})), Some("f"), none, true), Ok(Look::Settle), "an unmarked root's stamp isn't its");
         assert_eq!(unit_look(&r(json!({})), Some("live"), none, true), Ok(Look::Fine), "the file's bytes");
         assert_eq!(unit_look(&r(json!({"base": "old", "baseSide": "s1"})), Some("f"), none, true), Ok(Look::Settle), "edited since the baseline");

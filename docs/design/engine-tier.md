@@ -364,9 +364,10 @@ The `durationMs` values are r-engine's virtual time, which says nothing about re
   token file, no listener and nothing left running.
 
 **The process itself**
-- **No console window, below-normal priority:** `CREATE_NO_WINDOW` and
+- **No console window, below-normal priority (Windows only):** `CREATE_NO_WINDOW` and
   `BELOW_NORMAL_PRIORITY_CLASS`, as gate spawns its Studios (`runner.rs`) and git
-  (`copies.rs`).
+  (`copies.rs`). On a Mac or Linux r-engine runs at normal priority, the CPU limit on workers
+  is skipped (`cpuBusy` null), and the backstop kills r-engine itself, not helpers it started.
 - **The parent watch is left on** (r-engine's default): if gate dies, r-engine exits with 125.
   Nothing is orphaned, which matters on Windows, where killing a shell doesn't kill its children.
 - **Pipes:** gate writes stdin on its own thread and closes it. One thread drains stdout, which

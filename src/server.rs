@@ -415,8 +415,9 @@
 //!   and tags keep `new`. `Workspace.Terrain`'s `$properties` (a project node, not a service:
 //!   its op is on `["Workspace", "Terrain"]`) follow the same rule. A service reported with `GateProps` that the project still names but
 //!   gives no values gets a props op taking gate's attributes and the stamp off; one it doesn't
-//!   name is left and listed under `kept`. With `takeServiceValues` (`gate land --take-values`;
-//!   always in a copy) a property key with no base on any other non-script instance the push
+//!   name is left and listed under `kept`. With `takeValues` (`gate land --take-values`, which
+//!   sends `takeServiceValues` too for an older serve; a `takeServiceValues` alone, from a 1.9.0
+//!   `--take-service-values`, keeps its services-only scope; always in a copy) a property key with no base on any other non-script instance the push
 //!   doesn't create (one the place template made: `Lighting.Atmosphere`) goes with `any` too,
 //!   instead of `new`; such keys are listed in the report's `taken` (a job's: not those of a
 //!   props op that failed or of an instance the push's own `dir` made; a land refused whole:
@@ -1057,6 +1058,10 @@ impl Job {
 
 /// Seconds a sent job may wait for the plugin's report before it's called failed.
 const JOB_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How old a copy's last play report may be before a play refusal says `retry`: the edit
+/// plugin's sweep (3 s) says a play ended, and Play reports at least every 10 s while it runs.
+const PLAY_SETTLE: Duration = Duration::from_secs(3);
 /// How long after its last job a `gate world` command's mark on a copy lasts when the CLI never
 /// releases it (killed): longer than one job (the CLI waits 180 s for one) plus the work between
 /// two, so a live command never loses it.
@@ -1241,9 +1246,13 @@ struct LandPush {
     prev_roots: Vec<Vec<String>>,
     /// Which of them were `$path` mounts (`prevRootMounts`).
     prev_mounts: Vec<Vec<String>>,
-    /// `gate land --take-values` (wire name `takeServiceValues`): take over property keys gate
-    /// has no base for on instances that may already exist (services, Terrain, Lighting.Sky).
+    /// `gate land --take-values` (wire `takeValues`, sent with `takeServiceValues` for older
+    /// serves): take over property keys gate has no base for on instances that may already exist
+    /// (services, Terrain, Lighting.Sky).
     take_values: bool,
+    /// `takeServiceValues` alone (a 1.9.0 `gate land --take-service-values`): services' and
+    /// Terrain's keys only, the scope that yes was given for.
+    take_service_values: bool,
 }
 
 /// A copy as push routing sees it.
@@ -1355,7 +1364,8 @@ fn land_push(v: Option<&Value>) -> Result<Option<LandPush>, (u16, Value)> {
         partial: l.get("partial").and_then(Value::as_bool).unwrap_or(false),
         prev_roots: l.get("prevRoots").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default(),
         prev_mounts: l.get("prevRootMounts").and_then(|r| serde_json::from_value(r.clone()).ok()).unwrap_or_default(),
-        take_values: l.get("takeServiceValues").and_then(Value::as_bool).unwrap_or(false),
+        take_values: l.get("takeValues").and_then(Value::as_bool).unwrap_or(false),
+        take_service_values: l.get("takeServiceValues").and_then(Value::as_bool).unwrap_or(false),
     }))
 }
 
@@ -1547,11 +1557,13 @@ struct Loaded {
     /// Take over service (and `Workspace.Terrain`) property keys with no base (a copy, or
     /// `gate land --take-values`).
     take_values: bool,
+    /// Services' (and Terrain's) keys only: an older CLI's `takeServiceValues`.
+    take_service_values: bool,
 }
 
 /// What this serve does that the wire doesn't show, in hello's `features`: `takeValues`, the
-/// land's `takeServiceValues` takes over instances the place template made too (an older serve
-/// took only services' keys under the same field).
+/// land's `takeValues` takes over instances the place template made too (`takeServiceValues`
+/// alone, as an older CLI sends it, still takes services' keys only).
 pub const SERVE_FEATURES: &[&str] = &["takeValues"];
 
 /// Plugin feature for owned service values (`$properties`/`$attributes` on a service node).
@@ -1598,13 +1610,14 @@ fn load_push(snap: &PushSnapshot, target: &Route, land: Option<&LandPush>) -> Re
     // a service property key gate has no base for is taken over in a copy (the agent's own),
     // and in a real place only when asked (push --adopt below, land --take-values)
     let take_values = target.target.place().is_none() || land.is_some_and(|l| l.take_values);
-    Ok(Loaded { desired, objects, prov, take_values })
+    let take_service_values = land.is_some_and(|l| l.take_service_values);
+    Ok(Loaded { desired, objects, prov, take_values, take_service_values })
 }
 
 /// Plans a loaded push with the models serve read for it. Runs git (possibly a network fetch
 /// for a missing base), so never call it with the Gate lock held.
 fn plan_loaded(l: &Loaded, snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool, reads: &deliver::ModelReads) -> deliver::PlanOut {
-    let opts = PushOpts { take_values: opts.take_values || opts.adopt || l.take_values, ..opts };
+    let opts = PushOpts { take_values: opts.take_values || opts.adopt || l.take_values, take_service_values: l.take_service_values, ..opts };
     let mut plan = deliver::plan_with(&l.desired, &snap.place, &l.objects, opts, l.prov.as_ref(), reads);
     // a copy is the agent's own and takes every such key: nothing worth listing
     if target.target.place().is_none() {
@@ -4320,8 +4333,8 @@ impl Gate {
     /// in it (first: the run puts the copy in run mode, which its plugin reports as playing, and
     /// the agent must be told to wait for its run, not to stop a play), `gate copy refresh`
     /// restarts it, a reclaim stops it (all `retry`: the CLI and the first push on connect try
-    /// again), or it plays (design shared-studios.md part 5: 409 `playing`, no `retry`; the CLI
-    /// exits 2). Lock order Gate -> Studios.
+    /// again), or it plays (design shared-studios.md part 5: 409 `playing`, no `retry` unless the
+    /// last play report is over [`PLAY_SETTLE`] old; the CLI exits 2). Lock order Gate -> Studios.
     pub fn copy_closed(&self, target: &Target) -> Option<(u16, Value)> {
         let id = target.copy()?;
         if let Some(run) = self.copy_tests.get(id) {
@@ -4336,11 +4349,16 @@ impl Gate {
             self.touched(target, "request during a reclaim");
             return Some(retry(reclaiming_words(id)));
         }
-        let why = self.studios.as_ref().and_then(|st| st.in_use(id))?;
-        Some((
-            409,
-            json!({"error": format!("copy {id} is playing ({why}): gate doesn't push or run world jobs into a copy while it plays. Stop the play (start_stop_play, or EndTest), then run it again"), "playing": true}),
-        ))
+        let st = self.studios.as_ref()?;
+        let why = st.in_use(id)?;
+        let mut v = json!({"error": format!("copy {id} is playing ({why}): gate doesn't push or run world jobs into a copy while it plays. Stop the play (start_stop_play, or EndTest), then run it again"), "playing": true});
+        // the last play report is old enough that the play may just have ended (the edit plugin
+        // says so on its next sweep, and a late report from Play's server can come after): ask
+        // again; a play that goes on reports again within its heartbeat, and then it's final
+        if st.play_age(id).is_some_and(|a| a > PLAY_SETTLE) {
+            v["retry"] = json!(true);
+        }
+        Some((409, v))
     }
 
     /// Copies a reclaim round is stopping ([`crate::studios::ReclaimGate`]).
@@ -4683,23 +4701,38 @@ const KEPT_UNKNOWN: Duration = Duration::from_secs(60);
 type CheckAnswer = (Vec<Value>, BTreeMap<String, Vec<u8>>);
 
 /// The project whose world reclaim's check (and the plugin's baseline) reads for a copy.
+#[derive(Debug, PartialEq, Eq)]
 enum WorldProject {
     One(PathBuf),
     /// No project with a world folder for the copy's place.
     None,
     /// More than one: which is the copy's can't be told.
     Several(Vec<PathBuf>),
+    /// A project that could be the copy's didn't read (merge-conflict markers mid-merge, a
+    /// half-written file), or the project `gate copy new` recorded is gone from a worktree that
+    /// is still there: whether it has a world folder can't be told.
+    Unreadable(String),
 }
 
 /// [`WorldProject`] of copy `c`: the project `gate copy new` recorded (or the worktree's
 /// `default.project.json`) when it has a world folder, else the one project file under the
-/// worktree (three folders down at most) that serves the copy's place and has one.
+/// worktree (three folders down at most) that serves the copy's place and has one. A candidate
+/// that doesn't read is never taken as "no world folder".
 fn world_project(c: &crate::copies::CopyEntry) -> WorldProject {
-    let world = |p: &Path| crate::world::unpulled::has_world(p).unwrap_or(false);
-    if let Some(p) = copy_project(c).filter(|p| world(p)) {
-        return WorldProject::One(p);
+    let wt = c.worktree.as_ref().filter(|w| w.is_dir());
+    if let (Some(p), Some(_)) = (&c.project, wt) {
+        if !p.is_file() {
+            return WorldProject::Unreadable(format!("its project file {} is gone from its worktree", p.display()));
+        }
     }
-    let Some(wt) = c.worktree.as_ref().filter(|w| w.is_dir()) else { return WorldProject::None };
+    if let Some(p) = copy_project(c) {
+        match crate::world::unpulled::has_world(&p) {
+            Ok(true) => return WorldProject::One(p),
+            Ok(false) => {}
+            Err(e) => return WorldProject::Unreadable(e),
+        }
+    }
+    let Some(wt) = wt else { return WorldProject::None };
     let mut found = vec![];
     let mut dirs = vec![(wt.clone(), 0)];
     while let Some((dir, depth)) = dirs.pop() {
@@ -4712,8 +4745,12 @@ fn world_project(c: &crate::copies::CopyEntry) -> WorldProject {
                 if depth < 3 && !name.starts_with('.') && !matches!(name.as_str(), "node_modules" | "target" | "out" | "dist") {
                     dirs.push((path, depth + 1));
                 }
-            } else if ft.is_file() && name.ends_with(".project.json") && world(&path) && crate::project::serve_place_ids(&path).is_ok_and(|ids| ids.contains(&c.source_place)) {
-                found.push(path);
+            } else if ft.is_file() && name.ends_with(".project.json") {
+                match crate::world::unpulled::has_world(&path) {
+                    Ok(true) if crate::project::serve_place_ids(&path).is_ok_and(|ids| ids.contains(&c.source_place)) => found.push(path),
+                    Ok(_) => {}
+                    Err(e) => return WorldProject::Unreadable(e),
+                }
             }
         }
     }
@@ -4753,6 +4790,7 @@ impl GateReclaim {
                 let names: Vec<String> = list.iter().map(|p| p.display().to_string()).collect();
                 return WorldCheck::Unknown(format!("several projects with a world folder serve its place ({}), so gate can't tell which is its", names.join(", ")));
             }
+            WorldProject::Unreadable(e) => return WorldCheck::Unknown(format!("gate can't tell whether it has a world folder: {e}")),
         };
         let plan = match crate::world::unpulled::plan(&project) {
             Ok(Some(p)) if !p.is_empty() => p,
@@ -5417,6 +5455,42 @@ mod model_read_tests {
 }
 
 #[cfg(test)]
+mod world_project_tests {
+    use super::*;
+
+    fn entry(wt: &Path, project: Option<&Path>) -> crate::copies::CopyEntry {
+        serde_json::from_value(json!({
+            "id": "c1", "file": wt.join("c1.rbxl"), "sourcePlace": 7, "base": "x", "worktree": wt,
+            "commit": null, "project": project, "created": "2026-12-18T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    /// A project mid-merge (conflict markers) or gone from a live worktree is never "no world
+    /// folder": reclaim would stop a copy with unpulled unit edits on the timers alone.
+    #[test]
+    fn a_project_that_doesnt_read_is_unreadable_not_none() {
+        let wt = std::env::temp_dir().join(format!("gate-worldproject-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wt);
+        std::fs::create_dir_all(&wt).unwrap();
+        let p = wt.join("default.project.json");
+        std::fs::write(&p, r#"{"name": "x", "servePlaceIds": [7], "tree": {"$className": "DataModel"}}"#).unwrap();
+        assert_eq!(world_project(&entry(&wt, Some(&p))), WorldProject::None);
+        std::fs::write(&p, "<<<<<<< HEAD\n{\"name\": \"x\"}\n=======\n{}\n>>>>>>> main\n").unwrap();
+        assert!(matches!(world_project(&entry(&wt, Some(&p))), WorldProject::Unreadable(_)));
+        assert!(matches!(world_project(&entry(&wt, None)), WorldProject::Unreadable(_)));
+        // the recorded project gone while its worktree is still there
+        std::fs::remove_file(&p).unwrap();
+        assert!(matches!(world_project(&entry(&wt, Some(&wt.join("game.project.json")))), WorldProject::Unreadable(_)));
+        assert_eq!(world_project(&entry(&wt, None)), WorldProject::None);
+        // a project with a world folder still reads as the copy's
+        std::fs::write(&p, r#"{"name": "x", "servePlaceIds": [7], "gate": {"world": "world"}, "tree": {"$className": "DataModel"}}"#).unwrap();
+        assert_eq!(world_project(&entry(&wt, Some(&p))), WorldProject::One(p.clone()));
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+}
+
+#[cfg(test)]
 mod query_tests {
     use super::query;
     #[test]
@@ -5560,6 +5634,23 @@ mod tests {
 
     /// Hello says this serve takes template instances' values over (`gate land --take-values`
     /// refuses a serve that doesn't).
+    /// `takeValues` (a 1.10.0 CLI's `--take-values`) is the wide scope; `takeServiceValues`
+    /// alone (a 1.9.0 `--take-service-values`) keeps its services-only meaning.
+    #[test]
+    fn take_service_values_alone_stays_services_only() {
+        let land = |extra: Value| {
+            let mut l = json!({"repoId": "0123456789abcdef", "sha": "0123456789abcdef0123456789abcdef01234567"});
+            l.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            land_push(Some(&l)).unwrap().unwrap()
+        };
+        let old = land(json!({"takeServiceValues": true}));
+        assert_eq!((old.take_values, old.take_service_values), (false, true));
+        let new = land(json!({"takeValues": true, "takeServiceValues": true}));
+        assert!(new.take_values);
+        let none = land(json!({}));
+        assert_eq!((none.take_values, none.take_service_values), (false, false));
+    }
+
     #[test]
     fn hello_says_take_values() {
         assert!(SERVE_FEATURES.contains(&"takeValues"));
@@ -5619,6 +5710,12 @@ mod tests {
         assert_eq!((code, &v["playing"], &v["retry"]), (409, &json!(true), &Value::Null), "{v}");
         assert!(v["error"].as_str().unwrap().starts_with("copy c is playing ("), "{v}");
         assert!(v["error"].as_str().unwrap().contains("start_stop_play"), "{v}");
+        // a last report a few seconds old: the play may just have ended, so the CLI asks again
+        // (a play that goes on reports again and the refusal is final)
+        st.play_seen_ago("c", Duration::from_secs(5));
+        let (code, v) = g.copy_closed(&t).unwrap();
+        assert_eq!((code, &v["playing"], &v["retry"]), (409, &json!(true), &json!(true)), "{v}");
+        assert!(st.playing("c", "edit"));
         // a push is refused for play; a dry run plans (here: refused only because no plugin is connected)
         let real = g.push_snapshot(&t, false, None).err().unwrap();
         assert_eq!(real.1["playing"], json!(true), "{}", real.1);

@@ -118,6 +118,15 @@ do
 	r = { unit = "shelf" }
 	finishUnit("s", 5, "pull", { id = "shelf", path = "Workspace.Shelf" }, false, { root = unit, refs = {} }, r)
 	check(r.stampAfter == nil and stamps().shelf == r.fp, "check: an older CLI's pull stamps at once")
+	-- ...but that stamp came before any file was written: check reads say it isn't trusted
+	local shelfOnly = { { id = "shelf", path = "Workspace.Shelf" } }
+	rs = runWorld("s", 6, { kind = "read", check = true, units = shelfOnly })
+	check(rs[1].stamp == r.fp and rs[1].stampTrusted == false, "check: an older CLI's pull stamp reads untrusted " .. encodeJson(rs[1]))
+	-- a stamp after the write (the stamp-only apply) is trusted again
+	rs = runWorld("s", 7, { kind = "apply", units = { { id = "shelf", path = "Workspace.Shelf", stamp = r.fp } } })
+	check(rs[1].stamped == true, "check: stamped after the write " .. encodeJson(rs[1]))
+	rs = runWorld("s", 8, { kind = "read", check = true, units = shelfOnly })
+	check(rs[1].stamp == r.fp and rs[1].stampTrusted == nil, "check: a stamp after the write reads trusted " .. encodeJson(rs[1]))
 end
 
 if FAILS > 0 then
