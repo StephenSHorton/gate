@@ -35,10 +35,10 @@ local function C3(r, g, b)
 	return { t = "C3", v = { r, g, b } }
 end
 local function same(cur, tv)
-	return sameProp(cur, tv, decodeValue(tv, {}))
+	return sameTagged(cur, tv)
 end
 
--- 1. sameProp: exact floats, the same 0-255 steps, and a step off; sameAs (world ops) stays exact
+-- 1. sameTagged (delivered keys): exact floats, the same 0-255 steps, and a step off; sameAs (world ops) stays exact
 check(same(Color3.new(0.25, 0.5, 1), C3(0.25, 0.5, 1)), "exact: the same floats are the same")
 check(same(Color3.new(12 / 255, 84 / 255, 92 / 255), C3(0.047, 0.329, 0.361)), "steps: 12/255 holds 0.047 (each channel rounds to the same step)")
 check(not same(Color3.new(13 / 255, 84 / 255, 92 / 255), C3(0.047, 0.329, 0.361)), "steps: a step off in one channel isn't the same")

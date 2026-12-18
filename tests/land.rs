@@ -2059,7 +2059,8 @@ fn template_lighting_children_take_values_lands() {
     let r = rig_with(repo.clone(), world, "PC-A", 7, &["regen", "serviceProps"]);
     let live = |name: &str, k: &str| r.world.services.lock().unwrap().get(name).and_then(|(_, l)| l.get(k).cloned());
 
-    // without the flag: not applied, every key named, with how a land takes them; nothing written
+    // without the flag: not applied, every key named, with how a land takes them; those values
+    // stay (the code went: ops apply one by one) and the land isn't recorded
     let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
     assert_eq!(code, 2, "{v}");
     let failed = v["failed"].as_array().unwrap();
@@ -2067,6 +2068,7 @@ fn template_lighting_children_take_values_lands() {
     assert!(why("Lighting.Atmosphere").starts_with("Density, Haze are already set in Studio and gate didn't set them") && why("Lighting.Atmosphere").contains("gate land --take-values"), "{v}");
     assert!(why("Lighting.Sky").starts_with("SunAngularSize is already set in Studio") && why("Lighting.Sky").contains("gate land --take-values"), "{v}");
     assert_eq!(live("Lighting.Atmosphere", "Density"), Some(typed("Atmosphere", "Density", json!(0.395))));
+    assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "the code's op applied");
 
     // the dry run with the flag lists what it would take over
     let (code, v, _) = gate_json(&r, &repo, &["land", "--init", "--dry-run", "--take-values"]);

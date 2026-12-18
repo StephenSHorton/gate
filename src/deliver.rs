@@ -503,8 +503,9 @@ pub struct PushOpts {
     pub force: bool,
     /// Take over a property key gate has no base for yet (`expect any`), whatever Studio holds,
     /// on an instance that may already exist: a service, `Workspace.Terrain` ([`SINGLETONS`]),
-    /// or any other non-script instance this push doesn't create (`Lighting.Atmosphere`, which
-    /// the place template made). Never attributes or tags, never a script's text or a model.
+    /// or any other non-script instance this push doesn't put or swap (`Lighting.Atmosphere`,
+    /// which the place template made; serve can't tell it from one the push's `dir` makes, which
+    /// then just gets the project's values). Never attributes or tags, never a script's text or a model.
     /// Serve sets it for copies, and for a real place on `gate push --adopt` or `gate land
     /// --take-values`. Without it a service's (or singleton's) key is left alone and listed in
     /// `skipped`; another instance's keeps `new`.
@@ -1399,7 +1400,7 @@ fn take_new_keys(op: &mut Option<Op>) -> Vec<String> {
 /// The `taken` line for property keys a push takes over on `what` ([`take_new_keys`]).
 fn taken_words(what: &str, keys: &[String]) -> String {
     format!(
-        "{what} ($properties {}: gate never set {} here; the project's value replaces what the place holds)",
+        "{what} ($properties {}: gate never set {} here; the project's value replaces whatever the place holds there, if it has the instance)",
         keys.join(", "),
         if keys.len() == 1 { "it" } else { "them" }
     )
@@ -2495,7 +2496,7 @@ mod tests {
         let take = PushOpts { take_values: true, ..Default::default() };
         let p = plan(&d, &place, &o, take);
         assert_eq!(expects(&p, "Lighting.Atmosphere"), vec![("@Look".into(), new.clone()), ("Density".into(), any.clone()), ("Haze".into(), any.clone())]);
-        assert_eq!(p.taken, vec!["Lighting.Atmosphere ($properties Density, Haze: gate never set them here; the project's value replaces what the place holds)".to_string()]);
+        assert_eq!(p.taken, vec!["Lighting.Atmosphere ($properties Density, Haze: gate never set them here; the project's value replaces whatever the place holds there, if it has the instance)".to_string()]);
         assert!(script_refused(&p), "the script under it isn't adopted: {:?}", p.refused);
         assert_eq!(expects(&p, "ServerScriptService.Main"), vec![("Disabled".into(), new.clone())], "a script's values keep `new`");
         assert!(p.ops.iter().any(|o| matches!(o, Op::Put { expect: None, path, .. } if path == &v("ServerScriptService.Main"))));
@@ -2509,7 +2510,7 @@ mod tests {
         stamped(&mut stamped_place, 3, "Atmosphere", &base, &[], &[]);
         let p = plan(&d2, &stamped_place, &o, take);
         assert_eq!(expects(&p, "Lighting.Atmosphere"), vec![("Density".into(), n(0.25)), ("Offset".into(), any.clone())]);
-        assert_eq!(p.taken, vec!["Lighting.Atmosphere ($properties Offset: gate never set it here; the project's value replaces what the place holds)".to_string()]);
+        assert_eq!(p.taken, vec!["Lighting.Atmosphere ($properties Offset: gate never set it here; the project's value replaces whatever the place holds there, if it has the instance)".to_string()]);
         stamped(&mut stamped_place, 3, "Atmosphere", &base, &["Density"], &[]);
         let p = plan(&d2, &stamped_place, &o, take);
         assert!(p.ops.is_empty() && p.taken.is_empty(), "{:?}", p.ops);

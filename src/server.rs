@@ -856,17 +856,24 @@ fn code_refusals(nodes: &[crate::world::ids::ScanNode], root: &str, code: &BTree
 
 /// A props op's failure for property keys gate never set that Studio holds another value of
 /// ("Color is already set in Studio and gate didn't set it", "Color, Density are ..."), on an
-/// instance that isn't a script: the reason gains how a land takes them over. Anything else
-/// (an attribute, a tag, a script, another failure) stays as the plugin said it.
+/// instance that isn't a script: the reason gains how a land takes the properties among them
+/// over. Anything else (only attributes or tags, a script, another failure) stays as the plugin
+/// said it.
 fn take_hint(op: &Op, why: &str) -> String {
     let Op::Props { class, .. } = op else { return why.to_string() };
     let keys = ["is", "are"].iter().find_map(|v| why.split_once(&format!(" {v} already set in Studio and gate didn't set "))).map(|(k, _)| k);
     let Some(keys) = keys else { return why.to_string() };
-    let props = keys.split(", ").all(|k| !k.is_empty() && !k.starts_with('@') && k != "Tags" && !k.contains(' '));
-    if !props || crate::world::cli::SCRIPT_CLASSES.contains(&class.as_str()) {
+    if keys.split(", ").any(|k| k.is_empty() || k.contains(' ')) || crate::world::cli::SCRIPT_CLASSES.contains(&class.as_str()) {
         return why.to_string();
     }
-    format!("{why}. The place has its own value there (a place template's Lighting.Sky, a person's): a land takes it over with gate land --take-values, only with the person's yes after checking the value")
+    let props: Vec<&str> = keys.split(", ").filter(|k| !k.starts_with('@') && *k != "Tags").collect();
+    if props.is_empty() {
+        return why.to_string();
+    }
+    format!(
+        "{why}. The place has its own value of {} there (a place template's Lighting.Sky, a person's): a land takes properties over with gate land --take-values, only with the person's yes after checking the value",
+        props.join(", ")
+    )
 }
 
 fn op_path(op: &Op) -> String {
@@ -1560,7 +1567,11 @@ fn load_push(snap: &PushSnapshot, target: &Route, land: Option<&LandPush>) -> Re
 /// for a missing base), so never call it with the Gate lock held.
 fn plan_loaded(l: &Loaded, snap: &PushSnapshot, target: &Route, opts: PushOpts, dry_run: bool, reads: &deliver::ModelReads) -> deliver::PlanOut {
     let opts = PushOpts { take_values: opts.take_values || opts.adopt || l.take_values, ..opts };
-    let plan = deliver::plan_with(&l.desired, &snap.place, &l.objects, opts, l.prov.as_ref(), reads);
+    let mut plan = deliver::plan_with(&l.desired, &snap.place, &l.objects, opts, l.prov.as_ref(), reads);
+    // a copy is the agent's own and takes every such key: nothing worth listing
+    if target.target.place().is_none() {
+        plan.taken.clear();
+    }
     // A one-shot test place leaves no merge bases in the project's repo.
     if !dry_run && !target.test {
         if let Err(e) = l.objects.keep(&plan.keep) {
@@ -5438,6 +5449,27 @@ mod project_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A props op's "already set" failure gains the land's take-over flag for the properties
+    /// among its keys, on instances that aren't scripts; attributes alone, scripts and other
+    /// failures keep the plugin's words.
+    #[test]
+    fn take_hint_names_the_flag_only_for_properties_off_scripts() {
+        let op = |class: &str| Op::Props { path: vec!["Lighting".into(), "Sky".into()], class: class.into(), set: vec![], unset: vec![], stamp: "{}".into(), adopt: false };
+        let one = "SunAngularSize is already set in Studio and gate didn't set it (gate push --adopt sets it)";
+        let h = take_hint(&op("Sky"), one);
+        assert!(h.starts_with(one) && h.contains("of SunAngularSize there") && h.contains("gate land --take-values"), "{h}");
+        let mixed = "@Look, Density are already set in Studio and gate didn't set them (gate push --adopt sets them)";
+        let h = take_hint(&op("Atmosphere"), mixed);
+        assert!(h.contains("of Density there") && h.contains("--take-values"), "{h}");
+        for (class, why) in [
+            ("Atmosphere", "@Look is already set in Studio and gate didn't set it (gate push --adopt sets it)"),
+            ("Script", "Disabled is already set in Studio and gate didn't set it (gate push --adopt sets it)"),
+            ("Sky", "SunAngularSize changed in Studio since gate looked"),
+        ] {
+            assert_eq!(take_hint(&op(class), why), why);
+        }
+    }
 
     /// Serve's Studios with copy `c` up in the fake Studio (`examples/gate-fake-studio`), on a
     /// private desktop and a temporary home; never Studio.
