@@ -14,7 +14,8 @@ Exit codes:
   0  ok
   1  error: no gate serve, no Studio connected, a bad project, Studio never applied the push,
      not signed in and no API key, a failed sign-in or download, no such copy, a copy still
-     open in Studio or in use (copy refresh), no slot or RAM for a hidden Studio, a Studio that failed to start
+     open in Studio or in use (copy refresh), no slot or RAM for a hidden Studio, a Studio that failed to start,
+     a build declaration (gate.builds, gate-inputs.json) of the landed place that doesn't read
   2  refused: push scripts refused (clash with a Studio edit) or not applied; copy refresh
      --paths items refused (edited in the copy without --force, its references and joints to
      outside included, not in the shared place, over the freeze budget, holding meshes or images that aren't uploaded, inside or above a
@@ -24,7 +25,8 @@ Exit codes:
      the lease, or the place was never landed: gate land --init), a world unit clash or a
      terrain box or slot refused (nothing written unless --partial), or after the code and
      units landed a unit or terrain box or slot refused, not applied or contended, or a shared
-     Studio whose plugin or serve can't land terrain (only the terrain is refused)
+     Studio whose plugin or serve can't land terrain (only the terrain is refused), or a built
+     unit of the place stale or never built (nothing written unless --allow-stale <unit>)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -2709,15 +2711,15 @@ fn land(a: &LandArgs) {
             land_end(jm, out, 1, Some(&why), started);
         }
     };
+    if let Some(p) = built.this.as_ref().filter(|p| !p.errors.is_empty()) {
+        out["built"] = json!({"stale": [], "allowedStale": a.allow_stale, "otherPlaces": [], "error": p.errors.join("; ")});
+        let why = format!("the built units of {} in {} {} can't be checked: {}. Nothing was written (code included): fix gate.builds or gate-inputs.json, merge it to {} and land again", p.project_rel, a.branch, short(&main), p.errors.join("; "), a.branch);
+        land_end(jm, out, 1, Some(&why), started);
+    }
     let this_builds: Vec<String> = built.this.as_ref().map(|p| p.units.iter().map(|u| u.id.clone()).collect()).unwrap_or_default();
     if let Some(bad) = a.allow_stale.iter().find(|n| !this_builds.contains(n)) {
         let have = if this_builds.is_empty() { "none".to_string() } else { this_builds.join(", ") };
         let why = format!("--allow-stale {bad}: {bad} isn't a built unit of this place in {} (its builds: {have}); nothing was written", a.branch);
-        land_end(jm, out, 1, Some(&why), started);
-    }
-    if let Some(p) = built.this.as_ref().filter(|p| !p.errors.is_empty()) {
-        out["built"] = json!({"stale": [], "allowedStale": a.allow_stale, "otherPlaces": [], "error": p.errors.join("; ")});
-        let why = format!("the built units of {} in {} {} can't be checked: {}. Nothing was written (code included): fix gate.builds or gate-inputs.json, merge it to {} and land again", p.project_rel, a.branch, short(&main), p.errors.join("; "), a.branch);
         land_end(jm, out, 1, Some(&why), started);
     }
     warnings.extend(built.warnings.iter().cloned());

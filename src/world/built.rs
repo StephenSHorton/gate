@@ -1488,4 +1488,44 @@ mod tests {
         assert_eq!((u.changed.len(), u.added.len(), u.changed[0].0.as_str(), u.added[0].0.as_str()), (1, 1, "tools/crlf.luau", "tools/new.luau"));
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// The status records a listing must read past: a staged rename (two paths), a deleted
+    /// input, an untracked one after them; and a pull's own write of another unit, re-hashed.
+    #[test]
+    fn worktree_listing_reads_renames_deletes_and_rehashes_what_a_pull_wrote() {
+        let d = scratch_repo("status");
+        std::fs::create_dir_all(d.join("tools")).unwrap();
+        std::fs::create_dir_all(d.join("world/units")).unwrap();
+        for f in ["a", "b", "d"] {
+            std::fs::write(d.join(format!("tools/{f}.luau")), format!("return '{f}'\n")).unwrap();
+        }
+        std::fs::write(d.join("world/units/yard.rbxm"), "yard 1").unwrap();
+        let builds = json!({"people": {"builder": "tools/a.luau", "inputs": ["tools/*.luau", "world/units/yard.rbxm"]}});
+        std::fs::write(d.join("default.project.json"), json!({"gate": {"world": "world", "builds": builds}}).to_string()).unwrap();
+        std::fs::write(d.join("world/units.json"), r#"[{"id":"people","path":"Workspace.People","class":"Model"}]"#).unwrap();
+        crate::land::git(&d, &["add", "-A"]).unwrap();
+        crate::land::git(&d, &["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", "a"]).unwrap();
+        crate::land::git(&d, &["mv", "tools/b.luau", "tools/c.luau"]).unwrap();
+        std::fs::remove_file(d.join("tools/d.luau")).unwrap();
+        std::fs::write(d.join("tools/e.luau"), "return 'e'\n").unwrap();
+        let l = Listing::worktree(&d).unwrap();
+        assert!(l.has("tools/c.luau") && !l.has("tools/b.luau") && !l.has("tools/d.luau") && l.has("tools/e.luau"));
+        assert!(l.is_dirty("tools/c.luau") && l.is_dirty("tools/e.luau") && !l.is_dirty("tools/a.luau"));
+        let world = super::super::files::World { project: d.join("default.project.json"), dir: d.join("world") };
+        let prep = record_for(&world, &["people".to_string()]).unwrap().unwrap();
+        // the pull writes another unit the build reads: its new bytes are what is recorded
+        std::fs::write(d.join("world/units/yard.rbxm"), "yard 2").unwrap();
+        let n = RUNS.with(|n| n.get());
+        let wrote = prep.write(&world, &["people".to_string()]).unwrap();
+        assert_eq!(RUNS.with(|n| n.get()) - n, 1, "one hash-object for the untracked file and the rewritten unit");
+        assert_eq!(wrote, vec![("people".to_string(), 4, true)]);
+        let rec = parse_record(&std::fs::read(world.built_file("people")).unwrap()).unwrap();
+        let yard = crate::land::git(&d, &["hash-object", "world/units/yard.rbxm"]).unwrap();
+        assert_eq!(rec.inputs["world/units/yard.rbxm"], yard);
+        let keys: Vec<&str> = rec.inputs.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["tools/a.luau", "tools/c.luau", "tools/e.luau", "world/units/yard.rbxm"]);
+        let r = stale_worktree(&d.join("default.project.json"), &d, false).unwrap();
+        assert_eq!((r.count(State::Fresh), r.places[0].units[0].dirty), (1, true), "{}", r.text());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
