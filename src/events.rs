@@ -8,8 +8,20 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The studio log's file name in serve's gate home.
+pub const STUDIO_LOG: &str = "studio-log.jsonl";
+
+/// The studio log goes to `.1` once it reaches this.
+const LOG_ROLL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How often a throttled fact ([`Events::record`] with `once`) is said again in the ring.
+const ONCE_EVERY: Duration = Duration::from_secs(60);
 
 /// Events kept; older ones drop off.
 pub const KEEP: usize = 500;
@@ -31,6 +43,13 @@ struct Ring {
 
 pub struct Events {
     ring: Mutex<Ring>,
+    /// `studio-log.jsonl` in serve's gate home, where [`Events::record`] appends a line per fact.
+    /// Unset (no file) unless serve's start sets it ([`Events::log_to`]): `Studios::new` and every
+    /// in-process test leave it off, so no test writes to the real `~/.gate`.
+    log_file: std::sync::OnceLock<PathBuf>,
+    /// Held while a line is appended (a leaf, like the ring's), and when each `(kind, id, reason)`
+    /// was last said in the ring and on stderr ([`Events::record`]'s `once` throttle).
+    log: Mutex<BTreeMap<String, Instant>>,
     /// This serve process (its start, unix milliseconds): a caller whose `since` came from an
     /// earlier serve sees it change and asks again from 0.
     serve: u64,
@@ -39,7 +58,7 @@ pub struct Events {
 impl Default for Events {
     fn default() -> Self {
         let serve = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-        Events { ring: Mutex::default(), serve }
+        Events { ring: Mutex::default(), serve, log_file: Default::default(), log: Default::default() }
     }
 }
 
@@ -82,6 +101,60 @@ impl Events {
         self.push("warn", text);
     }
 
+    /// Points [`Events::record`]'s JSON lines at `<home>/studio-log.jsonl`. Serve's start only, once.
+    pub fn log_to(&self, home: &Path) {
+        let _ = self.log_file.set(home.join(STUDIO_LOG));
+    }
+
+    /// Tests: the file lines go to `file`.
+    pub fn log_to_file(&self, file: PathBuf) {
+        let _ = self.log_file.set(file);
+    }
+
+    /// Where the studio log is written, if anywhere.
+    pub fn log_file(&self) -> Option<&Path> {
+        self.log_file.get().map(PathBuf::as_path)
+    }
+
+    /// One fact of the queue, reclaim or play guard (design shared-studios.md part 6): a ring
+    /// event at `level` with `text`, `gate: <ISO time> <text>` on serve's stderr, and a JSON line
+    /// `{at, event, ...fields}` in the studio log (when serve set one). With `once` set to a key
+    /// (an id and reason), the ring and stderr say it at most once a minute per key; the file
+    /// gets every one.
+    pub fn record(&self, level: &'static str, kind: &str, text: impl Into<String>, fields: serde_json::Value, once: Option<String>) {
+        let text = text.into();
+        let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let iso = iso_ms(at);
+        let say = {
+            let mut said = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            let say = match &once {
+                Some(k) => {
+                    let key = format!("{kind}\u{1}{k}");
+                    let due = said.get(&key).is_none_or(|t| t.elapsed() >= ONCE_EVERY);
+                    if due {
+                        said.insert(key, Instant::now());
+                    }
+                    due
+                }
+                None => true,
+            };
+            if let Some(f) = self.log_file.get() {
+                let mut line = json!({"at": iso, "event": kind, "text": text});
+                if let (Some(o), Some(extra)) = (line.as_object_mut(), fields.as_object()) {
+                    for (k, v) in extra {
+                        o.insert(k.clone(), v.clone());
+                    }
+                }
+                append_line(f, &line.to_string());
+            }
+            say
+        };
+        if say {
+            eprintln!("gate: {iso} {text}");
+            self.push(level, text);
+        }
+    }
+
     /// Events with `seq >= since`, and the seq to ask for next. A `since` beyond what this serve
     /// has handed out (the caller knew an earlier serve) starts over from the oldest kept.
     pub fn since(&self, since: u64) -> (Vec<Event>, u64) {
@@ -95,6 +168,29 @@ impl Events {
     pub fn json_since(&self, since: u64) -> Value {
         let (events, next) = self.since(since);
         json!({"events": events, "next": next, "serve": self.serve})
+    }
+}
+
+/// An ISO time with milliseconds, UTC.
+fn iso_ms(d: Duration) -> String {
+    let s = crate::auth::iso(d.as_secs());
+    match s.strip_suffix('Z') {
+        Some(base) => format!("{base}.{:03}Z", d.subsec_millis()),
+        None => s,
+    }
+}
+
+/// Appends `line` to `file`, moving it to `<file>.1` first once it is [`LOG_ROLL_BYTES`] long.
+/// Failures are only told on stderr: the log never stops serve.
+fn append_line(file: &Path, line: &str) {
+    if std::fs::metadata(file).is_ok_and(|m| m.len() >= LOG_ROLL_BYTES) {
+        let mut old = file.as_os_str().to_owned();
+        old.push(".1");
+        let _ = std::fs::rename(file, PathBuf::from(old));
+    }
+    let r = std::fs::OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| writeln!(f, "{line}"));
+    if let Err(e) = r {
+        eprintln!("gate: couldn't write {}: {e}", file.display());
     }
 }
 
@@ -148,5 +244,34 @@ mod tests {
         ev.info("ok");
         ev.warn_once("git failed");
         assert_eq!(ev.since(0).0.len(), 3);
+    }
+
+    #[test]
+    fn the_studio_log_is_written_only_where_serve_points_it() {
+        // off by default: a fact goes to the ring only
+        let ev = Events::default();
+        assert!(ev.log_file().is_none());
+        ev.record("info", "enqueue", "queued copy a", json!({"id": "a"}), None);
+        assert_eq!(ev.since(0).0.len(), 1);
+        // pointed at a file: every fact is a line there, the throttled ones once in the ring
+        let dir = std::env::temp_dir().join(format!("gate-events-log-{}-{}", std::process::id(), ev.serve));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ev = Events::default();
+        ev.log_to(&dir);
+        assert_eq!(ev.log_file(), Some(dir.join(STUDIO_LOG).as_path()));
+        for _ in 0..3 {
+            ev.record("info", "refuse", "refused studio up a: memory", json!({"id": "a", "waitingFor": "memory"}), Some("a memory".into()));
+        }
+        ev.record("warn", "reclaim", "reclaimed copy b", json!({"id": "b", "victim": "b"}), None);
+        let text = std::fs::read_to_string(dir.join(STUDIO_LOG)).unwrap();
+        let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0]["event"], "refuse");
+        assert_eq!(lines[0]["waitingFor"], "memory");
+        assert!(lines[3]["at"].as_str().is_some_and(|a| a.ends_with('Z')), "{}", lines[3]);
+        let ring = ev.since(0).0;
+        assert_eq!(ring.iter().map(|e| e.level).collect::<Vec<_>>(), ["info", "warn"], "the refusal said once a minute");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -622,6 +622,139 @@ pub fn admit_ram(room: &Room) -> Result<(), Refusal> {
     })
 }
 
+/// The queue's judgement of one waiter ([`admit_queue`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueVerdict {
+    Admit,
+    Wait { waiting_for: &'static str },
+}
+
+/// How many more Studios RAM has room for, as admission counts them: with the RAM check off
+/// (a per-Studio size of 0: both `launchEstimateMb` and the measurement 0) there is no limit,
+/// as [`admit_ram`] admits everything then.
+fn ram_room(room: &Room) -> usize {
+    if room.per_studio_mb == 0 {
+        usize::MAX
+    } else {
+        room.fit_ram
+    }
+}
+
+/// The queue's admission rule (design `shared-studios.md`, "Admission rule"), pure. `needs` in
+/// arrival order; each is judged on the slots and RAM the ones before it left:
+/// - RAM for none: it waits for `memory`, and so does everyone behind it (every Studio is priced
+///   at the same `per_studio_mb`, so nothing later fits where it doesn't);
+/// - a copy with no slot waits for a `slot` and takes no RAM (it couldn't use it), so a `gate
+///   test` behind it may start on that RAM. That never starves the copy: a slot frees only when a
+///   copy Studio ends, which gives its RAM back in the same moment, and the copy is judged first;
+/// - otherwise it is admitted and takes one Studio of RAM (and a copy one slot).
+///
+/// Nothing else passes anyone. A request with no place in line is judged as if appended last.
+/// With one need and an empty line the answer is [`admit`] / [`admit_ram`]'s.
+pub fn admit_queue(budget: &Budget, copy_studios: usize, room: &Room, needs: &[crate::queue::Need]) -> Vec<QueueVerdict> {
+    use crate::queue::Need;
+    let mut slots = budget.max_studios.saturating_sub(copy_studios);
+    let mut ram = ram_room(room);
+    let mut blocked = false;
+    needs
+        .iter()
+        .map(|need| {
+            if *need == Need::Copy && slots == 0 && !blocked {
+                return QueueVerdict::Wait { waiting_for: "slot" };
+            }
+            if blocked || ram == 0 {
+                blocked = true;
+                return QueueVerdict::Wait { waiting_for: "memory" };
+            }
+            if *need == Need::Copy {
+                slots -= 1;
+            }
+            ram = ram.saturating_sub(1);
+            QueueVerdict::Admit
+        })
+        .collect()
+}
+
+/// When an idle copy may be reclaimed for a waiter (`~/.gate/budget.json` `reclaim*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReclaimLimits {
+    /// Idle this long (ms) before a copy may be reclaimed; 0 turns reclaim off.
+    pub linger_ms: u64,
+    /// A play with no work for this long counts as idle.
+    pub play_idle_ms: u64,
+    /// No reclaim within this long of a world job or a plugin-reported edit.
+    pub world_quiet_ms: u64,
+}
+
+impl Default for ReclaimLimits {
+    fn default() -> Self {
+        ReclaimLimits { linger_ms: 90_000, play_idle_ms: 900_000, world_quiet_ms: 600_000 }
+    }
+}
+
+/// One held copy Studio as reclaim sees it (test places, booting and stopping ones are left out
+/// by the caller).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Idle {
+    pub id: String,
+    /// Launch order: older first among equals.
+    pub seq: u64,
+    /// Milliseconds since the last sign of use (plays included).
+    pub idle_ms: u64,
+    /// Since the last sign of work (pushes, world jobs, edits, MCP touches; not play reports).
+    pub worked_ms: u64,
+    /// Its plugin reports a play now.
+    pub playing: bool,
+    /// Other Studio processes in its job: a multiplayer test.
+    pub test_processes: usize,
+    /// Since the last world job into it or edit its plugin reported (None: none).
+    pub world_ms: Option<u64>,
+    /// What its job holds (working set).
+    pub job_mb: u64,
+    /// What it would still grow into (part of `Room::reserve_mb`).
+    pub reserve_mb: u64,
+}
+
+/// Whether `c` may be reclaimed at all under `cfg` (not which, nor how many).
+pub fn reclaimable(cfg: &ReclaimLimits, c: &Idle) -> bool {
+    if cfg.linger_ms == 0 || c.test_processes > 0 {
+        return false;
+    }
+    let idle = if c.playing { c.worked_ms >= cfg.play_idle_ms } else { c.idle_ms >= cfg.linger_ms };
+    idle && c.world_ms.is_none_or(|s| s >= cfg.world_quiet_ms)
+}
+
+/// Which idle copies to stop so that the first waiter the queue doesn't admit fits (`blocked`,
+/// waiting for `waiting_for`), pure. Candidates ([`reclaimable`]) go longest idle first (worked
+/// time for a stale play), then oldest launch; the waiter's own copy gets no exemption. The
+/// answer is the shortest prefix that makes the waiter fit: a slot (for a copy) and RAM for one
+/// Studio, each victim giving back what its job holds and what it would still grow into. When no
+/// prefix makes it fit (other programs hold the RAM), nothing. Only `slot` and `memory` waits
+/// are helped by a stop.
+pub fn reclaim(cfg: &ReclaimLimits, budget: &Budget, copy_studios: usize, room: &Room, blocked: crate::queue::Need, waiting_for: &str, idle: &[Idle]) -> Vec<String> {
+    use crate::queue::Need;
+    if cfg.linger_ms == 0 || !matches!(waiting_for, "slot" | "memory") {
+        return vec![];
+    }
+    let mut cands: Vec<&Idle> = idle.iter().filter(|c| reclaimable(cfg, c)).collect();
+    cands.sort_by_key(|c| (std::cmp::Reverse(if c.playing { c.worked_ms } else { c.idle_ms }), c.seq));
+    let need = room.per_studio_mb + room.keep_free_mb;
+    let fits = |k: usize, freed: u64, reserve_back: u64| {
+        let slot = blocked == Need::Test || budget.max_studios.saturating_sub(copy_studios.saturating_sub(k)) > 0;
+        let avail = (room.free_mb + freed).saturating_sub(room.reserve_mb.saturating_sub(reserve_back));
+        slot && (room.per_studio_mb == 0 || avail >= need)
+    };
+    let (mut freed, mut back) = (0, 0);
+    for (k, c) in cands.iter().enumerate() {
+        freed += c.job_mb;
+        back += c.reserve_mb;
+        if fits(k + 1, freed, back) {
+            return cands[..=k].iter().map(|c| c.id.clone()).collect();
+        }
+    }
+    vec![]
+}
+
 /// What the watchdog knows about one running launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Running {
@@ -2056,5 +2189,161 @@ mod tests {
     fn a_mac_launch_needs_a_record_folder() {
         let e = launch(&LaunchOptions::new("/usr/bin/true", vec![])).unwrap_err();
         assert!(e.contains("folder to record it in"), "{e}");
+    }
+
+    // ---- the queue and idle reclaim (design shared-studios.md, "Built: queue and idle reclaim")
+
+    use crate::queue::Need;
+
+    /// A room with `fit` Studios of 4000 MB free and nothing reserved.
+    fn qroom(fit: usize) -> Room {
+        Room { free_mb: fit as u64 * 4000, per_studio_mb: 4000, measured_mb: None, reserve_mb: 0, booting: 0, keep_free_mb: 0, fit_ram: fit }
+    }
+
+    fn qbudget() -> Budget {
+        Budget { max_studios: 3, min_free_after_launch_mb: 0, launch_estimate_mb: 4000, ..Budget::default() }
+    }
+
+    fn admit_w(w: &'static str) -> QueueVerdict {
+        QueueVerdict::Wait { waiting_for: w }
+    }
+
+    #[test]
+    fn queue_admits_in_order_and_nothing_passes_a_memory_blocked_waiter() {
+        let b = qbudget();
+        // 2 held, RAM for 1: the first copy starts, everything behind waits for memory
+        assert_eq!(admit_queue(&b, 2, &qroom(1), &[Need::Copy, Need::Test, Need::Copy]), vec![QueueVerdict::Admit, admit_w("memory"), admit_w("memory")]);
+        // table row 3: 2 held, RAM for 1, Test B then Copy A: B starts, A waits for memory
+        assert_eq!(admit_queue(&b, 2, &qroom(1), &[Need::Test, Need::Copy]), vec![QueueVerdict::Admit, admit_w("memory")]);
+        // row 4: 2 held, no RAM: A waits for memory
+        assert_eq!(admit_queue(&b, 2, &qroom(0), &[Need::Copy]), vec![admit_w("memory")]);
+        // a memory-blocked test holds back a later test that would fit nowhere either
+        assert_eq!(admit_queue(&b, 0, &qroom(0), &[Need::Test, Need::Test]), vec![admit_w("memory"), admit_w("memory")]);
+        // row 5: 2 held, RAM for 2, A in line then a no-wait request C judged after it: both start
+        assert_eq!(admit_queue(&b, 2, &qroom(2), &[Need::Copy, Need::Test]), vec![QueueVerdict::Admit, QueueVerdict::Admit]);
+    }
+
+    #[test]
+    fn queue_lets_a_later_test_use_ram_a_slot_blocked_copy_cant() {
+        let b = qbudget();
+        // row 1: 3 held, RAM for 1, Copy A then Test B: A waits for a slot, B starts
+        assert_eq!(admit_queue(&b, 3, &qroom(1), &[Need::Copy, Need::Test]), vec![admit_w("slot"), QueueVerdict::Admit]);
+        // row 2: 3 held, no RAM: A waits for a slot, B for memory
+        assert_eq!(admit_queue(&b, 3, &qroom(0), &[Need::Copy, Need::Test]), vec![admit_w("slot"), admit_w("memory")]);
+        // row 6: a no-wait gate test behind a slot-blocked copy starts
+        assert_eq!(admit_queue(&b, 3, &qroom(1), &[Need::Copy, Need::Test])[1], QueueVerdict::Admit);
+        // but a later copy never passes the slot-blocked one
+        assert_eq!(admit_queue(&b, 3, &qroom(5), &[Need::Copy, Need::Copy]), vec![admit_w("slot"), admit_w("slot")]);
+    }
+
+    #[test]
+    fn a_slot_freed_by_a_stop_goes_to_the_copy_first_in_line() {
+        let b = qbudget();
+        // row 7: 2 held (a reclaim freed one), RAM for 1: A starts, C waits for a slot
+        assert_eq!(admit_queue(&b, 2, &qroom(1), &[Need::Copy, Need::Copy]), vec![QueueVerdict::Admit, admit_w("slot")]);
+        // a test behind both gets nothing: A took the RAM
+        assert_eq!(admit_queue(&b, 2, &qroom(1), &[Need::Copy, Need::Copy, Need::Test]), vec![QueueVerdict::Admit, admit_w("slot"), admit_w("memory")]);
+        // the freed RAM is less than one Studio: A is memory-blocked at the head, nothing passes
+        assert_eq!(admit_queue(&b, 2, &qroom(0), &[Need::Copy, Need::Test]), vec![admit_w("memory"), admit_w("memory")]);
+    }
+
+    #[test]
+    fn queue_of_one_admits_exactly_as_admit_does() {
+        let mut b = qbudget();
+        for held in 0..=4 {
+            for fit in 0..=2 {
+                let r = qroom(fit);
+                let one = admit_queue(&b, held, &r, &[Need::Copy])[0];
+                match admit(&b, held, &r) {
+                    Ok(()) => assert_eq!(one, QueueVerdict::Admit, "{held} {fit}"),
+                    Err(e) => assert_eq!(one, admit_w(e.waiting_for), "{held} {fit}"),
+                }
+                let t = admit_queue(&b, held, &r, &[Need::Test])[0];
+                match admit_ram(&r) {
+                    Ok(()) => assert_eq!(t, QueueVerdict::Admit),
+                    Err(e) => assert_eq!(t, admit_w(e.waiting_for)),
+                }
+            }
+        }
+        // the RAM check off (both 0, nothing measured): admit admits, so does the queue, however full
+        b.launch_estimate_mb = 0;
+        let off = room(&b, 0, &[]);
+        assert!(admit_ram(&off).is_ok());
+        assert_eq!(admit_queue(&b, 0, &off, &[Need::Test, Need::Test, Need::Copy]), vec![QueueVerdict::Admit; 3]);
+    }
+
+    #[test]
+    fn a_request_without_a_place_in_line_is_judged_behind_everyone() {
+        let b = qbudget();
+        // 1 held, RAM for 1, A waits in line: a no-wait copy C is judged after A and is refused
+        let v = admit_queue(&b, 1, &qroom(1), &[Need::Copy, Need::Copy]);
+        assert_eq!(v, vec![QueueVerdict::Admit, admit_w("memory")]);
+        // with nobody in line it would have started
+        assert_eq!(admit_queue(&b, 1, &qroom(1), &[Need::Copy]), vec![QueueVerdict::Admit]);
+    }
+
+    /// Limits in the same units as the tests' numbers (the defaults are in ms).
+    fn qcfg() -> ReclaimLimits {
+        ReclaimLimits { linger_ms: 90, play_idle_ms: 900, world_quiet_ms: 600 }
+    }
+
+    fn idle(id: &str, seq: u64, idle_ms: u64) -> Idle {
+        Idle { id: id.into(), seq, idle_ms, worked_ms: idle_ms, playing: false, test_processes: 0, world_ms: None, job_mb: 4000, reserve_mb: 0 }
+    }
+
+    #[test]
+    fn reclaim_picks_the_longest_idle_copy_even_the_requesters_own() {
+        let (b, cfg) = (qbudget(), qcfg());
+        // 3 held, waiting for a slot; "mine" is the requester's own copy and the longest idle
+        let held = [idle("a", 1, 100), idle("mine", 2, 400), idle("c", 3, 200)];
+        assert_eq!(reclaim(&cfg, &b, 3, &qroom(0), Need::Copy, "slot", &held), ["mine"]);
+        // equal idle: the older launch
+        let held = [idle("new", 5, 300), idle("old", 1, 300)];
+        assert_eq!(reclaim(&cfg, &b, 3, &qroom(0), Need::Copy, "slot", &held), ["old"]);
+        // a gate test waiting for memory: two victims make room for one Studio
+        let r = Room { free_mb: 2000, per_studio_mb: 4000, measured_mb: None, reserve_mb: 0, booting: 0, keep_free_mb: 3000, fit_ram: 0 };
+        let held = [idle("a", 1, 100), idle("b", 2, 400), idle("c", 3, 200)];
+        assert_eq!(reclaim(&cfg, &b, 3, &r, Need::Test, "memory", &held), ["b", "c"]);
+        // a sign-in wait isn't helped by a stop; reclaim off is off
+        assert!(reclaim(&cfg, &b, 3, &qroom(0), Need::Copy, "sign-in", &held).is_empty());
+        let off = ReclaimLimits { linger_ms: 0, ..cfg };
+        assert!(reclaim(&off, &b, 3, &qroom(0), Need::Copy, "slot", &held).is_empty());
+    }
+
+    #[test]
+    fn reclaim_skips_plays_multiplayer_tests_world_work_and_fresh_activity() {
+        let (b, cfg) = (qbudget(), qcfg());
+        let fresh = idle("fresh", 1, 30);
+        let playing = Idle { playing: true, idle_ms: 0, worked_ms: 500, ..idle("playing", 2, 500) };
+        let multi = Idle { test_processes: 2, ..idle("multi", 3, 900) };
+        let world = Idle { world_ms: Some(120), ..idle("world", 4, 900) };
+        let ok = Idle { world_ms: Some(700), ..idle("ok", 5, 95) };
+        let held = [fresh, playing, multi, world, ok];
+        assert_eq!(reclaim(&cfg, &b, 3, &qroom(0), Need::Copy, "slot", &held), ["ok"]);
+        assert!(reclaim(&cfg, &b, 3, &qroom(0), Need::Copy, "slot", &held[..4]).is_empty());
+    }
+
+    #[test]
+    fn a_play_with_no_work_for_the_play_limit_counts_idle() {
+        let cfg = qcfg();
+        let mut p = Idle { playing: true, idle_ms: 0, worked_ms: 899, ..idle("p", 1, 0) };
+        assert!(!reclaimable(&cfg, &p));
+        p.worked_ms = 900;
+        assert!(reclaimable(&cfg, &p));
+        assert_eq!(reclaim(&cfg, &qbudget(), 3, &qroom(0), Need::Copy, "slot", &[p, idle("q", 2, 100)]), ["p"], "worked time ranks a stale play");
+    }
+
+    #[test]
+    fn reclaim_stops_nothing_that_wouldnt_make_room() {
+        let (b, cfg) = (qbudget(), qcfg());
+        // other programs hold the RAM: even stopping every idle copy leaves too little
+        let r = Room { free_mb: 500, per_studio_mb: 4000, measured_mb: None, reserve_mb: 0, booting: 0, keep_free_mb: 8000, fit_ram: 0 };
+        let held = [idle("a", 1, 400), idle("b", 2, 300)];
+        assert!(reclaim(&cfg, &b, 2, &r, Need::Copy, "memory", &held).is_empty());
+        assert!(reclaim(&cfg, &b, 3, &r, Need::Copy, "slot", &held).is_empty(), "a slot alone isn't enough when RAM still won't fit");
+        // what a stopped copy would still have grown into counts as freed too
+        let r = Room { free_mb: 3000, per_studio_mb: 4000, measured_mb: None, reserve_mb: 3000, booting: 1, keep_free_mb: 0, fit_ram: 0 };
+        let grown = [Idle { job_mb: 1000, reserve_mb: 3000, ..idle("a", 1, 400) }];
+        assert_eq!(reclaim(&cfg, &b, 3, &r, Need::Copy, "slot", &grown), ["a"]);
     }
 }
