@@ -1177,6 +1177,10 @@ impl WorldPlugin {
                             let unit = u["id"].as_str().unwrap();
                             let url = format!("{base}/gate/world/blob?session={session}&job={job}&unit={unit}&part=0&parts=1");
                             ureq::post(&url).send_bytes(&bytes).unwrap();
+                            if fp.is_empty() {
+                                // an instance at the path the plugin won't take as the unit
+                                return json!({"unit": unit, "found": false, "why": format!("the instance at {} isn't marked as unit {unit} yet", u["path"].as_str().unwrap_or("?"))});
+                            }
                             json!({"unit": unit, "found": true, "blob": true, "fp": fp, "stamp": stamp, "path": u["path"]})
                         })
                         .collect()
@@ -1234,6 +1238,15 @@ fn reclaim_keeps_a_copy_with_unpulled_world_edits_until_they_are_pulled() {
     let pa = WorldPlugin::run(&r.base, &sa, (world_fixture("s2_oursA.rbxm"), "fp-edited", "fp-pulled"));
     let waiter = wait_for_slot(&r, "w");
     wait_until("the unpulled unit keeps copy a", Duration::from_secs(20), || events(&r).iter().any(|t| t.contains("left copy a running: unpulled world: ruins")));
+    let l = get(&r.base, "/gate/copies");
+    assert_eq!(copy_of(&l, "a")["state"].as_str(), Some("up"), "{l}");
+    // the root rebuilt by hand (unmarked at its path): still kept, after a world job made reclaim look again
+    let reads = pa.reads.load(Ordering::SeqCst);
+    *pa.live.lock().unwrap() = (vec![], String::new(), String::new());
+    let (code, v) = post(&r.base, "/gate/world", json!({"copy": "a", "kind": "apply", "units": []}));
+    assert_eq!(code, 200, "{v}");
+    wait_until("another check", Duration::from_secs(20), || pa.reads.load(Ordering::SeqCst) > reads);
+    std::thread::sleep(Duration::from_millis(500));
     let l = get(&r.base, "/gate/copies");
     assert_eq!(copy_of(&l, "a")["state"].as_str(), Some("up"), "{l}");
     // a pull: the copy's edits are on disk now, and the copy holds what the file holds

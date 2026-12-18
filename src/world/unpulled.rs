@@ -96,6 +96,11 @@ impl Plan {
                 return Err(format!("unit {}: {e}", u.id));
             }
             if r["found"] != true {
+                // nothing at its path: nothing to lose. Something there the plugin wouldn't take
+                // as the unit (unmarked, or marked twice: a root rebuilt by hand) may hold edits
+                if r["why"].as_str().is_some_and(|w| !w.is_empty()) {
+                    out.push(u.id.clone());
+                }
                 continue;
             }
             let (live_fp, stamp) = (r["fp"].as_str(), r["stamp"].as_str());

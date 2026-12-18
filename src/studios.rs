@@ -3175,6 +3175,9 @@ impl Studios {
             }
             return None; // `mark` comes off as it drops
         }
+        // the check took its time (a settled serialization per unit): `signs_in` trusts a look
+        // for `LOOK_HOLDS` only, so a claimed copy's look that has aged is taken again
+        self.find_logs(|id, h| claimed.iter().any(|c| c == id) && h.looked.is_none_or(|t| t.elapsed() >= LOOK_HOLDS / 2));
         let victims = {
             let mut inner = self.inner();
             self.mark_reclaim(&mut inner, &want, &claimed)

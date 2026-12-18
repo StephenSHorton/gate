@@ -1784,6 +1784,9 @@ pub struct Gate {
     /// verdict and when it ages out: `claim` passes them over until then, a world job into the
     /// copy that writes, or a new Studio for it.
     reclaim_kept: BTreeMap<String, (String, Instant)>,
+    /// Each copy's record attributes (`GateLanded_*`) as its plugin's `begin` sent them: which
+    /// units and boxes a land left in it, for reclaim's world check.
+    copy_records: BTreeMap<String, BTreeMap<String, String>>,
     /// Finished jobs by id, the last `HISTORY` of them.
     history: BTreeMap<u64, Job>,
     next_job: u64,
@@ -2060,6 +2063,7 @@ impl Gate {
             refreshing: BTreeSet::new(),
             reclaiming: BTreeSet::new(),
             reclaim_kept: BTreeMap::new(),
+            copy_records: BTreeMap::new(),
             history: BTreeMap::new(),
             next_job: 0,
             landed: BTreeMap::new(),
@@ -2819,8 +2823,11 @@ impl Gate {
             self.archive(j);
         }
         if let Target::Copy(id) = &target {
-            // a new Studio: what the old one held is gone, so reclaim looks again
+            // a new Studio: what the old one held is gone, so reclaim looks again; its record
+            // attributes are what reclaim's world check tells a land's write by (a copy's world
+            // job answers carry none)
             self.reclaim_kept.remove(id);
+            self.copy_records.insert(id.clone(), record_attrs(b.gate_attrs.clone()));
         }
         let held = match (&target, &self.studios) {
             (Target::Copy(id), Some(st)) => st.copy_began(id),
@@ -4623,7 +4630,10 @@ impl GateReclaim {
                         return Err(format!("its plugin's read failed: {}", j.error.unwrap_or_default()));
                     }
                     let mut w = j.world.take().ok_or("the read came back without its world part")?;
-                    let attrs = record_attrs(w.check.take().filter(|a| !a.is_null()));
+                    let attrs = match w.check.take().filter(|a| !a.is_null()) {
+                        Some(a) => record_attrs(Some(a)),
+                        None => g.copy_records.get(id).cloned().unwrap_or_default(),
+                    };
                     return Ok((j.results, std::mem::take(&mut w.incoming), attrs));
                 }
                 if Instant::now() >= until {
@@ -4656,6 +4666,11 @@ impl Gate {
         }
         if let Some(j) = self.jobs.get(target) {
             return Err(format!("job {} is still in its slot", j.id));
+        }
+        // gate reads nothing from a copy that plays (the outbox would give the read up): a stale
+        // play in a world place is kept, never stopped unread
+        if let Some(why) = target.copy().and_then(|id| self.studios.as_ref()?.in_use(id)) {
+            return Err(format!("it is playing ({why}), and gate reads nothing from a copy while it plays"));
         }
         self.next_job += 1;
         let work = WorldWork {

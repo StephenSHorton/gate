@@ -647,6 +647,33 @@ fn a_reclaim_takes_an_idle_copy_whose_job_holds_a_helper() {
     assert_eq!(waiter.join().unwrap().0, 200);
 }
 
+/// The Gate half of a reclaim round whose world check takes longer than a log look holds.
+struct SlowCheck;
+
+impl gate::studios::ReclaimGate for SlowCheck {
+    fn claim(&self, candidates: &[String], pick: &mut dyn FnMut(&[String]) -> Vec<String>) -> Vec<String> {
+        pick(candidates)
+    }
+    fn release(&self, _: &[String], _: &[String]) {}
+    fn world_check(&self, _: &str, _: std::time::Duration) -> gate::studios::WorldCheck {
+        std::thread::sleep(Duration::from_millis(1500));
+        gate::studios::WorldCheck::Clean
+    }
+}
+
+/// A world check slower than a log look holds (a settled read per unit) still ends in a reclaim:
+/// the round looks at the claimed copies' logs again after it, before the mark.
+#[test]
+fn a_reclaim_whose_world_check_is_slow_looks_at_the_logs_again() {
+    let mut rig = Rig::new("reclaim-slow-check");
+    let (st, w, waiter) = reclaim_rig(&mut rig);
+    st.tick();
+    let ran = st.reclaim_round(Arc::new(SlowCheck)).map(|h| h.join().unwrap()).is_some();
+    assert!(ran, "reclaimed: {}", st.events.json_since(0));
+    assert!(w.exited_within(GONE));
+    assert_eq!(waiter.join().unwrap().0, 200);
+}
+
 /// The Gate half of a reclaim round that runs `then` once, just before it picks (a sign-in that
 /// begins after the round looked at the logs and before its stop).
 struct ThenPick(Mutex<Option<Box<dyn FnOnce() + Send>>>);
