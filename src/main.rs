@@ -4457,8 +4457,8 @@ fn old_serve_for(what: &str) -> String {
     format!("the running gate serve is older than {what}. Restart it once with this gate (its copy Studios die with that restart; later upgrades can hand them over: gate serve stop --handover)")
 }
 
-/// Whether the serve that said `hello` takes over template instances' values under
-/// `takeServiceValues` (hello's `features` has `takeValues`); an older one takes only services'.
+/// Whether the serve that said `hello` takes over template instances' values under `takeValues`
+/// (hello's `features` has `takeValues`); an older one takes only services' (`takeServiceValues`).
 fn serve_takes_values(hello: &Value) -> bool {
     hello["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "takeValues"))
 }

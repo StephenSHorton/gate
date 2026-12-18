@@ -918,6 +918,18 @@ fn pushes_and_world_jobs_into_a_playing_copy_are_refused() {
     // the first push on connect (the worktree's branch) goes in first
     wait_until("the first push", Duration::from_secs(10), || plugin.jobs.load(Ordering::SeqCst) == 1);
     play(&r, &s, true);
+    // Play keeps reporting while it runs (the plugin at least every 10 s; here faster): a report
+    // more than 3 s old makes the refusal a `retry`, which a slow CLI start must not run into
+    let beat = Arc::new(AtomicBool::new(true));
+    let heartbeat = {
+        let (base, s, beat) = (r.base.clone(), s.clone(), beat.clone());
+        std::thread::spawn(move || {
+            while beat.load(Ordering::SeqCst) {
+                let _ = post(&base, "/gate/scripts", json!({"session": s, "scripts": [], "activity": {"playing": true, "edits": 0}}));
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        })
+    };
     let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "a"}));
     assert_eq!((code, &v["playing"], &v["retry"]), (409, &json!(true), &Value::Null), "{v}");
     assert!(v["error"].as_str().unwrap().starts_with("copy a is playing (") && v["error"].as_str().unwrap().contains("start_stop_play"), "{v}");
@@ -931,6 +943,8 @@ fn pushes_and_world_jobs_into_a_playing_copy_are_refused() {
     let (code, v) = post(&r.base, "/gate/world/subtree", json!({"copy": "a", "path": "Workspace"}));
     assert_eq!(code, 409, "{v}");
     assert_eq!(plugin.jobs.load(Ordering::SeqCst), 1, "nothing more was sent");
+    beat.store(false, Ordering::SeqCst);
+    heartbeat.join().unwrap();
     // the play ends: the push goes in
     play(&r, &s, false);
     let (code, v) = post(&r.base, "/gate/push", json!({"project": pf, "copy": "a"}));

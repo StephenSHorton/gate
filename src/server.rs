@@ -4333,8 +4333,8 @@ impl Gate {
     /// in it (first: the run puts the copy in run mode, which its plugin reports as playing, and
     /// the agent must be told to wait for its run, not to stop a play), `gate copy refresh`
     /// restarts it, a reclaim stops it (all `retry`: the CLI and the first push on connect try
-    /// again), or it plays (design shared-studios.md part 5: 409 `playing`, no `retry`; the CLI
-    /// exits 2). Lock order Gate -> Studios.
+    /// again), or it plays (design shared-studios.md part 5: 409 `playing`, no `retry` unless the
+    /// last play report is over [`PLAY_SETTLE`] old; the CLI exits 2). Lock order Gate -> Studios.
     pub fn copy_closed(&self, target: &Target) -> Option<(u16, Value)> {
         let id = target.copy()?;
         if let Some(run) = self.copy_tests.get(id) {
