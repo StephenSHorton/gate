@@ -633,10 +633,12 @@ pub enum QueueVerdict {
 /// (a per-Studio size of 0: both `launchEstimateMb` and the measurement 0) there is no limit,
 /// as [`admit_ram`] admits everything then.
 fn ram_room(room: &Room) -> usize {
-    if room.per_studio_mb == 0 {
-        usize::MAX
-    } else {
+    if room.per_studio_mb > 0 {
         room.fit_ram
+    } else if admit_ram(room).is_ok() {
+        usize::MAX // a Studio priced at nothing: as many as there are, while `admit_ram` lets one in
+    } else {
+        0
     }
 }
 
@@ -2270,6 +2272,11 @@ mod tests {
         let off = room(&b, 0, &[]);
         assert!(admit_ram(&off).is_ok());
         assert_eq!(admit_queue(&b, 0, &off, &[Need::Test, Need::Test, Need::Copy]), vec![QueueVerdict::Admit; 3]);
+        // a Studio priced at nothing still needs the RAM gate keeps free, as in admit_ram
+        let short = Room { keep_free_mb: 8192, ..room(&b, 0, &[]) };
+        let short = Room { free_mb: 1024, ..short };
+        assert!(admit_ram(&short).is_err());
+        assert_eq!(admit_queue(&b, 0, &short, &[Need::Test])[0], admit_w("memory"));
     }
 
     #[test]

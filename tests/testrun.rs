@@ -527,6 +527,68 @@ fn a_run_with_wait_waits_for_memory_and_says_so() {
     assert_cleaned(&r, v["id"].as_str().unwrap());
 }
 
+/// `gate test --wait` with RAM short takes a place in serve's queue (kind `test`, with who asked),
+/// shows its place in the run, and when its CLI stops polling the run leaves the queue and ends
+/// with nothing run; its test place is removed.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn a_gate_test_waiting_for_memory_queues_and_ends_when_its_cli_stops_polling() {
+    let home = temp_home("waitgone");
+    let proj = project(&home, RUNTIME);
+    let r = start(&home, |c| {
+        c.budget.min_free_after_launch_mb = 8192;
+        c.free_ram = Arc::new(|| Ok(1024));
+        c.queue_keep = Duration::from_millis(500);
+    });
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .env("GATE_TIME_SCALE", scale().to_string())
+        .env("GATE_AGENT", "tester-7")
+        .args(["test", "--wait", "--json", "--port", &r.port.to_string()])
+        .current_dir(&proj)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    let (id, _first) = loop {
+        let list = get(&r.base, "/gate/copies");
+        assert!(t.elapsed() < Duration::from_secs(60).mul_f64(scale()), "the run never queued");
+        let q = list["queue"].as_array().cloned().unwrap_or_default();
+        if let Some(e) = q.first() {
+            assert_eq!((e["kind"].as_str(), e["waitingFor"].as_str(), e["requester"]["label"].as_str()), (Some("test"), Some("memory"), Some("tester-7")), "{list}");
+            let id = e["id"].as_str().unwrap().to_string();
+            break (id.clone(), get(&r.base, &format!("/gate/test?id={id}")));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    let t = Instant::now();
+    let run = loop {
+        let v = get(&r.base, &format!("/gate/test?id={id}"));
+        if v["queue"]["position"].as_u64() == Some(1) {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(30).mul_f64(scale()), "the run never showed its place: {v}");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert_eq!(run["state"], "waiting", "{run}");
+    // the CLI goes away: nobody polls the run any more
+    let _ = child.kill();
+    let _ = child.wait();
+    std::thread::sleep(Duration::from_millis(500) + Duration::from_secs(3));
+    let list = get(&r.base, "/gate/copies");
+    assert!(list["queue"].as_array().unwrap().is_empty(), "{list}");
+    let v = get(&r.base, &format!("/gate/test?id={id}"));
+    assert_eq!(v["state"], "done", "{v}");
+    assert!(v["error"].as_str().unwrap_or("").contains("stopped asking"), "{v}");
+    let t = Instant::now();
+    while Copies::new(&r.home.join(".gate")).dir(&id).exists() && t.elapsed() < Duration::from_secs(30).mul_f64(scale()) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_cleaned(&r, &id);
+}
+
 /// Test Studios take no copy slot: with every slot taken (here maxStudios 0) a run still goes,
 /// and the budget counts it apart from copies while it runs.
 #[test]
