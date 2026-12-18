@@ -266,6 +266,16 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     let (code, v) = serve.gate(&["studio", "up", "c", "--wait", "--wait-secs", "2"]);
     assert_eq!(code, 1, "{v}");
     assert!(t.elapsed() >= Duration::from_secs(2));
+    // its place in line lapses a moment after the CLI gave up; until then a start without --wait is refused
+    let lapsed = Instant::now() + Duration::from_secs(15).mul_f64(scale());
+    loop {
+        let (_, v) = serve.gate(&["copy", "list"]);
+        if v["queue"].as_array().unwrap_or_else(|| panic!("no queue in {v}")).is_empty() {
+            break;
+        }
+        assert!(Instant::now() < lapsed, "a place nobody waits on stayed in line: {v}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let (code, v) = serve.gate(&["studio", "up", "nope"]);
     assert_eq!(code, 1);
     assert!(v["error"].as_str().unwrap().contains("no copy nope"), "{v}");

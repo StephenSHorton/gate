@@ -28,13 +28,15 @@ gate 1.10.0: agents share a PC's hidden Studios through a queue, built units can
 - A place that declares builds reads every unit as never built until they are pulled or stamped. Plan a `gate world stamp` (with the person's yes) or a rebuild before the next land, and commit and merge the stamps or rebuilt records to main: the land reads main's tip.
 
 - On a Mac, reclaim has no sign-in guard (serve reads no Studio log there), as with the low-RAM stops. Set `reclaimLingerSecs` to 0 there if a copy Studio may be signing in when someone waits. r-engine runs at normal priority there, with no CPU limit on its workers.
+- When a `--wait` gives up, its place in line lapses about 2 seconds later. A `gate studio up` without `--wait` in that moment is refused with a message to wait or try again.
+- Landing a character or other model that wears an accessory can report `changedDuringLand` (exit 2) and blame a person's edit, when Studio attached the accessory itself (it moves the Handle and adds an `AccessoryRigidConstraint`). The unit did land and is recorded, and the next land merges the difference.
 - The queue doesn't see `gate test --tier engine` workers' RAM. During an engine batch a queued Studio start can wait for memory, and reclaim can stop an idle copy for it.
 
 **Not tested**
-- The queue, idle reclaim, the play guard, `gate touch` and the hook, and the world check before a reclaim: tested with a stand-in Studio only, not in real Studios.
-- Built units, `gate world stamp` and the land check: tested with fakes only.
-- `--take-values` and terrain water values against a real shared place, and how the per-byte colour compare reads in real Studio.
+- Idle reclaim stopping a copy, the play guard, `gate touch` and the hook, and the world check before a reclaim: tested with a stand-in Studio only, not in real Studios. The queue has run live on Windows with several agents.
+- Built units ran live on one project: `gate world stamp` wrote 101 records, `gate world stale` then found a unit whose input had really changed, and a land refused units with no record. Otherwise tested with fakes.
+- `--take-values` landed in one real shared place (it took Atmosphere, Bloom, Sky and SunRays and nothing else). Landing changed terrain water values there was not run.
 - `gate test --tier engine` ran live on Windows against r-engine 0.32.0 set through `GATE_RENGINE`. `gate engine install`'s real download, the Mac and Linux r-engine zips, `--then-studio` against a real Studio, and the engine tier on a Mac were not run.
-- The Mac builds: <fill in after the Mac build>.
+- On a Mac: both zips build, a hidden copy connected on Studio 0.750.0.7502041 and took two pushes, and the Mac Studio, plugin and engine-tier tests passed (the engine tier against a fake r-engine). The Intel build was built but not run.
 
-**Checks:** <fill in: test-all.sh run, clippy and luau-compile results, live Studio checks>.
+**Checks:** every test file passed on Windows, with the viewer's tests and clippy. The engine, test-run and skill tests and clippy ran again after the last code merge. On a Mac: `plugin_luau`, `mac_studios`, `studios` and `engine_tier`..
