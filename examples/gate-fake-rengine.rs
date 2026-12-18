@@ -11,8 +11,9 @@
 //! - What a job answers comes from `$GATE_FAKE_RENGINE_PLAN`, a JSON map from the Jest file a
 //!   job's `Pattern` names (`TS/a.spec`) to `{"kind": ..., "tests": [[name, status, message]]}`.
 //!   Kinds: `pass` (default), `fail`, `blocked`, `hiddenUnemulated`, `code` (with `"code": n`),
-//!   `noResult`, `suites2`, `jestError`, `hang` (sleeps until killed). The result line carries
-//!   the job's own nonce from `--context`, as gate's runner prints it.
+//!   `noResult`, `suites2`, `jestError`, `loadError` (the suite failed to load, no tests), `hang`
+//!   (sleeps until killed). `"frames": n` sets `summary.frames` (default 5, as most real jobs). The
+//!   result line carries the job's own nonce from `--context`, as gate's runner prints it.
 
 use serde_json::{json, Value};
 use std::io::Read;
@@ -98,7 +99,8 @@ fn answer(job: &Value, plan: &Value) -> Value {
             _ => vec![("it works".into(), "passed".into(), String::new())],
         },
     };
-    let summary = |output: Vec<Value>, status: &str| json!({"status": status, "output": output, "errors": 0});
+    let frames = p["frames"].as_u64().unwrap_or(5);
+    let summary = |output: Vec<Value>, status: &str| json!({"status": status, "output": output, "errors": 0, "frames": frames, "fps": 60.0});
     let result = |suites: u64| {
         let failed = tests.iter().filter(|t| t.1 == "failed").count();
         json!({
@@ -120,6 +122,11 @@ fn answer(job: &Value, plan: &Value) -> Value {
         }
         "noResult" => json!({"id": id, "code": 0, "wallSeconds": 0.1, "summary": summary(vec![json!({"kind": "print", "message": "waiting"})], "yielded")}),
         "jestError" => json!({"id": id, "code": 0, "wallSeconds": 0.1, "summary": summary(vec![line(&json!({"error": "no Jest at that path"})), done], "ok")}),
+        "loadError" => {
+            let r = json!({"numPassed": 0, "numFailed": 0, "numPending": 0, "numTodo": 0, "numTotal": 0, "numSuites": 1, "numFailedSuites": 1, "tests": [],
+                "suites": [{"file": file, "error": "ReplicatedStorage.x:3: attempt to index nil with 'Foo'"}]});
+            json!({"id": id, "code": 0, "wallSeconds": 0.1, "summary": summary(vec![line(&r), done], "ok")})
+        }
         "suites2" => json!({"id": id, "code": 0, "wallSeconds": 0.1, "summary": summary(vec![line(&result(2)), done], "ok")}),
         "blocked" => {
             let mut s = summary(vec![json!({"kind": "missing", "message": "BasePart.UnionAsync is not emulated"}), line(&result(1)), done], "ok");

@@ -152,11 +152,26 @@ fn engine_failures_exit_2_with_tier_on_each_test() {
     let home = temp_home("fail");
     let proj = project(&home, &[("server/a", SPEC), ("server/b", SPEC)], Value::Null);
     let r = cli(&home, &proj, json!({"TS/b.spec": {"kind": "fail"}}), &json_engine(&[]), &[]);
+    // an r-engine failure is never final: routed, and with no Studio verdict it still counts,
+    // marked unconfirmed, so the inner loop is never told all green
     assert_eq!((r.code, r.v["exitCode"].as_i64()), (2, Some(2)), "{}", r.v);
     assert_eq!((r.v["numFailed"].as_u64(), r.v["numPassed"].as_u64()), (Some(1), Some(2)));
     assert!(r.v["tests"].as_array().unwrap().iter().all(|t| t["tier"] == "engine"), "{}", r.v);
-    assert_eq!(r.v["failures"][0], json!({"file": "TS/b.spec", "test": "it fails", "message": "Expected: 1\nReceived: 2", "tier": "engine"}));
-    assert_eq!(file(&r.v, "TS/b.spec")["tier"], "engine");
+    assert_eq!(r.v["failures"][0], json!({"file": "TS/b.spec", "test": "it fails", "message": "Expected: 1\nReceived: 2", "tier": "engine", "unconfirmed": true}));
+    let b = file(&r.v, "TS/b.spec");
+    assert_eq!((b["tier"].as_str(), b["unconfirmed"].as_bool(), b["studio"].as_str()), (Some("engine"), Some(true), Some("notRun")), "{}", r.v);
+    assert_eq!(reasons(b), vec!["engineFail"]);
+    assert_eq!((r.v["unconfirmed"].clone(), r.v["numUnconfirmedFailed"].as_u64(), r.v["complete"].as_bool()), (json!(["TS/b.spec"]), Some(1), Some(false)));
+    assert!(file(&r.v, "TS/a.spec")["unconfirmed"].is_null());
+    // the text says so and how to confirm
+    let r = cli(&home, &proj, json!({"TS/b.spec": {"kind": "fail"}}), &["--tier", "engine"], &[]);
+    let text = r.v["text"].as_str().unwrap();
+    assert_eq!(r.code, 2, "{text}");
+    assert!(text.contains("[engine, unconfirmed] FAIL  TS/b.spec  it fails") && text.contains("UNCONFIRMED: 1 failures in 1 files") && text.contains("--then-studio"), "{text}");
+    // one spec file that fails to load in r-engine: exit 2 with the message, not "no test ran"
+    let r = cli(&home, &proj, json!({"TS/b.spec": {"kind": "loadError"}}), &json_engine(&["TS/b"]), &[]);
+    assert_eq!((r.code, r.v["error"].is_null()), (2, true), "{}", r.v);
+    assert_eq!((r.v["suiteErrors"][0]["unconfirmed"].as_bool(), r.v["unconfirmed"].clone()), (Some(true), json!(["TS/b.spec"])), "{}", r.v);
 }
 
 #[test]
@@ -532,30 +547,161 @@ fn mini_serve(answer: impl Fn(&str, &str) -> (u16, Value) + Send + 'static) -> (
 }
 
 #[test]
-fn client_and_shared_roots_are_routed_until_the_project_trusts_them() {
-    let home = temp_home("unmeasured");
+fn every_root_reaches_r_engine_and_an_old_trust_roots_only_warns() {
+    let home = temp_home("roots");
     let proj = project(&home, &[("server/a", SPEC), ("shared/c", SPEC), ("server/e", SPEC)], Value::Null);
     // e registers no test in r-engine
     let plan = json!({"TS/e.spec": {"tests": []}});
     let r = cli(&home, &proj, plan.clone(), &json_engine(&[]), &[]);
-    assert_eq!((r.code, r.v["complete"].as_bool(), r.v["numTotal"].as_u64()), (0, Some(false), Some(1)), "{}", r.v);
+    assert_eq!((r.code, r.v["complete"].as_bool(), r.v["numTotal"].as_u64()), (0, Some(false), Some(2)), "{}", r.v);
     let c = file(&r.v, "common/c.spec");
-    assert_eq!((reasons(c), c["engine"].is_null()), (vec!["unmeasuredRoot".to_string()], true), "{}", r.v);
-    assert!(c["routed"]["detail"].as_str().unwrap().contains("trustRoots"));
+    assert_eq!((c["tier"].as_str(), c["routed"].is_null()), (Some("engine"), true), "{}", r.v);
     assert_eq!(reasons(file(&r.v, "TS/e.spec")), vec!["noTests"]);
-    assert_eq!(r.batch.unwrap()["jobs"].as_array().unwrap().len(), 2, "the unmeasured root never reaches r-engine");
+    assert_eq!(r.batch.unwrap()["jobs"].as_array().unwrap().len(), 3, "every root reaches r-engine");
     // --strict: routed files not run are exit 1
     let r = cli(&home, &proj, plan.clone(), &json_engine(&["--strict"]), &[]);
     assert_eq!(r.code, 1, "{}", r.v);
-    assert!(r.v["error"].as_str().unwrap().contains("--strict: 2 routed"), "{}", r.v);
+    assert!(r.v["error"].as_str().unwrap().contains("--strict: 1 routed"), "{}", r.v);
     // -t: no test in a file is expected, not routed
     let r = cli(&home, &proj, plan, &json_engine(&["-t", "works"]), &[]);
     assert!(file(&r.v, "TS/e.spec")["routed"].is_null(), "{}", r.v);
-    // the project trusts ReplicatedStorage roots
+    // an older config that trusted roots one by one still runs, with a warning
     let proj = project(&temp_home("trusted"), &[("server/a", SPEC), ("shared/c", SPEC)], json!({"test": {"engine": {"trustRoots": ["ReplicatedStorage/*"]}}}));
     let r = cli(&home, &proj, json!({}), &json_engine(&["--strict"]), &[]);
     assert_eq!((r.code, r.v["complete"].as_bool()), (0, Some(true)), "{}", r.v);
-    assert_eq!(file(&r.v, "common/c.spec")["tier"], "engine");
+    assert!(r.v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("trustRootsIgnored:")), "{}", r.v);
+}
+
+#[test]
+fn a_file_past_the_frames_threshold_is_routed_even_when_it_passed() {
+    let home = temp_home("frames");
+    let proj = project(&home, &[("server/a", SPEC), ("server/b", SPEC), ("shared/c", SPEC)], Value::Null);
+    let plan = json!({"TS/a.spec": {"frames": 61}, "TS/b.spec": {"frames": 60}, "common/c.spec": {"frames": 400}});
+    let r = cli(&home, &proj, plan.clone(), &json_engine(&[]), &[]);
+    assert_eq!((r.code, r.v["complete"].as_bool(), r.v["numTotal"].as_u64()), (0, Some(false), Some(1)), "{}", r.v);
+    let a = file(&r.v, "TS/a.spec");
+    assert_eq!((reasons(a), a["engine"]["frames"].as_u64(), a["tier"].as_str()), (vec!["virtualTime".to_string()], Some(61), Some("none")), "{}", r.v);
+    assert_eq!(file(&r.v, "TS/b.spec")["tier"], "engine");
+    assert_eq!(reasons(file(&r.v, "common/c.spec")), vec!["virtualTime"]);
+    // the project moves the threshold, or turns it off
+    let proj = project(&temp_home("frames2"), &[("server/a", SPEC), ("server/b", SPEC), ("shared/c", SPEC)], json!({"test": {"engine": {"maxFrames": 100}}}));
+    let r = cli(&home, &proj, plan.clone(), &json_engine(&[]), &[]);
+    assert_eq!((file(&r.v, "TS/a.spec")["tier"].as_str(), reasons(file(&r.v, "common/c.spec"))), (Some("engine"), vec!["virtualTime".to_string()]), "{}", r.v);
+    let proj = project(&temp_home("frames3"), &[("server/a", SPEC), ("server/b", SPEC), ("shared/c", SPEC)], json!({"test": {"engine": {"maxFrames": false}}}));
+    let r = cli(&home, &proj, plan, &json_engine(&["--strict"]), &[]);
+    assert_eq!((r.code, r.v["complete"].as_bool(), r.v["numTotal"].as_u64()), (0, Some(true), Some(3)), "{}", r.v);
+    // a bad value is exit 1
+    let proj = project(&temp_home("frames4"), &[("server/a", SPEC)], json!({"test": {"engine": {"maxFrames": 0}}}));
+    let r = cli(&home, &proj, json!({}), &json_engine(&[]), &[]);
+    assert_eq!(r.code, 1, "{}", r.v);
+    assert!(r.v["error"].as_str().unwrap().contains("maxFrames"), "{}", r.v);
+}
+
+/// A stand-in serve for Studio follow-ups: each `POST /gate/test` gets the next id
+/// (`test-1`, ...) and its body is kept; `GET /gate/test?id=test-N` answers `runs[N-1]` as a done
+/// run. Stops when the flag is set; gives back the bodies.
+fn studio_serve(runs: Vec<Value>) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<Vec<Value>>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    let h = std::thread::spawn(move || {
+        let mut bodies: Vec<Value> = vec![];
+        while !s2.load(Ordering::SeqCst) {
+            let Ok(Some(mut req)) = server.recv_timeout(Duration::from_millis(100)) else { continue };
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(req.as_reader(), &mut text);
+            let url = req.url().to_string();
+            let (code, body) = match (req.method().as_str(), url.as_str()) {
+                ("GET", "/gate/status") => (200, json!({})),
+                ("POST", "/gate/test") => {
+                    bodies.push(serde_json::from_str(&text).unwrap_or(Value::Null));
+                    (200, json!({"id": format!("test-{}", bodies.len()), "studioName": format!("gate-test-{}.rbxl", bodies.len())}))
+                }
+                ("GET", u) if u.starts_with("/gate/test?id=test-") => {
+                    let n: usize = u["/gate/test?id=test-".len()..].parse().unwrap();
+                    match runs.get(n - 1) {
+                        Some(r) => {
+                            let mut v = r.clone();
+                            v["state"] = json!("done");
+                            v["id"] = json!(format!("test-{n}"));
+                            (200, v)
+                        }
+                        None => (404, json!({"error": "no such run"})),
+                    }
+                }
+                _ => (404, json!({"error": "no"})),
+            };
+            let _ = req.respond(tiny_http::Response::from_string(body.to_string()).with_status_code(code));
+        }
+        bodies
+    });
+    (port, stop, h)
+}
+
+/// A Studio run's value: `tests` as (file, name, status), plus `suiteErrors` as (file, message).
+fn studio_value(tests: &[(&str, &str, &str)], suite_errors: &[(&str, &str)]) -> Value {
+    let by = |s: &str| tests.iter().filter(|t| t.2 == s).count();
+    let failed_files: std::collections::BTreeSet<&str> = tests.iter().filter(|t| t.2 == "failed").map(|t| t.0).chain(suite_errors.iter().map(|e| e.0)).collect();
+    let files: std::collections::BTreeSet<&str> = tests.iter().map(|t| t.0).chain(suite_errors.iter().map(|e| e.0)).collect();
+    json!({
+        "numPassed": by("passed"), "numFailed": by("failed"), "numSkipped": 0, "numTotal": tests.len(), "numSuites": files.len(), "numFailedSuites": failed_files.len(),
+        "tests": tests.iter().map(|(f, n, s)| json!({"file": f, "name": n, "status": s, "failureMessages": if *s == "failed" { vec!["Expected: 1"] } else { vec![] }})).collect::<Vec<_>>(),
+        "failures": tests.iter().filter(|t| t.2 == "failed").map(|(f, n, _)| json!({"file": f, "test": n, "message": "Expected: 1"})).collect::<Vec<_>>(),
+        "suiteErrors": suite_errors.iter().map(|(f, m)| json!({"file": f, "message": m})).collect::<Vec<_>>(),
+        "error": null,
+    })
+}
+
+#[test]
+fn an_engine_fail_goes_to_studio_and_studios_verdict_decides() {
+    let home = temp_home("confirm");
+    let proj = project(&home, &[("server/a", SPEC), ("shared/b", SPEC)], Value::Null);
+    let plan = json!({"common/b.spec": {"kind": "fail"}});
+    for (status, code) in [("passed", 0), ("failed", 2)] {
+        let (port, stop, h) = studio_serve(vec![studio_value(&[("common/b.spec", "it fails", status), ("common/b.spec", "it passes", "passed")], &[])]);
+        let r = cli(&home, &proj, plan.clone(), &json_engine(&["--then-studio", "--port", &port.to_string()]), &[]);
+        stop.store(true, Ordering::SeqCst);
+        let bodies = h.join().unwrap();
+        assert_eq!(r.code, code, "{status}: {} {}", r.v, r.stderr);
+        // only the file r-engine failed went to Studio
+        assert_eq!((bodies.len(), bodies[0]["roots"].clone(), bodies[0]["testPathPattern"].clone()), (1, json!(["ReplicatedStorage/common"]), json!([r"(^|/)common/b\.spec$"])), "{bodies:?}");
+        let b = file(&r.v, "common/b.spec");
+        assert_eq!((b["tier"].as_str(), b["studio"].as_str(), b["unconfirmed"].is_null()), (Some("studio"), Some(status), true), "{}", r.v);
+        assert_eq!((r.v["unconfirmed"].clone(), r.v["complete"].as_bool(), r.v["numTotal"].as_u64()), (json!([]), Some(true), Some(3)), "{}", r.v);
+        assert!(r.v["tests"].as_array().unwrap().iter().filter(|t| t["file"] == "common/b.spec").all(|t| t["tier"] == "studio"), "{}", r.v);
+    }
+}
+
+#[test]
+fn a_blink_load_error_in_studio_runs_that_file_again_alone() {
+    let home = temp_home("blink");
+    let proj = project(&home, &[("server/a", SPEC), ("server/b", SPEC), ("server/c", SPEC)], Value::Null);
+    // r-engine fails b and c, so both go to Studio in one run
+    let plan = json!({"TS/b.spec": {"kind": "fail"}, "TS/c.spec": {"kind": "fail"}});
+    let clash = "ReplicatedStorage.rbxts_include.node_modules.@rbxts-js.JestRuntime:1184: ServerScriptService.TS.net:9: [Blink]: An instance of blink is already running with the remote scope \"BASE\"";
+    let group = studio_value(&[("TS/c.spec", "it fails", "passed")], &[("TS/b.spec", clash)]);
+    let alone = studio_value(&[("TS/b.spec", "it fails", "passed"), ("TS/b.spec", "it passes", "passed")], &[]);
+    let (port, stop, h) = studio_serve(vec![group, alone]);
+    let r = cli(&home, &proj, plan, &json_engine(&["--then-studio", "--port", &port.to_string()]), &[]);
+    stop.store(true, Ordering::SeqCst);
+    let bodies = h.join().unwrap();
+    assert_eq!(r.code, 0, "{} {}", r.v, r.stderr);
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert_eq!(bodies[0]["testPathPattern"], json!([r"(^|/)TS/b\.spec$", r"(^|/)TS/c\.spec$"]));
+    // the second run is b alone
+    assert_eq!((bodies[1]["roots"].clone(), bodies[1]["testPathPattern"].clone()), (json!(["ServerScriptService/TS"]), json!([r"(^|/)TS/b\.spec$"])), "{bodies:?}");
+    assert_eq!(file(&r.v, "TS/b.spec")["studio"], "passed", "{}", r.v);
+    assert_eq!(file(&r.v, "TS/c.spec")["studio"], "passed");
+    assert_eq!((r.v["numTotal"].as_u64(), r.v["numFailedSuites"].as_u64(), r.v["suiteErrors"].as_array().unwrap().len()), (Some(4), Some(0), 0), "{}", r.v);
+    assert_eq!(r.v["studio"]["rerunAlone"], json!([{"file": "TS/b.spec", "id": "test-2"}]), "{}", r.v);
+    // an ordinary load error is Studio's verdict: no second run
+    let group = studio_value(&[("TS/c.spec", "it fails", "passed")], &[("TS/b.spec", "attempt to index nil with 'x'")]);
+    let (port, stop, h) = studio_serve(vec![group]);
+    let r = cli(&home, &proj, json!({"TS/b.spec": {"kind": "fail"}, "TS/c.spec": {"kind": "fail"}}), &json_engine(&["--then-studio", "--port", &port.to_string()]), &[]);
+    stop.store(true, Ordering::SeqCst);
+    assert_eq!(h.join().unwrap().len(), 1);
+    assert_eq!((r.code, file(&r.v, "TS/b.spec")["studio"].as_str()), (2, Some("failed")), "{}", r.v);
 }
 
 #[test]

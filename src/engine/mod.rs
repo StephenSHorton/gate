@@ -152,18 +152,39 @@ pub fn check_version(path: &Path, out: &str) -> Result<(String, Option<String>),
 /// `"gate": {"test": {...}}` in the project file `gate test` loads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TestConfig {
-    /// Globs of spec files r-engine isn't trusted for (Jest path or instance path).
+    /// Globs of spec files r-engine isn't trusted for (Jest path or instance path). A whole root
+    /// stays on Studio with an instance-path glob (`ReplicatedStorage/common/**`).
     pub studio_only: Vec<String>,
     pub workers: Option<u32>,
     pub file_timeout_secs: Option<u64>,
-    /// Globs of test roots (instance paths, `ReplicatedStorage/common`) r-engine is trusted for
-    /// besides [`TRUSTED_ROOTS`]: parity outside ServerScriptService is unmeasured.
+    /// `gate.test.engine.trustRoots`, still read so older configs parse; it does nothing now that
+    /// every root is trusted (whole-suite parity), and a run warns that it is set.
     pub trust_roots: Vec<String>,
+    /// `gate.test.engine.maxFrames`: None = [`MAX_FRAMES`]; Some(None) = `false`, never route by
+    /// frames; Some(Some(n)) = route files whose r-engine job ran more than n frames.
+    pub max_frames: Option<Option<u64>>,
 }
 
-/// The test roots r-engine is trusted for by default: parity with Studio was measured only on
-/// ServerScriptService roots (spike parity.md rule 4). Others route as `unmeasuredRoot`.
-pub const TRUSTED_ROOTS: [&str; 2] = ["ServerScriptService", "ServerScriptService/**"];
+impl TestConfig {
+    /// The frames threshold in force (None: off).
+    pub fn frames_threshold(&self) -> Option<u64> {
+        self.max_frames.unwrap_or(Some(MAX_FRAMES))
+    }
+}
+
+/// Frames (at r-engine's 60 fps) past which a file's r-engine verdict isn't trusted: parity
+/// (whole suite) found `summary.frames > 60` catches every physics and movement, virtual-time and
+/// terrain spec it measured. Fitted on that sample; a missed one still fails over to Studio when
+/// it fails in r-engine.
+pub const MAX_FRAMES: u64 = 60;
+
+/// A Studio suite error that comes from many spec files sharing one DataModel, not from the spec:
+/// such a file is run again alone (lowercase, matched against the lowercased message). Blink
+/// refuses a second instance of a remote scope (parity: 7 files, all 64 tests pass alone).
+pub const SHARED_DATAMODEL_ERRORS: [&str; 1] = ["instance of blink is already running"];
+
+/// At most this many files of one follow-up are run again alone (each is one more Studio run).
+pub const ALONE_CAP: usize = 10;
 
 /// Reads `gate.test` from the project file's JSON. Absent: the defaults.
 pub fn test_config(project: &Value, label: &str) -> Result<TestConfig, String> {
@@ -194,6 +215,12 @@ pub fn test_config(project: &Value, label: &str) -> Result<TestConfig, String> {
                 cfg.trust_roots.push(g.to_string());
             }
         }
+        if let Some(m) = e.get("maxFrames").filter(|m| !m.is_null()) {
+            cfg.max_frames = Some(match m {
+                Value::Bool(false) => None,
+                _ => Some(m.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("{label}: gate.test.engine.maxFrames must be a whole number of frames, at least 1, or false (never route by frames)"))?),
+            });
+        }
     }
     Ok(cfg)
 }
@@ -216,7 +243,7 @@ pub fn studio_only_tag(source: &str) -> Option<String> {
 /// Why a file never reaches r-engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreRoute {
-    /// `studioOnly`, `tagged` or `unmeasuredRoot`.
+    /// `studioOnly` or `tagged`.
     pub reason: &'static str,
     /// The glob, or the tag's text.
     pub detail: String,
@@ -232,20 +259,13 @@ fn glob(g: &str, what: &str) -> Result<globset::GlobMatcher, String> {
 }
 
 /// The files routed before running: a `studioOnly` glob matches their Jest path or instance
-/// path, their compiled source carries the tag, or their root is neither a ServerScriptService
-/// root ([`TRUSTED_ROOTS`]) nor matched by a `trust_roots` glob (`unmeasuredRoot`). Also the
-/// `studioOnly` globs no spec matched (warnings). Err for a glob that can't be read.
-pub fn pre_route(specs: &[Spec], globs: &[String], trust_roots: &[String]) -> Result<(Vec<Option<PreRoute>>, Vec<String>), String> {
+/// path, or their compiled source carries the tag. Every root is trusted otherwise (whole-suite
+/// parity). Also the `studioOnly` globs no spec matched (warnings). Err for a glob that can't be
+/// read.
+pub fn pre_route(specs: &[Spec], globs: &[String]) -> Result<(Vec<Option<PreRoute>>, Vec<String>), String> {
     let mut compiled = vec![];
     for g in globs {
         compiled.push((g, glob(g, "gate.test.studioOnly")?));
-    }
-    let mut trusted = vec![];
-    for g in TRUSTED_ROOTS {
-        trusted.push(glob(g, "gate's trusted root")?);
-    }
-    for g in trust_roots {
-        trusted.push(glob(g, "gate.test.engine.trustRoots")?);
     }
     let mut used = vec![false; compiled.len()];
     let mut out = vec![];
@@ -262,18 +282,15 @@ pub fn pre_route(specs: &[Spec], globs: &[String], trust_roots: &[String]) -> Re
                 route = Some(PreRoute { reason: "tagged", detail: if t.is_empty() { "gate-test: studio-only".into() } else { t.clone() } });
             }
         }
-        if route.is_none() && !trusted.iter().any(|m| m.is_match(&s.root)) {
-            route = Some(PreRoute {
-                reason: "unmeasuredRoot",
-                detail: format!("{}: r-engine's parity with Studio is measured only on ServerScriptService roots (list the root in gate.test.engine.trustRoots to trust it)", s.root),
-            });
-        }
         out.push(route);
     }
     // only judged against every spec: a run of some paths would call every glob unmatched
     let unmatched = compiled.iter().zip(&used).filter(|(_, u)| !**u).map(|((g, _), _)| (*g).clone()).collect();
     Ok((out, unmatched))
 }
+
+/// The warning for a config that still sets `trustRoots`.
+pub const TRUST_ROOTS_IGNORED: &str = "trustRootsIgnored: gate.test.engine.trustRoots does nothing now: every root is trusted (whole-suite parity). Drop it; to keep a root on Studio, list it in gate.test.studioOnly as an instance path glob (ReplicatedStorage/common/**)";
 
 // ---------------------------------------------------------------------------------------------
 // Workers
@@ -398,8 +415,9 @@ pub fn backstop_secs(jobs: usize, workers: u32, file_timeout_secs: u64) -> u64 {
 /// One file's engine outcome.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
-    /// Why its results aren't trusted (`blocked`, `unemulated`, `engineError`, `noResult`,
-    /// `suiteMismatch`, `noTests`); empty: trusted.
+    /// Why its results aren't trusted (`engineFail`, `blocked`, `unemulated`, `virtualTime`,
+    /// `engineError`, `noResult`, `suiteMismatch`, `noTests`); empty: trusted. An r-engine
+    /// non-pass is never final: Studio decides.
     pub reasons: Vec<&'static str>,
     /// What the reasons found, for people.
     pub detail: Vec<String>,
@@ -434,8 +452,9 @@ fn blocked_members(msg: &str) -> Vec<String> {
 }
 
 /// Reads one batch job (`{id, code, wallSeconds, summary | error}`) into the file's outcome.
-/// `name_given`: `-t` was given, so a file with no test selected is expected.
-pub fn read_job(job: &Value, nonce: &str, name_given: bool) -> Outcome {
+/// `name_given`: `-t` was given, so a file with no test selected is expected. `max_frames`: a job
+/// whose `summary.frames` is past it is routed `virtualTime` (None: never).
+pub fn read_job(job: &Value, nonce: &str, name_given: bool, max_frames: Option<u64>) -> Outcome {
     let code = job["code"].as_i64();
     let summary = &job["summary"];
     let mut o = Outcome::default();
@@ -444,6 +463,10 @@ pub fn read_job(job: &Value, nonce: &str, name_given: bool) -> Outcome {
     });
     if let Some(u) = summary["unemulated"].as_array().filter(|u| !u.is_empty()) {
         engine["unemulated"] = json!(u);
+    }
+    let frames = summary["frames"].as_u64();
+    if let Some(f) = frames {
+        engine["frames"] = json!(f);
     }
     // 1. the job itself failed
     if code != Some(0) || summary.is_null() {
@@ -516,8 +539,13 @@ pub fn read_job(job: &Value, nonce: &str, name_given: bool) -> Outcome {
         }
         tests.push(json!({"name": t["name"], "status": t["status"], "blocked": blocked, "failureMessages": msgs.iter().map(|m| crate::testrun::strip_ansi(m)).collect::<Vec<_>>()}));
     }
+    let mut load_errors = 0u64;
     for s in result["suites"].as_array().into_iter().flatten() {
-        for m in s["error"].as_str().map(blocked_members).unwrap_or_default() {
+        let found = s["error"].as_str().filter(|e| !e.is_empty()).map(blocked_members);
+        if found.as_ref().is_some_and(Vec::is_empty) {
+            load_errors += 1;
+        }
+        for m in found.unwrap_or_default() {
             if !members.contains(&m) {
                 members.push(m);
             }
@@ -527,6 +555,19 @@ pub fn read_job(job: &Value, nonce: &str, name_given: bool) -> Outcome {
     engine["failed"] = json!(n("numFailed").saturating_sub(blocked_tests));
     engine["blocked"] = json!(blocked_tests);
     engine["skipped"] = json!(n("numPending") + n("numTodo"));
+    // r-engine saw a real failure (not a Blocked one): never final, Studio decides
+    let plain_failed = n("numFailed").saturating_sub(blocked_tests);
+    if plain_failed > 0 || load_errors > 0 {
+        o.reasons.push("engineFail");
+        let mut what = vec![];
+        if plain_failed > 0 {
+            what.push(format!("{plain_failed} failed"));
+        }
+        if load_errors > 0 {
+            what.push("the file failed to load".to_string());
+        }
+        o.detail.push(format!("r-engine: {} (unconfirmed: most r-engine failures pass in Studio; Studio's verdict decides)", what.join(", ")));
+    }
     // 4. one suite per job
     if n("numSuites") != 1 {
         o.reasons.push("suiteMismatch");
@@ -548,6 +589,13 @@ pub fn read_job(job: &Value, nonce: &str, name_given: bool) -> Outcome {
         let names: Vec<&str> = u.iter().filter_map(|x| x["member"].as_str()).filter(|m| !members.iter().any(|b| b == m)).collect();
         if !names.is_empty() {
             o.detail.push(format!("used unemulated {}", names.join(", ")));
+        }
+    }
+    // 7. it ran past the frames threshold: waits, physics and movement aren't trusted
+    if let (Some(f), Some(max)) = (frames, max_frames) {
+        if f > max {
+            o.reasons.push("virtualTime");
+            o.detail.push(format!("ran {f} frames of virtual time, over gate.test.engine.maxFrames {max}: waits, physics and movement aren't trusted in r-engine"));
         }
     }
     if !o.reasons.is_empty() {
@@ -656,6 +704,8 @@ pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Out
     let mut files = vec![];
     let mut routed = vec![];
     let mut not_run = 0usize;
+    let mut unconfirmed = vec![];
+    let mut unconfirmed_failed = 0u64;
     let mut ran_engine = 0usize;
     let mut jest_errors: Vec<&str> = vec![];
     for (i, s) in specs.iter().enumerate() {
@@ -706,6 +756,26 @@ pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Out
             row["tier"] = json!(if status == "notRun" { "none" } else { "studio" });
             if status == "notRun" {
                 not_run += 1;
+                // r-engine failed it and Studio never said: its engine results count, marked
+                // unconfirmed, so an engine-only run is never green over an r-engine failure
+                if let Some(r) = o.filter(|o| o.reasons.contains(&"engineFail")).and_then(|o| o.result.as_ref()) {
+                    let r = unblocked(&crate::testrun::report(r));
+                    let nn = |k: &str| r[k].as_u64().unwrap_or(0);
+                    for (k, key) in ["numPassed", "numFailed", "numSkipped", "numTotal", "numSuites", "numFailedSuites"].iter().enumerate() {
+                        counts[k] += nn(key);
+                    }
+                    unconfirmed_failed += nn("numFailed") + r["suiteErrors"].as_array().map_or(0, |a| a.len() as u64);
+                    for (list, key) in [(&mut tests, "tests"), (&mut failures, "failures"), (&mut suite_errors, "suiteErrors")] {
+                        for mut t in r[key].as_array().cloned().unwrap_or_default() {
+                            t["tier"] = json!("engine");
+                            t["unconfirmed"] = json!(true);
+                            list.push(t);
+                        }
+                    }
+                    row["tier"] = json!("engine");
+                    row["unconfirmed"] = json!(true);
+                    unconfirmed.push(json!(s.file));
+                }
             }
         }
         files.push(row);
@@ -727,10 +797,10 @@ pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Out
     let counted = counts[3];
     if error.is_none() && ran_engine > 0 && jest_errors.len() == ran_engine && !runs.iter().any(StudioRun::counted) {
         error = Some(format!("Jest couldn't run in r-engine for any spec file: {}", jest_errors[0]));
-    } else if error.is_none() && counted == 0 && not_run > 0 {
-        let list: Vec<String> = files.iter().filter(|f| f["tier"] == "none").map(|f| format!("{} ({})", f["file"].as_str().unwrap_or(""), f["routed"]["reasons"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default())).collect();
+    } else if error.is_none() && counted == 0 && counts[5] == 0 && not_run > 0 {
+        let list: Vec<String> = files.iter().filter(|f| f["studio"] == "notRun").map(|f| format!("{} ({})", f["file"].as_str().unwrap_or(""), f["routed"]["reasons"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default())).collect();
         error = Some(format!(
-            "no test was counted: every selected spec file was routed to Studio and none ran there: {}. Run them in Studio: add --then-studio (or run plain gate test); for unmeasuredRoot, a root can be trusted with gate.test.engine.trustRoots",
+            "no test was counted: every selected spec file was routed to Studio and none ran there: {}. Run them in Studio: add --then-studio (or run plain gate test)",
             list.join(", ")
         ));
     }
@@ -740,6 +810,8 @@ pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Out
         "tests": tests, "failures": failures, "suiteErrors": suite_errors,
         "complete": not_run == 0,
         "routed": routed,
+        "unconfirmed": unconfirmed,
+        "numUnconfirmedFailed": unconfirmed_failed,
         "files": files,
         "studio": match studio {
             Studio::NotAsked => Value::Null,
@@ -749,6 +821,81 @@ pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Out
         },
         "error": error,
     })
+}
+
+/// A one-file report without its Blocked tests and Blocked load errors (those say nothing about
+/// the code), counts recomputed: what an unconfirmed file counts.
+fn unblocked(r: &Value) -> Value {
+    let is_blocked = |m: &str| !blocked_members(m).is_empty();
+    let tests: Vec<Value> = r["tests"].as_array().into_iter().flatten().filter(|t| !t["failureMessages"].as_array().into_iter().flatten().filter_map(Value::as_str).any(is_blocked)).cloned().collect();
+    let failures: Vec<Value> = r["failures"].as_array().into_iter().flatten().filter(|f| !f["message"].as_str().is_some_and(is_blocked)).cloned().collect();
+    let suite_errors: Vec<Value> = r["suiteErrors"].as_array().into_iter().flatten().filter(|f| !f["message"].as_str().is_some_and(is_blocked)).cloned().collect();
+    let by = |st: &str| tests.iter().filter(|t| t["status"] == st).count() as u64;
+    let (passed, failed) = (by("passed"), by("failed"));
+    let total = tests.len() as u64;
+    json!({
+        "numPassed": passed, "numFailed": failed, "numSkipped": total - passed - failed, "numTotal": total,
+        "numSuites": 1, "numFailedSuites": u64::from(failed > 0 || !suite_errors.is_empty()),
+        "tests": tests, "failures": failures, "suiteErrors": suite_errors,
+    })
+}
+
+/// The files of a Studio run whose load error comes from sharing one DataModel with other spec
+/// files ([`SHARED_DATAMODEL_ERRORS`]): each wants a run of its own.
+pub fn clashed(run: &Value) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for e in run["suiteErrors"].as_array().into_iter().flatten() {
+        let m = e["message"].as_str().unwrap_or("").to_lowercase();
+        if let Some(f) = e["file"].as_str().filter(|_| SHARED_DATAMODEL_ERRORS.iter().any(|p| m.contains(p))) {
+            if !out.iter().any(|x| x == f) {
+                out.push(f.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// `run` with `file`'s results replaced by those of its run alone: its tests, failures and suite
+/// errors taken out, counts lowered to match, then `alone`'s added (none when `alone` failed or
+/// didn't start: the file is then `notRun`, never failed by the clash). `rerunAlone` lists it with
+/// the run's id, or its error.
+pub fn rerun_merged(run: &Value, file: &str, alone: &Value) -> Value {
+    let mut v = run.clone();
+    let counted = alone["error"].is_null() && alone["ran"] != false;
+    let mut note = json!({"file": file, "id": alone["id"]});
+    if !counted {
+        note["error"] = alone["error"].as_str().or(alone["reason"].as_str()).map_or(Value::Null, |e| json!(e));
+    }
+    let mine = |t: &Value| t["file"] == file;
+    let tests: Vec<&Value> = run["tests"].as_array().into_iter().flatten().filter(|t| mine(t)).collect();
+    let by = |st: &str| tests.iter().filter(|t| t["status"] == st).count() as u64;
+    let (passed, failed, total) = (by("passed"), by("failed"), tests.len() as u64);
+    let errored = run["suiteErrors"].as_array().into_iter().flatten().any(mine);
+    let sub = |v: &mut Value, k: &str, n: u64| v[k] = json!(v[k].as_u64().unwrap_or(0).saturating_sub(n));
+    sub(&mut v, "numPassed", passed);
+    sub(&mut v, "numFailed", failed);
+    sub(&mut v, "numSkipped", total - passed - failed);
+    sub(&mut v, "numTotal", total);
+    sub(&mut v, "numSuites", 1);
+    sub(&mut v, "numFailedSuites", u64::from(errored || failed > 0));
+    let none = json!({});
+    let add = if counted { alone } else { &none };
+    for k in ["numPassed", "numFailed", "numSkipped", "numTotal", "numSuites", "numFailedSuites"] {
+        v[k] = json!(v[k].as_u64().unwrap_or(0) + add[k].as_u64().unwrap_or(0));
+    }
+    for k in ["tests", "failures", "suiteErrors"] {
+        let mut list: Vec<Value> = run[k].as_array().into_iter().flatten().filter(|t| !mine(t)).cloned().collect();
+        list.extend(add[k].as_array().cloned().unwrap_or_default());
+        v[k] = json!(list);
+    }
+    // the run's own exit code no longer says what it holds
+    if !v["exitCode"].is_null() {
+        v["exitCode"] = json!(crate::testrun::exit_code(&v));
+    }
+    let mut list = v["rerunAlone"].as_array().cloned().unwrap_or_default();
+    list.push(note);
+    v["rerunAlone"] = json!(list);
+    v
 }
 
 /// A routed file's outcome in its Studio run: `passed`, `failed` or `notRun` (no result for it).
@@ -765,6 +912,19 @@ fn studio_status(v: &Value, file: &str) -> &'static str {
     }
 }
 
+/// The words a text line opens with: an r-engine non-pass Studio never judged says so.
+fn tag(t: &Value) -> String {
+    let tier = t["tier"].as_str().unwrap_or("?");
+    if t["unconfirmed"] == true {
+        format!("{tier}, unconfirmed")
+    } else {
+        tier.to_string()
+    }
+}
+
+/// What an engine-only run says when r-engine failed files Studio never ran.
+pub const UNCONFIRMED_LINE: &str = "r-engine failures are unconfirmed until Studio runs them: in parity most r-engine failures (124 of 129) passed in Studio. Confirm with --then-studio (or plain gate test) before fixing";
+
 /// Text mode: the counted tests by tier, the routed files, counts, and the inner-loop line.
 pub fn text(r: &Value, code: i32) -> String {
     let mut out = String::new();
@@ -774,13 +934,13 @@ pub fn text(r: &Value, code: i32) -> String {
             Some("failed") => "FAIL",
             _ => "SKIP",
         };
-        out += &format!("[{}] {mark}  {}  {}\n", t["tier"].as_str().unwrap_or("?"), t["file"].as_str().unwrap_or(""), t["name"].as_str().unwrap_or(""));
+        out += &format!("[{}] {mark}  {}  {}\n", tag(t), t["file"].as_str().unwrap_or(""), t["name"].as_str().unwrap_or(""));
     }
     for f in r["failures"].as_array().into_iter().flatten() {
-        out += &format!("\n--- [{}] {} > {}\n{}\n", f["tier"].as_str().unwrap_or("?"), f["file"].as_str().unwrap_or(""), f["test"].as_str().unwrap_or(""), f["message"].as_str().unwrap_or(""));
+        out += &format!("\n--- [{}] {} > {}\n{}\n", tag(f), f["file"].as_str().unwrap_or(""), f["test"].as_str().unwrap_or(""), f["message"].as_str().unwrap_or(""));
     }
     for f in r["suiteErrors"].as_array().into_iter().flatten() {
-        out += &format!("\n--- [{}] {} failed to run\n{}\n", f["tier"].as_str().unwrap_or("?"), f["file"].as_str().unwrap_or(""), f["message"].as_str().unwrap_or(""));
+        out += &format!("\n--- [{}] {} failed to run\n{}\n", tag(f), f["file"].as_str().unwrap_or(""), f["message"].as_str().unwrap_or(""));
     }
     let routed: Vec<&Value> = r["files"].as_array().into_iter().flatten().filter(|f| !f["routed"].is_null()).collect();
     if !routed.is_empty() {
@@ -805,8 +965,11 @@ pub fn text(r: &Value, code: i32) -> String {
         by("studio"),
         by("none")
     );
+    let unconfirmed = r["unconfirmed"].as_array().map_or(0, Vec::len);
     if let Some(e) = r["error"].as_str() {
         out += &format!("gate: {e}\n");
+    } else if unconfirmed > 0 {
+        out += &format!("gate: UNCONFIRMED: {} failures in {unconfirmed} files; {UNCONFIRMED_LINE}\n", n("numUnconfirmedFailed"));
     } else if code == 1 {
         out += "gate: no test ran (check the paths and -t)\n";
     } else if r["complete"] == false {
