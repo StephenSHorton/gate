@@ -659,6 +659,9 @@ impl gate::studios::ReclaimGate for ThenPick {
         pick(candidates)
     }
     fn release(&self, _: &[String], _: &[String]) {}
+    fn world_check(&self, _: &str, _: std::time::Duration) -> gate::studios::WorldCheck {
+        gate::studios::WorldCheck::Clean
+    }
 }
 
 /// A reclaim is gate's own choice: a victim that begins to sign in after the mark is left

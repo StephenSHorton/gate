@@ -187,6 +187,35 @@ pub trait ReclaimGate: Send + Sync {
     fn claim(&self, candidates: &[String], pick: &mut dyn FnMut(&[String]) -> Vec<String>) -> Vec<String>;
     /// Takes the marks off `ids` and ends the sessions of the ones `stopped`, in one hold.
     fn release(&self, ids: &[String], stopped: &[String]);
+    /// Whether stopping claimed copy `id` would lose world edits not pulled to disk (design
+    /// shared-studios.md, "After review"): its plugin reads the worktree's declared units and
+    /// terrain, waiting at most `wait` for the answer, never under the Studios lock. A verdict that
+    /// isn't [`WorldCheck::Clean`] is remembered, so `claim` passes the copy over until a world job
+    /// goes into it, its Studio starts again, or the verdict ages out.
+    fn world_check(&self, id: &str, wait: Duration) -> WorldCheck;
+}
+
+/// A claimed copy's world as reclaim's check found it ([`ReclaimGate::world_check`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorldCheck {
+    /// Nothing unpulled, or no world folder to look at: may be stopped.
+    Clean,
+    /// These units (`terrain:<box>`, `terrain:slots`) hold edits not pulled to disk.
+    Unpulled(Vec<String>),
+    /// Couldn't tell (no answer in time, a plugin without world jobs, a job in the way, a world
+    /// that doesn't read): kept running.
+    Unknown(String),
+}
+
+impl WorldCheck {
+    /// Why it keeps the copy running (`reclaimSkipped`'s `why`), or None when clean.
+    pub fn why(&self) -> Option<String> {
+        match self {
+            WorldCheck::Clean => None,
+            WorldCheck::Unpulled(u) => Some(format!("unpulled world: {}", u.join(", "))),
+            WorldCheck::Unknown(w) => Some(format!("world unknown: {w}")),
+        }
+    }
 }
 
 /// A [`ReclaimGate`] with no gate work (tests of the Studios half alone).
@@ -197,6 +226,9 @@ impl ReclaimGate for NoGate {
         pick(candidates)
     }
     fn release(&self, _: &[String], _: &[String]) {}
+    fn world_check(&self, _: &str, _: Duration) -> WorldCheck {
+        WorldCheck::Clean
+    }
 }
 
 /// A reclaim round's marks ([`ReclaimGate::claim`]): dropped, even by a panic or an early
@@ -357,6 +389,9 @@ pub struct Config {
     /// The longest serve holds a `gate studio up --wait` request before it answers (the CLI then
     /// asks again at once).
     pub queue_poll: Duration,
+    /// How long a reclaim round waits for a claimed copy's plugin to answer the world check
+    /// ([`ReclaimGate::world_check`]); no answer by then keeps the copy running.
+    pub reclaim_check_wait: Duration,
 }
 
 /// The timing fields `~/.gate/budget.json` may also set (seconds). `quitWaitSecs` is accepted
@@ -406,6 +441,7 @@ impl Config {
             reclaim: runner::ReclaimLimits::default(),
             queue_keep: Duration::from_secs(10),
             queue_poll: Duration::from_secs(15),
+            reclaim_check_wait: Duration::from_secs(60),
         }
     }
 
@@ -3127,6 +3163,18 @@ impl Studios {
             return None;
         }
         let mut mark = ReclaimMark { gate: gate.clone(), ids: claimed.clone(), stopped: vec![] };
+        // world edits not pulled to disk: the claimed copies' plugins read the declared units and
+        // terrain (jobs into them are refused meanwhile, so nothing gate does changes them); one
+        // that holds unpulled edits, or can't say, is kept, and `claim` passes it over next time
+        let kept: Vec<(String, String)> = claimed.iter().filter_map(|id| gate.world_check(id, self.cfg.reclaim_check_wait).why().map(|w| (id.clone(), w))).collect();
+        if !kept.is_empty() {
+            for (id, why) in &kept {
+                let text = format!("reclaim for {} ({} {}) left {} running: {why}", want.label, want.need.as_str(), want.id, noun(id));
+                let fields = json!({"id": want.id, "victim": id, "why": why});
+                self.events.record("info", "reclaimSkipped", text, fields, Some(format!("reclaimSkipped {id} {why}")));
+            }
+            return None; // `mark` comes off as it drops
+        }
         let victims = {
             let mut inner = self.inner();
             self.mark_reclaim(&mut inner, &want, &claimed)

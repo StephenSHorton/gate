@@ -729,6 +729,9 @@ fn job_noun(j: &Job) -> &'static str {
 fn done_line(j: &Job) -> Option<(bool, String)> {
     let ok = |r: &Value| r.get("ok").and_then(Value::as_bool) == Some(true);
     let target = &j.target;
+    if j.world.as_ref().is_some_and(|w| w.check.is_some()) {
+        return None; // reclaim's world check: its round says what it found
+    }
     if let Some(w) = j.world.as_ref().filter(|w| !w.models) {
         let failed = j.results.iter().filter(|r| r.get("error").is_some_and(|e| !e.is_null())).count();
         let more = if failed > 0 { format!(", {failed} failed") } else { String::new() };
@@ -820,6 +823,9 @@ pub struct WorldWork {
     parts: BTreeMap<String, BTreeMap<u64, Vec<u8>>>,
     /// Set on the world mirror's own reads (serve queued them, nobody waits on their report).
     pub mirror: Option<Box<MirrorRead>>,
+    /// Set on reclaim's world checks (serve queued them, [`GateReclaim::world_check`] waits):
+    /// `Null` until answered, then the record attributes the plugin sent with its answer.
+    pub check: Option<Value>,
 }
 
 /// The scripts in a pull's scan (root at `root`, parents first) that `code` (dotted path ->
@@ -1774,6 +1780,10 @@ pub struct Gate {
     /// Copies a reclaim round is stopping (`GateReclaim`): no job may start in them until the
     /// round's mark comes off.
     reclaiming: BTreeSet<String>,
+    /// Copies reclaim's world check kept running (unpulled world, or it couldn't tell), with the
+    /// verdict and when it ages out: `claim` passes them over until then, a world job into the
+    /// copy that writes, or a new Studio for it.
+    reclaim_kept: BTreeMap<String, (String, Instant)>,
     /// Finished jobs by id, the last `HISTORY` of them.
     history: BTreeMap<u64, Job>,
     next_job: u64,
@@ -2049,6 +2059,7 @@ impl Gate {
             jobs: BTreeMap::new(),
             refreshing: BTreeSet::new(),
             reclaiming: BTreeSet::new(),
+            reclaim_kept: BTreeMap::new(),
             history: BTreeMap::new(),
             next_job: 0,
             landed: BTreeMap::new(),
@@ -2317,6 +2328,7 @@ impl Gate {
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
                 mirror: Some(Box::new(MirrorRead { units, attrs })),
+                check: None,
             };
             let job = Job::world_only(self.next_job, target.clone(), work);
             self.jobs.insert(target, job);
@@ -2806,6 +2818,10 @@ impl Gate {
             self.events().warn(format!("{} {} to {target} failed: {why}", job_noun(&j), j.id));
             self.archive(j);
         }
+        if let Target::Copy(id) = &target {
+            // a new Studio: what the old one held is gone, so reclaim looks again
+            self.reclaim_kept.remove(id);
+        }
         let held = match (&target, &self.studios) {
             (Target::Copy(id), Some(st)) => st.copy_began(id),
             _ => false,
@@ -3287,6 +3303,7 @@ impl Gate {
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
                 mirror: None,
+                check: None,
             })
         });
         let model_reads = plan.model_reads;
@@ -3600,6 +3617,10 @@ impl Gate {
         }
         let by = crate::requester::Requester::of(&v);
         self.touched_by(&target, "world", by.as_ref());
+        if let (Target::Copy(copy), false) = (&target, kind == "read") {
+            // a pull, push or upload may have put the copy's edits on disk: reclaim looks again
+            self.reclaim_kept.remove(copy);
+        }
         self.next_job += 1;
         let job = Job {
             id: self.next_job,
@@ -3629,6 +3650,7 @@ impl Gate {
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
                 mirror: None,
+                check: None,
             })),
             regen: None,
             refused: vec![],
@@ -3725,6 +3747,7 @@ impl Gate {
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
                 mirror: None,
+                check: None,
             })),
             regen: None,
             refused: vec![],
@@ -3894,6 +3917,7 @@ impl Gate {
                 incoming: BTreeMap::new(),
                 parts: BTreeMap::new(),
                 mirror: None,
+                check: None,
             })),
             regen: None,
             refused: vec![],
@@ -4205,6 +4229,7 @@ impl Gate {
     /// Ends copy `id`'s session (its Studio was stopped, or a new one is starting), so the next
     /// Studio for it can begin without waiting for the old session to go quiet.
     pub fn end_copy_session(&mut self, id: &str) {
+        self.reclaim_kept.remove(id);
         self.sessions.remove(&Target::Copy(id.to_string()));
     }
 
@@ -4247,6 +4272,9 @@ impl Gate {
             if j.is_mirror() {
                 self.mirror_done(j);
                 return (200, json!({"ok": true}));
+            }
+            if let Some(w) = j.world.as_mut().filter(|w| w.check.is_some()) {
+                w.check = Some(v.get("gateAttrs").cloned().unwrap_or(Value::Null));
             }
             self.note_done(&j);
             self.archive(j);
@@ -4488,7 +4516,7 @@ impl crate::studios::ReclaimGate for GateReclaim {
         let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let free: Vec<String> = candidates
             .iter()
-            .filter(|id| g.copy_job(id).is_none() && g.world_command(id).is_none() && !g.refreshing.contains(*id) && !g.reclaiming.contains(*id))
+            .filter(|id| g.copy_job(id).is_none() && g.world_command(id).is_none() && !g.refreshing.contains(*id) && !g.reclaiming.contains(*id) && !g.reclaim_kept_now(id))
             .cloned()
             .collect();
         let chosen = pick(&free);
@@ -4504,6 +4532,146 @@ impl crate::studios::ReclaimGate for GateReclaim {
         for id in ids {
             g.reclaiming.remove(id);
         }
+    }
+
+    fn world_check(&self, id: &str, wait: Duration) -> crate::studios::WorldCheck {
+        use crate::studios::WorldCheck;
+        let verdict = self.check_world(id, wait);
+        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let keep = match &verdict {
+            WorldCheck::Clean => None,
+            WorldCheck::Unpulled(_) => Some(KEPT_UNPULLED),
+            WorldCheck::Unknown(_) => Some(KEPT_UNKNOWN),
+        };
+        match (keep, verdict.why()) {
+            (Some(k), Some(why)) => {
+                g.reclaim_kept.insert(id.to_string(), (why, Instant::now() + k));
+            }
+            _ => {
+                g.reclaim_kept.remove(id);
+            }
+        }
+        verdict
+    }
+}
+
+/// How long reclaim passes over a copy its world check kept: one with unpulled edits (a world job
+/// that writes into it, or a new Studio, ends this sooner), and one it couldn't tell about.
+const KEPT_UNPULLED: Duration = Duration::from_secs(300);
+const KEPT_UNKNOWN: Duration = Duration::from_secs(60);
+
+/// What a reclaim world check's read job brought back: results, uploads by unit, record attributes.
+type CheckAnswer = (Vec<Value>, BTreeMap<String, Vec<u8>>, BTreeMap<String, String>);
+
+impl GateReclaim {
+    /// Reclaim's world check of copy `id` (design shared-studios.md, "After review"): the
+    /// worktree's declared units and terrain, read by the copy's plugin (plain copy reads: they
+    /// write, mark and stamp nothing, and touch none of the copy's clocks) and judged by
+    /// `world::unpulled`. No lock is held while it waits.
+    fn check_world(&self, id: &str, wait: Duration) -> crate::studios::WorldCheck {
+        use crate::studios::WorldCheck;
+        let studios = self.0.lock().unwrap_or_else(|p| p.into_inner()).studios.clone();
+        let Some(st) = studios else { return WorldCheck::Clean };
+        let project = match st.copies.get(id) {
+            Ok(e) => e.as_ref().and_then(copy_project),
+            Err(e) => return WorldCheck::Unknown(format!("the copy registry didn't read ({e})")),
+        };
+        // no project known: no world folder to look at (the timer still guards)
+        let Some(project) = project else { return WorldCheck::Clean };
+        let plan = match crate::world::unpulled::plan(&project) {
+            Ok(Some(p)) if !p.is_empty() => p,
+            Ok(_) => return WorldCheck::Clean,
+            Err(e) => return WorldCheck::Unknown(e),
+        };
+        let until = Instant::now() + wait;
+        let run = || -> Result<Vec<String>, String> {
+            let mut out = vec![];
+            if let Some(spec) = plan.units_spec() {
+                let (rs, blobs, attrs) = self.check_read(id, spec, "world", until, wait)?;
+                out.extend(plan.units_unpulled(&rs, &blobs, &attrs)?);
+            }
+            let mut terrain = vec![];
+            let mut attrs = BTreeMap::new();
+            for spec in plan.terrain_specs()? {
+                let (rs, _, a) = self.check_read(id, spec, "terrain", until, wait)?;
+                terrain.extend(rs);
+                attrs = a;
+            }
+            out.extend(plan.terrain_unpulled(&terrain, &attrs)?);
+            Ok(out)
+        };
+        match run() {
+            Ok(u) if u.is_empty() => WorldCheck::Clean,
+            Ok(u) => WorldCheck::Unpulled(u),
+            Err(e) => WorldCheck::Unknown(e),
+        }
+    }
+
+    /// Queues one read job `spec` for copy `id`'s plugin (needs `feature`) and waits for its
+    /// answer until `until`; a job still in the slot then is taken out.
+    fn check_read(&self, id: &str, spec: Value, feature: &str, until: Instant, wait: Duration) -> Result<CheckAnswer, String> {
+        let target = Target::Copy(id.to_string());
+        let job = {
+            let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            g.queue_check(&target, spec, feature)?
+        };
+        loop {
+            {
+                let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(mut j) = g.history.remove(&job) {
+                    if j.state != JobState::Done {
+                        return Err(format!("its plugin's read failed: {}", j.error.unwrap_or_default()));
+                    }
+                    let mut w = j.world.take().ok_or("the read came back without its world part")?;
+                    let attrs = record_attrs(w.check.take().filter(|a| !a.is_null()));
+                    return Ok((j.results, std::mem::take(&mut w.incoming), attrs));
+                }
+                if Instant::now() >= until {
+                    if g.jobs.get(&target).is_some_and(|j| j.id == job) {
+                        g.jobs.remove(&target);
+                    }
+                    return Err(format!("its plugin didn't answer the read within {} s", wait.as_secs_f64()));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Gate {
+    /// Whether reclaim's world check kept copy `id` lately ([`Gate::reclaim_kept`]).
+    fn reclaim_kept_now(&self, id: &str) -> bool {
+        self.reclaim_kept.get(id).is_some_and(|(_, until)| Instant::now() < *until)
+    }
+
+    /// Queues one of reclaim's world checks, a copy read job `spec`, in `target`'s push slot. It
+    /// touches nothing: no activity, no hold. Err: why it can't be asked.
+    fn queue_check(&mut self, target: &Target, spec: Value, feature: &str) -> Result<u64, String> {
+        let s = self.sessions.get(target).filter(|s| s.live()).ok_or("its Studio's Gate plugin isn't connected")?;
+        if !s.features.iter().any(|f| f == feature) {
+            return Err(format!("its Gate plugin is older than this gate (no `{feature}` feature), so it can't say what is unpulled"));
+        }
+        if !s.initial_done {
+            return Err("its plugin is still uploading its scripts".into());
+        }
+        if let Some(j) = self.jobs.get(target) {
+            return Err(format!("job {} is still in its slot", j.id));
+        }
+        self.next_job += 1;
+        let work = WorldWork {
+            kind: "read".into(),
+            models: false,
+            spec,
+            bases: BTreeMap::new(),
+            code: BTreeMap::new(),
+            outgoing: BTreeMap::new(),
+            incoming: BTreeMap::new(),
+            parts: BTreeMap::new(),
+            mirror: None,
+            check: Some(Value::Null),
+        };
+        self.jobs.insert(target.clone(), Job::world_only(self.next_job, target.clone(), work));
+        Ok(self.next_job)
     }
 }
 

@@ -762,7 +762,7 @@ pub(super) fn sidecar_changes(old: (&[OutRef], &[super::files::Joint]), new: (&[
 /// that differs (Studio lists a Team Create place's children in another order once it was saved or
 /// opened again, so it is rarely anyone's edit). `None`: nothing differs, or something else does
 /// too; a duplicate with its source's `GateId`, which `changes` can't tell apart, as well.
-fn order_only(file: &Tree, copy: &Tree) -> Option<Vec<String>> {
+pub(crate) fn order_only(file: &Tree, copy: &Tree) -> Option<Vec<String>> {
     let c = changes(&file.pruned(), &copy.pruned());
     let only = !c.is_empty() && c.iter().all(|x| x["kind"] == "order") && file.same_content_any_order(copy);
     only.then(|| c.iter().filter_map(|x| x["path"].as_str().map(String::from)).collect())

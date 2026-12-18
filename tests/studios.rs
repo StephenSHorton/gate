@@ -2864,6 +2864,9 @@ impl gate::studios::ReclaimGate for PanicRelease {
     fn release(&self, _: &[String], _: &[String]) {
         panic!("release panics");
     }
+    fn world_check(&self, _: &str, _: std::time::Duration) -> gate::studios::WorldCheck {
+        gate::studios::WorldCheck::Clean
+    }
 }
 
 /// A round's stop thread that panics still ends the round: the next waiter gets its reclaim.
