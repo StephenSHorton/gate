@@ -253,7 +253,8 @@ A spec can route itself with a comment line in its source:
   **unconfirmed** files (`engineFail`, `engineError` or `noResult` with no Studio verdict; see
   "Whole-suite parity routing").
 - Each entry carries `tier`.
-- A routed file's engine results never count. Studio passed 106 of the 108 joined Blocked tests.
+- Any other routed file's engine results never count. Studio passed 106 of the 108 joined Blocked
+  tests.
 
 | Code | Engine tier |
 |---|---|
@@ -263,8 +264,9 @@ A spec can route itself with a comment line in its source:
 
 - **Every file routed and not run is exit 1, not 0.** Nothing was tested. The error lists the
   routes and says `--then-studio`.
-- **Some files routed and not run, the rest passing, is exit 0.** The inner loop is green for
-  what r-engine can judge. `complete: false` and the stderr line keep it from reading as a whole
+- **Some files routed and not run, the rest passing, is exit 0**, unless one of them is an
+  r-engine non-pass (`engineFail`, `engineError`, `noResult`): that is exit 2, unconfirmed. The
+  inner loop is green for what r-engine can judge. `complete: false` and the stderr line keep it from reading as a whole
   run.
 - `TEST_EXIT_CODES` in `src/main.rs` gets these lines, and `docs/agents.md` says the same.
 
@@ -420,14 +422,17 @@ function, unit-tested.
 
 For each job `{id, code, wallSeconds, summary | error}`:
 
-1. **Not counted:** `code` ≠ 0, or an `"error"` with no summary → routed `engineError` (`code`,
+Below, "not trusted" means routed; with no Studio verdict, 1 to 3 (and `engineFail`) count as
+an unconfirmed failure (a synthetic suite error), the rest don't count.
+
+1. **Not trusted:** `code` ≠ 0, or an `"error"` with no summary → routed `engineError` (`code`,
    `error`, `summary.failure`, `summary.status`).
-2. **Not counted:** no `@@GATE-RESULT-<nonce>@@` line in `summary.output` → `noResult`, with the
+2. **Not trusted:** no `@@GATE-RESULT-<nonce>@@` line in `summary.output` → `noResult`, with the
    last 5 output lines kept.
-3. **Not counted:** the result's own `{error}` (Jest couldn't start) → `engineError`, with that
-   message. This is not counted as a test failure, because the same project then fails the same
-   way in every file. If **every** job fails this way, the run is exit 1 with the first error,
-   which says "no Jest" or "RuntimeLib" plainly.
+3. **Not trusted:** the result's own `{error}` (Jest couldn't start) → `engineError`, with that
+   message. If **every** job fails this way, the run is exit 1 with the first error, which says
+   "no Jest" or "RuntimeLib" plainly (the same project fails the same way in every file); in
+   some files only, each is an unconfirmed failure.
 4. **Not counted:** `numSuites` ≠ 1 → `suiteMismatch`.
 5. **Not counted:** a test's failure messages, or the suite error, match
    `(\w+\.\w+) is not emulated` → `blocked`, with the members collected.

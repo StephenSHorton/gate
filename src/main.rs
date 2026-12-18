@@ -46,8 +46,8 @@ With --tier engine|auto (r-engine, no Studio, no serve needed):
      and none run in Studio, or -t matched nothing)
   2  a counted test failed, or a counted spec file failed to load (engine or Studio: `tier`).
      A file r-engine failed, crashed or hung on is always routed and Studio's verdict decides;
-     with no Studio verdict it still counts as a failure but is `unconfirmed` (most pass in
-     Studio)
+     with no Studio verdict it still counts as a failure but is `unconfirmed` (most r-engine
+     test failures pass in Studio; a crash or hang is more likely real)
 
 `--json` prints exactly one JSON object on stdout (errors too: {\"error\", \"exitCode\"}).
 Guide for AI agents: docs/agents.md";
@@ -4952,7 +4952,11 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
     drop(slots);
     let frameless = outcomes.iter().flatten().filter(|o| o.engine["framesMissing"] == true).count();
     if frameless > 0 {
-        warnings.push(format!("framesMissing: r-engine {version} gave no frame count for {frameless} spec files, so they were routed (virtualTime); gate.test.engine.maxFrames false turns the rule off"));
+        let w = format!("framesMissing: r-engine {version} gave no frame count for {frameless} spec files, so they were routed (virtualTime); gate.test.engine.maxFrames false turns the rule off");
+        if !json_mode {
+            eprintln!("gate: WARNING: {w}");
+        }
+        warnings.push(w);
     }
     let ran = outcomes.iter().filter(|o| o.is_some()).count();
     // the follow-up: routed files in Studio, one run unless two roots share a Jest path

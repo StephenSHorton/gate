@@ -964,7 +964,7 @@ fn tag(t: &Value) -> String {
 }
 
 /// What an engine-only run says when r-engine failed files Studio never ran.
-pub const UNCONFIRMED_LINE: &str = "r-engine failures are unconfirmed until Studio runs them: in parity most r-engine failures (124 of 129) passed in Studio. Confirm with --then-studio (or plain gate test) before fixing";
+pub const UNCONFIRMED_LINE: &str = "r-engine failures are unconfirmed until Studio runs them: in parity most r-engine test failures (124 of 129) passed in Studio, while a crash or hang (engineError, noResult) is more likely real. Confirm with --then-studio (or plain gate test) before fixing";
 
 /// Text mode: the counted tests by tier, the routed files, counts, and the inner-loop line.
 pub fn text(r: &Value, code: i32) -> String {
