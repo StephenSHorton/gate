@@ -710,3 +710,35 @@ Integration test in `tests/testrun.rs`, with its fake Studio rig:
 - **`--parity`:** run both tiers on one commit and store the per-test difference beside `tested`,
   as `report.md` suggested. This is how unmeasured roots get measured.
 - **Default `--tier` for `bun run test`.** Leave it on Studio until parity covers client roots.
+
+## Built
+
+Built as designed on `engine-tier`, with these differences:
+
+- **`regex` is a new dependency.** The design said `globset` already compiles it; it only pulls in
+  `regex-automata` and `regex-syntax`. `regex` (MIT/Apache) is added with default features off.
+- **No `zip` dependency.** `engine::unzip` is a small reader of flat zips on `flate2` (already a
+  dependency): stored and deflated entries, read through the central directory, CRC and size
+  checked, and any name with a folder, `..` or a drive refused. It unpacked the real 0.32.0
+  Windows release zip (served from 127.0.0.1) with the compiled-in pin.
+- **Patterns keep the root's own name** (`(^|/)TS/ecs/spin\.spec$`), exactly as `filter` builds
+  them; the example above leaves it out.
+- **The runner gets one more Context field**, `PatchedMark`, so a RuntimeLib that is already
+  patched is left alone, as `testrun::patch_runtime` does.
+- **Test hooks, debug builds only:** `GATE_ENGINE_BACKSTOP_SECS` (the backstop test) and
+  `GATE_RENGINE_TEST_PIN` (the install test's good and bad pin). A release build reads neither.
+- **`studioOnlyUnmatched`** is only judged on whole runs: with paths, most globs match nothing by
+  design.
+- **`--tier auto`** reports `tier: "auto"`.
+- **`files[].engine.failed`** leaves out Blocked tests, which `blocked` counts.
+- **A failed r-engine process** (backstop, no results line) answers
+  `{tier, error, exitCode: 1, engine: {..., stderrTail}, warnings}`.
+- **The version cache** keeps only answers that parse as `r-engine X.Y.Z`.
+
+**Live check** (debug gate, the spike's r-engine 0.32.0 through `GATE_RENGINE`, scratch home and
+a scratch fixture made from roblox-ts-toolbox's Jest packages, through `hearth run --`, a dead
+port): pass counted, fail exit 2, `UnionAsync` routed `blocked` + `unemulated`, a `studioOnly`
+file and a tagged file never sent to r-engine, `complete: false`, `tested: null`; 1 worker
+(`workersWhy: cpu`, the PC was busy), about 1 s of engine time for 3 files. No window, no sound,
+no `r-engine.exe` left afterwards. This was the first real Jest run through gate's runner.
+Not run live: `--then-studio` against a real Studio (only with the fake Studio rig).
