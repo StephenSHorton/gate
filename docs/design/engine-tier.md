@@ -238,7 +238,7 @@ A spec can route itself with a comment line in its source:
 
 | Code | Engine tier |
 |---|---|
-| 0 | Every counted test passed, and at least one test was counted. Routed files may be `notRun`: then `complete: false` and stderr says to run Studio for them. |
+| 0 | Every counted test passed, and at least one test was counted. Routed files may be `notRun`: then `complete: false` and the text output says to run Studio for them. |
 | 2 | A counted test failed, or a counted spec file failed to load. Engine or Studio, `tier` says which. |
 | 1 | It couldn't run: r-engine missing or too old, a bad project (no specs, no Jest, RuntimeLib changed, a bad glob), the r-engine process failed as a whole (no results line, killed at the backstop), `--then-studio` and the follow-up couldn't run, or **no test was counted** (every selected file routed and none run in Studio, or `-t` matched nothing). |
 
@@ -734,6 +734,7 @@ Built as designed on `engine-tier`, with these differences:
 - **A failed r-engine process** (backstop, no results line) answers
   `{tier, error, exitCode: 1, engine: {..., stderrTail}, warnings}`.
 - **The version cache** keeps only answers that parse as `r-engine X.Y.Z`.
+- **Known limit: one Jest path in two roots.** The Studio follow-up selects routed files by Jest path pattern and merges by `file`; when both roots load, a routed `common/x.spec` also runs the other root's `common/x.spec` in Studio, and that file then counts in both tiers.
 
 **Live check** (debug gate, the spike's r-engine 0.32.0 through `GATE_RENGINE`, scratch home and
 a scratch fixture made from roblox-ts-toolbox's Jest packages, through `hearth run --`, a dead
