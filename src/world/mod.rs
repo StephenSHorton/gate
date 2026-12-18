@@ -13,6 +13,8 @@
 //! - `diff`: what changed between two trees, and the op plan that makes a copy's unit match a
 //!   file.
 //! - `cli`: `gate world ...`.
+//! - `built`: built units, their declared inputs, the `.built.json` records and staleness
+//!   (`gate world stale`, the land check; design `docs/design/built-units.md`).
 //! - `assets`: `world/assets.json`, the creator setting and upload words (`gate world assets`,
 //!   W9-assets route A; the land's assets checks are in `land`).
 //! - `gitmerge`: `gate world merge <unit>`: a git conflict on a unit file resolved in the copy
@@ -32,6 +34,7 @@
 //! gate never writes an rbxm from Rust: the bytes in git are the bytes Studio serialized.
 
 pub mod assets;
+pub mod built;
 pub mod cli;
 pub mod copies_status;
 pub mod diff;
