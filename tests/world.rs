@@ -8794,6 +8794,12 @@ fn world_pull_of_an_unchanged_rebuild_still_writes_its_record() {
     let (code, v) = stale(&r, &wt);
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["places"][0]["units"][0]["dirty"], true, "{v}");
+    // fresh, so the dirty record is right (D10): listed, never warned
+    assert!(!v["warnings"].to_string().contains("uncommitted files"), "{v}");
+    // stale again: now it warns that it was made from uncommitted files
+    std::fs::write(wt.join("out/A.luau"), "return 'c'\n").unwrap();
+    let (code, v) = stale(&r, &wt);
+    assert_eq!(code, 2, "{v}");
     assert!(v["warnings"].to_string().contains("uncommitted files"), "{v}");
 }
 
@@ -8837,6 +8843,27 @@ fn world_add_of_a_declared_build_writes_its_record() {
     assert_eq!((code, v["counts"]["fresh"].as_u64()), (0, Some(1)), "{v}");
 }
 
+/// A build whose inputs cover the world folder (`world/*.json`): the add records units.json as
+/// the add leaves it, so the unit reads fresh as soon as the add ends.
+#[test]
+fn world_add_of_a_build_reading_the_world_folder_records_units_json_as_written() {
+    let home = temp_home("built-add-world");
+    let (wt, _project) = worktree(&home, "wt");
+    register(&Copies::new(&home.join(".gate")), "a", Some(&wt));
+    let r = start(&home, &wt.join("default.project.json"));
+    let place = Arc::new(Mutex::new(Place::new()));
+    build_plinth(&mut place.lock().unwrap());
+    let _p = Plugin::run(&r.base, &connect(&r, "a", &["world"]), place.clone());
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Other", "--class", "Folder"]);
+    assert_eq!(code, 0, "{v}");
+    declare_builds(&wt, json!({"plinth": {"builder": "tools/Plinth.luau", "inputs": ["world/*.json"]}}), &["tools/Plinth.luau"]);
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(units(&v)[0]["built"], json!({"written": true, "inputs": 2, "dirty": true}), "{v}");
+    let (code, v) = stale(&r, &wt);
+    assert_eq!((code, v["counts"]["fresh"].as_u64()), (0, Some(1)), "{v}");
+}
+
 /// `--allow-stale` lands a stale built unit and lists it; a pull from the shared place (not a
 /// build) leaves its record alone.
 #[test]
@@ -8866,6 +8893,9 @@ fn land_allow_stale_lands_it_and_lists_it() {
     assert_eq!(code, 0, "{v}");
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "record"]);
+    // now fresh in main: it lands with no --allow-stale
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--again"]);
+    assert_eq!((code, v["state"].as_str(), v["built"]["stale"].clone(), v["built"]["allowedStale"].clone()), (0, Some("done"), json!([]), json!([])), "{v}");
     let rec = repo.join("world/units/shelf.built.json");
     let before = std::fs::read(&rec).unwrap();
     shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(9, 9, 9)));

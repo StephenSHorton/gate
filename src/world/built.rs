@@ -10,9 +10,9 @@
 //!
 //! Git runs are a fixed number per command, whatever the number of units or places
 //! (`docs/design/test-speed.md`): the worktree side lists with `ls-files -s` and
-//! `status --porcelain=v2` and hashes only dirty inputs with one `hash-object --stdin-paths`; the
-//! land side lists main's tip with one `ls-tree` and reads every file it needs with one
-//! `cat-file --batch`.
+//! `status --porcelain=v2` and hashes only dirty inputs, all together, with one `git add` into a
+//! scratch copy of the index and one `ls-files -s` of it ([`commit_blobs`]); the land side lists
+//! main's tip with one `ls-tree` and reads every file it needs with one `cat-file --batch`.
 
 use super::files::{parse_units, valid_unit_id, UnitDecl};
 use serde_json::{json, Value};
@@ -38,6 +38,64 @@ fn git_run(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, S
         None => crate::land::git_bytes(dir, args),
         Some(i) => crate::land::git_stdin(dir, args, i),
     }
+}
+
+/// One git run with the index at `index` (`GIT_INDEX_FILE`), counted in tests.
+fn git_run_index(dir: &Path, args: &[&str], input: Option<&[u8]>, index: &Path) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    RUNS.with(|n| n.set(n.get() + 1));
+    crate::deliver::git_env(dir, args, input, &[("GIT_INDEX_FILE", index.as_os_str())])
+}
+
+/// The index file of the worktree at `top`: `GIT_INDEX_FILE` when set, else `index` in the
+/// worktree's git dir (`.git`, or the folder a linked worktree's `.git` file names). No git run.
+fn index_file(top: &Path) -> Result<PathBuf, String> {
+    if let Some(i) = std::env::var_os("GIT_INDEX_FILE").filter(|i| !i.is_empty()) {
+        return Ok(top.join(i));
+    }
+    let dot = top.join(".git");
+    if dot.is_dir() {
+        return Ok(dot.join("index"));
+    }
+    let text = std::fs::read_to_string(&dot).map_err(|e| format!("reading {}: {e}", dot.display()))?;
+    let dir = text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(str::trim).ok_or_else(|| format!("{} names no gitdir", dot.display()))?;
+    Ok(top.join(dir).join("index"))
+}
+
+/// The blob ids a commit of the worktree files `paths` would store: `git add` of them into a
+/// scratch copy of the index, then `ls-files -s` of that copy (two git runs, whatever the
+/// number of paths; the real index is never written). `hash-object` won't do: it doesn't read
+/// the index, so it misses git's rule that a file the index holds with CRLF keeps its CRLF under
+/// `core.autocrlf`, and records a blob no commit would store.
+fn commit_blobs(top: &Path, paths: &[String]) -> Result<BTreeMap<String, String>, String> {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let index = index_file(top)?;
+    let name = format!("{}.gate-built-{}-{}", index.file_name().and_then(|n| n.to_str()).unwrap_or("index"), std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let scratch = index.with_file_name(name);
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _gone = Gone(scratch.clone());
+    if index.is_file() {
+        std::fs::copy(&index, &scratch).map_err(|e| format!("copying the git index {} to {}: {e}", index.display(), scratch.display()))?;
+    }
+    let input = paths.iter().map(|p| format!("{p}\0")).collect::<String>();
+    git_run_index(top, &["--literal-pathspecs", "-c", "core.safecrlf=false", "add", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(input.as_bytes()), &scratch)?;
+    let ls = git_run_index(top, &["ls-files", "-s", "-z"], None, &scratch)?;
+    let wanted: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+    let mut out = BTreeMap::new();
+    for rec in ls.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let rec = String::from_utf8_lossy(rec);
+        let Some((meta, path)) = rec.split_once('\t') else { continue };
+        let m: Vec<&str> = meta.split(' ').collect();
+        if m.get(2) == Some(&"0") && wanted.contains(path) {
+            out.insert(path.to_string(), m.get(1).copied().unwrap_or("").to_string());
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -207,6 +265,7 @@ pub fn parse_sets(text: &str, label: &str) -> Result<(Sets, Vec<String>), String
 
 /// The files git can carry (tracked, or untracked and not ignored) with their blob ids, from a
 /// worktree or from a commit's tree.
+#[derive(Clone)]
 pub struct Listing {
     /// path -> blob id; `None`: the worktree file differs from the index (or is untracked), so
     /// it is hashed when an input needs it ([`Listing::fill`]).
@@ -242,7 +301,8 @@ impl Listing {
                 dirty.insert(path.to_string());
             }
         }
-        let st = git_run(top, &["status", "--porcelain=v2", "-z", "--untracked-files=all", "--branch"], None)?;
+        // no optional locks: other agents may work in this worktree; submodules aren't inputs
+        let st = git_run(top, &["--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--branch", "--ignore-submodules=all"], None)?;
         let st = String::from_utf8_lossy(&st).into_owned();
         let mut head = None;
         let mut toks = st.split('\0').filter(|t| !t.is_empty());
@@ -323,9 +383,8 @@ impl Listing {
     }
 
     /// The blob ids of `paths` (each in the listing). Worktree files that differ from the index,
-    /// and those `rehash` names (files a pull just wrote), are hashed in one
-    /// `hash-object --stdin-paths` run with the repo's filters, so the id is the one a commit of
-    /// that file would store; none to hash, no run.
+    /// and those `rehash` names (files a pull just wrote), are hashed all together as a commit
+    /// would store them ([`commit_blobs`], two git runs); none to hash, no run.
     pub fn fill(&self, paths: &BTreeSet<String>, rehash: &dyn Fn(&str) -> bool) -> Result<BTreeMap<String, String>, String> {
         let mut out = BTreeMap::new();
         let mut todo = vec![];
@@ -339,16 +398,10 @@ impl Listing {
             }
         }
         if !todo.is_empty() {
-            let top = self.top.as_ref().unwrap();
-            let input = todo.iter().map(|p| format!("{p}\n")).collect::<String>();
-            let got = git_run(top, &["hash-object", "--stdin-paths"], Some(input.as_bytes()))?;
-            let got = String::from_utf8_lossy(&got);
-            let ids: Vec<&str> = got.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-            if ids.len() != todo.len() {
-                return Err(format!("git hash-object gave {} ids for {} files", ids.len(), todo.len()));
-            }
-            for (p, id) in todo.into_iter().zip(ids) {
-                out.insert(p, id.to_string());
+            let mut got = commit_blobs(self.top.as_ref().unwrap(), &todo)?;
+            for p in todo {
+                let id = got.remove(&p).ok_or_else(|| format!("git add didn't stage {p} (is it ignored, or gone?)"))?;
+                out.insert(p, id);
             }
         }
         Ok(out)
@@ -401,8 +454,13 @@ impl Listing {
 // globs
 
 fn matcher(glob: &str) -> Result<globset::GlobMatcher, String> {
+    matcher_case(glob, false)
+}
+
+fn matcher_case(glob: &str, any_case: bool) -> Result<globset::GlobMatcher, String> {
     globset::GlobBuilder::new(glob)
         .literal_separator(true)
+        .case_insensitive(any_case)
         .backslash_escape(false)
         .build()
         .map(|g| g.compile_matcher())
@@ -416,6 +474,13 @@ fn excluded(path: &str, world_rel: &str, id: &str) -> bool {
     }
     let units = if world_rel.is_empty() { "units".to_string() } else { format!("{world_rel}/units") };
     [".rbxm", ".refs.json", ".joints.json"].iter().any(|ext| path == format!("{units}/{id}{ext}"))
+}
+
+/// A path git carries that `glob` matches only when case is ignored (paths in git are
+/// case-sensitive, while Windows and macOS disks are not, so the file seems to be there).
+fn case_match(listing: &Listing, glob: &str) -> Option<String> {
+    let m = matcher_case(glob, true).ok()?;
+    listing.paths().find(|p| m.is_match(p.as_str())).cloned()
 }
 
 /// A file on disk under `top` that `glob` matches (git ignores it, as the listing lacks it).
@@ -460,8 +525,13 @@ pub fn expand(id: &str, build: &Build, sets: &Sets, world_rel: &str, listing: &L
     let mut out = BTreeSet::new();
     for s in &build.steps {
         if !listing.has(&s.builder) {
-            let ignored = top.is_some_and(|t| t.join(&s.builder).is_file());
-            let why = if ignored { "is ignored by git (compiled output?): name the source file git carries" } else { "isn't a file here" };
+            let why = if let Some(c) = case_match(listing, &s.builder) {
+                format!("differs only in case from {c}, which git carries (paths are case-sensitive): write it as {c}")
+            } else if top.is_some_and(|t| t.join(&s.builder).is_file()) {
+                "is ignored by git (compiled output?): name the source file git carries".to_string()
+            } else {
+                "isn't a file here".to_string()
+            };
             return Err(format!("unit {id}: builder {} {why}", s.builder));
         }
         out.insert(s.builder.clone());
@@ -482,6 +552,9 @@ pub fn expand(id: &str, build: &Build, sets: &Sets, world_rel: &str, listing: &L
             listing.files.get_key_value(&g).map(|(k, _)| k).filter(|p| !excluded(p, world_rel, id)).into_iter().collect()
         };
         if found.is_empty() {
+            if let Some(c) = case_match(listing, &g).filter(|c| !excluded(c, world_rel, id)) {
+                return Err(format!("{from}: {g:?} matches no file git carries, but differs only in case from {c} (paths are case-sensitive): write it with git's case"));
+            }
             let ignored = top.and_then(|t| matcher(&g).ok().and_then(|m| ignored_match(t, &g, &m)));
             return Err(match ignored {
                 Some(f) => format!(
@@ -776,10 +849,12 @@ pub struct Place {
 /// The places among `listing`'s project files (D16): `*.project.json` outside `node_modules`
 /// whose `gate.world` names a folder, one per world folder (`default.project.json` first; another
 /// project file of the same folder that declares builds is a warning, its builds ignored).
-pub fn places_in(listing: &Listing, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> (Vec<Place>, Vec<String>) {
+/// `own`: the project file being landed or checked, whatever its name; it counts, and owns its
+/// world folder.
+pub fn places_in(listing: &Listing, read: &dyn Fn(&str) -> Option<Vec<u8>>, own: Option<&str>) -> (Vec<Place>, Vec<String>) {
     let mut warnings = vec![];
     let mut by_world: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
-    for p in listing.paths().filter(|p| is_project_file(p)) {
+    for p in listing.paths().filter(|p| is_project_file(p) || Some(p.as_str()) == own) {
         let Some(bytes) = read(p) else { continue };
         let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
             if String::from_utf8_lossy(&bytes).contains("\"builds\"") {
@@ -793,7 +868,7 @@ pub fn places_in(listing: &Listing, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> (
     }
     let mut places = vec![];
     for (world_rel, mut files) in by_world {
-        files.sort_by_key(|(p, _)| (!p.ends_with("default.project.json") || p.rsplit('/').next() != Some("default.project.json"), p.clone()));
+        files.sort_by_key(|(p, _)| (Some(p.as_str()) != own, p.rsplit('/').next() != Some("default.project.json"), p.clone()));
         let (project_rel, v) = files.remove(0);
         for (other, ov) in files {
             if ov.pointer("/gate/builds").is_some_and(|b| b.as_object().is_some_and(|o| !o.is_empty())) {
@@ -887,7 +962,10 @@ impl Report {
         }
         let total: usize = self.places.iter().map(|p| p.units.len()).sum();
         let (stale, never, bad, fresh) = (self.count(State::Stale), self.count(State::NeverBuilt), self.count(State::BadRecord), self.count(State::Fresh));
-        if total == 0 {
+        let errors = self.places.iter().any(|p| !p.errors.is_empty());
+        if total == 0 && errors {
+            // the errors above say why nothing was compared
+        } else if total == 0 {
             t.push_str("no built units declared (gate.builds in the project file)\n");
         } else if stale + never + bad == 0 {
             t.push_str(&format!("all {total} built units are fresh\n"));
@@ -914,7 +992,7 @@ fn sets_from(listing: &Listing, read: &dyn Fn(&str) -> Option<Vec<u8>>, warnings
 }
 
 /// Checks `places` against `listing` (`read` gives file bytes). `current`: the project whose
-/// fixes need no `--project`. One `hash-object` run at most, for every place together.
+/// fixes need no `--project`. One hashing at most ([`commit_blobs`]), for every place together.
 fn check(places: &[Place], listing: &Listing, read: &dyn Fn(&str) -> Option<Vec<u8>>, current: Option<&str>, mut warnings: Vec<String>) -> Report {
     let sets = sets_from(listing, read, &mut warnings);
     struct Todo {
@@ -928,7 +1006,19 @@ fn check(places: &[Place], listing: &Listing, read: &dyn Fn(&str) -> Option<Vec<
     for (i, pl) in places.iter().enumerate() {
         let mut r = PlaceReport { project_rel: pl.project_rel.clone(), world_rel: pl.world_rel.clone(), units: vec![], orphans: vec![], undeclared: vec![], errors: vec![] };
         let units_path = join_rel(&pl.world_rel, "units.json");
-        let decls: Vec<UnitDecl> = match read(&units_path).filter(|_| listing.has(&units_path)) {
+        let builds = match &pl.builds {
+            Ok(b) => b.clone(),
+            Err(e) => {
+                r.errors.push(e.clone());
+                Builds::new()
+            }
+        };
+        // records in the world's units folder
+        let prefix = join_rel(&pl.world_rel, "units") + "/";
+        let records: Vec<&String> = listing.paths().filter(|p| p.starts_with(&prefix) && p.ends_with(".built.json")).collect();
+        // units.json matters only to a place with builds or records: a place without either
+        // isn't held up by a units.json that doesn't read
+        let decls: Vec<UnitDecl> = match read(&units_path).filter(|_| listing.has(&units_path) && (!builds.is_empty() || !records.is_empty())) {
             None => vec![],
             Some(b) => match parse_units(&String::from_utf8_lossy(&b), &units_path) {
                 Ok(d) => d,
@@ -938,17 +1028,8 @@ fn check(places: &[Place], listing: &Listing, read: &dyn Fn(&str) -> Option<Vec<
                 }
             },
         };
-        let builds = match &pl.builds {
-            Ok(b) => b.clone(),
-            Err(e) => {
-                r.errors.push(e.clone());
-                Builds::new()
-            }
-        };
         let declared: BTreeSet<&str> = decls.iter().map(|d| d.id.as_str()).collect();
-        // records in the world's units folder
-        let prefix = join_rel(&pl.world_rel, "units") + "/";
-        for p in listing.paths().filter(|p| p.starts_with(&prefix) && p.ends_with(".built.json")) {
+        for p in records {
             let id = &p[prefix.len()..p.len() - ".built.json".len()];
             if !id.contains('/') && (!builds.contains_key(id) || !declared.contains(id)) {
                 r.orphans.push(id.to_string());
@@ -995,7 +1076,8 @@ fn check(places: &[Place], listing: &Listing, read: &dyn Fn(&str) -> Option<Vec<
     }
     for r in &mut reports {
         r.units.sort_by(|a, b| a.id.cmp(&b.id));
-        for u in r.units.iter().filter(|u| u.dirty) {
+        // a fresh record made from uncommitted files is right (D10): warn only when it isn't fresh
+        for u in r.units.iter().filter(|u| u.dirty && u.state != State::Fresh) {
             warnings.push(format!("{}: unit {}'s record was made from uncommitted files: commit the inputs it lists, then rebuild and pull if they changed since", r.project_rel, u.id));
         }
     }
@@ -1024,7 +1106,7 @@ pub fn stale_worktree(project: &Path, cwd: &Path, all_places: bool) -> Result<Re
     let read = |p: &str| std::fs::read(top.join(p)).ok();
     let current = if project.is_file() { Some(rel_to(&top, project)?) } else { None };
     if all_places {
-        let (places, warnings) = places_in(&listing, &read);
+        let (places, warnings) = places_in(&listing, &read, current.as_deref());
         return Ok(check(&places, &listing, &read, current.as_deref(), warnings));
     }
     let Some(cur) = current else {
@@ -1058,10 +1140,11 @@ pub struct LandBuilt {
 /// split into the place `landing_rel` (the project file being landed) and the others.
 pub fn stale_at(dir: &Path, tip: &str, landing_rel: &str) -> Result<LandBuilt, String> {
     let listing = Listing::at(dir, tip)?;
-    let wanted: BTreeSet<String> = listing.paths().filter(|p| is_project_file(p) || *p == INPUTS_FILE || p.ends_with("/units.json") || *p == "units.json" || p.ends_with(".built.json")).cloned().collect();
+    // the landed project file counts whatever its name (`gate land --project` takes any)
+    let wanted: BTreeSet<String> = listing.paths().filter(|p| is_project_file(p) || *p == landing_rel || *p == INPUTS_FILE || p.ends_with("/units.json") || *p == "units.json" || p.ends_with(".built.json")).cloned().collect();
     let files = listing.read_many(&wanted)?;
     let read = |p: &str| files.get(p).cloned();
-    let (places, warnings) = places_in(&listing, &read);
+    let (places, warnings) = places_in(&listing, &read, Some(landing_rel));
     let any = places.iter().any(|p| p.builds.as_ref().map_or(true, |b| !b.is_empty()));
     let landing_world = read(landing_rel).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| world_rel_of(landing_rel, &v));
     let report = check(&places, &listing, &read, Some(landing_rel), warnings);
@@ -1083,7 +1166,16 @@ pub fn stale_at(dir: &Path, tip: &str, landing_rel: &str) -> Result<LandBuilt, S
 pub struct Prepared {
     listing: Listing,
     world_rel: String,
-    units: Vec<(String, Vec<Step>, BTreeSet<String>)>,
+    units: Vec<PreparedUnit>,
+}
+
+struct PreparedUnit {
+    id: String,
+    steps: Vec<Step>,
+    /// Its inputs before the pull.
+    paths: BTreeSet<String>,
+    /// Its globs and paths (`inputs` and its sets'), to match files the pull made.
+    globs: Vec<String>,
 }
 
 /// The builds among `ids` that the project of `world` declares, validated and expanded before a
@@ -1108,37 +1200,78 @@ pub fn record_for(world: &super::files::World, ids: &[String]) -> Result<Option<
     let mut units = vec![];
     for (id, b) in named {
         let paths = expand(id, b, &sets, &world_rel, &listing, Some(&top)).map_err(|e| format!("{label}: {e}. Nothing was pulled"))?;
-        units.push((id.clone(), b.steps.clone(), paths));
+        let mut globs = b.inputs.clone();
+        globs.extend(b.sets.iter().filter_map(|n| sets.get(n)).flatten().cloned());
+        units.push(PreparedUnit { id: id.clone(), steps: b.steps.clone(), paths, globs });
     }
     Ok(Some(Prepared { listing, world_rel, units }))
 }
 
 impl Prepared {
     pub fn ids(&self) -> impl Iterator<Item = &String> {
-        self.units.iter().map(|(id, _, _)| id)
+        self.units.iter().map(|u| &u.id)
     }
 
-    /// Writes the records of `pulled` (units the pull left `pulled` or `unchanged`). Inputs are
-    /// hashed now, files the pull just wrote in the world's units folder too (one
-    /// `hash-object` run). Returns, per unit written, (id, number of inputs, dirty).
+    /// Writes the records of `pulled` (units the pull left `pulled` or `unchanged`), after the
+    /// command wrote the world folder (`units.json` and the units folder). Those files are read
+    /// again from disk: a file the command deleted (another unit's sidecar left with no refs or
+    /// joints) is no input any more, one it made counts where the unit's globs match it, and
+    /// each is hashed now. One hashing for all ([`commit_blobs`]). Returns, per unit written,
+    /// (id, number of inputs, dirty).
     pub fn write(&self, world: &super::files::World, pulled: &[String]) -> Result<Vec<(String, usize, bool)>, String> {
-        let mine: Vec<&(String, Vec<Step>, BTreeSet<String>)> = self.units.iter().filter(|(id, _, _)| pulled.contains(id)).collect();
+        let mine: Vec<&PreparedUnit> = self.units.iter().filter(|u| pulled.contains(&u.id)).collect();
         if mine.is_empty() {
             return Ok(vec![]);
         }
+        let top = self.listing.top.clone().ok_or("a build record needs the worktree's listing")?;
         let units_dir = join_rel(&self.world_rel, "units") + "/";
-        let fresh = |p: &str| p.starts_with(&units_dir);
-        let all: BTreeSet<String> = mine.iter().flat_map(|(_, _, p)| p.iter().cloned()).collect();
-        let blobs = self.listing.fill(&all, &fresh)?;
+        let units_json = join_rel(&self.world_rel, "units.json");
+        let written = |p: &str| p.starts_with(&units_dir) || p == units_json;
+        // what the world folder holds now
+        let mut now: BTreeSet<String> = BTreeSet::new();
+        if let Ok(rd) = std::fs::read_dir(top.join(&units_dir)) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_file()) {
+                    if let Some(n) = e.file_name().to_str() {
+                        now.insert(format!("{units_dir}{n}"));
+                    }
+                }
+            }
+        }
+        if top.join(&units_json).is_file() {
+            now.insert(units_json.clone());
+        }
+        let mut listing = self.listing.clone();
+        let gone: Vec<String> = listing.paths().filter(|p| written(p) && !now.contains(*p)).cloned().collect();
+        for p in &gone {
+            listing.files.remove(p);
+        }
+        let made: Vec<&String> = now.iter().filter(|p| !self.listing.has(p)).collect();
+        for p in &made {
+            listing.files.insert((*p).clone(), None);
+        }
+        let mut inputs_of: Vec<BTreeSet<String>> = vec![];
+        for u in &mine {
+            let mut paths: BTreeSet<String> = u.paths.iter().filter(|p| !gone.contains(p)).cloned().collect();
+            let ms: Vec<globset::GlobMatcher> = u.globs.iter().filter_map(|g| matcher(g).ok()).collect();
+            for p in &made {
+                if !excluded(p, &self.world_rel, &u.id) && ms.iter().any(|m| m.is_match(p.as_str())) {
+                    paths.insert((*p).clone());
+                }
+            }
+            inputs_of.push(paths);
+        }
+        let all: BTreeSet<String> = inputs_of.iter().flatten().cloned().collect();
+        let blobs = listing.fill(&all, &written)?;
         let mut out = vec![];
-        for (id, steps, paths) in mine {
+        for (u, paths) in mine.into_iter().zip(inputs_of) {
             let inputs: BTreeMap<String, String> = paths.iter().filter_map(|p| blobs.get(p).map(|b| (p.clone(), b.clone()))).collect();
-            let dirty = paths.iter().any(|p| self.listing.is_dirty(p) || (fresh(p) && self.listing.listed_blob(p) != blobs.get(p).map(String::as_str)));
-            let rec = Record { version: RECORD_VERSION, steps: steps.clone(), tracked: None, inputs, commit: self.listing.head.clone(), dirty };
-            let f = world.built_file(id);
+            let dirty = paths.iter().any(|p| self.listing.is_dirty(p) || (written(p) && self.listing.listed_blob(p) != blobs.get(p).map(String::as_str)));
+            let rec = Record { version: RECORD_VERSION, steps: u.steps.clone(), tracked: None, inputs, commit: self.listing.head.clone(), dirty };
+            let f = world.built_file(&u.id);
             std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| format!("create {}: {e}", f.parent().unwrap().display()))?;
             std::fs::write(&f, record_bytes(&rec)).map_err(|e| format!("write {}: {e}", f.display()))?;
-            out.push((id.clone(), rec.inputs.len(), dirty));
+            out.push((u.id.clone(), rec.inputs.len(), dirty));
         }
         Ok(out)
     }
@@ -1427,7 +1560,7 @@ mod tests {
             ("places/common/default.project.json", r#"{"name":"common"}"#),
         ]);
         let read = |p: &str| files.get(p).map(|s| s.as_bytes().to_vec());
-        let (places, warnings) = places_in(&l, &read);
+        let (places, warnings) = places_in(&l, &read, None);
         let got: Vec<(&str, &str)> = places.iter().map(|p| (p.project_rel.as_str(), p.world_rel.as_str())).collect();
         assert_eq!(got, vec![("places/base/default.project.json", "places/base/world"), ("places/surface/default.project.json", "places/surface/world")]);
         assert!(places[0].builds.as_ref().unwrap().contains_key("a"));
@@ -1443,7 +1576,7 @@ mod tests {
     }
 
     #[test]
-    fn worktree_listing_takes_three_git_runs_whatever_the_unit_count() {
+    fn worktree_listing_takes_a_fixed_number_of_git_runs_whatever_the_unit_count() {
         let d = scratch_repo("runs");
         // a CRLF file committed as such, with autocrlf on: it must read clean, by its index id
         crate::land::git(&d, &["config", "core.autocrlf", "true"]).unwrap();
@@ -1477,12 +1610,13 @@ mod tests {
         assert!(wrote.iter().all(|(_, n, dirty)| *n == 13 && !dirty), "{wrote:?}");
         let r = stale_worktree(&d.join("default.project.json"), &d, false).unwrap();
         assert_eq!((r.count(State::Fresh), r.exit_code()), (12, 0), "{}", r.text());
-        // edits: three runs (one hash-object for every dirty input), all twelve stale
+        // edits: four runs (one add and one ls-files of a scratch index for every dirty input),
+        // all twelve stale
         std::fs::write(d.join("tools/crlf.luau"), "return 2\r\n").unwrap();
         std::fs::write(d.join("tools/new.luau"), "return 'n'\n").unwrap();
         let n = runs();
         let r = stale_worktree(&d.join("default.project.json"), &d, false).unwrap();
-        assert_eq!(runs() - n, 3);
+        assert_eq!(runs() - n, 4);
         assert_eq!(r.count(State::Stale), 12);
         let u = &r.places[0].units[0];
         assert_eq!((u.changed.len(), u.added.len(), u.changed[0].0.as_str(), u.added[0].0.as_str()), (1, 1, "tools/crlf.luau", "tools/new.luau"));
@@ -1517,7 +1651,7 @@ mod tests {
         std::fs::write(d.join("world/units/yard.rbxm"), "yard 2").unwrap();
         let n = RUNS.with(|n| n.get());
         let wrote = prep.write(&world, &["people".to_string()]).unwrap();
-        assert_eq!(RUNS.with(|n| n.get()) - n, 1, "one hash-object for the untracked file and the rewritten unit");
+        assert_eq!(RUNS.with(|n| n.get()) - n, 2, "one hashing (add + ls-files) for the untracked file and the rewritten unit");
         assert_eq!(wrote, vec![("people".to_string(), 4, true)]);
         let rec = parse_record(&std::fs::read(world.built_file("people")).unwrap()).unwrap();
         let yard = crate::land::git(&d, &["hash-object", "world/units/yard.rbxm"]).unwrap();
@@ -1526,6 +1660,140 @@ mod tests {
         assert_eq!(keys, vec!["tools/a.luau", "tools/c.luau", "tools/e.luau", "world/units/yard.rbxm"]);
         let r = stale_worktree(&d.join("default.project.json"), &d, false).unwrap();
         assert_eq!((r.count(State::Fresh), r.places[0].units[0].dirty), (1, true), "{}", r.text());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    fn commit_all(d: &Path) {
+        crate::land::git(d, &["add", "-A"]).unwrap();
+        crate::land::git(d, &["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "core.safecrlf=false", "commit", "-q", "-m", "c"]).unwrap();
+    }
+
+    /// Review finding 1: a file the index holds with CRLF keeps its CRLF under autocrlf when it
+    /// is added again, which `hash-object` misses. The record must hold what a commit stores.
+    #[test]
+    fn a_dirty_input_committed_with_crlf_hashes_as_a_commit_stores_it() {
+        let d = scratch_repo("crlf-index");
+        crate::land::git(&d, &["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::create_dir_all(d.join("tools")).unwrap();
+        std::fs::write(d.join("tools/a.luau"), "return 1\r\n").unwrap();
+        commit_all(&d);
+        crate::land::git(&d, &["config", "core.autocrlf", "true"]).unwrap();
+        std::fs::write(d.join("tools/a.luau"), "return 2\r\n").unwrap();
+        let l = Listing::worktree(&d).unwrap();
+        assert!(l.is_dirty("tools/a.luau"));
+        let got = l.fill(&BTreeSet::from(["tools/a.luau".to_string()]), &|_| false).unwrap();
+        let naive = crate::land::git(&d, &["hash-object", "tools/a.luau"]).unwrap();
+        // what the commit stores
+        commit_all(&d);
+        let stored = crate::land::git(&d, &["rev-parse", "HEAD:tools/a.luau"]).unwrap();
+        assert_eq!(got["tools/a.luau"], stored);
+        assert_ne!(naive, stored, "hash-object converts the CRLF, a commit keeps it");
+        // the real index is untouched, and no scratch index is left behind
+        let left: Vec<String> = std::fs::read_dir(d.join(".git")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains("gate-built")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review findings 2 and 3: a pull that deletes another unit's sidecar and makes a new one,
+    /// with units.json rewritten, under an input glob over the world folder.
+    #[test]
+    fn a_pulls_deletes_and_new_files_in_the_world_folder_are_read_again() {
+        let d = scratch_repo("world-glob");
+        crate::land::git(&d, &["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::create_dir_all(d.join("tools")).unwrap();
+        std::fs::create_dir_all(d.join("world/units")).unwrap();
+        std::fs::write(d.join("tools/p.luau"), "return 1\n").unwrap();
+        std::fs::write(d.join("world/units/yard.rbxm"), "yard").unwrap();
+        std::fs::write(d.join("world/units/yard.refs.json"), "[1]").unwrap();
+        let builds = json!({"people": {"builder": "tools/p.luau", "inputs": ["world/**"]}});
+        std::fs::write(d.join("default.project.json"), json!({"gate": {"world": "world", "builds": builds}}).to_string()).unwrap();
+        std::fs::write(d.join("world/units.json"), r#"[{"id":"people","path":"Workspace.People","class":"Model"},{"id":"yard","path":"Workspace.Yard","class":"Model"}]"#).unwrap();
+        commit_all(&d);
+        let world = super::super::files::World { project: d.join("default.project.json"), dir: d.join("world") };
+        let prep = record_for(&world, &["people".to_string()]).unwrap().unwrap();
+        // the pull: yard's refs go, yard gets joints, people's own file and units.json change
+        std::fs::remove_file(d.join("world/units/yard.refs.json")).unwrap();
+        std::fs::write(d.join("world/units/yard.joints.json"), "[2]").unwrap();
+        std::fs::write(d.join("world/units/people.rbxm"), "people").unwrap();
+        std::fs::write(d.join("world/units.json"), r#"[{"id":"people","path":"Workspace.People2","class":"Model"},{"id":"yard","path":"Workspace.Yard","class":"Model"}]"#).unwrap();
+        let wrote = prep.write(&world, &["people".to_string()]).unwrap();
+        assert_eq!(wrote, vec![("people".to_string(), 4, true)]);
+        let rec = parse_record(&std::fs::read(world.built_file("people")).unwrap()).unwrap();
+        let keys: Vec<&str> = rec.inputs.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["tools/p.luau", "world/units.json", "world/units/yard.joints.json", "world/units/yard.rbxm"]);
+        assert_eq!(rec.inputs["world/units.json"], crate::land::git(&d, &["hash-object", "world/units.json"]).unwrap());
+        // committed, it reads fresh at once
+        commit_all(&d);
+        let r = stale_worktree(&d.join("default.project.json"), &d, false).unwrap();
+        assert_eq!((r.count(State::Fresh), r.exit_code()), (1, 0), "{}", r.text());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review finding 6: a builder or input with the wrong case reads as there on a Windows
+    /// disk; the error names git's path, not "ignored".
+    #[test]
+    fn a_path_differing_only_in_case_says_so() {
+        let d = std::env::temp_dir().join(format!("gate-built-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("tools/surface")).unwrap();
+        std::fs::write(d.join("tools/surface/People.luau"), "x").unwrap();
+        std::fs::write(d.join("tools/surface/PeopleBodies.luau"), "x").unwrap();
+        let l = listing();
+        let mut b = build(&[], &[]);
+        b.steps = one("Tools/surface/people.luau");
+        let e = expand("people", &b, &Sets::new(), "places/surface/world", &l, Some(&d)).unwrap_err();
+        assert!(e.contains("differs only in case from tools/surface/People.luau") && !e.contains("ignored"), "{e}");
+        let e = expand("people", &build(&["tools/surface/peoplebodies.luau"], &[]), &Sets::new(), "places/surface/world", &l, Some(&d)).unwrap_err();
+        assert!(e.contains("differs only in case from tools/surface/PeopleBodies.luau") && !e.contains("ignores"), "{e}");
+        let e = expand("people", &build(&["TOOLS/gym/*.luau"], &[]), &Sets::new(), "places/surface/world", &l, Some(&d)).unwrap_err();
+        assert!(e.contains("differs only in case from tools/gym/soldierbodies.luau"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review findings 8, 11 and 12: a place with no builds isn't held up by its units.json; a
+    /// fresh dirty record doesn't warn; text with errors doesn't also say "none declared".
+    #[test]
+    fn places_without_builds_skip_units_json_and_fresh_dirty_records_stay_quiet() {
+        let l = Listing::of(&[("p.luau", A), ("world/units.json", A), ("a/default.project.json", A), ("a/world/units.json", A), ("a/world/units/x.built.json", A)]);
+        let files: BTreeMap<&str, &str> = BTreeMap::from([("world/units.json", "not json"), ("a/world/units.json", "not json either")]);
+        let read = |p: &str| files.get(p).map(|s| s.as_bytes().to_vec());
+        let none = Place { project_rel: "default.project.json".into(), world_rel: "world".into(), builds: Ok(Builds::new()) };
+        let r = check(&[none], &l, &read, None, vec![]);
+        assert_eq!((r.exit_code(), r.places[0].errors.len()), (0, 0), "{:?}", r.places[0].errors);
+        // a place with a record still reads it, and says so
+        let rec = Place { project_rel: "a/default.project.json".into(), world_rel: "a/world".into(), builds: Ok(Builds::new()) };
+        let r = check(&[rec], &l, &read, None, vec![]);
+        assert_eq!(r.exit_code(), 1);
+        assert!(!r.text().contains("no built units declared"), "{}", r.text());
+        // a dirty record that is fresh: no warning
+        let l = Listing::of(&[("p.luau", A), ("world/units.json", A), ("world/units/a.built.json", A)]);
+        let mut rec_a = record(&[("p.luau", A)]);
+        rec_a.steps = one("p.luau");
+        rec_a.dirty = true;
+        let rec_a = String::from_utf8(record_bytes(&rec_a)).unwrap();
+        let files: BTreeMap<&str, String> = BTreeMap::from([("world/units.json", r#"[{"id":"a","path":"Workspace.A","class":"Model"}]"#.to_string()), ("world/units/a.built.json", rec_a)]);
+        let read = |p: &str| files.get(p).map(|s| s.as_bytes().to_vec());
+        let builds = parse_builds(&project(json!({"a": {"builder": "p.luau"}})), "default.project.json").unwrap().0;
+        let r = check(&[Place { project_rel: "default.project.json".into(), world_rel: "world".into(), builds: Ok(builds) }], &l, &read, None, vec![]);
+        assert_eq!((r.count(State::Fresh), r.places[0].units[0].dirty), (1, true));
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    }
+
+    /// Review finding 4: `gate land --project` takes any file name; its builds are checked.
+    #[test]
+    fn the_land_check_reads_a_landed_project_file_of_any_name() {
+        let d = scratch_repo("any-name");
+        crate::land::git(&d, &["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::create_dir_all(d.join("places/x/world")).unwrap();
+        std::fs::create_dir_all(d.join("tools")).unwrap();
+        std::fs::write(d.join("tools/p.luau"), "return 1\n").unwrap();
+        std::fs::write(d.join("places/x/surface.json"), json!({"gate": {"world": "world", "builds": {"people": {"builder": "tools/p.luau"}}}}).to_string()).unwrap();
+        std::fs::write(d.join("places/x/world/units.json"), r#"[{"id":"people","path":"Workspace.People","class":"Model"}]"#).unwrap();
+        commit_all(&d);
+        let tip = crate::land::git(&d, &["rev-parse", "HEAD"]).unwrap();
+        let b = stale_at(&d, &tip, "places/x/surface.json").unwrap();
+        let this = b.this.expect("the landed place is found");
+        assert!(b.any);
+        assert_eq!(this.units.iter().map(|u| (u.id.as_str(), u.state)).collect::<Vec<_>>(), vec![("people", State::NeverBuilt)]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

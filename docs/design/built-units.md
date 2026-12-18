@@ -34,7 +34,7 @@ The case that prompted this, in Gateway Extraction (`places/base`, `places/surfa
 | D8 | `gate world pull --from shared`, `gate world adopt --shared`, `gate world merge` and `gate world push` never write or delete a record. | None of them is a build. `merge` leaves the record as git merged it (D9). |
 | D9 | `.built.json` is marked `-merge` in `.gitattributes`, through the line `World::ensure_git` adds. It keeps git's normal text diff. | Units are `-merge` already. A text merge of two records could combine branch A's new input X with branch B's new input Y into a record that matches neither build, and call a stale unit fresh. With `-merge`, any change on both sides conflicts. An unreadable or conflicted record reads as `badRecord`, which is stale. |
 | D10 | Hashes alone decide staleness. `dirty` (an input differed from `HEAD` at pull) is reported, warns at land, and never refuses. | What matters at land is whether main's blobs equal the recorded ones. A record made from uncommitted files whose content was later committed unchanged is a correct record. |
-| D11 | The land check reads **git objects at main's tip** (one `ls-tree`, one `cat-file --batch`), not the `.gate/land` worktree. | `prepare_worktree` runs only at step 4, after the units are planned, and is skipped when only units wait (`world_only`). The `alreadyLanded` exit comes before both. The tree at the tip is the same content, needs no checkout, and its answers memoize (full commit id). |
+| D11 | The land check reads **git objects at main's tip** (one `ls-tree`, one `cat-file --batch`), not the `.gate/land` worktree. | `prepare_worktree` runs only at step 4, after the units are planned, and is skipped when only units wait (`world_only`). The `alreadyLanded` exit comes before both. The tree at the tip is the same content and needs no checkout; the land asks for it once. |
 | D12 | The land check runs **after the `alreadyLanded` exit and before world planning** (step 3b in `land()`), under the lease. `land_end` gives the lease back. | It needs no Studio, but an already-landed main writes nothing, so it must not be refused for staleness. Checking after the record read costs one lease round trip, which is already paid. |
 | D13 | Stale or never-built units **of the place being landed** refuse the whole land (exit 2, nothing written, code included) unless each one is named by `--allow-stale <unit>` (repeatable or comma-separated). The allowed names go in the land JSON (`built.allowedStale`). Stale units of **other places** in main only warn (Stephen's decision). | A unit that is about to land should never be quietly older than the code landing beside it. Other places are not being written, and refusing a land because of them would block unrelated work. |
 | D14 | `--partial` and `--force` do **not** override staleness. `--code-only` writes no units, so stale units become warnings. `alreadyLanded` never reaches the check (D12). | `--partial` and `--force` answer clashes and ancestry, which are other questions. Only `--allow-stale` says "land this old build". |
@@ -122,7 +122,7 @@ Exact bytes, made by `built::record_bytes` and never by a generic serializer:
 - Keys come in this order: `version`, `steps`, then `tracked` (B2 only, absent in B1), `inputs`, `commit`, `dirty`.
 - Two-space indent. Each step is on one line, written by `serde_json::to_string` of `{"builder", "globals"?}`; `globals` keys are sorted, since serde_json's map is a `BTreeMap` here and `preserve_order` is off.
 - Each input is on one line, sorted by path in byte order. An empty map is written `{}`.
-- `inputs` maps each path to the 40-hex git blob id of the **worktree** file at pull time. That is `git hash-object` with the repo's filters, so it equals the blob a commit of that file stores. This is the same id `GateHash` carries for delivered scripts.
+- `inputs` maps each path to the 40-hex git blob id of the **worktree** file at pull time. That is the blob a commit of that file stores (as built: `git add` into a scratch copy of the index, section 12, since `hash-object` doesn't read the index). This is the same id `GateHash` carries for delivered scripts.
 - `commit` is `HEAD` at pull time. `dirty` is true when any input's worktree blob differs from `HEAD`'s, or the input isn't in `HEAD`.
 - LF line ends and one trailing newline. `version` is 1. A newer `version` reads as `badRecord` with words saying to update gate.
 
@@ -175,7 +175,7 @@ The candidate list is (1) ∪ untracked from (2), minus deleted. With `--all-pla
 
 **Land side** (main's tip):
 
-1. `git ls-tree -r -z --full-tree <tip>`: every path and blob. This is added to `land::pure`, so it memoizes for the process.
+1. `git ls-tree -r -z --full-tree <tip>`: every path and blob. (It is in `land::pure`, but the memo keeps only answers under 64 KB, so a real repo's listing isn't kept; the land asks once anyway.)
 2. `git cat-file --batch` over stdin (through `deliver::git`) for every `*.project.json` that names a world, `gate-inputs.json`, and each declared unit's `.built.json`. The project files go first; their `builds` decide which records to ask for in the same run, because the paths `units/<id>.built.json` can be found in run 1's listing without reading anything.
 
 `world_dir_at`'s own `git show` of the landed project is already memoized and stays as it is.
@@ -393,7 +393,8 @@ Mapping, in order:
 - `world::built::tests::never_built_bad_record_and_orphans`
 - `world::built::tests::a_dirty_record_is_listed_but_not_stale`
 - `world::built::tests::places_come_from_one_listing_and_dedupe_by_world_folder`
-- `world::built::tests::worktree_listing_takes_three_git_runs_whatever_the_unit_count` (counts spawns; a scratch repo with a CRLF file committed as such, which must read clean)
+- `world::built::tests::worktree_listing_takes_a_fixed_number_of_git_runs_whatever_the_unit_count` (counts spawns; a scratch repo with a CRLF file committed as such, which must read clean)
+- `world::built::tests::a_dirty_input_committed_with_crlf_hashes_as_a_commit_stores_it`, `a_pulls_deletes_and_new_files_in_the_world_folder_are_read_again`, `a_path_differing_only_in_case_says_so`, `places_without_builds_skip_units_json_and_fresh_dirty_records_stay_quiet`, `the_land_check_reads_a_landed_project_file_of_any_name` (review fixes)
 - `world::files::tests::ensure_git_marks_build_records_no_merge`
 - `land::tests::ls_tree_of_a_full_id_is_memoized`
 - `skill_tests::skill_uses_only_commands_gate_has` (extended, 7)
@@ -404,6 +405,7 @@ Mapping, in order:
 - `world_pull_of_an_unchanged_rebuild_still_writes_its_record`
 - `world_pull_refuses_a_bad_build_declaration_before_the_copy_job`
 - `world_add_of_a_declared_build_writes_its_record`
+- `world_add_of_a_build_reading_the_world_folder_records_units_json_as_written`
 - `land_allow_stale_lands_it_and_lists_it` (here, not in `tests/land.rs`: it lands a unit, which needs the world-capable fake shared plugin; it also checks that `pull --from shared` leaves the record alone)
 
 **CLI tests, no serve, `tests/cli_json.rs`:**
@@ -418,6 +420,11 @@ Mapping, in order:
 - `land_warns_of_stale_units_in_other_places`
 - `land_dry_run_says_it_would_refuse_a_stale_unit`
 - `land_code_only_warns_of_stale_units_without_refusing`
+- `land_reads_mains_record_not_an_uncommitted_fix_in_the_worktree`
+- `land_of_a_fresh_built_unit_needs_no_allow_stale_and_ignores_a_dirty_worktree`
+- `land_of_a_place_whose_builds_cant_be_checked`
+- `land_warns_of_another_place_whose_builds_cant_be_checked`
+- `land_partial_and_force_dont_override_a_stale_unit`
 
 Checks: `cargo clippy --all-targets` and the tests named above. B1 doesn't touch the plugin, so neither `luau-compile` nor `tests/plugin_luau.rs` runs.
 
@@ -429,8 +436,13 @@ Checks: `cargo clippy --all-targets` and the tests named above. B1 doesn't touch
 
 ## 12. As built (B1), where it differs from the text above
 
-- **One `cat-file --batch` at land, not a two-phase read.** `stale_at` asks in one run for every `*.project.json`, `gate-inputs.json`, every `units.json` and every `*.built.json` main's tree lists; the project files then decide which of them count. Every land now pays one `ls-tree` and one `cat-file` run (the `ls-tree` memoizes only while it is under the memo's 64 KB).
-- **Inputs are hashed after the pull writes,** not before (`record_for` validates and expands before the copy job; `Prepared::write` hashes, and always re-hashes files under the world's `units/` folder), so another unit pulled in the same command (D5's `yard.rbxm`) is recorded as written. `dirty` is also true when such a file differs from the index after the pull.
+- **One `cat-file --batch` at land, not a two-phase read.** `stale_at` asks in one run for every `*.project.json`, `gate-inputs.json`, every `units.json` and every `*.built.json` main's tree lists; the project files then decide which of them count. Every land pays one `ls-tree` and one `cat-file` run; nothing of it is memoized in practice (Gateway's `ls-tree` is about 400 KB, past the memo's 64 KB, and the land asks once).
+- **Inputs are hashed after the pull writes,** not before (`record_for` validates and expands before the copy job; `Prepared::write` hashes, and always re-hashes `units.json` and the files under the world's `units/` folder), so another unit pulled in the same command (D5's `yard.rbxm`) is recorded as written. `dirty` is also true when such a file differs from the index after the pull. `gate world add` saves `units.json` before it writes the record. `write` lists the `units/` folder on disk again: a file the command deleted (another unit's sidecar left with no refs or joints) is dropped from the inputs (it reads as `removed` later), and a file it made joins the unit whose globs match it. A record that can't be written after the pull saved its files is a warning (`built.written: false`), never an error hiding the pull.
+- **Dirty inputs are hashed as a commit stores them,** not with `hash-object --stdin-paths` (review finding 1): `hash-object` doesn't read the index, so it misses git's rule that a file the index holds with CRLF keeps its CRLF under `core.autocrlf`, and a record made while such an input was dirty never matched main. `commit_blobs` copies the index file beside it, `git add`s the dirty paths into the copy (`GIT_INDEX_FILE`, `--pathspec-from-file`, `--literal-pathspecs`, `core.safecrlf=false`) and reads their ids back with one `ls-files -s`: two runs instead of one, still a fixed number. `git status` runs with `--no-optional-locks` and `--ignore-submodules=all`.
+- **The landed project file counts whatever its name** (`gate land --project` takes any file): `stale_at` reads it and it owns its world folder, as `gate world stale` without `--all-places` already did.
+- **`--code-only` with a declaration of this place that can't be checked** warns and lands (D14: no unit is written); without it exit 1 with `built.error`, said before a wrong `--allow-stale` name, with `dry run: ` first in a dry run. Another place that can't be checked is listed under `otherPlaces` with its `error`.
+- **`units.json` is read only for a place with builds or records**, so a place without builds is never held up by it. A record made from uncommitted files warns only when the unit isn't fresh (D10).
+- **Case:** a builder or input that differs only in case from a path git carries is an error naming git's path, before the ignored-file hint (Windows and macOS disks open it either way).
 - **Glob matching only ignored files** is found by walking the glob's literal folder on disk (at most 50,000 entries), not by `git check-ignore`: no git run, on the error path only, worktree side only.
 - **Place errors** are per place (`error` in the place's JSON, joined), not per unit; any place with one makes `gate world stale` exit 1. With `--all-places` that is every place listed.
 - **`gate world stale --all-places` at a repo top with no project file** works (the current project is then none, so every fix names `--project`).

@@ -572,6 +572,11 @@ thread_local! {
 }
 
 pub(crate) fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    git_env(repo, args, input, &[])
+}
+
+/// [`git`] with extra environment variables (`GIT_INDEX_FILE` for a scratch index).
+pub(crate) fn git_env(repo: &Path, args: &[&str], input: Option<&[u8]>, env: &[(&str, &std::ffi::OsStr)]) -> Result<Vec<u8>, String> {
     use std::io::Write;
     #[cfg(test)]
     SPAWNS.with(|n| n.set(n.get() + 1));
@@ -580,6 +585,7 @@ pub(crate) fn git(repo: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Ve
         .arg("-C")
         .arg(repo)
         .args(args)
+        .envs(env.iter().copied())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })

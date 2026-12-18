@@ -881,7 +881,9 @@ pub fn pull(ctx: &Ctx, ids: &[String]) -> Out {
         if !p.units.is_empty() && !units.iter().any(|u| u["state"] == "failed") {
             world.save_units(&decls)?;
             if let Some(prep) = &prepared {
-                write_records(prep, &world, &mut units)?;
+                // the pull is saved: a record that can't be written is a warning, never an error
+                // that hides what was pulled
+                warnings.extend(write_records(prep, &world, &mut units));
             }
         }
         if ids.is_empty() && !p.units.is_empty() {
@@ -988,15 +990,31 @@ pub fn pull_shared_text(units: &[Value], warnings: &[String]) -> String {
 
 /// Writes the build records of the pulled units `prep` covers (state `pulled` or `unchanged`:
 /// a rebuild that gives the same bytes still records its new inputs, D7) and notes each in its
-/// unit's JSON (`built`).
-fn write_records(prep: &super::built::Prepared, world: &World, units: &mut [Value]) -> Result<(), String> {
+/// unit's JSON (`built`). Runs after the pull saved its files: a failure comes back as a
+/// warning (and `built: {"written": false, "error"}`), never as an error hiding the pull.
+fn write_records(prep: &super::built::Prepared, world: &World, units: &mut [Value]) -> Vec<String> {
     let pulled: Vec<String> = units.iter().filter(|u| matches!(u["state"].as_str(), Some("pulled" | "unchanged"))).filter_map(|u| u["id"].as_str().map(String::from)).collect();
-    for (id, n, dirty) in prep.write(world, &pulled)? {
-        if let Some(u) = units.iter_mut().find(|u| u["id"] == id.as_str()) {
-            u["built"] = json!({"written": true, "inputs": n, "dirty": dirty});
+    match prep.write(world, &pulled) {
+        Ok(wrote) => {
+            for (id, n, dirty) in wrote {
+                if let Some(u) = units.iter_mut().find(|u| u["id"] == id.as_str()) {
+                    u["built"] = json!({"written": true, "inputs": n, "dirty": dirty});
+                }
+            }
+            vec![]
+        }
+        Err(e) => {
+            let mine: Vec<String> = pulled.into_iter().filter(|p| prep.ids().any(|i| i == p)).collect();
+            for u in units.iter_mut().filter(|u| u["id"].as_str().is_some_and(|i| mine.iter().any(|p| p == i))) {
+                u["built"] = json!({"written": false, "error": e});
+            }
+            vec![format!(
+                "the units are saved, but their build records weren't written ({e}), so {} still read as stale or never built: fix that, then gate world pull {} to write them",
+                mine.join(", "),
+                mine.join(" ")
+            )]
         }
     }
-    Ok(())
 }
 
 /// `gate world stale [--all-places]`: built units whose recorded inputs differ from the
@@ -1098,7 +1116,7 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>, owned: 
         // a declared build (gate.builds): checked before the copy job, recorded once pulled
         let prepared = if copy.is_some() { super::built::record_for(&world, std::slice::from_ref(&id))? } else { None };
         if let Some(copy) = &copy {
-            let (mut u, w) = pull_units(ctx.port, copy, &world, &mut decls, std::slice::from_ref(&decl), true)?;
+            let (u, w) = pull_units(ctx.port, copy, &world, &mut decls, std::slice::from_ref(&decl), true)?;
             warnings.extend(w);
             if u[0]["state"] == "missing" {
                 if class.is_none() {
@@ -1122,12 +1140,13 @@ pub fn add(ctx: &Ctx, path: &str, id: Option<&str>, class: Option<&str>, owned: 
                 let text = units_text("add", &u, &warnings);
                 return Ok(Out { code, v: json!({"copy": copy, "units": u, "warnings": warnings, "exitCode": code}), text });
             }
-            if let Some(prep) = &prepared {
-                write_records(prep, &world, &mut u)?;
-            }
             units = u;
         }
+        // units.json first: a build whose inputs cover the world folder records what it holds now
         world.save_units(&decls)?;
+        if let Some(prep) = &prepared {
+            warnings.extend(write_records(prep, &world, &mut units));
+        }
         warnings.extend(world.ensure_git()?.into_iter().map(|w| format!("git: {w}")));
         let decl = decls.iter().find(|d| d.id == id).cloned().unwrap();
         let text = format!("declared unit {} at {} [{}]{}\n{}", decl.id, decl.path, decl.class, if decl.owned { ", owned (gate land lands it)" } else { "" }, units_text("pull", &units, &warnings));

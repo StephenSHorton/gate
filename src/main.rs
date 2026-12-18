@@ -2711,15 +2711,24 @@ fn land(a: &LandArgs) {
             land_end(jm, out, 1, Some(&why), started);
         }
     };
-    if let Some(p) = built.this.as_ref().filter(|p| !p.errors.is_empty()) {
-        out["built"] = json!({"stale": [], "allowedStale": a.allow_stale, "otherPlaces": [], "error": p.errors.join("; ")});
-        let why = format!("the built units of {} in {} {} can't be checked: {}. Nothing was written (code included): fix gate.builds or gate-inputs.json, merge it to {} and land again", p.project_rel, a.branch, short(&main), p.errors.join("; "), a.branch);
-        land_end(jm, out, 1, Some(&why), started);
+    let dry = if a.dry_run { "dry run: " } else { "" };
+    let this_error = built.this.as_ref().filter(|p| !p.errors.is_empty()).map(|p| (p.project_rel.clone(), p.errors.join("; ")));
+    if let Some((project, err)) = &this_error {
+        if a.code_only {
+            // no unit lands, so what can't be checked only warns (D14)
+            warnings.push(format!("--code-only: the built units of {project} in {} {} can't be checked ({err}); no unit lands now, but fix gate.builds or gate-inputs.json before the next land", a.branch, short(&main)));
+        } else {
+            out["built"] = json!({"stale": [], "allowedStale": a.allow_stale, "otherPlaces": [], "error": err});
+            out["warnings"] = json!(warnings);
+            let why = format!("{dry}the built units of {project} in {} {} can't be checked: {err}. Nothing was written (code included): fix gate.builds or gate-inputs.json, merge it to {} and land again", a.branch, short(&main), a.branch);
+            land_end(jm, out, 1, Some(&why), started);
+        }
     }
     let this_builds: Vec<String> = built.this.as_ref().map(|p| p.units.iter().map(|u| u.id.clone()).collect()).unwrap_or_default();
-    if let Some(bad) = a.allow_stale.iter().find(|n| !this_builds.contains(n)) {
+    if let Some(bad) = a.allow_stale.iter().find(|n| !this_builds.contains(n)).filter(|_| this_error.is_none()) {
         let have = if this_builds.is_empty() { "none".to_string() } else { this_builds.join(", ") };
-        let why = format!("--allow-stale {bad}: {bad} isn't a built unit of this place in {} (its builds: {have}); nothing was written", a.branch);
+        out["warnings"] = json!(warnings);
+        let why = format!("{dry}--allow-stale {bad}: {bad} isn't a built unit of this place in {} (its builds: {have}); nothing was written", a.branch);
         land_end(jm, out, 1, Some(&why), started);
     }
     warnings.extend(built.warnings.iter().cloned());
@@ -2738,12 +2747,22 @@ fn land(a: &LandArgs) {
                 a.branch,
                 ids.join(", ")
             ));
-            other_places.push(json!({"project": p.project_rel, "units": ns.iter().map(|u| u.json()).collect::<Vec<_>>()}));
+        }
+        if !ns.is_empty() || !p.errors.is_empty() {
+            let mut o = json!({"project": p.project_rel, "units": ns.iter().map(|u| u.json()).collect::<Vec<_>>()});
+            if !p.errors.is_empty() {
+                o["error"] = json!(p.errors.join("; "));
+            }
+            other_places.push(o);
         }
     }
     let stale_here: Vec<&gate::world::built::UnitStale> = built.this.as_ref().map(|p| p.not_fresh().collect()).unwrap_or_default();
     out["built"] = if built.any {
-        json!({"stale": stale_here.iter().map(|u| u.json()).collect::<Vec<_>>(), "allowedStale": a.allow_stale, "otherPlaces": other_places})
+        let mut b = json!({"stale": stale_here.iter().map(|u| u.json()).collect::<Vec<_>>(), "allowedStale": a.allow_stale, "otherPlaces": other_places});
+        if let Some((_, err)) = &this_error {
+            b["error"] = json!(err);
+        }
+        b
     } else {
         Value::Null
     };

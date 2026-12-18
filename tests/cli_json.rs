@@ -342,10 +342,34 @@ fn world_stale_is_0_when_every_build_is_fresh() {
     let u = &v["places"][0]["units"][0];
     assert_eq!((v["places"][0]["project"].as_str(), u["id"].as_str(), u["state"].as_str()), (Some("places/surface/default.project.json"), Some("people"), Some("fresh")), "{v}");
     assert!(u.get("fix").is_none() && u["changed"] == json!([]), "{v}");
-    // text mode, and a CRLF checkout of the inputs (autocrlf) still reads fresh
+    // text mode, and a CRLF checkout of the inputs (autocrlf on, set here, not left to the
+    // machine's gitconfig) still reads fresh
+    git(&wt, &["config", "core.autocrlf", "true"]);
+    for f in ["places/base/src/looks.ts", "tools/People.luau", "tools/gym/soldierbodies.luau"] {
+        let text = std::fs::read_to_string(wt.join(f)).unwrap();
+        assert!(!text.contains('\r'));
+        std::fs::write(wt.join(f), text.replace('\n', "\r\n")).unwrap();
+    }
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate")).args(["world", "stale", "--port", &port]).current_dir(&surface).env("USERPROFILE", &home).env("HOME", &home).output().unwrap();
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("all 1 built units are fresh"), "{out:?}");
+    // an input committed with CRLF (autocrlf off then), edited with autocrlf on: a commit keeps
+    // its CRLF, and the record holding that commit's blob reads fresh while it is uncommitted
+    let soldier = "tools/gym/soldierbodies.luau";
+    git(&wt, &["config", "core.autocrlf", "false"]);
+    std::fs::write(wt.join(soldier), "return {1}\r\n").unwrap();
+    git(&wt, &["commit", "-q", "-m", "crlf", "--", soldier]);
+    git(&wt, &["config", "core.autocrlf", "true"]);
+    std::fs::write(wt.join(soldier), "return {2}\r\n").unwrap();
+    git(&wt, &["add", soldier]);
+    let stored = git_out(&wt, &["rev-parse", &format!(":{soldier}")]);
+    git(&wt, &["reset", "-q"]);
+    let rec_file = wt.join("places/surface/world/units/people.built.json");
+    let mut rec: Value = serde_json::from_slice(&std::fs::read(&rec_file).unwrap()).unwrap();
+    rec["inputs"][soldier] = json!(stored);
+    std::fs::write(&rec_file, rec.to_string()).unwrap();
+    let (code, v, _) = run(&home, &surface, &["world", "stale", "--json", "--port", &port], &[]);
+    assert_eq!((code, v["places"][0]["units"][0]["state"].as_str()), (0, Some("fresh")), "{v}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
