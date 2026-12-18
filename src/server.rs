@@ -882,7 +882,7 @@ fn take_hint(op: &Op, why: &str) -> String {
         format!(" ({} still {} it: the flag never takes attributes or tags, so move them in Studio or, with the person's yes, gate push --adopt)", rest.join(", "), if rest.len() == 1 { "blocks" } else { "block" })
     };
     format!(
-        "{why}. The place has its own value of {} there (a place template's Lighting.Sky, a person's): run the same gate land again with --take-values to take the properties over, only with the person's yes after checking the value{rest}",
+        "{why}. The place has its own value of {} there (a place template's Lighting.Sky, a person's): a land takes the properties over with --take-values added to the same gate land command, only with the person's yes after checking the value{rest}",
         props.join(", ")
     )
 }
@@ -5499,7 +5499,7 @@ mod tests {
         let op = |class: &str, takeable: bool| Op::Props { path: vec!["Lighting".into(), "Sky".into()], class: class.into(), set: vec![], unset: vec![], stamp: "{}".into(), adopt: false, takeable };
         let one = "SunAngularSize is already set in Studio and gate didn't set it (gate push --adopt sets it)";
         let h = take_hint(&op("Sky", true), one);
-        assert!(h.starts_with(one) && h.contains("of SunAngularSize there") && h.contains("run the same gate land again with --take-values") && !h.contains("still block"), "{h}");
+        assert!(h.starts_with(one) && h.contains("of SunAngularSize there") && h.contains("with --take-values added to the same gate land command") && !h.contains("still block"), "{h}");
         let mixed = "@Look, Density are already set in Studio and gate didn't set them (gate push --adopt sets them)";
         let h = take_hint(&op("Atmosphere", true), mixed);
         assert!(h.contains("of Density there") && h.contains("--take-values") && h.contains("(@Look still blocks it: the flag never takes attributes"), "{h}");

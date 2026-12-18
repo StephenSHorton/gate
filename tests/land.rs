@@ -432,6 +432,9 @@ fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>
             for op in out["ops"].as_array().unwrap() {
                 let path = op["path"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect::<Vec<_>>().join(".");
                 let res = match op["op"].as_str().unwrap() {
+                    // like the plugin: a dir that is already there (a template's Lighting.Sky,
+                    // kept in `services`) says so
+                    "dir" if world.services.lock().unwrap().contains_key(&path) => json!({"ok": true, "existed": true}),
                     "dir" | "rmdir" => json!({"ok": true}),
                     "put" => {
                         let cur = place.get(&path).map(|(src, _, _)| src.clone());
@@ -2065,8 +2068,8 @@ fn template_lighting_children_take_values_lands() {
     assert_eq!(code, 2, "{v}");
     let failed = v["failed"].as_array().unwrap();
     let why = |path: &str| failed.iter().find(|x| x["path"] == path).and_then(|x| x["reason"].as_str()).unwrap_or_default().to_string();
-    assert!(why("Lighting.Atmosphere").starts_with("Density, Haze are already set in Studio and gate didn't set them") && why("Lighting.Atmosphere").contains("the same gate land again with --take-values"), "{v}");
-    assert!(why("Lighting.Sky").starts_with("SunAngularSize is already set in Studio") && why("Lighting.Sky").contains("the same gate land again with --take-values"), "{v}");
+    assert!(why("Lighting.Atmosphere").starts_with("Density, Haze are already set in Studio and gate didn't set them") && why("Lighting.Atmosphere").contains("with --take-values added to the same gate land command"), "{v}");
+    assert!(why("Lighting.Sky").starts_with("SunAngularSize is already set in Studio") && why("Lighting.Sky").contains("with --take-values added to the same gate land command"), "{v}");
     assert_eq!(live("Lighting.Atmosphere", "Density"), Some(typed("Atmosphere", "Density", json!(0.395))));
     assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"), "the code's op applied");
 
@@ -2081,6 +2084,8 @@ fn template_lighting_children_take_values_lands() {
     // with the person's yes: taken over and stamped
     let (code, v, _) = gate_json(&r, &repo, &["land", "--init", "--take-values"]);
     assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    let taken: Vec<&str> = v["taken"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(taken.iter().any(|t| t.starts_with("Lighting.Atmosphere ($properties Density, Haze: ")) && taken.iter().any(|t| t.starts_with("Lighting.Sky ($properties SunAngularSize: ")), "{v}");
     assert_eq!(live("Lighting.Atmosphere", "Density"), Some(typed("Atmosphere", "Density", json!(0.3))));
     assert_eq!(live("Lighting.Atmosphere", "Haze"), Some(typed("Atmosphere", "Haze", json!(1))));
     assert_eq!(live("Lighting.Sky", "SunAngularSize"), Some(typed("Sky", "SunAngularSize", json!(11))));
@@ -2098,6 +2103,39 @@ fn template_lighting_children_take_values_lands() {
     assert!(v["refused"].as_array().unwrap().iter().any(|x| x["path"] == "Lighting.Atmosphere" && x["reason"].as_str().unwrap().contains("Density edited in Studio and changed in the project")), "{v}");
     assert_eq!(v["taken"], json!([]), "refused whole: nothing taken over");
     assert_eq!(live("Lighting.Atmosphere", "Density"), Some(typed("Atmosphere", "Density", json!(0.5))), "the person's edit stays");
+}
+
+/// `--take-values` through a serve from before it took template instances' values (its hello
+/// has no `features`): refused before the land asks anything else, so nothing is written.
+#[test]
+fn take_values_refuses_an_older_serve_before_writing() {
+    let repo = project_repo(lighting_tree(json!({"ClockTime": 12})));
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port().to_string();
+    let others = Arc::new(AtomicU32::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let (others, stop) = (others.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(50)) else { continue };
+                let body = if req.url().starts_with("/gate/hello") {
+                    json!({"gate": "1.9.0", "protocol": gate::PROTOCOL, "places": [3]})
+                } else {
+                    others.fetch_add(1, Ordering::SeqCst);
+                    json!({"error": "the test serve answers only hello"})
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body.to_string()));
+            }
+        })
+    };
+    let out = gate_cmd(&repo, &["land", "--init", "--take-values", "--json", "--port", &port]).output().unwrap();
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("older than gate land --take-values") && stdout.contains("Restart it once with this gate"), "{stdout}");
+    assert_eq!(others.load(Ordering::SeqCst), 0, "only hello was asked: {stdout}");
 }
 
 #[test]
