@@ -424,3 +424,64 @@ fn world_stale_all_places_reads_every_project_with_a_world() {
     assert_eq!(code, 1, "{v}");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// `gate world stamp`: refuses over a real record and a unit file HEAD lacks, writes a stamped
+/// record from HEAD with --force, and gate world stale shows it fresh and stamped.
+#[test]
+fn world_stamp_writes_a_stamped_record_from_head_and_stale_shows_it() {
+    let home = temp_home("stamp");
+    let wt = built_repo(&home);
+    let surface = wt.join("places/surface");
+    let port = dead_port().to_string();
+    let rec_file = wt.join("places/surface/world/units/people.built.json");
+    let real = std::fs::read(&rec_file).unwrap();
+    // people has a real build's record
+    let (code, v, _) = run(&home, &surface, &["world", "stamp", "people", "--json", "--port", &port], &[]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("real build's record") && v["error"].as_str().unwrap().contains("--force"), "{v}");
+    assert_eq!(std::fs::read(&rec_file).unwrap(), real);
+    // no ids and no --all: an error saying what to give
+    let (code, v, _) = run(&home, &surface, &["world", "stamp", "--json", "--port", &port], &[]);
+    assert!(code == 1 && v["error"].as_str().unwrap().contains("--all"), "{v}");
+    // --force: HEAD's blobs, HEAD, stamped
+    let (code, v, _) = run(&home, &surface, &["world", "stamp", "people", "--force", "--json", "--port", &port], &[]);
+    assert_eq!(code, 0, "{v}");
+    let head = git_out(&wt, &["rev-parse", "HEAD"]);
+    assert_eq!(v["commit"], json!(head), "{v}");
+    assert_eq!(v["stamped"], json!([{"project": "places/surface/default.project.json", "id": "people", "file": "places/surface/world/units/people.built.json", "inputs": 3, "replaced": "built"}]), "{v}");
+    let text = std::fs::read_to_string(&rec_file).unwrap();
+    let blob = |rel: &str| git_out(&wt, &["rev-parse", &format!("HEAD:{rel}")]);
+    let want = format!(
+        "{{\n  \"version\": 1,\n  \"steps\": [\n    {{\"builder\":\"tools/People.luau\"}}\n  ],\n  \"inputs\": {{\n    \"places/base/src/looks.ts\": \"{}\",\n    \"tools/People.luau\": \"{}\",\n    \"tools/gym/soldierbodies.luau\": \"{}\"\n  }},\n  \"commit\": \"{head}\",\n  \"dirty\": false,\n  \"stamped\": true\n}}\n",
+        blob("places/base/src/looks.ts"),
+        blob("tools/People.luau"),
+        blob("tools/gym/soldierbodies.luau")
+    );
+    assert_eq!(text, want);
+    let (code, v, _) = run(&home, &surface, &["world", "stale", "--json", "--port", &port], &[]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!((v["places"][0]["units"][0]["stamped"].as_bool(), v["stamped"].as_u64(), v["counts"]["fresh"].as_u64()), (Some(true), Some(1), Some(1)), "{v}");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate")).args(["world", "stale", "--port", &port]).current_dir(&surface).env("USERPROFILE", &home).env("HOME", &home).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 stamped (gate world stamp vouched for them; not rebuilt in Studio since): people"), "{out:?}");
+    // --all-places from the repo's top: hall has no unit file at HEAD, so nothing is written
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "stamp"]);
+    let (code, v, _) = run(&home, &wt, &["world", "stamp", "--all-places", "--json", "--port", &port], &[]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("places/base/world/units/hall.rbxm isn't at HEAD"), "{v}");
+    assert!(!wt.join("places/base/world/units/hall.built.json").exists());
+    std::fs::create_dir_all(wt.join("places/base/world/units")).unwrap();
+    std::fs::write(wt.join("places/base/world/units/hall.rbxm"), "x").unwrap();
+    // uncommitted, the unit file refuses too
+    let (code, v, _) = run(&home, &wt, &["world", "stamp", "--all-places", "--json", "--port", &port], &[]);
+    assert!(code == 2 && v["error"].as_str().unwrap().contains("uncommitted"), "{v}");
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "hall"]);
+    let (code, v, _) = run(&home, &wt, &["world", "stamp", "--all-places", "--json", "--port", &port], &[]);
+    assert_eq!(code, 0, "{v}");
+    let got: Vec<(&str, &str)> = v["stamped"].as_array().unwrap().iter().map(|u| (u["id"].as_str().unwrap(), u["replaced"].as_str().unwrap_or("-"))).collect();
+    assert_eq!(got, vec![("hall", "-"), ("people", "stamped")], "{v}");
+    let (code, v, _) = run(&home, &wt, &["world", "stale", "--all-places", "--json", "--port", &port], &[]);
+    assert_eq!((code, v["stamped"].as_u64()), (0, Some(2)), "{v}");
+    let _ = std::fs::remove_dir_all(&home);
+}
