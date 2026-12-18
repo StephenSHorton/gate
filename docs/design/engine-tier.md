@@ -837,6 +837,9 @@ and warns (`trustRootsIgnored`). See "Roots" above.
   A summary without `frames` (an older r-engine) never routes.
 - The threshold is fitted on one sample (60 to 120 all catch the 10 physics files; 300 misses 3);
   a physics spec it misses still reaches Studio through `engineFail` when it fails in r-engine.
+- Parity's frames came from the spike's harness (`tools/JestRun.luau`), not gate's runner. Neither
+  yields itself (no `task.wait`, `defer` or `Heartbeat` in either, read), so the counts should
+  match, but gate's runner hasn't been measured against the real r-engine for frames.
 - Decided after the run, not up front: gate has no cache of earlier runs (see "Later").
 
 **4. Shared-DataModel load errors are run again alone** (rule 5).

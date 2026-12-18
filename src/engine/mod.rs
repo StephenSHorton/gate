@@ -968,12 +968,15 @@ pub fn text(r: &Value, code: i32) -> String {
     let unconfirmed = r["unconfirmed"].as_array().map_or(0, Vec::len);
     if let Some(e) = r["error"].as_str() {
         out += &format!("gate: {e}\n");
-    } else if unconfirmed > 0 {
-        out += &format!("gate: UNCONFIRMED: {} failures in {unconfirmed} files; {UNCONFIRMED_LINE}\n", n("numUnconfirmedFailed"));
     } else if code == 1 {
         out += "gate: no test ran (check the paths and -t)\n";
-    } else if r["complete"] == false {
-        out += "gate: some files were routed and not run: run them in Studio (--then-studio, or plain gate test)\n";
+    } else {
+        if unconfirmed > 0 {
+            out += &format!("gate: UNCONFIRMED: {} failures in {unconfirmed} files; {UNCONFIRMED_LINE}\n", n("numUnconfirmedFailed"));
+        }
+        if by("none") > 0 {
+            out += "gate: some files were routed and not run: run them in Studio (--then-studio, or plain gate test)\n";
+        }
     }
     out += INNER_LOOP_LINE;
     out.push('\n');

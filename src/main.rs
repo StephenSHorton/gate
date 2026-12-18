@@ -4995,7 +4995,11 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
                     for (k, file) in clashed.iter().enumerate() {
                         let Some(&i) = in_run.iter().find(|&&i| specs[i].file == *file) else { continue };
                         if k >= engine::ALONE_CAP {
-                            warnings.push(format!("sharedDataModel: {file} failed to load beside other spec files ({} at most are run again alone); run it alone: gate test {file}", engine::ALONE_CAP));
+                            let w = format!("sharedDataModel: {file} failed to load beside other spec files ({} at most are run again alone); run it alone: gate test {file}", engine::ALONE_CAP);
+                            if !json_mode {
+                                eprintln!("gate: WARNING: {w}");
+                            }
+                            warnings.push(w);
                             continue;
                         }
                         if !json_mode {
