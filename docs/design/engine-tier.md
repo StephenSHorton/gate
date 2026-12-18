@@ -219,14 +219,16 @@ A spec can route itself with a comment line in its source:
 
 - parity.md says not to use r-engine for client and ReplicatedStorage roots yet. Their parity is
   **unmeasured** (Studio chunks 3-11 never ran), not shown to be bad.
-- **Default:** gate trusts every root, and r-engine's own signals still route.
-- **Reasons for that default:**
-  - The tier is inner-loop only, and Studio `gate test` before landing stays the check.
-  - Both tiers run client specs on the server, the same as Studio `gate test` does.
-  - Routing 83 % of Gateway's tests by default would leave the tier with little to do.
-- **A project that wants rule 4** writes `"studioOnly": ["ReplicatedStorage/**", "StarterPlayer/**"]`.
+- **Settled after review: gate follows rule 4.** Only ServerScriptService roots are trusted by
+  default (`engine::TRUSTED_ROOTS`); a spec in any other root is routed before running with reason
+  `unmeasuredRoot` and never reaches r-engine.
+- **Why:** those roots hold 83 % of Gateway's tests and 104 of r-engine's 129 failures, none
+  checked against Studio, and Gateway's test project has no `gate` key, so trusting them by default
+  would count unmeasured results (known suspects in `doors`, `gun/shown`, `ui/kit`) on the first run.
+- **A project opts a root in** with `"gate": {"test": {"engine": {"trustRoots": ["ReplicatedStorage/common"]}}}`
+  (globs on the root's instance path). `studioOnly` and the tag still win over it.
 - `docs/agents.md` and the skill state the measured scope: server roots, 1.2 % with routing.
-- Running chunks 3-11 is what would settle it. **This default is a decision for Stephen.**
+- Running chunks 3-11 is what would lift rule 4 for a root.
 
 ## Exit codes and counts
 
@@ -734,7 +736,36 @@ Built as designed on `engine-tier`, with these differences:
 - **A failed r-engine process** (backstop, no results line) answers
   `{tier, error, exitCode: 1, engine: {..., stderrTail}, warnings}`.
 - **The version cache** keeps only answers that parse as `r-engine X.Y.Z`.
-- **Known limit: one Jest path in two roots.** The Studio follow-up selects routed files by Jest path pattern and merges by `file`; when both roots load, a routed `common/x.spec` also runs the other root's `common/x.spec` in Studio, and that file then counts in both tiers.
+- **One Jest path in two roots** (fixed after review): `engine::studio_groups` keeps one Studio run
+  when it would select exactly the routed files and no two of them share a Jest path; else one run
+  per root, one after another. Each routed file takes its status from its own root's run, so no
+  file counts twice or takes another's result. `studio` is `{runs: [...]}` with more than one run.
+
+**After review** (findings on 8f6e4d6..8613d00):
+
+- **`unmeasuredRoot`** (above) and **`noTests`**: a file whose Jest result has `numTotal` 0, no
+  failed suite or suite error and no `-t` is routed.
+- **Environment allow-list:** every `R_ENGINE_*` / `R_INTERFACE_*` (case-insensitive) is taken out
+  of r-engine's environment; gate sets `R_INTERFACE_STATE_DIR`. On Windows r-engine is assigned to
+  a job object with kill-on-close right after the spawn (before it reads its jobs), so a killed
+  gate takes r-engine and its helpers with it even under `R_ENGINE_PARENT_WATCH=0`; the backstop
+  terminates the job. `--version` gets 15 s (`GATE_RENGINE_VERSION_SECS` in debug builds).
+- **Machine-wide worker slots:** `engine::run::take_slots`, lock files `~/.gate/engine/slots/slot-<n>`
+  (8, `GATE_ENGINE_SLOTS`), `File::try_lock`, held until the batch ends; at least one, waiting at
+  most 600 s. A requested worker count keeps the RAM limit (`GATE_ENGINE_FREE_RAM_MB` pins free RAM
+  in debug builds for tests). `engine.cpuBusy` is null off Windows, where the CPU limit is skipped.
+- **`--tier auto`:** `studio_run` tells "serve didn't start it" (`StudioErr::NotStarted`) from
+  "it started and failed"; under auto the first is `{ran: false, reason}`, not an error. No usable
+  r-engine falls back to plain `gate test` with a `noEngine:` warning. A failed r-engine process
+  says `tier: "auto"`.
+- **`--strict`:** exit 1 (with `error`) when the run would be 0 but `complete` is false.
+- **`gate engine install`:** nothing downloaded when the executable and `LICENSE` are there
+  (`state: "alreadyInstalled"`, `--force` reinstalls); unpacked into `<dir>.new-<random>`, the old
+  folder renamed to `<dir>.old-<random>` first (refused, old install untouched, while r-engine runs
+  from it) and removed after.
+- **Not changed:** `unzip` still refuses entries inside folders; only the Windows release zip was
+  opened, so the Mac and Linux zips' layout is unchecked. The tag above an `import type` line (which
+  roblox-ts drops) is unchecked.
 
 **Live check** (debug gate, the spike's r-engine 0.32.0 through `GATE_RENGINE`, scratch home and
 a scratch fixture made from roblox-ts-toolbox's Jest packages, through `hearth run --`, a dead
