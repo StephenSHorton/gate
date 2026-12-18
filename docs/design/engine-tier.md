@@ -1,7 +1,9 @@
 # `gate test --tier engine`: specs in r-engine, no Studio
 
 Status: built on branch `engine-tier` (fakes, plus one live run of the real r-engine 0.32.0 on a
-scratch fixture: see "Built" at the end). Deviations from this design are listed there.
+scratch fixture: see "Built" at the end). Deviations from this design are listed there. Routing
+updated to the whole-suite parity on branch `engine-routing` (fakes only): see "Whole-suite parity
+routing" at the end, which wins where it and the sections above disagree.
 
 r-engine is a separate local Roblox engine emulator (Anime-Vanguards/r-engine, v0.32.0). It runs
 a Rojo project's Luau headless with Roblox's services, without Studio. This tier runs a project's
@@ -32,15 +34,23 @@ All of it is in `~/.gate/research/shared-studios/spikes/rengine/`.
 - The parity sample that `report.md` used is not informative.
 - It names two structural risks: virtual time and per-file isolation.
 
-**`studio/parity.md`**
-- Studio and r-engine ran the two server roots at the same commit: 182 files and 1659 joined
-  tests.
-- **Without routing:** 7.5 % of tests disagree, over the 5 % KILL bar.
-- **With Blocked/unemulated files routed to Studio:** 1.2 % disagree, all of them physics or
-  humanoid-movement specs.
-- **The risky direction:** one test passed in r-engine and failed in Studio, and that one is a
-  Studio isolation leak (inferred).
-- **Client and ReplicatedStorage roots** (849 files, 83 % of tests) have no Studio result yet.
+**`studio/parity.md`** (whole suite; the first, server-roots-only version is kept at its end)
+- Studio and r-engine ran **every root** at the same commit: 1031 files, 9912 joined tests (the 7
+  files that failed to load in a shared Studio DataModel taken from their runs alone).
+- **Without routing:** 2.6 % of tests disagree, under the 5 % KILL bar for the whole suite
+  (ServerScriptService/TS alone 11.3 %, from Blocked tests).
+- **r-engine passed and Studio failed on 2 of 9912** (the risky direction): `ways/bake.spec`
+  (fails alone too; inferred: the game's own server boot runs beside Jest in Studio and not in
+  r-engine, so a too-broad spec assertion sees its world) and `move/mover.spec` (failed once in a
+  chunk, passed 56/56 alone: Studio flake or order).
+- **r-engine non-passes mostly pass in Studio:** 124 of 129 fails and 133 of 135 Blocked. The other
+  7 fail in Studio too.
+- **Client roots had 0 risky cases.** StarterPlayerScripts' 57 disagreements are all r-engine
+  failing where Studio passes (client specs run as `--run-context server`).
+- **Virtual time caused no false passes.** `summary.frames > 60` caught every physics and
+  movement, virtual-time and terrain spec; with it and Blocked/unemulated routing 0.61 % disagree.
+- **Isolation explains the Blink load errors** (`An instance of blink is already running`: 7 files
+  in one Studio DataModel, 64/64 pass alone), not `bake`.
 
 **Probes for this design** (scratch fixture, `hearth run --`, `R_INTERFACE_STATE_DIR` in scratch;
 no window, no sound, no listener, no `r-engine.exe` left running):
@@ -149,6 +159,8 @@ results. The output keeps them under that file for diagnosis.
 | `engineError` | after: job `code` ≠ 0 (1 harness or argument error, 124 wall cap, 126 script timeouts, 101 panic, 125 parent watch). `code` and the reason go in `files[].engine`. | probes |
 | `noResult` | after: `code` 0 but no result line with this run's nonce (it yielded past `--seconds`, or Jest never finished) | probes |
 | `suiteMismatch` | after: Jest reported ≠ 1 suite for a one-file job. This catches gate's project loader and r-engine's `--rojo` reader disagreeing on where a spec is. | design |
+| `engineFail` | after: a test failed (not Blocked) or the file failed to load. Studio's verdict decides; without one the results count as `unconfirmed` (below). | whole-suite parity rule 1 |
+| `virtualTime` | after: `summary.frames` > `gate.test.engine.maxFrames` (default 60), even if every test passed | whole-suite parity rule 3 |
 
 **Why route the whole file and not just the Blocked tests**
 - Routing whole files gave the same 1.2 % as routing tests in parity.md.
@@ -215,33 +227,32 @@ A spec can route itself with a comment line in its source:
 - **Unverified:** whether roblox-ts keeps a comment that isn't leading, for example inside
   `describe`. The docs tell people to put it at the top.
 
-### Unmeasured roots (parity rule 4): the default
+### Roots (parity rule 4): all trusted
 
-- parity.md says not to use r-engine for client and ReplicatedStorage roots yet. Their parity is
-  **unmeasured** (Studio chunks 3-11 never ran), not shown to be bad.
-- **Settled after review: gate follows rule 4.** Only ServerScriptService roots are trusted by
-  default (`engine::TRUSTED_ROOTS`); a spec in any other root is routed before running with reason
-  `unmeasuredRoot` and never reaches r-engine.
-- **Why:** those roots hold 83 % of Gateway's tests and 104 of r-engine's 129 failures, none
-  checked against Studio, and Gateway's test project has no `gate` key, so trusting them by default
-  would count unmeasured results (known suspects in `doors`, `gun/shown`, `ui/kit`) on the first run.
-- **A project opts a root in** with `"gate": {"test": {"engine": {"trustRoots": ["ReplicatedStorage/common"]}}}`
-  (globs on the root's instance path). `studioOnly` and the tag still win over it.
-- `docs/agents.md` and the skill state the measured scope: server roots, 1.2 % with routing.
-- Running chunks 3-11 is what would lift rule 4 for a root.
+- The first parity covered only ServerScriptService roots, so gate trusted only those and routed
+  the rest as `unmeasuredRoot`. The whole-suite parity measured every root: client roots had 0
+  risky cases and ReplicatedStorage 1 (`mover`, a Studio flake), so **every root is trusted** and
+  `unmeasuredRoot` is gone.
+- **`trustRoots` stays readable** (older configs parse and are validated as a list of strings) but
+  does nothing; a run that finds it warns `trustRootsIgnored`. A replacement opt-out list was not
+  added: `studioOnly` with an instance-path glob (`StarterPlayer/**`) already keeps a whole root on
+  Studio.
+- StarterPlayerScripts' false failures (run context) cost a Studio run through `engineFail`; the
+  learned list that would route them up front is under "Later".
 
 ## Exit codes and counts
 
 **What the counts include**
 - Top-level counts (`numPassed`, `numFailed`, ...) and `tests`/`failures`/`suiteErrors` hold only
-  **counted** results: files trusted from r-engine, plus files run in the Studio follow-up.
+  **counted** results: files trusted from r-engine, files run in the Studio follow-up, and
+  **unconfirmed** files (`engineFail` with no Studio verdict; see "Whole-suite parity routing").
 - Each entry carries `tier`.
 - A routed file's engine results never count. Studio passed 106 of the 108 joined Blocked tests.
 
 | Code | Engine tier |
 |---|---|
 | 0 | Every counted test passed, and at least one test was counted. Routed files may be `notRun`: then `complete: false` and the text output says to run Studio for them. |
-| 2 | A counted test failed, or a counted spec file failed to load. Engine or Studio, `tier` says which. |
+| 2 | A counted test failed, or a counted spec file failed to load. Engine or Studio, `tier` says which; an r-engine failure with no Studio verdict is `unconfirmed`. |
 | 1 | It couldn't run: r-engine missing or too old, a bad project (no specs, no Jest, RuntimeLib changed, a bad glob), the r-engine process failed as a whole (no results line, killed at the backstop), `--then-studio` and the follow-up couldn't run, or **no test was counted** (every selected file routed and none run in Studio, or `-t` matched nothing). |
 
 - **Every file routed and not run is exit 1, not 0.** Nothing was tested. The error lists the
@@ -564,13 +575,14 @@ The files disagree on 2-or-later against 3-or-later. Neither reading changes the
 - **Virtual time.** Clocks advance as stepping would, and idle frames are skipped. So waits and
   Jest's 5000 ms timeouts pass in virtual time, and `os.clock` is a work clock (probed).
   - A test that depends on real time can pass in r-engine and fail in Studio.
-  - This is unmeasured. The one candidate (`stealthHall/piece`) didn't load in Studio.
+  - The whole-suite parity found no such false pass (Studio hit no Jest timeouts); `virtualTime`
+    routes long runs anyway.
 - **Isolation differs.** One DataModel per file here; one per run in Studio.
   - A suite that leaks into later suites passes here and fails in Studio (`ways/bake.spec`).
   - A suite that needs another's leftovers fails here.
 - **Physics and humanoid movement** are not trusted. Route them with `studioOnly` or the tag.
-- **Measured scope:** Gateway's server roots, 1.2 % disagreement with routing. Client and
-  ReplicatedStorage roots are unmeasured.
+- **Measured scope:** Gateway's whole suite, every root: 2.6 % disagreement with no routing,
+  0.61 % with `virtualTime` and Blocked/unemulated routing, 1 risky test left with `engineFail`.
 - **No world content** that isn't in the test project file (Workspace from a gate world folder,
   terrain). Specs that need it should be `studioOnly`.
 - **`durationMs` is virtual.**
@@ -709,9 +721,19 @@ Integration test in `tests/testrun.rs`, with its fake Studio rig:
 
 ## Later
 
-- **`--parity`:** run both tiers on one commit and store the per-test difference beside `tested`,
-  as `report.md` suggested. This is how unmeasured roots get measured.
-- **Default `--tier` for `bun run test`.** Leave it on Studio until parity covers client roots.
+- **`gate test --tier engine --parity`** (parity rules 4 and 7): run both tiers on one commit,
+  store the per-test difference beside `tested` with the r-engine version, and write the files
+  r-engine fails and Studio passes into a learned routing list, so they go to Studio up front
+  instead of paying an r-engine run and a Studio rerun each time (Gateway: 12 client files plus
+  `lines/watch`). Re-run on each r-engine version bump to check the risky count.
+- **Route up front by cache** (parity rule 2): remember a file's `virtualTime`/Blocked/unemulated
+  routing per spec path plus content hash, so the next run skips its r-engine job.
+- **Blink files alone up front** (parity rule 5): r-engine's output carries no Blink signal (the
+  word appears in 9 jobs, all spec names), so only the reactive rerun is built. A project glob for
+  them would be the next step.
+- **Client run context:** run StarterPlayerScripts jobs with `--run-context client` or edit mode,
+  measured with `--parity` first.
+- **Default `--tier` for `bun run test`.** Leave it on Studio for now.
 
 ## Built
 
@@ -743,7 +765,7 @@ Built as designed on `engine-tier`, with these differences:
 
 **After review** (findings on 8f6e4d6..8613d00):
 
-- **`unmeasuredRoot`** (above) and **`noTests`**: a file whose Jest result has `numTotal` 0, no
+- **`unmeasuredRoot`** (since removed: "Whole-suite parity routing") and **`noTests`**: a file whose Jest result has `numTotal` 0, no
   failed suite or suite error and no `-t` is routed.
 - **Environment allow-list:** every `R_ENGINE_*` / `R_INTERFACE_*` (case-insensitive) is taken out
   of r-engine's environment; gate sets `R_INTERFACE_STATE_DIR`. On Windows r-engine is assigned to
@@ -774,3 +796,76 @@ file and a tagged file never sent to r-engine, `complete: false`, `tested: null`
 (`workersWhy: cpu`, the PC was busy), about 1 s of engine time for 3 files. No window, no sound,
 no `r-engine.exe` left afterwards. This was the first real Jest run through gate's runner.
 Not run live: `--then-studio` against a real Studio (only with the fake Studio rig).
+
+## Whole-suite parity routing (branch `engine-routing`)
+
+The tier above was built on the first parity, which covered only ServerScriptService roots, and
+counted r-engine failures as failures. The whole-suite parity (`studio/parity.md`, "Routing rules
+for `gate test --tier engine`") changes four things. Fakes only; not run live.
+
+**1. Every root is trusted.** `unmeasuredRoot` and `TRUSTED_ROOTS` are gone; `trustRoots` parses
+and warns (`trustRootsIgnored`). See "Roots" above.
+
+**2. An r-engine non-pass is never final** (rule 1).
+- `read_job` adds `engineFail` when a test failed that isn't Blocked, or a suite failed to load for
+  a reason other than an unemulated member. Blocked, unemulated, `engineError`, `noResult`,
+  `suiteMismatch` and `noTests` were already routed.
+- With a Studio follow-up (`--then-studio`, or `--tier auto` with serve) the file is run there and
+  Studio's verdict decides, as for any routed file.
+- **Without a Studio verdict** (engine only, serve down under auto, a run that didn't start or
+  didn't report the file) its r-engine results **still count**, its Blocked tests left out, each
+  `tests`/`failures`/`suiteErrors` entry marked `unconfirmed: true`, the file `tier: "engine"`,
+  `unconfirmed: true`, `studio: "notRun"`; top-level `unconfirmed` (Jest paths) and
+  `numUnconfirmedFailed`; `complete: false`. Text: `[engine, unconfirmed]` lines and a
+  `gate: UNCONFIRMED: N failures in M files; ...` line saying most pass in Studio and to confirm
+  with `--then-studio`.
+- **Exit code: 2**, as before for an r-engine failure. Why: an agent's inner loop must never read
+  exit 0 when r-engine saw a failure; with the failures counted, `testrun::exit_code`, `--strict`
+  and the "no test was counted" check agree without a special case, and a single spec file that
+  fails in r-engine exits 2 with its message (counting nothing would have made it exit 1, "no test
+  ran"). The JSON keeps its shape; the new fields are additions. The cost is that most such exits
+  are false (124 of 129 in parity): the words say so, and the docs and skill tell agents to
+  confirm before fixing.
+- Other routed files with no Studio verdict stay as before: not counted, `complete: false`,
+  exit 0 when the rest passed.
+
+**3. Long virtual time routes the file** (rule 3).
+- The batch output has it: every job's `summary` carries `frames` (and `fps`, 60), checked in the
+  spike's `raw/final.json` (`"frames": 5` for a typical file). `files[].engine.frames` reports it.
+- A job with `frames` > `gate.test.engine.maxFrames` (default 60, `engine::MAX_FRAMES`; a whole
+  number at least 1, or `false` for never) is routed `virtualTime` even when every test passed.
+  A summary without `frames` (an older r-engine) never routes.
+- The threshold is fitted on one sample (60 to 120 all catch the 10 physics files; 300 misses 3);
+  a physics spec it misses still reaches Studio through `engineFail` when it fails in r-engine.
+- Decided after the run, not up front: gate has no cache of earlier runs (see "Later").
+
+**4. Shared-DataModel load errors are run again alone** (rule 5).
+- After a Studio follow-up run that held more than one routed file, `engine::clashed` lists the
+  files whose suite error contains `instance of blink is already running`
+  (`SHARED_DATAMODEL_ERRORS`, matched lowercase). That is the one load error parity traced to the
+  shared DataModel; others are Studio's verdict, so the match is kept narrow.
+- Each is run again alone in Studio (its own root and exact pattern, through `studio_groups`),
+  at most `ALONE_CAP` (10) per run; past that a `sharedDataModel` warning names the file.
+- `engine::rerun_merged` takes the file's tests, failures, suite error and counts out of the first
+  run and puts the alone run's in, so `files[].studio`, the counts and the `tested` record (from
+  `combined`) all see the rerun; `studio.rerunAlone` lists `{file, id}`. A rerun that didn't start
+  leaves the file `notRun` (never failed by the clash, `error` in its note); one that started and
+  failed is the follow-up failing (exit 1), as for any Studio run.
+- Blink-loading files aren't put alone up front: nothing in r-engine's output says a file loads
+  Blink (see "Later").
+
+**Not done:** `--parity` (5) and the learned list (rule 4); recording tier and r-engine version in
+`tested` (rule 7) stays as before: engine runs never write `tested`.
+
+**Tests** (fakes): `engine::tests::an_engine_fail_is_routed_and_studio_decides_else_it_counts_unconfirmed`,
+`a_job_past_the_frames_threshold_is_routed_even_when_it_passed`,
+`a_shared_datamodel_load_error_is_found_and_the_file_alone_replaces_it`,
+`every_root_is_trusted_and_studio_only_keeps_one_on_studio`, `unmatched_globs_warn_and_bad_globs_refuse`
+(config), `a_file_with_no_tests_is_routed_unless_t_was_given_or_it_failed_to_load`;
+`tests/engine_tier.rs` `engine_failures_exit_2_with_tier_on_each_test` (unconfirmed, text, a load
+error alone), `every_root_reaches_r_engine_and_an_old_trust_roots_only_warns`,
+`a_file_past_the_frames_threshold_is_routed_even_when_it_passed`,
+`an_engine_fail_goes_to_studio_and_studios_verdict_decides`,
+`a_blink_load_error_in_studio_runs_that_file_again_alone` (the last two against a stand-in serve
+on 127.0.0.1 that answers `POST /gate/test` and its polls). The fake r-engine reports `frames`
+(plan key, default 5) and has a `loadError` kind.
