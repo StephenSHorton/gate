@@ -26,6 +26,8 @@ serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
 globset = "0.4"
+# `gate test --tier engine`: a raw path argument matched against spec paths, as Jest would.
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 tiny_http = "0.12"
 ureq = { version = "2", features = ["json"] }
 # The stored sign-in, shared with the viewer (`auth/`).
@@ -78,6 +80,12 @@ gate-mac = { path = "mac" }
 [[example]]
 name = "gate-fake-studio"
 path = "examples/gate-fake-studio.rs"
+
+# Test helper for tests/engine_tier.rs: a stand-in for r-engine (via GATE_RENGINE): logs the batch
+# it gets and plays back outcomes from a plan file. Never the real r-engine.
+[[example]]
+name = "gate-fake-rengine"
+path = "examples/gate-fake-rengine.rs"
 
 # Test helper for tests/view.rs: a stand-in for gate-view (via GATE_VIEW_EXE), no window.
 [[example]]

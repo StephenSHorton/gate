@@ -45,7 +45,7 @@ pub const FEATURE: &str = "test";
 pub const RUNTIME_ANCHOR: &str = "\t\tif _G[module] then\n";
 /// What the test place gets instead.
 pub const RUNTIME_PATCH: &str = "\t\tif false then -- roblox-ts#3011: Jest sandboxes re-register\n";
-const PATCHED_MARK: &str = "if false then -- roblox-ts#3011";
+pub const PATCHED_MARK: &str = "if false then -- roblox-ts#3011";
 
 /// Name of the config module Jest reads from each test root.
 pub const JEST_CONFIG: &str = "jest.config";
@@ -347,6 +347,53 @@ pub struct Filter {
     pub roots: Vec<Vec<String>>,
 }
 
+/// The spec modules one path argument (relative to `cwd`) names: a spec file or a folder of
+/// them, in `out/` or in the TypeScript `src/` it is compiled from. `root` is the project folder,
+/// normalized. Empty when it names none.
+fn named_specs<'a>(d: &'a Desired, root: &str, cwd: &Path, p: &str) -> Vec<(&'a Vec<String>, &'a Vec<String>)> {
+    let abs = norm(&std::path::absolute(cwd.join(p)).unwrap_or(cwd.join(p)));
+    let abs = strip_ext(&abs).to_string();
+    let mut wants = vec![abs.clone()];
+    if let Some(rest) = abs.strip_prefix(&format!("{root}/src")) {
+        if rest.is_empty() || rest.starts_with('/') {
+            wants.push(format!("{root}/out{rest}"));
+        }
+    }
+    // where the project's tsconfig compiles it (outDir, rootDir or rootDirs)
+    if let Some(out) = ts_out(&d.root, &abs) {
+        wants.push(out);
+    }
+    // a multi-place repo compiles each `<name>/src` (its own and a shared one beside it,
+    // `../common/src`) to `out/<name>/src`
+    let segs: Vec<&str> = abs.split('/').collect();
+    for i in 1..segs.len() {
+        if segs[i] == "src" {
+            wants.push(format!("{root}/out/{}/{}", segs[i - 1], segs[i..].join("/")));
+        }
+    }
+    let mut out = vec![];
+    for (path, inst) in specs(d) {
+        let Some(f) = inst.file.as_deref() else { continue };
+        // made absolute like the root and the given paths: a root such as `C:/p` is
+        // relative on Unix, and the comparison must see both sides the same way
+        let f = norm(&std::path::absolute(f).unwrap_or(f.to_path_buf()));
+        let f = strip_ext(&f);
+        if !wants.iter().any(|w| f == w || f.starts_with(&format!("{w}/"))) {
+            continue;
+        }
+        let Some(r) = root_of(d, path) else { continue };
+        out.push((path, r));
+    }
+    out
+}
+
+/// The exact Jest path pattern of the spec at `path` under the test root `r`: its instance
+/// path from the root's own name (`(^|/)TS/ecs/spin\.spec$`), as Jest names a test.
+fn exact_pattern(path: &[String], r: &[String]) -> String {
+    let rel: Vec<String> = path[r.len() - 1..].iter().map(|s| escape(s)).collect();
+    format!("(^|/){}$", rel.join("/"))
+}
+
 /// Turns `gate test` path arguments into Jest path patterns. A path (relative to `cwd`) that is
 /// a spec file or a folder of them, in `out/` or in the TypeScript `src/` it is compiled from,
 /// becomes a pattern for exactly those spec modules (Jest names a test by its instance path
@@ -362,45 +409,14 @@ pub fn filter(d: &Desired, cwd: &Path, paths: &[String]) -> Result<Filter, Strin
     let mut used: Vec<Vec<String>> = vec![];
     let mut raw = false;
     for p in paths {
-        let abs = norm(&std::path::absolute(cwd.join(p)).unwrap_or(cwd.join(p)));
-        let abs = strip_ext(&abs).to_string();
-        let mut wants = vec![abs.clone()];
-        if let Some(rest) = abs.strip_prefix(&format!("{root}/src")) {
-            if rest.is_empty() || rest.starts_with('/') {
-                wants.push(format!("{root}/out{rest}"));
-            }
-        }
-        // where the project's tsconfig compiles it (outDir, rootDir or rootDirs)
-        if let Some(out) = ts_out(&d.root, &abs) {
-            wants.push(out);
-        }
-        // a multi-place repo compiles each `<name>/src` (its own and a shared one beside it,
-        // `../common/src`) to `out/<name>/src`
-        let segs: Vec<&str> = abs.split('/').collect();
-        for i in 1..segs.len() {
-            if segs[i] == "src" {
-                wants.push(format!("{root}/out/{}/{}", segs[i - 1], segs[i..].join("/")));
-            }
-        }
-        let mut hit = false;
-        for (path, inst) in specs(d) {
-            let Some(f) = inst.file.as_deref() else { continue };
-            // made absolute like the root and the given paths: a root such as `C:/p` is
-            // relative on Unix, and the comparison must see both sides the same way
-            let f = norm(&std::path::absolute(f).unwrap_or(f.to_path_buf()));
-            let f = strip_ext(&f);
-            if !wants.iter().any(|w| f == w || f.starts_with(&format!("{w}/"))) {
-                continue;
-            }
-            let Some(r) = root_of(d, path) else { continue };
-            hit = true;
-            let rel: Vec<String> = path[r.len() - 1..].iter().map(|s| escape(s)).collect();
-            patterns.push(format!("(^|/){}$", rel.join("/")));
+        let hits = named_specs(d, &root, cwd, p);
+        for (path, r) in &hits {
+            patterns.push(exact_pattern(path, r));
             if !used.contains(r) {
-                used.push(r.clone());
+                used.push((*r).clone());
             }
         }
-        if !hit {
+        if hits.is_empty() {
             // A file or folder that exists but holds no spec the project delivers: say which
             // compiled path to give instead of running a regex that matches nothing.
             let on_disk = cwd.join(p);
@@ -415,6 +431,61 @@ pub fn filter(d: &Desired, cwd: &Path, paths: &[String]) -> Result<Filter, Strin
     patterns.dedup();
     used.sort();
     Ok(Filter { patterns, roots: if raw { all } else { used } })
+}
+
+/// One spec module, as `gate test --tier engine` runs it: one r-engine job each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spec {
+    /// Its instance path, `ServerScriptService/common/move/climb-start.spec`: unique, the key.
+    pub instance: String,
+    /// Its test root, `ServerScriptService/common`.
+    pub root: String,
+    /// Its Jest path, `common/move/climb-start.spec` (what the output shows; two roots can share one).
+    pub file: String,
+    /// The built file, relative to the project file's folder (`/` separators), when it has one.
+    pub source: Option<String>,
+    /// The exact Jest path pattern [`filter`] builds for it, relative to its root.
+    pub pattern: String,
+    /// The text after a `-- gate-test: studio-only` tag in its compiled source, when it has one
+    /// (`Some("")` for a bare tag).
+    pub tag: Option<String>,
+}
+
+/// The spec files `gate test --tier engine` runs: the same specs [`filter`] selects, one entry
+/// each. A path argument that is a spec file or folder selects exactly those; any other is a
+/// regex matched here against each spec's Jest path, as Jest matches `testPathPattern`.
+pub fn spec_files(d: &Desired, cwd: &Path, paths: &[String]) -> Result<Vec<Spec>, String> {
+    roots(d)?;
+    let all: Vec<(&Vec<String>, &DInst, &Vec<String>)> = specs(d).filter_map(|(p, i)| root_of(d, p).map(|r| (p, i, r))).collect();
+    let spec_of = |path: &Vec<String>, inst: &DInst, r: &Vec<String>| Spec {
+        instance: path.join("/"),
+        root: r.join("/"),
+        file: path[r.len() - 1..].join("/"),
+        source: inst.file.as_deref().map(|f| f.strip_prefix(&d.root).unwrap_or(f).to_string_lossy().replace('\\', "/")),
+        pattern: exact_pattern(path, r),
+        tag: inst.source.as_deref().and_then(crate::engine::studio_only_tag),
+    };
+    if paths.is_empty() {
+        return Ok(all.iter().map(|(p, i, r)| spec_of(p, i, r)).collect());
+    }
+    let root = norm(&std::path::absolute(&d.root).unwrap_or(d.root.clone()));
+    let mut picked: Vec<&Vec<String>> = vec![];
+    for p in paths {
+        let hits = named_specs(d, &root, cwd, p);
+        if hits.is_empty() {
+            let on_disk = cwd.join(p);
+            if on_disk.exists() {
+                return Err(no_spec_for(d, p, &on_disk));
+            }
+            let re = regex::Regex::new(p).map_err(|e| {
+                format!("{p:?} is neither a spec path nor a regex gate can read ({}): give a spec path instead", e.to_string().lines().last().unwrap_or("bad regex").trim())
+            })?;
+            picked.extend(all.iter().filter(|(path, _, r)| re.is_match(&path[r.len() - 1..].join("/"))).map(|(path, _, _)| *path));
+        } else {
+            picked.extend(hits.into_iter().map(|(path, _)| path));
+        }
+    }
+    Ok(all.iter().filter(|(p, _, _)| picked.contains(p)).map(|(p, i, r)| spec_of(p, i, r)).collect())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1324,6 +1395,45 @@ mod tests {
         // a regex is still a regex
         assert_eq!(filter(&d, &game, &["spin".into()]).unwrap().patterns, vec!["spin".to_string()]);
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn spec_files_lists_each_spec_for_paths_folders_and_regexes() {
+        let root = Path::new("C:/p");
+        let mut d = sample(root);
+        d.insts.get_mut(&v("ServerScriptService/TS/data/utils.spec")).unwrap().source = Some("-- Compiled\n-- gate-test: studio-only (physics)\nreturn nil\n".into());
+        let all = spec_files(&d, root, &[]).unwrap();
+        assert_eq!(all.len(), 2, "{all:?}");
+        let spin = &all[0];
+        assert_eq!(spin.instance, "ReplicatedStorage/TS/ecs/spin.spec");
+        assert_eq!(spin.root, "ReplicatedStorage/TS");
+        assert_eq!(spin.file, "TS/ecs/spin.spec");
+        assert_eq!(spin.source.as_deref(), Some("out/shared/ecs/spin.spec.luau"));
+        assert_eq!(spin.pattern, r"(^|/)TS/ecs/spin\.spec$");
+        assert_eq!(spin.tag, None);
+        assert_eq!(all[1].tag.as_deref(), Some("physics"));
+        // the same pattern filter builds for that path
+        let f = filter(&d, root, &["src/shared/ecs/spin.spec.ts".into()]).unwrap();
+        let one = spec_files(&d, root, &["src/shared/ecs/spin.spec.ts".into()]).unwrap();
+        assert_eq!(vec![one[0].pattern.clone()], f.patterns);
+        // a folder
+        assert_eq!(spec_files(&d, &root.join("src"), &["../out/server".into()]).unwrap().len(), 1);
+        // a regex over the Jest paths
+        let r = spec_files(&d, root, &["data/".into()]).unwrap();
+        assert_eq!(r.iter().map(|s| s.file.as_str()).collect::<Vec<_>>(), vec!["TS/data/utils.spec"]);
+        assert!(spec_files(&d, root, &["nomatch".into()]).unwrap().is_empty());
+        // two given paths naming the same spec list it once
+        assert_eq!(spec_files(&d, root, &["spin".into(), "src/shared/ecs/spin.spec.ts".into()]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_regex_rust_cant_compile_is_refused_with_a_hint() {
+        let root = Path::new("C:/p");
+        let d = sample(root);
+        let e = spec_files(&d, root, &["spin(".into()]).unwrap_err();
+        assert!(e.contains("spin(") && e.contains("give a spec path instead"), "{e}");
+        // Jest's own regex dialect stays Studio's: filter passes it on
+        assert_eq!(filter(&d, root, &["spin(".into()]).unwrap().patterns, vec!["spin(".to_string()]);
     }
 
     #[test]

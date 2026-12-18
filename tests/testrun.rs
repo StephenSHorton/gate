@@ -306,6 +306,140 @@ fn a_passing_run_builds_the_test_place_and_cleans_up() {
     assert!(op["testNamePattern"].is_null());
 }
 
+/// `gate test --tier engine --then-studio`: the fake r-engine routes the server spec (blocked),
+/// and one test place runs exactly that file; its results come back as `tier: "studio"` and the
+/// run records as partial.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn then_studio_runs_routed_files_in_one_test_place_and_merges_results() {
+    let home = temp_home("thenstudio");
+    let proj = project(&home, RUNTIME);
+    // trust the ReplicatedStorage root here, so only the blocked file is routed
+    let pf = proj.join("test.project.json");
+    let mut t: Value = serde_json::from_slice(&std::fs::read(&pf).unwrap()).unwrap();
+    t["gate"] = json!({"test": {"engine": {"trustRoots": ["ReplicatedStorage/TS"]}}});
+    std::fs::write(&pf, t.to_string()).unwrap();
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&proj).output().unwrap().status.success(), "git {args:?}");
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@localhost"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "one"]);
+    let fake_engine = fake_studio().parent().unwrap().join(format!("gate-fake-rengine{}", std::env::consts::EXE_SUFFIX));
+    assert!(fake_engine.is_file(), "cargo build --example gate-fake-rengine");
+    let plan = home.join("plan.json");
+    std::fs::write(&plan, json!({"TS/data.spec": {"kind": "blocked"}}).to_string()).unwrap();
+    let r = start(&home, |_| {});
+    let studio_result = json!({
+        "numPassed": 1, "numFailed": 0, "numPending": 0, "numTodo": 0, "numTotal": 1, "numSuites": 1, "numFailedSuites": 0,
+        "tests": [{"file": "TS/data.spec", "name": "data unions", "status": "passed", "failureMessages": [], "durationMs": 4}],
+        "suites": [{"file": "TS/data.spec"}],
+    });
+    let (seen, stop, h) = plugin(&r, json!(["test"]), Answer::Result(studio_result));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .env("GATE_TIME_SCALE", scale().to_string())
+        .args(["test", "--tier", "engine", "--then-studio", "--json", "--port", &r.port.to_string()])
+        .current_dir(&proj)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env("GATE_RENGINE", &fake_engine)
+        .env("GATE_FAKE_RENGINE_PLAN", &plan)
+        .output()
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    // the Studio run got exactly the routed file
+    let op = seen.lock().unwrap().test_op.clone().unwrap();
+    assert_eq!(op["roots"], json!(["ServerScriptService/TS"]), "{op}");
+    assert_eq!(op["testPathPattern"], json!([r"(^|/)TS/data\.spec$"]));
+    // merged: the engine's own file and the Studio one, each with its tier
+    let tiers: Vec<(&str, &str)> = v["tests"].as_array().unwrap().iter().map(|t| (t["file"].as_str().unwrap(), t["tier"].as_str().unwrap())).collect();
+    assert_eq!(tiers, vec![("TS/ecs/spin.spec", "engine"), ("TS/data.spec", "studio")], "{v}");
+    let data = v["files"].as_array().unwrap().iter().find(|f| f["file"] == "TS/data.spec").unwrap();
+    assert_eq!((data["tier"].as_str(), data["studio"].as_str()), (Some("studio"), Some("passed")), "{v}");
+    assert_eq!((v["complete"].as_bool(), v["numTotal"].as_u64()), (Some(true), Some(2)));
+    assert_eq!(v["studio"]["id"], "test-1");
+    // recorded, as a partial run
+    assert_eq!(v["tested"]["partial"], true, "{v}");
+    assert_cleaned(&r, "test-1");
+    wait_until_fakes_gone(&r, "test-1");
+}
+
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn then_studio_runs_roots_sharing_a_jest_path_apart_and_records_one_tested() {
+    let home = temp_home("thenstudio2");
+    let proj = project(&home, RUNTIME);
+    // the server root gets its own ecs/spin.spec: Jest path TS/ecs/spin.spec in both TS roots
+    std::fs::create_dir_all(proj.join("out/server/ecs")).unwrap();
+    std::fs::write(proj.join("out/server/ecs/spin.spec.luau"), "return nil\n").unwrap();
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&proj).output().unwrap().status.success(), "git {args:?}");
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@localhost"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "one"]);
+    let fake_engine = fake_studio().parent().unwrap().join(format!("gate-fake-rengine{}", std::env::consts::EXE_SUFFIX));
+    assert!(fake_engine.is_file(), "cargo build --example gate-fake-rengine");
+    let plan = home.join("plan.json");
+    // the server one is blocked; the ReplicatedStorage one is routed as an unmeasured root
+    std::fs::write(&plan, json!({"TS/ecs/spin.spec": {"kind": "blocked"}}).to_string()).unwrap();
+    let r = start(&home, |_| {});
+    let result = |status: &str| json!({
+        "numPassed": u64::from(status == "passed"), "numFailed": u64::from(status == "failed"), "numPending": 0, "numTodo": 0, "numTotal": 1, "numSuites": 1, "numFailedSuites": u64::from(status == "failed"),
+        "tests": [{"file": "TS/ecs/spin.spec", "name": "spins", "status": status, "failureMessages": if status == "failed" { vec!["Expected: 1"] } else { vec![] }, "durationMs": 4}],
+        "suites": [{"file": "TS/ecs/spin.spec"}],
+    });
+    // ReplicatedStorage/TS sorts first: its run passes, the server root's fails
+    let (seen_a, stop_a, ha) = plugin(&r, json!(["test"]), Answer::Result(result("passed")));
+    let mut cli = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .env("GATE_TIME_SCALE", scale().to_string())
+        .args(["test", "--tier", "engine", "--then-studio", "--json", "--port", &r.port.to_string()])
+        .current_dir(&proj)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env("GATE_RENGINE", &fake_engine)
+        .env("GATE_FAKE_RENGINE_PLAN", &plan)
+        .env("GATE_ENGINE_FREE_RAM_MB", "64000")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // the second run's test place boots only after the first is answered
+    let t = Instant::now();
+    while seen_a.lock().unwrap().test_op.is_none() {
+        assert!(t.elapsed() < Duration::from_secs(60).mul_f64(scale()), "the first Studio run never started");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let (seen_b, stop_b, hb) = plugin(&r, json!(["test"]), Answer::Result(result("failed")));
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(cli.stdout.as_mut().unwrap(), &mut stdout).unwrap();
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(cli.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+    let code = cli.wait().unwrap().code();
+    stop_a.store(true, Ordering::SeqCst);
+    stop_b.store(true, Ordering::SeqCst);
+    ha.join().unwrap();
+    hb.join().unwrap();
+    let v: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| panic!("{stdout} {stderr}"));
+    assert_eq!(code, Some(2), "{v} {stderr}");
+    let op_a = seen_a.lock().unwrap().test_op.clone().unwrap();
+    let op_b = seen_b.lock().unwrap().test_op.clone().unwrap();
+    assert_eq!((op_a["roots"].clone(), op_b["roots"].clone()), (json!(["ReplicatedStorage/TS"]), json!(["ServerScriptService/TS"])), "{op_a} {op_b}");
+    assert_eq!(op_a["testPathPattern"], json!([r"(^|/)TS/ecs/spin\.spec$"]));
+    // each file takes its own root's result
+    let f = |inst: &str| v["files"].as_array().unwrap().iter().find(|f| f["instance"] == inst).unwrap().clone();
+    assert_eq!(f("ReplicatedStorage/TS/ecs/spin.spec")["studio"], "passed", "{v}");
+    assert_eq!(f("ServerScriptService/TS/ecs/spin.spec")["studio"], "failed", "{v}");
+    assert_eq!(f("ServerScriptService/TS/data.spec")["tier"], "engine", "{v}");
+    assert_eq!((v["numTotal"].as_u64(), v["numFailed"].as_u64(), v["complete"].as_bool()), (Some(3), Some(1), Some(true)), "{v}");
+    assert_eq!(v["studio"]["runs"].as_array().unwrap().len(), 2, "{v}");
+    // recorded once, from both runs together (engine::combined)
+    assert_eq!((v["tested"]["partial"].as_bool(), v["tested"]["copies"].is_array()), (Some(true), true), "{v}");
+}
+
 fn wait_until_fakes_gone(r: &Running, id: &str) {
     let t = Instant::now();
     while fakes_for(&r.home, id) > 0 {

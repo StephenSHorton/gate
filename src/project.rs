@@ -816,6 +816,28 @@ mod tests {
         }
     }
 
+    /// `gate.test` (gate test --tier engine) sits beside `gate.world` and `gate.builds`: the
+    /// project still loads, and world and builds read as before.
+    #[test]
+    fn a_gate_test_key_leaves_world_and_builds_parsing_alone() {
+        let text = r#"{"name": "p", "tree": {"$className": "DataModel", "ServerScriptService": {"$className": "ServerScriptService", "TS": {"$path": "out"}}},
+            "gate": {"world": "world", "builds": {"a": {"builder": "x.luau"}}, "coordRetired": true,
+                     "test": {"studioOnly": ["TS/a.spec"], "engine": {"workers": 2, "fileTimeoutSecs": 30}}}}"#;
+        let d = fixture("gate-test-key", &[("default.project.json", text), ("out/a.spec.luau", "return nil")]);
+        let file = d.join("default.project.json");
+        let desired = load(&file).unwrap();
+        assert!(desired.insts.contains_key(&vec!["ServerScriptService".to_string(), "TS".into(), "a.spec".into()]));
+        let w = crate::world::files::World::find(&file).unwrap();
+        assert!(w.dir.ends_with("world"));
+        let v: serde_json::Value = serde_json::from_str(text).unwrap();
+        let (builds, warnings) = crate::world::built::parse_builds(&v, "p").unwrap();
+        assert_eq!((builds.len(), warnings.len()), (1, 0), "{warnings:?}");
+        assert_eq!(crate::world::files::coord_retired(text, "p").unwrap(), (true, None));
+        let cfg = crate::engine::test_config(&v, "p").unwrap();
+        assert_eq!((cfg.studio_only.len(), cfg.workers, cfg.file_timeout_secs), (1, Some(2), Some(30)));
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn classifies_like_rojo() {
         assert_eq!(classify("Boot.server.luau"), Some(("Boot".into(), "Script")));
