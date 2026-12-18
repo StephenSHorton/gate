@@ -48,7 +48,11 @@ fn workers_fit_idle_cores_free_ram_and_the_cap() {
 
 #[test]
 fn requested_workers_win_but_stay_within_files_and_16() {
-    assert_eq!(workers(Some(8), Some(2), Some(0.99), Some(100), 6144, 100), (8, "requested"));
+    assert_eq!(workers(Some(8), Some(2), Some(0.99), None, 6144, 100), (8, "requested"));
+    // never past free RAM: serve's watchdog would stop Studios
+    assert_eq!(workers(Some(8), Some(2), Some(0.99), Some(6144 + 650), 6144, 100), (2, "ram"));
+    assert_eq!(workers(Some(8), None, None, Some(100), 6144, 100), (1, "ram"));
+    assert_eq!(workers(Some(3), None, None, Some(32_000), 6144, 100), (3, "requested"));
     assert_eq!(workers(Some(40), None, None, None, 0, 100), (16, "requested"));
     assert_eq!(workers(Some(0), None, None, None, 0, 100), (1, "requested"));
     assert_eq!(workers(Some(8), None, None, None, 0, 3), (3, "files"));
@@ -97,7 +101,7 @@ fn job_args_pin_identity_load_string_unemulated_physics_and_caps() {
 #[test]
 fn blocked_and_unemulated_route_the_whole_file() {
     let r = result("TS/u.spec", &[("csg unions", "failed", "Error: [string \"ServerScriptService.TS.u.spec\"]:8: BasePart.UnionAsync is not emulated"), ("other", "passed", "")]);
-    let o = read_job(&job(0, vec![line("n", &r)], Some(json!([{"member": "BasePart.UnionAsync", "count": 1, "first": "x:8"}]))), "n");
+    let o = read_job(&job(0, vec![line("n", &r)], Some(json!([{"member": "BasePart.UnionAsync", "count": 1, "first": "x:8"}]))), "n", false);
     assert_eq!(o.reasons, vec!["blocked", "unemulated"]);
     assert!(!o.trusted());
     assert!(o.detail[0].contains("BasePart.UnionAsync is not emulated"), "{:?}", o.detail);
@@ -105,7 +109,7 @@ fn blocked_and_unemulated_route_the_whole_file() {
     assert_eq!(o.engine["tests"][0]["blocked"], true);
     // a pcall hid the error: every test passed, but the summary lists the member
     let r = result("TS/h.spec", &[("hidden", "passed", "")]);
-    let o = read_job(&job(0, vec![line("n", &r)], Some(json!([{"member": "UserInputService.GetImageForKeyCode", "count": 9, "first": "y:2"}]))), "n");
+    let o = read_job(&job(0, vec![line("n", &r)], Some(json!([{"member": "UserInputService.GetImageForKeyCode", "count": 9, "first": "y:2"}]))), "n", false);
     assert_eq!(o.reasons, vec!["unemulated"]);
     assert!(o.detail[0].contains("GetImageForKeyCode"));
     // routed results never count, and the file is listed
@@ -122,25 +126,25 @@ fn bad_code_no_result_and_suite_mismatch_route_the_file() {
     for (code, says) in [(124, "--file-timeout"), (126, "script timeouts"), (1, "code 1"), (101, "panicked")] {
         let mut j = job(code, vec![], None);
         j["summary"]["failure"] = json!("boom");
-        let o = read_job(&j, "n");
+        let o = read_job(&j, "n", false);
         assert_eq!(o.reasons, vec!["engineError"], "{code}");
         assert!(o.detail[0].contains(says) && o.detail[0].contains("boom"), "{:?}", o.detail);
         assert_eq!(o.engine["code"], code);
     }
     // a refused job: no summary
-    let o = read_job(&json!({"id": "0", "code": 1, "error": "unknown argument --nope"}), "n");
+    let o = read_job(&json!({"id": "0", "code": 1, "error": "unknown argument --nope"}), "n", false);
     assert_eq!(o.reasons, vec!["engineError"]);
     assert_eq!(o.engine["error"], "unknown argument --nope");
     // code 0 but no result line: yielded past --seconds
     let mut j = job(0, vec![json!({"kind": "print", "message": "still waiting"})], None);
     j["summary"]["status"] = json!("yielded");
-    let o = read_job(&j, "n");
+    let o = read_job(&j, "n", false);
     assert_eq!(o.reasons, vec!["noResult"]);
     assert_eq!(o.engine["outputTail"], json!(["still waiting"]));
     // two suites for one file
     let mut r = result("TS/a.spec", &[("a", "passed", "")]);
     r["numSuites"] = json!(2);
-    let o = read_job(&job(0, vec![line("n", &r)], None), "n");
+    let o = read_job(&job(0, vec![line("n", &r)], None), "n", false);
     assert_eq!(o.reasons, vec!["suiteMismatch"]);
 }
 
@@ -149,10 +153,10 @@ fn a_fake_result_line_without_the_nonce_is_ignored() {
     let good = result("TS/a.spec", &[("a", "passed", "")]);
     let fake = result("TS/a.spec", &[("a", "failed", "x")]);
     // a spec printing a result line with another nonce (or none) doesn't count
-    let o = read_job(&job(0, vec![line("other", &fake), json!({"kind": "print", "message": format!("{MARKER}@@{fake}")})], None), "n");
+    let o = read_job(&job(0, vec![line("other", &fake), json!({"kind": "print", "message": format!("{MARKER}@@{fake}")})], None), "n", false);
     assert_eq!(o.reasons, vec!["noResult"]);
     // the runner's own line counts, also with a spec's warn of the same text after it
-    let o = read_job(&job(0, vec![line("n", &good), json!({"kind": "warn", "message": format!("{MARKER}n@@{fake}")})], None), "n");
+    let o = read_job(&job(0, vec![line("n", &good), json!({"kind": "warn", "message": format!("{MARKER}n@@{fake}")})], None), "n", false);
     assert!(o.trusted());
     assert_eq!(o.result.unwrap()["numPassed"], 1);
 }
@@ -160,12 +164,12 @@ fn a_fake_result_line_without_the_nonce_is_ignored() {
 #[test]
 fn jest_errors_in_every_file_are_one_run_error() {
     let specs = [spec("ServerScriptService/TS/a.spec", "ServerScriptService/TS", None), spec("ServerScriptService/TS/b.spec", "ServerScriptService/TS", None)];
-    let o = || Some(read_job(&job(0, vec![line("n", &json!({"error": "ReplicatedStorage/x/jest isn't in r-engine's DataModel"}))], None), "n"));
+    let o = || Some(read_job(&job(0, vec![line("n", &json!({"error": "ReplicatedStorage/x/jest isn't in r-engine's DataModel"}))], None), "n", false));
     let v = assemble(&specs, &[None, None], &[o(), o()], &Studio::NotAsked);
     assert!(v["error"].as_str().unwrap().contains("Jest couldn't run in r-engine") && v["error"].as_str().unwrap().contains("jest isn't"), "{v}");
     assert_eq!(crate::testrun::exit_code(&v), 1);
     // one file only: that file is routed, the rest counts
-    let ok = Some(read_job(&job(0, vec![line("n", &result("TS/b.spec", &[("b", "passed", "")]))], None), "n"));
+    let ok = Some(read_job(&job(0, vec![line("n", &result("TS/b.spec", &[("b", "passed", "")]))], None), "n", false));
     let v = assemble(&specs, &[None, None], &[o(), ok], &Studio::NotAsked);
     assert!(v["error"].is_null(), "{v}");
     assert_eq!(reasons_of(&v["files"][0]), vec!["engineError"]);
@@ -181,18 +185,18 @@ fn studio_only_globs_match_jest_and_instance_paths() {
         spec("StarterPlayer/StarterPlayerScripts/TS/ui.spec", "StarterPlayer/StarterPlayerScripts/TS", None),
     ];
     // a Jest path glob matches both roots of that name
-    let (r, un) = pre_route(&specs, &["common/move/**".into()]).unwrap();
+    let (r, un) = pre_route(&specs, &["common/move/**".into()], &["**".into()]).unwrap();
     assert!(r[0].is_some() && r[1].is_some() && r[2].is_none());
     assert_eq!(r[0].as_ref().unwrap(), &PreRoute { reason: "studioOnly", detail: "common/move/**".into() });
     assert!(un.is_empty());
     // an instance path glob tells them apart
-    let (r, _) = pre_route(&specs, &["ReplicatedStorage/**".into(), "StarterPlayer/**".into()]).unwrap();
+    let (r, _) = pre_route(&specs, &["ReplicatedStorage/**".into(), "StarterPlayer/**".into()], &["**".into()]).unwrap();
     assert_eq!(r.iter().map(Option::is_some).collect::<Vec<_>>(), vec![false, true, false, true]);
     // an exact file
-    let (r, _) = pre_route(&specs, &["TS/ways/bake.spec".into()]).unwrap();
+    let (r, _) = pre_route(&specs, &["TS/ways/bake.spec".into()], &["**".into()]).unwrap();
     assert!(r[2].is_some() && r[0].is_none());
     // case-sensitive
-    let (r, un) = pre_route(&specs, &["ts/ways/bake.spec".into()]).unwrap();
+    let (r, un) = pre_route(&specs, &["ts/ways/bake.spec".into()], &["**".into()]).unwrap();
     assert!(r.iter().all(Option::is_none) && un.len() == 1);
 }
 
@@ -209,23 +213,23 @@ fn studio_only_tag_is_read_from_the_compiled_spec() {
     assert_eq!(studio_only_tag(&late), None);
     // a tagged spec is routed before running, with its reason; a glob wins over the tag
     let specs = [spec("ServerScriptService/TS/a.spec", "ServerScriptService/TS", Some("physics")), spec("ServerScriptService/TS/b.spec", "ServerScriptService/TS", Some(""))];
-    let (r, _) = pre_route(&specs, &[]).unwrap();
+    let (r, _) = pre_route(&specs, &[], &[]).unwrap();
     assert_eq!(r[0], Some(PreRoute { reason: "tagged", detail: "physics".into() }));
     assert_eq!(r[1].as_ref().unwrap().detail, "gate-test: studio-only");
-    let (r, _) = pre_route(&specs, &["TS/a.spec".into()]).unwrap();
+    let (r, _) = pre_route(&specs, &["TS/a.spec".into()], &[]).unwrap();
     assert_eq!(r[0].as_ref().unwrap().reason, "studioOnly");
 }
 
 #[test]
 fn unmatched_globs_warn_and_bad_globs_refuse() {
     let specs = [spec("ServerScriptService/TS/a.spec", "ServerScriptService/TS", None)];
-    let (_, un) = pre_route(&specs, &["TS/a.spec".into(), "TS/renamed/**".into()]).unwrap();
+    let (_, un) = pre_route(&specs, &["TS/a.spec".into(), "TS/renamed/**".into()], &[]).unwrap();
     assert_eq!(un, vec!["TS/renamed/**".to_string()]);
-    let e = pre_route(&specs, &["TS/[a.spec".into()]).unwrap_err();
+    let e = pre_route(&specs, &["TS/[a.spec".into()], &[]).unwrap_err();
     assert!(e.contains("TS/[a.spec") && e.contains("studioOnly"), "{e}");
     // the config's own checks
-    let p = json!({"gate": {"world": "world", "test": {"studioOnly": ["a/**"], "engine": {"workers": 3, "fileTimeoutSecs": 30}}}});
-    assert_eq!(test_config(&p, "p").unwrap(), TestConfig { studio_only: vec!["a/**".into()], workers: Some(3), file_timeout_secs: Some(30) });
+    let p = json!({"gate": {"world": "world", "test": {"studioOnly": ["a/**"], "engine": {"workers": 3, "fileTimeoutSecs": 30, "trustRoots": ["ReplicatedStorage/common"]}}}});
+    assert_eq!(test_config(&p, "p").unwrap(), TestConfig { studio_only: vec!["a/**".into()], workers: Some(3), file_timeout_secs: Some(30), trust_roots: vec!["ReplicatedStorage/common".into()] });
     assert_eq!(test_config(&json!({"name": "x"}), "p").unwrap(), TestConfig::default());
     for (bad, says) in [
         (json!({"studioOnly": "a/**"}), "list of globs"),
@@ -233,6 +237,8 @@ fn unmatched_globs_warn_and_bad_globs_refuse() {
         (json!({"engine": {"workers": 0}}), "workers"),
         (json!({"engine": {"workers": 17}}), "workers"),
         (json!({"engine": {"fileTimeoutSecs": 0}}), "fileTimeoutSecs"),
+        (json!({"engine": {"trustRoots": "ReplicatedStorage/**"}}), "trustRoots"),
+        (json!({"engine": {"trustRoots": [2]}}), "trustRoots"),
     ] {
         let e = test_config(&json!({"gate": {"test": bad}}), "p.json").unwrap_err();
         assert!(e.contains(says) && e.contains("p.json"), "{e}");
@@ -246,15 +252,15 @@ fn counts_take_only_trusted_and_studio_files() {
         spec("ServerScriptService/TS/u.spec", "ServerScriptService/TS", None),
         spec("ServerScriptService/TS/s.spec", "ServerScriptService/TS", None),
     ];
-    let a = read_job(&job(0, vec![line("n", &result("TS/a.spec", &[("a1", "passed", ""), ("a2", "failed", "Expected: 1")]))], None), "n");
-    let u = read_job(&job(0, vec![line("n", &result("TS/u.spec", &[("u", "failed", "BasePart.UnionAsync is not emulated")]))], None), "n");
+    let a = read_job(&job(0, vec![line("n", &result("TS/a.spec", &[("a1", "passed", ""), ("a2", "failed", "Expected: 1")]))], None), "n", false);
+    let u = read_job(&job(0, vec![line("n", &result("TS/u.spec", &[("u", "failed", "BasePart.UnionAsync is not emulated")]))], None), "n", false);
     let pre = [None, None, Some(PreRoute { reason: "studioOnly", detail: "TS/s.spec".into() })];
     let studio = json!({
         "numPassed": 2, "numFailed": 0, "numSkipped": 0, "numTotal": 2, "numSuites": 2, "numFailedSuites": 0,
         "tests": [{"file": "TS/u.spec", "name": "u", "status": "passed", "failureMessages": []}, {"file": "TS/s.spec", "name": "s", "status": "passed", "failureMessages": []}],
         "failures": [], "suiteErrors": [], "error": null, "id": "test-1",
     });
-    let v = assemble(&specs, &pre, &[Some(a.clone()), Some(u.clone()), None], &Studio::Ran(studio));
+    let v = assemble(&specs, &pre, &[Some(a.clone()), Some(u.clone()), None], &Studio::Ran(vec![StudioRun { roots: vec!["ServerScriptService/TS".into()], value: studio }]));
     assert_eq!((v["numPassed"].as_u64(), v["numFailed"].as_u64(), v["numTotal"].as_u64()), (Some(3), Some(1), Some(4)), "{v}");
     let tiers: Vec<(&str, &str)> = v["tests"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["tier"].as_str().unwrap())).collect();
     assert_eq!(tiers, vec![("a1", "engine"), ("a2", "engine"), ("u", "studio"), ("s", "studio")]);
@@ -265,7 +271,7 @@ fn counts_take_only_trusted_and_studio_files() {
     assert_eq!(v["complete"], true);
     assert_eq!(v["studio"]["id"], "test-1");
     // the Studio run failed as a whole: an error, the routed files not run
-    let v = assemble(&specs, &pre, &[Some(a.clone()), Some(u.clone()), None], &Studio::Ran(json!({"error": "no Studio slot"})));
+    let v = assemble(&specs, &pre, &[Some(a.clone()), Some(u.clone()), None], &Studio::Ran(vec![StudioRun { roots: vec!["ServerScriptService/TS".into()], value: json!({"error": "no Studio slot"}) }]));
     assert!(v["error"].as_str().unwrap().contains("Studio run of the routed files failed: no Studio slot"));
     assert_eq!(v["numTotal"], 2);
     // serve down under auto
@@ -277,8 +283,8 @@ fn counts_take_only_trusted_and_studio_files() {
 #[test]
 fn exit_codes_for_engine_runs() {
     let specs = [spec("ServerScriptService/TS/a.spec", "ServerScriptService/TS", None), spec("ServerScriptService/TS/b.spec", "ServerScriptService/TS", None)];
-    let pass = |f: &str| Some(read_job(&job(0, vec![line("n", &result(f, &[("t", "passed", "")]))], None), "n"));
-    let fail = |f: &str| Some(read_job(&job(0, vec![line("n", &result(f, &[("t", "failed", "Expected")]))], None), "n"));
+    let pass = |f: &str| Some(read_job(&job(0, vec![line("n", &result(f, &[("t", "passed", "")]))], None), "n", false));
+    let fail = |f: &str| Some(read_job(&job(0, vec![line("n", &result(f, &[("t", "failed", "Expected")]))], None), "n", false));
     let routed = Some(PreRoute { reason: "studioOnly", detail: "x".into() });
     let code = |pre: &[Option<PreRoute>], o: &[Option<Outcome>]| crate::testrun::exit_code(&assemble(&specs, pre, o, &Studio::NotAsked));
     // all pass
@@ -294,7 +300,7 @@ fn exit_codes_for_engine_runs() {
     assert_eq!((crate::testrun::exit_code(&v), v["complete"].as_bool()), (0, Some(false)));
     assert!(text(&v, 0).contains("routed and not run") && text(&v, 0).ends_with(&format!("{INNER_LOOP_LINE}\n")));
     // no test counted (-t matched nothing)
-    let none = Some(read_job(&job(0, vec![line("n", &result("TS/a.spec", &[]))], None), "n"));
+    let none = Some(read_job(&job(0, vec![line("n", &result("TS/a.spec", &[]))], None), "n", true));
     assert_eq!(code(&[None, None], &[none.clone(), none]), 1);
 }
 
@@ -400,12 +406,31 @@ fn install_checks_the_pinned_sha_before_unzipping() {
     // a wrong pin: refused, nothing written
     let e = verify_and_unzip(&zip, &"0".repeat(64), &dest).unwrap_err();
     assert!(e.contains("SHA-256") && e.contains("nothing was installed"), "{e}");
-    assert!(!dest.exists() && !dest.with_extension("tmp").exists());
+    let siblings = || std::fs::read_dir(dest.parent().unwrap()).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n != "r-engine-0.32.0").collect::<Vec<_>>()).unwrap_or_default();
+    assert!(!dest.exists() && siblings().is_empty(), "{:?}", siblings());
     // the right one: every file kept beside the binary
     let files = verify_and_unzip(&zip, &sha256_hex(&zip), &dest).unwrap();
     assert_eq!(files, vec![exe.clone(), "LICENSE".into(), "SOURCE.md".into()]);
     assert_eq!(std::fs::read(dest.join(&exe)).unwrap(), b"binary");
     assert_eq!(std::fs::read(dest.join("LICENSE")).unwrap(), b"GPL");
+    // again, over the old one: replaced, no folder left beside it
+    let zip2 = make_zip(&[(exe.as_str(), b"binary 2"), ("LICENSE", b"GPL")]);
+    verify_and_unzip(&zip2, &sha256_hex(&zip2), &dest).unwrap();
+    assert_eq!(std::fs::read(dest.join(&exe)).unwrap(), b"binary 2");
+    assert!(!dest.join("SOURCE.md").exists() && siblings().is_empty(), "{:?}", siblings());
+    assert!(installed(&dest));
+    // Windows: while r-engine runs from it (a file open without delete sharing), the old
+    // install stays whole and nothing is left beside it
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(dest.join(&exe)).unwrap();
+        let e = verify_and_unzip(&zip, &sha256_hex(&zip), &dest).unwrap_err();
+        assert!(e.contains("untouched"), "{e}");
+        drop(held);
+        assert_eq!(std::fs::read(dest.join(&exe)).unwrap(), b"binary 2");
+        assert!(dest.join("LICENSE").is_file() && siblings().is_empty(), "{:?}", siblings());
+    }
     // a zip with a path in it, or without the binary, is refused
     let bad = make_zip(&[("../evil", b"x")]);
     assert!(verify_and_unzip(&bad, &sha256_hex(&bad), &dest).unwrap_err().contains("plain file names"));
@@ -429,4 +454,84 @@ fn runner_text_carries_the_marker_and_every_context_field() {
         assert!(RUNNER.contains(&format!("Context.{k}")), "the runner never reads Context.{k}");
     }
     assert!(RUNNER.contains("Context.ReadSource") && RUNNER.contains("Context.StandIn"));
+}
+
+#[test]
+fn only_server_script_service_roots_are_trusted_unless_the_project_lists_more() {
+    let specs = [
+        spec("ServerScriptService/common/a.spec", "ServerScriptService/common", None),
+        spec("ServerScriptService/TS/b.spec", "ServerScriptService/TS", None),
+        spec("ReplicatedStorage/common/c.spec", "ReplicatedStorage/common", None),
+        spec("StarterPlayer/StarterPlayerScripts/TS/d.spec", "StarterPlayer/StarterPlayerScripts/TS", None),
+        spec("ReplicatedStorage/TS/e.spec", "ReplicatedStorage/TS", Some("physics")),
+    ];
+    let (r, _) = pre_route(&specs, &[], &[]).unwrap();
+    let reasons: Vec<Option<&str>> = r.iter().map(|p| p.as_ref().map(|p| p.reason)).collect();
+    // the tag still says why first
+    assert_eq!(reasons, vec![None, None, Some("unmeasuredRoot"), Some("unmeasuredRoot"), Some("tagged")]);
+    let d = &r[2].as_ref().unwrap().detail;
+    assert!(d.starts_with("ReplicatedStorage/common:") && d.contains("trustRoots"), "{d}");
+    // a project opts a root in; a studioOnly glob still wins over the trust
+    let (r, _) = pre_route(&specs, &["common/c.spec".into()], &["ReplicatedStorage/**".into()]).unwrap();
+    let reasons: Vec<Option<&str>> = r.iter().map(|p| p.as_ref().map(|p| p.reason)).collect();
+    assert_eq!(reasons, vec![None, None, Some("studioOnly"), Some("unmeasuredRoot"), Some("tagged")]);
+    assert!(pre_route(&specs, &[], &["Rep[".into()]).unwrap_err().contains("trustRoots"));
+}
+
+#[test]
+fn a_file_with_no_tests_is_routed_unless_t_was_given_or_it_failed_to_load() {
+    let empty = result("TS/a.spec", &[]);
+    let o = read_job(&job(0, vec![line("n", &empty)], None), "n", false);
+    assert_eq!(o.reasons, vec!["noTests"]);
+    assert!(!o.trusted());
+    // -t selected nothing in it: expected
+    assert!(read_job(&job(0, vec![line("n", &empty)], None), "n", true).trusted());
+    // it failed to load: a counted suite error, never routed for having no tests
+    let mut broke = empty.clone();
+    broke["numFailedSuites"] = json!(1);
+    broke["suites"] = json!([{"file": "TS/a.spec", "error": "Requested module was required recursively"}]);
+    let o = read_job(&job(0, vec![line("n", &broke)], None), "n", false);
+    assert!(o.trusted(), "{:?}", o.reasons);
+}
+
+#[test]
+fn routed_files_sharing_a_jest_path_run_in_studio_one_root_at_a_time() {
+    let specs = [
+        spec("ServerScriptService/TS/x.spec", "ServerScriptService/TS", None),
+        spec("ReplicatedStorage/TS/x.spec", "ReplicatedStorage/TS", None),
+        spec("ReplicatedStorage/TS/y.spec", "ReplicatedStorage/TS", None),
+        spec("ServerScriptService/common/z.spec", "ServerScriptService/common", None),
+    ];
+    // no clash: one run for all
+    assert_eq!(studio_groups(&specs, &[2, 3]), vec![(vec!["ReplicatedStorage/TS".to_string(), "ServerScriptService/common".to_string()], vec![r"(^|/)TS/y\.spec$".to_string(), r"(^|/)common/z\.spec$".to_string()])]);
+    // TS/x.spec in two roots, both routed: a run each
+    let g = studio_groups(&specs, &[0, 1, 2]);
+    assert_eq!(g.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(), vec![vec!["ReplicatedStorage/TS".to_string()], vec!["ServerScriptService/TS".to_string()]]);
+    assert_eq!(g[0].1, vec![r"(^|/)TS/x\.spec$".to_string(), r"(^|/)TS/y\.spec$".to_string()]);
+    // the other root's x is trusted: a run of both roots would run it in Studio too
+    assert_eq!(studio_groups(&specs, &[1, 3]).len(), 1);
+    let mut more = specs.to_vec();
+    more.push(spec("ServerScriptService/TS/w.spec", "ServerScriptService/TS", None));
+    let g = studio_groups(&more, &[1, 4]);
+    assert_eq!(g, vec![(vec!["ReplicatedStorage/TS".to_string()], vec![r"(^|/)TS/x\.spec$".to_string()]), (vec!["ServerScriptService/TS".to_string()], vec![r"(^|/)TS/w\.spec$".to_string()])]);
+    // each file's status comes from its own root's run only
+    let pre = [None, Some(PreRoute { reason: "unmeasuredRoot", detail: String::new() }), None, None];
+    let pass = |f: &str| Some(read_job(&job(0, vec![line("n", &result(f, &[("t", "passed", "")]))], None), "n", false));
+    let fail = Some(read_job(&job(0, vec![line("n", &result("TS/x.spec", &[("blocked", "failed", "BasePart.UnionAsync is not emulated")]))], None), "n", false));
+    let run = |roots: &[&str], status: &str| StudioRun {
+        roots: roots.iter().map(|r| r.to_string()).collect(),
+        value: json!({"numPassed": u64::from(status == "passed"), "numFailed": u64::from(status == "failed"), "numSkipped": 0, "numTotal": 1, "numSuites": 1, "numFailedSuites": u64::from(status == "failed"),
+            "tests": [{"file": "TS/x.spec", "name": "t", "status": status, "failureMessages": []}], "failures": [], "suiteErrors": [], "id": format!("test-{}", roots[0])}),
+    };
+    let v = assemble(&specs, &pre, &[fail, None, pass("TS/y.spec"), pass("common/z.spec")], &Studio::Ran(vec![run(&["ReplicatedStorage/TS"], "passed"), run(&["ServerScriptService/TS"], "failed")]));
+    assert_eq!(v["files"][0]["studio"], "failed", "{v}");
+    assert_eq!(v["files"][1]["studio"], "passed", "{v}");
+    assert_eq!((v["numTotal"].as_u64(), v["numFailed"].as_u64()), (Some(4), Some(1)), "{v}");
+    assert_eq!(v["studio"]["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(v["studio"]["runs"][1]["roots"], json!(["ServerScriptService/TS"]));
+    // auto: a run that couldn't start leaves its files not run, without an error
+    let skipped = StudioRun { roots: vec!["ServerScriptService/TS".into()], value: json!({"ran": false, "reason": "no room for a test Studio"}) };
+    let v = assemble(&specs, &pre, &[Some(read_job(&job(0, vec![line("n", &result("TS/x.spec", &[("b", "failed", "BasePart.UnionAsync is not emulated")]))], None), "n", false)), None, pass("TS/y.spec"), pass("common/z.spec")], &Studio::Ran(vec![run(&["ReplicatedStorage/TS"], "passed"), skipped]));
+    assert!(v["error"].is_null(), "{v}");
+    assert_eq!((v["files"][0]["studio"].as_str(), v["complete"].as_bool()), (Some("notRun"), Some(false)));
 }

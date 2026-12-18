@@ -281,6 +281,10 @@ enum Cmd {
         /// serve's queue). Serve down is an error then.
         #[arg(long)]
         then_studio: bool,
+        /// With --tier engine|auto: exit 1 when routed files weren't run (`complete: false`)
+        /// instead of 0.
+        #[arg(long)]
+        strict: bool,
         /// Print one JSON object on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -756,7 +760,11 @@ enum Tier {
 enum EngineCmd {
     /// Download the pinned r-engine release from upstream, check its SHA-256 against the one
     /// compiled into gate, and unpack it (with its licence files) under ~/.gate/engine.
+    /// Already there: nothing is downloaded (`state: "alreadyInstalled"`).
     Install {
+        /// Download and unpack it again even when it is already there.
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1277,13 +1285,13 @@ fn main() {
             let project = project_or_default(project, json);
             land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, allow_stale, take_service_values, json, port })
         }
-        Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, sound, force, tier, workers, file_timeout, then_studio, json, port } => {
+        Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, sound, force, tier, workers, file_timeout, then_studio, strict, json, port } => {
             let timeout = Duration::from_secs(timeout.max(1));
             if tier == Tier::Studio {
-                if workers.is_some() || file_timeout.is_some() || then_studio {
-                    finish_err(json, 1, "--workers, --file-timeout and --then-studio are for --tier engine (or auto); plain gate test runs in Studio");
+                if workers.is_some() || file_timeout.is_some() || then_studio || strict {
+                    finish_err(json, 1, "--workers, --file-timeout, --then-studio and --strict are for --tier engine (or auto); plain gate test runs in Studio");
                 }
-                run_tests(&paths, test_name_pattern, project, timeout, wait, copy, (sound, force), json, port)
+                run_tests(&paths, test_name_pattern, project, timeout, wait, copy, (sound, force), json, port, None)
             } else {
                 if then_studio && tier == Tier::Auto {
                     finish_err(json, 1, "--tier auto already runs the routed files in Studio when serve answers: drop --then-studio, or use --tier engine --then-studio");
@@ -1296,11 +1304,11 @@ fn main() {
                     (_, true) => Follow::Required,
                     _ => Follow::No,
                 };
-                let opts = EngineOpts { workers, file_timeout, follow, timeout, wait, copy, sound, force };
+                let opts = EngineOpts { workers, file_timeout, follow, strict, timeout, wait, copy, sound, force };
                 run_engine_tests(&paths, test_name_pattern, project, opts, json, port)
             }
         }
-        Cmd::Engine { cmd: EngineCmd::Install { json } } => engine_install(json),
+        Cmd::Engine { cmd: EngineCmd::Install { force, json } } => engine_install(force, json),
         Cmd::Engine { cmd: EngineCmd::Status { json } } => engine_status(json),
         Cmd::Sourcemap { project, output } => {
             let project = project_or_default(project, false);
@@ -4558,10 +4566,13 @@ fn test_project(project: Option<PathBuf>, json_mode: bool) -> PathBuf {
 }
 
 /// `gate test`: checks the project here, asks serve to run it, waits, reports. `copy`: `--copy`,
-/// with the id when one was given.
+/// with the id when one was given. `note`: a warning to carry (`--tier auto` without r-engine).
 #[allow(clippy::too_many_arguments)]
-fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, timeout: Duration, wait: bool, copy: Option<Option<String>>, (sound, force): (bool, bool), json_mode: bool, port: u16) {
+fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, timeout: Duration, wait: bool, copy: Option<Option<String>>, (sound, force): (bool, bool), json_mode: bool, port: u16, note: Option<String>) -> ! {
     let started = Instant::now();
+    if let (Some(n), false) = (&note, json_mode) {
+        eprintln!("gate: WARNING: {n}");
+    }
     let project = test_project(project, json_mode);
     let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
     // Everything that can be checked here is, before a Studio starts.
@@ -4574,7 +4585,7 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
     let head = gate::testrun::head_of(&project);
     let partial = !paths.is_empty() || name.is_some();
     let body = test_body(&project, filter.roots.iter().map(|r| r.join("/")).collect(), &jest, filter.patterns, name, timeout, wait, (sound, force));
-    let run = studio_run(port, body, copy.as_deref(), &project, json_mode, started, timeout).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let run = studio_run(port, body, copy.as_deref(), &project, json_mode, started, timeout).unwrap_or_else(|e| finish_err(json_mode, 1, e.to_string()));
     let code = gate::testrun::exit_code(&run);
     let tested = gate::copies::Copies::open().ok().and_then(|c| gate::testrun::record_tested(&c, &project, copy.as_deref(), head, partial, &run));
     if let Some(e) = tested.as_ref().and_then(|t| t["error"].as_str()) {
@@ -4582,6 +4593,12 @@ fn run_tests(paths: &[String], name: Option<String>, project: Option<PathBuf>, t
     }
     if json_mode {
         let mut run = run;
+        if let Some(n) = note {
+            run["tier"] = json!("studio");
+            let mut w = run["warnings"].as_array().cloned().unwrap_or_default();
+            w.push(json!(n));
+            run["warnings"] = json!(w);
+        }
         run["tested"] = tested.unwrap_or(Value::Null);
         run["exitCode"] = json!(code);
         run["ms"] = json!(started.elapsed().as_millis() as u64);
@@ -4609,9 +4626,31 @@ fn test_body(project: &Path, roots: Vec<String>, jest: &str, patterns: Vec<Strin
     })
 }
 
+/// Why a Studio test run gave no results.
+enum StudioErr {
+    /// Serve didn't start it: down, refused (memory, busy, another project) or too old.
+    NotStarted(String),
+    /// It started and then failed, or serve stopped answering.
+    Failed(String),
+}
+
+impl std::fmt::Display for StudioErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StudioErr::NotStarted(e) | StudioErr::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
 /// One Studio test run through serve: starts it (in `copy` when given), waits for it, and gives
-/// back the run as serve reports it. Err: it couldn't start or serve stopped answering.
-fn studio_run(port: u16, mut body: Value, copy: Option<&str>, project: &Path, json_mode: bool, started: Instant, timeout: Duration) -> Result<Value, String> {
+/// back the run as serve reports it. Err: it couldn't start, or serve stopped answering.
+fn studio_run(port: u16, body: Value, copy: Option<&str>, project: &Path, json_mode: bool, started: Instant, timeout: Duration) -> Result<Value, StudioErr> {
+    let id = studio_start(port, body, copy, project, json_mode, started).map_err(StudioErr::NotStarted)?;
+    studio_wait(port, &id, json_mode, timeout).map_err(StudioErr::Failed)
+}
+
+/// Starts a Studio test run: its id.
+fn studio_start(port: u16, mut body: Value, copy: Option<&str>, project: &Path, json_mode: bool, started: Instant) -> Result<String, String> {
     let need_serve = |e: &dyn std::fmt::Display| {
         format!(
             "gate test needs a running gate serve on 127.0.0.1:{port} ({e}): serve starts the hidden test Studio and stops it. Start one (gate serve --project default.project.json) and run gate test again"
@@ -4651,6 +4690,15 @@ fn studio_run(port: u16, mut body: Value, copy: Option<&str>, project: &Path, js
         let what = if copy.is_some() { "testing in your copy" } else { "test place" };
         eprintln!("gate: {what} {} ({})", v["studioName"].as_str().unwrap_or("?"), display_path(project));
     }
+    Ok(id)
+}
+
+/// Waits for Studio test run `id` to end: the run as serve reports it.
+fn studio_wait(port: u16, id: &str, json_mode: bool, timeout: Duration) -> Result<Value, String> {
+    let started = Instant::now();
+    let need_serve = |e: &dyn std::fmt::Display| {
+        format!("gate serve on 127.0.0.1:{port} stopped answering during the test run ({e}); check gate copy list and run gate test again")
+    };
     // Serve ends every run itself (boot timeout, push wait, --timeout); this only guards
     // against a serve that stopped answering. Its longest without that: 600 s for a slot (--wait),
     // 480 s for two slow starts, 120 + 300 s for the push, half a minute to stop the Studio.
@@ -4706,6 +4754,7 @@ struct EngineOpts {
     workers: Option<u32>,
     file_timeout: Option<u64>,
     follow: Follow,
+    strict: bool,
     timeout: Duration,
     wait: bool,
     copy: Option<Option<String>>,
@@ -4730,7 +4779,7 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
     let jest = gate::testrun::jest_path(&d).unwrap_or_else(|e| finish_err(json_mode, 1, e));
     // checks the RuntimeLib patch applies before r-engine starts (the runner patches in r-engine)
     gate::testrun::prepare(&mut d).unwrap_or_else(|e| finish_err(json_mode, 1, e));
-    let (pre, unmatched) = engine::pre_route(&specs, &cfg.studio_only).unwrap_or_else(|e| finish_err(json_mode, 1, format!("{}: {e}", display_path(&project))));
+    let (pre, unmatched) = engine::pre_route(&specs, &cfg.studio_only, &cfg.trust_roots).unwrap_or_else(|e| finish_err(json_mode, 1, format!("{}: {e}", display_path(&project))));
     let mut warnings: Vec<String> = vec![];
     if paths.is_empty() {
         for g in unmatched {
@@ -4738,9 +4787,21 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
         }
     }
     let home = gate_home(json_mode);
-    let (exe, source) = engine::find(std::env::var_os(engine::ENV), &home, std::env::var_os("PATH")).unwrap_or_else(|e| finish_err(json_mode, 1, e));
-    let vtext = engine::run::version_text(&exe, &home).unwrap_or_else(|e| finish_err(json_mode, 1, e));
-    let (version, newer) = engine::check_version(&exe, &vtext).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    let tier = if o.follow == Follow::IfServe { "auto" } else { "engine" };
+    let found = engine::find(std::env::var_os(engine::ENV), &home, std::env::var_os("PATH")).and_then(|(exe, source)| {
+        let vtext = engine::run::version_text(&exe, &home)?;
+        let (version, newer) = engine::check_version(&exe, &vtext)?;
+        Ok((exe, source, version, newer))
+    });
+    let (exe, source, version, newer) = match found {
+        Ok(f) => f,
+        // --tier auto on a PC without a usable r-engine: plain gate test, in Studio
+        Err(e) if o.follow == Follow::IfServe => {
+            let note = format!("noEngine: --tier auto ran every file in Studio: {e}");
+            run_tests(paths, name, Some(project), o.timeout, o.wait, o.copy, (o.sound, o.force), json_mode, port, Some(note))
+        }
+        Err(e) => finish_err(json_mode, 1, e),
+    };
     warnings.extend(newer);
     if !json_mode {
         for w in &warnings {
@@ -4752,16 +4813,52 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
     let to_run: Vec<usize> = (0..specs.len()).filter(|i| pre[*i].is_none()).collect();
     let file_timeout = o.file_timeout.or(cfg.file_timeout_secs).unwrap_or(engine::DEFAULT_FILE_TIMEOUT_SECS).max(1);
     let requested = o.workers.or(cfg.workers).or_else(|| std::env::var(engine::WORKERS_ENV).ok().and_then(|w| w.trim().parse().ok()));
-    let workers = if requested.is_some() || to_run.is_empty() {
-        engine::workers(requested, None, None, None, 0, to_run.len())
+    let mut cpu_busy: Option<f64> = None;
+    let mut workers = if to_run.is_empty() {
+        engine::workers(requested, None, None, None, 0, 0)
     } else {
-        let cores = std::thread::available_parallelism().ok().map(|n| n.get() as u32);
-        let meter = gate::runner::cpu_meter();
-        meter();
-        std::thread::sleep(Duration::from_millis(250));
-        let busy = meter().map(|p| p / 100.0);
         let floor = gate::studios::Config::load(&home).map(|c| c.budget.watchdog_floor_mb).unwrap_or(gate::runner::default_budget().watchdog_floor_mb);
-        engine::workers(None, cores, busy, gate::runner::free_ram_mb().ok(), floor, to_run.len())
+        let mut free = gate::runner::free_ram_mb().ok();
+        // tests pin it (debug builds only)
+        if cfg!(debug_assertions) {
+            if let Some(f) = std::env::var("GATE_ENGINE_FREE_RAM_MB").ok().and_then(|f| f.parse().ok()) {
+                free = Some(f);
+            }
+        }
+        if requested.is_some() {
+            // a requested count skips the CPU limit, never the RAM one
+            engine::workers(requested, None, None, free, floor, to_run.len())
+        } else {
+            let cores = std::thread::available_parallelism().ok().map(|n| n.get() as u32);
+            // Windows only: elsewhere there is no reading and the CPU limit is skipped
+            let meter = gate::runner::cpu_meter();
+            meter();
+            std::thread::sleep(Duration::from_millis(250));
+            cpu_busy = meter().map(|p| p / 100.0);
+            engine::workers(None, cores, cpu_busy, free, floor, to_run.len())
+        }
+    };
+    // machine-wide slots: several runs at once share them (held until gate ends)
+    let slots = if to_run.is_empty() {
+        None
+    } else {
+        let total = std::env::var(engine::SLOTS_ENV).ok().and_then(|n| n.trim().parse::<u32>().ok()).filter(|n| (1..=64).contains(n)).unwrap_or(engine::MACHINE_SLOTS);
+        let mut wait = engine::SLOT_WAIT_SECS;
+        if cfg!(debug_assertions) {
+            if let Some(w) = std::env::var("GATE_ENGINE_SLOT_WAIT_SECS").ok().and_then(|w| w.parse().ok()) {
+                wait = w;
+            }
+        }
+        let waiting = || {
+            if !json_mode {
+                eprintln!("gate: waiting for an r-engine worker slot (all {total} on this PC are in use by other gate test --tier engine runs)");
+            }
+        };
+        let s = engine::run::take_slots(&home.join("engine").join("slots"), total, workers.0, Duration::from_secs(wait), waiting).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+        if s.taken() < workers.0 {
+            workers = (s.taken(), "slots");
+        }
+        Some(s)
     };
     let nonce = engine::nonce();
     let mut outcomes: Vec<Option<engine::Outcome>> = vec![None; specs.len()];
@@ -4798,7 +4895,7 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
             Ok(b) => {
                 for job in b.results["results"].as_array().into_iter().flatten() {
                     if let Some(i) = job["id"].as_str().and_then(|i| i.parse::<usize>().ok()).filter(|i| *i < specs.len()) {
-                        outcomes[i] = Some(engine::read_job(job, &nonce));
+                        outcomes[i] = Some(engine::read_job(job, &nonce, name.is_some()));
                     }
                 }
             }
@@ -4807,7 +4904,7 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
                 if json_mode {
                     let mut eng = engine::engine_block(&exe, &version, source, workers, file_timeout, engine_started.elapsed().as_millis() as u64, specs.len(), 0);
                     eng["stderrTail"] = json!(f.stderr_tail);
-                    println!("{}", json!({"tier": "engine", "error": msg, "exitCode": 1, "engine": eng, "warnings": warnings}));
+                    println!("{}", json!({"tier": tier, "error": msg, "exitCode": 1, "engine": eng, "warnings": warnings}));
                     std::process::exit(1);
                 }
                 finish_err(false, 1, msg);
@@ -4815,11 +4912,12 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
         }
     }
     let engine_ms = engine_started.elapsed().as_millis() as u64;
+    drop(slots);
     let ran = outcomes.iter().filter(|o| o.is_some()).count();
-    // the follow-up: routed files in one Studio gate test
+    // the follow-up: routed files in Studio, one run unless two roots share a Jest path
     let routed: Vec<usize> = (0..specs.len()).filter(|&i| pre[i].is_some() || !outcomes[i].as_ref().is_some_and(engine::Outcome::trusted)).collect();
     let mut studio = engine::Studio::NotAsked;
-    let mut studio_ran = false;
+    let mut studio_runs: Vec<Value> = vec![];
     if !routed.is_empty() && o.follow != Follow::No {
         let up = o.follow == Follow::Required || matches!(http(port, "GET", "/gate/status", None), Ok((200, _)));
         if !up {
@@ -4828,45 +4926,68 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
                 eprintln!("gate: no gate serve on 127.0.0.1:{port}: the {} routed files weren't run in Studio (start serve, or run plain gate test)", routed.len());
             }
         } else {
-            let mut roots: Vec<String> = routed.iter().map(|&i| specs[i].root.clone()).collect();
-            roots.sort();
-            roots.dedup();
-            let mut patterns: Vec<String> = routed.iter().map(|&i| specs[i].pattern.clone()).collect();
-            patterns.sort();
-            patterns.dedup();
-            if !json_mode {
-                eprintln!("gate: running the {} routed files in Studio", routed.len());
-            }
-            let body = test_body(&project, roots, &jest, patterns, name.clone(), o.timeout, o.wait, (o.sound, o.force));
-            studio = engine::Studio::Ran(match studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout) {
-                Ok(v) => {
-                    studio_ran = true;
-                    v
+            let groups = engine::studio_groups(&specs, &routed);
+            let many = groups.len() > 1;
+            let mut runs = vec![];
+            for (roots, patterns) in groups {
+                if !json_mode {
+                    let n = routed.iter().filter(|&&i| roots.contains(&specs[i].root)).count();
+                    if many {
+                        eprintln!("gate: running the {n} routed files of {} in Studio (roots sharing Jest paths run apart)", roots.join(", "));
+                    } else {
+                        eprintln!("gate: running the {n} routed files in Studio");
+                    }
                 }
-                Err(e) => json!({"error": e}),
-            });
+                let body = test_body(&project, roots.clone(), &jest, patterns, name.clone(), o.timeout, o.wait, (o.sound, o.force));
+                let value = match studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout) {
+                    Ok(v) => {
+                        studio_runs.push(v.clone());
+                        v
+                    }
+                    // auto: serve answered but didn't start it (memory, busy, another project)
+                    // counts as serve down: the engine results stand
+                    Err(StudioErr::NotStarted(e)) if o.follow == Follow::IfServe => {
+                        if !json_mode {
+                            eprintln!("gate: serve didn't start the Studio run ({e}): the routed files weren't run in Studio");
+                        }
+                        json!({"ran": false, "reason": e})
+                    }
+                    Err(e) => json!({"error": e.to_string()}),
+                };
+                let stop = value["error"].is_string() || value["ran"] == false;
+                runs.push(engine::StudioRun { roots, value });
+                if stop {
+                    break;
+                }
+            }
+            studio = engine::Studio::Ran(runs);
         }
     }
     let mut v = engine::assemble(&specs, &pre, &outcomes, &studio);
+    // --strict: routed files not run fail an otherwise green run
+    if o.strict && v["complete"] == false && gate::testrun::exit_code(&v) == 0 {
+        let n = v["files"].as_array().into_iter().flatten().filter(|f| f["tier"] == "none").count();
+        v["error"] = json!(format!("--strict: {n} routed spec files weren't run in Studio (see files[].routed); add --then-studio or run plain gate test"));
+    }
     let code = gate::testrun::exit_code(&v);
     // engine results are never recorded as tested; a Studio follow-up records as partial
     let mut tested = Value::Null;
-    if studio_ran {
-        if let engine::Studio::Ran(run) = &studio {
-            if gate::testrun::exit_code(run) != 1 {
-                tested = gate::copies::Copies::open().ok().and_then(|c| gate::testrun::record_tested(&c, &project, copy.as_deref(), head, true, run)).unwrap_or(Value::Null);
-                if let Some(e) = tested["error"].as_str() {
-                    eprintln!("gate: WARNING: {e}");
-                }
+    for run in &studio_runs {
+        if gate::testrun::exit_code(run) != 1 {
+            tested = gate::copies::Copies::open().ok().and_then(|c| gate::testrun::record_tested(&c, &project, copy.as_deref(), head.clone(), true, run)).unwrap_or(Value::Null);
+            if let Some(e) = tested["error"].as_str() {
+                eprintln!("gate: WARNING: {e}");
             }
         }
     }
     let mut out = serde_json::Map::new();
-    out.insert("tier".into(), json!(if o.follow == Follow::IfServe { "auto" } else { "engine" }));
+    out.insert("tier".into(), json!(tier));
     for (k, x) in v.as_object_mut().unwrap().iter_mut() {
         out.insert(k.clone(), x.take());
     }
-    out.insert("engine".into(), engine::engine_block(&exe, &version, source, workers, file_timeout, engine_ms, specs.len(), ran));
+    let mut eng = engine::engine_block(&exe, &version, source, workers, file_timeout, engine_ms, specs.len(), ran);
+    eng["cpuBusy"] = json!(cpu_busy);
+    out.insert("engine".into(), eng);
     out.insert("tested".into(), tested);
     out.insert("testedNote".into(), json!(engine::TESTED_NOTE));
     out.insert("warnings".into(), json!(warnings));
@@ -4926,10 +5047,22 @@ fn engine_status(json_mode: bool) {
 
 /// `gate engine install`: the pinned release from upstream, checked against the SHA-256
 /// compiled into gate before anything is unpacked.
-fn engine_install(json_mode: bool) {
+fn engine_install(force: bool, json_mode: bool) {
     use gate::engine;
     use std::io::Read;
     let home = gate_home(json_mode);
+    let dest = engine::install_dir(&home);
+    if !force && engine::installed(&dest) {
+        let exe = dest.join(engine::exe_name());
+        let version = engine::run::version_text(&exe, &home).ok().and_then(|t| engine::check_version(&exe, &t).ok()).map(|v| v.0);
+        let v = json!({"state": "alreadyInstalled", "path": exe.to_string_lossy(), "dir": dest.to_string_lossy(), "version": version, "pinned": engine::PINNED, "exitCode": 0});
+        if json_mode {
+            println!("{v}");
+        } else {
+            println!("r-engine {} is already installed at {} (gate engine install --force installs it again)", version.as_deref().unwrap_or("?"), exe.display());
+        }
+        std::process::exit(0);
+    }
     let Some((target, file, pin)) = engine::pin_for(std::env::consts::OS, std::env::consts::ARCH) else {
         finish_err(json_mode, 1, format!("gate has no pinned r-engine for {}-{}. {}", std::env::consts::OS, std::env::consts::ARCH, engine::not_installed()))
     };
@@ -4952,13 +5085,12 @@ fn engine_install(json_mode: bool) {
         Ok(b)
     })()
     .unwrap_or_else(|e| finish_err(json_mode, 1, format!("{e}. Check the network and try again, or install by hand: {}", engine::not_installed())));
-    let dest = engine::install_dir(&home);
     let files = engine::verify_and_unzip(&bytes, &pin, &dest).unwrap_or_else(|e| finish_err(json_mode, 1, e));
     let exe = dest.join(engine::exe_name());
     let version = engine::run::version_text(&exe, &home).ok().and_then(|t| engine::check_version(&exe, &t).ok()).map(|v| v.0);
     let v = json!({
         "path": exe.to_string_lossy(), "dir": dest.to_string_lossy(), "target": target, "file": file, "sha256": pin,
-        "version": version, "pinned": engine::PINNED, "files": files,
+        "state": "installed", "version": version, "pinned": engine::PINNED, "files": files,
         "licence": "r-engine is GPL (see LICENSE, NOTICE and SOURCE.md beside it); gate runs it as a separate program and doesn't ship it",
         "source": "https://github.com/Anime-Vanguards/r-engine (SOURCE.md names the commit)",
         "exitCode": 0,

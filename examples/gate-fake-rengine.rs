@@ -1,6 +1,9 @@
 //! A stand-in for r-engine in tests (`GATE_RENGINE` points at it): never the real one.
 //!
-//! - `--version` prints `r-engine $GATE_FAKE_RENGINE_VERSION` (default 0.32.0).
+//! - `--version` prints `r-engine $GATE_FAKE_RENGINE_VERSION` (default 0.32.0), or never ends
+//!   with `GATE_FAKE_RENGINE_VERSION_HANG=1`.
+//! - `run` writes `{"pid", "env": {R_* variables}}` to `$GATE_FAKE_RENGINE_SEEN` (when set)
+//!   before anything else.
 //! - `run --batch -` reads the batch from stdin, writes it to `$GATE_FAKE_RENGINE_LOG` (when
 //!   set), runs the jobs on `workers` threads (each sleeps `$GATE_FAKE_RENGINE_SLEEP_MS`), writes
 //!   the most that ran at once to `<log>.max`, one `r-engine: run ...` stderr line per job, then
@@ -20,12 +23,21 @@ use std::time::Duration;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--version") {
+        if std::env::var("GATE_FAKE_RENGINE_VERSION_HANG").is_ok_and(|v| v == "1") {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
         println!("r-engine {}", std::env::var("GATE_FAKE_RENGINE_VERSION").unwrap_or("0.32.0".into()));
         return;
     }
     if args.iter().map(String::as_str).collect::<Vec<_>>() != ["run", "--batch", "-"] {
         eprintln!("fake r-engine: unexpected arguments {args:?}");
         std::process::exit(2);
+    }
+    if let Ok(seen) = std::env::var("GATE_FAKE_RENGINE_SEEN") {
+        let env: serde_json::Map<String, Value> = std::env::vars().filter(|(k, _)| k.to_ascii_uppercase().starts_with("R_")).map(|(k, v)| (k, json!(v))).collect();
+        std::fs::write(seen, json!({"pid": std::process::id(), "env": env}).to_string()).unwrap();
     }
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).unwrap();

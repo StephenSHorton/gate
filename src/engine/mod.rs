@@ -43,8 +43,19 @@ pub const MAX_WORKERS: u32 = 16;
 pub const TESTED_NOTE: &str = "engine results are not recorded; run gate test (Studio) before landing";
 /// The last line of every text-mode engine run.
 pub const INNER_LOOP_LINE: &str = "gate: r-engine results are for the inner loop; run gate test (Studio) before landing";
-/// Taken out of r-engine's environment: none of them may change how gate's jobs run.
-pub const SCRUBBED_ENV: [&str; 5] = ["R_ENGINE_HOST_CALL", "R_ENGINE_HOST_TOKEN", "R_ENGINE_PHYSICS", "R_ENGINE_UNEMULATED", "R_INTERFACE_VERBOSE"];
+/// Whether an inherited environment variable is taken out of r-engine's: every `R_ENGINE_*` and
+/// `R_INTERFACE_*` (r-engine's own settings: none may change how gate's jobs run or end). gate
+/// sets `R_INTERFACE_STATE_DIR` itself.
+pub fn scrubbed(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    n.starts_with("R_ENGINE_") || n.starts_with("R_INTERFACE_")
+}
+/// r-engine worker slots on this PC, shared by every `gate test --tier engine` (lock files under
+/// `~/.gate/engine/slots`). `GATE_ENGINE_SLOTS` changes it.
+pub const MACHINE_SLOTS: u32 = 8;
+pub const SLOTS_ENV: &str = "GATE_ENGINE_SLOTS";
+/// How long a run waits for a free slot.
+pub const SLOT_WAIT_SECS: u64 = 600;
 
 /// The release the pins name.
 pub const RELEASE_URL: &str = "https://github.com/Anime-Vanguards/r-engine/releases/download/v0.32.0";
@@ -145,7 +156,14 @@ pub struct TestConfig {
     pub studio_only: Vec<String>,
     pub workers: Option<u32>,
     pub file_timeout_secs: Option<u64>,
+    /// Globs of test roots (instance paths, `ReplicatedStorage/common`) r-engine is trusted for
+    /// besides [`TRUSTED_ROOTS`]: parity outside ServerScriptService is unmeasured.
+    pub trust_roots: Vec<String>,
 }
+
+/// The test roots r-engine is trusted for by default: parity with Studio was measured only on
+/// ServerScriptService roots (spike parity.md rule 4). Others route as `unmeasuredRoot`.
+pub const TRUSTED_ROOTS: [&str; 2] = ["ServerScriptService", "ServerScriptService/**"];
 
 /// Reads `gate.test` from the project file's JSON. Absent: the defaults.
 pub fn test_config(project: &Value, label: &str) -> Result<TestConfig, String> {
@@ -169,6 +187,13 @@ pub fn test_config(project: &Value, label: &str) -> Result<TestConfig, String> {
             let n = f.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("{label}: gate.test.engine.fileTimeoutSecs must be a whole number of seconds, at least 1"))?;
             cfg.file_timeout_secs = Some(n);
         }
+        if let Some(r) = e.get("trustRoots").filter(|r| !r.is_null()) {
+            let a = r.as_array().ok_or_else(|| format!("{label}: gate.test.engine.trustRoots must be a list of globs of test roots"))?;
+            for g in a {
+                let g = g.as_str().ok_or_else(|| format!("{label}: gate.test.engine.trustRoots holds {g}, not a glob (a string)"))?;
+                cfg.trust_roots.push(g.to_string());
+            }
+        }
     }
     Ok(cfg)
 }
@@ -191,25 +216,36 @@ pub fn studio_only_tag(source: &str) -> Option<String> {
 /// Why a file never reaches r-engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreRoute {
-    /// `studioOnly` or `tagged`.
+    /// `studioOnly`, `tagged` or `unmeasuredRoot`.
     pub reason: &'static str,
     /// The glob, or the tag's text.
     pub detail: String,
 }
 
+fn glob(g: &str, what: &str) -> Result<globset::GlobMatcher, String> {
+    Ok(globset::GlobBuilder::new(g)
+        .literal_separator(true)
+        .case_insensitive(false)
+        .build()
+        .map_err(|e| format!("{what} glob {g:?} can't be read: {e}"))?
+        .compile_matcher())
+}
+
 /// The files routed before running: a `studioOnly` glob matches their Jest path or instance
-/// path, or their compiled source carries the tag. Also the globs no spec matched (warnings).
-/// Err for a glob that can't be read.
-pub fn pre_route(specs: &[Spec], globs: &[String]) -> Result<(Vec<Option<PreRoute>>, Vec<String>), String> {
+/// path, their compiled source carries the tag, or their root is neither a ServerScriptService
+/// root ([`TRUSTED_ROOTS`]) nor matched by a `trust_roots` glob (`unmeasuredRoot`). Also the
+/// `studioOnly` globs no spec matched (warnings). Err for a glob that can't be read.
+pub fn pre_route(specs: &[Spec], globs: &[String], trust_roots: &[String]) -> Result<(Vec<Option<PreRoute>>, Vec<String>), String> {
     let mut compiled = vec![];
     for g in globs {
-        let m = globset::GlobBuilder::new(g)
-            .literal_separator(true)
-            .case_insensitive(false)
-            .build()
-            .map_err(|e| format!("gate.test.studioOnly glob {g:?} can't be read: {e}"))?
-            .compile_matcher();
-        compiled.push((g, m));
+        compiled.push((g, glob(g, "gate.test.studioOnly")?));
+    }
+    let mut trusted = vec![];
+    for g in TRUSTED_ROOTS {
+        trusted.push(glob(g, "gate's trusted root")?);
+    }
+    for g in trust_roots {
+        trusted.push(glob(g, "gate.test.engine.trustRoots")?);
     }
     let mut used = vec![false; compiled.len()];
     let mut out = vec![];
@@ -226,6 +262,12 @@ pub fn pre_route(specs: &[Spec], globs: &[String]) -> Result<(Vec<Option<PreRout
                 route = Some(PreRoute { reason: "tagged", detail: if t.is_empty() { "gate-test: studio-only".into() } else { t.clone() } });
             }
         }
+        if route.is_none() && !trusted.iter().any(|m| m.is_match(&s.root)) {
+            route = Some(PreRoute {
+                reason: "unmeasuredRoot",
+                detail: format!("{}: r-engine's parity with Studio is measured only on ServerScriptService roots (list the root in gate.test.engine.trustRoots to trust it)", s.root),
+            });
+        }
         out.push(route);
     }
     // only judged against every spec: a run of some paths would call every glob unmatched
@@ -237,12 +279,21 @@ pub fn pre_route(specs: &[Spec], globs: &[String]) -> Result<(Vec<Option<PreRout
 // Workers
 
 /// How many r-engine workers to run, and why that many (`requested`, `cpu`, `ram`, `cap`,
-/// `files`). `cores` and `cpu_busy` (0..1) or `free_ram_mb` None: that limit is skipped.
+/// `files`). `cores` and `cpu_busy` (0..1) or `free_ram_mb` None: that limit is skipped. A
+/// requested count replaces the CPU limit and the cap, never the RAM one: serve's watchdog
+/// stops Studios below `floor_mb`.
 pub fn workers(requested: Option<u32>, cores: Option<u32>, cpu_busy: Option<f64>, free_ram_mb: Option<u64>, floor_mb: u64, files: usize) -> (u32, &'static str) {
     let files = files.clamp(1, u32::MAX as usize) as u32;
+    let ram = free_ram_mb.map(|f| (f.saturating_sub(floor_mb) / PER_WORKER_MB).min(u32::MAX as u64) as u32);
     if let Some(r) = requested {
-        let n = r.clamp(1, MAX_WORKERS);
-        return if files < n { (files, "files") } else { (n, "requested") };
+        let mut best = (r.clamp(1, MAX_WORKERS), "requested");
+        if let Some(n) = ram.filter(|n| *n < best.0) {
+            best = (n, "ram");
+        }
+        if files < best.0 {
+            best = (files, "files");
+        }
+        return (best.0.max(1), best.1);
     }
     let mut best = (WORKER_CAP, "cap");
     let mut take = |n: u32, why: &'static str| {
@@ -254,8 +305,8 @@ pub fn workers(requested: Option<u32>, cores: Option<u32>, cpu_busy: Option<f64>
         let idle = c as f64 * (1.0 - b.clamp(0.0, 1.0)) - 1.0;
         take(idle.max(0.0).floor() as u32, "cpu");
     }
-    if let Some(f) = free_ram_mb {
-        take((f.saturating_sub(floor_mb) / PER_WORKER_MB).min(u32::MAX as u64) as u32, "ram");
+    if let Some(n) = ram {
+        take(n, "ram");
     }
     take(files, "files");
     (best.0.max(1), best.1)
@@ -348,7 +399,7 @@ pub fn backstop_secs(jobs: usize, workers: u32, file_timeout_secs: u64) -> u64 {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
     /// Why its results aren't trusted (`blocked`, `unemulated`, `engineError`, `noResult`,
-    /// `suiteMismatch`); empty: trusted.
+    /// `suiteMismatch`, `noTests`); empty: trusted.
     pub reasons: Vec<&'static str>,
     /// What the reasons found, for people.
     pub detail: Vec<String>,
@@ -383,7 +434,8 @@ fn blocked_members(msg: &str) -> Vec<String> {
 }
 
 /// Reads one batch job (`{id, code, wallSeconds, summary | error}`) into the file's outcome.
-pub fn read_job(job: &Value, nonce: &str) -> Outcome {
+/// `name_given`: `-t` was given, so a file with no test selected is expected.
+pub fn read_job(job: &Value, nonce: &str, name_given: bool) -> Outcome {
     let code = job["code"].as_i64();
     let summary = &job["summary"];
     let mut o = Outcome::default();
@@ -480,6 +532,13 @@ pub fn read_job(job: &Value, nonce: &str) -> Outcome {
         o.reasons.push("suiteMismatch");
         o.detail.push(format!("Jest ran {} spec files for this one (gate's project loader and r-engine's --rojo disagree on where it is?)", n("numSuites")));
     }
+    // 6. no test at all, no -t and nothing failed to load: whatever registers its tests saw
+    // something else in r-engine
+    let suite_error = result["suites"].as_array().into_iter().flatten().any(|s| s["error"].is_string());
+    if !name_given && n("numTotal") == 0 && n("numFailedSuites") == 0 && !suite_error {
+        o.reasons.push("noTests");
+        o.detail.push("the file registered no test in r-engine (Studio may see tests r-engine doesn't)".to_string());
+    }
     if !members.is_empty() {
         o.reasons.push("blocked");
         o.detail.push(format!("{} is not emulated", members.join(", ")));
@@ -502,23 +561,73 @@ pub fn read_job(job: &Value, nonce: &str) -> Outcome {
 // ---------------------------------------------------------------------------------------------
 // The report
 
-/// What a Studio follow-up did: its `gate test --json` value, or why it didn't run.
+/// What a Studio follow-up did: its `gate test --json` values, or why it didn't run.
 pub enum Studio {
     /// No follow-up was asked for.
     NotAsked,
     /// `--tier auto` with serve down: `{ran: false, reason}`.
     Skipped(String),
-    /// It ran (or failed: its value has `error`).
-    Ran(Value),
+    /// It ran, one Studio run per group of roots ([`studio_groups`]). A run's value has `error`
+    /// when it failed, or is `{ran: false, reason}` when `--tier auto` couldn't start it.
+    Ran(Vec<StudioRun>),
+}
+
+/// One Studio run of a follow-up: the roots it had and its value.
+pub struct StudioRun {
+    pub roots: Vec<String>,
+    pub value: Value,
+}
+
+impl StudioRun {
+    /// A run with results (not failed, not skipped).
+    fn counted(&self) -> bool {
+        self.value["error"].is_null() && self.value["ran"] != false
+    }
+}
+
+/// The Studio runs for the routed specs `routed` (indexes into `specs`): `(roots, patterns)`
+/// each. One run for all when it would run exactly the routed files; else one run per root, so
+/// two roots sharing a Jest path (roblox-ts names both `ReplicatedStorage/TS` and
+/// `ServerScriptService/TS` "TS") never run or count each other's files.
+pub fn studio_groups(specs: &[Spec], routed: &[usize]) -> Vec<(Vec<String>, Vec<String>)> {
+    let group = |idx: &[usize]| -> (Vec<String>, Vec<String>) {
+        let mut roots: Vec<String> = idx.iter().map(|&i| specs[i].root.clone()).collect();
+        roots.sort();
+        roots.dedup();
+        let mut patterns: Vec<String> = idx.iter().map(|&i| specs[i].pattern.clone()).collect();
+        patterns.sort();
+        patterns.dedup();
+        (roots, patterns)
+    };
+    // what a run of `roots` x `patterns` selects, as Jest would (None: a pattern Rust can't read)
+    let selects = |roots: &[String], patterns: &[String]| -> Option<Vec<usize>> {
+        let res: Vec<regex::Regex> = patterns.iter().map(|p| regex::Regex::new(p).ok()).collect::<Option<_>>()?;
+        Some((0..specs.len()).filter(|&i| roots.contains(&specs[i].root) && res.iter().any(|r| r.is_match(&specs[i].file))).collect())
+    };
+    let mut want: Vec<usize> = routed.to_vec();
+    want.sort();
+    want.dedup();
+    let all = group(&want);
+    // the Studio results name only the Jest path: two routed files sharing one can't share a run
+    let mut paths: Vec<&str> = want.iter().map(|&i| specs[i].file.as_str()).collect();
+    paths.sort();
+    let shared = paths.windows(2).any(|w| w[0] == w[1]);
+    if !shared && selects(&all.0, &all.1).as_deref() == Some(&want[..]) {
+        return vec![all];
+    }
+    let mut roots: Vec<&str> = want.iter().map(|&i| specs[i].root.as_str()).collect();
+    roots.sort();
+    roots.dedup();
+    roots.into_iter().map(|r| group(&want.iter().copied().filter(|&i| specs[i].root == r).collect::<Vec<_>>())).collect()
 }
 
 /// Merges the engine outcomes (one per spec, None where it never reached r-engine) and a Studio
 /// follow-up into `gate test --tier engine --json`'s shape. `exitCode`, `ms`, `engine`, `tier`
 /// and `tested` are the caller's.
 pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Outcome>], studio: &Studio) -> Value {
-    let studio_val = match studio {
-        Studio::Ran(v) if v["error"].is_null() => Some(v),
-        _ => None,
+    let runs: &[StudioRun] = match studio {
+        Studio::Ran(r) => r,
+        _ => &[],
     };
     let mut tests = vec![];
     let mut failures = vec![];
@@ -568,8 +677,9 @@ pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Out
             };
             routed.push(json!(s.file));
             row["routed"] = json!({"reasons": reasons, "detail": detail.join("; ")});
-            let status = match studio_val {
-                Some(v) => studio_status(v, &s.file),
+            // only the run that had this file's root: another root may share its Jest path
+            let status = match runs.iter().find(|r| r.roots.contains(&s.root)).filter(|r| r.counted()) {
+                Some(r) => studio_status(&r.value, &s.file),
                 None => "notRun",
             };
             row["studio"] = json!(status);
@@ -580,7 +690,8 @@ pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Out
         }
         files.push(row);
     }
-    if let Some(v) = studio_val {
+    for r in runs.iter().filter(|r| r.counted()) {
+        let v = &r.value;
         let nn = |k: &str| v[k].as_u64().unwrap_or(0);
         for (k, key) in ["numPassed", "numFailed", "numSkipped", "numTotal", "numSuites", "numFailedSuites"].iter().enumerate() {
             counts[k] += nn(key);
@@ -592,19 +703,14 @@ pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Out
             }
         }
     }
-    let mut error: Option<String> = None;
-    if let Studio::Ran(v) = studio {
-        if let Some(e) = v["error"].as_str() {
-            error = Some(format!("the Studio run of the routed files failed: {e}"));
-        }
-    }
+    let mut error: Option<String> = runs.iter().find_map(|r| r.value["error"].as_str()).map(|e| format!("the Studio run of the routed files failed: {e}"));
     let counted = counts[3];
-    if error.is_none() && ran_engine > 0 && jest_errors.len() == ran_engine && studio_val.is_none() {
+    if error.is_none() && ran_engine > 0 && jest_errors.len() == ran_engine && !runs.iter().any(StudioRun::counted) {
         error = Some(format!("Jest couldn't run in r-engine for any spec file: {}", jest_errors[0]));
     } else if error.is_none() && counted == 0 && not_run > 0 {
         let list: Vec<String> = files.iter().filter(|f| f["tier"] == "none").map(|f| format!("{} ({})", f["file"].as_str().unwrap_or(""), f["routed"]["reasons"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default())).collect();
         error = Some(format!(
-            "no test was counted: every selected spec file was routed to Studio and none ran there: {}. Run them in Studio: add --then-studio (or run plain gate test)",
+            "no test was counted: every selected spec file was routed to Studio and none ran there: {}. Run them in Studio: add --then-studio (or run plain gate test); for unmeasuredRoot, a root can be trusted with gate.test.engine.trustRoots",
             list.join(", ")
         ));
     }
@@ -618,13 +724,14 @@ pub fn assemble(specs: &[Spec], pre: &[Option<PreRoute>], outcomes: &[Option<Out
         "studio": match studio {
             Studio::NotAsked => Value::Null,
             Studio::Skipped(reason) => json!({"ran": false, "reason": reason}),
-            Studio::Ran(v) => v.clone(),
+            Studio::Ran(r) if r.len() == 1 => r[0].value.clone(),
+            Studio::Ran(r) => json!({"runs": r.iter().map(|r| { let mut v = r.value.clone(); v["roots"] = json!(r.roots); v }).collect::<Vec<_>>()}),
         },
         "error": error,
     })
 }
 
-/// A routed file's outcome in the Studio run: `passed`, `failed` or `notRun` (no result for it).
+/// A routed file's outcome in its Studio run: `passed`, `failed` or `notRun` (no result for it).
 fn studio_status(v: &Value, file: &str) -> &'static str {
     let mine = |k: &str| v[k].as_array().into_iter().flatten().filter(|t| t["file"] == file).cloned().collect::<Vec<Value>>();
     let tests = mine("tests");
@@ -769,8 +876,15 @@ pub fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(out)
 }
 
-/// Checks `bytes` against `sha256` (the compiled-in pin) and only then unpacks them into `dest`
-/// (made through `<dest>.tmp`, renamed into place when complete). The files unpacked.
+/// Whether `dir` already holds an install: the executable and its licence.
+pub fn installed(dir: &Path) -> bool {
+    dir.join(exe_name()).is_file() && dir.join("LICENSE").is_file()
+}
+
+/// Checks `bytes` against `sha256` (the compiled-in pin) and only then unpacks them into `dest`:
+/// made in a sibling of its own (`<dest>.new-<random>`, so two installs never share one), the old
+/// folder renamed aside first (refused whole while r-engine runs from it on Windows) and only
+/// then removed. The files unpacked.
 pub fn verify_and_unzip(bytes: &[u8], sha256: &str, dest: &Path) -> Result<Vec<String>, String> {
     let got = sha256_hex(bytes);
     if !got.eq_ignore_ascii_case(sha256) {
@@ -780,22 +894,45 @@ pub fn verify_and_unzip(bytes: &[u8], sha256: &str, dest: &Path) -> Result<Vec<S
     if !files.iter().any(|(n, _)| *n == exe_name()) {
         return Err(format!("the release zip has no {}", exe_name()));
     }
-    let tmp = dest.with_extension("tmp");
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("make {}: {e}", tmp.display()))?;
-    for (name, body) in &files {
-        let f = tmp.join(name);
-        std::fs::write(&f, body).map_err(|e| format!("write {}: {e}", f.display()))?;
-        #[cfg(unix)]
-        if *name == exe_name() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755));
+    let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "r-engine".into());
+    let sibling = |what: &str| dest.with_file_name(format!("{name}.{what}-{}", nonce()));
+    let tmp = sibling("new");
+    let unpack = || -> Result<(), String> {
+        std::fs::create_dir_all(&tmp).map_err(|e| format!("make {}: {e}", tmp.display()))?;
+        for (name, body) in &files {
+            let f = tmp.join(name);
+            std::fs::write(&f, body).map_err(|e| format!("write {}: {e}", f.display()))?;
+            #[cfg(unix)]
+            if *name == exe_name() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755));
+            }
         }
+        Ok(())
+    };
+    if let Err(e) = unpack() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
     }
+    let mut old = None;
     if dest.exists() {
-        std::fs::remove_dir_all(dest).map_err(|e| format!("replace {}: {e}", dest.display()))?;
+        let aside = sibling("old");
+        if let Err(e) = std::fs::rename(dest, &aside) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(format!("replace {}: {e}. Is r-engine running from it (a gate test --tier engine)? Install again when it ends; the old install is untouched", dest.display()));
+        }
+        old = Some(aside);
     }
-    std::fs::rename(&tmp, dest).map_err(|e| format!("move {} to {}: {e}", tmp.display(), dest.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        if let Some(a) = &old {
+            let _ = std::fs::rename(a, dest);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(format!("move {} to {}: {e}", tmp.display(), dest.display()));
+    }
+    if let Some(a) = old {
+        let _ = std::fs::remove_dir_all(a);
+    }
     Ok(files.into_iter().map(|(n, _)| n).collect())
 }
 

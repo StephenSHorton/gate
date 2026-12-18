@@ -314,6 +314,11 @@ fn a_passing_run_builds_the_test_place_and_cleans_up() {
 fn then_studio_runs_routed_files_in_one_test_place_and_merges_results() {
     let home = temp_home("thenstudio");
     let proj = project(&home, RUNTIME);
+    // trust the ReplicatedStorage root here, so only the blocked file is routed
+    let pf = proj.join("test.project.json");
+    let mut t: Value = serde_json::from_slice(&std::fs::read(&pf).unwrap()).unwrap();
+    t["gate"] = json!({"test": {"engine": {"trustRoots": ["ReplicatedStorage/TS"]}}});
+    std::fs::write(&pf, t.to_string()).unwrap();
     let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&proj).output().unwrap().status.success(), "git {args:?}");
     git(&["init", "-q"]);
     git(&["config", "user.name", "test"]);

@@ -75,7 +75,9 @@ fn cli(home: &Path, cwd: &Path, plan: Value, args: &[&str], env: &[(&str, &str)]
     let plan_file = home.join("plan.json");
     std::fs::write(&plan_file, plan.to_string()).unwrap();
     let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_gate"));
-    c.arg("test").args(args).current_dir(cwd).env("USERPROFILE", home).env("HOME", home).env("GATE_RENGINE", fake()).env("GATE_FAKE_RENGINE_LOG", &log).env("GATE_FAKE_RENGINE_PLAN", &plan_file).env_remove("GATE_ENGINE_WORKERS");
+    c.arg("test").args(args).current_dir(cwd).env("USERPROFILE", home).env("HOME", home).env("GATE_RENGINE", fake()).env("GATE_FAKE_RENGINE_LOG", &log).env("GATE_FAKE_RENGINE_PLAN", &plan_file).env_remove("GATE_ENGINE_WORKERS").env_remove("GATE_ENGINE_SLOTS");
+    // this PC's free RAM must not decide the worker counts tests check
+    c.env("GATE_ENGINE_FREE_RAM_MB", "64000");
     if !args.contains(&"--port") {
         c.args(["--port", &dead_port().to_string()]);
     }
@@ -395,6 +397,10 @@ fn a_hung_r_engine_is_killed_at_the_backstop() {
     let r = cli(&home, &proj, json!({"TS/a.spec": {"kind": "hang"}}), &json_engine(&[]), &[("GATE_ENGINE_BACKSTOP_SECS", "2")]);
     assert_eq!(r.code, 1, "{}", r.v);
     assert!(r.v["error"].as_str().unwrap().contains("backstop"), "{}", r.v);
+    assert_eq!(r.v["tier"], "engine");
+    // under auto the failed process says auto
+    let a = cli(&home, &proj, json!({"TS/a.spec": {"kind": "hang"}}), &["--tier", "auto", "--json"], &[("GATE_ENGINE_BACKSTOP_SECS", "2")]);
+    assert_eq!((a.code, a.v["tier"].as_str()), (1, Some("auto")), "{}", a.v);
     assert!(r.v["engine"]["stderrTail"].is_array(), "{}", r.v);
     assert!(t.elapsed() < Duration::from_secs(60), "took {:?}", t.elapsed());
     // the fake is gone: nothing left running under this home's log
@@ -450,6 +456,9 @@ fn engine_install_from_a_local_server_checks_the_sha() {
     assert_eq!((v["version"].as_str(), v["sha256"].as_str()), (Some("0.32.0"), Some(sha.as_str())));
     assert!(v["licence"].as_str().unwrap().contains("GPL"));
     assert_eq!(std::fs::read(dir.join("LICENSE")).unwrap(), b"GPL text");
+    // again: already there, nothing downloaded (the server has stopped)
+    let (code, v) = run(&sha);
+    assert_eq!((code, v["state"].as_str()), (Some(0), Some("alreadyInstalled")), "{v}");
     // the lookup now finds it there
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate")).args(["engine", "status", "--json"]).env("USERPROFILE", &home).env("HOME", &home).env_remove("GATE_RENGINE").output().unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -501,4 +510,187 @@ fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
     out.extend(at.to_le_bytes());
     out.extend(0u16.to_le_bytes());
     out
+}
+
+/// A stand-in serve on 127.0.0.1: `answer(method, url)` gives each reply. Stops when the flag is set.
+fn mini_serve(answer: impl Fn(&str, &str) -> (u16, Value) + Send + 'static) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<Vec<String>>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    let h = std::thread::spawn(move || {
+        let mut seen = vec![];
+        while !s2.load(Ordering::SeqCst) {
+            let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(100)) else { continue };
+            let (code, body) = answer(req.method().as_str(), req.url());
+            seen.push(format!("{} {}", req.method(), req.url()));
+            let _ = req.respond(tiny_http::Response::from_string(body.to_string()).with_status_code(code));
+        }
+        seen
+    });
+    (port, stop, h)
+}
+
+#[test]
+fn client_and_shared_roots_are_routed_until_the_project_trusts_them() {
+    let home = temp_home("unmeasured");
+    let proj = project(&home, &[("server/a", SPEC), ("shared/c", SPEC), ("server/e", SPEC)], Value::Null);
+    // e registers no test in r-engine
+    let plan = json!({"TS/e.spec": {"tests": []}});
+    let r = cli(&home, &proj, plan.clone(), &json_engine(&[]), &[]);
+    assert_eq!((r.code, r.v["complete"].as_bool(), r.v["numTotal"].as_u64()), (0, Some(false), Some(1)), "{}", r.v);
+    let c = file(&r.v, "common/c.spec");
+    assert_eq!((reasons(c), c["engine"].is_null()), (vec!["unmeasuredRoot".to_string()], true), "{}", r.v);
+    assert!(c["routed"]["detail"].as_str().unwrap().contains("trustRoots"));
+    assert_eq!(reasons(file(&r.v, "TS/e.spec")), vec!["noTests"]);
+    assert_eq!(r.batch.unwrap()["jobs"].as_array().unwrap().len(), 2, "the unmeasured root never reaches r-engine");
+    // --strict: routed files not run are exit 1
+    let r = cli(&home, &proj, plan.clone(), &json_engine(&["--strict"]), &[]);
+    assert_eq!(r.code, 1, "{}", r.v);
+    assert!(r.v["error"].as_str().unwrap().contains("--strict: 2 routed"), "{}", r.v);
+    // -t: no test in a file is expected, not routed
+    let r = cli(&home, &proj, plan, &json_engine(&["-t", "works"]), &[]);
+    assert!(file(&r.v, "TS/e.spec")["routed"].is_null(), "{}", r.v);
+    // the project trusts ReplicatedStorage roots
+    let proj = project(&temp_home("trusted"), &[("server/a", SPEC), ("shared/c", SPEC)], json!({"test": {"engine": {"trustRoots": ["ReplicatedStorage/*"]}}}));
+    let r = cli(&home, &proj, json!({}), &json_engine(&["--strict"]), &[]);
+    assert_eq!((r.code, r.v["complete"].as_bool()), (0, Some(true)), "{}", r.v);
+    assert_eq!(file(&r.v, "common/c.spec")["tier"], "engine");
+}
+
+#[test]
+fn r_engine_gets_no_r_settings_and_dies_with_a_killed_gate() {
+    let home = temp_home("killed");
+    let proj = project(&home, &[("server/a", SPEC)], Value::Null);
+    let plan = home.join("plan.json");
+    std::fs::write(&plan, json!({"TS/a.spec": {"kind": "hang"}}).to_string()).unwrap();
+    let seen = home.join("seen.json");
+    let mut gate = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .args(["test", "--tier", "engine", "--json", "--port", &dead_port().to_string()])
+        .current_dir(&proj)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env("GATE_RENGINE", fake())
+        .env("GATE_FAKE_RENGINE_PLAN", &plan)
+        .env("GATE_FAKE_RENGINE_SEEN", &seen)
+        .env("GATE_ENGINE_FREE_RAM_MB", "64000")
+        // settings that would keep r-engine alive or change its runs
+        .env("R_ENGINE_PARENT_WATCH", "0")
+        .env("R_INTERFACE_CACHE_DIR", home.join("cache"))
+        .env("r_engine_frozen_clock", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    let v: Value = loop {
+        if let Some(v) = std::fs::read(&seen).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(60), "the fake never started");
+        assert!(gate.try_wait().unwrap().is_none(), "gate ended before r-engine started");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let env = v["env"].as_object().unwrap();
+    assert_eq!(env.keys().map(|k| k.to_ascii_uppercase()).collect::<Vec<_>>(), vec!["R_INTERFACE_STATE_DIR"], "{v}");
+    // gate dies mid-batch however it dies: its r-engine goes with it (Windows: the job object)
+    gate.kill().unwrap();
+    gate.wait().unwrap();
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+        let pid = v["pid"].as_u64().unwrap() as u32;
+        // gone already (OpenProcess fails) or ends within the wait
+        if let Ok(h) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) } {
+            let w = unsafe { WaitForSingleObject(h, 20_000) };
+            unsafe {
+                // never leave the stand-in behind when this fails (it holds the test's pipes)
+                if w != WAIT_OBJECT_0 {
+                    let _ = TerminateProcess(h, 1);
+                }
+                let _ = CloseHandle(h);
+            }
+            assert_eq!(w, WAIT_OBJECT_0, "r-engine (pid {pid}) outlived the killed gate");
+        }
+    }
+}
+
+#[test]
+fn an_r_engine_whose_version_never_answers_is_stopped() {
+    let home = temp_home("versionhang");
+    let proj = project(&home, &[("server/a", SPEC)], Value::Null);
+    let t = Instant::now();
+    let r = cli(&home, &proj, json!({}), &json_engine(&[]), &[("GATE_FAKE_RENGINE_VERSION_HANG", "1"), ("GATE_RENGINE_VERSION_SECS", "1")]);
+    assert_eq!(r.code, 1, "{}", r.v);
+    assert!(r.v["error"].as_str().unwrap().contains("didn't answer within 1 s"), "{}", r.v);
+    assert!(t.elapsed() < Duration::from_secs(30), "took {:?}", t.elapsed());
+}
+
+#[test]
+fn auto_takes_a_refused_studio_start_like_serve_down() {
+    let home = temp_home("autorefused");
+    let proj = project(&home, &[("server/a", SPEC), ("server/u", SPEC)], Value::Null);
+    let (port, stop, h) = mini_serve(|method, url| match (method, url) {
+        ("GET", "/gate/status") => (200, json!({})),
+        _ => (409, json!({"error": "not enough free RAM for a test Studio", "retry": true, "waitingFor": "memory"})),
+    });
+    let r = cli(&home, &proj, json!({"TS/u.spec": {"kind": "blocked"}}), &["--tier", "auto", "--json", "--port", &port.to_string()], &[]);
+    // --then-studio: the same refusal is an error
+    let t = cli(&home, &proj, json!({"TS/u.spec": {"kind": "blocked"}}), &json_engine(&["--then-studio", "--port", &port.to_string()]), &[]);
+    stop.store(true, Ordering::SeqCst);
+    let seen = h.join().unwrap();
+    assert!(seen.iter().any(|s| s == "POST /gate/test"), "{seen:?}");
+    assert_eq!(r.code, 0, "{}", r.v);
+    assert!(r.v["error"].is_null(), "{}", r.v);
+    assert_eq!(r.v["studio"]["ran"], false, "{}", r.v);
+    assert!(r.v["studio"]["reason"].as_str().unwrap().contains("not enough free RAM"), "{}", r.v);
+    assert_eq!((file(&r.v, "TS/u.spec")["studio"].as_str(), r.v["numPassed"].as_u64()), (Some("notRun"), Some(1)));
+    assert_eq!(t.code, 1, "{}", t.v);
+    assert!(t.v["error"].as_str().unwrap().contains("not enough free RAM"), "{}", t.v);
+}
+
+#[test]
+fn auto_without_r_engine_runs_plain_gate_test_in_studio() {
+    let home = temp_home("autonoengine");
+    let proj = project(&home, &[("server/a", SPEC)], Value::Null);
+    let (port, stop, h) = mini_serve(|method, url| match (method, url) {
+        ("POST", "/gate/test") => (200, json!({"id": "test-1", "studioName": "gate-test-1.rbxl"})),
+        ("GET", u) if u.starts_with("/gate/test?id=test-1") => (200, json!({"state": "done", "numPassed": 1, "numFailed": 0, "numSkipped": 0, "numTotal": 1, "numSuites": 1, "numFailedSuites": 0,
+            "tests": [{"file": "TS/a.spec", "name": "it works", "status": "passed", "failureMessages": []}], "failures": [], "suiteErrors": [], "error": null})),
+        _ => (404, json!({"error": "no"})),
+    });
+    let r = cli(&home, &proj, json!({}), &["--tier", "auto", "--json", "--port", &port.to_string()], &[("GATE_RENGINE", home.join("nope.exe").to_str().unwrap())]);
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!(r.code, 0, "{} {}", r.v, r.stderr);
+    assert_eq!((r.v["tier"].as_str(), r.v["numPassed"].as_u64()), (Some("studio"), Some(1)), "{}", r.v);
+    assert!(r.v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("noEngine:")), "{}", r.v);
+    assert!(r.batch.is_none());
+}
+
+#[test]
+fn workers_come_from_machine_wide_slots() {
+    let home = temp_home("slots");
+    let names: Vec<String> = (0..4).map(|i| format!("server/f{i}")).collect();
+    let specs: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), SPEC)).collect();
+    let proj = project(&home, &specs, Value::Null);
+    let dir = home.join(".gate").join("engine").join("slots");
+    std::fs::create_dir_all(&dir).unwrap();
+    // another run holds slot 0 of 2: this one gets the other
+    let held = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("slot-0")).unwrap();
+    held.lock().unwrap();
+    let r = cli(&home, &proj, json!({}), &json_engine(&["--workers", "3"]), &[("GATE_ENGINE_SLOTS", "2")]);
+    assert_eq!(r.code, 0, "{}", r.v);
+    assert_eq!((r.v["engine"]["workers"].as_u64(), r.v["engine"]["workersWhy"].as_str()), (Some(1), Some("slots")), "{}", r.v);
+    assert_eq!(r.batch.unwrap()["workers"], 1);
+    // every slot taken: it waits, then gives up
+    let r = cli(&home, &proj, json!({}), &json_engine(&[]), &[("GATE_ENGINE_SLOTS", "1"), ("GATE_ENGINE_SLOT_WAIT_SECS", "1")]);
+    assert_eq!(r.code, 1, "{}", r.v);
+    assert!(r.v["error"].as_str().unwrap().contains("slots"), "{}", r.v);
+    assert!(r.batch.is_none());
+    drop(held);
+    // free again
+    let r = cli(&home, &proj, json!({}), &json_engine(&[]), &[("GATE_ENGINE_SLOTS", "1")]);
+    assert_eq!((r.code, r.v["engine"]["workers"].as_u64()), (0, Some(1)), "{}", r.v);
 }
