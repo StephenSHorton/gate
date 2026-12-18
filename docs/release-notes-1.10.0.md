@@ -33,10 +33,10 @@ gate 1.10.0: agents share a PC's hidden Studios through a queue, built units can
 - The queue doesn't see `gate test --tier engine` workers' RAM. During an engine batch a queued Studio start can wait for memory, and reclaim can stop an idle copy for it.
 
 **Not tested**
-- Idle reclaim stopping a copy, the play guard, `gate touch` and the hook, and the world check before a reclaim: tested with a stand-in Studio only, not in real Studios. The queue has run live on Windows with several agents.
+- Idle reclaim stopping a copy, the play guard, and the world check before a reclaim: tested with a stand-in Studio only, not in real Studios. The queue has run live on Windows with several agents, and the `gate touch` hook reset a real copy's idle clock.
 - Built units ran live on one project: `gate world stamp` wrote 101 records, `gate world stale` then found a unit whose input had really changed, and a land refused units with no record. Otherwise tested with fakes.
 - `--take-values` landed in one real shared place (it took Atmosphere, Bloom, Sky and SunRays and nothing else). Landing changed terrain water values there was not run.
-- `gate test --tier engine` ran live on Windows against r-engine 0.32.0 set through `GATE_RENGINE`. `gate engine install`'s real download, the Mac and Linux r-engine zips, `--then-studio` against a real Studio, and the engine tier on a Mac were not run.
-- On a Mac: both zips build, a hidden copy connected on Studio 0.750.0.7502041 and took two pushes, and the Mac Studio, plugin and engine-tier tests passed (the engine tier against a fake r-engine). The Intel build was built but not run.
+- `gate engine install` and `gate test --tier engine` ran live on Windows and on an Apple silicon Mac with r-engine 0.32.0. `--then-studio` against a real Studio, and the Intel Mac and Linux r-engine zips, were not run.
+- On a Mac: both zips build, a hidden copy connected on Studio 0.750.0.7502041 and took two pushes, and the Mac Studio, plugin and engine-tier tests passed (the engine-tier test file uses a fake r-engine). The Intel build was built but not run.
 
 **Checks:** every test file passed on Windows, with the viewer's tests and clippy. The engine, test-run and skill tests and clippy ran again after the last code merge. On a Mac: `plugin_luau`, `mac_studios`, `studios` and `engine_tier`.
