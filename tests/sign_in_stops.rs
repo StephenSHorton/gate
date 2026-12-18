@@ -545,3 +545,38 @@ fn the_orphan_sweep_waits_for_a_sign_in() {
     assert!(w.exited_within(GONE));
     let _ = child.wait();
 }
+
+/// A reclaim (an idle copy stopped for a waiter) never stops a Studio while it signs in: the
+/// round leaves it, and takes it once the sign-in is through.
+#[test]
+fn a_reclaim_never_stops_a_studio_that_signs_in() {
+    let mut rig = Rig::new("reclaim");
+    rig.cfg.budget = Budget { max_studios: 1, launch_estimate_mb: 100, min_free_after_launch_mb: 0, watchdog_floor_mb: 0, hard_floor_mb: 0, ..Budget::default() };
+    rig.cfg.reclaim = gate::runner::ReclaimLimits { linger_ms: 200, play_idle_ms: 60_000, world_quiet_ms: 60_000 };
+    rig.cfg.queue_keep = Duration::from_secs(600);
+    // a Studio just up may still renew its sign-in (`may_sign_in`): long enough to be idle then
+    rig.cfg.sign_in_settle = Duration::from_secs(3);
+    rig.copy("a", false);
+    rig.copy("c", false);
+    let st = Arc::new(rig.start());
+    let w = up(&st, "a");
+    assert!(st.copy_began("a"));
+    let log = rig.log("a", "1", &[STARTING, LOGIN]);
+    let (code, v) = st.up_wait("c", false, false, None);
+    assert_eq!((code, v["queue"]["position"].as_u64()), (409, Some(1)), "{v}");
+    std::thread::sleep(Duration::from_millis(400));
+    let round = |st: &Arc<Studios>| {
+        st.tick();
+        st.reclaim_round(Arc::new(gate::studios::NoGate)).map(|h| h.join().unwrap()).is_some()
+    };
+    assert!(!round(&st), "no round while it signs in");
+    assert!(!round(&st));
+    assert!(!w.exited_within(ALIVE), "reclaimed while it signed in");
+    log.add(SIGNED_IN);
+    std::thread::sleep(Duration::from_millis(3300));
+    assert!(round(&st), "through the sign-in: reclaimed");
+    assert!(w.exited_within(GONE));
+    assert!(row(&st, "a")["lastKill"].as_str().unwrap_or("").starts_with("reclaimed for"), "{}", row(&st, "a"));
+    let (code, v) = st.up_wait("c", false, false, None);
+    assert_eq!(code, 200, "{v}");
+}
