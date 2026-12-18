@@ -513,7 +513,12 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
     let mut spec: Vec<Value> = vec![];
     for u in picked {
         // the recorded references and joints: one whose other end this place lacks is kept (plugin)
-        spec.push(json!({"id": u.id, "path": u.path, "adopt": adopt, "oldRefs": world.load_refs(&u.id)?, "oldJoints": world.load_joints(&u.id)?}));
+        let mut one = json!({"id": u.id, "path": u.path, "adopt": adopt, "oldRefs": world.load_refs(&u.id)?, "oldJoints": world.load_joints(&u.id)?});
+        if target["copy"].is_string() {
+            // a plugin with `stampAfter` stamps the copy only once the files below are written
+            one["stampAfter"] = json!(true);
+        }
+        spec.push(one);
     }
     let mut body = target.clone();
     body["units"] = json!(spec);
@@ -693,7 +698,38 @@ fn pull_from(port: u16, target: &Value, label: &str, world: &World, decls: &mut 
         world.save_refs(&w.id, &w.refs)?;
         world.save_joints(&w.id, &w.joints)?;
     }
+    if let Some(copy) = target["copy"].as_str() {
+        warnings.extend(stamp_written(port, copy, picked, &out, &rs));
+    }
     Ok((out, warnings))
+}
+
+/// After a pull from `copy` wrote its files: the units whose plugin left the stamp to the CLI
+/// (`stampAfter` in their result) are stamped with the fingerprint the pull read, where the copy
+/// still holds it (one stamp-only apply). Returns warnings: a unit that couldn't be stamped still
+/// reads as edited in the copy until it is pulled again.
+fn stamp_written(port: u16, copy: &str, picked: &[UnitDecl], out: &[Value], rs: &[Value]) -> Vec<String> {
+    let units: Vec<Value> = picked
+        .iter()
+        .filter(|u| out.iter().any(|o| o["id"] == u.id.as_str() && matches!(o["state"].as_str(), Some("pulled" | "unchanged"))))
+        .filter_map(|u| {
+            let r = result_for(rs, &u.id).filter(|r| r["stampAfter"] == true)?;
+            Some(json!({"id": u.id, "path": u.path, "stamp": r["fp"].as_str()?}))
+        })
+        .collect();
+    if units.is_empty() {
+        return vec![];
+    }
+    let report = match run_job(port, &json!({"copy": copy, "kind": "apply", "units": units})) {
+        Ok(r) => r,
+        Err(e) => return vec![format!("the units were pulled, but marking them in copy {copy} failed ({}): gate world status may say editedInCopy; pull them again", String::from(e))],
+    };
+    let got = results(&report);
+    let not: Vec<&str> = units.iter().filter_map(|u| u["id"].as_str()).filter(|id| result_for(&got, id).is_none_or(|r| r["stamped"] != true)).collect();
+    if not.is_empty() {
+        return vec![];
+    }
+    vec![format!("unit(s) {} changed in copy {copy} during the pull (or couldn't be marked): pull them again", not.join(", "))]
 }
 
 /// What a plugin whose adopts, pulls and live reads list content that isn't uploaded says in a

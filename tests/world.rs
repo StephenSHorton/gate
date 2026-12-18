@@ -214,6 +214,9 @@ struct Place {
     no_terrain_merge: bool,
     /// Units whose uploads arrive as bytes that aren't an rbxm (a reply gate can't read).
     garble: HashSet<String>,
+    /// A plugin with feature `stampAfter`: a pull unit marked `stampAfter` isn't stamped, and a
+    /// stamp-only apply (every unit carrying `stamp`) stamps what still holds that fingerprint.
+    stamp_after: bool,
     /// Models and tables (protocol 11): push ops are applied to the dom, and after every job
     /// the fake reports scripts, gate's folders, model roots and tables as the plugin's sweep
     /// does. Off for the older tests, whose pushes only answer ok.
@@ -774,6 +777,7 @@ impl Place {
             no_order: false,
             no_terrain_merge: false,
             garble: HashSet::new(),
+            stamp_after: false,
             report: false,
             ids: HashMap::new(),
             reported: HashSet::new(),
@@ -1676,7 +1680,11 @@ fn finish(cx: &JobCx, u: &Value, st: &UnitState, r: &mut Value) {
     } else if kind == "read" {
         r["stamp"] = json!(p.stamps.get(id));
     } else if clean && u["noStamp"] != true {
-        p.stamps.insert(id.to_string(), fp);
+        if p.stamp_after && (kind == "pull" || kind == "adopt") && u["stampAfter"] == true {
+            r["stampAfter"] = json!(true);
+        } else {
+            p.stamps.insert(id.to_string(), fp);
+        }
     }
     let bytes = if p.garble.contains(id) { b"1a
 
@@ -1705,6 +1713,22 @@ fn world_job(base: &str, session: &str, job: u64, w: &Value, place: &Mutex<Place
         }
     }
     let units = w["units"].as_array().unwrap();
+    if kind == "apply" && !shared && place.lock().unwrap().stamp_after && !units.is_empty() && units.iter().all(|u| u["stamp"].is_string()) {
+        // as WorldMirror.check.stampUnits: stamp what still holds the pulled fingerprint
+        let mut p = place.lock().unwrap();
+        return units
+            .iter()
+            .map(|u| {
+                let id = u["id"].as_str().unwrap();
+                let roots = p.unit_root(id);
+                let same = roots.len() == 1 && fingerprint(&serialize(&p.dom, roots[0])) == u["stamp"].as_str().unwrap();
+                if same {
+                    p.stamps.insert(id.to_string(), u["stamp"].as_str().unwrap().to_string());
+                }
+                json!({"unit": id, "stamped": same})
+            })
+            .collect();
+    }
     let mut states: Vec<UnitState> = units.iter().map(|_| UnitState::default()).collect();
     let live = w.get("live").filter(|l| shared && l.is_object());
     let cx = JobCx { base, session, job, kind, place, shared, live, attrs, lease: &w["lease"] };
@@ -2629,6 +2653,38 @@ fn a_refused_pull_leaves_the_stamp_so_the_next_push_still_refuses() {
     let (code, v, _) = cli(&r, &wt, &["world", "push"]);
     assert_eq!((code, units(&v)[0]["state"].as_str()), (2, Some("refused")), "{v}");
     assert!(!place.lock().unwrap().unit_root("plinth").is_empty());
+}
+
+/// A plugin with `stampAfter`: a pull stamps the copy only once the CLI has written the files, so
+/// a pull that wrote nothing (a unit failed) leaves the stamp as it was and the copy's edits still
+/// read as made in the copy; a pull that wrote stamps what the copy holds.
+#[test]
+fn a_pull_stamps_the_copy_only_after_the_files_are_written() {
+    let home = temp_home("stampafter");
+    let (wt, _project) = worktree(&home, "wt");
+    let c = Copies::new(&home.join(".gate"));
+    register(&c, "a", Some(&wt));
+    let r = start(&home, &wt.join("default.project.json"));
+    let place = Arc::new(Mutex::new(Place::new()));
+    build_plinth(&mut place.lock().unwrap());
+    place.lock().unwrap().stamp_after = true;
+    let _p = Plugin::run(&r.base, &connect(&r, "a", &["world", "stampAfter"]), place.clone());
+    let (code, v, _) = cli(&r, &wt, &["world", "add", "Workspace.Plinth"]);
+    assert_eq!(code, 0, "{v}");
+    let added = place.lock().unwrap().stamps.get("plinth").cloned();
+    assert!(added.as_deref().is_some_and(|s| fingerprint(&std::fs::read(wt.join("world/units/plinth.rbxm")).unwrap()) == s), "stamped with what was written: {added:?}");
+    // an edit, and a pull whose serialization doesn't read: nothing written, the stamp stays
+    place.lock().unwrap().set("Workspace.Plinth.Base", "Anchored", Variant::Bool(false));
+    place.lock().unwrap().garble.insert("plinth".into());
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (1, Some("failed")), "{v}");
+    assert_eq!(place.lock().unwrap().stamps.get("plinth"), added.as_ref(), "a pull that wrote nothing leaves the stamp");
+    // the pull that writes: stamped after
+    place.lock().unwrap().garble.clear();
+    let (code, v, _) = cli(&r, &wt, &["world", "pull"]);
+    assert_eq!((code, units(&v)[0]["state"].as_str()), (0, Some("pulled")), "{v}");
+    let now = place.lock().unwrap().stamps.get("plinth").cloned();
+    assert!(now != added && now.as_deref().is_some_and(|s| fingerprint(&std::fs::read(wt.join("world/units/plinth.rbxm")).unwrap()) == s), "{now:?}");
 }
 
 /// Scripts inside a unit (design world.md section 9, roadmap D4 (a)): one the project also

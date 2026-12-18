@@ -2536,6 +2536,13 @@ impl Studios {
         inner.last_kill.get(id).filter(|k| k.starts_with("reclaimed for ")).cloned()
     }
 
+    /// Copy `id`'s Studio launch (`seq`) and when a world job or a plugin-reported edit last
+    /// touched it (None: never): reclaim's world check reuses a clean verdict only while both
+    /// hold. None when serve holds no Studio for it.
+    pub fn world_clock(&self, id: &str) -> Option<(u64, Option<Instant>)> {
+        self.inner().held.get(id).map(|h| (h.seq, h.world_seen))
+    }
+
     pub fn in_use(&self, id: &str) -> Option<String> {
         self.inner().held.get(id).and_then(in_use)
     }
@@ -3166,7 +3173,18 @@ impl Studios {
         // world edits not pulled to disk: the claimed copies' plugins read the declared units and
         // terrain (jobs into them are refused meanwhile, so nothing gate does changes them); one
         // that holds unpulled edits, or can't say, is kept, and `claim` passes it over next time
-        let kept: Vec<(String, String)> = claimed.iter().filter_map(|id| gate.world_check(id, self.cfg.reclaim_check_wait).why().map(|w| (id.clone(), w))).collect();
+        // (side by side: the waiter waits for the slowest copy, not for their sum)
+        let wait = self.cfg.reclaim_check_wait;
+        let kept: Vec<(String, String)> = std::thread::scope(|s| {
+            let checks: Vec<_> = claimed.iter().map(|id| (id, s.spawn(|| gate.world_check(id, wait)))).collect();
+            checks
+                .into_iter()
+                .filter_map(|(id, h)| {
+                    let verdict = h.join().unwrap_or_else(|_| WorldCheck::Unknown("its world check panicked".into()));
+                    verdict.why().map(|w| (id.clone(), w))
+                })
+                .collect()
+        });
         if !kept.is_empty() {
             for (id, why) in &kept {
                 let text = format!("reclaim for {} ({} {}) left {} running: {why}", want.label, want.need.as_str(), want.id, noun(id));

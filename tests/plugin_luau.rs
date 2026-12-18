@@ -244,6 +244,23 @@ fn plugin_reports_studio_version_in_begin() {
     assert!(begin.contains("pcall(function()") && begin.contains("local v = version()") && begin.contains("body.studioVersion = v"), "{begin}");
 }
 
+/// Reclaim's world check (features worldCheck, stampAfter): the baseline once per Studio launch,
+/// before the first sweep; check reads that upload, mark and stamp nothing and see outside
+/// references; a pull's stamp only after the CLI wrote the files.
+#[test]
+fn plugin_world_check_reads_against_a_baseline_and_stamps_pulls_after_the_write() {
+    let plugin = include_str!("../plugin/Gate.server.luau");
+    assert!(
+        plugin.lines().any(|l| l.trim_start().starts_with("body.features = {") && l.contains(r#""worldCheck""#) && l.contains(r#""stampAfter""#)),
+        "the plugin says worldCheck and stampAfter in begin's features"
+    );
+    let begin = &plugin[plugin.find("local function begin()").unwrap()..];
+    let begin = &begin[..begin.find("\nend").unwrap()];
+    assert!(begin.contains("IS_COPY and WorldMirror.check.base == nil and type(v.worldBase) == \"table\""), "begin takes the baseline once, in copies: {begin}");
+    let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/world_check.luau")).unwrap();
+    run(&body, "world_check");
+}
+
 /// Studio refuses plugin requests to raw IP addresses ("Request to private/reserved IP addresses
 /// is not allowed", rolled out 2026-12-16): every request goes to `localhost`.
 #[test]
