@@ -92,6 +92,12 @@ pub fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     res
 }
 
+/// Runs git in `dir` with `input` on stdin (`hash-object --stdin-paths`, `cat-file --batch`);
+/// stdout's bytes. One place for git with stdin, traced like the others.
+pub fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    crate::deliver::git(dir, args, Some(input))
+}
+
 /// `git <args>` that answers yes (exit 0) or no (exit 1); anything else is an error.
 fn git_yes(dir: &Path, args: &[&str]) -> Result<bool, String> {
     let key = pure(args).then(|| memo_key("yes", dir, args));
@@ -148,7 +154,7 @@ fn memo_key(kind: &'static str, dir: &Path, args: &[&str]) -> MemoKey {
 /// Whether `args` asks only about objects named by full ids, so its answer never changes:
 /// `show <sha>:<path>`, `rev-parse --verify --quiet <sha>:<path>`,
 /// `cat-file -e <sha>^{commit}`, `merge-base --is-ancestor <sha> <sha>`,
-/// `rev-list --first-parent --max-parents=0 <sha>`.
+/// `rev-list --first-parent --max-parents=0 <sha>`, `ls-tree -r -z --full-tree <sha>`.
 fn pure(args: &[&str]) -> bool {
     let full = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
     let at_path = |s: &str| s.split_once(':').is_some_and(|(c, p)| full(c) && !p.is_empty());
@@ -158,6 +164,7 @@ fn pure(args: &[&str]) -> bool {
         ["cat-file", "-e", x] => x.strip_suffix("^{commit}").is_some_and(full),
         ["merge-base", "--is-ancestor", a, b] => full(a) && full(b),
         ["rev-list", "--first-parent", "--max-parents=0", x] => full(x),
+        ["ls-tree", "-r", "-z", "--full-tree", x] => full(x),
         _ => false,
     }
 }
@@ -991,6 +998,28 @@ mod tests {
         r.set_landed(3, &x, Some(&c)).unwrap();
         assert_eq!(r.landed(3).unwrap().as_deref(), Some(x.as_str()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `gate land`'s built-units check lists main's tip once; the listing of a full commit id
+    /// is an answer that can't change, so a repeat costs no git run (small trees; past the
+    /// memo's size limit it is asked again, which is why the land passes its listing around).
+    #[test]
+    fn ls_tree_of_a_full_id_is_memoized() {
+        let spawns = || SPAWNS.with(|n| n.get());
+        let d = scratch("lstree");
+        git(&d, &["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(d.join("a.txt"), "a\n").unwrap();
+        git(&d, &["add", "-A"]).unwrap();
+        git(&d, &["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-m", "a"]).unwrap();
+        let c = git(&d, &["rev-parse", "HEAD"]).unwrap();
+        assert!(pure(&["ls-tree", "-r", "-z", "--full-tree", &c]));
+        assert!(!pure(&["ls-tree", "-r", "-z", "--full-tree", "main"]), "a ref moves");
+        let first = git_bytes(&d, &["ls-tree", "-r", "-z", "--full-tree", &c]).unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("\ta.txt"));
+        let n = spawns();
+        assert_eq!(git_bytes(&d, &["ls-tree", "-r", "-z", "--full-tree", &c]).unwrap(), first);
+        assert_eq!(spawns(), n, "the repeat came from the memo");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn scratch(name: &str) -> PathBuf {
