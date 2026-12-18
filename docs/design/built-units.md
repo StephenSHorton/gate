@@ -1,6 +1,6 @@
 # Built units: which world units are out of date with the code they were built from
 
-Status: design, 2026-12-18. Nothing here is built. Stage B1 (declared inputs, `gate world stale`, the land check) is ready to build. Stage B2 (`gate world build`, which tracks inputs by itself) is designed in section 9 and needs the live spikes in 9.6 first.
+Status: 2026-12-18. Stage B1 (declared inputs, `gate world stale`, the land check) is built and tested with fakes only; nothing has run live yet. Where the build differs from this text, section 12 says so. Stage B2 (`gate world build`, which tracks inputs by itself) is designed in section 9 and needs the live spikes in 9.6 first.
 
 ## 1. The problem
 
@@ -404,7 +404,7 @@ Mapping, in order:
 - `world_pull_of_an_unchanged_rebuild_still_writes_its_record`
 - `world_pull_refuses_a_bad_build_declaration_before_the_copy_job`
 - `world_add_of_a_declared_build_writes_its_record`
-- `world_pull_from_shared_and_merge_leave_build_records_alone`
+- `land_allow_stale_lands_it_and_lists_it` (here, not in `tests/land.rs`: it lands a unit, which needs the world-capable fake shared plugin; it also checks that `pull --from shared` leaves the record alone)
 
 **CLI tests, no serve, `tests/cli_json.rs`:**
 
@@ -415,7 +415,6 @@ Mapping, in order:
 **Land tests, fake shared plugin, `tests/land.rs`:**
 
 - `land_refuses_a_stale_built_unit_and_writes_nothing`
-- `land_allow_stale_lands_it_and_lists_it`
 - `land_warns_of_stale_units_in_other_places`
 - `land_dry_run_says_it_would_refuse_a_stale_unit`
 - `land_code_only_warns_of_stale_units_without_refusing`
@@ -427,3 +426,13 @@ Checks: `cargo clippy --all-targets` and the tests named above. B1 doesn't touch
 - The record says which files were in the worktree when the unit was pulled. It doesn't prove the copy ran them: someone could edit an input after `gate push`, or skip the roblox-ts build. B2's push-check closes this gap. Until then, the skill tells agents to `gate push` (after the build) right before running a builder.
 - Hand-kept input lists can miss a dependency. A missed input means a unit that looks fresh and isn't, which is the failure B1 exists to stop. B2 removes most of these misses. The skill tells agents to declare generously: whole folders and the shared sets.
 - Hand-edited units without a builder have no build entry, and are never stale.
+
+## 12. As built (B1), where it differs from the text above
+
+- **One `cat-file --batch` at land, not a two-phase read.** `stale_at` asks in one run for every `*.project.json`, `gate-inputs.json`, every `units.json` and every `*.built.json` main's tree lists; the project files then decide which of them count. Every land now pays one `ls-tree` and one `cat-file` run (the `ls-tree` memoizes only while it is under the memo's 64 KB).
+- **Inputs are hashed after the pull writes,** not before (`record_for` validates and expands before the copy job; `Prepared::write` hashes, and always re-hashes files under the world's `units/` folder), so another unit pulled in the same command (D5's `yard.rbxm`) is recorded as written. `dirty` is also true when such a file differs from the index after the pull.
+- **Glob matching only ignored files** is found by walking the glob's literal folder on disk (at most 50,000 entries), not by `git check-ignore`: no git run, on the error path only, worktree side only.
+- **Place errors** are per place (`error` in the place's JSON, joined), not per unit; any place with one makes `gate world stale` exit 1. With `--all-places` that is every place listed.
+- **`gate world stale --all-places` at a repo top with no project file** works (the current project is then none, so every fix names `--project`).
+- **A bad `gate.builds` stops any named pull or add of that project** (exit 1 before the copy job), not only pulls of built units: the declaration is read whole.
+- **Tests:** `land_allow_stale_lands_it_and_lists_it` is in `tests/world.rs` (see section 10). `world_pull_from_shared_and_merge_leave_build_records_alone` became the shared-pull half of that test; `gate world merge` has no test of its own here (it goes through `pull_units_with_order`, which never reaches the record code).
