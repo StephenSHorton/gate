@@ -199,6 +199,24 @@ fn services_of(world: &World) -> Value {
     Value::Array(list)
 }
 
+/// `Workspace.Terrain` as the plugin's sweep reports it once it carries a stamp: a folder (Workspace
+/// is a scan root) with no `GateFolder` mark, its props `{stamp, edited}` like a service's.
+fn terrain_folders(world: &World) -> Value {
+    let services = world.services.lock().unwrap();
+    let list: Vec<Value> = services
+        .get("Workspace.Terrain")
+        .and_then(|(stamp, live)| {
+            let raw = stamp.as_ref()?;
+            let base: BTreeMap<String, Value> = serde_json::from_str(raw).unwrap();
+            let edited: Vec<&String> = base.iter().filter(|(k, v)| live.get(*k) != Some(*v)).map(|(k, _)| k).collect();
+            let chain = json!([{"id": 5, "name": "Workspace", "class": "Workspace"}, {"id": 6, "name": "Terrain", "class": "Terrain"}]);
+            Some(json!({"id": 6, "chain": chain, "gate": false, "props": {"stamp": raw, "edited": edited}}))
+        })
+        .into_iter()
+        .collect();
+    Value::Array(list)
+}
+
 /// A props op on a service, as the plugin runs it: every expect checked, then every key written
 /// and the stamp set.
 fn service_props(world: &World, name: &str, op: &Value) -> Value {
@@ -366,7 +384,7 @@ fn plugin(base: String, session: String, world: Arc<World>, jobs: Arc<AtomicU32>
     let mut seen = world.version.load(Ordering::SeqCst);
     let sync = |ids: &mut BTreeMap<String, u64>, next: &mut u64| {
         let (scripts, removed) = scripts_of(&world.place.lock().unwrap(), ids, next);
-        let (code, v) = post(&base, "/gate/scripts", json!({"session": session, "scripts": scripts, "removed": removed, "gateAttrs": attrs_json(&world), "services": services_of(&world)}));
+        let (code, v) = post(&base, "/gate/scripts", json!({"session": session, "scripts": scripts, "removed": removed, "gateAttrs": attrs_json(&world), "services": services_of(&world), "folders": []}));
         assert_eq!(code, 200, "{v}");
     };
     while !stop.load(Ordering::SeqCst) {
@@ -1964,7 +1982,7 @@ fn terrain_water_lands_like_service_values() {
     let repo = project_repo(tree);
     let water = |k: &str, v: Value| gate::props::property("Terrain", k, &v).unwrap().1;
     let world = World::new();
-    // the shared place's water as Studio holds it (WaterColor in 8 bits)
+    // the shared place's water as set in Studio's 0-255 colour fields (WaterColor n/255)
     world.services.lock().unwrap().insert(
         "Workspace.Terrain".into(),
         (None, [("WaterColor".to_string(), water("WaterColor", json!([12.0 / 255.0, 84.0 / 255.0, 92.0 / 255.0]))), ("WaterWaveSize".to_string(), water("WaterWaveSize", json!(0.3)))].into()),
@@ -1984,6 +2002,25 @@ fn terrain_water_lands_like_service_values() {
     assert!(v["skipped"].as_array().unwrap().iter().all(|x| !x.as_str().unwrap().starts_with("Workspace.Terrain")), "{v}");
     assert_eq!(live("WaterWaveSize"), Some(water("WaterWaveSize", json!(0.15))));
     assert_eq!(live("WaterColor"), Some(water("WaterColor", json!([0.047, 0.329, 0.361]))));
+
+    // the sweep reports the stamped Terrain, so a plain land has a base per key: nothing held back
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--again"]);
+    assert_eq!((code, v["state"].as_str()), (0, Some("done")), "{v}");
+    assert!(v["skipped"].as_array().map_or(true, |s| s.iter().all(|x| !x.as_str().unwrap().starts_with("Workspace.Terrain"))), "{v}");
+    assert_eq!(live("WaterWaveSize"), Some(water("WaterWaveSize", json!(0.15))));
+
+    // from then on a person's edit is checked per key like any delivered value: tuned live while
+    // main changes it too, the land refuses and the person's value stays
+    r.world.services.lock().unwrap().get_mut("Workspace.Terrain").unwrap().1.insert("WaterWaveSize".into(), water("WaterWaveSize", json!(0.5)));
+    r.world.version.fetch_add(1, Ordering::SeqCst);
+    let mut project: Value = serde_json::from_str(&std::fs::read_to_string(repo.join("default.project.json")).unwrap()).unwrap();
+    project["tree"]["Workspace"]["Terrain"]["$properties"]["WaterWaveSize"] = json!(0.2);
+    commit(&repo, "default.project.json", &project.to_string());
+    let (code, v, _) = gate_json(&r, &repo, &["land"]);
+    assert_eq!((code, v["state"].as_str()), (2, Some("refused")), "{v}");
+    let refused = v["refused"].as_array().unwrap();
+    assert!(refused.iter().any(|x| x["path"] == "Workspace.Terrain" && x["reason"].as_str().unwrap().contains("WaterWaveSize edited in Studio and changed in the project")), "{v}");
+    assert_eq!(live("WaterWaveSize"), Some(water("WaterWaveSize", json!(0.5))), "the person's edit stays");
 }
 
 #[test]

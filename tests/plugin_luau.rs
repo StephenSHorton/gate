@@ -178,10 +178,11 @@ fn plugin_service_props_set_owned_keys_and_report_the_service() {
     run(&body, "services");
 }
 
-/// A Color3 property Studio stores 8-bit (Terrain.WaterColor) holds the project's value when every
-/// channel rounds to the same byte: a `new` key passes, gate's own write isn't an edit.
+/// A delivered Color3 (Terrain.WaterColor set in Studio's 0-255 fields, n/255) holds the project's
+/// decimals when every channel rounds to the same 0-255 step: a `new` key passes, a value within
+/// the same steps isn't an edit. World ops' sameAs stays exact.
 #[test]
-fn plugin_color3_stored_8_bit_holds_the_projects_value() {
+fn plugin_color3_in_the_same_0_255_steps_holds_the_projects_value() {
     let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/plugin/color8.luau")).unwrap();
     run(&body, "color8");
 }

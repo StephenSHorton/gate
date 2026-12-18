@@ -647,16 +647,6 @@ local function sameAs(cur: any, tv: any, want: any): boolean
 		return true
 	elseif t == "C3u8" then
 		return typeof(cur) == "Color3" and math.round(cur.R * 255) == tv.v[1] and math.round(cur.G * 255) == tv.v[2] and math.round(cur.B * 255) == tv.v[3]
-	elseif t == "C3" then
-		-- Equal as floats, or in each channel's 0-255 byte: Studio stores some Color3 properties
-		-- 8-bit (Terrain.WaterColor) though the reflection database types them Color3, so a live
-		-- value reads back as n/255 and a project value written from Studio may be rounded.
-		-- This only decides "already holds the project's value"; a write still sets the floats.
-		if typeof(cur) ~= "Color3" or typeof(want) ~= "Color3" then
-			return false
-		end
-		return cur == want
-			or (math.round(cur.R * 255) == math.round(want.R * 255) and math.round(cur.G * 255) == math.round(want.G * 255) and math.round(cur.B * 255) == math.round(want.B * 255))
 	elseif t == "enum" then
 		return typeof(cur) == "EnumItem" and cur.Value == tv.v
 	elseif t == "num" then
@@ -732,10 +722,27 @@ local function writeKey(i: Instance, key: string, value: any)
 	end
 end
 
--- Whether `cur` is what the tagged `tv` describes; anything that can't be compared isn't.
+-- sameAs for a delivered key (the props op and its report): a Color3 also counts as the project's
+-- value when each channel rounds to the same 0-255 step. A colour picked or typed in Studio's
+-- colour fields is n/255 and a project's decimals round to it (0.047 for 12/255). This only
+-- decides "already holds the project's value"; a write still sets the project's numbers. World
+-- ops keep sameAs, exact like the Rust world diff (src/world/value.rs).
+local function sameProp(cur: any, tv: any, want: any): boolean
+	if sameAs(cur, tv, want) then
+		return true
+	end
+	if tv.t ~= "C3" or typeof(cur) ~= "Color3" or typeof(want) ~= "Color3" then
+		return false
+	end
+	return math.round(cur.R * 255) == math.round(want.R * 255)
+		and math.round(cur.G * 255) == math.round(want.G * 255)
+		and math.round(cur.B * 255) == math.round(want.B * 255)
+end
+
+-- Whether `cur` is what the tagged `tv` describes (sameProp); anything that can't be compared isn't.
 local function sameTagged(cur: any, tv: any): boolean
 	local ok, same = pcall(function()
-		return sameAs(cur, tv, decodeValue(tv, {}))
+		return sameProp(cur, tv, decodeValue(tv, {}))
 	end)
 	return ok and same == true
 end
@@ -2272,7 +2279,7 @@ local function applyOp(op: any): (string?, boolean?, any?)
 			local want = decodeValue(s.value, {})
 			local e = s.expect
 			if e.t == "new" then
-				if not op.adopt and not sameAs(cur, s.value, want) then
+				if not op.adopt and not sameProp(cur, s.value, want) then
 					local okDef, def = default(s.key)
 					if not okDef or not sameLuau(cur, def) then
 						blocked = s.key .. " is already set in Studio and gate didn't set it (gate push --adopt sets it)"

@@ -1,6 +1,7 @@
--- Runs after the plugin (see prelude.luau): a Color3 property Studio stores 8-bit
--- (Terrain.WaterColor) reads back as n/255, so "already holds the project's value" compares
--- Color3 per 0-255 byte as well as exactly. Every check prints ok/FAIL; tests/plugin_luau.rs
+-- Runs after the plugin (see prelude.luau): a colour set in Studio's 0-255 colour fields is n/255
+-- and a project's decimals round it (0.047 for 12/255), so for a delivered key (the props op and
+-- its report) "already holds the project's value" compares Color3 per 0-255 step as well as
+-- exactly. World ops keep the exact compare. Every check prints ok/FAIL; tests/plugin_luau.rs
 -- wants no FAIL.
 
 local HS = game:GetService("HttpService")
@@ -34,17 +35,19 @@ local function C3(r, g, b)
 	return { t = "C3", v = { r, g, b } }
 end
 local function same(cur, tv)
-	return sameAs(cur, tv, decodeValue(tv, {}))
+	return sameProp(cur, tv, decodeValue(tv, {}))
 end
 
--- 1. sameAs: exact floats, the same bytes, and a byte off
+-- 1. sameProp: exact floats, the same 0-255 steps, and a step off; sameAs (world ops) stays exact
 check(same(Color3.new(0.25, 0.5, 1), C3(0.25, 0.5, 1)), "exact: the same floats are the same")
-check(same(Color3.new(12 / 255, 84 / 255, 92 / 255), C3(0.047, 0.329, 0.361)), "8-bit: 12/255 holds 0.047 (each channel rounds to the same byte)")
-check(not same(Color3.new(13 / 255, 84 / 255, 92 / 255), C3(0.047, 0.329, 0.361)), "8-bit: a byte off in one channel isn't the same")
+check(same(Color3.new(12 / 255, 84 / 255, 92 / 255), C3(0.047, 0.329, 0.361)), "steps: 12/255 holds 0.047 (each channel rounds to the same step)")
+check(not same(Color3.new(13 / 255, 84 / 255, 92 / 255), C3(0.047, 0.329, 0.361)), "steps: a step off in one channel isn't the same")
 check(not same(0.047, C3(0.047, 0.329, 0.361)), "not a Color3: not the same")
+local tv = C3(0.047, 0.329, 0.361)
+check(not sameAs(Color3.new(12 / 255, 84 / 255, 92 / 255), tv, decodeValue(tv, {})), "world: sameAs stays exact")
 
 -- 2. A props op on Workspace.Terrain: a key gate has no base for (`new`) whose live value is the
--- project's in 8 bits passes the check and is written; one that differs is still refused.
+-- project's in 0-255 steps passes the check and is written; one that differs is still refused.
 local T = TERRAIN
 -- a Terrain property, and Terrain as Studio has it: Instance.new can't make another, so a key
 -- gate has no base for can't be checked against a fresh one's default
@@ -61,12 +64,13 @@ local why = applyOp(op({
 	stamp = stamp,
 	adopt = false,
 }))
-check(why == nil, "terrain: live in 8 bits = the project's, applies (" .. tostring(why) .. ")")
+check(why == nil, "terrain: live in 0-255 steps = the project's, applies (" .. tostring(why) .. ")")
 check(T.WaterColor == Color3.new(0.047, 0.329, 0.361) and T:GetAttribute("GateProps") == stamp, "terrain: the project's floats written and stamped")
 
--- 3. Studio quantizes what was written: not reported as edited
+-- 3. Live within the same 0-255 steps as gate's value (were Studio ever to read a colour back as
+-- n/255; not known to happen for WaterColor): not reported as edited
 T.WaterColor = Color3.new(12 / 255, 84 / 255, 92 / 255)
-check(#editedKeys(T, propsOf(T) or {}) == 0, "edited: Studio's 8-bit read of gate's value isn't an edit")
+check(#editedKeys(T, propsOf(T) or {}) == 0, "edited: the same 0-255 steps as gate's value isn't an edit")
 T.WaterColor = Color3.new(40 / 255, 84 / 255, 92 / 255)
 local edited = editedKeys(T, propsOf(T) or {})
 check(#edited == 1 and edited[1] == "WaterColor", "edited: a real change is")
@@ -108,7 +112,7 @@ why = applyOp(op({
 	adopt = false,
 }))
 check(why == nil and T:GetAttribute("GateProps") == stamp, "taken: written and stamped (" .. tostring(why) .. ")")
-T.WaterColor = Color3.new(12 / 255, 84 / 255, 92 / 255) -- Studio's 8-bit read of it
+T.WaterColor = Color3.new(12 / 255, 84 / 255, 92 / 255) -- the same 0-255 steps
 local from = #POSTS
 sweep(generation, true)
 local reported = nil
