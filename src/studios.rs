@@ -1402,6 +1402,11 @@ impl Studios {
                         self.events.record("info", "enqueue", text, fields, None);
                     }
                     on_wait(&v);
+                    // a new place in line is answered at once, so the CLI says what it waits
+                    // for; its next ask is held
+                    if new && hold.is_some() {
+                        break (409, v);
+                    }
                 }
                 Some(f) if f != (waiting_for, pos) => {
                     on_wait(&v);
@@ -3442,6 +3447,93 @@ mod tests {
         assert_eq!((saved.base, saved.at.as_str()), (newer.sha256.clone(), "2026-12-01T00:00:00Z"), "the refresh records the base's save time");
         drop(st);
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    /// The `reclaim*` keys of `~/.gate/budget.json`, in seconds, become the limits (ms) and
+    /// show in the copy list's `budget`; a value that isn't a whole number is refused by name.
+    #[test]
+    fn reclaim_settings_load_from_budget_json_and_show_in_the_budget() {
+        let home = std::env::temp_dir().join(format!("gate-reclaim-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let cfg = Config::new(Budget::default(), Arc::new(|| Ok(64 * 1024)));
+        assert_eq!((cfg.reclaim.linger_ms, cfg.reclaim.play_idle_ms, cfg.reclaim.world_quiet_ms), (90_000, 900_000, 600_000), "the defaults");
+        std::fs::write(home.join("budget.json"), r#"{"reclaimLingerSecs": 30, "reclaimPlayIdleSecs": 120, "reclaimWorldQuietSecs": 0, "maxStudios": 2}"#).unwrap();
+        let cfg = Config::load(&home).unwrap();
+        assert_eq!((cfg.reclaim.linger_ms, cfg.reclaim.play_idle_ms, cfg.reclaim.world_quiet_ms), (30_000, 120_000, 0));
+        assert_eq!(cfg.budget.max_studios, 2, "the budget's own keys still load");
+        let mut cfg = cfg;
+        cfg.free_ram = Arc::new(|| Ok(64 * 1024));
+        let st = Studios::new(Copies::new(&home), cfg);
+        let (_, list) = st.list();
+        let b = &list["budget"];
+        assert_eq!((b["reclaimLingerSecs"].as_u64(), b["reclaimPlayIdleSecs"].as_u64(), b["reclaimWorldQuietSecs"].as_u64(), b["queued"].as_u64()), (Some(30), Some(120), Some(0), Some(0)), "{list}");
+        assert_eq!(list["queue"], json!([]), "{list}");
+        drop(st);
+        std::fs::write(home.join("budget.json"), r#"{"reclaimLingerSecs": "soon"}"#).unwrap();
+        let e = Config::load(&home).err().unwrap();
+        assert!(e.contains("reclaimLingerSecs must be a whole number"), "{e}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `POST /gate/activity/touch` finds the copy by its id, then a learned Studio MCP id (one
+    /// learned as not a copy's touches nothing), then a `gate-<id>.rbxl` name, then the
+    /// worktree the call came from. Uses the fake Studio on a private desktop; never Studio.
+    #[cfg(windows)]
+    #[test]
+    fn touch_resolves_a_copy_by_id_studio_id_name_then_cwd() {
+        let fake = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples").join("gate-fake-studio.exe");
+        assert!(fake.is_file(), "{} is missing: build the examples (cargo test builds them)", fake.display());
+        let root = std::env::temp_dir().join(format!("gate-touch-resolve-{}", std::process::id()));
+        let home = root.join(".gate");
+        let copies = Copies::new(&home);
+        let (wa, wb) = (root.join("wt").join("a"), root.join("wt").join("ab"));
+        for (id, wt) in [("a", &wa), ("b", &wb)] {
+            let file = copies.file(id);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"").unwrap();
+            let e: CopyEntry = serde_json::from_value(json!({"id": id, "file": file, "sourcePlace": 1, "version": 7, "base": "00", "worktree": wt, "commit": null, "created": "2026-12-03T00:00:00Z"})).unwrap();
+            copies.update(move |reg| {
+                reg.copies.push(e);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let mut cfg = Config::new(Budget { min_free_after_launch_mb: 0, ..Budget::default() }, Arc::new(|| Ok(64 * 1024)));
+        cfg.exe = Some(fake);
+        cfg.desktop = "gate-studios-unit-test".into();
+        cfg.log_dir = Some(home.join("logs"));
+        let st = Studios::new(Copies::new(&home), cfg);
+        for id in ["a", "b"] {
+            let (code, v) = st.up(id);
+            assert_eq!(code, 200, "{v}");
+        }
+        let worked = |id: &str| st.inner().held.get(id).map(|h| h.worked).unwrap();
+        let touch = |v: Value| {
+            let (code, r) = st.touch_request(&v);
+            assert_eq!(code, 200, "{r}");
+            (r["touched"].as_array().unwrap().iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>(), r["via"].as_str().unwrap().to_string())
+        };
+        // the copy named
+        let before = worked("b");
+        assert_eq!(touch(json!({"copy": "b", "studioId": "S9", "cwd": wa})), (vec!["b".to_string()], "copy".to_string()));
+        assert!(worked("b") > before, "a touch counts as work");
+        assert_eq!(st.inner().held["b"].activity, Some("mcp"));
+        // learned ids: a copy's, and one that isn't a copy's (no fallback to the names or cwd)
+        let learn = json!([{"studioId": "S1", "name": "gate-a.rbxl"}, {"studioId": "S2", "name": "MyPlace"}]);
+        assert_eq!(touch(json!({"learn": learn, "studioId": "S1", "cwd": wb})), (vec!["a".to_string()], "studioId".to_string()));
+        assert_eq!(touch(json!({"studioId": "S2", "names": ["gate-b.rbxl"], "cwd": wb})), (vec![], "studioId".to_string()));
+        // an unknown id: the names, and the id is learned when there is one name
+        assert_eq!(touch(json!({"studioId": "S3", "names": ["open gate-b.rbxl now"]})), (vec!["b".to_string()], "name".to_string()));
+        assert_eq!(st.inner().studio_ids.get("S3").map(String::as_str), Some("b"));
+        // then the worktree, longest match (wt/ab is not under wt/a)
+        assert_eq!(touch(json!({"cwd": wb.join("src")})), (vec!["b".to_string()], "cwd".to_string()));
+        assert_eq!(touch(json!({"requester": {"cwd": wa.to_string_lossy()}})), (vec!["a".to_string()], "cwd".to_string()));
+        assert_eq!(touch(json!({"cwd": root.join("elsewhere")})), (vec![], "none".to_string()));
+        assert_eq!(touch(json!({})), (vec![], "none".to_string()));
+        // a copy that isn't up is never touched
+        assert_eq!(touch(json!({"copy": "nope"})), (vec![], "copy".to_string()));
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

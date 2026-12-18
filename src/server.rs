@@ -5074,6 +5074,124 @@ mod project_tests {
 mod tests {
     use super::*;
 
+    /// Serve's Studios with copy `c` up in the fake Studio (`examples/gate-fake-studio`), on a
+    /// private desktop and a temporary home; never Studio.
+    #[cfg(windows)]
+    fn studios_with_c(name: &str) -> (Arc<crate::studios::Studios>, PathBuf) {
+        let fake = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples").join("gate-fake-studio.exe");
+        assert!(fake.is_file(), "{} is missing: build the examples (cargo test builds them)", fake.display());
+        let root = std::env::temp_dir().join(format!("gate-{name}-{}", std::process::id()));
+        let home = root.join(".gate");
+        let copies = crate::copies::Copies::new(&home);
+        let file = copies.file("c");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"").unwrap();
+        let e: crate::copies::CopyEntry = serde_json::from_value(json!({"id": "c", "file": file, "sourcePlace": 1, "version": 7, "base": "00", "worktree": null, "commit": null, "created": "2026-12-03T00:00:00Z"})).unwrap();
+        copies
+            .update(move |reg| {
+                reg.copies.push(e);
+                Ok(())
+            })
+            .unwrap();
+        let mut cfg = crate::studios::Config::new(crate::runner::Budget { min_free_after_launch_mb: 0, ..crate::runner::Budget::default() }, Arc::new(|| Ok(64 * 1024)));
+        cfg.exe = Some(fake);
+        cfg.desktop = "gate-studios-unit-test".into();
+        cfg.log_dir = Some(home.join("logs"));
+        let st = Arc::new(crate::studios::Studios::new(crate::copies::Copies::new(&home), cfg));
+        let (code, v) = st.up("c");
+        assert_eq!(code, 200, "{v}");
+        (st, root)
+    }
+
+    /// The play guard: a copy that plays refuses pushes and world jobs (409 `playing`, no
+    /// `retry`), one a reclaim is stopping says `retry` and how to bring it back, a dry run is
+    /// never refused for play, and the real place never.
+    #[cfg(windows)]
+    #[test]
+    fn copy_closed_refuses_a_playing_or_reclaiming_copy_and_lets_dry_runs_plan() {
+        let (st, root) = studios_with_c("closed-playing");
+        let mut g = Gate::new(None, vec![], vec![], Duration::from_millis(100), false);
+        g.studios = Some(st.clone());
+        let t = Target::Copy("c".into());
+        assert!(g.copy_closed(&t).is_none(), "an idle copy is open");
+        g.reclaiming.insert("c".into());
+        let (code, v) = g.copy_closed(&t).unwrap();
+        assert_eq!((code, &v["retry"]), (409, &json!(true)), "{v}");
+        assert!(v["error"].as_str().unwrap().contains("being stopped (reclaimed") && v["error"].as_str().unwrap().contains("gate studio up c --wait"), "{v}");
+        g.reclaiming.clear();
+        assert!(st.playing("c", "edit"));
+        let (code, v) = g.copy_closed(&t).unwrap();
+        assert_eq!((code, &v["playing"], &v["retry"]), (409, &json!(true), &Value::Null), "{v}");
+        assert!(v["error"].as_str().unwrap().starts_with("copy c is playing ("), "{v}");
+        assert!(v["error"].as_str().unwrap().contains("start_stop_play"), "{v}");
+        // a push is refused for play; a dry run plans (here: refused only because no plugin is connected)
+        let real = g.push_snapshot(&t, false, None).err().unwrap();
+        assert_eq!(real.1["playing"], json!(true), "{}", real.1);
+        let dry = g.push_snapshot(&t, true, None).err().unwrap();
+        assert!(dry.1["playing"].is_null() && dry.1["error"].as_str().unwrap().contains("disconnected"), "{}", dry.1);
+        assert!(g.copy_closed(&Target::Place(1)).is_none(), "the real place has no play guard");
+        g.studios = None;
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// While `gate test --copy` runs in a copy, its plugin reports play (run mode): a push is told
+    /// to wait for the run (`retry`), never to stop a play; a refresh says `retry` before play too.
+    #[cfg(windows)]
+    #[test]
+    fn copy_closed_says_wait_for_the_copy_test_before_it_says_playing() {
+        let (st, root) = studios_with_c("closed-copytest");
+        let mut g = Gate::new(None, vec![], vec![], Duration::from_millis(100), false);
+        g.studios = Some(st.clone());
+        let t = Target::Copy("c".into());
+        assert!(st.playing("c", "edit"));
+        g.copy_tests.insert("c".into(), "run-1".into());
+        let (code, v) = g.copy_closed(&t).unwrap();
+        assert_eq!((code, &v["retry"], &v["playing"]), (409, &json!(true), &Value::Null), "{v}");
+        assert!(v["error"].as_str().unwrap().contains("gate test --copy (run-1) is running in copy c"), "{v}");
+        g.copy_tests.clear();
+        g.refreshing.insert("c".into());
+        let (_, v) = g.copy_closed(&t).unwrap();
+        assert!(v["retry"] == true && v["error"].as_str().unwrap().contains("being refreshed"), "{v}");
+        g.refreshing.clear();
+        assert_eq!(g.copy_closed(&t).unwrap().1["playing"], json!(true));
+        g.studios = None;
+        drop(st);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A reclaim round marks only copies with no gate work in them, and the mark comes off when
+    /// the round ends, also when it ends before any stop (the mark is dropped).
+    #[test]
+    fn a_reclaim_mark_comes_off_when_the_round_ends_early() {
+        use crate::studios::ReclaimGate;
+        let gate = Arc::new(Mutex::new(Gate::new(None, vec![], vec![], Duration::from_millis(100), false)));
+        gate.lock().unwrap().refreshing.insert("b".into());
+        let rg: Arc<dyn ReclaimGate> = Arc::new(GateReclaim(gate.clone()));
+        let mut offered = vec![];
+        let got = rg.claim(&["a".to_string(), "b".to_string(), "c".to_string()], &mut |free: &[String]| {
+            offered = free.to_vec();
+            vec!["a".to_string()]
+        });
+        assert_eq!(offered, vec!["a".to_string(), "c".to_string()], "a copy being refreshed is never offered");
+        assert_eq!(got, vec!["a".to_string()]);
+        assert!(gate.lock().unwrap().reclaiming.contains("a"));
+        let (code, v) = gate.lock().unwrap().copy_closed(&Target::Copy("a".into())).unwrap();
+        assert_eq!((code, &v["retry"]), (409, &json!(true)), "{v}");
+        // a second round offers nothing already marked
+        let again = rg.claim(&["a".to_string()], &mut |free: &[String]| free.to_vec());
+        assert!(again.is_empty());
+        // the round ends before stopping anything: the mark is dropped and comes off
+        let mark = crate::studios::ReclaimMark { gate: rg.clone(), ids: got, stopped: vec![] };
+        let t = std::thread::spawn(move || {
+            let _m = mark;
+            panic!("the round's thread failed");
+        });
+        assert!(t.join().is_err());
+        assert!(gate.lock().unwrap().reclaiming.is_empty(), "the mark came off");
+        assert!(gate.lock().unwrap().copy_closed(&Target::Copy("a".into())).is_none());
+    }
+
     fn git(dir: &Path, args: &[&str]) {
         let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).stdin(std::process::Stdio::null()).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
