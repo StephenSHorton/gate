@@ -48,6 +48,8 @@ http._extra.RequestAsync = function(_, req)
 	elseif path == "test/result" then
 		table.insert(RESULTS, http:JSONDecode(req.Body))
 		return { Success = true, StatusCode = 200, Body = '{"ok":true}' }
+	elseif path == "test/started" then
+		return { Success = true, StatusCode = 200, Body = '{"ok":true}' }
 	end
 	error("unexpected request " .. path)
 end

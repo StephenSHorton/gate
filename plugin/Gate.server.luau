@@ -379,15 +379,24 @@ end
 CopyTest.START = 120
 
 -- Tells gate serve run mode has its args and starts the tests (feature testStart): from then on
--- only --timeout ends the run. An older serve has no such route.
+-- only --timeout ends the run. A few tries: a lost post would end a run that is going. An
+-- older serve has no such route (404).
 function CopyTest.started(g: any)
 	local port = tonumber(plugin:GetSetting("GatePort")) or 34880
-	pcall(HttpService.RequestAsync, HttpService, {
-		Url = "http://localhost:" .. port .. "/gate/test/started",
-		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json" },
-		Body = HttpService:JSONEncode({ id = g.id, nonce = g.nonce }),
-	})
+	for try = 1, 5 do
+		local ok, res = pcall(HttpService.RequestAsync, HttpService, {
+			Url = "http://localhost:" .. port .. "/gate/test/started",
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = HttpService:JSONEncode({ id = g.id, nonce = g.nonce }),
+		})
+		if ok and (res.Success or res.StatusCode == 404 or res.StatusCode == 409) then
+			return
+		end
+		if try < 5 then
+			task.wait(1)
+		end
+	end
 end
 
 -- A test place's run mode that won't start: ends it with a result saying so, which the edit side

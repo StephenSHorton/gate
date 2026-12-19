@@ -1266,7 +1266,8 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
         r.run_started = Some(ran);
     });
     // the start: the plugin takes the op, run mode begins; past the limit (waiting while the CPU
-    // is busy, as Studio is slow then) the run ends now rather than at --timeout
+    // is busy, as Studio is slow then, up to START_MAX limits) the run ends now rather than at
+    // --timeout
     let limit = crate::patience(st.cfg.test_start);
     let mut taken: Option<Instant> = None;
     let out = wait_for(req.timeout, || {
@@ -1280,12 +1281,12 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
             taken = Some(Instant::now());
         }
         let late = match taken {
-            None if ran.elapsed() > limit => Some(format!("its Gate plugin didn't take the test run in {} s", limit.as_secs())),
-            Some(t) if says_start && t.elapsed() > limit && !runs.began(id) => Some(format!("run mode didn't begin within {} s", limit.as_secs())),
+            None if ran.elapsed() > limit => Some((ran.elapsed(), "its Gate plugin didn't take the test run")),
+            Some(t) if says_start && t.elapsed() > limit && !runs.began(id) => Some((t.elapsed(), "run mode didn't begin")),
             _ => None,
         };
         match late {
-            Some(why) if !st.cpu_busy() => Some(Err(not_started(runs, id, &why))),
+            Some((waited, what)) if waited > limit * START_MAX || !st.cpu_busy() => Some(Err(not_started(runs, id, &format!("{what} in {} s", waited.as_secs())))),
             _ => None,
         }
     });
@@ -1304,6 +1305,9 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
     }
     Ok(())
 }
+
+/// A busy CPU stretches the start limit (`Config.test_start`) at most this many times.
+const START_MAX: u32 = 3;
 
 /// Marks run `id` as not started (`notStarted`): the error that says so.
 fn not_started(runs: &Runs, id: &str, why: &str) -> String {

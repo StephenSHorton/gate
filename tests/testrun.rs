@@ -480,7 +480,7 @@ fn a_test_studio_that_never_starts_the_run_ends_it_at_once() {
     h.join().unwrap();
     assert!(seen.lock().unwrap().test_op.is_some(), "the plugin took the op");
     assert_eq!((code, v["notStarted"].as_bool()), (1, Some(true)), "{v}");
-    assert!(v["error"].as_str().unwrap().contains("run mode didn't begin within"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("run mode didn't begin in"), "{v}");
     assert!(t.elapsed() < long, "{:?}", t.elapsed());
     assert_cleaned(&r, v["id"].as_str().unwrap());
     wait_until_fakes_gone(&r, v["id"].as_str().unwrap());
@@ -515,6 +515,29 @@ fn a_test_studio_that_never_starts_the_run_ends_it_at_once() {
     assert_eq!((data["tier"].as_str(), data["studio"].as_str()), (Some("none"), Some("notRun")), "{v}");
     assert_eq!((v["studio"]["ran"].as_bool(), v["numFailed"].as_u64(), v["complete"].as_bool()), (Some(false), Some(0), Some(false)), "{v}");
     assert!(v["studio"]["reason"].as_str().unwrap().contains("didn't start the run"), "{v}");
+}
+
+/// While the CPU is busy serve waits on a start, but only up to three times its limit.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn a_busy_cpu_stretches_the_start_limit_only_so_far() {
+    let home = temp_home("startbusy");
+    let proj = project(&home, RUNTIME);
+    let r = start(&home, |c| {
+        c.test_start = Duration::from_secs(1);
+        c.cpu_load = Arc::new(|| Some(100.0));
+    });
+    let limit = gate::patience(Duration::from_secs(1));
+    let (_, stop, h) = plugin(&r, json!(["test", "testStart"]), Answer::Silent);
+    let t = Instant::now();
+    let (code, v) = cli(r.port, &proj, &home, &["--timeout", "3000"]);
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!((code, v["notStarted"].as_bool()), (1, Some(true)), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("run mode didn't begin in"), "{v}");
+    assert!(t.elapsed() > limit * 3 && t.elapsed() < Duration::from_secs(60).mul_f64(scale()), "{:?}", t.elapsed());
+    assert_cleaned(&r, v["id"].as_str().unwrap());
+    wait_until_fakes_gone(&r, v["id"].as_str().unwrap());
 }
 
 fn wait_until_fakes_gone(r: &Running, id: &str) {
