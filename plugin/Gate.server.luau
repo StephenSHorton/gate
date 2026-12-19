@@ -379,11 +379,13 @@ end
 CopyTest.START = 120
 
 -- Tells gate serve run mode has its args and starts the tests (feature testStart): from then on
--- only --timeout ends the run. A few tries: a lost post would end a run that is going. An
--- older serve has no such route (404).
+-- only --timeout ends the run. Runs beside Jest and keeps trying until serve answers: a post lost
+-- on a busy PC would otherwise make serve end a run that is going at its start limit (up to
+-- 540 s). An older serve has no such route (404); 409: serve no longer has that run.
+CopyTest.STARTED_TRIES = 300
 function CopyTest.started(g: any)
 	local port = tonumber(plugin:GetSetting("GatePort")) or 34880
-	for try = 1, 5 do
+	for try = 1, CopyTest.STARTED_TRIES do
 		local ok, res = pcall(HttpService.RequestAsync, HttpService, {
 			Url = "http://localhost:" .. port .. "/gate/test/started",
 			Method = "POST",
@@ -393,8 +395,8 @@ function CopyTest.started(g: any)
 		if ok and (res.Success or res.StatusCode == 404 or res.StatusCode == 409) then
 			return
 		end
-		if try < 5 then
-			task.wait(1)
+		if try < CopyTest.STARTED_TRIES then
+			task.wait(2)
 		end
 	end
 end
@@ -438,7 +440,7 @@ function CopyTest.run(copyId: string)
 	if args == nil then
 		CopyTest.giveUp(string.format("run mode had no test args after %d s", CopyTest.START))
 	elseif CopyTest.mine(args, copyId) then
-		CopyTest.started(args)
+		task.spawn(CopyTest.started, args)
 		runGateTest(args)
 	end
 end

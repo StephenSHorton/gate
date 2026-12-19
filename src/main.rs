@@ -992,6 +992,7 @@ enum PlaceCmd {
 #[derive(Subcommand)]
 enum PluginCmd {
     /// Write the Gate plugin into Studio's local Plugins folder; Studio loads it on next start.
+    ///
     /// A plugin it replaces is kept first in ~/.gate/plugin-backup/Gate-<UTC time>.lua (the
     /// newest 5), and it prints the command that puts it back.
     Install {

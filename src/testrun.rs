@@ -1297,8 +1297,9 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
     }
     let result = runs.result_of(id).unwrap_or_default();
     if let Some(e) = result["error"].as_str() {
-        // run mode that never said it began didn't run Jest, whatever ended it
-        if result["notStarted"] == true || (says_start && !runs.began(id)) {
+        // run mode that never said it began didn't run Jest, whatever ended it; once it said so,
+        // an error is Jest's, even one the edit side marks notStarted (ExecuteRunModeAsync failed)
+        if !runs.began(id) && (result["notStarted"] == true || says_start) {
             return Err(not_started(runs, id, e));
         }
         return Err(format!("the test place couldn't run Jest: {e}"));

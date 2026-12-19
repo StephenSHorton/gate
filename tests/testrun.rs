@@ -131,6 +131,9 @@ enum Answer {
     Silent,
     /// What a test place's edit side posts when run mode never started.
     NotStarted,
+    /// Run mode says it began, then the edit side posts a failed ExecuteRunModeAsync, which it
+    /// marks notStarted.
+    BeganThenFailed,
 }
 
 /// What the fake plugin saw.
@@ -193,6 +196,13 @@ fn plugin(r: &Running, features: Value, answer: Answer) -> (Arc<Mutex<Seen>>, Ar
                     }
                     Answer::NotStarted => {
                         let res = json!({"error": "the test run never started: run mode had no test args after 120 s", "notStarted": true});
+                        let (code, v) = post(&base, "/gate/test/result", json!({"id": op["id"], "nonce": op["nonce"], "result": res, "via": "edit"}));
+                        assert_eq!(code, 200, "{v}");
+                    }
+                    Answer::BeganThenFailed => {
+                        let (code, v) = post(&base, "/gate/test/started", json!({"id": op["id"], "nonce": op["nonce"]}));
+                        assert_eq!(code, 200, "{v}");
+                        let res = json!({"error": "ExecuteRunModeAsync failed: Studio closed run mode", "notStarted": true});
                         let (code, v) = post(&base, "/gate/test/result", json!({"id": op["id"], "nonce": op["nonce"], "result": res, "via": "edit"}));
                         assert_eq!(code, 200, "{v}");
                     }
@@ -482,6 +492,17 @@ fn a_test_studio_that_never_starts_the_run_ends_it_at_once() {
     assert_eq!((code, v["notStarted"].as_bool()), (1, Some(true)), "{v}");
     assert!(v["error"].as_str().unwrap().contains("run mode didn't begin in"), "{v}");
     assert!(t.elapsed() < long, "{:?}", t.elapsed());
+    assert_cleaned(&r, v["id"].as_str().unwrap());
+    wait_until_fakes_gone(&r, v["id"].as_str().unwrap());
+
+    // run mode said it began: a later failure is Jest's, even one the edit side marks notStarted
+    let (_, stop, h) = plugin(&r, json!(["test", "testStart"]), Answer::BeganThenFailed);
+    let (code, v) = cli(r.port, &proj, &home, &["--timeout", "3000"]);
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!(code, 1, "{v}");
+    assert_ne!(v["notStarted"].as_bool(), Some(true), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("couldn't run Jest: ExecuteRunModeAsync failed"), "{v}");
     assert_cleaned(&r, v["id"].as_str().unwrap());
     wait_until_fakes_gone(&r, v["id"].as_str().unwrap());
 

@@ -290,10 +290,14 @@ end
 -- begins tells serve; a Jest thread Studio ends without a result is still reported.
 do
 	local realWait, realSpawn, realRequest = task.wait, task.spawn, http._extra.RequestAsync
-	local STARTS = {}
+	local STARTS, startFails = {}, 0
 	http._extra.RequestAsync = function(self, req)
 		if string.match(req.Url, "/gate/test/started$") then
 			table.insert(STARTS, http:JSONDecode(req.Body))
+			if startFails > 0 then
+				startFails -= 1
+				return { Success = false, StatusCode = 503, Body = "busy" }
+			end
 			return { Success = true, StatusCode = 200, Body = '{"ok":true}' }
 		end
 		return realRequest(self, req)
@@ -336,6 +340,15 @@ do
 	check(RAN == ran + 1 and RESULTS[1].via == "run" and RESULTS[1].result.numPassed == 3, "a slow start on a starved Studio still runs " .. tostring(RESULTS[1] and RESULTS[1].result.error))
 	check(#STARTS == 1 and STARTS[1].id == "run-1" and STARTS[1].nonce == "n", "run mode tells serve it began, before the result")
 
+	-- serve too busy to answer the first posts: run mode keeps telling it (a lost post would end
+	-- a run that is going at serve's start limit), far past the old 5 tries, and Jest still runs
+	ran = RAN
+	frame, runningAt, argsAt, startFails = nil, 0, 0, 12
+	table.clear(STARTS)
+	ask(op(nil))
+	check(RAN == ran + 1 and RESULTS[1].via == "run" and RESULTS[1].result.numPassed == 3, "Jest runs while the started post is retried")
+	check(#STARTS == 13 and startFails == 0, "the started post is retried until serve answers: " .. #STARTS)
+
 	-- never running: gives up after CopyTest.START counted seconds, and the edit side says so
 	frame, runningAt, argsAt = nil, nil, nil
 	table.clear(STARTS)
@@ -360,6 +373,9 @@ do
 	runningAt, argsAt = 0, 0
 	local n = 0
 	task.spawn = function(f, ...)
+		if f == CopyTest.started then -- the started post runs beside Jest: not counted
+			return realSpawn(f, ...)
+		end
 		n += 1
 		if n == 2 then -- runGateTest's: ended before it finished
 			local co = coroutine.create(function() end)
