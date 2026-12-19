@@ -506,6 +506,18 @@ fn a_test_studio_that_never_starts_the_run_ends_it_at_once() {
     assert_cleaned(&r, v["id"].as_str().unwrap());
     wait_until_fakes_gone(&r, v["id"].as_str().unwrap());
 
+    // run mode's own error result arrives before its started post (they run side by side): run
+    // mode had its args, so it began, and the error is Jest's
+    let (_, stop, h) = plugin(&r, json!(["test", "testStart"]), Answer::Result(json!({"error": "Jest blew up"})));
+    let (code, v) = cli(r.port, &proj, &home, &["--timeout", "3000"]);
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!(code, 1, "{v}");
+    assert_ne!(v["notStarted"].as_bool(), Some(true), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("couldn't run Jest: Jest blew up"), "{v}");
+    assert_cleaned(&r, v["id"].as_str().unwrap());
+    wait_until_fakes_gone(&r, v["id"].as_str().unwrap());
+
     // --tier auto: the routed file isn't run, not failed; the engine's results stand (exit 0)
     let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&proj).output().unwrap().status.success(), "git {args:?}");
     git(&["init", "-q"]);

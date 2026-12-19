@@ -893,6 +893,11 @@ impl Runs {
         if v["via"] == "edit" {
             r.edit_back = true;
         }
+        // run mode posts a result only once it has its args: it began, even if its started post
+        // (sent beside Jest) hasn't arrived yet
+        if v["via"] == "run" && v["result"]["notStarted"] != true {
+            r.began = true;
+        }
         if r.result.is_some() || r.state == "done" {
             return (200, json!({"ok": true, "duplicate": true}));
         }
