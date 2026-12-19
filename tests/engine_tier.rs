@@ -1,6 +1,7 @@
 //! `gate test --tier engine` end to end: the gate CLI against `examples/gate-fake-rengine.rs`
-//! (via `GATE_RENGINE`), never the real r-engine. A temporary home, never ~/.gate; a dead
-//! `--port` (nothing here starts a serve); 127.0.0.1 only.
+//! (via `GATE_RENGINE`), except `real_rengine_runs_real_jest_specs_and_gate_parses_them`, which
+//! runs an installed real r-engine on `tests/fixtures/jest-engine` and skips without one. A
+//! temporary home, never ~/.gate; a dead `--port` (nothing here starts a serve); 127.0.0.1 only.
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -935,4 +936,71 @@ fn workers_come_from_machine_wide_slots() {
     // free again
     let r = cli(&home, &proj, json!({}), &json_engine(&[]), &[("GATE_ENGINE_SLOTS", "1")]);
     assert_eq!((r.code, r.v["engine"]["workers"].as_u64()), (0, Some(1)), "{}", r.v);
+}
+
+/// Copies `from` into `to`, files and folders.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// The one test that runs the real r-engine, the one `gate engine install` put in this user's
+/// own ~/.gate (read only), or `GATE_RENGINE`; never one on PATH. Its fixture
+/// (`tests/fixtures/jest-engine`) carries the real Jest runtime, so this proves real Jest output
+/// parses; every other test here uses the fake. Skipped, saying so, where r-engine isn't installed.
+#[test]
+fn real_rengine_runs_real_jest_specs_and_gate_parses_them() {
+    let real_home = gate::auth::gate_dir().unwrap_or_default();
+    let exe = match gate::engine::find(std::env::var_os("GATE_RENGINE"), &real_home, None) {
+        Ok((exe, _)) => exe,
+        Err(e) => {
+            // straight to stderr: libtest captures eprintln! of a passing test
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "SKIPPED real_rengine_runs_real_jest_specs_and_gate_parses_them: no real r-engine here (gate engine install, or set GATE_RENGINE): {e}");
+            return;
+        }
+    };
+    let home = temp_home("real");
+    // a copy: gate runs it from a scratch folder outside this repo
+    let proj = home.join("proj");
+    copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("jest-engine"), &proj);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .args(["test", "--tier", "engine", "--json", "--port", &dead_port().to_string()])
+        .current_dir(&proj)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env("GATE_RENGINE", &exe)
+        .env_remove("GATE_ENGINE_WORKERS")
+        .env_remove("GATE_ENGINE_SLOTS")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let v: Value = serde_json::from_str(text.trim()).unwrap_or_else(|_| panic!("not one JSON object: {text:?} {stderr}"));
+    // the failing test makes it exit 2: an r-engine failure is never final
+    assert_eq!((out.status.code(), v["error"].clone()), (Some(2), Value::Null), "{v} {stderr}");
+    assert_eq!((v["engine"]["source"].as_str(), v["engine"]["ran"].as_u64()), (Some("env"), Some(2)), "{v}");
+    assert_eq!((v["numTotal"].as_u64(), v["numPassed"].as_u64(), v["numFailed"].as_u64()), (Some(4), Some(3), Some(1)), "{v}");
+    assert_eq!((v["suiteErrors"].clone(), v["tested"].clone()), (json!([]), Value::Null), "{v}");
+    let sum = file(&v, "TS/sum.spec");
+    assert_eq!((sum["tier"].as_str(), sum["routed"].clone(), sum["engine"]["passed"].as_u64()), (Some("engine"), Value::Null, Some(2)), "{v}");
+    let wrong = file(&v, "TS/wrong.spec");
+    assert_eq!((reasons(wrong), wrong["unconfirmed"].as_bool()), (vec!["engineFail".to_string()], Some(true)), "{v}");
+    // Jest's own names and message, as real Jest writes them
+    let names: Vec<&str> = v["tests"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for want in ["sum adds two numbers", "sum matches a table", "wrong still passes", "wrong fails on purpose"] {
+        assert!(names.contains(&want), "{want} in {names:?}");
+    }
+    let f = &v["failures"][0];
+    let msg = f["message"].as_str().unwrap();
+    assert_eq!((f["file"].as_str(), f["test"].as_str()), (Some("TS/wrong.spec"), Some("wrong fails on purpose")), "{v}");
+    assert!(msg.contains("Expected: 5") && msg.contains("Received: 4") && !msg.contains('\u{1b}'), "{msg:?}");
+    let _ = std::fs::remove_dir_all(&home);
 }
