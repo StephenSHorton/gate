@@ -17,6 +17,6 @@ and is never part of this repo.
   `node_modules`. Only `.lua`/`.luau` files, `default.project.json` (it names the instances:
   `@rbxts-js/jest` is `Jest`), `package.json` and the licence files are kept; type
   declarations and READMEs are left out. Every package is MIT and keeps its own `LICENSE`
-  (Jest Lua: Roblox Corporation and Meta; the `@rbxts` wrappers: littensy).
+  (see each for its copyright holders).
   `test.project.json` maps them as `rbxts_include.node_modules.@rbxts` and `.@rbxts-js`,
   the way a roblox-ts test project maps `node_modules`.

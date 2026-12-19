@@ -768,6 +768,7 @@ pub fn fix(plugins: &Result<PathBuf, String>, home: &Path, now: u64) -> Fixed {
                 };
                 out.plugin_backup = i.backup.map(|b| PluginBackup { restore: crate::plugin_restore_command(&b, &i.file), file: b });
             }
+            Err(e) if e.contains("left as it was") => out.errors.push(format!("didn't replace the stale Gate plugin: {e}")),
             Err(e) => out.errors.push(format!("couldn't write the Gate plugin ({e}): close Studio and run gate plugin install")),
         },
     }

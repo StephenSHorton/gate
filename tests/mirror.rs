@@ -1029,6 +1029,9 @@ fn plugin_install_writes_the_embedded_plugin() {
     let root = temp_dir();
     let dir = root.join("Plugins");
     let d = dir.to_string_lossy().to_string();
+    // gate_cli's home is per process: a failed earlier run of this test may have left backups
+    let backups = std::env::temp_dir().join(format!("gate-mirror-home-{}", std::process::id())).join(".gate").join(gate::PLUGIN_BACKUP_DIR);
+    let _ = std::fs::remove_dir_all(&backups);
     let (code, out, err) = gate_cli(&["plugin", "install", "--path", &d]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("installed the Gate plugin") && out.contains("next start"), "{out}");
@@ -1039,7 +1042,6 @@ fn plugin_install_writes_the_embedded_plugin() {
     let (_, out, _) = gate_cli(&["plugin", "install", "--path", &d]);
     assert!(out.contains("updated"), "{out}");
     // the replaced plugin is kept in gate_cli's own home, never the real ~/.gate, with the way back
-    let backups = std::env::temp_dir().join(format!("gate-mirror-home-{}", std::process::id())).join(".gate").join(gate::PLUGIN_BACKUP_DIR);
     let kept: Vec<_> = std::fs::read_dir(&backups).unwrap().map(|e| e.unwrap().path()).collect();
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "old");
