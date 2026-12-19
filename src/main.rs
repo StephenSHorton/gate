@@ -36,14 +36,15 @@ const TEST_EXIT_CODES: &str = "\
 Exit codes:
   0  every test passed
   1  the tests couldn't run: no gate serve, a bad project (no specs, no Jest, RuntimeLib
-     changed), no Studio slot or RAM, Studio didn't start, the push failed, the run timed out,
-     or no test ran
+     changed), no Studio slot or RAM, Studio didn't start, the push failed, the test Studio
+     didn't start the run (`notStarted`, ends at once), the run timed out, or no test ran
   2  a test failed, or a spec file failed to load
 
 With --tier engine|auto (r-engine, no Studio, no serve needed):
   0  every counted test passed (routed files not run leave `complete: false`)
   1  r-engine missing or too old, a bad project or studioOnly glob, the r-engine process failed,
-     --then-studio couldn't run the routed files, or no test was counted (every file routed
+     --then-studio couldn't run the routed files (under --tier auto a refused or not started
+     Studio run leaves them not run instead), or no test was counted (every file routed
      and none run in Studio, or -t matched nothing)
   2  a counted test failed, or a counted spec file failed to load (engine or Studio: `tier`).
      A file r-engine failed, crashed or hung on is always routed and Studio's verdict decides;
@@ -255,7 +256,8 @@ enum Cmd {
         /// The test project (default test.project.json, else default.project.json).
         #[arg(long)]
         project: Option<PathBuf>,
-        /// Seconds the tests may run (after the place is built).
+        /// Seconds the tests may run (after the place is built). A test Studio that doesn't start
+        /// the run ends it sooner (exit 1, notStarted).
         #[arg(long, default_value_t = 300)]
         timeout: u64,
         /// When there isn't RAM for another hidden Studio, wait (up to 10 minutes) instead of
@@ -4667,7 +4669,8 @@ fn test_body(project: &Path, roots: Vec<String>, jest: &str, patterns: Vec<Strin
 
 /// Why a Studio test run gave no results.
 enum StudioErr {
-    /// Serve didn't start it: down, refused (memory, busy, another project) or too old.
+    /// Serve didn't start it: down, refused (memory, busy, another project) or too old; or its
+    /// test Studio never started the run (`notStarted`).
     NotStarted(String),
     /// It started and then failed, or serve stopped answering.
     Failed(String),
@@ -4994,8 +4997,9 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
                 }
                 let body = test_body(&project, roots.clone(), &jest, patterns, name.clone(), o.timeout, o.wait, (o.sound, o.force));
                 // serve answers the POST before it judges the start: a refusal (no slot, no memory,
-                // others in line) comes back as a done run marked `refused`
-                let started = studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout).and_then(|v| match v["refused"] == true {
+                // others in line) comes back as a done run marked `refused`, a test Studio that
+                // never started the run as one marked `notStarted`
+                let started = studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout).and_then(|v| match v["refused"] == true || v["notStarted"] == true {
                     true => Err(StudioErr::NotStarted(v["error"].as_str().unwrap_or("serve didn't start the test Studio").to_string())),
                     false => Ok(v),
                 });
@@ -5038,7 +5042,7 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
                         }
                         let (r, p) = engine::studio_groups(&specs, &[i]).remove(0);
                         let body = test_body(&project, r, &jest, p, name.clone(), o.timeout, o.wait, (o.sound, o.force));
-                        let alone = studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout).and_then(|v| match v["refused"] == true {
+                        let alone = studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout).and_then(|v| match v["refused"] == true || v["notStarted"] == true {
                             true => Err(StudioErr::NotStarted(v["error"].as_str().unwrap_or("serve didn't start the test Studio").to_string())),
                             false => Ok(v),
                         });

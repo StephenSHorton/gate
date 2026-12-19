@@ -252,6 +252,10 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, copy: &st
         Some(_) if result["timedOut"] == true => {
             Err(format!("the tests didn't finish within {} s (--timeout); run mode in copy {copy} was ended and the copy is still up", timeout.as_secs()))
         }
+        Some(e) if result["notStarted"] == true => {
+            runs.update(id, |r| r.not_started = true);
+            Err(format!("copy {copy} didn't start the run: {e}"))
+        }
         Some(e) => Err(format!("copy {copy} couldn't run Jest: {e}")),
         None => Ok(()),
     }

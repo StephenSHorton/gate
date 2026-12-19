@@ -48,6 +48,10 @@
 -- and calls EndTest. The edit-mode side posts what ExecuteRunModeAsync returned as well; gate
 -- serve takes the first. The args are under `gate` and never set `test = true`, so other test
 -- runner plugins (jest-roblox's) stand down.
+-- Feature "testStart" (no protocol bump): run mode posts /gate/test/started {id, nonce} once it
+-- has its args, and serve ends a run that never says so at once instead of at --timeout. A test
+-- place's run mode that never gets running or its args ends itself with {error, notStarted},
+-- which the edit side posts; so does a failed ExecuteRunModeAsync.
 -- gate test --copy (feature "copyTest", no protocol bump): the same op, carrying copy = <id>,
 -- runs in that agent's own copy. The edit DataModel is only asked to start run mode; the specs,
 -- Jest, the patched RuntimeLib and the jest.config modules come from GET /gate/test/files and go
@@ -353,31 +357,88 @@ local function runGateTest(g: any)
 		local left = if g.startedMs then math.max(g.timeoutSecs - spent, 0) else g.timeoutSecs
 		task.delay(left, finish, { error = "the tests didn't finish in time", timedOut = true })
 	end
-	local ok, result = pcall(runJest, g)
-	finish(if ok then result else { error = tostring(result) })
+	-- Jest on a thread of its own: should Studio end it without an error reaching the pcall (as a
+	-- script timeout of a stretch that never yields might), this one still reports
+	local worker = task.spawn(function()
+		local ok, result = pcall(runJest, g)
+		finish(if ok then result else { error = tostring(result) })
+	end)
+	while not over do
+		if type(worker) ~= "thread" or coroutine.status(worker) == "dead" then
+			finish({ error = "the thread running Jest ended without a result (Studio stopped it: a script timeout?)" })
+		else
+			task.wait(1)
+		end
+	end
+end
+
+-- How long a test place's run mode waits for RunService and its test args, in seconds Studio let
+-- it run: each wait counts at most 0.15 s more than it asked for, so a Studio starved of CPU
+-- (copies get the smallest share) waits longer in real time. It starts when the plugin loads in run mode. gate serve
+-- gives a start 180 s, more while the CPU is busy, and kills that Studio after.
+CopyTest.START = 120
+
+-- Tells gate serve run mode has its args and starts the tests (feature testStart): from then on
+-- only --timeout ends the run. A few tries: a lost post would end a run that is going. An
+-- older serve has no such route (404).
+function CopyTest.started(g: any)
+	local port = tonumber(plugin:GetSetting("GatePort")) or 34880
+	for try = 1, 5 do
+		local ok, res = pcall(HttpService.RequestAsync, HttpService, {
+			Url = "http://localhost:" .. port .. "/gate/test/started",
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = HttpService:JSONEncode({ id = g.id, nonce = g.nonce }),
+		})
+		if ok and (res.Success or res.StatusCode == 404 or res.StatusCode == 409) then
+			return
+		end
+		if try < 5 then
+			task.wait(1)
+		end
+	end
+end
+
+-- A test place's run mode that won't start: ends it with a result saying so, which the edit side
+-- (it has the run's id and nonce) posts to gate serve, so the run ends now, not at --timeout.
+function CopyTest.giveUp(why: string)
+	warn("[Gate] gate test: " .. why)
+	pcall(function()
+		StudioTestService:EndTest({ gateResult = { error = "the test run never started: " .. why, notStarted = true } })
+	end)
 end
 
 -- Waits for run mode and its args, and runs the tests gate serve asked for here, if any.
--- In a test place it gives up after a while (serve kills that Studio). In an agent's copy nobody
--- else ends run mode, so it keeps asking until this DataModel goes away: a run that starts past
--- its --timeout ends at once. Asking costs nothing in a play session of the person's or the
--- agent's: it has no such args.
+-- In a test place it gives up after CopyTest.START and says so. In an agent's copy nobody else
+-- ends run mode, so it keeps asking until this DataModel goes away: a run that starts past its
+-- --timeout ends at once. Asking costs nothing in a play session of the person's or the agent's:
+-- it has no such args.
 function CopyTest.run(copyId: string)
 	local patient = string.match(copyId, "^test%-") == nil
-	local runningBy = os.clock() + 10
-	while not RunService:IsRunning() and (patient or os.clock() < runningBy) do
-		task.wait(0.05)
+	local spent = 0
+	local function wait(s: number)
+		spent += math.min(tonumber(task.wait(s)) or s, s + 0.15)
 	end
-	if not (RunService:IsRunning() and RunService:IsServer()) then
+	while not RunService:IsRunning() and (patient or spent < CopyTest.START) do
+		wait(0.05)
+	end
+	if not RunService:IsRunning() then
+		CopyTest.giveUp(string.format("run mode wasn't running after %d s", CopyTest.START))
+		return
+	end
+	if not RunService:IsServer() then
 		return
 	end
 	local args = gateTestArgs()
-	local deadline = os.clock() + 5
-	while args == nil and (patient or os.clock() < deadline) do
-		task.wait(if os.clock() < deadline then 0.1 else 1)
+	local quick = spent + 5
+	while args == nil and (patient or spent < CopyTest.START) do
+		wait(if spent < quick then 0.1 else 1)
 		args = gateTestArgs()
 	end
-	if args and CopyTest.mine(args, copyId) then
+	if args == nil then
+		CopyTest.giveUp(string.format("run mode had no test args after %d s", CopyTest.START))
+	elseif CopyTest.mine(args, copyId) then
+		CopyTest.started(args)
 		runGateTest(args)
 	end
 end
@@ -390,7 +451,8 @@ if RunService:IsRunning() or not RunService:IsEdit() then
 	-- DataModel, and this loop with it, goes away when the test stops).
 	local copyId = ServerStorage:GetAttribute("GateCopy")
 	if type(copyId) == "string" and string.match(copyId, "^test%-") then
-		CopyTest.run(copyId)
+		-- on its own thread, so the plugin's load ends at once
+		task.spawn(CopyTest.run, copyId)
 	elseif
 		RunService:IsServer()
 		and type(copyId) == "string"
@@ -1259,7 +1321,7 @@ local function begin(): boolean
 	if IS_COPY then
 		body.copy = { id = COPY_ID, sourcePlace = if type(COPY_SOURCE) == "number" then COPY_SOURCE else nil }
 	end
-	body.features = { "test", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared", "worldMirror", "refreshPaths", "copyRead", "studioVersion", "assets", "playGuard", "worldCheck", "stampAfter" }
+	body.features = { "test", "testStart", "world", "worldLand", "regen", "serviceProps", "modelOpen", "terrain", "terrainLand", "copyTest", "terrainMerge", "liveRead", "pullShared", "worldMirror", "refreshPaths", "copyRead", "studioVersion", "assets", "playGuard", "worldCheck", "stampAfter" }
 	-- feature "studioVersion" (no protocol bump): Studio's version(), which serve records per copy
 	-- for gate world status --shared and shows in gate status for a place.
 	pcall(function()
@@ -6180,18 +6242,19 @@ local function takePush(forSession: string, myGeneration: number): (number?, { a
 			local okRun, res = pcall(function()
 				return StudioTestService:ExecuteRunModeAsync({ gate = args })
 			end)
-			local result = nil
+			local result
 			if not okRun then
-				result = { error = "ExecuteRunModeAsync failed: " .. tostring(res) }
+				result = { error = "Studio didn't start run mode (ExecuteRunModeAsync failed: " .. tostring(res) .. ")", notStarted = true }
 			elseif type(res) == "table" and type(res.gateResult) == "table" then
+				-- run mode's own result, or why it never started (CopyTest.giveUp): it has no id or
+				-- nonce to post that itself
 				result = res.gateResult
-			elseif args.copy then
-				-- serve waits for this: the copy is back in edit mode
+			else
+				-- serve waits for this: in a copy, that it is back in edit mode; in a test place, that
+				-- nothing will come (run mode's post, when there was one, went first)
 				result = { error = "run mode ended without a result" }
 			end
-			if result then
-				request("POST", "test/result", { id = args.id, nonce = args.nonce, result = result, via = "edit" })
-			end
+			request("POST", "test/result", { id = args.id, nonce = args.nonce, result = result, via = "edit" })
 		end)
 		return nil, nil
 	end

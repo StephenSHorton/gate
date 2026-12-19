@@ -392,6 +392,10 @@ pub struct Config {
     /// How long a reclaim round waits for a claimed copy's plugin to answer the world check
     /// ([`ReclaimGate::world_check`]); no answer by then keeps the copy running.
     pub reclaim_check_wait: Duration,
+    /// How long a `gate test` Studio has to start the run: its plugin to take the `test` op, then
+    /// (plugin feature `testStart`) its run mode to say it began; waits while the CPU is busy.
+    /// Past it the run ends as not started instead of at `--timeout`.
+    pub test_start: Duration,
 }
 
 /// The timing fields `~/.gate/budget.json` may also set (seconds). `quitWaitSecs` is accepted
@@ -442,6 +446,7 @@ impl Config {
             queue_keep: Duration::from_secs(10),
             queue_poll: Duration::from_secs(15),
             reclaim_check_wait: Duration::from_secs(60),
+            test_start: Duration::from_secs(180),
         }
     }
 
@@ -773,6 +778,8 @@ struct Inner {
     /// Studio MCP's studio ids as `gate touch --hook` learned them: id -> copy id, or "" for a
     /// Studio that isn't a copy. Not kept across serves.
     studio_ids: BTreeMap<String, String>,
+    /// The PC's CPU load the watchdog last read (`Config.cpu_load`), for [`Studios::cpu_busy`].
+    cpu: Option<f64>,
     /// The reclaim round in flight or just ended ([`Studios::reclaim_round`]).
     round: Option<Round>,
 }
@@ -1025,6 +1032,7 @@ impl Studios {
             guard: SettingsGuard::new(cfg.roblox_dir.clone()),
             queue: Default::default(),
             studio_ids: BTreeMap::new(),
+            cpu: None,
             round: None,
         };
         Studios {
@@ -1862,6 +1870,7 @@ impl Studios {
     /// for the sign-in and for signs that it moves, and the PC's CPU load.
     fn watch_boots(&self, inner: &mut Inner) {
         let load = (self.cfg.cpu_load)();
+        inner.cpu = load;
         if !inner.held.values().any(|h| h.state == CopyState::Booting) {
             return;
         }
@@ -2314,6 +2323,12 @@ impl Studios {
         for (id, why) in gone {
             self.stop(inner, &id, Some(&why));
         }
+    }
+
+    /// Whether the PC's CPU was busy ([`crate::boot::BUSY`]) when the watchdog last looked: a
+    /// Studio then starts things slowly, so a start's limit waits (`gate test`'s run start).
+    pub fn cpu_busy(&self) -> bool {
+        self.inner().cpu.is_some_and(|p| p >= crate::boot::BUSY)
     }
 
     /// Whether serve holds a Studio for copy `id`, and whether it is still booting.
