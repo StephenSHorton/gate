@@ -13,7 +13,9 @@
 //!   now as landed.
 //! - Between PCs, lands take turns through the place's lease (`GateLandLease_<repoId>`).
 //! - Lands in one repo take turns under `<git common dir>/gate/land.lock` (a file lock across
-//!   processes), held across checkout, build, push and the ref move. The ref moves by
+//!   processes), held across checkout, build, push and the ref move, whatever place each lands
+//!   into: they share the one `.gate/land` worktree (checkout, `git clean`, build output). A land
+//!   waits for it at most `--wait`, the same budget as the place's lease. The ref moves by
 //!   compare-and-swap too.
 //! - With a remote (`origin`, or the only one), a land that recorded shares `landed_ref` there
 //!   (`share_landed`), never publishing a commit nobody pushed: only when a remote-tracking ref
@@ -312,10 +314,11 @@ impl Repo {
         let _ = std::fs::write(&f, format!("{text}{sep}/.gate/\n"));
     }
 
-    /// Takes the land lock, waiting up to `limit`; `waiting` is called once if it has to wait.
-    pub fn lock(&self, limit: Duration, waiting: &dyn Fn()) -> Result<LandLock, String> {
+    /// Takes the land lock, waiting up to `limit` (the command's `--wait`); `waiting` is called
+    /// once if it has to wait.
+    pub fn lock(&self, limit: Duration, waiting: &dyn Fn()) -> Result<LandLock, LockErr> {
         let dir = self.common.join("gate");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir).map_err(|e| LockErr::Failed(format!("create {}: {e}", dir.display())))?;
         let path = dir.join("land.lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -323,7 +326,7 @@ impl Repo {
             .read(true)
             .write(true)
             .open(&path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
+            .map_err(|e| LockErr::Failed(format!("open {}: {e}", path.display())))?;
         let started = Instant::now();
         let mut said = false;
         loop {
@@ -335,16 +338,40 @@ impl Repo {
                         said = true;
                     }
                     if started.elapsed() > limit {
-                        return Err(format!(
-                            "another gate land in this repo has held {} for {} s; wait for it to finish and land again",
-                            path.display(),
-                            limit.as_secs()
-                        ));
+                        return Err(LockErr::TimedOut(format!(
+                            "gave up after waiting {} s for another gate land in this repo to finish (it holds {}); nothing was changed. Run it again once that land is done, or with a longer --wait <seconds>",
+                            limit.as_secs(),
+                            path.display()
+                        )));
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Err(std::fs::TryLockError::Error(e)) => return Err(format!("lock {}: {e}", path.display())),
+                Err(std::fs::TryLockError::Error(e)) => return Err(LockErr::Failed(format!("lock {}: {e}", path.display()))),
             }
+        }
+    }
+}
+
+/// Why `Repo::lock` didn't take the lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockErr {
+    /// Another land held it past the wait: nothing was done (exit 2, like a held lease).
+    TimedOut(String),
+    /// The lock file couldn't be made or locked (exit 1).
+    Failed(String),
+}
+
+impl LockErr {
+    pub fn code(&self) -> i32 {
+        match self {
+            LockErr::TimedOut(_) => 2,
+            LockErr::Failed(_) => 1,
+        }
+    }
+
+    pub fn text(self) -> String {
+        match self {
+            LockErr::TimedOut(t) | LockErr::Failed(t) => t,
         }
     }
 }
@@ -900,6 +927,27 @@ mod tests {
         for yes in ["bare = true", "bare=yes", "Bare = on", "bare = 1", "bare", "worktree = ../w", "worktree=C:/w"] {
             assert!(config_says_bare_or_worktree(&format!("[core]\n\t{yes}\n")), "{yes}");
         }
+    }
+
+    /// A land waiting on another land in the repo gives up at its own limit (the command's
+    /// `--wait`), exit 2, saying what it waited for and that nothing changed; once the lock is
+    /// free it is taken.
+    #[test]
+    fn the_land_lock_gives_up_at_its_limit_and_says_nothing_changed() {
+        let d = scratch("lockwait");
+        git(&d, &["init", "-q", "-b", "main"]).unwrap();
+        let r = Repo::find(&d).unwrap();
+        let held = r.lock(Duration::from_secs(5), &|| panic!("free lock waited")).unwrap();
+        let said = std::cell::Cell::new(0);
+        let t = Instant::now();
+        let e = r.lock(Duration::from_millis(300), &|| said.set(said.get() + 1)).err().expect("took a held lock");
+        assert!(t.elapsed() < Duration::from_secs(5), "waited past its limit: {:?}", t.elapsed());
+        assert_eq!((said.get(), e.code()), (1, 2));
+        let text = e.text();
+        assert!(text.contains("another gate land in this repo") && text.contains("nothing was changed") && text.contains("--wait"), "{text}");
+        drop(held);
+        assert!(r.lock(Duration::from_millis(300), &|| {}).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// `find` without `git worktree list` for the usual layout, with it for a bare repo's

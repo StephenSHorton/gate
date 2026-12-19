@@ -818,6 +818,34 @@ fn lands_wait_for_each_other() {
     let _ = std::fs::remove_dir_all(log.parent().unwrap());
 }
 
+/// `--wait` governs the repo's land lock too (it once waited a fixed 900 s whatever --wait said):
+/// past it the land gives up, exit 2, and changes nothing.
+#[test]
+fn a_land_waiting_on_the_repo_lock_gives_up_at_its_wait() {
+    let repo = project_repo(json!({}));
+    let r = rig(repo.clone());
+    assert_eq!(gate_json(&r, &repo, &["land", "--init"]).0, 0);
+    let before = landed(&repo);
+    commit(&repo, "out/B.luau", "return 'b'\n");
+    let lease = gate::record::lease_attr(&repo_id(&repo));
+    let jobs = r.jobs.load(Ordering::SeqCst);
+
+    let held = Repo::find(&repo).unwrap().lock(Duration::from_secs(5), &|| {}).unwrap();
+    let t = std::time::Instant::now();
+    let (code, v, err) = gate_json(&r, &repo, &["land", "--wait", "1"]);
+    // the old fixed wait was 900 s (times the test scale): this one ends after its 1 s
+    assert!(t.elapsed() < patience(Duration::from_secs(60)), "waited {:?}", t.elapsed());
+    assert_eq!(code, 2, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("waiting 1 s for another gate land in this repo") && e.contains("nothing was changed"), "{v}");
+    assert!(err.contains("waiting: another gate land in this repo is running (up to 1 s"), "{err}");
+    assert_eq!(r.jobs.load(Ordering::SeqCst), jobs, "nothing queued");
+    assert_eq!(landed(&repo), before, "the landed ref didn't move");
+    assert_eq!(r.world.attr(&lease), None, "no lease taken");
+    assert!(src(&r, "ReplicatedStorage.TS.B").is_none());
+    drop(held);
+}
+
 #[test]
 fn direct_push_into_a_landed_place_warns_but_goes_in() {
     let repo = project_repo(json!({}));
