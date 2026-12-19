@@ -60,7 +60,7 @@ On the consent page, allow access for the place's owner: you, or the group that 
 gate plugin install
 ```
 
-This writes `Gate.lua` into Studio's Plugins folder (`%LOCALAPPDATA%\Roblox\Plugins` on Windows, `~/Documents/Roblox/Plugins` on a Mac; `--path <dir>` writes elsewhere). **Restart Studio** so it loads the plugin. If Studio asks for permission to reach `localhost`, allow it: that is how the plugin talks to gate.
+This writes `Gate.lua` into Studio's Plugins folder (`%LOCALAPPDATA%\Roblox\Plugins` on Windows, `~/Documents/Roblox/Plugins` on a Mac; `--path <dir>` writes elsewhere). A plugin it replaces is kept in `~/.gate/plugin-backup` (the newest 5), and it prints the command that puts it back. **Restart Studio** so it loads the plugin. If Studio asks for permission to reach `localhost`, allow it: that is how the plugin talks to gate.
 
 The plugin is on by default and connects by itself whenever `gate serve` runs. The Gate button on the Plugins tab opens the Gate panel: connection, last push, what was landed and by whom, who else is in the place, the agents' copies and a log. Its switch turns Gate off for that place. Only one Studio per place needs the plugin connected: Team Create brings everyone's edits to it.
 
@@ -296,6 +296,6 @@ Characters Windows refuses, `%` and `~` become `%XX`. Siblings whose names clash
 ## Development
 
 - `cargo clippy --all-targets` stays clean. Check the plugin with `luau-compile plugin/Gate.server.luau`.
-- Run the tests for what you changed (`cargo test --lib <module>::`, `cargo test --test <file> -- <name>`). The full suite runs before a release, alone on the PC: `scripts/test-all.sh` builds once and runs the test files side by side (`-j` files at a time, `-t` threads each).
+- Run the tests for what you changed (`cargo test --lib <module>::`, `cargo test --test <file> -- <name>`). The full suite runs before a release, alone on the PC: `scripts/test-all.sh` builds once and runs the test files side by side (`-j` files at a time, `-t` threads each). Running a test file by itself (`cargo test --test studios`) builds no examples, and the files that start the fake Studio, r-engine or viewer run whatever is in `target/<profile>/examples`: run `cargo build --examples` first, and `cargo build --release --examples` before `cargo test --release --test <file>`.
 - Tests never use real Studio, a real browser or the credential store: they use a fake Studio (`examples/gate-fake-studio.rs`), a mock Roblox and temp folders, and listen on 127.0.0.1 only.
 - Notes for agents working on gate itself are in [CLAUDE.md](CLAUDE.md).

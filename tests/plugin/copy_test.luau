@@ -48,6 +48,8 @@ http._extra.RequestAsync = function(_, req)
 	elseif path == "test/result" then
 		table.insert(RESULTS, http:JSONDecode(req.Body))
 		return { Success = true, StatusCode = 200, Body = '{"ok":true}' }
+	elseif path == "test/started" then
+		return { Success = true, StatusCode = 200, Body = '{"ok":true}' }
 	end
 	error("unexpected request " .. path)
 end
@@ -281,6 +283,114 @@ do
 	check(#FETCHED == 0 and #DELAYED == delayed and SEEN.runtime == "original", "it fetches and changes nothing")
 	jest.Parent.Parent.Parent:Destroy()
 	check(SERIALIZE_TEXT({ RS }) == before, "the place is as it was")
+end
+
+-- 7. A test place's run mode that won't start says so at once, through the edit side (run mode
+-- has no id or nonce before its args); a late start on a starved Studio still runs; run mode that
+-- begins tells serve; a Jest thread Studio ends without a result is still reported.
+do
+	local realWait, realSpawn, realRequest = task.wait, task.spawn, http._extra.RequestAsync
+	local STARTS, startFails = {}, 0
+	http._extra.RequestAsync = function(self, req)
+		if string.match(req.Url, "/gate/test/started$") then
+			table.insert(STARTS, http:JSONDecode(req.Body))
+			if startFails > 0 then
+				startFails -= 1
+				return { Success = false, StatusCode = 503, Body = "busy" }
+			end
+			return { Success = true, StatusCode = 200, Body = '{"ok":true}' }
+		end
+		return realRequest(self, req)
+	end
+	-- the fake clock: real seconds passed; a starved Studio's frames take 5 s each
+	local t, frame, onWait = 0, nil, function() end
+	task.wait = function(s)
+		local dt = frame or s or 0
+		t += dt
+		onWait()
+		return dt
+	end
+	-- run mode as the scenario has it: running from `runningAt`, args from `argsAt` (nil: never)
+	local runningAt, argsAt, throw = 0, 0, nil
+	sts._extra.ExecuteRunModeAsync = function(_, args)
+		if throw then
+			error(throw)
+		end
+		STARTED += 1
+		ARGS, ENDED, PLAYING, t = nil, nil, false, 0
+		onWait = function()
+			PLAYING = runningAt ~= nil and t >= runningAt
+			if argsAt and t >= argsAt then
+				ARGS = args -- {gate = op}, as takePush asked
+			end
+		end
+		onWait()
+		CopyTest.run("test-1")
+		PLAYING, onWait = false, function() end
+		return ENDED
+	end
+	local inc = RS:FindFirstChild("inc")
+	local jest = make("ModuleScript", "src", make("Folder", "jest", make("Folder", "@rbxts", make("Folder", "node_modules", inc))), { Source = "jest" })
+
+	-- starved: running after 300 s and args after 400 s of real time, far past the old 10 s + 5 s
+	local ran = RAN
+	frame, runningAt, argsAt = 5, 300, 400
+	table.clear(STARTS)
+	ask(op(nil))
+	check(RAN == ran + 1 and RESULTS[1].via == "run" and RESULTS[1].result.numPassed == 3, "a slow start on a starved Studio still runs " .. tostring(RESULTS[1] and RESULTS[1].result.error))
+	check(#STARTS == 1 and STARTS[1].id == "run-1" and STARTS[1].nonce == "n", "run mode tells serve it began, before the result")
+
+	-- serve too busy to answer the first posts: run mode keeps telling it (a lost post would end
+	-- a run that is going at serve's start limit), far past the old 5 tries, and Jest still runs
+	ran = RAN
+	frame, runningAt, argsAt, startFails = nil, 0, 0, 12
+	table.clear(STARTS)
+	ask(op(nil))
+	check(RAN == ran + 1 and RESULTS[1].via == "run" and RESULTS[1].result.numPassed == 3, "Jest runs while the started post is retried")
+	check(#STARTS == 13 and startFails == 0, "the started post is retried until serve answers: " .. #STARTS)
+
+	-- never running: gives up after CopyTest.START counted seconds, and the edit side says so
+	frame, runningAt, argsAt = nil, nil, nil
+	table.clear(STARTS)
+	ask(op(nil))
+	check(RAN == ran + 1 and #STARTS == 0, "no run, no started")
+	check(t >= CopyTest.START and t < CopyTest.START + 5, "it waits CopyTest.START seconds " .. t)
+	check(#RESULTS == 1 and RESULTS[1].via == "edit" and RESULTS[1].nonce == "n" and RESULTS[1].result.notStarted == true, "the edit side posts notStarted")
+	check(string.find(RESULTS[1].result.error, "never started: run mode wasn't running", 1, true) ~= nil, RESULTS[1].result.error)
+
+	-- running, but no args: the same
+	runningAt, argsAt = 0, nil
+	ask(op(nil))
+	check(#RESULTS == 1 and RESULTS[1].result.notStarted == true and string.find(RESULTS[1].result.error, "no test args", 1, true) ~= nil, "no args: notStarted " .. tostring(RESULTS[1] and RESULTS[1].result.error))
+
+	-- ExecuteRunModeAsync fails: notStarted
+	throw = "busy"
+	ask(op(nil))
+	throw = nil
+	check(#RESULTS == 1 and RESULTS[1].via == "edit" and RESULTS[1].result.notStarted == true and string.find(RESULTS[1].result.error, "busy", 1, true) ~= nil, "a failed ExecuteRunModeAsync is notStarted")
+
+	-- Studio ends the Jest thread without a result reaching the pcall: run mode still reports
+	runningAt, argsAt = 0, 0
+	local n = 0
+	task.spawn = function(f, ...)
+		if f == CopyTest.started then -- the started post runs beside Jest: not counted
+			return realSpawn(f, ...)
+		end
+		n += 1
+		if n == 2 then -- runGateTest's: ended before it finished
+			local co = coroutine.create(function() end)
+			coroutine.resume(co)
+			return co
+		end
+		return realSpawn(f, ...)
+	end
+	ask(op(nil))
+	task.spawn = realSpawn
+	check(RAN == ran + 1 and #RESULTS == 2 and RESULTS[1].via == "run" and string.find(RESULTS[1].result.error, "ended without a result", 1, true) ~= nil and RESULTS[1].result.notStarted == nil, "a killed Jest thread is reported, as a failure to run " .. tostring(RESULTS[1] and RESULTS[1].result.error))
+	check(ENDED ~= nil, "and run mode is ended")
+
+	jest.Parent.Parent.Parent:Destroy()
+	task.wait, http._extra.RequestAsync = realWait, realRequest
 end
 
 if FAILS > 0 then

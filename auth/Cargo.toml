@@ -1,6 +1,6 @@
 [package]
 name = "gate-auth"
-version = "1.10.0"
+version = "1.10.1"
 edition = "2021"
 description = "gate's stored Roblox sign-in: read, renewed and kept the same way by gate and gate-view"
 license = "MIT"

@@ -33,6 +33,7 @@
 //!
 //! gate never writes an rbxm from Rust: the bytes in git are the bytes Studio serialized.
 
+pub mod accessory;
 pub mod assets;
 pub mod built;
 pub mod cli;

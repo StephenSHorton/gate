@@ -276,7 +276,7 @@ fn plugin_world_check_reads_against_a_baseline_and_stamps_pulls_after_the_write(
 fn plugin_calls_serve_by_name_never_by_ip() {
     let plugin = include_str!("../plugin/Gate.server.luau");
     assert!(!plugin.contains("http://127.") && !plugin.contains("http://[::1]"), "a request to a raw IP address");
-    assert_eq!(plugin.matches("\"http://localhost:\"").count(), 4, "BASE, the activity report, the test files and the test result");
+    assert_eq!(plugin.matches("\"http://localhost:\"").count(), 5, "BASE, the activity report, the test files, the test result and the test started post");
 }
 
 /// A copy that can't reach serve says why, though it never connected: the boot timeout quotes

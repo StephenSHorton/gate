@@ -44,6 +44,7 @@
 //!   result reaches the stamp, which `~written` was taken before.
 //! - **Derived subtrees** (`GeneratedFolder` under `ProceduralModel`) never count.
 
+use super::accessory::{attached, same_but_attached};
 use super::cli::{apply_job, fetch_blob, freeze_words, op_words, result_for, results, run_job, Applied, JobError, Work, WARN_BYTES, WARN_INSTANCES};
 use super::diff::{change_keys, changes};
 use super::files::{parse_joints, parse_refs, parse_units, Joint, OutRef, UnitDecl};
@@ -1528,14 +1529,19 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                 v["fp"] = json!(fp);
                 let (_, ot) = &plan.ours[id];
                 // read back after the settle wait: the same unit, so what it holds from now on
-                let settled = a.after.as_deref().and_then(|b| Tree::read(b).ok()).filter(|at| at.same_content_settled(&nt)).map(|at| at.content_fp());
+                // (Studio attaching an accessory by itself included)
+                let settled = a.after.as_deref().and_then(|b| Tree::read(b).ok()).filter(|at| same_but_attached(&nt, at)).map(|at| at.content_fp());
                 if let Decision::Merge(mg) = d {
                     v["applied"] = json!(a.applied);
                     out.warnings.extend(rewarn.remove(id));
                     // read back after the settle wait: a value gate wrote that reads otherwise
                     // lost to someone else's write
+                    // (lost, but to Studio attaching an accessory, is no one's write)
                     let mut lost = match a.after.as_deref().map(Tree::read) {
-                        Some(Ok(at)) => read_back(&ot.pruned(), &at.pruned(), &mg.m.written),
+                        Some(Ok(at)) => {
+                            let studio = attached(&nt, &at);
+                            read_back(&ot.pruned(), &at.pruned(), &mg.m.written).into_iter().filter(|(g, k, ..)| !studio.forgives(g, k)).collect()
+                        }
                         _ => vec![],
                     };
                     // references a person re-pointed between the plan's read and the write (the
@@ -1562,9 +1568,10 @@ pub fn write_world(c: &LandCtx, mut plan: Plan, units: &[LandUnit], stamps: &Sta
                     v["drift"] = json!(drift);
                 }
                 // settled differently outside derived subtrees: someone edited it meanwhile (an
-                // assembly CFrame Studio settled a hair away, as a restored joint does, is no edit)
+                // assembly CFrame Studio settled a hair away, as a restored joint does, is no edit,
+                // nor is Studio attaching an accessory to the model's Humanoid)
                 if let Some(Ok(at)) = a.after.as_deref().filter(|_| a.now.is_some()).map(Tree::read) {
-                    if !at.same_content_settled(&nt) {
+                    if !same_but_attached(&nt, &at) {
                         let mut during = texts(&changes(&nt.pruned(), &at.pruned()));
                         if during.is_empty() {
                             during.push("a property gate can't decode changed (compared by its bytes)".into());

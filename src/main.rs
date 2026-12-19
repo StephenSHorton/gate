@@ -21,7 +21,8 @@ Exit codes:
      outside included, not in the shared place, over the freeze budget, holding meshes or images that aren't uploaded, inside or above a
      unit, project code) or not exact; place download
      or copy new denied for this sign-in or key (401/403/409); land refused (main moved since
-     the last land, the place's record names a commit this clone lacks, another land holds
+     the last land, the place's record names a commit this clone lacks, another land in this
+     repo still running past --wait, another land holds
      the lease, or the place was never landed: gate land --init), a world unit clash or a
      terrain box or slot refused (nothing written unless --partial), or after the code and
      units landed a unit or terrain box or slot refused, not applied or contended, or a shared
@@ -35,14 +36,15 @@ const TEST_EXIT_CODES: &str = "\
 Exit codes:
   0  every test passed
   1  the tests couldn't run: no gate serve, a bad project (no specs, no Jest, RuntimeLib
-     changed), no Studio slot or RAM, Studio didn't start, the push failed, the run timed out,
-     or no test ran
+     changed), no Studio slot or RAM, Studio didn't start, the push failed, the test Studio
+     didn't start the run (`notStarted`, ends at once), the run timed out, or no test ran
   2  a test failed, or a spec file failed to load
 
 With --tier engine|auto (r-engine, no Studio, no serve needed):
   0  every counted test passed (routed files not run leave `complete: false`)
   1  r-engine missing or too old, a bad project or studioOnly glob, the r-engine process failed,
-     --then-studio couldn't run the routed files, or no test was counted (every file routed
+     --then-studio couldn't run the routed files (under --tier auto a refused or not started
+     Studio run leaves them not run instead), or no test was counted (every file routed
      and none run in Studio, or -t matched nothing)
   2  a counted test failed, or a counted spec file failed to load (engine or Studio: `tier`).
      A file r-engine failed, crashed or hung on is always routed and Studio's verdict decides;
@@ -186,7 +188,8 @@ enum Cmd {
         /// First land of a place: treat what it holds now as landed, then land main.
         #[arg(long)]
         init: bool,
-        /// Seconds to wait while another land (from any PC) holds the place's land lease.
+        /// Seconds to wait, in all, for other lands: one in this repo (into any place) and one
+        /// from any PC holding the place's land lease. Past it nothing is changed (exit 2).
         #[arg(long, default_value_t = 900)]
         wait: u64,
         /// Build and push even when the place's record says main's tip is already landed
@@ -253,7 +256,8 @@ enum Cmd {
         /// The test project (default test.project.json, else default.project.json).
         #[arg(long)]
         project: Option<PathBuf>,
-        /// Seconds the tests may run (after the place is built).
+        /// Seconds the tests may run (after the place is built). A test Studio that doesn't start
+        /// the run ends it sooner (exit 1, notStarted).
         #[arg(long, default_value_t = 300)]
         timeout: u64,
         /// When there isn't RAM for another hidden Studio, wait (up to 10 minutes) instead of
@@ -521,8 +525,8 @@ Exit codes:
      (drift), or a merge with clashes no side was named for, no merge in progress or the unit
      not in conflict, or gate world adopt <unit>|terrain:<range> --shared with nothing to adopt
      or refused (a range half declared, a branch without the last land, a slot clash), or
-     gate world pull --from shared refused (uncommitted world files, a land holding the lease
-     past --wait, a unit no land stamped, a GateId held twice live), or a pull or adopt of a
+     gate world pull --from shared refused (uncommitted world files, another land in this repo
+     or one holding the lease past --wait, a unit no land stamped, a GateId held twice live), or a pull or adopt of a
      unit holding meshes or images made in that Studio and not uploaded, or gate world assets with a
      failed upload or swap, or no creator it can tell, or gate world stale with a built unit
      stale or never built, or gate world stamp refused (uncommitted files it reads, a unit
@@ -582,7 +586,8 @@ enum WorldCmd {
         /// With --from shared: the place to pull from (default: the project's one servePlaceId).
         #[arg(long)]
         place: Option<u64>,
-        /// With --from shared: seconds to wait while a land (from any PC) holds the land lease.
+        /// With --from shared: seconds to wait, in all, for other lands: one in this repo and one
+        /// (from any PC) holding the land lease.
         #[arg(long, default_value_t = 900)]
         wait: u64,
         #[command(flatten)]
@@ -625,7 +630,8 @@ enum WorldCmd {
         /// The place to adopt from (default: the project's one servePlaceId).
         #[arg(long)]
         place: Option<u64>,
-        /// Seconds to wait while a land (from any PC) holds the place's land lease.
+        /// Seconds to wait, in all, for other lands: one in this repo and one (from any PC)
+        /// holding the place's land lease.
         #[arg(long, default_value_t = 900)]
         wait: u64,
         #[command(flatten)]
@@ -986,6 +992,9 @@ enum PlaceCmd {
 #[derive(Subcommand)]
 enum PluginCmd {
     /// Write the Gate plugin into Studio's local Plugins folder; Studio loads it on next start.
+    ///
+    /// A plugin it replaces is kept first in ~/.gate/plugin-backup/Gate-<UTC time>.lua (the
+    /// newest 5), and it prints the command that puts it back.
     Install {
         /// Plugins folder to write to instead of Studio's.
         #[arg(long)]
@@ -1365,17 +1374,26 @@ fn main() {
         Cmd::Upload { cmd: None, files, project, dir, asset_type, group, user, json } => upload(files, project, dir, asset_type, group, user, json),
         Cmd::Plugin { cmd: PluginCmd::Install { path } } => {
             let dir = path.map(Ok).unwrap_or_else(gate::plugins_dir).unwrap_or_else(|e| fail(e));
-            let (file, what) = gate::install_plugin(&dir).unwrap_or_else(|e| fail(e));
-            match what {
-                gate::Installed::AlreadyCurrent => println!("{} is already this version of the Gate plugin", file.display()),
+            let backups = gate::auth::gate_dir().map(|h| h.join(gate::PLUGIN_BACKUP_DIR));
+            let i = gate::install_plugin(&dir, backups.as_deref(), gate::auth::now()).unwrap_or_else(|e| fail(e));
+            match i.what {
+                gate::Installed::AlreadyCurrent => println!("{} is already this version of the Gate plugin", i.file.display()),
                 gate::Installed::New => println!(
                     "installed the Gate plugin at {}. Studio loads it on its next start (restart Studio if it's open); it then connects to gate serve by itself",
-                    file.display()
+                    i.file.display()
                 ),
                 gate::Installed::Updated => println!(
                     "updated the Gate plugin at {}. Studio loads it on its next start (restart Studio if it's open)",
-                    file.display()
+                    i.file.display()
                 ),
+            }
+            if let Some(b) = &i.backup {
+                println!(
+                    "kept the old plugin at {} (gate keeps the newest {} there). To put it back: {}, then restart Studio",
+                    b.display(),
+                    gate::PLUGIN_BACKUPS_KEPT,
+                    gate::plugin_restore_command(b, &i.file)
+                );
             }
         }
     }
@@ -1508,8 +1526,8 @@ struct SharedAdopt {
 }
 
 impl SharedAdopt {
-    /// Takes the repo's land lock and the place's land lease (waiting up to `wait` for another
-    /// land's) and reads the record; ends the command when there is none to stamp in. `verb`
+    /// Takes the repo's land lock and the place's land lease (waiting up to `wait` in all for
+    /// other lands) and reads the record; ends the command when there is none to stamp in. `verb`
     /// names the command in refusals ("adopt", "pull").
     fn start(ctx: &gate::world::cli::Ctx, place: Option<u64>, wait: Duration, jm: bool, verb: &str) -> SharedAdopt {
         use gate::record;
@@ -1517,7 +1535,9 @@ impl SharedAdopt {
         let project = gate::server::canonical(&ctx.project).unwrap_or_else(|e| finish_err(jm, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", ctx.project.display())));
         let repo = gate::land::Repo::find(project.parent().unwrap_or(Path::new("."))).unwrap_or_else(|e| finish_err(jm, 1, e));
         let rel = gate::land::project_rel(&repo.here, &project).unwrap_or_else(|e| finish_err(jm, 1, e));
-        let _lock = repo.lock(gate::patience(LAND_WAIT), &|| eprintln!("waiting: a gate land in this repo is running")).unwrap_or_else(|e| finish_err(jm, 1, e));
+        let _lock = repo
+            .lock(wait, &|| eprintln!("waiting: another gate land in this repo is running (up to {} s, --wait)", wait.as_secs()))
+            .unwrap_or_else(|e| finish_err(jm, e.code(), e.text()));
         let tip = gate::land::git(&repo.here, &["rev-parse", "HEAD"]).map(|t| t.trim().to_string()).unwrap_or_else(|e| finish_err(jm, 1, e));
         let place = match place {
             Some(p) => p,
@@ -2350,8 +2370,6 @@ struct LandArgs {
     port: u16,
 }
 
-/// How long a land waits for another land in the same repo.
-const LAND_WAIT: Duration = Duration::from_secs(900);
 /// The lease a land renews right before its push: it covers the push's wait for Studio.
 const PUSH_LEASE_SECS: f64 = 900.0;
 
@@ -2640,9 +2658,10 @@ fn land(a: &LandArgs) {
             finish_err(jm, 1, format!("--min-gate {m} is newer than this gate, so it would lock this gate out too: {why}"));
         }
     }
+    // a.wait is one budget: the lease's wait below counts from `started` too
     let _lock = repo
-        .lock(gate::patience(LAND_WAIT), &|| eprintln!("waiting: another gate land in this repo is running"))
-        .unwrap_or_else(|e| finish_err(jm, 1, e));
+        .lock(a.wait, &|| eprintln!("waiting: another gate land in this repo is running (up to {} s, --wait)", a.wait.as_secs()))
+        .unwrap_or_else(|e| finish_err(jm, e.code(), e.text()));
     let main = repo.tip(&a.branch).unwrap_or_else(|e| finish_err(jm, 1, e));
     let place = match a.place {
         Some(p) => p,
@@ -4662,7 +4681,8 @@ fn test_body(project: &Path, roots: Vec<String>, jest: &str, patterns: Vec<Strin
 
 /// Why a Studio test run gave no results.
 enum StudioErr {
-    /// Serve didn't start it: down, refused (memory, busy, another project) or too old.
+    /// Serve didn't start it: down, refused (memory, busy, another project) or too old; or its
+    /// test Studio never started the run (`notStarted`).
     NotStarted(String),
     /// It started and then failed, or serve stopped answering.
     Failed(String),
@@ -4989,8 +5009,9 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
                 }
                 let body = test_body(&project, roots.clone(), &jest, patterns, name.clone(), o.timeout, o.wait, (o.sound, o.force));
                 // serve answers the POST before it judges the start: a refusal (no slot, no memory,
-                // others in line) comes back as a done run marked `refused`
-                let started = studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout).and_then(|v| match v["refused"] == true {
+                // others in line) comes back as a done run marked `refused`, a test Studio that
+                // never started the run as one marked `notStarted`
+                let started = studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout).and_then(|v| match v["refused"] == true || v["notStarted"] == true {
                     true => Err(StudioErr::NotStarted(v["error"].as_str().unwrap_or("serve didn't start the test Studio").to_string())),
                     false => Ok(v),
                 });
@@ -5033,7 +5054,7 @@ fn run_engine_tests(paths: &[String], name: Option<String>, project: Option<Path
                         }
                         let (r, p) = engine::studio_groups(&specs, &[i]).remove(0);
                         let body = test_body(&project, r, &jest, p, name.clone(), o.timeout, o.wait, (o.sound, o.force));
-                        let alone = studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout).and_then(|v| match v["refused"] == true {
+                        let alone = studio_run(port, body, copy.as_deref(), &project, json_mode, Instant::now(), o.timeout).and_then(|v| match v["refused"] == true || v["notStarted"] == true {
                             true => Err(StudioErr::NotStarted(v["error"].as_str().unwrap_or("serve didn't start the test Studio").to_string())),
                             false => Ok(v),
                         });

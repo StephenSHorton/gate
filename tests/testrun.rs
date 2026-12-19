@@ -129,6 +129,11 @@ enum Answer {
     Result(Value),
     /// Never answers (a hung run).
     Silent,
+    /// What a test place's edit side posts when run mode never started.
+    NotStarted,
+    /// Run mode says it began, then the edit side posts a failed ExecuteRunModeAsync, which it
+    /// marks notStarted.
+    BeganThenFailed,
 }
 
 /// What the fake plugin saw.
@@ -181,12 +186,27 @@ fn plugin(r: &Running, features: Value, answer: Answer) -> (Arc<Mutex<Seen>>, Ar
             let out = get(&base, &format!("/gate/outbox?session={session}"));
             if let Some(op) = out.get("test").filter(|t| t.is_object()) {
                 s.lock().unwrap().test_op = Some(op.clone());
-                if let Answer::Result(res) = &answer {
-                    let (code, v) = post(&base, "/gate/test/result", json!({"id": op["id"], "nonce": op["nonce"], "result": res, "via": "run"}));
-                    assert_eq!(code, 200, "{v}");
-                    // the edit-mode side's copy of the same result is taken as a duplicate
-                    let (_, v) = post(&base, "/gate/test/result", json!({"id": op["id"], "nonce": op["nonce"], "result": res, "via": "edit"}));
-                    assert!(v["duplicate"] == true || v["error"].is_string(), "{v}");
+                match &answer {
+                    Answer::Result(res) => {
+                        let (code, v) = post(&base, "/gate/test/result", json!({"id": op["id"], "nonce": op["nonce"], "result": res, "via": "run"}));
+                        assert_eq!(code, 200, "{v}");
+                        // the edit-mode side's copy of the same result is taken as a duplicate
+                        let (_, v) = post(&base, "/gate/test/result", json!({"id": op["id"], "nonce": op["nonce"], "result": res, "via": "edit"}));
+                        assert!(v["duplicate"] == true || v["error"].is_string(), "{v}");
+                    }
+                    Answer::NotStarted => {
+                        let res = json!({"error": "the test run never started: run mode had no test args after 120 s", "notStarted": true});
+                        let (code, v) = post(&base, "/gate/test/result", json!({"id": op["id"], "nonce": op["nonce"], "result": res, "via": "edit"}));
+                        assert_eq!(code, 200, "{v}");
+                    }
+                    Answer::BeganThenFailed => {
+                        let (code, v) = post(&base, "/gate/test/started", json!({"id": op["id"], "nonce": op["nonce"]}));
+                        assert_eq!(code, 200, "{v}");
+                        let res = json!({"error": "ExecuteRunModeAsync failed: Studio closed run mode", "notStarted": true});
+                        let (code, v) = post(&base, "/gate/test/result", json!({"id": op["id"], "nonce": op["nonce"], "result": res, "via": "edit"}));
+                        assert_eq!(code, 200, "{v}");
+                    }
+                    Answer::Silent => {}
                 }
                 continue;
             }
@@ -434,6 +454,123 @@ fn then_studio_runs_roots_sharing_a_jest_path_apart_and_records_one_tested() {
     assert_eq!(v["studio"]["runs"].as_array().unwrap().len(), 2, "{v}");
     // recorded once, from both runs together (engine::combined)
     assert_eq!((v["tested"]["partial"].as_bool(), v["tested"]["copies"].is_array()), (Some(true), true), "{v}");
+}
+
+/// A test Studio that doesn't start the run ends it at once, exit 1 and `notStarted`, never at
+/// --timeout: run mode that says it never started (through the edit side), and a plugin that
+/// says it reports its start (`testStart`) but never does, past serve's start limit. Under
+/// `--tier auto` such a Studio run leaves the routed files not run: the engine results stand.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn a_test_studio_that_never_starts_the_run_ends_it_at_once() {
+    let home = temp_home("notstarted");
+    let proj = project(&home, RUNTIME);
+    let r = start(&home, |c| c.test_start = Duration::from_secs(1));
+    let long = Duration::from_secs(60).mul_f64(scale());
+
+    // run mode gave up and the edit side said so
+    let (_, stop, h) = plugin(&r, json!(["test", "testStart"]), Answer::NotStarted);
+    let t = Instant::now();
+    let (code, v) = cli(r.port, &proj, &home, &["--timeout", "3000"]);
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!(code, 1, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("the test Studio didn't start the run") && e.contains("no test args"), "{e}");
+    assert_eq!((v["notStarted"].as_bool(), v["numFailed"].as_u64().unwrap_or(0)), (Some(true), 0), "{v}");
+    assert!(t.elapsed() < long, "{:?}", t.elapsed());
+    assert_cleaned(&r, v["id"].as_str().unwrap());
+    wait_until_fakes_gone(&r, v["id"].as_str().unwrap());
+
+    // the plugin took the op and run mode never said it began: serve's start limit ends it
+    let (seen, stop, h) = plugin(&r, json!(["test", "testStart"]), Answer::Silent);
+    let t = Instant::now();
+    let (code, v) = cli(r.port, &proj, &home, &["--timeout", "3000"]);
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert!(seen.lock().unwrap().test_op.is_some(), "the plugin took the op");
+    assert_eq!((code, v["notStarted"].as_bool()), (1, Some(true)), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("run mode didn't begin in"), "{v}");
+    assert!(t.elapsed() < long, "{:?}", t.elapsed());
+    assert_cleaned(&r, v["id"].as_str().unwrap());
+    wait_until_fakes_gone(&r, v["id"].as_str().unwrap());
+
+    // run mode said it began: a later failure is Jest's, even one the edit side marks notStarted
+    let (_, stop, h) = plugin(&r, json!(["test", "testStart"]), Answer::BeganThenFailed);
+    let (code, v) = cli(r.port, &proj, &home, &["--timeout", "3000"]);
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!(code, 1, "{v}");
+    assert_ne!(v["notStarted"].as_bool(), Some(true), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("couldn't run Jest: ExecuteRunModeAsync failed"), "{v}");
+    assert_cleaned(&r, v["id"].as_str().unwrap());
+    wait_until_fakes_gone(&r, v["id"].as_str().unwrap());
+
+    // run mode's own error result arrives before its started post (they run side by side): run
+    // mode had its args, so it began, and the error is Jest's
+    let (_, stop, h) = plugin(&r, json!(["test", "testStart"]), Answer::Result(json!({"error": "Jest blew up"})));
+    let (code, v) = cli(r.port, &proj, &home, &["--timeout", "3000"]);
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!(code, 1, "{v}");
+    assert_ne!(v["notStarted"].as_bool(), Some(true), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("couldn't run Jest: Jest blew up"), "{v}");
+    assert_cleaned(&r, v["id"].as_str().unwrap());
+    wait_until_fakes_gone(&r, v["id"].as_str().unwrap());
+
+    // --tier auto: the routed file isn't run, not failed; the engine's results stand (exit 0)
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&proj).output().unwrap().status.success(), "git {args:?}");
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@localhost"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "one"]);
+    let fake_engine = fake_studio().parent().unwrap().join(format!("gate-fake-rengine{}", std::env::consts::EXE_SUFFIX));
+    assert!(fake_engine.is_file(), "cargo build --example gate-fake-rengine");
+    let plan = home.join("plan.json");
+    std::fs::write(&plan, json!({"TS/data.spec": {"kind": "blocked"}}).to_string()).unwrap();
+    let (_, stop, h) = plugin(&r, json!(["test", "testStart"]), Answer::NotStarted);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_gate"))
+        .env("GATE_TIME_SCALE", scale().to_string())
+        .args(["test", "--tier", "auto", "--json", "--port", &r.port.to_string()])
+        .current_dir(&proj)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env("GATE_RENGINE", &fake_engine)
+        .env("GATE_FAKE_RENGINE_PLAN", &plan)
+        .output()
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    let data = v["files"].as_array().unwrap().iter().find(|f| f["file"] == "TS/data.spec").unwrap();
+    assert_eq!((data["tier"].as_str(), data["studio"].as_str()), (Some("none"), Some("notRun")), "{v}");
+    assert_eq!((v["studio"]["ran"].as_bool(), v["numFailed"].as_u64(), v["complete"].as_bool()), (Some(false), Some(0), Some(false)), "{v}");
+    assert!(v["studio"]["reason"].as_str().unwrap().contains("didn't start the run"), "{v}");
+}
+
+/// While the CPU is busy serve waits on a start, but only up to three times its limit.
+#[test]
+#[cfg(any(windows, target_os = "macos"))] // starts hidden Studios
+fn a_busy_cpu_stretches_the_start_limit_only_so_far() {
+    let home = temp_home("startbusy");
+    let proj = project(&home, RUNTIME);
+    let r = start(&home, |c| {
+        c.test_start = Duration::from_secs(1);
+        c.cpu_load = Arc::new(|| Some(100.0));
+    });
+    let limit = gate::patience(Duration::from_secs(1));
+    let (_, stop, h) = plugin(&r, json!(["test", "testStart"]), Answer::Silent);
+    let t = Instant::now();
+    let (code, v) = cli(r.port, &proj, &home, &["--timeout", "3000"]);
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!((code, v["notStarted"].as_bool()), (1, Some(true)), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("run mode didn't begin in"), "{v}");
+    assert!(t.elapsed() > limit * 3 && t.elapsed() < Duration::from_secs(60).mul_f64(scale()), "{:?}", t.elapsed());
+    assert_cleaned(&r, v["id"].as_str().unwrap());
+    wait_until_fakes_gone(&r, v["id"].as_str().unwrap());
 }
 
 fn wait_until_fakes_gone(r: &Running, id: &str) {
