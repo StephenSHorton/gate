@@ -21,7 +21,8 @@ Exit codes:
      outside included, not in the shared place, over the freeze budget, holding meshes or images that aren't uploaded, inside or above a
      unit, project code) or not exact; place download
      or copy new denied for this sign-in or key (401/403/409); land refused (main moved since
-     the last land, the place's record names a commit this clone lacks, another land holds
+     the last land, the place's record names a commit this clone lacks, another land in this
+     repo still running past --wait, another land holds
      the lease, or the place was never landed: gate land --init), a world unit clash or a
      terrain box or slot refused (nothing written unless --partial), or after the code and
      units landed a unit or terrain box or slot refused, not applied or contended, or a shared
@@ -522,8 +523,8 @@ Exit codes:
      (drift), or a merge with clashes no side was named for, no merge in progress or the unit
      not in conflict, or gate world adopt <unit>|terrain:<range> --shared with nothing to adopt
      or refused (a range half declared, a branch without the last land, a slot clash), or
-     gate world pull --from shared refused (uncommitted world files, a land holding the lease
-     past --wait, a unit no land stamped, a GateId held twice live), or a pull or adopt of a
+     gate world pull --from shared refused (uncommitted world files, another land in this repo
+     or one holding the lease past --wait, a unit no land stamped, a GateId held twice live), or a pull or adopt of a
      unit holding meshes or images made in that Studio and not uploaded, or gate world assets with a
      failed upload or swap, or no creator it can tell, or gate world stale with a built unit
      stale or never built, or gate world stamp refused (uncommitted files it reads, a unit
