@@ -698,6 +698,13 @@ pub struct Moved {
     pub restore: String,
 }
 
+/// The Gate plugin `--fix` replaced: where it is kept, and the command that puts it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PluginBackup {
+    pub file: PathBuf,
+    pub restore: String,
+}
+
 /// What `gate doctor --fix` did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -713,6 +720,9 @@ pub struct Fixed {
     /// The Gate plugin written: `new` or `updated` (it was stale); null when it already was this
     /// gate's, or was a newer gate's (left alone, with an entry in `errors`).
     pub plugin: Option<&'static str>,
+    /// The stale plugin it replaced, kept in `~/.gate/plugin-backup` (as `gate plugin install`
+    /// keeps it); null when nothing was replaced.
+    pub plugin_backup: Option<PluginBackup>,
     /// Steps that didn't work, each saying what to do; any makes `gate doctor` exit 1.
     pub errors: Vec<String>,
 }
@@ -749,10 +759,15 @@ pub fn fix(plugins: &Result<PathBuf, String>, home: &Path, now: u64) -> Fixed {
             newer_plugin_fix()
         )),
         // missing, stale, or unreadable (the write then says why it can't)
-        Ok(PluginState::Missing | PluginState::Stale) | Err(_) => match crate::install_plugin(dir) {
-            Ok((_, crate::Installed::New)) => out.plugin = Some("new"),
-            Ok((_, crate::Installed::Updated)) => out.plugin = Some("updated"),
-            Ok((_, crate::Installed::AlreadyCurrent)) => {}
+        Ok(PluginState::Missing | PluginState::Stale) | Err(_) => match crate::install_plugin(dir, Some(&home.join(crate::PLUGIN_BACKUP_DIR)), now) {
+            Ok(i) => {
+                out.plugin = match i.what {
+                    crate::Installed::New => Some("new"),
+                    crate::Installed::Updated => Some("updated"),
+                    crate::Installed::AlreadyCurrent => None,
+                };
+                out.plugin_backup = i.backup.map(|b| PluginBackup { restore: crate::plugin_restore_command(&b, &i.file), file: b });
+            }
             Err(e) => out.errors.push(format!("couldn't write the Gate plugin ({e}): close Studio and run gate plugin install")),
         },
     }
@@ -880,6 +895,9 @@ pub fn fixed_text(f: &Fixed) -> String {
         Some("new") => out += "installed the Gate plugin; restart any open Studio\n",
         Some(_) => out += "updated the stale Gate plugin to this gate's; restart any open Studio\n",
         None => {}
+    }
+    if let Some(b) = &f.plugin_backup {
+        out += &format!("  kept the old plugin at {}\n  put it back: {}\n", b.file.display(), b.restore);
     }
     if let (Some(b), Some(dir)) = (&f.recovery_backup, f.recovery.first().and_then(|m| m.from.parent())) {
         out += &format!(
@@ -1446,10 +1464,15 @@ mod tests {
         assert_eq!(std::fs::read(earlier.join("RojoManagedPlugin.rbxm")).unwrap(), b"old rojo");
         assert_eq!(std::fs::read(second.join("RojoManagedPlugin.rbxm")).unwrap(), b"new rojo");
         assert!(fixed_text(&fixed).contains("updated the stale Gate plugin"));
+        // the stale plugin it replaced is kept, as gate plugin install keeps it, with the way back
+        let kept = fixed.plugin_backup.clone().unwrap();
+        assert_eq!(kept.file.parent(), Some(home.join(crate::PLUGIN_BACKUP_DIR).as_path()));
+        assert_eq!(std::fs::read(&kept.file).unwrap(), b"-- an older gate");
+        assert!(fixed_text(&fixed).contains(&format!("put it back: {}", kept.restore)), "{}", fixed_text(&fixed));
         // a missing plugin is written; nothing in the way makes no backup folder
         std::fs::remove_file(dir.join(crate::PLUGIN_FILE)).unwrap();
         let fixed = fix(&Ok(dir.clone()), &home, NOW + 5);
-        assert_eq!((fixed.plugin, fixed.backup.clone(), fixed.moved.len()), (Some("new"), None, 0), "{fixed:?}");
+        assert_eq!((fixed.plugin, fixed.backup.clone(), fixed.moved.len(), fixed.plugin_backup.clone()), (Some("new"), None, 0, None), "{fixed:?}");
         assert_eq!(listing(&home.join(MOVED_DIR)).len(), 2);
         // no Plugins folder known: says so, changes nothing, exits 1
         let fixed = fix(&Err("LOCALAPPDATA isn't set".into()), &home, NOW + 9);

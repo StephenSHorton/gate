@@ -1038,6 +1038,13 @@ fn plugin_install_writes_the_embedded_plugin() {
     std::fs::write(dir.join("Gate.lua"), "old").unwrap();
     let (_, out, _) = gate_cli(&["plugin", "install", "--path", &d]);
     assert!(out.contains("updated"), "{out}");
+    // the replaced plugin is kept in gate_cli's own home, never the real ~/.gate, with the way back
+    let backups = std::env::temp_dir().join(format!("gate-mirror-home-{}", std::process::id())).join(".gate").join(gate::PLUGIN_BACKUP_DIR);
+    let kept: Vec<_> = std::fs::read_dir(&backups).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "old");
+    assert!(out.contains(&format!("kept the old plugin at {}", kept[0].display())) && out.contains(&gate::plugin_restore_command(&kept[0], &dir.join("Gate.lua"))), "{out}");
+    let _ = std::fs::remove_dir_all(&backups);
     let _ = std::fs::remove_dir_all(&root);
 }
 

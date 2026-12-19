@@ -920,3 +920,18 @@ error alone), `every_root_reaches_r_engine_and_an_old_trust_roots_only_warns`,
 127.0.0.1 that answers `POST /gate/test` and its polls), `blocked_and_unemulated_files_are_routed_not_counted`
 (a wall-cap kill and a hang exit 2). The fake r-engine reports `frames` (plan key, default 5; a
 float stays one, `"missing"` leaves it null) and has a `loadError` kind.
+
+## Real Jest in the repo (1.10.1)
+
+Until 1.10.1 every test here used the fake r-engine, so nothing in the repo showed that what
+real Jest writes parses. `tests/fixtures/jest-engine` is a small roblox-ts-shaped project with
+the real Jest runtime vendored (`@rbxts/jest` 3.16.0-ts.2 and its dependencies, all MIT, each
+with its own licence; roblox-ts 3.0.0's `RuntimeLib`; provenance in its README) and two
+hand-written specs in roblox-ts's compiled shape: `sum.spec` (2 passing tests) and
+`wrong.spec` (one passing, one failing). `tests/engine_tier.rs`
+`real_rengine_runs_real_jest_specs_and_gate_parses_them` runs it, copied to a temp folder with
+a temp home and a dead port, through the r-engine `gate engine install` put in the user's own
+`~/.gate` (only read) or `GATE_RENGINE` (never PATH), and checks counts, Jest's test names, the
+`Expected`/`Received` message and the `engineFail` route. Without an r-engine it passes and
+writes a `SKIPPED` line to stderr (visible without `--nocapture`). r-engine stays outside the
+repo. First run on the PC with r-engine 0.32.0: passed, about 1.5 s.
