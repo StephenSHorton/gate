@@ -21,7 +21,8 @@ Exit codes:
      outside included, not in the shared place, over the freeze budget, holding meshes or images that aren't uploaded, inside or above a
      unit, project code) or not exact; place download
      or copy new denied for this sign-in or key (401/403/409); land refused (main moved since
-     the last land, the place's record names a commit this clone lacks, another land holds
+     the last land, the place's record names a commit this clone lacks, another land in this
+     repo still running past --wait, another land holds
      the lease, or the place was never landed: gate land --init), a world unit clash or a
      terrain box or slot refused (nothing written unless --partial), or after the code and
      units landed a unit or terrain box or slot refused, not applied or contended, or a shared
@@ -186,7 +187,8 @@ enum Cmd {
         /// First land of a place: treat what it holds now as landed, then land main.
         #[arg(long)]
         init: bool,
-        /// Seconds to wait while another land (from any PC) holds the place's land lease.
+        /// Seconds to wait, in all, for other lands: one in this repo (into any place) and one
+        /// from any PC holding the place's land lease. Past it nothing is changed (exit 2).
         #[arg(long, default_value_t = 900)]
         wait: u64,
         /// Build and push even when the place's record says main's tip is already landed
@@ -521,8 +523,8 @@ Exit codes:
      (drift), or a merge with clashes no side was named for, no merge in progress or the unit
      not in conflict, or gate world adopt <unit>|terrain:<range> --shared with nothing to adopt
      or refused (a range half declared, a branch without the last land, a slot clash), or
-     gate world pull --from shared refused (uncommitted world files, a land holding the lease
-     past --wait, a unit no land stamped, a GateId held twice live), or a pull or adopt of a
+     gate world pull --from shared refused (uncommitted world files, another land in this repo
+     or one holding the lease past --wait, a unit no land stamped, a GateId held twice live), or a pull or adopt of a
      unit holding meshes or images made in that Studio and not uploaded, or gate world assets with a
      failed upload or swap, or no creator it can tell, or gate world stale with a built unit
      stale or never built, or gate world stamp refused (uncommitted files it reads, a unit
@@ -582,7 +584,8 @@ enum WorldCmd {
         /// With --from shared: the place to pull from (default: the project's one servePlaceId).
         #[arg(long)]
         place: Option<u64>,
-        /// With --from shared: seconds to wait while a land (from any PC) holds the land lease.
+        /// With --from shared: seconds to wait, in all, for other lands: one in this repo and one
+        /// (from any PC) holding the land lease.
         #[arg(long, default_value_t = 900)]
         wait: u64,
         #[command(flatten)]
@@ -625,7 +628,8 @@ enum WorldCmd {
         /// The place to adopt from (default: the project's one servePlaceId).
         #[arg(long)]
         place: Option<u64>,
-        /// Seconds to wait while a land (from any PC) holds the place's land lease.
+        /// Seconds to wait, in all, for other lands: one in this repo and one (from any PC)
+        /// holding the place's land lease.
         #[arg(long, default_value_t = 900)]
         wait: u64,
         #[command(flatten)]
@@ -1508,8 +1512,8 @@ struct SharedAdopt {
 }
 
 impl SharedAdopt {
-    /// Takes the repo's land lock and the place's land lease (waiting up to `wait` for another
-    /// land's) and reads the record; ends the command when there is none to stamp in. `verb`
+    /// Takes the repo's land lock and the place's land lease (waiting up to `wait` in all for
+    /// other lands) and reads the record; ends the command when there is none to stamp in. `verb`
     /// names the command in refusals ("adopt", "pull").
     fn start(ctx: &gate::world::cli::Ctx, place: Option<u64>, wait: Duration, jm: bool, verb: &str) -> SharedAdopt {
         use gate::record;
@@ -1517,7 +1521,9 @@ impl SharedAdopt {
         let project = gate::server::canonical(&ctx.project).unwrap_or_else(|e| finish_err(jm, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", ctx.project.display())));
         let repo = gate::land::Repo::find(project.parent().unwrap_or(Path::new("."))).unwrap_or_else(|e| finish_err(jm, 1, e));
         let rel = gate::land::project_rel(&repo.here, &project).unwrap_or_else(|e| finish_err(jm, 1, e));
-        let _lock = repo.lock(gate::patience(LAND_WAIT), &|| eprintln!("waiting: a gate land in this repo is running")).unwrap_or_else(|e| finish_err(jm, 1, e));
+        let _lock = repo
+            .lock(wait, &|| eprintln!("waiting: another gate land in this repo is running (up to {} s, --wait)", wait.as_secs()))
+            .unwrap_or_else(|e| finish_err(jm, e.code(), e.text()));
         let tip = gate::land::git(&repo.here, &["rev-parse", "HEAD"]).map(|t| t.trim().to_string()).unwrap_or_else(|e| finish_err(jm, 1, e));
         let place = match place {
             Some(p) => p,
@@ -2350,8 +2356,6 @@ struct LandArgs {
     port: u16,
 }
 
-/// How long a land waits for another land in the same repo.
-const LAND_WAIT: Duration = Duration::from_secs(900);
 /// The lease a land renews right before its push: it covers the push's wait for Studio.
 const PUSH_LEASE_SECS: f64 = 900.0;
 
@@ -2640,9 +2644,10 @@ fn land(a: &LandArgs) {
             finish_err(jm, 1, format!("--min-gate {m} is newer than this gate, so it would lock this gate out too: {why}"));
         }
     }
+    // a.wait is one budget: the lease's wait below counts from `started` too
     let _lock = repo
-        .lock(gate::patience(LAND_WAIT), &|| eprintln!("waiting: another gate land in this repo is running"))
-        .unwrap_or_else(|e| finish_err(jm, 1, e));
+        .lock(a.wait, &|| eprintln!("waiting: another gate land in this repo is running (up to {} s, --wait)", a.wait.as_secs()))
+        .unwrap_or_else(|e| finish_err(jm, e.code(), e.text()));
     let main = repo.tip(&a.branch).unwrap_or_else(|e| finish_err(jm, 1, e));
     let place = match a.place {
         Some(p) => p,
