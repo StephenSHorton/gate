@@ -16,6 +16,9 @@
 //!    DataModel runs Jest (`runCLI`) and posts a compact result to `POST /gate/test/result`,
 //!    then calls `EndTest`; the edit-mode plugin posts what `ExecuteRunModeAsync` returned too
 //!    (the first result wins).
+//!    A run that never starts (the plugin never takes the op; or, with `testStart`, run mode
+//!    never posts `POST /gate/test/started`, or ends itself `notStarted`) ends at once as
+//!    `notStarted`, not at `--timeout`.
 //! 5. Serve kills the Studio and removes the copy, on every path (pass, fail, timeout, error).
 //!
 //! Routes: `POST /gate/test` (start, returns `{id}`), `GET /gate/test?id=` (the run so far; the
@@ -40,6 +43,10 @@ pub const KIND: &str = "test";
 
 /// What a plugin that can run tests says in `begin`'s `features`.
 pub const FEATURE: &str = "test";
+
+/// What a plugin says in `begin` whose run mode posts `POST /gate/test/started` once it has its
+/// args: serve then ends a run that never begins after `Config.test_start`, not at `--timeout`.
+pub const FEATURE_START: &str = "testStart";
 
 /// The line RuntimeLib's "multiple TS runtimes" check starts with (roblox-ts#3011).
 pub const RUNTIME_ANCHOR: &str = "\t\tif _G[module] then\n";
@@ -641,6 +648,11 @@ pub struct Run {
     /// Serve refused or gave up starting its Studio (no slot, no memory, others in line): it
     /// ended before any Studio ran (`refused: true` in its JSON, with `error` saying why).
     pub refused: bool,
+    /// Run mode said it has its args and starts the tests (`POST /gate/test/started`).
+    pub began: bool,
+    /// The test Studio was up but the run never started (`notStarted: true` in its JSON): it
+    /// couldn't run, which `--tier auto` takes as not run in Studio, never as a test failure.
+    pub not_started: bool,
 }
 
 impl Run {
@@ -669,6 +681,8 @@ impl Run {
             polled: Instant::now(),
             queue: None,
             refused: false,
+            began: false,
+            not_started: false,
         }
     }
 
@@ -688,6 +702,9 @@ impl Run {
         }
         if self.refused {
             v["refused"] = json!(true);
+        }
+        if self.not_started {
+            v["notStarted"] = json!(true);
         }
         if self.copy.is_some() {
             v["copy"] = json!(self.copy);
@@ -804,6 +821,24 @@ impl Runs {
             Some(Run { result: None, files: Some(f), .. }) => Ok(f.clone()),
             Some(_) => Err((409, json!({"error": format!("test run {id} is over")}))),
         }
+    }
+
+    /// Whether run mode said it began the run.
+    pub(crate) fn began(&self, id: &str) -> bool {
+        self.lock().get(id).is_some_and(|r| r.began)
+    }
+
+    /// `POST /gate/test/started` from a run-mode plugin: `{id, nonce}`, it has its args.
+    pub fn post_started(&self, body: &[u8]) -> (u16, Value) {
+        let Ok(v) = serde_json::from_slice::<Value>(body) else { return (400, json!({"error": "bad request"})) };
+        let id = v["id"].as_str().unwrap_or("");
+        let mut runs = self.lock();
+        let Some(r) = runs.get_mut(id) else { return (404, json!({"error": format!("no test run {id}")})) };
+        if v["nonce"].as_str() != Some(r.nonce.as_str()) {
+            return (409, json!({"error": "this run is another's"}));
+        }
+        r.began = true;
+        (200, json!({"ok": true}))
     }
 
     /// Whether the edit-mode plugin said the run's run mode ended.
@@ -1222,12 +1257,18 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
     }
     // 4. run
     let op = runs.lock().get(id).map(|r| op(req, r)).unwrap_or_default();
+    // a plugin that says when run mode began must say so within the start limit
+    let says_start = gate.lock().unwrap().sessions.get(&target).is_some_and(|s| s.features.iter().any(|f| f == FEATURE_START));
     gate.lock().unwrap().queue_test(id, op);
     let ran = Instant::now();
     runs.update(id, |r| {
         r.state = "running";
         r.run_started = Some(ran);
     });
+    // the start: the plugin takes the op, run mode begins; past the limit (waiting while the CPU
+    // is busy, as Studio is slow then) the run ends now rather than at --timeout
+    let limit = crate::patience(st.cfg.test_start);
+    let mut taken: Option<Instant> = None;
     let out = wait_for(req.timeout, || {
         if runs.result_of(id).is_some() {
             return Some(Ok(()));
@@ -1235,17 +1276,39 @@ fn drive(gate: &Arc<Mutex<Gate>>, st: &Studios, runs: &Runs, id: &str, req: &Req
         if st.hold(id) == crate::studios::Hold::NotHeld {
             return Some(Err(gone(st, id)));
         }
-        None
+        if taken.is_none() && !gate.lock().unwrap().test_queued(id) {
+            taken = Some(Instant::now());
+        }
+        let late = match taken {
+            None if ran.elapsed() > limit => Some(format!("its Gate plugin didn't take the test run in {} s", limit.as_secs())),
+            Some(t) if says_start && t.elapsed() > limit && !runs.began(id) => Some(format!("run mode didn't begin within {} s", limit.as_secs())),
+            _ => None,
+        };
+        match late {
+            Some(why) if !st.cpu_busy() => Some(Err(not_started(runs, id, &why))),
+            _ => None,
+        }
     });
     runs.update(id, |r| r.run_ms = Some(ran.elapsed().as_millis() as u64));
     match out {
         Some(r) => r?,
         None => return Err(format!("the tests didn't finish within {} s (--timeout); gate stopped the test Studio", req.timeout.as_secs())),
     }
-    if let Some(e) = runs.result_of(id).and_then(|r| r["error"].as_str().map(String::from)) {
+    let result = runs.result_of(id).unwrap_or_default();
+    if let Some(e) = result["error"].as_str() {
+        // run mode that never said it began didn't run Jest, whatever ended it
+        if result["notStarted"] == true || (says_start && !runs.began(id)) {
+            return Err(not_started(runs, id, e));
+        }
         return Err(format!("the test place couldn't run Jest: {e}"));
     }
     Ok(())
+}
+
+/// Marks run `id` as not started (`notStarted`): the error that says so.
+fn not_started(runs: &Runs, id: &str, why: &str) -> String {
+    runs.update(id, |r| r.not_started = true);
+    format!("the test Studio didn't start the run ({why}); nothing ran. Run gate test again: a busy PC can hold a Studio's start back (gate copy list shows what runs)")
 }
 
 #[cfg(test)]

@@ -238,6 +238,12 @@
 //!   jestPath, testPathPattern, testNamePattern, timeoutSecs}}`; no other session ever gets it.
 //! - `POST /gate/test` (CLI) starts a run, `GET /gate/test?id=` reads it, `POST /gate/test/result
 //!   {id, nonce, result}` (plugin) delivers the result; the first one wins.
+//! - Later, with no protocol bump (1.10.1): `begin` gains `"testStart"` in `features`; such a
+//!   plugin's run mode posts `POST /gate/test/started {id, nonce}` once it has its args. A test
+//!   place whose plugin never takes the `test` op, or (with `testStart`) took it and never says
+//!   it began, within `Config.test_start` (180 s, waiting while the CPU is busy) ends at once as
+//!   not started. A result may carry `notStarted: true` (run mode never started, or
+//!   `ExecuteRunModeAsync` failed): that run ends as not started too, never as a test failure.
 //! - Later, with no protocol bump (see `copytest`): `begin` gains `"copyTest"` in `features` (a
 //!   plugin that can run tests in an agent's own copy). `POST /gate/test/copy` (CLI; the body of
 //!   `POST /gate/test` plus `copy`) starts such a run; that copy's session gets the `test` op with
@@ -4230,6 +4236,11 @@ impl Gate {
         self.test_ops.insert(id.to_string(), op);
     }
 
+    /// Whether copy `id`'s `test` op still waits for its plugin to take it.
+    pub fn test_queued(&self, id: &str) -> bool {
+        self.test_ops.contains_key(id)
+    }
+
     /// Takes the `test` op queued for `target`, if any.
     pub fn take_test(&mut self, target: &Target) -> Option<Value> {
         self.test_ops.remove(target.copy()?)
@@ -5141,7 +5152,7 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
                 let (status, value) = crate::copytest::start(&gate, &body);
                 respond(req, status, value);
             });
-        } else if path == "/gate/test" || path == "/gate/test/result" {
+        } else if path == "/gate/test" || path == "/gate/test/result" || path == "/gate/test/started" {
             let (status, value) = match (method.as_str(), path.as_str()) {
                 ("POST", "/gate/test") => crate::testrun::start(&gate, &body),
                 ("GET", "/gate/test") => {
@@ -5154,6 +5165,10 @@ pub fn serve(server: tiny_http::Server, gate: Arc<Mutex<Gate>>, stop: Arc<Atomic
                 ("POST", "/gate/test/result") => {
                     let runs = gate.lock().unwrap().tests.clone();
                     runs.post_result(&body)
+                }
+                ("POST", "/gate/test/started") => {
+                    let runs = gate.lock().unwrap().tests.clone();
+                    runs.post_started(&body)
                 }
                 _ => (404, json!({"error": format!("no route {method} {path}")})),
             };
