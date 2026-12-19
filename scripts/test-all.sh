@@ -7,7 +7,9 @@
 #   scripts/test-all.sh -j 2 skill runner    only these binaries (lib = the library's unit tests)
 #   scripts/test-all.sh -- some_test_name    passes the rest to every binary (a name filter)
 #
-# The full suite is for a release, alone on the PC (CLAUDE.md "Checks"). Logs stay in the
+# The full suite is for a release, alone on the PC (CLAUDE.md "Checks"). Its build makes the
+# fake Studio/r-engine/viewer examples too; a test file run by itself (`cargo test [--release]
+# --test studios`) doesn't: `cargo build [--release] --examples` first. Logs stay in the
 # folder it prints. GATE_TIME_SCALE (default 10 in the test files) stretches the tests' and
 # gate's safety timeouts on a busy PC; see docs/design/test-speed.md.
 set -u
@@ -22,7 +24,7 @@ while [ $# -gt 0 ]; do
         -j*) jobs="${1#-j}"; shift ;;
         -t) threads="$2"; shift 2 ;;
         -t*) threads="${1#-t}"; shift ;;
-        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
         --) shift; pass=("$@"); break ;;
         *) only+=("$1"); shift ;;
     esac

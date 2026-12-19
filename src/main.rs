@@ -992,6 +992,8 @@ enum PlaceCmd {
 #[derive(Subcommand)]
 enum PluginCmd {
     /// Write the Gate plugin into Studio's local Plugins folder; Studio loads it on next start.
+    /// A plugin it replaces is kept first in ~/.gate/plugin-backup/Gate-<UTC time>.lua (the
+    /// newest 5), and it prints the command that puts it back.
     Install {
         /// Plugins folder to write to instead of Studio's.
         #[arg(long)]
@@ -1371,17 +1373,26 @@ fn main() {
         Cmd::Upload { cmd: None, files, project, dir, asset_type, group, user, json } => upload(files, project, dir, asset_type, group, user, json),
         Cmd::Plugin { cmd: PluginCmd::Install { path } } => {
             let dir = path.map(Ok).unwrap_or_else(gate::plugins_dir).unwrap_or_else(|e| fail(e));
-            let (file, what) = gate::install_plugin(&dir).unwrap_or_else(|e| fail(e));
-            match what {
-                gate::Installed::AlreadyCurrent => println!("{} is already this version of the Gate plugin", file.display()),
+            let backups = gate::auth::gate_dir().map(|h| h.join(gate::PLUGIN_BACKUP_DIR));
+            let i = gate::install_plugin(&dir, backups.as_deref(), gate::auth::now()).unwrap_or_else(|e| fail(e));
+            match i.what {
+                gate::Installed::AlreadyCurrent => println!("{} is already this version of the Gate plugin", i.file.display()),
                 gate::Installed::New => println!(
                     "installed the Gate plugin at {}. Studio loads it on its next start (restart Studio if it's open); it then connects to gate serve by itself",
-                    file.display()
+                    i.file.display()
                 ),
                 gate::Installed::Updated => println!(
                     "updated the Gate plugin at {}. Studio loads it on its next start (restart Studio if it's open)",
-                    file.display()
+                    i.file.display()
                 ),
+            }
+            if let Some(b) = &i.backup {
+                println!(
+                    "kept the old plugin at {} (gate keeps the newest {} there). To put it back: {}, then restart Studio",
+                    b.display(),
+                    gate::PLUGIN_BACKUPS_KEPT,
+                    gate::plugin_restore_command(b, &i.file)
+                );
             }
         }
     }

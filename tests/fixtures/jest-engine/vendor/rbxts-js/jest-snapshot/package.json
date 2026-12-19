@@ -1,0 +1,28 @@
+{
+  "name": "@rbxts-js/jest-snapshot",
+  "version": "3.16.0-ts.1",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rbxts-js/jest-roblox.git"
+  },
+  "license": "MIT",
+  "main": "src/init.lua",
+  "types": "src/index.d.ts",
+  "files": [
+    "src",
+    "default.project.json",
+    "!.robloxrc",
+    "!**/__tests__"
+  ],
+  "dependencies": {
+    "@rbxts-js/chalk-lua": "0.2.2-ts.2",
+    "@rbxts-js/luau-polyfill": "1.2.3-ts.1",
+    "@rbxts-js/roblox-lua-promise": "3.5.0-ts.2",
+    "@rbxts-js/jest-get-type": "^3.16.0-ts.1",
+    "@rbxts-js/jest-diff": "^3.16.0-ts.1",
+    "@rbxts-js/pretty-format": "^3.16.0-ts.1",
+    "@rbxts-js/roblox-shared": "^3.16.0-ts.1",
+    "@rbxts-js/jest-matcher-utils": "^3.16.0-ts.1",
+    "@rbxts-js/jest-types": "^3.16.0-ts.1"
+  }
+}

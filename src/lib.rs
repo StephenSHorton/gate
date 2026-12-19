@@ -187,17 +187,106 @@ pub enum Installed {
     AlreadyCurrent,
 }
 
-/// Writes the plugin into `dir` (created if missing). Returns the file and what changed.
-pub fn install_plugin(dir: &std::path::Path) -> Result<(std::path::PathBuf, Installed), String> {
+/// The folder under the gate home (`~/.gate/plugin-backup`) where an install keeps the plugin
+/// it replaced.
+pub const PLUGIN_BACKUP_DIR: &str = "plugin-backup";
+
+/// How many of those an install keeps: the newest, by name.
+pub const PLUGIN_BACKUPS_KEPT: usize = 5;
+
+/// What [`install_plugin`] wrote and kept.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PluginInstall {
+    pub file: std::path::PathBuf,
+    pub what: Installed,
+    /// The plugin it replaced (`Updated` only), as `<backups>/Gate-<UTC time>.lua`.
+    pub backup: Option<std::path::PathBuf>,
+}
+
+/// Writes the plugin into `dir` (created if missing). A plugin it replaces is first copied to a
+/// new `Gate-<UTC time of now>.lua` (`-2`, `-3`... when that exists) in `backups`, so a bad
+/// update can be undone; with no backup there (`None`: no home folder, or the copy failed)
+/// nothing is written. Then only the newest [`PLUGIN_BACKUPS_KEPT`] of those names are kept;
+/// other files in `backups` are never touched.
+pub fn install_plugin(dir: &std::path::Path, backups: Option<&std::path::Path>, now: u64) -> Result<PluginInstall, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let file = dir.join(PLUGIN_FILE);
-    let what = match std::fs::read(&file) {
-        Ok(old) if old == PLUGIN_SOURCE.as_bytes() => return Ok((file, Installed::AlreadyCurrent)),
-        Ok(_) => Installed::Updated,
-        Err(_) => Installed::New,
+    let (what, backup) = match std::fs::read(&file) {
+        Ok(old) if old == PLUGIN_SOURCE.as_bytes() => return Ok(PluginInstall { file, what: Installed::AlreadyCurrent, backup: None }),
+        Ok(old) => {
+            let root = backups.ok_or_else(|| format!("can't keep a backup of {} (no home folder: USERPROFILE/HOME isn't set), so it was left as it was; set it and run this again", file.display()))?;
+            let kept = keep_plugin_backup(root, &old, now).map_err(|e| format!("{e}, so {} was left as it was", file.display()))?;
+            (Installed::Updated, Some(kept))
+        }
+        Err(_) => (Installed::New, None),
     };
     std::fs::write(&file, PLUGIN_SOURCE).map_err(|e| format!("write {}: {e}", file.display()))?;
-    Ok((file, what))
+    if let Some(root) = backups.filter(|_| backup.is_some()) {
+        prune_plugin_backups(root);
+    }
+    Ok(PluginInstall { file, what, backup })
+}
+
+/// Writes `bytes` to a new backup file under `root`, never over an existing one.
+fn keep_plugin_backup(root: &std::path::Path, bytes: &[u8], now: u64) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    std::fs::create_dir_all(root).map_err(|e| format!("can't make {} for the old plugin's backup ({e})", root.display()))?;
+    let stamp = auth::iso(now).replace(['-', ':'], "");
+    for n in 1..1000 {
+        let f = if n == 1 { root.join(format!("Gate-{stamp}.lua")) } else { root.join(format!("Gate-{stamp}-{n}.lua")) };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&f) {
+            Ok(mut out) => {
+                return match out.write_all(bytes).and_then(|_| out.sync_all()) {
+                    Ok(()) => Ok(f),
+                    Err(e) => {
+                        drop(out);
+                        let _ = std::fs::remove_file(&f);
+                        Err(format!("can't write the old plugin's backup {} ({e})", f.display()))
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("can't write the old plugin's backup {} ({e})", f.display())),
+        }
+    }
+    Err(format!("too many plugin backups named Gate-{stamp} in {}", root.display()))
+}
+
+/// `(stamp, n)` of a name [`keep_plugin_backup`] makes (`Gate-20261219T120000Z.lua`, `-2`...),
+/// None for any other name (a backup made by hand stays).
+fn plugin_backup_key(name: &str) -> Option<(String, u32)> {
+    let rest = name.strip_prefix("Gate-")?.strip_suffix(".lua")?;
+    let (stamp, n) = match rest.split_once('-') {
+        Some((s, n)) => (s, n.parse().ok().filter(|n| *n >= 2)?),
+        None => (rest, 1),
+    };
+    let b = stamp.as_bytes();
+    let ok = b.len() == 16 && b[8] == b'T' && b[15] == b'Z' && b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit);
+    ok.then(|| (stamp.to_string(), n))
+}
+
+/// Deletes all but the newest [`PLUGIN_BACKUPS_KEPT`] backups gate made in `root`. Best effort:
+/// a file that can't be removed stays.
+fn prune_plugin_backups(root: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    let mut ours: Vec<((String, u32), std::path::PathBuf)> =
+        entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).filter_map(|e| Some((plugin_backup_key(e.file_name().to_str()?)?, e.path()))).collect();
+    ours.sort();
+    let extra = ours.len().saturating_sub(PLUGIN_BACKUPS_KEPT);
+    for (_, f) in ours.into_iter().take(extra) {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// A command that puts `backup` back as the plugin `file` (PowerShell on Windows, sh elsewhere).
+pub fn plugin_restore_command(backup: &std::path::Path, file: &std::path::Path) -> String {
+    if cfg!(windows) {
+        let q = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
+        format!("Copy-Item -LiteralPath {} -Destination {}", q(backup), q(file))
+    } else {
+        let q = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+        format!("cp {} {}", q(backup), q(file))
+    }
 }
 
 /// The `roblox-gate` agent skill (`skill/`), built in so `gate skill install` needs no checkout:
@@ -369,5 +458,75 @@ mod plugin_tests {
         // only this reads the plugin's own constant
         let n = plugin_protocol(PLUGIN_SOURCE.as_bytes()).expect("no `local PROTOCOL = N` line in the plugin");
         assert_eq!(n, PROTOCOL, "plugin/Gate.server.luau says PROTOCOL {n}, src/lib.rs PROTOCOL is {PROTOCOL}: bump both");
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("gate-plugin-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn names(d: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn plugin_install_keeps_the_replaced_plugin_and_only_the_newest_backups() {
+        // 2026-12-11T23:34:25Z
+        const NOW: u64 = 1_797_032_065;
+        let root = scratch("backup");
+        let (dir, backups) = (root.join("Plugins"), root.join(".gate").join(PLUGIN_BACKUP_DIR));
+        // new: nothing to keep, no backup folder
+        let r = install_plugin(&dir, Some(&backups), NOW).unwrap();
+        assert_eq!((r.what, r.backup, backups.exists()), (Installed::New, None, false));
+        // current: nothing written, nothing kept
+        let r = install_plugin(&dir, Some(&backups), NOW).unwrap();
+        assert_eq!((r.what, r.backup), (Installed::AlreadyCurrent, None));
+        // replaced: the old bytes are kept first; a hand-made backup is left alone
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(backups.join("Gate-7a53090.lua"), "by hand").unwrap();
+        std::fs::write(dir.join(PLUGIN_FILE), "old 0").unwrap();
+        let r = install_plugin(&dir, Some(&backups), NOW).unwrap();
+        let first = backups.join("Gate-20261211T233425Z.lua");
+        assert_eq!((r.what, r.backup.as_deref()), (Installed::Updated, Some(first.as_path())));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "old 0");
+        assert_eq!(std::fs::read_to_string(dir.join(PLUGIN_FILE)).unwrap(), PLUGIN_SOURCE);
+        // the same second again: beside it, never over it
+        std::fs::write(dir.join(PLUGIN_FILE), "old 1").unwrap();
+        let r = install_plugin(&dir, Some(&backups), NOW).unwrap();
+        assert_eq!(r.backup, Some(backups.join("Gate-20261211T233425Z-2.lua")));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "old 0");
+        // more installs: only the newest PLUGIN_BACKUPS_KEPT of gate's own stay
+        for i in 2..8u64 {
+            std::fs::write(dir.join(PLUGIN_FILE), format!("old {i}")).unwrap();
+            install_plugin(&dir, Some(&backups), NOW + i * 60).unwrap();
+        }
+        let left = names(&backups);
+        assert_eq!(left.len(), PLUGIN_BACKUPS_KEPT + 1, "{left:?}");
+        assert!(left.contains(&"Gate-7a53090.lua".to_string()) && !left.contains(&"Gate-20261211T233425Z-2.lua".to_string()), "{left:?}");
+        assert_eq!(std::fs::read_to_string(backups.join("Gate-20261211T234125Z.lua")).unwrap(), "old 7");
+        // no backup place: refused, the old plugin stays
+        std::fs::write(dir.join(PLUGIN_FILE), "old 8").unwrap();
+        let e = install_plugin(&dir, None, NOW).unwrap_err();
+        assert!(e.contains("left as it was") && e.contains("USERPROFILE"), "{e}");
+        assert_eq!(std::fs::read_to_string(dir.join(PLUGIN_FILE)).unwrap(), "old 8");
+        // a backup that can't be written (its folder is a file): refused too
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, "a file").unwrap();
+        let e = install_plugin(&dir, Some(&blocked), NOW).unwrap_err();
+        assert!(e.contains("left as it was"), "{e}");
+        assert_eq!(std::fs::read_to_string(dir.join(PLUGIN_FILE)).unwrap(), "old 8");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_names_gate_makes_count_as_its_plugin_backups() {
+        assert_eq!(plugin_backup_key("Gate-20261211T233425Z.lua"), Some(("20261211T233425Z".into(), 1)));
+        assert_eq!(plugin_backup_key("Gate-20261211T233425Z-12.lua"), Some(("20261211T233425Z".into(), 12)));
+        for other in ["Gate-7a53090.lua", "Gate.lua", "Gate-20261211T233425Z-1.lua", "Gate-20261211T233425Z.lua.bak", "Gate-2026121xT233425Z.lua", "gate-20261211T233425Z.lua"] {
+            assert_eq!(plugin_backup_key(other), None, "{other}");
+        }
     }
 }
