@@ -34,9 +34,11 @@ pub fn derived_root(parent_class: &str, class: &str) -> bool {
 /// (and its subclasses): the mesh it draws a far model with, and where that mesh is
 /// (`ModelMeshCFrame` adds up every `PivotTo` the model ever had, the rest is rebuilt from the
 /// parts). Of a union (`PartOperation` and its subclasses): `OffCentered`, which Studio computes
-/// again when it opens a place. So they are no one's edit: merges, plans and change lists leave
+/// again when it opens a place. Of a `ProceduralModel`: `Dirty`, which Studio sets while it
+/// regenerates the model's parts (seen live 12-19: a land's insert read back with every model's
+/// `Dirty` false -> true). So they are no one's edit: merges, plans and change lists leave
 /// them out. [`Tree::fingerprint`] (which lands stamp) keeps them; [`Tree::same_content`] doesn't.
-pub const CACHES: &[&str] = &["ModelMeshCFrame", "ModelMeshData", "ModelMeshSize", "OffCentered", "SlimHash", "SlimNormalizationData"];
+pub const CACHES: &[&str] = &["Dirty", "ModelMeshCFrame", "ModelMeshData", "ModelMeshSize", "OffCentered", "SlimHash", "SlimNormalizationData"];
 
 /// Whether a property is one of the engine's [`CACHES`] (no class but those named there has
 /// properties of these names).
@@ -638,6 +640,40 @@ pub(crate) mod tests {
         assert!(file.same_content(&copy) && file.same_content_any_order(&copy) && file.content_fp() == copy.content_fp());
         assert_eq!(crate::world::diff::plan(&copy.pruned(), &file.pruned()), Default::default());
         assert_eq!(changes(&file.pruned(), &unit(false, true).pruned()).len(), 1, "a real change still shows");
+    }
+
+    /// A `ProceduralModel`'s `Dirty` (seen live 12-19: Gate Command's conference unit read back
+    /// after its insert with 47 models' `Dirty` false -> true, Studio regenerating them) is the
+    /// engine's: no change anywhere, but in the fingerprint a land stamps.
+    #[test]
+    fn a_procedural_models_dirty_flag_is_no_change() {
+        // only a ProceduralModel's is in a file (a PlayerDataRecord's never serializes), and no
+        // plugin can read or write it
+        let saved: Vec<&str> = db()
+            .classes
+            .values()
+            .filter(|c| c.properties.get("Dirty").is_some_and(|p| matches!(p.kind, PropertyKind::Canonical { serialization: PropertySerialization::Serializes })))
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(saved, ["ProceduralModel"]);
+        assert_eq!(crate::world::value::settable("ProceduralModel", "Dirty"), None);
+        let unit = |dirty: bool, locked: bool| {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let id = |g: &str| Variant::Attributes(Attributes::new().with("GateId", Variant::String(g.into())));
+            let root = dom.insert(dom.root_ref(), InstanceBuilder::new("Model").with_name("Conference").with_property("Attributes", id("c")));
+            let pm = dom.insert(root, InstanceBuilder::new("ProceduralModel").with_name("Floor").with_property("Attributes", id("f")).with_property("Dirty", dirty));
+            dom.insert(pm, InstanceBuilder::new("Part").with_name("Base").with_property("Attributes", id("b")).with_property("Locked", locked));
+            let mut b = vec![];
+            rbx_binary::to_writer(&mut b, &dom, &[root]).unwrap();
+            Tree::read(&b).unwrap()
+        };
+        let (file, studio) = (unit(false, false), unit(true, false));
+        assert_eq!((file.nodes[1].props.get("Dirty"), studio.nodes[1].props.get("Dirty")), (Some(&Variant::Bool(false)), Some(&Variant::Bool(true))));
+        assert_ne!(file.fingerprint(), studio.fingerprint(), "what older gates stamped still matches");
+        assert!(changes(&file.pruned(), &studio.pruned()).is_empty(), "{:?}", changes(&file.pruned(), &studio.pruned()));
+        assert!(file.same_content(&studio) && file.same_content_settled(&studio) && file.same_content_any_order(&studio) && file.content_fp() == studio.content_fp());
+        assert_eq!(crate::world::diff::plan(&studio.pruned(), &file.pruned()), Default::default());
+        assert_eq!(changes(&file.pruned(), &unit(true, true).pruned()).len(), 1, "a real change still shows");
     }
 
     /// Every Gym exhibit with a label read as changed in a fresh copy (live, 2026-12-12): the
