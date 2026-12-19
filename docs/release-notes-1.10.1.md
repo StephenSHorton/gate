@@ -33,3 +33,10 @@ gate 1.10.1: fixes.
 
 - `tests/fixtures/jest-engine` carries the real Jest runtime (`@rbxts/jest` 3.16.0-ts.2 and its dependencies, all MIT, with their licences). A new engine-tier test runs it through the r-engine installed in your `~/.gate` (only read) and checks that gate reads real Jest's results. Without r-engine it is skipped and says so. r-engine itself is still never in the repo.
 - The release checks now say to run `cargo build --release --examples` before `cargo test --release --test studios` and the other test files that start the fake Studio, r-engine or viewer: a test file run by itself doesn't rebuild them, and during the 1.10.0 release a stale fake made 17 `engine_tier` and 2 `testrun` tests fail.
+
+**Not tested**
+- A test Studio that really fails to start its run: that path, the plugin's give-up and serve's start limit, ran with a stand-in Studio only. A normal `gate test` passed in real Studio with the new plugin (3 of 3).
+- Accessories: the read-back was checked against a real Gateway character unit's bytes with Studio's recorded attach, not in a live land.
+- The plugin backup ran live once on Windows (`gate plugin install` kept the 1.10.0 plugin). Restoring from it was not run.
+
+**Checks:** every test file passed on Windows, except `studios`, where two timing tests (signed-out boot retry, auto-recovery move) each failed once under load and passed on reruns, alone and as a whole file. `plugin_luau` was fixed for the new started post and passes. The real-Jest engine test passed against r-engine 0.32.0.
