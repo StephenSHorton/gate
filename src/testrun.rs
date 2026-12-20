@@ -1325,6 +1325,27 @@ fn not_started(runs: &Runs, id: &str, why: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn copy_run_begins_on_started_or_a_run_mode_result() {
+        let runs = Runs::default();
+        for (id, route) in [("run-1", "started"), ("run-2", "result")] {
+            let mut run = Run::new(id, Path::new("test.project.json"));
+            run.copy = Some("a".into());
+            let mut post = json!({"id": id, "nonce": run.nonce});
+            runs.insert(run);
+            assert!(!runs.began(id));
+            let response = if route == "started" {
+                runs.post_started(post.to_string().as_bytes())
+            } else {
+                post["via"] = json!("run");
+                post["result"] = json!({"error": "Jest failed"});
+                runs.post_result(post.to_string().as_bytes())
+            };
+            assert_eq!(response.0, 200, "{response:?}");
+            assert!(runs.began(id), "{route}");
+        }
+    }
+
     fn desired(root: &Path, insts: &[(&str, &str, Option<&str>, Option<&str>)], mounts: &[&str]) -> Desired {
         let mut d = Desired { name: "t".into(), root: root.to_path_buf(), ..Default::default() };
         for (path, class, src, file) in insts {

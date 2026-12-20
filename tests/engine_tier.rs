@@ -1,6 +1,6 @@
 //! `gate test --tier engine` end to end: the gate CLI against `examples/gate-fake-rengine.rs`
 //! (via `GATE_RENGINE`), except `real_rengine_runs_real_jest_specs_and_gate_parses_them`, which
-//! runs an installed real r-engine on `tests/fixtures/jest-engine` and skips without one. A
+//! runs the explicitly configured real r-engine on `tests/fixtures/jest-engine` and skips without one. A
 //! temporary home, never ~/.gate; a dead `--port` (nothing here starts a serve); 127.0.0.1 only.
 
 use serde_json::{json, Value};
@@ -951,22 +951,16 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// The one test that runs the real r-engine, the one `gate engine install` put in this user's
-/// own ~/.gate (read only), or `GATE_RENGINE`; never one on PATH. Its fixture
-/// (`tests/fixtures/jest-engine`) carries the real Jest runtime, so this proves real Jest output
-/// parses; every other test here uses the fake. Skipped, saying so, where r-engine isn't installed.
+/// Only an explicit GATE_RENGINE opts into real Jest on tests/fixtures/jest-engine.
 #[test]
 fn real_rengine_runs_real_jest_specs_and_gate_parses_them() {
-    let real_home = gate::auth::gate_dir().unwrap_or_default();
-    let exe = match gate::engine::find(std::env::var_os("GATE_RENGINE"), &real_home, None) {
-        Ok((exe, _)) => exe,
-        Err(e) => {
-            // straight to stderr: libtest captures eprintln! of a passing test
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "SKIPPED real_rengine_runs_real_jest_specs_and_gate_parses_them: no real r-engine here (gate engine install, or set GATE_RENGINE): {e}");
-            return;
-        }
+    let Some(exe) = std::env::var_os("GATE_RENGINE").map(PathBuf::from).filter(|p| p.is_file()) else {
+        // Write directly so libtest shows the skip even on a passing test.
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "SKIPPED real_rengine_runs_real_jest_specs_and_gate_parses_them: set GATE_RENGINE to an existing executable");
+        return;
     };
+    let exe = exe.canonicalize().unwrap();
     let home = temp_home("real");
     // a copy: gate runs it from a scratch folder outside this repo
     let proj = home.join("proj");

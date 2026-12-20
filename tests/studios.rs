@@ -65,7 +65,13 @@ fn stray(file: &Path) -> Child {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    cmd.spawn().unwrap()
+    let child = cmd.spawn().unwrap();
+    // The orphan sweep and recovery guard both look for the file in the process list.
+    let name = file.file_name().unwrap().to_str().unwrap();
+    until("the stray Studio names its file", || {
+        gate::runner::list_processes_named(&fake_name()).unwrap().iter().any(|(pid, line)| *pid == child.id() && line.contains(name))
+    });
+    child
 }
 
 struct Serve {
@@ -201,8 +207,6 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     let mut elsewhere = stray(&home.join("elsewhere").join("gate-stray.rbxl"));
     let old_w = Watch::new(old.id());
     let elsewhere_w = Watch::new(elsewhere.id());
-    // let both fakes come up before serve looks for them
-    std::thread::sleep(Duration::from_millis(500));
 
     let mut serve = start_serve(&home);
     if cfg!(windows) {
@@ -269,7 +273,9 @@ fn serve_starts_lists_stops_and_takes_copy_studios_down_with_it() {
     // its place in line lapses a moment after the CLI gave up; until then a start without --wait is refused
     let lapsed = Instant::now() + Duration::from_secs(15).mul_f64(scale());
     loop {
-        let (_, v) = serve.gate(&["copy", "list"]);
+        // Poll serve directly instead of spawning a CLI for every queue sample.
+        let (code, v) = call(serve.port, "GET", "/gate/copies", Value::Null);
+        assert_eq!(code, 200, "{v}");
         if v["queue"].as_array().unwrap_or_else(|| panic!("no queue in {v}")).is_empty() {
             break;
         }
@@ -471,17 +477,18 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
         watch.insert(id, Watch::new(v["pid"].as_u64().unwrap() as u32));
     }
     let gc = (!mac).then(|| {
-        let start = Instant::now();
-        while !gc_report.exists() {
-            assert!(start.elapsed() < Duration::from_secs(20).mul_f64(scale()), "the test copy's child never started");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let gc_pid: u32 = std::fs::read_to_string(&gc_report).unwrap().lines().find_map(|l| l.strip_prefix("pid=")).unwrap().parse().unwrap();
-        Watch::new(gc_pid)
+        let mut pid = None;
+        until("the test copy's child reported its pid", || {
+            pid = std::fs::read_to_string(&gc_report).ok().and_then(|r| r.lines().find_map(|l| l.strip_prefix("pid=")?.trim().parse().ok()));
+            pid.is_some()
+        });
+        Watch::new(pid.unwrap())
     });
 
-    std::thread::sleep(Duration::from_millis(1300)); // everything is idle now...
-    assert!(st.playing("play", gate::studios::PLAY_FROM_TEST_SERVER)); // ...but this one plays
+    let idle = |id: &str| copy_row(&st, id)["idleSecs"].as_u64().is_some_and(|secs| secs >= 1);
+    until("all copies reached the idle threshold", || ids.iter().all(|id| idle(id)));
+    let play_started = Instant::now();
+    assert!(st.playing("play", gate::studios::PLAY_FROM_TEST_SERVER));
     assert!(!st.playing("unknown", gate::studios::PLAY_FROM_TEST_SERVER));
     free.store(1024, Ordering::Relaxed);
     st.tick();
@@ -494,7 +501,7 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     assert_eq!(copy("idle")["state"], "down", "{list}");
     let p = copy("play");
     assert_eq!((p["playing"].as_bool(), p["lastActivity"].as_str()), (Some(true), Some("play (test server)")), "{p}");
-    assert_eq!(p["idleSecs"], 0, "{p}");
+    assert!(p["idleSecs"].as_u64().unwrap() <= play_started.elapsed().as_secs(), "play reset the idle clock: {p}");
     let t = copy(if mac { "play" } else { "test" });
     assert!(mac || (t["testProcesses"].as_u64(), t["lastActivity"].as_str()) == (Some(1), Some("multiplayer test")), "{t}");
     assert_eq!(
@@ -509,13 +516,13 @@ fn watchdog_never_counts_a_playing_edited_or_testing_copy_as_idle() {
     // An edit counts the same: now the edited copy stays and the formerly playing one goes.
     free.store(64 * 1024, Ordering::Relaxed);
     st.down("test");
-    std::thread::sleep(Duration::from_millis(1300));
+    until("the former play is idle", || idle("play"));
     st.touch("idle", "edit"); // down: nothing to touch, no panic
     let (code, v) = st.up("idle");
     assert_eq!(code, 200, "{v}");
     let edited = Watch::new(v["pid"].as_u64().unwrap() as u32);
     assert!(st.copy_began("idle"));
-    std::thread::sleep(Duration::from_millis(1300));
+    until("the restarted copy is idle before editing", || idle("idle"));
     st.touch("idle", "edit");
     free.store(1024, Ordering::Relaxed);
     st.tick();
@@ -2574,9 +2581,10 @@ fn a_waiting_studio_up_whose_cli_went_away_leaves_the_queue() {
     let (code, v) = st.up_wait("b", false, false, Some(agent("agent-b")));
     assert_eq!((code, v["queue"]["position"].as_u64()), (409, Some(1)), "{v}");
     assert_eq!(queue_ids(&st), ["b"]);
-    std::thread::sleep(Duration::from_millis(500));
-    st.tick();
-    assert!(queue_ids(&st).is_empty(), "the place lapsed");
+    until("the abandoned queue entry expires", || {
+        st.tick();
+        queue_ids(&st).is_empty()
+    });
     // a gate test run whose CLI stopped polling: cancelled at once
     let (code, v) = st.up_in_line("c", false, false, Some(agent("agent-c")), &|| false, &|_| {});
     assert_eq!((code, &v["cancelled"]), (409, &json!(true)), "{v}");
@@ -2720,8 +2728,7 @@ fn reclaim_never_takes_a_copy_with_recent_world_work_or_edits() {
     std::thread::sleep(Duration::from_millis(400));
     assert!(!reclaim_pass(&st), "idle, but edited lately");
     assert!(!wa.exited_within(Duration::from_millis(50)));
-    std::thread::sleep(Duration::from_millis(1300));
-    assert!(reclaim_pass(&st), "quiet long enough");
+    until("reclaimed after the quiet period", || reclaim_pass(&st));
     assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())));
     assert_eq!(cw.join().unwrap().0, 200);
     drop(st);
@@ -2739,16 +2746,19 @@ fn an_mcp_touch_keeps_a_copy_from_being_reclaimed() {
     let wa = up_began(&st, "a");
     let cw = waiter(&st, "c", "agent-c");
     until("c waits", || queue_ids(&st) == ["c"]);
-    for _ in 0..10 {
+    let started = Instant::now();
+    loop {
         let (code, v) = st.touch_request(&json!({"names": ["gate-a.rbxl"], "tool": "mcp__Roblox_Studio__execute_luau", "requester": {"agent": "agent-a"}}));
         assert_eq!((code, v["touched"][0].as_str()), (200, Some("a")), "{v}");
+        if started.elapsed() >= Duration::from_secs(1) {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(!reclaim_pass(&st), "touched by MCP calls: in use");
     assert!(!wa.exited_within(Duration::from_millis(50)));
     assert_eq!(copy_row(&st, "a")["lastActivity"], "mcp");
-    std::thread::sleep(Duration::from_millis(800));
-    assert!(reclaim_pass(&st), "no touch since: idle");
+    until("reclaimed once MCP touches stop", || reclaim_pass(&st));
     assert!(wa.exited_within(Duration::from_secs(10).mul_f64(scale())));
     assert_eq!(cw.join().unwrap().0, 200);
     drop(st);
@@ -2857,9 +2867,10 @@ fn a_waiter_that_panics_leaves_no_place_held_for_ever() {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| st.up_in_line("c", false, false, Some(agent("agent-c")), &|| true, &|_| panic!("on_wait panics"))));
     assert!(r.is_err());
     assert_eq!(queue_ids(&st), ["c"]);
-    std::thread::sleep(Duration::from_millis(500));
-    st.tick();
-    assert!(queue_ids(&st).is_empty(), "nobody waits on it: the place lapsed");
+    until("the abandoned queue entry expires", || {
+        st.tick();
+        queue_ids(&st).is_empty()
+    });
     drop(st);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
