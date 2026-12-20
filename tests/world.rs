@@ -7810,6 +7810,58 @@ fn world_live_read_shared_gives_bytes_sidecars_and_budget() {
 /// as Studio's exact bytes with a live-changed event.
 #[test]
 fn world_mirror_tags_a_lands_write_and_commits_a_persons_edit_byte_equal() {
+    check_world_mirror(false);
+}
+
+#[test]
+fn accessory_settle_skips_mirror_commit_and_second_land_but_recolor_commits() {
+    check_world_mirror(true);
+}
+
+fn add_hair(p: &mut Place) {
+    let shelf = p.at("Workspace.Shelf");
+    let model = p.dom.insert(shelf, InstanceBuilder::new("Model").with_name("Character"));
+    p.dom.insert(model, InstanceBuilder::new("Humanoid"));
+    let head = p.dom.insert(model, part("Head", [0.0, 4.0, 0.0], [1, 2, 3]));
+    let hair = p.dom.insert(model, InstanceBuilder::new("Accessory").with_name("Hair"));
+    let handle = p.dom.insert(hair, part("Handle", [0.0, 4.0, 0.0], [4, 5, 6]).with_property("Transparency", 0.0_f32));
+    for parent in [head, handle] {
+        p.dom.insert(parent, InstanceBuilder::new("Attachment").with_name("HairAttachment").with_property("CFrame", CFrame::identity()));
+    }
+}
+
+const HANDLE: &str = "Workspace.Shelf.Character.Hair.Handle";
+
+fn attach_hair(p: &mut Place) {
+    let handle = p.at(HANDLE);
+    let a = p.at(&format!("{HANDLE}.HairAttachment"));
+    let b = p.at("Workspace.Shelf.Character.Head.HairAttachment");
+    p.set(HANDLE, "CFrame", Variant::CFrame(CFrame::new(Vector3::new(2.5e-4, 4.0, 0.0), Matrix3::identity())));
+    p.dom.insert(handle, InstanceBuilder::new("RigidConstraint").with_name("AccessoryRigidConstraint").with_property("Attachment0", a).with_property("Attachment1", b));
+}
+
+#[test]
+fn unstamped_accessory_accepts_only_a_valid_attach() {
+    let home = temp_home("hair");
+    let (repo, r, copy, _pa) = owned_shelf(&home);
+    add_hair(&mut copy.lock().unwrap());
+    pull_and_commit(&r, &repo, "hair");
+    let (shared, _attrs, _ps) = shared_place(&r);
+    {
+        let mut p = shared.lock().unwrap();
+        add_generator(&mut p);
+        paste(&mut p, &repo, "shelf", "Workspace");
+        attach_hair(&mut p);
+        p.set(HANDLE, "Transparency", Variant::Float32(0.5));
+    }
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (2, Some("refused")), "{v}");
+    shared.lock().unwrap().set(HANDLE, "Transparency", Variant::Float32(0.0));
+    let (code, v, _) = land(&r, &repo, "PC-A", &["--init"]);
+    assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("alreadyThere")), "{v}");
+}
+
+fn check_world_mirror(accessory: bool) {
     let home = temp_home("world-mirror");
     let (repo, project) = land_repo(&home, "repo");
     // switched on in the project serve binds to the place (read when the shared Studio connects)
@@ -7829,6 +7881,9 @@ fn world_mirror_tags_a_lands_write_and_commits_a_persons_edit_byte_equal() {
         let mut p = copy.lock().unwrap();
         let g = add_generator(&mut p);
         build_shelf(&mut p, g);
+        if accessory {
+            add_hair(&mut p);
+        }
     }
     let _pa = Plugin::run(&r.base, &connect(&r, "a", &["world"]), copy.clone());
     let (code, v, _) = cli(&r, &repo, &["world", "add", "Workspace.Shelf", "--owned"]);
@@ -7871,9 +7926,27 @@ fn world_mirror_tags_a_lands_write_and_commits_a_persons_edit_byte_equal() {
     assert!(msg.contains(&format!("Gate-Land: {repo_id} {sha}")) && !msg.contains("Gate-Live-Changed"), "a land's own write was mirrored as a person's edit: {msg} (record {rec})");
     assert_eq!(git_bytes(&mdir, &["cat-file", "blob", "studio/1:world/units/shelf.rbxm"]), shared.lock().unwrap().unit_bytes("shelf"));
     assert!(!get(&r.base, "/gate/events?since=0").to_string().contains("live-changed"));
-    // a person recolours the sign in the shared Studio
     let commits = |n: &str| mgit(&["rev-list", "--count", "studio/1", "--", "world"]).trim() == n;
-    shared.lock().unwrap().set("Workspace.Shelf.Sign", "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+    if accessory {
+        attach_hair(&mut shared.lock().unwrap());
+        dirty(&r);
+        let t = std::time::Instant::now();
+        loop {
+            let status = get(&r.base, "/gate/status");
+            let unit = &status["places"][0]["worldMirror"]["units"]["shelf"];
+            if unit["state"] == "same" {
+                break;
+            }
+            assert!(unit["state"] != "mirrored" && t.elapsed() < Duration::from_secs(6).mul_f64(scale()), "{status}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(commits("1"), "Studio attaching the hair made a commit");
+        // Force a second comparison even though main's file hasn't changed.
+        let (code, v, _) = land(&r, &repo, "PC-A", &["--replace", "shelf"]);
+        assert_eq!((code, unit_state(&v, "shelf")["state"].as_str()), (0, Some("alreadyThere")), "{v}");
+    }
+    let recolored = if accessory { HANDLE } else { "Workspace.Shelf.Sign" };
+    shared.lock().unwrap().set(recolored, "Color", Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
     dirty(&r);
     let t = std::time::Instant::now();
     while !commits("2") {
@@ -7884,6 +7957,9 @@ fn world_mirror_tags_a_lands_write_and_commits_a_persons_edit_byte_equal() {
     let msg = mgit(&["log", "-1", "--format=%B", "studio/1", "--", "world"]);
     assert!(msg.contains("changed live") && msg.contains("Gate-Live-Changed: shelf") && msg.contains("Color"), "{msg}");
     assert!(get(&r.base, "/gate/events?since=0").to_string().contains("live-changed Shared (1): shelf"));
+    if accessory {
+        return;
+    }
     // the record never moved: the mirror only reads
     assert_eq!(record(&attrs), rec);
     // a person fades the sign, and before the mirror reads it a land merges main's change over it:
