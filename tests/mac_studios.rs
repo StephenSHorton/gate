@@ -788,6 +788,9 @@ fn a_studio_outside_gates_copy_is_refused() {
         ("name", "bin/RobloxStudio", NOT_A_COPY),
     ] {
         let mut home = Home::new(&format!("real-{name}"), "exec");
+        // A fake .app triggers the sign-in guard. Only count this fixture's processes.
+        let folder = home.dir.display().to_string();
+        home.set("GATE_START_TURNS", &folder);
         let exe = home.dir.join(path);
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::copy(fake_studio(), &exe).unwrap();
