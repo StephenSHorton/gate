@@ -95,6 +95,8 @@ pub struct Merge {
     /// Instances `delete` or `replace` takes away: the plugin scans the place for references
     /// into them (inbound refs) before the land writes.
     pub removes: Vec<String>,
+    /// Holders destroyed by deletes, including descendants but excluding moves out and replacements.
+    pub(crate) deleted: HashSet<String>,
     /// Instances whose replace live already holds (an earlier land wrote it, then kept its old
     /// stamp): the land sends their joints again, in case that land never got to restore them.
     pub already_replaced: Vec<String>,
@@ -627,6 +629,7 @@ fn merge_with<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take<'a>
         let mut edits = vec![];
         let mut kept_inside = vec![];
         let mut keep = vec![];
+        let mut destroyed: Vec<&String> = vec![];
         let mut stack = vec![l];
         while let Some(x) = stack.pop() {
             match cx.lgid[x].as_deref() {
@@ -644,6 +647,7 @@ fn merge_with<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take<'a>
                     Some(&xb) => edits.extend(node_diff(base, xb, live, x, !cx.exact, &cx.opaque_live, &|k| cx.made_by_generator(xb, x, k))),
                 },
             }
+            destroyed.extend(cx.lgid[x].as_ref());
             stack.extend(live.nodes[x].children.iter().copied());
         }
         if !kept_inside.is_empty() {
@@ -668,6 +672,7 @@ fn merge_with<'a>(base: &'a Tree, ours: &'a Tree, live: &'a Tree, take: Take<'a>
             m.conflicts.push(Conflict { gid: g.into(), path, prop: None, base: "(as the last land left it)".into(), ours: "deleted".into(), live: format!("changed ({})", edits.join("; ")), text, needs_replace: false });
             continue;
         }
+        m.deleted.extend(destroyed.into_iter().cloned());
         m.removes.push(g.to_string());
         let ln = &live.nodes[l];
         // `keep`: what this land moves out first; the plugin refuses the delete while one of them
