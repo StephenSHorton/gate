@@ -369,7 +369,7 @@ enum Cmd {
         /// folder into ~/.gate/plugins-moved/<time>/ (never deleted; prints how to move each
         /// back), install the Gate plugin when it is missing or stale (never over a newer
         /// gate's), and move the auto-recovery files ended copies left in Studio's AutoSaves folder
-        /// into ~/.gate/recovery-moved/<time>/ (kept 14 days there). Then check.
+        /// into ~/.gate/recovery-moved/<time>/ (expiry is 14 days from last modification). Then check.
         #[arg(long)]
         fix: bool,
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
@@ -994,7 +994,7 @@ enum PluginCmd {
     /// Write the Gate plugin into Studio's local Plugins folder; Studio loads it on next start.
     ///
     /// A plugin it replaces is kept first in ~/.gate/plugin-backup/Gate-<UTC time>.lua (the
-    /// newest 5), and it prints the command that puts it back.
+    /// 5 most recently modified), and it prints the command that puts it back.
     Install {
         /// Plugins folder to write to instead of Studio's.
         #[arg(long)]
@@ -4041,7 +4041,7 @@ fn copy_list(json_mode: bool, port: u16) {
 
 /// Where a stopped or removed copy's auto-recovery files are now.
 fn recovery_line(to: &str) -> String {
-    format!("Studio's auto-recovery files of it are in {to} (gate deletes them after {} days).", gate::recovery::KEEP_DAYS)
+    format!("Studio's auto-recovery files of it are in {to} (gate deletes them after {} days without changes).", gate::recovery::KEEP_DAYS)
 }
 
 fn copy_rm(id: &str, json_mode: bool, port: u16) {
