@@ -522,16 +522,16 @@ fn rig_on(repo: PathBuf, world: Arc<World>, machine: &str, user: u64) -> Rig {
 
 /// `rig_on` with the plugin's `features` (an older plugin lacks `regen`).
 fn rig_with(repo: PathBuf, world: Arc<World>, machine: &str, user: u64, features: &[&str]) -> Rig {
-    rig_full(repo, world, machine, user, features, false)
+    rig_full(repo, world, machine, user, features, false, vec![3])
 }
 
 /// A rig whose serve also mirrors the place (`--mirror`): its commits run under the Gate lock
 /// while lands wait. Most tests leave it off; each mirror commit is several git runs.
 fn rig_mirrored(repo: PathBuf) -> Rig {
-    rig_full(repo, World::new(), "PC-A", 7, &["regen"], true)
+    rig_full(repo, World::new(), "PC-A", 7, &["regen"], true, vec![3])
 }
 
-fn rig_full(repo: PathBuf, world: Arc<World>, machine: &str, user: u64, features: &[&str], mirrored: bool) -> Rig {
+fn rig_full(repo: PathBuf, world: Arc<World>, machine: &str, user: u64, features: &[&str], mirrored: bool, places: Vec<u64>) -> Rig {
     gate::set_time_scale(scale());
     let mirror_dir = temp_dir();
     let mirror = mirrored.then(|| {
@@ -541,32 +541,37 @@ fn rig_full(repo: PathBuf, world: Arc<World>, machine: &str, user: u64, features
         mirror
     });
     let pf = gate::server::canonical(&repo.join("default.project.json")).unwrap();
-    let served = vec![Served { project: pf, places: vec![3] }];
+    let served = vec![Served { project: pf, places }];
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_ip().unwrap();
-    let base = format!("http://{addr}");
     let gate = Arc::new(Mutex::new(Gate::new(mirror, served, vec![], Duration::from_millis(100), false)));
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = stop.clone();
-    let mut handles = vec![std::thread::spawn(move || serve(server, gate, s2))];
+    let handles = vec![std::thread::spawn(move || serve(server, gate, s2))];
+    let jobs = Arc::new(AtomicU32::new(0));
+    let mut rig = Rig { port: addr.port().to_string(), stop, handles, world: world.clone(), jobs, mirror_dir, repo, machine: machine.into() };
+    connect_place(&mut rig, 3, world, machine, user, features);
+    rig
+}
+
+fn connect_place(rig: &mut Rig, place: u64, world: Arc<World>, machine: &str, user: u64, features: &[&str]) {
+    let base = format!("http://127.0.0.1:{}", rig.port);
     let (code, v) = post(
         &base,
         "/gate/begin",
-        json!({"protocol": gate::PROTOCOL, "placeId": 3, "placeName": "Shared", "userId": user, "client": format!("studio-{machine}"), "gateAttrs": attrs_json(&world), "features": features}),
+        json!({"protocol": gate::PROTOCOL, "placeId": place, "placeName": "Shared", "userId": user, "client": format!("studio-{machine}"), "gateAttrs": attrs_json(&world), "features": features}),
     );
     assert_eq!(code, 200, "{v}");
     let session = v["session"].as_str().unwrap().to_string();
     let mut ids = BTreeMap::new();
     let (scripts, _) = scripts_of(&world.place.lock().unwrap(), &mut ids, &mut 100);
     post(&base, "/gate/scripts", json!({"session": session, "scripts": scripts, "initialDone": true}));
-    let jobs = Arc::new(AtomicU32::new(0));
     {
-        let (b, s, w, j, st) = (base.clone(), session, world.clone(), jobs.clone(), stop.clone());
+        let (b, s, w, j, st) = (base.clone(), session, world.clone(), rig.jobs.clone(), rig.stop.clone());
         // a fresh plugin re-reports everything on its first change; force one now
         w.version.fetch_add(1, Ordering::SeqCst);
-        handles.push(std::thread::spawn(move || plugin(b, s, w, j, st)));
+        rig.handles.push(std::thread::spawn(move || plugin(b, s, w, j, st)));
     }
-    Rig { port: addr.port().to_string(), stop, handles, world, jobs, mirror_dir, repo, machine: machine.into() }
 }
 
 fn gate_cmd_on(r: &Rig, dir: &Path, args: &[&str]) -> std::process::Command {
@@ -617,6 +622,7 @@ fn first_land_needs_init_then_lands_and_records_main() {
     assert_eq!(v["ancestry"], "refused");
     assert_eq!(v["state"], "refused", "every land JSON has a state: {v}");
     assert_eq!(landed(&repo), None);
+    assert!(!repo.join(".gate/land-3").exists());
     assert_eq!(r.jobs.load(Ordering::SeqCst), 0, "a refused land pushes nothing");
     // an error before anything ran (finish_err) says `failed`
     let (code, v, _) = gate_json(&r, &repo, &["land", "--min-gate", "soon"]);
@@ -633,7 +639,7 @@ fn first_land_needs_init_then_lands_and_records_main() {
     assert_eq!(landed(&repo).as_deref(), Some(main.as_str()));
     assert_eq!(src(&r, "ReplicatedStorage.TS.A").as_deref(), Some("return 'a'\n"));
     // the build worktree is out of the way: the main worktree stays clean
-    assert!(repo.join(".gate/land/default.project.json").exists());
+    assert!(repo.join(".gate/land-3/default.project.json").exists());
     assert_eq!(g(&repo, &["status", "--porcelain"]), "");
 
     // --init again is refused: the place is landed
@@ -756,8 +762,8 @@ fn dry_run_plans_and_leaves_the_ref() {
     assert_eq!(gate_json(&r, &repo, &["land", "--init"]).0, 0);
     let jobs = r.jobs.load(Ordering::SeqCst);
     commit(&repo, "out/B.luau", "return 'b'\n");
-    // leftovers of an earlier build in .gate/land are cleaned, never pushed
-    std::fs::write(repo.join(".gate/land/out/Stale.luau"), "return 'stale'\n").unwrap();
+    // leftovers of an earlier build in .gate/land-3 are cleaned, never pushed
+    std::fs::write(repo.join(".gate/land-3/out/Stale.luau"), "return 'stale'\n").unwrap();
     let (code, v, _) = gate_json(&r, &repo, &["land", "--dry-run"]);
     assert_eq!(code, 0, "{v}");
     let plan = v["plan"].as_array().unwrap();
@@ -772,6 +778,58 @@ fn dry_run_plans_and_leaves_the_ref() {
 }
 
 #[test]
+fn lands_into_different_places_build_concurrently() {
+    // Run this test binary as each build so the rendezvous works on Windows and Unix.
+    if let Ok(id) = std::env::var("GATE_TEST_BUILD_PLACE") {
+        let other = if id == "3" { "4" } else { "3" };
+        std::fs::write("out/Only.luau", format!("return {id}\n")).unwrap();
+        std::fs::write(format!("../ready-{id}"), "").unwrap();
+        let start = std::time::Instant::now();
+        while !Path::new(&format!("../ready-{other}")).exists() {
+            assert!(start.elapsed() < Duration::from_secs(30), "builds never overlapped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        return;
+    }
+
+    let repo = project_repo(json!({"servePlaceIds": [3, 4]}));
+    let mut r = rig_full(repo.clone(), World::new(), "PC-A", 7, &["regen"], false, vec![3, 4]);
+    let four = World::new();
+    connect_place(&mut r, 4, four.clone(), "PC-B", 8, &["regen"]);
+    let build = format!(r#""{}" --exact lands_into_different_places_build_concurrently"#, std::env::current_exe().unwrap().display());
+    let spawn = |id: &str| {
+        gate_cmd(&repo, &["land", "--init", "--place", id, "--json", "--build", &build, "--port", &r.port])
+            .env("GATE_TEST_BUILD_PLACE", id)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn().unwrap()
+    };
+    for (child, id, world) in [(spawn("3"), 3, &r.world), (spawn("4"), 4, &four)] {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let expected = format!("return {id}\n");
+        assert_eq!(std::fs::read_to_string(repo.join(format!(".gate/land-{id}/out/Only.luau"))).unwrap(), expected);
+        assert_eq!(world.place.lock().unwrap()["ReplicatedStorage.TS.Only"].0, expected);
+    }
+}
+
+#[test]
+fn legacy_land_moves_once_and_keeps_dependencies() {
+    let repo = project_repo(json!({}));
+    let r = rig(repo.clone());
+    let old = repo.join(".gate/land");
+    g(&repo, &["worktree", "add", "--detach", ".gate/land", "main"]);
+    std::fs::create_dir_all(old.join("node_modules")).unwrap();
+    std::fs::write(old.join("node_modules/cached"), "kept").unwrap();
+    std::fs::write(old.join("out/Stale.luau"), "return 0").unwrap();
+    let (code, v, _) = gate_json(&r, &repo, &["land", "--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!old.exists());
+    assert!(repo.join(".gate/land-3/node_modules/cached").exists());
+    assert!(!repo.join(".gate/land-3/out/Stale.luau").exists());
+}
+
+#[test]
 fn lands_wait_for_each_other() {
     let repo = project_repo(json!({}));
     let r = rig_mirrored(repo.clone());
@@ -779,7 +837,7 @@ fn lands_wait_for_each_other() {
     let second = commit(&repo, "out/B.luau", "return 'b'\n");
 
     // another land holds the lock: this one waits, moves nothing, then goes
-    let held = Repo::find(&repo).unwrap().lock(Duration::from_secs(5), &|| {}).unwrap();
+    let held = Repo::find(&repo).unwrap().place_lock(3, Duration::from_secs(5), &|| {}).unwrap();
     // it is waiting (it said so), not merely slow to start
     let (child, err, reader) = spawn_watched(gate_cmd(&repo, &["land", "--json", "--port", &r.port]));
     wait_text(&err, "waiting: another gate land");
