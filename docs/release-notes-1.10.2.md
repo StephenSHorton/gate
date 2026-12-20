@@ -11,3 +11,5 @@ gate 1.10.2: a fix.
 
 **Not tested**
 - The fix was not run in a live land. It was checked with a unit built with a `ProceduralModel` whose `Dirty` differs: no change, no plan, the same settled content, while a real change next to it still shows.
+
+**Checks:** every test file passed on Windows (all 20, `studios` included, first try). On the Mac `mac_studios` (29/29) and `world::` (138/138) passed, and both Mac zips built.
