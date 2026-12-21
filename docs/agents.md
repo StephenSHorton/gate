@@ -1,5 +1,7 @@
 # gate for AI agents
 
+**Team delivery (1.11.0+).** Read the project's `gate.requireCopy` and `gate.landBranch` before delivering. With requireCopy true, use a registered copy even for push previews. Direct shared pushes are refused (exit 2). Land previews still target the shared place. A configured landBranch is both the default and the only allowed source branch. Check the local project and the project committed on that branch. The server also checks the project registered to the destination when routing shared pushes, including from another worktree. Resolve conflicting settings in git. These options govern push and land only. Apply existing rules for world commands.
+
 gate puts code from git into live Team Create places without overwriting anyone's edits, and (with `--mirror`) records what Studio holds in git. This page is what an agent needs to drive it. How agents work on a gate place day to day (branch, copy, push, playtest, test, land) is the `roblox-gate` skill: `skill/SKILL.md`, installed with `gate skill install`.
 
 ## Commands

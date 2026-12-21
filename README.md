@@ -159,9 +159,23 @@ gate test --tier engine --then-studio     # then the files r-engine can't be tru
 
   or put `// gate-test: studio-only (why)` at the top of a spec. Details, limits (virtual time, one DataModel per file, no physics) and the JSON are in [docs/agents.md](docs/agents.md) ("Fast tests without Studio").
 
-## 7. Land main
+### Keep development in copies
 
-`main` is what goes into the shared place, and `gate land` is how. It never lands your working tree or your branch, so first get your work into `main`:
+For a team, add the following fields to the top-level `gate` object in your project file. Keep existing fields such as `builds` and `test`.
+
+```json
+"gate": { "requireCopy": true, "landBranch": "develop" }
+```
+
+- `requireCopy` blocks a direct `gate push` to the shared place. A missing copy, `--shared`, `--place`, `--force` or `--adopt` cannot bypass it. Create a copy in each worktree with `gate copy new`. Use `gate push --copy <id>` to choose among several.
+- `landBranch` makes `gate land` use the named local branch and refuses any different `--branch`. Use a short branch name such as `develop` or `release/test`. A land still delivers to the shared place.
+- Both fields are optional. Without them, pushes still fall back to the shared place and lands default to `main` with `--branch` available.
+
+Upgrade the CLI and running serve together. These are safeguards against mistakes. Use Git hosting permissions for branch protection and Roblox permissions for edit access. Gate does not enforce reviews, assign a release owner or block manual Studio edits.
+
+## 7. Land the integration branch
+
+The examples below assume the default branch `main`. Substitute your configured branch throughout. Merge the work you want to deliver into that branch first.
 
 ```sh
 git merge main                       # in your branch: build, test, push into your copy

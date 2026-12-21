@@ -1831,7 +1831,20 @@ fn push_planned(gate: &Mutex<Gate>, body: &[u8]) -> (u16, Value) {
 fn pick_route(view: &PushView, req: &PushRequest) -> Result<Route, (u16, Value)> {
     match &req.copy {
         Some(id) => route_copy(view, &req.project, id),
-        None => route(view, &req.project, req.place),
+        None => {
+            let dest = route(view, &req.project, req.place)?;
+            // Another worktree can lack the policy of the project serving this place.
+            // Check both, including requests from older CLIs, before any Studio job.
+            let place = dest.target.place().expect("shared route");
+            let served = view.served.iter().filter(|s| s.places.contains(&place) && s.project != dest.project);
+            for path in std::iter::once(&dest.project).chain(served.map(|s| &s.project)) {
+                let policy = crate::project::DeliveryPolicy::read(path).map_err(|e| refuse(400, e))?;
+                if let Err(error) = policy.check_shared(req.land.as_ref().map(|l| l.branch.as_str())) {
+                    return Err((409, json!({"error": error, "deliveryPolicy": true})));
+                }
+            }
+            Ok(dest)
+        }
     }
 }
 

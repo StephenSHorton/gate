@@ -151,21 +151,21 @@ enum Cmd {
         #[arg(long, default_value_t = gate::DEFAULT_PORT)]
         port: u16,
     },
-    /// Deliver main's tip into the shared place: build it in .gate/land, push it, and record it
+    /// Deliver the landing branch's tip into the shared place: build it in .gate/land, push it, and record it
     /// in the place (ServerStorage.GateLanded_<repoId>, cached in refs/gate/landed/<placeId>).
-    /// Refused when main doesn't contain the last land, whichever PC made it.
+    /// Refused when the branch doesn't contain the last land, whichever PC made it.
     #[command(after_help = EXIT_CODES)]
     Land {
-        /// The project file, as a path in this worktree; land uses the same path in main.
+        /// The project file, as a path in this worktree; land uses the same path in the selected branch.
         /// Default: ./default.project.json, else the project this worktree's copy was made with.
         #[arg(long)]
         project: Option<PathBuf>,
         /// The place to land into (default: the one place in the project's servePlaceIds).
         #[arg(long)]
         place: Option<u64>,
-        /// The branch every land comes from.
-        #[arg(long, default_value = "main")]
-        branch: String,
+        /// Branch to land. Defaults to gate.landBranch, otherwise main. A configured branch cannot be overridden.
+        #[arg(long)]
+        branch: Option<String>,
         /// Build command, run in the project's folder in .gate/land ("" for none). Default: the
         /// project file's gate.land.build, else package.json's build script, else none.
         #[arg(long)]
@@ -1302,6 +1302,10 @@ fn main() {
         }
         Cmd::Land { project, place, branch, build, dry_run, force, partial, init, wait, again, min_gate, replace, take_ours, code_only, allow_stale, take_values, json, port } => {
             let project = project_or_default(project, json);
+            IN_LAND.store(true, std::sync::atomic::Ordering::Relaxed);
+            let policy = gate::project::DeliveryPolicy::read(&project).unwrap_or_else(|e| finish_err(json, 1, e));
+            let branch = branch.or(policy.land_branch.clone()).unwrap_or_else(|| "main".into());
+            policy.check_shared(Some(&branch)).unwrap_or_else(|e| finish_err(json, 2, e));
             land(&LandArgs { project, place, branch, build, dry_run, force, partial, init, wait: Duration::from_secs(wait), again, min_gate, replace, take_ours, code_only, allow_stale, take_values, json, port })
         }
         Cmd::Test { paths, test_name_pattern, project, timeout, wait, copy, sound, force, tier, workers, file_timeout, then_studio, strict, json, port } => {
@@ -2214,6 +2218,10 @@ fn push(port: u16, project: &Path, to: &PushTo, dry_run: bool, json_mode: bool, 
     let started = Instant::now();
     let cwd = std::env::current_dir().unwrap_or_else(|e| finish_err(json_mode, 1, format!("can't read the current folder: {e}")));
     let (copy, shared_warning) = push_target(to, &cwd).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+    if copy.is_none() {
+        let policy = gate::project::DeliveryPolicy::read(project).unwrap_or_else(|e| finish_err(json_mode, 1, e));
+        policy.check_shared(None).unwrap_or_else(|e| finish_err(json_mode, 2, e));
+    }
     let mut report = push_report(port, project, to.place, copy.as_deref(), dry_run, json_mode, adopt, force, None);
     // The push's own warnings (a model written but not fingerprinted), then the real place's: a
     // push into a copy never warns about the place.
@@ -2300,8 +2308,8 @@ fn push_report(port: u16, project: &Path, place: Option<u64>, copy: Option<&str>
                 format!("{msg} (gate waited {} s and gave up; nothing was pushed). Push again; `gate copy list` or `gate status` shows whether the Studio is up and busy", started.elapsed().as_secs()),
             );
         }
-        // the play guard: refused, nothing applied
-        finish_err(json_mode, if v["playing"] == true { 2 } else { 1 }, msg);
+        // The play guard and delivery policy refuse before applying any change.
+        finish_err(json_mode, if v["playing"] == true || v["deliveryPolicy"] == true { 2 } else { 1 }, msg);
     };
     let unreadable = |what: &str| -> ! {
         finish_err(
@@ -2640,7 +2648,6 @@ fn land(a: &LandArgs) {
     use gate::record;
     let started = Instant::now();
     let jm = a.json;
-    IN_LAND.store(true, std::sync::atomic::Ordering::Relaxed);
     LAND_PORT.store(a.port, std::sync::atomic::Ordering::Relaxed);
     let project = gate::server::canonical(&a.project).unwrap_or_else(|e| {
         finish_err(jm, 1, format!("project file {}: {e}. Run in the project folder or pass --project <file>", a.project.display()))
@@ -2663,10 +2670,11 @@ fn land(a: &LandArgs) {
         .lock(a.wait, &|| eprintln!("waiting: another gate land in this repo is running (up to {} s, --wait)", a.wait.as_secs()))
         .unwrap_or_else(|e| finish_err(jm, e.code(), e.text()));
     let main = repo.tip(&a.branch).unwrap_or_else(|e| finish_err(jm, 1, e));
+    let (ids, policy) = repo.delivery_at(&main, &rel).unwrap_or_else(|e| finish_err(jm, 1, format!("{} {e}", a.branch)));
+    policy.check_shared(Some(&a.branch)).unwrap_or_else(|e| finish_err(jm, 2, e));
     let place = match a.place {
         Some(p) => p,
         None => {
-            let ids = repo.serve_place_ids_at(&main, &rel).unwrap_or_else(|e| finish_err(jm, 1, format!("{} {e}", a.branch)));
             match ids.as_slice() {
                 [one] => *one,
                 [] => finish_err(jm, 1, format!("{}'s project lists no servePlaceIds; add the shared place's id to it, or pass --place <id>", a.branch)),

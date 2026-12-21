@@ -606,6 +606,32 @@ fn src(r: &Rig, path: &str) -> Option<String> {
 }
 
 #[test]
+fn delivery_policy_selects_the_branch_and_rejects_shared_pushes() {
+    let repo = project_repo(json!({"gate":{"requireCopy":true,"landBranch":"team/review"}}));
+    g(&repo, &["branch", "team/review"]);
+    let r = rig(repo.clone());
+    for args in [&["push"][..], &["push","--place","3","--force"], &["push","--shared","--adopt"], &["push","--dry-run"]] {
+        let (code, v, _) = gate_json(&r, &repo, args);
+        assert_eq!(code, 2, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("gate.requireCopy"), "{v}");
+    }
+    let (code, v, _) = gate_json(&r, &repo, &["land","--branch","main","--force","--init"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["state"], "refused");
+    assert!(v["error"].as_str().unwrap().contains("gate.landBranch"), "{v}");
+    assert_eq!(r.jobs.load(Ordering::SeqCst), 0);
+    let (code, v, _) = gate_json(&r, &repo, &["land","--init"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["branch"], "team/review");
+    assert_eq!(v["landed"], g(&repo, &["rev-parse", "team/review"]));
+    // A working-tree edit cannot lift the restriction in the selected commit.
+    std::fs::write(repo.join("default.project.json"), r#"{"servePlaceIds":[3],"tree":{}}"#).unwrap();
+    let (code, v, _) = gate_json(&r, &repo, &["land","--branch","main","--place","3","--again"]);
+    assert_eq!(code, 2, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("gate.landBranch"), "{v}");
+}
+
+#[test]
 fn first_land_needs_init_then_lands_and_records_main() {
     let repo = project_repo(json!({}));
     let r = rig_mirrored(repo.clone());

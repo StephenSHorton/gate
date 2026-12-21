@@ -161,6 +161,7 @@ pub fn classify(file_name: &str) -> Option<(String, &'static str)> {
 
 pub fn load(project_file: &Path) -> Result<Desired, String> {
     let v = read_project(project_file)?;
+    DeliveryPolicy::parse(&v)?;
     let root = project_file.parent().map(Path::to_path_buf).unwrap_or_default();
     let root = if root.as_os_str().is_empty() { PathBuf::from(".") } else { root };
     let mut walker = Walker {
@@ -713,6 +714,50 @@ pub fn sourcemap(d: &Desired, services: &BTreeMap<String, String>) -> Value {
     json!({"name": d.name, "className": "DataModel", "children": children})
 }
 
+/// Shared delivery constraints. These protect against mistakes, not hostile local clients.
+#[derive(Debug, Default)]
+pub struct DeliveryPolicy {
+    pub require_copy: bool,
+    pub land_branch: Option<String>,
+}
+
+impl DeliveryPolicy {
+    pub fn read(path: &Path) -> Result<Self, String> {
+        Self::parse(&read_project(path)?).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn parse(v: &Value) -> Result<Self, String> {
+        let require_copy = match v.pointer("/gate/requireCopy") {
+            None => false,
+            Some(value) => value.as_bool().ok_or("gate.requireCopy must be true or false")?,
+        };
+        let land_branch = match v.pointer("/gate/landBranch") {
+            None => None,
+            Some(value) => {
+                let name = value.as_str().ok_or("gate.landBranch must be a branch name")?;
+                if name.is_empty() || name.starts_with(['-', '/']) || name.ends_with('.')
+                    || name.contains("..") || name.contains("@{") || name.starts_with("refs/")
+                    || name.chars().any(|c| c.is_control() || " ~^:?*[\\".contains(c))
+                    || name.split('/').any(|p| p.is_empty() || p.starts_with('.') || p.ends_with(".lock"))
+                {
+                    return Err("gate.landBranch must be a short branch name such as main or release/test".into());
+                }
+                Some(name.to_string())
+            }
+        };
+        Ok(Self { require_copy, land_branch })
+    }
+
+    pub fn check_shared(&self, land: Option<&str>) -> Result<(), String> {
+        match (land, self.land_branch.as_deref()) {
+            (None, _) if self.require_copy => Err("gate.requireCopy forbids direct pushes to the shared place. Use gate copy new and gate push --copy <id>, or gate land for shared delivery".into()),
+            (Some(actual), Some(expected)) if actual != expected =>
+                Err(format!("gate.landBranch requires {expected:?}; refusing to land {actual:?}")),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// The project's `servePlaceIds` (Rojo's field): the places it may be delivered into.
 pub fn serve_place_ids(project_file: &Path) -> Result<Vec<u64>, String> {
     let v: Value = serde_json::from_str(&read_file(project_file)?).map_err(|e| format!("{}: {e}", project_file.display()))?;
@@ -792,6 +837,19 @@ mod tests {
             fs::write(p, text).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn delivery_policy_is_opt_in_and_rejects_invalid_settings() {
+        let legacy = DeliveryPolicy::parse(&serde_json::json!({"gate":{"land":{"build":"build"}}})).unwrap();
+        assert!(legacy.check_shared(None).is_ok());
+        assert!(legacy.check_shared(Some("other")).is_ok());
+        for value in ["", " ", "-x", "main^", "refs/heads/main", "a..b", "bad.lock", "a/", "a//b"] {
+            assert!(DeliveryPolicy::parse(&serde_json::json!({"gate":{"landBranch":value}})).is_err(), "{value}");
+        }
+        for gate in [serde_json::json!({"requireCopy":"false"}), serde_json::json!({"landBranch":false}), serde_json::json!({"requireCopy":null})] {
+            assert!(DeliveryPolicy::parse(&serde_json::json!({"gate":gate})).is_err());
+        }
     }
 
     fn key(s: &str) -> Vec<String> {
